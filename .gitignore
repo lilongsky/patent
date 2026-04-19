@@ -1,0 +1,15 @@
+# Embedded git repos (keep as reference, not tracked)
+reference/epo-ops/
+reference/mcp_servers/
+reference/openclaw_agents/
+
+# Build artifacts
+mcp_servers_mac/epo-ops-mcp/epo-ops-mcp
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Go
+*.test

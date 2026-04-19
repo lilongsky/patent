@@ -1,0 +1,6 @@
+[project]
+name = "paddleocr_direct"
+version = "1.0.0"
+description = "PaddleOCR Direct MCP server - calls AIStudio API with output_file support"
+requires-python = ">=3.10"
+dependencies = []
