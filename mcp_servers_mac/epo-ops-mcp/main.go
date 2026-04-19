@@ -1,0 +1,859 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	epo "github.com/patent-dev/epo-ops"
+)
+
+// ─── MCP JSON-RPC types ───────────────────────────────────────────────────────
+
+type Request struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      interface{}     `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type Response struct {
+	JSONRPC string      `json:"jsonrpc"`
+	ID      interface{} `json:"id"`
+	Result  interface{} `json:"result,omitempty"`
+	Error   *RPCError   `json:"error,omitempty"`
+}
+
+type RPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type ToolCallParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+type ToolContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type ToolResult struct {
+	Content []ToolContent `json:"content"`
+	IsError bool          `json:"isError,omitempty"`
+}
+
+// ─── Search tool types ────────────────────────────────────────────────────────
+
+type SearchArgs struct {
+	Keywords      string `json:"keywords"`
+	MaxResults    int    `json:"max_results"`
+	PubDateBefore string `json:"pub_date_before"`
+	OutputFile    string `json:"output_file"`
+}
+
+type SearchResultItem struct {
+	ID              string `json:"id"`
+	Title           string `json:"title"`
+	Abstract        string `json:"abstract"`
+	PublicationDate string `json:"publication_date,omitempty"`
+}
+
+type SearchOutput struct {
+	Results      []SearchResultItem `json:"results"`
+	TotalResults int                `json:"total_results"`
+	Range        string             `json:"range"`
+}
+
+type SearchSummary struct {
+	TotalResults int                `json:"total_results"`
+	SavedTo      string             `json:"saved_to"`
+	Preview      []SearchResultItem `json:"preview"`
+}
+
+// ─── Fulltext tool types ──────────────────────────────────────────────────────
+
+type FulltextArgs struct {
+	DocID string `json:"doc_id"`
+}
+
+// ─── Search XML parsing ───────────────────────────────────────────────────────
+// Parse the /search/biblio response which contains publication numbers,
+// titles, abstracts, and dates in a single XML document.
+
+const epoExchangeNS = "http://www.epo.org/exchange"
+
+type parsedSearchResult struct {
+	PubNumber string
+	Title     string
+	Abstract  string
+	Date      string
+}
+
+// parseSearchBiblioXML extracts search results from the /search/biblio XML response.
+// Mirrors the logic of Python's _parse_xml_response.
+func parseSearchBiblioXML(xmlData string) ([]parsedSearchResult, int) {
+	type docIDData struct {
+		idType  string
+		country string
+		number  string
+		kind    string
+		date    string
+	}
+
+	var results []parsedSearchResult
+	totalCount := 0
+
+	dec := xml.NewDecoder(strings.NewReader(xmlData))
+
+	// State machine
+	var (
+		inExchangeDoc  bool
+		inBiblio       bool
+		inPubRef       bool
+		inDocID        bool
+		currentDocID   *docIDData
+		docdbDocID     *docIDData // the docdb-formatted ID (what we want)
+		inInvTitle     bool
+		titleText      strings.Builder
+		titleCollected string
+		inAbstract     bool
+		inAbsPara      bool
+		absParaText    strings.Builder
+		abstractTexts  []string
+		inBiblioSearch bool
+	)
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			break
+		}
+
+		switch t := tok.(type) {
+		case xml.StartElement:
+			local := t.Name.Local
+			ns := t.Name.Space
+
+			switch {
+			// Total count from biblio-search element
+			case local == "biblio-search":
+				inBiblioSearch = true
+				for _, a := range t.Attr {
+					if a.Name.Local == "total-result-count" {
+						fmt.Sscanf(a.Value, "%d", &totalCount)
+					}
+				}
+
+			// exchange-document: start of a result
+			case local == "exchange-document" && ns == epoExchangeNS:
+				inExchangeDoc = true
+				inBiblio = false
+				inPubRef = false
+				inDocID = false
+				currentDocID = nil
+				docdbDocID = nil
+				titleCollected = ""
+				abstractTexts = nil
+
+			// bibliographic-data
+			case local == "bibliographic-data" && ns == epoExchangeNS && inExchangeDoc:
+				inBiblio = true
+
+			// publication-reference
+			case local == "publication-reference" && ns == epoExchangeNS && inBiblio:
+				inPubRef = true
+
+			// document-id within publication-reference
+			case local == "document-id" && ns == epoExchangeNS && inPubRef:
+				inDocID = true
+				currentDocID = &docIDData{}
+				for _, a := range t.Attr {
+					if a.Name.Local == "document-id-type" {
+						currentDocID.idType = a.Value
+					}
+				}
+
+			// Sub-elements of document-id
+			case local == "country" && inDocID && currentDocID != nil:
+				// handled in CharData
+			case local == "doc-number" && inDocID && currentDocID != nil:
+				// handled in CharData
+			case local == "kind" && inDocID && currentDocID != nil:
+				// handled in CharData
+			case local == "date" && inDocID && currentDocID != nil:
+				// handled in CharData
+
+			// invention-title
+			case local == "invention-title" && ns == epoExchangeNS && inBiblio && titleCollected == "":
+				inInvTitle = true
+				titleText.Reset()
+
+			// abstract (sibling of bibliographic-data, direct child of exchange-document)
+			case local == "abstract" && ns == epoExchangeNS && inExchangeDoc && !inBiblio && len(abstractTexts) == 0:
+				inAbstract = true
+
+			// paragraph within abstract
+			case local == "p" && inAbstract:
+				inAbsPara = true
+				absParaText.Reset()
+			}
+
+			// Track current field for CharData
+			_ = inBiblioSearch
+
+		case xml.EndElement:
+			local := t.Name.Local
+			ns := t.Name.Space
+
+			switch {
+			case local == "document-id" && ns == epoExchangeNS && inPubRef:
+				inDocID = false
+				if currentDocID != nil && currentDocID.idType == "docdb" {
+					docdbDocID = currentDocID
+				}
+				currentDocID = nil
+
+			case local == "publication-reference" && ns == epoExchangeNS:
+				inPubRef = false
+
+			case local == "bibliographic-data" && ns == epoExchangeNS:
+				inBiblio = false
+
+			case local == "invention-title" && ns == epoExchangeNS:
+				if inInvTitle {
+					titleCollected = strings.TrimSpace(titleText.String())
+					inInvTitle = false
+				}
+
+			case local == "p" && inAbstract:
+				if inAbsPara {
+					text := strings.TrimSpace(absParaText.String())
+					if text != "" {
+						abstractTexts = append(abstractTexts, text)
+					}
+					inAbsPara = false
+				}
+
+			case local == "abstract" && ns == epoExchangeNS:
+				inAbstract = false
+				inAbsPara = false
+
+			case local == "exchange-document" && ns == epoExchangeNS:
+				inExchangeDoc = false
+				if docdbDocID != nil && docdbDocID.country != "" {
+					pubNum := normalizePatentID(docdbDocID.country + docdbDocID.number + docdbDocID.kind)
+					results = append(results, parsedSearchResult{
+						PubNumber: pubNum,
+						Title:     titleCollected,
+						Abstract:  strings.Join(abstractTexts, " "),
+						Date:      docdbDocID.date,
+					})
+				}
+			}
+
+		case xml.CharData:
+			text := string(t)
+
+			// Collect document-id sub-fields
+			if inDocID && currentDocID != nil {
+				// We need to know which sub-element we're in.
+				// Handled via token peeking is complex; use a simpler field tracker.
+			}
+
+			if inInvTitle {
+				titleText.WriteString(text)
+			}
+			if inAbsPara {
+				absParaText.WriteString(text)
+			}
+		}
+	}
+	return results, totalCount
+}
+
+// parseSearchBiblioXMLv2 uses a field-tracking approach to handle CharData correctly.
+func parseSearchBiblioXMLFull(xmlData string) ([]parsedSearchResult, int) {
+	var results []parsedSearchResult
+	totalCount := 0
+
+	dec := xml.NewDecoder(strings.NewReader(xmlData))
+
+	type docIDData struct {
+		idType  string
+		country string
+		number  string
+		kind    string
+		date    string
+	}
+
+	var (
+		depth          int
+		exchangeDocDepth int
+		biblioDepth    int
+		pubRefDepth    int
+		docIDDepth     int
+		abstractDepth  int
+		paraDepth      int
+
+		currentDocID *docIDData
+		docdbDocID   *docIDData
+		currentField string
+
+		inInvTitle      bool
+		titleCollected  bool
+		titleBuf        strings.Builder
+
+		abstractDone bool
+		absParaBuf   strings.Builder
+		abstractBufs []string
+
+		inPara bool
+	)
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			break
+		}
+
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			local := t.Name.Local
+			ns := t.Name.Space
+
+			switch local {
+			case "biblio-search":
+				for _, a := range t.Attr {
+					if a.Name.Local == "total-result-count" {
+						fmt.Sscanf(a.Value, "%d", &totalCount)
+					}
+				}
+
+			case "exchange-document":
+				if ns == epoExchangeNS {
+					exchangeDocDepth = depth
+					docdbDocID = nil
+					currentDocID = nil
+					titleCollected = false
+					titleBuf.Reset()
+					abstractDone = false
+					abstractBufs = nil
+				}
+
+			case "bibliographic-data":
+				if ns == epoExchangeNS && exchangeDocDepth > 0 {
+					biblioDepth = depth
+				}
+
+			case "publication-reference":
+				if ns == epoExchangeNS && biblioDepth > 0 {
+					pubRefDepth = depth
+				}
+
+			case "document-id":
+				if ns == epoExchangeNS && pubRefDepth > 0 {
+					docIDDepth = depth
+					currentDocID = &docIDData{}
+					for _, a := range t.Attr {
+						if a.Name.Local == "document-id-type" {
+							currentDocID.idType = a.Value
+						}
+					}
+				}
+
+			case "country", "doc-number", "kind", "date":
+				if ns == epoExchangeNS && docIDDepth > 0 && currentDocID != nil {
+					currentField = local
+				}
+
+			case "invention-title":
+				if ns == epoExchangeNS && biblioDepth > 0 && !titleCollected {
+					inInvTitle = true
+					titleBuf.Reset()
+				}
+
+			case "abstract":
+				if ns == epoExchangeNS && exchangeDocDepth > 0 && biblioDepth == 0 && !abstractDone {
+					abstractDepth = depth
+					abstractBufs = nil
+				}
+
+			case "p":
+				if abstractDepth > 0 && depth == abstractDepth+1 {
+					paraDepth = depth
+					absParaBuf.Reset()
+					inPara = true
+				}
+			}
+
+		case xml.EndElement:
+			local := t.Name.Local
+			ns := t.Name.Space
+
+			switch local {
+			case "country", "doc-number", "kind", "date":
+				if ns == epoExchangeNS {
+					currentField = ""
+				}
+
+			case "document-id":
+				if ns == epoExchangeNS && docIDDepth == depth {
+					if currentDocID != nil && currentDocID.idType == "docdb" {
+						docdbDocID = currentDocID
+					}
+					currentDocID = nil
+					docIDDepth = 0
+				}
+
+			case "publication-reference":
+				if ns == epoExchangeNS {
+					pubRefDepth = 0
+				}
+
+			case "bibliographic-data":
+				if ns == epoExchangeNS {
+					biblioDepth = 0
+				}
+
+			case "invention-title":
+				if ns == epoExchangeNS && inInvTitle {
+					inInvTitle = false
+					titleCollected = true
+				}
+
+			case "p":
+				if paraDepth == depth && inPara {
+					text := strings.TrimSpace(absParaBuf.String())
+					if text != "" {
+						abstractBufs = append(abstractBufs, text)
+					}
+					inPara = false
+					paraDepth = 0
+				}
+
+			case "abstract":
+				if ns == epoExchangeNS && abstractDepth == depth {
+					abstractDone = true
+					abstractDepth = 0
+				}
+
+			case "exchange-document":
+				if ns == epoExchangeNS && exchangeDocDepth == depth {
+					if docdbDocID != nil && docdbDocID.country != "" {
+						pubNum := normalizePatentID(docdbDocID.country + docdbDocID.number + docdbDocID.kind)
+						results = append(results, parsedSearchResult{
+							PubNumber: pubNum,
+							Title:     strings.TrimSpace(titleBuf.String()),
+							Abstract:  strings.Join(abstractBufs, " "),
+							Date:      docdbDocID.date,
+						})
+					}
+					exchangeDocDepth = 0
+				}
+			}
+
+			depth--
+
+		case xml.CharData:
+			text := string(t)
+			if inInvTitle {
+				titleBuf.WriteString(text)
+			}
+			if inPara {
+				absParaBuf.WriteString(text)
+			}
+			if currentField != "" && currentDocID != nil {
+				switch currentField {
+				case "country":
+					currentDocID.country += text
+				case "doc-number":
+					currentDocID.number += text
+				case "kind":
+					currentDocID.kind += text
+				case "date":
+					currentDocID.date += text
+				}
+			}
+		}
+	}
+	return results, totalCount
+}
+
+// ─── Patent number helpers ────────────────────────────────────────────────────
+
+var usNormRe = regexp.MustCompile(`(?i)^(US)(\d{10})(A\d|B\d)$`)
+
+func normalizePatentID(docID string) string {
+	m := usNormRe.FindStringSubmatch(docID)
+	if m == nil {
+		return docID
+	}
+	prefix, number, kind := m[1], m[2], m[3]
+	number = number[:4] + "0" + number[4:]
+	return strings.ToUpper(prefix) + number + strings.ToUpper(kind)
+}
+
+func toDocDB(docID string) (string, error) {
+	docID = normalizePatentID(docID)
+	if len(docID) < 3 {
+		return "", fmt.Errorf("patent number too short: %s", docID)
+	}
+	country := strings.ToUpper(docID[:2])
+	rest := docID[2:]
+
+	var number, kind string
+	if len(rest) >= 2 {
+		last2 := rest[len(rest)-2:]
+		last1 := string(rest[len(rest)-1])
+		if isLetter(last2[0]) {
+			kind = last2
+			number = rest[:len(rest)-2]
+		} else if isLetter(last1[0]) {
+			kind = last1
+			number = rest[:len(rest)-1]
+		} else {
+			number = rest
+		}
+	} else {
+		number = rest
+	}
+
+	if kind == "" {
+		return country + "." + number, nil
+	}
+	return country + "." + number + "." + kind, nil
+}
+
+func isLetter(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+// ─── CQL validation ───────────────────────────────────────────────────────────
+
+var validFieldPrefixes = []string{"ti=", "ab=", "ta=", "pn=", "pd=", "pa=", "in=", "cpc="}
+
+func validateCQL(query string) error {
+	if strings.TrimSpace(query) == "" {
+		return fmt.Errorf("CQL 检索式不能为空")
+	}
+	hasField := false
+	for _, prefix := range validFieldPrefixes {
+		if strings.Contains(query, prefix) {
+			hasField = true
+			break
+		}
+	}
+	if !hasField {
+		return fmt.Errorf("CQL 必须包含字段前缀（ti=、ab=、ta= 等）")
+	}
+	depth := 0
+	for _, ch := range query {
+		if ch == '(' {
+			depth++
+		} else if ch == ')' {
+			depth--
+		}
+		if depth < 0 {
+			return fmt.Errorf("CQL 括号不平衡：多余的右括号")
+		}
+	}
+	if depth != 0 {
+		return fmt.Errorf("CQL 括号不平衡：缺少 %d 个右括号", depth)
+	}
+	return nil
+}
+
+// ─── Tool handlers ────────────────────────────────────────────────────────────
+
+func handleSearchPatents(ctx context.Context, client *epo.Client, raw json.RawMessage) (string, error) {
+	var args SearchArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", fmt.Errorf("invalid arguments: %w", err)
+	}
+	if args.MaxResults <= 0 {
+		args.MaxResults = 100
+	}
+	if args.MaxResults > 100 {
+		args.MaxResults = 100
+	}
+
+	if err := validateCQL(args.Keywords); err != nil {
+		return "", err
+	}
+
+	query := args.Keywords
+	if args.PubDateBefore != "" {
+		query = fmt.Sprintf(`%s AND pd within "19000101 %s"`, query, args.PubDateBefore)
+	}
+
+	rangeStr := fmt.Sprintf("1-%d", args.MaxResults)
+
+	// Single call: raw XML contains publication numbers + titles + abstracts + dates.
+	// Uses the library for auth, retry, quota tracking.
+	xmlData, err := client.SearchWithConstituentRaw(ctx, "biblio", query, rangeStr)
+	if err != nil {
+		return "", fmt.Errorf("search failed: %w", err)
+	}
+
+	parsed, totalCount := parseSearchBiblioXMLFull(xmlData)
+
+	items := make([]SearchResultItem, 0, len(parsed))
+	for _, r := range parsed {
+		items = append(items, SearchResultItem{
+			ID:              r.PubNumber,
+			Title:           r.Title,
+			Abstract:        r.Abstract,
+			PublicationDate: r.Date,
+		})
+	}
+
+	n := len(items)
+	output := SearchOutput{
+		Results:      items,
+		TotalResults: totalCount,
+		Range:        fmt.Sprintf("1-%d", n),
+	}
+
+	if args.OutputFile != "" {
+		dir := filepath.Dir(filepath.Clean(args.OutputFile))
+		if dir != "." {
+			_ = os.MkdirAll(dir, 0755)
+		}
+		if f, err := os.Create(args.OutputFile); err == nil {
+			enc := json.NewEncoder(f)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(output)
+			f.Close()
+		}
+		preview := items
+		if len(preview) > 3 {
+			preview = preview[:3]
+		}
+		summary := SearchSummary{
+			TotalResults: totalCount,
+			SavedTo:      args.OutputFile,
+			Preview:      preview,
+		}
+		b, _ := json.MarshalIndent(summary, "", "  ")
+		return string(b), nil
+	}
+
+	b, _ := json.MarshalIndent(output, "", "  ")
+	return string(b), nil
+}
+
+func handleGetPatentFulltext(ctx context.Context, client *epo.Client, raw json.RawMessage) (string, error) {
+	var args FulltextArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", fmt.Errorf("invalid arguments: %w", err)
+	}
+	if args.DocID == "" {
+		return "", fmt.Errorf("doc_id is required")
+	}
+
+	docdbRef, err := toDocDB(args.DocID)
+	if err != nil {
+		return "", fmt.Errorf("invalid patent number: %w", err)
+	}
+
+	var parts []string
+	var claimsErr, descErr error
+
+	claimsData, claimsErr := client.GetClaims(ctx, "publication", "docdb", docdbRef)
+	if claimsErr == nil && claimsData != nil {
+		var sb strings.Builder
+		for _, c := range claimsData.Claims {
+			sb.WriteString(fmt.Sprintf("%d. %s\n\n", c.Number, c.Text))
+		}
+		text := strings.TrimSpace(sb.String())
+		if text != "" {
+			parts = append(parts, "【权利要求书】\n"+text)
+		}
+	}
+
+	descData, descErr := client.GetDescription(ctx, "publication", "docdb", docdbRef)
+	if descErr == nil && descData != nil {
+		var sb strings.Builder
+		for _, p := range descData.Paragraphs {
+			if p.Text != "" {
+				sb.WriteString(p.Text + "\n\n")
+			}
+		}
+		text := strings.TrimSpace(sb.String())
+		if text != "" {
+			parts = append(parts, "【说明书】\n"+text)
+		}
+	}
+
+	if len(parts) == 0 {
+		return "", fmt.Errorf("no fulltext available for %s (claims: %v, description: %v)", args.DocID, claimsErr, descErr)
+	}
+
+	result := map[string]string{
+		"doc_id":   args.DocID,
+		"fulltext": strings.Join(parts, "\n\n"),
+	}
+	b, _ := json.MarshalIndent(result, "", "  ")
+	return string(b), nil
+}
+
+// ─── MCP server ───────────────────────────────────────────────────────────────
+
+func toolsListResult() interface{} {
+	return map[string]interface{}{
+		"tools": []map[string]interface{}{
+			{
+				"name":        "search_patents",
+				"description": "搜索专利，使用CQL检索式。必须包含字段前缀（ti=、ab=、ta= 等）。",
+				"inputSchema": map[string]interface{}{
+					"type":     "object",
+					"required": []string{"keywords"},
+					"properties": map[string]interface{}{
+						"keywords": map[string]interface{}{
+							"type":        "string",
+							"description": "完整CQL检索式，必须包含字段前缀（如 ti=、ab=、ta= 等）",
+						},
+						"max_results": map[string]interface{}{
+							"type":        "integer",
+							"description": "最大返回条数（默认100，范围1-100）",
+							"default":     100,
+						},
+						"pub_date_before": map[string]interface{}{
+							"type":        "string",
+							"description": "可选，公开日上限（格式 YYYYMMDD）",
+						},
+						"output_file": map[string]interface{}{
+							"type":        "string",
+							"description": "可选，将完整结果保存到此文件路径（绝对路径），仅返回总数和路径",
+						},
+					},
+				},
+			},
+			{
+				"name":        "get_patent_fulltext",
+				"description": "获取专利全文（权利要求书 + 说明书），仅支持EPO数据库中的专利。",
+				"inputSchema": map[string]interface{}{
+					"type":     "object",
+					"required": []string{"doc_id"},
+					"properties": map[string]interface{}{
+						"doc_id": map[string]interface{}{
+							"type":        "string",
+							"description": "专利号，如 EP3416029A1、US20220138450A1",
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func writeResponse(w io.Writer, resp Response) {
+	b, _ := json.Marshal(resp)
+	fmt.Fprintf(w, "%s\n", b)
+}
+
+func main() {
+	key := os.Getenv("EPO_CLIENT_KEY")
+	secret := os.Getenv("EPO_CLIENT_SECRET")
+	if key == "" || secret == "" {
+		log.Fatal("EPO_CLIENT_KEY and EPO_CLIENT_SECRET must be set")
+	}
+
+	client, err := epo.NewClient(&epo.Config{
+		ConsumerKey:    key,
+		ConsumerSecret: secret,
+	})
+	if err != nil {
+		log.Fatalf("failed to create EPO client: %v", err)
+	}
+
+	ctx := context.Background()
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 10*1024*1024), 10*1024*1024)
+
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+
+		var req Request
+		if err := json.Unmarshal(line, &req); err != nil {
+			continue
+		}
+
+		// Notifications (no id) — skip
+		if req.ID == nil {
+			continue
+		}
+
+		var resp Response
+		resp.JSONRPC = "2.0"
+		resp.ID = req.ID
+
+		switch req.Method {
+		case "initialize":
+			resp.Result = map[string]interface{}{
+				"protocolVersion": "2024-11-05",
+				"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
+				"serverInfo":      map[string]interface{}{"name": "epo-ops-mcp", "version": "1.0.0"},
+			}
+
+		case "tools/list":
+			resp.Result = toolsListResult()
+
+		case "tools/call":
+			var params ToolCallParams
+			if err := json.Unmarshal(req.Params, &params); err != nil {
+				resp.Error = &RPCError{Code: -32602, Message: "invalid params"}
+				writeResponse(os.Stdout, resp)
+				continue
+			}
+
+			var text string
+			var callErr error
+
+			switch params.Name {
+			case "search_patents":
+				text, callErr = handleSearchPatents(ctx, client, params.Arguments)
+			case "get_patent_fulltext":
+				text, callErr = handleGetPatentFulltext(ctx, client, params.Arguments)
+			default:
+				callErr = fmt.Errorf("unknown tool: %s", params.Name)
+			}
+
+			if callErr != nil {
+				resp.Result = ToolResult{
+					Content: []ToolContent{{Type: "text", Text: callErr.Error()}},
+					IsError: true,
+				}
+			} else {
+				resp.Result = ToolResult{
+					Content: []ToolContent{{Type: "text", Text: text}},
+				}
+			}
+
+		default:
+			resp.Error = &RPCError{Code: -32601, Message: "method not found"}
+		}
+
+		writeResponse(os.Stdout, resp)
+	}
+}
