@@ -80,6 +80,12 @@ type SearchSummary struct {
 	Preview      []SearchResultItem `json:"preview"`
 }
 
+// ─── Usage stats tool types ──────────────────────────────────────────────────
+
+type UsageArgs struct {
+	TimeRange string `json:"time_range"`
+}
+
 // ─── Fulltext tool types ──────────────────────────────────────────────────────
 
 type FulltextArgs struct {
@@ -714,6 +720,39 @@ func handleGetPatentFulltext(ctx context.Context, client *epo.Client, raw json.R
 	return string(b), nil
 }
 
+func handleGetUsageStats(ctx context.Context, client *epo.Client, raw json.RawMessage) (string, error) {
+	var args UsageArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", fmt.Errorf("invalid arguments: %w", err)
+	}
+	if args.TimeRange == "" {
+		return "", fmt.Errorf("time_range is required (format: dd/mm/yyyy or dd/mm/yyyy~dd/mm/yyyy)")
+	}
+
+	stats, err := client.GetUsageStats(ctx, args.TimeRange)
+	if err != nil {
+		return "", fmt.Errorf("failed to get usage stats: %w", err)
+	}
+
+	// Compute totals for convenience
+	var totalBytes, totalMessages int64
+	for _, e := range stats.Entries {
+		totalBytes += e.TotalResponseSize
+		totalMessages += int64(e.MessageCount)
+	}
+
+	result := map[string]interface{}{
+		"time_range":     stats.TimeRange,
+		"total_bytes":    totalBytes,
+		"total_mb":       fmt.Sprintf("%.2f", float64(totalBytes)/1024/1024),
+		"total_messages": totalMessages,
+		"entries_count":  len(stats.Entries),
+		"entries":        stats.Entries,
+	}
+	b, _ := json.MarshalIndent(result, "", "  ")
+	return string(b), nil
+}
+
 // ─── MCP server ───────────────────────────────────────────────────────────────
 
 func toolsListResult() interface{} {
@@ -756,6 +795,20 @@ func toolsListResult() interface{} {
 						"doc_id": map[string]interface{}{
 							"type":        "string",
 							"description": "专利号，如 EP3416029A1、US20220138450A1",
+						},
+					},
+				},
+			},
+			{
+				"name":        "get_usage_stats",
+				"description": "查询 EPO OPS API 的用量统计，用于监控每周 4GB 配额消耗情况。",
+				"inputSchema": map[string]interface{}{
+					"type":     "object",
+					"required": []string{"time_range"},
+					"properties": map[string]interface{}{
+						"time_range": map[string]interface{}{
+							"type":        "string",
+							"description": "时间范围，格式：单日 dd/mm/yyyy（如 19/04/2026），或区间 dd/mm/yyyy~dd/mm/yyyy",
 						},
 					},
 				},
@@ -835,6 +888,8 @@ func main() {
 				text, callErr = handleSearchPatents(ctx, client, params.Arguments)
 			case "get_patent_fulltext":
 				text, callErr = handleGetPatentFulltext(ctx, client, params.Arguments)
+			case "get_usage_stats":
+				text, callErr = handleGetUsageStats(ctx, client, params.Arguments)
 			default:
 				callErr = fmt.Errorf("unknown tool: %s", params.Name)
 			}
