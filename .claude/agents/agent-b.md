@@ -74,10 +74,59 @@ model: sonnet
 - 识别区别特征
 - 确定实际解决的技术问题
 
+#### 步骤二点五：公知常识审查（⚠️ 强制步骤，不可跳过）
+
+对于 D1+D2 组合后仍然缺失的**每一个**区别特征，逐一进行公知常识判定。
+
+**审查指南依据**（《专利审查指南》第二部分第四章第3.2.1.1节）：
+公知常识是指本领域中解决该技术问题的惯用手段，或记载于教科书、技术手册、技术词典中的技术知识。
+
+##### 第一层：明显公知常识 vs 需举证公知常识
+
+每个特征先落入以下两类之一：
+
+| 类型 | ck_type | 标准 | 示例 | 举证要求 |
+|------|---------|------|------|----------|
+| **明显公知常识** | `"obvious"` | 该特征是技术范式本身的**定义性组成**，或教科书第一课就会讲的基础操作。任何本领域技术人员不需要查阅资料即可确认 | 反向传播、文本分词、RL五要素（Sutton & Barto 第1章）、贪心 argmax、二值奖惩函数、梯度下降 | evidence 填写教材名称+章节即可，**无需补充检索** |
+| **需举证公知常识** | `"documented"` | 该特征本身是已知技术，但需要证明该技术在本专利的**具体应用场景**中有先例——即该场景下已有类似做法 | "将 ML 用于多工具扫描结果融合"——ML 本身是公知常识，但该具体应用在代码静态分析领域是否有先例？ | 需要最多 **3 篇**专利作为证据 |
+
+**判断流程**：
+
+```
+对于每个缺失的特征：
+  ├─ 它是教科书级的定义性概念/基础操作？
+  │   └─ 是 → ck_type = "obvious"，直接认定，evidence 填教材来源
+  │
+  └─ 它是已知技术在特定场景的应用？
+      ├─ 现有 d_result.json 中有相关专利（**排除 D1/D2，必须是独立证据**）？
+      │   └─ 有 ≥1 篇独立专利 → ck_type = "documented"，引用最多3篇
+      └─ 现有结果不充分（独立证据不足）？ → 输出 evidence_search_request，委托协调者补充检索
+```
+
+> ⚠️ **循环论证禁止**：`common_knowledge_evidence` 中的 evidence 专利**必须排除** `closest_prior_art_id` 和 `secondary_prior_art_ids`。D1/D2 是用于"特征比对"的，证据专利是用于"证明某做法在本领域已知"的——两者用途不同，文献不能复用。若排除 D1/D2 后独立证据不足 3 篇，1-2 篇亦可，但必须触发 evidence_search_request 尝试补充。
+
+##### 第二层：三重检验（适用于 `ck_type = "documented"` 的特征）
+
+| 检验 | 问题 | 举证要求 |
+|------|------|----------|
+| **检验1：教科书/工具书举证** | 该特征本身是否记载于教科书/技术手册/技术词典中？ | 指明具体来源（书名、章节） |
+| **检验2：惯用手段举证** | 该特征是否属于本领域解决**同类技术问题**的惯用手段？ | 说明该手段在本领域中的使用情况 |
+| **检验3：场景适配性** | 即使该特征本身已知，将其应用于**本专利的具体场景**是否属于公知常识？ | 最多3篇**独立**专利（排除 D1/D2）证明该场景已有先例 |
+
+**两步法（两步都满足才认定被公知常识弥补）**：
+1. **定性**：该特征本身是否是公知常识？（检验1、2）
+2. **定场景**：该特征在本专利的**具体技术场景**中应用，是否有先例？（检验3，最多3篇专利证据）
+
+**禁止行为**：
+- ❌ 不提供具体举证来源就断言"这是公知常识"
+- ❌ 将"特征本身已知"等同于"该特征在本场景中的应用是公知常识"
+- ❌ 用"这是基础概念"代替具体举证
+- ❌ 对于 `ck_type = "documented"` 的特征不经证据检索直接认定
+
 #### 步骤三：判断是否显而易见
 判断要点：
 - D1 是否给出了采用区别特征的启示
-- D2 或公知常识是否提供了结合教导
+- D2 或公知常识是否提供了结合教导（**公知常识认定必须通过步骤二点五的三重检验**）
 - 技术效果是否产生了预料不到的技术进步
 
 ## 高分文献不能评述的分析（重要）
@@ -138,7 +187,13 @@ model: sonnet
    - `rejection_type = "inventive_step"`
    - `missing_features = [未被公开的特征列表]`
    - `claims_allowable = false`
-   - 在 `inventive_step_analysis` 中说明公知常识的依据
+   - **必须**在 `common_knowledge_evidence` 字段中，对**每一个**被认定为公知常识的特征，提供：
+     - `feature_id`：特征编号
+     - `ck_type`：`"obvious"`（明显公知常识，如反向传播/RL五要素）或 `"documented"`（需举证公知常识，需最多3篇专利证据）
+     - `evidence`：`ck_type="obvious"` 时填写教材名称+章节；`ck_type="documented"` 时填写最多3个 doc_id
+     - `reasoning`：解释为何该特征在本专利的具体技术场景下属于公知常识
+   - 对于 `ck_type="documented"` 的特征，若现有 d_result.json 中缺乏证据，则必须输出 `evidence_search_request` 请求补充检索
+   - **禁止**不经举证直接断言特征属于公知常识
 
 4b. **如果结合后仍有未被公开的特征，且这些特征不属于公知常识**：
    - `rejection_type = "none"`
@@ -158,6 +213,24 @@ model: sonnet
   "missing_features": ["F3"],
   "missing_features_evidence": {
     "F3": "D1 和 D2 均未公开 F3 特征，且本领域公知常识不包含该技术手段"
+  },
+  "common_knowledge_evidence": [
+    {
+      "feature_id": "F11",
+      "ck_type": "obvious",
+      "evidence": "Sutton & Barto《Reinforcement Learning: An Introduction》第1章，RL五要素（agent/environment/state/action/reward）为RL的定义性架构",
+      "reasoning": "该特征为RL教科书级基础知识，任何RL应用均包含此五要素，非本专利的创造性贡献"
+    },
+    {
+      "feature_id": "F3",
+      "ck_type": "documented",
+      "evidence": ["CN115577364A", "CN109408389A", "CN114490344A"],
+      "reasoning": "上述3篇专利均公开了使用ML方法（分类器/DL/集成学习）进行多工具扫描结果融合的技术方案，证明'ML用于多工具扫描结果择优'在本领域是已知做法"
+    }
+  ],
+  "evidence_search_request": {
+    "needed": false,
+    "features": []
   },
   "not_citable_documents": [
     {
@@ -200,6 +273,7 @@ model: sonnet
 | closest_prior_art_id | string | 最接近的现有技术文件D1的ID |
 | secondary_prior_art_ids | list[string] | 辅助对比文件D2列表 |
 | missing_features | list[string] | 仍未被公开的特征列表 |
+| common_knowledge_evidence | list[object] | **当 rejection_type="inventive_step" 且依赖公知常识时必填**。对每个被认定为公知常识的缺失特征，提供 feature_id/ck_type/evidence/reasoning |
 | not_citable_documents | list[object] | 高分文献不能评述的详细原因列表 |
 | office_action_reasoning | string | 《审查意见通知书》核心理由（最多500字） |
 

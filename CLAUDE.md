@@ -30,6 +30,7 @@ memory: project
   ├── a_results/          # Agent A 结果目录
   │   └── {doc_id}.json
   ├── b_result.json       # Agent B 判定结果
+  ├── b_evidence.json     # 公知常识证据检索结果（供 B 补充举证）
   └── report.json         # 最终报告
 ```
 
@@ -56,6 +57,9 @@ memory: project
 | f_result.json 存在，a_results/ 文件数 < need_fulltext 数量，b_result.json 不存在 | A组部分完成 | 仅对缺失的 doc_id 重新启动 agent-a |
 | f_result.json 中部分文档 status=failed | F组部分失败 | 对失败 doc_id 重试 agent-f（单 doc_id 模式），成功后追加 agent-a |
 | a_results/ 全部完成，b_result.json 不存在 | B组未开始 | 启动 agent-b |
+| b_result.json 存在，evidence_search_request.needed=true，b_evidence.json 不存在 | B组完成但需证据检索 | 启动 agent-c（证据检索）→ agent-d → 写入 b_evidence.json → 重启 agent-b |
+| b_result.json 存在，b_evidence.json 存在 | 证据检索完成，待B组更新 | 重启 agent-b（B 读取 b_evidence.json 补充举证） |
+| b_result.json 存在，evidence_search_request.needed=false（或无此字段） | B组完成 | 进入步骤9生成报告 |
 | b_result.json 存在，report.json 不存在 | 报告未生成 | 生成报告 |
 | report.json 存在 | 流程已完成 | 询问用户是否重新开始 |
 
@@ -138,6 +142,15 @@ Agent(agent-a, {publication_number, doc_id: "CN117828072A"})
 - 汇总分析结果
 - 使用 `Agent` 工具启动 `agent-b`
 - 轮询检查 b_result.json
+
+**8.5 公知常识证据检索**（条件触发，最多 2 轮）：
+- 读取 b_result.json，检查 `evidence_search_request.needed`
+- **若 `needed = true`**：
+  ① 对 `evidence_search_request.features` 中每个 feature，启动 `agent-c` 进行证据检索（传入 `search_goal` 和 `suggested_cql`，**C 不知道这是证据检索，就是一次普通检索**）
+  ② C 完成后启动 `agent-d` 筛选，结果写入 `b_evidence.json`
+  ③ 重新启动 `agent-b`（B 读取 `b_evidence.json` 来补充 common_knowledge_evidence）
+  ④ 再次检查新 b_result.json 的 `evidence_search_request.needed`，最多循环 2 次
+- **若 `needed = false` 或无此字段** → 进入步骤 9
 
 **9. 生成报告**：汇总所有结果 → 输出 report.json
 
