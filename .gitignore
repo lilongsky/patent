@@ -22,3 +22,14 @@ reference/
 
 #no need to track
 bug
+workspace/.DS_Store
+.DS_Store
+bug
+workspace/CN116432629A/b_result.json
+workspace/CN116432629A/c_result.json
+workspace/CN116432629A/e_result.json
+workspace/CN116432629A/f_result.json
+workspace/CN116432629A/report.json
+workspace/CN116432629A/search_logs/round_1.json
+workspace/CN116432629A/search_logs/round_2.json
+workspace/CN116432629A/downloads/CN121351842A.pdf
