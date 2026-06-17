@@ -13,3 +13,12 @@ __pycache__/
 
 # Go
 *.test
+
+# result
+workspace/
+
+#not in use
+reference/
+
+#no need to track
+bug
