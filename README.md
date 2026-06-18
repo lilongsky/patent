@@ -1,0 +1,80 @@
+# Autonomous Patent Review System (基于 Claude Code 的自动化专利审查系统)
+
+本项目是一个基于 **Claude Code** 驱动的多智能体（Multi-Agent）协作自动化专利审查与文献调研流水线。系统通过不同专职 Agent 间的接力协作，全自动完成从专利审查逻辑梳理、中英文特征提取、多源数据库（EPO、AMiner、Anna's Archive）联合检索，到全文抓取与文本结构化提取的完整专利审查工作流。
+
+## 🌟 核心特性
+
+- **多智能体协作 (Agent A-F)**：系统拆分为 6 个专职 Agent（审查架构师、特征提取器、高级检索专家、审查质检员、关键词构建器、全文获取专家），各司其职，通过共享工作区目录下的 JSON 文件（如 `a_result.json`, `c_result.json`）进行异步通信与状态流转。
+- **智能化检索纠偏**：内置双向验证机制（Agent D），对检索结果的质量进行评估，如果不达标会自动向检索组提供修改意见并触发重试。
+- **动态兜底策略**：在文献和专利抓取环节，支持优先从官方库读取，失败后自动采用基于搜索和备用库的多级兜底下载策略。
+- **无缝 OCR 提取**：集成了 PaddleOCR 视觉模型，自动完成从 PDF 原文件到高质量文本的解析。
+
+## 🛠 MCP (Model Context Protocol) 插件说明
+
+本项目重度依赖自建的 MCP 服务来赋能大模型，具体包含以下 4 个核心 MCP：
+
+1. **EPO MCP (`epo-ops-mcp`)**
+   - **功能**：欧洲专利局（EPO）官方数据库接入，支持 CQL（Contextual Query Language）精确检索、专利摘要和权利要求提取。
+   - **基于**：EPO OPS (Open Patent Services) API v3.2，采用 Go 语言实现，包含自动重试、配额监控和鉴权管理。
+2. **AMiner MCP (`aminer_mcp`)**
+   - **功能**：学术论文与期刊的精准检索，补全 DOI 与摘要信息。
+   - **基于**：AMiner 官方 API，Python 编写。
+3. **Anna's Archive MCP (`annas-mcp`)**
+   - **功能**：基于 DOI 或关键词的学术文献与书籍全文下载及哈希校验。
+   - **基于**：Anna's Archive 开源影子图书馆 API 体系。
+4. **PaddleOCR-VL MCP (`PaddleOCR-VL`)**
+   - **功能**：PDF 解析与视觉 OCR 提取，将非结构化文档（如旧专利扫描件）转化为高质量可读文本。
+   - **基于**：百度 PaddleOCR 模型（部署于 AI Studio 云端服务端点）。
+
+## ⚙️ 安装与配置
+
+### 1. 环境依赖
+- [Claude Code CLI](https://github.com/anthropics/claude-code)
+- Python 3.10+ (搭配 `uv` 包管理器)
+- Go 1.20+ (编译 epo-ops-mcp)
+- Git
+
+### 2. 初始化项目
+```bash
+git clone https://github.com/lilongsky/patent.git
+cd patent
+```
+
+### 3. 配置密钥 (Secrets)
+由于项目中包含多个外部服务的调用，你需要配置自己的 API 密钥。我们提供了一个配置模板：
+
+```bash
+# 复制模板配置
+cp .claude/settings.example.json .claude/settings.local.json
+```
+
+编辑 `.claude/settings.local.json`，填入你个人的服务密钥：
+- `EPO_CLIENT_KEY` / `EPO_CLIENT_SECRET` (在 EPO 开发者平台获取)
+- `AMINER_TOKEN` (在 AMiner 获取)
+- `ANNAS_SECRET_KEY` (在 Anna's Archive 捐赠获取)
+- `PADDLEOCR_ACCESS_TOKEN`
+
+*(注意：`.claude/settings.local.json` 已经被添加至 `.gitignore`，请勿将你的私有配置推送到公开仓库)*
+
+### 4. 编译/启动 MCP
+本项目使用 `uv` 运行 Python 服务，以及 Go 运行 EPO 服务。确保 `mcp_servers_mac` 目录下的执行环境已准备完毕。
+
+## 🚀 使用方法
+
+通过 Claude Code 进入特定专利的分析任务：
+
+```bash
+# 启动 Claude Code
+claude
+
+# 在交互行中输入指令，例如：
+> "启动专利分析流程，目标专利号为 CN116432629A，请严格按照 CLAUDE.md 中定义的标准流程执行。"
+```
+
+系统将会自动创建 `workspace/CN116432629A/` 目录，并按序唤醒 Agent A 至 F 进行操作。
+
+## ⚠️ 注意事项
+
+1. **EPO 请求频率限制**：EPO OPS 接口每周的免费额度限制为 4GB 数据量。在进行大规模 Bulk 下载时请注意控制 `max_results` 和并发量，MCP 内部已配置动态限流，但仍需谨慎。
+2. **语言限制**：受限于底层数据库支持，所有的 EPO CQL 专利检索**必须**采用英文并严格遵守右截断（如 `generat*`）语法。
+3. **断点续传机制**：整个流程为文件状态机驱动（State Machine）。如果由于网络原因中断，你只需要让 Claude "检查工作区文件并继续断点恢复"，系统会读取 JSON 状态并从中断的 Agent 处自动继续。
