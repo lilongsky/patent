@@ -1,0 +1,51 @@
+{
+  "mcpServers": {
+    "epo": {
+      "command": "/Users/longskyli/Desktop/patent/mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
+      "args": [],
+      "env": {
+        "EPO_CLIENT_KEY": "your_epo_client_key_here",
+        "EPO_CLIENT_SECRET": "your_epo_client_secret_here"
+      }
+    },
+    "aminer": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "/Users/longskyli/Desktop/patent/mcp_servers_mac",
+        "python",
+        "aminer_mcp/main.py"
+      ],
+      "env": {
+        "AMINER_TOKEN": "your_aminer_token_here"
+      }
+    },
+    "annas": {
+      "command": "/Users/longskyli/Desktop/patent/mcp_servers_mac/annas-mcp/annas-mcp",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "ANNAS_SECRET_KEY": "your_annas_secret_key_here",
+        "ANNAS_DOWNLOAD_PATH": "your_annas_download_path_here",
+        "ANNAS_BASE_URL": "your_annas_base_url_here"
+      }
+    },
+    "PaddleOCR-VL": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "/Users/longskyli/Desktop/patent/mcp_servers_mac/paddleocr_direct",
+        "python",
+        "main.py"
+      ],
+      "env": {
+        "PADDLEOCR_SERVER_URL": "your_paddleocr_server_url_here",
+        "PADDLEOCR_ACCESS_TOKEN": "your_paddleocr_access_token_here",
+        "PADDLEOCR_TIMEOUT": "your_paddleocr_timeout_here"
+      }
+    }
+  }
+}
