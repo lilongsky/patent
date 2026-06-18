@@ -44,7 +44,7 @@ model: sonnet
 
 #### 论文检索（AMiner）
 - **仅当 E 组 `need_paper_search: true` 时执行**
-- 使用 `mcp__aminer__search_papers` 检索，再用 `mcp__aminer__get_paper_info` 获取摘要
+- 使用 `mcp__aminer__search_papers` 检索，再用 `mcp__aminer__get_paper_detail` 补全 DOI 和摘要
 - 检索词策略：优先使用 `topic_high/middle/low` 关键词组合
 
 ### 步骤 3：执行检索并旁路保存
@@ -69,6 +69,8 @@ epo.search_patents({
 - **keywords 必须是完整 CQL**，包含字段前缀（`ti=`、`ab=`、`ta=` 等），不允许传裸关键词——MCP 会校验并报错
 - **必须记录** `api_calls.epo_search` 调用次数
 - **必须使用** 英文进行检索
+- **禁止中文检索**：在提交检索式前，必须自检检索式中是否包含中文字符。如有中文，必须先翻译为英文再提交。EPO 数据库不支持中文全文索引，中文检索将始终返回 0 结果并浪费 API 配额
+- **必须使用截断符**：对可变词形的关键词使用右截断符 `*`（详见下方 CQL 截断符规则）
 - `output_file` 路径必须严格指向：`{project_path}/workspace/{publication_number}/search_logs/round_{current_round}.json`。
 - **禁止手动调用 Write 写入该 log 文件**。
 
@@ -101,6 +103,8 @@ epo.search_patents({
 ### EPO（CQL）检索式结构
 **检索式所有部分必须使用英文构建，不允许使用中文进行检索。**
 
+> ⚠️ **严禁中文检索**：EPO 数据库不索引中文全文，`ta=机器学习` 等中文检索式将始终返回 0 结果并浪费 API 调用配额。如果 E 组提供的关键词是中文，必须先翻译为英文。
+
 ```
 S1: (ti=keyword1 AND ab=keyword2)
 S2: (ti=keyword3 OR ab=keyword4)
@@ -115,15 +119,27 @@ S3: S1 AND S2
 **位置运算符**：`prox` (如 `prox/distance<=5`, `prox/unit=sentence`)
 **日期范围**：`pd within "YYYYMMDD YYYYMMDD"`, `pd>YYYYMMDD`, `pd<YYYYMMDD`
 
+### CQL 截断符（通配符）规则（必须遵守）
+
+EPO CQL 支持右截断符 `*`，用于匹配词干的所有变体。**不使用截断符会导致大量漏检（例如 `ta=generation` 无法匹配 `generating`/`generated`/`generative`）。**
+
+| 规则 | 说明 | 示例 |
+|------|------|------|
+| **多音节词必须截断** | 取词干 + `*` | `classif*`, `generat*`, `aggregat*`, `embed*`, `optim*`, `detect*` |
+| **短词/单音节词不截断** | 截断后过短会产生大量噪音 | `data`, `model`, `code`, `text`, `graph`, `node`, `tool` |
+| **短语/词组用引号** | 固定搭配用引号包裹 | `"machine learning"`, `"neural network"`, `"static analysis"` |
+| **E 组已提供截断形式** | `key_terms_en` 中已是截断形式，直接使用 | E 组输出 `["classif*", "train*"]` → 直接写入 CQL |
+
 **示例**：
 ```
-# 组合检索（多字段）
-keywords="(ti=data AND ab=statistics) OR (ti=module AND ab=aggregation)"
-# 邻近检索
-keywords="(ta=data prox/distance<=5 ta=module)"
-# 带日期过滤
-keywords="ti=machine learning AND ab=neural network"
-pub_date_before="20231231"
+# ✅ 正确：使用截断符
+keywords="ta=classif* AND ta=generat* AND ta=\"neural network\" AND ta=document"
+# ✅ 正确：短词不截断
+keywords="ta=data AND ta=\"machine learning\" AND ta=model"
+# ❌ 错误：缺少截断符，会漏检 generating/generated/generative
+keywords="ta=classification AND ta=generation AND ta=neural"
+# ❌ 错误：中文检索，EPO 不支持
+keywords="ta=机器学习 AND ta=分类"
 ```
 
 ### 结果压缩策略
@@ -144,7 +160,8 @@ pub_date_before="20231231"
 | 场景 | 工具 | 费用 |
 |------|------|------|
 | 关键词/主题搜索（主要检索） | `mcp__aminer__search_papers` | 0.05元/次 |
-| 根据已知 ID 获取摘要/作者/期刊 | `mcp__aminer__get_paper_info` | 免费 |
+| 补全单篇论文的 DOI、摘要、关键词 | `mcp__aminer__get_paper_detail` | 免费 |
+| 批量获取多篇论文的基本信息（标题/期刊/作者） | `mcp__aminer__get_paper_info` | 免费 |
 
 ### mcp__aminer__search_papers 参数说明
 **关键词模式（推荐）**：`topic_high` 为必须出现的关键词组（AND），`topic_middle/low` 为加分项。格式为嵌套数组字符串 `[["A"], ["B"]]`。
@@ -152,5 +169,5 @@ pub_date_before="20231231"
 
 ### 标准三步检索流程
 1. `search_papers` 获取候选 ID 列表。
-2. **必须执行**：使用 `mcp__aminer__get_paper_detail` 补全 DOI、摘要等详细信息。
+2. **必须执行**：使用 `mcp__aminer__get_paper_detail` 逐篇补全 DOI、摘要、关键词等详细信息。
 3. 将补全后的信息整理输出。

@@ -65,6 +65,11 @@ model: sonnet
 - 同一技术的不同表达方式（美式/英式）
 - 上位概念（如"容器"→"vessel", "container", "receptacle"）
 - **EPO 检索核心词**：提取 2-4 个最具检索价值的英文核心术语，用于构建精确检索式
+- **CQL 截断形式（必须）**：`key_terms_en` 中的每个词必须使用 CQL 右截断符 `*` 处理词形变化，取词干后加 `*`。例如：
+  - `classification` → `classif*`（匹配 classification/classify/classified/classifier）
+  - `generating` → `generat*`（匹配 generate/generating/generation/generative）
+  - `embedding` → `embed*`（匹配 embed/embedding/embeddings/embedded）
+  - **例外**：单音节短词（如 `data`、`model`、`code`、`text`、`graph`、`node`）和专有名词不截断
 
 ### 步骤五：公式检测（论文检索触发条件）
 
@@ -114,7 +119,7 @@ model: sonnet
       "feature_native_en": "statistical data aggregation module for log processing",
       "synonyms_cn": ["数据聚合", "指标计算", "统计处理"],
       "synonyms_en": ["data aggregation", "metric computation", "statistical processing unit"],
-      "key_terms_en": ["data", "statistics", "aggregation", "log"],
+      "key_terms_en": ["data", "statist*", "aggregat*", "log"],
       "feature_type": "method",
       "is_essential": true
     },
@@ -127,7 +132,7 @@ model: sonnet
       "feature_native_en": "automated report generation engine for dynamic dashboard creation",
       "synonyms_cn": ["报表系统", "仪表盘构建器", "报告生成器"],
       "synonyms_en": ["reporting system", "dashboard builder", "report writer"],
-      "key_terms_en": ["report", "generation", "dashboard"],
+      "key_terms_en": ["report", "generat*", "dashboard"],
       "feature_type": "method",
       "is_essential": true
     },
@@ -140,7 +145,7 @@ model: sonnet
       "feature_native_en": "classification layer trained with sample documents and labels",
       "synonyms_cn": ["分类器", "类别预测层"],
       "synonyms_en": ["classifier", "category prediction layer", "label prediction module"],
-      "key_terms_en": ["classification", "label", "training"],
+      "key_terms_en": ["classif*", "label", "train*"],
       "feature_type": "structure",
       "is_essential": false
     },
@@ -153,7 +158,7 @@ model: sonnet
       "feature_native_en": "dynamic weight adjustment logic for classification layers controlled by metric threshold parameters",
       "synonyms_cn": ["权重控制", "动态反馈调节"],
       "synonyms_en": ["weight control logic", "dynamic feedback adjustment"],
-      "key_terms_en": ["control", "logic", "dynamic", "weight"],
+      "key_terms_en": ["control", "logic", "dynamic*", "weight"],
       "feature_type": "relation",
       "is_essential": true
     }
@@ -188,7 +193,7 @@ model: sonnet
 | feature_native_en | string | ✅ | 原生英文技术描述（深入理解技术本质，地道英文表达） |
 | synonyms_cn | array | ✅ | 中文同义词列表（不允许为空数组） |
 | synonyms_en | array | ✅ | 英文同义词列表（2-3个），用于 EPO 检索 |
-| key_terms_en | array | ✅ | EPO 检索核心词（2-4个最具检索价值的术语） |
+| key_terms_en | array | ✅ | EPO 检索核心词（2-4个），**必须使用 CQL 右截断形式**（如 `classif*`、`generat*`），短词和专有名词例外 |
 | feature_type | string | ✅ | 特征类型：method/structure/function |
 | is_essential | bool | ✅ | 是否为必要特征（独立权利要求特征为 true；从属权利要求引入的新特征为 false） |
 
