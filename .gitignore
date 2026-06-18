@@ -34,3 +34,9 @@ workspace/CN116432629A/search_logs/round_1.json
 workspace/CN116432629A/search_logs/round_2.json
 workspace/CN116432629A/downloads/CN121351842A.pdf
 .claude/settings.local.json
+
+# Environment variables & Secrets
+*.env
+
+# IDE configs
+.vscode/
