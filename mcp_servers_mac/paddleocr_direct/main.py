@@ -2,7 +2,8 @@
 """
 PaddleOCR Direct MCP Server
 
-Calls AIStudio layout-parsing API directly.
+Calls AI Studio via PaddleOCR's async API SDK, with an opt-in legacy
+/layout-parsing fallback for older private deployments.
 Key feature: output_file parameter writes extracted text to disk,
 returning only a small JSON summary — avoiding large document text
 from flooding the conversation context.
@@ -18,18 +19,89 @@ import urllib.request
 from typing import Optional
 
 SERVER_URL = os.environ.get("PADDLEOCR_SERVER_URL", "").rstrip("/")
-ACCESS_TOKEN = os.environ.get("PADDLEOCR_ACCESS_TOKEN", "")
+ACCESS_TOKEN = (
+    os.environ.get("PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN")
+    or os.environ.get("PADDLEOCR_ACCESS_TOKEN", "")
+)
 TIMEOUT = int(os.environ.get("PADDLEOCR_TIMEOUT", "300"))
+MODEL = os.environ.get("PADDLEOCR_MCP_MODEL", "PaddleOCR-VL-1.6")
+AISTUDIO_BASE_URL = os.environ.get("PADDLEOCR_MCP_AISTUDIO_BASE_URL")
+AISTUDIO_REQUEST_TIMEOUT = float(
+    os.environ.get("PADDLEOCR_MCP_AISTUDIO_REQUEST_TIMEOUT", "120")
+)
+AISTUDIO_POLL_TIMEOUT = float(
+    os.environ.get("PADDLEOCR_MCP_AISTUDIO_POLL_TIMEOUT", str(TIMEOUT))
+)
+USE_LEGACY_LAYOUT_PARSING = os.environ.get(
+    "PADDLEOCR_USE_LEGACY_LAYOUT_PARSING", ""
+).lower() in {"1", "true", "yes"}
+
+
+class SDKUnavailableError(RuntimeError):
+    """Raised when the PaddleOCR async API SDK is not installed."""
 
 # ---------------------------------------------------------------------------
 # Core API call
 # ---------------------------------------------------------------------------
 
-def _call_aistudio(file_path: str) -> str:
+async def _call_aistudio_sdk(file_path: str) -> str:
+    """Call PaddleOCR's AI Studio async SDK and return concatenated markdown."""
+    try:
+        from paddleocr import AsyncPaddleOCRClient, PaddleOCRVLOptions
+        from paddleocr._api_client._core import resolve_document_model
+    except ImportError as exc:
+        raise SDKUnavailableError(
+            "paddleocr>=3.7.0 is required for the AI Studio async API. "
+            "Run `uv sync` in mcp_servers_mac/paddleocr_direct, or set "
+            "PADDLEOCR_USE_LEGACY_LAYOUT_PARSING=true to use the old endpoint."
+        ) from exc
+
+    if not ACCESS_TOKEN:
+        raise RuntimeError(
+            "Missing PADDLEOCR_ACCESS_TOKEN or PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN"
+        )
+
+    path = pathlib.Path(file_path)
+    if not path.exists():
+        raise FileNotFoundError(f"File not found: {file_path}")
+
+    client = AsyncPaddleOCRClient(
+        token=ACCESS_TOKEN,
+        base_url=AISTUDIO_BASE_URL,
+        request_timeout=AISTUDIO_REQUEST_TIMEOUT,
+        poll_timeout=AISTUDIO_POLL_TIMEOUT,
+    )
+    try:
+        result = await client.parse_document(
+            model=resolve_document_model(MODEL),
+            file_path=str(path),
+            options=PaddleOCRVLOptions(
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_chart_recognition=True,
+                use_seal_recognition=True,
+            ),
+        )
+    finally:
+        await client.close()
+
+    parts = [
+        page.markdown_text
+        for page in result.pages
+        if getattr(page, "markdown_text", "").strip()
+    ]
+    return "\n\n".join(parts)
+
+
+def _call_aistudio_legacy(file_path: str) -> str:
     """Call AIStudio /layout-parsing and return concatenated markdown text."""
     path = pathlib.Path(file_path)
     if not path.exists():
         raise FileNotFoundError(f"File not found: {file_path}")
+    if not SERVER_URL:
+        raise RuntimeError("Missing PADDLEOCR_SERVER_URL for legacy /layout-parsing")
+    if not ACCESS_TOKEN:
+        raise RuntimeError("Missing PADDLEOCR_ACCESS_TOKEN")
 
     file_type = 0 if path.suffix.lower() == ".pdf" else 1
 
@@ -67,11 +139,24 @@ def _call_aistudio(file_path: str) -> str:
     return "\n\n".join(parts)
 
 
+async def _call_aistudio(file_path: str) -> str:
+    """Call AI Studio using the async SDK, with optional legacy fallback."""
+    if USE_LEGACY_LAYOUT_PARSING:
+        return await asyncio.to_thread(_call_aistudio_legacy, file_path)
+
+    try:
+        return await _call_aistudio_sdk(file_path)
+    except SDKUnavailableError:
+        if SERVER_URL:
+            return await asyncio.to_thread(_call_aistudio_legacy, file_path)
+        raise
+
+
 # ---------------------------------------------------------------------------
 # Tool implementation
 # ---------------------------------------------------------------------------
 
-def _paddleocr_vl(
+async def _paddleocr_vl(
     input_data: str,
     output_file: Optional[str] = None,
     file_type: Optional[str] = None,
@@ -83,7 +168,7 @@ def _paddleocr_vl(
     - output_file: if given, write text there and return JSON summary only
     - file_type: "pdf" | "image" (auto-detected from extension when omitted)
     """
-    markdown = _call_aistudio(input_data)
+    markdown = await _call_aistudio(input_data)
 
     if output_file:
         out = pathlib.Path(output_file)
@@ -170,7 +255,7 @@ async def _handle(request: dict) -> Optional[dict]:
 
         if name == "paddleocr_vl":
             try:
-                text = _paddleocr_vl(
+                text = await _paddleocr_vl(
                     input_data=args["input_data"],
                     output_file=args.get("output_file"),
                     file_type=args.get("file_type"),

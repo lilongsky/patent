@@ -42,9 +42,10 @@
         "main.py"
       ],
       "env": {
-        "PADDLEOCR_SERVER_URL": "your_paddleocr_server_url_here",
-        "PADDLEOCR_ACCESS_TOKEN": "your_paddleocr_access_token_here",
-        "PADDLEOCR_TIMEOUT": "your_paddleocr_timeout_here"
+        "PADDLEOCR_MCP_MODEL": "PaddleOCR-VL-1.6",
+        "PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN": "your_paddleocr_access_token_here",
+        "PADDLEOCR_MCP_AISTUDIO_REQUEST_TIMEOUT": "120",
+        "PADDLEOCR_MCP_AISTUDIO_POLL_TIMEOUT": "600"
       }
     }
   }

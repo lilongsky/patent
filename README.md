@@ -52,7 +52,7 @@ cp .claude/settings.example.json .claude/settings.local.json
 - `EPO_CLIENT_KEY` / `EPO_CLIENT_SECRET` (在 EPO 开发者平台获取)
 - `AMINER_TOKEN` (在 AMiner 获取)
 - `ANNAS_SECRET_KEY` (在 Anna's Archive 捐赠获取)
-- `PADDLEOCR_ACCESS_TOKEN`
+- `PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN`（PaddleOCR AI Studio 访问令牌；旧名 `PADDLEOCR_ACCESS_TOKEN` 仍兼容）
 
 *(注意：`.claude/settings.local.json` 已经被添加至 `.gitignore`，请勿将你的私有配置推送到公开仓库)*
 
