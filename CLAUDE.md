@@ -31,7 +31,8 @@ memory: project
   │   └── {doc_id}.json
   ├── b_result.json       # Agent B 判定结果
   ├── b_evidence.json     # 公知常识证据检索结果（供 B 补充举证）
-  └── report.json         # 最终报告
+  ├── report.json         # 最终结构化报告（机器可读）
+  └── report.md           # 最终可读审查报告（面向人工阅读）
 ```
 
 ## 断点恢复
@@ -60,8 +61,8 @@ memory: project
 | b_result.json 存在，evidence_search_request.needed=true，b_evidence.json 不存在 | B组完成但需证据检索 | 启动 agent-c（证据检索）→ agent-d → 写入 b_evidence.json → 重启 agent-b |
 | b_result.json 存在，b_evidence.json 存在 | 证据检索完成，待B组更新 | 重启 agent-b（B 读取 b_evidence.json 补充举证） |
 | b_result.json 存在，evidence_search_request.needed=false（或无此字段） | B组完成 | 进入步骤9生成报告 |
-| b_result.json 存在，report.json 不存在 | 报告未生成 | 生成报告 |
-| report.json 存在 | 流程已完成 | 询问用户是否重新开始 |
+| b_result.json 存在，report.json 不存在或 report.md 不存在 | 报告未完整生成 | 生成 report.json 与 report.md |
+| report.json 和 report.md 均存在 | 流程已完成 | 询问用户是否重新开始 |
 
 ## Sub-Agent 调度方式
 
@@ -152,7 +153,11 @@ Agent(agent-a, {publication_number, doc_id: "CN117828072A"})
   ④ 再次检查新 b_result.json 的 `evidence_search_request.needed`，最多循环 2 次
 - **若 `needed = false` 或无此字段** → 进入步骤 9
 
-**9. 生成报告**：汇总所有结果 → 输出 report.json
+**9. 生成报告**：汇总所有结果 → 输出 report.json + report.md
+
+报告必须同时生成两个文件：
+- `report.json`：机器可读的结构化结果，保留 E/C/D/A/B/F 各组关键字段、检索循环、证据链和最终判定。
+- `report.md`：人工可读的中国大陆专利审查报告。该文件不是 JSON 的简单展开，必须基于 `report.json`、`task_info.json`、`e_result.json`、`c_result.json`、`d_result.json`、`a_results/*.json`、`b_result.json` 等内容进行归纳，形成可直接阅读、归档和复核的 Markdown 报告。
 
 ## Agent 职责定义
 
@@ -182,7 +187,7 @@ Agent(agent-a, {publication_number, doc_id: "CN117828072A"})
          ① F 完成后 → 对应 doc_id 启动 agent-a（批量并发）
          ② 新 need_fulltext 产生 → 追加 ①+agent-a
 步骤 8：B 组终审（同步，所有 A 完成后）
-步骤 9：生成报告
+步骤 9：生成报告（report.json + report.md）
 ```
 
 ## EPO 配额监控
@@ -225,4 +230,36 @@ mcp__epo__get_usage_stats({ time_range: "dd/mm/yyyy~dd/mm/yyyy" })  // 本周区
   - B 组的判定理由（含文献不可用详细说明）
   - C-D 循环次数统计
   - 最终结论
-- 使用严格 JSON 格式
+- 必须同时输出：
+  - `report.json`：使用严格 JSON 格式
+  - `report.md`：使用 Markdown 格式，结构见 `docs/report_md_template.md`
+
+### report.md 强制要求
+
+`report.md` 面向人工阅读，必须体现中国大陆专利法和审查指南的审查逻辑：
+
+1. **法律依据明确**：
+   - 新颖性评价依据《中华人民共和国专利法》第二十二条第二款：发明或者实用新型不属于现有技术，也没有抵触申请。
+   - 创造性评价依据《中华人民共和国专利法》第二十二条第三款：与现有技术相比，具有突出的实质性特点和显著的进步。
+   - 创造性分析采用中国专利审查指南中的“三步法”：确定最接近现有技术、确定区别特征和实际解决的技术问题、判断是否存在技术启示。
+   - 如涉及公知常识，必须说明其证据来源；不得仅以“属于公知常识”作结论。
+
+2. **内容组织必须从结论到证据**：
+   - 先给出结论速览：是否建议授权、驳回类型、新颖性结论、创造性结论、最接近现有技术、主要区别特征。
+   - 再给出权利要求基础、检索过程、最接近现有技术、逐项新颖性分析、创造性三步法分析、公知常识/技术启示分析、从属权利要求处理、风险和退守建议。
+   - 最后列出不可引用或相关度不足文献的原因、检索穷尽性和数据来源。
+
+3. **必须结合流水线已有 JSON 内容**：
+   - E组：技术问题、必要技术特征、从属特征、IPC/论文检索触发信息。
+   - C组：每轮检索式、检索工具、调整原因。
+   - D组：筛选结果、需要全文的文献、最高相关文献、是否需要继续检索。
+   - A组：各对比文件的匹配率/置信度、匹配和缺失特征、关键区别。
+   - B组：最终新颖性/创造性判定、D1/D2、公知常识证据、文献不可用原因。
+
+4. **写作要求**：
+   - 使用清晰的中文 Markdown 标题和表格。
+   - 避免输出大段原始 JSON。
+   - 关键判断必须有“事实依据 + 法律/审查逻辑 + 结论”。
+   - 对于边界案例，应如实标注风险等级和可能 OA 路径。
+   - 若 `claims_allowable=false`，必须写明建议驳回的权利要求、驳回理由和可引用证据组合。
+   - 若 `claims_allowable=true`，必须写明为什么单篇文献不破坏新颖性，以及为什么 D1+D2/公知常识仍不能破坏创造性。
