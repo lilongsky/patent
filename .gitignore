@@ -1,42 +1,34 @@
-# Embedded git repos (keep as reference, not tracked)
-reference/epo-ops/
-reference/mcp_servers/
-reference/openclaw_agents/
+# macOS
+.DS_Store
+**/.DS_Store
 
-# Build artifacts
-mcp_servers_mac/epo-ops-mcp/epo-ops-mcp
+# Local secrets and environment
+*.env
+.claude/settings.local.json
 
 # Python
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
 .venv/
+**/.venv/
+
+# Node / package managers
+node_modules/
 
 # Go
 *.test
 
-# result
+# IDE / editor state
+.vscode/
+
+# Local scratch and generated review workspace
+bug/
 workspace/
 
-#not in use
+# Local reference checkouts and vendored experiments
 reference/
 
-#no need to track
-bug
-workspace/.DS_Store
-**/.DS_Store
-bug
-workspace/CN116432629A/b_result.json
-workspace/CN116432629A/c_result.json
-workspace/CN116432629A/e_result.json
-workspace/CN116432629A/f_result.json
-workspace/CN116432629A/report.json
-workspace/CN116432629A/search_logs/round_1.json
-workspace/CN116432629A/search_logs/round_2.json
-workspace/CN116432629A/downloads/CN121351842A.pdf
-.claude/settings.local.json
-
-# Environment variables & Secrets
-*.env
-
-# IDE configs
-.vscode/
+# Build artifacts and local binaries
+mcp_servers_mac/annas-mcp/annas-mcp
+mcp_servers_mac/epo-ops-mcp/epo-ops-mcp
