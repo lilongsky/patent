@@ -57,7 +57,30 @@ cp .claude/settings.example.json .claude/settings.local.json
 *(注意：`.claude/settings.local.json` 已经被添加至 `.gitignore`，请勿将你的私有配置推送到公开仓库)*
 
 ### 4. 编译/启动 MCP
-本项目使用 `uv` 运行 Python 服务，以及 Go 运行 EPO 服务。确保 `mcp_servers_mac` 目录下的执行环境已准备完毕。
+本项目使用 `uv` 运行 Python 服务，并通过本地二进制启动部分 Go MCP。确保 `mcp_servers_mac` 目录下的执行环境已准备完毕。
+
+#### MCP 二进制来源与 settings 对应关系
+
+`.claude/settings.example.json` 中的 `mcpServers.*.command` 使用了本机绝对路径示例。复制为 `.claude/settings.local.json` 后，请按你自己的仓库位置和系统架构调整路径。
+
+| MCP | settings 中的命令路径 | 来源/获取方式 | 相关环境变量 |
+| --- | --- | --- | --- |
+| EPO OPS MCP | `mcp_servers_mac/epo-ops-mcp/epo-ops-mcp` | 本仓库保留 Go 源码：`mcp_servers_mac/epo-ops-mcp/{main.go,go.mod,go.sum}`。在该目录执行 `go build -o epo-ops-mcp .` 生成适配当前系统的二进制。其底层参考来源为 [patent-dev/epo-ops](https://github.com/patent-dev/epo-ops)。 | `EPO_CLIENT_KEY`, `EPO_CLIENT_SECRET` |
+| Anna's Archive MCP | `mcp_servers_mac/annas-mcp/annas-mcp` | 本仓库不提交平台相关二进制。请从上游 [iosifache/annas-mcp](https://github.com/iosifache/annas-mcp) 的 [GitHub Releases](https://github.com/iosifache/annas-mcp/releases) 下载与你系统匹配的可执行文件，或从源码自行构建，并放到 settings 指定路径。 | `ANNAS_SECRET_KEY`, `ANNAS_DOWNLOAD_PATH`, `ANNAS_BASE_URL` |
+
+示例：
+
+```bash
+# EPO OPS MCP: 本地构建
+cd mcp_servers_mac/epo-ops-mcp
+go build -o epo-ops-mcp .
+
+# Anna's Archive MCP: 下载或构建后放置到该路径，并确保可执行
+mkdir -p mcp_servers_mac/annas-mcp
+chmod +x mcp_servers_mac/annas-mcp/annas-mcp
+```
+
+> 说明：`mcp_servers_mac/annas-mcp/annas-mcp` 和 `mcp_servers_mac/epo-ops-mcp/epo-ops-mcp` 是本地构建/下载产物，已在 `.gitignore` 中忽略。这样可以避免把 macOS arm64 等特定平台二进制提交到仓库，同时保留 settings 中稳定的本地放置约定。
 
 ## 🚀 使用方法
 
