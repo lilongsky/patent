@@ -71,7 +71,7 @@ memory: project
 ### Agent 调度流程
 
 **0. 任务开始前：生成新的 task_id**
-每个新任务使用专利公开号作为 task_id，如 `CNXXXXXXXXA`
+每个新任务使用专利公开号作为 task_id，如 `{publication_number}`
 
 **1. 初始化**：
 - 创建工作目录 `{project_path}/workspace/{task_id}/`
@@ -124,8 +124,8 @@ Agent(agent-c, {re_search: true, suggestion: d_result.re_search_suggestion})
 
 **等待 ① F agent 返回后**，对所有 `status=success` 的 doc_id，在同一响应中批量并发发出 A agent：
 ```
-Agent(agent-a, {publication_number, doc_id: "CNYYYYYYYYA"})
-Agent(agent-a, {publication_number, doc_id: "CNZZZZZZZZA"})
+Agent(agent-a, {publication_number, doc_id: "{doc_id_1}"})
+Agent(agent-a, {publication_number, doc_id: "{doc_id_2}"})
 ...（所有成功文献同时并发）
 ```
 

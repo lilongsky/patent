@@ -91,10 +91,10 @@ chmod +x mcp_servers_mac/annas-mcp/annas-mcp
 claude
 
 # 在交互行中输入指令，例如：
-> "启动专利分析流程，目标专利号为 CNXXXXXXXXA，请严格按照 CLAUDE.md 中定义的标准流程执行。"
+> "启动专利分析流程，目标专利号为 {publication_number}，请严格按照 CLAUDE.md 中定义的标准流程执行。"
 ```
 
-系统将会自动创建 `workspace/CNXXXXXXXXA/` 目录，并按序唤醒 Agent A 至 F 进行操作。
+系统将会自动创建 `workspace/{publication_number}/` 目录，并按序唤醒 Agent A 至 F 进行操作。
 
 ## ⚠️ 注意事项
 

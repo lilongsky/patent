@@ -224,7 +224,7 @@ model: sonnet
     {
       "feature_id": "F3",
       "ck_type": "documented",
-      "evidence": ["CNXXXXXXXXA", "CNYYYYYYYYA", "CNZZZZZZZZA"],
+      "evidence": ["{doc_id_1}", "{doc_id_2}", "{doc_id_3}"],
       "reasoning": "上述3篇专利均公开了使用ML方法（分类器/DL/集成学习）进行多工具扫描结果融合的技术方案，证明'ML用于多工具扫描结果择优'在本领域是已知做法"
     }
   ],

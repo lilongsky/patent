@@ -144,10 +144,10 @@ write(file_path="{project_path}/workspace/{publication_number}/f_result.json", c
   "failed": 0,
   "results": [
     {
-      "doc_id": "CNXXXXXXXXA",
+      "doc_id": "{publication_number}",
       "status": "success",
       "method": "webfetch",
-      "file_path": "patents/CNXXXXXXXXA.txt",
+      "file_path": "patents/{publication_number}.txt",
       "char_count": 8234,
       "has_formula": false
     },
