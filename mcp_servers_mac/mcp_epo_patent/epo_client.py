@@ -288,7 +288,7 @@ class EPOClient:
         token = await self._get_valid_token()
 
         # 解析专利号，确定 type 和 number
-        # doc_id 格式如：EP3416029A1、US20220138450A1、CN113219543A
+        # doc_id 格式如：EP3416029A1、US20220138450A1、CNXXXXXXXXA
         # type 可以是 docdb 或 epodoc
         country = doc_id[:2] if len(doc_id) >= 2 else "EP"
         doc_number = doc_id[2:] if len(doc_id) > 2 else doc_id

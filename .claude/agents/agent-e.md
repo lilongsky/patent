@@ -23,7 +23,7 @@ model: sonnet
 ## 工作目录
 
 **工作目录**：`{project_path}/workspace/{publication_number}/`
-例如：`/Users/longskyli/Desktop/patent/workspace/CN116306637A/`
+例如：`/Users/longskyli/Desktop/patent/workspace/CNXXXXXXXXA/`
 
 ### 输入文件
 - `{project_path}/workspace/{publication_number}/task_info.json` - 包含公开号、申请人类型、claims、abstract、IPC
