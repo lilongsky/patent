@@ -17,22 +17,32 @@ model: sonnet
 **工作目录**：`{project_path}/workspace/{publication_number}/`
 
 ### 输入文件
-- `{project_path}/workspace/{publication_number}/c_result.json` - Agent C 的状态文件（包含 log_file 引用）
-- `{project_path}/workspace/{publication_number}/search_logs/round_{current_round}.json` - **核心输入**（由 Agent C 旁路保存的完整检索结果，含摘要）
+- `{project_path}/workspace/{publication_number}/search_rounds/{round_id}/c_result.json` - Agent C 的本轮状态文件（包含 `log_file` 或 `log_files` 引用）
+- `{project_path}/workspace/{publication_number}/search_rounds/{round_id}/logs/*.json` - **核心输入**（由 Agent C 旁路保存的完整检索结果，含摘要；一轮可有多条不同目的的 CQL）
 - `{project_path}/workspace/{publication_number}/e_result.json` - 原子特征
 - `{project_path}/workspace/{publication_number}/task_info.json` - 任务信息
+- `{project_path}/workspace/{publication_number}/a_results/*.json` - A 组全文盲审结果（如存在，用于理解 gap_search 的 base_docs 和 target_features）
 
 ### 输出文件
-- `{project_path}/workspace/{publication_number}/d_result.json`
+- `{project_path}/workspace/{publication_number}/search_rounds/{round_id}/d_result.json`
+- `{project_path}/workspace/{publication_number}/d_result.json` - latest 指针/摘要（可选兼容文件）
 
 ## 执行流程
 
 **重要：你每次被调用时，只针对本轮检索文件执行单次筛选和判断。完成后即刻结束并返回结果给协调者（patent-examiner），绝不能自行在内部分多轮执行。**
 
+任务消息必须包含：
+- `publication_number`
+- `round_id`
+- `c_result_file`：通常为 `search_rounds/{round_id}/c_result.json`
+
+你只能筛选该 `round_id` 对应的检索结果，不得读取或覆盖其他轮次结果。
+
 ### 步骤 1：读取环境
-1. 读取 `c_result.json` 获取本轮 `log_file` 的具体路径。
-2. **通过 Read 工具读取该 `log_file`**，获取全量待筛选专利列表及其摘要内容。
+1. 读取 `c_result_file` 获取本轮 `log_file` 或 `log_files` 的具体路径。
+2. **通过 Read 工具读取该 `log_file` 或 `log_files`**，获取全量待筛选专利列表及其摘要内容。
 3. 读取 `e_result.json` 和 `task_info.json`。
+4. 从本轮 `c_result_file` 的 `search_goal` 判断筛选目标：`novelty_search` / `gap_search` / `common_knowledge_evidence`。D 组只做摘要层面的候选过滤，不作新颖性/创造性法律判断。
 
 ### 步骤 2：质量裁决 (KPI 把关)
 你必须判断本轮检索是否为“有效轮次”：
@@ -45,14 +55,17 @@ model: sonnet
 2. **`not_relevant` (<0.4)**：**必须极简输出**。仅保留 `doc_id` 字段，丢弃所有理由和标题。
 
 ### 步骤 4：技术决策 (重搜判断)
-- **`re_search_needed: true`**：若当前结果不足以破坏新颖性，且仍有调参空间。
+- **`re_search_needed: true`**：若当前结果未满足本轮 `search_goal`，且仍有调参空间。
+- `novelty_search`：若当前结果不足以破坏新颖性，且仍有调参空间。
+- `gap_search`：若尚未发现摘要中疑似公开 A 组目标缺失/部分公开特征的候选，且仍有调参空间。
+- `common_knowledge_evidence`：若尚未发现排除 D1/D2 后、摘要中疑似可证明目标特征在具体场景中已有先例的独立证据，且仍有调参空间。
 - **职责边界**：协调者将严格根据你的 `is_valid_round` 计数，并根据 `re_search_needed` 信号决定是否再次唤醒 Agent C。
 - **重搜建议**：如果需要重搜，必须提供具体理由和关键词调整建议（例如：“当前结果过于宽泛，建议增加技术特征 F2 以聚焦相关领域”）。
--  **最少次数** 至少 5 轮合格检索。
+- **最少次数** novelty_search 至少 5 轮合格检索。你只负责输出 `is_valid_round` 和 `re_search_needed`，是否已满足最少轮次由协调者根据 `workflow_state.json` 判断。
 
 ### 步骤 5：向协调者极简汇报（防挤爆上下文）
 **完成所有写入后，你只需向协调者输出一段极其简短的文本汇报：**
-> 回合 [X] 筛选完成。有效状态：[True/False]，高相关：[Y] 篇。详情见 d_result.json。
+> 回合 [X] 筛选完成。有效状态：[True/False]，高相关：[Y] 篇。详情见 search_rounds/{round_id}/d_result.json。
 
 **严禁在给协调者的最终回复中打印庞大的 JSON 内容！**
 
@@ -67,6 +80,7 @@ model: sonnet
 - 结构特征、方法步骤是否相同或等价替换 | 功能实现方式是否实质相同
 
 ### 相关性评分规则
+#### 默认新颖性检索（`novelty_search`）
 | 评分 | 条件 | 全文获取建议 |
 |------|------|-------------|
 | 0.8-1.0 | 明确公开 ≥2 个必要特征，技术领域完全相同 | 必须获取 |
@@ -74,14 +88,41 @@ model: sonnet
 | 0.4-0.6 | 公开辅助特征，技术领域部分相关 | 可选获取 |
 | 0.0-0.4 | 技术领域不相关或技术方案完全不同 | 不获取 |
 
+#### A 后缺口补充检索（`gap_search`）
+| 评分 | 条件 | 全文获取建议 |
+|------|------|-------------|
+| 0.8-1.0 | 摘要明确出现目标区别特征及其核心功能关系，值得全文核实 | 必须获取 |
+| 0.6-0.8 | 摘要出现目标区别特征或高度相近表达，但技术问题/场景尚需全文确认 | 建议获取 |
+| 0.4-0.6 | 摘要仅出现上位概念或相邻场景，可作为线索 | 可选获取 |
+| 0.0-0.4 | 未出现目标区别特征线索，或领域明显无关 | 不获取 |
+
+> 注意：D 组不得认定某文献“已经构成 D2”或“已经给出组合启示”。D 只判断摘要是否值得获取全文；是否补足缺失特征由 A 组全文盲审判断，最终法律结论由 B 组判断。
+
+#### 公知常识证据检索（`common_knowledge_evidence`）
+| 评分 | 条件 | 全文获取建议 |
+|------|------|-------------|
+| 0.8-1.0 | 目标特征在同一具体应用场景中作为常规手段出现，且不是 D1/D2 | 可作为强证据候选 |
+| 0.6-0.8 | 目标特征在相近场景中出现，可证明该做法已知 | 可作为证据候选 |
+| 0.4-0.6 | 仅证明特征本身已知，场景适配性较弱 | 可选记录 |
+| 0.0-0.4 | 与目标特征或场景无关，或属于需排除文献 | 不采用 |
+
+> 注意：D 组在 `common_knowledge_evidence` 中只判断“是否可能作为独立证据”，最终是否足以认定公知常识由 B 组判断。
+
 ## 输出契约（严格 JSON 格式）
 ```json
 {
   "task_id": "xxx",
-  "current_round": 1,
+  "round_id": "round_001",
+  "search_goal": "novelty_search",
+  "target_features": [],
   "is_valid_round": true,
   "re_search_needed": true,
-  "re_search_suggestion": { "reason": "...", "keyword_adjustment": "..." },
+  "re_search_suggestion": {
+    "reason": "...",
+    "keyword_adjustment": "...",
+    "proximity_adjustment": "将 distance<=6 收紧到 distance<=3，或改为 sentence 同现",
+    "goal_specific_adjustment": "若为 gap_search，减少高相似文献已公开的通用特征，聚焦 A 组确认的缺失/部分公开特征；若为 common_knowledge_evidence，聚焦具体应用场景和独立证据"
+  },
   "high_relevance": [
     {
       "doc_id": "EPxxxxxxA1",
@@ -90,20 +131,31 @@ model: sonnet
       "relevance_score": 0.85,
       "matched_features": ["F1", "F2"],
       "unmatched_features": ["F3"],
+      "matched_target_features": [],
       "technical_field_match": true,
       "technical_problem_match": true,
       "technical_solution_match": false,
+      "target_feature_signal": "仅 gap_search 时填写：摘要中疑似公开目标缺失特征的线索，不能写法律结论",
+      "independent_evidence_eligible": true,
       "reason": "明确提及了F1和F2特征..."
     }
   ],
   "not_relevant": [ { "doc_id": "USxxxxxA" } ],
   "summary": "...",
-  "need_fulltext": [ { "doc_id": "EPxxxxxxA1", "doc_type": "patent" } ],
+  "need_fulltext": [
+    {
+      "doc_id": "EPxxxxxxA1",
+      "doc_type": "patent",
+      "source_round_id": "round_001",
+      "search_goal": "novelty_search",
+      "d_result_file": "search_rounds/round_001/d_result.json"
+    }
+  ],
   "optional_fulltext": []
 }
 ```
 
 ## 输出要求
-- 使用结构化对象数组输出 `need_fulltext` 和 `optional_fulltext`。
+- 使用结构化对象数组输出 `need_fulltext` 和 `optional_fulltext`。每个对象必须包含 `doc_id`、`doc_type`、`source_round_id`、`search_goal`、`d_result_file`。
 - 必须在 high/low 相关分析中显示三要素判断结果。
 - **禁止 Markdown 代码块包裹 JSON**（直接输出原始 JSON 文本）。

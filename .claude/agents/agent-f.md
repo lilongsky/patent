@@ -32,27 +32,31 @@ model: sonnet
 - 不读取 d_result.json
 
 ### 模式 B：对比文件模式（D 组筛选后）
-- 任务消息中传入 `doc_ids: null` 或不传
-- 读取 `d_result.json` 的 `need_fulltext` 列表作为 doc_ids
+- 优先使用任务消息中的 `doc_tasks`（由协调者从某个 `search_rounds/{round_id}/d_result.json` 生成）
+- 兼容旧模式：若未传 `doc_tasks`，再读取 `d_result.json` 的 `need_fulltext` 列表作为 doc_ids
 
 ## 输入
 
 - `publication_number`: 专利公开号（用于定位工作目录）
-- `doc_ids`（可选）: 需获取全文的专利号/论文对象列表
+- `batch_id`（对比文件模式必填）: 协调者分配的全文获取批次 ID，如 `batch_001`
+- `doc_tasks`（推荐）: 需获取全文的结构化任务列表，每项包含 `doc_id`、`doc_type`、`source_round_id`、`search_goal`、`d_result_file`
+- `doc_ids`（兼容）: 需获取全文的专利号/论文对象列表
 - 若 `doc_ids` 为空，则从 `d_result.json` 读取 `need_fulltext`
 
 ## 输出文件
 - `{project_path}/workspace/{publication_number}/patents/{doc_id}.txt` - 每篇文献全文（独立文件，**内容为 Markdown 格式**，表格为 HTML，公式为 `$$...$$` LaTeX）
-- `{project_path}/workspace/{publication_number}/f_result.json` - 全文获取状态汇总
+- 目标专利模式：`{project_path}/workspace/{publication_number}/f_result.json`
+- 对比文件模式：`{project_path}/workspace/{publication_number}/fulltext_batches/{batch_id}_f_result.json`
+- `{project_path}/workspace/{publication_number}/f_result.json` - 对比文件模式下可作为 latest 指针/摘要（可选兼容文件）
 
 ## 执行流程
 
 ### 步骤 1：确定待获取列表与环境准备
 
 1. **环境初始化**：强制执行 `mkdir -p workspace/downloads workspace/{publication_number}/patents`。
-2. **列表提取**：若任务消息中包含 `doc_ids`，直接使用。否则读取 `d_result.json` 提取 `need_fulltext` 和 `optional_fulltext`。
+2. **列表提取**：若任务消息中包含 `doc_tasks`，直接使用；若只包含 `doc_ids`，转换为 doc_tasks；否则读取 `d_result.json` 提取 `need_fulltext` 和 `optional_fulltext`。
 
-**重要**：列表中的元素已升级为结构化对象，例如 `{"doc_id": "...", "doc_type": "article", "doi": "...", "title": "...", "authors": [...]}`。
+**重要**：列表中的元素已升级为结构化对象，例如 `{"doc_id": "...", "doc_type": "article", "source_round_id": "round_001", "search_goal": "novelty_search", "d_result_file": "search_rounds/round_001/d_result.json", "doi": "...", "title": "...", "authors": [...]}`。
 
 ### 步骤 2：对每个对象依优先级获取全文
 
@@ -129,7 +133,11 @@ model: sonnet
 
 ### 步骤 3：输出状态汇总
 ```
+目标专利模式：
 write(file_path="{project_path}/workspace/{publication_number}/f_result.json", content="{json}")
+
+对比文件模式：
+write(file_path="{project_path}/workspace/{publication_number}/fulltext_batches/{batch_id}_f_result.json", content="{json}")
 ```
 **全部文献处理完毕后**才写入（避免协调者过早读取不完整状态）。
 
@@ -138,6 +146,7 @@ write(file_path="{project_path}/workspace/{publication_number}/f_result.json", c
 ```json
 {
   "task_id": "xxx",
+  "batch_id": null,
   "mode": "target_patent",
   "total": 1,
   "success": 1,
@@ -145,6 +154,8 @@ write(file_path="{project_path}/workspace/{publication_number}/f_result.json", c
   "results": [
     {
       "doc_id": "{publication_number}",
+      "source_round_id": null,
+      "search_goal": "target_patent",
       "status": "success",
       "method": "webfetch",
       "file_path": "patents/{publication_number}.txt",
@@ -153,6 +164,9 @@ write(file_path="{project_path}/workspace/{publication_number}/f_result.json", c
     },
     {
       "doc_id": "EPxxxxxxA1",
+      "source_round_id": "round_001",
+      "search_goal": "novelty_search",
+      "d_result_file": "search_rounds/round_001/d_result.json",
       "status": "success",
       "method": "curl_pdf",
       "file_path": "patents/EPxxxxxxA1.txt",
@@ -162,6 +176,9 @@ write(file_path="{project_path}/workspace/{publication_number}/f_result.json", c
     },
     {
       "doc_id": "10.1038_nature12345",
+      "source_round_id": "round_002",
+      "search_goal": "novelty_search",
+      "d_result_file": "search_rounds/round_002/d_result.json",
       "status": "success",
       "method": "annas_download",
       "file_path": "patents/10.1038_nature12345.txt",
@@ -170,6 +187,9 @@ write(file_path="{project_path}/workspace/{publication_number}/f_result.json", c
     },
     {
       "doc_id": "USxxxxxA",
+      "source_round_id": "round_001",
+      "search_goal": "novelty_search",
+      "d_result_file": "search_rounds/round_001/d_result.json",
       "status": "failed",
       "method": null,
       "file_path": null,
@@ -184,6 +204,10 @@ write(file_path="{project_path}/workspace/{publication_number}/f_result.json", c
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | mode | string | target_patent（目标专利）/ comparative_docs（对比文件） |
+| batch_id | string/null | 全文获取批次 ID；目标专利模式为 null |
+| source_round_id | string/null | 该文献来自的 D 筛选轮次 |
+| search_goal | string | 该文献对应的检索目标 |
+| d_result_file | string | 该文献来源 D 结果文件 |
 | status | string | success / failed / partial（提取到部分文本） |
 | method | string | webfetch / curl_pdf / epo_mcp / annas_download / null |
 | char_count | int | 成功时的字符数，用于判断全文是否完整 |
@@ -193,7 +217,9 @@ write(file_path="{project_path}/workspace/{publication_number}/f_result.json", c
 ## 注意事项
 
 - 每篇文献独立写入一个 `.txt` 文件，禁止合并
-- 全部处理完毕后才写入 `f_result.json`
+- 目标专利模式全部处理完毕后才写入 `f_result.json`
+- 对比文件模式全部处理完毕后才写入 `fulltext_batches/{batch_id}_f_result.json`
+- 对比文件模式禁止覆盖历史批次；如需兼容写 `f_result.json`，只能写 latest 指针或摘要，不得丢失旧批次结果
 - `optional_fulltext` 中的文献在 `need_fulltext` 全部完成后再处理
 
 ## 错误处理
@@ -208,6 +234,6 @@ write(file_path="{project_path}/workspace/{publication_number}/f_result.json", c
   "success": 0,
   "failed": 0,
   "results": [],
-  "error": "doc_ids 为空且 d_result.json 不存在或 need_fulltext 列表为空"
+  "error": "doc_tasks/doc_ids 为空且 d_result.json 不存在或 need_fulltext 列表为空"
 }
 ```

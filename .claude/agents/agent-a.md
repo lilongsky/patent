@@ -17,7 +17,7 @@ model: sonnet
 ### 输入文件
 - `{project_path}/workspace/{publication_number}/task_info.json` - 任务信息
 - `{project_path}/workspace/{publication_number}/e_result.json` - Agent E 的拆解结果
-- `{project_path}/workspace/{publication_number}/d_result.json` - Agent D 的筛选结果
+- `{project_path}/workspace/{publication_number}/search_rounds/{source_round_id}/d_result.json` - 该文献来源轮次的 Agent D 筛选结果
 - `{project_path}/workspace/{publication_number}/patents/{doc_id}.txt` - 全文文件（如存在，**Markdown 格式**：表格为 HTML，数学公式为 `$$...$$` LaTeX，直接阅读即可，无需额外解析）
 
 ### 输出文件
@@ -27,18 +27,18 @@ model: sonnet
 
 **【重要】每次调用必须重新载入所有文件，不使用任何历史 session 中的记忆！**
 
-1. 从任务消息中获取 `publication_number` 和**单个** `doc_id`（**不是列表**）
+1. 从任务消息中获取 `publication_number`、**单个** `doc_id`（**不是列表**）、`source_round_id`、`d_result_file`
 2. 使用 Read 工具读取：
    - `read(file_path="{project_path}/workspace/{publication_number}/task_info.json")`
    - `read(file_path="{project_path}/workspace/{publication_number}/e_result.json")`
-   - `read(file_path="{project_path}/workspace/{publication_number}/d_result.json")`
+   - `read(file_path="{project_path}/workspace/{publication_number}/{d_result_file}")`
 3. 读取待评审文档的全文（如存在）：
    - `read(file_path="{project_path}/workspace/{publication_number}/patents/{doc_id}.txt")`
 4. 进行特征比对分析（基于本申请权利要求 + E组特征）
 5. 使用 Write 工具写入：
    - `write(file_path="{project_path}/workspace/{publication_number}/a_results/{doc_id}.json", content="{json}")`
 
-**重要**：每次调用只处理**一个** `doc_id`，输出到**单独**的文件（如 `D1.json`、`D2.json`）
+**重要**：每次调用只处理**一个** `doc_id`，输出到**单独**的文件（如 `D1.json`、`D2.json`）。不得读取全局最新 `d_result.json` 来替代 `d_result_file`，否则会在多轮 C-D-F-A 并行时错配来源轮次。
 
 ## 特征比对方法论
 
@@ -88,7 +88,10 @@ model: sonnet
 对于每个必要特征，判断候选文献是否：
 - **完全相同**：文字表述实质相同
 - **等价替换**：以实质相同的技术手段替换
+- **部分公开**：公开了组成部件或上位概念，但未公开完整逻辑关系、参数约束、时序关系或技术效果
 - **未公开**：不存在该特征或相关描述
+
+必须形成逐特征矩阵。每个 E 组特征均需输出一行，不能只输出 `matched_features` / `unmatched_features` 汇总。
 
 #### 步骤五：技术问题一致性分析
 判断候选文献解决的技术问题是否与本专利相同或相近
@@ -96,6 +99,8 @@ model: sonnet
 #### 步骤六：新颖性/创造性影响评估
 - `novelty_destroyed`：对比文件是否破坏了新颖性
 - `inventive_step_concern`：是否存在创造性问题的担忧
+- `d1_candidate_strength`：该文献作为最接近现有技术 D1 的强度（high/medium/low）
+- `distinguishing_features_if_d1`：若该文献作为 D1，本申请相对于该文献的区别特征
 
 ### 等价替换判断
 
@@ -109,6 +114,9 @@ model: sonnet
 {
   "task_id": "xxx",
   "doc_id": "EPxxxxxxA1",
+  "source_round_id": "round_001",
+  "search_goal": "novelty_search",
+  "d_result_file": "search_rounds/round_001/d_result.json",
   "doc_type": "patent",
   "feature_found": true,
   "confidence": 0.85,
@@ -117,11 +125,36 @@ model: sonnet
   "matched_features": ["F1", "F2"],
   "unmatched_features": ["F3"],
   "equivalent_features": [],
+  "partially_matched_features": [],
+  "feature_matrix": [
+    {
+      "feature_id": "F1",
+      "feature_text": "数据统计模块，用于聚合日志",
+      "match_status": "full",
+      "disclosure_location": "权利要求1/摘要/说明书段落号",
+      "evidence_quote": "相关原文摘录（最多80字）",
+      "logic_relation_match": true,
+      "technical_effect_match": true,
+      "reason": "该文献以相同模块实现日志聚合"
+    },
+    {
+      "feature_id": "F3",
+      "feature_text": "根据指标阈值动态调整分类层权重",
+      "match_status": "missing",
+      "disclosure_location": "",
+      "evidence_quote": "",
+      "logic_relation_match": false,
+      "technical_effect_match": false,
+      "reason": "仅公开分类层，未公开阈值控制下的动态权重调整逻辑"
+    }
+  ],
   "matched_claim_elements": [
     {"claim_text": "数据统计模块", "found_in_doc": true, "location": "权利要求1"},
     {"claim_text": "报表生成引擎", "found_in_doc": true, "location": "权利要求2"}
   ],
   "technical_problem_match": true,
+  "d1_candidate_strength": "high",
+  "distinguishing_features_if_d1": ["F3"],
   "novelty_destroyed": false,
   "inventive_step_concern": true,
   "inventive_step_reason": "虽然F3未被公开，但结合本领域公知常识可能显而易见"
@@ -154,8 +187,12 @@ model: sonnet
   "matched_features": [],
   "unmatched_features": [],
   "equivalent_features": [],
+  "partially_matched_features": [],
+  "feature_matrix": [],
   "matched_claim_elements": [],
   "technical_problem_match": false,
+  "d1_candidate_strength": "low",
+  "distinguishing_features_if_d1": [],
   "novelty_destroyed": false,
   "inventive_step_concern": false
 }

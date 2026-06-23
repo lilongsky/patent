@@ -18,6 +18,7 @@ model: sonnet
 - `{project_path}/workspace/{publication_number}/task_info.json` - 任务信息
 - `{project_path}/workspace/{publication_number}/a_results/*.json` - Agent A 的评审结果
 - `{project_path}/workspace/{publication_number}/e_result.json` - Agent E 的特征拆解
+- `{project_path}/workspace/{publication_number}/b_evidence.json` - 公知常识证据检索结果（如存在）
 
 ### 输出文件
 - `{project_path}/workspace/{publication_number}/b_result.json`
@@ -29,8 +30,9 @@ model: sonnet
    - `read(file_path="{project_path}/workspace/{publication_number}/task_info.json")`
    - `read(file_path="{project_path}/workspace/{publication_number}/e_result.json")`
    - 读取所有 a_results/*.json 文件
+   - 如存在，读取 `b_evidence.json`，仅用于补充公知常识证据
 3. **交叉质证（Cross-Examination）：** 不能直接采信 Agent A 的 matched 结论。必须将 Agent A 提取的 evidence 与原始权利要求原文进行文字与逻辑对撞。若 evidence 不足以证明权利要求的‘逻辑约束’或‘参数控制’，Agent B 有权且必须推翻 A 的结论，判定为缺失特征（Missing Feature）。
-4. 进行新颖性/创造性判断
+4. 进行新颖性/创造性最终判断。B 组是最终判断节点，不发起普通补充检索，不设计检索式；但若要以“公知常识”补足区别特征且现有独立证据不足，必须输出 `evidence_search_request` 请求公知常识证据检索。
 5. 使用 Write 工具写入：
    - `write(file_path="{project_path}/workspace/{publication_number}/b_result.json", content="{json}")`
 
@@ -73,6 +75,7 @@ model: sonnet
 分析本专利与 D1 的区别：
 - 识别区别特征
 - 确定实际解决的技术问题
+- 优先使用 Agent A 的 `feature_matrix` 和 `distinguishing_features_if_d1`；若 A 未输出矩阵，才退回使用 `matched_features/unmatched_features`。
 
 #### 步骤二点五：公知常识审查（⚠️ 强制步骤，不可跳过）
 
@@ -98,12 +101,14 @@ model: sonnet
   │   └─ 是 → ck_type = "obvious"，直接认定，evidence 填教材来源
   │
   └─ 它是已知技术在特定场景的应用？
-      ├─ 现有 d_result.json 中有相关专利（**排除 D1/D2，必须是独立证据**）？
+      ├─ 现有 a_results 中有相关专利（**排除 D1/D2，必须是独立证据**）？
       │   └─ 有 ≥1 篇独立专利 → ck_type = "documented"，引用最多3篇
-      └─ 现有结果不充分（独立证据不足）？ → 输出 evidence_search_request，委托协调者补充检索
+      ├─ b_evidence.json 中有相关独立证据？
+      │   └─ 有 ≥1 篇独立证据 → ck_type = "documented"，引用最多3篇
+      └─ 现有结果不充分（独立证据不足）？ → 输出 evidence_search_request，委托协调者补充公知常识证据检索
 ```
 
-> ⚠️ **循环论证禁止**：`common_knowledge_evidence` 中的 evidence 专利**必须排除** `closest_prior_art_id` 和 `secondary_prior_art_ids`。D1/D2 是用于"特征比对"的，证据专利是用于"证明某做法在本领域已知"的——两者用途不同，文献不能复用。若排除 D1/D2 后独立证据不足 3 篇，1-2 篇亦可，但必须触发 evidence_search_request 尝试补充。
+> ⚠️ **循环论证禁止**：`common_knowledge_evidence` 中的 evidence 专利**必须排除** `closest_prior_art_id` 和 `secondary_prior_art_ids`。D1/D2 是用于"特征比对"的，证据专利是用于"证明某做法在本领域已知"的——两者用途不同，文献不能复用。若排除 D1/D2 后独立证据不足，应触发 `evidence_search_request`；补检后仍不足的，不得强行认定为公知常识。
 
 ##### 第二层：三重检验（适用于 `ck_type = "documented"` 的特征）
 
@@ -135,7 +140,7 @@ model: sonnet
 2. **分析不能评述的原因**：对于每篇高分文献，如果其不能作为对比文件：
    - 明确指出该文献**不能作为对比文件评述**的具体原因
    - 说明缺失了什么特征
-   - 提供对 C 组调整检索式的具体建议
+   - 说明该文献在新颖性或创造性评价中的局限
 
 ### not_citable_reason 格式
 
@@ -150,10 +155,7 @@ model: sonnet
       "该文献涉及农业灌溉控制系统，本专利为计算机数据处理系统"
     ],
     "missing_features": ["F1: 数据统计模块", "F2: 报表生成引擎"],
-    "suggestion_to_c": {
-      "ipc_adjustment": "缩小 IPC 至 G06F 17/18",
-      "keyword_adjustment": "增加 'data statistics module' 和 'report generation' 关键词"
-    }
+    "evaluation_limitation": "不能作为单篇新颖性对比文件；也不能与 D1 形成完整创造性证据链"
   }
 }
 ```
@@ -192,7 +194,7 @@ model: sonnet
      - `ck_type`：`"obvious"`（明显公知常识，如反向传播/RL五要素）或 `"documented"`（需举证公知常识，需最多3篇专利证据）
      - `evidence`：`ck_type="obvious"` 时填写教材名称+章节；`ck_type="documented"` 时填写最多3个 doc_id
      - `reasoning`：解释为何该特征在本专利的具体技术场景下属于公知常识
-   - 对于 `ck_type="documented"` 的特征，若现有 d_result.json 中缺乏证据，则必须输出 `evidence_search_request` 请求补充检索
+   - 对于 `ck_type="documented"` 的特征，若现有 A 组全文结果和 b_evidence.json 中均缺乏独立证据，则必须输出 `evidence_search_request` 请求补充检索；补检后仍不足的，不得认定该特征已被公知常识弥补
    - **禁止**不经举证直接断言特征属于公知常识
 
 4b. **如果结合后仍有未被公开的特征，且这些特征不属于公知常识**：
@@ -230,7 +232,17 @@ model: sonnet
   ],
   "evidence_search_request": {
     "needed": false,
-    "features": []
+    "search_goal": "common_knowledge_evidence",
+    "features": [
+      {
+        "feature_id": "F3",
+        "feature_text": "使用机器学习方法融合多工具扫描结果",
+        "application_context": "代码静态分析中的多工具扫描结果融合",
+        "search_focus": "证明在代码静态分析场景中，使用分类器、机器学习或集成学习融合多个扫描工具结果属于已有常规做法",
+        "exclude_doc_ids": ["EP1111111A1", "US2222222A"]
+      }
+    ],
+    "reason": "若要以公知常识补足 F3，需要独立证据证明该做法在具体技术场景中已有先例"
   },
   "not_citable_documents": [
     {
@@ -243,10 +255,7 @@ model: sonnet
           "该文献涉及农业灌溉控制系统，本专利为计算机数据处理系统"
         ],
         "missing_features": ["F1", "F2"],
-        "suggestion_to_c": {
-          "ipc_adjustment": "缩小 IPC 至 G06F 17/18",
-          "keyword_adjustment": "增加 'data statistics module' 关键词"
-        }
+        "evaluation_limitation": "不能作为单篇新颖性对比文件；也不能补足 D1 的区别特征"
       }
     }
   ],

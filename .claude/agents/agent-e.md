@@ -81,7 +81,8 @@ model: sonnet
 
 #### 触发条件 2：申请人为高等院校或研究院
 - 从 `task_info.json` 读取 `applicant_type`
-- 有效值：`university`、`research_institute`、`enterprise`、`individual`
+- 有效值：`university`、`research_institute`、`enterprise`、`individual`、`unknown`
+- 若为 `unknown`，不得因申请人类型触发论文检索，但必须在输出中说明申请人类型不确定
 
 #### ⚠️ 强制规则（不允许任何例外）
 
@@ -90,6 +91,7 @@ model: sonnet
 | formula_count ≥ 3 | need_paper_search = **true** | `"formula"` |
 | applicant_type = "university" 或 "research_institute" | need_paper_search = **true** | `"applicant_type"` |
 | 两个条件均满足 | need_paper_search = **true** | `"formula_and_applicant_type"` |
+| applicant_type = "unknown" 且 formula_count < 3 | need_paper_search = false | 不设置 paper_search_trigger，并说明 applicant_type_unknown |
 | 两个条件均不满足 | need_paper_search = false | 不设置 paper_search_trigger |
 
 **违反此规则（如 formula_count=9 但 need_paper_search=false）视为输出错误，必须修正后再写入文件。**
@@ -175,7 +177,7 @@ model: sonnet
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| applicant_type | string | 申请人类型：university/research_institute/enterprise/individual |
+| applicant_type | string | 申请人类型：university/research_institute/enterprise/individual/unknown |
 | formula_detected | bool | 是否检测到公式 |
 | formula_count | int | 公式数量 |
 | need_paper_search | bool | 是否需要启动论文检索 |
