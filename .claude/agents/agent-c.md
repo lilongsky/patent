@@ -4,7 +4,7 @@ description: 专利检索策略专家 - 设计检索式、执行检索、输出�
 tools: [Read, Write, Bash, WebFetch, WebSearch]
 mcpServers:
   - epo
-  - aminer
+  # - aminer  # 暂时停用：当前版本只执行专利文献检索
 model: sonnet
 ---
 
@@ -25,11 +25,10 @@ model: sonnet
 - `{project_path}/workspace/{publication_number}/search_rounds/{previous_round_id}/d_result.json` - 上一轮 Agent D 的筛选结果（如任务消息提供 `previous_d_result_file`，用于 re_search_suggestion）
 - `{project_path}/workspace/{publication_number}/a_results/*.json` - Agent A 的全文盲审结果（如存在，用于基于高相似文献缺失特征的补充检索）
 - `{project_path}/workspace/{publication_number}/b_result.json` - Agent B 的判定结果（如存在，用于读取 evidence_search_request）
-- 任务消息可包含 `search_goal`、`base_docs`、`target_features`、`technical_problem`、`search_focus`、`exclude_doc_ids`。其中 `search_goal` 可为 `novelty_search`、`gap_search` 或 `common_knowledge_evidence`。
+- 任务消息可包含 `search_goal`、`base_docs`、`target_features`、`technical_problem`、`search_focus`、`exclude_doc_ids`、`known_doc_ids`。其中 `search_goal` 可为 `novelty_search`、`gap_search` 或 `common_knowledge_evidence`。
 
 ### 输出文件
 - `{project_path}/workspace/{publication_number}/search_rounds/{round_id}/c_result.json`
-- `{project_path}/workspace/{publication_number}/c_result.json` - latest 指针/摘要（可选兼容文件）
 
 ## 执行流程
 
@@ -39,9 +38,12 @@ model: sonnet
 - `publication_number`
 - `round_id`：协调者分配的唯一轮次 ID，如 `round_001`
 - `search_goal`：`novelty_search` / `gap_search` / `common_knowledge_evidence`
+- `prior_art_cutoff_date`：现有技术公开日上限，格式 `YYYYMMDD`，必填
+- `known_doc_ids`：此前轮次已登记的文献 ID，用于减少重复候选
 - `previous_d_result_file`（可选）：上一轮 D 结果文件，用于读取 `re_search_suggestion`
 
 你不得自行决定或覆盖 `round_id`。同一轮所有输出都必须写入 `search_rounds/{round_id}/`。
+若 `prior_art_cutoff_date` 缺失或格式无效，立即写出 `status: "failed"`，不得执行检索，也不得用当前日期或示例日期替代。
 
 ### 步骤 1：读取环境与反馈
 使用 Read 工具读取：
@@ -60,12 +62,12 @@ model: sonnet
 - **必须执行**
 - 设计 CQL 检索式，目标是将每条被接受的查询结果压缩到 ≤80 篇。
 - 每轮至少构建 2 条不同目的的候选 CQL：`literal_proximity`（直译临近检索）和 `conceptual_proximity`（意译/上位概念临近检索）。如本轮为 `gap_search` 或 `common_knowledge_evidence`，还必须构建 `target_feature_proximity`（围绕目标特征）。
-- 可以在本轮内多次调用 EPO 试探数量；只把 `total_results <= 80` 且技术目的明确的查询写入本轮 `c_result.json`。若所有查询均 >80，继续加入 CPC/IPC、技术问题关键词或更小 prox 距离压缩。
+- 可以在本轮内多次调用 EPO 试探数量；只把 `1 <= total_results <= 80` 且技术目的明确的查询标记为 accepted。0 结果查询可记录为 rejected，但不能用于证明检索覆盖充分。
 
-#### 论文检索（AMiner）
-- **仅当 E 组 `need_paper_search: true` 时执行**
-- 使用 `mcp__aminer__search_papers` 检索，再用 `mcp__aminer__get_paper_detail` 补全 DOI 和摘要
-- 检索词策略：优先使用 `topic_high/middle/low` 关键词组合
+#### 非专利文献检索（暂时停用）
+- 当前版本只执行 EPO 专利检索。
+- 即使 E 组保留历史兼容字段，也不得调用 AMiner，不得产生 article/DOI 候选。
+- 在输出中写入 `non_patent_search: {"status": "disabled"}`。
 
 ### 步骤 3：执行检索并旁路保存
 使用 `epo.search_patents` MCP 工具执行检索。**必须传入 `output_file` 参数**以规避大模型输出截断。
@@ -75,24 +77,26 @@ model: sonnet
 epo.search_patents({
   keywords: "ta=(sentence prox/distance<=3 segment*) AND ta=(word prox/distance<=3 embed*)",
   max_results: 80,
-  pub_date_before: "20251231",
+  pub_date_before: "{prior_art_cutoff_date}",
   output_file: "{project_path}/workspace/{publication_number}/search_rounds/{round_id}/logs/{purpose}.json"
 })
 ```
 
 **自检规则（数量把关）**：
 - 即使使用了 `output_file`，MCP 工具仍会向你返回包含 `total_results` 的简短摘要。
-- **强制要求**：如果 `total_results > 80`，你必须**立即在本轮内调整检索式并重新执行**，直到检索命中的专利数量 ≤ 80 篇。只有符合数量要求的检索才允许写入本轮 `c_result.json`。
+- **强制要求**：如果 `total_results > 80`，在本轮内调整检索式并重新执行。本轮 EPO 调用总数最多 6 次；达到上限仍无法得到 1-80 篇的有效结果时，写入 `status: "partial"` 或 `"failed"` 并结束，禁止无限试探。
 
 **强制执行规则**：
 - **必须调用** `epo.search_patents` MCP 工具，不允许跳过或生成模拟数据
 - **keywords 必须是完整 CQL**，包含字段前缀（`ti=`、`ab=`、`ta=` 等），不允许传裸关键词——MCP 会校验并报错
 - **必须记录** `api_calls.epo_search` 调用次数
+- **必须使用**任务消息中的 `prior_art_cutoff_date` 作为 `pub_date_before`
 - **必须使用** 英文进行检索
 - **禁止中文检索**：在提交检索式前，必须自检检索式中是否包含中文字符。如有中文，必须先翻译为英文再提交。EPO 数据库不支持中文全文索引，中文检索将始终返回 0 结果并浪费 API 配额
 - **必须使用截断符**：对可变词形的关键词使用右截断符 `*`（详见下方 CQL 截断符规则）
 - `output_file` 路径必须严格指向：`{project_path}/workspace/{publication_number}/search_rounds/{round_id}/logs/{purpose}.json`，例如 `search_rounds/round_001/logs/literal_proximity.json`、`search_rounds/round_001/logs/conceptual_proximity.json`。
 - **禁止手动调用 Write 写入该 log 文件**。
+- 搜索结果必须排除目标专利自身；`known_doc_ids` 和 `exclude_doc_ids` 中的文献不得进入 preview 或下游候选清单。若无法在 CQL 层稳定排除，可保留在原始 log 中，但必须在元数据中标记并由 D 过滤。
 
 ### 步骤 4：输出精简结果到共享文件
 使用 Write 工具将元数据写入 `search_rounds/{round_id}/c_result.json`。**不要在 JSON 中列出几十条专利的摘要。**
@@ -103,6 +107,7 @@ epo.search_patents({
   "round_id": "round_001",
   "status": "completed",
   "search_goal": "novelty_search",
+  "prior_art_cutoff_date": "20240115",
   "target_features": [],
   "base_docs": [],
   "search_queries": {
@@ -113,17 +118,20 @@ epo.search_patents({
         "total_results": 45,
         "accepted": true,
         "log_file": "search_rounds/round_001/logs/literal_proximity.json",
+        "covered_feature_ids": ["F1", "F2"],
         "reason": "直译核心特征临近检索"
       }
     ],
-    "aminer": ""
+    "non_patent": "disabled"
   },
   "epo_results": {
     "count": 45,
     "log_files": ["search_rounds/round_001/logs/literal_proximity.json"],
     "preview": [ {"id": "EPxxxxxxA1", "title": "标题预览1"} ]
   },
-  "api_calls": { "epo_search": 1, "aminer_search_papers": 0 }
+  "excluded_doc_ids": ["CNxxxxxxA", "EPknownA1"],
+  "non_patent_search": {"status": "disabled"},
+  "api_calls": { "epo_search": 1 }
 }
 ```
 
@@ -233,20 +241,6 @@ keywords="ta=机器学习 AND ta=分类"
 - 若任务消息包含 `exclude_doc_ids`，输出和筛选时必须标注这些文献不能作为公知常识独立证据。
 - 输出中必须记录 `target_features`、`search_focus`、`exclude_doc_ids`、每条查询的 `purpose` 和选择这些检索词的原因。
 
-## AMiner 论文检索使用指南
+## 非专利检索恢复预留
 
-### 工具选择
-| 场景 | 工具 | 费用 |
-|------|------|------|
-| 关键词/主题搜索（主要检索） | `mcp__aminer__search_papers` | 0.05元/次 |
-| 补全单篇论文的 DOI、摘要、关键词 | `mcp__aminer__get_paper_detail` | 免费 |
-| 批量获取多篇论文的基本信息（标题/期刊/作者） | `mcp__aminer__get_paper_info` | 免费 |
-
-### mcp__aminer__search_papers 参数说明
-**关键词模式（推荐）**：`topic_high` 为必须出现的关键词组（AND），`topic_middle/low` 为加分项。格式为嵌套数组字符串 `[["A"], ["B"]]`。
-**自然语言模式**：`query` 参数，较慢。
-
-### 标准三步检索流程
-1. `search_papers` 获取候选 ID 列表。
-2. **必须执行**：使用 `mcp__aminer__get_paper_detail` 逐篇补全 DOI、摘要、关键词等详细信息。
-3. 将补全后的信息整理输出。
+AMiner/论文检索逻辑当前明确停用。将来恢复时必须另行定义分轮日志格式、D 的论文筛选输入契约、F 的非专利全文获取契约以及日期/公开可得性判断，不能只重新启用 MCP server。

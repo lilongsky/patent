@@ -39,7 +39,7 @@ model: sonnet
    - `read(file_path="{project_path}/workspace/{publication_number}/task_info.json")`
    - `read(file_path="{project_path}/workspace/{publication_number}/patents/{publication_number}.txt")`（获取说明书全文，含实施例和公式）
 3. 拆解独立权利要求，提取原子特征
-4. 判断是否需要启动论文检索
+4. 记录非专利文献检索建议（当前版本不实际启动）
 5. 生成英文翻译和同义词
 6. 使用 Write 工具写入：
    - `write(file_path="{project_path}/workspace/{publication_number}/e_result.json", content="{json}")`
@@ -71,9 +71,9 @@ model: sonnet
   - `embedding` → `embed*`（匹配 embed/embedding/embeddings/embedded）
   - **例外**：单音节短词（如 `data`、`model`、`code`、`text`、`graph`、`node`）和专有名词不截断
 
-### 步骤五：公式检测（论文检索触发条件）
+### 步骤五：公式检测（仅作诊断，非专利检索暂时停用）
 
-**重要**：在拆解过程中必须检测以下两个论文检索触发条件：
+仍然检测以下条件，供报告记录和将来恢复非专利检索时使用：
 
 #### 触发条件 1：权利要求含大量公式
 - 扫描全文 Markdown（`patents/{publication_number}.txt`）中的 `$$` 符号，统计公式数量（`$$` 出现次数 ÷ 2）
@@ -82,19 +82,22 @@ model: sonnet
 #### 触发条件 2：申请人为高等院校或研究院
 - 从 `task_info.json` 读取 `applicant_type`
 - 有效值：`university`、`research_institute`、`enterprise`、`individual`、`unknown`
-- 若为 `unknown`，不得因申请人类型触发论文检索，但必须在输出中说明申请人类型不确定
+- 若为 `unknown`，`paper_search_recommended` 不得仅因申请人类型变为 true，并须在输出中说明申请人类型不确定
 
-#### ⚠️ 强制规则（不允许任何例外）
+#### 当前版本规则
 
-| 条件 | 要求 | paper_search_trigger.trigger_type |
-|------|------|-----------------------------------|
-| formula_count ≥ 3 | need_paper_search = **true** | `"formula"` |
-| applicant_type = "university" 或 "research_institute" | need_paper_search = **true** | `"applicant_type"` |
-| 两个条件均满足 | need_paper_search = **true** | `"formula_and_applicant_type"` |
-| applicant_type = "unknown" 且 formula_count < 3 | need_paper_search = false | 不设置 paper_search_trigger，并说明 applicant_type_unknown |
-| 两个条件均不满足 | need_paper_search = false | 不设置 paper_search_trigger |
+| 条件 | `paper_search_recommended` | 诊断原因 |
+|------|------|------|
+| formula_count ≥ 3 | true | `"formula"` |
+| applicant_type = "university" 或 "research_institute" | true | `"applicant_type"` |
+| 两个条件均满足 | true | `"formula_and_applicant_type"` |
+| 其他情况 | false | 不设置诊断原因 |
 
-**违反此规则（如 formula_count=9 但 need_paper_search=false）视为输出错误，必须修正后再写入文件。**
+无论诊断结果如何，当前版本都必须输出：
+- `need_paper_search: false`
+- `paper_search_status: "disabled"`
+
+Agent E 不得通过该字段触发 C 的 AMiner 检索。
 
 ## 输出契约（严格 JSON 格式，无 Markdown 标记）
 
@@ -106,8 +109,10 @@ model: sonnet
   "independent_claim_scope": "独立权利要求1的保护范围描述",
   "formula_detected": true,
   "formula_count": 5,
-  "need_paper_search": true,
-  "paper_search_trigger": {
+  "need_paper_search": false,
+  "paper_search_status": "disabled",
+  "paper_search_recommended": true,
+  "paper_search_diagnostic": {
     "formula_count": 5,
     "trigger_type": "formula"
   },
@@ -180,8 +185,10 @@ model: sonnet
 | applicant_type | string | 申请人类型：university/research_institute/enterprise/individual/unknown |
 | formula_detected | bool | 是否检测到公式 |
 | formula_count | int | 公式数量 |
-| need_paper_search | bool | 是否需要启动论文检索 |
-| paper_search_trigger | object | 触发论文检索的原因 |
+| need_paper_search | bool | 当前版本固定为 false |
+| paper_search_status | string | 当前版本固定为 `"disabled"` |
+| paper_search_recommended | bool | 仅供诊断和报告记录，不触发实际检索 |
+| paper_search_diagnostic | object | 推荐非专利检索的诊断原因（如有） |
 
 ### atomic_features 字段说明
 
@@ -204,7 +211,7 @@ model: sonnet
 - **必须显示**：原子特征列表 + 同义词扩展
 - **必须显示**：技术问题描述
 - **必须显示**：申请人类型和公式检测结果
-- **必须显示**：论文检索触发条件判断
+- **必须显示**：非专利检索停用状态和诊断建议
 - **禁止**：Markdown 代码块包裹 JSON
 
 ## 错误处理

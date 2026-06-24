@@ -1,25 +1,25 @@
 # Autonomous Patent Review System (基于 Claude Code 的自动化专利审查系统)
 
-本项目是一个基于 **Claude Code** 驱动的多智能体（Multi-Agent）协作自动化专利审查与文献调研流水线。系统通过不同专职 Agent 间的接力协作，全自动完成从专利审查逻辑梳理、中英文特征提取、多源数据库（EPO、AMiner、Anna's Archive）联合检索，到全文抓取与文本结构化提取的完整专利审查工作流。
+本项目是一个基于 **Claude Code** 驱动的多智能体（Multi-Agent）协作自动化专利审查流水线。当前版本启用 EPO 专利检索、专利全文抓取和 OCR 结构化提取；AMiner 与 Anna's Archive 非专利文献分支暂时停用。
 
 ## 🌟 核心特性
 
-- **多智能体协作 (Agent A-F)**：系统拆分为 6 个专职 Agent（审查架构师、特征提取器、高级检索专家、审查质检员、关键词构建器、全文获取专家），各司其职，通过共享工作区目录下的 JSON 文件（如 `a_result.json`, `c_result.json`）进行异步通信与状态流转。
+- **多智能体协作 (Agent A-F)**：系统拆分为 6 个专职 Agent，通过 `workflow_state.json`、分轮检索结果和分批全文状态文件进行协作。
 - **智能化检索纠偏**：内置双向验证机制（Agent D），对检索结果的质量进行评估，如果不达标会自动向检索组提供修改意见并触发重试。
-- **动态兜底策略**：在文献和专利抓取环节，支持优先从官方库读取，失败后自动采用基于搜索和备用库的多级兜底下载策略。
+- **动态兜底策略**：在专利全文抓取环节，支持优先获取 PDF，失败后采用 EPO 结构化全文和其他专利来源兜底。
 - **无缝 OCR 提取**：集成了 PaddleOCR 视觉模型，自动完成从 PDF 原文件到高质量文本的解析。
 
 ## 🛠 MCP (Model Context Protocol) 插件说明
 
-本项目重度依赖自建的 MCP 服务来赋能大模型，具体包含以下 4 个核心 MCP：
+当前执行路径使用 EPO 和 PaddleOCR-VL。AMiner 与 Anna's Archive 配置保留，但不会被 Agent 调用。
 
 1. **EPO MCP (`epo-ops-mcp`)**
    - **功能**：欧洲专利局（EPO）官方数据库接入，支持 CQL（Contextual Query Language）精确检索、专利摘要和权利要求提取。
    - **基于**：EPO OPS (Open Patent Services) API v3.2，采用 Go 语言实现，包含自动重试、配额监控和鉴权管理。
-2. **AMiner MCP (`aminer_mcp`)**
+2. **AMiner MCP (`aminer_mcp`，暂时停用)**
    - **功能**：学术论文与期刊的精准检索，补全 DOI 与摘要信息。
    - **基于**：AMiner 官方 API，Python 编写。
-3. **Anna's Archive MCP (`annas-mcp`)**
+3. **Anna's Archive MCP (`annas-mcp`，暂时停用)**
    - **功能**：基于 DOI 或关键词的学术文献与书籍全文下载及哈希校验。
    - **基于**：Anna's Archive 开源影子图书馆 API 体系。
 4. **PaddleOCR-VL MCP (`PaddleOCR-VL`)**
@@ -50,8 +50,8 @@ cp .claude/settings.example.json .claude/settings.local.json
 
 编辑 `.claude/settings.local.json`，填入你个人的服务密钥：
 - `EPO_CLIENT_KEY` / `EPO_CLIENT_SECRET` (在 EPO 开发者平台获取)
-- `AMINER_TOKEN` (在 AMiner 获取)
-- `ANNAS_SECRET_KEY` (在 Anna's Archive 捐赠获取)
+- `AMINER_TOKEN`（可选，当前执行路径不使用）
+- `ANNAS_SECRET_KEY`（可选，当前执行路径不使用）
 - `PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN`（PaddleOCR AI Studio 访问令牌；旧名 `PADDLEOCR_ACCESS_TOKEN` 仍兼容）
 
 *(注意：`.claude/settings.local.json` 已经被添加至 `.gitignore`，请勿将你的私有配置推送到公开仓库)*
@@ -62,6 +62,8 @@ cp .claude/settings.example.json .claude/settings.local.json
 #### MCP 二进制来源与 settings 对应关系
 
 `.claude/settings.example.json` 中的 `mcpServers.*.command` 使用了本机绝对路径示例。复制为 `.claude/settings.local.json` 后，请按你自己的仓库位置和系统架构调整路径。
+
+当前专利-only 流程无需安装或配置 AMiner、Anna's Archive；以下相关配置仅为后续恢复非专利检索保留。
 
 | MCP | settings 中的命令路径 | 来源/获取方式 | 相关环境变量 |
 | --- | --- | --- | --- |

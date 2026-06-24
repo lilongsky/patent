@@ -25,7 +25,6 @@ model: sonnet
 
 ### 输出文件
 - `{project_path}/workspace/{publication_number}/search_rounds/{round_id}/d_result.json`
-- `{project_path}/workspace/{publication_number}/d_result.json` - latest 指针/摘要（可选兼容文件）
 
 ## 执行流程
 
@@ -35,6 +34,7 @@ model: sonnet
 - `publication_number`
 - `round_id`
 - `c_result_file`：通常为 `search_rounds/{round_id}/c_result.json`
+- `known_doc_ids`：此前已登记的候选文献，用于跨轮去重
 
 你只能筛选该 `round_id` 对应的检索结果，不得读取或覆盖其他轮次结果。
 
@@ -46,13 +46,18 @@ model: sonnet
 
 ### 步骤 2：质量裁决 (KPI 把关)
 你必须判断本轮检索是否为“有效轮次”：
-- **`is_valid_round: true`**：只要检索结果中至少有部分文档落在技术领域内（即便是低相关），即视为有效。
-- **`is_valid_round: false`**：若检索命中全部偏离方向（例如搜文档分类却搜出了农业灌溉），或者检索式过于宽泛导致结果集毫无价值。不合格轮次不计入协调者的“至少 5 轮合格检索”统计。
+- **`is_valid_round: true`**：本轮至少有一条 accepted 查询，结果数量为 1-80，检索式技术目的明确，且至少产生一篇技术领域相关的非排除结果。
+- **`is_valid_round: false`**：全部查询为 0 结果/超宽失败、命中全部偏离方向、只有目标专利/已排除文献/跨轮重复文献，或检索式无法对应任何目标特征。
+
+有效轮次只表示该轮检索有信息价值，不等于发现了可破坏新颖性的文献。
 
 ### 步骤 3：输出筛选结果 (Token Diet 模式)
 为了防止输出被截断，你必须遵循：
 1. **`high_relevance` (≥0.8) 和 `low_relevance` (0.4-0.8)**：**必须提供完整字段**（doc_id, doc_type, title, relevance_score, matched_features, unmatched_features, technical_field_match, reason）。这些信息对下游 A/F 组至关重要。
 2. **`not_relevant` (<0.4)**：**必须极简输出**。仅保留 `doc_id` 字段，丢弃所有理由和标题。
+3. 当前版本只接受 `doc_type: "patent"`。article/DOI 结果放入 `excluded_results`，原因写 `non_patent_search_disabled`，不得进入全文队列。
+4. 目标专利、`known_doc_ids`、C 输出的 `excluded_doc_ids` 以及公开日晚于 `prior_art_cutoff_date` 的文献不得进入 `need_fulltext` / `optional_fulltext`。
+5. 无法确认公开日的文献放入 `excluded_results`，原因写 `publication_date_unverified`；协调者核实日期后才能提升为全文任务。
 
 ### 步骤 4：技术决策 (重搜判断)
 - **`re_search_needed: true`**：若当前结果未满足本轮 `search_goal`，且仍有调参空间。
@@ -61,7 +66,8 @@ model: sonnet
 - `common_knowledge_evidence`：若尚未发现排除 D1/D2 后、摘要中疑似可证明目标特征在具体场景中已有先例的独立证据，且仍有调参空间。
 - **职责边界**：协调者将严格根据你的 `is_valid_round` 计数，并根据 `re_search_needed` 信号决定是否再次唤醒 Agent C。
 - **重搜建议**：如果需要重搜，必须提供具体理由和关键词调整建议（例如：“当前结果过于宽泛，建议增加技术特征 F2 以聚焦相关领域”）。
-- **最少次数** novelty_search 至少 5 轮合格检索。你只负责输出 `is_valid_round` 和 `re_search_needed`，是否已满足最少轮次由协调者根据 `workflow_state.json` 判断。
+- 输出 `coverage_observations`，明确本轮覆盖了哪些必要特征、仍有哪些关键特征没有被任何 accepted 查询覆盖。
+- 不要求固定最少轮次；是否达到覆盖和收敛条件由协调者根据 `workflow_state.json` 判断。
 
 ### 步骤 5：向协调者极简汇报（防挤爆上下文）
 **完成所有写入后，你只需向协调者输出一段极其简短的文本汇报：**
@@ -117,6 +123,12 @@ model: sonnet
   "target_features": [],
   "is_valid_round": true,
   "re_search_needed": true,
+  "coverage_observations": {
+    "covered_feature_ids": ["F1", "F2"],
+    "unsearched_essential_feature_ids": ["F3"],
+    "literal_track_executed": true,
+    "conceptual_track_executed": true
+  },
   "re_search_suggestion": {
     "reason": "...",
     "keyword_adjustment": "...",
@@ -140,7 +152,13 @@ model: sonnet
       "reason": "明确提及了F1和F2特征..."
     }
   ],
+  "low_relevance": [],
   "not_relevant": [ { "doc_id": "USxxxxxA" } ],
+  "duplicate_doc_ids": ["EPknownA1"],
+  "excluded_results": [
+    {"doc_id": "10.xxxx/yyy", "reason": "non_patent_search_disabled"}
+  ],
+  "new_candidate_doc_ids": ["EPxxxxxxA1"],
   "summary": "...",
   "need_fulltext": [
     {
@@ -157,5 +175,6 @@ model: sonnet
 
 ## 输出要求
 - 使用结构化对象数组输出 `need_fulltext` 和 `optional_fulltext`。每个对象必须包含 `doc_id`、`doc_type`、`source_round_id`、`search_goal`、`d_result_file`。
+- `need_fulltext` 和 `optional_fulltext` 中只能包含本轮新增的专利文献，不能包含重复或排除文献。
 - 必须在 high/low 相关分析中显示三要素判断结果。
 - **禁止 Markdown 代码块包裹 JSON**（直接输出原始 JSON 文本）。
