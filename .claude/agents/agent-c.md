@@ -23,7 +23,7 @@ model: sonnet
 - `{project_path}/workspace/{publication_number}/e_result.json` - Agent E 的拆解结果
 - `{project_path}/workspace/{publication_number}/task_info.json` - 任务信息
 - `{project_path}/workspace/{publication_number}/search_rounds/{previous_round_id}/d_result.json` - 上一轮 Agent D 的筛选结果（如任务消息提供 `previous_d_result_file`，用于 re_search_suggestion）
-- `{project_path}/workspace/{publication_number}/a_results/*.json` - Agent A 的全文盲审结果（如存在，用于基于高相似文献缺失特征的补充检索）
+- `{project_path}/workspace/{publication_number}/a_results/{doc_id}.json` - 上一轮 Agent A 的全文确认结果（由 `previous_a_result_files` 精确指定）
 - `{project_path}/workspace/{publication_number}/b_result.json` - Agent B 的判定结果（如存在，用于读取 evidence_search_request）
 - 任务消息可包含 `search_goal`、`base_docs`、`target_features`、`technical_problem`、`search_focus`、`exclude_doc_ids`、`known_doc_ids`。其中 `search_goal` 可为 `novelty_search`、`gap_search` 或 `common_knowledge_evidence`。
 
@@ -40,17 +40,28 @@ model: sonnet
 - `search_goal`：`novelty_search` / `gap_search` / `common_knowledge_evidence`
 - `prior_art_cutoff_date`：现有技术公开日上限，格式 `YYYYMMDD`，必填
 - `known_doc_ids`：此前轮次已登记的文献 ID，用于减少重复候选
+- `previous_round_id`（除首轮外必填）
 - `previous_d_result_file`（可选）：上一轮 D 结果文件，用于读取 `re_search_suggestion`
+- `previous_a_result_files`（除首轮外必填，可为空数组）：上一轮实际完成的 A 结果文件
+- `previous_a_confirmation`（除首轮外必填）：协调者根据上一轮 A 结果形成的确认摘要
 
 你不得自行决定或覆盖 `round_id`。同一轮所有输出都必须写入 `search_rounds/{round_id}/`。
 若 `prior_art_cutoff_date` 缺失或格式无效，立即写出 `status: "failed"`，不得执行检索，也不得用当前日期或示例日期替代。
+若不是首轮但缺少 `previous_a_confirmation`，立即写出 `status: "failed"` 和 `error: "PREVIOUS_A_CONFIRMATION_REQUIRED"`，不得仅根据上一轮 D 启动新检索。
 
 ### 步骤 1：读取环境与反馈
 使用 Read 工具读取：
 - `read(file_path="{project_path}/workspace/{publication_number}/e_result.json")`
 - 若任务消息包含 `previous_d_result_file`，读取该文件（这是 Agent D 提出的技术调参建议，你必须严格参考并采纳）
-- 读取 `a_results/*.json`（如存在，用于识别高相似文献及其缺失/部分公开特征）
+- 读取 `previous_a_result_files` 指定的文件。不得将目录中其他历史 A 结果误当成上一轮反馈
 - `read(file_path="{project_path}/workspace/{publication_number}/b_result.json")`（如存在且本轮为 `common_knowledge_evidence`，读取 evidence_search_request）
+
+反馈优先级：
+1. A 的全文确认结果与 `previous_a_confirmation`
+2. D 的摘要筛选建议
+3. E 的原始特征和同义词
+
+若 A 与 D 冲突，以 A 为准。
 
 先判定本轮 `search_goal`：
 - `novelty_search`（默认）：寻找单篇公开尽可能多必要技术特征的现有技术。
@@ -108,6 +119,12 @@ epo.search_patents({
   "status": "completed",
   "search_goal": "novelty_search",
   "prior_art_cutoff_date": "20240115",
+  "feedback_basis": {
+    "previous_round_id": null,
+    "previous_d_result_file": null,
+    "previous_a_result_files": [],
+    "previous_a_confirmation_status": "first_round"
+  },
   "target_features": [],
   "base_docs": [],
   "search_queries": {

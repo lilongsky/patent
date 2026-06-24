@@ -34,7 +34,7 @@ model: sonnet
 
 ### 模式 B：对比文件模式（D 组筛选后）
 - 必须使用任务消息中的 `doc_tasks`（由协调者从某个 `search_rounds/{round_id}/d_result.json` 生成）
-- 禁止回退读取全局 `d_result.json`，避免多轮并行时错配任务来源
+- 禁止回退读取全局 `d_result.json`，避免跨轮错配任务来源
 
 ## 输入
 
