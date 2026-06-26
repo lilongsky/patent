@@ -30,10 +30,15 @@ memory: project
   │   └── round_001/
   │       ├── c_result.json
   │       └── d_result.json
-  ├── fulltext_batches/   # F 每批全文获取状态，禁止覆盖历史批次
-  │   └── batch_001_f_result.json
+  ├── fulltext_batches/   # F 全文任务结果；同一逻辑批次下每篇文献一个结果文件
+  │   └── batch_001/
+  │       └── {doc_id}_f_result.json
   ├── a_results/          # Agent A 结果目录
   │   └── {doc_id}.json
+  ├── external_texts/     # Agent F 正规化后的外部非专利/网络全文
+  │   └── {external_doc_id}.md
+  ├── external_fulltext_results/
+  │   └── {external_doc_id}_f_result.json
   ├── b_result.json       # Agent B 判定结果
   ├── b_evidence.json     # 公知常识证据检索结果（供 B 补充举证）
   ├── b_iterations/       # B 每次重跑前归档的历史结果
@@ -55,9 +60,17 @@ memory: project
 
 读取工作目录 `{project_path}/workspace/{task_id}/` 下的文件。若 `workflow_state.json` 存在，优先以它为准；若不存在，按旧结果文件进行一次性迁移/推断后创建 `workflow_state.json`。
 
+若现有 state 的 `schema_version < 3`，协调者应一次性迁移为精简 schema 3：
+- 从旧 state 和不可变结果文件重建 round/doc 状态，不复制业务详情；
+- 旧版 `fulltext_batches/batch_*_f_result.json` 聚合文件继续作为事实来源，可让多个 document 的 `f_result_file` 暂时共同指向该旧文件；
+- 不移动、不拆分、不覆盖历史结果文件；只有新启动的 F 使用单文献目录结构；
+- 迁移完成后递增 revision，并保留 `migration_from_schema`。
+
 ### workflow_state.json 控制面契约
 
-`workflow_state.json` 只保存控制面信息：阶段、轮次、文件指针、doc 状态、计数器、重试次数、终止原因。禁止保存全文、完整检索日志、长摘要、A/B 大段 reasoning。
+`workflow_state.json` 是协调者的**小型任务账本**，只用于断点恢复、防止重复启动、并发任务汇合、重试控制和 B 前屏障。它只保存阶段、轮次、文件指针、每篇文献的 F/A 状态、正在运行的任务、计数器、外部输入指纹和终止原因。
+
+禁止在 state 中复制 C/D/A/B/F 已写入结果文件的业务内容，包括全文、摘要、完整检索式列表、`coverage_observations`、特征矩阵、长 reasoning、最终报告摘要。需要业务细节时，协调者或其他 Agent 应直接读取 state 指向的具体结果文件。
 
 **唯一写入者**：只有协调者可以修改 `workflow_state.json`。Sub-agent 只写自己的结果文件，禁止直接修改全局状态。
 
@@ -68,90 +81,76 @@ memory: project
 4. 每次更新递增 `revision`，先写临时文件再原子替换，避免并行分支覆盖彼此状态；
 5. 恢复时，`workflow_state.json` 与结果文件不一致，以已经存在且校验通过的不可变结果文件为事实来源，并修复 state。
 
-推荐结构：
+推荐精简结构：
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "revision": 12,
-  "task_id": "CNxxxx",
-  "lifecycle_stage": "search_and_analysis",
+  "task_id": "{publication_number}",
+  "phase": "search_and_analysis",
   "next_round_seq": 5,
   "next_batch_seq": 3,
   "prior_art_cutoff_date": "20240115",
-  "non_patent_search": "disabled",
+  "external_inputs": {
+    "prior_art_literature": {
+      "status": "present",
+      "file": "prior_art_literature.json",
+      "sha256": "..."
+    }
+  },
   "target_patent": {
-    "doc_id": "CNxxxx",
-    "fulltext_status": "success",
-    "attempt_count": 1,
-    "result_file": "f_result.json",
-    "text_file": "patents/CNxxxx.txt"
+    "status": "success",
+    "result_file": "f_result.json"
   },
   "search_loops": {
     "novelty_search": {
       "status": "running",
-      "valid_rounds": 3,
-      "total_rounds": 4,
-      "max_rounds": 10,
-      "coverage_complete": false,
+      "round_ids": ["round_001", "round_002"],
+      "valid_rounds": 2,
       "no_progress_rounds": 0,
-      "round_ids": ["round_001", "round_002", "round_003", "round_004"],
-      "termination_ready": false,
       "termination_reason": null
     },
     "gap_search": {
       "status": "not_started",
       "rounds_used": 0,
-      "max_rounds": 2,
       "round_ids": []
     },
     "common_knowledge_evidence": {
       "status": "not_started",
       "rounds_used": 0,
-      "max_rounds": 2,
       "round_ids": []
     }
   },
   "rounds": {
-    "round_004": {
+    "round_002": {
       "search_goal": "novelty_search",
-      "status": "a_confirmed",
-      "c_attempt_count": 1,
-      "d_attempt_count": 1,
-      "c_result_file": "search_rounds/round_004/c_result.json",
-      "d_result_file": "search_rounds/round_004/d_result.json",
-      "is_valid_round": true,
-      "re_search_needed": true,
-      "need_fulltext_doc_ids": ["EP1", "EP2"],
-      "a_result_files": ["a_results/EP1.json", "a_results/EP2.json"],
-      "a_confirmation": {
-        "status": "confirmed_partial",
-        "confirmed_full_coverage_doc_ids": [],
-        "remaining_gap_feature_ids": ["F3"],
-        "next_round_recommended": true
-      }
-    }
-  },
-  "fulltext_batches": {
-    "batch_002": {
-      "status": "completed",
-      "attempt_count": 1,
-      "doc_ids": ["EP1", "EP2"],
-      "result_file": "fulltext_batches/batch_002_f_result.json"
+      "status": "f_running",
+      "c_result_file": "search_rounds/round_002/c_result.json",
+      "d_result_file": "search_rounds/round_002/d_result.json",
+      "need_fulltext_doc_ids": ["{doc_id_1}", "{doc_id_2}"],
+      "a_confirmation_status": null
     }
   },
   "documents": {
-    "EP1": {
-      "doc_type": "patent",
-      "source_round_ids": ["round_004"],
-      "search_goals": ["novelty_search"],
+    "{doc_id_1}": {
+      "source_round_ids": ["round_002"],
       "selection": "need_fulltext",
-      "fulltext_status": "success",
-      "fulltext_attempt_count": 1,
-      "a_status": "completed",
-      "a_attempt_count": 1,
-      "a_result_file": "a_results/EP1.json"
+      "f_status": "running",
+      "f_attempts": 1,
+      "f_result_file": "fulltext_batches/batch_002/{doc_id_1}_f_result.json",
+      "a_status": "not_started",
+      "a_attempts": 0,
+      "a_result_file": null,
+      "reason": null
     }
   },
+  "running_tasks": [
+    {
+      "agent": "agent-f",
+      "task_key": "{doc_id_1}",
+      "result_file": "fulltext_batches/batch_002/{doc_id_1}_f_result.json"
+    }
+  ],
   "barriers": {
     "can_start_b": false,
     "reason": "pending_search_or_document_tasks"
@@ -159,14 +158,13 @@ memory: project
 }
 ```
 
-`lifecycle_stage` 只用于人类概览，不能作为调度依据。真实可执行状态必须由 `search_loops`、`rounds`、`documents` 和 `barriers` 联合判断。
+`phase` 只用于人类概览，不能作为调度依据。真实可执行状态必须由 `search_loops`、`rounds`、`documents`、`running_tasks` 和 `barriers` 联合判断。
 
 ### 状态枚举与重试上限
 
 - search loop `status`：`not_started` / `running` / `completed` / `not_needed` / `blocked`
 - round `status`：`registered` → `c_running` → `c_completed` → `d_running` → `d_completed` → `f_running` → `f_completed` → `a_running` → `a_confirmed` → `completed`；异常为 `failed` / `abandoned`
-- fulltext batch `status`：`registered` → `running` → `completed`；异常为 `failed` / `abandoned`
-- document `fulltext_status`：`not_started` / `running` / `success` / `failed` / `abandoned`
+- document `f_status`：`not_started` / `running` / `success` / `failed` / `abandoned`
 - document `a_status`：`not_started` / `running` / `completed` / `failed` / `abandoned`
 - C、D：同一轮每个 agent 最多 2 次尝试；仍失败则该轮 `abandoned`，协调者决定是否创建新轮
 - F：每个 doc_id 最多 2 次尝试；仍失败则 `abandoned`
@@ -175,7 +173,7 @@ memory: project
 
 `abandoned` 必须包含 `reason`，它是硬终止状态，不允许恢复逻辑无限重试。
 
-已达到 `completed` 的 round、batch 和 agent 结果文件视为不可变；如需重做，必须创建新的 round/batch ID，不能覆盖已完成文件。
+已达到 `completed` 的 round 和 agent 结果文件视为不可变；如需重做，必须创建新的 round/batch ID 或新的尝试结果路径，不能覆盖已完成文件。
 
 ### CDFA 轮次屏障
 
@@ -186,7 +184,7 @@ memory: project
 3. D 的 `need_fulltext` 非空时，必须等待本轮全部 F 完成或 abandoned，再启动本轮 A；
 4. 必须等待本轮全部 A 完成或 abandoned，协调者读取本轮 A 结果形成 `a_confirmation`；
 5. 只有当前轮状态达到 `a_confirmed` 或 `completed`，才能创建下一轮并启动 C；
-6. 同一轮多个文献的 F 可以批量处理、多个 A 可以并发，但下一轮 C 不得与上一轮 F/A 并行。
+6. 同一轮多个文献必须各自启动一个 F 并发处理；多个 A 也可并发，但下一轮 C 不得与上一轮 F/A 并行。
 
 ### 文献去重与任务合并
 
@@ -206,9 +204,9 @@ memory: project
 | task_info.json 存在，e_result.json 不存在 | E组未开始 | 启动 E组 |
 | e_result.json 存在，c_result.json 不存在 | C组未开始 | 启动 C组 |
 | c_result.json 存在，d_result.json 不存在 | D组未开始 | 启动 D组 |
-| d_result.json 存在，f_result.json 不存在（或 a_results/ 为空） | 本轮 F/A 未完成 | 完成本轮 F → A，形成 A 确认后再决定下一轮 C |
-| f_result.json 存在，a_results/ 文件数 < need_fulltext 数量，b_result.json 不存在 | A组部分完成 | 仅对缺失的 doc_id 重新启动 agent-a |
-| f_result.json 中部分文档 status=failed | F组部分失败 | 对失败 doc_id 重试 agent-f（单 doc_id 模式），成功后追加 agent-a |
+| d_result.json 存在，本轮部分 `{doc_id}_f_result.json` 缺失 | 本轮 F 未完成 | 只为缺失 doc_id 并发启动单文献 agent-f |
+| 本轮 F 结果齐全，a_results/ 文件数 < 成功全文数量，b_result.json 不存在 | A组部分完成 | 仅对缺失的 doc_id 重新启动 agent-a |
+| 某 `{doc_id}_f_result.json` 中 status=failed | 单篇 F 失败 | 只重试该 doc_id，不重跑同批其他文献 |
 | a_results/ 存在高相似文献且仍有未公开/部分公开特征，gap_search 轮次 < 2，b_result.json 不存在 | A组发现缺口，需CDFA补充检索 | 启动 agent-c（search_goal=gap_search）→ agent-d → agent-f → agent-a |
 | a_results/ 全部完成，b_result.json 不存在 | B组未开始 | 先创建/校验 workflow_state.json 的 B 前 barrier；barrier 通过后启动 agent-b |
 | b_result.json 存在，evidence_search_request.needed=true，b_evidence.json 不存在 | B组完成但需公知常识证据检索 | 启动 agent-c（search_goal=common_knowledge_evidence）→ agent-d → 写入 b_evidence.json → 重启 agent-b |
@@ -229,11 +227,11 @@ memory: project
 **1. 初始化**：
 - 创建工作目录 `{project_path}/workspace/{task_id}/`
 - 创建 `patents/`、`search_rounds/`、`fulltext_batches/`、`a_results/`、`b_iterations/` 子目录
-- 创建 `workflow_state.json`，初始化 lifecycle_stage、search_loops、rounds、documents、barriers
-- 启动目标专利 F 前将 `target_patent.fulltext_status` 写为 `running`；校验 `f_result.json` 和正文文件后写为 `success`
+- 创建精简的 `workflow_state.json`，初始化 phase、search_loops、rounds、documents、running_tasks、barriers、external_inputs
+- 启动目标专利 F 前将 `target_patent.status` 写为 `running`；校验 `f_result.json` 和正文文件后写为 `success`
 - 使用 `Agent` 工具启动 `agent-f`（目标专利模式），传入：
   - `publication_number: task_id`
-  - `doc_ids: [task_id]`
+  - `doc_id: task_id`
 - 等待 `f_result.json` 生成，确认 `patents/{task_id}.txt` 存在
 - 读取 `patents/{task_id}.txt`（**Markdown 格式**，公式为 `$$...$$` LaTeX，表格为 HTML），提取 claims、abstract、ipc_classifications
 - 日期仅使用 F 返回或 EPO/Google Patents 著录数据中可核验的日期，不得从说明书叙述或文件名猜测
@@ -249,7 +247,7 @@ memory: project
   - `prior_art_cutoff_date`: 优先采用经确认的最早优先权日，无优先权时采用申请日，格式 `YYYYMMDD`
 - 多优先权、部分优先权或优先权资格不明确时，写入 `date_boundary_status: "complex"` 并在最终报告中披露；当前 A/B 未做逐项优先权判断，不得把单一 cutoff 描述为最终法律结论
 - **日期硬门槛**：`prior_art_cutoff_date` 缺失或无法确认时，不得启动 Agent C。协调者必须先补取日期或请求用户确认，禁止用当前日期、固定示例日期或目标专利公开日代替。
-- 当前版本仅启用专利文献检索；`workflow_state.non_patent_search = "disabled"`。
+- 当前流水线自身只执行专利文献检索，但允许项目外部工具写入 `prior_art_literature.json`。协调者不得删除或忽略该文件。
 
 **2. Agent E**（同步）：
 - 使用 `Agent` 工具启动 `agent-e`
@@ -271,20 +269,27 @@ memory: project
 - 使用 `Agent` 工具启动 `agent-d`
 - 明确传入 `publication_number`、`round_id`、`c_result_file`、`known_doc_ids`
 - 轮询检查 `search_rounds/{round_id}/d_result.json`
-- 协调者读取 D 输出，更新该轮 `is_valid_round`、`re_search_needed`、`coverage_observations`、`need_fulltext_doc_ids`
+- 协调者读取 D 输出，只在 state 更新该轮状态和 `need_fulltext_doc_ids`；`is_valid_round`、`re_search_needed`、`coverage_observations` 等业务细节保留在 `d_result.json`，需要时直接读取
 - 对 D 输出先执行跨轮去重，再把新的待全文文献登记到 `workflow_state.json.documents`
 
 **5-7. 完成本轮 F/A 并形成 A 确认**
 
 当某个 `round_id` 的 D 输出中 `need_fulltext` 列表非空时，先完成本轮文献确认，不得提前启动下一轮 C。
 
-① 单次 F agent 调用，处理本轮全部 need_fulltext 文献：
+① 为每篇新的 `need_fulltext` 文献分别启动一个 Agent F，并发执行：
 ```
-Agent(agent-f, {publication_number, batch_id, doc_tasks})
+Agent(agent-f, {publication_number, batch_id, doc_task: {doc_id: "{doc_id_1}", ...}})
+Agent(agent-f, {publication_number, batch_id, doc_task: {doc_id: "{doc_id_2}", ...}})
+...（每篇文献一个 F，同时并发）
 ```
-其中 `doc_tasks` 由协调者从 D 输出生成，每个元素必须包含 `doc_id`、`doc_type: "patent"`、`source_round_id`、`search_goal`、`d_result_file`，并可携带 `title`、`target_features`。当前版本禁止发送 article/DOI 任务。
+其中每个 `doc_task` 由协调者从 D 输出生成，必须包含 `doc_id`、`doc_type: "patent"`、`source_round_id`、`search_goal`、`d_result_file`，并可携带 `title`、`target_features`。当前版本禁止发送 article/DOI 任务。
 
-② 等待 F 返回后，对本轮所有 `status=success` 的 doc_id 批量并发发出 A agent：
+- 同轮任务共享 `batch_id`，但各自写入 `fulltext_batches/{batch_id}/{doc_id}_f_result.json`。
+- 协调者在启动前逐篇登记 `documents[doc_id].f_status = "running"` 和 `running_tasks`。
+- 某篇 F 失败只重试该篇，其他成功结果立即保留，不得打包重跑。
+- 必须等待本轮所有单篇 F 到达 `success` / `abandoned`，再进入本轮 A 汇合阶段。
+
+② F 汇合后，对本轮所有 `status=success` 的 doc_id 并发发出 A agent：
 ```
 Agent(agent-a, {publication_number, doc_id: "{doc_id_1}", source_round_id: "{round_id}", d_result_file: "search_rounds/{round_id}/d_result.json"})
 Agent(agent-a, {publication_number, doc_id: "{doc_id_2}", source_round_id: "{round_id}", d_result_file: "search_rounds/{round_id}/d_result.json"})
@@ -347,6 +352,7 @@ Agent(agent-c, {
 4. 所有全文获取成功的文献均已 A 完成；
 5. F 失败或 A 失败的文献已被协调者标记为 `failed` 或 `abandoned`，并记录原因。
 6. 不存在 `running` 状态的 C、D、F、A 任务。
+7. 若 `prior_art_literature.json` 存在，已计算并登记其 SHA-256，且将文件指针传给 B。
 
 **A 驱动的 gap_search 子轮次（最多 2 轮）**：
 - gap_search 不是 novelty_search 结束后的独立流程，而是 A 确认 `confirmed_partial` 后产生的下一轮 CDFA。
@@ -365,9 +371,23 @@ Agent(agent-c, {
 
 **8. Agent B**（同步）：
 - 读取所有 `a_results/{doc_id}.json` 文件
-- 汇总分析结果
+- B 前检查 `{project_path}/workspace/{publication_number}/prior_art_literature.json`
+- 若存在，计算 SHA-256 并登记到 `workflow_state.json.external_inputs.prior_art_literature`
+- 对外部文件中 `fulltext_status = saved/partial` 或存在 `fulltext_path` 的重要文献，由协调者逐篇并发启动 Agent F（`external_doc_task` 模式），生成 `external_texts/{external_doc_id}.md`
+- 等待所有已登记外部 F 任务到达 success / partial / failed 后，再启动 B；B 不得调用 OCR 或自行转换全文
+- 外部文件的日期边界可能使用申请日或年份过滤；B 必须以 `task_info.json.prior_art_cutoff_date` 重新核验，不能直接采纳外部结论
+- 外部文献统一使用 `NPL:{external_doc_id}` 命名空间，避免与专利 doc_id 或报告中的 D1/D2 角色混淆
+- 启动 B 时只传递 `prior_art_literature.json` 和已生成的 `external_texts/*.md` 指针，不传原始 PDF 作为 B 的处理任务
+- 汇总专利 A 结果与经 B 独立复核的外部现有技术
 - 使用 `Agent` 工具启动 `agent-b`
 - 轮询检查 b_result.json
+
+**外部输入变更触发器**：
+- `prior_art_literature.json` 可能由项目外部工具在任意时间写入。
+- 每次恢复流程、启动 B 前和生成报告前，都必须重新计算该文件 SHA-256。
+- 若文件新出现或 SHA-256 与 state 中记录不同，且 `b_result.json` 已存在：先将现有 B 结果归档到 `b_iterations/iteration_{N}_b_result.json`，将 B/报告状态标记为 stale，再重新启动 B。
+- 外部文件发生变化时，相应 `external_texts` 和 `external_fulltext_results` 也标记为 stale；仅重跑受影响文献的 Agent F。
+- 外部文件不存在不是错误；state 记录 `status: "absent"` 即可。
 
 **8.5 公知常识证据检索**（条件触发，最多 2 轮）：
 - 读取 b_result.json，检查 `evidence_search_request.needed`
@@ -389,7 +409,7 @@ Agent(agent-c, {
 
 报告必须同时生成两个文件：
 - `report.json`：机器可读的结构化结果，保留 E/C/D/A/B/F 各组关键字段、检索循环、证据链和最终判定。
-- `report.md`：人工可读的中国大陆专利审查报告。该文件不是 JSON 的简单展开，必须基于 `report.json`、`task_info.json`、`e_result.json`、`workflow_state.json`、`search_rounds/*/c_result.json`、`search_rounds/*/d_result.json`、`fulltext_batches/*_f_result.json`、`a_results/*.json`、`b_result.json` 等内容进行归纳，形成可直接阅读、归档和复核的 Markdown 报告。
+- `report.md`：人工可读的中国大陆专利审查报告。该文件不是 JSON 的简单展开，必须基于 `report.json`、`task_info.json`、`e_result.json`、`workflow_state.json`、`search_rounds/*/c_result.json`、`search_rounds/*/d_result.json`、`fulltext_batches/*/*_f_result.json`、`a_results/*.json`、`prior_art_literature.json`（如存在）、`b_result.json` 等内容进行归纳，形成可直接阅读、归档和复核的 Markdown 报告。
 
 ## Agent 职责定义
 
@@ -399,7 +419,7 @@ Agent(agent-c, {
 | agent-e | 技术拆解员 | 拆解专利权利要求，提取原子特征 + 同义词扩展 + 技术问题 |
 | agent-c | 检索策略专家 | 设计 CQL + 执行检索；初检基于 E 组特征，补检基于 A 组高相似文献缺失特征，公知举证基于 B 组 evidence_search_request |
 | agent-d | 摘要筛选专家 | 初筛摘要，判断是否疑似公开目标特征，决定 need/optional/not_relevant |
-| agent-f | 全文获取专家 | 根据 need_fulltext 列表获取对比文件全文 |
+| agent-f | 全文获取专家 | 每次获取一篇目标专利或对比文件全文；多篇由协调者并发启动 |
 | agent-a | 盲审校对员 | 基于全文 + E组特征 + 本申请权利要求做特征比对 |
 | agent-b | 终审法官 | 判断新颖性/创造性 + 说明文献不可用原因 |
 
@@ -413,7 +433,7 @@ Agent(agent-c, {
            ↓
          D 摘要筛选
            ↓
-         F 获取本轮候选全文（同轮多文献可并发）
+         F 获取本轮候选全文（每篇一个 F，同轮并发）
            ↓
          A 确认本轮候选（同轮多文献可并发）
            ↓
@@ -421,7 +441,7 @@ Agent(agent-c, {
            ↓
          满足终止条件？是 → 结束；否 → 启动下一轮 C
 其中：A 确认存在明确缺口时，下一轮 C 切换为 gap_search（仍是完整 CDFA，最多2轮）
-步骤 8：B 组终审（同步，B 前 barrier 通过后）
+步骤 8：外部输入检查 → B 组终审（同步，B 前 barrier 通过后）
 步骤 9：生成报告（report.json + report.md）
 ```
 
@@ -462,6 +482,7 @@ mcp__epo__get_usage_stats({ time_range: "dd/mm/yyyy~dd/mm/yyyy" })  // 本周区
   - C 组的检索式（含每轮调整原因）
   - D 组的筛选结果
   - A 组的特征比对结果
+  - 外部 `prior_art_literature.json` 的检测状态，以及 B 对外部文献的采用/排除结果（如存在）
   - B 组的判定理由（含文献不可用详细说明）
   - C-D 循环次数统计
   - 最终结论
@@ -485,11 +506,11 @@ mcp__epo__get_usage_stats({ time_range: "dd/mm/yyyy~dd/mm/yyyy" })  // 本周区
    - 最后列出不可引用或相关度不足文献的原因、检索穷尽性和数据来源。
 
 3. **必须结合流水线已有 JSON 内容**：
-   - E组：技术问题、必要技术特征、从属特征、IPC，以及“非专利文献检索暂未启用”的状态。
+   - E组：技术问题、必要技术特征、从属特征、IPC，以及流水线内置非专利检索未启用的状态。
    - C组：每轮检索式、检索工具、调整原因。
    - D组：筛选结果、需要全文的文献、最高相关文献、是否需要继续检索。
    - A组：各对比文件的匹配率/置信度、匹配和缺失特征、关键区别。
-   - B组：最终新颖性/创造性判定、D1/D2、公知常识证据、文献不可用原因。
+   - B组：最终新颖性/创造性判定、D1/D2、公知常识证据、文献不可用原因，以及外部非专利/网络结果的日期和证据层级复核。
 
 4. **写作要求**：
    - 使用清晰的中文 Markdown 标题和表格。

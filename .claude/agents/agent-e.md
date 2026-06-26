@@ -104,7 +104,7 @@ Agent E 不得通过该字段触发 C 的 AMiner 检索。
 ```json
 {
   "task_id": "xxx",
-  "publication_number": "CNxxxxxx",
+  "publication_number": "{publication_number}",
   "applicant_type": "university",
   "independent_claim_scope": "独立权利要求1的保护范围描述",
   "formula_detected": true,

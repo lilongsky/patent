@@ -1,12 +1,15 @@
 # Autonomous Patent Review System (基于 Claude Code 的自动化专利审查系统)
 
-本项目是一个基于 **Claude Code** 驱动的多智能体（Multi-Agent）协作自动化专利审查流水线。当前版本启用 EPO 专利检索、专利全文抓取和 OCR 结构化提取；AMiner 与 Anna's Archive 非专利文献分支暂时停用。
+本项目是一个基于 **Claude Code** 驱动的多智能体（Multi-Agent）协作自动化专利审查流水线。当前版本启用 EPO 专利检索、Google Patents 优先的专利全文抓取和 OCR 结构化提取；内置 AMiner 与 Anna's Archive 分支暂时停用，但可接收项目外部工具写入的 `prior_art_literature.json`。
 
 ## 🌟 核心特性
 
-- **多智能体协作 (Agent A-F)**：系统拆分为 6 个专职 Agent，通过 `workflow_state.json`、分轮检索结果和分批全文状态文件进行协作。
+- **多智能体协作 (Agent A-F)**：系统拆分为 6 个专职 Agent；`workflow_state.json` 仅作为协调任务账本，业务细节由各 Agent 结果文件承载。
 - **智能化检索纠偏**：内置双向验证机制（Agent D），对检索结果的质量进行评估，如果不达标会自动向检索组提供修改意见并触发重试。
-- **动态兜底策略**：在专利全文抓取环节，支持优先获取 PDF，失败后采用 EPO 结构化全文和其他专利来源兜底。
+- **规范化 EPO CQL**：prox 查询使用 OPS 官方字段重复语法，并在 MCP 本地预校验，避免错误查询消耗配额。
+- **动态兜底策略**：全文抓取严格按 Google Patents 页面/PDF、其他公开来源、EPO 结构化全文的顺序执行。
+- **单文献并发全文获取**：每个 Agent F 只处理一篇文献，同轮多篇由协调者并发启动，单篇失败不会拖累整批。
+- **外部非专利结果接入**：若外部工具生成 `prior_art_literature.json`，Agent B 会按本项目 cutoff 和证据层级重新核验后纳入分析。
 - **无缝 OCR 提取**：集成了 PaddleOCR 视觉模型，自动完成从 PDF 原文件到高质量文本的解析。
 
 ## 🛠 MCP (Model Context Protocol) 插件说明
@@ -102,4 +105,6 @@ claude
 
 1. **EPO 请求频率限制**：EPO OPS 接口每周的免费额度限制为 4GB 数据量。在进行大规模 Bulk 下载时请注意控制 `max_results` 和并发量，MCP 内部已配置动态限流，但仍需谨慎。
 2. **语言限制**：受限于底层数据库支持，所有的 EPO CQL 专利检索**必须**采用英文并严格遵守右截断（如 `generat*`）语法。
-3. **断点续传机制**：整个流程为文件状态机驱动（State Machine）。如果由于网络原因中断，你只需要让 Claude "检查工作区文件并继续断点恢复"，系统会读取 JSON 状态并从中断的 Agent 处自动继续。
+3. **prox 语法**：使用 `ta=foo prox/distance<=3 ta=bar`，不要使用 `ta=(foo prox/distance<=3 bar)`。
+   `prox/distance` 与 `prox/unit=sentence` 均受 OPS Published-data 支持；若出现“不支持 prox”的错误，优先检查是否仍在使用旧 MCP 二进制或错误的字段内简写。
+4. **断点续传机制**：整个流程为文件状态机驱动（State Machine）。如果由于网络原因中断，你只需要让 Claude "检查工作区文件并继续断点恢复"，系统会读取 JSON 状态及其指向的结果文件，从中断的 Agent 处自动继续。

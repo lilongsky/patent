@@ -3,8 +3,14 @@
 **/.DS_Store
 
 # Local secrets and environment
+.env
+.env.*
 *.env
+!*.env.example
+!**/.env.example
 .claude/settings.local.json
+.claude/agent-memory/
+memory/
 
 # Python
 __pycache__/
@@ -12,15 +18,24 @@ __pycache__/
 *$py.class
 .venv/
 **/.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
 
 # Node / package managers
 node_modules/
 
 # Go
 *.test
+coverage.out
 
 # IDE / editor state
 .vscode/
+
+# Logs
+*.log
+logs/
 
 # Local scratch and generated review workspace
 bug/
@@ -28,6 +43,8 @@ workspace/
 
 # Local reference checkouts and vendored experiments
 reference/
+tmp/
+output/
 
 # Build artifacts and local binaries
 mcp_servers_mac/annas-mcp/annas-mcp

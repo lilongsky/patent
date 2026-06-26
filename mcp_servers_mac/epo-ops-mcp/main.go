@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	epo "github.com/patent-dev/epo-ops"
 )
@@ -78,6 +81,82 @@ type SearchSummary struct {
 	TotalResults int                `json:"total_results"`
 	SavedTo      string             `json:"saved_to"`
 	Preview      []SearchResultItem `json:"preview"`
+}
+
+type publishedSearchClient struct {
+	baseURL       string
+	httpClient    *http.Client
+	authenticator *epo.Authenticator
+}
+
+func newPublishedSearchClient(key, secret string) *publishedSearchClient {
+	baseClient := &http.Client{Timeout: 30 * time.Second}
+	return &publishedSearchClient{
+		baseURL:       "https://ops.epo.org/3.2/rest-services",
+		httpClient:    baseClient,
+		authenticator: epo.NewAuthenticator(key, secret, baseClient),
+	}
+}
+
+func (c *publishedSearchClient) search(ctx context.Context, constituent, query, rangeStr string) (string, error) {
+	token, err := c.authenticator.GetToken(ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to authenticate EPO search: %w", err)
+	}
+
+	endpoint, err := url.Parse(c.baseURL + "/published-data/search/" + url.PathEscape(constituent))
+	if err != nil {
+		return "", fmt.Errorf("failed to construct EPO search URL: %w", err)
+	}
+	params := endpoint.Query()
+	params.Set("q", query)
+	params.Set("Range", rangeStr)
+	endpoint.RawQuery = params.Encode()
+
+	var lastErr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+		if reqErr != nil {
+			return "", fmt.Errorf("failed to create EPO search request: %w", reqErr)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/ops+xml")
+
+		resp, doErr := c.httpClient.Do(req)
+		if doErr != nil {
+			lastErr = doErr
+		} else {
+			body, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				return "", fmt.Errorf("failed to read EPO search response: %w", readErr)
+			}
+			if resp.StatusCode == http.StatusOK {
+				return string(body), nil
+			}
+			if resp.StatusCode == http.StatusUnauthorized && attempt == 1 {
+				c.authenticator.ClearToken()
+				token, err = c.authenticator.GetToken(ctx)
+				if err != nil {
+					return "", fmt.Errorf("failed to refresh EPO search token: %w", err)
+				}
+				continue
+			}
+			lastErr = fmt.Errorf("EPO search HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
+				return "", lastErr
+			}
+		}
+
+		if attempt < 3 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(time.Duration(attempt) * time.Second):
+			}
+		}
+	}
+	return "", lastErr
 }
 
 // ─── Usage stats tool types ──────────────────────────────────────────────────
@@ -306,21 +385,21 @@ func parseSearchBiblioXMLFull(xmlData string) ([]parsedSearchResult, int) {
 	}
 
 	var (
-		depth          int
+		depth            int
 		exchangeDocDepth int
-		biblioDepth    int
-		pubRefDepth    int
-		docIDDepth     int
-		abstractDepth  int
-		paraDepth      int
+		biblioDepth      int
+		pubRefDepth      int
+		docIDDepth       int
+		abstractDepth    int
+		paraDepth        int
 
 		currentDocID *docIDData
 		docdbDocID   *docIDData
 		currentField string
 
-		inInvTitle      bool
-		titleCollected  bool
-		titleBuf        strings.Builder
+		inInvTitle     bool
+		titleCollected bool
+		titleBuf       strings.Builder
 
 		abstractDone bool
 		absParaBuf   strings.Builder
@@ -555,6 +634,56 @@ func isLetter(b byte) bool {
 
 var validFieldPrefixes = []string{"ti=", "ab=", "ta=", "pn=", "pd=", "pa=", "in=", "cpc="}
 
+var (
+	proxOperatorPattern      = regexp.MustCompile(`(?i)\bprox/(?:distance(?:<=|>=|=|<|>)\d+|unit=(?:word|sentence|paragraph))(?:/ordered=(?:true|false))?\b`)
+	fieldAssignmentPattern   = regexp.MustCompile(`(?i)\b(ti|ab|ta)\s*=`)
+	rightProxFieldPattern    = regexp.MustCompile(`(?i)^\s*\(?\s*(ti|ab|ta)\s*=`)
+	fieldScopedProxShorthand = regexp.MustCompile(`(?i)\b(ti|ab|ta)\s*=\s*\([^)]*\bprox/`)
+	bareProxPattern          = regexp.MustCompile(`(?i)\bprox\b`)
+)
+
+func validateProximitySyntax(query string) error {
+	if fieldScopedProxShorthand.MatchString(query) {
+		return fmt.Errorf(
+			"CQL prox 语法无效：不要使用 ta=(foo prox/... bar) 形式；请使用 OPS 官方形式 (ta=foo prox/distance<=3 ta=bar)",
+		)
+	}
+	for _, indexes := range bareProxPattern.FindAllStringIndex(query, -1) {
+		if indexes[1] >= len(query) || query[indexes[1]] != '/' {
+			return fmt.Errorf(
+				"CQL prox 语法无效：prox 必须带 distance 或 unit 限定，例如 ta=foo prox/distance<=3 ta=bar",
+			)
+		}
+	}
+
+	operatorIndexes := proxOperatorPattern.FindAllStringIndex(query, -1)
+	if strings.Contains(strings.ToLower(query), "prox/") && len(operatorIndexes) == 0 {
+		return fmt.Errorf(
+			"CQL prox 限定无效：支持 prox/distance<n、prox/distance<=n、prox/unit=word|sentence|paragraph，可选 /ordered=true|false",
+		)
+	}
+
+	for _, indexes := range operatorIndexes {
+		leftFields := fieldAssignmentPattern.FindAllStringSubmatch(query[:indexes[0]], -1)
+		rightField := rightProxFieldPattern.FindStringSubmatch(query[indexes[1]:])
+		if len(leftFields) == 0 || len(rightField) == 0 {
+			return fmt.Errorf(
+				"CQL prox 两侧必须显式携带字段，例如 ta=foo prox/distance<=3 ta=bar",
+			)
+		}
+		leftField := strings.ToLower(leftFields[len(leftFields)-1][1])
+		rightFieldName := strings.ToLower(rightField[1])
+		if leftField != rightFieldName {
+			return fmt.Errorf(
+				"CQL prox 两侧字段必须相同：检测到 %s 与 %s；请改为同字段形式，例如 ta=foo prox/distance<=3 ta=bar",
+				leftField,
+				rightFieldName,
+			)
+		}
+	}
+	return nil
+}
+
 func validateCQL(query string) error {
 	if strings.TrimSpace(query) == "" {
 		return fmt.Errorf("CQL 检索式不能为空")
@@ -583,12 +712,15 @@ func validateCQL(query string) error {
 	if depth != 0 {
 		return fmt.Errorf("CQL 括号不平衡：缺少 %d 个右括号", depth)
 	}
+	if err := validateProximitySyntax(query); err != nil {
+		return err
+	}
 	return nil
 }
 
 // ─── Tool handlers ────────────────────────────────────────────────────────────
 
-func handleSearchPatents(ctx context.Context, client *epo.Client, raw json.RawMessage) (string, error) {
+func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw json.RawMessage) (string, error) {
 	var args SearchArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
@@ -611,9 +743,10 @@ func handleSearchPatents(ctx context.Context, client *epo.Client, raw json.RawMe
 
 	rangeStr := fmt.Sprintf("1-%d", args.MaxResults)
 
-	// Single call: raw XML contains publication numbers + titles + abstracts + dates.
-	// Uses the library for auth, retry, quota tracking.
-	xmlData, err := client.SearchWithConstituentRaw(ctx, "biblio", query, rangeStr)
+	// Use a direct Published-data request after local validation. The upstream
+	// library's simplified CQL tokenizer misclassifies qualified prox operators
+	// such as prox/distance<=3 as field names before the request reaches EPO.
+	xmlData, err := client.search(ctx, "biblio", query, rangeStr)
 	if err != nil {
 		return "", fmt.Errorf("search failed: %w", err)
 	}
@@ -760,14 +893,14 @@ func toolsListResult() interface{} {
 		"tools": []map[string]interface{}{
 			{
 				"name":        "search_patents",
-				"description": "搜索专利，使用CQL检索式。必须包含字段前缀（ti=、ab=、ta= 等）。",
+				"description": "搜索专利，使用 EPO OPS Published-data CQL。必须包含字段前缀；prox 两侧必须显式重复相同字段，如 ta=green prox/distance<=3 ta=energy。",
 				"inputSchema": map[string]interface{}{
 					"type":     "object",
 					"required": []string{"keywords"},
 					"properties": map[string]interface{}{
 						"keywords": map[string]interface{}{
 							"type":        "string",
-							"description": "完整CQL检索式，必须包含字段前缀（如 ti=、ab=、ta= 等）",
+							"description": "完整 CQL，必须包含字段前缀。prox 使用官方形式 (ta=foo prox/distance<=3 ta=bar)，禁止 ta=(foo prox/... bar)",
 						},
 						"max_results": map[string]interface{}{
 							"type":        "integer",
@@ -836,6 +969,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to create EPO client: %v", err)
 	}
+	searchClient := newPublishedSearchClient(key, secret)
 
 	ctx := context.Background()
 	scanner := bufio.NewScanner(os.Stdin)
@@ -866,7 +1000,7 @@ func main() {
 			resp.Result = map[string]interface{}{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
-				"serverInfo":      map[string]interface{}{"name": "epo-ops-mcp", "version": "1.0.0"},
+				"serverInfo":      map[string]interface{}{"name": "epo-ops-mcp", "version": "1.1.0"},
 			}
 
 		case "tools/list":
@@ -885,7 +1019,7 @@ func main() {
 
 			switch params.Name {
 			case "search_patents":
-				text, callErr = handleSearchPatents(ctx, client, params.Arguments)
+				text, callErr = handleSearchPatents(ctx, searchClient, params.Arguments)
 			case "get_patent_fulltext":
 				text, callErr = handleGetPatentFulltext(ctx, client, params.Arguments)
 			case "get_usage_stats":

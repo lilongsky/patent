@@ -113,7 +113,7 @@ model: sonnet
 ```json
 {
   "task_id": "xxx",
-  "doc_id": "EPxxxxxxA1",
+  "doc_id": "{doc_id}",
   "source_round_id": "round_001",
   "search_goal": "novelty_search",
   "d_result_file": "search_rounds/round_001/d_result.json",

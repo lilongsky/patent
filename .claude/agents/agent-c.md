@@ -86,7 +86,7 @@ model: sonnet
 **工具调用示例**：
 ```
 epo.search_patents({
-  keywords: "ta=(sentence prox/distance<=3 segment*) AND ta=(word prox/distance<=3 embed*)",
+  keywords: "(ta=sentence prox/distance<=3 ta=segment*) AND (ta=word prox/distance<=3 ta=embed*)",
   max_results: 80,
   pub_date_before: "{prior_art_cutoff_date}",
   output_file: "{project_path}/workspace/{publication_number}/search_rounds/{round_id}/logs/{purpose}.json"
@@ -105,9 +105,19 @@ epo.search_patents({
 - **必须使用** 英文进行检索
 - **禁止中文检索**：在提交检索式前，必须自检检索式中是否包含中文字符。如有中文，必须先翻译为英文再提交。EPO 数据库不支持中文全文索引，中文检索将始终返回 0 结果并浪费 API 配额
 - **必须使用截断符**：对可变词形的关键词使用右截断符 `*`（详见下方 CQL 截断符规则）
+- **prox 必须使用 OPS 官方规范形式**：两侧 search term 都显式携带相同字段，例如 `ta=green prox/distance<=3 ta=energy`。禁止使用未经确认的字段内简写 `ta=(green prox/distance<=3 energy)`。
 - `output_file` 路径必须严格指向：`{project_path}/workspace/{publication_number}/search_rounds/{round_id}/logs/{purpose}.json`，例如 `search_rounds/round_001/logs/literal_proximity.json`、`search_rounds/round_001/logs/conceptual_proximity.json`。
 - **禁止手动调用 Write 写入该 log 文件**。
 - 搜索结果必须排除目标专利自身；`known_doc_ids` 和 `exclude_doc_ids` 中的文献不得进入 preview 或下游候选清单。若无法在 CQL 层稳定排除，可保留在原始 log 中，但必须在元数据中标记并由 D 过滤。
+
+**查询失败处理（禁止临场猜测端点能力）**：
+- 若 MCP 返回 CQL 语法错误，记录失败的原始 CQL、错误文本和 `failure_stage: "cql_validation"` 或 `"epo_endpoint"`。
+- OPS Published-data 已确认支持官方形式的 `prox/distance` 和 `prox/unit=sentence`。不得把字段简写或本地校验错误误述为“端点不支持 prox/sentence”，也不得回复“让我测试该端点支持哪些字段/算符”。
+- 只允许按以下确定性顺序降级，每次仍须保持字段前缀和技术目的：
+  1. 官方形式的 `prox/distance<=n`；
+  2. 固定短语，如 `ta="machine learning"`；
+  3. 同字段布尔组合，如 `ta=machine AND ta=learning`。
+- 单条查询最多进行 2 次语法降级；本轮所有 EPO 调用仍受总计 6 次上限约束。
 
 ### 步骤 4：输出精简结果到共享文件
 使用 Write 工具将元数据写入 `search_rounds/{round_id}/c_result.json`。**不要在 JSON 中列出几十条专利的摘要。**
@@ -144,9 +154,9 @@ epo.search_patents({
   "epo_results": {
     "count": 45,
     "log_files": ["search_rounds/round_001/logs/literal_proximity.json"],
-    "preview": [ {"id": "EPxxxxxxA1", "title": "标题预览1"} ]
+    "preview": [ {"id": "{doc_id}", "title": "标题预览1"} ]
   },
-  "excluded_doc_ids": ["CNxxxxxxA", "EPknownA1"],
+  "excluded_doc_ids": ["{publication_number}", "{known_doc_id}"],
   "non_patent_search": {"status": "disabled"},
   "api_calls": { "epo_search": 1 }
 }
@@ -165,11 +175,11 @@ epo.search_patents({
 
 > ⚠️ **严禁中文检索**：EPO 数据库不索引中文全文，`ta=机器学习` 等中文检索式将始终返回 0 结果并浪费 API 调用配额。如果 E 组提供的关键词是中文，必须先翻译为英文。
 
-优先使用 `ta=(term1 prox/... term2)` 表达同一技术短语或同一功能关系，再用 `AND` 连接不同技术特征集群：
+优先使用 OPS 官方形式 `(ta=term1 prox/... ta=term2)` 表达同一技术短语或同一功能关系，再用 `AND` 连接不同技术特征集群：
 
 ```
-S1: ta=(data prox/distance<=3 statistic*)
-S2: ta=(report prox/distance<=3 generat*)
+S1: (ta=data prox/distance<=3 ta=statistic*)
+S2: (ta=report prox/distance<=3 ta=generat*)
 S3: S1 AND S2
 ```
 
@@ -182,18 +192,18 @@ S3: S1 AND S2
 - 同现范围：`prox/unit=word`、`prox/unit=sentence`、`prox/unit=paragraph`
 - 距离约束：`prox/distance<n` 或 `prox/distance<=n`
 - 顺序约束：需要技术流程或固定搭配顺序时使用 `prox/distance<=n/ordered=true`
-- 官方原型写法：`ta=green prox/distance<=3 ta=energy`；为降低歧义，推荐在复杂表达中使用等价的字段内括号写法 `ta=(green prox/distance<=3 energy)`。
-- 重要限制：prox 两侧 search term 必须在同一个索引字段范围内，不要写成 `ti=foo prox ab=bar`；应写 `ta=(foo prox/distance<=4 bar)` 或 `ta=foo prox/distance<=4 ta=bar`。
+- 官方规范写法：`ta=green prox/distance<=3 ta=energy`。复杂表达可在完整 prox 子句外加括号：`(ta=green prox/distance<=3 ta=energy)`。
+- 重要限制：prox 两侧 search term 必须显式使用同一个索引字段。不要写 `ti=foo prox ab=bar`，也不要写 `ta=(foo prox/distance<=4 bar)`；应写 `(ta=foo prox/distance<=4 ta=bar)`。
 **日期范围**：`pd within "YYYYMMDD YYYYMMDD"`, `pd>YYYYMMDD`, `pd<YYYYMMDD`
 
 ### 临近算符使用规则（必须优先遵守）
 
-1. **技术短语不用裸 AND**：两个词构成一个技术概念时，优先写为 `ta=(term1 prox/distance<=3 term2)`，不要写 `ta=term1 AND ta=term2`。
+1. **技术短语不用裸 AND**：两个词构成一个技术概念时，优先写为 `(ta=term1 prox/distance<=3 ta=term2)`，不要写 `ta=term1 AND ta=term2`。
 2. **功能-对象关系用中等距离**：如 “generate report”“classify document”“aggregate log”，使用 `distance<=3` 到 `distance<=5`。
-3. **步骤/因果/控制关系用句级同现**：如 “adjust weight based on threshold”，使用 `ta=(adjust* prox/unit=sentence threshold*) AND ta=(weight prox/unit=sentence adjust*)`；若词序关键，使用 `ta=(adjust* prox/distance<=5/ordered=true weight)`。
+3. **步骤/因果/控制关系优先使用可控距离**：如 “adjust weight based on threshold”，使用 `(ta=adjust* prox/distance<=8 ta=threshold*) AND (ta=weight prox/distance<=8 ta=adjust*)`；若词序关键，使用 `(ta=adjust* prox/distance<=5/ordered=true ta=weight)`。需要句级同现时可使用已验证的官方形式 `ta=adjust* prox/unit=sentence ta=threshold*`。
 4. **上位概念与核心对象分开成簇**：每个簇内部用 prox，同义词用 OR，不同簇之间用 AND。
 5. **检索过宽时先收紧 prox，再加 CPC/IPC**：从 `distance<=6` 收到 `<=4`、`<=3`；仍过宽再加入 `cpc=` 或技术问题关键词。
-6. **检索过窄时放宽 prox 或改 unit**：从 `distance<=3` 放到 `<=6`，或改成 `prox/unit=sentence`；不要立即丢弃关键区别特征。
+6. **检索过窄时先放宽距离，再降级为短语或同字段 AND**：从 `distance<=3` 放到 `<=6`、`<=10`；仍无结果时使用固定短语或同字段 AND，不要自行切换到未经验证的语法变体。
 
 ### 双轨英文检索策略（必须执行）
 
@@ -219,9 +229,11 @@ EPO CQL 支持右截断符 `*`，用于匹配词干的所有变体。**不使用
 ```
 # ✅ 正确：使用截断符和 prox
 keywords="ta=classif* AND ta=generat* AND ta=\"neural network\" AND ta=document"
-keywords="ta=(classif* prox/distance<=4 document) AND ta=(neural prox/distance<=3 network)"
+keywords="(ta=classif* prox/distance<=4 ta=document) AND (ta=neural prox/distance<=3 ta=network)"
 # ✅ 正确：短词不截断
 keywords="ta=data AND ta=\"machine learning\" AND ta=model"
+# ❌ 错误：prox 右侧缺少字段前缀
+keywords="ta=(classif* prox/distance<=4 document)"
 # ❌ 错误：缺少截断符，会漏检 generating/generated/generative
 keywords="ta=classification AND ta=generation AND ta=neural"
 # ❌ 错误：中文检索，EPO 不支持

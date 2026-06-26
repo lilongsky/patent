@@ -172,7 +172,7 @@
 | 项目 | 说明 |
 | --- | --- |
 | 专利检索覆盖 | {patent_search_scope} |
-| 非专利文献检索 | 当前版本暂未启用；{paper_search_scope} |
+| 非专利文献检索 | {若 prior_art_literature.json 存在，说明外部检索来源、B 的复核情况及采用/排除数量；否则写“流水线内置非专利检索未启用，且未检测到外部结果”} |
 | 全文获取情况 | {fulltext_extraction} |
 | 工具或数据限制 | {limitations} |
 

@@ -133,12 +133,12 @@ model: sonnet
   "re_search_suggestion": {
     "reason": "...",
     "keyword_adjustment": "...",
-    "proximity_adjustment": "将 distance<=6 收紧到 distance<=3，或改为 sentence 同现",
+    "proximity_adjustment": "使用官方字段重复写法将 distance<=6 收紧到 distance<=3；过窄时放宽距离或降级为固定短语/同字段 AND",
     "goal_specific_adjustment": "若为 gap_search，减少高相似文献已公开的通用特征，聚焦 A 组确认的缺失/部分公开特征；若为 common_knowledge_evidence，聚焦具体应用场景和独立证据"
   },
   "high_relevance": [
     {
-      "doc_id": "EPxxxxxxA1",
+      "doc_id": "{doc_id}",
       "doc_type": "patent",
       "title": "专利标题",
       "relevance_score": 0.85,
@@ -154,16 +154,16 @@ model: sonnet
     }
   ],
   "low_relevance": [],
-  "not_relevant": [ { "doc_id": "USxxxxxA" } ],
-  "duplicate_doc_ids": ["EPknownA1"],
+  "not_relevant": [ { "doc_id": "{not_relevant_doc_id}" } ],
+  "duplicate_doc_ids": ["{known_doc_id}"],
   "excluded_results": [
     {"doc_id": "10.xxxx/yyy", "reason": "non_patent_search_disabled"}
   ],
-  "new_candidate_doc_ids": ["EPxxxxxxA1"],
+  "new_candidate_doc_ids": ["{doc_id}"],
   "summary": "...",
   "need_fulltext": [
     {
-      "doc_id": "EPxxxxxxA1",
+      "doc_id": "{doc_id}",
       "doc_type": "patent",
       "source_round_id": "round_001",
       "search_goal": "novelty_search",
