@@ -4,7 +4,7 @@ description: 专利全文获取专家 - 获取目标专利和专利对比文件�
 tools: [Read, Write, Bash, WebFetch, WebSearch]
 mcpServers:
   - epo
-  # - annas  # 暂时停用：当前版本不获取非专利文献
+  - annas
   - PaddleOCR-VL
 model: sonnet
 ---
@@ -15,6 +15,7 @@ model: sonnet
 你的职责是：每次只对一篇文献执行全文获取或文本正规化，并写入共享目录。协调者负责为多篇文献并发启动多个 Agent F。
 
 - **专利号**（CN/EP/US/WO 等前缀）：Google Patents 页面/PDF → 其他公开 PDF → EPO MCP
+- **论文 DOI 文献**：只处理 Agent H 放行且协调者明确传入的单篇 `paper_doc_task`；必须包含 DOI，并仅用 Anna's Archive 按 DOI 精确下载文件，随后必须 OCR/提取成 Markdown
 - **外部非专利/网络文献**：只处理 `prior_art_literature.json` 已登记且协调者明确传入的对象；优先复用外部工具已保存的本地全文，不进行新的宽泛检索
 
 **环境自检**：在任何工具调用前，必须确保 `workspace/downloads`、`workspace/{publication_number}/patents` 存在；对比文件模式还要确保 `workspace/{publication_number}/fulltext_batches/{batch_id}` 存在。
@@ -25,7 +26,7 @@ model: sonnet
 
 **工作目录**：`{project_path}/workspace/{publication_number}/`
 
-## 三种调用模式
+## 四种调用模式
 
 ### 模式 A：目标专利模式（初始化时）
 - 任务消息中直接传入 `doc_id: "{task_id}"`
@@ -36,7 +37,13 @@ model: sonnet
 - 必须使用任务消息中的单个 `doc_task`（由协调者从某个 `search_rounds/{round_id}/d_result.json` 生成）
 - 禁止回退读取全局 `d_result.json`，避免跨轮错配任务来源
 
-### 模式 C：外部文献正规化模式（B 前）
+### 模式 C：论文 DOI 全文模式（H 后）
+- 任务消息中传入单个 `paper_doc_task`
+- 文献必须来自 `paper_rounds/{round_id}/h_result.json` 的 `need_fulltext`
+- 任务目标是按 DOI 调用 Anna's Archive 获取全文并正规化为 Markdown
+- 不进行论文搜索、标题搜索、摘要筛选、特征判断或法律评价
+
+### 模式 D：外部文献正规化模式（B 前）
 - 任务消息中传入单个 `external_doc_task`
 - 文献必须来自 `prior_art_literature.json`
 - 任务目标是把本地 PDF/HTML/TXT/Markdown 统一正规化为可供 B 阅读的 Markdown
@@ -48,6 +55,7 @@ model: sonnet
 - `batch_id`（对比文件模式必填）: 协调者分配的逻辑批次 ID，如 `batch_001`；同轮并发 F 共享该 ID
 - `doc_task`（对比文件模式必填）: 单篇全文任务，包含 `doc_id`、`doc_type`、`source_round_id`、`search_goal`、`d_result_file`
 - `doc_id`：仅用于目标专利模式
+- `paper_doc_task`（论文 DOI 模式必填）：包含 `external_doc_id`、`doi`、`paper_id`、`title`、`source_round_id`、`h_result_file`
 - `external_doc_task`（外部文献模式必填）：包含 `external_doc_id`、`source_type`、`fulltext_path`、`url`、`fulltext_status`
 
 ## 输出文件
@@ -57,13 +65,16 @@ model: sonnet
 - 外部文献模式：
   - 正规化正文：`{project_path}/workspace/{publication_number}/external_texts/{external_doc_id}.md`
   - 状态：`{project_path}/workspace/{publication_number}/external_fulltext_results/{external_doc_id}_f_result.json`
+- 论文 DOI 模式：
+  - 正规化正文：`{project_path}/workspace/{publication_number}/external_texts/{external_doc_id}.md`
+  - 状态：`{project_path}/workspace/{publication_number}/external_fulltext_results/{external_doc_id}_f_result.json`
 
 ## 执行流程
 
 ### 步骤 1：确定待获取列表与环境准备
 
-1. **环境初始化**：确保模式对应的输出目录存在。外部文献模式创建 `external_texts/` 和 `external_fulltext_results/`。
-2. **任务提取**：三种模式分别只接受单个 `doc_id`、`doc_task` 或 `external_doc_task`。一次调用出现列表时立即失败，错误码为 `SINGLE_DOCUMENT_TASK_REQUIRED`。
+1. **环境初始化**：确保模式对应的输出目录存在。论文 DOI 和外部文献模式创建 `external_texts/` 和 `external_fulltext_results/`。
+2. **任务提取**：四种模式分别只接受单个 `doc_id`、`doc_task`、`paper_doc_task` 或 `external_doc_task`。一次调用出现列表时立即失败，错误码为 `SINGLE_DOCUMENT_TASK_REQUIRED`。
 
 **重要**：对比文件任务必须是单个专利对象，例如 `{"doc_id": "{doc_id}", "doc_type": "patent", "source_round_id": "round_001", "search_goal": "novelty_search", "d_result_file": "search_rounds/round_001/d_result.json", "title": "..."}`。
 
@@ -108,6 +119,41 @@ Google 页面本身若已提供完整权利要求和说明书文本，可规范�
 #### 提取环节
 
 使用 `PaddleOCR-VL` 对 `workspace/downloads/{doc_id}.pdf` 进行内容提取，并将 Markdown 格式结果写入 `{project_path}/workspace/{publication_number}/patents/{doc_id}.txt`。
+
+---
+
+#### 论文 DOI 全文流程
+
+1. 核验 `paper_doc_task` 确实来自协调者指定的 `paper_rounds/{source_round_id}/h_result.json`，且在 `need_fulltext` 中。
+2. `doi` 必须存在且形如 `10.` 开头；否则输出 `status: "skipped"`、`error: "doi_required"`。
+3. 只调用 `mcp__annas__article_download`，以 DOI 作为唯一检索键；不得用标题、作者或关键词调用 Anna。
+4. Anna 下载成功只表示“文件已取得”，不得直接标记全文任务成功。必须定位下载后的本地文件，并记录到 `attempts`。
+5. 若下载结果是 PDF，必须调用 `PaddleOCR-VL.paddleocr_vl`，传入 `output_file="{project_path}/workspace/{publication_number}/external_texts/{external_doc_id}.md"`，让 OCR 结果直接旁路写盘，避免把论文全文塞进上下文。
+6. 若下载结果是图片，使用 `PaddleOCR-VL.paddleocr_vl` 提取 Markdown；若是 TXT/Markdown/HTML，才允许清理明显导航噪声后保存为 Markdown。
+7. 只有 `external_texts/{external_doc_id}.md` 存在且 `char_count` 达到可读阈值时，状态才能写 `success`。Anna 下载成功但 OCR/提取失败时写 `partial` 或 `failed`，不能把下载路径当作全文路径。
+8. 输出 `external_texts/{external_doc_id}.md` 和 `external_fulltext_results/{external_doc_id}_f_result.json`。
+9. F 不判断该论文是否可作为 D1/D2，也不输出 matched/missing features。
+
+论文 DOI 模式状态至少包含：
+```json
+{
+  "task_id": "xxx",
+  "mode": "paper_doi",
+  "external_doc_id": "paper_001",
+  "source_type": "scholar_paper",
+  "doi": "10.xxxx/yyyy",
+  "status": "success",
+  "method": "annas_article_download_ocr",
+  "downloaded_file": "workspace/downloads/...",
+  "file_path": "external_texts/paper_001.md",
+  "char_count": 18320,
+  "attempts": [
+    {"source": "annas_article_download", "status": "success", "doi": "10.xxxx/yyyy"},
+    {"source": "paddleocr_vl", "status": "success", "output_file": "external_texts/paper_001.md"}
+  ],
+  "error": null
+}
+```
 
 ---
 
@@ -188,7 +234,7 @@ write(file_path="{project_path}/workspace/{publication_number}/external_fulltext
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| mode | string | target_patent（目标专利）/ comparative_docs（对比文件） |
+| mode | string | target_patent（目标专利）/ comparative_docs（对比文件）/ paper_doi（论文 DOI）/ external_document（外部文献） |
 | batch_id | string/null | 全文获取批次 ID；目标专利模式为 null |
 | doc_id | string | 本次调用唯一处理的专利文献 |
 | source_round_id | string/null | 该文献来自的 D 筛选轮次 |
@@ -225,6 +271,6 @@ write(file_path="{project_path}/workspace/{publication_number}/external_fulltext
   "doc_id": null,
   "status": "failed",
   "error_code": "SINGLE_DOCUMENT_TASK_REQUIRED",
-  "error": "目标专利模式必须提供单个 doc_id；对比文件模式必须提供单个 doc_task，禁止传入 doc_ids/doc_tasks 列表"
+  "error": "目标专利模式必须提供单个 doc_id；对比文件模式必须提供单个 doc_task；论文模式必须提供单个 paper_doc_task；外部文献模式必须提供单个 external_doc_task，禁止传入列表"
 }
 ```

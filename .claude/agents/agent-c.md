@@ -4,7 +4,7 @@ description: 专利检索策略专家 - 设计检索式、执行检索、输出�
 tools: [Read, Write, Bash, WebFetch, WebSearch]
 mcpServers:
   - epo
-  # - aminer  # 暂时停用：当前版本只执行专利文献检索
+  # - aminer  # 论文检索由 Agent G/H 负责；Agent C 只执行专利检索
 model: sonnet
 ---
 
@@ -75,8 +75,8 @@ model: sonnet
 - 每轮至少构建 2 条不同目的的候选 CQL：`literal_proximity`（直译临近检索）和 `conceptual_proximity`（意译/上位概念临近检索）。如本轮为 `gap_search` 或 `common_knowledge_evidence`，还必须构建 `target_feature_proximity`（围绕目标特征）。
 - 可以在本轮内多次调用 EPO 试探数量；只把 `1 <= total_results <= 80` 且技术目的明确的查询标记为 accepted。0 结果查询可记录为 rejected，但不能用于证明检索覆盖充分。
 
-#### 非专利文献检索（暂时停用）
-- 当前版本只执行 EPO 专利检索。
+#### 非专利文献检索（由 G/H 负责）
+- Agent C 只执行 EPO 专利检索。
 - 即使 E 组保留历史兼容字段，也不得调用 AMiner，不得产生 article/DOI 候选。
 - 在输出中写入 `non_patent_search: {"status": "disabled"}`。
 
@@ -270,6 +270,6 @@ keywords="ta=机器学习 AND ta=分类"
 - 若任务消息包含 `exclude_doc_ids`，输出和筛选时必须标注这些文献不能作为公知常识独立证据。
 - 输出中必须记录 `target_features`、`search_focus`、`exclude_doc_ids`、每条查询的 `purpose` 和选择这些检索词的原因。
 
-## 非专利检索恢复预留
+## 论文分支边界
 
-AMiner/论文检索逻辑当前明确停用。将来恢复时必须另行定义分轮日志格式、D 的论文筛选输入契约、F 的非专利全文获取契约以及日期/公开可得性判断，不能只重新启用 MCP server。
+AMiner/论文检索已由独立的 Agent G/H 论文分支承担。Agent C 仍然只执行 EPO 专利检索，不调用 AMiner，不产生 article/DOI 候选，不读取或写入 `paper_rounds/*`。

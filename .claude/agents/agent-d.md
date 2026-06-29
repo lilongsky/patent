@@ -56,6 +56,7 @@ model: sonnet
 1. **`high_relevance` (≥0.8) 和 `low_relevance` (0.4-0.8)**：**必须提供完整字段**（doc_id, doc_type, title, relevance_score, matched_features, unmatched_features, technical_field_match, reason）。这些信息对下游 A/F 组至关重要。
 2. **`not_relevant` (<0.4)**：**必须极简输出**。仅保留 `doc_id` 字段，丢弃所有理由和标题。
 3. 当前版本只接受 `doc_type: "patent"`。article/DOI 结果放入 `excluded_results`，原因写 `non_patent_search_disabled`，不得进入全文队列。
+   论文摘要初筛由 Agent H 负责；Agent D 不读取 `paper_rounds/*`，不接收 article/DOI 任务。
 4. 目标专利、`known_doc_ids`、C 输出的 `excluded_doc_ids` 以及公开日晚于 `prior_art_cutoff_date` 的文献不得进入 `need_fulltext` / `optional_fulltext`。
 5. 无法确认公开日的文献放入 `excluded_results`，原因写 `publication_date_unverified`；协调者核实日期后才能提升为全文任务。
 

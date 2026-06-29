@@ -39,7 +39,7 @@ model: sonnet
    - `read(file_path="{project_path}/workspace/{publication_number}/task_info.json")`
    - `read(file_path="{project_path}/workspace/{publication_number}/patents/{publication_number}.txt")`（获取说明书全文，含实施例和公式）
 3. 拆解独立权利要求，提取原子特征
-4. 记录非专利文献检索建议（当前版本不实际启动）
+4. 记录论文检索建议（只提供诊断和查询素材，不直接触发检索）
 5. 生成英文翻译和同义词
 6. 使用 Write 工具写入：
    - `write(file_path="{project_path}/workspace/{publication_number}/e_result.json", content="{json}")`
@@ -71,9 +71,9 @@ model: sonnet
   - `embedding` → `embed*`（匹配 embed/embedding/embeddings/embedded）
   - **例外**：单音节短词（如 `data`、`model`、`code`、`text`、`graph`、`node`）和专有名词不截断
 
-### 步骤五：公式检测（仅作诊断，非专利检索暂时停用）
+### 步骤五：论文检索建议（仅作诊断，由协调者决定是否启动）
 
-仍然检测以下条件，供报告记录和将来恢复非专利检索时使用：
+检测以下条件，供报告记录和协调者决定是否启动论文分支时使用：
 
 #### 触发条件 1：权利要求含大量公式
 - 扫描全文 Markdown（`patents/{publication_number}.txt`）中的 `$$` 符号，统计公式数量（`$$` 出现次数 ÷ 2）
@@ -84,7 +84,7 @@ model: sonnet
 - 有效值：`university`、`research_institute`、`enterprise`、`individual`、`unknown`
 - 若为 `unknown`，`paper_search_recommended` 不得仅因申请人类型变为 true，并须在输出中说明申请人类型不确定
 
-#### 当前版本规则
+#### 推荐规则
 
 | 条件 | `paper_search_recommended` | 诊断原因 |
 |------|------|------|
@@ -93,11 +93,12 @@ model: sonnet
 | 两个条件均满足 | true | `"formula_and_applicant_type"` |
 | 其他情况 | false | 不设置诊断原因 |
 
-无论诊断结果如何，当前版本都必须输出：
-- `need_paper_search: false`
-- `paper_search_status: "disabled"`
+Agent E 只输出建议和检索素材，不得调用 AMiner，也不得直接触发 Agent G。是否启动论文 GH/GHFA 分支由协调者根据任务成本、申请人类型、公式数量和用户指示决定。
 
-Agent E 不得通过该字段触发 C 的 AMiner 检索。
+输出要求：
+- `paper_search_recommended`: 是否建议启动论文分支
+- `paper_search_reason`: 触发原因，如 `formula` / `applicant_type` / `formula_and_applicant_type`
+- `suggested_paper_queries`: 供 Agent G 参考的短查询素材，包含自然语言和关键词两类
 
 ## 输出契约（严格 JSON 格式，无 Markdown 标记）
 
@@ -109,12 +110,16 @@ Agent E 不得通过该字段触发 C 的 AMiner 检索。
   "independent_claim_scope": "独立权利要求1的保护范围描述",
   "formula_detected": true,
   "formula_count": 5,
-  "need_paper_search": false,
-  "paper_search_status": "disabled",
   "paper_search_recommended": true,
+  "paper_search_reason": "formula",
   "paper_search_diagnostic": {
     "formula_count": 5,
     "trigger_type": "formula"
+  },
+  "suggested_paper_queries": {
+    "natural_language": "用于动态调整分类层权重的指标阈值控制方法",
+    "keywords_en": ["dynamic weight adjustment", "classification layer", "metric threshold"],
+    "avoid_terms": ["patent", "claim"]
   },
   "atomic_features": [
     {
@@ -185,10 +190,10 @@ Agent E 不得通过该字段触发 C 的 AMiner 检索。
 | applicant_type | string | 申请人类型：university/research_institute/enterprise/individual/unknown |
 | formula_detected | bool | 是否检测到公式 |
 | formula_count | int | 公式数量 |
-| need_paper_search | bool | 当前版本固定为 false |
-| paper_search_status | string | 当前版本固定为 `"disabled"` |
-| paper_search_recommended | bool | 仅供诊断和报告记录，不触发实际检索 |
+| paper_search_recommended | bool | 仅供诊断和报告记录，不直接触发实际检索 |
+| paper_search_reason | string/null | 建议论文检索的原因，如 formula/applicant_type/formula_and_applicant_type |
 | paper_search_diagnostic | object | 推荐非专利检索的诊断原因（如有） |
+| suggested_paper_queries | object | 供 Agent G 参考的自然语言查询和英文关键词 |
 
 ### atomic_features 字段说明
 
@@ -211,7 +216,7 @@ Agent E 不得通过该字段触发 C 的 AMiner 检索。
 - **必须显示**：原子特征列表 + 同义词扩展
 - **必须显示**：技术问题描述
 - **必须显示**：申请人类型和公式检测结果
-- **必须显示**：非专利检索停用状态和诊断建议
+- **必须显示**：论文检索建议、原因和查询素材；不得自行调用 AMiner
 - **禁止**：Markdown 代码块包裹 JSON
 
 ## 错误处理

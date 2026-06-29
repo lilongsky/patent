@@ -30,6 +30,11 @@ memory: project
   │   └── round_001/
   │       ├── c_result.json
   │       └── d_result.json
+  ├── paper_rounds/       # G-H 每轮论文检索/摘要初筛结果，禁止覆盖历史轮次
+  │   └── paper_round_001/
+  │       ├── g_result.json
+  │       ├── h_result.json
+  │       └── logs/
   ├── fulltext_batches/   # F 全文任务结果；同一逻辑批次下每篇文献一个结果文件
   │   └── batch_001/
   │       └── {doc_id}_f_result.json
@@ -121,6 +126,19 @@ memory: project
       "round_ids": []
     }
   },
+  "paper_search_loops": {
+    "novelty_search": {
+      "status": "not_started",
+      "round_ids": [],
+      "gh_rounds_used": 0,
+      "ghfa_rounds_used": 0,
+      "termination_reason": null
+    },
+    "gap_search": {
+      "status": "not_started",
+      "round_ids": []
+    }
+  },
   "rounds": {
     "round_002": {
       "search_goal": "novelty_search",
@@ -129,6 +147,15 @@ memory: project
       "d_result_file": "search_rounds/round_002/d_result.json",
       "need_fulltext_doc_ids": ["{doc_id_1}", "{doc_id_2}"],
       "a_confirmation_status": null
+    }
+  },
+  "paper_rounds": {
+    "paper_round_001": {
+      "paper_search_goal": "novelty_search",
+      "status": "registered",
+      "g_result_file": "paper_rounds/paper_round_001/g_result.json",
+      "h_result_file": "paper_rounds/paper_round_001/h_result.json",
+      "need_fulltext_external_doc_ids": []
     }
   },
   "documents": {
@@ -226,8 +253,8 @@ memory: project
 
 **1. 初始化**：
 - 创建工作目录 `{project_path}/workspace/{task_id}/`
-- 创建 `patents/`、`search_rounds/`、`fulltext_batches/`、`a_results/`、`b_iterations/` 子目录
-- 创建精简的 `workflow_state.json`，初始化 phase、search_loops、rounds、documents、running_tasks、barriers、external_inputs
+- 创建 `patents/`、`search_rounds/`、`paper_rounds/`、`fulltext_batches/`、`external_texts/`、`external_fulltext_results/`、`a_results/`、`b_iterations/` 子目录
+- 创建精简的 `workflow_state.json`，初始化 phase、search_loops、paper_search_loops、rounds、paper_rounds、documents、running_tasks、barriers、external_inputs
 - 启动目标专利 F 前将 `target_patent.status` 写为 `running`；校验 `f_result.json` 和正文文件后写为 `success`
 - 使用 `Agent` 工具启动 `agent-f`（目标专利模式），传入：
   - `publication_number: task_id`
@@ -247,7 +274,7 @@ memory: project
   - `prior_art_cutoff_date`: 优先采用经确认的最早优先权日，无优先权时采用申请日，格式 `YYYYMMDD`
 - 多优先权、部分优先权或优先权资格不明确时，写入 `date_boundary_status: "complex"` 并在最终报告中披露；当前 A/B 未做逐项优先权判断，不得把单一 cutoff 描述为最终法律结论
 - **日期硬门槛**：`prior_art_cutoff_date` 缺失或无法确认时，不得启动 Agent C。协调者必须先补取日期或请求用户确认，禁止用当前日期、固定示例日期或目标专利公开日代替。
-- 当前流水线自身只执行专利文献检索，但允许项目外部工具写入 `prior_art_literature.json`。协调者不得删除或忽略该文件。
+- 当前流水线默认先执行专利文献检索；当 E 组建议或用户要求启动论文分支时，协调者可启动独立的 G-H-F-A 论文循环。项目外部工具写入的 `prior_art_literature.json` 仍不得删除或忽略。
 
 **2. Agent E**（同步）：
 - 使用 `Agent` 工具启动 `agent-e`
@@ -344,6 +371,47 @@ Agent(agent-c, {
 
 若因无进展或最大轮数停止但 `coverage_complete=false`，必须将 termination reason 写为 `stagnation_with_incomplete_coverage` 或 `max_rounds_with_incomplete_coverage`，并在最终报告中明确检索局限，不能表述为“已穷尽检索”。
 
+**论文分支 GH / GHFA 循环（条件触发）**：
+
+论文分支只在以下任一条件满足时启动：
+- 用户明确要求论文检索；
+- Agent E 输出 `paper_search_recommended=true`，且协调者认为论文证据对本案有价值；
+- A/B 的后续反馈显示需要非专利文献补充检索。
+
+论文分支不复用 Agent C/D。论文检索和摘要初筛使用独立轮次目录 `paper_rounds/{paper_round_id}/`。
+
+① **GH 小循环（默认优先，最多 2-3 轮）**
+```
+Agent G（AMiner 检索 + DOI/abstract_slice 补齐）
+  ↓
+Agent H（只读 enriched log 做摘要初筛）
+  ↓
+协调者判断是否新开下一轮 G
+```
+
+- G 输出 `g_result.json` 和 `logs/enriched_candidates.json`；搜索结果无摘要时，由 G 调免费 `/api/paper/info` 批量补 `abstract_slice`。
+- H 不调用 AMiner，只按 G 的 enriched log 对照 E 组特征初筛。
+- H 若输出 `is_valid_round=false`、明显偏题、无 `need_fulltext` 或给出明确 `re_search_suggestion`，协调者可创建下一轮 G。
+- GH 小循环只消耗 AMiner 搜索和轻量元数据，不启动 Anna/F/A。
+
+② **进入全文后的 GHFA 大循环**
+```
+G → H → F（按 DOI 调 Anna 下载并 OCR/提取）→ A（全文比对）→ 协调者形成 paper_a_confirmation → 下一轮 G
+```
+
+- 只有 H 的 `need_fulltext` 中 DOI 存在的论文，才能登记为 `paper_doc_task` 并启动 Agent F。
+- 每篇论文一个 F 任务，F 只按 DOI 调 `mcp__annas__article_download`，不得用标题搜索 Anna；Anna 下载后必须调用 OCR/文本提取生成 `external_texts/{external_doc_id}.md`，不能把下载成功当作全文成功。
+- F 成功后，协调者启动 Agent A，传入 `doc_type: "scholar_paper"`、`external_doc_id`、`h_result_file`，A 读取 `external_texts/{external_doc_id}.md` 做全文特征比对。
+- 只有 A 全文确认仍有明确缺口，且该缺口能指导下一轮论文检索时，协调者才创建下一轮 G（GHFA 大循环）。
+- F 失败本身不触发 GHFA；协调者可尝试 H 的 `optional_fulltext` 或标记该论文 `abandoned`。
+- 不设计 HFA 循环。H 不能直接反复调 F/A。
+
+论文分支终止条件：
+- H 连续无有效候选且达到 GH 轮次上限；
+- 所有 H 放行论文均已 F/A 完成或 abandoned；
+- A 确认论文全文无法继续补足缺口；
+- 协调者认为论文分支对 B 判断不再提供新增价值，并记录 `termination_reason`。
+
 **B 前 barrier（硬性）**：
 只有同时满足以下条件，协调者才能启动 agent-b：
 1. `novelty_search` 已终止；
@@ -352,7 +420,8 @@ Agent(agent-c, {
 4. 所有全文获取成功的文献均已 A 完成；
 5. F 失败或 A 失败的文献已被协调者标记为 `failed` 或 `abandoned`，并记录原因。
 6. 不存在 `running` 状态的 C、D、F、A 任务。
-7. 若 `prior_art_literature.json` 存在，已计算并登记其 SHA-256，且将文件指针传给 B。
+7. 若论文分支已启动，所有 `paper_rounds` 中 H 放行的 `need_fulltext` 论文均已 F/A 完成或 abandoned，且不存在 running 状态的 G/H/F/A 论文任务。
+8. 若 `prior_art_literature.json` 存在，已计算并登记其 SHA-256，且将文件指针传给 B。
 
 **A 驱动的 gap_search 子轮次（最多 2 轮）**：
 - gap_search 不是 novelty_search 结束后的独立流程，而是 A 确认 `confirmed_partial` 后产生的下一轮 CDFA。
@@ -373,11 +442,12 @@ Agent(agent-c, {
 - 读取所有 `a_results/{doc_id}.json` 文件
 - B 前检查 `{project_path}/workspace/{publication_number}/prior_art_literature.json`
 - 若存在，计算 SHA-256 并登记到 `workflow_state.json.external_inputs.prior_art_literature`
+- 若论文分支已启动，读取所有完成的 `paper_rounds/*/h_result.json`，并将对应 `external_texts/{external_doc_id}.md` 指针传给 B
 - 对外部文件中 `fulltext_status = saved/partial` 或存在 `fulltext_path` 的重要文献，由协调者逐篇并发启动 Agent F（`external_doc_task` 模式），生成 `external_texts/{external_doc_id}.md`
 - 等待所有已登记外部 F 任务到达 success / partial / failed 后，再启动 B；B 不得调用 OCR 或自行转换全文
 - 外部文件的日期边界可能使用申请日或年份过滤；B 必须以 `task_info.json.prior_art_cutoff_date` 重新核验，不能直接采纳外部结论
-- 外部文献统一使用 `NPL:{external_doc_id}` 命名空间，避免与专利 doc_id 或报告中的 D1/D2 角色混淆
-- 启动 B 时只传递 `prior_art_literature.json` 和已生成的 `external_texts/*.md` 指针，不传原始 PDF 作为 B 的处理任务
+- 外部文献和论文分支文献统一使用 `NPL:{external_doc_id}` 命名空间，避免与专利 doc_id 或报告中的 D1/D2 角色混淆
+- 启动 B 时只传递 `prior_art_literature.json`、`paper_rounds/*/h_result.json` 和已生成的 `external_texts/*.md` 指针，不传原始 PDF 作为 B 的处理任务
 - 汇总专利 A 结果与经 B 独立复核的外部现有技术
 - 使用 `Agent` 工具启动 `agent-b`
 - 轮询检查 b_result.json
@@ -419,8 +489,10 @@ Agent(agent-c, {
 | agent-e | 技术拆解员 | 拆解专利权利要求，提取原子特征 + 同义词扩展 + 技术问题 |
 | agent-c | 检索策略专家 | 设计 CQL + 执行检索；初检基于 E 组特征，补检基于 A 组高相似文献缺失特征，公知举证基于 B 组 evidence_search_request |
 | agent-d | 摘要筛选专家 | 初筛摘要，判断是否疑似公开目标特征，决定 need/optional/not_relevant |
-| agent-f | 全文获取专家 | 每次获取一篇目标专利或对比文件全文；多篇由协调者并发启动 |
-| agent-a | 盲审校对员 | 基于全文 + E组特征 + 本申请权利要求做特征比对 |
+| agent-g | 论文检索专家 | 调 AMiner 检索论文，补 DOI 和 `abstract_slice`，生成可筛选 enriched log |
+| agent-h | 论文摘要初筛专家 | 只读 G 的 enriched log，对照 E 组特征筛选论文，决定 DOI 全文候选 |
+| agent-f | 全文获取专家 | 每次获取一篇目标专利、对比文件或 DOI 论文全文；论文需 Anna 下载后 OCR/提取；多篇由协调者并发启动 |
+| agent-a | 盲审校对员 | 基于全文 + E组特征 + 本申请权利要求做特征比对，支持专利和 NPL |
 | agent-b | 终审法官 | 判断新颖性/创造性 + 说明文献不可用原因 |
 
 ## 核心工作流程
@@ -441,6 +513,7 @@ Agent(agent-c, {
            ↓
          满足终止条件？是 → 结束；否 → 启动下一轮 C
 其中：A 确认存在明确缺口时，下一轮 C 切换为 gap_search（仍是完整 CDFA，最多2轮）
+条件触发论文分支：G-H 小循环先收敛摘要候选；H 放行后执行 F-A；只有 A 全文确认仍有缺口时才进入下一轮 G-H-F-A
 步骤 8：外部输入检查 → B 组终审（同步，B 前 barrier 通过后）
 步骤 9：生成报告（report.json + report.md）
 ```

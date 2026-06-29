@@ -1,29 +1,30 @@
 # Autonomous Patent Review System (基于 Claude Code 的自动化专利审查系统)
 
-本项目是一个基于 **Claude Code** 驱动的多智能体（Multi-Agent）协作自动化专利审查流水线。当前版本启用 EPO 专利检索、Google Patents 优先的专利全文抓取和 OCR 结构化提取；内置 AMiner 与 Anna's Archive 分支暂时停用，但可接收项目外部工具写入的 `prior_art_literature.json`。
+本项目是一个基于 **Claude Code** 驱动的多智能体（Multi-Agent）协作自动化专利审查流水线。当前版本启用 EPO 专利检索、Google Patents 优先的专利全文抓取和 OCR 结构化提取；论文分支可按需启用 AMiner 检索与 Anna's Archive DOI 全文获取，也可接收项目外部工具写入的 `prior_art_literature.json`。
 
 ## 🌟 核心特性
 
-- **多智能体协作 (Agent A-F)**：系统拆分为 6 个专职 Agent；`workflow_state.json` 仅作为协调任务账本，业务细节由各 Agent 结果文件承载。
+- **多智能体协作 (Agent A-H)**：系统拆分为专职 Agent；`workflow_state.json` 仅作为协调任务账本，业务细节由各 Agent 结果文件承载。
 - **智能化检索纠偏**：内置双向验证机制（Agent D），对检索结果的质量进行评估，如果不达标会自动向检索组提供修改意见并触发重试。
 - **规范化 EPO CQL**：prox 查询使用 OPS 官方字段重复语法，并在 MCP 本地预校验，避免错误查询消耗配额。
 - **动态兜底策略**：全文抓取严格按 Google Patents 页面/PDF、其他公开来源、EPO 结构化全文的顺序执行。
 - **单文献并发全文获取**：每个 Agent F 只处理一篇文献，同轮多篇由协调者并发启动，单篇失败不会拖累整批。
 - **外部非专利结果接入**：若外部工具生成 `prior_art_literature.json`，Agent B 会按本项目 cutoff 和证据层级重新核验后纳入分析。
+- **论文分支按需启用**：Agent G 使用 AMiner 免费优先检索并补 `abstract_slice`，Agent H 做摘要初筛，Agent F 只按 DOI 调 Anna's Archive 下载文件并执行 OCR/文本提取。
 - **无缝 OCR 提取**：集成了 PaddleOCR 视觉模型，自动完成从 PDF 原文件到高质量文本的解析。
 
 ## 🛠 MCP (Model Context Protocol) 插件说明
 
-当前执行路径使用 EPO 和 PaddleOCR-VL。AMiner 与 Anna's Archive 配置保留，但不会被 Agent 调用。
+默认专利路径使用 EPO 和 PaddleOCR-VL。论文分支启动时使用 AMiner 和 Anna's Archive。
 
 1. **EPO MCP (`epo-ops-mcp`)**
    - **功能**：欧洲专利局（EPO）官方数据库接入，支持 CQL（Contextual Query Language）精确检索、专利摘要和权利要求提取。
    - **基于**：EPO OPS (Open Patent Services) API v3.2，采用 Go 语言实现，包含自动重试、配额监控和鉴权管理。
-2. **AMiner MCP (`aminer_mcp`，暂时停用)**
-   - **功能**：学术论文与期刊的精准检索，补全 DOI 与摘要信息。
+2. **AMiner MCP (`aminer_mcp`，论文分支按需启用)**
+   - **功能**：学术论文检索，补全 DOI、年份、标题和 `abstract_slice`。默认免费优先，付费接口按需调用。
    - **基于**：AMiner 官方 API，Python 编写。
-3. **Anna's Archive MCP (`annas-mcp`，暂时停用)**
-   - **功能**：基于 DOI 或关键词的学术文献与书籍全文下载及哈希校验。
+3. **Anna's Archive MCP (`annas-mcp`，论文分支按需启用)**
+   - **功能**：仅按 DOI 精确下载 Agent H 放行的论文文件；下载后仍由 Agent F 调用 OCR/文本提取生成 Markdown 全文。
    - **基于**：Anna's Archive 开源影子图书馆 API 体系。
 4. **PaddleOCR-VL MCP (`PaddleOCR-VL`)**
    - **功能**：PDF 解析与视觉 OCR 提取，将非结构化文档（如旧专利扫描件）转化为高质量可读文本。
@@ -53,8 +54,8 @@ cp .claude/settings.example.json .claude/settings.local.json
 
 编辑 `.claude/settings.local.json`，填入你个人的服务密钥：
 - `EPO_CLIENT_KEY` / `EPO_CLIENT_SECRET` (在 EPO 开发者平台获取)
-- `AMINER_TOKEN`（可选，当前执行路径不使用）
-- `ANNAS_SECRET_KEY`（可选，当前执行路径不使用）
+- `AMINER_API_KEY`（论文分支使用；旧名 `AMINER_TOKEN` 仍兼容）
+- `ANNAS_SECRET_KEY`（论文 DOI 全文获取使用）
 - `PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN`（PaddleOCR AI Studio 访问令牌；旧名 `PADDLEOCR_ACCESS_TOKEN` 仍兼容）
 
 *(注意：`.claude/settings.local.json` 已经被添加至 `.gitignore`，请勿将你的私有配置推送到公开仓库)*
@@ -66,11 +67,12 @@ cp .claude/settings.example.json .claude/settings.local.json
 
 `.claude/settings.example.json` 中的 `mcpServers.*.command` 使用了本机绝对路径示例。复制为 `.claude/settings.local.json` 后，请按你自己的仓库位置和系统架构调整路径。
 
-当前专利-only 流程无需安装或配置 AMiner、Anna's Archive；以下相关配置仅为后续恢复非专利检索保留。
+仅执行专利检索时无需配置 AMiner、Anna's Archive；启动论文分支时需要配置二者。AMiner 检索遵循 free-first 路由：先用免费标题检索和 `paper_info`，再按需使用 `paper_search_pro` 或 `paper_qa_search`；Anna 只接收 DOI。
 
 | MCP | settings 中的命令路径 | 来源/获取方式 | 相关环境变量 |
 | --- | --- | --- | --- |
 | EPO OPS MCP | `mcp_servers_mac/epo-ops-mcp/epo-ops-mcp` | 本仓库保留 Go 源码：`mcp_servers_mac/epo-ops-mcp/{main.go,go.mod,go.sum}`。在该目录执行 `go build -o epo-ops-mcp .` 生成适配当前系统的二进制。其底层参考来源为 [patent-dev/epo-ops](https://github.com/patent-dev/epo-ops)。 | `EPO_CLIENT_KEY`, `EPO_CLIENT_SECRET` |
+| AMiner MCP | `uv run --directory mcp_servers_mac python aminer_mcp/main.py` | 本仓库保留 Python MCP 源码。论文分支使用 `/api/paper/search`、`/api/paper/info`、`/api/paper/search/pro` 和 `/api/paper/qa/search`。 | `AMINER_API_KEY` 或 `AMINER_TOKEN` |
 | Anna's Archive MCP | `mcp_servers_mac/annas-mcp/annas-mcp` | 本仓库不提交平台相关二进制。请从上游 [iosifache/annas-mcp](https://github.com/iosifache/annas-mcp) 的 [GitHub Releases](https://github.com/iosifache/annas-mcp/releases) 下载与你系统匹配的可执行文件，或从源码自行构建，并放到 settings 指定路径。 | `ANNAS_SECRET_KEY`, `ANNAS_DOWNLOAD_PATH`, `ANNAS_BASE_URL` |
 
 示例：
@@ -99,7 +101,7 @@ claude
 > "启动专利分析流程，目标专利号为 {publication_number}，请严格按照 CLAUDE.md 中定义的标准流程执行。"
 ```
 
-系统将会自动创建 `workspace/{publication_number}/` 目录，并按序唤醒 Agent A 至 F 进行操作。
+系统将会自动创建 `workspace/{publication_number}/` 目录，并按序唤醒专利主线 Agent。若论文分支被协调者启用，还会执行 G-H-F-A 的论文候选循环。
 
 ## ⚠️ 注意事项
 

@@ -18,6 +18,7 @@
         "aminer_mcp/main.py"
       ],
       "env": {
+        "AMINER_API_KEY": "your_aminer_token_here",
         "AMINER_TOKEN": "your_aminer_token_here"
       }
     },

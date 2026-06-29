@@ -8,10 +8,16 @@ import httpx
 from typing import Optional, List, Any
 
 API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/paper/qa/search"
+PAPER_SEARCH_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/paper/search"
 SEARCH_PRO_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/paper/search/pro"
 DETAIL_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/paper/detail"
 INFO_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/paper/info"
 PERSON_SEARCH_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/person/search"
+
+
+def get_token() -> Optional[str]:
+    """Return the AMiner token without exposing it."""
+    return os.environ.get("AMINER_API_KEY") or os.environ.get("AMINER_TOKEN")
 
 
 def search_papers(
@@ -41,9 +47,9 @@ def search_papers(
     - topic_high/middle/low: 关键词列表搜索，高/中/低优先级关键词（AND 关系）。
     """
 
-    token = os.environ.get("AMINER_TOKEN")
+    token = get_token()
     if not token:
-        return {"error": "AMINER_TOKEN environment variable not set"}
+        return {"error": "AMINER_API_KEY or AMINER_TOKEN environment variable not set"}
 
     # Build request payload
     # query 参数优先：如果使用 query，则忽略 topic_* 参数
@@ -106,6 +112,7 @@ def search_papers(
     headers = {
         "Content-Type": "application/json;charset=utf-8",
         "Authorization": token,
+        "X-Platform": "openclaw",
     }
 
     try:
@@ -146,12 +153,13 @@ def search_papers_pro(
     - size: Number of results per page (max 100)
     """
 
-    token = os.environ.get("AMINER_TOKEN")
+    token = get_token()
     if not token:
-        return {"error": "AMINER_TOKEN environment variable not set"}
+        return {"error": "AMINER_API_KEY or AMINER_TOKEN environment variable not set"}
 
     headers = {
         "Authorization": token,
+        "X-Platform": "openclaw",
     }
 
     params = {"page": page, "size": min(size, 100)}
@@ -181,6 +189,41 @@ def search_papers_pro(
         return {"error": str(e)}
 
 
+def search_papers_by_title(
+    title: str,
+    page: int = 1,
+    size: int = 10,
+) -> dict:
+    """Free title search.
+
+    Use this for known-title lookup or one-shot DOI supplementation. This is
+    not a broad topic search API.
+    """
+
+    token = get_token()
+    if not token:
+        return {"error": "AMINER_API_KEY or AMINER_TOKEN environment variable not set"}
+
+    if not title:
+        return {"error": "title is required"}
+
+    headers = {
+        "Authorization": token,
+        "X-Platform": "openclaw",
+    }
+
+    params = {"title": title, "page": max(page, 1), "size": min(size, 20)}
+
+    try:
+        response = httpx.get(PAPER_SEARCH_API_URL, params=params, headers=headers, timeout=30.0)
+        response.raise_for_status()
+        return response.json()
+    except httpx.HTTPStatusError as e:
+        return {"error": f"HTTP error: {e.response.status_code}", "detail": e.response.text}
+    except Exception as e:
+        return {"error": str(e)}
+
+
 def get_paper_info(paper_ids: List[str]) -> dict:
     """Get paper information via AMiner API.
 
@@ -188,9 +231,9 @@ def get_paper_info(paper_ids: List[str]) -> dict:
     Takes up to 100 paper IDs at a time.
     """
 
-    token = os.environ.get("AMINER_TOKEN")
+    token = get_token()
     if not token:
-        return {"error": "AMINER_TOKEN environment variable not set"}
+        return {"error": "AMINER_API_KEY or AMINER_TOKEN environment variable not set"}
 
     if not paper_ids:
         return {"error": "paper_ids is required (list of paper IDs)"}
@@ -201,6 +244,7 @@ def get_paper_info(paper_ids: List[str]) -> dict:
     headers = {
         "Content-Type": "application/json;charset=utf-8",
         "Authorization": token,
+        "X-Platform": "openclaw",
     }
 
     payload = {"ids": paper_ids}
@@ -222,15 +266,16 @@ def get_paper_detail(paper_id: str) -> dict:
     org, journal name, year, abstract, keywords, etc.
     """
 
-    token = os.environ.get("AMINER_TOKEN")
+    token = get_token()
     if not token:
-        return {"error": "AMINER_TOKEN environment variable not set"}
+        return {"error": "AMINER_API_KEY or AMINER_TOKEN environment variable not set"}
 
     if not paper_id:
         return {"error": "paper_id is required"}
 
     headers = {
         "Authorization": token,
+        "X-Platform": "openclaw",
     }
 
     params = {"id": paper_id}
@@ -262,13 +307,14 @@ def search_scholars(
     - offset: Starting position (max 0, meaning no offset)
     """
 
-    token = os.environ.get("AMINER_TOKEN")
+    token = get_token()
     if not token:
-        return {"error": "AMINER_TOKEN environment variable not set"}
+        return {"error": "AMINER_API_KEY or AMINER_TOKEN environment variable not set"}
 
     headers = {
         "Content-Type": "application/json;charset=utf-8",
         "Authorization": token,
+        "X-Platform": "openclaw",
     }
 
     payload = {}
@@ -315,11 +361,11 @@ def handle_request(request: dict) -> Optional[dict]:
                 "tools": [
                     {
                         "name": "search_papers",
-                        "description": "Search academic papers via AMiner API. Priority: query > topic_high > topic_middle > topic_low. query (natural language, slower - splits into keywords, ignores topic_* if provided), topic_high/middle/low (keyword lists), size (1-100), year (range), sci_flag, author_terms, org_terms, and more.",
+                        "description": "Search academic papers via AMiner Paper QA Search API (/api/paper/qa/search, natural-language or topic mode). Use concise natural-language queries (about 50-100 Chinese chars or equivalent) or topic_* arrays. Priority: query > topic_high > topic_middle > topic_low. Returns paper id/title/doi when available; not abstracts.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
-                                "query": {"type": "string", "description": "Natural language search query (slower). Takes priority over topic_* params. The query will be split into keywords to search papers."},
+                                "query": {"type": "string", "description": "Concise natural-language search query. Takes priority over topic_* params. The backend splits it into metadata keywords."},
                                 "topic_high": {"type": "array", "items": {"type": "string"}, "description": "High priority keywords (AND relation). Ignored if query is provided."},
                                 "topic_middle": {"type": "array", "items": {"type": "string"}, "description": "Medium priority keywords. Ignored if query is provided."},
                                 "topic_low": {"type": "array", "items": {"type": "string"}, "description": "Low priority keywords. Ignored if query is provided."},
@@ -336,8 +382,21 @@ def handle_request(request: dict) -> Optional[dict]:
                         }
                     },
                     {
+                        "name": "search_papers_by_title",
+                        "description": "Free AMiner title search (/api/paper/search). Use for known-title lookup or one-shot DOI supplementation after another search returns a title without DOI. Not suitable for broad topic search. page starts at 1; size max 20. Returns title/id/doi/year/first_author/venue_name when available.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string", "description": "Known or near-exact paper title"},
+                                "page": {"type": "integer", "default": 1, "description": "Page number (starting from 1)"},
+                                "size": {"type": "integer", "default": 10, "description": "Number of results per page (max 20)"},
+                            },
+                            "required": ["title"],
+                        }
+                    },
+                    {
                         "name": "search_papers_pro",
-                        "description": "Search papers via AMiner Pro API (GET, faster, cheaper 0.01 yuan/query). Use for keyword/abstract search. Returns title, id, doi, total count. Parameters: title, keyword, abstract, author, org, venue, order (year/n_citation), page, size (max 100).",
+                        "description": "Search papers via AMiner Paper Search Pro API (/api/paper/search/pro, 0.01 yuan/query). Use for keyword/field search, not long natural-language questions. Prefer 2-5 focused English terms or field-specific title/abstract text. Returns title, id, doi when available, total count; not abstracts.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -355,7 +414,7 @@ def handle_request(request: dict) -> Optional[dict]:
                     },
                     {
                         "name": "get_paper_info",
-                        "description": "Get paper information (title, volume, journal, authors) via AMiner API. Parameters: ids (list of paper IDs, max 100). Returns: title, issue (volume), raw (journal name), authors (name, name_zh), year, venue_id, abstract_slice, author_count.",
+                        "description": "Free batch paper info (/api/paper/info). Parameters: ids (list of paper IDs, max 100). Returns lightweight metadata including abstract_slice, title, authors, venue, year. abstract_slice is not a full abstract.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -366,7 +425,7 @@ def handle_request(request: dict) -> Optional[dict]:
                     },
                     {
                         "name": "get_paper_detail",
-                        "description": "Get detailed paper information including DOI via AMiner detail API. Parameters: id (paper ID). Returns: title, abstract, authors (name, org), doi, issn, issue, volume, year, keywords, venue (raw journal name). Use this to obtain the real DOI for a paper before downloading via Anna's MCP.",
+                        "description": "Paid single-paper detail API (/api/paper/detail, 0.01 yuan/query). Parameters: id (paper ID). Returns full abstract/keywords/authors/doi/venue/year when available. Use only when full metadata is necessary; do not call by default just to get more information.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -433,6 +492,21 @@ def handle_request(request: dict) -> Optional[dict]:
                 venue=arguments.get("venue"),
                 order=arguments.get("order"),
                 page=arguments.get("page", 0),
+                size=arguments.get("size", 10),
+            )
+
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}]
+                }
+            }
+
+        if tool_name == "search_papers_by_title":
+            result = search_papers_by_title(
+                title=arguments.get("title", ""),
+                page=arguments.get("page", 1),
                 size=arguments.get("size", 10),
             )
 
