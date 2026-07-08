@@ -8,7 +8,7 @@
         "EPO_CLIENT_SECRET": "your_epo_client_secret_here"
       }
     },
-    "aminer": {
+    "aminer_mcp": {
       "command": "uv",
       "args": [
         "run",

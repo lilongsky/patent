@@ -401,6 +401,7 @@ Agent H（只读 enriched log 做摘要初筛）
 ```
 
 - G 输出 `g_result.json` 和 `logs/enriched_candidates.json`；搜索结果无摘要时，由 G 调免费 `/api/paper/info` 批量补 `abstract_slice`。
+- 若 G 无法调用 AMiner MCP，协调者不得直接调用 AMiner 兜底；必须将该论文轮标记为 `failed_mcp_unavailable`，记录缺失工具名并停止该论文轮，直到 Agent G 的 MCP 绑定修复。
 - H 不调用 AMiner，只按 G 的 enriched log 对照 E 组特征初筛。
 - H 若输出 `is_valid_round=false`、明显偏题、无 `need_fulltext` 或给出明确 `re_search_suggestion`，协调者可创建下一轮 G。
 - GH 小循环只消耗 AMiner 搜索和轻量元数据，不启动 Anna/F/A。

@@ -4,7 +4,7 @@ description: 专利检索策略专家 - 设计检索式、执行检索、输出�
 tools: [Read, Write, Bash, WebFetch, WebSearch]
 mcpServers:
   - epo
-  # - aminer  # 论文检索由 Agent G/H 负责；Agent C 只执行专利检索
+  # - aminer_mcp  # 论文检索由 Agent G/H 负责；Agent C 只执行专利检索
 model: sonnet
 ---
 
