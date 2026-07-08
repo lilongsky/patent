@@ -211,7 +211,8 @@ memory: project
 3. D 的 `need_fulltext` 非空时，必须等待本轮全部 F 完成或 abandoned，再启动本轮 A；
 4. 必须等待本轮全部 A 完成或 abandoned，协调者读取本轮 A 结果形成 `a_confirmation`；
 5. 只有当前轮状态达到 `a_confirmed` 或 `completed`，才能创建下一轮并启动 C；
-6. 同一轮多个文献必须各自启动一个 F 并发处理；多个 A 也可并发，但下一轮 C 不得与上一轮 F/A 并行。
+6. 同一轮多个文献必须各自启动一个 F 并发处理；多个 A 也可并发；同一 `round_id` 内不得让下一阶段抢跑。
+7. 不同 `round_id` 可以并行，尤其是 A 已确认缺口后，`novelty_search` 补覆盖和 `gap_search` 补缺口可同时运行；但每个 round 内仍必须完整执行自己的 `C → D → F → A`。
 
 ### 文献去重与任务合并
 
@@ -234,7 +235,7 @@ memory: project
 | d_result.json 存在，本轮部分 `{doc_id}_f_result.json` 缺失 | 本轮 F 未完成 | 只为缺失 doc_id 并发启动单文献 agent-f |
 | 本轮 F 结果齐全，a_results/ 文件数 < 成功全文数量，b_result.json 不存在 | A组部分完成 | 仅对缺失的 doc_id 重新启动 agent-a |
 | 某 `{doc_id}_f_result.json` 中 status=failed | 单篇 F 失败 | 只重试该 doc_id，不重跑同批其他文献 |
-| a_results/ 存在高相似文献且仍有未公开/部分公开特征，gap_search 轮次 < 2，b_result.json 不存在 | A组发现缺口，需CDFA补充检索 | 启动 agent-c（search_goal=gap_search）→ agent-d → agent-f → agent-a |
+| a_results/ 存在高相似文献且仍有未公开/部分公开特征，gap_search 轮次 < 2，b_result.json 不存在 | A组发现缺口，需CDFA补充检索 | 启动 agent-c（search_goal=gap_search）→ agent-d → agent-f → agent-a；若 novelty 覆盖仍不足，可同时启动新的 novelty_search round |
 | a_results/ 全部完成，b_result.json 不存在 | B组未开始 | 先创建/校验 workflow_state.json 的 B 前 barrier；barrier 通过后启动 agent-b |
 | b_result.json 存在，evidence_search_request.needed=true，b_evidence.json 不存在 | B组完成但需公知常识证据检索 | 启动 agent-c（search_goal=common_knowledge_evidence）→ agent-d → 写入 b_evidence.json → 重启 agent-b |
 | b_result.json 存在，b_evidence.json 存在 | 公知常识证据检索完成，待B组更新 | 若 common_knowledge_evidence 轮次未超过2且 B 仍 needed=true，则继续新一轮证据检索；达到2轮后重启 B 并要求其基于证据不足作最终判断 |
@@ -301,7 +302,7 @@ memory: project
 
 **5-7. 完成本轮 F/A 并形成 A 确认**
 
-当某个 `round_id` 的 D 输出中 `need_fulltext` 列表非空时，先完成本轮文献确认，不得提前启动下一轮 C。
+当某个 `round_id` 的 D 输出中 `need_fulltext` 列表非空时，先完成本轮文献确认，不得在同一 round 内跳过 F/A 直接启动后续 C。其他已具备 A 确认输入的独立 round 不受此限制。
 
 ① 为每篇新的 `need_fulltext` 文献分别启动一个 Agent F，并发执行：
 ```
@@ -333,7 +334,7 @@ Agent(agent-a, {publication_number, doc_id: "{doc_id_2}", source_round_id: "{rou
 
 `a_confirmation` 只汇总 A 已输出的事实字段，例如 confidence、feature_matrix、unmatched_features、partially_matched_features、novelty_destroyed，不自行创造新的法理判断。
 
-④ 只有完成 A 确认后，协调者才判断是否创建下一轮：
+④ 只有完成 A 确认后，协调者才判断是否创建一个或多个后续轮次：
 ```
 Agent(agent-c, {
   publication_number,
@@ -348,12 +349,14 @@ Agent(agent-c, {
 })
 ```
 
-下一轮 C 必须同时读取上一轮 D 的检索建议和 A 的全文确认结果。发生冲突时，以 A 的全文结果为准，例如 D 认为摘要疑似公开 F3、但 A 确认全文缺失 F3，则下一轮仍应围绕 F3 调整检索。
+每个后续 C 必须同时读取其来源轮次的 D 检索建议和 A 全文确认结果。发生冲突时，以 A 的全文结果为准，例如 D 认为摘要疑似公开 F3、但 A 确认全文缺失 F3，则后续轮次仍应围绕 F3 调整检索。
 
-下一轮 `search_goal` 的选择：
-- A 为 `confirmed_partial`，且存在明确缺失/部分公开特征 → 下一轮切换为 `gap_search`；
-- A 为 `confirmed_not_relevant` 或 `not_applicable_no_candidates`，且整体检索覆盖仍不足 → 下一轮继续 `novelty_search` 并调整检索表达；
-- A 为 `confirmed_full_coverage`，或已满足其他终止条件 → 不创建下一轮。
+后续 `round_id` 创建规则：
+- 若当前仍在 `novelty_search`，且 C/D/A 任一侧显示必要特征未被 accepted query 覆盖、D 标记 `re_search_needed=true`、D 列出 `unsearched_essential_feature_ids`，或 A 仍有明确缺失/部分公开的必要特征 → 创建新的 `novelty_search` round 补覆盖；
+- 若 A 为 `confirmed_partial`，且已有明确的高相似文献缺失/部分公开特征 → 可同时创建新的 `gap_search` round 补缺口；该 round 必须冻结 `base_docs`、`target_features`、`source_round_id` 和 `previous_a_result_files`；
+- `novelty_search` 与 `gap_search` 可以并行运行，分别使用不同 `round_id`，分别完整执行 `C → D → F → A`；
+- A 为 `confirmed_not_relevant` 或 `not_applicable_no_candidates`，且整体检索覆盖仍不足 → 创建新的 `novelty_search` round 并调整检索表达；
+- A 为 `confirmed_full_coverage`，或已满足对应 search loop 的终止条件 → 不为该 search loop 创建后续 round。
 
 **novelty_search 的 CDFA 循环终止条件（任一满足）**：
 1. A 确认至少一篇高置信文献覆盖全部必要特征，且协调者确认检索覆盖充分；
@@ -364,8 +367,16 @@ Agent(agent-c, {
 
 `coverage_complete` 由协调者判断，至少满足：
 - 每个独立权利要求的必要特征均被至少一条已接受 CQL 覆盖；
+- C 的 `covered_feature_ids`、D 的 `coverage_observations`、A 的 `unmatched_features` / `partially_matched_features` 交叉检查后，不存在未检索或仅部分确认的必要特征；
 - 已执行直译临近检索与概念临近检索；
-- D 未指出仍有从未检索的关键特征簇。
+- D 未指出仍有从未检索的关键特征簇，且未要求继续 `novelty_search`。
+
+以下任一情况禁止将 `novelty_search` 写为 `completed` 或使用 `sufficient_evidence_collected`：
+- C 的 accepted query 未覆盖某个必要特征；
+- D 输出 `re_search_needed=true`、`unsearched_essential_feature_ids` 非空，或 `novelty_stop_blocker=true`；
+- A 确认仍有必要特征缺失/部分公开，且这些缺口尚未经过下一轮 `novelty_search` 覆盖。
+
+`workflow_state.json.search_loops.novelty_search` 终止时必须写入 `coverage_complete` 和受控 `termination_reason`：`full_coverage_doc_found` / `coverage_complete_no_more_direction` / `stagnation_with_incomplete_coverage` / `max_rounds_with_incomplete_coverage` / `tool_failure`。禁止使用含糊的 `sufficient_evidence_collected` 作为终止原因。
 
 不再以固定“至少 5 个有效轮”作为终止门槛。轮数是成本约束，不是检索质量指标。
 
@@ -414,8 +425,8 @@ G → H → F（按 DOI 调 Anna 下载并 OCR/提取）→ A（全文比对）�
 
 **B 前 barrier（硬性）**：
 只有同时满足以下条件，协调者才能启动 agent-b：
-1. `novelty_search` 已终止；
-2. `gap_search.status` 为 `completed` 或 `not_needed`，或已达到 2 轮上限并记录终止原因；
+1. `novelty_search` 已终止，且不存在 running 的 `novelty_search` round；
+2. `gap_search.status` 为 `completed` 或 `not_needed`，或已达到 2 轮上限并记录终止原因，且不存在 running 的 `gap_search` round；
 3. 所有登记到 `workflow_state.json.documents` 且未 abandoned 的 `need_fulltext` 文献均已 F 完成；
 4. 所有全文获取成功的文献均已 A 完成；
 5. F 失败或 A 失败的文献已被协调者标记为 `failed` 或 `abandoned`，并记录原因。
@@ -424,7 +435,7 @@ G → H → F（按 DOI 调 Anna 下载并 OCR/提取）→ A（全文比对）�
 8. 若 `prior_art_literature.json` 存在，已计算并登记其 SHA-256，且将文件指针传给 B。
 
 **A 驱动的 gap_search 子轮次（最多 2 轮）**：
-- gap_search 不是 novelty_search 结束后的独立流程，而是 A 确认 `confirmed_partial` 后产生的下一轮 CDFA。
+- gap_search 不是 novelty_search 结束后的独立流程，而是 A 确认 `confirmed_partial` 后产生的缺口补检 CDFA；它可以与后续 `novelty_search` 补覆盖 round 并行。
 - 协调者根据上一轮 A 结果选取相似度最高的 2-3 篇文献（优先 `confidence` 高、`d1_candidate_strength=high`、技术问题相近的文献）。
 - 若这些文献存在 `unmatched_features`、`partially_matched_features` 或 `feature_matrix.match_status in ["missing", "partial"]`，下一轮启动 `agent-c`：
   - `search_goal: "gap_search"`
@@ -433,10 +444,10 @@ G → H → F（按 DOI 调 Anna 下载并 OCR/提取）→ A（全文比对）�
   - `technical_problem`: E 组技术问题及 A 组对技术问题的判断
 - `agent-c` 根据上述缺口自行设计 CQL；`agent-d` 只按摘要判断结果是否疑似公开缺失特征，并输出 `need_fulltext` / `optional_fulltext` / `not_relevant`。
 - 对 `need_fulltext` 继续执行 `agent-f` 获取全文，再启动 `agent-a` 盲审。
-- 每个 gap_search 轮次也必须完整执行 `C → D → F → A`。只有 A 完成本轮全文确认后，才能决定是否启动下一轮 gap_search。
+- 每个 gap_search 轮次也必须完整执行 `C → D → F → A`。只有 A 完成本轮全文确认后，才能决定是否启动下一轮 gap_search；但不阻塞其他已具备输入的 `novelty_search` round。
 - 每轮结束后根据 A 的 `unmatched_features`、`partially_matched_features` 和 `feature_matrix` 重新计算目标缺口；若 A 确认缺口已经补足、连续无新增高价值结果，或达到 2 轮上限，则终止 gap_search。
 - 若从未出现明确缺口，将 `gap_search.status` 写为 `not_needed`。
-- B 只在整个 CDFA 循环结束后进行最终判断。
+- B 只在所有 active CDFA round 均结束并通过 B 前 barrier 后进行最终判断。
 
 **8. Agent B**（同步）：
 - 读取所有 `a_results/{doc_id}.json` 文件
@@ -511,8 +522,8 @@ G → H → F（按 DOI 调 Anna 下载并 OCR/提取）→ A（全文比对）�
            ↓
          协调者生成 a_confirmation
            ↓
-         满足终止条件？是 → 结束；否 → 启动下一轮 C
-其中：A 确认存在明确缺口时，下一轮 C 切换为 gap_search（仍是完整 CDFA，最多2轮）
+         满足终止条件？是 → 结束；否 → 可创建一个或多个后续 C round
+其中：A 确认存在明确缺口时，可并行创建 novelty_search 补覆盖 round 和 gap_search 补缺口 round（各自完整 CDFA，gap 最多2轮）
 条件触发论文分支：G-H 小循环先收敛摘要候选；H 放行后执行 F-A；只有 A 全文确认仍有缺口时才进入下一轮 G-H-F-A
 步骤 8：外部输入检查 → B 组终审（同步，B 前 barrier 通过后）
 步骤 9：生成报告（report.json + report.md）

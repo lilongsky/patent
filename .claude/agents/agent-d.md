@@ -69,6 +69,7 @@ model: sonnet
 - `re_search_needed` 只是摘要层建议，不能直接放行下一轮 C。协调者必须等待本轮 F/A 完成，并结合 A 的全文确认作最终决定。
 - **重搜建议**：如果需要重搜，必须提供具体理由和关键词调整建议（例如：“当前结果过于宽泛，建议增加技术特征 F2 以聚焦相关领域”）。
 - 输出 `coverage_observations`，明确本轮覆盖了哪些必要特征、仍有哪些关键特征没有被任何 accepted 查询覆盖。
+- 当 `search_goal="novelty_search"` 时，必须输出 `novelty_stop_blocker`：若 `re_search_needed=true`、`unsearched_essential_feature_ids` 非空，或任一必要特征未被 accepted 查询覆盖，则为 `true`；否则为 `false`。该字段只阻止协调者过早终止，不代表法律结论。
 - 不要求固定最少轮次；是否达到覆盖和收敛条件由协调者根据 `workflow_state.json` 判断。
 
 ### 步骤 5：向协调者极简汇报（防挤爆上下文）
@@ -125,6 +126,7 @@ model: sonnet
   "target_features": [],
   "is_valid_round": true,
   "re_search_needed": true,
+  "novelty_stop_blocker": true,
   "coverage_observations": {
     "covered_feature_ids": ["F1", "F2"],
     "unsearched_essential_feature_ids": ["F3"],
