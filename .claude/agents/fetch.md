@@ -1,5 +1,5 @@
 ---
-name: agent-f
+name: fetch
 description: 专利全文获取专家 - 获取目标专利和专利对比文件的完整全文
 tools: [Read, Write, Bash, WebFetch, WebSearch]
 mcpServers:

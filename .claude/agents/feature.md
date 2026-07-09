@@ -1,5 +1,5 @@
 ---
-name: agent-e
+name: feature
 description: 专利技术拆解员 - 拆解专利权利要求，提取原子特征、同义词扩展、技术问题
 tools: [Read, Write]
 model: sonnet
@@ -23,7 +23,7 @@ model: sonnet
 ## 工作目录
 
 **工作目录**：`{project_path}/workspace/{publication_number}/`
-例如：`/Users/longskyli/Desktop/patent/workspace/{publication_number}/`
+例如：`{project_path}/workspace/{publication_number}/`
 
 ### 输入文件
 - `{project_path}/workspace/{publication_number}/task_info.json` - 包含公开号、申请人类型、claims、abstract、IPC

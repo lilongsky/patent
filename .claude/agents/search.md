@@ -1,5 +1,5 @@
 ---
-name: agent-c
+name: search
 description: 专利检索策略专家 - 设计检索式、执行检索、输出分轮检索结果
 tools: [Read, Write, Bash, WebFetch, WebSearch]
 mcpServers:
@@ -73,6 +73,7 @@ model: sonnet
 - **必须执行**
 - 设计 CQL 检索式，目标是将每条被接受的查询结果压缩到 ≤80 篇。
 - 每轮至少构建 2 条不同目的的候选 CQL：`literal_proximity`（直译临近检索）和 `conceptual_proximity`（意译/上位概念临近检索）。如本轮为 `gap_search` 或 `common_knowledge_evidence`，还必须构建 `target_feature_proximity`（围绕目标特征）。
+- `gap_search` 检索式不得只搜目标缺口特征 B 的直译词；还必须考虑摘要中可能只出现代理线索 A、但全文中可能公开 B 的情况，构建 A/B 代理检索词和桥接关系词。
 - 可以在本轮内多次调用 EPO 试探数量；只把 `1 <= total_results <= 80` 且技术目的明确的查询标记为 accepted。0 结果查询可记录为 rejected，但不能用于证明检索覆盖充分。
 
 #### 非专利文献检索（由 G/H 负责）
@@ -259,6 +260,11 @@ keywords="ta=机器学习 AND ta=分类"
 - 汇总这些文献的 `unmatched_features`、`partially_matched_features`，以及 `feature_matrix` 中 `match_status = "missing"` 或 `"partial"` 的特征作为 `target_features`。
 - 查询核心是 `target_features`，不是 base_docs 已经公开的大量通用特征。
 - CQL 应包含目标缺失特征的 prox 表达，并结合 E 组技术问题与 A 组技术问题判断；不要强行 AND base_doc 的全部已公开特征。
+- 对每个目标缺口特征，必须拆分并记录三组词：
+  - `B_exact_terms`：缺口特征本身、同义词、上位/下位表达；
+  - `A_proxy_terms`：摘要中更可能出现、且在该技术场景下可能导向 B 的结构、步骤、输入/输出、应用对象或技术效果；
+  - `bridge_terms`：连接 A 与 B 的功能关系、技术问题、控制关系或应用上下文。
+- 至少一条 accepted 或 rejected 查询必须体现 `A_proxy_terms + bridge_terms`，用于捕获“摘要出现 A、全文可能出现 B”的候选；不得因摘要检索阶段看不到 B 就放弃该方向。
 - 若多个高相似文献缺失同一特征，优先补检该共同缺口。
 - 输出中必须记录 `base_docs`、`target_features`、`technical_problem`、每条查询的 `purpose` 和选择这些目标特征的原因。
 

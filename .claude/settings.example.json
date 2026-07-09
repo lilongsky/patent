@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "epo": {
-      "command": "/Users/longskyli/Desktop/patent/mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
+      "command": "{project_path}/mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
       "args": [],
       "env": {
         "EPO_CLIENT_KEY": "your_epo_client_key_here",
@@ -13,17 +13,19 @@
       "args": [
         "run",
         "--directory",
-        "/Users/longskyli/Desktop/patent/mcp_servers_mac",
+        "{project_path}/mcp_servers_mac",
         "python",
         "aminer_mcp/main.py"
       ],
       "env": {
         "AMINER_API_KEY": "your_aminer_token_here",
-        "AMINER_TOKEN": "your_aminer_token_here"
+        "AMINER_TOKEN": "your_aminer_token_here",
+        "UV_CACHE_DIR": ".tmp/uv-cache",
+        "UV_TOOL_DIR": ".tmp/uv-tools"
       }
     },
     "annas": {
-      "command": "/Users/longskyli/Desktop/patent/mcp_servers_mac/annas-mcp/annas-mcp",
+      "command": "{project_path}/mcp_servers_mac/annas-mcp/annas-mcp",
       "args": [
         "mcp"
       ],
@@ -38,7 +40,7 @@
       "args": [
         "run",
         "--directory",
-        "/Users/longskyli/Desktop/patent/mcp_servers_mac/paddleocr_direct",
+        "{project_path}/mcp_servers_mac/paddleocr_direct",
         "python",
         "main.py"
       ],

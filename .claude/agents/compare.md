@@ -1,5 +1,5 @@
 ---
-name: agent-a
+name: compare
 description: 专利盲审校对员 - 基于全文和E组特征进行特征比对，评估文献与目标专利的匹配程度
 tools: [Read, Write]
 model: sonnet

@@ -1,5 +1,5 @@
 ---
-name: agent-h
+name: pscreen
 description: 论文摘要初筛专家 - 基于 G 的 enriched log 对照 E 组特征筛选论文
 tools: [Read, Write]
 model: sonnet
@@ -40,7 +40,7 @@ model: sonnet
 
 ### 步骤 2：摘要初筛
 
-对每篇候选按三要素评分：
+对每篇候选按三要素评分。若 `g_result.paper_search_goal="gap_search"`，核心特征只看任务传入或 `g_result` 记录的 `target_features`，不要按全部 E 组特征稀释评分。
 
 1. 技术领域是否相同或相近；
 2. 技术问题是否相同或相近；

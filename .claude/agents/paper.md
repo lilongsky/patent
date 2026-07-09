@@ -1,5 +1,5 @@
 ---
-name: agent-g
+name: paper
 description: 论文检索专家 - 使用 AMiner 检索论文并补齐可筛选元数据
 tools: [Read, Write]
 mcpServers:
@@ -35,6 +35,7 @@ model: sonnet
 - `paper_search_goal`：`novelty_search` / `gap_search`
 - `known_paper_ids`、`known_dois`：跨轮去重
 - `prior_art_cutoff_date`：格式 `YYYYMMDD`，用于记录，不在 G 中作最终日期准入判断
+- `paper_search_goal="gap_search"` 时还必须包含 `target_features`、`base_docs` 和 `previous_a_result_files`
 - 第二轮起传入 `previous_h_result_file` 或 `previous_a_confirmation`
 
 同一轮所有输出必须写入 `paper_rounds/{round_id}/`。不得覆盖历史轮次。
@@ -60,6 +61,8 @@ model: sonnet
    - 调用 `mcp__aminer_mcp__search_papers_by_title`
    - 使用免费 `/api/paper/search`
    - 只用于已知标题定位或补 DOI，不用于宽泛主题搜索
+
+`gap_search` 轮必须围绕 `target_features` 检索：优先使用缺口特征本身、同义词、上位/下位表达，以及 A 组确认的技术问题；不得因 E 组 `paper_search_recommended=false` 跳过。
 
 ## 元数据补齐
 
@@ -87,6 +90,7 @@ model: sonnet
   "task_id": "xxx",
   "round_id": "paper_round_001",
   "paper_search_goal": "novelty_search",
+  "target_features": [],
   "status": "completed",
   "query_plan": [
     {

@@ -1,5 +1,5 @@
 ---
-name: agent-b
+name: judge
 description: 专利终审法官 - 判断新颖性和创造性，说明文献不可用原因
 tools: [Read, Write, WebFetch, WebSearch]
 model: sonnet
