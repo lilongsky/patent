@@ -7,7 +7,7 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 
 # Workflow State Contract
 
-`workflow_state.json` 是小型任务账本，只保存阶段、轮次、文件指针、F/A 状态、running tasks、重试计数、barrier、外部输入指纹和终止原因。
+`workflow_state.json` 是小型任务账本，只保存阶段、轮次、文件指针、`fetch` / `compare` 状态、running tasks、重试计数、barrier、外部输入指纹和终止原因。
 
 禁止复制全文、摘要、完整检索式列表、`coverage_observations`、特征矩阵、长 reasoning 或最终报告摘要。需要业务细节时读取 state 指向的结果文件。
 
@@ -38,7 +38,7 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 - 异常状态：`failed` / `abandoned`
 - document `f_status`: `not_started` / `running` / `success` / `failed` / `abandoned`
 - document `a_status`: `not_started` / `running` / `completed` / `failed` / `abandoned`
-- C、D、F、A 各最多 2 次尝试；仍失败则 abandoned。
+- `search`、`screen`、`fetch`、`compare` 各最多 2 次尝试；仍失败则 abandoned。
 - `abandoned` 必须有 `reason`，不得无限恢复重试。
 
 ## 断点恢复入口
@@ -49,13 +49,13 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 | --- | --- |
 | 无 `task_info.json` | 初始化 |
 | 有 `task_info.json` 无 `e_result.json` | 启动 `feature` |
-| 有 `e_result.json` 无 C 结果 | 启动 `search` |
-| 有 C 无 D | 启动 `screen` |
-| D 后缺 `{doc_id}_f_result.json` | 只为缺失 doc 启动 `fetch` |
-| F 齐但 A 缺失 | 只为缺失 doc 启动 `compare` |
-| A 有高相似但有缺口 | 启动 `gap_search` CDFA；若 novelty 覆盖仍不足，同时启动 `novelty_search` 补覆盖 |
+| 有 `e_result.json` 无 `c_result.json` | 启动 `search` |
+| 有 `c_result.json` 无 `d_result.json` | 启动 `screen` |
+| `screen` 后缺 `{doc_id}_f_result.json` | 只为缺失 doc 启动 `fetch` |
+| `fetch` 齐但 `compare` 缺失 | 只为缺失 doc 启动 `compare` |
+| `compare` 有高相似但有缺口 | 启动 `gap_search` 专利轮次；若 novelty 覆盖仍不足，同时启动 `novelty_search` 补覆盖 |
 | 专利 `gap_search` 无候选/达上限后仍有目标缺口 | 启动论文 `paper_search_goal="gap_search"`，不受 `paper_search_recommended` 限制 |
-| A 全部完成、B 未开始 | 校验 B 前 barrier，确认 novelty 已按受控 `termination_reason` 终止后启动 `judge` |
-| B 请求公知常识证据 | 执行证据 CDFA 后重启 `judge` |
-| B 完成但缺报告 | 生成 `report.json` + `report.md` |
+| `compare` 全部完成、`judge` 未开始 | 校验 `judge` 前 barrier，确认 novelty 已按受控 `termination_reason` 终止后启动 `judge` |
+| `judge` 请求公知常识证据 | 执行证据检索轮次后重启 `judge` |
+| `judge` 完成但缺报告 | 生成 `report.json` + `report.md` |
 | 两个报告均存在 | 询问是否重新开始 |

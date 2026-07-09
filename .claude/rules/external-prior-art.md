@@ -10,7 +10,7 @@ description: 外部 prior_art_literature 输入、NPL 准入、全文正规化�
 
 `prior_art_literature.json` 是外部工具写入的候选结果，不是已核验法律结论。其匹配结论只能作为线索。
 
-## B 前处理
+## `judge` 前处理
 
 - 每次恢复流程、启动 `judge` 前、生成报告前，都要重新计算 SHA-256。
 - 若文件存在，登记到 `workflow_state.json.external_inputs.prior_art_literature`。

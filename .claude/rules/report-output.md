@@ -10,7 +10,7 @@ description: 最终 report.json 和 report.md 的输出契约
 
 最终必须同时生成：
 
-- `report.json`：机器可读结构化结果，保留 E/C/D/A/B/F 关键字段、检索循环、证据链和最终判定。
+- `report.json`：机器可读结构化结果，保留各结果文件关键字段、检索循环、证据链和最终判定。
 - `report.md`：人工可读中国大陆专利审查报告。不是 JSON 展开，必须基于流水线结果归纳成可复核 Markdown。
 
 ## report.md 必须体现

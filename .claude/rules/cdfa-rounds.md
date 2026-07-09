@@ -3,10 +3,10 @@ paths:
   - "workspace/**/search_rounds/**"
   - "workspace/**/fulltext_batches/**"
   - "workspace/**/a_results/**"
-description: 专利 CDFA 检索轮次、屏障、去重、gap search 和 novelty 终止规则
+description: 专利检索轮次、屏障、去重、gap search 和 novelty 终止规则
 ---
 
-# CDFA Rounds
+# Patent Rounds
 
 每个专利检索轮次严格执行：`search -> screen -> fetch -> compare`。
 
@@ -16,55 +16,55 @@ description: 专利 CDFA 检索轮次、屏障、去重、gap search 和 novelty
 - `screen.need_fulltext` 为空时，本轮 `a_confirmation_status = not_applicable_no_candidates`。
 - `screen.need_fulltext` 非空时，必须等待本轮全部 `fetch` 到达 `success` / `abandoned`，再启动 `compare`。
 - 必须等待本轮全部 `compare` 到达 `completed` / `abandoned`，协调者才能形成 `a_confirmation`。
-- 只有当前轮达到 `a_confirmed` 或 `completed`，才能创建后续 C round。
+- 只有当前轮达到 `a_confirmed` 或 `completed`，才能创建后续 `search` round。
 - 同轮多个 `fetch`、多个 `compare` 可并发；不得让同一 `round_id` 的下一阶段抢跑。
 
 ## 文献去重
 
 - 以规范化 `doc_id` 为主键；有专利族标识时保留公开文本最完整且日期合格的一件。
 - 同一文献被多个 round 命中时，只追加 `source_round_ids` / `search_goals`，不得重复启动 `fetch` 或覆盖已有 `compare`。
-- 已有全文但 A 未完成，只启动 `compare`；已有 A 结果则复用。
-- `optional_fulltext` 默认只登记，不阻塞 B；只有协调者提升为 `need_fulltext` 后才进入 F/A。
-- 目标专利、晚于 `prior_art_cutoff_date` 的文献、B 指定排除的 D1/D2 不得进入候选队列。
+- 已有全文但 `compare` 未完成，只启动 `compare`；已有 `compare` 结果则复用。
+- `optional_fulltext` 默认只登记，不阻塞 `judge`；只有协调者提升为 `need_fulltext` 后才进入 `fetch` / `compare`。
+- 目标专利、晚于 `prior_art_cutoff_date` 的文献、`judge` 指定排除的 D1/D2 不得进入候选队列。
 
 ## 后续轮创建
 
-后续 `search` 必须同时接收来源轮次 D 建议和 A 全文确认。D 与 A 冲突时，以 A 为准。
+后续 `search` 必须同时接收来源轮次 `screen` 建议和 `compare` 全文确认。两者冲突时，以 `compare` 为准。
 
-- 当前仍在 `novelty_search` 且 C/D/A 任一侧显示覆盖不足、D 要求重搜、D 有 `novelty_stop_blocker`、或 A 仍有必要特征缺失/部分公开：创建新的 `novelty_search` round 补覆盖。
-- A 为 `confirmed_partial` 且有高相似文献缺失/部分公开特征：可同时创建 `gap_search` round 补缺口。
+- 当前仍在 `novelty_search` 且 `search` / `screen` / `compare` 任一侧显示覆盖不足、`screen` 要求重搜、`screen` 有 `novelty_stop_blocker`、或 `compare` 仍有必要特征缺失/部分公开：创建新的 `novelty_search` round 补覆盖。
+- `compare` 为 `confirmed_partial` 且有高相似文献缺失/部分公开特征：可同时创建 `gap_search` round 补缺口。
 - `gap_search` 必须冻结 `base_docs`、`target_features`、`source_round_id`、`previous_a_result_files`。
-- `novelty_search` 和 `gap_search` 可并行，但各自完整执行 CDFA；`gap_search` 不替代 `novelty_search`，也不计入 novelty 的连续无进展终止计数。
+- `novelty_search` 和 `gap_search` 可并行，但各自完整执行 `search -> screen -> fetch -> compare`；`gap_search` 不替代 `novelty_search`，也不计入 novelty 的连续无进展终止计数。
 
 ## Novelty 终止
 
 任一满足可终止：
 
-1. A 确认至少一篇高置信文献覆盖全部必要特征，且协调者确认检索覆盖充分。
-2. `coverage_complete = true`，A/D 均无可执行新方向。
-3. 连续 2 个完整 CDFA 轮次经 A 确认后没有新增高价值文献或缺口收敛。
-4. 完整 CDFA 轮次达到 10。
+1. `compare` 确认至少一篇高置信文献覆盖全部必要特征，且协调者确认检索覆盖充分。
+2. `coverage_complete = true`，`compare` / `screen` 均无可执行新方向。
+3. 连续 2 个完整专利检索轮次经 `compare` 确认后没有新增高价值文献或缺口收敛。
+4. 完整专利检索轮次达到 10。
 5. 配额或工具失败，且 state 写明 `termination_reason`。
 
 禁止用含糊的 `sufficient_evidence_collected`。受控终止原因：`full_coverage_doc_found` / `coverage_complete_no_more_direction` / `stagnation_with_incomplete_coverage` / `max_rounds_with_incomplete_coverage` / `tool_failure`。
 
 `coverage_complete` 至少满足：
 - 每个独立权利要求的必要特征均被至少一条 accepted CQL 覆盖。
-- C 的 `covered_feature_ids`、D 的 `coverage_observations`、A 的 `unmatched_features` / `partially_matched_features` 交叉检查后，不存在未检索或仅部分确认的必要特征。
+- `search` 的 `covered_feature_ids`、`screen` 的 `coverage_observations`、`compare` 的 `unmatched_features` / `partially_matched_features` 交叉检查后，不存在未检索或仅部分确认的必要特征。
 - 已执行直译临近检索与概念临近检索。
-- D 未指出仍有未检索的关键特征簇，且未要求继续 `novelty_search`。
+- `screen` 未指出仍有未检索的关键特征簇，且未要求继续 `novelty_search`。
 
 以下任一情况禁止将 `novelty_search` 写为 `completed`：
-- C 的 accepted query 未覆盖某个必要特征。
-- D 输出 `re_search_needed=true`、`unsearched_essential_feature_ids` 非空，或 `novelty_stop_blocker=true`。
-- A 确认仍有必要特征缺失/部分公开，且这些缺口尚未经过下一轮 `novelty_search` 覆盖。
+- `search` 的 accepted query 未覆盖某个必要特征。
+- `screen` 输出 `re_search_needed=true`、`unsearched_essential_feature_ids` 非空，或 `novelty_stop_blocker=true`。
+- `compare` 确认仍有必要特征缺失/部分公开，且这些缺口尚未经过下一轮 `novelty_search` 覆盖。
 
 若 `coverage_complete=false` 却停止，最终报告必须披露检索局限，不能写“已穷尽检索”。
 
 ## Gap Search
 
-`gap_search` 不是 `novelty_search` 结束后的独立流程，也不是 B 参与的普通循环。它由 A 的 `confirmed_partial` 触发，最多 2 轮，可与后续 `novelty_search` 补覆盖 round 并行。每轮重新根据 A 的 `unmatched_features`、`partially_matched_features`、`feature_matrix` 确定目标缺口。若从未出现明确缺口，写 `gap_search.status = not_needed`。
+`gap_search` 不是 `novelty_search` 结束后的独立流程，也不是 `judge` 参与的普通循环。它由 `compare` 的 `confirmed_partial` 触发，最多 2 轮，可与后续 `novelty_search` 补覆盖 round 并行。每轮重新根据 `compare` 的 `unmatched_features`、`partially_matched_features`、`feature_matrix` 确定目标缺口。若从未出现明确缺口，写 `gap_search.status = not_needed`。
 
-`gap_search` 的候选准入可以基于摘要代理线索：摘要出现 A，且 A 在该技术场景下合理可能导向目标缺口特征 B 时，D 可将文献放入 `optional_fulltext` 或 `need_fulltext`。是否真正公开 B 只能由 F/A 在全文阶段确认，不得因摘要未明示 B 就提前排除。
+`gap_search` 的候选准入可以基于摘要代理线索：摘要出现代理特征，且该代理特征在技术场景下合理可能导向目标缺口特征时，`screen` 可将文献放入 `optional_fulltext` 或 `need_fulltext`。是否真正公开目标缺口特征只能由 `fetch` / `compare` 在全文阶段确认，不得因摘要未明示就提前排除。
 
-若专利 `gap_search` 达到 2 轮、无有效候选，或 F/A 后仍未确认目标缺口特征，协调者必须启动论文 `gap_search` 轮补检这些 `target_features`；该触发不受 E 组 `paper_search_recommended` 限制。若 `paper` 无法调用 AMiner，按 `failed_mcp_unavailable` 停止，不得由协调者兜底检索。
+若专利 `gap_search` 达到 2 轮、无有效候选，或 `fetch` / `compare` 后仍未确认目标缺口特征，协调者必须启动论文 `gap_search` 轮补检这些 `target_features`；该触发不受 `feature.paper_search_recommended` 限制。若 `paper` 无法调用 AMiner，按 `failed_mcp_unavailable` 停止，不得由协调者兜底检索。

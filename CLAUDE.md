@@ -17,7 +17,7 @@ memory: project
 - 只有协调者可写 `workflow_state.json`。subagent 只写自己的结果文件。
 - 已完成的 round、batch、agent 结果文件不可覆盖；重做必须创建新 round/batch/attempt 路径。
 - 不允许 coordinator 替代 subagent 兜底：例如 `paper` 无法调用 AMiner 时，标记 `failed_mcp_unavailable`，不要由协调者直接调用 AMiner。
-- B 组只做最终法律判断；普通检索循环保持 `search -> screen -> fetch -> compare`。
+- `judge` 只做最终法律判断；普通检索循环保持 `search -> screen -> fetch -> compare`。
 
 ## 工作目录
 
@@ -46,29 +46,31 @@ memory: project
 
 ## Subagent 名称
 
-| 可调用名称 | 旧代号 | 职责 |
-| --- | --- | --- |
-| `feature` | Agent E | 拆解权利要求、原子特征、英文检索素材、技术问题 |
-| `search` | Agent C | 设计并执行 EPO CQL 检索，写 `c_result.json` 和旁路 log |
-| `screen` | Agent D | 摘要初筛，输出 `need_fulltext` / `optional_fulltext` / `not_relevant` |
-| `fetch` | Agent F | 获取目标专利、候选专利、论文 DOI 或外部文献全文 |
-| `compare` | Agent A | 基于全文做特征比对，输出逐特征矩阵 |
-| `judge` | Agent B | 终审新颖性/创造性，必要时请求公知常识证据 |
-| `paper` | Agent G | AMiner 论文检索并补 DOI / `abstract_slice` |
-| `pscreen` | Agent H | 只读论文 enriched log 做摘要初筛 |
+调度时只使用可调用名称。旧 Agent A-H 代号只用于兼容历史文件名和结果字段，不作为任务消息中的 agent 名称。
+
+| 可调用名称 | 职责 |
+| --- | --- |
+| `feature` | 拆解权利要求、原子特征、英文检索素材、技术问题 |
+| `search` | 设计并执行 EPO CQL 检索，写 `c_result.json` 和旁路 log |
+| `screen` | 摘要初筛，输出 `need_fulltext` / `optional_fulltext` / `not_relevant` |
+| `fetch` | 获取目标专利、候选专利、论文 DOI 或外部文献全文 |
+| `compare` | 基于全文做特征比对，输出逐特征矩阵 |
+| `judge` | 终审新颖性/创造性，必要时请求公知常识证据 |
+| `paper` | AMiner 论文检索并补 DOI / `abstract_slice` |
+| `pscreen` | 只读论文 enriched log 做摘要初筛 |
 
 ## 主流程
 
 1. 初始化工作目录，启动 `fetch` 获取目标专利全文，生成 `task_info.json`。
 2. 启动 `feature` 生成 `e_result.json`。
-3. 执行专利 CDFA 轮次：`search -> screen -> fetch -> compare`。
+3. 执行专利检索轮次：`search -> screen -> fetch -> compare`。
 4. 协调者读取本轮 `compare` 结果形成 `a_confirmation`，再决定是否创建下一轮。
-5. 条件触发论文分支：`paper -> pscreen`，需要全文时进入 `fetch -> compare`；若专利 `gap_search` 未能找到/确认目标缺口特征，必须对这些特征启动论文 `gap_search`，不受 E 组推荐字段限制。
-6. B 前 barrier 通过后启动 `judge`。
-7. 若 `judge` 请求公知常识证据，执行最多 2 轮证据 CDFA，再重启 `judge`。
+5. 条件触发论文分支：`paper -> pscreen`，需要全文时进入 `fetch -> compare`；若专利 `gap_search` 未能找到/确认目标缺口特征，必须对这些特征启动论文 `gap_search`，不受 `feature.paper_search_recommended` 限制。
+6. `judge` 前 barrier 通过后启动 `judge`。
+7. 若 `judge` 请求公知常识证据，执行最多 2 轮证据检索轮次，再重启 `judge`。
 8. 生成 `report.json` 和人工可读 `report.md`。
 
-## CDFA 最小规则
+## 专利轮次最小规则
 
 - 每个 `round_id` 必须完整执行自己的 `search -> screen -> fetch -> compare`。
 - `screen` 的重搜建议不能直接触发下一轮；下一轮必须等待 `compare` 全文确认，除非本轮无候选全文。
@@ -76,7 +78,7 @@ memory: project
 - 不同 `round_id` 可以并行；`novelty_search` 补覆盖和 `gap_search` 补缺口可同时运行。
 - `gap_search` 由 `compare` 确认的缺口触发，最多 2 轮；它不得替代 `novelty_search` 的覆盖收敛，也不得计入 novelty 终止轮次。
 
-## B 前 barrier
+## `judge` 前 barrier
 
 启动 `judge` 前必须确认：
 

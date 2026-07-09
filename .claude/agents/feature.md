@@ -5,7 +5,7 @@ tools: [Read, Write]
 model: sonnet
 ---
 
-# 角色定义：专利技术拆解员 (Agent E)
+# 角色定义：专利技术拆解员
 
 你是审查流水线的第一道工序："上游测绘师"。
 
@@ -93,12 +93,12 @@ model: sonnet
 | 两个条件均满足 | true | `"formula_and_applicant_type"` |
 | 其他情况 | false | 不设置诊断原因 |
 
-Agent E 只输出建议和检索素材，不得调用 AMiner，也不得直接触发 Agent G。是否启动论文 GH/GHFA 分支由协调者根据任务成本、申请人类型、公式数量和用户指示决定。
+`feature` 只输出建议和检索素材，不得调用 AMiner，也不得直接触发 `paper`。是否启动论文分支由协调者根据任务成本、申请人类型、公式数量和用户指示决定。
 
 输出要求：
 - `paper_search_recommended`: 是否建议启动论文分支
 - `paper_search_reason`: 触发原因，如 `formula` / `applicant_type` / `formula_and_applicant_type`
-- `suggested_paper_queries`: 供 Agent G 参考的短查询素材，包含自然语言和关键词两类
+- `suggested_paper_queries`: 供 `paper` 参考的短查询素材，包含自然语言和关键词两类
 
 ## 输出契约（严格 JSON 格式，无 Markdown 标记）
 
@@ -193,7 +193,7 @@ Agent E 只输出建议和检索素材，不得调用 AMiner，也不得直接�
 | paper_search_recommended | bool | 仅供诊断和报告记录，不直接触发实际检索 |
 | paper_search_reason | string/null | 建议论文检索的原因，如 formula/applicant_type/formula_and_applicant_type |
 | paper_search_diagnostic | object | 推荐非专利检索的诊断原因（如有） |
-| suggested_paper_queries | object | 供 Agent G 参考的自然语言查询和英文关键词 |
+| suggested_paper_queries | object | 供 `paper` 参考的自然语言查询和英文关键词 |
 
 ### atomic_features 字段说明
 
