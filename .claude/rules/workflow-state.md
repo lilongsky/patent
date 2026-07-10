@@ -31,6 +31,8 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 
 `phase` 只用于人类概览，不能作为调度依据。真实状态由 `search_loops`、`rounds`、`documents`、`running_tasks` 和 `barriers` 联合判断。
 
+论文自动获取路径耗尽且仍需用户提供全文时，`phase` 可写 `awaiting_manual_fulltext`；真实暂停条件为 `barriers.manual_fulltext.status == "blocked"`，恢复后写 `resolved`。该 barrier 只保存待处理 `external_doc_id`、人工文件 SHA-256（如有）和结果文件指针，不复制标题、DOI、特征矩阵或长说明。
+
 ## 状态和重试
 
 - search loop: `not_started` / `running` / `completed` / `not_needed` / `blocked`
@@ -55,6 +57,8 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 | `fetch` 齐但 `compare` 缺失 | 只为缺失 doc 启动 `compare` |
 | `compare` 有高相似但有缺口 | 启动 `gap_search` 专利轮次；若 novelty 覆盖仍不足，同时启动 `novelty_search` 补覆盖 |
 | 专利 `gap_search` 无候选/达上限后仍有目标缺口 | 启动论文 `paper_search_goal="gap_search"`，不受 `paper_search_recommended` 限制 |
+| 论文自动获取失败，其他论文轮次结束后仍有相关缺口 | 按 `.claude/rules/paper-branch.md` 设置 `manual_fulltext` barrier，提示用户提供本地全文或明确放弃 |
+| `manual_fulltext` barrier blocked 且用户提供本地文件 | 只重跑对应论文 `fetch`；身份通过后只补跑该篇 `compare`，再计算 barrier |
 | `compare` 全部完成、`judge` 未开始 | 校验 `judge` 前 barrier，确认 novelty 已按受控 `termination_reason` 终止后启动 `judge` |
 | `judge` 请求公知常识证据 | 执行证据检索轮次后重启 `judge` |
 | `judge` 完成但缺报告 | 生成 `report.json` + `report.md` |

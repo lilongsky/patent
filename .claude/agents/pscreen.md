@@ -61,6 +61,8 @@ model: sonnet
 
 `need_fulltext` 只能包含 DOI 存在的论文。高相关但 DOI 缺失的候选进入 `blocked_fulltext`，原因写 `doi_missing`。
 
+每个 `need_fulltext` 对象必须能通过同一 `external_doc_id` 对应到 `high_relevance` 中恰好一个对象，且该对象的 `matched_features` 非空。后续人工全文断点据此判断获取失败的论文是否仍可能覆盖缺口特征。
+
 `h_result.json` 必须是严格 JSON：
 
 ```json

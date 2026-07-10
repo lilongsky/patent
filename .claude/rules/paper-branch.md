@@ -31,14 +31,31 @@ description: 论文检索分支、AMiner 边界、论文全文获取和 compare 
 
 - 只有 `pscreen.need_fulltext` 中 DOI 存在的论文，才能登记 `paper_doc_task`。
 - 每篇论文一个 `fetch`。`fetch` 只能按 DOI 调 Anna，不得用标题、作者或关键词搜索 Anna。
-- Anna 下载成功不等于全文成功；必须生成 `external_texts/{external_doc_id}.md`。
-- `compare` 接收 `doc_type: scholar_paper`、`external_doc_id`、`h_result_file`。
+- Anna 下载成功不等于全文成功；必须生成 `external_fulltext_results/{external_doc_id}_f_result.json`，并通过论文身份校验后才能生成正式 `external_texts/{external_doc_id}.md`。
+- `compare` 只接收 `status: success` 且 `identity_check.status: passed` 的论文，参数包含 `doc_type: scholar_paper`、`external_doc_id`、`h_result_file`。
 - 只有 `compare` 全文确认仍有明确缺口且能指导下一轮论文检索，才创建下一轮 `paper`。
 - 不设计 `pscreen -> fetch -> compare` 的局部循环；`pscreen` 不能反复直接调 `fetch` / `compare`。
+
+## 人工全文断点
+
+单篇 `fetch` 失败时不得立即打断用户。协调者先完成其余可自动获取论文的 `fetch -> compare` 和仍有新增价值的后续论文检索轮次；自动路径完成或受控终止后，再同时检查：
+
+1. 论文来自 `pscreen.need_fulltext`，自动获取结果为 `failed` / `partial` 或论文身份校验未通过，且未记录 `user_declined_manual_fulltext`；
+2. 不存在 running 的 `paper` / `pscreen` / 论文 `fetch` / 论文 `compare` 任务，所有成功全文均已完成 `compare`；
+3. 综合所有 `compare` 结果仍有未覆盖或仅部分确认的必要特征；
+4. 失败论文对应的 `high_relevance.matched_features` 与上述缺口特征至少有一个交集。
+
+四项全部满足时，设置 `barriers.manual_fulltext.status: "blocked"`，`phase` 可显示 `awaiting_manual_fulltext`，并停止进入 `judge` 或生成报告。barrier 只保存 `external_doc_id`、人工文件 SHA-256（如有）及相关 `h_result`、`f_result`、`compare` 文件指针；标题、DOI和特征详情按指针读取，不复制进 state。
+
+协调者一次性向用户列出待补论文的标题、DOI、自动获取失败原因和仍待确认的特征，并提示两种恢复选择：提供该论文 PDF/Markdown 的本地路径，或明确放弃该论文。不得由协调者自行按标题搜索或替代 `fetch` 获取全文。
+
+- 用户提供文件：把路径登记为该篇 `paper_doc_task.manual_fulltext_path`，只重跑该篇 `fetch`；身份校验通过后只补跑该篇 `compare`，再重新计算 barrier。每个新的用户文件 SHA-256 允许一次恢复尝试，不计入 Anna 自动获取重试；没有其他待补论文时将 barrier 写为 `resolved`。
+- 用户明确放弃：把该篇 `f_status` 写为 `abandoned` 并记录原因 `user_declined_manual_fulltext`，然后重新计算 barrier；没有其他待补论文时将 barrier 写为 `resolved`，报告必须披露相应证据缺口。
+- 若失败论文可能涉及的特征已被其他全文覆盖，或后续论文轮次仍有可执行方向，不设置人工断点。
 
 ## 终止
 
 - `pscreen` 连续无有效候选并达到论文检索上限。
-- `pscreen` 放行论文均已 `fetch` / `compare` 完成或 abandoned。
+- `pscreen` 放行论文均已 `fetch` / `compare` 完成或 abandoned，且不存在 blocked 的 `manual_fulltext` barrier。
 - `compare` 确认论文全文无法继续补足缺口。
 - 协调者认为论文分支不再提供新增价值，并记录 `termination_reason`。

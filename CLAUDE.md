@@ -86,6 +86,7 @@ memory: project
 - `gap_search` 为 `completed` / `not_needed`，或达到上限并记录终止原因；若仍有目标缺口特征未被确认，论文 `gap_search` 也必须完成、失败或明确终止。
 - 所有 `need_fulltext` 文献均已 `fetch` 完成或 abandoned。
 - 所有成功全文均已 `compare` 完成。
+- `barriers.manual_fulltext` 不存在或状态不是 `blocked`；blocked 时必须等待用户提供全文或明确放弃。
 - 不存在 running 的 `search/screen/fetch/compare/paper/pscreen` 任务。
 - 若 `prior_art_literature.json` 存在，已登记 SHA-256 并把文件指针传给 `judge`。
 
