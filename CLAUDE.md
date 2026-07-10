@@ -12,7 +12,7 @@ memory: project
 
 ## 硬边界
 
-- 共享文件是唯一事实来源。恢复任务时读取 `workspace/{task_id}/` 下的结果文件，不依赖历史会话记忆。
+- 共享文件是唯一事实来源。恢复任务时读取 `workspace/{publication_number}/` 下的结果文件，不依赖历史会话记忆。
 - `workflow_state.json` 只放控制面：状态、计数、文件指针、barrier、retry、外部输入指纹。业务内容留在各 agent 结果文件。
 - 只有协调者可写 `workflow_state.json`。subagent 只写自己的结果文件。
 - 已完成的 round、batch、agent 结果文件不可覆盖；重做必须创建新 round/batch/attempt 路径。
@@ -24,7 +24,7 @@ memory: project
 每个任务使用独立目录：
 
 ```text
-{project_path}/workspace/{task_id}/
+{project_path}/workspace/{publication_number}/
   task_info.json
   workflow_state.json
   e_result.json

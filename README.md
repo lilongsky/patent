@@ -2,14 +2,15 @@
 
 当前版本：v2.0.0（2026-07-09）
 
-本项目是一个基于 **Claude Code** 的多 subagent 专利审查流水线。v2 将原来的长 `CLAUDE.md` 合同拆成薄协调者合同和路径触发的 `.claude/rules/*.md` 规则文件，并把旧 `agent-a` 到 `agent-h` 改为语义化 subagent 名称。
+本项目是一个基于 **Claude Code** 的多 subagent 专利审查流水线，使用 EPO OPS 检索、Google Patents 优先的全文获取和 OCR/文本提取。v2 将原来的长 `CLAUDE.md` 合同拆成薄协调者合同和路径触发的 `.claude/rules/*.md` 规则文件，并把旧 `agent-a` 到 `agent-h` 改为语义化 subagent 名称。
 
 ## 核心能力
 
 - **语义化 subagent**：协调者调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`paper`、`pscreen`，不再以 `agent-a` 等文件名作为主入口。
 - **薄协调者合同**：`CLAUDE.md` 只保留调度、状态控制、硬边界和主流程；细规则按场景放入 `.claude/rules/`。
-- **文件驱动断点恢复**：每个任务写入 `workspace/{task_id}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
+- **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
 - **严格 CDFA 轮次**：专利检索按 `search -> screen -> fetch -> compare` 完成，每轮先汇合全文和特征比对，再决定是否补检。
+- **分层全文获取与并发**：`fetch` 优先使用 Google Patents 页面/PDF，再尝试其他公开来源和 EPO 结构化全文；同轮多篇文献可由独立 `fetch` 并发处理。
 - **gap search 与论文分支**：专利缺口由 `compare` 确认后触发 `gap_search`；必要时再走 `paper -> pscreen -> fetch -> compare` 的论文候选循环。
 - **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
 - **可读报告输出**：最终同时生成 `report.json` 和按 `docs/report_md_template.md` 整理的中文 `report.md`。
@@ -44,7 +45,7 @@
 每个任务使用独立目录：
 
 ```text
-workspace/{task_id}/
+workspace/{publication_number}/
   task_info.json
   workflow_state.json
   e_result.json

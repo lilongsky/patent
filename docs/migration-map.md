@@ -1,13 +1,13 @@
 # Claude Contract Split Migration Map
 
-This worktree rewrites the Claude Code contract without changing the original worktree.
+This document records the Claude Code contract split that is prepared for merge. It describes repository content only and intentionally does not contain local worktree paths.
 
-## Git/worktree
+## Integration
 
-- Source worktree: `{source_worktree}`
-- New worktree: `{claude_contract_worktree}`
-- Branch: `codex/claude-contract-split`
-- The original worktree had uncommitted edits when this branch was created. Agent files were regenerated from the current source worktree, not only from HEAD.
+- Merge candidate: `codex/claude-contract-split-clean`
+- Remote review branch: `origin/codex/claude-contract-split`
+- Target branch: `main`
+- The migration is committed on its candidate branch; it is not merged until the required checks and reviewer approval are complete.
 
 ## Agent rename map
 
@@ -38,7 +38,7 @@ All new filenames are 10 characters or fewer before `.md`.
 
 ## Review notes
 
-- This branch intentionally does not commit changes.
-- The original source worktree is untouched.
 - Before merge, run a real Claude Code dry run against a small workspace and confirm the coordinator reads the needed contract files before each stage.
+- Resolve the README overlap with `main` in favor of the semantic subagent names while retaining the current operational documentation.
+- Keep the current `main` updates to `mcp_servers_mac/pyproject.toml` and `mcp_servers_mac/uv.lock` when merging; this candidate does not modify either file.
 - Claude Code 2.1.204 supports `.claude/rules/` with `paths` frontmatter; this branch uses that mechanism.
