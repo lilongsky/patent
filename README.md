@@ -1,34 +1,44 @@
 # Autonomous Patent Review System (基于 Claude Code 的自动化专利审查系统)
 
-当前版本：v1.1.0（2026-07-09）
+当前版本：v2.0.0（2026-07-09）
 
-本项目是一个基于 **Claude Code** 的多 Agent 专利审查流水线。当前主线以专利文献为默认检索对象，使用 EPO OPS 检索、Google Patents 优先的全文抓取、PaddleOCR/PyMuPDF 文本提取，并按严格 `C -> D -> F -> A` 轮次完成候选文献确认；论文与外部非专利文献作为条件触发或外部输入接入，最终输出 `report.json` 和人工可读的 `report.md`。
+本项目是一个基于 **Claude Code** 的多 subagent 专利审查流水线，使用 EPO OPS 检索、Google Patents 优先的全文获取和 OCR/文本提取。v2 将原来的长 `CLAUDE.md` 合同拆成薄协调者合同和路径触发的 `.claude/rules/*.md` 规则文件，并把旧 `agent-a` 到 `agent-h` 改为语义化 subagent 名称。
 
 ## 核心能力
 
-- **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 Agent 结果文件恢复进度。
-- **精简 workflow_state schema 3**：状态文件只保存阶段、轮次、文件指针、重试计数、running task 和 barrier，不复制全文、摘要或长 reasoning。
-- **严格 CDFA 轮次**：每轮必须完成 `C 检索 -> D 摘要筛选 -> F 单文献全文 -> A 全文比对`，再由协调者决定是否开下一轮。
-- **单文献 F 并发**：同轮多篇文献分别启动 Agent F，单篇失败只重试该文献，不打包重跑整批。
-- **A 确认后再补检**：D 只做摘要筛选；是否补 `novelty_search` 或 `gap_search` 由 A 的全文确认结果驱动。
-- **B 前硬屏障**：所有 active 专利轮次、论文轮次、全文任务、A 比对和外部输入复核结束后，才允许启动 Agent B。
-- **外部文献接入**：若 `prior_art_literature.json` 存在，B 会按本项目 cutoff 和证据层级重新核验；文件变更会触发 B/报告过期重跑。
-- **条件论文分支**：G/H 使用 AMiner 做论文检索和摘要初筛，H 放行后才由 F 按 DOI 调 Anna's Archive 并 OCR/提取，再交 A 全文比对。
-- **可读报告输出**：最终同时生成机器可读 `report.json` 和中国大陆专利审查口径的 `report.md`。
+- **语义化 subagent**：协调者调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`paper`、`pscreen`，不再以 `agent-a` 等文件名作为主入口。
+- **薄协调者合同**：`CLAUDE.md` 只保留调度、状态控制、硬边界和主流程；细规则按场景放入 `.claude/rules/`。
+- **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
+- **严格 CDFA 轮次**：专利检索按 `search -> screen -> fetch -> compare` 完成，每轮先汇合全文和特征比对，再决定是否补检。
+- **分层全文获取与并发**：`fetch` 优先使用 Google Patents 页面/PDF，再尝试其他公开来源和 EPO 结构化全文；同轮多篇文献可由独立 `fetch` 并发处理。
+- **gap search 与论文分支**：专利缺口由 `compare` 确认后触发 `gap_search`；必要时再走 `paper -> pscreen -> fetch -> compare` 的论文候选循环。
+- **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
+- **可读报告输出**：最终同时生成 `report.json` 和按 `docs/report_md_template.md` 整理的中文 `report.md`。
 
-## Agent 分工
+## Subagent 分工
 
-| Agent | 职责 |
+| 当前名称 | 旧代号 | 职责 |
+| --- | --- | --- |
+| `feature` | Agent E | 拆解权利要求、必要技术特征、英文检索素材和技术问题 |
+| `search` | Agent C | 设计并执行 EPO CQL，输出检索结果 |
+| `screen` | Agent D | 摘要初筛，判断 `need_fulltext` / `optional_fulltext` / `not_relevant` |
+| `fetch` | Agent F | 获取目标专利、候选专利、论文 DOI 或外部文献全文 |
+| `compare` | Agent A | 基于全文做逐特征比对和 A 确认 |
+| `judge` | Agent B | 终审新颖性/创造性，必要时请求公知常识证据 |
+| `paper` | Agent G | AMiner 论文检索并补 DOI / `abstract_slice` |
+| `pscreen` | Agent H | 只读论文 enriched log 做摘要初筛 |
+
+## 规则文件
+
+| 文件 | 用途 |
 | --- | --- |
-| patent-examiner | 协调者；只调度、维护 `workflow_state.json`、生成最终报告 |
-| agent-e | 拆解权利要求、必要技术特征、同义词和技术问题 |
-| agent-c | 设计并执行 EPO CQL；支持 `novelty_search`、`gap_search`、`common_knowledge_evidence` |
-| agent-d | 摘要筛选；输出 `need_fulltext` / `optional_fulltext` / `not_relevant` 和检索建议 |
-| agent-f | 单篇全文获取与标准化；支持目标专利、对比专利、DOI 论文和外部文献 |
-| agent-a | 基于全文做特征比对和 A 确认 |
-| agent-b | 终审新颖性/创造性，复核外部文献和公知常识证据 |
-| agent-g | AMiner 论文检索、DOI 和 `abstract_slice` 补齐 |
-| agent-h | 只读 G 的 enriched log 做论文摘要初筛 |
+| `CLAUDE.md` | 协调者入口、硬边界、主流程、B 前 barrier |
+| `.claude/rules/workflow-state.md` | `workflow_state.json` schema、断点恢复和状态枚举 |
+| `.claude/rules/cdfa-rounds.md` | CDFA 轮次、去重、gap search 和 novelty 终止 |
+| `.claude/rules/paper-branch.md` | 论文检索、论文筛选和论文全文接入 |
+| `.claude/rules/external-prior-art.md` | 外部 `prior_art_literature.json` 接入和过期处理 |
+| `.claude/rules/common-knowledge.md` | 公知常识证据补强循环 |
+| `.claude/rules/report-output.md` | `report.json`、`report.md` 和报告模板要求 |
 
 ## 工作目录
 
@@ -40,20 +50,22 @@ workspace/{publication_number}/
   workflow_state.json
   e_result.json
   f_result.json
-  search_rounds/round_001/{c_result.json,d_result.json}
-  paper_rounds/paper_round_001/{g_result.json,h_result.json,logs/}
-  fulltext_batches/batch_001/{doc_id}_f_result.json
+  search_rounds/{round_id}/c_result.json
+  search_rounds/{round_id}/d_result.json
+  paper_rounds/{paper_round_id}/g_result.json
+  paper_rounds/{paper_round_id}/h_result.json
+  fulltext_batches/{batch_id}/{doc_id}_f_result.json
   a_results/{doc_id}.json
   external_texts/{external_doc_id}.md
   external_fulltext_results/{external_doc_id}_f_result.json
   b_result.json
   b_evidence.json
-  b_iterations/
+  b_iterations/iteration_{N}_b_result.json
   report.json
   report.md
 ```
 
-已完成的 round 和 Agent 结果文件视为不可变；重做必须创建新的 round、batch 或 iteration 文件，不能覆盖旧结果。
+已完成的 round、batch 和 subagent 结果文件视为不可变；重做必须创建新的 round、batch 或 iteration 文件，不能覆盖旧结果。
 
 ## MCP 配置
 
@@ -64,9 +76,9 @@ workspace/{publication_number}/
 | EPO OPS MCP | EPO OPS 检索、摘要、权利要求和配额查询 | Go 源码在 `mcp_servers_mac/epo-ops-mcp/`，执行 `go build -o epo-ops-mcp .` 后由 Claude settings 指向本地二进制 | `EPO_CLIENT_KEY`, `EPO_CLIENT_SECRET` |
 | PaddleOCR-VL | PDF/扫描件 OCR 和布局提取 | Python 服务在 `mcp_servers_mac/paddleocr_direct/`，通过 `uv run` 启动 | `PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN` |
 | AMiner MCP | 论文标题检索、DOI/摘要补齐 | Python 服务在 `mcp_servers_mac/aminer_mcp/`，论文分支条件触发 | `AMINER_API_KEY` 或 `AMINER_TOKEN` |
-| Anna's Archive MCP | 按 DOI 下载 H 放行论文全文 | 本仓库不提交平台二进制；从上游 releases 下载或自行构建到 settings 指定路径 | `ANNAS_SECRET_KEY`, `ANNAS_DOWNLOAD_PATH`, `ANNAS_BASE_URL` |
+| Anna's Archive MCP | 按 DOI 下载 `pscreen` 放行论文全文 | 本仓库不提交平台二进制；从上游 releases 下载或自行构建到 settings 指定路径 | `ANNAS_SECRET_KEY`, `ANNAS_DOWNLOAD_PATH`, `ANNAS_BASE_URL` |
 
-本地二进制和私密 settings 均被 `.gitignore` 忽略。公开示例请使用 `{publication_number}`、`{doc_id}` 等语义占位符，不使用看起来像真实专利号的伪编号。
+本地二进制和私密 settings 均被 `.gitignore` 忽略。公开示例请使用 `{publication_number}`、`{doc_id}` 等语义占位符。
 
 ## 安装
 
@@ -116,22 +128,23 @@ claude
 检查 workspace/{publication_number}/ 下的文件并继续断点恢复。
 ```
 
-若要加入外部非专利/网络检索结果，把文件写入：
+若要加入外部非专利或网络检索结果，把文件写入：
 
 ```text
 workspace/{publication_number}/prior_art_literature.json
 ```
 
-协调者会在恢复、启动 B 前和生成报告前重新计算该文件 SHA-256；内容变化会归档旧 B 结果并重跑受影响的外部 F/B/报告步骤。
+协调者会在恢复、启动 `judge` 前和生成报告前重新计算该文件 SHA-256；内容变化会归档旧 `judge` 结果并重跑受影响的外部 `fetch`、`judge` 和报告步骤。
 
 ## 流程约束
 
-1. Agent C 只能在 `prior_art_cutoff_date` 已核验后启动，不能用当前日期或目标专利公开日兜底。
-2. EPO CQL 必须使用英文和 OPS 支持的语法；prox 写作 `ta=foo prox/distance<=3 ta=bar`。
-3. D 的 `need_fulltext` 非空时，必须等待本轮 F/A 汇合后才能创建下一轮。
-4. `gap_search` 最多 2 轮，由 A 确认的缺口驱动，不是 B 后补流程。
-5. 若 Agent G 无法调用 AMiner MCP，协调者不得自行 AMiner 兜底；应将论文轮标记为 `failed_mcp_unavailable`。
-6. B 不自行 OCR 或转换全文，只读取 F 已生成的专利文本、`external_texts/*.md` 和结果指针。
-7. 最终必须同时输出 `report.json` 和 `report.md`；`report.md` 应使用中国大陆专利审查逻辑，不展开原始 JSON。
+1. 协调者只调度、维护 `workflow_state.json` 和生成最终报告，不替 subagent 完成专属判断或工具调用。
+2. `search` 只能在 `prior_art_cutoff_date` 已核验后启动，不能用当前日期或目标专利公开日兜底。
+3. EPO CQL 必须使用英文和 OPS 支持的语法；prox 写作 `ta=foo prox/distance<=3 ta=bar`。
+4. `screen.need_fulltext` 非空时，必须等待本轮 `fetch` / `compare` 汇合后才能创建下一轮。
+5. `gap_search` 由 `compare` 确认的缺口驱动，不是 `judge` 后补流程。
+6. 若 `paper` 无法调用 AMiner MCP，协调者不得自行 AMiner 兜底；应将论文轮标记为 `failed_mcp_unavailable`。
+7. `judge` 不自行 OCR 或转换全文，只读取 `fetch` 已生成的专利文本、`external_texts/*.md` 和结果指针。
+8. 最终必须同时输出 `report.json` 和 `report.md`；`report.md` 应使用中国大陆专利审查逻辑，不展开原始 JSON。
 
-完整调度契约以 [CLAUDE.md](/Users/longskyli/Desktop/patent/CLAUDE.md) 为准。
+完整调度契约以 `CLAUDE.md` 和 `.claude/rules/*.md` 为准；迁移对应关系见 `docs/migration-map.md`。
