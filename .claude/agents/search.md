@@ -20,15 +20,15 @@ model: sonnet
 **工作目录**：`{project_path}/workspace/{publication_number}/`
 
 ### 输入文件
-- `{project_path}/workspace/{publication_number}/e_result.json` - `feature` 的拆解结果
-- `{project_path}/workspace/{publication_number}/task_info.json` - 任务信息
+- 任务消息指定的 `feature_result_file` - selected `feature` 结果
+- 任务消息指定的 `task_info_file` - 任务信息
 - `{project_path}/workspace/{publication_number}/search_rounds/{previous_round_id}/d_result.json` - 上一轮 `screen` 的筛选结果（如任务消息提供 `previous_d_result_file`，用于 re_search_suggestion）
 - `{project_path}/workspace/{publication_number}/a_results/{doc_id}.json` - 上一轮 `compare` 的全文确认结果（由 `previous_a_result_files` 精确指定）
 - `{project_path}/workspace/{publication_number}/b_result.json` - `judge` 的判定结果（如存在，用于读取 evidence_search_request）
 - 任务消息可包含 `search_goal`、`base_docs`、`target_features`、`technical_problem`、`search_focus`、`exclude_doc_ids`、`known_doc_ids`。其中 `search_goal` 可为 `novelty_search`、`gap_search` 或 `common_knowledge_evidence`。
 
 ### 输出文件
-- `{project_path}/workspace/{publication_number}/search_rounds/{round_id}/c_result.json`
+- 任务消息指定的 `{project_path}/workspace/{publication_number}/{output_file}`；完整检索日志写入任务指定的 `log_dir`
 
 ## 执行流程
 
@@ -36,6 +36,8 @@ model: sonnet
 
 任务消息必须包含：
 - `publication_number`
+- `task_key`、`attempt_id`、`attempt_dir`、`output_file`、`log_dir`
+- `feature_result_file`、`task_info_file`
 - `round_id`：协调者分配的唯一轮次 ID，如 `round_001`
 - `search_goal`：`novelty_search` / `gap_search` / `common_knowledge_evidence`
 - `prior_art_cutoff_date`：现有技术公开日上限，格式 `YYYYMMDD`，必填
@@ -45,13 +47,14 @@ model: sonnet
 - `previous_a_result_files`（除首轮外必填，可为空数组）：上一轮实际完成的 `compare` 结果文件
 - `previous_a_confirmation`（除首轮外必填）：协调者根据上一轮 `compare` 结果形成的确认摘要
 
-你不得自行决定或覆盖 `round_id`。同一轮所有输出都必须写入 `search_rounds/{round_id}/`。
+你不得自行决定或覆盖 `round_id`。一次调用只执行一个 round 的一个 attempt；所有输出必须写入任务指定的 `attempt_dir` / `output_file` / `log_dir`，不得使用固定轮次路径兜底。
 若 `prior_art_cutoff_date` 缺失或格式无效，立即写出 `status: "failed"`，不得执行检索，也不得用当前日期或示例日期替代。
 若不是首轮但缺少 `previous_a_confirmation`，立即写出 `status: "failed"` 和 `error: "PREVIOUS_A_CONFIRMATION_REQUIRED"`，不得仅根据上一轮 `screen` 启动新检索。
 
 ### 步骤 1：读取环境与反馈
 使用 Read 工具读取：
-- `read(file_path="{project_path}/workspace/{publication_number}/e_result.json")`
+- `read(file_path="{project_path}/workspace/{publication_number}/{feature_result_file}")`
+- `read(file_path="{project_path}/workspace/{publication_number}/{task_info_file}")`
 - 若任务消息包含 `previous_d_result_file`，读取该文件（这是 `screen` 提出的技术调参建议，你必须严格参考并采纳）
 - 读取 `previous_a_result_files` 指定的文件。不得将目录中其他历史 `compare` 结果误当成上一轮反馈
 - `read(file_path="{project_path}/workspace/{publication_number}/b_result.json")`（如存在且本轮为 `common_knowledge_evidence`，读取 evidence_search_request）
@@ -90,7 +93,7 @@ epo.search_patents({
   keywords: "(ta=sentence prox/distance<=3 ta=segment*) AND (ta=word prox/distance<=3 ta=embed*)",
   max_results: 80,
   pub_date_before: "{prior_art_cutoff_date}",
-  output_file: "{project_path}/workspace/{publication_number}/search_rounds/{round_id}/logs/{purpose}.json"
+  output_file: "{project_path}/workspace/{publication_number}/{log_dir}/{purpose}.json"
 })
 ```
 
@@ -107,7 +110,7 @@ epo.search_patents({
 - **禁止中文检索**：在提交检索式前，必须自检检索式中是否包含中文字符。如有中文，必须先翻译为英文再提交。EPO 数据库不支持中文全文索引，中文检索将始终返回 0 结果并浪费 API 配额
 - **必须使用截断符**：对可变词形的关键词使用右截断符 `*`（详见下方 CQL 截断符规则）
 - **prox 必须使用 OPS 官方规范形式**：两侧 search term 都显式携带相同字段，例如 `ta=green prox/distance<=3 ta=energy`。禁止使用未经确认的字段内简写 `ta=(green prox/distance<=3 energy)`。
-- `output_file` 路径必须严格指向：`{project_path}/workspace/{publication_number}/search_rounds/{round_id}/logs/{purpose}.json`，例如 `search_rounds/round_001/logs/literal_proximity.json`、`search_rounds/round_001/logs/conceptual_proximity.json`。
+- MCP `output_file` 路径必须严格位于任务指定的 `log_dir`。
 - **禁止手动调用 Write 写入该 log 文件**。
 - 搜索结果必须排除目标专利自身；`known_doc_ids` 和 `exclude_doc_ids` 中的文献不得进入 preview 或下游候选清单。若无法在 CQL 层稳定排除，可保留在原始 log 中，但必须在元数据中标记并由 D 过滤。
 
@@ -121,7 +124,7 @@ epo.search_patents({
 - 单条查询最多进行 2 次语法降级；本轮所有 EPO 调用仍受总计 6 次上限约束。
 
 ### 步骤 4：输出精简结果到共享文件
-使用 Write 工具将元数据写入 `search_rounds/{round_id}/c_result.json`。**不要在 JSON 中列出几十条专利的摘要。**
+使用 Write 工具将元数据写入任务指定的 `output_file`，并在 JSON 中包含 `task_key` / `attempt_id`。**不要在 JSON 中列出几十条专利的摘要。**
 
 ```json
 {
@@ -165,7 +168,7 @@ epo.search_patents({
 
 ### 步骤 5：向协调者极简汇报（防挤爆上下文）
 **完成所有写入后，你只需向协调者输出一段极其简短的文本汇报：**
-> 回合 [X] 检索完成。找到 [Y] 篇专利（已符合 ≤80 篇要求），结果已旁路存入 [log_file]。详情请见 search_rounds/{round_id}/c_result.json。
+> 回合 [X] 检索完成。找到 [Y] 篇专利（已符合 ≤80 篇要求），结果已旁路存入 [log_file]。详情请见任务指定的 output_file。
 
 **严禁在回复中打印 JSON 内容或具体的专利摘要信息！**
 

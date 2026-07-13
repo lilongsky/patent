@@ -36,6 +36,7 @@
 | --- | --- |
 | `CLAUDE.md` | 协调者入口、硬边界、主流程、B 前 barrier |
 | `.claude/rules/workflow-state.md` | `workflow_state.json` schema、断点恢复和状态枚举 |
+| `.claude/rules/attempt-recovery.md` | 不可变 agent attempt、显式结果选择和中断恢复 |
 | `.claude/rules/cdfa-rounds.md` | CDFA 轮次、去重、gap search 和 novelty 终止 |
 | `.claude/rules/paper-branch.md` | 论文检索、论文筛选和论文全文接入 |
 | `.claude/rules/external-prior-art.md` | 外部 `prior_art_literature.json` 接入和过期处理 |
@@ -50,24 +51,14 @@
 workspace/{publication_number}/
   task_info.json
   workflow_state.json
-  e_result.json
-  f_result.json
-  search_rounds/{round_id}/c_result.json
-  search_rounds/{round_id}/d_result.json
-  paper_rounds/{paper_round_id}/g_result.json
-  paper_rounds/{paper_round_id}/h_result.json
-  fulltext_batches/{batch_id}/{doc_id}_f_result.json
-  a_results/{doc_id}.json
-  external_texts/{external_doc_id}.md
-  external_fulltext_results/{external_doc_id}_f_result.json
-  b_result.json
-  b_evidence.json
-  b_iterations/iteration_{N}_b_result.json
+  attempts/{task_key_fs}/{attempt_id}/result.json
+  attempts/{task_key_fs}/{attempt_id}/artifacts/*
+  prior_art_literature.json
   report.json
   report.md
 ```
 
-已完成的 round、batch 和 subagent 结果文件视为不可变；重做必须创建新的 round、batch 或 iteration 文件，不能覆盖旧结果。
+每次 subagent 调用都是不可变 attempt；`workflow_state.json` 记录 selected attempt，重做或中断恢复必须创建新 attempt，不能覆盖旧结果。历史固定路径仅作为 legacy input。
 
 ## MCP 配置
 
@@ -146,7 +137,7 @@ workspace/{publication_number}/prior_art_literature.json
 4. `screen.need_fulltext` 非空时，必须等待本轮 `fetch` / `compare` 汇合后才能创建下一轮。
 5. `gap_search` 由 `compare` 确认的缺口驱动，不是 `judge` 后补流程。
 6. 若 `paper` 无法调用 AMiner MCP，协调者不得自行 AMiner 兜底；应将论文轮标记为 `failed_mcp_unavailable`。
-7. `judge` 不自行 OCR 或转换全文，只读取 `fetch` 已生成的专利文本、`external_texts/*.md` 和结果指针。
+7. `judge` 不自行 OCR 或转换全文，只读取 state 明确选择的 `fetch` 全文 artifacts 和结果指针。
 8. 最终必须同时输出 `report.json` 和 `report.md`；`report.md` 应使用中国大陆专利审查逻辑，不展开原始 JSON。
 9. 论文 `novelty_search` 最多 3 轮、论文 `gap_search` 最多 2 轮；连续 2 轮无新增价值时受控终止。
 

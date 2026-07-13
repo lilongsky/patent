@@ -30,6 +30,7 @@ All new filenames are 10 characters or fewer before `.md`.
 | --- | --- |
 | Coordinator role, hard boundaries, main flow | `CLAUDE.md` |
 | `workflow_state.json` control plane and resume logic | `.claude/rules/workflow-state.md` |
+| Immutable attempts and interrupted-agent recovery | `.claude/rules/attempt-recovery.md` |
 | CDFA barriers, deduplication, gap search, novelty termination | `.claude/rules/cdfa-rounds.md` |
 | Paper GH/GHFA branch | `.claude/rules/paper-branch.md` |
 | External `prior_art_literature.json` handling | `.claude/rules/external-prior-art.md` |
@@ -40,6 +41,7 @@ All new filenames are 10 characters or fewer before `.md`.
 
 - Before treating v2 as production-ready, run the contract validator and a real Claude Code dry run against a small workspace; confirm the coordinator reads the needed contract files before each stage.
 - On 2026-07-10, an isolated `/tmp` dry run passed for initialization (`f_result.json` + target fulltext -> canonical `task_info.json` + schema 3 / contract 2 state) and for the synthetic paper handoff (`NPL:paper_001` -> `a_results/NPL_paper_001.json`). MCP, web search and production workspace writes were disabled.
+- Contract 3 replaces writable fixed agent-result paths with immutable `attempts/{task_key_fs}/{attempt_id}/` outputs and state-selected pointers. Contract 2 files remain read-only legacy inputs until individually validated and registered as legacy attempts.
 - The README merge overlap was resolved in favor of semantic subagent names while retaining the operational documentation.
 - The merge retained the existing `main` updates to `mcp_servers_mac/pyproject.toml` and `mcp_servers_mac/uv.lock`.
 - Claude Code 2.1.204 supports `.claude/rules/` with `paths` frontmatter; this branch uses that mechanism.

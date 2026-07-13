@@ -1,7 +1,7 @@
 ---
 name: compare
 description: 专利盲审校对员 - 基于全文和 feature 特征进行特征比对，评估文献与目标专利的匹配程度
-tools: [Read, Write]
+tools: [Read, Write, Bash]
 model: sonnet
 ---
 
@@ -15,34 +15,31 @@ model: sonnet
 **工作目录**：`{project_path}/workspace/{publication_number}/`
 
 ### 输入文件
-- `{project_path}/workspace/{publication_number}/task_info.json` - 任务信息
-- `{project_path}/workspace/{publication_number}/e_result.json` - `feature` 的拆解结果
-- `{project_path}/workspace/{publication_number}/search_rounds/{source_round_id}/d_result.json` - 专利文献来源轮次的 `screen` 筛选结果
-- `{project_path}/workspace/{publication_number}/paper_rounds/{source_round_id}/h_result.json` - 论文文献来源轮次的 `pscreen` 筛选结果
-- `{project_path}/workspace/{publication_number}/patents/{doc_id}.txt` - 专利全文文件（如存在，**Markdown 格式**：表格为 HTML，数学公式为 `$$...$$` LaTeX，直接阅读即可，无需额外解析）
-- `{project_path}/workspace/{publication_number}/external_texts/{external_doc_id}.md` - 论文/NPL 正规化全文（如存在）
+- 任务消息指定的 `task_info_file`、selected `feature_result_file`
+- 任务消息指定的 selected `source_result_file`（专利 screen 或论文 pscreen）
+- 任务消息指定的 selected `f_result_file` 和其中一致的 `fulltext_file`
 
 ### 输出文件
-- 任务消息指定的 `{project_path}/workspace/{publication_number}/{a_result_file}`
+- 任务消息指定的 `{project_path}/workspace/{publication_number}/{output_file}`
 
 ## 执行流程
 
 **【重要】每次调用必须重新载入所有文件，不使用任何历史 session 中的记忆！**
 
-1. 从任务消息中获取 `publication_number`、**单个** `doc_id`（**不是列表**）、`a_result_file`、`source_round_id`、`d_result_file` 或 `h_result_file`。专利的 `a_result_file` 为 `a_results/{doc_id}.json`；论文/NPL 还必须传入 `external_doc_id`、`doc_type: "scholar_paper"`，其 `doc_id` 固定为 `NPL:{external_doc_id}`，`a_result_file` 固定为 `a_results/NPL_{external_doc_id}.json`。
+1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`source_result_file`、`f_result_file`、`fulltext_file` 和**单个** `doc_id`（**不是列表**）。论文/NPL 还必须传入 `external_doc_id`、`doc_type: "scholar_paper"`，其 `doc_id` 固定为 `NPL:{external_doc_id}`。
 2. 使用 Read 工具读取：
-   - `read(file_path="{project_path}/workspace/{publication_number}/task_info.json")`
-   - `read(file_path="{project_path}/workspace/{publication_number}/e_result.json")`
-   - 专利文献读取 `read(file_path="{project_path}/workspace/{publication_number}/{d_result_file}")`
-   - 论文/NPL 文献读取 `read(file_path="{project_path}/workspace/{publication_number}/{h_result_file}")`
+   - `read(file_path="{project_path}/workspace/{publication_number}/{task_info_file}")`
+   - `read(file_path="{project_path}/workspace/{publication_number}/{feature_result_file}")`
+   - `read(file_path="{project_path}/workspace/{publication_number}/{source_result_file}")`
+   - `read(file_path="{project_path}/workspace/{publication_number}/{f_result_file}")`
+   - 只有 selected F 为 `success`、论文身份为 `passed` 且其 `file_path` 等于任务传入的 `fulltext_file` 才能继续。
 3. 读取待评审文档的全文（如存在）：
-   - 专利：`read(file_path="{project_path}/workspace/{publication_number}/patents/{doc_id}.txt")`
-   - 论文/NPL：`read(file_path="{project_path}/workspace/{publication_number}/external_texts/{external_doc_id}.md")`
+   - `read(file_path="{project_path}/workspace/{publication_number}/{fulltext_file}")`
 4. 进行特征比对分析（基于本申请权利要求 + `feature` 特征）
 5. 使用 Write 工具写入：
-   - `write(file_path="{project_path}/workspace/{publication_number}/{a_result_file}", content="{json}")`
+   - `write(file_path="{project_path}/workspace/{publication_number}/{output_file}", content="{json}")`
 
-**重要**：每次调用只处理**一个** `doc_id`，输出到任务指定的单独文件。不得把 `NPL:` 中的冒号直接拼入文件名，也不得读取全局最新 `d_result.json` 或 `h_result.json` 来替代任务消息中的来源文件，否则会在多轮并行时错配来源轮次。
+**重要**：每次调用只处理**一个** `doc_id` 的一个 attempt，输出 JSON 必须包含 `task_key` / `attempt_id`。不得接收列表，不得把 `NPL:` 中的冒号直接拼入文件名，也不得扫描目录或读取固定 `d_result.json` / `h_result.json` 替代 selected 指针。
 
 ## 特征比对方法论
 

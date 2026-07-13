@@ -14,16 +14,16 @@ description: 专利检索轮次、屏障、去重、gap search 和 novelty 终�
 
 - `screen` 只做摘要筛选和建议，无权直接触发下一轮 `search`。
 - `screen.need_fulltext` 为空时，本轮 `a_confirmation_status = not_applicable_no_candidates`。
-- `screen.need_fulltext` 非空时，必须等待本轮全部 `fetch` 到达 `success` / `abandoned`，再启动 `compare`。
-- 必须等待本轮全部 `compare` 到达 `completed` / `abandoned`，协调者才能形成 `a_confirmation`。
+- selected `screen.need_fulltext` 非空时，必须等待每篇文献都有 selected F attempt 到达 `success` / `abandoned`，再逐篇启动单文献 `compare`。
+- 必须等待每篇文献都有 selected compare attempt 到达 `completed` / `abandoned`，协调者才能形成 `a_confirmation`。
 - 只有当前轮达到 `a_confirmed` 或 `completed`，才能创建后续 `search` round。
-- 同轮多个 `fetch`、多个 `compare` 可并发；不得让同一 `round_id` 的下一阶段抢跑。
+- 同轮不同文献的多个单文献 `fetch`、单文献 `compare` 可并发；同一文献同一 attempt 不得重复启动，也不得让同一 `round_id` 的下一阶段抢跑。
 
 ## 文献去重
 
 - 以规范化 `doc_id` 为主键；有专利族标识时保留公开文本最完整且日期合格的一件。
-- 同一文献被多个 round 命中时，只追加 `source_round_ids` / `search_goals`，不得重复启动 `fetch` 或覆盖已有 `compare`。
-- 已有全文但 `compare` 未完成，只启动 `compare`；已有 `compare` 结果则复用。
+- 同一文献被多个 round 命中时，只追加 `source_round_ids` / `search_goals`；已有合格 selected F/compare attempt 时复用其指针，不得重复启动或覆盖。
+- 已有 selected 全文但 selected compare 未完成，只启动单文献 compare attempt；已有合格 selected compare 则复用。
 - `optional_fulltext` 默认只登记，不阻塞 `judge`；只有协调者提升为 `need_fulltext` 后才进入 `fetch` / `compare`。
 - 目标专利、晚于 `prior_art_cutoff_date` 的文献、`judge` 指定排除的 D1/D2 不得进入候选队列。
 

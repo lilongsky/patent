@@ -9,15 +9,15 @@ description: 论文检索分支、AMiner 边界、论文全文获取和 compare 
 
 论文分支只在用户明确要求、`feature.paper_search_recommended=true` 且有价值、`compare` / `judge` 反馈需要非专利文献，或专利 `gap_search` 未能找到/确认目标缺口特征时启动。`gap_search` 触发的论文分支不受 `paper_search_recommended` 限制。
 
-论文分支不复用 `search/screen`，只用独立目录 `paper_rounds/{paper_round_id}/`。
+论文分支不复用 `search/screen`；逻辑轮次登记在 state 的 `paper_rounds`，物理输出统一写入各自 `attempt_dir`。
 
 ## 元数据筛选循环
 
 `paper -> pscreen -> 协调者判断是否下一轮 paper`
 
-- `paper` 调 AMiner，输出 `g_result.json` 和 `logs/enriched_candidates.json`。
-- 协调者启动 `paper` 前必须先在 `paper_rounds` 和 `running_tasks` 登记该轮；相同 `paper_round_id` 已为 running、已有合法结果文件或已有 agent 在执行时，不得重复启动第二个 `paper`。
-- `paper` 使用 Bash `mkdir -p` 创建本轮 `logs` 目录，结果 JSON 仍用 Write 写入；恢复中已有合法文件时只补缺失文件，不得覆盖。
+- `paper` 调 AMiner，输出任务指定的 `output_file` 和 attempt-specific enriched candidate log。
+- 协调者启动 `paper` 前必须先在 `paper_rounds`、`tasks` 和 `running_tasks` 登记该轮 attempt；相同 `task_key + attempt_id` 不得重复启动。
+- `paper` 使用 Bash `mkdir -p` 创建任务指定的 `log_dir`，结果 JSON 仍用 Write 写入；恢复规则统一遵守 `.claude/rules/attempt-recovery.md`。
 - 搜索结果缺摘要时，`paper` 可用免费 `/api/paper/info` 补 `abstract_slice`。
 - `paper` 无法调用 AMiner MCP 时，协调者不得兜底调用 AMiner；该论文轮标记 `failed_mcp_unavailable` 并停止。
 - `pscreen` 不调用 AMiner，只读 enriched log 做摘要筛选。
@@ -32,10 +32,10 @@ description: 论文检索分支、AMiner 边界、论文全文获取和 compare 
 `paper -> pscreen -> fetch -> compare -> paper_a_confirmation -> 下一轮 paper`
 
 - 只有 `pscreen.need_fulltext` 中 DOI 存在的论文，才能登记 `paper_doc_task`。
-- 每篇论文一个 `fetch`。`fetch` 只能按 DOI 调 Anna，不得用标题、作者或关键词搜索 Anna。
-- Anna 下载成功不等于全文成功；必须生成 `external_fulltext_results/{external_doc_id}_f_result.json`，并通过论文身份校验后才能生成正式 `external_texts/{external_doc_id}.md`。
-- 论文逻辑证据 ID 固定为 `doc_id: "NPL:{external_doc_id}"`，A 结果文件固定为 `a_result_file: "a_results/NPL_{external_doc_id}.json"`；冒号不得进入文件名。
-- `compare` 只接收 `status: success` 且 `identity_check.status: passed` 的论文，参数包含 `doc_type: scholar_paper`、`doc_id`、`external_doc_id`、`a_result_file`、`source_round_id`、`h_result_file`。
+- 每篇论文一个 `fetch` attempt。`fetch` 只能按 DOI 调 Anna，不得用标题、作者或关键词搜索 Anna；一次调用不得包含论文列表。
+- Anna 下载成功不等于全文成功；必须生成任务指定的不可变 F attempt，并通过论文身份校验后才能生成同一 attempt 的正式全文 artifact。
+- 论文逻辑证据 ID 固定为 `doc_id: "NPL:{external_doc_id}"`；物理路径由协调者分配，禁止把冒号拼入目录或文件名。
+- `compare` 只接收 `status: success` 且 `identity_check.status: passed` 的论文，参数包含 `doc_type: scholar_paper`、`doc_id`、`external_doc_id`、`source_round_id`、selected `h_result_file`、selected `f_result_file` 和新 attempt 的 `output_file`。
 - 只有 `compare` 全文确认仍有明确缺口且能指导下一轮论文检索，才创建下一轮 `paper`。
 - 不设计 `pscreen -> fetch -> compare` 的局部循环；`pscreen` 不能反复直接调 `fetch` / `compare`。
 
@@ -48,12 +48,13 @@ description: 论文检索分支、AMiner 边界、论文全文获取和 compare 
 3. 综合所有 `compare` 结果仍有未覆盖或仅部分确认的必要特征；
 4. 失败论文对应的 `high_relevance.matched_features` 与上述缺口特征至少有一个交集。
 
-四项全部满足时，设置 `barriers.manual_fulltext.status: "blocked"`，`phase` 可显示 `awaiting_manual_fulltext`，并停止进入 `judge` 或生成报告。barrier 只保存 `external_doc_id`、人工文件 SHA-256（如有）及相关 `h_result`、`f_result`、`compare` 文件指针；标题、DOI和特征详情按指针读取，不复制进 state。
+四项全部满足时，设置 `barriers.manual_fulltext.status: "blocked"`，`phase` 可显示 `awaiting_manual_fulltext`，并停止进入 `judge` 或生成报告。barrier 只保存 `external_doc_id`、人工文件 SHA-256（如有）及相关 selected `h_result`、失败 F attempt、selected compare 文件指针；标题、DOI和特征详情按指针读取，不复制进 state。
 
 协调者一次性向用户列出待补论文的标题、DOI、自动获取失败原因和仍待确认的特征，并提示两种恢复选择：提供该论文 PDF/Markdown 的本地路径，或明确放弃该论文。不得由协调者自行按标题搜索或替代 `fetch` 获取全文。
 
-- 用户提供文件：把路径登记为该篇 `paper_doc_task.manual_fulltext_path`，只重跑该篇 `fetch`；身份校验通过后只补跑该篇 `compare`，再重新计算 barrier。每个新的用户文件 SHA-256 允许一次恢复尝试，不计入 Anna 自动获取重试；没有其他待补论文时将 barrier 写为 `resolved`。
-- 用户明确放弃：把该篇 `f_status` 写为 `abandoned` 并记录原因 `user_declined_manual_fulltext`，然后重新计算 barrier；没有其他待补论文时将 barrier 写为 `resolved`，报告必须披露相应证据缺口。
+- 用户提供文件：协调者只校验路径可读、计算 SHA-256 并登记 `paper_doc_task.manual_fulltext_path`；随后分配新的 manual fetch attempt，只重跑该篇 `fetch`。协调者不得自行 OCR、身份校验或写 F 结果。身份通过后选择该 F attempt，只补跑该篇新的 compare attempt，再重新计算 barrier。每个新 SHA-256 允许一次恢复尝试，不计入 Anna 自动获取重试；同一 SHA-256 不得重复启动。
+- 用户明确放弃：只在 state 把该篇 `f_status` 写为 `abandoned` 并记录 `reason: "user_declined_manual_fulltext"`；不得覆盖历史 F attempt。重新计算 barrier；没有其他待补论文时将 barrier 写为 `resolved`，报告必须披露相应证据缺口。
+- manual attempt 失败时保留原文件和失败结果，barrier 继续 blocked；用户提供不同 SHA-256 时创建下一 attempt，不得复用或覆盖旧 attempt 路径。
 - 若失败论文可能涉及的特征已被其他全文覆盖，或后续论文轮次仍有可执行方向，不设置人工断点。
 
 ## 终止

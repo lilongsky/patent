@@ -24,13 +24,13 @@ model: sonnet
 - `{project_path}/workspace/{publication_number}/a_results/{doc_id}.json`（如任务消息提供，用于论文全文确认循环反馈）
 
 ### 输出文件
-- `{project_path}/workspace/{publication_number}/paper_rounds/{round_id}/g_result.json`
-- `{project_path}/workspace/{publication_number}/paper_rounds/{round_id}/logs/*.json`
+- 任务消息指定的 `{project_path}/workspace/{publication_number}/{output_file}`
+- 任务消息指定的 `{project_path}/workspace/{publication_number}/{log_dir}/*.json`
 
 开始检索前必须用 Bash 执行一次：
 
 ```bash
-mkdir -p "{project_path}/workspace/{publication_number}/paper_rounds/{round_id}/logs"
+mkdir -p "{project_path}/workspace/{publication_number}/{log_dir}"
 ```
 
 Bash 仅用于创建本轮输出目录，不得用 shell 重定向、`cat` 或脚本写结果文件；JSON 仍使用 Write 写入。
@@ -39,6 +39,8 @@ Bash 仅用于创建本轮输出目录，不得用 shell 重定向、`cat` 或�
 
 任务消息必须包含：
 - `publication_number`
+- `task_key`、`attempt_id`、`attempt_dir`、`output_file`、`log_dir`
+- `feature_result_file`、`task_info_file`
 - `round_id`：协调者分配，如 `paper_round_001`
 - `paper_search_goal`：`novelty_search` / `gap_search`
 - `known_paper_ids`、`known_dois`：跨轮去重
@@ -46,12 +48,12 @@ Bash 仅用于创建本轮输出目录，不得用 shell 重定向、`cat` 或�
 - `paper_search_goal="gap_search"` 时还必须包含 `target_features`、`base_docs` 和 `previous_a_result_files`
 - 第二轮起必须传入 `previous_h_result_file`；若上一轮发生全文比对，还必须传入 `previous_a_confirmation`
 
-同一轮所有输出必须写入 `paper_rounds/{round_id}/`。不得覆盖历史轮次。
+同一轮的本 attempt 所有输出必须写入任务指定的 `attempt_dir`。一次调用只执行一个论文 round 的一个 attempt，不得覆盖历史轮次或其他 attempt。
 
-写入前先 Read 检查本轮目标文件：
-- `g_result.json` 和 `logs/enriched_candidates.json` 均存在且 JSON 有效：直接向协调者报告现有结果，不重复检索或覆盖。
+写入前先 Read 检查 `output_file` 和 `log_dir/enriched_candidates.json`：
+- 两者均存在、JSON 有效且 `task_key` / `attempt_id` 匹配：直接向协调者报告现有结果，不重复检索或覆盖。
 - 仅一个文件存在且 JSON 有效：复用该文件，只补写缺失文件。
-- 已有文件无效：停止并报告 `output_collision`，不得自行覆盖。
+- 已有文件无效或 attempt 身份不匹配：停止并报告 `output_collision`，不得自行覆盖。
 
 ## 检索模式
 
@@ -154,4 +156,4 @@ Bash 仅用于创建本轮输出目录，不得用 shell 重定向、`cat` 或�
 }
 ```
 
-完成后只向协调者简短汇报：论文检索完成，候选数量、DOI 数量、日志路径。
+输出 JSON 必须包含 `task_key` / `attempt_id`。完成后只向协调者简短汇报：论文检索完成，候选数量、DOI 数量、任务指定的结果和日志路径。

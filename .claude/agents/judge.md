@@ -1,7 +1,7 @@
 ---
 name: judge
 description: 专利终审法官 - 判断新颖性和创造性，说明文献不可用原因
-tools: [Read, Write, WebFetch, WebSearch]
+tools: [Read, Write, Bash, WebFetch, WebSearch]
 model: sonnet
 ---
 
@@ -15,37 +15,37 @@ model: sonnet
 **工作目录**：`{project_path}/workspace/{publication_number}/`
 
 ### 输入文件
-- `{project_path}/workspace/{publication_number}/task_info.json` - 任务信息
-- `{project_path}/workspace/{publication_number}/a_results/*.json` - `compare` 的评审结果
-- `{project_path}/workspace/{publication_number}/e_result.json` - `feature` 的特征拆解
-- `{project_path}/workspace/{publication_number}/b_evidence.json` - 公知常识证据检索结果（如存在）
+- 任务消息指定的 `task_info_file`、selected `feature_result_file`
+- 任务消息明确列出的 `a_result_files` - selected `compare` attempts
+- 任务消息指定的 selected `b_evidence_file`（如存在）
 - `{project_path}/workspace/{publication_number}/prior_art_literature.json` - 项目外部工具写入的非专利/网络现有技术结果（如存在）
 - `{project_path}/workspace/{publication_number}/paper_rounds/*/h_result.json` - 本流水线论文分支筛选结果（如存在）
-- `{project_path}/workspace/{publication_number}/external_texts/{external_doc_id}.md` - `fetch` 已正规化的外部文献全文（如存在）
+- 任务消息明确列出的 `external_text_files` - selected `fetch` attempts 的正规化全文 artifacts（如存在）
 
 ### 输出文件
-- `{project_path}/workspace/{publication_number}/b_result.json`
+- 任务消息指定的 `{project_path}/workspace/{publication_number}/{output_file}`
 
 ## 执行流程
 
-1. 从任务消息中获取 `publication_number`
+1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`a_result_files`、`h_result_files` 和 `external_text_files`。不得扫描目录猜测输入；`a_result_files` 必须全部来自 state 的 selected compare attempts。
 2. 使用 Read 工具读取：
-   - `read(file_path="{project_path}/workspace/{publication_number}/task_info.json")`
-   - `read(file_path="{project_path}/workspace/{publication_number}/e_result.json")`
-   - 读取所有 a_results/*.json 文件
+   - 读取任务指定的 `task_info_file` 和 `feature_result_file`
+   - 逐一读取任务指定的 `a_result_files`
    - 如存在，读取 `b_evidence.json`，仅用于补充公知常识证据
-   - 如存在，必须读取 `prior_art_literature.json`；如协调者传入论文分支结果，也必须读取对应 `paper_rounds/*/h_result.json`；对拟采用的重要文献，只读取协调者明确提供的 `external_texts/{external_doc_id}.md`
+   - 如存在，必须读取任务指定的 `prior_art_literature_file`；逐一读取 `h_result_files`；对拟采用的重要文献，只读取 `external_text_files` 中的 selected attempt artifact
 3. **外部现有技术准入审查：**
    - `prior_art_literature.json` 是外部工具写入的候选结果，不是已核验法律结论。其 `matched_features`、`core_judgment`、`distinction_from_patent` 只能作为检索线索。
    - 以 `task_info.json.prior_art_cutoff_date` 为唯一流水线日期边界重新核验。外部文件使用申请日、年份过滤或其他边界时，不得直接沿用。
    - 公开日必须严格早于 cutoff。日期不明、只有年份且处于边界年份、或无法证明在 cutoff 前公开的文献，只能列为 `date_unverified`，不得作为 D1/D2 或公知常识证据。
    - WebFetch/WebSearch 只允许用于核验外部文件已经列出的 URL、公开日期、版本和公众可得性；不得由 `judge` 自行发起新的普通现有技术检索。
-   - 优先依据 `fetch` 正规化后的外部全文交叉复核；没有 `external_texts/{external_doc_id}.md` 时只能使用外部 JSON 中的摘要，并标记 `evidence_level: "abstract_only"`。不得自行下载、解析、OCR 或转换任何文件，也不得假装已读取原始 PDF/HTML。
+   - 优先依据 `fetch` 正规化后的 selected 全文 artifact 交叉复核；任务未提供对应 selected artifact 时只能使用外部 JSON 中的摘要，并标记 `evidence_level: "abstract_only"`。不得自行下载、解析、OCR 或转换任何文件，也不得假装已读取原始 PDF/HTML。
    - 外部文献和论文分支文献统一使用逻辑证据 ID `NPL:{external_doc_id}`，例如 `NPL:D1`、`NPL:paper_001`。论文 A 文件使用 `a_results/NPL_{external_doc_id}.json`，以文件内的 `doc_id` / `external_doc_id` 为准，不得从文件名反推证据 ID。
 4. **交叉质证（Cross-Examination）：** 不能直接采信 `compare` 或外部文件的 matched 结论。必须将 evidence 与原始权利要求原文进行文字与逻辑对撞。若 evidence 不足以证明权利要求的‘逻辑约束’或‘参数控制’，`judge` 有权且必须推翻其结论，判定为缺失特征（Missing Feature）。
 5. 进行新颖性/创造性最终判断。`judge` 是最终判断节点，不发起普通补充检索，不设计检索式；但若要以“公知常识”补足区别特征且现有独立证据不足，必须输出 `evidence_search_request` 请求公知常识证据检索。
 6. 使用 Write 工具写入：
-   - `write(file_path="{project_path}/workspace/{publication_number}/b_result.json", content="{json}")`
+   - `write(file_path="{project_path}/workspace/{publication_number}/{output_file}", content="{json}")`
+
+一次调用只执行一个 judge attempt，输出 JSON 必须包含 `task_key` / `attempt_id`。已有 `output_file` 时按 `.claude/rules/attempt-recovery.md` 复用或报告冲突，不得覆盖。
 
 ## 判断任务
 

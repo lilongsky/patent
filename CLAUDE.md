@@ -13,9 +13,11 @@ memory: project
 ## 硬边界
 
 - 共享文件是唯一事实来源。恢复任务时读取 `workspace/{publication_number}/` 下的结果文件，不依赖历史会话记忆。
-- `workflow_state.json` 只放控制面：状态、计数、文件指针、barrier、retry、外部输入指纹。业务内容留在各 agent 结果文件。
+- `workflow_state.json` 只放控制面：状态、计数、selected attempt 文件指针、barrier、retry、外部输入指纹。业务内容留在各 agent 结果文件。
 - 只有协调者可写 `workflow_state.json`。subagent 只写自己的结果文件。
 - 已完成的 round、batch、agent 结果文件不可覆盖；重做必须创建新 round/batch/attempt 路径。
+- 协调者只可生成 `task_info.json`、`workflow_state.json`、`report.json` 和 `report.md`；不得生成、修补或覆盖 G/H/F/A/B 结果，不得直接执行 OCR、agent 专属 MCP，也不得用 Bash `cat`/重定向绕过 Write 的并发保护。
+- 所有 agent 调用必须遵守 `.claude/rules/attempt-recovery.md`：先登记 attempt，再启动；下游只使用 state 中的 selected 结果指针。
 - 不允许 coordinator 替代 subagent 兜底：例如 `paper` 无法调用 AMiner 时，标记 `failed_mcp_unavailable`，不要由协调者直接调用 AMiner。
 - `judge` 只做最终法律判断；普通检索循环保持 `search -> screen -> fetch -> compare`。
 
@@ -27,22 +29,14 @@ memory: project
 {project_path}/workspace/{publication_number}/
   task_info.json
   workflow_state.json
-  e_result.json
-  f_result.json
-  search_rounds/{round_id}/c_result.json
-  search_rounds/{round_id}/d_result.json
-  paper_rounds/{paper_round_id}/g_result.json
-  paper_rounds/{paper_round_id}/h_result.json
-  fulltext_batches/{batch_id}/{doc_id}_f_result.json
-  a_results/{doc_id}.json
-  external_texts/{external_doc_id}.md
-  external_fulltext_results/{external_doc_id}_f_result.json
-  b_result.json
-  b_evidence.json
-  b_iterations/iteration_{N}_b_result.json
+  attempts/{task_key_fs}/{attempt_id}/result.json
+  attempts/{task_key_fs}/{attempt_id}/artifacts/*
+  prior_art_literature.json
   report.json
   report.md
 ```
+
+历史固定路径 `e_result.json`、`search_rounds/*`、`paper_rounds/*`、`fulltext_batches/*`、`external_texts/*`、`external_fulltext_results/*`、`a_results/*`、`b_result.json` 只作为 legacy input；新执行统一写 `attempts/`，由 state selected pointers 串联。
 
 ## Subagent 名称
 
@@ -61,10 +55,10 @@ memory: project
 
 ## 主流程
 
-1. 初始化工作目录，启动 `fetch` 获取目标专利全文和可核验著录数据；协调者读取正文与 `f_result.json` 后生成 `task_info.json`。
-2. 启动 `feature` 生成 `e_result.json`。
+1. 初始化工作目录，启动单文献 `fetch` attempt 获取目标专利全文和可核验著录数据；协调者读取 selected F/fulltext 后生成 `task_info.json`。
+2. 启动 `feature` attempt，并选择通过校验的结果。
 3. 执行专利检索轮次：`search -> screen -> fetch -> compare`。
-4. 协调者读取本轮 `compare` 结果形成 `a_confirmation`，再决定是否创建下一轮。
+4. 协调者读取本轮 selected `compare` 结果形成 `a_confirmation`，再决定是否创建下一轮。
 5. 条件触发论文分支：`paper -> pscreen`，需要全文时进入 `fetch -> compare`；若专利 `gap_search` 未能找到/确认目标缺口特征，必须对这些特征启动论文 `gap_search`，不受 `feature.paper_search_recommended` 限制。
 6. `judge` 前 barrier 通过后启动 `judge`。
 7. 若 `judge` 请求公知常识证据，执行最多 2 轮证据检索轮次，再重启 `judge`。
@@ -72,7 +66,7 @@ memory: project
 
 ## 初始化合同
 
-`fetch` 只负责生成目标专利正文和 `f_result.json`，不得自行决定现有技术日期边界。协调者校验两者后创建 `task_info.json`，至少包含：
+`fetch` 只负责生成目标专利正文 artifact 和 F attempt，不得自行决定现有技术日期边界。协调者校验 selected 两者后创建 `task_info.json`，至少包含：
 
 - `task_id`、`publication_number`、`patent_title`
 - `claims`、`abstract`、`ipc_classifications`、`applicant_type`
@@ -83,7 +77,7 @@ memory: project
 
 `prior_art_cutoff_date` 优先采用经确认的最早优先权日，无优先权时采用申请日。多优先权、部分优先权或优先权资格不明确时，写 `date_boundary_status: "complex"` 并在最终报告披露。日期缺失或无法确认时，设置 `barriers.prior_art_cutoff.status: "blocked"` 并请求用户确认；不得启动 `search`，也不得用当前日期、示例日期或公开日代替。
 
-初始化 `workflow_state.json` 时必须遵守 `.claude/rules/workflow-state.md` 的最小初始值：`schema_version: 3`、`contract_version: 2`；三个 `search_loops` 和两个 `paper_search_loops` 均显式存在且为 `not_started`；`rounds`、`paper_rounds`、`documents` 为空对象，`running_tasks` 为空数组。`target_patent` 使用 `status`、`result_file`、`fulltext_file`，`external_inputs.prior_art_literature.status` 初始为 `absent`。
+初始化 `workflow_state.json` 时必须遵守 `.claude/rules/workflow-state.md` 的最小初始值：`schema_version: 3`、`contract_version: 3`；三个 `search_loops` 和两个 `paper_search_loops` 均显式存在且为 `not_started`；`rounds`、`paper_rounds`、`documents`、`tasks` 为空对象，`running_tasks` 为空数组。`target_patent` 使用 `status`、selected `result_file`、selected `fulltext_file`，`external_inputs.prior_art_literature.status` 初始为 `absent`。
 
 ## 专利轮次最小规则
 
@@ -110,6 +104,7 @@ memory: project
 Claude Code 支持 `.claude/rules/*.md`，并可用 frontmatter `paths` 做路径触发。长规则放在 rules 中，避免全部常驻主 `CLAUDE.md`：
 
 - `.claude/rules/workflow-state.md`：初始化、断点恢复、state schema、状态枚举、旧文件迁移。
+- `.claude/rules/attempt-recovery.md`：不可变 attempt、显式结果选择、重复启动和中断恢复。
 - `.claude/rules/cdfa-rounds.md`：匹配 `search_rounds`、`fulltext_batches`、`a_results`。
 - `.claude/rules/paper-branch.md`：匹配 `paper_rounds` 和 `external_texts`。
 - `.claude/rules/external-prior-art.md`：匹配 `prior_art_literature.json` 和外部全文结果。

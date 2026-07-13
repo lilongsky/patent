@@ -32,7 +32,7 @@ description: 最终 report.json 和 report.md 的输出契约
 
 ## 数据来源
 
-必须结合：`task_info.json`、`e_result.json`、`workflow_state.json`、`search_rounds/*/c_result.json`、`search_rounds/*/d_result.json`、`fulltext_batches/*/*_f_result.json`、`paper_rounds/*/g_result.json` / `h_result.json`（如存在）、`external_fulltext_results/*_f_result.json`（如存在）、`a_results/*.json`、`prior_art_literature.json`（如存在）、`b_result.json`。
+先读取 `workflow_state.json`，再只读取其中 selected pointers 指向的 task info、feature、search、screen、paper、pscreen、fetch、compare、judge 和外部输入结果。不得通过 `search_rounds/*`、`paper_rounds/*`、`a_results/*`、mtime 或固定文件名猜测当前结果；legacy 文件只有登记为 selected legacy attempt 后才可进入报告。
 
 ## 写作要求
 

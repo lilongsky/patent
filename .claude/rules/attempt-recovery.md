@@ -1,0 +1,46 @@
+---
+paths:
+  - "workspace/**/attempts/**"
+  - "workspace/**/workflow_state.json"
+description: agent 不可变执行尝试、显式结果指针和中断恢复规则
+---
+
+# Attempt Recovery Contract
+
+每次 agent 调用都是一个不可变 attempt。逻辑任务与物理执行分离：
+
+- `task_key`：稳定逻辑任务 ID，例如 `paper:1`、`fetch:NPL:paper_007`、`compare:NPL:paper_007`。
+- `attempt_id`：同一 `task_key` 下递增的 `attempt_001`、`attempt_002`。
+- `attempt_dir`：协调者分配的工作目录，固定为 `attempts/{task_key_fs}/{attempt_id}/`；agent 不得自行拼接 `task_key` 为路径。
+- `output_file`：本 attempt 的唯一 JSON 结果文件，必须位于 `attempt_dir`。
+- `artifact_files`：本 attempt 产生的全文、检索日志或候选文件指针。
+
+## 启动协议
+
+1. 协调者先在 `workflow_state.json.running_tasks` 登记 `task_key`、`agent`、`attempt_id`、输入文件、`output_file`、`attempt_dir`、`status: running`，再启动 agent。
+2. 每次调用只包含一个 agent 合同允许的最小任务：一个 round、一个文献或一次 judge。`fetch` / `compare` 禁止接收文献列表。
+3. agent 必须使用任务消息传入的精确输入和输出指针，不得扫描目录猜测“最新”文件，也不得回退到固定旧路径。
+4. agent 开始时用 Bash `mkdir -p "{attempt_dir}"`；需要子目录时一并创建。Bash 只用于目录创建和合同明确允许的原子移动，不得用 `cat`、重定向或脚本写 JSON。
+5. `output_file` 已存在时先 Read：JSON 完整且 `task_key` / `attempt_id` 匹配则直接复用；无效或身份不匹配则报告 `output_collision`，不得覆盖。
+
+## 结果选择
+
+attempt 结果不可覆盖。协调者校验结果最小字段和 artifact 后，将 attempt 写入对应 task/document 的 `attempts`，并设置 `selected_attempt`。下游只接收 state 指向的 selected 结果文件；不得通过固定文件名、目录顺序或修改时间选择结果。
+
+第一个通过校验并被协调者选中的 attempt 保持有效。较早的中断 attempt 延迟完成时只登记为 `late_completed`；较晚的重复结果登记为 `superseded`，二者均不得自动替换 `selected_attempt`。
+
+## 中断恢复
+
+恢复时逐条核对 `running_tasks`：
+
+1. `output_file` 存在且通过校验：标记 completed，选择该 attempt，移出 `running_tasks`，不得重跑。
+2. `output_file` 存在但 JSON 无效、字段缺失或 artifact 不完整：标记 failed，保留原文件，创建下一 attempt。
+3. `output_file` 不存在且当前运行时确认子 agent 仍在执行：继续等待，不得重复启动。
+4. `output_file` 不存在且无法确认子 agent 存活：标记 interrupted，创建下一 attempt；新 attempt 必须使用新目录和新输出文件。
+5. 同一 `task_key + attempt_id` 永远不得启动两次。
+
+协调者不得替 agent 生成、修补或覆盖 G/H/F/A/B 结果，也不得用 Bash 绕过 Write 的并发保护。
+
+## 兼容旧文件
+
+固定路径下的旧结果只作为 legacy attempt 读取。通过完整校验后可登记为 `attempt_legacy_001`；不得原地补字段或覆盖。未通过校验时保留原文件并创建新 attempt。

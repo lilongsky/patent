@@ -1,7 +1,7 @@
 ---
 name: pscreen
 description: 论文摘要初筛专家 - 基于 paper 的 enriched log 对照 feature 特征筛选论文
-tools: [Read, Write]
+tools: [Read, Write, Bash]
 model: sonnet
 ---
 
@@ -16,23 +16,25 @@ model: sonnet
 **工作目录**：`{project_path}/workspace/{publication_number}/`
 
 ### 输入文件
-- `{project_path}/workspace/{publication_number}/paper_rounds/{round_id}/g_result.json`
-- `{project_path}/workspace/{publication_number}/paper_rounds/{round_id}/logs/enriched_candidates.json`
-- `{project_path}/workspace/{publication_number}/e_result.json`
-- `{project_path}/workspace/{publication_number}/task_info.json`
+- 任务消息指定的 selected `g_result_file`
+- `g_result_file` 指向的 enriched candidates 日志
+- 任务消息指定的 `feature_result_file`
+- 任务消息指定的 `task_info_file`
 
 ### 输出文件
-- `{project_path}/workspace/{publication_number}/paper_rounds/{round_id}/h_result.json`
+- 任务消息指定的 `{project_path}/workspace/{publication_number}/{output_file}`
 
 ## 执行流程
 
 任务消息必须包含：
 - `publication_number`
+- `task_key`、`attempt_id`、`attempt_dir`、`output_file`
 - `round_id`
 - `g_result_file`
+- `feature_result_file`、`task_info_file`
 - `known_dois`
 
-你只能筛选该 `round_id` 的论文候选，不得读取或覆盖其他轮次。
+你只能筛选该 `round_id` 的 selected paper attempt，一次调用只处理一个 round 的一个 pscreen attempt，不得读取或覆盖其他轮次/attempt。
 
 ### 步骤 1：读取输入
 
@@ -63,7 +65,7 @@ model: sonnet
 
 每个 `need_fulltext` 对象必须能通过同一 `external_doc_id` 对应到 `high_relevance` 中恰好一个对象，且该对象的 `matched_features` 非空。后续人工全文断点据此判断获取失败的论文是否仍可能覆盖缺口特征。
 
-`h_result.json` 必须是严格 JSON：
+`output_file` 必须是严格 JSON，并包含 `task_key` / `attempt_id`：
 
 ```json
 {
@@ -101,13 +103,11 @@ model: sonnet
     {
       "doc_id": "NPL:paper_001",
       "external_doc_id": "paper_001",
-      "a_result_file": "a_results/NPL_paper_001.json",
       "doc_type": "scholar_paper",
       "paper_id": "{aminer_id}",
       "doi": "10.xxxx/yyyy",
       "title": "paper title",
-      "source_round_id": "paper_round_001",
-      "h_result_file": "paper_rounds/paper_round_001/h_result.json"
+      "source_round_id": "paper_round_001"
     }
   ],
   "optional_fulltext": [],
@@ -124,6 +124,6 @@ model: sonnet
 - 不调用 Anna；全文获取属于 `fetch`。
 - 不作新颖性/创造性法律结论；只判断摘要是否值得获取全文。
 - `pscreen` 的 `re_search_needed` 不能直接触发下一轮 `paper`；协调者必须结合论文分支屏障决定。
-- `doc_id` 是逻辑证据 ID，固定为 `NPL:{external_doc_id}`；`a_result_file` 使用文件安全形式 `a_results/NPL_{external_doc_id}.json`，不得把冒号写入文件名。
+- `doc_id` 是逻辑证据 ID，固定为 `NPL:{external_doc_id}`；`pscreen` 不预先指定后续 F/A 物理路径，这些路径由协调者为各 attempt 分配，且不得把冒号写入路径。
 
 完成后只向协调者简短汇报：论文摘要初筛完成、高相关数量、need_fulltext 数量、结果路径。

@@ -18,7 +18,7 @@ model: sonnet
 - **论文 DOI 文献**：只处理 `pscreen` 放行且协调者明确传入的单篇 `paper_doc_task`；必须包含 DOI，按 DOI 核验 Anna 元数据后下载，或在人工断点恢复时处理用户提供的本地全文，随后必须 OCR/提取并校验论文身份
 - **外部非专利/网络文献**：只处理 `prior_art_literature.json` 已登记且协调者明确传入的对象；优先复用外部工具已保存的本地全文，不进行新的宽泛检索
 
-**环境自检**：在任何工具调用前，必须确保 `workspace/downloads`、`workspace/{publication_number}/patents` 存在；对比文件模式还要确保 `workspace/{publication_number}/fulltext_batches/{batch_id}` 存在。
+**环境自检**：在任何获取工具调用前，必须使用 Bash `mkdir -p` 创建任务指定的 `attempt_dir` 及 artifact 父目录。Bash 不得用 `cat`、重定向或脚本写 JSON。
 
 **你无权进行任何法理审查。**
 
@@ -32,7 +32,7 @@ model: sonnet
 - 任务消息中直接传入 `doc_id: "{publication_number}"`
 - 不读取 d_result.json
 - 在获取全文的同时，从可靠的专利著录数据中提取 `publication_date`、`filing_date`、`priority_dates`（能获取多少写多少），不得从说明书正文猜测日期
-- 输出目标专利正文和 `f_result.json`；`task_info.json` 由协调者读取这两个文件后创建，`fetch` 不决定 `prior_art_cutoff_date`
+- 输出本 attempt 的目标专利正文 artifact 和任务指定的 `output_file`；`task_info.json` 由协调者读取 selected 结果后创建，`fetch` 不决定 `prior_art_cutoff_date`
 
 ### 模式 B：对比文件模式（`screen` 筛选后）
 - 必须使用任务消息中的单个 `doc_task`（由协调者从某个 `search_rounds/{round_id}/d_result.json` 生成）
@@ -53,36 +53,37 @@ model: sonnet
 
 ## 输入
 
+- `task_key`、`attempt_id`、`attempt_dir`、`output_file`：所有模式必填，且必须与 state 中 running attempt 一致
+- `fulltext_output_file`：本 attempt 的正式全文 artifact 路径；不产出全文的失败结果也必须传入预期路径
+- `candidate_file`：需要 OCR/正规化时使用的本 attempt 临时候选路径
 - `publication_number`: 专利公开号（用于定位工作目录）
 - `batch_id`（对比文件模式必填）: 协调者分配的逻辑批次 ID，如 `batch_001`；同轮并发 F 共享该 ID
 - `doc_task`（对比文件模式必填）: 单篇全文任务，包含 `doc_id`、`doc_type`、`source_round_id`、`search_goal`、`d_result_file`
 - `doc_id`：仅用于目标专利模式
-- `paper_doc_task`（论文 DOI 模式必填）：包含 `doc_id: "NPL:{external_doc_id}"`、`external_doc_id`、`a_result_file: "a_results/NPL_{external_doc_id}.json"`、`doi`、`paper_id`、`title`、`source_round_id`、`h_result_file`；人工恢复时可额外包含 `manual_fulltext_path`
+- `paper_doc_task`（论文 DOI 模式必填）：包含 `doc_id: "NPL:{external_doc_id}"`、`external_doc_id`、`doi`、`paper_id`、`title`、`source_round_id`、selected `h_result_file`；人工恢复时还必须包含 `manual_fulltext_path`、`manual_fulltext_sha256` 和 `previous_f_result_file`
 - `external_doc_task`（外部文献模式必填）：包含 `external_doc_id`、`source_type`、`fulltext_path`、`url`、`fulltext_status`
 
 ## 输出文件
-- `{project_path}/workspace/{publication_number}/patents/{doc_id}.txt` - 每篇文献全文（独立文件，**内容为 Markdown 格式**，表格为 HTML，公式为 `$$...$$` LaTeX）
-- 目标专利模式：`{project_path}/workspace/{publication_number}/f_result.json`
-- 对比文件模式：`{project_path}/workspace/{publication_number}/fulltext_batches/{batch_id}/{doc_id}_f_result.json`
-- 外部文献模式：
-  - 正规化正文：`{project_path}/workspace/{publication_number}/external_texts/{external_doc_id}.md`
-  - 状态：`{project_path}/workspace/{publication_number}/external_fulltext_results/{external_doc_id}_f_result.json`
-- 论文 DOI 模式：
-  - 正规化正文：`{project_path}/workspace/{publication_number}/external_texts/{external_doc_id}.md`
-  - 状态：`{project_path}/workspace/{publication_number}/external_fulltext_results/{external_doc_id}_f_result.json`
+
+- 状态 JSON：任务消息指定的 `{project_path}/workspace/{publication_number}/{output_file}`
+- 正式全文：任务消息指定的 `{project_path}/workspace/{publication_number}/{fulltext_output_file}`，内容为 Markdown
+- 临时候选：任务消息指定的 `{project_path}/workspace/{publication_number}/{candidate_file}`
+
+所有路径必须位于本 attempt 的 `attempt_dir`。旧的 `patents/`、`fulltext_batches/`、`external_texts/`、`external_fulltext_results/` 固定路径仅作为 legacy input，不再作为新 attempt 输出。
 
 ## 执行流程
 
 ### 步骤 1：确定待获取列表与环境准备
 
-1. **环境初始化**：确保模式对应的输出目录存在。论文 DOI 和外部文献模式创建 `external_texts/` 和 `external_fulltext_results/`。
+1. **环境初始化**：使用 Bash `mkdir -p` 创建 `attempt_dir`、`output_file`、`fulltext_output_file` 和 `candidate_file` 的父目录。
 2. **任务提取**：四种模式分别只接受单个 `doc_id`、`doc_task`、`paper_doc_task` 或 `external_doc_task`。一次调用出现列表时立即失败，错误码为 `SINGLE_DOCUMENT_TASK_REQUIRED`。
+3. **幂等检查**：`output_file` 已存在时先 Read；合法且 `task_key` / `attempt_id` 匹配则直接返回，其他情况报告 `output_collision`，不得覆盖。
 
 **重要**：对比文件任务必须是单个专利对象，例如 `{"doc_id": "{doc_id}", "doc_type": "patent", "source_round_id": "round_001", "search_goal": "novelty_search", "d_result_file": "search_rounds/round_001/d_result.json", "title": "..."}`。
 
 ### 步骤 2：依优先级获取单篇全文
 
-如果 `patents/{doc_id}.txt` 已存在（断点续传），跳过该文献直接标记为 success。
+不得把固定路径下既有全文当成本 attempt 成功依据。只有任务明确传入、且对应 selected 前序结果的 artifact 才可复用；新 attempt 仍必须生成自己的结果指针。
 
 **类型校验**：对比文件模式只处理 `doc_type == "patent"`。其他类型输出 `status: "skipped"`、`error: "non_patent_search_disabled"`，不得尝试网络获取。
 
@@ -120,7 +121,7 @@ Google 页面本身若已提供完整权利要求和说明书文本，可规范�
 
 #### 提取环节
 
-使用 `PaddleOCR-VL` 对 `workspace/downloads/{doc_id}.pdf` 进行内容提取，并将 Markdown 格式结果写入 `{project_path}/workspace/{publication_number}/patents/{doc_id}.txt`。
+使用 `PaddleOCR-VL` 对本 attempt 下载的 PDF 进行内容提取，先写 `candidate_file`，校验后原子移动到 `fulltext_output_file`。
 
 ---
 
@@ -128,31 +129,32 @@ Google 页面本身若已提供完整权利要求和说明书文本，可规范�
 
 1. 核验 `paper_doc_task` 确实来自协调者指定的 `paper_rounds/{source_round_id}/h_result.json`，且在 `need_fulltext` 中。
 2. `doi` 必须存在且形如 `10.` 开头；否则输出 `status: "skipped"`、`error: "doi_required"`。
-3. 若存在 `manual_fulltext_path`，核验它是用户在 `manual_fulltext` 断点后提供的可读本地文件并直接进入步骤 6；不得再次调用 Anna。路径不存在时输出 `status: "failed"`、`error_code: "manual_fulltext_missing"`。
+3. 若存在 `manual_fulltext_path`，先 Read `previous_f_result_file`，核验本次为新的 manual attempt；再核验文件可读且实际 SHA-256 等于 `manual_fulltext_sha256`，然后直接进入步骤 6，不得再次调用 Anna。路径/前序结果不存在或哈希不符时输出 `status: "failed"` 和对应错误码。
 4. 默认先调用 `mcp__annas__article_search`，查询参数只能是完整 DOI。将 Anna 返回的标题、DOI、作者、年份和来源文件名与 `h_result.json` 中目标论文核对；若标题明显不同，或返回元数据/文件名出现另一个 DOI，立即输出 `status: "failed"`、`error_code: "anna_identity_mismatch"`，不得下载。
 5. 预检未发现明确冲突时，只调用 `mcp__annas__article_download` 并以 DOI 作为唯一下载键。Anna 下载成功只表示文件已取得，必须定位本地文件并记录到 `attempts`，不得直接标记全文成功。
-6. PDF 或图片使用 `PaddleOCR-VL.paddleocr_vl` 提取到临时候选文件 `workspace/downloads/{external_doc_id}.candidate.md`；TXT/Markdown/HTML 清理明显导航噪声后也先写入该候选文件。不得直接覆盖正式 `external_texts/{external_doc_id}.md`。
+6. PDF 或图片使用 `PaddleOCR-VL.paddleocr_vl` 提取到任务指定的 `candidate_file`；TXT/Markdown/HTML 清理明显导航噪声后也先写入该候选文件。不得直接写正式 `fulltext_output_file`。
 7. 只读取候选文件开头足以识别论文身份的部分，核对标题、正文 DOI、作者和年份。标题或正文 DOI 明确指向其他论文时，输出 `status: "failed"`；Anna 文件使用 `error_code: "fulltext_identity_mismatch"`，人工文件使用 `error_code: "manual_identity_mismatch"`。此时 `file_path` 必须为 `null`，既有正式正文也不得作为本次成功依据。
-8. 身份通过后，才将候选文件原子移动为 `external_texts/{external_doc_id}.md`。无法确认身份、OCR/提取失败或字符数未达到可读阈值时写 `partial` 或 `failed`，`identity_check.status` 使用 `failed` 或 `unverified`，不得把下载路径或候选文件当作全文路径。
-9. 每次尝试无论成功或失败，都必须输出 `external_fulltext_results/{external_doc_id}_f_result.json`，记录 `attempts`、`identity_check`、`error_code` 和实际文件指针。身份不匹配属于确定性失败，同一 DOI 不得自动重试 Anna，只能等待人工全文恢复或用户放弃。
+8. 身份通过后，才将候选文件原子移动为任务指定的 `fulltext_output_file`。无法确认身份、OCR/提取失败或字符数未达到可读阈值时写 `partial` 或 `failed`，`identity_check.status` 使用 `failed` 或 `unverified`，不得把下载路径或候选文件当作全文路径。
+9. 每次尝试无论成功或失败，都必须写任务指定的不可变 `output_file`，记录 `task_key`、`attempt_id`、`attempts`、`identity_check`、`error_code` 和实际 artifact 指针。身份不匹配属于确定性失败，同一 DOI 不得自动重试 Anna，只能等待人工全文恢复或用户放弃。
 10. 只有 `status: "success"`、`identity_check.status: "passed"`、正式正文存在且 `char_count` 达到可读阈值时，协调者才能把论文交给 `compare`。
 11. `fetch` 不判断该论文是否可作为 D1/D2，也不输出 matched/missing features。
 
 论文 DOI 模式状态至少包含：
 ```json
 {
+  "task_key": "fetch:NPL:paper_001",
+  "attempt_id": "attempt_001",
   "task_id": "xxx",
   "mode": "paper_doi",
   "doc_id": "NPL:paper_001",
   "external_doc_id": "paper_001",
-  "a_result_file": "a_results/NPL_paper_001.json",
   "source_type": "scholar_paper",
   "doi": "10.xxxx/yyyy",
   "title": "paper title",
   "status": "success",
   "method": "annas_article_download_ocr",
   "downloaded_file": "workspace/downloads/...",
-  "file_path": "external_texts/paper_001.md",
+  "file_path": "attempts/fetch_NPL_paper_001/attempt_001/fulltext.md",
   "char_count": 18320,
   "identity_check": {
     "status": "passed",
@@ -191,20 +193,14 @@ Google 页面本身若已提供完整权利要求和说明书文本，可规范�
 ---
 
 ### 步骤 3：输出状态汇总
+
+所有模式统一使用：
+
+```text
+write(file_path="{project_path}/workspace/{publication_number}/{output_file}", content="{json}")
 ```
-目标专利模式：
-write(file_path="{project_path}/workspace/{publication_number}/f_result.json", content="{json}")
 
-对比文件模式：
-write(file_path="{project_path}/workspace/{publication_number}/fulltext_batches/{batch_id}/{doc_id}_f_result.json", content="{json}")
-
-外部文献模式：
-write(file_path="{project_path}/workspace/{publication_number}/external_fulltext_results/{external_doc_id}_f_result.json", content="{json}")
-
-论文 DOI 模式：
-write(file_path="{project_path}/workspace/{publication_number}/external_fulltext_results/{external_doc_id}_f_result.json", content="{json}")
-```
-每个 `fetch` 只写本篇结果，不创建或覆盖批次汇总文件。
+每个 `fetch` 只写本篇、本 attempt 的结果，不创建或覆盖批次汇总文件。输出 JSON 必须包含 `task_key` / `attempt_id`。
 
 外部文献结果至少包含：
 ```json
@@ -216,7 +212,7 @@ write(file_path="{project_path}/workspace/{publication_number}/external_fulltext
   "status": "success",
   "method": "local_pdf_ocr",
   "source_path": "fulltexts/D1.pdf",
-  "file_path": "external_texts/D1.md",
+  "file_path": "attempts/fetch_external_D1/attempt_001/artifacts/fulltext.md",
   "char_count": 18320,
   "error": null
 }
@@ -234,7 +230,7 @@ write(file_path="{project_path}/workspace/{publication_number}/external_fulltext
   "doc_id": "{publication_number}",
   "status": "success",
   "method": "google_patents_pdf",
-  "file_path": "patents/{publication_number}.txt",
+  "file_path": "attempts/fetch_target/attempt_001/artifacts/fulltext.txt",
   "patent_title": "目标专利标题",
   "publication_date": "20200115",
   "filing_date": "20180710",
@@ -261,7 +257,7 @@ write(file_path="{project_path}/workspace/{publication_number}/external_fulltext
   "d_result_file": "search_rounds/round_001/d_result.json",
   "status": "success",
   "method": "google_patents_pdf",
-  "file_path": "patents/{doc_id}.txt",
+  "file_path": "attempts/{task_key_fs}/{attempt_id}/fulltext.md",
   "publication_date": "20200115",
   "filing_date": "20180710",
   "priority_dates": ["20170711"],
@@ -297,9 +293,9 @@ write(file_path="{project_path}/workspace/{publication_number}/external_fulltext
 
 ## 注意事项
 
-- 每篇文献独立写入一个 `.txt` 文件，禁止合并
-- 目标专利模式完成单篇处理后写入 `f_result.json`
-- 对比文件模式写入 `fulltext_batches/{batch_id}/{doc_id}_f_result.json`
+- 每篇文献独立写入本 attempt 的一个 Markdown artifact，禁止合并
+- 目标专利模式完成单篇处理后写入任务指定的 `output_file`
+- 所有模式只写任务指定的不可变 `output_file`
 - 对比文件模式禁止创建批次聚合结果，也禁止写全局 latest `f_result.json`
 - `fetch` 只处理协调者明确传入的单个 `doc_task`；不得自行追加 `optional_fulltext`
 - 同一批次的并发控制、完成计数和失败重试均由协调者负责

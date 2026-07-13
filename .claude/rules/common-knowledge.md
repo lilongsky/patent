@@ -24,10 +24,10 @@ description: judge 请求的公知常识证据检索循环和独立证据约束
 - D1/D2 用于特征比对，公知常识证据用于证明某做法在本领域已知，二者不能复用。
 - `screen` 只判断摘要是否可能作为排除 D1/D2 后的独立证据。
 - `compare` 仍按普通全文特征比对契约运行，不新增“证据模式”。
-- `b_evidence.json` 必须累计写入 `evidence_cycles`、`round_ids`、`evidence_doc_ids`、`excluded_doc_ids`、`a_result_files`，不得覆盖前一轮证据。
+- selected `b_evidence` attempt 必须通过指针累计引用 `evidence_cycles`、`round_ids`、`evidence_doc_ids`、`excluded_doc_ids`、selected `a_result_files`；新循环创建新 attempt，不得覆盖前一轮证据。
 
 ## 重启 B
 
-重启 `judge` 前，先将当前 `b_result.json` 归档到 `b_iterations/iteration_{N}_b_result.json`。
+重启 `judge` 时创建新的 judge attempt；旧 B attempt 自动保留，不再通过复制或覆盖固定 `b_result.json` 归档。
 
 达到 2 次后不得继续启动 `search` / `screen` / `fetch` / `compare`。若 `judge` 仍输出 `needed=true`，协调者以“证据检索已穷尽、不得依赖未举证公知常识”重启一次 `judge`；若仍自相矛盾，标记 `blocked_invalid_b_result`，不得生成依赖未举证公知常识的最终报告。

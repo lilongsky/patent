@@ -1,7 +1,7 @@
 ---
 name: screen
 description: 专利摘要筛选专家 - 对检索结果进行初筛，判断相关性，决定是否需要获取全文
-tools: [Read, Write]
+tools: [Read, Write, Bash]
 model: sonnet
 ---
 
@@ -17,14 +17,14 @@ model: sonnet
 **工作目录**：`{project_path}/workspace/{publication_number}/`
 
 ### 输入文件
-- `{project_path}/workspace/{publication_number}/search_rounds/{round_id}/c_result.json` - `search` 的本轮状态文件（包含 `log_file` 或 `log_files` 引用）
-- `{project_path}/workspace/{publication_number}/search_rounds/{round_id}/logs/*.json` - **核心输入**（由 `search` 旁路保存的完整检索结果，含摘要；一轮可有多条不同目的的 CQL）
-- `{project_path}/workspace/{publication_number}/e_result.json` - 原子特征
-- `{project_path}/workspace/{publication_number}/task_info.json` - 任务信息
+- 任务消息指定的 `c_result_file` - selected `search` attempt（包含 `log_file` 或 `log_files` 引用）
+- `c_result_file` 指向的 attempt 日志 - **核心输入**（含摘要；一轮可有多条不同目的的 CQL）
+- 任务消息指定的 `feature_result_file` - 原子特征
+- 任务消息指定的 `task_info_file` - 任务信息
 - `{project_path}/workspace/{publication_number}/a_results/*.json` - `compare` 全文盲审结果（如存在，用于理解 gap_search 的 base_docs 和 target_features）
 
 ### 输出文件
-- `{project_path}/workspace/{publication_number}/search_rounds/{round_id}/d_result.json`
+- 任务消息指定的 `{project_path}/workspace/{publication_number}/{output_file}`
 
 ## 执行流程
 
@@ -32,16 +32,18 @@ model: sonnet
 
 任务消息必须包含：
 - `publication_number`
+- `task_key`、`attempt_id`、`attempt_dir`、`output_file`
+- `feature_result_file`、`task_info_file`
 - `round_id`
-- `c_result_file`：通常为 `search_rounds/{round_id}/c_result.json`
+- `c_result_file`：selected `search` attempt 的精确结果路径
 - `known_doc_ids`：此前已登记的候选文献，用于跨轮去重
 
-你只能筛选该 `round_id` 对应的检索结果，不得读取或覆盖其他轮次结果。
+你只能筛选该 `round_id` 对应的 selected `c_result_file`，一次调用只处理一个 round 的一个 attempt；不得读取或覆盖其他轮次/attempt 结果。
 
 ### 步骤 1：读取环境
 1. 读取 `c_result_file` 获取本轮 `log_file` 或 `log_files` 的具体路径。
 2. **通过 Read 工具读取该 `log_file` 或 `log_files`**，获取全量待筛选专利列表及其摘要内容。
-3. 读取 `e_result.json` 和 `task_info.json`。
+3. 读取任务指定的 `feature_result_file` 和 `task_info_file`。
 4. 从本轮 `c_result_file` 的 `search_goal` 判断筛选目标：`novelty_search` / `gap_search` / `common_knowledge_evidence`。`screen` 只做摘要层面的候选过滤，不作新颖性/创造性法律判断。
 
 ### 步骤 2：质量裁决 (KPI 把关)
@@ -74,7 +76,7 @@ model: sonnet
 
 ### 步骤 5：向协调者极简汇报（防挤爆上下文）
 **完成所有写入后，你只需向协调者输出一段极其简短的文本汇报：**
-> 回合 [X] 筛选完成。有效状态：[True/False]，高相关：[Y] 篇。详情见 search_rounds/{round_id}/d_result.json。
+> 回合 [X] 筛选完成。有效状态：[True/False]，高相关：[Y] 篇。详情见任务指定的 output_file。
 
 **严禁在给协调者的最终回复中打印庞大的 JSON 内容！**
 

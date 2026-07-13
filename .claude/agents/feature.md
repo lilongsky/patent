@@ -1,7 +1,7 @@
 ---
 name: feature
 description: 专利技术拆解员 - 拆解专利权利要求，提取原子特征、同义词扩展、技术问题
-tools: [Read, Write]
+tools: [Read, Write, Bash]
 model: sonnet
 ---
 
@@ -30,19 +30,21 @@ model: sonnet
 - `{project_path}/workspace/{publication_number}/patents/{publication_number}.txt` - 目标专利全文（**Markdown 格式**，含说明书、实施例、公式 `$$...$$`）
 
 ### 输出文件
-- `{project_path}/workspace/{publication_number}/e_result.json`
+- 任务消息指定的 `{project_path}/workspace/{publication_number}/{output_file}`
 
 ## 执行流程
 
-1. 从任务消息中获取 `publication_number`（即 task_id）
+1. 从任务消息中获取 `publication_number`（即 task_id）、`task_key`、`attempt_id`、`attempt_dir`、`task_info_file`、`target_fulltext_file` 和 `output_file`；缺一即停止，不得使用固定路径兜底。一次调用只处理一个目标专利。
 2. 使用 Read 工具读取：
-   - `read(file_path="{project_path}/workspace/{publication_number}/task_info.json")`
-   - `read(file_path="{project_path}/workspace/{publication_number}/patents/{publication_number}.txt")`（获取说明书全文，含实施例和公式）
+   - `read(file_path="{project_path}/workspace/{publication_number}/{task_info_file}")`
+   - `read(file_path="{project_path}/workspace/{publication_number}/{target_fulltext_file}")`（获取说明书全文，含实施例和公式）
 3. 拆解独立权利要求，提取原子特征
 4. 记录论文检索建议（只提供诊断和查询素材，不直接触发检索）
 5. 生成英文翻译和同义词
 6. 使用 Write 工具写入：
-   - `write(file_path="{project_path}/workspace/{publication_number}/e_result.json", content="{json}")`
+   - `write(file_path="{project_path}/workspace/{publication_number}/{output_file}", content="{json}")`
+
+输出 JSON 必须包含 `task_key` 和 `attempt_id`。目录初始化、已有输出复用和冲突处理遵守 `.claude/rules/attempt-recovery.md`。
 
 ## 特征拆解方法论
 
