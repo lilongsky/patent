@@ -1,6 +1,6 @@
 # Autonomous Patent Review System (基于 Claude Code 的自动化专利审查系统)
 
-当前版本：v2.0.0（2026-07-09）
+当前版本：v2.0.1（2026-07-13）
 
 本项目是一个基于 **Claude Code** 的多 subagent 专利审查流水线，使用 EPO OPS 检索、Google Patents 优先的全文获取和 OCR/文本提取。v2 将原来的长 `CLAUDE.md` 合同拆成薄协调者合同和路径触发的 `.claude/rules/*.md` 规则文件，并把旧 `agent-a` 到 `agent-h` 改为语义化 subagent 名称。
 
@@ -9,9 +9,11 @@
 - **语义化 subagent**：协调者调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`paper`、`pscreen`，不再以 `agent-a` 等文件名作为主入口。
 - **薄协调者合同**：`CLAUDE.md` 只保留调度、状态控制、硬边界和主流程；细规则按场景放入 `.claude/rules/`。
 - **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
+- **明确初始化合同**：`fetch` 生成目标正文和著录结果，协调者据此创建含 claims、`YYYYMMDD` 日期边界和申请人类型的 `task_info.json`；cutoff 未确认时停止检索。
 - **严格 CDFA 轮次**：专利检索按 `search -> screen -> fetch -> compare` 完成，每轮先汇合全文和特征比对，再决定是否补检。
 - **分层全文获取与并发**：`fetch` 优先使用 Google Patents 页面/PDF，再尝试其他公开来源和 EPO 结构化全文；同轮多篇文献可由独立 `fetch` 并发处理。
 - **gap search 与论文分支**：专利缺口由 `compare` 确认后触发 `gap_search`；必要时再走 `paper -> pscreen -> fetch -> compare` 的论文候选循环。
+- **论文证据命名空间**：论文逻辑 ID 使用 `NPL:{external_doc_id}`，文件名使用 `NPL_{external_doc_id}`，避免与专利文献冲突。
 - **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
 - **可读报告输出**：最终同时生成 `report.json` 和按 `docs/report_md_template.md` 整理的中文 `report.md`。
 
@@ -146,5 +148,13 @@ workspace/{publication_number}/prior_art_literature.json
 6. 若 `paper` 无法调用 AMiner MCP，协调者不得自行 AMiner 兜底；应将论文轮标记为 `failed_mcp_unavailable`。
 7. `judge` 不自行 OCR 或转换全文，只读取 `fetch` 已生成的专利文本、`external_texts/*.md` 和结果指针。
 8. 最终必须同时输出 `report.json` 和 `report.md`；`report.md` 应使用中国大陆专利审查逻辑，不展开原始 JSON。
+9. 论文 `novelty_search` 最多 3 轮、论文 `gap_search` 最多 2 轮；连续 2 轮无新增价值时受控终止。
+
+提交前可运行静态合同校验（用于检查 agent 声明、关键合同标记和旧 workspace 记录，不代替真实 Claude Code dry run）：
+
+```bash
+python3 scripts/validate_workflow_contract.py
+python3 scripts/validate_workflow_contract.py --workspace
+```
 
 完整调度契约以 `CLAUDE.md` 和 `.claude/rules/*.md` 为准；迁移对应关系见 `docs/migration-map.md`。

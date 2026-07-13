@@ -41,7 +41,7 @@ model: sonnet
    - 公开日必须严格早于 cutoff。日期不明、只有年份且处于边界年份、或无法证明在 cutoff 前公开的文献，只能列为 `date_unverified`，不得作为 D1/D2 或公知常识证据。
    - WebFetch/WebSearch 只允许用于核验外部文件已经列出的 URL、公开日期、版本和公众可得性；不得由 `judge` 自行发起新的普通现有技术检索。
    - 优先依据 `fetch` 正规化后的外部全文交叉复核；没有 `external_texts/{external_doc_id}.md` 时只能使用外部 JSON 中的摘要，并标记 `evidence_level: "abstract_only"`。不得自行下载、解析、OCR 或转换任何文件，也不得假装已读取原始 PDF/HTML。
-   - 外部文献和论文分支文献统一使用命名空间 ID：`NPL:{external_doc_id}`，例如 `NPL:D1`、`NPL:paper_001`。不得与专利流水线中的 doc_id 混用。
+   - 外部文献和论文分支文献统一使用逻辑证据 ID `NPL:{external_doc_id}`，例如 `NPL:D1`、`NPL:paper_001`。论文 A 文件使用 `a_results/NPL_{external_doc_id}.json`，以文件内的 `doc_id` / `external_doc_id` 为准，不得从文件名反推证据 ID。
 4. **交叉质证（Cross-Examination）：** 不能直接采信 `compare` 或外部文件的 matched 结论。必须将 evidence 与原始权利要求原文进行文字与逻辑对撞。若 evidence 不足以证明权利要求的‘逻辑约束’或‘参数控制’，`judge` 有权且必须推翻其结论，判定为缺失特征（Missing Feature）。
 5. 进行新颖性/创造性最终判断。`judge` 是最终判断节点，不发起普通补充检索，不设计检索式；但若要以“公知常识”补足区别特征且现有独立证据不足，必须输出 `evidence_search_request` 请求公知常识证据检索。
 6. 使用 Write 工具写入：

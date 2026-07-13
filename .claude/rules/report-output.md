@@ -32,7 +32,7 @@ description: 最终 report.json 和 report.md 的输出契约
 
 ## 数据来源
 
-必须结合：`task_info.json`、`e_result.json`、`workflow_state.json`、`search_rounds/*/c_result.json`、`search_rounds/*/d_result.json`、`fulltext_batches/*/*_f_result.json`、`a_results/*.json`、`prior_art_literature.json`（如存在）、`b_result.json`。
+必须结合：`task_info.json`、`e_result.json`、`workflow_state.json`、`search_rounds/*/c_result.json`、`search_rounds/*/d_result.json`、`fulltext_batches/*/*_f_result.json`、`paper_rounds/*/g_result.json` / `h_result.json`（如存在）、`external_fulltext_results/*_f_result.json`（如存在）、`a_results/*.json`、`prior_art_literature.json`（如存在）、`b_result.json`。
 
 ## 写作要求
 

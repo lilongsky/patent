@@ -23,13 +23,13 @@ model: sonnet
 - `{project_path}/workspace/{publication_number}/external_texts/{external_doc_id}.md` - 论文/NPL 正规化全文（如存在）
 
 ### 输出文件
-- `{project_path}/workspace/{publication_number}/a_results/{doc_id}.json`
+- 任务消息指定的 `{project_path}/workspace/{publication_number}/{a_result_file}`
 
 ## 执行流程
 
 **【重要】每次调用必须重新载入所有文件，不使用任何历史 session 中的记忆！**
 
-1. 从任务消息中获取 `publication_number`、**单个** `doc_id`（**不是列表**）、`source_round_id`、`d_result_file` 或 `h_result_file`。论文/NPL 文献还必须传入 `external_doc_id` 和 `doc_type: "scholar_paper"`。
+1. 从任务消息中获取 `publication_number`、**单个** `doc_id`（**不是列表**）、`a_result_file`、`source_round_id`、`d_result_file` 或 `h_result_file`。专利的 `a_result_file` 为 `a_results/{doc_id}.json`；论文/NPL 还必须传入 `external_doc_id`、`doc_type: "scholar_paper"`，其 `doc_id` 固定为 `NPL:{external_doc_id}`，`a_result_file` 固定为 `a_results/NPL_{external_doc_id}.json`。
 2. 使用 Read 工具读取：
    - `read(file_path="{project_path}/workspace/{publication_number}/task_info.json")`
    - `read(file_path="{project_path}/workspace/{publication_number}/e_result.json")`
@@ -40,9 +40,9 @@ model: sonnet
    - 论文/NPL：`read(file_path="{project_path}/workspace/{publication_number}/external_texts/{external_doc_id}.md")`
 4. 进行特征比对分析（基于本申请权利要求 + `feature` 特征）
 5. 使用 Write 工具写入：
-   - `write(file_path="{project_path}/workspace/{publication_number}/a_results/{doc_id}.json", content="{json}")`
+   - `write(file_path="{project_path}/workspace/{publication_number}/{a_result_file}", content="{json}")`
 
-**重要**：每次调用只处理**一个** `doc_id`，输出到**单独**的文件（如 `D1.json`、`NPL_paper_001.json`）。不得读取全局最新 `d_result.json` 或 `h_result.json` 来替代任务消息中的来源文件，否则会在多轮并行时错配来源轮次。
+**重要**：每次调用只处理**一个** `doc_id`，输出到任务指定的单独文件。不得把 `NPL:` 中的冒号直接拼入文件名，也不得读取全局最新 `d_result.json` 或 `h_result.json` 来替代任务消息中的来源文件，否则会在多轮并行时错配来源轮次。
 
 ## 特征比对方法论
 
@@ -118,6 +118,7 @@ model: sonnet
 {
   "task_id": "xxx",
   "doc_id": "{doc_id}",
+  "a_result_file": "a_results/{doc_id}.json",
   "source_round_id": "round_001",
   "search_goal": "novelty_search",
   "d_result_file": "search_rounds/round_001/d_result.json",
@@ -186,6 +187,7 @@ model: sonnet
 {
   "task_id": "xxx",
   "doc_id": "xxx",
+  "a_result_file": "a_results/xxx.json",
   "feature_found": false,
   "confidence": 0.0,
   "quote_from_text": "",

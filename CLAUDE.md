@@ -61,7 +61,7 @@ memory: project
 
 ## 主流程
 
-1. 初始化工作目录，启动 `fetch` 获取目标专利全文，生成 `task_info.json`。
+1. 初始化工作目录，启动 `fetch` 获取目标专利全文和可核验著录数据；协调者读取正文与 `f_result.json` 后生成 `task_info.json`。
 2. 启动 `feature` 生成 `e_result.json`。
 3. 执行专利检索轮次：`search -> screen -> fetch -> compare`。
 4. 协调者读取本轮 `compare` 结果形成 `a_confirmation`，再决定是否创建下一轮。
@@ -69,6 +69,21 @@ memory: project
 6. `judge` 前 barrier 通过后启动 `judge`。
 7. 若 `judge` 请求公知常识证据，执行最多 2 轮证据检索轮次，再重启 `judge`。
 8. 生成 `report.json` 和人工可读 `report.md`。
+
+## 初始化合同
+
+`fetch` 只负责生成目标专利正文和 `f_result.json`，不得自行决定现有技术日期边界。协调者校验两者后创建 `task_info.json`，至少包含：
+
+- `task_id`、`publication_number`、`patent_title`
+- `claims`、`abstract`、`ipc_classifications`、`applicant_type`
+- `priority_dates`、`filing_date`、`publication_date`
+- `prior_art_cutoff_date`、`date_boundary_status`
+
+所有日期统一使用 `YYYYMMDD`，缺失时为 `null`。`claims` 中每项固定使用 `claim_number`、`type`、`category`、`text`；从属权利要求另含 `depends_on: [number...]`。不得仅因设备、介质或程序产品权利要求引用方法权利要求就将其误标为从属，须按其自身引用关系判断。
+
+`prior_art_cutoff_date` 优先采用经确认的最早优先权日，无优先权时采用申请日。多优先权、部分优先权或优先权资格不明确时，写 `date_boundary_status: "complex"` 并在最终报告披露。日期缺失或无法确认时，设置 `barriers.prior_art_cutoff.status: "blocked"` 并请求用户确认；不得启动 `search`，也不得用当前日期、示例日期或公开日代替。
+
+初始化 `workflow_state.json` 时必须遵守 `.claude/rules/workflow-state.md` 的最小初始值：`schema_version: 3`、`contract_version: 2`；三个 `search_loops` 和两个 `paper_search_loops` 均显式存在且为 `not_started`；`rounds`、`paper_rounds`、`documents` 为空对象，`running_tasks` 为空数组。`target_patent` 使用 `status`、`result_file`、`fulltext_file`，`external_inputs.prior_art_literature.status` 初始为 `absent`。
 
 ## 专利轮次最小规则
 

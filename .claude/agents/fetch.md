@@ -29,9 +29,10 @@ model: sonnet
 ## 四种调用模式
 
 ### 模式 A：目标专利模式（初始化时）
-- 任务消息中直接传入 `doc_id: "{task_id}"`
+- 任务消息中直接传入 `doc_id: "{publication_number}"`
 - 不读取 d_result.json
 - 在获取全文的同时，从可靠的专利著录数据中提取 `publication_date`、`filing_date`、`priority_dates`（能获取多少写多少），不得从说明书正文猜测日期
+- 输出目标专利正文和 `f_result.json`；`task_info.json` 由协调者读取这两个文件后创建，`fetch` 不决定 `prior_art_cutoff_date`
 
 ### 模式 B：对比文件模式（`screen` 筛选后）
 - 必须使用任务消息中的单个 `doc_task`（由协调者从某个 `search_rounds/{round_id}/d_result.json` 生成）
@@ -56,7 +57,7 @@ model: sonnet
 - `batch_id`（对比文件模式必填）: 协调者分配的逻辑批次 ID，如 `batch_001`；同轮并发 F 共享该 ID
 - `doc_task`（对比文件模式必填）: 单篇全文任务，包含 `doc_id`、`doc_type`、`source_round_id`、`search_goal`、`d_result_file`
 - `doc_id`：仅用于目标专利模式
-- `paper_doc_task`（论文 DOI 模式必填）：包含 `external_doc_id`、`doi`、`paper_id`、`title`、`source_round_id`、`h_result_file`；人工恢复时可额外包含 `manual_fulltext_path`
+- `paper_doc_task`（论文 DOI 模式必填）：包含 `doc_id: "NPL:{external_doc_id}"`、`external_doc_id`、`a_result_file: "a_results/NPL_{external_doc_id}.json"`、`doi`、`paper_id`、`title`、`source_round_id`、`h_result_file`；人工恢复时可额外包含 `manual_fulltext_path`
 - `external_doc_task`（外部文献模式必填）：包含 `external_doc_id`、`source_type`、`fulltext_path`、`url`、`fulltext_status`
 
 ## 输出文件
@@ -142,7 +143,9 @@ Google 页面本身若已提供完整权利要求和说明书文本，可规范�
 {
   "task_id": "xxx",
   "mode": "paper_doi",
+  "doc_id": "NPL:paper_001",
   "external_doc_id": "paper_001",
+  "a_result_file": "a_results/NPL_paper_001.json",
   "source_type": "scholar_paper",
   "doi": "10.xxxx/yyyy",
   "title": "paper title",
@@ -220,6 +223,32 @@ write(file_path="{project_path}/workspace/{publication_number}/external_fulltext
 ```
 
 ## 输出契约（严格 JSON 格式，无 Markdown 标记）
+
+目标专利模式至少输出：
+
+```json
+{
+  "task_id": "xxx",
+  "batch_id": null,
+  "mode": "target_patent",
+  "doc_id": "{publication_number}",
+  "status": "success",
+  "method": "google_patents_pdf",
+  "file_path": "patents/{publication_number}.txt",
+  "patent_title": "目标专利标题",
+  "publication_date": "20200115",
+  "filing_date": "20180710",
+  "priority_dates": ["20170711"],
+  "char_count": 15420,
+  "has_formula": true,
+  "formula_count": 3,
+  "attempts": []
+}
+```
+
+`fetch` 只返回可核验著录数据；claims、abstract、IPC 和申请人类型由协调者结合正文生成 `task_info.json`。缺失日期保留为 `null`，不得猜测。
+
+对比文件模式至少输出：
 
 ```json
 {

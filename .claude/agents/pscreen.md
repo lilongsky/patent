@@ -99,7 +99,9 @@ model: sonnet
   ],
   "need_fulltext": [
     {
+      "doc_id": "NPL:paper_001",
       "external_doc_id": "paper_001",
+      "a_result_file": "a_results/NPL_paper_001.json",
       "doc_type": "scholar_paper",
       "paper_id": "{aminer_id}",
       "doi": "10.xxxx/yyyy",
@@ -122,5 +124,6 @@ model: sonnet
 - 不调用 Anna；全文获取属于 `fetch`。
 - 不作新颖性/创造性法律结论；只判断摘要是否值得获取全文。
 - `pscreen` 的 `re_search_needed` 不能直接触发下一轮 `paper`；协调者必须结合论文分支屏障决定。
+- `doc_id` 是逻辑证据 ID，固定为 `NPL:{external_doc_id}`；`a_result_file` 使用文件安全形式 `a_results/NPL_{external_doc_id}.json`，不得把冒号写入文件名。
 
 完成后只向协调者简短汇报：论文摘要初筛完成、高相关数量、need_fulltext 数量、结果路径。

@@ -1,13 +1,13 @@
 # Claude Contract Split Migration Map
 
-This document records the Claude Code contract split that is prepared for merge. It describes repository content only and intentionally does not contain local worktree paths.
+This document records the Claude Code contract split merged into `main` and its post-merge validation requirements. It describes repository content only and intentionally does not contain local worktree paths.
 
 ## Integration
 
 - Merge candidate: `codex/claude-contract-split-clean`
 - Remote review branch: `origin/codex/claude-contract-split`
 - Target branch: `main`
-- The migration is committed on its candidate branch; it is not merged until the required checks and reviewer approval are complete.
+- The migration was merged into `main` as `09dd88a`. The v2.0.1 contract repairs add bootstrap ownership, NPL identity mapping, semantic state migration and deterministic paper-loop limits.
 
 ## Agent rename map
 
@@ -38,7 +38,8 @@ All new filenames are 10 characters or fewer before `.md`.
 
 ## Review notes
 
-- Before merge, run a real Claude Code dry run against a small workspace and confirm the coordinator reads the needed contract files before each stage.
-- Resolve the README overlap with `main` in favor of the semantic subagent names while retaining the current operational documentation.
-- Keep the current `main` updates to `mcp_servers_mac/pyproject.toml` and `mcp_servers_mac/uv.lock` when merging; this candidate does not modify either file.
+- Before treating v2 as production-ready, run the contract validator and a real Claude Code dry run against a small workspace; confirm the coordinator reads the needed contract files before each stage.
+- On 2026-07-10, an isolated `/tmp` dry run passed for initialization (`f_result.json` + target fulltext -> canonical `task_info.json` + schema 3 / contract 2 state) and for the synthetic paper handoff (`NPL:paper_001` -> `a_results/NPL_paper_001.json`). MCP, web search and production workspace writes were disabled.
+- The README merge overlap was resolved in favor of semantic subagent names while retaining the operational documentation.
+- The merge retained the existing `main` updates to `mcp_servers_mac/pyproject.toml` and `mcp_servers_mac/uv.lock`.
 - Claude Code 2.1.204 supports `.claude/rules/` with `paths` frontmatter; this branch uses that mechanism.

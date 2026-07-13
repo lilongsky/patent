@@ -21,7 +21,7 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 
 ## Schema 3 必备区域
 
-- `schema_version`, `revision`, `task_id`, `phase`
+- `schema_version`, `contract_version`, `revision`, `task_id`, `phase`
 - `next_round_seq`, `next_batch_seq`, `prior_art_cutoff_date`
 - `external_inputs.prior_art_literature`
 - `target_patent`
@@ -30,6 +30,15 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 - `rounds`, `paper_rounds`, `documents`, `running_tasks`, `barriers`
 
 `phase` 只用于人类概览，不能作为调度依据。真实状态由 `search_loops`、`rounds`、`documents`、`running_tasks` 和 `barriers` 联合判断。
+
+## 最小初始值
+
+- 所有日期字段统一为 `YYYYMMDD` 或 `null`。
+- `target_patent` 使用 `status: "success"`、`result_file: "f_result.json"`、`fulltext_file`，不得另造 `f_status` / `f_result_file` 同义字段。
+- `external_inputs.prior_art_literature` 初始为 `{ "status": "absent" }`。
+- `search_loops.novelty_search/gap_search/common_knowledge_evidence` 均显式存在，初始 `status: "not_started"`。
+- `paper_search_loops.novelty_search/gap_search` 均显式存在，初始 `status: "not_started"`。
+- `rounds`、`paper_rounds`、`documents` 为 `{}`，`running_tasks` 为 `[]`。
 
 论文自动获取路径耗尽且仍需用户提供全文时，`phase` 可写 `awaiting_manual_fulltext`；真实暂停条件为 `barriers.manual_fulltext.status == "blocked"`，恢复后写 `resolved`。该 barrier 只保存待处理 `external_doc_id`、人工文件 SHA-256（如有）和结果文件指针，不复制标题、DOI、特征矩阵或长说明。
 
@@ -46,6 +55,14 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 ## 断点恢复入口
 
 无 state 时按现有文件推断一次并创建 schema 3。迁移旧 state 时重建 round/doc 状态，不复制业务详情，不移动、不拆分、不覆盖历史结果文件。
+
+已有 `schema_version: 3` 仍必须执行一次语义兼容检查。state 应登记 `contract_version: 2`；缺失或小于 2 时：
+
+- 重新读取 C/D/A 文件计算 novelty coverage，不直接继承旧终止结论。
+- `sufficient_evidence_collected` 和 `coverage_assessment_complete` 不得映射为 completed；只有满足 `.claude/rules/cdfa-rounds.md` 的条件时，改写为对应受控 `termination_reason`。否则将 novelty loop 恢复为 `running`；无法自动判定时写 `status: "blocked"`、`reason: "revalidation_required"`，不得伪造终止原因。
+- 旧 `gh_rounds_used` / `ghfa_rounds_used` 只作为历史计数输入，统一重建为语义化 `metadata_rounds_used` / `fulltext_rounds_used`。
+- 旧 `task_info.json` 缺少初始化合同字段时，从目标 `f_result.json` 和目标正文补齐可核验字段；日期仍无法确认时保留 `null`，设置 `barriers.prior_art_cutoff.status: "blocked"`，不得猜测或启动 `search`。
+- 记录 `migration_from_contract`、`migration_at`，递增 `revision`；不得修改历史 agent 结果文件。
 
 | 存在文件 | 继续点 |
 | --- | --- |

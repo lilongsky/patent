@@ -32,7 +32,8 @@ description: 论文检索分支、AMiner 边界、论文全文获取和 compare 
 - 只有 `pscreen.need_fulltext` 中 DOI 存在的论文，才能登记 `paper_doc_task`。
 - 每篇论文一个 `fetch`。`fetch` 只能按 DOI 调 Anna，不得用标题、作者或关键词搜索 Anna。
 - Anna 下载成功不等于全文成功；必须生成 `external_fulltext_results/{external_doc_id}_f_result.json`，并通过论文身份校验后才能生成正式 `external_texts/{external_doc_id}.md`。
-- `compare` 只接收 `status: success` 且 `identity_check.status: passed` 的论文，参数包含 `doc_type: scholar_paper`、`external_doc_id`、`h_result_file`。
+- 论文逻辑证据 ID 固定为 `doc_id: "NPL:{external_doc_id}"`，A 结果文件固定为 `a_result_file: "a_results/NPL_{external_doc_id}.json"`；冒号不得进入文件名。
+- `compare` 只接收 `status: success` 且 `identity_check.status: passed` 的论文，参数包含 `doc_type: scholar_paper`、`doc_id`、`external_doc_id`、`a_result_file`、`source_round_id`、`h_result_file`。
 - 只有 `compare` 全文确认仍有明确缺口且能指导下一轮论文检索，才创建下一轮 `paper`。
 - 不设计 `pscreen -> fetch -> compare` 的局部循环；`pscreen` 不能反复直接调 `fetch` / `compare`。
 
@@ -55,7 +56,9 @@ description: 论文检索分支、AMiner 边界、论文全文获取和 compare 
 
 ## 终止
 
-- `pscreen` 连续无有效候选并达到论文检索上限。
+- `novelty_search` 论文轮最多 3 轮，`gap_search` 论文轮最多 2 轮。
+- 连续 2 个完整论文轮没有新增 DOI 候选、高相关候选或全文确认的新特征时，以 `stagnation` 终止。
 - `pscreen` 放行论文均已 `fetch` / `compare` 完成或 abandoned，且不存在 blocked 的 `manual_fulltext` barrier。
 - `compare` 确认论文全文无法继续补足缺口。
-- 协调者认为论文分支不再提供新增价值，并记录 `termination_reason`。
+- 受控 `termination_reason`：`coverage_confirmed` / `no_relevant_candidates` / `stagnation` / `max_rounds` / `failed_mcp_unavailable` / `manual_fulltext_abandoned` / `tool_failure`。
+- `pscreen.re_search_needed` 只是建议。第二轮起必须结合上一轮 `h_result`；若上一轮发生全文比对，还必须结合 `paper_a_confirmation`。协调者不得仅凭 `re_search_needed` 创建下一轮。

@@ -36,7 +36,7 @@ model: sonnet
 - `known_paper_ids`、`known_dois`：跨轮去重
 - `prior_art_cutoff_date`：格式 `YYYYMMDD`，用于记录，不在 G 中作最终日期准入判断
 - `paper_search_goal="gap_search"` 时还必须包含 `target_features`、`base_docs` 和 `previous_a_result_files`
-- 第二轮起传入 `previous_h_result_file` 或 `previous_a_confirmation`
+- 第二轮起必须传入 `previous_h_result_file`；若上一轮发生全文比对，还必须传入 `previous_a_confirmation`
 
 同一轮所有输出必须写入 `paper_rounds/{round_id}/`。不得覆盖历史轮次。
 
