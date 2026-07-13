@@ -16,6 +16,8 @@ description: 论文检索分支、AMiner 边界、论文全文获取和 compare 
 `paper -> pscreen -> 协调者判断是否下一轮 paper`
 
 - `paper` 调 AMiner，输出 `g_result.json` 和 `logs/enriched_candidates.json`。
+- 协调者启动 `paper` 前必须先在 `paper_rounds` 和 `running_tasks` 登记该轮；相同 `paper_round_id` 已为 running、已有合法结果文件或已有 agent 在执行时，不得重复启动第二个 `paper`。
+- `paper` 使用 Bash `mkdir -p` 创建本轮 `logs` 目录，结果 JSON 仍用 Write 写入；恢复中已有合法文件时只补缺失文件，不得覆盖。
 - 搜索结果缺摘要时，`paper` 可用免费 `/api/paper/info` 补 `abstract_slice`。
 - `paper` 无法调用 AMiner MCP 时，协调者不得兜底调用 AMiner；该论文轮标记 `failed_mcp_unavailable` 并停止。
 - `pscreen` 不调用 AMiner，只读 enriched log 做摘要筛选。

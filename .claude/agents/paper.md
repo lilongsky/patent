@@ -1,7 +1,7 @@
 ---
 name: paper
 description: 论文检索专家 - 使用 AMiner 检索论文并补齐可筛选元数据
-tools: [Read, Write]
+tools: [Read, Write, Bash]
 mcpServers:
   - aminer_mcp
 model: sonnet
@@ -27,6 +27,14 @@ model: sonnet
 - `{project_path}/workspace/{publication_number}/paper_rounds/{round_id}/g_result.json`
 - `{project_path}/workspace/{publication_number}/paper_rounds/{round_id}/logs/*.json`
 
+开始检索前必须用 Bash 执行一次：
+
+```bash
+mkdir -p "{project_path}/workspace/{publication_number}/paper_rounds/{round_id}/logs"
+```
+
+Bash 仅用于创建本轮输出目录，不得用 shell 重定向、`cat` 或脚本写结果文件；JSON 仍使用 Write 写入。
+
 ## 调用要求
 
 任务消息必须包含：
@@ -39,6 +47,11 @@ model: sonnet
 - 第二轮起必须传入 `previous_h_result_file`；若上一轮发生全文比对，还必须传入 `previous_a_confirmation`
 
 同一轮所有输出必须写入 `paper_rounds/{round_id}/`。不得覆盖历史轮次。
+
+写入前先 Read 检查本轮目标文件：
+- `g_result.json` 和 `logs/enriched_candidates.json` 均存在且 JSON 有效：直接向协调者报告现有结果，不重复检索或覆盖。
+- 仅一个文件存在且 JSON 有效：复用该文件，只补写缺失文件。
+- 已有文件无效：停止并报告 `output_collision`，不得自行覆盖。
 
 ## 检索模式
 
