@@ -1,5 +1,7 @@
 ---
 paths:
+  - "workspace/**/attempts/**"
+  - "workspace/**/workflow_state.json"
   - "workspace/**/search_rounds/**"
   - "workspace/**/fulltext_batches/**"
   - "workspace/**/a_results/**"
@@ -32,7 +34,7 @@ description: 专利检索轮次、屏障、去重、gap search 和 novelty 终�
 后续 `search` 必须同时接收来源轮次 `screen` 建议和 `compare` 全文确认。两者冲突时，以 `compare` 为准。
 
 - 当前仍在 `novelty_search` 且 `search` / `screen` / `compare` 任一侧显示覆盖不足、`screen` 要求重搜、`screen` 有 `novelty_stop_blocker`、或 `compare` 仍有必要特征缺失/部分公开：创建新的 `novelty_search` round 补覆盖。
-- `compare` 为 `confirmed_partial` 且有高相似文献缺失/部分公开特征：可同时创建 `gap_search` round 补缺口。
+- selected screen/compare 显示仍有未检索、缺失或部分公开的必要特征时，协调者写 `search_gap_exists=true`；若 `search_source_priority.preferred="patent"`，启动专利 `gap_search`，否则仅在论文优先来源受控终止后仍有缺口时启动。
 - `gap_search` 必须冻结 `base_docs`、`target_features`、`source_round_id`、`previous_a_result_files`。
 - `novelty_search` 和 `gap_search` 可并行，但各自完整执行 `search -> screen -> fetch -> compare`；`gap_search` 不替代 `novelty_search`，也不计入 novelty 的连续无进展终止计数。
 
@@ -63,8 +65,8 @@ description: 专利检索轮次、屏障、去重、gap search 和 novelty 终�
 
 ## Gap Search
 
-`gap_search` 不是 `novelty_search` 结束后的独立流程，也不是 `judge` 参与的普通循环。它由 `compare` 的 `confirmed_partial` 触发，最多 2 轮，可与后续 `novelty_search` 补覆盖 round 并行。每轮重新根据 `compare` 的 `unmatched_features`、`partially_matched_features`、`feature_matrix` 确定目标缺口。若从未出现明确缺口，写 `gap_search.status = not_needed`。
+`gap_search` 不是 `novelty_search` 结束后的独立流程，也不是 `judge` 参与的普通循环。它由 `search_gap_exists=true` 触发，专利来源最多 2 轮，可与后续 `novelty_search` 补覆盖 round 并行。每轮根据 selected screen/compare 的 `unsearched_essential_feature_ids`、`gap_features_for_search`、`unmatched_features`、`partially_matched_features` 和 `feature_matrix` 确定目标缺口；`confirmed_partial` 只判断单篇文献能否作为 D1/组合基础，不控制 gap 是否存在。只有 `search_gap_exists=false`，或优先论文已完整覆盖并记录 `reason: "covered_by_preferred_source"` 时，专利 gap 才可写 `not_needed`。
 
 `gap_search` 的候选准入可以基于摘要代理线索：摘要出现代理特征，且该代理特征在技术场景下合理可能导向目标缺口特征时，`screen` 可将文献放入 `optional_fulltext` 或 `need_fulltext`。是否真正公开目标缺口特征只能由 `fetch` / `compare` 在全文阶段确认，不得因摘要未明示就提前排除。
 
-若专利 `gap_search` 达到 2 轮、无有效候选，或 `fetch` / `compare` 后仍未确认目标缺口特征，协调者必须启动论文 `gap_search` 轮补检这些 `target_features`；该触发不受 `feature.paper_search_recommended` 限制。若 `paper` 无法调用 AMiner，按 `failed_mcp_unavailable` 停止，不得由协调者兜底检索。
+专利优先时，专利 `gap_search` 达到 2 轮、无有效候选、失败，或 `fetch` / `compare` 后仍未确认目标缺口特征，协调者必须启动论文 `gap_search` 补检相同 `target_features`。论文优先时顺序相反：论文 gap 受控终止后仍有缺口，才启动专利 gap。任一来源失败只终止该来源，不得阻止切换后备来源。

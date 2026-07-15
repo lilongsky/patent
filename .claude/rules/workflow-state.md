@@ -1,13 +1,14 @@
 ---
 paths:
   - "workspace/**/workflow_state.json"
+  - "workspace/**/attempts/**"
   - "workspace/**/b_iterations/**"
 description: workflow_state 控制面、断点恢复、状态枚举和旧文件迁移规则
 ---
 
 # Workflow State Contract
 
-`workflow_state.json` 是小型任务账本，只保存阶段、轮次、selected attempt 文件指针、`fetch` / `compare` 状态、running tasks、重试计数、barrier、外部输入指纹和终止原因。
+`workflow_state.json` 是小型任务账本，只保存阶段、轮次、检索来源优先级、`search_gap_exists`、selected attempt 文件指针、`fetch` / `compare` 状态、running tasks、重试计数、barrier、外部输入指纹和终止原因。
 
 禁止复制全文、摘要、完整检索式列表、`coverage_observations`、特征矩阵、长 reasoning 或最终报告摘要。需要业务细节时读取 state 指向的结果文件。
 
@@ -25,6 +26,7 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 - `next_round_seq`, `next_batch_seq`, `prior_art_cutoff_date`
 - `external_inputs.prior_art_literature`
 - `target_patent`
+- `search_source_priority`, `search_gap_exists`, `search_gap_source_files`
 - `search_loops.novelty_search/gap_search/common_knowledge_evidence`
 - `paper_search_loops`
 - `rounds`, `paper_rounds`, `documents`, `tasks`, `running_tasks`, `barriers`
@@ -36,6 +38,8 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 - 所有日期字段统一为 `YYYYMMDD` 或 `null`。
 - `target_patent` 使用 `status`、`selected_f_attempt`、selected `result_file`、selected `fulltext_file`，不得另造 `f_status` / `f_result_file` 同义字段。
 - `external_inputs.prior_art_literature` 初始为 `{ "status": "absent" }`。
+- `search_source_priority` 初始为 `{ "status": "pending", "preferred": null, "fallback": null, "basis": null }`；selected `feature` 校验通过后，用户未指定时按 `paper_search_recommended` 解析为 paper/patent 或 patent/paper，并写 `status: "resolved"`。未 resolved 前不得启动检索。
+- `search_gap_exists` 初始为 false，`search_gap_source_files` 初始为 `[]`。每次选择新的 screen/pscreen/compare attempt 后重新计算；只保存支持判断的 selected 结果文件指针，不复制特征列表。
 - `search_loops.novelty_search/gap_search/common_knowledge_evidence` 均显式存在，初始 `status: "not_started"`。
 - `paper_search_loops.novelty_search/gap_search` 均显式存在，初始 `status: "not_started"`。
 - `rounds`、`paper_rounds`、`documents`、`tasks` 为 `{}`，`running_tasks` 为 `[]`。
@@ -82,9 +86,9 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 
 ## 旧合同迁移
 
-无 state 时按现有文件推断一次并创建 schema 3 / contract 3。迁移旧 state 时重建 round/doc/task 状态，不复制业务详情，不移动、不拆分、不覆盖历史结果文件。
+无 state 时按现有文件推断一次并创建 schema 3 / contract 4。迁移旧 state 时重建 round/doc/task 状态，不复制业务详情，不移动、不拆分、不覆盖历史结果文件。
 
-已有 `schema_version: 3` 仍必须执行一次语义兼容检查。state 应登记 `contract_version: 3`；缺失或小于 3 时：
+已有 `schema_version: 3` 仍必须执行一次语义兼容检查。state 应登记 `contract_version: 4`；缺失或小于 4 时：
 
 - 重新读取 C/D/A 文件计算 novelty coverage，不直接继承旧终止结论。
 - `sufficient_evidence_collected` 和 `coverage_assessment_complete` 不得映射为 completed；只有满足 `.claude/rules/cdfa-rounds.md` 的条件时，改写为对应受控 `termination_reason`。否则将 novelty loop 恢复为 `running`；无法自动判定时写 `status: "blocked"`、`reason: "revalidation_required"`，不得伪造终止原因。
@@ -92,6 +96,8 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 - 旧 `task_info.json` 缺少初始化合同字段时，从目标 `f_result.json` 和目标正文补齐可核验字段；日期仍无法确认时保留 `null`，设置 `barriers.prior_art_cutoff.status: "blocked"`，不得猜测或启动 `search`。
 - 记录 `migration_from_contract`、`migration_at`，递增 `revision`；不得修改历史 agent 结果文件。
 - 固定路径旧结果逐个执行完整 agent schema 校验；通过者登记为 `attempt_legacy_001` 并设置 selected pointer，未通过者只登记 failed legacy attempt，创建新 attempt，不得补写旧文件。
+- 从 selected feature 或用户明确指示解析 `search_source_priority`；无法解析时写 `status: "blocked"`、`reason: "source_priority_revalidation_required"`。
+- 从 selected screen/pscreen/compare 结果重算 `search_gap_exists` 和 `search_gap_source_files`。不得用 `confirmed_partial=false` 推导不存在缺口。
 
 ## 中断恢复入口
 
@@ -101,12 +107,15 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 | --- | --- |
 | 无 `task_info.json` | 初始化 |
 | 无 selected `feature` result | 启动 `feature` attempt |
-| 有 selected `feature`、无 selected `search` result | 启动 `search` attempt |
+| 有 selected `feature`、`search_source_priority.status != resolved` | 根据用户明确指示或 `paper_search_recommended` 解析整体来源顺序 |
+| 优先来源为专利、无 selected `search` result | 启动专利 `search` attempt |
+| 优先来源为论文、无 selected `paper` result | 启动论文 `paper` attempt |
 | 有 selected `search`、无 selected `screen` result | 启动 `screen` attempt |
+| 有 selected `paper`、无 selected `pscreen` result | 启动 `pscreen` attempt |
 | `screen` 后文献无 selected F attempt | 只为该 doc 启动单篇 `fetch` attempt |
 | selected F 齐但 selected compare 缺失 | 只为该 doc 启动单篇 `compare` attempt |
-| `compare` 有高相似但有缺口 | 启动 `gap_search` 专利轮次；若 novelty 覆盖仍不足，同时启动 `novelty_search` 补覆盖 |
-| 专利 `gap_search` 无候选/达上限后仍有目标缺口 | 启动论文 `paper_search_goal="gap_search"`，不受 `paper_search_recommended` 限制 |
+| selected screen/pscreen/compare 显示未检索、缺失或部分确认的必要特征 | 写 `search_gap_exists=true`，按 `search_source_priority` 启动优先来源 `gap_search`；不要求 `confirmed_partial=true` |
+| 优先来源 `gap_search` 无候选/失败/达上限后仍有目标缺口 | 对相同 `target_features` 启动后备来源 `gap_search`；不得写 `not_needed` |
 | 论文自动获取失败，其他论文轮次结束后仍有相关缺口 | 按 `.claude/rules/paper-branch.md` 设置 `manual_fulltext` barrier，提示用户提供本地全文或明确放弃 |
 | `manual_fulltext` barrier blocked 且用户提供本地文件 | 以文件 SHA-256 创建对应论文的新 manual fetch attempt；身份通过后只创建该篇新 compare attempt，再计算 barrier |
 | `compare` 全部完成、`judge` 未开始 | 校验 `judge` 前 barrier，确认 novelty 已按受控 `termination_reason` 终止后启动 `judge` |

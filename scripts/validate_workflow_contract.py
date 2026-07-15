@@ -43,6 +43,21 @@ PAPER_F_FIELDS = {
     "identity_check", "attempts", "error_code",
 }
 DATE_RE = re.compile(r"^\d{8}$")
+TERMINAL_LOOP_STATUSES = {"completed", "failed"}
+ROUTING_HANDOFF_STATUSES = TERMINAL_LOOP_STATUSES | {"blocked"}
+INCOMPLETE_NOVELTY_REASONS = {
+    "stagnation_with_incomplete_coverage",
+    "max_rounds_with_incomplete_coverage",
+    "no_relevant_candidates",
+    "stagnation",
+    "max_rounds",
+    "failed_mcp_unavailable",
+    "tool_failure",
+}
+GAP_LIST_FIELDS = {
+    "unsearched_essential_feature_ids",
+    "gap_features_for_search",
+}
 
 
 def read(relative: str) -> str:
@@ -70,13 +85,16 @@ def validate_contract() -> list[str]:
         require(name is not None and name.group(1) == path.stem, f"{path}: frontmatter name must match filename", errors)
 
     markers = {
-        "CLAUDE.md": ["## 初始化合同", "barriers.prior_art_cutoff", "date_boundary_status"],
+        "CLAUDE.md": ["## 初始化合同", "barriers.prior_art_cutoff", "date_boundary_status", "## 检索来源优先级", "search_gap_exists", "search_source_priority"],
         ".claude/agents/fetch.md": ["mode\": \"target_patent", "`task_info.json` 由协调者"],
         ".claude/agents/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径"],
         ".claude/agents/compare.md": ["selected F", "每次调用只处理**一个** `doc_id`"],
-        ".claude/rules/workflow-state.md": ["contract_version: 3", "selected_attempt", "attempt_legacy_001"],
+        ".claude/rules/workflow-state.md": ["contract_version: 4", "search_source_priority", "search_gap_exists"],
         ".claude/rules/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision"],
-        ".claude/rules/paper-branch.md": ["`novelty_search` 论文轮最多 3 轮", "`gap_search` 论文轮最多 2 轮", "paper_a_confirmation"],
+        ".claude/rules/cdfa-rounds.md": ["workspace/**/attempts/**", "search_gap_exists=true", "confirmed_partial"],
+        ".claude/rules/paper-branch.md": ["workspace/**/attempts/**", "search_source_priority", "paper_a_confirmation"],
+        ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成"],
+        ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source"],
     }
     for relative, expected in markers.items():
         text = read(relative)
@@ -120,6 +138,154 @@ def validate_paper_f_result(task_dir: Path, result_path: Path, result: dict, err
         )
 
 
+def selected_result_paths(state: dict) -> set[str]:
+    paths: set[str] = set()
+
+    def visit(value: object, key: str = "") -> None:
+        if isinstance(value, dict):
+            for child_key, child_value in value.items():
+                visit(child_value, child_key)
+        elif key.startswith("selected_") and "result_file" in key:
+            if isinstance(value, str):
+                paths.add(value)
+            elif isinstance(value, list):
+                paths.update(item for item in value if isinstance(item, str))
+
+    visit(state)
+    return paths
+
+
+def result_has_explicit_gap(result: dict) -> bool:
+    if result.get("novelty_stop_blocker") is True:
+        return True
+    return any(isinstance(result.get(field), list) and result[field] for field in GAP_LIST_FIELDS)
+
+
+def validate_search_source_semantics(task_dir: Path, state: dict, errors: list[str]) -> None:
+    state_path = task_dir / "workflow_state.json"
+    priority = state.get("search_source_priority")
+    require(isinstance(priority, dict), f"{state_path}: search_source_priority must be an object", errors)
+    if not isinstance(priority, dict):
+        return
+
+    preferred = priority.get("preferred")
+    fallback = priority.get("fallback")
+    priority_status = priority.get("status")
+    require(priority_status in {"pending", "resolved"}, f"{state_path}: search_source_priority status is invalid", errors)
+    gap_exists = state.get("search_gap_exists")
+    gap_source_files = state.get("search_gap_source_files")
+    require(isinstance(gap_exists, bool), f"{state_path}: search_gap_exists must be boolean", errors)
+    require(isinstance(gap_source_files, list), f"{state_path}: search_gap_source_files must be an array", errors)
+    if priority_status not in {"pending", "resolved"}:
+        return
+    if priority_status == "pending":
+        search_agents = {"search", "screen", "paper", "pscreen"}
+        tasks = state.get("tasks", {})
+        started = (
+            bool(state.get("rounds"))
+            or bool(state.get("paper_rounds"))
+            or any(
+                task.get("agent") in search_agents
+                for task in (tasks.values() if isinstance(tasks, dict) else [])
+                if isinstance(task, dict)
+            )
+        )
+        require(not started, f"{state_path}: search started before search_source_priority resolved", errors)
+        return
+    valid_order = {preferred, fallback} == {"paper", "patent"} and preferred != fallback
+    require(
+        valid_order,
+        f"{state_path}: search_source_priority must order paper and patent",
+        errors,
+    )
+    require(bool(priority.get("basis")), f"{state_path}: search_source_priority basis is required", errors)
+    if not valid_order:
+        return
+
+    patent_loops = state.get("search_loops")
+    paper_loops = state.get("paper_search_loops")
+    require(isinstance(patent_loops, dict), f"{state_path}: search_loops must be an object", errors)
+    require(isinstance(paper_loops, dict), f"{state_path}: paper_search_loops must be an object", errors)
+    source_loops = {
+        "patent": patent_loops if isinstance(patent_loops, dict) else {},
+        "paper": paper_loops if isinstance(paper_loops, dict) else {},
+    }
+    for goal in ("novelty_search", "gap_search"):
+        preferred_loop = source_loops[preferred].get(goal)
+        fallback_loop = source_loops[fallback].get(goal)
+        preferred_status = preferred_loop.get("status") if isinstance(preferred_loop, dict) else None
+        fallback_status = fallback_loop.get("status") if isinstance(fallback_loop, dict) else None
+        fallback_started = fallback_status not in {None, "not_started", "not_needed"}
+        if fallback_started:
+            require(
+                preferred_status in ROUTING_HANDOFF_STATUSES,
+                f"{state_path}: fallback {fallback} {goal} started before preferred {preferred} source terminated",
+                errors,
+            )
+
+    detected_gap_files: list[str] = []
+    for relative in selected_result_paths(state):
+        path = task_dir / relative
+        if not path.is_file():
+            continue
+        result = load_json(path, errors)
+        if result is not None and result_has_explicit_gap(result):
+            detected_gap_files.append(relative)
+    novelty_loops = (
+        source_loops["patent"].get("novelty_search", {}),
+        source_loops["paper"].get("novelty_search", {}),
+    )
+    novelty_ended_incomplete = any(
+        isinstance(loop, dict)
+        and loop.get("status") == "completed"
+        and loop.get("termination_reason") in INCOMPLETE_NOVELTY_REASONS
+        for loop in novelty_loops
+    )
+    judge = state.get("tasks", {}).get("judge", {})
+    judge_started = isinstance(judge, dict) and bool(judge.get("attempts"))
+    if judge_started and novelty_ended_incomplete and detected_gap_files:
+        require(gap_exists is True, f"{state_path}: selected results expose a search gap but search_gap_exists is not true", errors)
+        require(
+            bool(set(detected_gap_files) & set(gap_source_files if isinstance(gap_source_files, list) else [])),
+            f"{state_path}: search_gap_source_files must reference selected gap evidence",
+            errors,
+        )
+
+    if gap_exists is not True or preferred not in {"paper", "patent"}:
+        return
+
+    loops = {}
+    for source, goals in source_loops.items():
+        loop = goals.get("gap_search")
+        loops[source] = loop if isinstance(loop, dict) else {}
+    preferred_loop = loops[preferred]
+    fallback_loop = loops[fallback]
+    require(preferred_loop.get("status") != "not_needed", f"{state_path}: preferred {preferred} gap_search cannot be not_needed while a gap exists", errors)
+
+    if not judge_started:
+        return
+
+    require(
+        preferred_loop.get("status") in TERMINAL_LOOP_STATUSES,
+        f"{state_path}: judge started before preferred {preferred} gap_search terminated",
+        errors,
+    )
+    preferred_covered = preferred_loop.get("coverage_complete") is True or preferred_loop.get("termination_reason") in {
+        "coverage_confirmed", "full_coverage_doc_found",
+    }
+    if preferred_covered:
+        if fallback_loop.get("status") == "not_needed":
+            require(
+                fallback_loop.get("reason") == "covered_by_preferred_source",
+                f"{state_path}: fallback not_needed requires reason='covered_by_preferred_source'",
+                errors,
+            )
+        return
+    require(
+        fallback_loop.get("status") in TERMINAL_LOOP_STATUSES,
+        f"{state_path}: judge started before fallback {fallback} gap_search terminated",
+        errors,
+    )
 def validate_task_workspace(task_dir: Path) -> list[str]:
     errors: list[str] = []
     state_path = task_dir / "workflow_state.json"
@@ -127,7 +293,7 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
     if state is None:
         return errors
 
-    require(state.get("contract_version", 0) >= 3, f"{state_path}: contract_version 3 migration required", errors)
+    require(state.get("contract_version", 0) >= 4, f"{state_path}: contract_version 4 migration required", errors)
     tasks = state.get("tasks")
     require(isinstance(tasks, dict), f"{state_path}: tasks must be an object", errors)
 
@@ -193,6 +359,7 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
         if result is None:
             continue
         validate_paper_f_result(task_dir, f_result_path, result, errors)
+    validate_search_source_semantics(task_dir, state, errors)
     return errors
 
 
@@ -226,8 +393,10 @@ def inspect_workspace(workspace: Path) -> list[str]:
         reason = novelty.get("termination_reason")
         if novelty.get("status") == "completed" and reason not in CONTROLLED_NOVELTY_REASONS:
             warnings.append(f"{state_path}: legacy novelty termination_reason={reason!r}; semantic migration required")
-        if state.get("contract_version", 0) < 3:
+        if state.get("contract_version", 0) < 4:
             warnings.append(f"{state_path}: contract_version migration required")
+        if state.get("contract_version", 0) >= 4 and not isinstance(state.get("search_source_priority"), dict):
+            warnings.append(f"{state_path}: search_source_priority missing")
     return warnings
 
 

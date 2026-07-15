@@ -12,7 +12,7 @@
 - **明确初始化合同**：`fetch` 生成目标正文和著录结果，协调者据此创建含 claims、`YYYYMMDD` 日期边界和申请人类型的 `task_info.json`；cutoff 未确认时停止检索。
 - **严格 CDFA 轮次**：专利检索按 `search -> screen -> fetch -> compare` 完成，每轮先汇合全文和特征比对，再决定是否补检。
 - **分层全文获取与并发**：`fetch` 优先使用 Google Patents 页面/PDF，再尝试其他公开来源和 EPO 结构化全文；同轮多篇文献可由独立 `fetch` 并发处理。
-- **gap search 与论文分支**：专利缺口由 `compare` 确认后触发 `gap_search`；必要时再走 `paper -> pscreen -> fetch -> compare` 的论文候选循环。
+- **整体来源优先级**：Feature 建议论文优先或专利优先，该顺序同时适用于 novelty/gap search；优先来源仍有缺口时自动切换后备来源。
 - **论文证据命名空间**：论文逻辑 ID 使用 `NPL:{external_doc_id}`，文件名使用 `NPL_{external_doc_id}`，避免与专利文献冲突。
 - **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
 - **可读报告输出**：最终同时生成 `report.json` 和按 `docs/report_md_template.md` 整理的中文 `report.md`。
@@ -135,11 +135,12 @@ workspace/{publication_number}/prior_art_literature.json
 2. `search` 只能在 `prior_art_cutoff_date` 已核验后启动，不能用当前日期或目标专利公开日兜底。
 3. EPO CQL 必须使用英文和 OPS 支持的语法；prox 写作 `ta=foo prox/distance<=3 ta=bar`。
 4. `screen.need_fulltext` 非空时，必须等待本轮 `fetch` / `compare` 汇合后才能创建下一轮。
-5. `gap_search` 由 `compare` 确认的缺口驱动，不是 `judge` 后补流程。
+5. `search_gap_exists` 由 selected screen/pscreen/compare 的未检索、缺失或部分确认特征驱动，不依赖单篇文献的 `confirmed_partial`；gap search 按 `search_source_priority` 先优先来源、后后备来源。
 6. 若 `paper` 无法调用 AMiner MCP，协调者不得自行 AMiner 兜底；应将论文轮标记为 `failed_mcp_unavailable`。
 7. `judge` 不自行 OCR 或转换全文，只读取 state 明确选择的 `fetch` 全文 artifacts 和结果指针。
 8. 最终必须同时输出 `report.json` 和 `report.md`；`report.md` 应使用中国大陆专利审查逻辑，不展开原始 JSON。
 9. 论文 `novelty_search` 最多 3 轮、论文 `gap_search` 最多 2 轮；连续 2 轮无新增价值时受控终止。
+10. `paper_search_recommended` 只建议整体来源顺序：true=论文优先，false=专利优先；false 不会禁用论文检索。
 
 提交前可运行静态合同校验（用于检查 agent 声明、关键合同标记和旧 workspace 记录，不代替真实 Claude Code dry run）：
 

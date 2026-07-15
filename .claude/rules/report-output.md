@@ -34,6 +34,8 @@ description: 最终 report.json 和 report.md 的输出契约
 
 先读取 `workflow_state.json`，再只读取其中 selected pointers 指向的 task info、feature、search、screen、paper、pscreen、fetch、compare、judge 和外部输入结果。不得通过 `search_rounds/*`、`paper_rounds/*`、`a_results/*`、mtime 或固定文件名猜测当前结果；legacy 文件只有登记为 selected legacy attempt 后才可进入报告。
 
+检索局限必须按 `search_source_priority`、两个来源的 novelty/gap loop 状态和受控终止原因说明实际顺序与切换结果。禁止把 `paper_search_recommended=false` 写成未检索论文的原因，也禁止把 `confirmed_partial=false` 写成不存在检索缺口的原因。后备来源未执行时，只能说明优先来源已完整覆盖，并引用其 `reason: "covered_by_preferred_source"`。
+
 ## 写作要求
 
 - 使用清晰中文 Markdown 标题和表格。

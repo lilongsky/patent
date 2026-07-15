@@ -1,5 +1,7 @@
 ---
 paths:
+  - "workspace/**/attempts/**"
+  - "workspace/**/workflow_state.json"
   - "workspace/**/paper_rounds/**"
   - "workspace/**/external_texts/**"
 description: 论文检索分支、AMiner 边界、论文全文获取和 compare 确认规则
@@ -7,7 +9,7 @@ description: 论文检索分支、AMiner 边界、论文全文获取和 compare 
 
 # Paper Branch
 
-论文分支只在用户明确要求、`feature.paper_search_recommended=true` 且有价值、`compare` / `judge` 反馈需要非专利文献，或专利 `gap_search` 未能找到/确认目标缺口特征时启动。`gap_search` 触发的论文分支不受 `paper_search_recommended` 限制。
+论文分支是否先执行由 `workflow_state.search_source_priority` 决定，不由 `feature.paper_search_recommended` 直接启停。`preferred="paper"` 时，论文 `novelty_search` 和论文 `gap_search` 都先于同目标的专利来源；`fallback="paper"` 时，优先专利来源受控终止后仍有缺口才启动论文。false 只推荐专利优先，绝不表示禁用论文。
 
 论文分支不复用 `search/screen`；逻辑轮次登记在 state 的 `paper_rounds`，物理输出统一写入各自 `attempt_dir`。
 
@@ -25,7 +27,7 @@ description: 论文检索分支、AMiner 边界、论文全文获取和 compare 
 
 ## Gap 触发
 
-专利 `gap_search` 达到上限、无有效候选、或 `fetch` / `compare` 后仍未确认目标缺口特征时，协调者必须为这些 `target_features` 创建 `paper_search_goal: "gap_search"` 的论文轮；即使 `feature.paper_search_recommended=false` 也要执行。任务消息必须传入 `base_docs`、`target_features`、`previous_a_result_files`、`known_paper_ids` 和 `known_dois`。
+`search_gap_exists=true` 且论文为优先来源时，协调者必须先创建 `paper_search_goal: "gap_search"` 的论文轮；论文为后备来源时，则在专利 gap 完成、失败、达到上限或受控终止后仍有缺口时创建。任务消息必须传入 `base_docs`、`target_features`、`previous_a_result_files`、`known_paper_ids` 和 `known_dois`。不得以 `confirmed_partial=false` 或 `paper_search_recommended=false` 跳过。
 
 ## 全文确认循环
 

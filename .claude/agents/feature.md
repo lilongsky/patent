@@ -75,7 +75,7 @@ model: sonnet
 
 ### 步骤五：论文检索建议（仅作诊断，由协调者决定是否启动）
 
-检测以下条件，供报告记录和协调者决定是否启动论文分支时使用：
+检测以下条件，供报告记录和协调者决定整体检索来源优先级时使用：
 
 #### 触发条件 1：权利要求含大量公式
 - 扫描全文 Markdown（`patents/{publication_number}.txt`）中的 `$$` 符号，统计公式数量（`$$` 出现次数 ÷ 2）
@@ -95,10 +95,10 @@ model: sonnet
 | 两个条件均满足 | true | `"formula_and_applicant_type"` |
 | 其他情况 | false | 不设置诊断原因 |
 
-`feature` 只输出建议和检索素材，不得调用 AMiner，也不得直接触发 `paper`。是否启动论文分支由协调者根据任务成本、申请人类型、公式数量和用户指示决定。
+`feature` 只输出来源优先级建议和检索素材，不得调用 AMiner，也不得直接触发 `paper`。`paper_search_recommended=true` 建议论文优先，false 建议专利优先；两者都不禁用任何来源。协调者结合用户明确指示写入 `workflow_state.search_source_priority`，该顺序同时控制 novelty 和 gap search。
 
 输出要求：
-- `paper_search_recommended`: 是否建议启动论文分支
+- `paper_search_recommended`: 是否建议论文优先；false 表示建议专利优先，不表示禁用论文
 - `paper_search_reason`: 触发原因，如 `formula` / `applicant_type` / `formula_and_applicant_type`
 - `suggested_paper_queries`: 供 `paper` 参考的短查询素材，包含自然语言和关键词两类
 
@@ -192,7 +192,7 @@ model: sonnet
 | applicant_type | string | 申请人类型：university/research_institute/enterprise/individual/unknown |
 | formula_detected | bool | 是否检测到公式 |
 | formula_count | int | 公式数量 |
-| paper_search_recommended | bool | 仅供诊断和报告记录，不直接触发实际检索 |
+| paper_search_recommended | bool | 整体来源优先级建议：true=论文优先，false=专利优先；不直接启停任何来源 |
 | paper_search_reason | string/null | 建议论文检索的原因，如 formula/applicant_type/formula_and_applicant_type |
 | paper_search_diagnostic | object | 推荐非专利检索的诊断原因（如有） |
 | suggested_paper_queries | object | 供 `paper` 参考的自然语言查询和英文关键词 |

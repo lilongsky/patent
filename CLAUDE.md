@@ -56,10 +56,10 @@ memory: project
 ## 主流程
 
 1. 初始化工作目录，启动单文献 `fetch` attempt 获取目标专利全文和可核验著录数据；协调者读取 selected F/fulltext 后生成 `task_info.json`。
-2. 启动 `feature` attempt，并选择通过校验的结果。
-3. 执行专利检索轮次：`search -> screen -> fetch -> compare`。
-4. 协调者读取本轮 selected `compare` 结果形成 `a_confirmation`，再决定是否创建下一轮。
-5. 条件触发论文分支：`paper -> pscreen`，需要全文时进入 `fetch -> compare`；若专利 `gap_search` 未能找到/确认目标缺口特征，必须对这些特征启动论文 `gap_search`，不受 `feature.paper_search_recommended` 限制。
+2. 启动 `feature` attempt，选择通过校验的结果并解析 `search_source_priority`。
+3. 先执行优先来源的 `novelty_search`：论文使用 `paper -> pscreen -> fetch -> compare`，专利使用 `search -> screen -> fetch -> compare`。
+4. 协调者读取本轮 selected screen/pscreen/compare 结果，形成确认并重算 `search_gap_exists`；有缺口时先执行同一优先来源的 `gap_search`。
+5. 优先来源完成、失败、达到上限或受控终止后仍有缺口时，对相同 `target_features` 执行后备来源；两个检索目标都遵守相同来源顺序。
 6. `judge` 前 barrier 通过后启动 `judge`。
 7. 若 `judge` 请求公知常识证据，执行最多 2 轮证据检索轮次，再重启 `judge`。
 8. 生成 `report.json` 和人工可读 `report.md`。
@@ -77,7 +77,15 @@ memory: project
 
 `prior_art_cutoff_date` 优先采用经确认的最早优先权日，无优先权时采用申请日。多优先权、部分优先权或优先权资格不明确时，写 `date_boundary_status: "complex"` 并在最终报告披露。日期缺失或无法确认时，设置 `barriers.prior_art_cutoff.status: "blocked"` 并请求用户确认；不得启动 `search`，也不得用当前日期、示例日期或公开日代替。
 
-初始化 `workflow_state.json` 时必须遵守 `.claude/rules/workflow-state.md` 的最小初始值：`schema_version: 3`、`contract_version: 3`；三个 `search_loops` 和两个 `paper_search_loops` 均显式存在且为 `not_started`；`rounds`、`paper_rounds`、`documents`、`tasks` 为空对象，`running_tasks` 为空数组。`target_patent` 使用 `status`、selected `result_file`、selected `fulltext_file`，`external_inputs.prior_art_literature.status` 初始为 `absent`。
+初始化 `workflow_state.json` 时必须遵守 `.claude/rules/workflow-state.md` 的最小初始值：`schema_version: 3`、`contract_version: 4`；`search_source_priority.status` 初始为 `pending`，`search_gap_exists=false`；三个 `search_loops` 和两个 `paper_search_loops` 均显式存在且为 `not_started`；`rounds`、`paper_rounds`、`documents`、`tasks` 为空对象，`running_tasks` 为空数组。`target_patent` 使用 `status`、selected `result_file`、selected `fulltext_file`，`external_inputs.prior_art_literature.status` 初始为 `absent`。
+
+## 检索来源优先级
+
+`feature.paper_search_recommended` 只建议整体来源顺序，不启用或禁用任何来源。selected `feature` 结果通过校验后，协调者必须先解析 `search_source_priority`，再启动任何检索：用户明确指定时以用户为准；否则 `paper_search_recommended=true` 写为 `preferred: "paper", fallback: "patent"`，false 写为 `preferred: "patent", fallback: "paper"`。
+
+该顺序同时适用于 `novelty_search` 和 `gap_search`。优先论文时，论文 novelty 与 gap 均先于同目标的专利轮；优先专利时反之。优先来源已完整覆盖时，后备来源可写 `not_needed`，但必须记录 `reason: "covered_by_preferred_source"`；优先来源完成、失败、达到上限或受控终止后仍有明确缺口时，必须对同一 `target_features` 启动后备来源，不得把优先级解释为来源开关。
+
+协调者每次选择新的 `screen` / `pscreen` / `compare` 结果后重新计算 `search_gap_exists`。`confirmed_partial` 只表示单篇文献是否适合作为 D1/组合基础；`search_gap_exists` 表示是否仍有未检索、未覆盖或仅部分确认且值得继续搜索的必要特征。后者由 selected 结果中的 `novelty_stop_blocker`、`unsearched_essential_feature_ids`、`gap_features_for_search`、`unmatched_features` 和 `partially_matched_features` 交叉确认；不得因 `confirmed_partial=false` 将其写为 false。
 
 ## 专利轮次最小规则
 
@@ -85,14 +93,14 @@ memory: project
 - `screen` 的重搜建议不能直接触发下一轮；下一轮必须等待 `compare` 全文确认，除非本轮无候选全文。
 - 同一轮多个 `fetch` 可并发，多个 `compare` 可并发；同一 `round_id` 内不得抢跑。
 - 不同 `round_id` 可以并行；`novelty_search` 补覆盖和 `gap_search` 补缺口可同时运行。
-- `gap_search` 由 `compare` 确认的缺口触发，最多 2 轮；它不得替代 `novelty_search` 的覆盖收敛，也不得计入 novelty 终止轮次。
+- `gap_search` 由 `search_gap_exists=true` 触发，按 `search_source_priority` 选择来源，单一来源最多 2 轮；它不得替代 `novelty_search` 的覆盖收敛，也不得计入 novelty 终止轮次。
 
 ## `judge` 前 barrier
 
 启动 `judge` 前必须确认：
 
 - `novelty_search` 已按受控 `termination_reason` 终止，且没有 running round。
-- `gap_search` 为 `completed` / `not_needed`，或达到上限并记录终止原因；若仍有目标缺口特征未被确认，论文 `gap_search` 也必须完成、失败或明确终止。
+- 若 `search_gap_exists=true`，优先来源的 `gap_search` 必须完成、失败或明确受控终止；仍有缺口时，后备来源也必须完成、失败或明确受控终止。任何来源只有在缺口已由在先来源完整覆盖时才可写 `not_needed`，并记录 `reason: "covered_by_preferred_source"`。
 - 所有 `need_fulltext` 文献均已 `fetch` 完成或 abandoned。
 - 所有成功全文均已 `compare` 完成。
 - `barriers.manual_fulltext` 不存在或状态不是 `blocked`；blocked 时必须等待用户提供全文或明确放弃。
@@ -105,8 +113,8 @@ Claude Code 支持 `.claude/rules/*.md`，并可用 frontmatter `paths` 做路�
 
 - `.claude/rules/workflow-state.md`：初始化、断点恢复、state schema、状态枚举、旧文件迁移。
 - `.claude/rules/attempt-recovery.md`：不可变 attempt、显式结果选择、重复启动和中断恢复。
-- `.claude/rules/cdfa-rounds.md`：匹配 `search_rounds`、`fulltext_batches`、`a_results`。
-- `.claude/rules/paper-branch.md`：匹配 `paper_rounds` 和 `external_texts`。
+- `.claude/rules/cdfa-rounds.md`：匹配新版 `attempts`、中央 state 和 legacy 专利轮次目录。
+- `.claude/rules/paper-branch.md`：匹配新版 `attempts`、中央 state 和 legacy 论文目录。
 - `.claude/rules/external-prior-art.md`：匹配 `prior_art_literature.json` 和外部全文结果。
 - `.claude/rules/common-knowledge.md`：匹配 `b_result.json`、`b_evidence.json` 和证据检索 round。
 - `.claude/rules/report-output.md`：匹配 `report.json`、`report.md` 和报告模板。
