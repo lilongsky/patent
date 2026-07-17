@@ -12,6 +12,124 @@ assert SPEC.loader is not None
 SPEC.loader.exec_module(VALIDATOR)
 
 
+def search_query(purpose, source, terms, term_source):
+    return {
+        "purpose": purpose,
+        "expression_source": source,
+        "basis_feature_ids": ["F1", "F2"],
+        "term_groups": [{"terms": terms, "source": term_source}],
+        "mandatory_terms_not_in_feature": [],
+        "cql": " AND ".join(f'ta="{term}"' for term in terms),
+        "total_results": 10,
+        "accepted": True,
+    }
+
+
+def valid_search_result():
+    return {
+        "search_goal": "novelty_search",
+        "search_queries": {"epo": [
+            search_query("machine_translation_proximity", "translation_variants_en", ["blood relationship", "grammar"], "F1.translation_variants_en"),
+            search_query("native_expression_proximity", "feature_native_en+synonyms_en", ["data lineage", "syntax analysis"], "F1.synonyms_en"),
+            search_query("functional_chain", "atomic_features+technical_problem", ["keyword type", "table relationship"], "F1.feature_native_en"),
+        ]},
+        "query_diversity": {
+            "machine_translation_track_attempted": True,
+            "native_expression_track_attempted": True,
+            "functional_chain_track_attempted": True,
+            "claim_scope_recall_query_present": True,
+            "narrowing_terms_required_by_all_accepted_queries": [],
+        },
+    }
+
+
+def valid_screen_result():
+    return {
+        "search_goal": "novelty_search",
+        "novelty_stop_blocker": False,
+        "coverage_observations": {
+            "machine_translation_track_attempted": True,
+            "machine_translation_track_accepted": True,
+            "native_expression_track_attempted": True,
+            "native_expression_track_accepted": True,
+            "functional_chain_track_attempted": True,
+            "functional_chain_track_accepted": True,
+            "claim_scope_recall_query_present": True,
+            "narrowing_terms_required_by_all_accepted_queries": [],
+            "ungrounded_covered_feature_ids": [],
+        },
+    }
+
+
+class RetrievalContractValidationTest(unittest.TestCase):
+    def test_feature_requires_machine_translation_variants(self):
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), {
+            "atomic_features": [{"id": "F1", "translation_variants_en": ["one"]}],
+        }, errors)
+        self.assertTrue(any("requires 2-5 translation_variants_en" in error for error in errors))
+
+    def test_search_accepts_distinct_machine_native_and_functional_tracks(self):
+        errors = []
+        VALIDATOR.validate_search_result(Path("search.json"), valid_search_result(), errors)
+        self.assertEqual(errors, [])
+
+    def test_search_rejects_missing_machine_translation_track(self):
+        result = valid_search_result()
+        result["search_queries"]["epo"] = [
+            query for query in result["search_queries"]["epo"]
+            if query["purpose"] != "machine_translation_proximity"
+        ]
+        result["query_diversity"]["machine_translation_track_attempted"] = False
+        errors = []
+        VALIDATOR.validate_search_result(Path("search.json"), result, errors)
+        self.assertTrue(any("missing machine_translation_proximity" in error for error in errors))
+
+    def test_search_rejects_identical_machine_and_native_terms(self):
+        result = valid_search_result()
+        result["search_queries"]["epo"][1]["term_groups"][0]["terms"] = ["blood relationship", "grammar"]
+        errors = []
+        VALIDATOR.validate_search_result(Path("search.json"), result, errors)
+        self.assertTrue(any("identical core terms" in error for error in errors))
+
+    def test_search_rejects_machine_track_with_native_source(self):
+        result = valid_search_result()
+        result["search_queries"]["epo"][0]["term_groups"][0]["source"] = "F1.synonyms_en"
+        errors = []
+        VALIDATOR.validate_search_result(Path("search.json"), result, errors)
+        self.assertTrue(any("machine track term_groups" in error for error in errors))
+
+    def test_search_rejects_declared_term_missing_from_cql(self):
+        result = valid_search_result()
+        result["search_queries"]["epo"][0]["cql"] = "ta=unrelated"
+        errors = []
+        VALIDATOR.validate_search_result(Path("search.json"), result, errors)
+        self.assertTrue(any("does not use it in cql" in error for error in errors))
+
+    def test_screen_requires_blocker_when_expression_track_not_accepted(self):
+        result = valid_screen_result()
+        result["coverage_observations"]["machine_translation_track_accepted"] = False
+        errors = []
+        VALIDATOR.validate_screen_result(Path("screen.json"), result, errors)
+        self.assertTrue(any("requires novelty_stop_blocker=true" in error for error in errors))
+
+    def test_screen_allows_incomplete_track_with_explicit_blocker(self):
+        result = valid_screen_result()
+        result["coverage_observations"]["machine_translation_track_accepted"] = False
+        result["novelty_stop_blocker"] = True
+        errors = []
+        VALIDATOR.validate_screen_result(Path("screen.json"), result, errors)
+        self.assertEqual(errors, [])
+
+    def test_screen_requires_blocker_when_narrowing_term_monopolizes_queries(self):
+        result = valid_screen_result()
+        result["coverage_observations"]["claim_scope_recall_query_present"] = False
+        result["coverage_observations"]["narrowing_terms_required_by_all_accepted_queries"] = ["implementation proxy"]
+        errors = []
+        VALIDATOR.validate_screen_result(Path("screen.json"), result, errors)
+        self.assertTrue(any("requires novelty_stop_blocker=true" in error for error in errors))
+
+
 class TaskWorkspaceValidationTest(unittest.TestCase):
     def make_task(self, attempt_status="completed", selected="attempt_001"):
         root = Path(self.tempdir.name)
@@ -83,6 +201,27 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
                 "attempt_id": "attempt_001",
                 "attempt_dir": "attempts/judge/attempt_001",
                 "output_file": "attempts/judge/attempt_001/result.json",
+                "status": "completed",
+            }],
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    def add_retrieval_task(self, root, attempt_id="attempt_001", result=None):
+        task_key = "search:round_001"
+        output = root / "attempts" / "search_round_001" / attempt_id / "result.json"
+        output.parent.mkdir(parents=True)
+        payload = {"task_key": task_key, "attempt_id": attempt_id}
+        payload.update(result or {})
+        output.write_text(json.dumps(payload), encoding="utf-8")
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"][task_key] = {
+            "agent": "search",
+            "selected_attempt": attempt_id,
+            "attempts": [{
+                "attempt_id": attempt_id,
+                "attempt_dir": str(output.parent.relative_to(root)),
+                "output_file": str(output.relative_to(root)),
                 "status": "completed",
             }],
         }
@@ -204,6 +343,17 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         state_path.write_text(json.dumps(state), encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
         self.assertTrue(any("covered_by_preferred_source" in error for error in errors))
+
+    def test_new_retrieval_attempt_requires_contract_version(self):
+        root = self.make_task()
+        self.add_retrieval_task(root)
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("retrieval_contract_version 2 required" in error for error in errors))
+
+    def test_legacy_retrieval_attempt_remains_immutable_and_valid(self):
+        root = self.make_task()
+        self.add_retrieval_task(root, attempt_id="attempt_legacy_001")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 
 
 if __name__ == "__main__":

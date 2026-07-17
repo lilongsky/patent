@@ -75,8 +75,11 @@ model: sonnet
 #### 专利检索（EPO）
 - **必须执行**
 - 设计 CQL 检索式，目标是将每条被接受的查询结果压缩到 ≤80 篇。
-- 每轮至少构建 2 条不同目的的候选 CQL：`literal_proximity`（直译临近检索）和 `conceptual_proximity`（意译/上位概念临近检索）。如本轮为 `gap_search` 或 `common_knowledge_evidence`，还必须构建 `target_feature_proximity`（围绕目标特征）。
+- 每轮必须分别构建 `machine_translation_proximity`（使用 `translation_variants_en`）和 `native_expression_proximity`（使用 `feature_native_en` / `synonyms_en`）候选 CQL；两轨的核心词组必须实质不同，不能仅更换标签或词序。
+- `novelty_search` 还必须构建 `functional_chain`：从至少两个必要特征提取“动作—对象—结果”关系，不依赖单一领域术语。`gap_search` / `common_knowledge_evidence` 则继续构建 `target_feature_proximity`，并按下文的代理词与桥接词规则执行。
 - `gap_search` 检索式不得只搜目标缺口特征的直译词；还必须考虑摘要中可能只出现代理线索、但全文中可能公开目标缺口特征的情况，构建代理检索词和桥接关系词。
+- CPC/IPC 只可用于压缩某条过宽查询；每轮至少一条 accepted 召回查询不得以分类号为必要条件，避免分类索引缺失造成漏检。
+- 权利要求概念的下位实现、实施例或推定代理词可以用于精确查询，但不得成为所有 accepted 查询的共同必要条件。至少一条 accepted 查询必须保持权利要求概念的原始抽象层级；不得无依据收窄保护范围。
 - 可以在本轮内多次调用 EPO 试探数量；只把 `1 <= total_results <= 80` 且技术目的明确的查询标记为 accepted。0 结果查询可记录为 rejected，但不能用于证明检索覆盖充分。
 
 #### 非专利文献检索（由 `paper` / `pscreen` 负责）
@@ -128,6 +131,7 @@ epo.search_patents({
 
 ```json
 {
+  "retrieval_contract_version": 2,
   "task_id": "xxx",
   "round_id": "round_001",
   "status": "completed",
@@ -144,11 +148,17 @@ epo.search_patents({
   "search_queries": {
     "epo": [
       {
-        "purpose": "literal_proximity",
+        "purpose": "machine_translation_proximity",
+        "expression_source": "translation_variants_en",
+        "basis_feature_ids": ["F1", "F2"],
+        "term_groups": [
+          {"terms": ["machine-translated term A", "machine-translated term B"], "source": "F1.translation_variants_en"}
+        ],
+        "mandatory_terms_not_in_feature": [],
         "cql": "完整CQL",
         "total_results": 45,
         "accepted": true,
-        "log_file": "search_rounds/round_001/logs/literal_proximity.json",
+        "log_file": "search_rounds/round_001/logs/machine_translation_proximity.json",
         "covered_feature_ids": ["F1", "F2"],
         "reason": "直译核心特征临近检索"
       }
@@ -157,8 +167,15 @@ epo.search_patents({
   },
   "epo_results": {
     "count": 45,
-    "log_files": ["search_rounds/round_001/logs/literal_proximity.json"],
+    "log_files": ["search_rounds/round_001/logs/machine_translation_proximity.json"],
     "preview": [ {"id": "{doc_id}", "title": "标题预览1"} ]
+  },
+  "query_diversity": {
+    "machine_translation_track_attempted": true,
+    "native_expression_track_attempted": true,
+    "functional_chain_track_attempted": true,
+    "claim_scope_recall_query_present": true,
+    "narrowing_terms_required_by_all_accepted_queries": []
   },
   "excluded_doc_ids": ["{publication_number}", "{known_doc_id}"],
   "non_patent_search": {"status": "disabled"},
@@ -171,6 +188,8 @@ epo.search_patents({
 > 回合 [X] 检索完成。找到 [Y] 篇专利（已符合 ≤80 篇要求），结果已旁路存入 [log_file]。详情请见任务指定的 output_file。
 
 **严禁在回复中打印 JSON 内容或具体的专利摘要信息！**
+
+新 attempt 必须输出 `retrieval_contract_version: 2`；迁移登记的 `attempt_legacy_001` 保持历史原样，不得回填。
 
 ## 检索式构建规则
 
@@ -209,12 +228,17 @@ S3: S1 AND S2
 5. **检索过宽时先收紧 prox，再加 CPC/IPC**：从 `distance<=6` 收到 `<=4`、`<=3`；仍过宽再加入 `cpc=` 或技术问题关键词。
 6. **检索过窄时先放宽距离，再降级为短语或同字段 AND**：从 `distance<=3` 放到 `<=6`、`<=10`；仍无结果时使用固定短语或同字段 AND，不要自行切换到未经验证的语法变体。
 
-### 双轨英文检索策略（必须执行）
+### 双表达轨 + 功能链检索策略（必须执行）
 
-每轮 EPO 检索至少保留以下两条思路之一的可接受结果，优先两条都执行：
+每轮 EPO 检索必须尝试前两条表达轨；`novelty_search` 还必须尝试第三条功能链轨。任一表达轨没有 accepted 查询时，不得声称该轨已覆盖充分：
 
-1. **直译临近检索 (`literal_proximity`)**：面向 CN/JP/KR 等非英语原始申请的机器/人工直译文本。使用 `feature` 输出的 `feature_en`、直白词汇和 prox。
-2. **意译/概念检索 (`conceptual_proximity`)**：面向英美原生写法。使用 `feature` 输出的 `feature_native_en`、`synonyms_en`、上位工程概念和 prox。
+1. **机器翻译表达 (`machine_translation_proximity`)**：面向 CN/JP/KR 等非英语原始申请的机器/人工直译文本，只能以 `translation_variants_en` 为核心词来源；不得用标准英文术语冒充机器翻译轨。
+2. **地道英文表达 (`native_expression_proximity`)**：面向英美原生写法和高质量翻译文本，使用 `feature_native_en`、`synonyms_en`、上位工程概念和 prox。
+3. **功能链 (`functional_chain`)**：仅在 `novelty_search` 强制；从至少两个必要特征抽取动作、对象、控制关系或结果，避免所有查询共同依赖同一个领域术语或实现代理词。
+
+每条 EPO 查询必须输出 `expression_source`、`basis_feature_ids`、`term_groups` 和 `mandatory_terms_not_in_feature`。`term_groups` 中每组词必须给出精确来源（如 `F2.translation_variants_en` 或 `F3.synonyms_en`），且列出的词必须实际出现在该条 CQL 中，不能只声明不检索。`functional_chain` 的 `expression_source` 写 `atomic_features+technical_problem`；`target_feature_proximity` 按实际来源写 `feature_matrix+atomic_features`。新增强制词不在 feature 结果中时，必须在 `mandatory_terms_not_in_feature` 记录该词、理由和是否属于收窄代理词。
+
+轮次级必须输出 `query_diversity`。若所有 accepted 查询共同强制使用某个下位实现/代理词，将其列入 `narrowing_terms_required_by_all_accepted_queries`，并把 `claim_scope_recall_query_present` 写为 false；该结果不能支持覆盖充分或 novelty 终止。
 
 本轮如为 `gap_search`，必须根据 `compare` 输出的 `feature_matrix`、`unmatched_features`、`partially_matched_features`、`technical_problem_match` 和 `confidence` 自行确定检索重点。本轮如为 `common_knowledge_evidence`，必须根据 `judge` 输出的 `evidence_search_request.features` 和 `search_focus` 自行确定检索重点。不得期待上游 agent 提供完整检索式。CQL 字段、prox、截断、同义词扩展和结果压缩均由 `search` 独立完成。
 

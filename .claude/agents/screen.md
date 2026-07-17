@@ -71,7 +71,10 @@ model: sonnet
 - `re_search_needed` 只是摘要层建议，不能直接放行下一轮 `search`。协调者必须等待本轮 `fetch` / `compare` 完成，并结合 `compare` 的全文确认作最终决定。
 - **重搜建议**：如果需要重搜，必须提供具体理由和关键词调整建议（例如：“当前结果过于宽泛，建议增加技术特征 F2 以聚焦相关领域”）。
 - 输出 `coverage_observations`，明确本轮覆盖了哪些必要特征、仍有哪些关键特征没有被任何 accepted 查询覆盖。
+- 核验 search 的表达轨不是只看 `purpose` 标签：读取每条查询的 `expression_source` / `term_groups`，确认机器翻译轨确实使用 `translation_variants_en`，地道表达轨确实使用 `feature_native_en` / `synonyms_en`，且两者核心词组实质不同。
+- `coverage_observations` 必须包含 `machine_translation_track_attempted/accepted`、`native_expression_track_attempted/accepted`、`functional_chain_track_attempted/accepted` 和 `ungrounded_covered_feature_ids`。技术主题词不得被用于“隐含覆盖”没有直接词项或功能关系支撑的具体特征。
 - 当 `search_goal="novelty_search"` 时，必须输出 `novelty_stop_blocker`：若 `re_search_needed=true`、`unsearched_essential_feature_ids` 非空，或任一必要特征未被 accepted 查询覆盖，则为 `true`；否则为 `false`。该字段只阻止协调者过早终止，不代表法律结论。
+- 当机器翻译轨或地道表达轨没有 accepted 查询、两轨核心词组未实质区分、`query_diversity.claim_scope_recall_query_present=false`、存在 `narrowing_terms_required_by_all_accepted_queries`，或 `ungrounded_covered_feature_ids` 非空时，`novelty_stop_blocker` 必须为 true。`functional_chain` 在 novelty search 中没有 accepted 查询时同样阻止覆盖完成。
 - 不要求固定最少轮次；是否达到覆盖和收敛条件由协调者根据 `workflow_state.json` 判断。
 
 ### 步骤 5：向协调者极简汇报（防挤爆上下文）
@@ -124,6 +127,7 @@ model: sonnet
 ## 输出契约（严格 JSON 格式）
 ```json
 {
+  "retrieval_contract_version": 2,
   "task_id": "xxx",
   "round_id": "round_001",
   "search_goal": "novelty_search",
@@ -134,8 +138,15 @@ model: sonnet
   "coverage_observations": {
     "covered_feature_ids": ["F1", "F2"],
     "unsearched_essential_feature_ids": ["F3"],
-    "literal_track_executed": true,
-    "conceptual_track_executed": true
+    "machine_translation_track_attempted": true,
+    "machine_translation_track_accepted": true,
+    "native_expression_track_attempted": true,
+    "native_expression_track_accepted": true,
+    "functional_chain_track_attempted": true,
+    "functional_chain_track_accepted": true,
+    "claim_scope_recall_query_present": true,
+    "narrowing_terms_required_by_all_accepted_queries": [],
+    "ungrounded_covered_feature_ids": []
   },
   "re_search_suggestion": {
     "reason": "...",
@@ -182,6 +193,7 @@ model: sonnet
 ```
 
 ## 输出要求
+- 新 attempt 必须输出 `retrieval_contract_version: 2`；迁移登记的 `attempt_legacy_001` 保持历史原样，不得回填。
 - 使用结构化对象数组输出 `need_fulltext` 和 `optional_fulltext`。每个对象必须包含 `doc_id`、`doc_type`、`source_round_id`、`search_goal`、`d_result_file`。
 - `need_fulltext` 和 `optional_fulltext` 中只能包含本轮新增的专利文献，不能包含重复或排除文献。
 - 必须在 high/low 相关分析中显示三要素判断结果。

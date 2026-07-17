@@ -58,6 +58,10 @@ GAP_LIST_FIELDS = {
     "unsearched_essential_feature_ids",
     "gap_features_for_search",
 }
+EXPRESSION_PURPOSES = {
+    "machine_translation_proximity": "translation_variants_en",
+    "native_expression_proximity": "feature_native_en+synonyms_en",
+}
 
 
 def read(relative: str) -> str:
@@ -85,10 +89,13 @@ def validate_contract() -> list[str]:
         require(name is not None and name.group(1) == path.stem, f"{path}: frontmatter name must match filename", errors)
 
     markers = {
-        "CLAUDE.md": ["## 初始化合同", "barriers.prior_art_cutoff", "date_boundary_status", "## 检索来源优先级", "search_gap_exists", "search_source_priority"],
+        "CLAUDE.md": ["## 初始化合同", "barriers.prior_art_cutoff", "date_boundary_status", "## 检索来源优先级", "search_gap_exists", "search_source_priority", "retrieval_contract_version: 2"],
         ".claude/agents/fetch.md": ["mode\": \"target_patent", "`task_info.json` 由协调者"],
         ".claude/agents/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径"],
         ".claude/agents/compare.md": ["selected F", "每次调用只处理**一个** `doc_id`"],
+        ".claude/agents/feature.md": ["retrieval_contract_version", "translation_variants_en", "机器翻译变体"],
+        ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity"],
+        ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted"],
         ".claude/rules/workflow-state.md": ["contract_version: 4", "search_source_priority", "search_gap_exists"],
         ".claude/rules/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision"],
         ".claude/rules/cdfa-rounds.md": ["workspace/**/attempts/**", "search_gap_exists=true", "confirmed_partial"],
@@ -136,6 +143,142 @@ def validate_paper_f_result(task_dir: Path, result_path: Path, result: dict, err
             f"{result_path}: success file_path is missing",
             errors,
         )
+
+
+def validate_feature_result(result_path: Path, result: dict, errors: list[str]) -> None:
+    features = result.get("atomic_features")
+    require(isinstance(features, list) and features, f"{result_path}: atomic_features must be a non-empty array", errors)
+    for feature in features if isinstance(features, list) else []:
+        if not isinstance(feature, dict):
+            errors.append(f"{result_path}: atomic feature must be an object")
+            continue
+        variants = feature.get("translation_variants_en")
+        require(
+            isinstance(variants, list) and 2 <= len(variants) <= 5 and all(isinstance(item, str) and item.strip() for item in variants),
+            f"{result_path}: feature {feature.get('id')!r} requires 2-5 translation_variants_en",
+            errors,
+        )
+
+
+def query_terms(query: dict) -> set[str]:
+    terms: set[str] = set()
+    for group in query.get("term_groups", []):
+        if isinstance(group, dict):
+            terms.update(str(term).strip().lower() for term in group.get("terms", []) if str(term).strip())
+    return terms
+
+
+def normalized_words(value: str) -> set[str]:
+    return {word.rstrip("*") for word in re.findall(r"[a-z0-9]+\*?", value.lower())}
+
+
+def validate_search_result(result_path: Path, result: dict, errors: list[str]) -> None:
+    queries = result.get("search_queries", {}).get("epo")
+    require(isinstance(queries, list) and queries, f"{result_path}: search_queries.epo must be a non-empty array", errors)
+    queries = queries if isinstance(queries, list) else []
+    by_purpose: dict[str, list[dict]] = {}
+    for query in queries:
+        if not isinstance(query, dict):
+            errors.append(f"{result_path}: EPO query must be an object")
+            continue
+        purpose = query.get("purpose")
+        by_purpose.setdefault(str(purpose), []).append(query)
+        for field in ("expression_source", "basis_feature_ids", "term_groups", "mandatory_terms_not_in_feature"):
+            require(field in query, f"{result_path}: query {purpose!r} missing {field}", errors)
+        require(isinstance(query.get("accepted"), bool), f"{result_path}: query {purpose!r} accepted must be boolean", errors)
+        require(isinstance(query.get("cql"), str) and bool(query.get("cql")), f"{result_path}: query {purpose!r} needs cql", errors)
+        require(isinstance(query.get("mandatory_terms_not_in_feature"), list), f"{result_path}: query {purpose!r} mandatory_terms_not_in_feature must be an array", errors)
+        require(bool(query.get("basis_feature_ids")), f"{result_path}: query {purpose!r} needs basis_feature_ids", errors)
+        require(bool(query.get("term_groups")), f"{result_path}: query {purpose!r} needs term_groups", errors)
+        for group in query.get("term_groups", []) if isinstance(query.get("term_groups"), list) else []:
+            require(
+                isinstance(group, dict) and bool(group.get("terms")) and bool(group.get("source")),
+                f"{result_path}: query {purpose!r} has invalid term_group",
+                errors,
+            )
+            if isinstance(group, dict) and isinstance(query.get("cql"), str):
+                cql_words = normalized_words(query["cql"])
+                for term in group.get("terms", []) if isinstance(group.get("terms"), list) else []:
+                    require(
+                        normalized_words(str(term)).issubset(cql_words),
+                        f"{result_path}: query {purpose!r} declares term {term!r} but does not use it in cql",
+                        errors,
+                    )
+
+    for purpose, source in EXPRESSION_PURPOSES.items():
+        require(purpose in by_purpose, f"{result_path}: missing {purpose} query", errors)
+        for query in by_purpose.get(purpose, []):
+            require(query.get("expression_source") == source, f"{result_path}: {purpose} must use {source}", errors)
+            group_sources = {
+                group.get("source") for group in query.get("term_groups", [])
+                if isinstance(group, dict) and isinstance(group.get("source"), str)
+            }
+            if purpose == "machine_translation_proximity":
+                require(
+                    group_sources and all(item.endswith(".translation_variants_en") for item in group_sources),
+                    f"{result_path}: machine track term_groups must come from translation_variants_en",
+                    errors,
+                )
+            else:
+                require(
+                    group_sources and all(item.endswith((".feature_native_en", ".synonyms_en")) for item in group_sources),
+                    f"{result_path}: native track term_groups must come from feature_native_en or synonyms_en",
+                    errors,
+                )
+
+    if result.get("search_goal") == "novelty_search":
+        require("functional_chain" in by_purpose, f"{result_path}: novelty_search missing functional_chain query", errors)
+
+    machine_terms = set().union(*(query_terms(q) for q in by_purpose.get("machine_translation_proximity", [])))
+    native_terms = set().union(*(query_terms(q) for q in by_purpose.get("native_expression_proximity", [])))
+    if machine_terms and native_terms:
+        require(machine_terms != native_terms, f"{result_path}: machine and native tracks use identical core terms", errors)
+        require(bool(machine_terms - native_terms), f"{result_path}: machine track lacks distinct translation terms", errors)
+        require(bool(native_terms - machine_terms), f"{result_path}: native track lacks distinct native terms", errors)
+
+    diversity = result.get("query_diversity")
+    require(isinstance(diversity, dict), f"{result_path}: query_diversity must be an object", errors)
+    if isinstance(diversity, dict):
+        expected = {
+            "machine_translation_track_attempted": "machine_translation_proximity" in by_purpose,
+            "native_expression_track_attempted": "native_expression_proximity" in by_purpose,
+            "functional_chain_track_attempted": "functional_chain" in by_purpose,
+        }
+        for field, value in expected.items():
+            require(diversity.get(field) is value, f"{result_path}: query_diversity.{field} is inconsistent", errors)
+        require(isinstance(diversity.get("claim_scope_recall_query_present"), bool), f"{result_path}: claim_scope_recall_query_present must be boolean", errors)
+        require(isinstance(diversity.get("narrowing_terms_required_by_all_accepted_queries"), list), f"{result_path}: narrowing terms must be an array", errors)
+
+
+def validate_screen_result(result_path: Path, result: dict, errors: list[str]) -> None:
+    coverage = result.get("coverage_observations")
+    require(isinstance(coverage, dict), f"{result_path}: coverage_observations must be an object", errors)
+    if not isinstance(coverage, dict):
+        return
+    required_bools = (
+        "machine_translation_track_attempted",
+        "machine_translation_track_accepted",
+        "native_expression_track_attempted",
+        "native_expression_track_accepted",
+        "functional_chain_track_attempted",
+        "functional_chain_track_accepted",
+        "claim_scope_recall_query_present",
+    )
+    for field in required_bools:
+        require(isinstance(coverage.get(field), bool), f"{result_path}: coverage_observations.{field} must be boolean", errors)
+    narrowing = coverage.get("narrowing_terms_required_by_all_accepted_queries")
+    ungrounded = coverage.get("ungrounded_covered_feature_ids")
+    require(isinstance(narrowing, list), f"{result_path}: coverage narrowing terms must be an array", errors)
+    require(isinstance(ungrounded, list), f"{result_path}: ungrounded_covered_feature_ids must be an array", errors)
+    if result.get("search_goal") != "novelty_search":
+        return
+    blocked = (
+        any(coverage.get(field) is not True for field in required_bools)
+        or bool(narrowing)
+        or bool(ungrounded)
+    )
+    if blocked:
+        require(result.get("novelty_stop_blocker") is True, f"{result_path}: incomplete expression/recall coverage requires novelty_stop_blocker=true", errors)
 
 
 def selected_result_paths(state: dict) -> set[str]:
@@ -324,6 +467,20 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                 require(result.get("attempt_id") == attempt_id, f"{task_dir / output_file}: attempt_id mismatch", errors)
                                 if task.get("agent") == "fetch" and result.get("mode") == "paper_doi":
                                     validate_paper_f_result(task_dir, task_dir / output_file, result, errors)
+                                elif task.get("agent") in {"feature", "search", "screen"}:
+                                    is_legacy = attempt_id == "attempt_legacy_001"
+                                    require(
+                                        is_legacy or result.get("retrieval_contract_version") == 2,
+                                        f"{task_dir / output_file}: retrieval_contract_version 2 required",
+                                        errors,
+                                    )
+                                    if not is_legacy and result.get("retrieval_contract_version") == 2:
+                                        validators = {
+                                            "feature": validate_feature_result,
+                                            "search": validate_search_result,
+                                            "screen": validate_screen_result,
+                                        }
+                                        validators[task["agent"]](task_dir / output_file, result, errors)
             selected = task.get("selected_attempt")
             task_attempt_ids[task_key] = set(by_id)
             if selected is not None:

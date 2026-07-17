@@ -51,9 +51,12 @@ description: 专利检索轮次、屏障、去重、gap search 和 novelty 终�
 禁止用含糊的 `sufficient_evidence_collected`。受控终止原因：`full_coverage_doc_found` / `coverage_complete_no_more_direction` / `stagnation_with_incomplete_coverage` / `max_rounds_with_incomplete_coverage` / `tool_failure`。
 
 `coverage_complete` 至少满足：
+- selected `feature` / `search` / `screen` 为 `retrieval_contract_version: 2`；缺少该字段的 `attempt_legacy_001` 可继续提供历史候选与证据，但不能单独证明当前检索覆盖完成。
 - 每个独立权利要求的必要特征均被至少一条 accepted CQL 覆盖。
 - `search` 的 `covered_feature_ids`、`screen` 的 `coverage_observations`、`compare` 的 `unmatched_features` / `partially_matched_features` 交叉检查后，不存在未检索或仅部分确认的必要特征。
-- 已执行直译临近检索与概念临近检索。
+- 机器翻译表达轨与地道英文表达轨均有 accepted 查询，且核心词组实质不同；novelty search 还须有 accepted 功能链查询。
+- 至少一条 accepted 召回查询不以 CPC/IPC 为必要条件；至少一条 accepted 查询保持权利要求概念的原始抽象层级，不由下位实现、实施例或推定代理词收窄。
+- `screen.coverage_observations.ungrounded_covered_feature_ids` 为空；不能用宽泛技术主题词隐含覆盖具体特征。
 - `screen` 未指出仍有未检索的关键特征簇，且未要求继续 `novelty_search`。
 
 以下任一情况禁止将 `novelty_search` 写为 `completed`：

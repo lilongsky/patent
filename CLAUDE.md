@@ -94,6 +94,7 @@ memory: project
 - 同一轮多个 `fetch` 可并发，多个 `compare` 可并发；同一 `round_id` 内不得抢跑。
 - 不同 `round_id` 可以并行；`novelty_search` 补覆盖和 `gap_search` 补缺口可同时运行。
 - `gap_search` 由 `search_gap_exists=true` 触发，按 `search_source_priority` 选择来源，单一来源最多 2 轮；它不得替代 `novelty_search` 的覆盖收敛，也不得计入 novelty 终止轮次。
+- 新 `feature` / `search` / `screen` attempt 只有在 `retrieval_contract_version: 2` 且通过各 agent 的完整结果校验后才能 selected；`attempt_legacy_001` 保持历史原样。`search` 必须具备机器翻译表达轨、地道英文表达轨及对应词项来源，novelty search 另须功能链轨；`screen` 的任一强制轨未 accepted 时必须保留 `novelty_stop_blocker=true`。
 
 ## `judge` 前 barrier
 

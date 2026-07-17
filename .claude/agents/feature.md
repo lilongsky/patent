@@ -15,7 +15,7 @@ model: sonnet
 
 1. **全面提取，按来源标注：** 独立权利要求中的每个步骤/特征均须提取，标注 `source_claim: 1, source_claim_type: "independent"`；从属权利要求中引入的新特征也须提取，标注对应的 `source_claim` 编号和 `source_claim_type: "dependent"`。特征数量不设上限，以权利要求书内容为准。
 2. **屏蔽非技术词汇：** 剔除"其特征在于"、"根据权利要求1所述"、"包括"、"设置"等无意义前置语和连接词
-3. **中英双语与同义词扩展：** 为每个拆解出的中文要素，提供英文直译，以及 2-3 个英文同义词/上位概念。**英文特征用于 EPO 检索，必须准确完整**
+3. **中英双语与同义词扩展：** 为每个拆解出的中文要素，分别提供英文直译、地道英文表达、2-3 个英文同义词/上位概念，以及 2-5 个中日韩专利在 EPO 中可能出现的机器翻译变体。**地道表达与机器翻译变体必须分开，供 EPO 双轨检索使用。**
 4. **原生技术理解：** 深入理解技术方案的本质，给出地道的英文技术描述，避免翻译腔。对于英文专利检索，应使用原生英文技术术语
 5. **技术问题提炼：** 用一句话概括本专利旨在解决的技术问题
 6. **特征与技术方案的对应关系：** 每个特征必须能对应到具体的技术手段
@@ -66,6 +66,7 @@ model: sonnet
 - 中文到英文的直译
 - 同一技术的不同表达方式（美式/英式）
 - 上位概念（如"容器"→"vessel", "container", "receptacle"）
+- **机器翻译变体**：根据中文技术词生成 2-5 个 EPO 中日韩专利可能出现的生硬直译，写入 `translation_variants_en`。它不得与 `feature_native_en` / `synonyms_en` 混为一组；例如“数据血缘”可同时保留地道表达 `data lineage` 与机器翻译变体 `blood relationship` / `data blood relationship` / `consanguinity`。
 - **EPO 检索核心词**：提取 2-4 个最具检索价值的英文核心术语，用于构建精确检索式
 - **CQL 截断形式（必须）**：`key_terms_en` 中的每个词必须使用 CQL 右截断符 `*` 处理词形变化，取词干后加 `*`。例如：
   - `classification` → `classif*`（匹配 classification/classify/classified/classifier）
@@ -106,6 +107,7 @@ model: sonnet
 
 ```json
 {
+  "retrieval_contract_version": 2,
   "task_id": "xxx",
   "publication_number": "{publication_number}",
   "applicant_type": "university",
@@ -133,6 +135,7 @@ model: sonnet
       "feature_native_en": "statistical data aggregation module for log processing",
       "synonyms_cn": ["数据聚合", "指标计算", "统计处理"],
       "synonyms_en": ["data aggregation", "metric computation", "statistical processing unit"],
+      "translation_variants_en": ["data gathering", "data statistical summation"],
       "key_terms_en": ["data", "statist*", "aggregat*", "log"],
       "feature_type": "method",
       "is_essential": true
@@ -146,6 +149,7 @@ model: sonnet
       "feature_native_en": "automated report generation engine for dynamic dashboard creation",
       "synonyms_cn": ["报表系统", "仪表盘构建器", "报告生成器"],
       "synonyms_en": ["reporting system", "dashboard builder", "report writer"],
+      "translation_variants_en": ["report forming engine", "statement generation engine"],
       "key_terms_en": ["report", "generat*", "dashboard"],
       "feature_type": "method",
       "is_essential": true
@@ -159,6 +163,7 @@ model: sonnet
       "feature_native_en": "classification layer trained with sample documents and labels",
       "synonyms_cn": ["分类器", "类别预测层"],
       "synonyms_en": ["classifier", "category prediction layer", "label prediction module"],
+      "translation_variants_en": ["classification stratum", "category judging layer"],
       "key_terms_en": ["classif*", "label", "train*"],
       "feature_type": "structure",
       "is_essential": false
@@ -172,6 +177,7 @@ model: sonnet
       "feature_native_en": "dynamic weight adjustment logic for classification layers controlled by metric threshold parameters",
       "synonyms_cn": ["权重控制", "动态反馈调节"],
       "synonyms_en": ["weight control logic", "dynamic feedback adjustment"],
+      "translation_variants_en": ["weight regulation logic", "dynamic weight changing"],
       "key_terms_en": ["control", "logic", "dynamic*", "weight"],
       "feature_type": "relation",
       "is_essential": true
@@ -209,12 +215,14 @@ model: sonnet
 | feature_native_en | string | ✅ | 原生英文技术描述（深入理解技术本质，地道英文表达） |
 | synonyms_cn | array | ✅ | 中文同义词列表（不允许为空数组） |
 | synonyms_en | array | ✅ | 英文同义词列表（2-3个），用于 EPO 检索 |
+| translation_variants_en | array | ✅ | 中日韩专利在 EPO 中可能出现的机器翻译变体（2-5个），与地道英文表达分开 |
 | key_terms_en | array | ✅ | EPO 检索核心词（2-4个），**必须使用 CQL 右截断形式**（如 `classif*`、`generat*`），短词和专有名词例外 |
 | feature_type | string | ✅ | 特征类型：method/structure/function |
 | is_essential | bool | ✅ | 是否为必要特征（独立权利要求特征为 true；从属权利要求引入的新特征为 false） |
 
 ## 输出要求
 
+- 新 attempt 必须输出 `retrieval_contract_version: 2`；迁移登记的 `attempt_legacy_001` 保持历史原样，不得回填。
 - **必须显示**：原子特征列表 + 同义词扩展
 - **必须显示**：技术问题描述
 - **必须显示**：申请人类型和公式检测结果
