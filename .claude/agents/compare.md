@@ -41,6 +41,8 @@ model: opus
 
 **重要**：每次调用只处理**一个** `doc_id` 的一个 attempt，输出 JSON 必须包含 `task_key` / `attempt_id`。不得接收列表，不得把 `NPL:` 中的冒号直接拼入文件名，也不得扫描目录或读取固定 `d_result.json` / `h_result.json` 替代 selected 指针。
 
+写入前用 Bash 创建 `attempt_dir`。若 `output_file` 已存在，合法且 attempt 身份匹配则复用，否则报告 `output_collision`，不得覆盖。
+
 ## 特征比对方法论
 
 ### 比对基准

@@ -1,13 +1,3 @@
----
-paths:
-  - "workspace/**/attempts/**"
-  - "workspace/**/workflow_state.json"
-  - "workspace/**/search_rounds/**"
-  - "workspace/**/fulltext_batches/**"
-  - "workspace/**/a_results/**"
-description: 专利检索轮次、屏障、去重、gap search 和 novelty 终止规则
----
-
 # Patent Rounds
 
 每个专利检索轮次严格执行：`search -> screen -> fetch -> compare`。

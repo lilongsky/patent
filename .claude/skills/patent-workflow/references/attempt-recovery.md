@@ -1,10 +1,3 @@
----
-paths:
-  - "workspace/**/attempts/**"
-  - "workspace/**/workflow_state.json"
-description: agent 不可变执行尝试、显式结果指针和中断恢复规则
----
-
 # Attempt Recovery Contract
 
 每次 agent 调用都是一个不可变 attempt。逻辑任务与物理执行分离：

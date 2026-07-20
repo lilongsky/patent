@@ -39,6 +39,7 @@ model: sonnet
 - `known_doc_ids`：此前已登记的候选文献，用于跨轮去重
 
 你只能筛选该 `round_id` 对应的 selected `c_result_file`，一次调用只处理一个 round 的一个 attempt；不得读取或覆盖其他轮次/attempt 结果。
+写入前用 Bash 创建 `attempt_dir`。若 `output_file` 已存在，合法且 attempt 身份匹配则复用，否则报告 `output_collision`，不得覆盖。
 
 ### 步骤 1：读取环境
 1. 读取 `c_result_file` 获取本轮 `log_file` 或 `log_files` 的具体路径。

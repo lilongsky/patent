@@ -35,6 +35,7 @@ model: sonnet
 - `known_dois`
 
 你只能筛选该 `round_id` 的 selected paper attempt，一次调用只处理一个 round 的一个 pscreen attempt，不得读取或覆盖其他轮次/attempt。
+写入前用 Bash 创建 `attempt_dir`。若 `output_file` 已存在，合法且 attempt 身份匹配则复用，否则报告 `output_collision`，不得覆盖。
 
 ### 步骤 1：读取输入
 

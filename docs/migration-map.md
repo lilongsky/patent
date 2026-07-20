@@ -29,10 +29,11 @@ All new filenames are 10 characters or fewer before `.md`.
 | Old CLAUDE.md content | New location |
 | --- | --- |
 | Coordinator role, hard boundaries, main flow | `CLAUDE.md` |
-| `workflow_state.json` control plane and resume logic | `.claude/rules/workflow-state.md` |
-| Immutable attempts and interrupted-agent recovery | `.claude/rules/attempt-recovery.md` |
-| CDFA barriers, deduplication, gap search, novelty termination | `.claude/rules/cdfa-rounds.md` |
-| Paper GH/GHFA branch | `.claude/rules/paper-branch.md` |
+| Coordinator routing | `.claude/skills/patent-workflow/SKILL.md` |
+| `workflow_state.json` control plane and resume logic | `.claude/skills/patent-workflow/references/workflow-state.md` |
+| Immutable attempts and interrupted-agent recovery | `.claude/skills/patent-workflow/references/attempt-recovery.md` |
+| Patent barriers, deduplication, gap search, novelty termination | `.claude/skills/patent-workflow/references/patent-rounds.md` |
+| Paper retrieval branch | `.claude/skills/patent-workflow/references/paper-branch.md` |
 | External `prior_art_literature.json` handling | `.claude/rules/external-prior-art.md` |
 | Common knowledge evidence loop | `.claude/rules/common-knowledge.md` |
 | `report.json` and `report.md` requirements | `.claude/rules/report-output.md` |
@@ -44,4 +45,4 @@ All new filenames are 10 characters or fewer before `.md`.
 - Contract 3 replaces writable fixed agent-result paths with immutable `attempts/{task_key_fs}/{attempt_id}/` outputs and state-selected pointers. Contract 2 files remain read-only legacy inputs until individually validated and registered as legacy attempts.
 - The README merge overlap was resolved in favor of semantic subagent names while retaining the operational documentation.
 - The merge retained the existing `main` updates to `mcp_servers_mac/pyproject.toml` and `mcp_servers_mac/uv.lock`.
-- Claude Code 2.1.204 supports `.claude/rules/` with `paths` frontmatter; this branch uses that mechanism.
+- Coordinator-only contracts use a skill so ordinary subagents do not inherit them. Path-scoped rules remain only for external input, common-knowledge, and report artifacts.

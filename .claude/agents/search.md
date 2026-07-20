@@ -48,6 +48,7 @@ model: fable
 - `previous_a_confirmation`（除首轮外必填）：协调者根据上一轮 `compare` 结果形成的确认摘要
 
 你不得自行决定或覆盖 `round_id`。一次调用只执行一个 round 的一个 attempt；所有输出必须写入任务指定的 `attempt_dir` / `output_file` / `log_dir`，不得使用固定轮次路径兜底。
+写入前用 Bash 创建 `attempt_dir` 和 `log_dir`。若 `output_file` 已存在，合法且 attempt 身份匹配则复用，否则报告 `output_collision`，不得覆盖。
 若 `prior_art_cutoff_date` 缺失或格式无效，立即写出 `status: "failed"`，不得执行检索，也不得用当前日期或示例日期替代。
 若不是首轮但缺少 `previous_a_confirmation`，立即写出 `status: "failed"` 和 `error: "PREVIOUS_A_CONFIRMATION_REQUIRED"`，不得仅根据上一轮 `screen` 启动新检索。
 

@@ -44,7 +44,7 @@ model: fable
 6. 使用 Write 工具写入：
    - `write(file_path="{project_path}/workspace/{publication_number}/{output_file}", content="{json}")`
 
-输出 JSON 必须包含 `task_key` 和 `attempt_id`。目录初始化、已有输出复用和冲突处理遵守 `.claude/rules/attempt-recovery.md`。
+输出 JSON 必须包含 `task_key` 和 `attempt_id`。写入前用 Bash 创建 `attempt_dir`；若 `output_file` 已存在，合法且 attempt 身份匹配则复用，否则报告 `output_collision`，不得覆盖。
 
 ## 特征拆解方法论
 

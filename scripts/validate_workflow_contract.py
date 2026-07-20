@@ -113,8 +113,22 @@ def validate_contract() -> list[str]:
             errors,
         )
 
+    coordinator_rules = (
+        "workflow-state.md",
+        "attempt-recovery.md",
+        "cdfa-rounds.md",
+        "paper-branch.md",
+    )
+    for filename in coordinator_rules:
+        require(
+            not (ROOT / ".claude" / "rules" / filename).exists(),
+            f".claude/rules/{filename}: coordinator-only contract must live in patent-workflow skill",
+            errors,
+        )
+
     markers = {
-        "CLAUDE.md": ["## 初始化合同", "barriers.prior_art_cutoff", "date_boundary_status", "## 检索来源优先级", "search_gap_exists", "search_source_priority", "retrieval_contract_version: 2"],
+        "CLAUDE.md": ["patent-workflow", "未加载对应 reference 不得写", "selected 结果"],
+        ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "never ask a subagent"],
         ".claude/agents/fetch.md": ["mode\": \"target_patent", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__annas__article_download", "机器生成模板"],
         ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
         ".claude/skills/fetch-document/references/patent-fulltext.md": ["fetch_google_patent.py", "never the HTML candidate or formal full text", "Copy its `attempts`", "Never replace a failed/unavailable PaddleOCR-VL call", "generated result template"],
@@ -127,10 +141,10 @@ def validate_contract() -> list[str]:
         ".claude/agents/feature.md": ["retrieval_contract_version", "translation_variants_en", "机器翻译变体"],
         ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity"],
         ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted"],
-        ".claude/rules/workflow-state.md": ["contract_version: 4", "search_source_priority", "search_gap_exists"],
-        ".claude/rules/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision"],
-        ".claude/rules/cdfa-rounds.md": ["workspace/**/attempts/**", "search_gap_exists=true", "confirmed_partial"],
-        ".claude/rules/paper-branch.md": ["workspace/**/attempts/**", "search_source_priority", "paper_a_confirmation"],
+        ".claude/skills/patent-workflow/references/workflow-state.md": ["contract_version: 4", "search_source_priority", "search_gap_exists"],
+        ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision"],
+        ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial"],
+        ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "paper_a_confirmation"],
         ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成"],
         ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source"],
     }

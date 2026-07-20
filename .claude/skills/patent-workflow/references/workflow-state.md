@@ -1,11 +1,3 @@
----
-paths:
-  - "workspace/**/workflow_state.json"
-  - "workspace/**/attempts/**"
-  - "workspace/**/b_iterations/**"
-description: workflow_state 控制面、断点恢复、状态枚举和旧文件迁移规则
----
-
 # Workflow State Contract
 
 `workflow_state.json` 是小型任务账本，只保存阶段、轮次、检索来源优先级、`search_gap_exists`、selected attempt 文件指针、`fetch` / `compare` 状态、running tasks、重试计数、barrier、外部输入指纹和终止原因。
@@ -14,7 +6,7 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 
 ## 写入协议
 
-1. 启动 agent 前，协调者按 `.claude/rules/attempt-recovery.md` 分配 `task_key` / `attempt_id` / `attempt_dir` / `output_file`，先登记任务并写为 `running`。
+1. 启动 agent 前，协调者按 `attempt-recovery.md` 分配 `task_key` / `attempt_id` / `attempt_dir` / `output_file`，先登记任务并写为 `running`。
 2. agent 结果文件和 artifact 生成且通过该 agent 的最小字段校验后，再写为 `completed` 并设置 `selected_attempt`。
 3. 结果缺失、JSON 无效或必填字段缺失时写为 `failed`，按重试上限重试或 `abandoned`。
 4. 每次更新递增 `revision`，先写临时文件再原子替换。
@@ -91,7 +83,7 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 已有 `schema_version: 3` 仍必须执行一次语义兼容检查。state 应登记 `contract_version: 4`；缺失或小于 4 时：
 
 - 重新读取 C/D/A 文件计算 novelty coverage，不直接继承旧终止结论。
-- `sufficient_evidence_collected` 和 `coverage_assessment_complete` 不得映射为 completed；只有满足 `.claude/rules/cdfa-rounds.md` 的条件时，改写为对应受控 `termination_reason`。否则将 novelty loop 恢复为 `running`；无法自动判定时写 `status: "blocked"`、`reason: "revalidation_required"`，不得伪造终止原因。
+- `sufficient_evidence_collected` 和 `coverage_assessment_complete` 不得映射为 completed；只有满足 `patent-rounds.md` 的条件时，改写为对应受控 `termination_reason`。否则将 novelty loop 恢复为 `running`；无法自动判定时写 `status: "blocked"`、`reason: "revalidation_required"`，不得伪造终止原因。
 - 旧 `gh_rounds_used` / `ghfa_rounds_used` 只作为历史计数输入，统一重建为语义化 `metadata_rounds_used` / `fulltext_rounds_used`。
 - 旧 `task_info.json` 缺少初始化合同字段时，从目标 `f_result.json` 和目标正文补齐可核验字段；日期仍无法确认时保留 `null`，设置 `barriers.prior_art_cutoff.status: "blocked"`，不得猜测或启动 `search`。
 - 记录 `migration_from_contract`、`migration_at`，递增 `revision`；不得修改历史 agent 结果文件。
@@ -101,7 +93,7 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 
 ## 中断恢复入口
 
-每次恢复先执行 `.claude/rules/attempt-recovery.md` 的 running task 对账，再使用下表决定业务继续点。未完成 running task 对账前不得启动任何新 agent 或 `judge`。
+每次恢复先执行 `attempt-recovery.md` 的 running task 对账，再使用下表决定业务继续点。未完成 running task 对账前不得启动任何新 agent 或 `judge`。
 
 | 存在文件 | 继续点 |
 | --- | --- |
@@ -116,7 +108,7 @@ description: workflow_state 控制面、断点恢复、状态枚举和旧文件�
 | selected F 齐但 selected compare 缺失 | 只为该 doc 启动单篇 `compare` attempt |
 | selected screen/pscreen/compare 显示未检索、缺失或部分确认的必要特征 | 写 `search_gap_exists=true`，按 `search_source_priority` 启动优先来源 `gap_search`；不要求 `confirmed_partial=true` |
 | 优先来源 `gap_search` 无候选/失败/达上限后仍有目标缺口 | 对相同 `target_features` 启动后备来源 `gap_search`；不得写 `not_needed` |
-| 论文自动获取失败，其他论文轮次结束后仍有相关缺口 | 按 `.claude/rules/paper-branch.md` 设置 `manual_fulltext` barrier，提示用户提供本地全文或明确放弃 |
+| 论文自动获取失败，其他论文轮次结束后仍有相关缺口 | 按 `paper-branch.md` 设置 `manual_fulltext` barrier，提示用户提供本地全文或明确放弃 |
 | `manual_fulltext` barrier blocked 且用户提供本地文件 | 以文件 SHA-256 创建对应论文的新 manual fetch attempt；身份通过后只创建该篇新 compare attempt，再计算 barrier |
 | `compare` 全部完成、`judge` 未开始 | 校验 `judge` 前 barrier，确认 novelty 已按受控 `termination_reason` 终止后启动 `judge` |
 | `judge` 请求公知常识证据 | 执行证据检索轮次后重启 `judge` |

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Patent Workflow"
+  short_description: "Load coordinator-only patent workflow contracts on demand"
+  default_prompt: "Use $patent-workflow to coordinate or resume this patent review."

@@ -47,7 +47,7 @@ model: opus
 6. 使用 Write 工具写入：
    - `write(file_path="{project_path}/workspace/{publication_number}/{output_file}", content="{json}")`
 
-一次调用只执行一个 judge attempt，输出 JSON 必须包含 `task_key` / `attempt_id`。已有 `output_file` 时按 `.claude/rules/attempt-recovery.md` 复用或报告冲突，不得覆盖。
+一次调用只执行一个 judge attempt，输出 JSON 必须包含 `task_key` / `attempt_id`。写入前用 Bash 创建 `attempt_dir`；已有 `output_file` 时，合法且 attempt 身份匹配则复用，否则报告 `output_collision`，不得覆盖。
 
 ## 判断任务
 

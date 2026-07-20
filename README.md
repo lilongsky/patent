@@ -35,10 +35,7 @@
 | 文件 | 用途 |
 | --- | --- |
 | `CLAUDE.md` | 协调者入口、硬边界、主流程、B 前 barrier |
-| `.claude/rules/workflow-state.md` | `workflow_state.json` schema、断点恢复和状态枚举 |
-| `.claude/rules/attempt-recovery.md` | 不可变 agent attempt、显式结果选择和中断恢复 |
-| `.claude/rules/cdfa-rounds.md` | CDFA 轮次、去重、gap search 和 novelty 终止 |
-| `.claude/rules/paper-branch.md` | 论文检索、论文筛选和论文全文接入 |
+| `.claude/skills/patent-workflow/` | 协调者按需加载的 state、attempt、专利轮次和论文分支合同；普通 subagent 不继承 |
 | `.claude/rules/external-prior-art.md` | 外部 `prior_art_literature.json` 接入和过期处理 |
 | `.claude/rules/common-knowledge.md` | 公知常识证据补强循环 |
 | `.claude/rules/report-output.md` | `report.json`、`report.md` 和报告模板要求 |

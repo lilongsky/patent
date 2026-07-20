@@ -1,12 +1,3 @@
----
-paths:
-  - "workspace/**/attempts/**"
-  - "workspace/**/workflow_state.json"
-  - "workspace/**/paper_rounds/**"
-  - "workspace/**/external_texts/**"
-description: 论文检索分支、AMiner 边界、论文全文获取和 compare 确认规则
----
-
 # Paper Branch
 
 论文分支是否先执行由 `workflow_state.search_source_priority` 决定，不由 `feature.paper_search_recommended` 直接启停。`preferred="paper"` 时，论文 `novelty_search` 和论文 `gap_search` 都先于同目标的专利来源；`fallback="paper"` 时，优先专利来源受控终止后仍有缺口才启动论文。false 只推荐专利优先，绝不表示禁用论文。
@@ -19,7 +10,7 @@ description: 论文检索分支、AMiner 边界、论文全文获取和 compare 
 
 - `paper` 调 AMiner，输出任务指定的 `output_file` 和 attempt-specific enriched candidate log。
 - 协调者启动 `paper` 前必须先在 `paper_rounds`、`tasks` 和 `running_tasks` 登记该轮 attempt；相同 `task_key + attempt_id` 不得重复启动。
-- `paper` 使用 Bash `mkdir -p` 创建任务指定的 `log_dir`，结果 JSON 仍用 Write 写入；恢复规则统一遵守 `.claude/rules/attempt-recovery.md`。
+- `paper` 使用 Bash `mkdir -p` 创建任务指定的 `log_dir`，结果 JSON 仍用 Write 写入；恢复规则统一遵守 `attempt-recovery.md`。
 - 搜索结果缺摘要时，`paper` 可用免费 `/api/paper/info` 补 `abstract_slice`。
 - `paper` 无法调用 AMiner MCP 时，协调者不得兜底调用 AMiner；该论文轮标记 `failed_mcp_unavailable` 并停止。
 - `pscreen` 不调用 AMiner，只读 enriched log 做摘要筛选。
