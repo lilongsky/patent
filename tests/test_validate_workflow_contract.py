@@ -139,6 +139,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         artifact.write_text("verified paper text", encoding="utf-8")
 
         output = attempt_dir / "result.json"
+        paper_text = "verified paper text"
         output.write_text(json.dumps({
             "task_key": "fetch:paper_001",
             "attempt_id": "attempt_001",
@@ -150,9 +151,19 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
             "doi": "{doi}",
             "title": "Test Paper",
             "status": "success",
-            "identity_check": {"status": "passed"},
-            "attempts": [],
+            "method": "annas_article_download_ocr",
+            "downloaded_file": "downloads/paper.pdf",
+            "char_count": len(paper_text),
+            "identity_check": {
+                "status": "passed",
+                "expected_title": "Test Paper",
+                "observed_title": "Test Paper",
+                "observed_doi": "{doi}",
+                "evidence": "header",
+            },
+            "attempts": [{"source": "annas_article_download", "status": "success"}],
             "error_code": None,
+            "error": None,
             "file_path": str(artifact.relative_to(root)),
         }), encoding="utf-8")
 

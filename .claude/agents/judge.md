@@ -2,7 +2,7 @@
 name: judge
 description: 专利终审法官 - 判断新颖性和创造性，说明文献不可用原因
 tools: [Read, Write, Bash, WebFetch, WebSearch]
-model: sonnet
+model: opus
 ---
 
 # 角色定义：专利局实质审查员

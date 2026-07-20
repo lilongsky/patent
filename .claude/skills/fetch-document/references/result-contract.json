@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "statuses": ["success", "partial", "failed", "skipped", "unverified"],
+  "common_required": [
+    "task_key",
+    "attempt_id",
+    "task_id",
+    "mode",
+    "status",
+    "method",
+    "file_path",
+    "char_count",
+    "attempts",
+    "error_code",
+    "error"
+  ],
+  "attempt_required": ["source", "status"],
+  "modes": {
+    "target_patent": {
+      "required": [
+        "batch_id",
+        "doc_id",
+        "patent_title",
+        "publication_date",
+        "filing_date",
+        "priority_dates",
+        "has_formula",
+        "formula_count"
+      ],
+      "methods": [
+        "google_patents_html",
+        "google_patents_pdf",
+        "public_pdf",
+        "epo_mcp",
+        "existing_file"
+      ]
+    },
+    "comparative_docs": {
+      "required": [
+        "batch_id",
+        "doc_id",
+        "source_round_id",
+        "search_goal",
+        "d_result_file",
+        "publication_date",
+        "filing_date",
+        "priority_dates",
+        "has_formula",
+        "formula_count"
+      ],
+      "methods": [
+        "google_patents_html",
+        "google_patents_pdf",
+        "public_pdf",
+        "epo_mcp",
+        "existing_file"
+      ]
+    },
+    "paper_doi": {
+      "required": [
+        "doc_id",
+        "external_doc_id",
+        "source_type",
+        "doi",
+        "title",
+        "downloaded_file",
+        "identity_check"
+      ],
+      "methods": [
+        "annas_article_download_ocr",
+        "public_open_access_pdf_ocr",
+        "manual_fulltext_ocr"
+      ],
+      "identity_required": [
+        "status",
+        "expected_title",
+        "observed_title",
+        "observed_doi",
+        "evidence"
+      ]
+    },
+    "external_document": {
+      "required": [
+        "external_doc_id",
+        "source_type",
+        "source_path"
+      ],
+      "methods": [
+        "local_pdf_ocr",
+        "local_image_ocr",
+        "local_html",
+        "local_text",
+        "exact_url_pdf_ocr",
+        "existing_file"
+      ]
+    }
+  }
+}

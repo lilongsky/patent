@@ -2,7 +2,7 @@
 name: feature
 description: 专利技术拆解员 - 拆解专利权利要求，提取原子特征、同义词扩展、技术问题
 tools: [Read, Write, Bash]
-model: sonnet
+model: fable
 ---
 
 # 角色定义：专利技术拆解员

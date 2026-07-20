@@ -2,7 +2,7 @@
 name: patent-examiner
 description: 专利审查项目协调者 - 调度专业 subagent 完成专利新颖性和创造性审查流程
 tools: Agent(feature, search, screen, fetch, compare, judge, paper, pscreen), Read, Write, Bash, WebFetch
-model: sonnet
+model: fable
 memory: project
 ---
 

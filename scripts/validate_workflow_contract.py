@@ -12,6 +12,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 AGENTS = ROOT / ".claude" / "agents"
+FETCH_RESULT_CONTRACT = json.loads(
+    (ROOT / ".claude/skills/fetch-document/references/result-contract.json").read_text(encoding="utf-8")
+)
+EXPECTED_MODELS = {
+    "compare": "opus",
+    "feature": "fable",
+    "fetch": "haiku",
+    "judge": "opus",
+    "paper": "sonnet",
+    "pscreen": "sonnet",
+    "screen": "sonnet",
+    "search": "fable",
+}
 CONTROLLED_NOVELTY_REASONS = {
     "full_coverage_doc_found",
     "coverage_complete_no_more_direction",
@@ -37,11 +50,9 @@ RUNNING_TASK_FIELDS = {
     "task_key", "agent", "attempt_id", "attempt_dir", "output_file",
     "input_files", "status",
 }
-PAPER_F_FIELDS = {
-    "task_key", "attempt_id", "task_id", "mode", "doc_id",
-    "external_doc_id", "source_type", "doi", "title", "status",
-    "identity_check", "attempts", "error_code",
-}
+PAPER_F_FIELDS = set(FETCH_RESULT_CONTRACT["common_required"]) | set(
+    FETCH_RESULT_CONTRACT["modes"]["paper_doi"]["required"]
+)
 DATE_RE = re.compile(r"^\d{8}$")
 TERMINAL_LOOP_STATUSES = {"completed", "failed"}
 ROUTING_HANDOFF_STATUSES = TERMINAL_LOOP_STATUSES | {"blocked"}
@@ -82,15 +93,35 @@ def validate_contract() -> list[str]:
     declared = {p.stem for p in AGENTS.glob("*.md")}
     callable_names = {x.strip() for x in match.group(1).split(",")} if match else set()
     require(callable_names == declared, f"agent mismatch: coordinator={sorted(callable_names)} files={sorted(declared)}", errors)
+    require(set(EXPECTED_MODELS) == declared, "model tier map must cover every declared agent", errors)
+    coordinator_model = re.search(r"^model:\s*(\S+)$", coordinator, re.MULTILINE)
+    require(
+        coordinator_model is not None and coordinator_model.group(1) == "fable",
+        "CLAUDE.md: coordinator model must be fable",
+        errors,
+    )
 
     for path in AGENTS.glob("*.md"):
         text = path.read_text(encoding="utf-8")
         name = re.search(r"^name:\s*(\S+)$", text, re.MULTILINE)
         require(name is not None and name.group(1) == path.stem, f"{path}: frontmatter name must match filename", errors)
+        model = re.search(r"^model:\s*(\S+)$", text, re.MULTILINE)
+        expected_model = EXPECTED_MODELS.get(path.stem)
+        require(
+            expected_model is not None and model is not None and model.group(1) == expected_model,
+            f"{path}: model must be {expected_model}",
+            errors,
+        )
 
     markers = {
         "CLAUDE.md": ["## 初始化合同", "barriers.prior_art_cutoff", "date_boundary_status", "## 检索来源优先级", "search_gap_exists", "search_source_priority", "retrieval_contract_version: 2"],
-        ".claude/agents/fetch.md": ["mode\": \"target_patent", "`task_info.json` 由协调者"],
+        ".claude/agents/fetch.md": ["mode\": \"target_patent", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__annas__article_download", "机器生成模板"],
+        ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
+        ".claude/skills/fetch-document/references/patent-fulltext.md": ["fetch_google_patent.py", "never the HTML candidate or formal full text", "Copy its `attempts`", "Never replace a failed/unavailable PaddleOCR-VL call", "generated result template"],
+        ".claude/skills/fetch-document/references/paper-doi.md": ["mcp__PaddleOCR-VL__paddleocr_vl", "Never replace a failed/unavailable MCP call", "public_open_access_pdf_ocr", "exact DOI only"],
+        ".claude/skills/fetch-document/scripts/fetch_google_patent.py": ["--fulltext-output-file", "os.replace", '"attempts"'],
+        ".claude/skills/fetch-document/references/result-contract.json": ["common_required", "attempt_required", "identity_required"],
+        ".claude/skills/fetch-document/scripts/validate_fetch_result.py": ["load_contract", "template_for_mode", "char_count mismatch"],
         ".claude/agents/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径"],
         ".claude/agents/compare.md": ["selected F", "每次调用只处理**一个** `doc_id`"],
         ".claude/agents/feature.md": ["retrieval_contract_version", "translation_variants_en", "机器翻译变体"],

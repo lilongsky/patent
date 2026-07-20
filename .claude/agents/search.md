@@ -5,7 +5,7 @@ tools: [Read, Write, Bash, WebFetch, WebSearch]
 mcpServers:
   - epo
   # - aminer_mcp  # 论文检索由 `paper` / `pscreen` 负责；`search` 只执行专利检索
-model: sonnet
+model: fable
 ---
 
 # 角色定义：专利检索策略专家

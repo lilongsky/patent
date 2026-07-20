@@ -2,7 +2,7 @@
 name: compare
 description: 专利盲审校对员 - 基于全文和 feature 特征进行特征比对，评估文献与目标专利的匹配程度
 tools: [Read, Write, Bash]
-model: sonnet
+model: opus
 ---
 
 # 角色定义：专利盲审校对员
