@@ -4,6 +4,7 @@
 
 - `task_key`：稳定逻辑任务 ID，例如 `paper:1`、`fetch:NPL:paper_007`、`compare:NPL:paper_007`。
 - `attempt_id`：同一 `task_key` 下递增的 `attempt_001`、`attempt_002`。
+- `workspace_root`：当前案件 `workspace/{publication_number}/` 的绝对路径；只在 agent 调用中传递，不写入 state。所有相对输入/输出指针必须相对此根解析，禁止相对进程 cwd 解析。
 - `attempt_dir`：协调者分配的工作目录，固定为 `attempts/{task_key_fs}/{attempt_id}/`；agent 不得自行拼接 `task_key` 为路径。
 - `output_file`：本 attempt 的唯一 JSON 结果文件，必须位于 `attempt_dir`。
 - `artifact_files`：本 attempt 产生的全文、检索日志或候选文件指针。
@@ -12,13 +13,13 @@
 
 1. 协调者先在 `workflow_state.json.running_tasks` 登记 `task_key`、`agent`、`attempt_id`、输入文件、`output_file`、`attempt_dir`、`status: running`，再启动 agent。
 2. 每次调用只包含一个 agent 合同允许的最小任务：一个 round、一个文献或一次 judge。`fetch` / `compare` 禁止接收文献列表。
-3. agent 必须使用任务消息传入的精确输入和输出指针，不得扫描目录猜测“最新”文件，也不得回退到固定旧路径。
-4. agent 开始时用 Bash `mkdir -p "{attempt_dir}"`；需要子目录时一并创建。Bash 只用于目录创建和合同明确允许的原子移动，不得用 `cat`、重定向或脚本写 JSON。
+3. 协调者必须传入绝对 `workspace_root`；agent 必须使用任务消息传入的精确输入和输出指针，并把每个相对指针解析为 `workspace_root/{relative_path}`，不得扫描目录猜测“最新”文件、相对进程 cwd 解析或回退到固定旧路径。
+4. agent 开始时用 Bash `mkdir -p "{workspace_root}/{attempt_dir}"`；需要子目录时一并创建。Bash 只用于目录创建和合同明确允许的原子移动，不得用 `cat`、重定向或脚本写 JSON。
 5. `output_file` 已存在时先 Read：JSON 完整且 `task_key` / `attempt_id` 匹配则直接复用；无效或身份不匹配则报告 `output_collision`，不得覆盖。
 
 ## 结果选择
 
-attempt 结果不可覆盖。协调者校验结果最小字段和 artifact 后，将 attempt 写入对应 task/document 的 `attempts`，并设置 `selected_attempt`。下游只接收 state 指向的 selected 结果文件；不得通过固定文件名、目录顺序或修改时间选择结果。
+attempt 结果不可覆盖。协调者必须在显式 `workspace_root` 下校验结果最小字段和 artifact，确认结果与 artifact 均未逃逸该根目录后，才能将 attempt 写入对应 task/document 的 `attempts` 并设置 `selected_attempt`。下游只接收 state 指向的 selected 结果文件；不得通过固定文件名、目录顺序或修改时间选择结果。
 
 第一个通过校验并被协调者选中的 attempt 保持有效。较早的中断 attempt 延迟完成时只登记为 `late_completed`；较晚的重复结果登记为 `superseded`，二者均不得自动替换 `selected_attempt`。
 

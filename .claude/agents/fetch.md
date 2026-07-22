@@ -30,8 +30,8 @@ model: haiku
 
 ## 共同硬约束
 
-1. 任务必须包含 `publication_number`、`task_id`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`fulltext_output_file` 和 `candidate_file`。
-2. `attempt_dir`、状态 JSON、候选文件和正式全文必须属于本 attempt。固定 legacy 路径只能作为任务明确传入的输入，不能作为本 attempt 的成功依据。
+1. 任务必须包含绝对 `workspace_root`，以及 `publication_number`、`task_id`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`fulltext_output_file` 和 `candidate_file`。
+2. `attempt_dir`、状态 JSON、候选文件和正式全文必须是相对 `workspace_root` 的 task-relative 路径并属于本 attempt。所有 Read/Write/Bash/MCP 实际路径必须先解析成 `workspace_root/{relative_path}`；禁止相对进程 cwd 解析。固定 legacy 路径只能作为任务明确传入的输入，不能作为本 attempt 的成功依据。
 3. 在任何获取调用前创建上述路径的父目录。Skill 自带脚本只可写 `candidate_file`、`fulltext_output_file` 和 attempt 内的元数据 sidecar；禁止用 Bash `cat`、重定向或脚本写状态 JSON，状态 JSON 必须用 Write。
 4. 若收到 `doc_ids`、`doc_tasks`、`paper_doc_tasks`、`external_doc_tasks` 或其他文献列表，立即写入 `SINGLE_DOCUMENT_TASK_REQUIRED`。上下文变小不改变单文献隔离合同。
 5. 若 `output_file` 已存在，先 Read：合法且 `task_key` / `attempt_id` 匹配则复用；否则报告 `output_collision`，不得覆盖。

@@ -19,8 +19,8 @@ For every mode:
 2. Record every actual source/tool attempt in order.
 3. Write downloaded or extracted content to `candidate_file` first when validation is required.
 4. Promote only validated, complete content to `fulltext_output_file`; never promote a candidate carrying pending-validation language.
-5. Fail closed on identity, provenance, readability, or path uncertainty.
+5. Require an absolute `workspace_root`. Resolve every task-relative input and output path under it for actual tool calls, and fail closed if a path is absolute, escapes that root, or depends on the process cwd.
 6. Never perform relevance scoring, feature comparison, or legal analysis.
 7. Echo `output_file`, `candidate_file`, and `fulltext_output_file` exactly as task-relative paths; never convert them to absolute paths in result JSON.
-8. Before writing status JSON, run `python3 .claude/skills/fetch-document/scripts/validate_fetch_result.py --result-file {output_file} --mode {mode} --task-key {task_key} --attempt-id {attempt_id} --fulltext-output-file {fulltext_output_file} --print-template`. Treat that generated template as the only field contract; references contain no competing schema.
+8. Before writing status JSON, run `python3 .claude/skills/fetch-document/scripts/validate_fetch_result.py --workspace-root {workspace_root} --result-file {workspace_root}/{output_file} --mode {mode} --task-key {task_key} --attempt-id {attempt_id} --fulltext-output-file {fulltext_output_file} --print-template`. Treat that generated template as the only field contract; references contain no competing schema.
 9. Fill every template key, keep unavailable values as `null`, and give every `attempts` item `source` and `status`. Write with Write, then rerun the same command without `--print-template`. A nonzero exit means the attempt is incomplete: correct the JSON and rerun before reporting.

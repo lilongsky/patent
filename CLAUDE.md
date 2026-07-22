@@ -15,7 +15,7 @@ skills: [patent-workflow]
 
 - 开始、恢复或 compact 后继续任何专利审查前，必须先使用 `patent-workflow` skill，并按其路由读取当前阶段所需 reference；未加载对应 reference 不得写 `workflow_state.json` 或启动 agent。
 - 详细状态机、attempt 恢复、专利轮次和论文分支合同只存在于该 skill，不要依赖历史会话记忆重建。
-- 共享文件是唯一事实来源。每个任务位于 `workspace/{publication_number}/`；新结果写入 `attempts/{task_key_fs}/{attempt_id}/`，由 state 的 selected pointers 串联。
+- 共享文件是唯一事实来源。每个任务位于绝对 `workspace_root`（`workspace/{publication_number}/`）；state 中的相对路径和新结果 `attempts/{task_key_fs}/{attempt_id}/` 都必须相对此根解析，由 selected pointers 串联，禁止相对进程 cwd 解析。
 
 ## 硬边界
 
@@ -28,7 +28,7 @@ skills: [patent-workflow]
 
 ## Subagent
 
-只使用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`paper`、`pscreen`。每次调用传入精确的 `task_key`、`attempt_id`、`attempt_dir`、`output_file` 和 selected 输入指针；不得使用旧 Agent A-H 名称。
+只使用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`paper`、`pscreen`。每次调用传入绝对 `workspace_root`，以及精确的相对 `task_key`、`attempt_id`、`attempt_dir`、`output_file` 和 selected 输入指针；不得使用旧 Agent A-H 名称。
 
 ## 其他规则
 

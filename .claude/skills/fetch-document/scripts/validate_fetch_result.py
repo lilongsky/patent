@@ -35,9 +35,29 @@ def template_for_mode(mode: str, contract: dict) -> dict:
 
 def validate_result(
     result: dict, mode: str, task_key: str, attempt_id: str,
-    fulltext_output_file: str, cwd: Path,
+    fulltext_output_file: str, workspace_root: Path, result_file: Path | None = None,
 ) -> list[str]:
     errors: list[str] = []
+    if not workspace_root.is_absolute():
+        errors.append("workspace_root must be absolute")
+        return errors
+    workspace_root = workspace_root.resolve()
+    if result_file is not None:
+        try:
+            result_file.resolve().relative_to(workspace_root)
+        except ValueError:
+            errors.append("result_file must be inside workspace_root")
+    fulltext_path = Path(fulltext_output_file)
+    if fulltext_path.is_absolute():
+        errors.append("fulltext_output_file must be task-relative")
+        artifact = None
+    else:
+        artifact = (workspace_root / fulltext_path).resolve()
+        try:
+            artifact.relative_to(workspace_root)
+        except ValueError:
+            errors.append("fulltext_output_file escapes workspace_root")
+            artifact = None
     contract = load_contract()
     mode_contract = contract["modes"].get(mode)
     if mode_contract is None:
@@ -74,8 +94,7 @@ def validate_result(
     if result.get("status") == "success":
         if result.get("file_path") != fulltext_output_file:
             errors.append("file_path must exactly equal fulltext_output_file")
-        artifact = cwd / fulltext_output_file
-        if not artifact.is_file():
+        if artifact is None or not artifact.is_file():
             errors.append("formal artifact is missing")
         else:
             actual_count = len(artifact.read_text(encoding="utf-8"))
@@ -98,6 +117,7 @@ def validate_result(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--workspace-root", required=True, type=Path)
     parser.add_argument("--result-file", required=True, type=Path)
     parser.add_argument("--mode", required=True)
     parser.add_argument("--task-key", required=True)
@@ -121,7 +141,7 @@ def main() -> int:
         return 1
     errors = validate_result(
         result, args.mode, args.task_key, args.attempt_id,
-        args.fulltext_output_file, Path.cwd(),
+        args.fulltext_output_file, args.workspace_root, args.result_file,
     )
     if errors:
         print("\n".join(errors), file=sys.stderr)

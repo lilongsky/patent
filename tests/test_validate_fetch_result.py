@@ -57,6 +57,29 @@ class ValidateFetchResultTest(unittest.TestCase):
                 [],
             )
 
+    def test_success_does_not_accept_artifact_outside_workspace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace" / "CN1A"
+            workspace.mkdir(parents=True)
+            (root / "fulltext.md").write_text("paper text", encoding="utf-8")
+            result = {
+                "task_key": "fetch:CN2A", "attempt_id": "attempt_001",
+                "task_id": "CN1A", "mode": "comparative_docs", "status": "success",
+                "method": "google_patents_html", "file_path": "fulltext.md",
+                "char_count": 10, "attempts": [{"source": "google_patents", "status": "success"}],
+                "error_code": None, "error": None, "batch_id": "fetch_CN2A",
+                "doc_id": "CN2A", "source_round_id": "round:1",
+                "search_goal": "novelty_search", "d_result_file": "screen.json",
+                "publication_date": "20200101", "filing_date": "20190101",
+                "priority_dates": ["20190101"], "has_formula": False, "formula_count": 0,
+            }
+            errors = MODULE.validate_result(
+                result, "comparative_docs", "fetch:CN2A", "attempt_001",
+                "fulltext.md", workspace,
+            )
+            self.assertIn("formal artifact is missing", errors)
+
 
 if __name__ == "__main__":
     unittest.main()
