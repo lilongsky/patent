@@ -12,7 +12,7 @@ Do not search for substitutes or related documents.
 
 1. Resolve relative `fulltext_path` from the task directory. Resolve `./workspace/...` from `{project_path}`.
 2. Prefer the registered local file:
-   - PDF/image: extract with PaddleOCR-VL into `candidate_file`.
+   - PDF/image: extract with PaddleOCR-VL into `candidate_file`; if it is unavailable or returns an error, call `mcp__DeepSeek-OCR-2__paddleocr_vl` once with identical arguments.
    - HTML: extract the document body and normalize to Markdown in `candidate_file`.
    - Markdown/TXT: remove obvious navigation noise and write the candidate.
 3. If no local file is available, try only the exact registered URL. Do not expand into keyword or title search.

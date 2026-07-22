@@ -19,8 +19,8 @@ Use this reference for `target_patent` and `comparative_docs` only.
 4. Validate every downloaded payload as PDF; never pass an HTML error page to OCR.
 5. Only after Google page, direct PDF, and patentimages fail or are incomplete, use WebSearch for the exact query `"{doc_id} patent pdf full text"` and try WIPO, Espacenet, or a national patent office.
 6. Only after public sources fail, call EPO `get_patent_fulltext`. Do not use EPO early merely because the document is not a US patent.
-7. For PDF/image content, call `mcp__PaddleOCR-VL__paddleocr_vl` with the absolute PDF path as `input_data`, the absolute `candidate_file` as `output_file`, and `file_type: "pdf"`. Preserve claims, abstract, description, readable formulas, and locations of formula gaps. Validate readability and completeness, then atomically promote to `fulltext_output_file`.
-8. Never replace a failed/unavailable PaddleOCR-VL call with a local `python -m paddleocr`, package installation, or model download. Record the MCP failure and fail closed.
+7. For PDF/image content, first call `mcp__PaddleOCR-VL__paddleocr_vl` with the absolute PDF path as `input_data`, the absolute `candidate_file` as `output_file`, and `file_type: "pdf"`. If that MCP is unavailable or returns an error, call `mcp__DeepSeek-OCR-2__paddleocr_vl` once with the identical arguments. Both tools share the same input and output contract. Preserve claims, abstract, description, readable formulas, and locations of formula gaps. Validate readability and completeness, then atomically promote to `fulltext_output_file`.
+8. Never replace failed/unavailable OCR MCP calls with a local `python -m paddleocr`, package installation, or model download. Record each MCP failure; if both OCR MCPs fail, fail closed rather than retrying indefinitely.
 
 Every result must show the actual Google Patents attempt, including failures.
 

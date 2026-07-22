@@ -11,12 +11,14 @@ tools:
   - mcp__annas__article_search
   - mcp__annas__article_download
   - mcp__PaddleOCR-VL__paddleocr_vl
+  - mcp__DeepSeek-OCR-2__paddleocr_vl
 skills:
   - fetch-document
 mcpServers:
   - epo
   - annas
   - PaddleOCR-VL
+  - DeepSeek-OCR-2
 model: haiku
 ---
 

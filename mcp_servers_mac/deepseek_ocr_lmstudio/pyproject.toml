@@ -1,0 +1,9 @@
+[project]
+name = "deepseek-ocr-lmstudio-mcp"
+version = "1.0.0"
+description = "DeepSeek OCR MCP backed by the local LM Studio OpenAI-compatible API"
+requires-python = ">=3.10"
+dependencies = [
+    "pillow>=10",
+    "pypdfium2>=4",
+]

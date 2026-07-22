@@ -50,6 +50,23 @@
         "PADDLEOCR_MCP_AISTUDIO_REQUEST_TIMEOUT": "120",
         "PADDLEOCR_MCP_AISTUDIO_POLL_TIMEOUT": "600"
       }
+    },
+    "DeepSeek-OCR-2": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "{project_path}/mcp_servers_mac/deepseek_ocr_lmstudio",
+        "python",
+        "main.py"
+      ],
+      "env": {
+        "LMSTUDIO_OCR_BASE_URL": "http://127.0.0.1:1234/v1",
+        "LMSTUDIO_OCR_MODEL_KEY": "deepseek-ocr-2@8bit",
+        "LMSTUDIO_OCR_MODEL_IDENTIFIER": "deepseek-ocr-2@8bit",
+        "LMSTUDIO_OCR_MAX_TOKENS": "4096",
+        "LMSTUDIO_OCR_TIMEOUT": "600"
+      }
     }
   }
 }
