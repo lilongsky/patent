@@ -19,7 +19,7 @@ model: opus
 - 任务消息明确列出的 `a_result_files` - selected `compare` attempts
 - 任务消息指定的 selected `b_evidence_file`（如存在）
 - `{project_path}/workspace/{publication_number}/prior_art_literature.json` - 项目外部工具写入的非专利/网络现有技术结果（如存在）
-- `{project_path}/workspace/{publication_number}/paper_rounds/*/h_result.json` - 本流水线论文分支筛选结果（如存在）
+- 任务消息明确列出的 `h_result_files` - selected 论文分支筛选结果（如存在）
 - 任务消息明确列出的 `external_text_files` - selected `fetch` attempts 的正规化全文 artifacts（如存在）
 
 ### 输出文件
@@ -221,6 +221,8 @@ model: opus
 ```json
 {
   "task_id": "xxx",
+  "task_key": "{task_key}",
+  "attempt_id": "{attempt_id}",
   "external_prior_art_sources": {
     "source_file": "prior_art_literature.json",
     "status": "incorporated",

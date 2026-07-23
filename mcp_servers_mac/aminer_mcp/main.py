@@ -20,6 +20,16 @@ def get_token() -> Optional[str]:
     return os.environ.get("AMINER_API_KEY") or os.environ.get("AMINER_TOKEN")
 
 
+def tool_response(req_id: Any, result: dict) -> dict:
+    """Encode API failures as MCP tool failures instead of ordinary text."""
+    payload: dict[str, Any] = {
+        "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}]
+    }
+    if result.get("error"):
+        payload["isError"] = True
+    return {"jsonrpc": "2.0", "id": req_id, "result": payload}
+
+
 def search_papers(
     query: Optional[str] = None,
     topic_high: Optional[List[str]] = None,
@@ -337,7 +347,7 @@ def search_scholars(
         return {"error": str(e)}
 
 
-def handle_request(request: dict) -> Optional[dict]:
+def _handle_request(request: dict) -> Optional[dict]:
     """Handle MCP request"""
     method = request.get("method", "")
     req_id = request.get("id")
@@ -562,6 +572,24 @@ def handle_request(request: dict) -> Optional[dict]:
             }
 
     return None
+
+
+def handle_request(request: dict) -> Optional[dict]:
+    response = _handle_request(request)
+    if not isinstance(response, dict):
+        return response
+    result = response.get("result")
+    content = result.get("content") if isinstance(result, dict) else None
+    if not isinstance(content, list) or not content:
+        return response
+    text = content[0].get("text") if isinstance(content[0], dict) else None
+    try:
+        payload = json.loads(text) if isinstance(text, str) else None
+    except json.JSONDecodeError:
+        return response
+    if isinstance(payload, dict) and payload.get("error"):
+        return tool_response(response.get("id"), payload)
+    return response
 
 
 def main():

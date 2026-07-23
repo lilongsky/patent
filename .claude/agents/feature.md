@@ -109,6 +109,8 @@ model: fable
 {
   "retrieval_contract_version": 2,
   "task_id": "xxx",
+  "task_key": "{task_key}",
+  "attempt_id": "{attempt_id}",
   "publication_number": "{publication_number}",
   "applicant_type": "university",
   "independent_claim_scope": "独立权利要求1的保护范围描述",
@@ -236,6 +238,8 @@ model: fable
 ```json
 {
   "task_id": "xxx",
+  "task_key": "{task_key}",
+  "attempt_id": "{attempt_id}",
   "error": "INSUFFICIENT_DATA",
   "reason": "专利正文缺失或不完整，无法进行特征拆解"
 }

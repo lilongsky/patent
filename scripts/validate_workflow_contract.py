@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import sys
@@ -12,6 +13,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 AGENTS = ROOT / ".claude" / "agents"
+COORDINATOR = AGENTS / "coordinator.md"
+FETCH_VALIDATOR_PATH = ROOT / ".claude/skills/fetch-document/scripts/validate_fetch_result.py"
+FETCH_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
+    "validate_fetch_result", FETCH_VALIDATOR_PATH
+)
+assert FETCH_VALIDATOR_SPEC and FETCH_VALIDATOR_SPEC.loader
+FETCH_VALIDATOR = importlib.util.module_from_spec(FETCH_VALIDATOR_SPEC)
+FETCH_VALIDATOR_SPEC.loader.exec_module(FETCH_VALIDATOR)
 FETCH_RESULT_CONTRACT = json.loads(
     (ROOT / ".claude/skills/fetch-document/references/result-contract.json").read_text(encoding="utf-8")
 )
@@ -24,6 +33,31 @@ EXPECTED_MODELS = {
     "pscreen": "sonnet",
     "screen": "sonnet",
     "search": "fable",
+}
+REQUIRED_MCP_TOOLS = {
+    "search": {"mcp__epo__search_patents", "mcp__epo__get_usage_stats"},
+    "paper": {
+        "mcp__aminer_mcp__search_papers",
+        "mcp__aminer_mcp__search_papers_pro",
+        "mcp__aminer_mcp__search_papers_by_title",
+        "mcp__aminer_mcp__get_paper_info",
+    },
+    "fetch": {
+        "mcp__epo__get_patent_fulltext",
+        "mcp__annas__article_search",
+        "mcp__annas__article_download",
+        "mcp__PaddleOCR-VL__paddleocr_vl",
+        "mcp__DeepSeek-OCR-2__paddleocr_vl",
+    },
+}
+OUTPUT_IDENTITY_AGENTS = {"feature", "search", "screen", "compare", "judge", "paper", "pscreen"}
+MCP_SERVERS = {"epo", "aminer_mcp", "annas", "PaddleOCR-VL", "DeepSeek-OCR-2"}
+LEGACY_INPUT_MARKERS = {
+    "search": ("a_results/*.json", "/b_result.json"),
+    "screen": ("a_results/*.json",),
+    "paper": ("/e_result.json", "paper_rounds/{previous_round_id}/h_result.json"),
+    "compare": ("从 `e_result.json`",),
+    "judge": ("paper_rounds/*/h_result.json",),
 }
 CONTROLLED_NOVELTY_REASONS = {
     "full_coverage_doc_found",
@@ -86,22 +120,26 @@ def require(condition: bool, message: str, errors: list[str]) -> None:
 
 def validate_contract() -> list[str]:
     errors: list[str] = []
-    coordinator = read("CLAUDE.md")
+    require(COORDINATOR.is_file(), ".claude/agents/coordinator.md: missing executable coordinator", errors)
+    coordinator = COORDINATOR.read_text(encoding="utf-8") if COORDINATOR.is_file() else ""
     match = re.search(r"Agent\(([^)]+)\)", coordinator)
-    require(match is not None, "CLAUDE.md: missing scoped Agent(...) list", errors)
+    require(match is not None, "coordinator: missing scoped Agent(...) list", errors)
 
     declared = {p.stem for p in AGENTS.glob("*.md")}
+    workers = declared - {"coordinator"}
     callable_names = {x.strip() for x in match.group(1).split(",")} if match else set()
-    require(callable_names == declared, f"agent mismatch: coordinator={sorted(callable_names)} files={sorted(declared)}", errors)
-    require(set(EXPECTED_MODELS) == declared, "model tier map must cover every declared agent", errors)
+    require(callable_names == workers, f"agent mismatch: coordinator={sorted(callable_names)} files={sorted(workers)}", errors)
+    require(set(EXPECTED_MODELS) == workers, "model tier map must cover every worker agent", errors)
     coordinator_model = re.search(r"^model:\s*(\S+)$", coordinator, re.MULTILINE)
     require(
         coordinator_model is not None and coordinator_model.group(1) == "fable",
-        "CLAUDE.md: coordinator model must be fable",
+        "coordinator: model must be fable",
         errors,
     )
 
     for path in AGENTS.glob("*.md"):
+        if path == COORDINATOR:
+            continue
         text = path.read_text(encoding="utf-8")
         name = re.search(r"^name:\s*(\S+)$", text, re.MULTILINE)
         require(name is not None and name.group(1) == path.stem, f"{path}: frontmatter name must match filename", errors)
@@ -112,6 +150,10 @@ def validate_contract() -> list[str]:
             f"{path}: model must be {expected_model}",
             errors,
         )
+        for tool in REQUIRED_MCP_TOOLS.get(path.stem, set()):
+            require(tool in text, f"{path}: required MCP tool {tool!r} is absent from tools allowlist", errors)
+        for marker in LEGACY_INPUT_MARKERS.get(path.stem, ()):
+            require(marker not in text, f"{path}: stale fixed input path {marker!r}", errors)
 
     coordinator_rules = (
         "workflow-state.md",
@@ -127,7 +169,8 @@ def validate_contract() -> list[str]:
         )
 
     markers = {
-        "CLAUDE.md": ["patent-workflow", "未加载对应 reference 不得写", "selected 结果"],
+        "CLAUDE.md": ["claude --agent coordinator", "workspace_root", "selected pointers"],
+        ".claude/agents/coordinator.md": ["patent-workflow", "未加载对应 reference 不得写", "selected 结果", "不得在依赖任务仍为 running 时结束本轮"],
         ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "never ask a subagent"],
         ".claude/agents/fetch.md": ["mode\": \"target_patent", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "mcp__annas__article_download", "机器生成模板"],
         ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
@@ -146,7 +189,7 @@ def validate_contract() -> list[str]:
         ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial"],
         ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "paper_a_confirmation"],
         ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成"],
-        ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source"],
+        ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts"],
     }
     for relative, expected in markers.items():
         text = read(relative)
@@ -154,9 +197,45 @@ def validate_contract() -> list[str]:
             require(marker in text, f"{relative}: missing contract marker {marker!r}", errors)
 
     for name in declared:
+        if name == "coordinator":
+            continue
         text = read(f".claude/agents/{name}.md")
         for marker in ("task_key", "attempt_id", "output_file"):
             require(marker in text, f".claude/agents/{name}.md: missing attempt marker {marker!r}", errors)
+
+    for name in OUTPUT_IDENTITY_AGENTS:
+        text = read(f".claude/agents/{name}.md")
+        for field in ("task_key", "attempt_id"):
+            require(
+                f'"{field}": "{{{field}}}"' in text,
+                f".claude/agents/{name}.md: JSON examples must include {field}",
+                errors,
+            )
+
+    try:
+        mcp_config = json.loads(read(".mcp.json"))
+    except (OSError, json.JSONDecodeError) as exc:
+        errors.append(f".mcp.json: unreadable MCP configuration: {exc}")
+    else:
+        servers = mcp_config.get("mcpServers")
+        require(isinstance(servers, dict), ".mcp.json: mcpServers must be an object", errors)
+        if isinstance(servers, dict):
+            require(set(servers) == MCP_SERVERS, f".mcp.json: servers must be {sorted(MCP_SERVERS)}", errors)
+            for name in {"epo", "PaddleOCR-VL", "DeepSeek-OCR-2"}:
+                env = servers.get(name, {}).get("env") if isinstance(servers.get(name), dict) else None
+                require(
+                    isinstance(env, dict) and env.get("PATENT_WORKSPACE_ROOT") == "${CLAUDE_PROJECT_DIR:-.}/workspace",
+                    f".mcp.json: {name} must constrain PATENT_WORKSPACE_ROOT",
+                    errors,
+                )
+            aminer_env = servers.get("aminer_mcp", {}).get("env") if isinstance(servers.get("aminer_mcp"), dict) else None
+            require(
+                isinstance(aminer_env, dict) and aminer_env.get("UV_CACHE_DIR") == "${CLAUDE_PROJECT_DIR:-.}/.tmp/uv-cache",
+                ".mcp.json: aminer_mcp must use a project-local UV cache",
+                errors,
+            )
+    require(not (ROOT / ".claude/settings.example.json").exists(), "remove stale .claude/settings.example.json MCP template", errors)
+    require("claude --agent coordinator" in read("README.md"), "README.md: must document coordinator startup", errors)
     return errors
 
 
@@ -172,6 +251,32 @@ def load_json(path: Path, errors: list[str]) -> dict | None:
     return value
 
 
+def resolve_under(root: Path, relative: object, label: str, errors: list[str]) -> Path | None:
+    if not isinstance(relative, str) or not relative:
+        errors.append(f"{label}: path must be a non-empty task-relative string")
+        return None
+    candidate = Path(relative)
+    if candidate.is_absolute():
+        errors.append(f"{label}: path must be task-relative")
+        return None
+    root = root.resolve()
+    resolved = (root / candidate).resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        errors.append(f"{label}: path escapes workspace")
+        return None
+    return resolved
+
+
+def is_under(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+    except ValueError:
+        return False
+    return True
+
+
 def validate_paper_f_result(task_dir: Path, result_path: Path, result: dict, errors: list[str]) -> None:
     missing = sorted(PAPER_F_FIELDS - result.keys())
     require(not missing, f"{result_path}: paper F result missing {', '.join(missing)}", errors)
@@ -183,9 +288,43 @@ def validate_paper_f_result(task_dir: Path, result_path: Path, result: dict, err
             errors,
         )
         file_path = result.get("file_path")
+        artifact = resolve_under(task_dir, file_path, f"{result_path}: file_path", errors)
         require(
-            isinstance(file_path, str) and (task_dir / file_path).is_file(),
+            artifact is not None and artifact.is_file(),
             f"{result_path}: success file_path is missing",
+            errors,
+        )
+
+
+def validate_fetch_attempt(
+    task_dir: Path,
+    attempt_dir: Path,
+    result_path: Path,
+    task_key: str,
+    attempt_id: str,
+    result: dict,
+    errors: list[str],
+) -> None:
+    mode = result.get("mode")
+    if not isinstance(mode, str):
+        errors.append(f"{result_path}: fetch result lacks mode")
+        return
+    fulltext_output_file = result.get("file_path")
+    fetch_errors = FETCH_VALIDATOR.validate_result(
+        result,
+        mode,
+        task_key,
+        attempt_id,
+        fulltext_output_file if isinstance(fulltext_output_file, str) else None,
+        task_dir.resolve(),
+        result_path,
+    )
+    errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
+    if result.get("status") == "success":
+        artifact = resolve_under(task_dir, fulltext_output_file, f"{result_path}: file_path", errors)
+        require(
+            artifact is not None and is_under(artifact, attempt_dir),
+            f"{result_path}: success artifact must stay inside attempt_dir",
             errors,
         )
 
@@ -413,8 +552,8 @@ def validate_search_source_semantics(task_dir: Path, state: dict, errors: list[s
 
     detected_gap_files: list[str] = []
     for relative in selected_result_paths(state):
-        path = task_dir / relative
-        if not path.is_file():
+        path = resolve_under(task_dir, relative, f"{state_path}: selected result", errors)
+        if path is None or not path.is_file():
             continue
         result = load_json(path, errors)
         if result is not None and result_has_explicit_gap(result):
@@ -502,21 +641,59 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                     attempt_id = attempt["attempt_id"]
                     require(attempt_id not in by_id, f"{state_path}: duplicate {task_key!r} {attempt_id!r}", errors)
                     by_id[attempt_id] = attempt
+                    attempt_dir = resolve_under(
+                        task_dir,
+                        attempt.get("attempt_dir"),
+                        f"{state_path}: attempt {task_key!r}/{attempt_id} attempt_dir",
+                        errors,
+                    )
                     output_file = attempt.get("output_file")
+                    result_path = resolve_under(
+                        task_dir,
+                        output_file,
+                        f"{state_path}: attempt {task_key!r}/{attempt_id} output_file",
+                        errors,
+                    )
+                    require(
+                        attempt_dir is not None and result_path is not None and is_under(result_path, attempt_dir),
+                        f"{state_path}: attempt {task_key!r}/{attempt_id} output_file must stay inside attempt_dir",
+                        errors,
+                    )
+                    artifact_files = attempt.get("artifact_files", [])
+                    require(
+                        isinstance(artifact_files, list),
+                        f"{state_path}: attempt {task_key!r}/{attempt_id} artifact_files must be an array",
+                        errors,
+                    )
+                    for artifact_file in artifact_files if isinstance(artifact_files, list) else []:
+                        resolve_under(
+                            task_dir,
+                            artifact_file,
+                            f"{state_path}: attempt {task_key!r}/{attempt_id} artifact_files",
+                            errors,
+                        )
                     if attempt.get("status") in {"completed", "late_completed", "superseded"}:
                         require(isinstance(output_file, str), f"{state_path}: completed attempt {task_key!r}/{attempt_id} lacks output_file", errors)
-                        if isinstance(output_file, str):
-                            result = load_json(task_dir / output_file, errors)
+                        if result_path is not None:
+                            result = load_json(result_path, errors)
                             if result is not None:
-                                require(result.get("task_key") == task_key, f"{task_dir / output_file}: task_key mismatch", errors)
-                                require(result.get("attempt_id") == attempt_id, f"{task_dir / output_file}: attempt_id mismatch", errors)
-                                if task.get("agent") == "fetch" and result.get("mode") == "paper_doi":
-                                    validate_paper_f_result(task_dir, task_dir / output_file, result, errors)
+                                require(result.get("task_key") == task_key, f"{result_path}: task_key mismatch", errors)
+                                require(result.get("attempt_id") == attempt_id, f"{result_path}: attempt_id mismatch", errors)
+                                if task.get("agent") == "fetch" and attempt_dir is not None:
+                                    validate_fetch_attempt(
+                                        task_dir,
+                                        attempt_dir,
+                                        result_path,
+                                        task_key,
+                                        attempt_id,
+                                        result,
+                                        errors,
+                                    )
                                 elif task.get("agent") in {"feature", "search", "screen"}:
                                     is_legacy = attempt_id == "attempt_legacy_001"
                                     require(
                                         is_legacy or result.get("retrieval_contract_version") == 2,
-                                        f"{task_dir / output_file}: retrieval_contract_version 2 required",
+                                        f"{result_path}: retrieval_contract_version 2 required",
                                         errors,
                                     )
                                     if not is_legacy and result.get("retrieval_contract_version") == 2:
@@ -525,7 +702,7 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                             "search": validate_search_result,
                                             "screen": validate_screen_result,
                                         }
-                                        validators[task["agent"]](task_dir / output_file, result, errors)
+                                        validators[task["agent"]](result_path, result, errors)
             selected = task.get("selected_attempt")
             task_attempt_ids[task_key] = set(by_id)
             if selected is not None:

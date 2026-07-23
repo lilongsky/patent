@@ -11,7 +11,7 @@
 
 ## 启动协议
 
-1. 协调者先在 `workflow_state.json.running_tasks` 登记 `task_key`、`agent`、`attempt_id`、输入文件、`output_file`、`attempt_dir`、`status: running`，再启动 agent。
+1. 协调者先在 `workflow_state.json.running_tasks` 登记 `task_key`、`agent`、`attempt_id`、输入文件、`output_file`、`attempt_dir`、`status: running`，再启动 agent。后续推进依赖该结果时必须等待其完成或按本合同标记失败/中断；不得以后台启动代替结果确认。
 2. 每次调用只包含一个 agent 合同允许的最小任务：一个 round、一个文献或一次 judge。`fetch` / `compare` 禁止接收文献列表。
 3. 协调者必须传入绝对 `workspace_root`；agent 必须使用任务消息传入的精确输入和输出指针，并把每个相对指针解析为 `workspace_root/{relative_path}`，不得扫描目录猜测“最新”文件、相对进程 cwd 解析或回退到固定旧路径。
 4. agent 开始时用 Bash `mkdir -p "{workspace_root}/{attempt_dir}"`；需要子目录时一并创建。Bash 只用于目录创建和合同明确允许的原子移动，不得用 `cat`、重定向或脚本写 JSON。

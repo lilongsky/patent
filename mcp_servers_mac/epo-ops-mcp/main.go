@@ -83,6 +83,76 @@ type SearchSummary struct {
 	Preview      []SearchResultItem `json:"preview"`
 }
 
+func publicationQuery(keywords, cutoff string) (string, error) {
+	if cutoff == "" {
+		return keywords, nil
+	}
+	date, err := time.Parse("20060102", cutoff)
+	if err != nil || date.Format("20060102") != cutoff {
+		return "", fmt.Errorf("pub_date_before must be a real YYYYMMDD date")
+	}
+	upper := date.AddDate(0, 0, -1)
+	if upper.Format("20060102") < "19000101" {
+		return "", fmt.Errorf("pub_date_before must be after 19000101")
+	}
+	return fmt.Sprintf(`%s AND pd within "19000101 %s"`, keywords, upper.Format("20060102")), nil
+}
+
+func workspaceOutputPath(outputFile string) (string, error) {
+	if !filepath.IsAbs(outputFile) {
+		return "", fmt.Errorf("output_file must be an absolute path under PATENT_WORKSPACE_ROOT")
+	}
+	root := strings.TrimSpace(os.Getenv("PATENT_WORKSPACE_ROOT"))
+	if root == "" {
+		return "", fmt.Errorf("PATENT_WORKSPACE_ROOT must be set before writing output_file")
+	}
+	rootPath, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("invalid PATENT_WORKSPACE_ROOT: %w", err)
+	}
+	rootPath, err = filepath.EvalSymlinks(rootPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve PATENT_WORKSPACE_ROOT: %w", err)
+	}
+	outputPath, err := filepath.Abs(outputFile)
+	if err != nil {
+		return "", fmt.Errorf("invalid output_file: %w", err)
+	}
+	outputDir, err := filepath.EvalSymlinks(filepath.Dir(outputPath))
+	if err != nil {
+		return "", fmt.Errorf("output_file parent must already exist: %w", err)
+	}
+	outputPath = filepath.Join(outputDir, filepath.Base(outputPath))
+	relative, err := filepath.Rel(rootPath, outputPath)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("output_file must stay under PATENT_WORKSPACE_ROOT")
+	}
+	return outputPath, nil
+}
+
+func writeSearchOutput(outputFile string, output SearchOutput) error {
+	dir := filepath.Dir(outputFile)
+	temporary, err := os.CreateTemp(dir, ".epo-search-*.json")
+	if err != nil {
+		return fmt.Errorf("create output file: %w", err)
+	}
+	temporaryName := temporary.Name()
+	defer os.Remove(temporaryName)
+	encoder := json.NewEncoder(temporary)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(output); err != nil {
+		temporary.Close()
+		return fmt.Errorf("encode output: %w", err)
+	}
+	if err := temporary.Close(); err != nil {
+		return fmt.Errorf("close output: %w", err)
+	}
+	if err := os.Rename(temporaryName, outputFile); err != nil {
+		return fmt.Errorf("commit output: %w", err)
+	}
+	return nil
+}
+
 type publishedSearchClient struct {
 	baseURL       string
 	httpClient    *http.Client
@@ -736,9 +806,9 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		return "", err
 	}
 
-	query := args.Keywords
-	if args.PubDateBefore != "" {
-		query = fmt.Sprintf(`%s AND pd within "19000101 %s"`, query, args.PubDateBefore)
+	query, err := publicationQuery(args.Keywords, args.PubDateBefore)
+	if err != nil {
+		return "", err
 	}
 
 	rangeStr := fmt.Sprintf("1-%d", args.MaxResults)
@@ -771,15 +841,12 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 	}
 
 	if args.OutputFile != "" {
-		dir := filepath.Dir(filepath.Clean(args.OutputFile))
-		if dir != "." {
-			_ = os.MkdirAll(dir, 0755)
+		outputFile, err := workspaceOutputPath(args.OutputFile)
+		if err != nil {
+			return "", err
 		}
-		if f, err := os.Create(args.OutputFile); err == nil {
-			enc := json.NewEncoder(f)
-			enc.SetIndent("", "  ")
-			_ = enc.Encode(output)
-			f.Close()
+		if err := writeSearchOutput(outputFile, output); err != nil {
+			return "", err
 		}
 		preview := items
 		if len(preview) > 3 {
@@ -787,7 +854,7 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		}
 		summary := SearchSummary{
 			TotalResults: totalCount,
-			SavedTo:      args.OutputFile,
+			SavedTo:      outputFile,
 			Preview:      preview,
 		}
 		b, _ := json.MarshalIndent(summary, "", "  ")
@@ -913,7 +980,7 @@ func toolsListResult() interface{} {
 						},
 						"output_file": map[string]interface{}{
 							"type":        "string",
-							"description": "可选，将完整结果保存到此文件路径（绝对路径），仅返回总数和路径",
+							"description": "可选，将完整结果保存到 PATENT_WORKSPACE_ROOT 下、父目录已存在的绝对路径，仅返回总数和路径",
 						},
 					},
 				},

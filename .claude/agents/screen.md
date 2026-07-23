@@ -21,7 +21,7 @@ model: sonnet
 - `c_result_file` 指向的 attempt 日志 - **核心输入**（含摘要；一轮可有多条不同目的的 CQL）
 - 任务消息指定的 `feature_result_file` - 原子特征
 - 任务消息指定的 `task_info_file` - 任务信息
-- `{project_path}/workspace/{publication_number}/a_results/*.json` - `compare` 全文盲审结果（如存在，用于理解 gap_search 的 base_docs 和 target_features）
+- 任务消息指定的 `previous_a_result_files`（仅 gap_search 如有）- selected `compare` 全文盲审结果，用于理解 `base_docs` 和 `target_features`
 
 ### 输出文件
 - 任务消息指定的 `{project_path}/workspace/{publication_number}/{output_file}`
@@ -130,6 +130,8 @@ model: sonnet
 {
   "retrieval_contract_version": 2,
   "task_id": "xxx",
+  "task_key": "{task_key}",
+  "attempt_id": "{attempt_id}",
   "round_id": "round_001",
   "search_goal": "novelty_search",
   "target_features": [],
@@ -186,7 +188,7 @@ model: sonnet
       "doc_type": "patent",
       "source_round_id": "round_001",
       "search_goal": "novelty_search",
-      "d_result_file": "search_rounds/round_001/d_result.json"
+      "d_result_file": "{output_file}"
     }
   ],
   "optional_fulltext": []

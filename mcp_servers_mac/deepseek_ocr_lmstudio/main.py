@@ -28,6 +28,22 @@ PROMPT = os.environ.get(
 )
 
 
+def _workspace_path(value: str, parameter: str) -> pathlib.Path:
+    root_value = os.environ.get("PATENT_WORKSPACE_ROOT")
+    if not root_value:
+        raise RuntimeError("PATENT_WORKSPACE_ROOT must be set for OCR file access")
+    path = pathlib.Path(value)
+    if not path.is_absolute():
+        raise ValueError(f"{parameter} must be an absolute path under PATENT_WORKSPACE_ROOT")
+    root = pathlib.Path(root_value).resolve()
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"{parameter} must stay under PATENT_WORKSPACE_ROOT") from exc
+    return resolved
+
+
 def _urlopen(request, timeout):
     """Bypass inherited proxies for the loopback-only LM Studio endpoint."""
     return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
@@ -184,7 +200,7 @@ def _lmstudio_ocr(
     output_file: Optional[str] = None,
     file_type: Optional[str] = None,
 ) -> str:
-    path = pathlib.Path(input_data)
+    path = _workspace_path(input_data, "input_data")
     if not path.is_file():
         raise FileNotFoundError(f"File not found: {input_data}")
     _ensure_backend()
@@ -195,7 +211,7 @@ def _lmstudio_ocr(
     if not markdown:
         raise RuntimeError("DeepSeek OCR produced no text")
     if output_file:
-        _atomic_write(pathlib.Path(output_file), markdown)
+        _atomic_write(_workspace_path(output_file, "output_file"), markdown)
         return json.dumps(
             {
                 "status": "success",
@@ -221,12 +237,12 @@ TOOLS = [
             "properties": {
                 "input_data": {
                     "type": "string",
-                    "description": "Absolute path to a local PDF or image file.",
+                    "description": "Absolute path to a local PDF or image under PATENT_WORKSPACE_ROOT.",
                 },
                 "output_file": {
                     "type": "string",
                     "description": (
-                        "Absolute path where extracted markdown should be written. "
+                        "Absolute path under PATENT_WORKSPACE_ROOT where extracted markdown should be written. "
                         "When provided, returns {status, output_file, char_count} instead of full text. "
                         "Recommended for all patent full-text extraction to avoid context overflow."
                     ),

@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 from unittest import mock
 
@@ -35,6 +36,7 @@ def test_output_summary_matches_paddle_contract(tmp_path):
     output = tmp_path / "ocr.md"
 
     with (
+        mock.patch.dict(os.environ, {"PATENT_WORKSPACE_ROOT": str(tmp_path)}),
         mock.patch.object(deepseek, "_ensure_backend"),
         mock.patch.object(deepseek, "_iter_page_images", return_value=["one", "two"]),
         mock.patch.object(deepseek, "_chat_completion", side_effect=["first", "second"]),
@@ -92,3 +94,15 @@ def test_lifecycle_does_not_start_lmstudio_when_server_is_down():
             assert "start its local server once" in str(exc)
         else:
             raise AssertionError("expected unavailable LM Studio API to fail closed")
+
+
+def test_ocr_paths_must_stay_within_workspace(tmp_path):
+    outside = tmp_path.parent / "outside.pdf"
+    with mock.patch.dict(os.environ, {"PATENT_WORKSPACE_ROOT": str(tmp_path)}):
+        assert paddle._workspace_path(str(tmp_path / "inside.pdf"), "input_data") == (tmp_path / "inside.pdf")
+        try:
+            deepseek._workspace_path(str(outside), "input_data")
+        except ValueError as exc:
+            assert "PATENT_WORKSPACE_ROOT" in str(exc)
+        else:
+            raise AssertionError("expected path outside workspace to fail")

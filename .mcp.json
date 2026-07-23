@@ -1,0 +1,59 @@
+{
+  "mcpServers": {
+    "epo": {
+      "command": "${CLAUDE_PROJECT_DIR:-.}/mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
+      "args": [],
+      "env": {
+        "EPO_CLIENT_KEY": "${EPO_CLIENT_KEY}",
+        "EPO_CLIENT_SECRET": "${EPO_CLIENT_SECRET}",
+        "PATENT_WORKSPACE_ROOT": "${CLAUDE_PROJECT_DIR:-.}/workspace"
+      }
+    },
+    "aminer_mcp": {
+      "command": "uv",
+      "args": ["run", "--directory", "${CLAUDE_PROJECT_DIR:-.}/mcp_servers_mac", "python", "aminer_mcp/main.py"],
+      "env": {
+        "AMINER_API_KEY": "${AMINER_API_KEY}",
+        "AMINER_TOKEN": "${AMINER_TOKEN}",
+        "UV_CACHE_DIR": "${CLAUDE_PROJECT_DIR:-.}/.tmp/uv-cache",
+        "UV_TOOL_DIR": "${CLAUDE_PROJECT_DIR:-.}/.tmp/uv-tools"
+      }
+    },
+    "annas": {
+      "command": "${CLAUDE_PROJECT_DIR:-.}/mcp_servers_mac/annas-mcp/annas-mcp",
+      "args": ["mcp"],
+      "env": {
+        "ANNAS_SECRET_KEY": "${ANNAS_SECRET_KEY}",
+        "ANNAS_DOWNLOAD_PATH": "${ANNAS_DOWNLOAD_PATH}",
+        "ANNAS_BASE_URL": "${ANNAS_BASE_URL}",
+        "PATENT_WORKSPACE_ROOT": "${CLAUDE_PROJECT_DIR:-.}/workspace"
+      }
+    },
+    "PaddleOCR-VL": {
+      "command": "uv",
+      "args": ["run", "--directory", "${CLAUDE_PROJECT_DIR:-.}/mcp_servers_mac/paddleocr_direct", "python", "main.py"],
+      "env": {
+        "PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN": "${PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN}",
+        "PADDLEOCR_MCP_AISTUDIO_REQUEST_TIMEOUT": "120",
+        "PADDLEOCR_MCP_AISTUDIO_POLL_TIMEOUT": "600",
+        "PATENT_WORKSPACE_ROOT": "${CLAUDE_PROJECT_DIR:-.}/workspace",
+        "UV_CACHE_DIR": "${CLAUDE_PROJECT_DIR:-.}/.tmp/uv-cache",
+        "UV_TOOL_DIR": "${CLAUDE_PROJECT_DIR:-.}/.tmp/uv-tools"
+      }
+    },
+    "DeepSeek-OCR-2": {
+      "command": "uv",
+      "args": ["run", "--directory", "${CLAUDE_PROJECT_DIR:-.}/mcp_servers_mac/deepseek_ocr_lmstudio", "python", "main.py"],
+      "env": {
+        "LMSTUDIO_OCR_BASE_URL": "http://127.0.0.1:1234/v1",
+        "LMSTUDIO_OCR_MODEL_KEY": "deepseek-ocr-2@8bit",
+        "LMSTUDIO_OCR_MODEL_IDENTIFIER": "deepseek-ocr-2@8bit",
+        "LMSTUDIO_OCR_MAX_TOKENS": "4096",
+        "LMSTUDIO_OCR_TIMEOUT": "600",
+        "PATENT_WORKSPACE_ROOT": "${CLAUDE_PROJECT_DIR:-.}/workspace",
+        "UV_CACHE_DIR": "${CLAUDE_PROJECT_DIR:-.}/.tmp/uv-cache",
+        "UV_TOOL_DIR": "${CLAUDE_PROJECT_DIR:-.}/.tmp/uv-tools"
+      }
+    }
+  }
+}

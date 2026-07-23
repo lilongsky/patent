@@ -74,7 +74,7 @@ model: opus
 ### 特征比对步骤
 
 #### 步骤一：明确本专利的必要技术特征
-从 `e_result.json` 中：
+从任务指定的 selected `feature_result_file` 中：
 1. 识别所有 `is_essential: true` 的必要特征
 2. 获取每个特征的中英文描述和同义词
 
@@ -116,11 +116,13 @@ model: opus
 ```json
 {
   "task_id": "xxx",
+  "task_key": "{task_key}",
+  "attempt_id": "{attempt_id}",
   "doc_id": "{doc_id}",
-  "a_result_file": "a_results/{doc_id}.json",
+  "a_result_file": "{output_file}",
   "source_round_id": "round_001",
   "search_goal": "novelty_search",
-  "d_result_file": "search_rounds/round_001/d_result.json",
+  "d_result_file": "{source_result_file}",
   "h_result_file": null,
   "doc_type": "patent",
   "external_doc_id": null,
@@ -185,8 +187,10 @@ model: opus
 ```json
 {
   "task_id": "xxx",
+  "task_key": "{task_key}",
+  "attempt_id": "{attempt_id}",
   "doc_id": "xxx",
-  "a_result_file": "a_results/xxx.json",
+  "a_result_file": "{output_file}",
   "feature_found": false,
   "confidence": 0.0,
   "quote_from_text": "",

@@ -4,13 +4,13 @@
 
 本项目是一个基于 **Claude Code** 的多 subagent 专利审查流水线，使用 EPO OPS 检索、Google Patents 优先的全文获取和 OCR/文本提取。v2 将原来的长 `CLAUDE.md` 合同拆成薄协调者合同和路径触发的 `.claude/rules/*.md` 规则文件，并把旧 `agent-a` 到 `agent-h` 改为语义化 subagent 名称。
 
-v2.1 在保持 v2 主流程的基础上，按职责分配模型层级，将协调合同与全文获取合同分别收敛到专用 Skill，并对 fetch 结果和工作区路径实施机器校验。
+v2.1 在保持 v2 主流程的基础上，按职责分配模型别名，将协调合同与全文获取合同分别收敛到专用 Skill，并对 fetch 结果和工作区路径实施机器校验。
 
 ## 核心能力
 
 - **语义化 subagent**：协调者调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`paper`、`pscreen`，不再以 `agent-a` 等文件名作为主入口。
-- **按职责分层模型**：协调、特征拆解和检索使用 `fable`，全文获取使用 `haiku`，初筛与论文检索使用 `sonnet`，全文比对和终审使用 `opus`。
-- **薄协调者合同**：`CLAUDE.md` 只保留调度、状态控制、硬边界和主流程；细规则按场景放入 `.claude/rules/`。
+- **按职责路由模型别名**：协调、特征拆解和检索使用 `fable`，全文获取使用 `haiku`，初筛与论文检索使用 `sonnet`，全文比对和终审使用 `opus`。当前 CC Switch 的 DeepSeek provider 映射为 `fable` / `sonnet` / `opus` → `deepseek-v4-pro`，`haiku` → `deepseek-v4-flash`；前者三者不是独立能力层。切换 provider 时只更新 CC Switch 映射，不改 agent 职责。
+- **可执行协调者配置**：主会话使用 `.claude/agents/coordinator.md`，以 `claude --agent coordinator` 启动；根 `CLAUDE.md` 只保留所有 agent 共享的不变量。
 - **专用 Skill 隔离**：协调者按阶段加载 `patent-workflow`；`fetch` 只加载单文献 `fetch-document`，不把协调器状态机注入普通 subagent 上下文。
 - **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
 - **明确初始化合同**：`fetch` 生成目标正文和著录结果，协调者据此创建含 claims、`YYYYMMDD` 日期边界和申请人类型的 `task_info.json`；cutoff 未确认时停止检索。
@@ -38,7 +38,8 @@ v2.1 在保持 v2 主流程的基础上，按职责分配模型层级，将协�
 
 | 文件 | 用途 |
 | --- | --- |
-| `CLAUDE.md` | 协调者入口、硬边界、主流程、B 前 barrier |
+| `CLAUDE.md` | 所有 agent 共享的 workspace、attempt 与 selected-pointer 不变量 |
+| `.claude/agents/coordinator.md` | 主协调者的模型、工具、Skill 与调度/等待合同 |
 | `.claude/skills/patent-workflow/` | 协调者按需加载的 state、attempt、专利轮次和论文分支合同；普通 subagent 不继承 |
 | `.claude/skills/fetch-document/` | `fetch` 按文献类型加载的单文献获取合同、结果模板和校验器 |
 | `.claude/rules/external-prior-art.md` | 外部 `prior_art_literature.json` 接入和过期处理 |
@@ -74,7 +75,7 @@ workspace/{publication_number}/
 | AMiner MCP | 论文标题检索、DOI/摘要补齐 | Python 服务在 `mcp_servers_mac/aminer_mcp/`，论文分支条件触发 | `AMINER_API_KEY` 或 `AMINER_TOKEN` |
 | Anna's Archive MCP | 按 DOI 下载 `pscreen` 放行论文全文 | 本仓库不提交平台二进制；从上游 releases 下载或自行构建到 settings 指定路径 | `ANNAS_SECRET_KEY`, `ANNAS_DOWNLOAD_PATH`, `ANNAS_BASE_URL` |
 
-本地二进制和私密 settings 均被 `.gitignore` 忽略。公开示例请使用 `{publication_number}`、`{doc_id}` 等语义占位符。
+仓库根的 `.mcp.json` 是可提交的项目 MCP 配置，只引用环境变量，绝不放入密钥。本地二进制和私密 settings 仍被 `.gitignore` 忽略。公开示例请使用 `{publication_number}`、`{doc_id}` 等语义占位符。
 
 ## 安装
 
@@ -90,10 +91,11 @@ workspace/{publication_number}/
 ```bash
 git clone https://github.com/lilongsky/patent.git
 cd patent
-cp .claude/settings.example.json .claude/settings.local.json
 ```
 
-编辑 `.claude/settings.local.json`，填入所需密钥并按本机路径调整 `mcpServers.*.command`。
+在 shell、钥匙串或你的秘密管理工具中提供所需环境变量：`EPO_CLIENT_KEY`、`EPO_CLIENT_SECRET`、`AMINER_API_KEY`（或 `AMINER_TOKEN`）、`PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN`，以及 Anna 所需变量。`.mcp.json` 会把 `uv` 缓存定向到仓库的 `.tmp/`，并把 EPO/OCR 可访问路径限制在 `workspace/`。
+
+首次使用时运行 `claude mcp list`，再以交互方式启动一次 Claude Code 以审批项目 MCP。CC Switch 管理的是用户级 MCP；`DeepSeek-OCR-2` 带有本仓库的 `PATENT_WORKSPACE_ROOT`，必须只从项目 `.mcp.json` 启用，不能在 CC Switch 的 Claude 配置中启用。若此前在 `~/.claude.json` 注册过同名 MCP，先把密钥迁移到环境变量，再移除或更新旧注册，避免继续使用旧命令或旧服务器名。
 
 DeepSeek-OCR-2 MCP 与 PaddleOCR-VL 暴露相同的 `paddleocr_vl` 工具输入和输出契约。其输出优先保留 LaTeX 公式和 HTML 表格，不保障普通图片解析。LM Studio 本地 API 服务只需启动一次；备用 MCP 不调用可能唤醒 GUI 的 `lms` daemon，只通过本地 REST 接口按需加载固定的 8bit 模型。MCP 不在每次 OCR 后停止服务或卸载模型；空闲模型回收由 LM Studio 的 Auto Unload 设置管理，以免连续页面反复加载或中断其他会话。
 
@@ -108,16 +110,16 @@ go build -o epo-ops-mcp .
 
 ## 使用
 
-在仓库根目录启动 Claude Code：
+在仓库根目录以 coordinator 启动 Claude Code：
 
 ```bash
-claude
+claude --agent coordinator
 ```
 
 示例指令：
 
 ```text
-启动专利分析流程，目标专利号为 {publication_number}，请严格按照 CLAUDE.md 中定义的标准流程执行。
+启动专利分析流程，目标专利号为 {publication_number}，请严格按照 coordinator 工作流执行。
 ```
 
 恢复中断任务：

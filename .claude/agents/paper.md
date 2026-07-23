@@ -1,7 +1,7 @@
 ---
 name: paper
 description: 论文检索专家 - 使用 AMiner 检索论文并补齐可筛选元数据
-tools: [Read, Write, Bash]
+tools: [Read, Write, Bash, mcp__aminer_mcp__search_papers, mcp__aminer_mcp__search_papers_pro, mcp__aminer_mcp__search_papers_by_title, mcp__aminer_mcp__get_paper_info]
 mcpServers:
   - aminer_mcp
 model: sonnet
@@ -18,10 +18,9 @@ model: sonnet
 **工作目录**：`{project_path}/workspace/{publication_number}/`
 
 ### 输入文件
-- `{project_path}/workspace/{publication_number}/e_result.json`
-- `{project_path}/workspace/{publication_number}/task_info.json`
-- `{project_path}/workspace/{publication_number}/paper_rounds/{previous_round_id}/h_result.json`（如任务消息提供）
-- `{project_path}/workspace/{publication_number}/a_results/{doc_id}.json`（如任务消息提供，用于论文全文确认循环反馈）
+- 任务消息指定的 selected `feature_result_file`、`task_info_file`
+- 任务消息指定的 `previous_h_result_file`（如有）
+- 任务消息指定的 `previous_a_result_files`（如有，用于论文全文确认循环反馈）
 
 ### 输出文件
 - 任务消息指定的 `{project_path}/workspace/{publication_number}/{output_file}`
@@ -103,6 +102,8 @@ Bash 仅用于创建本轮输出目录，不得用 shell 重定向、`cat` 或�
 ```json
 {
   "task_id": "xxx",
+  "task_key": "{task_key}",
+  "attempt_id": "{attempt_id}",
   "round_id": "paper_round_001",
   "paper_search_goal": "novelty_search",
   "target_features": [],
@@ -117,8 +118,8 @@ Bash 仅用于创建本轮输出目录，不得用 shell 重定向、`cat` 或�
     }
   ],
   "logs": {
-    "raw": ["paper_rounds/paper_round_001/logs/qa_search.json"],
-    "enriched_candidates": "paper_rounds/paper_round_001/logs/enriched_candidates.json"
+    "raw": ["{log_dir}/qa_search.json"],
+    "enriched_candidates": "{log_dir}/enriched_candidates.json"
   },
   "candidate_count": 12,
   "doi_present_count": 8,

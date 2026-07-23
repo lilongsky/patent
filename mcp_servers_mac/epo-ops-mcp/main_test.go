@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -61,5 +63,47 @@ func TestValidateCQLRejectsMalformedProximityQualifier(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "prox 限定无效") {
 		t.Fatalf("expected qualifier message, got: %v", err)
+	}
+}
+
+func TestPublicationQueryUsesStrictlyEarlierCutoff(t *testing.T) {
+	query, err := publicationQuery("ta=battery", "20240115")
+	if err != nil {
+		t.Fatalf("publicationQuery returned unexpected error: %v", err)
+	}
+	if !strings.Contains(query, `pd within "19000101 20240114"`) {
+		t.Fatalf("query does not exclude the cutoff date: %s", query)
+	}
+	if _, err := publicationQuery("ta=battery", "20240230"); err == nil {
+		t.Fatal("expected invalid calendar date to fail")
+	}
+}
+
+func TestWorkspaceOutputPathRequiresConfiguredWorkspaceContainment(t *testing.T) {
+	workspace := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
+	output := filepath.Join(workspace, "CN1", "attempts", "search.json")
+	if err := os.MkdirAll(filepath.Dir(output), 0755); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := workspaceOutputPath(output)
+	expectedDir, err := filepath.EvalSymlinks(filepath.Dir(output))
+	expected := filepath.Join(expectedDir, filepath.Base(output))
+	if err != nil || resolved != expected {
+		t.Fatalf("expected contained output path, got %q, %v", resolved, err)
+	}
+	if _, err := workspaceOutputPath(filepath.Join(filepath.Dir(workspace), "outside.json")); err == nil {
+		t.Fatal("expected path outside workspace to fail")
+	}
+	if _, err := workspaceOutputPath("relative.json"); err == nil {
+		t.Fatal("expected relative path to fail")
+	}
+	outside := t.TempDir()
+	link := filepath.Join(workspace, "escape")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workspaceOutputPath(filepath.Join(link, "outside.json")); err == nil {
+		t.Fatal("expected symlinked path outside workspace to fail")
 	}
 }

@@ -40,6 +40,23 @@ USE_LEGACY_LAYOUT_PARSING = os.environ.get(
 class SDKUnavailableError(RuntimeError):
     """Raised when the PaddleOCR async API SDK is not installed."""
 
+
+def _workspace_path(value: str, parameter: str) -> pathlib.Path:
+    root_value = os.environ.get("PATENT_WORKSPACE_ROOT")
+    if not root_value:
+        raise RuntimeError("PATENT_WORKSPACE_ROOT must be set for OCR file access")
+    path = pathlib.Path(value)
+    if not path.is_absolute():
+        raise ValueError(f"{parameter} must be an absolute path under PATENT_WORKSPACE_ROOT")
+    root = pathlib.Path(root_value).resolve()
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"{parameter} must stay under PATENT_WORKSPACE_ROOT") from exc
+    return resolved
+
+
 # ---------------------------------------------------------------------------
 # Core API call
 # ---------------------------------------------------------------------------
@@ -164,14 +181,15 @@ async def _paddleocr_vl(
     """
     Extract markdown from a PDF/image via AIStudio API.
 
-    - input_data: absolute local file path
+    - input_data: absolute local file path under PATENT_WORKSPACE_ROOT
     - output_file: if given, write text there and return JSON summary only
     - file_type: "pdf" | "image" (auto-detected from extension when omitted)
     """
-    markdown = await _call_aistudio(input_data)
+    source = _workspace_path(input_data, "input_data")
+    markdown = await _call_aistudio(str(source))
 
     if output_file:
-        out = pathlib.Path(output_file)
+        out = _workspace_path(output_file, "output_file")
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(markdown, encoding="utf-8")
         return json.dumps(
@@ -206,12 +224,12 @@ TOOLS = [
             "properties": {
                 "input_data": {
                     "type": "string",
-                    "description": "Absolute path to a local PDF or image file.",
+                    "description": "Absolute path to a local PDF or image under PATENT_WORKSPACE_ROOT.",
                 },
                 "output_file": {
                     "type": "string",
                     "description": (
-                        "Absolute path where extracted markdown should be written. "
+                        "Absolute path under PATENT_WORKSPACE_ROOT where extracted markdown should be written. "
                         "When provided, returns {status, output_file, char_count} instead of full text. "
                         "Recommended for all patent full-text extraction to avoid context overflow."
                     ),

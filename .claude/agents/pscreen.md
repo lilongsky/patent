@@ -71,6 +71,8 @@ model: sonnet
 ```json
 {
   "task_id": "xxx",
+  "task_key": "{task_key}",
+  "attempt_id": "{attempt_id}",
   "round_id": "paper_round_001",
   "paper_search_goal": "novelty_search",
   "is_valid_round": true,

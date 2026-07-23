@@ -35,7 +35,7 @@ def template_for_mode(mode: str, contract: dict) -> dict:
 
 def validate_result(
     result: dict, mode: str, task_key: str, attempt_id: str,
-    fulltext_output_file: str, workspace_root: Path, result_file: Path | None = None,
+    fulltext_output_file: str | None, workspace_root: Path, result_file: Path | None = None,
 ) -> list[str]:
     errors: list[str] = []
     if not workspace_root.is_absolute():
@@ -47,17 +47,19 @@ def validate_result(
             result_file.resolve().relative_to(workspace_root)
         except ValueError:
             errors.append("result_file must be inside workspace_root")
-    fulltext_path = Path(fulltext_output_file)
-    if fulltext_path.is_absolute():
-        errors.append("fulltext_output_file must be task-relative")
-        artifact = None
-    else:
-        artifact = (workspace_root / fulltext_path).resolve()
-        try:
-            artifact.relative_to(workspace_root)
-        except ValueError:
-            errors.append("fulltext_output_file escapes workspace_root")
+    artifact = None
+    if fulltext_output_file is not None:
+        fulltext_path = Path(fulltext_output_file)
+        if fulltext_path.is_absolute():
+            errors.append("fulltext_output_file must be task-relative")
             artifact = None
+        else:
+            artifact = (workspace_root / fulltext_path).resolve()
+            try:
+                artifact.relative_to(workspace_root)
+            except ValueError:
+                errors.append("fulltext_output_file escapes workspace_root")
+                artifact = None
     contract = load_contract()
     mode_contract = contract["modes"].get(mode)
     if mode_contract is None:
@@ -92,6 +94,8 @@ def validate_result(
         errors.append(f"invalid method for {mode}: {method}")
 
     if result.get("status") == "success":
+        if fulltext_output_file is None:
+            errors.append("success requires task-relative fulltext_output_file")
         if result.get("file_path") != fulltext_output_file:
             errors.append("file_path must exactly equal fulltext_output_file")
         if artifact is None or not artifact.is_file():

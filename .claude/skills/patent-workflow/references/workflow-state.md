@@ -6,7 +6,7 @@
 
 ## 写入协议
 
-1. 启动 agent 前，协调者按 `attempt-recovery.md` 分配 `task_key` / `attempt_id` / `attempt_dir` / `output_file`，先登记任务并写为 `running`。
+1. 启动 agent 前，协调者按 `attempt-recovery.md` 分配 `task_key` / `attempt_id` / `attempt_dir` / `output_file`，先登记任务并写为 `running`。需要该结果才能推进时，等待完成或显式记录失败/中断，不能仅因后台任务已启动就结束当前流程。
 2. agent 结果文件和 artifact 生成且通过该 agent 的最小字段校验后，再写为 `completed` 并设置 `selected_attempt`。
 3. 结果缺失、JSON 无效或必填字段缺失时写为 `failed`，按重试上限重试或 `abandoned`。
 4. 每次更新递增 `revision`，先写临时文件再原子替换。

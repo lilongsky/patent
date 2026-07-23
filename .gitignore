@@ -40,6 +40,9 @@ logs/
 # Local scratch and generated review workspace
 bug/
 workspace/
+.tmp/
+attempts/
+outputs/
 
 # Local reference checkouts and vendored experiments
 reference/
@@ -48,4 +51,5 @@ output/
 
 # Build artifacts and local binaries
 mcp_servers_mac/annas-mcp/annas-mcp
+mcp_servers_mac/annas-mcp/annas-mcp.*.bak
 mcp_servers_mac/epo-ops-mcp/epo-ops-mcp

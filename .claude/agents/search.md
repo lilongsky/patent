@@ -1,7 +1,7 @@
 ---
 name: search
 description: 专利检索策略专家 - 设计检索式、执行检索、输出分轮检索结果
-tools: [Read, Write, Bash, WebFetch, WebSearch]
+tools: [Read, Write, Bash, WebFetch, WebSearch, mcp__epo__search_patents, mcp__epo__get_usage_stats]
 mcpServers:
   - epo
   # - aminer_mcp  # 论文检索由 `paper` / `pscreen` 负责；`search` 只执行专利检索
@@ -22,9 +22,9 @@ model: fable
 ### 输入文件
 - 任务消息指定的 `feature_result_file` - selected `feature` 结果
 - 任务消息指定的 `task_info_file` - 任务信息
-- `{project_path}/workspace/{publication_number}/search_rounds/{previous_round_id}/d_result.json` - 上一轮 `screen` 的筛选结果（如任务消息提供 `previous_d_result_file`，用于 re_search_suggestion）
-- `{project_path}/workspace/{publication_number}/a_results/{doc_id}.json` - 上一轮 `compare` 的全文确认结果（由 `previous_a_result_files` 精确指定）
-- `{project_path}/workspace/{publication_number}/b_result.json` - `judge` 的判定结果（如存在，用于读取 evidence_search_request）
+- 任务消息指定的 `previous_d_result_file`（如有）- 上一轮 selected `screen` 结果，用于 `re_search_suggestion`
+- 任务消息指定的 `previous_a_result_files`（如有）- 上一轮 selected `compare` 全文确认结果
+- 任务消息指定的 `judge_result_file`（仅 `common_knowledge_evidence` 时）- selected `judge` 的 `evidence_search_request`
 - 任务消息可包含 `search_goal`、`base_docs`、`target_features`、`technical_problem`、`search_focus`、`exclude_doc_ids`、`known_doc_ids`。其中 `search_goal` 可为 `novelty_search`、`gap_search` 或 `common_knowledge_evidence`。
 
 ### 输出文件
@@ -46,6 +46,7 @@ model: fable
 - `previous_d_result_file`（可选）：上一轮 `screen` 结果文件，用于读取 `re_search_suggestion`
 - `previous_a_result_files`（除首轮外必填，可为空数组）：上一轮实际完成的 `compare` 结果文件
 - `previous_a_confirmation`（除首轮外必填）：协调者根据上一轮 `compare` 结果形成的确认摘要
+- `judge_result_file`（仅 `common_knowledge_evidence` 时必填）：selected `judge` 结果文件
 
 你不得自行决定或覆盖 `round_id`。一次调用只执行一个 round 的一个 attempt；所有输出必须写入任务指定的 `attempt_dir` / `output_file` / `log_dir`，不得使用固定轮次路径兜底。
 写入前用 Bash 创建 `attempt_dir` 和 `log_dir`。若 `output_file` 已存在，合法且 attempt 身份匹配则复用，否则报告 `output_collision`，不得覆盖。
@@ -58,7 +59,7 @@ model: fable
 - `read(file_path="{project_path}/workspace/{publication_number}/{task_info_file}")`
 - 若任务消息包含 `previous_d_result_file`，读取该文件（这是 `screen` 提出的技术调参建议，你必须严格参考并采纳）
 - 读取 `previous_a_result_files` 指定的文件。不得将目录中其他历史 `compare` 结果误当成上一轮反馈
-- `read(file_path="{project_path}/workspace/{publication_number}/b_result.json")`（如存在且本轮为 `common_knowledge_evidence`，读取 evidence_search_request）
+- 若本轮为 `common_knowledge_evidence`，读取任务指定的 `judge_result_file` 中的 `evidence_search_request`
 
 反馈优先级：
 1. `compare` 的全文确认结果与 `previous_a_confirmation`
@@ -89,11 +90,11 @@ model: fable
 - 在输出中写入 `non_patent_search: {"status": "disabled"}`。
 
 ### 步骤 3：执行检索并旁路保存
-使用 `epo.search_patents` MCP 工具执行检索。**必须传入 `output_file` 参数**以规避大模型输出截断。
+使用 `mcp__epo__search_patents` MCP 工具执行检索。**必须传入 `output_file` 参数**以规避大模型输出截断。
 
 **工具调用示例**：
 ```
-epo.search_patents({
+mcp__epo__search_patents({
   keywords: "(ta=sentence prox/distance<=3 ta=segment*) AND (ta=word prox/distance<=3 ta=embed*)",
   max_results: 80,
   pub_date_before: "{prior_art_cutoff_date}",
@@ -106,7 +107,7 @@ epo.search_patents({
 - **强制要求**：如果 `total_results > 80`，在本轮内调整检索式并重新执行。本轮 EPO 调用总数最多 6 次；达到上限仍无法得到 1-80 篇的有效结果时，写入 `status: "partial"` 或 `"failed"` 并结束，禁止无限试探。
 
 **强制执行规则**：
-- **必须调用** `epo.search_patents` MCP 工具，不允许跳过或生成模拟数据
+- **必须调用** `mcp__epo__search_patents` MCP 工具，不允许跳过或生成模拟数据
 - **keywords 必须是完整 CQL**，包含字段前缀（`ti=`、`ab=`、`ta=` 等），不允许传裸关键词——MCP 会校验并报错
 - **必须记录** `api_calls.epo_search` 调用次数
 - **必须使用**任务消息中的 `prior_art_cutoff_date` 作为 `pub_date_before`
@@ -134,6 +135,8 @@ epo.search_patents({
 {
   "retrieval_contract_version": 2,
   "task_id": "xxx",
+  "task_key": "{task_key}",
+  "attempt_id": "{attempt_id}",
   "round_id": "round_001",
   "status": "completed",
   "search_goal": "novelty_search",
@@ -284,7 +287,7 @@ keywords="ta=机器学习 AND ta=分类"
 ### `compare` 后缺口补充检索策略
 
 当 `search_goal = "gap_search"` 时：
-- 先从 `a_results/*.json` 中按 `confidence`、`d1_candidate_strength`、`technical_problem_match` 选取最高相似度 2-3 篇文献作为 `base_docs`。
+- 只从任务消息指定的 `previous_a_result_files` 中按 `confidence`、`d1_candidate_strength`、`technical_problem_match` 选取最高相似度 2-3 篇文献作为 `base_docs`；不得扫描目录。
 - 汇总这些文献的 `unmatched_features`、`partially_matched_features`，以及 `feature_matrix` 中 `match_status = "missing"` 或 `"partial"` 的特征作为 `target_features`。
 - 查询核心是 `target_features`，不是 base_docs 已经公开的大量通用特征。
 - CQL 应包含目标缺失特征的 prox 表达，并结合 `feature` 技术问题与 `compare` 技术问题判断；不要强行 AND base_doc 的全部已公开特征。

@@ -187,6 +187,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
                         "attempt_id": "attempt_001",
                         "attempt_dir": str(attempt_dir.relative_to(root)),
                         "output_file": str(output.relative_to(root)),
+                        "artifact_files": [str(artifact.relative_to(root))],
                         "status": attempt_status,
                     }],
                 }
@@ -212,6 +213,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
                 "attempt_id": "attempt_001",
                 "attempt_dir": "attempts/judge/attempt_001",
                 "output_file": "attempts/judge/attempt_001/result.json",
+                "artifact_files": [],
                 "status": "completed",
             }],
         }
@@ -233,6 +235,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
                 "attempt_id": attempt_id,
                 "attempt_dir": str(output.parent.relative_to(root)),
                 "output_file": str(output.relative_to(root)),
+                "artifact_files": [],
                 "status": "completed",
             }],
         }
@@ -365,6 +368,26 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         root = self.make_task()
         self.add_retrieval_task(root, attempt_id="attempt_legacy_001")
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_attempt_output_cannot_escape_workspace(self):
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"]["fetch:paper_001"]["attempts"][0]["output_file"] = "../outside.json"
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("path escapes workspace" in error for error in errors))
+
+    def test_fetch_success_artifact_must_stay_in_attempt_dir(self):
+        root = self.make_task()
+        outside = root / "outside.md"
+        outside.write_text("verified paper text", encoding="utf-8")
+        result_path = root / "attempts" / "fetch_paper_001" / "attempt_001" / "result.json"
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result["file_path"] = "outside.md"
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("success artifact must stay inside attempt_dir" in error for error in errors))
 
 
 if __name__ == "__main__":
