@@ -19,11 +19,30 @@ description: 最终 report.json 和 report.md 的输出契约
 - 创造性依据《专利法》第二十二条第三款。
 - 创造性分析采用审查指南三步法。
 - 涉及公知常识时必须说明证据来源，不得仅写“属于公知常识”。
+- 逐篇列出最终仍为 `failed` / `partial` / `abandoned` 的论文全文获取任务，不得只写失败数量或笼统写“部分全文未取得”。
+
+## 获取失败论文清单
+
+`report.json` 必须包含顶层数组 `failed_paper_fulltexts`；无失败项时也必须写 `[]`。协调者从 `workflow_state.json` 登记的论文 fetch task、document 状态和 selected pointers 读取，不得扫描目录或按 mtime 猜测。纳入范围为：
+
+- 论文 document 的 selected F attempt result 为 `mode: "paper_doi"`，且 `status` 为 `failed` / `partial`；
+- 或该论文 document 的 `f_status` 已记为 `abandoned`。
+
+每项至少包含：`external_doc_id`、`doc_id`、`title`、`doi`、`source_round_id`、`status`、`error_code`、`failure_reason`、`identity_check_status`、`affected_feature_ids`、`manual_fulltext_status`、`h_result_file` 和 `f_result_file`。其中：
+
+- `status` 取最终状态 `failed` / `partial` / `abandoned`；
+- `failure_reason` 优先使用 F result 的 `error`，并保留 `error_code`；
+- `identity_check_status` 来自 F result 的 `identity_check.status`；没有 F result 时写 `null`；
+- `affected_feature_ids` 从 selected H result 中同一 `external_doc_id` 的 `matched_features` 取得，只保留最终仍未覆盖或仅部分确认的特征；
+- `manual_fulltext_status` 根据 manual-fulltext barrier、document 的 abandonment reason 和 manual F attempt 如实写 `not_required` / `requested` / `user_declined` / `manual_failed`；
+- `h_result_file` / `f_result_file` 必须写 selected 或最终失败 attempt 的相对结果指针；没有对应结果时写 `null`。
+
+`report.md` 在“检索和筛选过程”中以表格展示该清单，至少显示标题、DOI、最终状态、失败原因、身份校验状态、相关缺口特征和人工全文处理状态。
 
 ## 组织顺序
 
 1. 结论速览：是否建议授权、驳回类型、新颖性、创造性、最接近现有技术、主要区别特征。
-2. 权利要求基础、检索过程、最接近现有技术。
+2. 权利要求基础、检索过程、获取失败论文清单、最接近现有技术。
 3. 逐项新颖性分析。
 4. 创造性三步法分析。
 5. 公知常识/技术启示分析。

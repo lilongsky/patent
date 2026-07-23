@@ -73,6 +73,14 @@
 **筛选小结：**  
 {说明检索是否覆盖了核心特征、同义词、IPC、英文表达和必要的论文/非专利文献。}
 
+### 4.3 论文全文获取失败清单
+
+{数据来自 report.json.failed_paper_fulltexts；无失败项时写“无”，不得省略该字段。}
+
+| 论文标题 | DOI | 最终状态 | 失败原因 | 身份校验 | 相关缺口特征 | 人工全文处理 |
+| --- | --- | --- | --- | --- | --- | --- |
+| {title} | {doi} | {status} | {error_code}: {failure_reason} | {identity_check_status} | {affected_feature_ids} | {manual_fulltext_status} |
+
 ## 五、主要对比文件
 
 | 文献 | 角色 | 匹配率/置信度 | 可引用性 | 关键结论 |

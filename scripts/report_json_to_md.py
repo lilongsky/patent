@@ -45,6 +45,7 @@ TITLE_MAP = {
     "examination_conclusion": "审查结论",
     "examination_date": "审查日期",
     "f_group_summary": "F组摘要",
+    "failed_paper_fulltexts": "论文全文获取失败清单",
     "filing_date": "申请日",
     "final_conclusion": "最终结论",
     "final_recommendation": "最终建议",
@@ -294,6 +295,38 @@ def compact_summary(data: dict[str, Any]) -> list[str]:
     return lines
 
 
+def render_failed_paper_fulltexts(data: dict[str, Any]) -> list[str]:
+    lines = ["### 4.3 论文全文获取失败清单", ""]
+    papers = data.get("failed_paper_fulltexts")
+    if papers is None:
+        return [*lines, "当前 `report.json` 未提供该清单。", ""]
+    if not isinstance(papers, list):
+        return [*lines, "`failed_paper_fulltexts` 格式无效。", ""]
+    if not papers:
+        return [*lines, "无。", ""]
+
+    rows = []
+    for paper in papers:
+        if not isinstance(paper, dict):
+            continue
+        reason = paper.get("failure_reason") or paper.get("error") or "未说明"
+        error_code = paper.get("error_code")
+        if error_code:
+            reason = f"{error_code}: {reason}"
+        rows.append(
+            {
+                "论文标题": paper.get("title") or paper.get("external_doc_id") or "未知",
+                "DOI": paper.get("doi") or "未提供",
+                "最终状态": paper.get("status") or "未知",
+                "失败原因": reason,
+                "身份校验": paper.get("identity_check_status") or "未记录",
+                "相关缺口特征": paper.get("affected_feature_ids") or [],
+                "人工全文处理": paper.get("manual_fulltext_status") or "未记录",
+            }
+        )
+    return [*lines, *(render_table(rows) if rows else ["无有效记录。"]), ""]
+
+
 def render_law_report(data: dict[str, Any]) -> list[str]:
     final = data.get("final_conclusion") if isinstance(data.get("final_conclusion"), dict) else {}
     exam = data.get("examination_conclusion") if isinstance(data.get("examination_conclusion"), dict) else {}
@@ -433,6 +466,8 @@ def render_law_report(data: dict[str, Any]) -> list[str]:
             if key in d_summary:
                 lines.append(f"- **{display_key(key)}**：{scalar_to_text(d_summary[key])}")
         lines.append("")
+
+    lines.extend(render_failed_paper_fulltexts(data))
 
     lines.extend(["## 五、主要对比文件", ""])
     top_matches = nested_first(data, [("a_comparison_summary", "top_matches")])
