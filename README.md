@@ -69,13 +69,13 @@ workspace/{publication_number}/
 
 | MCP | 用途 | 来源/运行方式 | 环境变量 |
 | --- | --- | --- | --- |
-| EPO OPS MCP | EPO OPS 检索、摘要、权利要求和配额查询 | Go 源码在 `mcp_servers_mac/epo-ops-mcp/`，执行 `go build -o epo-ops-mcp .` 后由 Claude settings 指向本地二进制 | `EPO_CLIENT_KEY`, `EPO_CLIENT_SECRET` |
-| PaddleOCR-VL | PDF/扫描件 OCR 和布局提取 | Python 服务在 `mcp_servers_mac/paddleocr_direct/`，通过 `uv run` 启动 | `PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN` |
+| EPO OPS MCP | EPO OPS 检索、摘要、权利要求和配额查询 | Go 源码在 `mcp_servers_mac/epo-ops-mcp/`，执行 `go build -o epo-ops-mcp .` 后由 Claude settings 指向本地二进制 | `EPO_CLIENT_KEY`, `EPO_CLIENT_SECRET`, `PATENT_WORKSPACE_ROOT` |
+| PaddleOCR-VL | PDF/扫描件 OCR 和布局提取 | Python 服务在 `mcp_servers_mac/paddleocr_direct/`，通过 `uv run` 启动 | `PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN`，或 `PADDLEOCR_SERVER_URL` + `PADDLEOCR_ACCESS_TOKEN`；另需 `PATENT_WORKSPACE_ROOT` |
 | DeepSeek-OCR-2 | PaddleOCR-VL 不可用时的本地 OCR | Python 服务在 `mcp_servers_mac/deepseek_ocr_lmstudio/`，调用 LM Studio 的 OpenAI 兼容接口 | `LMSTUDIO_OCR_BASE_URL`, `LMSTUDIO_OCR_MODEL_KEY` |
 | AMiner MCP | 论文标题检索、DOI/摘要补齐 | Python 服务在 `mcp_servers_mac/aminer_mcp/`，论文分支条件触发 | `AMINER_API_KEY` 或 `AMINER_TOKEN` |
 | Anna's Archive MCP | 按 DOI 下载 `pscreen` 放行论文全文 | 本仓库不提交平台二进制；从上游 releases 下载或自行构建到 settings 指定路径 | `ANNAS_SECRET_KEY`, `ANNAS_DOWNLOAD_PATH`, `ANNAS_BASE_URL` |
 
-仓库根的 `.mcp.json` 是可提交的项目 MCP 配置，只引用环境变量，绝不放入密钥。本地二进制和私密 settings 仍被 `.gitignore` 忽略。公开示例请使用 `{publication_number}`、`{doc_id}` 等语义占位符。
+本机 MCP 由 CC Switch 统一管理并同步到用户级 `~/.claude.json`。仓库不得提交 `.mcp.json`：同名的项目级 MCP 会覆盖 CC Switch 配置，并可能把未展开的凭据占位符传给服务。本地二进制和私密 settings 仍被 `.gitignore` 忽略。公开示例请使用 `{publication_number}`、`{doc_id}` 等语义占位符。
 
 ## 安装
 
@@ -93,9 +93,9 @@ git clone https://github.com/lilongsky/patent.git
 cd patent
 ```
 
-在 shell、钥匙串或你的秘密管理工具中提供所需环境变量：`EPO_CLIENT_KEY`、`EPO_CLIENT_SECRET`、`AMINER_API_KEY`（或 `AMINER_TOKEN`）、`PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN`，以及 Anna 所需变量。`.mcp.json` 会把 `uv` 缓存定向到仓库的 `.tmp/`，并把 EPO/OCR 可访问路径限制在 `workspace/`。
+在 CC Switch 的 MCP 管理中配置并启用 EPO、AMiner、Anna、PaddleOCR-VL 和 DeepSeek-OCR-2。EPO、PaddleOCR-VL、DeepSeek-OCR-2 的 `PATENT_WORKSPACE_ROOT` 必须是本仓库 `workspace/` 的绝对路径；使用 `uv` 的服务应把 `UV_CACHE_DIR` 和 `UV_TOOL_DIR` 指向本仓库 `.tmp/`。凭据只保存在 CC Switch 管理的用户级配置中。
 
-首次使用时运行 `claude mcp list`，再以交互方式启动一次 Claude Code 以审批项目 MCP。CC Switch 管理的是用户级 MCP；`DeepSeek-OCR-2` 带有本仓库的 `PATENT_WORKSPACE_ROOT`，必须只从项目 `.mcp.json` 启用，不能在 CC Switch 的 Claude 配置中启用。若此前在 `~/.claude.json` 注册过同名 MCP，先把密钥迁移到环境变量，再移除或更新旧注册，避免继续使用旧命令或旧服务器名。
+首次使用或切换配置后运行 `claude mcp list`。诊断结果不得出现 `Missing environment variables` 或 `Conflicting scopes`；不得再以 project/local 作用域注册同名 MCP。
 
 DeepSeek-OCR-2 MCP 与 PaddleOCR-VL 暴露相同的 `paddleocr_vl` 工具输入和输出契约。其输出优先保留 LaTeX 公式和 HTML 表格，不保障普通图片解析。LM Studio 本地 API 服务只需启动一次；备用 MCP 不调用可能唤醒 GUI 的 `lms` daemon，只通过本地 REST 接口按需加载固定的 8bit 模型。MCP 不在每次 OCR 后停止服务或卸载模型；空闲模型回收由 LM Studio 的 Auto Unload 设置管理，以免连续页面反复加载或中断其他会话。
 

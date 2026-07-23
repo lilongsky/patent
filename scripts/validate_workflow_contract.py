@@ -51,7 +51,6 @@ REQUIRED_MCP_TOOLS = {
     },
 }
 OUTPUT_IDENTITY_AGENTS = {"feature", "search", "screen", "compare", "judge", "paper", "pscreen"}
-MCP_SERVERS = {"epo", "aminer_mcp", "annas", "PaddleOCR-VL", "DeepSeek-OCR-2"}
 LEGACY_INPUT_MARKERS = {
     "search": ("a_results/*.json", "/b_result.json"),
     "screen": ("a_results/*.json",),
@@ -212,28 +211,11 @@ def validate_contract() -> list[str]:
                 errors,
             )
 
-    try:
-        mcp_config = json.loads(read(".mcp.json"))
-    except (OSError, json.JSONDecodeError) as exc:
-        errors.append(f".mcp.json: unreadable MCP configuration: {exc}")
-    else:
-        servers = mcp_config.get("mcpServers")
-        require(isinstance(servers, dict), ".mcp.json: mcpServers must be an object", errors)
-        if isinstance(servers, dict):
-            require(set(servers) == MCP_SERVERS, f".mcp.json: servers must be {sorted(MCP_SERVERS)}", errors)
-            for name in {"epo", "PaddleOCR-VL", "DeepSeek-OCR-2"}:
-                env = servers.get(name, {}).get("env") if isinstance(servers.get(name), dict) else None
-                require(
-                    isinstance(env, dict) and env.get("PATENT_WORKSPACE_ROOT") == "${CLAUDE_PROJECT_DIR:-.}/workspace",
-                    f".mcp.json: {name} must constrain PATENT_WORKSPACE_ROOT",
-                    errors,
-                )
-            aminer_env = servers.get("aminer_mcp", {}).get("env") if isinstance(servers.get("aminer_mcp"), dict) else None
-            require(
-                isinstance(aminer_env, dict) and aminer_env.get("UV_CACHE_DIR") == "${CLAUDE_PROJECT_DIR:-.}/.tmp/uv-cache",
-                ".mcp.json: aminer_mcp must use a project-local UV cache",
-                errors,
-            )
+    require(
+        not (ROOT / ".mcp.json").exists(),
+        ".mcp.json must remain absent; project-scoped MCPs override the user-managed configuration",
+        errors,
+    )
     require(not (ROOT / ".claude/settings.example.json").exists(), "remove stale .claude/settings.example.json MCP template", errors)
     require("claude --agent coordinator" in read("README.md"), "README.md: must document coordinator startup", errors)
     return errors
