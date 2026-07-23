@@ -1,17 +1,21 @@
 # Autonomous Patent Review System (基于 Claude Code 的自动化专利审查系统)
 
-当前版本：v2.0.1（2026-07-13）
+当前版本：v2.1.0（2026-07-22）
 
 本项目是一个基于 **Claude Code** 的多 subagent 专利审查流水线，使用 EPO OPS 检索、Google Patents 优先的全文获取和 OCR/文本提取。v2 将原来的长 `CLAUDE.md` 合同拆成薄协调者合同和路径触发的 `.claude/rules/*.md` 规则文件，并把旧 `agent-a` 到 `agent-h` 改为语义化 subagent 名称。
+
+v2.1 在保持 v2 主流程的基础上，按职责分配模型层级，将协调合同与全文获取合同分别收敛到专用 Skill，并对 fetch 结果和工作区路径实施机器校验。
 
 ## 核心能力
 
 - **语义化 subagent**：协调者调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`paper`、`pscreen`，不再以 `agent-a` 等文件名作为主入口。
+- **按职责分层模型**：协调、特征拆解和检索使用 `fable`，全文获取使用 `haiku`，初筛与论文检索使用 `sonnet`，全文比对和终审使用 `opus`。
 - **薄协调者合同**：`CLAUDE.md` 只保留调度、状态控制、硬边界和主流程；细规则按场景放入 `.claude/rules/`。
+- **专用 Skill 隔离**：协调者按阶段加载 `patent-workflow`；`fetch` 只加载单文献 `fetch-document`，不把协调器状态机注入普通 subagent 上下文。
 - **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
 - **明确初始化合同**：`fetch` 生成目标正文和著录结果，协调者据此创建含 claims、`YYYYMMDD` 日期边界和申请人类型的 `task_info.json`；cutoff 未确认时停止检索。
 - **严格 CDFA 轮次**：专利检索按 `search -> screen -> fetch -> compare` 完成，每轮先汇合全文和特征比对，再决定是否补检。
-- **分层全文获取与并发**：`fetch` 优先使用 Google Patents 页面/PDF，再尝试其他公开来源和 EPO 结构化全文；同轮多篇文献可由独立 `fetch` 并发处理。
+- **受约束的全文获取**：`fetch` 每个 attempt 只处理一篇文献，按 Google Patents、其他公开来源、EPO 的顺序获取专利全文；结果由机器生成模板并在选中前校验，所有路径都必须定位于绝对 `workspace_root` 内。
 - **整体来源优先级**：Feature 建议论文优先或专利优先，该顺序同时适用于 novelty/gap search；优先来源仍有缺口时自动切换后备来源。
 - **论文证据命名空间**：论文逻辑 ID 使用 `NPL:{external_doc_id}`，文件名使用 `NPL_{external_doc_id}`，避免与专利文献冲突。
 - **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
@@ -19,16 +23,16 @@
 
 ## Subagent 分工
 
-| 当前名称 | 旧代号 | 职责 |
-| --- | --- | --- |
-| `feature` | Agent E | 拆解权利要求、必要技术特征、英文检索素材和技术问题 |
-| `search` | Agent C | 设计并执行 EPO CQL，输出检索结果 |
-| `screen` | Agent D | 摘要初筛，判断 `need_fulltext` / `optional_fulltext` / `not_relevant` |
-| `fetch` | Agent F | 获取目标专利、候选专利、论文 DOI 或外部文献全文 |
-| `compare` | Agent A | 基于全文做逐特征比对和 A 确认 |
-| `judge` | Agent B | 终审新颖性/创造性，必要时请求公知常识证据 |
-| `paper` | Agent G | AMiner 论文检索并补 DOI / `abstract_slice` |
-| `pscreen` | Agent H | 只读论文 enriched log 做摘要初筛 |
+| 当前名称 | 旧代号 | 模型 | 职责 |
+| --- | --- | --- | --- |
+| `feature` | Agent E | `fable` | 拆解权利要求、必要技术特征、英文检索素材和技术问题 |
+| `search` | Agent C | `fable` | 设计并执行 EPO CQL，输出检索结果 |
+| `screen` | Agent D | `sonnet` | 摘要初筛，判断 `need_fulltext` / `optional_fulltext` / `not_relevant` |
+| `fetch` | Agent F | `haiku` | 获取目标专利、候选专利、论文 DOI 或外部文献全文 |
+| `compare` | Agent A | `opus` | 基于全文做逐特征比对和 A 确认 |
+| `judge` | Agent B | `opus` | 终审新颖性/创造性，必要时请求公知常识证据 |
+| `paper` | Agent G | `sonnet` | AMiner 论文检索并补 DOI / `abstract_slice` |
+| `pscreen` | Agent H | `sonnet` | 只读论文 enriched log 做摘要初筛 |
 
 ## 规则文件
 
@@ -36,6 +40,7 @@
 | --- | --- |
 | `CLAUDE.md` | 协调者入口、硬边界、主流程、B 前 barrier |
 | `.claude/skills/patent-workflow/` | 协调者按需加载的 state、attempt、专利轮次和论文分支合同；普通 subagent 不继承 |
+| `.claude/skills/fetch-document/` | `fetch` 按文献类型加载的单文献获取合同、结果模板和校验器 |
 | `.claude/rules/external-prior-art.md` | 外部 `prior_art_literature.json` 接入和过期处理 |
 | `.claude/rules/common-knowledge.md` | 公知常识证据补强循环 |
 | `.claude/rules/report-output.md` | `report.json`、`report.md` 和报告模板要求 |
