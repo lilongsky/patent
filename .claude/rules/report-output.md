@@ -11,10 +11,13 @@ description: 最终 report.json 和 report.md 的输出契约
 最终必须同时生成：
 
 - `report.json`：机器可读结构化结果，保留各结果文件关键字段、检索循环、证据链和最终判定。
-- `report.md`：人工可读中国大陆专利审查报告。不是 JSON 展开，必须基于流水线结果归纳成可复核 Markdown。
+- `report.md`：由 `report` agent 基于 coordinator 明确传入的 selected 指针直接成文，coordinator 将返回的完整 Markdown 原样写入。它不是 JSON 展开，也不得从 `report.json` 机械转换。
 
 ## report.md 必须体现
 
+- 按权利要求类别和 F 展示本申请特征、对比文件、证据文本、位置、compare 对应解释和完全/部分/未公开结论。
+- 只有 `evidence_type=direct_quote` 的内容可标为“对比文件逐字原文”；`faithful_summary` 必须标为“忠实概括”；`none` 明确写“compare 未提供可定位原文”，不得补写或编造。
+- 方法—装置、方法—系统、方法—介质等平行权利要求分组展示 `claim_relations.feature_pairs`，同时单列相关类别的差异和新增限定；功能对应不自动等于装置或系统限定完全公开。
 - 新颖性依据《专利法》第二十二条第二款。
 - 创造性依据《专利法》第二十二条第三款。
 - 创造性分析采用审查指南三步法。
@@ -37,7 +40,7 @@ description: 最终 report.json 和 report.md 的输出契约
 - `manual_fulltext_status` 根据 manual-fulltext barrier、document 的 abandonment reason 和 manual F attempt 如实写 `not_required` / `requested` / `user_declined` / `manual_failed`；
 - `h_result_file` / `f_result_file` 必须写 selected 或最终失败 attempt 的相对结果指针；没有对应结果时写 `null`。
 
-`report.md` 在“检索和筛选过程”中以表格展示该清单，至少显示标题、DOI、最终状态、失败原因、身份校验状态、相关缺口特征和人工全文处理状态。
+coordinator 将同一清单作为案件级 report attempt 的显式输入；`report.md` 在“检索和筛选过程”中以表格展示，至少显示标题、DOI、最终状态、失败原因、身份校验状态、相关缺口特征和人工全文处理状态。
 
 ## 组织顺序
 
@@ -51,7 +54,7 @@ description: 最终 report.json 和 report.md 的输出契约
 
 ## 数据来源
 
-先读取 `workflow_state.json`，再只读取其中 selected pointers 指向的 task info、feature、search、screen、paper、pscreen、fetch、compare、judge 和外部输入结果。不得通过 `search_rounds/*`、`paper_rounds/*`、`a_results/*`、mtime 或固定文件名猜测当前结果；legacy 文件只有登记为 selected legacy attempt 后才可进入报告。
+coordinator 读取 `workflow_state.json` 并生成 `report.json`。`report` agent 不读取 state 或 `report.json`，只读取任务消息明确传入的 selected `task_info_file`、`feature_result_file`、`compare_result_files` 和 `judge_result_file`；需要核对引文时，只读取对应 compare 明确记录并由 coordinator 传入的 `selected_fulltext_file`。不得扫描目录、按 mtime 或固定文件名猜测结果。
 
 检索局限必须按 `search_source_priority`、两个来源的 novelty/gap loop 状态和受控终止原因说明实际顺序与切换结果。禁止把 `paper_search_recommended=false` 写成未检索论文的原因，也禁止把 `confirmed_partial=false` 写成不存在检索缺口的原因。后备来源未执行时，只能说明优先来源已完整覆盖，并引用其 `reason: "covered_by_preferred_source"`。
 
@@ -59,6 +62,7 @@ description: 最终 report.json 和 report.md 的输出契约
 
 - 使用清晰中文 Markdown 标题和表格。
 - 避免大段原始 JSON。
+- 忠实转述 compare 和 judge，不改变 `match_status`、公开程度或最终法律结论；报告不是第二个 judge。
 - 关键判断必须有“事实依据 + 法律/审查逻辑 + 结论”。
 - 边界案例标注风险等级和可能 OA 路径。
 - `claims_allowable=false` 时写明建议驳回的权利要求、驳回理由和可引用证据组合。

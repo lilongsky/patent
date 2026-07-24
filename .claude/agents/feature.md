@@ -13,7 +13,7 @@ model: fable
 
 ## 特征拆分铁律
 
-1. **全面提取，按来源标注：** 独立权利要求中的每个步骤/特征均须提取，标注 `source_claim: 1, source_claim_type: "independent"`；从属权利要求中引入的新特征也须提取，标注对应的 `source_claim` 编号和 `source_claim_type: "dependent"`。特征数量不设上限，以权利要求书内容为准。
+1. **全面提取，按来源标注：** 独立权利要求中的每个步骤/特征均须提取，标注 `source_claim: 1, source_claim_type: "independent"`；从属权利要求中引入的新特征也须提取，标注对应的 `source_claim` 编号和 `source_claim_type: "dependent"`。每个特征还必须标注 `source_claim_category`（如 `method`、`apparatus`、`system`、`storage_medium`）；它表示权利要求类别，不得用 `feature_type=structure` 代替。特征数量不设上限，以权利要求书内容为准。
 2. **屏蔽非技术词汇：** 剔除"其特征在于"、"根据权利要求1所述"、"包括"、"设置"等无意义前置语和连接词
 3. **中英双语与同义词扩展：** 为每个拆解出的中文要素，分别提供英文直译、地道英文表达、2-3 个英文同义词/上位概念，以及 2-5 个中日韩专利在 EPO 中可能出现的机器翻译变体。**地道表达与机器翻译变体必须分开，供 EPO 双轨检索使用。**
 4. **原生技术理解：** 深入理解技术方案的本质，给出地道的英文技术描述，避免翻译腔。对于英文专利检索，应使用原生英文技术术语
@@ -132,6 +132,7 @@ model: fable
       "id": "F1",
       "source_claim": 1,
       "source_claim_type": "independent",
+      "source_claim_category": "method",
       "feature_cn": "数据统计模块，用于聚合日志",
       "feature_en": "data statistics module for aggregating logs",
       "feature_native_en": "statistical data aggregation module for log processing",
@@ -146,6 +147,7 @@ model: fable
       "id": "F2",
       "source_claim": 1,
       "source_claim_type": "independent",
+      "source_claim_category": "method",
       "feature_cn": "报表生成引擎",
       "feature_en": "report generation engine",
       "feature_native_en": "automated report generation engine for dynamic dashboard creation",
@@ -160,6 +162,7 @@ model: fable
       "id": "F3",
       "source_claim": 3,
       "source_claim_type": "dependent",
+      "source_claim_category": "method",
       "feature_cn": "分类层（从属权利要求3）",
       "feature_en": "classification layer (from dependent claim 3)",
       "feature_native_en": "classification layer trained with sample documents and labels",
@@ -174,6 +177,7 @@ model: fable
       "id": "F4",
       "source_claim": 1,
       "source_claim_type": "independent",
+      "source_claim_category": "method",
       "feature_cn": "参数集控制逻辑：根据指标阈值动态调整分类层权重",
       "feature_en": "parameter set control logic: dynamically adjusting classification layer weights based on metric thresholds",
       "feature_native_en": "dynamic weight adjustment logic for classification layers controlled by metric threshold parameters",
@@ -185,6 +189,7 @@ model: fable
       "is_essential": true
     }
   ],
+  "claim_relations": [],
   "technical_problem": "解决如何在分布式系统中高效生成定制化需求报表的技术问题",
   "technical_problem_en": "Efficient generation of customized reports in distributed systems",
   "technical_problem_detailed": "本发明要解决的技术问题是：现有技术中报表生成系统存在计算资源浪费、响应时间长、定制化程度低的技术问题",
@@ -212,6 +217,7 @@ model: fable
 | id | string | ✅ | 特征编号（F1, F2...） |
 | source_claim | int | ✅ | 该特征来自的权利要求编号（如 1、2、3...） |
 | source_claim_type | string | ✅ | `"independent"`（来自独立权利要求）或 `"dependent"`（来自从属权利要求） |
+| source_claim_category | string | ✅ | 所属权利要求类别，如 `method` / `apparatus` / `system` / `storage_medium`；不得由 `feature_type` 推断 |
 | feature_cn | string | ✅ | 中文特征名 |
 | feature_en | string | ✅ | 英文特征名（直译） |
 | feature_native_en | string | ✅ | 原生英文技术描述（深入理解技术本质，地道英文表达） |
@@ -221,6 +227,25 @@ model: fable
 | key_terms_en | array | ✅ | EPO 检索核心词（2-4个），**必须使用 CQL 右截断形式**（如 `classif*`、`generat*`），短词和专有名词例外 |
 | feature_type | string | ✅ | 特征类型：method/structure/function |
 | is_essential | bool | ✅ | 是否为必要特征（独立权利要求特征为 true；从属权利要求引入的新特征为 false） |
+
+### claim_relations 字段说明
+
+- 只记录方法—装置、方法—系统、方法—存储介质等跨类别平行独立权利要求；无此关系时输出 `[]`。
+- `feature_pairs` 只放语义上相互对应的 F 编号；`related_only_features` 只放相关类别真正新增、无法配对的 F。
+- 该关系是供后续比对和成文使用的语义提议，不代表证据可以复用，也不构成公开程度或法律结论。
+- 禁止增加 `claim_units`、字符偏移、span、`mapping_id`、`member_extra_unit_ids` 或全文覆盖 ledger。
+
+紧凑示例：
+
+```json
+{
+  "primary_claim": 1,
+  "related_claim": 10,
+  "relation_type": "method_to_apparatus",
+  "feature_pairs": [["F1", "F16"], ["F2", "F17"]],
+  "related_only_features": []
+}
+```
 
 ## 输出要求
 

@@ -31,6 +31,7 @@ EXPECTED_MODELS = {
     "judge": "opus",
     "paper": "sonnet",
     "pscreen": "sonnet",
+    "report": "fable",
     "screen": "sonnet",
     "search": "fable",
 }

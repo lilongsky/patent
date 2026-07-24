@@ -26,7 +26,7 @@ model: opus
 
 **【重要】每次调用必须重新载入所有文件，不使用任何历史 session 中的记忆！**
 
-1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`source_result_file`、`f_result_file`、`fulltext_file` 和**单个** `doc_id`（**不是列表**）。论文/NPL 还必须传入 `external_doc_id`、`doc_type: "scholar_paper"`，其 `doc_id` 固定为 `NPL:{external_doc_id}`。
+1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`source_result_file`、`f_result_file`、`fulltext_file` 和**单个** `doc_id`（**不是列表**）。论文/NPL 还必须传入 `external_doc_id`、`doc_type: "scholar_paper"`，其 `doc_id` 固定为 `NPL:{external_doc_id}`。输出中的 `selected_fulltext_file` 必须原样记录该 `fulltext_file` 指针。
 2. 使用 Read 工具读取：
    - `read(file_path="{project_path}/workspace/{publication_number}/{task_info_file}")`
    - `read(file_path="{project_path}/workspace/{publication_number}/{feature_result_file}")`
@@ -88,13 +88,21 @@ model: opus
 - 技术效果描述
 
 #### 步骤四：特征匹配分析
-对于每个必要特征，判断候选文献是否：
+对于 selected `feature_result_file.atomic_features` 的每个 F，判断候选文献是否：
 - **完全相同**：文字表述实质相同
 - **等价替换**：以实质相同的技术手段替换
 - **部分公开**：公开了组成部件或上位概念，但未公开完整逻辑关系、参数约束、时序关系或技术效果
 - **未公开**：不存在该特征或相关描述
 
-必须形成逐特征矩阵。每个 `feature` 特征均需输出一行，不能只输出 `matched_features` / `unmatched_features` 汇总。
+必须形成逐特征矩阵。selected `atomic_features` 中每个 F 必须在 `feature_matrix` **恰好出现一次**，包括方法、装置、系统、介质等平行权利要求的 F；不能只输出主方法权利要求或 `matched_features` / `unmatched_features` 汇总。
+
+方法—装置等配对 F 可以用 `evidence_ref_feature_id` 指向同一矩阵中已有证据的 F，避免复制长引文；被引用行自身仍须有独立 `match_status`。若类别转换存在限定差异，用一句很短的 `category_gap` 说明。文献公开对应方法步骤，不自动等于其已完整公开装置模块、系统结构或介质限定。
+
+证据文本必须区分：
+
+- `evidence_type: "direct_quote"`：`evidence_quote` 必须逐字连续存在于 selected 全文，或者通过 `evidence_ref_feature_id` 引用同一矩阵中另一行的逐字原文；无法满足时只能标 `faithful_summary` 或 `none`。
+- `evidence_type: "faithful_summary"`：`evidence_quote` 是忠实概括，不得称为“原文”。
+- `evidence_type: "none"`：没有可定位证据，`evidence_quote` 为空。
 
 #### 步骤五：技术问题一致性分析
 判断候选文献解决的技术问题是否与本专利相同或相近
@@ -126,6 +134,7 @@ model: opus
   "h_result_file": null,
   "doc_type": "patent",
   "external_doc_id": null,
+  "selected_fulltext_file": "{fulltext_file}",
   "feature_found": true,
   "confidence": 0.85,
   "quote_from_text": "文本中相关的原文摘录（最多200字）",
@@ -140,7 +149,10 @@ model: opus
       "feature_text": "数据统计模块，用于聚合日志",
       "match_status": "full",
       "disclosure_location": "权利要求1/摘要/说明书段落号",
+      "evidence_type": "direct_quote",
       "evidence_quote": "相关原文摘录（最多80字）",
+      "evidence_ref_feature_id": null,
+      "category_gap": null,
       "logic_relation_match": true,
       "technical_effect_match": true,
       "reason": "该文献以相同模块实现日志聚合"
@@ -150,7 +162,10 @@ model: opus
       "feature_text": "根据指标阈值动态调整分类层权重",
       "match_status": "missing",
       "disclosure_location": "",
+      "evidence_type": "none",
       "evidence_quote": "",
+      "evidence_ref_feature_id": null,
+      "category_gap": null,
       "logic_relation_match": false,
       "technical_effect_match": false,
       "reason": "仅公开分类层，未公开阈值控制下的动态权重调整逻辑"
@@ -168,6 +183,37 @@ model: opus
   "inventive_step_reason": "虽然F3未被公开，但结合本领域公知常识可能显而易见"
 }
 ```
+
+### CN115618813A 紧凑结构示例
+
+以下仅示范 F1↔F16 共享证据时的数据形状，不代替该案的实际比对结论：
+
+```json
+[
+  {
+    "feature_id": "F1",
+    "match_status": "full",
+    "disclosure_location": "权利要求1",
+    "evidence_type": "direct_quote",
+    "evidence_quote": "对比文件逐字原文",
+    "evidence_ref_feature_id": null,
+    "category_gap": null,
+    "reason": "原文直接公开对应方法步骤"
+  },
+  {
+    "feature_id": "F16",
+    "match_status": "partial",
+    "disclosure_location": "同 F1",
+    "evidence_type": "direct_quote",
+    "evidence_quote": "",
+    "evidence_ref_feature_id": "F1",
+    "category_gap": "公开对应方法步骤，但未明确公开装置模块结构",
+    "reason": "可复用方法证据，但装置类别限定仍需独立评价"
+  }
+]
+```
+
+不得另建 `claim_correspondence`、claim/unit coverage、claim spans 或 family reuse assessment。
 
 ## 高置信度标准
 
