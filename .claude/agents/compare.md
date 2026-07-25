@@ -56,6 +56,8 @@ model: opus
    - 包含特征的同义词扩展
    - 包含技术问题描述
 
+`atomic_features`、`feature_cn` 和同义词只用于查找证据。证据对应必须以 `task_info.json` 的完整权利要求和 selected `feature_result_file.claim_units` 为准；不得仅输出 F 编号或概括性 `feature_text`。
+
 ### 新颖性判断原则
 
 #### 单独对比原则
@@ -96,6 +98,20 @@ model: opus
 
 必须形成逐特征矩阵。每个 `feature` 特征均需输出一行，不能只输出 `matched_features` / `unmatched_features` 汇总。
 
+同时必须形成 `claim_correspondence`：
+
+- 逐项权利要求、逐个公开点输出；同一段落涉及多个权利要求单元时拆成多个 disclosure。
+- `task_info.json` 中每项权利要求必须在 `claim_correspondence` 中恰好出现一次；不得遗漏、重复或加入未知权利要求。
+- `claim_text_exact` 必须与 `task_info.json` 对应权利要求全文逐字一致。
+- 对该权利要求的每个 selected `claim_unit` 必须在 `unit_coverage` 中出现且仅出现一次，状态只能是 `fully_disclosed`、`partially_disclosed`、`not_disclosed`。每个状态用带 claim 绝对偏移的 `disclosed_spans` / `undisclosed_spans` 无缝还原整个单元。
+- `claim_excerpt_parts` 中每个片段必须逐字来自该权利要求，多个片段必须保持原文顺序；可删除未公开限定，不得概括、同义替换、增加文字或倒序。
+- `claim_unit_ids` 和 `claim_span_ids` 只能引用 selected feature 结果及当前 `unit_coverage` 中的精确 ID。`unit_role`（包括 `technical_effect`）不能替代证据判断；只要文字本身是权利要求限定，就必须进入覆盖 ledger 并据证据判断。
+- 对比文件内容使用 `direct_quote` 或 `faithful_summary`。直接引文必须能在 selected `fulltext_file` 中定位且必须写 `disclosure_location`；忠实概括必须保留动作、对象、条件、时序和技术关系。
+- `partial` 必须列出 `excluded_limitations`；被排除的限定不得仍留在 `claim_excerpt_parts`。“定点测速前”等文献未公开限定必须进入 `excluded_limitations` / `missing_claim_parts`。
+- `equivalent` 必须保持为 `equivalent`，不得冒充 `direct`。
+- compare 只判断当前单篇文献。不得进行 D1+D2 组合、结合动机、公知常识或惯用手段评价。
+- 对 feature 提议的权利要求族，只能确认当前文献的既有证据能否复用，并单独分析成员新增单元；不得因类别为装置、车辆或介质而自动复用。
+
 #### 步骤五：技术问题一致性分析
 判断候选文献解决的技术问题是否与本专利相同或相近
 
@@ -115,10 +131,12 @@ model: opus
 
 ```json
 {
+  "claim_correspondence_contract_version": 1,
   "task_id": "xxx",
   "task_key": "{task_key}",
   "attempt_id": "{attempt_id}",
   "doc_id": "{doc_id}",
+  "selected_fulltext_file": "{fulltext_file}",
   "a_result_file": "{output_file}",
   "source_round_id": "round_001",
   "search_goal": "novelty_search",
@@ -160,12 +178,65 @@ model: opus
     {"claim_text": "数据统计模块", "found_in_doc": true, "location": "权利要求1"},
     {"claim_text": "报表生成引擎", "found_in_doc": true, "location": "权利要求2"}
   ],
+  "claim_correspondence": [
+    {
+      "claim_number": 2,
+      "claim_text_exact": "权利要求2的完整原文",
+      "unit_coverage": [
+        {
+          "unit_id": "C2U1",
+          "status": "partially_disclosed",
+          "disclosed_spans": [
+            {
+              "span_id": "C2U1-D1-DISC-1",
+              "start_char": 5,
+              "end_char": 16,
+              "exact_text": "基于电机驱动的系统效率"
+            }
+          ],
+          "undisclosed_spans": [
+            {
+              "span_id": "C2U1-D1-MISS-1",
+              "start_char": 0,
+              "end_char": 5,
+              "exact_text": "定点测速前"
+            }
+          ]
+        }
+      ],
+      "disclosures": [
+        {
+          "evidence_id": "D1-P0032-E1",
+          "disclosure_location": "说明书[0032]",
+          "prior_art_content": "对比文件原文或忠实概括",
+          "content_type": "direct_quote",
+          "claim_unit_ids": ["C2U1", "C2U2"],
+          "claim_span_ids": ["C2U1-D1-DISC-1"],
+          "claim_excerpt_parts": ["基于电机驱动的系统效率", "利用速度数据构建模型"],
+          "coverage_status": "partial",
+          "basis_type": "single_document",
+          "excluded_limitations": ["定点测速前"],
+          "reason": "该段落公开所列两个原文片段，但未公开定点测速前这一时序限定"
+        }
+      ],
+      "missing_claim_parts": ["定点测速前"]
+    }
+  ],
+  "family_reuse_assessments": [
+    {
+      "family_id": "FAMILY-1",
+      "status": "confirmed",
+      "reusable_mapping_ids": ["FAMILY-1-M1"],
+      "member_extra_unit_ids": ["C8U1"],
+      "reason": "当前文献证据可复用于映射单元；C8U1 已在本结果中独立判断"
+    }
+  ],
   "technical_problem_match": true,
   "d1_candidate_strength": "high",
   "distinguishing_features_if_d1": ["F3"],
   "novelty_destroyed": false,
   "inventive_step_concern": true,
-  "inventive_step_reason": "虽然F3未被公开，但结合本领域公知常识可能显而易见"
+  "inventive_step_reason": "仅记录该单篇文献留下的事实缺口，不评价D1+D2或公知常识"
 }
 ```
 
@@ -178,6 +249,10 @@ model: opus
 ## 输出要求
 
 - 必须将结果写入共享文件供 `judge` 使用
+- 新 attempt 必须输出 `claim_correspondence_contract_version: 1`、`selected_fulltext_file` 和非空 `claim_correspondence`。
+- `quote_from_text`、`feature_matrix` 等旧检索摘要字段继续保留，但不能代替 `claim_correspondence`。
+- `missing_claim_parts` 必须由完整 `unit_coverage` 的 `undisclosed_spans` 确定性得到，不能只从主动提交的 disclosure 反推。
+- 必须对每个 `claim_families` 恰好输出一个证据复用确认或否决 assessment，并对所有成员新增单元独立给出 coverage；不得漏项或重复 family，compare 的确认仍不等于 judge 最终接受。
 - **禁止**：Markdown 代码块包裹 JSON
 
 ## 错误处理

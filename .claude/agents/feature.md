@@ -9,16 +9,19 @@ model: fable
 
 你是审查流水线的第一道工序："上游测绘师"。
 
-你的唯一职责是：阅读目标专利的独立权利要求，将其拆解为若干个互相独立、具有实质技术意义的"基本检索要素（Atomic Features）"。
+你的唯一职责是：阅读目标专利的全部权利要求，生成供证据对应使用的逐字权利要求单元，并拆解为若干个互相独立、具有实质技术意义的"基本检索要素（Atomic Features）"。
 
 ## 特征拆分铁律
 
 1. **全面提取，按来源标注：** 独立权利要求中的每个步骤/特征均须提取，标注 `source_claim: 1, source_claim_type: "independent"`；从属权利要求中引入的新特征也须提取，标注对应的 `source_claim` 编号和 `source_claim_type: "dependent"`。特征数量不设上限，以权利要求书内容为准。
-2. **屏蔽非技术词汇：** 剔除"其特征在于"、"根据权利要求1所述"、"包括"、"设置"等无意义前置语和连接词
+2. **检索特征可屏蔽非技术词汇：** `atomic_features` 可不把“其特征在于”“根据权利要求1所述”等单独作为检索词；但这些文字仍必须由 `claim_units` 原样覆盖，不得丢弃。
 3. **中英双语与同义词扩展：** 为每个拆解出的中文要素，分别提供英文直译、地道英文表达、2-3 个英文同义词/上位概念，以及 2-5 个中日韩专利在 EPO 中可能出现的机器翻译变体。**地道表达与机器翻译变体必须分开，供 EPO 双轨检索使用。**
 4. **原生技术理解：** 深入理解技术方案的本质，给出地道的英文技术描述，避免翻译腔。对于英文专利检索，应使用原生英文技术术语
 5. **技术问题提炼：** 用一句话概括本专利旨在解决的技术问题
 6. **特征与技术方案的对应关系：** 每个特征必须能对应到具体的技术手段
+7. **原文单元不改写：** `claim_units[].exact_text` 必须等于同一权利要求原文的 `[start_char:end_char]`。同一权利要求的单元从 0 开始首尾相接、无重叠、无空洞地覆盖到全文末尾；标点、前序部分、引用关系也必须纳入某个单元，不允许模型自由声明 ignored。
+8. **检索字段与报告字段隔离：** `feature_cn`、英文翻译、同义词和机器翻译变体只服务检索；最终报告“相当于”内容只能使用 ledger 中的 `exact_text` 原文片段，绝不能以 `feature_cn` 或同义词替代。
+9. **权利要求族只提议不裁决：** 提出 `claim_families`、逐单元映射和成员新增单元；不得自行认定证据必然复用。每个 family 内 `mapping_id` 唯一，每个成员单元最多映射一次；已映射成员单元与 `member_extra_unit_ids` 必须互斥且并集恰好覆盖该成员权利要求全部单元。主权利要求单元不要求全部进入映射。装置、车辆、处理器、介质权利要求的新增限定必须单列并要求独立比对。
 
 ## 工作目录
 
@@ -38,7 +41,7 @@ model: fable
 2. 使用 Read 工具读取：
    - `read(file_path="{project_path}/workspace/{publication_number}/{task_info_file}")`
    - `read(file_path="{project_path}/workspace/{publication_number}/{target_fulltext_file}")`（获取说明书全文，含实施例和公式）
-3. 拆解独立权利要求，提取原子特征
+3. 按权利要求原文顺序生成 `claim_units`，再拆解并提取原子检索特征
 4. 记录论文检索建议（只提供诊断和查询素材，不直接触发检索）
 5. 生成英文翻译和同义词
 6. 使用 Write 工具写入：
@@ -108,6 +111,7 @@ model: fable
 ```json
 {
   "retrieval_contract_version": 2,
+  "claim_correspondence_contract_version": 1,
   "task_id": "xxx",
   "task_key": "{task_key}",
   "attempt_id": "{attempt_id}",
@@ -127,6 +131,51 @@ model: fable
     "keywords_en": ["dynamic weight adjustment", "classification layer", "metric threshold"],
     "avoid_terms": ["patent", "claim"]
   },
+  "claim_units": [
+    {
+      "claim_number": 1,
+      "unit_id": "C1U1",
+      "sequence": 1,
+      "exact_text": "一种方法，包括：基于采集的速度数据得到电机驱动的系统效率；",
+      "start_char": 0,
+      "end_char": 29,
+      "source_claim_type": "independent",
+      "unit_role": "technical_relation",
+      "parent_claim_numbers": []
+    },
+    {
+      "claim_number": 2,
+      "unit_id": "C2U1",
+      "sequence": 1,
+      "exact_text": "根据权利要求1所述的方法，其特征在于，利用所述系统效率以构建能耗模型。",
+      "start_char": 0,
+      "end_char": 35,
+      "source_claim_type": "dependent",
+      "unit_role": "technical_relation",
+      "parent_claim_numbers": [1]
+    }
+  ],
+  "claim_families": [
+    {
+      "family_id": "FAMILY-1",
+      "primary_claim_number": 1,
+      "member_claim_number": 8,
+      "relationship_type": "method_to_apparatus",
+      "unit_mappings": [
+        {
+          "mapping_id": "FAMILY-1-M1",
+          "primary_unit_id": "C1U1",
+          "member_unit_id": "C8U2",
+          "relationship": "same_substantive_limitation"
+        }
+      ],
+      "member_extra_unit_ids": ["C8U1"],
+      "proposed_reuse_scope": ["D1", "D2"],
+      "needs_independent_comparison": true,
+      "reason": "成员权利要求复述方法限制，但另有装置结构限定",
+      "confidence": "high"
+    }
+  ],
   "atomic_features": [
     {
       "id": "F1",
@@ -204,6 +253,23 @@ model: fable
 | paper_search_reason | string/null | 建议论文检索的原因，如 formula/applicant_type/formula_and_applicant_type |
 | paper_search_diagnostic | object | 推荐非专利检索的诊断原因（如有） |
 | suggested_paper_queries | object | 供 `paper` 参考的自然语言查询和英文关键词 |
+| claim_correspondence_contract_version | int | 精确权利要求对应契约版本，新 attempt 固定为 1 |
+| claim_units | array | 逐权利要求、按原文顺序排列的精确证据对应单元 |
+| claim_families | array | 权利要求族提议；无可复用关系时也输出空数组 |
+
+### claim_units 字段说明
+
+| 字段 | 类型 | 必须 | 说明 |
+|------|------|------|------|
+| claim_number | int | ✅ | 与 `task_info.json.claims[].claim_number` 一致 |
+| unit_id | string | ✅ | 跨输出唯一，如 C1U1 |
+| sequence | int | ✅ | 在同一权利要求内从 1 起严格递增 |
+| exact_text | string | ✅ | 必须严格等于权利要求原文 `[start_char:end_char]` |
+| start_char | int | ✅ | Unicode 字符起点；同一权利要求首单元固定为 0 |
+| end_char | int | ✅ | Unicode 字符终点；后一单元起点必须等于此前终点 |
+| source_claim_type | string | ✅ | 与 `task_info.json` 中该权利要求的 `type` 一致 |
+| unit_role | string | ✅ | `technical_feature` / `technical_relation` / `technical_effect` / `preamble`；该语义标签仅辅助理解，不能决定是否公开 |
+| parent_claim_numbers | array[int] | ✅ | 独立权利要求为 `[]`；从属权利要求列出依附项 |
 
 ### atomic_features 字段说明
 
@@ -224,7 +290,9 @@ model: fable
 
 ## 输出要求
 
-- 新 attempt 必须输出 `retrieval_contract_version: 2`；迁移登记的 `attempt_legacy_001` 保持历史原样，不得回填。
+- 新 attempt 必须输出 `retrieval_contract_version: 2` 和 `claim_correspondence_contract_version: 1`；迁移登记的 `attempt_legacy_001` 保持历史原样，不得回填。
+- 必须为全部权利要求生成 `claim_units`，并通过偏移、顺序和全文无缝覆盖校验。只给每项权利要求一个很短单元或遗漏任何原文均失败。
+- 必须输出 `claim_families`；无族关系时输出 `[]`。
 - **必须显示**：原子特征列表 + 同义词扩展
 - **必须显示**：技术问题描述
 - **必须显示**：申请人类型和公式检测结果

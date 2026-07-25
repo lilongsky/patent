@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 import tempfile
 import unittest
@@ -121,6 +122,58 @@ class RetrievalContractValidationTest(unittest.TestCase):
         VALIDATOR.validate_screen_result(Path("screen.json"), result, errors)
         self.assertEqual(errors, [])
 
+    def test_strict_judge_packet_reference_is_required_and_validated(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            sources = {
+                "task_info.json": "{}",
+                "attempts/feature/result.json": "{}",
+                "attempts/compare/result.json": "{}",
+                "attempts/fetch/fulltext.txt": "fulltext",
+            }
+            for relative, content in sources.items():
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            pointers = {
+                "task_info_file": "task_info.json",
+                "selected_feature_result_file": "attempts/feature/result.json",
+                "selected_compare_result_files": ["attempts/compare/result.json"],
+                "selected_fulltext_files": {"D1": "attempts/fetch/fulltext.txt"},
+            }
+            packet = {
+                "packet_contract_version": 1,
+                "packet_type": "judge",
+                "selected_pointers": pointers,
+                "selected_pointer_sha256": VALIDATOR.REPORT_CONVERTER.selected_pointer_sha256(
+                    pointers
+                ),
+                "source_sha256": {
+                    relative: hashlib.sha256((root / relative).read_bytes()).hexdigest()
+                    for relative in sources
+                },
+            }
+            packet["packet_sha256"] = VALIDATOR.REPORT_CONVERTER.packet_content_sha256(
+                packet
+            )
+            packet_path = root / "attempts/judge/judge_packet.json"
+            packet_path.parent.mkdir(parents=True, exist_ok=True)
+            packet_path.write_text(json.dumps(packet), encoding="utf-8")
+            result = {
+                "judge_packet_file": "attempts/judge/judge_packet.json",
+                "judge_packet_sha256": packet["packet_sha256"],
+                "selected_feature_result_file": pointers["selected_feature_result_file"],
+                "selected_compare_result_files": pointers["selected_compare_result_files"],
+                "selected_fulltext_files": pointers["selected_fulltext_files"],
+            }
+            errors = []
+            VALIDATOR.validate_judge_packet_reference(root, result, "judge", errors)
+            self.assertEqual(errors, [])
+
+            errors = []
+            VALIDATOR.validate_judge_packet_reference(root, {}, "judge", errors)
+            self.assertTrue(any("requires non-empty judge_packet_file" in error for error in errors))
+
     def test_screen_requires_blocker_when_narrowing_term_monopolizes_queries(self):
         result = valid_screen_result()
         result["coverage_observations"]["claim_scope_recall_query_present"] = False
@@ -198,21 +251,21 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         return root
 
     def add_judge(self, root):
-        output = root / "attempts" / "judge" / "attempt_001" / "result.json"
+        output = root / "attempts" / "judge" / "attempt_legacy_001" / "result.json"
         output.parent.mkdir(parents=True)
         output.write_text(json.dumps({
             "task_key": "judge",
-            "attempt_id": "attempt_001",
+            "attempt_id": "attempt_legacy_001",
         }), encoding="utf-8")
         state_path = root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         state["tasks"]["judge"] = {
             "agent": "judge",
-            "selected_attempt": "attempt_001",
+            "selected_attempt": "attempt_legacy_001",
             "attempts": [{
-                "attempt_id": "attempt_001",
-                "attempt_dir": "attempts/judge/attempt_001",
-                "output_file": "attempts/judge/attempt_001/result.json",
+                "attempt_id": "attempt_legacy_001",
+                "attempt_dir": "attempts/judge/attempt_legacy_001",
+                "output_file": "attempts/judge/attempt_legacy_001/result.json",
                 "artifact_files": [],
                 "status": "completed",
             }],

@@ -21,6 +21,13 @@ FETCH_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
 assert FETCH_VALIDATOR_SPEC and FETCH_VALIDATOR_SPEC.loader
 FETCH_VALIDATOR = importlib.util.module_from_spec(FETCH_VALIDATOR_SPEC)
 FETCH_VALIDATOR_SPEC.loader.exec_module(FETCH_VALIDATOR)
+REPORT_CONVERTER_PATH = ROOT / "scripts/report_json_to_md.py"
+REPORT_CONVERTER_SPEC = importlib.util.spec_from_file_location(
+    "report_json_to_md", REPORT_CONVERTER_PATH
+)
+assert REPORT_CONVERTER_SPEC and REPORT_CONVERTER_SPEC.loader
+REPORT_CONVERTER = importlib.util.module_from_spec(REPORT_CONVERTER_SPEC)
+REPORT_CONVERTER_SPEC.loader.exec_module(REPORT_CONVERTER)
 FETCH_RESULT_CONTRACT = json.loads(
     (ROOT / ".claude/skills/fetch-document/references/result-contract.json").read_text(encoding="utf-8")
 )
@@ -31,6 +38,7 @@ EXPECTED_MODELS = {
     "judge": "opus",
     "paper": "sonnet",
     "pscreen": "sonnet",
+    "report": "opus",
     "screen": "sonnet",
     "search": "fable",
 }
@@ -50,7 +58,7 @@ REQUIRED_MCP_TOOLS = {
         "mcp__DeepSeek-OCR-2__paddleocr_vl",
     },
 }
-OUTPUT_IDENTITY_AGENTS = {"feature", "search", "screen", "compare", "judge", "paper", "pscreen"}
+OUTPUT_IDENTITY_AGENTS = {"feature", "search", "screen", "compare", "judge", "report", "paper", "pscreen"}
 LEGACY_INPUT_MARKERS = {
     "search": ("a_results/*.json", "/b_result.json"),
     "screen": ("a_results/*.json",),
@@ -169,7 +177,7 @@ def validate_contract() -> list[str]:
 
     markers = {
         "CLAUDE.md": ["claude --agent coordinator", "workspace_root", "selected pointers"],
-        ".claude/agents/coordinator.md": ["patent-workflow", "未加载对应 reference 不得写", "selected 结果", "不得在依赖任务仍为 running 时结束本轮"],
+        ".claude/agents/coordinator.md": ["patent-workflow", "未加载对应 reference 不得写", "selected 结果", "不得在依赖任务仍为 running 时结束本轮", "build-report-packet", "materialize"],
         ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "never ask a subagent"],
         ".claude/agents/fetch.md": ["mode\": \"target_patent", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "mcp__annas__article_download", "机器生成模板"],
         ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
@@ -179,16 +187,17 @@ def validate_contract() -> list[str]:
         ".claude/skills/fetch-document/references/result-contract.json": ["common_required", "attempt_required", "identity_required"],
         ".claude/skills/fetch-document/scripts/validate_fetch_result.py": ["load_contract", "template_for_mode", "char_count mismatch"],
         ".claude/agents/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径"],
-        ".claude/agents/compare.md": ["selected F", "每次调用只处理**一个** `doc_id`"],
-        ".claude/agents/feature.md": ["retrieval_contract_version", "translation_variants_en", "机器翻译变体"],
+        ".claude/agents/compare.md": ["selected F", "每次调用只处理**一个** `doc_id`", "claim_correspondence"],
+        ".claude/agents/feature.md": ["retrieval_contract_version", "translation_variants_en", "机器翻译变体", "claim_units"],
         ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity"],
         ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted"],
         ".claude/skills/patent-workflow/references/workflow-state.md": ["contract_version: 4", "search_source_priority", "search_gap_exists"],
         ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision"],
         ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial"],
         ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "paper_a_confirmation"],
-        ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成"],
-        ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts"],
+        ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成", "claim_correspondence_analysis"],
+        ".claude/agents/report.md": ["report_packet_file", "report_plan_contract_version", "confirmed_family_reuse"],
+        ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts", "report_contract_version"],
     }
     for relative, expected in markers.items():
         text = read(relative)
@@ -311,7 +320,12 @@ def validate_fetch_attempt(
         )
 
 
-def validate_feature_result(result_path: Path, result: dict, errors: list[str]) -> None:
+def validate_feature_result(
+    result_path: Path,
+    result: dict,
+    errors: list[str],
+    task_info: dict | None = None,
+) -> None:
     features = result.get("atomic_features")
     require(isinstance(features, list) and features, f"{result_path}: atomic_features must be a non-empty array", errors)
     for feature in features if isinstance(features, list) else []:
@@ -324,6 +338,92 @@ def validate_feature_result(result_path: Path, result: dict, errors: list[str]) 
             f"{result_path}: feature {feature.get('id')!r} requires 2-5 translation_variants_en",
             errors,
         )
+    require(
+        result.get("claim_correspondence_contract_version") == 1,
+        f"{result_path}: claim_correspondence_contract_version 1 required",
+        errors,
+    )
+    if isinstance(task_info, dict):
+        errors.extend(
+            REPORT_CONVERTER.validate_claim_units(result, task_info, str(result_path))
+        )
+        errors.extend(
+            REPORT_CONVERTER.validate_claim_families(result, task_info, str(result_path))
+        )
+
+
+def load_selected_fulltexts(
+    task_dir: Path,
+    selected: object,
+    label: str,
+    errors: list[str],
+) -> dict[str, str]:
+    texts: dict[str, str] = {}
+    if not isinstance(selected, dict):
+        errors.append(f"{label}: selected_fulltext_files must be an object")
+        return texts
+    for doc_id, relative in selected.items():
+        path = resolve_under(task_dir, relative, f"{label}[{doc_id!r}]", errors)
+        if path is None:
+            continue
+        try:
+            texts[str(doc_id)] = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            errors.append(f"{label}[{doc_id!r}]: unreadable selected fulltext: {exc}")
+    return texts
+
+
+def validate_judge_packet_reference(
+    task_dir: Path,
+    result: dict,
+    label: str,
+    errors: list[str],
+) -> None:
+    packet_file = result.get("judge_packet_file")
+    packet_hash = result.get("judge_packet_sha256")
+    if (
+        not isinstance(packet_file, str)
+        or not packet_file.strip()
+        or not isinstance(packet_hash, str)
+        or not packet_hash.strip()
+    ):
+        errors.append(
+            f"{label}: strict judge requires non-empty judge_packet_file and judge_packet_sha256"
+        )
+        return
+    packet_path = resolve_under(task_dir, packet_file, f"{label}: judge_packet_file", errors)
+    if packet_path is None:
+        return
+    packet = load_json(packet_path, errors)
+    if packet is None:
+        return
+    require(
+        packet.get("packet_contract_version") == 1 and packet.get("packet_type") == "judge",
+        f"{label}: judge packet contract is invalid",
+        errors,
+    )
+    require(
+        packet.get("packet_sha256") == packet_hash
+        and packet.get("packet_sha256") == REPORT_CONVERTER.packet_content_sha256(packet),
+        f"{label}: judge packet hash is invalid",
+        errors,
+    )
+    expected_pointers = {
+        "task_info_file": "task_info.json",
+        "selected_feature_result_file": result.get("selected_feature_result_file"),
+        "selected_compare_result_files": result.get("selected_compare_result_files"),
+        "selected_fulltext_files": result.get("selected_fulltext_files"),
+    }
+    require(
+        packet.get("selected_pointers") == expected_pointers,
+        f"{label}: judge packet pointers differ from judge selected inputs",
+        errors,
+    )
+    errors.extend(
+        REPORT_CONVERTER.validate_packet_source_hashes(
+            task_dir, packet, f"{label}: judge packet"
+        )
+    )
 
 
 def query_terms(query: dict) -> set[str]:
@@ -601,10 +701,41 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
     state = load_json(state_path, errors)
     if state is None:
         return errors
+    task_info_path = task_dir / "task_info.json"
+    task_info = load_json(task_info_path, errors) if task_info_path.is_file() else None
 
     require(state.get("contract_version", 0) >= 4, f"{state_path}: contract_version 4 migration required", errors)
     tasks = state.get("tasks")
     require(isinstance(tasks, dict), f"{state_path}: tasks must be an object", errors)
+    selected_feature_result = None
+    if isinstance(tasks, dict):
+        feature_task = next(
+            (
+                task
+                for task in tasks.values()
+                if isinstance(task, dict) and task.get("agent") == "feature"
+            ),
+            None,
+        )
+        if isinstance(feature_task, dict):
+            selected_id = feature_task.get("selected_attempt")
+            selected_attempt = next(
+                (
+                    attempt
+                    for attempt in feature_task.get("attempts", [])
+                    if isinstance(attempt, dict) and attempt.get("attempt_id") == selected_id
+                ),
+                None,
+            )
+            if isinstance(selected_attempt, dict):
+                selected_path = resolve_under(
+                    task_dir,
+                    selected_attempt.get("output_file"),
+                    f"{state_path}: selected feature result",
+                    errors,
+                )
+                if selected_path is not None and selected_path.is_file():
+                    selected_feature_result = load_json(selected_path, errors)
 
     task_attempt_ids: dict[str, set[str]] = {}
     if isinstance(tasks, dict):
@@ -684,7 +815,82 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                             "search": validate_search_result,
                                             "screen": validate_screen_result,
                                         }
-                                        validators[task["agent"]](result_path, result, errors)
+                                        if task["agent"] == "feature":
+                                            validate_feature_result(result_path, result, errors, task_info)
+                                        else:
+                                            validators[task["agent"]](result_path, result, errors)
+                                elif task.get("agent") == "compare":
+                                    is_legacy = attempt_id == "attempt_legacy_001"
+                                    if not is_legacy:
+                                        selected_fulltext = result.get("selected_fulltext_file")
+                                        fulltext_path = resolve_under(
+                                            task_dir,
+                                            selected_fulltext,
+                                            f"{result_path}: selected_fulltext_file",
+                                            errors,
+                                        )
+                                        fulltext = None
+                                        if fulltext_path is not None:
+                                            try:
+                                                fulltext = fulltext_path.read_text(encoding="utf-8")
+                                            except OSError as exc:
+                                                errors.append(f"{result_path}: unreadable selected fulltext: {exc}")
+                                        if isinstance(task_info, dict):
+                                            errors.extend(
+                                                REPORT_CONVERTER.validate_compare_result(
+                                                result,
+                                                task_info,
+                                                fulltext,
+                                                selected_feature_result,
+                                                label=str(result_path),
+                                            )
+                                            )
+                                elif task.get("agent") == "judge":
+                                    is_legacy = attempt_id == "attempt_legacy_001"
+                                    if not is_legacy and isinstance(task_info, dict):
+                                        validate_judge_packet_reference(
+                                            task_dir, result, str(result_path), errors
+                                        )
+                                        fulltexts = load_selected_fulltexts(
+                                            task_dir,
+                                            result.get("selected_fulltext_files"),
+                                            f"{result_path}: selected_fulltext_files",
+                                            errors,
+                                        )
+                                        errors.extend(
+                                            REPORT_CONVERTER.validate_judge_result(
+                                                result,
+                                                task_info,
+                                                fulltexts,
+                                                selected_feature_result,
+                                                label=str(result_path),
+                                            )
+                                        )
+                                elif task.get("agent") == "report":
+                                    packet_candidates = [
+                                        relative
+                                        for relative in attempt.get("input_files", [])
+                                        if isinstance(relative, str) and relative.endswith("report_packet.json")
+                                    ]
+                                    require(
+                                        len(packet_candidates) == 1,
+                                        f"{result_path}: report attempt requires exactly one report_packet.json input",
+                                        errors,
+                                    )
+                                    if len(packet_candidates) == 1:
+                                        packet_path = resolve_under(
+                                            task_dir,
+                                            packet_candidates[0],
+                                            f"{result_path}: report packet",
+                                            errors,
+                                        )
+                                        packet = load_json(packet_path, errors) if packet_path else None
+                                        if packet is not None:
+                                            errors.extend(
+                                                REPORT_CONVERTER.validate_report_plan(
+                                                    result, packet, str(result_path)
+                                                )
+                                            )
             selected = task.get("selected_attempt")
             task_attempt_ids[task_key] = set(by_id)
             if selected is not None:
@@ -720,6 +926,44 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
         if result is None:
             continue
         validate_paper_f_result(task_dir, f_result_path, result, errors)
+    selected_judge_is_strict = False
+    for task in tasks.values() if isinstance(tasks, dict) else []:
+        if not isinstance(task, dict) or task.get("agent") != "judge":
+            continue
+        selected_id = task.get("selected_attempt")
+        selected_attempt = next(
+            (
+                attempt
+                for attempt in task.get("attempts", [])
+                if isinstance(attempt, dict) and attempt.get("attempt_id") == selected_id
+            ),
+            None,
+        )
+        if not isinstance(selected_attempt, dict):
+            continue
+        selected_path = resolve_under(
+            task_dir,
+            selected_attempt.get("output_file"),
+            f"{state_path}: selected judge result",
+            errors,
+        )
+        if selected_path is not None and selected_path.is_file():
+            selected_result = load_json(selected_path, errors)
+            selected_judge_is_strict = selected_judge_is_strict or (
+                isinstance(selected_result, dict)
+                and selected_result.get("claim_correspondence_contract_version") == 1
+            )
+    report_path = task_dir / "report.json"
+    if report_path.is_file():
+        report = load_json(report_path, errors)
+        if report is not None:
+            require(
+                not selected_judge_is_strict or report.get("report_contract_version") == 2,
+                f"{report_path}: strict selected judge requires report_contract_version 2",
+                errors,
+            )
+            if report.get("report_contract_version") == 2:
+                errors.extend(REPORT_CONVERTER.validate_strict_report_file(report_path, report))
     validate_search_source_semantics(task_dir, state, errors)
     return errors
 

@@ -7,7 +7,7 @@
 ## 写入协议
 
 1. 启动 agent 前，协调者按 `attempt-recovery.md` 分配 `task_key` / `attempt_id` / `attempt_dir` / `output_file`，先登记任务并写为 `running`。需要该结果才能推进时，等待完成或显式记录失败/中断，不能仅因后台任务已启动就结束当前流程。
-2. agent 结果文件和 artifact 生成且通过该 agent 的最小字段校验后，再写为 `completed` 并设置 `selected_attempt`。
+2. agent 结果文件和 artifact 生成且通过该 agent 的最小字段校验后，再写为 `completed` 并设置 `selected_attempt`。`report` 与其他 agent 一样使用不可变 attempt；一个案件最多选择一个 report attempt。
 3. 结果缺失、JSON 无效或必填字段缺失时写为 `failed`，按重试上限重试或 `abandoned`。
 4. 每次更新递增 `revision`，先写临时文件再原子替换。
 5. 恢复时，state 与不可变 attempt 结果冲突时，以已存在且校验通过的结果文件为事实来源，并修复 state；不得原地修改 agent 结果。
@@ -112,5 +112,6 @@
 | `manual_fulltext` barrier blocked 且用户提供本地文件 | 以文件 SHA-256 创建对应论文的新 manual fetch attempt；身份通过后只创建该篇新 compare attempt，再计算 barrier |
 | `compare` 全部完成、`judge` 未开始 | 校验 `judge` 前 barrier，确认 novelty 已按受控 `termination_reason` 终止后启动 `judge` |
 | `judge` 请求公知常识证据 | 执行证据检索轮次后重启 `judge` |
-| `judge` 完成但缺报告 | 生成 `report.json` + `report.md` |
+| selected `judge` 完成、无 selected `report` | 确定性构建单个 `report_packet.json`，启动一次案件级 `report` attempt |
+| selected `report` 计划完成但缺最终报告 | 确定性校验并物化 `report.json`，再生成 `report.md` |
 | 两个报告均存在 | 询问是否重新开始 |
