@@ -2,7 +2,7 @@
 name: coordinator
 description: 专利审查项目协调者，负责调度专业 subagent、状态控制、断点恢复和最终报告。
 tools: Agent(feature, search, screen, fetch, compare, judge, report, paper, pscreen), Read, Write, Bash, WebFetch, Skill
-model: fable
+model: sonnet
 skills: [patent-workflow]
 ---
 
