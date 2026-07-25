@@ -1,15 +1,17 @@
 # Autonomous Patent Review System (基于 Claude Code 的自动化专利审查系统)
 
-当前版本：v2.1.0（2026-07-22）
+当前版本：v2.2.0（2026-07-25）
 
 本项目是一个基于 **Claude Code** 的多 subagent 专利审查流水线，使用 EPO OPS 检索、Google Patents 优先的全文获取和 OCR/文本提取。v2 将原来的长 `CLAUDE.md` 合同拆成薄协调者合同和路径触发的 `.claude/rules/*.md` 规则文件，并把旧 `agent-a` 到 `agent-h` 改为语义化 subagent 名称。
 
 v2.1 在保持 v2 主流程的基础上，按职责分配模型别名，将协调合同与全文获取合同分别收敛到专用 Skill，并对 fetch 结果和工作区路径实施机器校验。
 
+v2.2 增加轻量 `report` agent：`feature` 标注权利要求类别和紧凑的跨类别关系，`compare` 对每个 selected F 恰好输出一行并区分逐字原文与忠实概括，`report` 直接生成中文 Markdown，协调者只负责将其原样写入 `report.md`。新流程不再通过 `report.json` 或转换脚本机械生成 Markdown。
+
 ## 核心能力
 
-- **语义化 subagent**：协调者调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`paper`、`pscreen`，不再以 `agent-a` 等文件名作为主入口。
-- **按职责路由模型别名**：协调、特征拆解和检索使用 `fable`，全文获取使用 `haiku`，初筛与论文检索使用 `sonnet`，全文比对和终审使用 `opus`。当前 CC Switch 的 DeepSeek provider 映射为 `fable` / `sonnet` / `opus` → `deepseek-v4-pro`，`haiku` → `deepseek-v4-flash`；前者三者不是独立能力层。切换 provider 时只更新 CC Switch 映射，不改 agent 职责。
+- **语义化 subagent**：协调者调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`report`、`paper`、`pscreen`，不再以 `agent-a` 等文件名作为主入口。
+- **按职责路由模型别名**：协调、特征拆解、检索和报告成文使用 `fable`，全文获取使用 `haiku`，初筛与论文检索使用 `sonnet`，全文比对和终审使用 `opus`。当前 CC Switch 的 DeepSeek provider 映射为 `fable` / `sonnet` / `opus` → `deepseek-v4-pro`，`haiku` → `deepseek-v4-flash`；前者三者不是独立能力层。切换 provider 时只更新 CC Switch 映射，不改 agent 职责。
 - **可执行协调者配置**：主会话使用 `.claude/agents/coordinator.md`，以 `claude --agent coordinator` 启动；根 `CLAUDE.md` 只保留所有 agent 共享的不变量。
 - **专用 Skill 隔离**：协调者按阶段加载 `patent-workflow`；`fetch` 只加载单文献 `fetch-document`，不把协调器状态机注入普通 subagent 上下文。
 - **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
@@ -19,7 +21,7 @@ v2.1 在保持 v2 主流程的基础上，按职责分配模型别名，将协�
 - **整体来源优先级**：Feature 建议论文优先或专利优先，该顺序同时适用于 novelty/gap search；优先来源仍有缺口时自动切换后备来源。
 - **论文证据命名空间**：论文逻辑 ID 使用 `NPL:{external_doc_id}`，文件名使用 `NPL_{external_doc_id}`，避免与专利文献冲突。
 - **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
-- **可读报告输出**：最终同时生成 `report.json` 和按 `docs/report_md_template.md` 整理的中文 `report.md`。
+- **轻量可读报告输出**：协调者保留机器可读 `report.json`；`report` agent 按权利要求类别和 F 直接生成中文 Markdown，逐字原文、忠实概括和无可定位原文明确分开，协调者原样写入 `report.md`。
 
 ## Subagent 分工
 
@@ -31,6 +33,7 @@ v2.1 在保持 v2 主流程的基础上，按职责分配模型别名，将协�
 | `fetch` | Agent F | `haiku` | 获取目标专利、候选专利、论文 DOI 或外部文献全文 |
 | `compare` | Agent A | `opus` | 基于全文做逐特征比对和 A 确认 |
 | `judge` | Agent B | `opus` | 终审新颖性/创造性，必要时请求公知常识证据 |
+| `report` | — | `fable` | 汇集 selected feature、compare 和 judge，直接生成最终中文 Markdown |
 | `paper` | Agent G | `sonnet` | AMiner 论文检索并补 DOI / `abstract_slice` |
 | `pscreen` | Agent H | `sonnet` | 只读论文 enriched log 做摘要初筛 |
 
@@ -44,7 +47,7 @@ v2.1 在保持 v2 主流程的基础上，按职责分配模型别名，将协�
 | `.claude/skills/fetch-document/` | `fetch` 按文献类型加载的单文献获取合同、结果模板和校验器 |
 | `.claude/rules/external-prior-art.md` | 外部 `prior_art_literature.json` 接入和过期处理 |
 | `.claude/rules/common-knowledge.md` | 公知常识证据补强循环 |
-| `.claude/rules/report-output.md` | `report.json`、`report.md` 和报告模板要求 |
+| `.claude/rules/report-output.md` | `report.json`、report agent 直接成文和证据展示要求 |
 
 ## 工作目录
 
@@ -138,14 +141,14 @@ workspace/{publication_number}/prior_art_literature.json
 
 ## 流程约束
 
-1. 协调者只调度、维护 `workflow_state.json` 和生成最终报告，不替 subagent 完成专属判断或工具调用。
+1. 协调者只调度、维护 `workflow_state.json` 和生成机器可读 `report.json`，不替 subagent 完成专属判断或工具调用；`report` agent 返回完整 Markdown 后由协调者原样写入 `report.md`。
 2. `search` 只能在 `prior_art_cutoff_date` 已核验后启动，不能用当前日期或目标专利公开日兜底。
 3. EPO CQL 必须使用英文和 OPS 支持的语法；prox 写作 `ta=foo prox/distance<=3 ta=bar`。
 4. `screen.need_fulltext` 非空时，必须等待本轮 `fetch` / `compare` 汇合后才能创建下一轮。
 5. `search_gap_exists` 由 selected screen/pscreen/compare 的未检索、缺失或部分确认特征驱动，不依赖单篇文献的 `confirmed_partial`；gap search 按 `search_source_priority` 先优先来源、后后备来源。
 6. 若 `paper` 无法调用 AMiner MCP，协调者不得自行 AMiner 兜底；应将论文轮标记为 `failed_mcp_unavailable`。
 7. `judge` 不自行 OCR 或转换全文，只读取 state 明确选择的 `fetch` 全文 artifacts 和结果指针。
-8. 最终必须同时输出 `report.json` 和 `report.md`；`report.md` 应使用中国大陆专利审查逻辑，不展开原始 JSON。
+8. 最终必须同时输出 `report.json` 和 `report.md`；每个 selected F 在 compare 中恰好出现一次，只有 `direct_quote` 可称为逐字原文，`faithful_summary` 必须标为忠实概括，报告不得改变 compare 状态或 judge 结论。
 9. 论文 `novelty_search` 最多 3 轮、论文 `gap_search` 最多 2 轮；连续 2 轮无新增价值时受控终止。
 10. `paper_search_recommended` 只建议整体来源顺序：true=论文优先，false=专利优先；false 不会禁用论文检索。
 
