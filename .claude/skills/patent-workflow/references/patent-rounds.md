@@ -24,8 +24,8 @@
 后续 `search` 必须同时接收来源轮次 `screen` 建议和 `compare` 全文确认。两者冲突时，以 `compare` 为准。
 
 - 当前仍在 `novelty_search` 且 `search` / `screen` / `compare` 任一侧显示覆盖不足、`screen` 要求重搜、`screen` 有 `novelty_stop_blocker`、或 `compare` 仍有必要特征缺失/部分公开：创建新的 `novelty_search` round 补覆盖。
-- selected screen/compare 显示仍有未检索、缺失或部分公开的必要特征时，协调者写 `search_gap_exists=true`；若 `search_source_priority.preferred="patent"`，启动专利 `gap_search`，否则仅在论文优先来源受控终止后仍有缺口时启动。
-- `gap_search` 必须冻结 `base_docs`、`target_features`、`source_round_id`、`previous_a_result_files`。
+- selected screen/compare 显示仍有未检索、缺失或部分公开的必要特征时，协调者写 `search_gap_exists=true`，并按本文件的 Gap Source Routing 为实际缺口解析来源顺序；不得直接继承整体 `search_source_priority`。
+- `gap_search` 必须冻结 `gap_route_id`、`base_docs`、`target_features`、`source_round_id`、`previous_a_result_files`。
 - `novelty_search` 和 `gap_search` 可并行，但各自完整执行 `search -> screen -> fetch -> compare`；`gap_search` 不替代 `novelty_search`，也不计入 novelty 的连续无进展终止计数。
 
 ## Novelty 终止
@@ -62,4 +62,43 @@
 
 `gap_search` 的候选准入可以基于摘要代理线索：摘要出现代理特征，且该代理特征在技术场景下合理可能导向目标缺口特征时，`screen` 可将文献放入 `optional_fulltext` 或 `need_fulltext`。是否真正公开目标缺口特征只能由 `fetch` / `compare` 在全文阶段确认，不得因摘要未明示就提前排除。
 
-专利优先时，专利 `gap_search` 达到 2 轮、无有效候选、失败，或 `fetch` / `compare` 后仍未确认目标缺口特征，协调者必须启动论文 `gap_search` 补检相同 `target_features`。论文优先时顺序相反：论文 gap 受控终止后仍有缺口，才启动专利 gap。任一来源失败只终止该来源，不得阻止切换后备来源。
+### Gap Source Routing
+
+启动任何 gap round 前，协调者必须读取形成缺口的 selected screen/pscreen/compare 文件和 selected feature，只针对当前 `target_features` 判断更可能出现于论文还是专利。该判断只决定来源先后，不是公开充分性或法律结论。
+
+优先论文的信号：
+- 算法内部机理、数学模型、目标函数、优化/训练方法；
+- 实验测量规律、科学机理或定量关系。
+
+优先专利的信号：
+- 装置结构、空间/连接关系或部件配合；
+- 制造工艺、工程控制链、产品集成或具体应用流程。
+
+多个缺口特征来源倾向一致时合并为一个 route；来源倾向明显不同且可独立检索时拆分 route。信号混合、关系不可拆或置信度低时，使用整体 `search_source_priority` 作为该 route 的默认顺序。公式数量和申请人类型不得单独决定 gap route。
+
+协调者在 `workflow_state.gap_source_routes` 追加：
+
+```json
+{
+  "gap_route_001": {
+    "status": "resolved",
+    "target_feature_ids": ["F7", "F8"],
+    "source_files": ["attempts/compare_D1/attempt_001/result.json"],
+    "preferred": "paper",
+    "fallback": "patent",
+    "confidence": "high",
+    "reason_codes": ["algorithm_or_mathematical_mechanism"],
+    "source_progress": {
+      "paper": "not_started",
+      "patent": "not_started"
+    },
+    "completion_reason": null
+  }
+}
+```
+
+`confidence` 只允许 `high` / `medium` / `low`。`reason_codes` 使用以下短值：`algorithm_or_mathematical_mechanism`、`scientific_measurement_or_relation`、`device_structure_or_relationship`、`manufacturing_or_process`、`engineering_control_or_integration`、`mixed_or_uncertain_default`。
+
+route 启动后写 `status: "running"`；每个 patent/paper gap round 必须记录对应 `gap_route_id`，来源进度使用 `not_started` / `running` / `completed` / `failed` / `blocked` / `not_needed`。若优先来源完整覆盖，route 写 `status: "completed"`、`completion_reason: "covered_by_preferred_source"`，后备来源写 `not_needed`。若优先来源无候选、失败、达上限，或 `fetch` / `compare` 后仍未确认目标缺口，必须启动后备来源；两来源受控结束后写 `completion_reason: "both_sources_terminated"`。用户明确跳过时才可写 `user_instruction_skip_search`。
+
+现有预算不因 route 数量膨胀：全案专利 gap 最多 2 轮、论文 gap 最多 2 轮；协调者优先合并同来源 route。任一来源失败只终止该来源，不得阻止切换后备来源。所有 route 完成前不得启动 `judge`。

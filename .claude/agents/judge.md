@@ -27,7 +27,7 @@ model: opus
 
 ## 执行流程
 
-1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`a_result_files`、`h_result_files` 和 `external_text_files`。不得扫描目录猜测输入；`a_result_files` 必须全部来自 state 的 selected compare attempts。协调者必须同时传入已通过的来源优先级/缺口 barrier 摘要；`search_gap_exists=true` 且优先/后备来源尚未按合同受控结束时，拒绝执行并返回 `blocked_search_source_barrier`。
+1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`a_result_files`、`h_result_files` 和 `external_text_files`。不得扫描目录猜测输入；`a_result_files` 必须全部来自 state 的 selected compare attempts。协调者必须同时传入已通过的 novelty 来源优先级和逐项 gap route barrier 摘要；`search_gap_exists=true` 且任一 `gap_source_routes` 未完成优先/必要后备来源时，拒绝执行并返回 `blocked_search_source_barrier`。
 2. 使用 Read 工具读取：
    - 读取任务指定的 `task_info_file` 和 `feature_result_file`
    - 逐一读取任务指定的 `a_result_files`
@@ -42,7 +42,7 @@ model: opus
    - 外部文献和论文分支文献统一使用逻辑证据 ID `NPL:{external_doc_id}`，例如 `NPL:D1`、`NPL:paper_001`。论文 A 文件使用 `a_results/NPL_{external_doc_id}.json`，以文件内的 `doc_id` / `external_doc_id` 为准，不得从文件名反推证据 ID。
 4. **交叉质证（Cross-Examination）：** 不能直接采信 `compare` 或外部文件的 matched 结论。必须将 evidence 与原始权利要求原文进行文字与逻辑对撞。若 evidence 不足以证明权利要求的‘逻辑约束’或‘参数控制’，`judge` 有权且必须推翻其结论，判定为缺失特征（Missing Feature）。
 5. 进行新颖性/创造性最终判断。`judge` 是最终判断节点，不发起普通补充检索，不设计检索式；但若要以“公知常识”补足区别特征且现有独立证据不足，必须输出 `evidence_search_request` 请求公知常识证据检索。
-   - `paper_search_recommended` 只表示 Feature 建议的整体来源优先级。禁止把 false 写成“论文未检索”的原因。
+   - `paper_search_recommended` 只表示 Feature 建议的整体/novelty 来源优先级。禁止把 false 写成“论文未检索”的原因，也不得用它覆盖实际 gap route。
    - `confirmed_partial` 只评价单篇文献能否作为 D1/组合基础。禁止把 false 写成“无检索缺口”或跳过 gap search 的理由。
 6. 使用 Write 工具写入：
    - `write(file_path="{project_path}/workspace/{publication_number}/{output_file}", content="{json}")`

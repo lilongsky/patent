@@ -24,7 +24,7 @@ skills: [patent-workflow]
 - 单篇文献的 `task_key`、`task_key_fs` 和 `attempt_dir` 必须严格按 `attempt-recovery.md` 的文献任务命名空间生成；`NPL` 只允许用于非专利文献。发现 `DOCUMENT_NAMESPACE_MISMATCH` 时不得登记或启动该 attempt。
 - 已完成结果不可覆盖；重做必须创建新 attempt。不得扫描目录、按 mtime 或固定 legacy 路径猜测“最新结果”。
 - 不允许协调者替代 subagent 兜底；agent 缺少 MCP 时记录边界失败。
-- `judge` 只做最终法律判断；检索分支遵循 skill 中的 barrier 和来源顺序。
+- `judge` 只做最终法律判断；检索分支遵循 skill 中的 barrier 和来源顺序。整体 `search_source_priority` 只控制 novelty/default 顺序；启动任何 gap round 前，必须按实际 `target_features` 和 selected screen/compare 指针解析并登记 `gap_source_routes`，不得直接继承整体优先级。
 
 ## 等待与并发
 
