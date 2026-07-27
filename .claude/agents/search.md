@@ -72,7 +72,7 @@ model: fable
 
 先判定本轮 `search_goal`：
 - `novelty_search`（默认）：寻找单篇公开尽可能多必要技术特征的现有技术。
-- `gap_search`：`compare` 已完成部分全文盲审后，围绕最高相似度 2-3 篇文献仍缺失或仅部分公开的特征补充检索。
+- `gap_search`：selected `screen` / `pscreen` / `compare` 已形成实际缺口后，围绕 route 冻结的目标特征补充检索。
 - `common_knowledge_evidence`：`judge` 需要以公知常识补足区别特征时，围绕该特征在具体技术场景中的既有应用寻找独立证据；证据不得复用 D1/D2。
 
 ### 步骤 2：设计检索策略
@@ -247,7 +247,7 @@ S3: S1 AND S2
 
 轮次级必须输出 `query_diversity`。若所有 accepted 查询共同强制使用某个下位实现/代理词，将其列入 `narrowing_terms_required_by_all_accepted_queries`，并把 `claim_scope_recall_query_present` 写为 false；该结果不能支持覆盖充分或 novelty 终止。
 
-本轮如为 `gap_search`，任务消息中的 route `target_features` 是不可扩大的权威集合；只能读取 `compare.feature_matrix`、`unmatched_features`、`partially_matched_features`、`technical_problem_match` 和 `confidence` 中与这些 ID 对应的证据来设计检索，不得加入同一 compare 文件中的其他缺口特征。本轮如为 `common_knowledge_evidence`，必须根据 `judge` 输出的 `evidence_search_request.features` 和 `search_focus` 自行确定检索重点。上游只冻结目标范围，不提供完整检索式；CQL 字段、prox、截断、同义词扩展和结果压缩仍由 `search` 独立完成。
+本轮如为 `gap_search`，任务消息中的 route `target_features` 是不可扩大的权威集合；目标特征文本和检索词以 selected `feature.atomic_features` 中对应 ID 为准。若 selected compare 含同一 ID 的 `feature_matrix`、`unmatched_features`、`partially_matched_features`、`technical_problem_match` 或 `confidence`，只将其作为补充上下文；没有 compare 或 compare 中没有该 ID 的记录不得导致失败。不得加入 compare 中的其他缺口特征。本轮如为 `common_knowledge_evidence`，必须根据 `judge` 输出的 `evidence_search_request.features` 和 `search_focus` 自行确定检索重点。上游只冻结目标范围，不提供完整检索式；CQL 字段、prox、截断、同义词扩展和结果压缩仍由 `search` 独立完成。
 
 ### CQL 截断符（通配符）规则（必须遵守）
 
@@ -291,9 +291,9 @@ keywords="ta=机器学习 AND ta=分类"
 
 当 `search_goal = "gap_search"` 时：
 - 以任务消息中 route 已冻结的 `gap_route_id`、`base_docs` 和 `target_features` 为准；`previous_a_result_files` 只用于核对这些目标的全文证据，不得重新选择 base_docs 或汇总其他缺口。
-- 对每个 route `target_features`，读取其在 `unmatched_features`、`partially_matched_features` 和 `feature_matrix` 中的对应记录；不得增加、替换或合并该 route 之外的特征 ID。若任一目标无法对应 selected compare 证据，写出 `status: "failed"` 和 `error: "GAP_ROUTE_TARGET_MISMATCH"`，不得用其他缺口代替。
+- 对每个 route `target_features` ID，必须在 selected `feature.atomic_features` 中读取对应特征；仅当该 ID 不存在于 selected feature 时，写出 `status: "failed"` 和 `error: "GAP_ROUTE_TARGET_MISMATCH"`。selected compare 有同 ID 记录时将其作为补充上下文；`previous_a_result_files` 为空或 compare 无该 ID 记录时，直接使用 selected feature 中的对应特征继续检索，不得因此失败，也不得用其他缺口代替。
 - 查询核心是该 route 的 `target_features`，不是 base_docs 已经公开的大量通用特征。
-- CQL 应包含目标缺失特征的 prox 表达，并结合 `feature` 技术问题与 `compare` 技术问题判断；不要强行 AND base_doc 的全部已公开特征。
+- CQL 应包含目标缺失特征的 prox 表达，并以 `feature` 技术问题为基础；selected compare 存在匹配记录时再结合其技术问题判断。不要强行 AND base_doc 的全部已公开特征。
 - 对每个目标缺口特征，必须拆分并记录三组词：
   - `exact_terms`：缺口特征本身、同义词、上位/下位表达；
   - `proxy_terms`：摘要中更可能出现、且在该技术场景下可能导向目标缺口特征的结构、步骤、输入/输出、应用对象或技术效果；
