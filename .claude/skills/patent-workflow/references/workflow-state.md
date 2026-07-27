@@ -52,7 +52,7 @@
 
 ## Task 和 attempt 记录
 
-`tasks[task_key]` 至少包含：
+`tasks[task_key]` 至少包含。以下使用单篇专利 fetch 示例；论文/NPL 必须改用 `attempt-recovery.md` 表中独立的 NPL 命名空间：
 
 ```json
 {
@@ -62,9 +62,9 @@
     {
       "attempt_id": "attempt_001",
       "status": "running",
-      "attempt_dir": "attempts/fetch_NPL_paper_007/attempt_001",
-      "output_file": "attempts/fetch_NPL_paper_007/attempt_001/result.json",
-      "input_files": ["attempts/pscreen_1/attempt_001/result.json"],
+      "attempt_dir": "attempts/fetch_{doc_id}/attempt_001",
+      "output_file": "attempts/fetch_{doc_id}/attempt_001/result.json",
+      "input_files": ["attempts/screen_1/attempt_001/result.json"],
       "artifact_files": []
     }
   ],

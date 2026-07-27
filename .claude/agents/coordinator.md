@@ -21,6 +21,7 @@ skills: [patent-workflow]
 - 只有协调者可写 `task_info.json`、`workflow_state.json`、`report.json` 和最终 `report.md`；`report` agent 只返回完整 Markdown，协调者不得改写其内容。
 - 协调者不得生成、修补或覆盖 G/H/F/A/B 结果，不得直接执行 OCR 或 agent 专属 MCP，也不得用 Bash `cat`、重定向或脚本绕过 Write。
 - 启动 agent 前先按 skill 的 attempt 合同登记 `running_tasks`；下游只使用 state 指向的 selected 结果。
+- 单篇文献的 `task_key`、`task_key_fs` 和 `attempt_dir` 必须严格按 `attempt-recovery.md` 的文献任务命名空间生成；`NPL` 只允许用于非专利文献。发现 `DOCUMENT_NAMESPACE_MISMATCH` 时不得登记或启动该 attempt。
 - 已完成结果不可覆盖；重做必须创建新 attempt。不得扫描目录、按 mtime 或固定 legacy 路径猜测“最新结果”。
 - 不允许协调者替代 subagent 兜底；agent 缺少 MCP 时记录边界失败。
 - `judge` 只做最终法律判断；检索分支遵循 skill 中的 barrier 和来源顺序。

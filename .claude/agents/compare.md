@@ -26,7 +26,10 @@ model: opus
 
 **【重要】每次调用必须重新载入所有文件，不使用任何历史 session 中的记忆！**
 
-1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`source_result_file`、`f_result_file`、`fulltext_file` 和**单个** `doc_id`（**不是列表**）。论文/NPL 还必须传入 `external_doc_id`、`doc_type: "scholar_paper"`，其 `doc_id` 固定为 `NPL:{external_doc_id}`。输出中的 `selected_fulltext_file` 必须原样记录该 `fulltext_file` 指针。
+1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`source_result_file`、`f_result_file`、`fulltext_file` 和**单个** `doc_id`（**不是列表**）。论文/NPL 还必须传入 `external_doc_id`、`doc_type: "scholar_paper"`，其 `doc_id` 固定为 `NPL:{external_doc_id}`。输出中的 `selected_fulltext_file` 必须原样记录该 `fulltext_file` 指针。读取任何输入前先校验命名空间：
+   - 专利必须使用 `task_key: "compare_{doc_id}"`、`attempt_dir: "attempts/compare_{doc_id}/{attempt_id}"`，且相关路径不得含 `NPL`。
+   - 非专利文献必须使用 `task_key: "compare_NPL_{external_doc_id}"`、`attempt_dir: "attempts/compare_NPL_{external_doc_id}/{attempt_id}"`。
+   - 任一字段不一致时立即报告 `DOCUMENT_NAMESPACE_MISMATCH` 并停止，不得创建目录或写结果。
 2. 使用 Read 工具读取：
    - `read(file_path="{project_path}/workspace/{publication_number}/{task_info_file}")`
    - `read(file_path="{project_path}/workspace/{publication_number}/{feature_result_file}")`

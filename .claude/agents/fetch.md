@@ -39,6 +39,12 @@ model: haiku
 7. 身份或正文完整性有疑问时失败关闭：写 `partial` / `failed` / `unverified`，不得猜测、错配或复用其他 attempt 的正文。
 8. 每次只写任务指定的不可变 `output_file`；字段只以 Skill 的机器生成模板为准，不得凭记忆删减或另建 schema。`file_path` 必须原样使用任务传入的相对 `fulltext_output_file`，不得改写为绝对路径。
 9. 正式全文不得包含 `validation pending`、TODO、候选稿或待核验提示。出现这些标记时必须保持在 `candidate_file` 并返回 `partial`，不得写 `success`。
+10. 创建目录或调用任何获取工具前校验文献命名空间：
+    - 目标专利的 `task_key` 和相关路径不得含 `NPL`；既有 `target_patent` 命名保持不变。
+    - 对比专利必须使用 `task_key: "fetch_{doc_id}"`、`attempt_dir: "attempts/fetch_{doc_id}/{attempt_id}"`，且相关路径不得含 `NPL`。
+    - 论文或其他非专利文献必须使用 `doc_id: "NPL:{external_doc_id}"`、`task_key: "fetch_NPL_{external_doc_id}"`、`attempt_dir: "attempts/fetch_NPL_{external_doc_id}/{attempt_id}"`。
+    - `external_doc_task` 若实际标识专利，停止并要求协调者改走 `comparative_docs` 专利分支。
+    - 任一字段不一致时立即报告 `DOCUMENT_NAMESPACE_MISMATCH` 并停止；不得创建目录、下载文件或写结果。
 
 ## 模式路由
 

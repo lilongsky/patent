@@ -22,7 +22,7 @@ description: 外部 prior_art_literature 输入、NPL 准入、全文正规化�
 
 - `judge` 必须以 `task_info.json.prior_art_cutoff_date` 重新核验日期边界。
 - 外部文件的申请日、年份过滤或其他边界不得直接沿用。
-- 外部文献和论文分支文献统一使用 `NPL:{external_doc_id}`，不得与专利 `doc_id` 混用。
+- 只有非专利外部文献和论文分支文献使用 `NPL:{external_doc_id}`；若外部输入实际标识专利及其公开号，必须转入专利 `doc_id`、`comparative_docs` 和专利 fetch/compare 命名空间，不得添加 `NPL`。
 - 没有 selected 正式全文 artifact 时，只能使用摘要并标记 `evidence_level: abstract_only`。
 
 ## 变更触发

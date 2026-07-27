@@ -2,12 +2,27 @@
 
 每次 agent 调用都是一个不可变 attempt。逻辑任务与物理执行分离：
 
-- `task_key`：稳定逻辑任务 ID，例如 `paper:1`、`fetch:NPL:paper_007`、`compare:NPL:paper_007`。
+- `task_key`：稳定逻辑任务 ID；单篇文献任务使用下表中的文件系统安全格式。
 - `attempt_id`：同一 `task_key` 下递增的 `attempt_001`、`attempt_002`。
 - `workspace_root`：当前案件 `workspace/{publication_number}/` 的绝对路径；只在 agent 调用中传递，不写入 state。所有相对输入/输出指针必须相对此根解析，禁止相对进程 cwd 解析。
 - `attempt_dir`：协调者分配的工作目录，固定为 `attempts/{task_key_fs}/{attempt_id}/`；agent 不得自行拼接 `task_key` 为路径。
 - `output_file`：本 attempt 的唯一 JSON 结果文件，必须位于 `attempt_dir`。
 - `artifact_files`：本 attempt 产生的全文、检索日志或候选文件指针。
+
+## 文献任务命名空间
+
+对单篇对比文献的 `fetch` / `compare`，协调者必须按下表生成逻辑任务 ID 和物理目录名；这些文献任务的 `task_key` 已是文件系统安全格式，因此 `task_key_fs` 与其完全相同：
+
+| 文献类型 | `doc_id` | `task_key` | `task_key_fs` |
+| --- | --- | --- | --- |
+| 专利 fetch | `{doc_id}` | `fetch_{doc_id}` | `fetch_{doc_id}` |
+| 专利 compare | `{doc_id}` | `compare_{doc_id}` | `compare_{doc_id}` |
+| 非专利文献 fetch | `NPL:{external_doc_id}` | `fetch_NPL_{external_doc_id}` | `fetch_NPL_{external_doc_id}` |
+| 非专利文献 compare | `NPL:{external_doc_id}` | `compare_NPL_{external_doc_id}` | `compare_NPL_{external_doc_id}` |
+
+`NPL` 只表示非专利文献。只要 `doc_type: "patent"` 或 `doc_id` 是专利公开号，`task_key`、`task_key_fs`、`attempt_dir`、`output_file` 和 artifact 路径都不得含 `NPL`。反之，非专利文献必须同时具有 `external_doc_id` 和 `NPL:{external_doc_id}` 逻辑 `doc_id`。
+
+协调者必须在登记 `running_tasks` 前核对这组映射；任一字段不一致时报告 `DOCUMENT_NAMESPACE_MISMATCH` 并停止启动该 attempt。尚未启动的错误登记应直接改正；已经启动或完成的既往 attempt 保持不可变，不重命名、不迁移。
 
 ## 启动协议
 
