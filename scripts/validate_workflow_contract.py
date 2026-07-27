@@ -66,6 +66,25 @@ CONTROLLED_NOVELTY_REASONS = {
     "max_rounds_with_incomplete_coverage",
     "tool_failure",
 }
+GAP_ROUTE_CONFIDENCE = {"high", "medium", "low"}
+GAP_ROUTE_REASONS = {
+    "algorithm_or_mathematical_mechanism",
+    "scientific_measurement_or_relation",
+    "device_structure_or_relationship",
+    "manufacturing_or_process",
+    "engineering_control_or_integration",
+    "mixed_or_uncertain_default",
+}
+GAP_ROUTE_STATUSES = {"resolved", "running", "completed"}
+GAP_SOURCE_PROGRESS_STATUSES = {
+    "not_started", "running", "completed", "failed", "blocked", "not_needed",
+}
+GAP_SOURCE_TERMINAL_STATUSES = {"completed", "failed", "blocked"}
+GAP_ROUTE_COMPLETION_REASONS = {
+    "covered_by_preferred_source",
+    "both_sources_terminated",
+    "user_instruction_skip_search",
+}
 TASK_INFO_FIELDS = {
     "task_id",
     "publication_number",
@@ -116,6 +135,15 @@ def read(relative: str) -> str:
 def require(condition: bool, message: str, errors: list[str]) -> None:
     if not condition:
         errors.append(message)
+
+
+def is_unique_string_list(value: object, *, nonempty: bool = True) -> bool:
+    return (
+        isinstance(value, list)
+        and (bool(value) or not nonempty)
+        and all(isinstance(item, str) and item for item in value)
+        and len(value) == len(set(value))
+    )
 
 
 def validate_contract() -> list[str]:
@@ -184,10 +212,10 @@ def validate_contract() -> list[str]:
         ".claude/agents/feature.md": ["retrieval_contract_version", "translation_variants_en", "机器翻译变体"],
         ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity"],
         ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted"],
-        ".claude/skills/patent-workflow/references/workflow-state.md": ["contract_version: 4", "search_source_priority", "search_gap_exists"],
+        ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists"],
         ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}"],
-        ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial"],
-        ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "paper_a_confirmation"],
+        ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id"],
+        ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "gap_source_routes", "paper_a_confirmation"],
         ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成"],
         ".claude/rules/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
         ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts"],
@@ -472,6 +500,170 @@ def result_has_explicit_gap(result: dict) -> bool:
     return any(isinstance(result.get(field), list) and result[field] for field in GAP_LIST_FIELDS)
 
 
+def validate_gap_source_routes(
+    state_path: Path,
+    state: dict,
+    gap_source_files: object,
+    judge_started: bool,
+    errors: list[str],
+) -> None:
+    routes = state.get("gap_source_routes")
+    require(isinstance(routes, dict), f"{state_path}: contract 5 requires gap_source_routes", errors)
+    if not isinstance(routes, dict):
+        return
+
+    gap_rounds: list[tuple[str, str, dict]] = []
+    for source, field in (("patent", "rounds"), ("paper", "paper_rounds")):
+        rounds = state.get(field, {})
+        if not isinstance(rounds, dict):
+            continue
+        for round_id, round_state in rounds.items():
+            if isinstance(round_state, dict) and round_state.get("search_goal") == "gap_search":
+                gap_rounds.append((source, round_id, round_state))
+
+    gap_started = bool(gap_rounds)
+    if not gap_started:
+        for loops_field in ("search_loops", "paper_search_loops"):
+            loops = state.get(loops_field, {})
+            loop = loops.get("gap_search", {}) if isinstance(loops, dict) else {}
+            if isinstance(loop, dict) and loop.get("status") not in {None, "not_started", "not_needed"}:
+                gap_started = True
+                break
+
+    if state.get("search_gap_exists") is True and (gap_started or judge_started):
+        require(bool(routes), f"{state_path}: gap search or judge started before gap_source_routes resolved", errors)
+
+    global_priority = state.get("search_source_priority", {})
+    route_ids = set(routes)
+    valid_gap_source_files = set(gap_source_files) if isinstance(gap_source_files, list) else set()
+    for route_id, route in routes.items():
+        label = f"{state_path}: gap_source_routes[{route_id!r}]"
+        require(isinstance(route, dict), f"{label} must be an object", errors)
+        if not isinstance(route, dict):
+            continue
+
+        status = route.get("status")
+        preferred = route.get("preferred")
+        fallback = route.get("fallback")
+        confidence = route.get("confidence")
+        target_feature_ids = route.get("target_feature_ids")
+        source_files = route.get("source_files")
+        reason_codes = route.get("reason_codes")
+        progress = route.get("source_progress")
+        completion_reason = route.get("completion_reason")
+
+        require(status in GAP_ROUTE_STATUSES, f"{label} status is invalid", errors)
+        require(
+            {preferred, fallback} == {"paper", "patent"} and preferred != fallback,
+            f"{label} must order paper and patent",
+            errors,
+        )
+        require(confidence in GAP_ROUTE_CONFIDENCE, f"{label} confidence is invalid", errors)
+        require(
+            is_unique_string_list(target_feature_ids),
+            f"{label} target_feature_ids must be a non-empty unique string array",
+            errors,
+        )
+        require(
+            is_unique_string_list(source_files),
+            f"{label} source_files must be a non-empty string array",
+            errors,
+        )
+        if is_unique_string_list(source_files):
+            require(
+                set(source_files) <= valid_gap_source_files,
+                f"{label} source_files must come from search_gap_source_files",
+                errors,
+            )
+        require(
+            is_unique_string_list(reason_codes) and set(reason_codes) <= GAP_ROUTE_REASONS,
+            f"{label} reason_codes are invalid",
+            errors,
+        )
+        if confidence == "low":
+            require(
+                isinstance(reason_codes, list) and "mixed_or_uncertain_default" in reason_codes,
+                f"{label} low confidence requires mixed_or_uncertain_default",
+                errors,
+            )
+            if isinstance(global_priority, dict):
+                require(
+                    preferred == global_priority.get("preferred")
+                    and fallback == global_priority.get("fallback"),
+                    f"{label} low confidence must use search_source_priority",
+                    errors,
+                )
+
+        require(isinstance(progress, dict), f"{label} source_progress must be an object", errors)
+        if not isinstance(progress, dict):
+            continue
+        require(set(progress) == {"paper", "patent"}, f"{label} source_progress must contain paper and patent", errors)
+        for source in ("paper", "patent"):
+            require(
+                progress.get(source) in GAP_SOURCE_PROGRESS_STATUSES,
+                f"{label} {source} source_progress is invalid",
+                errors,
+            )
+
+        preferred_progress = progress.get(preferred)
+        fallback_progress = progress.get(fallback)
+        if completion_reason != "user_instruction_skip_search":
+            require(preferred_progress != "not_needed", f"{label} preferred source cannot be not_needed", errors)
+        if fallback_progress not in {None, "not_started", "not_needed"}:
+            require(
+                preferred_progress in GAP_SOURCE_TERMINAL_STATUSES,
+                f"{label} fallback {fallback} started before preferred {preferred} source terminated",
+                errors,
+            )
+
+        if status == "completed":
+            require(
+                completion_reason in GAP_ROUTE_COMPLETION_REASONS,
+                f"{label} completed route requires a controlled completion_reason",
+                errors,
+            )
+            if completion_reason == "covered_by_preferred_source":
+                require(
+                    preferred_progress == "completed" and fallback_progress == "not_needed",
+                    f"{label} covered_by_preferred_source requires completed preferred and not_needed fallback",
+                    errors,
+                )
+            elif completion_reason == "both_sources_terminated":
+                require(
+                    preferred_progress in GAP_SOURCE_TERMINAL_STATUSES
+                    and fallback_progress in GAP_SOURCE_TERMINAL_STATUSES,
+                    f"{label} both_sources_terminated requires both sources terminal",
+                    errors,
+                )
+        else:
+            require(completion_reason is None, f"{label} unfinished route cannot have completion_reason", errors)
+
+    for source, round_id, round_state in gap_rounds:
+        route_id = round_state.get("gap_route_id")
+        require(
+            isinstance(route_id, str) and route_id in route_ids,
+            f"{state_path}: {source} gap round {round_id!r} must reference a resolved gap_route_id",
+            errors,
+        )
+        route = routes.get(route_id)
+        if isinstance(route, dict):
+            progress = route.get("source_progress", {})
+            require(
+                isinstance(progress, dict) and progress.get(source) not in {None, "not_started", "not_needed"},
+                f"{state_path}: {source} gap round {round_id!r} is not reflected in route source_progress",
+                errors,
+            )
+
+    if judge_started and state.get("search_gap_exists") is True:
+        require(bool(routes), f"{state_path}: judge started without a resolved gap route", errors)
+        for route_id, route in routes.items():
+            require(
+                isinstance(route, dict) and route.get("status") == "completed",
+                f"{state_path}: judge started before gap route {route_id!r} completed",
+                errors,
+            )
+
+
 def validate_search_source_semantics(task_dir: Path, state: dict, errors: list[str]) -> None:
     state_path = task_dir / "workflow_state.json"
     priority = state.get("search_source_priority")
@@ -521,7 +713,10 @@ def validate_search_source_semantics(task_dir: Path, state: dict, errors: list[s
         "patent": patent_loops if isinstance(patent_loops, dict) else {},
         "paper": paper_loops if isinstance(paper_loops, dict) else {},
     }
-    for goal in ("novelty_search", "gap_search"):
+    source_order_goals = ("novelty_search",) if state.get("contract_version", 0) >= 5 else (
+        "novelty_search", "gap_search",
+    )
+    for goal in source_order_goals:
         preferred_loop = source_loops[preferred].get(goal)
         fallback_loop = source_loops[fallback].get(goal)
         preferred_status = preferred_loop.get("status") if isinstance(preferred_loop, dict) else None
@@ -561,6 +756,10 @@ def validate_search_source_semantics(task_dir: Path, state: dict, errors: list[s
             f"{state_path}: search_gap_source_files must reference selected gap evidence",
             errors,
         )
+
+    if state.get("contract_version", 0) >= 5:
+        validate_gap_source_routes(state_path, state, gap_source_files, judge_started, errors)
+        return
 
     if gap_exists is not True or preferred not in {"paper", "patent"}:
         return

@@ -1,6 +1,6 @@
 # Paper Branch
 
-论文分支是否先执行由 `workflow_state.search_source_priority` 决定，不由 `feature.paper_search_recommended` 直接启停。`preferred="paper"` 时，论文 `novelty_search` 和论文 `gap_search` 都先于同目标的专利来源；`fallback="paper"` 时，优先专利来源受控终止后仍有缺口才启动论文。false 只推荐专利优先，绝不表示禁用论文。
+论文 novelty 分支是否先执行由 `workflow_state.search_source_priority` 决定，不由 `feature.paper_search_recommended` 直接启停。论文 gap 分支则由当前 `gap_source_routes[gap_route_id]` 决定：route 的 `preferred="paper"` 时论文先行，`fallback="paper"` 时该 route 的专利来源受控终止后仍有缺口才启动论文。false 只推荐整体/novelty 专利优先，绝不表示禁用论文或决定 gap 顺序。
 
 论文分支不复用 `search/screen`；逻辑轮次登记在 state 的 `paper_rounds`，物理输出统一写入各自 `attempt_dir`。
 
@@ -18,7 +18,7 @@
 
 ## Gap 触发
 
-`search_gap_exists=true` 且论文为优先来源时，协调者必须先创建 `paper_search_goal: "gap_search"` 的论文轮；论文为后备来源时，则在专利 gap 完成、失败、达到上限或受控终止后仍有缺口时创建。任务消息必须传入 `base_docs`、`target_features`、`previous_a_result_files`、`known_paper_ids` 和 `known_dois`。不得以 `confirmed_partial=false` 或 `paper_search_recommended=false` 跳过。
+`search_gap_exists=true` 且当前 route 的 `preferred="paper"` 时，协调者必须先创建 `paper_search_goal: "gap_search"` 的论文轮；`fallback="paper"` 时，则在该 route 的专利 gap 完成、失败、达到上限或受控终止后仍有缺口时创建。任务消息和 `paper_rounds` 记录必须包含 `gap_route_id`，并传入该 route 冻结的 `base_docs`、`target_features`、`previous_a_result_files`、`known_paper_ids` 和 `known_dois`。不得以 `confirmed_partial=false`、`paper_search_recommended=false` 或整体 `search_source_priority` 跳过。
 
 ## 全文确认循环
 

@@ -56,7 +56,7 @@ coordinator 将同一清单作为案件级 report attempt 的显式输入；`rep
 
 coordinator 读取 `workflow_state.json` 并生成 `report.json`。`report` agent 不读取 state 或 `report.json`，只读取任务消息明确传入的 selected `task_info_file`、`feature_result_file`、`compare_result_files` 和 `judge_result_file`；需要核对引文时，只读取对应 compare 明确记录并由 coordinator 传入的 `selected_fulltext_file`。不得扫描目录、按 mtime 或固定文件名猜测结果。
 
-检索局限必须按 `search_source_priority`、两个来源的 novelty/gap loop 状态和受控终止原因说明实际顺序与切换结果。禁止把 `paper_search_recommended=false` 写成未检索论文的原因，也禁止把 `confirmed_partial=false` 写成不存在检索缺口的原因。后备来源未执行时，只能说明优先来源已完整覆盖，并引用其 `reason: "covered_by_preferred_source"`。
+检索局限必须按 `search_source_priority` 说明 novelty 顺序，并按每个 `gap_source_routes` 的实际缺口特征、来源顺序、切换结果和受控终止原因说明 gap 过程。禁止把 `paper_search_recommended=false` 写成未检索论文的原因，也禁止把 `confirmed_partial=false` 写成不存在检索缺口的原因。gap 后备来源未执行时，只能说明该 route 的优先来源已完整覆盖，并引用其 `completion_reason: "covered_by_preferred_source"`。
 
 ## 写作要求
 

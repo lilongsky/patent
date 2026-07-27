@@ -168,7 +168,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         }), encoding="utf-8")
 
         state = {
-            "contract_version": 4,
+            "contract_version": 5,
             "search_source_priority": {
                 "status": "resolved",
                 "preferred": "patent",
@@ -177,6 +177,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
             },
             "search_gap_exists": False,
             "search_gap_source_files": [],
+            "gap_source_routes": {},
             "search_loops": {"gap_search": {"status": "not_started"}},
             "paper_search_loops": {"gap_search": {"status": "not_started"}},
             "tasks": {
@@ -261,6 +262,17 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         state_path.write_text(json.dumps(state), encoding="utf-8")
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 
+    def test_contract_four_keeps_legacy_gap_routing(self):
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["contract_version"] = 4
+        state.pop("gap_source_routes")
+        state["search_gap_exists"] = True
+        state["search_loops"]["gap_search"] = {"status": "running"}
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
     def test_selected_running_attempt_fails(self):
         errors = VALIDATOR.validate_task_workspace(
             self.make_task(attempt_status="running")
@@ -312,6 +324,20 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         state_path = root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         state["search_gap_exists"] = True
+        state["search_gap_source_files"] = ["attempts/compare_D1/attempt_001/result.json"]
+        state["gap_source_routes"] = {
+            "gap_route_001": {
+                "status": "running",
+                "target_feature_ids": ["F4"],
+                "source_files": ["attempts/compare_D1/attempt_001/result.json"],
+                "preferred": "patent",
+                "fallback": "paper",
+                "confidence": "high",
+                "reason_codes": ["device_structure_or_relationship"],
+                "source_progress": {"patent": "completed", "paper": "not_started"},
+                "completion_reason": None,
+            }
+        }
         state["search_loops"]["gap_search"] = {
             "status": "completed",
             "termination_reason": "stagnation_with_incomplete_coverage",
@@ -319,18 +345,54 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         state["paper_search_loops"]["gap_search"] = {"status": "not_needed"}
         state_path.write_text(json.dumps(state), encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("fallback paper gap_search" in error for error in errors))
+        self.assertTrue(any("judge started before gap route" in error for error in errors))
 
-    def test_paper_priority_applies_to_gap_search(self):
+    def test_gap_route_overrides_global_priority(self):
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["search_gap_exists"] = True
+        state["search_gap_source_files"] = ["attempts/compare_D1/attempt_001/result.json"]
+        state["gap_source_routes"] = {
+            "gap_route_001": {
+                "status": "running",
+                "target_feature_ids": ["F7"],
+                "source_files": ["attempts/compare_D1/attempt_001/result.json"],
+                "preferred": "paper",
+                "fallback": "patent",
+                "confidence": "high",
+                "reason_codes": ["algorithm_or_mathematical_mechanism"],
+                "source_progress": {"paper": "not_started", "patent": "running"},
+                "completion_reason": None,
+            }
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("fallback patent started before preferred paper" in error for error in errors))
+
+    def test_patent_gap_route_can_override_global_paper_priority(self):
         root = self.make_task()
         state_path = root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         state["search_source_priority"].update({"preferred": "paper", "fallback": "patent"})
         state["search_gap_exists"] = True
-        state["paper_search_loops"]["gap_search"] = {"status": "not_needed"}
+        state["search_gap_source_files"] = ["attempts/compare_D1/attempt_001/result.json"]
+        state["gap_source_routes"] = {
+            "gap_route_001": {
+                "status": "running",
+                "target_feature_ids": ["F9"],
+                "source_files": ["attempts/compare_D1/attempt_001/result.json"],
+                "preferred": "patent",
+                "fallback": "paper",
+                "confidence": "high",
+                "reason_codes": ["engineering_control_or_integration"],
+                "source_progress": {"patent": "running", "paper": "not_started"},
+                "completion_reason": None,
+            }
+        }
+        state["search_loops"]["gap_search"] = {"status": "running"}
         state_path.write_text(json.dumps(state), encoding="utf-8")
-        errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("preferred paper gap_search cannot be not_needed" in error for error in errors))
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 
     def test_paper_priority_applies_to_novelty_search(self):
         root = self.make_task()
@@ -349,6 +411,20 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         state_path = root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         state["search_gap_exists"] = True
+        state["search_gap_source_files"] = ["attempts/compare_D1/attempt_001/result.json"]
+        state["gap_source_routes"] = {
+            "gap_route_001": {
+                "status": "completed",
+                "target_feature_ids": ["F4"],
+                "source_files": ["attempts/compare_D1/attempt_001/result.json"],
+                "preferred": "patent",
+                "fallback": "paper",
+                "confidence": "high",
+                "reason_codes": ["device_structure_or_relationship"],
+                "source_progress": {"patent": "completed", "paper": "not_needed"},
+                "completion_reason": None,
+            }
+        }
         state["search_loops"]["gap_search"] = {
             "status": "completed",
             "coverage_complete": True,
@@ -356,7 +432,40 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         state["paper_search_loops"]["gap_search"] = {"status": "not_needed"}
         state_path.write_text(json.dumps(state), encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("covered_by_preferred_source" in error for error in errors))
+        self.assertTrue(any("completion_reason" in error for error in errors))
+
+    def test_gap_search_cannot_start_without_route(self):
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["search_gap_exists"] = True
+        state["search_loops"]["gap_search"] = {"status": "running"}
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("before gap_source_routes resolved" in error for error in errors))
+
+    def test_low_confidence_gap_route_uses_global_default(self):
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["search_gap_exists"] = True
+        state["search_gap_source_files"] = ["attempts/compare_D1/attempt_001/result.json"]
+        state["gap_source_routes"] = {
+            "gap_route_001": {
+                "status": "resolved",
+                "target_feature_ids": ["F4", "F7"],
+                "source_files": ["attempts/compare_D1/attempt_001/result.json"],
+                "preferred": "paper",
+                "fallback": "patent",
+                "confidence": "low",
+                "reason_codes": ["mixed_or_uncertain_default"],
+                "source_progress": {"paper": "not_started", "patent": "not_started"},
+                "completion_reason": None,
+            }
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("low confidence must use search_source_priority" in error for error in errors))
 
     def test_new_retrieval_attempt_requires_contract_version(self):
         root = self.make_task()
