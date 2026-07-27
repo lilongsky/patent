@@ -8,7 +8,7 @@ description: Fetch and normalize exactly one patent, DOI paper, or registered ex
 Read exactly one mode reference before using any acquisition tool:
 
 - `target_patent` or `comparative_docs`: read [references/patent-fulltext.md](references/patent-fulltext.md).
-- `paper_doi`: read [references/paper-doi.md](references/paper-doi.md).
+- `paper_doi`（兼容模式名，覆盖 DOI 论文和可核验的中文无 DOI 论文）：read [references/paper-doi.md](references/paper-doi.md).
 - `external_document`: read [references/external-document.md](references/external-document.md).
 
 Do not read references for other modes. The fetch agent's common hard constraints remain authoritative.

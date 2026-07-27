@@ -133,7 +133,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
 class TaskWorkspaceValidationTest(unittest.TestCase):
     def make_task(self, attempt_status="completed", selected="attempt_001"):
         root = Path(self.tempdir.name)
-        attempt_dir = root / "attempts" / "fetch_paper_001" / "attempt_001"
+        attempt_dir = root / "attempts" / "fetch_NPL_paper_001" / "attempt_001"
         artifact = attempt_dir / "artifacts" / "fulltext.md"
         artifact.parent.mkdir(parents=True)
         artifact.write_text("verified paper text", encoding="utf-8")
@@ -141,7 +141,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         output = attempt_dir / "result.json"
         paper_text = "verified paper text"
         output.write_text(json.dumps({
-            "task_key": "fetch:paper_001",
+            "task_key": "fetch_NPL_paper_001",
             "attempt_id": "attempt_001",
             "task_id": "test-task",
             "mode": "paper_doi",
@@ -181,7 +181,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
             "search_loops": {"gap_search": {"status": "not_started"}},
             "paper_search_loops": {"gap_search": {"status": "not_started"}},
             "tasks": {
-                "fetch:paper_001": {
+                "fetch_NPL_paper_001": {
                     "agent": "fetch",
                     "selected_attempt": selected,
                     "attempts": [{
@@ -273,6 +273,37 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         state_path.write_text(json.dumps(state), encoding="utf-8")
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 
+    def test_contract_four_keeps_legacy_paper_task_key(self):
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["contract_version"] = 4
+        task = state["tasks"].pop("fetch_NPL_paper_001")
+        state["tasks"]["fetch:paper_001"] = task
+        result_path = root / task["attempts"][0]["output_file"]
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result["task_key"] = "fetch:paper_001"
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_gap_paper_result_must_match_registered_route(self):
+        state = {
+            "paper_rounds": {
+                "paper_round_001": {"gap_route_id": "gap_route_001"}
+            }
+        }
+        result = {
+            "paper_search_goal": "gap_search",
+            "round_id": "paper_round_001",
+            "gap_route_id": "gap_route_002",
+        }
+        errors = []
+        VALIDATOR.validate_paper_route_result(
+            state, Path("g_result.json"), result, errors
+        )
+        self.assertTrue(any("gap_route_id does not match" in error for error in errors))
+
     def test_selected_running_attempt_fails(self):
         errors = VALIDATOR.validate_task_workspace(
             self.make_task(attempt_status="running")
@@ -284,11 +315,11 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         state_path = root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         state["running_tasks"] = [{
-            "task_key": "fetch:paper_002",
+            "task_key": "fetch_NPL_paper_002",
             "agent": "fetch",
             "attempt_id": "attempt_001",
-            "attempt_dir": "attempts/fetch_paper_002/attempt_001",
-            "output_file": "attempts/fetch_paper_002/attempt_001/result.json",
+            "attempt_dir": "attempts/fetch_NPL_paper_002/attempt_001",
+            "output_file": "attempts/fetch_NPL_paper_002/attempt_001/result.json",
             "input_files": [],
             "status": "running",
         }]
@@ -482,7 +513,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         root = self.make_task()
         state_path = root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
-        state["tasks"]["fetch:paper_001"]["attempts"][0]["output_file"] = "../outside.json"
+        state["tasks"]["fetch_NPL_paper_001"]["attempts"][0]["output_file"] = "../outside.json"
         state_path.write_text(json.dumps(state), encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
         self.assertTrue(any("path escapes workspace" in error for error in errors))
@@ -491,7 +522,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         root = self.make_task()
         outside = root / "outside.md"
         outside.write_text("verified paper text", encoding="utf-8")
-        result_path = root / "attempts" / "fetch_paper_001" / "attempt_001" / "result.json"
+        result_path = root / "attempts" / "fetch_NPL_paper_001" / "attempt_001" / "result.json"
         result = json.loads(result_path.read_text(encoding="utf-8"))
         result["file_path"] = "outside.md"
         result_path.write_text(json.dumps(result), encoding="utf-8")

@@ -54,7 +54,7 @@ model: haiku
 | --- | --- | --- |
 | 单个 `doc_id`，且等于目标公开号 | `target_patent` | 目标专利 |
 | 单个 `doc_task` | `comparative_docs` | 对比专利 |
-| 单个 `paper_doc_task` | `paper_doi` | 论文 DOI |
+| 单个 `paper_doc_task` | `paper_doi` | 论文全文（兼容模式名：DOI 或可核验的中文无 DOI 论文） |
 | 单个 `external_doc_task` | `external_document` | 外部文献正规化 |
 
 缺少模式输入、同时出现多个模式输入或任一模式传入列表时，写 `SINGLE_DOCUMENT_TASK_REQUIRED` 后停止。
