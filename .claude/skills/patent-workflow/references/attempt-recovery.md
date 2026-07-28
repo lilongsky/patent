@@ -6,7 +6,7 @@
 - `attempt_id`：同一 `task_key` 下递增的 `attempt_001`、`attempt_002`。
 - `workspace_root`：当前案件 `workspace/{publication_number}/` 的绝对路径；只在 agent 调用中传递，不写入 state。所有相对输入/输出指针必须相对此根解析，禁止相对进程 cwd 解析。
 - `attempt_dir`：协调者分配的工作目录，固定为 `attempts/{task_key_fs}/{attempt_id}/`；agent 不得自行拼接 `task_key` 为路径。
-- `output_file`：本 attempt 的唯一 JSON 结果文件，必须位于 `attempt_dir`。
+- `output_file`：本 attempt 的唯一结果文件；除 `report` 外必须是位于 `attempt_dir` 的 JSON。`report` 的唯一例外是 workspace 根目录的纯 Markdown `report.md`。
 - `artifact_files`：本 attempt 产生的全文、检索日志或候选文件指针。
 
 ## 文献任务命名空间
@@ -30,7 +30,7 @@
 2. 每次调用只包含一个 agent 合同允许的最小任务：一个 round、一个文献或一次 judge。`fetch` / `compare` 禁止接收文献列表。
 3. 协调者必须传入绝对 `workspace_root`；agent 必须使用任务消息传入的精确输入和输出指针，并把每个相对指针解析为 `workspace_root/{relative_path}`，不得扫描目录猜测“最新”文件、相对进程 cwd 解析或回退到固定旧路径。
 4. agent 开始时用 Bash `mkdir -p "{workspace_root}/{attempt_dir}"`；需要子目录时一并创建。Bash 只用于目录创建和合同明确允许的原子移动，不得用 `cat`、重定向或脚本写 JSON。
-5. `output_file` 已存在时先 Read：JSON 完整且 `task_key` / `attempt_id` 匹配则直接复用；无效或身份不匹配则报告 `output_collision`，不得覆盖。
+5. 非 `report` 的 `output_file` 已存在时先 Read：JSON 完整且 `task_key` / `attempt_id` 匹配则直接复用；无效或身份不匹配则报告 `output_collision`，不得覆盖。`report.md` 已存在时不得启动 `report` agent，先按下述中断恢复规则处理。
 
 ## 结果选择
 
@@ -42,8 +42,8 @@ attempt 结果不可覆盖。协调者必须在显式 `workspace_root` 下校验
 
 恢复时逐条核对 `running_tasks`：
 
-1. `output_file` 存在且通过校验：标记 completed，选择该 attempt，移出 `running_tasks`，不得重跑。
-2. `output_file` 存在但 JSON 无效、字段缺失或 artifact 不完整：标记 failed，保留原文件，创建下一 attempt。
+1. 非 `report` 的 `output_file` 存在且 JSON、身份和 artifact 通过校验：标记 completed，选择该 attempt，移出 `running_tasks`，不得重跑。`report.md` 存在时，先将 attempt 标记 completed 但不 selected，再运行 task validator；全部通过后选择该 attempt 并移出 `running_tasks`，不得重跑。
+2. 非 `report` 的 `output_file` 存在但 JSON 无效、字段缺失或 artifact 不完整：标记 failed，保留原文件，创建下一 attempt。task validator 报告 `report.md` 不是纯 Markdown或仍是 JSON/JSONL 包装时，标记 failed，将原文件原子移动到未占用的 `{attempt_dir}/report.invalid.md` 并登记为 artifact，再创建下一 attempt；只有其他校验错误时保留 `report.md` 并修复 state，不得重启 `report`。
 3. `output_file` 不存在且当前运行时确认子 agent 仍在执行：继续等待，不得重复启动。
 4. `output_file` 不存在且无法确认子 agent 存活：标记 interrupted，创建下一 attempt；新 attempt 必须使用新目录和新输出文件。
 5. 同一 `task_key + attempt_id` 永远不得启动两次。

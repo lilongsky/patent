@@ -212,8 +212,8 @@ def validate_contract() -> list[str]:
         ".claude/agents/feature.md": ["retrieval_contract_version", "translation_variants_en", "机器翻译变体"],
         ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败"],
         ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted"],
-        ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists"],
-        ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}"],
+        ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists", "有效纯 Markdown"],
+        ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}", "JSON/JSONL", "report.invalid.md"],
         ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id"],
         ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "gap_source_routes", "paper_a_confirmation"],
         ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成"],
@@ -263,12 +263,26 @@ def load_json(path: Path, errors: list[str]) -> dict | None:
     return value
 
 
+def is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    return True
+
+
 def validate_report_markdown(path: Path, errors: list[str]) -> None:
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         errors.append(f"{path}: unreadable Markdown: {exc}")
         return
+    lines = [line for line in text.splitlines() if line.strip()]
+    require(
+        not is_json(text) and not (len(lines) > 1 and all(is_json(line) for line in lines)),
+        f"{path}: report must be plain Markdown, not JSON/JSONL",
+        errors,
+    )
     require(text.count("\n") >= 2, f"{path}: report Markdown must contain real line breaks", errors)
 
 

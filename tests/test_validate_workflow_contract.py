@@ -276,6 +276,16 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         errors = VALIDATOR.validate_task_workspace(root)
         self.assertTrue(any("real line breaks" in error for error in errors))
 
+        wrappers = [
+            json.dumps({"result": "# Report\n\nBody"}, indent=2),
+            "\n".join(json.dumps({"result": "# Report\n\nBody"}) for _ in range(3)),
+        ]
+        for wrapper in wrappers:
+            with self.subTest(wrapper=wrapper):
+                report.write_text(wrapper, encoding="utf-8")
+                errors = VALIDATOR.validate_task_workspace(root)
+                self.assertTrue(any("not JSON/JSONL" in error for error in errors))
+
     def test_pending_priority_passes_before_search_starts(self):
         root = self.make_task()
         state_path = root / "workflow_state.json"
