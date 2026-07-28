@@ -198,7 +198,7 @@ def validate_contract() -> list[str]:
 
     markers = {
         "CLAUDE.md": ["claude --agent coordinator", "workspace_root", "selected pointers"],
-        ".claude/agents/coordinator.md": ["patent-workflow", "未加载对应 reference 不得写", "selected 结果", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH"],
+        ".claude/agents/coordinator.md": ["patent-workflow", "未加载对应 reference 不得写", "selected 结果", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task"],
         ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "never ask a subagent"],
         ".claude/agents/fetch.md": ["mode\": \"target_patent", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "mcp__annas__article_download", "机器生成模板"],
         ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
@@ -261,6 +261,15 @@ def load_json(path: Path, errors: list[str]) -> dict | None:
         errors.append(f"{path}: root must be an object")
         return None
     return value
+
+
+def validate_report_markdown(path: Path, errors: list[str]) -> None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        errors.append(f"{path}: unreadable Markdown: {exc}")
+        return
+    require(text.count("\n") >= 2, f"{path}: report Markdown must contain real line breaks", errors)
 
 
 def resolve_under(root: Path, relative: object, label: str, errors: list[str]) -> Path | None:
@@ -813,6 +822,7 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
             if not isinstance(task, dict):
                 errors.append(f"{state_path}: tasks[{task_key!r}] must be an object")
                 continue
+            is_report = task_key == "report" and task.get("agent") == "report"
             attempts = task.get("attempts")
             require(isinstance(attempts, list) and attempts, f"{state_path}: task {task_key!r} has no attempts", errors)
             by_id: dict[str, dict] = {}
@@ -837,11 +847,18 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                         f"{state_path}: attempt {task_key!r}/{attempt_id} output_file",
                         errors,
                     )
-                    require(
-                        attempt_dir is not None and result_path is not None and is_under(result_path, attempt_dir),
-                        f"{state_path}: attempt {task_key!r}/{attempt_id} output_file must stay inside attempt_dir",
-                        errors,
-                    )
+                    if is_report:
+                        require(
+                            result_path == (task_dir / "report.md").resolve(),
+                            f"{state_path}: report output_file must be report.md",
+                            errors,
+                        )
+                    else:
+                        require(
+                            attempt_dir is not None and result_path is not None and is_under(result_path, attempt_dir),
+                            f"{state_path}: attempt {task_key!r}/{attempt_id} output_file must stay inside attempt_dir",
+                            errors,
+                        )
                     artifact_files = attempt.get("artifact_files", [])
                     require(
                         isinstance(artifact_files, list),
@@ -858,8 +875,12 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                     if attempt.get("status") in {"completed", "late_completed", "superseded"}:
                         require(isinstance(output_file, str), f"{state_path}: completed attempt {task_key!r}/{attempt_id} lacks output_file", errors)
                         if result_path is not None:
-                            result = load_json(result_path, errors)
-                            if result is not None:
+                            if is_report:
+                                validate_report_markdown(result_path, errors)
+                            else:
+                                result = load_json(result_path, errors)
+                                if result is None:
+                                    continue
                                 require(result.get("task_key") == task_key, f"{result_path}: task_key mismatch", errors)
                                 require(result.get("attempt_id") == attempt_id, f"{result_path}: attempt_id mismatch", errors)
                                 if task.get("agent") == "fetch" and attempt_dir is not None:
