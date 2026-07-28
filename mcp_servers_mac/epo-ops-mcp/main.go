@@ -671,6 +671,9 @@ func toDocDB(docID string) (string, error) {
 		return "", fmt.Errorf("patent number too short: %s", docID)
 	}
 	country := strings.ToUpper(docID[:2])
+	if country == "CN" {
+		return "", fmt.Errorf("EPO OPS fulltext does not support CN publications: %s", docID)
+	}
 	rest := docID[2:]
 
 	var number, kind string
@@ -987,7 +990,7 @@ func toolsListResult() interface{} {
 			},
 			{
 				"name":        "get_patent_fulltext",
-				"description": "获取专利全文（权利要求书 + 说明书），仅支持EPO数据库中的专利。",
+				"description": "获取专利全文（权利要求书 + 说明书），仅支持 EPO OPS 全文覆盖的非 CN 专利。",
 				"inputSchema": map[string]interface{}{
 					"type":     "object",
 					"required": []string{"doc_id"},
