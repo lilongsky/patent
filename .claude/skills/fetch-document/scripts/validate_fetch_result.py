@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 CONTRACT_PATH = Path(__file__).parents[1] / "references/result-contract.json"
+LOCAL_PDF_OCR_SOURCES = {"local_pdf", "paddleocr_vl", "deepseek_ocr_2"}
 
 
 def load_contract() -> dict:
@@ -92,6 +93,18 @@ def validate_result(
     method = result.get("method")
     if method is not None and method not in mode_contract.get("methods", []):
         errors.append(f"invalid method for {mode}: {method}")
+    if mode == "comparative_docs" and method == "local_pdf_ocr":
+        sources = {
+            str(attempt.get("source", "")).strip().casefold()
+            for attempt in (attempts if isinstance(attempts, list) else [])
+            if isinstance(attempt, dict)
+        }
+        invalid_sources = sorted(sources - LOCAL_PDF_OCR_SOURCES)
+        if invalid_sources:
+            errors.append(
+                "local_pdf_ocr attempts must use only local PDF or OCR sources: "
+                + ", ".join(invalid_sources)
+            )
 
     if result.get("status") == "success":
         if fulltext_output_file is None:
