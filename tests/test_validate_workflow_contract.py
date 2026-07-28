@@ -251,6 +251,41 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
     def test_completed_selected_paper_attempt_passes(self):
         self.assertEqual(VALIDATOR.validate_task_workspace(self.make_task()), [])
 
+    def test_report_markdown_requires_real_line_breaks(self):
+        root = self.make_task()
+        (root / "attempts" / "report" / "attempt_001").mkdir(parents=True)
+        report = root / "report.md"
+        report.write_text("# Report\n\nBody", encoding="utf-8")
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"]["report"] = {
+            "agent": "report",
+            "selected_attempt": "attempt_001",
+            "attempts": [{
+                "attempt_id": "attempt_001",
+                "attempt_dir": "attempts/report/attempt_001",
+                "output_file": "report.md",
+                "artifact_files": [],
+                "status": "completed",
+            }],
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        report.write_text(r"# Report\n\nBody", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("real line breaks" in error for error in errors))
+
+        wrappers = [
+            json.dumps({"result": "# Report\n\nBody"}, indent=2),
+            "\n".join(json.dumps({"result": "# Report\n\nBody"}) for _ in range(3)),
+        ]
+        for wrapper in wrappers:
+            with self.subTest(wrapper=wrapper):
+                report.write_text(wrapper, encoding="utf-8")
+                errors = VALIDATOR.validate_task_workspace(root)
+                self.assertTrue(any("not JSON/JSONL" in error for error in errors))
+
     def test_pending_priority_passes_before_search_starts(self):
         root = self.make_task()
         state_path = root / "workflow_state.json"

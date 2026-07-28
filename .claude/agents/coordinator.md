@@ -41,4 +41,4 @@ skills: [patent-workflow]
 - 外部现有技术、常识证据和报告阶段继续使用对应的 path-scoped `.claude/rules/*.md`；它们仅在相关文件被读取时加载。
 - EPO 用量查询由 `search` 使用其显式 MCP 工具执行；协调者只读取 task 指定的结果。
 - selected judge 完成且无需补充公知常识证据后，协调者先生成机器可读 `report.json`，再登记唯一案件级 `report` attempt，显式传入 selected `task_info_file`、`feature_result_file`、全部 `compare_result_files`、`judge_result_file`、各 compare 的 `selected_fulltext_file` 以及由 state 汇总的检索过程和失败论文清单；不得传目录或让 agent 猜测最新文件。
-- `report` 返回完整 Markdown 后，协调者使用 Write 原样写入 `report.md`，再选择该案件级 attempt；其 `output_file: "report.md"` 即最终 Markdown 指针。不得自行补写报告内容，不得调用 `scripts/report_json_to_md.py`，也不得增加 packet、哈希快照、复制或 materialize 阶段。
+- `report` 返回完整 Markdown 后，只能使用 Agent / `task-notification` 中已解码的 `result` 调用 Write 原样写入 `report.md`；禁止读取或字符串截取通知的 `output-file` / JSONL。将 attempt 标记 completed 但尚不 selected，运行 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}"`；通过后才能选择该案件级 attempt 并完成。不得自行补写报告内容，不得调用 `scripts/report_json_to_md.py`，也不得增加 packet、哈希快照、复制或 materialize 阶段。
