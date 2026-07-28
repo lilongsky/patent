@@ -300,9 +300,30 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         }
         errors = []
         VALIDATOR.validate_paper_route_result(
-            state, Path("g_result.json"), result, errors
+            state, Path("g_result.json"), result, "pscreen", errors
         )
         self.assertTrue(any("gap_route_id does not match" in error for error in errors))
+
+    def test_gap_paper_result_must_match_frozen_target_features(self):
+        state = {
+            "paper_rounds": {
+                "paper_round_001": {"gap_route_id": "gap_route_001"}
+            },
+            "gap_source_routes": {
+                "gap_route_001": {"target_feature_ids": ["F4"]}
+            },
+        }
+        result = {
+            "paper_search_goal": "gap_search",
+            "round_id": "paper_round_001",
+            "gap_route_id": "gap_route_001",
+            "target_features": ["F4", "F7"],
+        }
+        errors = []
+        VALIDATOR.validate_paper_route_result(
+            state, Path("g_result.json"), result, "paper", errors
+        )
+        self.assertTrue(any("frozen gap route" in error for error in errors))
 
     def test_selected_running_attempt_fails(self):
         errors = VALIDATOR.validate_task_workspace(

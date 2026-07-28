@@ -33,11 +33,11 @@ model: sonnet
 - `g_result_file`
 - `feature_result_file`、`task_info_file`
 - `known_dois`
-- `g_result.paper_search_goal="gap_search"` 时还必须传入与 G result 完全一致的 `gap_route_id`
+- `g_result.paper_search_goal="gap_search"` 时还必须传入与 G result 完全一致的 `gap_route_id`，以及该 route 冻结的非空 `target_features`
 
 你只能筛选该 `round_id` 的 selected paper attempt，一次调用只处理一个 round 的一个 pscreen attempt，不得读取或覆盖其他轮次/attempt。
 写入前用 Bash 创建 `attempt_dir`。若 `output_file` 已存在，合法且 attempt 身份匹配则复用，否则报告 `output_collision`，不得覆盖。
-若 gap round 缺少 `gap_route_id`，或任务消息与 selected G result 的值不一致，立即写出 `status: "failed"` 和 `error: "GAP_ROUTE_INPUT_REQUIRED"`，不得继续筛选。
+若 gap round 缺少 `gap_route_id` 或非空 `target_features`，或任务消息与 selected G result 的 `gap_route_id` 不一致，立即写出 `status: "failed"` 和 `error: "GAP_ROUTE_INPUT_REQUIRED"`，不得继续筛选。若 selected G result 的 `target_features` 与任务消息中的冻结集合不完全相等，立即写出 `status: "failed"` 和 `error: "GAP_ROUTE_TARGET_MISMATCH"`；不得取并集、补入其他特征或继续筛选。
 
 ### 步骤 1：读取输入
 
@@ -45,7 +45,7 @@ model: sonnet
 
 ### 步骤 2：摘要初筛
 
-对每篇候选按三要素评分。若 `g_result.paper_search_goal="gap_search"`，核心特征只看任务传入或 `g_result` 记录的 `target_features`，不要按全部 `feature` 特征稀释评分。
+对每篇候选按三要素评分。若 `g_result.paper_search_goal="gap_search"`，核心特征只看任务消息传入并已与 G result 核对一致的冻结 `target_features`，不要按全部 `feature` 特征稀释评分。
 
 1. 技术领域是否相同或相近；
 2. 技术问题是否相同或相近；

@@ -130,6 +130,15 @@ class ValidateFetchResultTest(unittest.TestCase):
                 ),
             )
 
+            result["identity_check"]["matched_secondary_fields"] = ["authors"]
+            result["authors"] = []
+            self.assertIn(
+                "paper success without DOI requires matched secondary identity fields",
+                MODULE.validate_result(
+                    result, "paper_doi", "fetch_NPL_p2", "attempt_001", "fulltext.md", cwd
+                ),
+            )
+
     def test_paper_task_key_must_use_current_npl_namespace(self):
         with tempfile.TemporaryDirectory() as directory:
             cwd = Path(directory)

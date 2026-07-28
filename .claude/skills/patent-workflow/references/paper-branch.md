@@ -22,7 +22,7 @@
 
 ## Gap 触发
 
-`search_gap_exists=true` 且当前 route 的 `preferred="paper"` 时，协调者必须先创建 `paper_search_goal: "gap_search"` 的论文轮；`fallback="paper"` 时，则在该 route 的专利 gap 完成、失败、达到上限或受控终止后仍有缺口时创建。任务消息和 `paper_rounds` 记录必须包含 `gap_route_id`，并传入该 route 冻结的 `base_docs`、`target_features`、`previous_a_result_files`、`known_paper_ids` 和 `known_dois`。G/H result 必须原样回显同一 `gap_route_id`；缺失或不一致的 attempt 不得 selected。不得以 `confirmed_partial=false`、`paper_search_recommended=false` 或整体 `search_source_priority` 跳过。
+`search_gap_exists=true` 且当前 route 的 `preferred="paper"` 时，协调者必须先创建 `paper_search_goal: "gap_search"` 的论文轮；`fallback="paper"` 时，则在该 route 的专利 gap 完成、失败、达到上限或受控终止后仍有缺口时创建。任务消息和 `paper_rounds` 记录必须包含 `gap_route_id`，并传入该 route 冻结的 `base_docs`、`target_features`、`previous_a_result_files`、`known_paper_ids` 和 `known_dois`。G result 的 `target_features` 必须与 route 冻结集合完全相等；pscreen 必须用同一冻结集合核对 G result，不得信任扩大后的集合。G/H result 必须原样回显同一 `gap_route_id`；缺失或不一致的 attempt 不得 selected。不得以 `confirmed_partial=false`、`paper_search_recommended=false` 或整体 `search_source_priority` 跳过。
 
 ## 全文确认循环
 

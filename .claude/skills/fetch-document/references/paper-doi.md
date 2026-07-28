@@ -33,7 +33,7 @@ Do not treat a translated `title_zh` for a non-Chinese original as a Chinese pap
 ### Normalize and verify
 
 1. Extract PDF/image content by first calling `mcp__PaddleOCR-VL__paddleocr_vl` with the absolute downloaded path as `input_data`, the absolute `candidate_file` as `output_file`, and the matching `file_type`. If it is unavailable or returns an error, call `mcp__DeepSeek-OCR-2__paddleocr_vl` once with the identical arguments. Never replace failed/unavailable OCR MCP calls with a local PaddleOCR command, package installation, or model download. Clean TXT/Markdown/complete HTML into the same candidate path.
-2. Read only enough of the candidate header to compare title, DOI when applicable, authors, venue, and year. Explicit mismatch is `failed` with `error_code: "fulltext_identity_mismatch"` and `file_path: null`. For a no-DOI paper, record the actually matched secondary fields in `identity_check.matched_secondary_fields` using only `authors`, `venue`, and `year`.
+2. Read only enough of the candidate header to compare title, DOI when applicable, authors, venue, and year. Explicit mismatch is `failed` with `error_code: "fulltext_identity_mismatch"` and `file_path: null`. For a no-DOI paper, record the actually matched secondary fields in `identity_check.matched_secondary_fields` using only `authors`, `venue`, and `year`; a field may be listed only when its selected-paper metadata is non-empty.
 3. Promote the candidate only when identity is `passed` and the text reaches the readable threshold. Otherwise return `partial` or `failed` with identity `unverified`/`failed`.
 
 ## Manual recovery

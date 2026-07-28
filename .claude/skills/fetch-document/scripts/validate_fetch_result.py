@@ -189,11 +189,17 @@ def validate_result(
                             "paper success without DOI requires exact normalized title identity"
                         )
                     matched_fields = identity.get("matched_secondary_fields")
+                    secondary_matches = {
+                        "authors": has_identity_value(result.get("authors")),
+                        "venue": has_identity_value(result.get("venue")),
+                        "year": valid_year(result.get("year")),
+                    }
                     if not (
                         isinstance(matched_fields, list)
                         and matched_fields
                         and all(isinstance(field, str) for field in matched_fields)
-                        and set(matched_fields) <= {"authors", "venue", "year"}
+                        and set(matched_fields) <= set(secondary_matches)
+                        and all(secondary_matches[field] for field in matched_fields)
                     ):
                         errors.append(
                             "paper success without DOI requires matched secondary identity fields"

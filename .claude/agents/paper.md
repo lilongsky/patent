@@ -161,7 +161,7 @@ Bash 仅用于创建本轮输出目录，不得用 shell 重定向、`cat` 或�
     "venue_search": 0,
     "paper_detail": 0
   },
-  "estimated_api_cost_yuan": 0.07
+  "estimated_api_cost_yuan": 0.05
 }
 ```
 

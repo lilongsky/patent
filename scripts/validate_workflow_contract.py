@@ -210,7 +210,7 @@ def validate_contract() -> list[str]:
         ".claude/skills/fetch-document/references/result-contract.json": ["common_required", "attempt_required", "identity_required", "no_doi_required", "matched_secondary_fields"],
         ".claude/skills/fetch-document/scripts/validate_fetch_result.py": ["load_contract", "template_for_mode", "char_count mismatch", "DOCUMENT_NAMESPACE_MISMATCH", "matched secondary identity fields"],
         ".claude/agents/paper.md": ["eligible_no_doi_chinese_count", "中文无 DOI 候选不得被拦截", "gap_route_id", "GAP_ROUTE_INPUT_REQUIRED"],
-        ".claude/agents/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径", "\"doi\": null", "doi_missing_non_chinese", "insufficient_identity_metadata", "gap_route_id", "GAP_ROUTE_INPUT_REQUIRED"],
+        ".claude/agents/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径", "\"doi\": null", "doi_missing_non_chinese", "insufficient_identity_metadata", "gap_route_id", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH"],
         ".claude/agents/compare.md": ["selected F", "每次调用只处理**一个** `doc_id`", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}", "compare_NPL_{external_doc_id}"],
         ".claude/agents/report.md": ["failed_paper_fulltexts", "skipped", "无 DOI"],
         ".claude/agents/feature.md": ["retrieval_contract_version", "translation_variants_en", "机器翻译变体"],
@@ -351,6 +351,7 @@ def validate_paper_route_result(
     state: dict,
     result_path: Path,
     result: dict,
+    agent: str,
     errors: list[str],
 ) -> None:
     if result.get("paper_search_goal") != "gap_search":
@@ -373,6 +374,18 @@ def validate_paper_route_result(
         f"{result_path}: gap_route_id does not match the registered paper round",
         errors,
     )
+    if agent == "paper":
+        routes = state.get("gap_source_routes")
+        route = routes.get(route_id) if isinstance(routes, dict) else None
+        frozen_features = route.get("target_feature_ids") if isinstance(route, dict) else None
+        target_features = result.get("target_features")
+        require(
+            is_unique_string_list(target_features)
+            and is_unique_string_list(frozen_features)
+            and set(target_features) == set(frozen_features),
+            f"{result_path}: target_features do not match the frozen gap route",
+            errors,
+        )
 
 
 def validate_feature_result(result_path: Path, result: dict, errors: list[str]) -> None:
@@ -908,7 +921,9 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                         enforce_document_namespace=state.get("contract_version", 0) >= 5,
                                     )
                                 elif task.get("agent") in {"paper", "pscreen"}:
-                                    validate_paper_route_result(state, result_path, result, errors)
+                                    validate_paper_route_result(
+                                        state, result_path, result, task["agent"], errors
+                                    )
                                 elif task.get("agent") in {"feature", "search", "screen"}:
                                     is_legacy = attempt_id == "attempt_legacy_001"
                                     require(
