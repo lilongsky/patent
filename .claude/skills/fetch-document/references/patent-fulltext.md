@@ -19,7 +19,7 @@ If `doc_task.local_pdf_path` is present:
 
 1. Resolve it beneath `workspace_root`, require a real PDF payload, and verify the expected publication number from the extracted text.
 2. OCR it directly with PaddleOCR-VL, then exactly one DeepSeek-OCR-2 fallback as described below.
-3. On complete, readable, identity-matched text, set `method: "local_pdf_ocr"` and record the local PDF and actual OCR tool in `attempts`.
+3. On complete, readable, identity-matched text, set `method: "local_pdf_ocr"`. In `attempts.source`, use only `local_pdf` for the input and `paddleocr_vl` / `deepseek_ocr_2` for the OCR calls actually made.
 4. Never call Google Patents, WebSearch/WebFetch, or EPO in this attempt. If the local file is invalid, incomplete, or identity-mismatched, fail closed; an online retry requires a new attempt without `local_pdf_path`.
 
 ### Online patent acquisition

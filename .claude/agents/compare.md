@@ -16,7 +16,7 @@ model: opus
 
 ### 输入文件
 - 任务消息指定的 `task_info_file`、selected `feature_result_file`
-- 任务消息指定的 selected `source_result_file`（专利 screen 或论文 pscreen）
+- 任务消息指定的 selected `source_result_file`（专利 screen 或论文 pscreen）；selected F 为 `local_pdf_ocr` 时必须显式传 `source_result_file: null`
 - 任务消息指定的 selected `f_result_file` 和其中一致的 `fulltext_file`
 
 ### 输出文件
@@ -26,16 +26,19 @@ model: opus
 
 **【重要】每次调用必须重新载入所有文件，不使用任何历史 session 中的记忆！**
 
-1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`source_result_file`、`f_result_file`、`fulltext_file` 和**单个** `doc_id`（**不是列表**）。论文/NPL 还必须传入 `external_doc_id`、`doc_type: "scholar_paper"`，其 `doc_id` 固定为 `NPL:{external_doc_id}`。输出中的 `selected_fulltext_file` 必须原样记录该 `fulltext_file` 指针。读取任何输入前先校验命名空间：
+1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`source_result_file`（可为 `null`）、`f_result_file`、`fulltext_file` 和**单个** `doc_id`（**不是列表**）。论文/NPL 还必须传入 `external_doc_id`、`doc_type: "scholar_paper"`，其 `doc_id` 固定为 `NPL:{external_doc_id}`。输出中的 `selected_fulltext_file` 必须原样记录该 `fulltext_file` 指针。读取任何输入前先校验命名空间：
    - 专利必须使用 `task_key: "compare_{doc_id}"`、`attempt_dir: "attempts/compare_{doc_id}/{attempt_id}"`，且相关路径不得含 `NPL`。
    - 非专利文献必须使用 `task_key: "compare_NPL_{external_doc_id}"`、`attempt_dir: "attempts/compare_NPL_{external_doc_id}/{attempt_id}"`。
    - 任一字段不一致时立即报告 `DOCUMENT_NAMESPACE_MISMATCH` 并停止，不得创建目录或写结果。
 2. 使用 Read 工具读取：
+   - 首先 `read(file_path="{project_path}/workspace/{publication_number}/{f_result_file}")`
    - `read(file_path="{project_path}/workspace/{publication_number}/{task_info_file}")`
    - `read(file_path="{project_path}/workspace/{publication_number}/{feature_result_file}")`
-   - `read(file_path="{project_path}/workspace/{publication_number}/{source_result_file}")`
-   - `read(file_path="{project_path}/workspace/{publication_number}/{f_result_file}")`
-   - 只有 selected F 为 `success`、论文身份为 `passed` 且其 `file_path` 等于任务传入的 `fulltext_file` 才能继续。
+   - 只有 selected F 为 `success` 且其 `file_path` 等于任务传入的 `fulltext_file` 才能继续；论文还要求身份为 `passed`。
+   - `method: "local_pdf_ocr"` 只允许专利：selected F 的 `d_result_file` 和任务中的 `source_result_file` 必须都为 `null`，不读取 screen 文件。
+   - 其他专利方法要求任务中的 `source_result_file` 与 selected F 的 `d_result_file` 完全一致，再读取该 selected screen。
+   - 论文要求非空的 selected `source_result_file`，将其作为 `h_result_file` 读取 selected pscreen。
+   - 专利输出中的 `source_round_id`、`search_goal`、`d_result_file` 必须逐字继承 selected F；因此 `local_pdf_ocr` 输出 `d_result_file: null`。任一来源指针不一致时停止，不得猜测或扫描目录。
 3. 读取待评审文档的全文（如存在）：
    - `read(file_path="{project_path}/workspace/{publication_number}/{fulltext_file}")`
 4. 进行特征比对分析（基于本申请权利要求 + `feature` 特征）
@@ -133,7 +136,7 @@ model: opus
   "a_result_file": "{output_file}",
   "source_round_id": "round_001",
   "search_goal": "novelty_search",
-  "d_result_file": "{source_result_file}",
+  "d_result_file": "{selected_f_d_result_file}",
   "h_result_file": null,
   "doc_type": "patent",
   "external_doc_id": null,

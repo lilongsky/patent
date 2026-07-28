@@ -84,14 +84,43 @@ class ValidateFetchResultTest(unittest.TestCase):
         methods = MODULE.load_contract()["modes"]["comparative_docs"]["methods"]
         self.assertIn("local_pdf_ocr", methods)
 
-    def test_local_pdf_ocr_rejects_epo_attempt(self):
+    def test_local_pdf_ocr_rejects_online_attempts(self):
+        for source in (
+            "epo_mcp", "google_patents_pdf", "WebSearch", "WebFetch", "public_pdf"
+        ):
+            with self.subTest(source=source):
+                errors = MODULE.validate_result(
+                    {
+                        "mode": "comparative_docs",
+                        "task_key": "fetch_CN2A",
+                        "attempt_id": "attempt_001",
+                        "method": "local_pdf_ocr",
+                        "attempts": [{"source": source, "status": "failed"}],
+                    },
+                    "comparative_docs",
+                    "fetch_CN2A",
+                    "attempt_001",
+                    None,
+                    Path("/tmp"),
+                )
+                self.assertTrue(any(
+                    error.startswith(
+                        "local_pdf_ocr attempts must use only local PDF or OCR sources"
+                    )
+                    for error in errors
+                ))
+
+    def test_local_pdf_ocr_accepts_declared_local_sources(self):
         errors = MODULE.validate_result(
             {
                 "mode": "comparative_docs",
                 "task_key": "fetch_CN2A",
                 "attempt_id": "attempt_001",
                 "method": "local_pdf_ocr",
-                "attempts": [{"source": "epo_mcp", "status": "failed"}],
+                "attempts": [
+                    {"source": "local_pdf", "status": "success"},
+                    {"source": "paddleocr_vl", "status": "success"},
+                ],
             },
             "comparative_docs",
             "fetch_CN2A",
@@ -99,7 +128,12 @@ class ValidateFetchResultTest(unittest.TestCase):
             None,
             Path("/tmp"),
         )
-        self.assertIn("local_pdf_ocr must not attempt EPO fulltext", errors)
+        self.assertFalse(any(
+            error.startswith(
+                "local_pdf_ocr attempts must use only local PDF or OCR sources"
+            )
+            for error in errors
+        ))
 
 
 if __name__ == "__main__":

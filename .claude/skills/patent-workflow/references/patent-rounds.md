@@ -25,6 +25,7 @@
 - 协调者在单篇 `doc_task` 中传入 task-relative `local_pdf_path`，并将同一路径登记到 attempt 的 `input_files`；`batch_id`、`d_result_file` 可为 `null`，但仍须传入 `doc_id`、`doc_type: "patent"`、`source_round_id` 和 `search_goal`。
 - 委派消息还必须传入合同要求的 `publication_number`、`task_id`、`candidate_file` 和 `fulltext_output_file`。协调者只传结构化输入，不得在委派消息中重排来源或指定 EPO/Google/OCR 的调用顺序。
 - `local_pdf_path` 存在时由 `fetch` 按其专利全文 reference 直接校验、OCR 和验明公开号；该 attempt 不再尝试在线全文源。
+- selected F 的 `method: "local_pdf_ocr"` 成功后，协调者启动 `compare` 时显式传 `source_result_file: null`。`compare` 先读 selected F，继承其中的 `source_round_id`、`search_goal`、`d_result_file: null`，并跳过 screen 文件。
 
 ## 后续轮创建
 
