@@ -12,7 +12,9 @@ PAPER_SEARCH_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/p
 SEARCH_PRO_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/paper/search/pro"
 DETAIL_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/paper/detail"
 INFO_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/paper/info"
+PAPER_RELATION_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/paper/relation"
 PERSON_SEARCH_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/person/search"
+VENUE_SEARCH_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/venue/search"
 
 
 def get_token() -> Optional[str]:
@@ -30,11 +32,26 @@ def tool_response(req_id: Any, result: dict) -> dict:
     return {"jsonrpc": "2.0", "id": req_id, "result": payload}
 
 
+def _encode_topic_groups(groups: Optional[List[Any]]) -> Optional[str]:
+    """Encode AMiner topic groups, accepting a flat list as shorthand."""
+    if not groups:
+        return None
+    normalized = groups if all(isinstance(group, list) for group in groups) else [groups]
+    if not all(
+        isinstance(group, list)
+        and group
+        and all(isinstance(term, str) and term.strip() for term in group)
+        for group in normalized
+    ):
+        raise ValueError("topic groups must be non-empty arrays of non-empty strings")
+    return json.dumps(normalized, ensure_ascii=False)
+
+
 def search_papers(
     query: Optional[str] = None,
-    topic_high: Optional[List[str]] = None,
-    topic_middle: Optional[List[str]] = None,
-    topic_low: Optional[List[str]] = None,
+    topic_high: Optional[List[Any]] = None,
+    topic_middle: Optional[List[Any]] = None,
+    topic_low: Optional[List[Any]] = None,
     title: Optional[List[str]] = None,
     doi: Optional[str] = None,
     year: Optional[List[int]] = None,
@@ -54,7 +71,7 @@ def search_papers(
 
     Priority: query > topic_high > topic_middle > topic_low
     - query: 自然语言搜索（较慢），会将问题拆分关键词后查找论文。传入此参数时，topic_high/middle/low 会被忽略。
-    - topic_high/middle/low: 关键词列表搜索，高/中/低优先级关键词（AND 关系）。
+    - topic_high/middle/low: 嵌套关键词组；组内 OR，组间 AND。
     """
 
     token = get_token()
@@ -65,23 +82,26 @@ def search_papers(
     # query 参数优先：如果使用 query，则忽略 topic_* 参数
     use_query = bool(query)
 
-    payload = {"use_topic": bool(use_query or topic_high or topic_middle or topic_low)}
+    use_topics = bool(topic_high or topic_middle or topic_low)
+    payload = {"use_topic": bool(use_query or use_topics)}
 
     if use_query:
         # query 自然语言搜索，会被拆分为关键词
         payload["query"] = query
-    elif topic_high:
-        # Convert list of keywords to nested array format
-        # [['keyword1', 'keyword2'], ['keyword3']] -> inner array is OR, outer is AND
-        payload["topic_high"] = json.dumps([topic_high])
-        if topic_middle:
-            payload["topic_middle"] = json.dumps([topic_middle])
-        if topic_low:
-            payload["topic_low"] = json.dumps([topic_low])
-
-    if title:
+    elif use_topics:
+        try:
+            for name, groups in (
+                ("topic_high", topic_high),
+                ("topic_middle", topic_middle),
+                ("topic_low", topic_low),
+            ):
+                encoded = _encode_topic_groups(groups)
+                if encoded:
+                    payload[name] = encoded
+        except ValueError as e:
+            return {"error": str(e)}
+    elif title:
         payload["title"] = title
-        payload["use_topic"] = False
 
     if doi:
         payload["doi"] = doi
@@ -95,8 +115,8 @@ def search_papers(
     if n_citation_flag is not None:
         payload["n_citation_flag"] = n_citation_flag
 
-    payload["size"] = min(size, 100)  # Max 100
-    payload["offset"] = offset
+    payload["size"] = max(1, min(size, 100))
+    payload["offset"] = max(0, min(offset, 10000))
 
     if force_citation_sort:
         payload["force_citation_sort"] = True
@@ -269,6 +289,34 @@ def get_paper_info(paper_ids: List[str]) -> dict:
         return {"error": str(e)}
 
 
+def get_paper_references(paper_id: str) -> dict:
+    """Get the papers cited by one AMiner paper."""
+    token = get_token()
+    if not token:
+        return {"error": "AMINER_API_KEY or AMINER_TOKEN environment variable not set"}
+    if not paper_id:
+        return {"error": "paper_id is required"}
+
+    headers = {
+        "Authorization": token,
+        "X-Platform": "openclaw",
+    }
+
+    try:
+        response = httpx.get(
+            PAPER_RELATION_API_URL,
+            params={"id": paper_id},
+            headers=headers,
+            timeout=30.0,
+        )
+        response.raise_for_status()
+        return response.json()
+    except httpx.HTTPStatusError as e:
+        return {"error": f"HTTP error: {e.response.status_code}", "detail": e.response.text}
+    except Exception as e:
+        return {"error": str(e)}
+
+
 def get_paper_detail(paper_id: str) -> dict:
     """Get detailed paper information including DOI via AMiner detail API.
 
@@ -292,6 +340,35 @@ def get_paper_detail(paper_id: str) -> dict:
 
     try:
         response = httpx.get(DETAIL_API_URL, params=params, headers=headers, timeout=30.0)
+        response.raise_for_status()
+        return response.json()
+    except httpx.HTTPStatusError as e:
+        return {"error": f"HTTP error: {e.response.status_code}", "detail": e.response.text}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def search_venues(name: str) -> dict:
+    """Resolve a journal or conference name to AMiner venue IDs."""
+    token = get_token()
+    if not token:
+        return {"error": "AMINER_API_KEY or AMINER_TOKEN environment variable not set"}
+    if not name:
+        return {"error": "name is required"}
+
+    headers = {
+        "Content-Type": "application/json;charset=utf-8",
+        "Authorization": token,
+        "X-Platform": "openclaw",
+    }
+
+    try:
+        response = httpx.post(
+            VENUE_SEARCH_API_URL,
+            json={"name": name},
+            headers=headers,
+            timeout=30.0,
+        )
         response.raise_for_status()
         return response.json()
     except httpx.HTTPStatusError as e:
@@ -359,7 +436,7 @@ def _handle_request(request: dict) -> Optional[dict]:
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "AMiner Paper Search", "version": "1.0.0"}
+                "serverInfo": {"name": "AMiner Paper Search", "version": "1.1.0"}
             }
         }
 
@@ -371,21 +448,44 @@ def _handle_request(request: dict) -> Optional[dict]:
                 "tools": [
                     {
                         "name": "search_papers",
-                        "description": "Search academic papers via AMiner Paper QA Search API (/api/paper/qa/search, natural-language or topic mode). Use concise natural-language queries (about 50-100 Chinese chars or equivalent) or topic_* arrays. Priority: query > topic_high > topic_middle > topic_low. Returns paper id/title/doi when available; not abstracts.",
+                        "description": "Search academic papers via AMiner Paper QA Search API (/api/paper/qa/search, 0.05 yuan/call). Use a concise query or structured topic_* groups. Structured groups are OR within each inner array and AND across arrays. query takes priority over topic_*, and topic_* takes priority over title. Returns paper id/title/doi when available; not abstracts.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "query": {"type": "string", "description": "Concise natural-language search query. Takes priority over topic_* params. The backend splits it into metadata keywords."},
-                                "topic_high": {"type": "array", "items": {"type": "string"}, "description": "High priority keywords (AND relation). Ignored if query is provided."},
-                                "topic_middle": {"type": "array", "items": {"type": "string"}, "description": "Medium priority keywords. Ignored if query is provided."},
-                                "topic_low": {"type": "array", "items": {"type": "string"}, "description": "Low priority keywords. Ignored if query is provided."},
+                                "topic_high": {
+                                    "oneOf": [
+                                        {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                                        {"type": "array", "items": {"type": "array", "items": {"type": "string"}, "minItems": 1}, "minItems": 1},
+                                    ],
+                                    "description": "Required concept groups. Nested form: [[synonymA, synonymB], [requiredConcept]] means (A OR B) AND requiredConcept. A flat array is accepted as one OR group. Ignored if query is provided.",
+                                },
+                                "topic_middle": {
+                                    "oneOf": [
+                                        {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                                        {"type": "array", "items": {"type": "array", "items": {"type": "string"}, "minItems": 1}, "minItems": 1},
+                                    ],
+                                    "description": "Strongly boosted concept groups; same nested OR/AND format as topic_high.",
+                                },
+                                "topic_low": {
+                                    "oneOf": [
+                                        {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                                        {"type": "array", "items": {"type": "array", "items": {"type": "string"}, "minItems": 1}, "minItems": 1},
+                                    ],
+                                    "description": "Weakly boosted concept groups; same nested OR/AND format as topic_high.",
+                                },
                                 "title": {"type": "array", "items": {"type": "string"}, "description": "Title keywords search"},
-                                "year": {"type": "array", "items": {"type": "number"}, "description": "Year range, e.g. [2020, 2024]"},
+                                "doi": {"type": "string", "description": "Exact DOI filter"},
+                                "year": {"type": "array", "items": {"type": "integer"}, "description": "Publication years to include, e.g. [2020, 2021, 2022]"},
                                 "sci_flag": {"type": "boolean", "description": "Filter SCI papers only"},
+                                "n_citation_flag": {"type": "boolean", "description": "Boost highly cited papers without forcing a complete citation sort"},
                                 "size": {"type": "integer", "default": 20, "description": "Number of results (max 100)"},
-                                "offset": {"type": "integer", "default": 0, "description": "Result offset"},
+                                "offset": {"type": "integer", "default": 0, "description": "Result offset (0-10000)"},
                                 "author_terms": {"type": "array", "items": {"type": "string"}, "description": "Author name search"},
                                 "org_terms": {"type": "array", "items": {"type": "string"}, "description": "Organization search"},
+                                "author_id": {"type": "array", "items": {"type": "string"}, "description": "AMiner author IDs to include"},
+                                "org_id": {"type": "array", "items": {"type": "string"}, "description": "AMiner organization IDs to include"},
+                                "venue_ids": {"type": "array", "items": {"type": "string"}, "description": "AMiner journal/conference IDs to include; resolve names with search_venues"},
                                 "force_citation_sort": {"type": "boolean", "default": False, "description": "Sort by citation count"},
                                 "force_year_sort": {"type": "boolean", "default": False, "description": "Sort by year"},
                             },
@@ -434,6 +534,17 @@ def _handle_request(request: dict) -> Optional[dict]:
                         }
                     },
                     {
+                        "name": "get_paper_references",
+                        "description": "Paid backward-citation expansion (/api/paper/relation, 0.10 yuan/call). Returns papers cited by one seed paper. Use only for a small number of strong, relevant seeds; this does not return papers that cite the seed.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string", "description": "AMiner paper ID of the seed paper"},
+                            },
+                            "required": ["id"],
+                        }
+                    },
+                    {
                         "name": "get_paper_detail",
                         "description": "Paid single-paper detail API (/api/paper/detail, 0.01 yuan/query). Parameters: id (paper ID). Returns full abstract/keywords/authors/doi/venue/year when available. Use only when full metadata is necessary; do not call by default just to get more information.",
                         "inputSchema": {
@@ -442,6 +553,17 @@ def _handle_request(request: dict) -> Optional[dict]:
                                 "id": {"type": "string", "description": "Paper ID from AMiner search results"},
                             },
                             "required": ["id"],
+                        }
+                    },
+                    {
+                        "name": "search_venues",
+                        "description": "Free AMiner journal/conference lookup (/api/venue/search). Resolve a venue name or alias to venue IDs before filtering search_papers by venue_ids and year.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "description": "Journal or conference name/alias, e.g. Nature or NeurIPS"},
+                            },
+                            "required": ["name"],
                         }
                     },
                     {
@@ -474,12 +596,17 @@ def _handle_request(request: dict) -> Optional[dict]:
                 topic_middle=arguments.get("topic_middle"),
                 topic_low=arguments.get("topic_low"),
                 title=arguments.get("title"),
+                doi=arguments.get("doi"),
                 year=arguments.get("year"),
                 sci_flag=arguments.get("sci_flag"),
+                n_citation_flag=arguments.get("n_citation_flag"),
                 size=arguments.get("size", 20),
                 offset=arguments.get("offset", 0),
                 author_terms=arguments.get("author_terms"),
                 org_terms=arguments.get("org_terms"),
+                author_id=arguments.get("author_id"),
+                org_id=arguments.get("org_id"),
+                venue_ids=arguments.get("venue_ids"),
                 force_citation_sort=arguments.get("force_citation_sort", False),
                 force_year_sort=arguments.get("force_year_sort", False),
             )
@@ -541,9 +668,35 @@ def _handle_request(request: dict) -> Optional[dict]:
                 }
             }
 
+        if tool_name == "get_paper_references":
+            result = get_paper_references(
+                paper_id=arguments.get("id", ""),
+            )
+
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}]
+                }
+            }
+
         if tool_name == "get_paper_detail":
             result = get_paper_detail(
                 paper_id=arguments.get("id", ""),
+            )
+
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}]
+                }
+            }
+
+        if tool_name == "search_venues":
+            result = search_venues(
+                name=arguments.get("name", ""),
             )
 
             return {

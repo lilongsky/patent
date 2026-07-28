@@ -77,9 +77,9 @@
 
 {数据来自 report.json.failed_paper_fulltexts；无失败项时写“无”，不得省略该字段。}
 
-| 论文标题 | DOI | 最终状态 | 失败原因 | 身份校验 | 相关缺口特征 | 人工全文处理 |
+| 论文标题 | DOI（如有） | 最终状态 | 失败原因 | 身份校验 | 相关缺口特征 | 人工全文处理 |
 | --- | --- | --- | --- | --- | --- | --- |
-| {title} | {doi} | {status} | {error_code}: {failure_reason} | {identity_check_status} | {affected_feature_ids} | {manual_fulltext_status} |
+| {title} | {doi；null 时显示“无 DOI”} | {status} | {error_code}: {failure_reason} | {identity_check_status} | {affected_feature_ids} | {manual_fulltext_status} |
 
 ## 五、主要对比文件
 

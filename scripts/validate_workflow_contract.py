@@ -42,6 +42,8 @@ REQUIRED_MCP_TOOLS = {
         "mcp__aminer_mcp__search_papers_pro",
         "mcp__aminer_mcp__search_papers_by_title",
         "mcp__aminer_mcp__get_paper_info",
+        "mcp__aminer_mcp__get_paper_references",
+        "mcp__aminer_mcp__search_venues",
     },
     "fetch": {
         "mcp__epo__get_patent_fulltext",
@@ -200,25 +202,27 @@ def validate_contract() -> list[str]:
         "CLAUDE.md": ["claude --agent coordinator", "workspace_root", "selected pointers"],
         ".claude/agents/coordinator.md": ["patent-workflow", "未加载对应 reference 不得写", "selected 结果", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH"],
         ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "never ask a subagent"],
-        ".claude/agents/fetch.md": ["mode\": \"target_patent", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "mcp__annas__article_download", "机器生成模板"],
-        ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
+        ".claude/agents/fetch.md": ["mode\": \"target_patent", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "mcp__annas__article_download", "机器生成模板", "中文无 DOI"],
+        ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "exactly one", "validate_fetch_result.py", "--print-template", "中文无 DOI"],
         ".claude/skills/fetch-document/references/patent-fulltext.md": ["fetch_google_patent.py", "never the HTML candidate or formal full text", "Copy its `attempts`", "mcp__DeepSeek-OCR-2__paddleocr_vl", "if both OCR MCPs fail", "generated result template"],
-        ".claude/skills/fetch-document/references/paper-doi.md": ["mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "Never replace failed/unavailable OCR MCP calls", "public_open_access_pdf_ocr", "exact DOI only"],
+        ".claude/skills/fetch-document/references/paper-doi.md": ["mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "Never replace failed/unavailable OCR MCP calls", "public_open_access_pdf_ocr", "public_article_html", "exact DOI only", "exact quoted Chinese title", "no_doi_fulltext_not_found"],
         ".claude/skills/fetch-document/scripts/fetch_google_patent.py": ["--fulltext-output-file", "os.replace", '"attempts"'],
-        ".claude/skills/fetch-document/references/result-contract.json": ["common_required", "attempt_required", "identity_required"],
-        ".claude/skills/fetch-document/scripts/validate_fetch_result.py": ["load_contract", "template_for_mode", "char_count mismatch"],
-        ".claude/agents/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径"],
+        ".claude/skills/fetch-document/references/result-contract.json": ["common_required", "attempt_required", "identity_required", "no_doi_required", "matched_secondary_fields"],
+        ".claude/skills/fetch-document/scripts/validate_fetch_result.py": ["load_contract", "template_for_mode", "char_count mismatch", "DOCUMENT_NAMESPACE_MISMATCH", "matched secondary identity fields"],
+        ".claude/agents/paper.md": ["eligible_no_doi_chinese_count", "中文无 DOI 候选不得被拦截", "gap_route_id", "GAP_ROUTE_INPUT_REQUIRED"],
+        ".claude/agents/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径", "\"doi\": null", "doi_missing_non_chinese", "insufficient_identity_metadata", "gap_route_id", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH"],
         ".claude/agents/compare.md": ["selected F", "每次调用只处理**一个** `doc_id`", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}", "compare_NPL_{external_doc_id}"],
+        ".claude/agents/report.md": ["failed_paper_fulltexts", "skipped", "无 DOI"],
         ".claude/agents/feature.md": ["retrieval_contract_version", "translation_variants_en", "机器翻译变体"],
         ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败"],
         ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted"],
         ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists"],
         ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}"],
         ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id"],
-        ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "gap_source_routes", "paper_a_confirmation"],
+        ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "gap_source_routes", "paper_a_confirmation", "中文无 DOI", "no_doi_fulltext_not_found"],
         ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成"],
         ".claude/rules/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
-        ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts"],
+        ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts", "skipped", "无 DOI"],
     }
     for relative, expected in markers.items():
         text = read(relative)
@@ -316,6 +320,7 @@ def validate_fetch_attempt(
     attempt_id: str,
     result: dict,
     errors: list[str],
+    enforce_document_namespace: bool,
 ) -> None:
     mode = result.get("mode")
     if not isinstance(mode, str):
@@ -330,6 +335,7 @@ def validate_fetch_attempt(
         fulltext_output_file if isinstance(fulltext_output_file, str) else None,
         task_dir.resolve(),
         result_path,
+        enforce_document_namespace=enforce_document_namespace,
     )
     errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
     if result.get("status") == "success":
@@ -337,6 +343,47 @@ def validate_fetch_attempt(
         require(
             artifact is not None and is_under(artifact, attempt_dir),
             f"{result_path}: success artifact must stay inside attempt_dir",
+            errors,
+        )
+
+
+def validate_paper_route_result(
+    state: dict,
+    result_path: Path,
+    result: dict,
+    agent: str,
+    errors: list[str],
+) -> None:
+    if result.get("paper_search_goal") != "gap_search":
+        return
+    round_id = result.get("round_id")
+    paper_rounds = state.get("paper_rounds")
+    round_state = paper_rounds.get(round_id) if isinstance(paper_rounds, dict) else None
+    require(
+        isinstance(round_state, dict),
+        f"{result_path}: gap paper result references an unknown paper round",
+        errors,
+    )
+    if not isinstance(round_state, dict):
+        return
+    route_id = result.get("gap_route_id")
+    require(
+        isinstance(route_id, str)
+        and route_id
+        and route_id == round_state.get("gap_route_id"),
+        f"{result_path}: gap_route_id does not match the registered paper round",
+        errors,
+    )
+    if agent == "paper":
+        routes = state.get("gap_source_routes")
+        route = routes.get(route_id) if isinstance(routes, dict) else None
+        frozen_features = route.get("target_feature_ids") if isinstance(route, dict) else None
+        target_features = result.get("target_features")
+        require(
+            is_unique_string_list(target_features)
+            and is_unique_string_list(frozen_features)
+            and set(target_features) == set(frozen_features),
+            f"{result_path}: target_features do not match the frozen gap route",
             errors,
         )
 
@@ -871,6 +918,11 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                         attempt_id,
                                         result,
                                         errors,
+                                        enforce_document_namespace=state.get("contract_version", 0) >= 5,
+                                    )
+                                elif task.get("agent") in {"paper", "pscreen"}:
+                                    validate_paper_route_result(
+                                        state, result_path, result, task["agent"], errors
                                     )
                                 elif task.get("agent") in {"feature", "search", "screen"}:
                                     is_legacy = attempt_id == "attempt_legacy_001"

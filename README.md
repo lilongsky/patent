@@ -30,11 +30,11 @@ v2.2 增加轻量 `report` agent：`feature` 标注权利要求类别和紧凑�
 | `feature` | Agent E | `fable` | 拆解权利要求、必要技术特征、英文检索素材和技术问题 |
 | `search` | Agent C | `fable` | 设计并执行 EPO CQL，输出检索结果 |
 | `screen` | Agent D | `sonnet` | 摘要初筛，判断 `need_fulltext` / `optional_fulltext` / `not_relevant` |
-| `fetch` | Agent F | `haiku` | 获取目标专利、候选专利、论文 DOI 或外部文献全文 |
+| `fetch` | Agent F | `haiku` | 获取目标专利、候选专利、论文或外部文献全文 |
 | `compare` | Agent A | `opus` | 基于全文做逐特征比对和 A 确认 |
 | `judge` | Agent B | `opus` | 终审新颖性/创造性，必要时请求公知常识证据 |
 | `report` | — | `fable` | 汇集 selected feature、compare 和 judge，直接生成最终中文 Markdown |
-| `paper` | Agent G | `sonnet` | AMiner 论文检索并补 DOI / `abstract_slice` |
+| `paper` | Agent G | `sonnet` | AMiner 论文检索并补 DOI / 语言 / `abstract_slice` |
 | `pscreen` | Agent H | `sonnet` | 只读论文 enriched log 做摘要初筛 |
 
 ## 规则文件
@@ -75,7 +75,7 @@ workspace/{publication_number}/
 | EPO OPS MCP | EPO OPS 检索、摘要、权利要求和配额查询 | Go 源码在 `mcp_servers_mac/epo-ops-mcp/`，执行 `go build -o epo-ops-mcp .` 后由 Claude settings 指向本地二进制 | `EPO_CLIENT_KEY`, `EPO_CLIENT_SECRET`, `PATENT_WORKSPACE_ROOT` |
 | PaddleOCR-VL | PDF/扫描件 OCR 和布局提取 | Python 服务在 `mcp_servers_mac/paddleocr_direct/`，通过 `uv run` 启动 | `PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN`，或 `PADDLEOCR_SERVER_URL` + `PADDLEOCR_ACCESS_TOKEN`；另需 `PATENT_WORKSPACE_ROOT` |
 | DeepSeek-OCR-2 | PaddleOCR-VL 不可用时的本地 OCR | Python 服务在 `mcp_servers_mac/deepseek_ocr_lmstudio/`，调用 LM Studio 的 OpenAI 兼容接口 | `LMSTUDIO_OCR_BASE_URL`, `LMSTUDIO_OCR_MODEL_KEY` |
-| AMiner MCP | 论文标题检索、DOI/摘要补齐 | Python 服务在 `mcp_servers_mac/aminer_mcp/`，论文分支条件触发 | `AMINER_API_KEY` 或 `AMINER_TOKEN` |
+| AMiner MCP | 论文自然语言/结构化检索、DOI/摘要补齐、向后引用扩展、期刊名称解析 | Python 服务在 `mcp_servers_mac/aminer_mcp/`，论文分支条件触发 | `AMINER_API_KEY` 或 `AMINER_TOKEN` |
 | Anna's Archive MCP | 按 DOI 下载 `pscreen` 放行论文全文 | 本仓库不提交平台二进制；从上游 releases 下载或自行构建到 settings 指定路径 | `ANNAS_SECRET_KEY`, `ANNAS_DOWNLOAD_PATH`, `ANNAS_BASE_URL` |
 
 本机 MCP 由 CC Switch 统一管理并同步到用户级 `~/.claude.json`。仓库不得提交 `.mcp.json`：同名的项目级 MCP 会覆盖 CC Switch 配置，并可能把未展开的凭据占位符传给服务。本地二进制和私密 settings 仍被 `.gitignore` 忽略。公开示例请使用 `{publication_number}`、`{doc_id}` 等语义占位符。
@@ -99,6 +99,12 @@ cd patent
 在 CC Switch 的 MCP 管理中配置并启用 EPO、AMiner、Anna、PaddleOCR-VL 和 DeepSeek-OCR-2。EPO、PaddleOCR-VL、DeepSeek-OCR-2 的 `PATENT_WORKSPACE_ROOT` 必须是本仓库 `workspace/` 的绝对路径；使用 `uv` 的服务应把 `UV_CACHE_DIR` 和 `UV_TOOL_DIR` 指向本仓库 `.tmp/`。凭据只保存在 CC Switch 管理的用户级配置中。
 
 首次使用或切换配置后运行 `claude mcp list`。诊断结果不得出现 `Missing environment variables` 或 `Conflicting scopes`；不得再以 project/local 作用域注册同名 MCP。
+
+AMiner 结构化主题检索使用嵌套数组表达布尔关系：内层同义词为 OR，外层必要概念组为 AND。`paper` 仅在已有高相关种子时向后展开参考文献，每轮最多 2 篇；引用关系是付费 API。期刊/会议检索先用免费 venue search 解析 ID，再用 `venue_ids + year` 过滤论文。所有论文轮都在结果中记录 API 调用次数和估算费用。
+
+中文论文没有 DOI 时，只要有 AMiner paper ID、中文原始标题和可交叉核验的作者/期刊/年份元数据，仍可进入全文流程。`fetch` 会先按精确标题和来源元数据联网查找权威公开全文；自动获取或身份核验失败且该论文仍关系到未覆盖特征时，工作流通过 `manual_fulltext` barrier 请求用户提供本地全文或明确放弃。
+
+接口参数和价格以 [AMiner 开放平台文档](https://open.aminer.cn/open/docs) 为准；扩展场景参考安装指南对应的 [aminer-open-skill](https://github.com/CanXiangCC/aminer-open-skill)，本仓库只保留专利论文分支实际使用的最小子集。
 
 DeepSeek-OCR-2 MCP 与 PaddleOCR-VL 暴露相同的 `paddleocr_vl` 工具输入和输出契约。其输出优先保留 LaTeX 公式和 HTML 表格，不保障普通图片解析。LM Studio 本地 API 服务只需启动一次；备用 MCP 不调用可能唤醒 GUI 的 `lms` daemon，只通过本地 REST 接口按需加载固定的 8bit 模型。MCP 不在每次 OCR 后停止服务或卸载模型；空闲模型回收由 LM Studio 的 Auto Unload 设置管理，以免连续页面反复加载或中断其他会话。
 

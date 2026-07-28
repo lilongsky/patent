@@ -66,9 +66,28 @@
         "downloaded_file",
         "identity_check"
       ],
+      "template_fields": [
+        "paper_id",
+        "language",
+        "year",
+        "authors",
+        "venue",
+        "source_round_id",
+        "h_result_file"
+      ],
+      "no_doi_required": [
+        "paper_id",
+        "language",
+        "year",
+        "authors",
+        "venue",
+        "source_round_id",
+        "h_result_file"
+      ],
       "methods": [
         "annas_article_download_ocr",
         "public_open_access_pdf_ocr",
+        "public_article_html",
         "manual_fulltext_ocr"
       ],
       "identity_required": [
@@ -77,6 +96,9 @@
         "observed_title",
         "observed_doi",
         "evidence"
+      ],
+      "identity_template_fields": [
+        "matched_secondary_fields"
       ]
     },
     "external_document": {
