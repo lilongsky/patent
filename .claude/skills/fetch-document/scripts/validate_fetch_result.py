@@ -92,6 +92,12 @@ def validate_result(
     method = result.get("method")
     if method is not None and method not in mode_contract.get("methods", []):
         errors.append(f"invalid method for {mode}: {method}")
+    if method == "local_pdf_ocr" and any(
+        str(attempt.get("source", "")).lower().startswith(("epo", "mcp__epo"))
+        for attempt in (attempts if isinstance(attempts, list) else [])
+        if isinstance(attempt, dict)
+    ):
+        errors.append("local_pdf_ocr must not attempt EPO fulltext")
 
     if result.get("status") == "success":
         if fulltext_output_file is None:

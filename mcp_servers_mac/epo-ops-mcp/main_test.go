@@ -79,6 +79,15 @@ func TestPublicationQueryUsesStrictlyEarlierCutoff(t *testing.T) {
 	}
 }
 
+func TestToDocDBRejectsUnsupportedCNFulltext(t *testing.T) {
+	if _, err := toDocDB("CN112668069A"); err == nil || !strings.Contains(err.Error(), "does not support CN") {
+		t.Fatalf("expected CN fulltext to be rejected locally, got: %v", err)
+	}
+	if got, err := toDocDB("EP3416029A1"); err != nil || got != "EP.3416029.A1" {
+		t.Fatalf("expected non-CN publication to remain supported, got %q, %v", got, err)
+	}
+}
+
 func TestWorkspaceOutputPathRequiresConfiguredWorkspaceContainment(t *testing.T) {
 	workspace := t.TempDir()
 	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)

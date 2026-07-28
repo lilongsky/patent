@@ -49,6 +49,7 @@
         "formula_count"
       ],
       "methods": [
+        "local_pdf_ocr",
         "google_patents_html",
         "google_patents_pdf",
         "public_pdf",

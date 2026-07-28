@@ -80,6 +80,27 @@ class ValidateFetchResultTest(unittest.TestCase):
             )
             self.assertIn("formal artifact is missing", errors)
 
+    def test_comparative_contract_allows_local_pdf_ocr(self):
+        methods = MODULE.load_contract()["modes"]["comparative_docs"]["methods"]
+        self.assertIn("local_pdf_ocr", methods)
+
+    def test_local_pdf_ocr_rejects_epo_attempt(self):
+        errors = MODULE.validate_result(
+            {
+                "mode": "comparative_docs",
+                "task_key": "fetch_CN2A",
+                "attempt_id": "attempt_001",
+                "method": "local_pdf_ocr",
+                "attempts": [{"source": "epo_mcp", "status": "failed"}],
+            },
+            "comparative_docs",
+            "fetch_CN2A",
+            "attempt_001",
+            None,
+            Path("/tmp"),
+        )
+        self.assertIn("local_pdf_ocr must not attempt EPO fulltext", errors)
+
 
 if __name__ == "__main__":
     unittest.main()
