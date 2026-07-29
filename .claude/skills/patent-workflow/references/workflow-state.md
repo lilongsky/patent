@@ -43,6 +43,7 @@
 
 - search loop: `not_started` / `running` / `completed` / `not_needed` / `blocked`
 - round: `registered -> c_running -> c_completed -> d_running -> d_completed -> f_running -> f_completed -> a_running -> a_confirmed -> completed`
+- round 的 `f_running` / `a_running` 是汇总状态，不构成整批屏障；单篇调度以 `documents[doc_id].f_status` / `a_status` 和 selected attempt 为准，允许其他文献仍在 fetch 时启动已就绪文献的 compare。
 - 异常状态：`failed` / `abandoned`
 - document `f_status`: `not_started` / `running` / `success` / `partial` / `failed` / `awaiting_manual` / `abandoned`
 - document `a_status`: `not_started` / `running` / `completed` / `failed` / `abandoned`
@@ -109,7 +110,7 @@
 | 有 selected `search`、无 selected `screen` result | 启动 `screen` attempt |
 | 有 selected `paper`、无 selected `pscreen` result | 启动 `pscreen` attempt |
 | `screen` 后文献无 selected F attempt | 只为该 doc 启动单篇 `fetch` attempt |
-| selected F 齐但 selected compare 缺失 | 只为该 doc 启动单篇 `compare` attempt |
+| 任一 doc 的 selected F 成功但 selected compare 缺失 | 立即只为该 doc 启动单篇 `compare` attempt，不等待其余 fetch |
 | selected screen/pscreen/compare 显示未检索、缺失或部分确认的必要特征 | 写 `search_gap_exists=true`，按实际 `target_features` 解析并登记 `gap_source_routes`，再启动该路由的优先来源；不要求 `confirmed_partial=true` |
 | 路由优先来源 `gap_search` 无候选/失败/达上限后仍有目标缺口 | 对该 route 的相同 `target_features` 启动后备来源；不得写 `not_needed` |
 | 论文自动获取失败，其他论文轮次结束后仍有相关缺口 | 按 `paper-branch.md` 设置 `manual_fulltext` barrier，提示用户提供本地全文或明确放弃 |

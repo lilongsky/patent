@@ -29,6 +29,7 @@ skills: [patent-workflow]
 ## 等待与并发
 
 - 只有彼此独立的 `fetch` / `compare` 单文献任务可以后台并发；其 attempt 必须保持在 `running_tasks`，直到结果和 artifact 通过校验。
+- 任一单篇 `fetch` 校验成功并选中 F attempt 后，立即启动该篇 `compare`；不得等待同轮其余 `fetch` 完成。其余 `fetch` 与已就绪的 `compare` 可以同时保持 running。
 - 任何下游状态推进、selected pointer 更新或最终回复依赖某个 agent 结果时，必须等待该任务完成或按 `attempt-recovery.md` 明确标记失败/中断；不得在依赖任务仍为 running 时结束本轮。
 - 恢复时先逐条对账 `running_tasks`。已存在且有效的结果选择它，仍在运行的任务继续等待，不能重复启动同一 `task_key + attempt_id`。
 

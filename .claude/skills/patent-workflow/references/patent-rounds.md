@@ -6,10 +6,10 @@
 
 - `screen` 只做摘要筛选和建议，无权直接触发下一轮 `search`。
 - `screen.need_fulltext` 为空时，本轮 `a_confirmation_status = not_applicable_no_candidates`。
-- selected `screen.need_fulltext` 非空时，必须等待每篇文献都有 selected F attempt 到达 `success` / `abandoned`，再逐篇启动单文献 `compare`。
+- selected `screen.need_fulltext` 非空时，每篇文献的 selected F attempt 一到达 `success` 就立即启动该篇单文献 `compare`，不得等待同轮其余 `fetch`；到达 `abandoned` 的文献不启动 `compare`。
 - 必须等待每篇文献都有 selected compare attempt 到达 `completed` / `abandoned`，协调者才能形成 `a_confirmation`。
 - 只有当前轮达到 `a_confirmed` 或 `completed`，才能创建后续 `search` round。
-- 同轮不同文献的多个单文献 `fetch`、单文献 `compare` 可并发；同一文献同一 attempt 不得重复启动，也不得让同一 `round_id` 的下一阶段抢跑。
+- 同轮不同文献的多个单文献 `fetch`、单文献 `compare` 可交错并发；同一文献必须保持 `fetch -> compare` 依赖，同一 attempt 不得重复启动，也不得让同一 `round_id` 的后续 search/judge 阶段抢跑。
 
 ## 文献去重
 

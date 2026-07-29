@@ -29,6 +29,7 @@
 - Anna 下载成功不等于全文成功；必须生成任务指定的不可变 F attempt，并通过论文身份校验后才能生成同一 attempt 的正式全文 artifact。
 - 论文逻辑证据 ID 固定为 `doc_id: "NPL:{external_doc_id}"`；物理路径由协调者分配，禁止把冒号拼入目录或文件名。
 - `compare` 只接收 `status: success` 且 `identity_check.status: passed` 的论文，参数包含 `doc_type: scholar_paper`、`doc_id`、`external_doc_id`、`source_round_id`、selected `h_result_file`、selected `f_result_file` 和新 attempt 的 `output_file`。
+- 任一论文的 F attempt 校验并选中后立即启动该篇 `compare`，不得等待同轮其余 `fetch`；其余 `fetch` 与已就绪的 `compare` 可交错并发。
 - 只有 `compare` 全文确认仍有明确缺口且能指导下一轮论文检索，才创建下一轮 `paper`。
 - 不设计 `pscreen -> fetch -> compare` 的局部循环；`pscreen` 不能反复直接调 `fetch` / `compare`。
 
