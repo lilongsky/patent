@@ -48,7 +48,7 @@ attempt 结果不可覆盖。协调者必须在显式 `workspace_root` 下校验
 4. `output_file` 不存在且无法确认子 agent 存活：标记 interrupted，创建下一 attempt；新 attempt 必须使用新目录和新输出文件。
 5. 同一 `task_key + attempt_id` 永远不得启动两次。
 
-协调者不得替 agent 生成、修补或覆盖 G/H/F/A/B 结果，也不得用 Bash 绕过 Write 的并发保护。
+协调者不得替 agent 生成、修补或覆盖 G/H/F/A/B 结果，也不得用 Bash 绕过 Write / Edit 的并发保护。
 
 ## 兼容旧文件
 
