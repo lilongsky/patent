@@ -1,7 +1,9 @@
 import importlib.util
 import json
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -14,6 +16,66 @@ SPEC.loader.exec_module(UPDATER)
 
 
 class WorkflowStateUpdateTest(unittest.TestCase):
+    def test_concurrent_stale_revision_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(
+                '{"revision": 7, "left": 0, "right": 0}',
+                encoding="utf-8",
+            )
+            first_locked = threading.Event()
+            second_waiting = threading.Event()
+            release_first = threading.Event()
+            call_guard = threading.Lock()
+            flock_calls = 0
+            real_flock = UPDATER.fcntl.flock
+            real_replace = UPDATER.os.replace
+
+            def observed_flock(descriptor, operation):
+                nonlocal flock_calls
+                with call_guard:
+                    flock_calls += 1
+                    call_number = flock_calls
+                if call_number == 1:
+                    result = real_flock(descriptor, operation)
+                    first_locked.set()
+                    return result
+                second_waiting.set()
+                return real_flock(descriptor, operation)
+
+            def delayed_replace(source, destination):
+                self.assertTrue(release_first.wait(2))
+                return real_replace(source, destination)
+
+            with (
+                mock.patch.object(UPDATER.fcntl, "flock", side_effect=observed_flock),
+                mock.patch.object(UPDATER.os, "replace", side_effect=delayed_replace),
+                ThreadPoolExecutor(max_workers=2) as pool,
+            ):
+                first = pool.submit(
+                    UPDATER.update_state,
+                    state_path,
+                    7,
+                    [{"op": "replace", "path": "/left", "value": 1}],
+                )
+                self.assertTrue(first_locked.wait(2))
+                second = pool.submit(
+                    UPDATER.update_state,
+                    state_path,
+                    7,
+                    [{"op": "replace", "path": "/right", "value": 1}],
+                )
+                self.assertTrue(second_waiting.wait(2))
+                release_first.set()
+                self.assertEqual(first.result(), 8)
+                with self.assertRaisesRegex(ValueError, "expected revision 7, found 8"):
+                    second.result()
+
+            self.assertEqual(
+                json.loads(state_path.read_text(encoding="utf-8")),
+                {"revision": 8, "left": 1, "right": 0},
+            )
+
     def test_interruption_before_replace_preserves_entire_state(self):
         original = {
             "revision": 7,

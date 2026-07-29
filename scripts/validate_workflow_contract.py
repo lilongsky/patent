@@ -226,7 +226,7 @@ def validate_contract() -> list[str]:
         ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成"],
         ".claude/rules/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
         ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts"],
-        "scripts/update_workflow_state.py": ["--expected-revision", "--ops-json", "os.replace", "revision is managed by the helper"],
+        "scripts/update_workflow_state.py": ["--expected-revision", "--ops-json", "fcntl.flock", "os.replace", "revision is managed by the helper"],
     }
     for relative, expected in markers.items():
         text = read(relative)

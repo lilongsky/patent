@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import stat
@@ -95,33 +96,36 @@ def apply_operations(state: dict[str, Any], operations: object) -> None:
 
 
 def update_state(state_path: Path, expected_revision: int, operations: object) -> int:
-    original = json.loads(state_path.read_text(encoding="utf-8"))
-    if not isinstance(original, dict):
-        raise ValueError("workflow state must be an object")
-    revision = original.get("revision")
-    if type(revision) is not int or revision != expected_revision:
-        raise ValueError(f"expected revision {expected_revision}, found {revision!r}")
+    lock_path = state_path.with_name(f".{state_path.name}.lock")
+    with lock_path.open("a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        original = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(original, dict):
+            raise ValueError("workflow state must be an object")
+        revision = original.get("revision")
+        if type(revision) is not int or revision != expected_revision:
+            raise ValueError(f"expected revision {expected_revision}, found {revision!r}")
 
-    apply_operations(original, operations)
-    original["revision"] = revision + 1
-    payload = (json.dumps(original, ensure_ascii=False, indent=2) + "\n").encode()
-    mode = stat.S_IMODE(state_path.stat().st_mode)
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=state_path.parent,
-        prefix=f".{state_path.name}.",
-        suffix=".tmp",
-    )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, mode)
-        os.replace(temporary, state_path)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return original["revision"]
+        apply_operations(original, operations)
+        original["revision"] = revision + 1
+        payload = (json.dumps(original, ensure_ascii=False, indent=2) + "\n").encode()
+        mode = stat.S_IMODE(state_path.stat().st_mode)
+        descriptor, temporary_name = tempfile.mkstemp(
+            dir=state_path.parent,
+            prefix=f".{state_path.name}.",
+            suffix=".tmp",
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temporary, mode)
+            os.replace(temporary, state_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return original["revision"]
 
 
 def state_path(value: str) -> Path:
