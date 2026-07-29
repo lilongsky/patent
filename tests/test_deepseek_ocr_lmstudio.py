@@ -37,7 +37,8 @@ def test_output_summary_matches_paddle_contract(tmp_path):
 
     with (
         mock.patch.dict(os.environ, {"PATENT_WORKSPACE_ROOT": str(tmp_path)}),
-        mock.patch.object(deepseek, "_ensure_backend"),
+        mock.patch.object(deepseek, "_ensure_backend", return_value="deepseek-ocr-2"),
+        mock.patch.object(deepseek, "_unload_backend") as unload,
         mock.patch.object(deepseek, "_iter_page_images", return_value=["one", "two"]),
         mock.patch.object(deepseek, "_chat_completion", side_effect=["first", "second"]),
     ):
@@ -49,6 +50,7 @@ def test_output_summary_matches_paddle_contract(tmp_path):
         "char_count": len("first\n\nsecond"),
     }
     assert output.read_text(encoding="utf-8") == "first\n\nsecond"
+    unload.assert_called_once_with("deepseek-ocr-2")
 
 
 def test_markdown_fence_is_removed_only_when_it_wraps_entire_response():
@@ -71,16 +73,20 @@ def test_default_prompt_prioritizes_formulas_and_tables_not_images():
     assert "Ignore ordinary images" in deepseek.PROMPT
 
 
-def test_lifecycle_uses_rest_load_without_waking_or_stopping_lmstudio():
+def test_lifecycle_loads_configured_model_through_rest_api():
     with (
         mock.patch.object(deepseek, "_server_ready", return_value=True),
-        mock.patch.object(deepseek, "_loaded_identifier", return_value=False),
-        mock.patch.object(deepseek, "_management_request") as request,
+        mock.patch.object(deepseek, "_loaded_instance_id", return_value=None),
+        mock.patch.object(
+            deepseek,
+            "_management_request",
+            return_value={"instance_id": "deepseek-ocr-2"},
+        ) as request,
     ):
-        deepseek._ensure_backend()
+        assert deepseek._ensure_backend() == "deepseek-ocr-2"
 
     request.assert_called_once_with("models/load", {
-        "model": "deepseek-ocr-2@8bit",
+        "model": "deepseek-ocr-2",
         "context_length": 8192,
         "parallel": 1,
     })

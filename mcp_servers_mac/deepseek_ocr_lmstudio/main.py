@@ -16,7 +16,7 @@ import urllib.parse
 from typing import Optional
 
 BASE_URL = os.environ.get("LMSTUDIO_OCR_BASE_URL", "http://127.0.0.1:1234/v1").rstrip("/")
-MODEL_KEY = os.environ.get("LMSTUDIO_OCR_MODEL_KEY", "deepseek-ocr-2@8bit")
+MODEL_KEY = os.environ.get("LMSTUDIO_OCR_MODEL_KEY", "deepseek-ocr-2")
 MODEL_IDENTIFIER = os.environ.get("LMSTUDIO_OCR_MODEL_IDENTIFIER", MODEL_KEY)
 MAX_TOKENS = int(os.environ.get("LMSTUDIO_OCR_MAX_TOKENS", "4096"))
 TIMEOUT = int(os.environ.get("LMSTUDIO_OCR_TIMEOUT", "600"))
@@ -75,27 +75,36 @@ def _management_request(path: str, payload: Optional[dict] = None) -> dict:
         return json.loads(response.read().decode("utf-8"))
 
 
-def _loaded_identifier() -> bool:
+def _loaded_instance_id() -> Optional[str]:
     try:
         models = _management_request("models").get("models", [])
     except (json.JSONDecodeError, OSError, urllib.error.URLError):
-        return False
-    return any(
-        model.get("key") == MODEL_KEY and model.get("loaded_instances")
-        for model in models
-    )
+        return None
+    for model in models:
+        if model.get("key") == MODEL_KEY and model.get("loaded_instances"):
+            return model["loaded_instances"][0].get("id")
+    return None
 
 
-def _ensure_backend() -> None:
+def _ensure_backend() -> str:
     if not _server_ready():
         raise RuntimeError("LM Studio API is unavailable on 127.0.0.1:1234; start its local server once")
 
-    if not _loaded_identifier():
-        _management_request("models/load", {
-            "model": MODEL_KEY,
-            "context_length": 8192,
-            "parallel": 1,
-        })
+    instance_id = _loaded_instance_id()
+    if instance_id:
+        return instance_id
+    return _management_request("models/load", {
+        "model": MODEL_KEY,
+        "context_length": 8192,
+        "parallel": 1,
+    })["instance_id"]
+
+
+def _unload_backend(instance_id: str) -> None:
+    try:
+        _management_request("models/unload", {"instance_id": instance_id})
+    except (json.JSONDecodeError, OSError, urllib.error.URLError) as exc:
+        print(f"warning: could not unload LM Studio OCR model: {exc}", file=sys.stderr)
 
 
 def _prepare_image(image):
@@ -203,24 +212,27 @@ def _lmstudio_ocr(
     path = _workspace_path(input_data, "input_data")
     if not path.is_file():
         raise FileNotFoundError(f"File not found: {input_data}")
-    _ensure_backend()
-    parts = []
-    for image in _iter_page_images(path, file_type):
-        parts.append(_chat_completion(image))
-    markdown = "\n\n".join(part for part in parts if part.strip())
-    if not markdown:
-        raise RuntimeError("DeepSeek OCR produced no text")
-    if output_file:
-        _atomic_write(_workspace_path(output_file, "output_file"), markdown)
-        return json.dumps(
-            {
-                "status": "success",
-                "output_file": str(output_file),
-                "char_count": len(markdown),
-            },
-            ensure_ascii=False,
-        )
-    return markdown
+    instance_id = _ensure_backend()
+    try:
+        parts = []
+        for image in _iter_page_images(path, file_type):
+            parts.append(_chat_completion(image))
+        markdown = "\n\n".join(part for part in parts if part.strip())
+        if not markdown:
+            raise RuntimeError("DeepSeek OCR produced no text")
+        if output_file:
+            _atomic_write(_workspace_path(output_file, "output_file"), markdown)
+            return json.dumps(
+                {
+                    "status": "success",
+                    "output_file": str(output_file),
+                    "char_count": len(markdown),
+                },
+                ensure_ascii=False,
+            )
+        return markdown
+    finally:
+        _unload_backend(instance_id)
 
 
 TOOLS = [
