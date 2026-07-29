@@ -164,6 +164,12 @@ def validate_contract() -> list[str]:
         "coordinator: model must be sonnet",
         errors,
     )
+    coordinator_tools = re.search(r"^tools:\s*(.+)$", coordinator, re.MULTILINE)
+    require(
+        coordinator_tools is not None and "Edit" not in coordinator_tools.group(1),
+        "coordinator: Edit cannot atomically update a multi-field state transition",
+        errors,
+    )
 
     for path in AGENTS.glob("*.md"):
         if path == COORDINATOR:
@@ -198,7 +204,7 @@ def validate_contract() -> list[str]:
 
     markers = {
         "CLAUDE.md": ["claude --agent coordinator", "workspace_root", "selected pointers"],
-        ".claude/agents/coordinator.md": ["patent-workflow", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task"],
+        ".claude/agents/coordinator.md": ["patent-workflow", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task"],
         ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "never ask a subagent"],
         ".claude/agents/fetch.md": ["mode\": \"target_patent", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "mcp__annas__article_download", "机器生成模板"],
         ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
@@ -213,13 +219,14 @@ def validate_contract() -> list[str]:
         ".claude/agents/feature.md": ["retrieval_contract_version", "translation_variants_en", "机器翻译变体"],
         ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败"],
         ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted"],
-        ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists", "不构成整批屏障", "不等待其余 fetch", "有效纯 Markdown"],
-        ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}", "JSON/JSONL", "report.invalid.md"],
+        ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists", "scripts/update_workflow_state.py", "同一受限", "禁止用 Edit 或全量 Write", "不构成整批屏障", "不等待其余 fetch", "有效纯 Markdown"],
+        ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}", "scripts/update_workflow_state.py", "JSON/JSONL", "report.invalid.md"],
         ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id", "user_provided_local_pdf", "local_pdf_path", "source_result_file: null", "不得等待同轮其余 `fetch`", "不得在委派消息中重排来源"],
         ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "gap_source_routes", "paper_a_confirmation", "不得等待同轮其余 `fetch`"],
         ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成"],
         ".claude/rules/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
         ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts"],
+        "scripts/update_workflow_state.py": ["--expected-revision", "--ops-json", "fcntl.flock", "os.replace", "revision is managed by the helper"],
     }
     for relative, expected in markers.items():
         text = read(relative)

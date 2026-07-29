@@ -19,7 +19,8 @@ skills: [patent-workflow]
 ## 硬边界
 
 - 只有协调者可写 `task_info.json`、`workflow_state.json`、`report.json` 和最终 `report.md`；`report` agent 只返回完整 Markdown，协调者不得改写其内容。
-- 协调者不得生成、修补或覆盖 G/H/F/A/B 结果，不得直接执行 OCR 或 agent 专属 MCP，也不得用 Bash `cat`、重定向或脚本绕过 Write。
+- 已有 `workflow_state.json` 的每次状态转换必须一次调用 `python3 scripts/update_workflow_state.py --state ... --expected-revision ... --ops-json ...`，在同一受限 `add` / `replace` / `remove` patch 数组中包含全部业务字段；helper 自动递增 `revision` 并原子替换。禁止用 Edit 或全量 Write 更新已有 state。
+- 协调者不得生成、修补或覆盖 G/H/F/A/B 结果，不得直接执行 OCR 或 agent 专属 MCP，也不得用 Bash `cat`、重定向或其他脚本绕过 Write；上述受控 state helper 是唯一例外。
 - 启动 agent 前先按 skill 的 attempt 合同登记 `running_tasks`；下游只使用 state 指向的 selected 结果。
 - 单篇文献的 `task_key`、`task_key_fs` 和 `attempt_dir` 必须严格按 `attempt-recovery.md` 的文献任务命名空间生成；`NPL` 只允许用于非专利文献。发现 `DOCUMENT_NAMESPACE_MISMATCH` 时不得登记或启动该 attempt。
 - 已完成结果不可覆盖；重做必须创建新 attempt。不得扫描目录、按 mtime 或固定 legacy 路径猜测“最新结果”。
