@@ -9,8 +9,10 @@
 1. 启动 agent 前，协调者按 `attempt-recovery.md` 分配 `task_key` / `attempt_id` / `attempt_dir` / `output_file`，先登记任务并写为 `running`。需要该结果才能推进时，等待完成或显式记录失败/中断，不能仅因后台任务已启动就结束当前流程。
 2. agent 结果文件和 artifact 生成且通过该 agent 的最小字段校验后，再写为 `completed` 并设置 `selected_attempt`。
 3. 结果缺失、非 `report` JSON 无效或必填字段缺失、或 `report.md` 不是有效纯 Markdown 时写为 `failed`，按重试上限重试或 `abandoned`；报告恢复细节遵守 `attempt-recovery.md`。
-4. 每次更新递增 `revision`。首次创建用 Write；已有 state 优先用 Edit 修改所需的最小片段。只有 Edit 无法完整表达本次状态转换时，才用 Write 写同目录临时文件后原子替换；禁止局部更新直接全量 Write 正式 state。
+4. 首次创建用 Write 写同目录临时文件后原子替换。已有 state 的每次状态转换必须一次调用 `python3 scripts/update_workflow_state.py --state ... --expected-revision ... --ops-json ...`，在同一受限 `add` / `replace` / `remove` patch 数组中包含全部业务字段；helper 校验旧 `revision`、自动递增并原子替换。禁止用 Edit 或全量 Write 更新已有 state。
 5. 恢复时，state 与不可变 attempt 结果冲突时，以已存在且校验通过的结果文件为事实来源，并修复 state；不得原地修改 agent 结果。
+
+`--ops-json` 使用 JSON Pointer，例如 `[{"op":"replace","path":"/tasks/search/status","value":"completed"},{"op":"remove","path":"/running_tasks/0"}]`；数组追加使用 `/-`。
 
 ## Schema 3 必备区域
 
