@@ -1,27 +1,29 @@
 # Autonomous Patent Review System (基于 Claude Code 的自动化专利审查系统)
 
-当前版本：v2.2.0（2026-07-25）
+当前版本：v2.3.0（2026-07-29）
 
-本项目是一个基于 **Claude Code** 的多 subagent 专利审查流水线，使用 EPO OPS 检索、Google Patents 优先的全文获取和 OCR/文本提取。v2 将原来的长 `CLAUDE.md` 合同拆成薄协调者合同和路径触发的 `.claude/rules/*.md` 规则文件，并把旧 `agent-a` 到 `agent-h` 改为语义化 subagent 名称。
+本项目是一个基于 **Claude Code** 的多 subagent 专利审查流水线，使用 EPO OPS 检索、Google Patents 优先的在线全文获取和本地 PDF OCR/文本提取。v2 将原来的长 `CLAUDE.md` 合同拆成薄协调者合同和路径触发的 `.claude/rules/*.md` 规则文件，并把旧 `agent-a` 到 `agent-h` 改为语义化 subagent 名称。
 
 v2.1 在保持 v2 主流程的基础上，按职责分配模型别名，将协调合同与全文获取合同分别收敛到专用 Skill，并对 fetch 结果和工作区路径实施机器校验。
 
 v2.2 增加轻量 `report` agent：`feature` 标注权利要求类别和紧凑的跨类别关系，`compare` 对每个 selected F 恰好输出一行并区分逐字原文与忠实概括，`report` 直接生成中文 Markdown，协调者只负责将其原样写入 `report.md`。新流程不再通过 `report.json` 或转换脚本机械生成 Markdown。
 
+v2.3 按实际缺失特征分别选择论文或专利来源，严格区分专利与 NPL attempt 命名空间；用户提供的本地专利 PDF 只走 OCR，不访问 Google Patents、Web 或 EPO，并将 selected F 直接交给 `compare`。每篇 `fetch` 校验成功后立即流水启动对应 `compare`；最终报告须先通过纯 Markdown 校验，JSON/JSONL 包装或转义文本按不可变 attempt 恢复。
+
 ## 核心能力
 
 - **语义化 subagent**：协调者调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`report`、`paper`、`pscreen`，不再以 `agent-a` 等文件名作为主入口。
-- **按职责路由模型别名**：协调、特征拆解、检索和报告成文使用 `fable`，全文获取使用 `haiku`，初筛与论文检索使用 `sonnet`，全文比对和终审使用 `opus`。当前 CC Switch 的 DeepSeek provider 映射为 `fable` / `sonnet` / `opus` → `deepseek-v4-pro`，`haiku` → `deepseek-v4-flash`；前者三者不是独立能力层。切换 provider 时只更新 CC Switch 映射，不改 agent 职责。
+- **按职责路由模型别名**：特征拆解、检索和报告成文使用 `fable`，全文获取使用 `haiku`，协调、初筛与论文检索使用 `sonnet`，全文比对和终审使用 `opus`。当前 CC Switch 的 DeepSeek provider 映射为 `fable` / `sonnet` / `opus` → `deepseek-v4-pro`，`haiku` → `deepseek-v4-flash`；前者三者不是独立能力层。切换 provider 时只更新 CC Switch 映射，不改 agent 职责。
 - **可执行协调者配置**：主会话使用 `.claude/agents/coordinator.md`，以 `claude --agent coordinator` 启动；根 `CLAUDE.md` 只保留所有 agent 共享的不变量。
 - **专用 Skill 隔离**：协调者按阶段加载 `patent-workflow`；`fetch` 只加载单文献 `fetch-document`，不把协调器状态机注入普通 subagent 上下文。
 - **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
 - **明确初始化合同**：`fetch` 生成目标正文和著录结果，协调者据此创建含 claims、`YYYYMMDD` 日期边界和申请人类型的 `task_info.json`；cutoff 未确认时停止检索。
-- **严格 CDFA 轮次**：专利检索按 `search -> screen -> fetch -> compare` 完成，每轮先汇合全文和特征比对，再决定是否补检。
-- **受约束的全文获取**：`fetch` 每个 attempt 只处理一篇文献，按 Google Patents、其他公开来源、EPO 的顺序获取专利全文；结果由机器生成模板并在选中前校验，所有路径都必须定位于绝对 `workspace_root` 内。
+- **严格 CDFA 轮次**：专利检索按 `search -> screen -> fetch -> compare` 完成；单篇 `fetch` 校验成功后立即启动该篇 `compare`，同轮任务可交错并发，全部汇合后再决定是否补检。
+- **受约束的全文获取**：`fetch` 每个 attempt 只处理一篇文献；用户提供的本地 PDF 只走 PaddleOCR-VL 和一次 DeepSeek-OCR-2 备用，在线文献按 Google Patents、其他公开来源、EPO 的顺序获取，CN 公开号不调用 EPO 全文。结果由机器生成模板并在选中前校验，所有路径都必须定位于绝对 `workspace_root` 内。
 - **按缺口动态选择来源**：Feature 的整体建议控制 novelty/default 顺序；gap search 根据当时实际缺失特征判断更可能出现于论文还是专利，首选来源仍有缺口时自动切换后备来源。
 - **论文证据命名空间**：论文逻辑 ID 使用 `NPL:{external_doc_id}`，文件名使用 `NPL_{external_doc_id}`，避免与专利文献冲突。
 - **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
-- **轻量可读报告输出**：协调者保留机器可读 `report.json`；`report` agent 按权利要求类别和 F 直接生成中文 Markdown，逐字原文、忠实概括和无可定位原文明确分开，协调者原样写入 `report.md`。
+- **轻量可读报告输出**：协调者保留机器可读 `report.json`；`report` agent 按权利要求类别和 F 直接生成中文 Markdown，逐字原文、忠实概括和无可定位原文明确分开。协调者原样写入 `report.md`，通过纯 Markdown 校验后才选择该 report attempt。
 
 ## Subagent 分工
 
@@ -131,6 +133,8 @@ claude --agent coordinator
 检查 workspace/{publication_number}/ 下的文件并继续断点恢复。
 ```
 
+若用户提供本地专利 PDF，将文件放在对应 `workspace/{publication_number}/` 下，并在单文献任务中传入相对该目录的 `local_pdf_path`。该 attempt 只做本地文件校验和 OCR；若需改为在线获取，必须创建不含 `local_pdf_path` 的新 attempt。
+
 若要加入外部非专利或网络检索结果，把文件写入：
 
 ```text
@@ -144,11 +148,11 @@ workspace/{publication_number}/prior_art_literature.json
 1. 协调者只调度、维护 `workflow_state.json` 和生成机器可读 `report.json`，不替 subagent 完成专属判断或工具调用；`report` agent 返回完整 Markdown 后由协调者原样写入 `report.md`。
 2. `search` 只能在 `prior_art_cutoff_date` 已核验后启动，不能用当前日期或目标专利公开日兜底。
 3. EPO CQL 必须使用英文和 OPS 支持的语法；prox 写作 `ta=foo prox/distance<=3 ta=bar`。
-4. `screen.need_fulltext` 非空时，必须等待本轮 `fetch` / `compare` 汇合后才能创建下一轮。
+4. `screen.need_fulltext` 非空时，每篇 selected F 校验成功后立即启动对应 `compare`，不等待同轮其余 `fetch`；必须等待本轮全部 `fetch` / `compare` 汇合后才能创建下一轮。
 5. `search_gap_exists` 由 selected screen/pscreen/compare 的未检索、缺失或部分确认特征驱动，不依赖单篇文献的 `confirmed_partial`；每组实际 gap 必须先登记 `gap_source_routes`，按特征来源倾向选择论文或专利，仍有缺口时切换后备来源。
 6. 若 `paper` 无法调用 AMiner MCP，协调者不得自行 AMiner 兜底；应将论文轮标记为 `failed_mcp_unavailable`。
 7. `judge` 不自行 OCR 或转换全文，只读取 state 明确选择的 `fetch` 全文 artifacts 和结果指针。
-8. 最终必须同时输出 `report.json` 和 `report.md`；每个 selected F 在 compare 中恰好出现一次，只有 `direct_quote` 可称为逐字原文，`faithful_summary` 必须标为忠实概括，报告不得改变 compare 状态或 judge 结论。
+8. 最终必须同时输出 `report.json` 和有效的纯 Markdown `report.md`；每个 selected F 在 compare 中恰好出现一次，只有 `direct_quote` 可称为逐字原文，`faithful_summary` 必须标为忠实概括，报告不得改变 compare 状态或 judge 结论。
 9. 论文 `novelty_search` 最多 3 轮、论文 `gap_search` 最多 2 轮；连续 2 轮无新增价值时受控终止。
 10. `paper_search_recommended` 只建议整体/novelty 来源顺序：true=论文优先，false=专利优先；false 不会禁用论文检索，也不直接决定 gap 来源顺序。
 
@@ -159,4 +163,4 @@ python3 scripts/validate_workflow_contract.py
 python3 scripts/validate_workflow_contract.py --workspace
 ```
 
-完整调度契约以 `CLAUDE.md` 和 `.claude/rules/*.md` 为准；迁移对应关系见 `docs/migration-map.md`。
+完整调度契约以 `CLAUDE.md`、`.claude/agents/coordinator.md`、`.claude/skills/` 和 `.claude/rules/` 为准；迁移对应关系见 `docs/migration-map.md`。
