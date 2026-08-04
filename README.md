@@ -13,8 +13,8 @@ v2.3 按实际缺失特征分别选择论文或专利来源，严格区分专利
 ## 核心能力
 
 - **语义化 subagent**：协调者调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`report`、`paper`、`pscreen`，不再以 `agent-a` 等文件名作为主入口。
-- **按职责路由模型别名**：特征拆解、检索和报告成文使用 `fable`，全文获取使用 `haiku`，协调、初筛与论文检索使用 `sonnet`，全文比对和终审使用 `opus`。当前 CC Switch 的 DeepSeek provider 映射为 `fable` / `sonnet` / `opus` → `deepseek-v4-pro`，`haiku` → `deepseek-v4-flash`；前者三者不是独立能力层。切换 provider 时只更新 CC Switch 映射，不改 agent 职责。
-- **可执行协调者配置**：主会话使用 `.claude/agents/coordinator.md`，以 `claude --agent coordinator` 启动；根 `CLAUDE.md` 只保留所有 agent 共享的不变量。
+- **按职责路由模型别名**：特征拆解与检索使用 `fable`，全文获取和报告成文使用 `haiku`，协调、初筛与论文检索使用 `sonnet`，全文比对和终审使用 `opus`。当前 CC Switch 的 DeepSeek provider 映射为 `haiku` → `deepseek-v4-flash`，其他别名 → `deepseek-v4-pro`；项目默认思考档位为 `high`。运行结果只有在 provider 明确确认版本时才可计入特定日期版本（如 Flash-0731）验收。
+- **可执行协调者配置**：主会话使用 `.claude/agents/coordinator.md`，以 `claude --agent coordinator --effort high` 启动；根 `CLAUDE.md` 只保留所有 agent 共享的不变量。
 - **专用 Skill 隔离**：协调者按阶段加载 `patent-workflow`；`fetch` 只加载单文献 `fetch-document`，不把协调器状态机注入普通 subagent 上下文。
 - **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
 - **明确初始化合同**：`fetch` 生成目标正文和著录结果，协调者据此创建含 claims、`YYYYMMDD` 日期边界和申请人类型的 `task_info.json`；cutoff 未确认时停止检索。
@@ -35,7 +35,7 @@ v2.3 按实际缺失特征分别选择论文或专利来源，严格区分专利
 | `fetch` | Agent F | `haiku` | 获取目标专利、候选专利、论文 DOI 或外部文献全文 |
 | `compare` | Agent A | `opus` | 基于全文做逐特征比对和 A 确认 |
 | `judge` | Agent B | `opus` | 终审新颖性/创造性，必要时请求公知常识证据 |
-| `report` | — | `fable` | 汇集 selected feature、compare 和 judge，直接生成最终中文 Markdown |
+| `report` | — | `haiku` | 汇集 selected feature、compare 和 judge，直接生成最终中文 Markdown |
 | `paper` | Agent G | `sonnet` | AMiner 论文检索并补 DOI / `abstract_slice` |
 | `pscreen` | Agent H | `sonnet` | 只读论文 enriched log 做摘要初筛 |
 
@@ -118,7 +118,7 @@ go build -o epo-ops-mcp .
 在仓库根目录以 coordinator 启动 Claude Code：
 
 ```bash
-claude --agent coordinator
+claude --agent coordinator --effort high
 ```
 
 示例指令：

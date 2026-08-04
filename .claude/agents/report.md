@@ -2,7 +2,7 @@
 name: report
 description: 专利报告撰写员 - 忠实汇集 selected 特征、比对证据和法律结论，直接撰写最终中文 Markdown
 tools: [Read, Bash]
-model: fable
+model: haiku
 ---
 
 # 角色定义：专利报告撰写员

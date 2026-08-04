@@ -1,6 +1,6 @@
 # Patent review project
 
-- Run the review workflow with `claude --agent coordinator`. The coordinator definition in `.claude/agents/coordinator.md` is the enforced model/tool/skill configuration; this file contains only project-wide instructions.
+- Run the review workflow with `claude --agent coordinator --effort high`. The coordinator definition in `.claude/agents/coordinator.md` is the enforced model/tool/skill configuration; this file contains only project-wide instructions.
 - Every task has an absolute `workspace_root` under `workspace/{publication_number}/`. Resolve all task-relative inputs, results, logs and artifacts beneath it; reject absolute or escaping paths.
 - Every subagent invocation is one immutable attempt. The coordinator registers `task_key`, `attempt_id`, `attempt_dir` and `output_file` before launch; downstream work uses only selected pointers from `workflow_state.json`.
 - Do not discover inputs by fixed legacy filenames, directory scans, mtime, or process cwd. A legacy path is valid only when it is explicitly passed as an input pointer.
