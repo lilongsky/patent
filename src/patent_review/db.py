@@ -359,9 +359,13 @@ def create_running_attempt(
     attempt_dir: str,
     *,
     capacity_acquired: bool,
+    execution_mode: str = "run",
+    source_attempt_id: str | None = None,
 ) -> None:
     if capacity_acquired is not True:
         raise BusinessRuleError("capacity must be acquired before creating an attempt")
+    if (execution_mode == "run") != (source_attempt_id is None) or execution_mode not in {"run", "reuse"}:
+        raise BusinessRuleError("reuse attempts require one source_attempt_id")
     _require_case_database(database, case_workspace, case_id)
     relative_attempt_dir = relative_path(attempt_dir)
     if relative_attempt_dir.parts[0] != "attempts":
@@ -380,12 +384,12 @@ def create_running_attempt(
                 """
                 INSERT INTO attempts(
                     case_id, task_key, attempt_id, execution_version,
-                    attempt_dir, status, started_at
-                ) VALUES (?, ?, ?, ?, ?, 'running', ?)
+                    attempt_dir, status, execution_mode, source_attempt_id, started_at
+                ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)
                 """,
                 (
                     case_id, task_key, attempt_id, execution_version,
-                    relative_attempt_dir.as_posix(), _now(),
+                    relative_attempt_dir.as_posix(), execution_mode, source_attempt_id, _now(),
                 ),
             )
     except sqlite3.IntegrityError as error:
