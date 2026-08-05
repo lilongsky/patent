@@ -6,6 +6,11 @@ import langsmith as ls
 
 from .config import ConfigError, load_runtime_config, validate_config
 from .db import BusinessRuleError, case_status
+from .google_patents import (
+    formal_fetch_sources,
+    formal_identity_sources,
+    process_local_pdf,
+)
 from .runner import create_case_from_identifier, create_case_from_pdf, provide_pdf, run_case
 
 
@@ -125,7 +130,11 @@ def main(argv: list[str] | None = None) -> int:
             elif action == ("case", "create"):
                 document = _fixture(args.fixture)
                 execution_profile, routes, _runtime_candidates = _runtime(args)
-                pdf_processor = _fixture_pdf(document)
+                pdf_processor = (
+                    _fixture_pdf(document)
+                    if execution_profile == "fixture"
+                    else lambda path: process_local_pdf(path, args.case_id)
+                )
                 if args.pdf is not None:
                     if pdf_processor is None:
                         raise BusinessRuleError("PDF bootstrap adapter is not configured")
@@ -141,7 +150,9 @@ def main(argv: list[str] | None = None) -> int:
                     result = create_case_from_identifier(
                         args.workspace_root,
                         args.case_id,
-                        _constant_calls(document.get("identity")),
+                        _constant_calls(document.get("identity"))
+                        if execution_profile == "fixture"
+                        else formal_identity_sources(),
                         execution_profile=execution_profile,
                         routes=routes,
                     )
@@ -153,7 +164,11 @@ def main(argv: list[str] | None = None) -> int:
                 result = run_case(
                     args.workspace_root,
                     args.case_id,
-                    fetch_sources=_constant_calls(document.get("fetch")),
+                    fetch_sources=(
+                        _constant_calls(document.get("fetch"))
+                        if execution_profile == "fixture"
+                        else formal_fetch_sources()
+                    ),
                     task_info_builder=(
                         None if not isinstance(task_value, dict) else lambda _context: task_value
                     ),
@@ -167,7 +182,11 @@ def main(argv: list[str] | None = None) -> int:
             elif action == ("case", "provide-pdf"):
                 document = _fixture(args.fixture)
                 execution_profile, routes, _runtime_candidates = _runtime(args)
-                processor = _fixture_pdf(document)
+                processor = (
+                    _fixture_pdf(document)
+                    if execution_profile == "fixture"
+                    else lambda path: process_local_pdf(path, args.case_id)
+                )
                 if processor is None:
                     raise BusinessRuleError("provide-pdf adapter is not configured")
                 print(json.dumps(

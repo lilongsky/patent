@@ -13,6 +13,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Mapping, Sequence, TypedDict
+from urllib.parse import unquote, urlsplit
 
 from .artifacts import secure_path, sha256_file
 from .config import RuntimeCandidate
@@ -189,6 +190,24 @@ def _validate_evidence_profile(reference: object, profile: str) -> None:
         raise M2Error("fixture evidence_ref must use fixture://")
     if profile == "formal" and is_fixture:
         raise M2Error("formal execution cannot use fixture evidence")
+    if profile == "formal":
+        try:
+            parsed = urlsplit(reference)
+            port = parsed.port
+        except (TypeError, ValueError):
+            raise M2Error("formal evidence_ref must be a safe HTTPS URL") from None
+        path = unquote(parsed.path)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or port not in {None, 443}
+            or parsed.fragment
+            or "\\" in path
+            or any(part in {".", ".."} for part in path.split("/"))
+        ):
+            raise M2Error("formal evidence_ref must be a safe HTTPS URL")
 
 
 def _now() -> str:
@@ -244,6 +263,10 @@ def _identity_from_evidence(
         if not isinstance(evidence_ref, str) or not evidence_ref.strip():
             raise M2Error("identity confirmation requires an opened-source evidence_ref")
         _validate_evidence_profile(evidence_ref, execution_profile)
+        parsed = urlsplit(evidence_ref)
+        if parsed.hostname == "patents.google.com" and publication is not None:
+            if parsed.query or parsed.path != f"/patent/{publication}/en":
+                raise M2Error("Google identity evidence_ref does not match publication_number")
     else:
         method = evidence.get("method")
         if execution_profile == "fixture" and method != "fixture_ocr":
@@ -1135,6 +1158,15 @@ def _validate_fetch_response(
                 raise M2Error(f"Google HTML Fetch is missing {name}")
             if _normalized_text(section) not in _normalized_text(fulltext):
                 raise M2Error(f"Google HTML fulltext does not continuously contain {name}")
+        if execution_profile == "formal":
+            parsed = urlsplit(response["evidence_ref"])
+            if (
+                parsed.hostname != "patents.google.com"
+                or parsed.query
+                or publication is None
+                or parsed.path != f"/patent/{publication}/en"
+            ):
+                raise M2Error("Google HTML evidence_ref does not match publication_number")
     elif source_format != "pdf":
         raise M2Error("PDF Fetch sources must declare source_format=pdf")
     elif (
@@ -1144,6 +1176,15 @@ def _validate_fetch_response(
         or not response["extracted_text"].strip()
     ):
         raise M2Error("PDF Fetch requires immutable PDF bytes and extracted/OCR text")
+    elif source == "google_patents_pdf" and execution_profile == "formal":
+        parsed = urlsplit(response["evidence_ref"])
+        if (
+            parsed.hostname not in {"patents.google.com", "patentimages.storage.googleapis.com"}
+            or parsed.query
+            or publication is None
+            or not parsed.path.endswith(f"/{publication}.pdf")
+        ):
+            raise M2Error("Google PDF evidence_ref does not match publication_number")
     return response
 
 
