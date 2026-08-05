@@ -12,9 +12,10 @@ import unicodedata
 from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Mapping, TypedDict
+from typing import Callable, Mapping, Sequence, TypedDict
 
 from .artifacts import secure_path, sha256_file
+from .config import RuntimeCandidate
 from .db import (
     APPLICATION_NUMBER,
     PUBLICATION_NUMBER,
@@ -36,6 +37,12 @@ from .db import (
     _workspace_root,
 )
 from .graph import TechnicalState, run_m2_graph
+from .model_client import (
+    ModelTechnicalError,
+    build_model,
+    invoke_model,
+    technical_error_class,
+)
 
 
 IDENTITY_SOURCES = ("google_patents", "epo_bibliographic", "opened_web_source")
@@ -49,7 +56,12 @@ APPLICANT_TYPES = {"university", "research_institute", "enterprise", "individual
 CLAIM_TYPES = {"independent", "dependent"}
 EXECUTION_PROFILES = {"fixture", "formal"}
 FIXTURE_CONFIG_HASH = hashlib.sha256(b"patent-review-m2-explicit-fixture-v1").hexdigest()
-TASK_INFO_PROMPT_HASH = hashlib.sha256(b"patent-review-task-info-contract-v1").hexdigest()
+TASK_INFO_PROMPT = """Create TaskInfoSchema version 1 for the selected target patent.
+Use read_file on the exact Runner-provided target_fulltext_path before answering. Do not
+guess identifiers, dates, applicants, classifications, or claims. Copy every claim as one
+continuous passage from the selected fulltext. Set prior_art_cutoff_date to the earliest
+priority date, or filing_date when there is no priority date. Return only the schema."""
+TASK_INFO_PROMPT_HASH = hashlib.sha256(TASK_INFO_PROMPT.encode()).hexdigest()
 
 
 class TaskInfoSchema(TypedDict):
@@ -812,6 +824,277 @@ def _record_model_end(
                 call_seq,
             ),
         )
+
+
+def _runtime_candidate_pairs(
+    route_snapshot: Mapping[str, object],
+    runtime_candidates: Sequence[RuntimeCandidate],
+) -> list[tuple[int, dict, RuntimeCandidate]]:
+    public = _route_candidates(route_snapshot)
+    if len(public) != len(runtime_candidates):
+        raise M2Error("private model candidates do not match the frozen route")
+    pairs = []
+    for position, (snapshot, runtime) in enumerate(
+        zip(public, runtime_candidates, strict=True), 1
+    ):
+        if runtime.config_sha256 != route_snapshot["config_sha256"] or (
+            snapshot["provider"], snapshot["protocol"], snapshot["model_alias"],
+            snapshot["model"], snapshot["reasoning_effort_requested"],
+            snapshot["reasoning_effort_applied"], snapshot["effort_mode"],
+            snapshot["transport"], snapshot["compatibility_error"],
+        ) != (
+            runtime.provider, runtime.protocol, runtime.model_alias, runtime.model,
+            runtime.reasoning_effort_requested, runtime.reasoning_effort_applied,
+            runtime.effort_mode, runtime.transport, runtime.compatibility_error,
+        ):
+            raise M2Error("private model candidates do not match the frozen route")
+        pairs.append((position, snapshot, runtime))
+    return pairs
+
+
+def _record_model_configuration_failure(
+    database: Path,
+    case_id: str,
+    task_key: str,
+    attempt_id: str,
+    route_snapshot: Mapping[str, object],
+    prompt_sha256: str,
+    candidate_position: int,
+) -> None:
+    candidate = _route_candidates(route_snapshot)[candidate_position - 1]
+    timestamp = _now()
+    with transaction(database) as connection:
+        connection.execute(
+            """
+            INSERT INTO model_calls(
+                case_id, task_key, attempt_id, call_seq, provider, protocol, model,
+                route_step, status, prompt_sha256, config_sha256, started_at,
+                duration_ms, error_class, finished_at, transport, candidate_position,
+                reasoning_effort_requested, reasoning_effort_applied, effort_mode
+            ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, 'failed', ?, ?, ?, 0,
+                      'model_configuration_failed', ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                case_id,
+                task_key,
+                attempt_id,
+                candidate["provider"],
+                candidate["protocol"],
+                candidate["model"] or candidate["model_alias"],
+                "primary" if candidate_position == 1 else "fallback",
+                prompt_sha256,
+                route_snapshot["config_sha256"],
+                timestamp,
+                timestamp,
+                candidate["transport"],
+                candidate_position,
+                candidate["reasoning_effort_requested"],
+                candidate["reasoning_effort_applied"],
+                candidate["effort_mode"],
+            ),
+        )
+
+
+def _record_model_attempt_failure(
+    database: Path,
+    case_id: str,
+    task_key: str,
+    attempt_id: str,
+    route_snapshot: Mapping[str, object],
+    prompt_sha256: str,
+    candidate_position: int,
+    error_class: str,
+) -> None:
+    with transaction(database) as connection:
+        connection.execute(
+            """
+            UPDATE model_calls
+            SET status = 'failed', duration_ms = COALESCE(duration_ms, 0),
+                error_class = ?, finished_at = ?
+            WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND status = 'running'
+            """,
+            (error_class, _now(), case_id, task_key, attempt_id),
+        )
+        count = connection.execute(
+            """
+            SELECT count(*) FROM model_calls
+            WHERE case_id = ? AND task_key = ? AND attempt_id = ?
+            """,
+            (case_id, task_key, attempt_id),
+        ).fetchone()[0]
+    if count == 0:
+        if error_class == "model_configuration_failed":
+            _record_model_configuration_failure(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                route_snapshot,
+                prompt_sha256,
+                candidate_position,
+            )
+            return
+        started = _record_model_start(
+            database,
+            case_id,
+            task_key,
+            attempt_id,
+            1,
+            route_snapshot,
+            prompt_sha256,
+            candidate_position=candidate_position,
+        )
+        _record_model_end(
+            database,
+            case_id,
+            task_key,
+            attempt_id,
+            1,
+            started,
+            error_class=error_class,
+        )
+
+
+def _invoke_candidate_model(
+    database: Path,
+    case_workspace: Path,
+    case_id: str,
+    task_key: str,
+    role: str,
+    route_snapshot: Mapping[str, object],
+    prompt_sha256: str,
+    context: dict,
+    *,
+    fixed_invoke: Callable[[dict], object] | None,
+    runtime_candidates: Sequence[RuntimeCandidate] | None,
+    factory: Callable[[object, Path], Callable[[dict], object]],
+) -> tuple[object, str, str]:
+    public = _route_candidates(route_snapshot)
+    if fixed_invoke is not None:
+        if public[0]["compatibility_error"] is not None:
+            raise M2Error("model execution adapter is not configured")
+        candidates = [(1, public[0], None)]
+    elif runtime_candidates is not None:
+        candidates = _runtime_candidate_pairs(route_snapshot, runtime_candidates)
+    else:
+        raise M2Error("model execution adapter is not configured")
+
+    for position, candidate, runtime in candidates:
+        attempt_id, attempt_dir = _start_attempt(
+            database,
+            case_workspace,
+            case_id,
+            task_key,
+            role,
+            route_snapshot,
+            candidate_position=position,
+        )
+        attempt_context = {
+            **context,
+            "_candidate": candidate,
+            "_candidate_position": position,
+            "_database": database,
+            "_attempt_id": attempt_id,
+            "_route_snapshot": route_snapshot,
+        }
+        started = None
+        try:
+            invoke = fixed_invoke
+            if invoke is None:
+                try:
+                    invoke = factory(build_model(runtime), case_workspace)
+                except ModelTechnicalError:
+                    raise
+                except Exception:
+                    raise ModelTechnicalError("model_construction_failed") from None
+            if not getattr(invoke, "_records_model_calls", False):
+                started = _record_model_start(
+                    database,
+                    case_id,
+                    task_key,
+                    attempt_id,
+                    1,
+                    route_snapshot,
+                    prompt_sha256,
+                    candidate_position=position,
+                )
+            value = invoke(attempt_context)
+        except ModelTechnicalError as error:
+            if started is not None:
+                _record_model_end(
+                    database,
+                    case_id,
+                    task_key,
+                    attempt_id,
+                    1,
+                    started,
+                    error_class=error.error_class,
+                )
+            _record_model_attempt_failure(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                route_snapshot,
+                prompt_sha256,
+                position,
+                error.error_class,
+            )
+            terminate_attempt(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                "failed",
+                error_class=error.error_class,
+            )
+            continue
+        except Exception:
+            error_class = (
+                "model_invocation_failed"
+                if fixed_invoke is not None else "model_output_failed"
+            )
+            if started is not None:
+                _record_model_end(
+                    database,
+                    case_id,
+                    task_key,
+                    attempt_id,
+                    1,
+                    started,
+                    error_class=error_class,
+                )
+            _record_model_attempt_failure(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                route_snapshot,
+                prompt_sha256,
+                position,
+                error_class,
+            )
+            terminate_attempt(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                "failed",
+                error_class=(
+                    {"feature": "feature_agent_failed", "task-info": "task_info_builder_failed"}
+                    .get(task_key, error_class)
+                    if fixed_invoke is not None else error_class
+                ),
+            )
+            if fixed_invoke is not None:
+                raise
+            raise M2Error(f"{task_key} model returned no valid structured output") from None
+        if started is not None:
+            _record_model_end(
+                database, case_id, task_key, attempt_id, 1, started
+            )
+        return value, attempt_id, attempt_dir
+    raise M2Error(f"all {task_key} model candidates failed technically")
 
 
 def _validate_fetch_response(
@@ -1685,6 +1968,172 @@ def validate_task_info(
     return json.loads(json.dumps(value, ensure_ascii=False))
 
 
+def _read_agent_file(
+    case_workspace: Path,
+    context: Mapping[str, object],
+    task_key: str,
+    call_seq: int,
+    relative_path: str,
+) -> str:
+    telemetry = context.get("_database") is not None
+    if telemetry:
+        _record_tool_start(
+            context["_database"],
+            context["case_id"],
+            task_key,
+            context["_attempt_id"],
+            call_seq,
+            "read_file",
+            execution_profile=context["execution_profile"],
+            args={"relative_path": relative_path},
+        )
+    try:
+        path = secure_path(case_workspace, relative_path, must_exist=True)
+        if not path.is_file():
+            raise M2Error(f"{task_key} read_file requires a regular file")
+        text = path.read_text(encoding="utf-8")
+    except Exception:
+        if telemetry:
+            _record_tool_end(
+                context["_database"],
+                context["case_id"],
+                task_key,
+                context["_attempt_id"],
+                call_seq,
+                {"status": "failed", "error": "read_failed"},
+                error_class="artifact_read_failed",
+            )
+        raise
+    if telemetry:
+        sha256, size = sha256_file(path)
+        _record_tool_end(
+            context["_database"],
+            context["case_id"],
+            task_key,
+            context["_attempt_id"],
+            call_seq,
+            {"status": "success"},
+        )
+        _record_tool_artifact(
+            context["_database"],
+            context["case_id"],
+            task_key,
+            context["_attempt_id"],
+            call_seq,
+            {"relative_path": relative_path, "sha256": sha256, "size_bytes": size},
+        )
+    return text
+
+
+def _model_callbacks(context: Mapping[str, object], task_key: str, prompt_sha256: str) -> list:
+    if context.get("_database") is None:
+        return []
+    from langchain_core.callbacks import BaseCallbackHandler
+
+    class Telemetry(BaseCallbackHandler):
+        def __init__(self) -> None:
+            self.call_seq = 0
+            self.started = {}
+
+        def on_chat_model_start(self, _serialized, _messages, *, run_id, **_kwargs):
+            self.call_seq += 1
+            self.started[run_id] = (
+                self.call_seq,
+                _record_model_start(
+                    context["_database"],
+                    context["case_id"],
+                    task_key,
+                    context["_attempt_id"],
+                    self.call_seq,
+                    context["_route_snapshot"],
+                    prompt_sha256,
+                    candidate_position=context["_candidate_position"],
+                ),
+            )
+
+        def on_llm_end(self, _response, *, run_id, **_kwargs):
+            call = self.started.pop(run_id, None)
+            if call is not None:
+                _record_model_end(
+                    context["_database"],
+                    context["case_id"],
+                    task_key,
+                    context["_attempt_id"],
+                    *call,
+                )
+
+        def on_llm_error(self, error, *, run_id, **_kwargs):
+            call = self.started.pop(run_id, None)
+            if call is not None:
+                _record_model_end(
+                    context["_database"],
+                    context["case_id"],
+                    task_key,
+                    context["_attempt_id"],
+                    *call,
+                    error_class=technical_error_class(error) or "model_invocation_failed",
+                )
+
+    return [Telemetry()]
+
+
+def create_langchain_task_info_builder(
+    model: object, case_workspace: Path
+) -> Callable[[dict], object]:
+    from langchain.agents import create_agent
+    import langsmith as ls
+
+    active_context: dict = {}
+    tool_call_seq = 0
+
+    def read_file(relative_path: str) -> str:
+        """Read one UTF-8 text artifact from this case workspace."""
+        nonlocal tool_call_seq
+        tool_call_seq += 1
+        return _read_agent_file(
+            case_workspace,
+            active_context,
+            "task-info",
+            tool_call_seq,
+            relative_path,
+        )
+
+    graph = create_agent(
+        model=model,
+        tools=[read_file],
+        system_prompt=TASK_INFO_PROMPT,
+        response_format=TaskInfoSchema,
+        checkpointer=False,
+        store=None,
+        name="task-info",
+    )
+
+    def invoke(context: dict) -> object:
+        nonlocal active_context, tool_call_seq
+        active_context = context
+        tool_call_seq = 0
+        message = {
+            key: context[key]
+            for key in (
+                "case_id", "aliases", "target_fetch_result",
+                "target_fulltext_path", "target_fulltext_sha256",
+            )
+        }
+        callbacks = _model_callbacks(context, "task-info", TASK_INFO_PROMPT_HASH)
+        with ls.tracing_context(enabled=False):
+            payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
+            result = invoke_model(
+                lambda: graph.invoke(payload, {"callbacks": callbacks})
+                if callbacks else graph.invoke(payload)
+            )
+        if not isinstance(result, dict) or "structured_response" not in result:
+            raise M2Error("TaskInfo Agent returned no structured_response")
+        return result["structured_response"]
+
+    invoke._records_model_calls = True
+    return invoke
+
+
 def _materialize_task_info(
     database: Path,
     case_workspace: Path,
@@ -1692,6 +2141,7 @@ def _materialize_task_info(
     task_info_builder: Callable[[dict], object] | None,
     route_snapshot: Mapping[str, object],
     execution_profile: str,
+    runtime_candidates: Sequence[RuntimeCandidate] | None = None,
 ) -> dict | None:
     target = _selected_target(database, case_workspace, case_id)
     if target is None:
@@ -1706,39 +2156,29 @@ def _materialize_task_info(
         if not root.is_file() or sha256_file(root)[0] != selection["artifact_sha256"]:
             raise M2Error("materialized task_info.json does not match selected TaskInfo")
         return validated
-    if task_info_builder is None:
+    if task_info_builder is None and runtime_candidates is None:
         return None
-    candidate = _route_candidates(route_snapshot)[0]
-    if candidate["compatibility_error"] is not None:
-        raise M2Error("model execution adapter is not configured")
-    attempt_id, attempt_dir = _start_attempt(
-        database, case_workspace, case_id, "task-info", "coordinator", route_snapshot
-    )
-    model_started = _record_model_start(
-        database, case_id, "task-info", attempt_id, 1, route_snapshot,
+    value, attempt_id, attempt_dir = _invoke_candidate_model(
+        database,
+        case_workspace,
+        case_id,
+        "task-info",
+        "coordinator",
+        route_snapshot,
         TASK_INFO_PROMPT_HASH,
-    )
-    try:
-        value = task_info_builder({
+        {
             "case_id": case_id,
             "workspace": str(case_workspace),
+            "aliases": sorted(aliases),
             "target_fetch_result": fetch_result,
             "target_fulltext_path": fetch_result["fulltext_path"],
+            "target_fulltext_sha256": fetch_result["fulltext_sha256"],
             "execution_profile": execution_profile,
-            "_candidate": candidate,
-            "_candidate_position": 1,
-        })
-    except Exception:
-        _record_model_end(
-            database, case_id, "task-info", attempt_id, 1, model_started,
-            error_class="model_invocation_failed",
-        )
-        terminate_attempt(
-            database, case_id, "task-info", attempt_id, "failed",
-            error_class="task_info_builder_failed",
-        )
-        raise
-    _record_model_end(database, case_id, "task-info", attempt_id, 1, model_started)
+        },
+        fixed_invoke=task_info_builder,
+        runtime_candidates=runtime_candidates,
+        factory=create_langchain_task_info_builder,
+    )
     try:
         validated = validate_task_info(case_id, aliases, value, fulltext)
         payload = (
@@ -1786,7 +2226,6 @@ def _feature_prompt() -> str:
 
 def create_langchain_feature_agent(model: object, case_workspace: Path) -> Callable[[dict], object]:
     from langchain.agents import create_agent
-    from langchain_core.callbacks import BaseCallbackHandler
     import langsmith as ls
 
     active_context: dict = {}
@@ -1795,55 +2234,10 @@ def create_langchain_feature_agent(model: object, case_workspace: Path) -> Calla
     def read_file(relative_path: str) -> str:
         """Read one UTF-8 text artifact from this case workspace."""
         nonlocal tool_call_seq
-        telemetry = active_context.get("_database") is not None
-        if telemetry:
-            tool_call_seq += 1
-            _record_tool_start(
-                active_context["_database"],
-                active_context["case_id"],
-                "feature",
-                active_context["_attempt_id"],
-                tool_call_seq,
-                "read_file",
-                execution_profile=active_context["execution_profile"],
-                args={"relative_path": relative_path},
-            )
-        try:
-            path = secure_path(case_workspace, relative_path, must_exist=True)
-            if not path.is_file():
-                raise M2Error("Feature read_file requires a regular file")
-            text = path.read_text(encoding="utf-8")
-        except Exception:
-            if telemetry:
-                _record_tool_end(
-                    active_context["_database"],
-                    active_context["case_id"],
-                    "feature",
-                    active_context["_attempt_id"],
-                    tool_call_seq,
-                    {"status": "failed", "error": "read_failed"},
-                    error_class="artifact_read_failed",
-                )
-            raise
-        if telemetry:
-            sha256, size = sha256_file(path)
-            _record_tool_end(
-                active_context["_database"],
-                active_context["case_id"],
-                "feature",
-                active_context["_attempt_id"],
-                tool_call_seq,
-                {"status": "success"},
-            )
-            _record_tool_artifact(
-                active_context["_database"],
-                active_context["case_id"],
-                "feature",
-                active_context["_attempt_id"],
-                tool_call_seq,
-                {"relative_path": relative_path, "sha256": sha256, "size_bytes": size},
-            )
-        return text
+        tool_call_seq += 1
+        return _read_agent_file(
+            case_workspace, active_context, "feature", tool_call_seq, relative_path
+        )
 
     graph = create_agent(
         model=model,
@@ -1866,58 +2260,17 @@ def create_langchain_feature_agent(model: object, case_workspace: Path) -> Calla
                 "target_fulltext_path", "target_fulltext_sha256",
             )
         }
-        callbacks = []
-        if context.get("_database") is not None:
-            database = context["_database"]
-            case_id = context["case_id"]
-            attempt_id = context["_attempt_id"]
-            route_snapshot = context["_route_snapshot"]
-            prompt_sha256 = hashlib.sha256(_feature_prompt().encode()).hexdigest()
-
-            class Telemetry(BaseCallbackHandler):
-                def __init__(self) -> None:
-                    self.call_seq = 0
-                    self.started = {}
-
-                def on_chat_model_start(self, _serialized, _messages, *, run_id, **_kwargs):
-                    self.call_seq += 1
-                    self.started[run_id] = (
-                        self.call_seq,
-                        _record_model_start(
-                            database,
-                            case_id,
-                            "feature",
-                            attempt_id,
-                            self.call_seq,
-                            route_snapshot,
-                            prompt_sha256,
-                            candidate_position=context.get("_candidate_position", 1),
-                        ),
-                    )
-
-                def on_llm_end(self, _response, *, run_id, **_kwargs):
-                    call = self.started.pop(run_id, None)
-                    if call is not None:
-                        _record_model_end(
-                            database, case_id, "feature", attempt_id, *call
-                        )
-
-                def on_llm_error(self, _error, *, run_id, **_kwargs):
-                    call = self.started.pop(run_id, None)
-                    if call is not None:
-                        _record_model_end(
-                            database,
-                            case_id,
-                            "feature",
-                            attempt_id,
-                            *call,
-                            error_class="model_invocation_failed",
-                        )
-
-            callbacks.append(Telemetry())
+        callbacks = _model_callbacks(
+            context,
+            "feature",
+            hashlib.sha256(_feature_prompt().encode()).hexdigest(),
+        )
         with ls.tracing_context(enabled=False):
             payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
-            result = graph.invoke(payload, {"callbacks": callbacks}) if callbacks else graph.invoke(payload)
+            result = invoke_model(
+                lambda: graph.invoke(payload, {"callbacks": callbacks})
+                if callbacks else graph.invoke(payload)
+            )
         if not isinstance(result, dict) or "structured_response" not in result:
             raise M2Error("Feature Agent returned no structured_response")
         return result["structured_response"]
@@ -1989,6 +2342,7 @@ def _run_feature(
     feature_agent: Callable[[dict], object] | None,
     route_snapshot: Mapping[str, object],
     execution_profile: str,
+    runtime_candidates: Sequence[RuntimeCandidate] | None = None,
 ) -> dict | None:
     target = _selected_target(database, case_workspace, case_id)
     task_selection = _selection_json(database, case_workspace, case_id, "task-info")
@@ -2008,53 +2362,31 @@ def _run_feature(
             case_id, result, task_info, fetch_result["fulltext_path"], root_sha256
         )
         return result
-    if feature_agent is None:
+    if feature_agent is None and runtime_candidates is None:
         return None
-
-    candidate = _route_candidates(route_snapshot)[0]
-    if candidate["compatibility_error"] is not None:
-        raise M2Error("model execution adapter is not configured")
-    context = {
-        "case_id": case_id,
-        "workspace": str(case_workspace),
-        "prompt": _feature_prompt(),
-        "task_info_path": "task_info.json",
-        "task_info_sha256": root_sha256,
-        "target_fulltext_path": fetch_result["fulltext_path"],
-        "target_fulltext_sha256": fetch_result["fulltext_sha256"],
-        "execution_profile": execution_profile,
-        "_candidate": candidate,
-        "_candidate_position": 1,
-    }
-    attempt_id, attempt_dir = _start_attempt(
-        database, case_workspace, case_id, "feature", "feature", route_snapshot
+    prompt_sha256 = hashlib.sha256(_feature_prompt().encode()).hexdigest()
+    feature_value, attempt_id, attempt_dir = _invoke_candidate_model(
+        database,
+        case_workspace,
+        case_id,
+        "feature",
+        "feature",
+        route_snapshot,
+        prompt_sha256,
+        {
+            "case_id": case_id,
+            "workspace": str(case_workspace),
+            "prompt": _feature_prompt(),
+            "task_info_path": "task_info.json",
+            "task_info_sha256": root_sha256,
+            "target_fulltext_path": fetch_result["fulltext_path"],
+            "target_fulltext_sha256": fetch_result["fulltext_sha256"],
+            "execution_profile": execution_profile,
+        },
+        fixed_invoke=feature_agent,
+        runtime_candidates=runtime_candidates,
+        factory=create_langchain_feature_agent,
     )
-    context.update(
-        _database=database,
-        _attempt_id=attempt_id,
-        _route_snapshot=route_snapshot,
-    )
-    model_started = None
-    if not getattr(feature_agent, "_records_model_calls", False):
-        model_started = _record_model_start(
-            database, case_id, "feature", attempt_id, 1, route_snapshot,
-            hashlib.sha256(context["prompt"].encode()).hexdigest(),
-        )
-    try:
-        feature_value = feature_agent(context)
-    except Exception:
-        if model_started is not None:
-            _record_model_end(
-                database, case_id, "feature", attempt_id, 1, model_started,
-                error_class="model_invocation_failed",
-            )
-        terminate_attempt(
-            database, case_id, "feature", attempt_id, "failed",
-            error_class="feature_agent_failed",
-        )
-        raise
-    if model_started is not None:
-        _record_model_end(database, case_id, "feature", attempt_id, 1, model_started)
     try:
         validated = _validate_feature_result(
             case_id, feature_value, task_info,
@@ -2153,8 +2485,8 @@ def _coordinate_m2(
     case_workspace: Path,
     case_id: str,
     fetch_sources: Mapping[str, Callable[[dict], object]],
-    task_info_builder: Callable[[dict], object] | None,
-    feature_agent: Callable[[dict], object] | None,
+    task_info_available: bool,
+    feature_available: bool,
     execution_profile: str,
 ) -> TechnicalState:
     if _selection_json(database, case_workspace, case_id, "feature") is not None:
@@ -2194,7 +2526,7 @@ def _coordinate_m2(
     if target[0].get("execution_profile") != execution_profile:
         raise M2Error("selected target Fetch belongs to a different execution profile")
     if _selection_json(database, case_workspace, case_id, "task-info") is None:
-        if task_info_builder is None:
+        if not task_info_available:
             return _technical_state(
                 database,
                 case_id,
@@ -2203,7 +2535,7 @@ def _coordinate_m2(
                 waiting_input_type="task_info_model",
             )
         return _technical_state(database, case_id, "task_info", task_key="task-info")
-    if feature_agent is None:
+    if not feature_available:
         return _technical_state(
             database,
             case_id,
@@ -2225,8 +2557,17 @@ def run_case(
     feature_only: bool = False,
     execution_profile: str = "fixture",
     routes: Mapping[str, dict] | None = None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None = None,
 ) -> dict:
     route_snapshots = _execution_routes(execution_profile, routes)
+    if execution_profile == "fixture" and runtime_candidates is not None:
+        raise M2Error("fixture execution cannot use private runtime candidates")
+    task_info_runtime = (
+        runtime_candidates.get("coordinator") if runtime_candidates is not None else None
+    ) or None
+    feature_runtime = (
+        runtime_candidates.get("feature") if runtime_candidates is not None else None
+    ) or None
     case_id, case_workspace, database = _case_paths(workspace_root, identifier)
     with case_lock(case_workspace):
         if resume:
@@ -2239,6 +2580,7 @@ def run_case(
                 feature_agent,
                 route_snapshots["feature"],
                 execution_profile,
+                feature_runtime,
             )
             return {"case_id": case_id, "status": "feature_selected", "feature": result}
         initial = _technical_state(database, case_id, "coordinator")
@@ -2264,6 +2606,7 @@ def run_case(
                 task_info_builder,
                 route_snapshots["coordinator"],
                 execution_profile,
+                task_info_runtime,
             )
             return _technical_state(
                 database, case_id, "coordinator", task_key="task-info"
@@ -2277,6 +2620,7 @@ def run_case(
                 feature_agent,
                 route_snapshots["feature"],
                 execution_profile,
+                feature_runtime,
             )
             return _technical_state(
                 database, case_id, "coordinator", task_key="feature"
@@ -2292,8 +2636,8 @@ def run_case(
                     case_workspace,
                     case_id,
                     fetch_sources,
-                    task_info_builder,
-                    feature_agent,
+                    task_info_builder is not None or task_info_runtime is not None,
+                    feature_agent is not None or feature_runtime is not None,
                     execution_profile,
                 ),
                 target_fetch=target_fetch_node,

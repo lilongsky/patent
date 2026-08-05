@@ -7,6 +7,7 @@ import sys
 import tempfile
 import types
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -15,15 +16,19 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from patent_review import cli  # noqa: E402
+from patent_review.config import RuntimeCandidate  # noqa: E402
 from patent_review.db import current_selection, terminate_attempt  # noqa: E402
+from patent_review.model_client import ModelTechnicalError, build_model  # noqa: E402
 from patent_review.runner import (  # noqa: E402
     M2Error,
     _route_candidates,
     _run_feature,
+    _runtime_candidate_pairs,
     _start_attempt,
     create_case_from_identifier,
     create_case_from_pdf,
     create_langchain_feature_agent,
+    create_langchain_task_info_builder,
     provide_pdf,
     run_case,
     validate_task_info,
@@ -62,6 +67,78 @@ FORMAL_ROUTES = {
     }
     for role in ("coordinator", "fetch", "feature")
 }
+
+
+def candidate_routes():
+    providers = (
+        ("opencodeGO", "openai_chat_completions"),
+        ("volcengine_coding_plan", "openai_responses"),
+        ("packyapi", "openai_responses"),
+    )
+    routes = {}
+    runtime = {}
+    for role in ("coordinator", "fetch", "feature"):
+        requested = "max" if role == "feature" else "high"
+        config_sha256 = hashlib.sha256(f"candidate-route-{role}".encode()).hexdigest()
+        private = [
+            RuntimeCandidate(
+                provider=provider,
+                protocol=protocol,
+                model_alias="deepseek_pro",
+                model=f"{role}-{provider}-model",
+                kind="chat",
+                tier="reasoning",
+                reasoning_effort_requested=requested,
+                reasoning_effort_applied=None,
+                effort_mode="model_tier_only",
+                capabilities=("text", "tool_calling", "structured_output"),
+                transport=(
+                    "langchain_openai_responses"
+                    if protocol == "openai_responses"
+                    else "langchain_openai_chat_completions"
+                ),
+                base_url=f"https://private-{provider.lower()}.invalid/v1",
+                api_key=f"private-{provider}-key",
+                store=False if protocol == "openai_responses" else None,
+                supports_reasoning_effort=False,
+                compatibility_error=None,
+                config_sha256=config_sha256,
+            )
+            for provider, protocol in providers
+        ]
+        candidates = [
+            {
+                "provider": value.provider,
+                "protocol": value.protocol,
+                "model_alias": value.model_alias,
+                "model": value.model,
+                "kind": value.kind,
+                "tier": value.tier,
+                "reasoning_effort_requested": value.reasoning_effort_requested,
+                "reasoning_effort_applied": value.reasoning_effort_applied,
+                "effort_mode": value.effort_mode,
+                "capabilities": list(value.capabilities),
+                "transport": value.transport,
+                "compatibility_error": value.compatibility_error,
+            }
+            for value in private
+        ]
+        routes[role] = {
+            "agent": role,
+            "model_alias": "deepseek_pro",
+            "reasoning_effort_requested": requested,
+            "configured_provider_priority": [provider for provider, _ in providers],
+            "candidates": candidates,
+            "primary_provider": candidates[0]["provider"],
+            "primary_protocol": candidates[0]["protocol"],
+            "primary_model": candidates[0]["model"],
+            "fallback_provider": candidates[1]["provider"],
+            "fallback_protocol": candidates[1]["protocol"],
+            "fallback_model": candidates[1]["model"],
+            "config_sha256": config_sha256,
+        }
+        runtime[role] = private
+    return routes, runtime
 
 
 def identity(publication=CASE_ID, application=APPLICATION_ID):
@@ -146,6 +223,43 @@ class M2Test(unittest.TestCase):
         self.assertEqual(calls, [("google_patents", APPLICATION_ID)])
         self.assertEqual(result["case_id"], CASE_ID)
         return self.workspace_root / CASE_ID
+
+    def create_formal_target(self, workspace_root, routes):
+        create_case_from_identifier(
+            workspace_root,
+            APPLICATION_ID,
+            {"google_patents": lambda _identifier: {
+                **identity(),
+                "evidence_ref": f"https://patents.google.com/patent/{CASE_ID}/en",
+            }},
+            execution_profile="formal",
+            routes=routes,
+        )
+        result = run_case(
+            workspace_root,
+            CASE_ID,
+            fetch_sources={
+                "google_patents_pdf": lambda _context: {"status": "failed"},
+                "google_patents_html": lambda _context: {
+                "status": "success",
+                "publication_number": CASE_ID,
+                "application_number": APPLICATION_ID,
+                "source_format": "html",
+                "complete": True,
+                "sections": {
+                    "abstract": "用于测试的摘要。",
+                    "description": "这里是完整说明书。",
+                    "claims": f"{CLAIM_ONE}\n\n{CLAIM_TWO}",
+                },
+                "fulltext": FULLTEXT,
+                "evidence_ref": f"https://patents.google.com/patent/{CASE_ID}/en",
+                },
+            },
+            execution_profile="formal",
+            routes=routes,
+        )
+        self.assertEqual(result["status"], "blocked_task_info_builder")
+        return workspace_root / CASE_ID
 
     def test_offline_fixture_runs_from_case_create_to_selected_feature(self):
         case_workspace = self.create_confirmed_case()
@@ -744,6 +858,482 @@ class M2Test(unittest.TestCase):
         self.assertEqual(calls, [(fixed_model, "one")])
         self.assertEqual(model_calls, [("one", "model-one", 1, "primary")])
 
+    def test_formal_task_info_and_feature_use_real_candidate_objects_and_fallback_order(self):
+        routes, runtime = candidate_routes()
+        case_workspace = self.create_formal_target(self.workspace_root, routes)
+        provider_by_model = {}
+        constructed = []
+        invoked = []
+
+        def fake_build(candidate):
+            model = object()
+            provider_by_model[id(model)] = candidate.provider
+            constructed.append((candidate.provider, id(model)))
+            return model
+
+        def task_info_factory(model, _workspace):
+            provider = provider_by_model[id(model)]
+
+            def invoke(_context):
+                invoked.append(("task-info", provider))
+                if provider == "opencodeGO":
+                    raise ModelTechnicalError("model_timeout")
+                return task_info()
+
+            return invoke
+
+        def feature_factory(model, _workspace):
+            provider = provider_by_model[id(model)]
+
+            def invoke(context):
+                invoked.append(("feature", provider))
+                if provider == "opencodeGO":
+                    raise ModelTechnicalError("model_connection_failed")
+                if provider == "volcengine_coding_plan":
+                    raise ModelTechnicalError("model_server_failed")
+                return feature_agent(context)
+
+            return invoke
+
+        with mock.patch("patent_review.runner.build_model", side_effect=fake_build), mock.patch(
+            "patent_review.runner.create_langchain_task_info_builder",
+            side_effect=task_info_factory,
+        ), mock.patch(
+            "patent_review.runner.create_langchain_feature_agent",
+            side_effect=feature_factory,
+        ):
+            result = run_case(
+                self.workspace_root,
+                CASE_ID,
+                fetch_sources={},
+                execution_profile="formal",
+                routes=routes,
+                runtime_candidates=runtime,
+            )
+
+        self.assertEqual(result["status"], "feature_selected")
+        self.assertEqual(invoked, [
+            ("task-info", "opencodeGO"),
+            ("task-info", "volcengine_coding_plan"),
+            ("feature", "opencodeGO"),
+            ("feature", "volcengine_coding_plan"),
+            ("feature", "packyapi"),
+        ])
+        self.assertEqual(len({model_id for _, model_id in constructed}), 5)
+        database = case_workspace / "workflow.sqlite"
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            attempts = connection.execute(
+                """
+                SELECT task_key, attempt_id, candidate_position, status, error_class
+                FROM attempts WHERE task_key IN ('task-info', 'feature')
+                ORDER BY task_key DESC, attempt_id
+                """
+            ).fetchall()
+            calls = connection.execute(
+                """
+                SELECT task_key, provider, candidate_position, route_step, status, error_class
+                FROM model_calls WHERE task_key IN ('task-info', 'feature')
+                ORDER BY task_key DESC, attempt_id, call_seq
+                """
+            ).fetchall()
+            selected = connection.execute(
+                """
+                SELECT s.task_key, s.attempt_id, a.candidate_position, c.provider
+                FROM task_selections AS s
+                JOIN attempts AS a USING(case_id, task_key, attempt_id)
+                JOIN route_candidates AS c
+                  ON c.case_id = a.case_id AND c.task_key = a.task_key
+                 AND c.execution_version = a.execution_version
+                 AND c.position = a.candidate_position
+                WHERE s.task_key IN ('task-info', 'feature') AND s.action = 'select'
+                ORDER BY s.task_key DESC
+                """
+            ).fetchall()
+        self.assertEqual(attempts, [
+            ("task-info", "attempt_001", 1, "failed", "model_timeout"),
+            ("task-info", "attempt_002", 2, "completed", None),
+            ("feature", "attempt_001", 1, "failed", "model_connection_failed"),
+            ("feature", "attempt_002", 2, "failed", "model_server_failed"),
+            ("feature", "attempt_003", 3, "completed", None),
+        ])
+        self.assertEqual(calls, [
+            ("task-info", "opencodeGO", 1, "primary", "failed", "model_timeout"),
+            ("task-info", "volcengine_coding_plan", 2, "fallback", "completed", None),
+            ("feature", "opencodeGO", 1, "primary", "failed", "model_connection_failed"),
+            ("feature", "volcengine_coding_plan", 2, "fallback", "failed", "model_server_failed"),
+            ("feature", "packyapi", 3, "fallback", "completed", None),
+        ])
+        self.assertEqual(selected, [
+            ("task-info", "attempt_002", 2, "volcengine_coding_plan"),
+            ("feature", "attempt_003", 3, "packyapi"),
+        ])
+        persisted = b"".join(
+            path.read_bytes() for path in case_workspace.rglob("*") if path.is_file()
+        )
+        for values in runtime.values():
+            for private in values:
+                self.assertNotIn(private.api_key.encode(), persisted)
+                self.assertNotIn(private.base_url.encode(), persisted)
+                self.assertNotIn(private.api_key, json.dumps(routes))
+                self.assertNotIn(private.base_url, json.dumps(routes))
+
+    def test_unavailable_model_alias_is_failed_then_falls_back_without_running_rows(self):
+        def configured(*, all_unavailable: bool):
+            routes, runtime = candidate_routes()
+            route = routes["coordinator"]
+            unavailable = range(3) if all_unavailable else (0,)
+            for position in unavailable:
+                route["candidates"][position]["model"] = None
+                route["candidates"][position]["compatibility_error"] = (
+                    "model_alias_unavailable"
+                )
+            route["primary_model"] = route["candidates"][0]["model_alias"]
+            route["fallback_model"] = (
+                route["candidates"][1]["model"]
+                or route["candidates"][1]["model_alias"]
+            )
+            route["config_sha256"] = hashlib.sha256(
+                f"unavailable-{all_unavailable}".encode()
+            ).hexdigest()
+            runtime["coordinator"] = [
+                replace(
+                    candidate,
+                    model=None if position in unavailable else candidate.model,
+                    compatibility_error=(
+                        "model_alias_unavailable"
+                        if position in unavailable
+                        else candidate.compatibility_error
+                    ),
+                    config_sha256=route["config_sha256"],
+                )
+                for position, candidate in enumerate(runtime["coordinator"])
+            ]
+            return routes, runtime
+
+        routes, runtime = configured(all_unavailable=False)
+        case_workspace = self.create_formal_target(self.workspace_root, routes)
+        built = []
+
+        def fake_build(candidate):
+            built.append(candidate.provider)
+            return build_model(candidate) if candidate.model is None else object()
+
+        with mock.patch(
+            "patent_review.runner.build_model", side_effect=fake_build
+        ), mock.patch(
+            "patent_review.runner.create_langchain_task_info_builder",
+            return_value=lambda _context: task_info(),
+        ):
+            result = run_case(
+                self.workspace_root,
+                CASE_ID,
+                fetch_sources={},
+                execution_profile="formal",
+                routes=routes,
+                runtime_candidates={"coordinator": runtime["coordinator"]},
+            )
+        self.assertEqual(result["status"], "blocked_feature_agent")
+        self.assertEqual(built, ["opencodeGO", "volcengine_coding_plan"])
+        with contextlib.closing(
+            sqlite3.connect(case_workspace / "workflow.sqlite")
+        ) as connection:
+            attempts = connection.execute(
+                """
+                SELECT attempt_id, candidate_position, status, error_class
+                FROM attempts WHERE task_key = 'task-info' ORDER BY attempt_id
+                """
+            ).fetchall()
+            calls = connection.execute(
+                """
+                SELECT provider, model, candidate_position, status, error_class
+                FROM model_calls WHERE task_key = 'task-info' ORDER BY attempt_id
+                """
+            ).fetchall()
+            selected = connection.execute(
+                """
+                SELECT attempt_id FROM task_selections
+                WHERE task_key = 'task-info' AND action = 'select'
+                """
+            ).fetchone()
+            compatibility = connection.execute(
+                """
+                SELECT compatibility_error FROM route_candidates
+                WHERE task_key = 'task-info' AND position = 1
+                """
+            ).fetchone()
+        self.assertEqual(attempts, [
+            ("attempt_001", 1, "failed", "model_configuration_failed"),
+            ("attempt_002", 2, "completed", None),
+        ])
+        self.assertEqual(calls, [
+            ("opencodeGO", "deepseek_pro", 1, "failed", "model_configuration_failed"),
+            ("volcengine_coding_plan", "coordinator-volcengine_coding_plan-model", 2, "completed", None),
+        ])
+        self.assertEqual(selected, ("attempt_002",))
+        self.assertEqual(compatibility, ("model_alias_unavailable",))
+
+        all_root = Path(self.temporary.name) / "all-unavailable"
+        routes, runtime = configured(all_unavailable=True)
+        case_workspace = self.create_formal_target(all_root, routes)
+        with mock.patch(
+            "patent_review.runner.build_model", side_effect=fake_build
+        ), mock.patch(
+            "patent_review.runner.create_langchain_task_info_builder"
+        ) as factory:
+            with self.assertRaisesRegex(M2Error, "all task-info model candidates"):
+                run_case(
+                    all_root,
+                    CASE_ID,
+                    fetch_sources={},
+                    execution_profile="formal",
+                    routes=routes,
+                    runtime_candidates={"coordinator": runtime["coordinator"]},
+                )
+        factory.assert_not_called()
+        with contextlib.closing(
+            sqlite3.connect(case_workspace / "workflow.sqlite")
+        ) as connection:
+            self.assertEqual(
+                connection.execute(
+                    """
+                    SELECT count(*) FROM attempts
+                    WHERE task_key = 'task-info' AND status = 'running'
+                    """
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    """
+                    SELECT model, candidate_position, status, error_class
+                    FROM model_calls WHERE task_key = 'task-info' ORDER BY attempt_id
+                    """
+                ).fetchall(),
+                [
+                    ("deepseek_pro", 1, "failed", "model_configuration_failed"),
+                    ("deepseek_pro", 2, "failed", "model_configuration_failed"),
+                    ("deepseek_pro", 3, "failed", "model_configuration_failed"),
+                ],
+            )
+
+    def test_private_candidates_are_bound_to_frozen_config_before_attempt(self):
+        routes, runtime = candidate_routes()
+        rotated_key = "rotated-private-key"
+        rotated = [
+            replace(candidate, api_key=rotated_key)
+            for candidate in runtime["coordinator"]
+        ]
+        self.assertEqual(
+            [position for position, _, _ in _runtime_candidate_pairs(
+                routes["coordinator"], rotated
+            )],
+            [1, 2, 3],
+        )
+
+        case_workspace = self.create_formal_target(self.workspace_root, routes)
+        endpoint = "https://different-private-endpoint.invalid/v1"
+        endpoint_key = "different-private-key"
+        changed_hash = hashlib.sha256(b"different private endpoint").hexdigest()
+        mismatched = [
+            replace(
+                candidate,
+                base_url=endpoint,
+                api_key=endpoint_key,
+                config_sha256=changed_hash,
+            )
+            for candidate in runtime["coordinator"]
+        ]
+        with mock.patch("patent_review.runner.build_model") as constructor:
+            with self.assertRaisesRegex(
+                M2Error, "private model candidates do not match the frozen route"
+            ) as error:
+                run_case(
+                    self.workspace_root,
+                    CASE_ID,
+                    fetch_sources={},
+                    execution_profile="formal",
+                    routes=routes,
+                    runtime_candidates={"coordinator": mismatched},
+                )
+        constructor.assert_not_called()
+        self.assertNotIn(endpoint, str(error.exception))
+        self.assertNotIn(endpoint_key, str(error.exception))
+        with contextlib.closing(
+            sqlite3.connect(case_workspace / "workflow.sqlite")
+        ) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT count(*) FROM attempts WHERE task_key = 'task-info'"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT count(*) FROM model_calls WHERE task_key = 'task-info'"
+                ).fetchone()[0],
+                0,
+            )
+        persisted = b"".join(
+            path.read_bytes() for path in case_workspace.rglob("*") if path.is_file()
+        )
+        self.assertNotIn(endpoint.encode(), persisted)
+        self.assertNotIn(endpoint_key.encode(), persisted)
+
+    def test_candidate_aware_schema_validator_and_business_failures_never_fallback(self):
+        routes, runtime = candidate_routes()
+        cases = {
+            "schema": lambda _context: (_ for _ in ()).throw(
+                ValueError("private response body from https://private.invalid")
+            ),
+            "business": lambda _context: (_ for _ in ()).throw(
+                M2Error("business contract failed")
+            ),
+            "validator": lambda _context: {"invalid": True},
+        }
+        for name, invoke in cases.items():
+            with self.subTest(name=name):
+                workspace_root = Path(self.temporary.name) / name
+                case_workspace = self.create_formal_target(workspace_root, routes)
+                built = []
+
+                def fake_build(candidate):
+                    built.append(candidate.provider)
+                    return object()
+
+                with mock.patch(
+                    "patent_review.runner.build_model", side_effect=fake_build
+                ), mock.patch(
+                    "patent_review.runner.create_langchain_task_info_builder",
+                    return_value=invoke,
+                ):
+                    with self.assertRaises(M2Error) as error:
+                        run_case(
+                            workspace_root,
+                            CASE_ID,
+                            fetch_sources={},
+                            execution_profile="formal",
+                            routes=routes,
+                            runtime_candidates=runtime,
+                        )
+                self.assertEqual(built, ["opencodeGO"])
+                self.assertNotIn("private response body", str(error.exception))
+                self.assertNotIn("https://private.invalid", str(error.exception))
+                with contextlib.closing(
+                    sqlite3.connect(case_workspace / "workflow.sqlite")
+                ) as connection:
+                    attempts = connection.execute(
+                        """
+                        SELECT candidate_position, status, error_class
+                        FROM attempts WHERE task_key = 'task-info'
+                        """
+                    ).fetchall()
+                    calls = connection.execute(
+                        """
+                        SELECT candidate_position, status, error_class
+                        FROM model_calls WHERE task_key = 'task-info'
+                        """
+                    ).fetchall()
+                expected_attempt_error = (
+                    "task_info_validation_failed" if name == "validator" else "model_output_failed"
+                )
+                expected_call = (
+                    (1, "completed", None)
+                    if name == "validator" else (1, "failed", "model_output_failed")
+                )
+                self.assertEqual(attempts, [(1, "failed", expected_attempt_error)])
+                self.assertEqual(calls, [expected_call])
+
+    def test_all_technical_candidates_fail_without_switching_model_alias(self):
+        routes, runtime = candidate_routes()
+        case_workspace = self.create_formal_target(self.workspace_root, routes)
+        built = []
+
+        def fake_build(candidate):
+            built.append((candidate.provider, candidate.model_alias))
+            return object()
+
+        def failed_factory(_model, _workspace):
+            return lambda _context: (_ for _ in ()).throw(
+                ModelTechnicalError("model_connection_failed")
+            )
+
+        with mock.patch(
+            "patent_review.runner.build_model", side_effect=fake_build
+        ), mock.patch(
+            "patent_review.runner.create_langchain_task_info_builder",
+            side_effect=failed_factory,
+        ):
+            with self.assertRaisesRegex(M2Error, "all task-info model candidates"):
+                run_case(
+                    self.workspace_root,
+                    CASE_ID,
+                    fetch_sources={},
+                    execution_profile="formal",
+                    routes=routes,
+                    runtime_candidates=runtime,
+                )
+        self.assertEqual(built, [
+            ("opencodeGO", "deepseek_pro"),
+            ("volcengine_coding_plan", "deepseek_pro"),
+            ("packyapi", "deepseek_pro"),
+        ])
+        database = case_workspace / "workflow.sqlite"
+        self.assertIsNone(current_selection(database, CASE_ID, "task-info"))
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    """
+                    SELECT candidate_position, status, error_class
+                    FROM attempts WHERE task_key = 'task-info' ORDER BY attempt_id
+                    """
+                ).fetchall(),
+                [
+                    (1, "failed", "model_connection_failed"),
+                    (2, "failed", "model_connection_failed"),
+                    (3, "failed", "model_connection_failed"),
+                ],
+            )
+
+    def test_formal_cli_resume_passes_private_candidates_into_model_path(self):
+        routes, runtime = candidate_routes()
+        self.create_formal_target(self.workspace_root, routes)
+        provider_by_model = {}
+        models = []
+
+        def fake_build(candidate):
+            model = object()
+            provider_by_model[id(model)] = candidate.provider
+            models.append(model)
+            return model
+
+        def task_info_factory(model, _workspace):
+            self.assertEqual(provider_by_model[id(model)], "opencodeGO")
+            return lambda _context: task_info()
+
+        def feature_factory(model, _workspace):
+            self.assertEqual(provider_by_model[id(model)], "opencodeGO")
+            return feature_agent
+
+        output = io.StringIO()
+        with mock.patch(
+            "patent_review.cli.load_runtime_config", return_value=(routes, runtime)
+        ), mock.patch(
+            "patent_review.runner.build_model", side_effect=fake_build
+        ), mock.patch(
+            "patent_review.runner.create_langchain_task_info_builder",
+            side_effect=task_info_factory,
+        ), mock.patch(
+            "patent_review.runner.create_langchain_feature_agent",
+            side_effect=feature_factory,
+        ), contextlib.redirect_stdout(output):
+            self.assertEqual(cli.main([
+                "case", "resume", CASE_ID,
+                "--workspace-root", str(self.workspace_root),
+            ]), 0)
+        self.assertEqual(json.loads(output.getvalue())["status"], "feature_selected")
+        self.assertEqual(len(models), 2)
+        self.assertIsNot(models[0], models[1])
+
     def test_feature_factory_uses_create_agent_without_checkpoint(self):
         captured = {}
 
@@ -813,6 +1403,68 @@ class M2Test(unittest.TestCase):
         self.assertEqual(tool_call[2], "task_info.json")
         self.assertEqual(tool_call[3], hashlib.sha256(private_text.encode()).hexdigest())
         self.assertNotIn(private_text.encode(), database.read_bytes())
+
+    def test_task_info_factory_uses_selected_file_without_checkpoint(self):
+        captured = {}
+
+        class Graph:
+            def invoke(self, value, config=None):
+                captured["invoke"] = value
+                captured["tool_result"] = captured["tools"][0](
+                    "attempts/target/fulltext.md"
+                )
+                return {"structured_response": {"schema_version": 1}}
+
+        def create_agent(**kwargs):
+            captured.update(kwargs)
+            return Graph()
+
+        @contextlib.contextmanager
+        def tracing_context(**kwargs):
+            captured["tracing"] = kwargs
+            yield
+
+        langchain = types.ModuleType("langchain")
+        langchain.__path__ = []
+        agents = types.ModuleType("langchain.agents")
+        agents.create_agent = create_agent
+        langsmith = types.ModuleType("langsmith")
+        langsmith.tracing_context = tracing_context
+        case_workspace = self.create_confirmed_case()
+        fulltext = case_workspace / "attempts" / "target" / "fulltext.md"
+        fulltext.parent.mkdir(parents=True)
+        fulltext.write_text("private target text", encoding="utf-8")
+        database = case_workspace / "workflow.sqlite"
+        route = FORMAL_ROUTES["coordinator"]
+        attempt_id, _ = _start_attempt(
+            database, case_workspace, CASE_ID, "task-info", "coordinator", route
+        )
+        with mock.patch.dict(sys.modules, {
+            "langchain": langchain,
+            "langchain.agents": agents,
+            "langsmith": langsmith,
+        }):
+            builder = create_langchain_task_info_builder("fake-model", case_workspace)
+            result = builder({
+                "case_id": CASE_ID,
+                "aliases": [CASE_ID, APPLICATION_ID],
+                "target_fetch_result": {"status": "success"},
+                "target_fulltext_path": "attempts/target/fulltext.md",
+                "target_fulltext_sha256": "b" * 64,
+                "execution_profile": "fixture",
+                "_candidate_position": 1,
+                "_database": database,
+                "_attempt_id": attempt_id,
+                "_route_snapshot": route,
+            })
+        terminate_attempt(database, CASE_ID, "task-info", attempt_id, "cancelled")
+
+        self.assertEqual(result, {"schema_version": 1})
+        self.assertEqual(captured["tool_result"], "private target text")
+        self.assertIs(captured["checkpointer"], False)
+        self.assertIsNone(captured["store"])
+        self.assertEqual(captured["tracing"], {"enabled": False})
+        self.assertNotIn(b"private target text", database.read_bytes())
 
     def test_cli_create_run_resume_and_provide_pdf_are_available(self):
         fixture = Path(self.temporary.name) / "fixture.json"

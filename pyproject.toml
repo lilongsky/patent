@@ -9,6 +9,7 @@ description = "Local patent review workflow"
 requires-python = ">=3.11"
 dependencies = [
     "langchain==1.3.14",
+    "langchain-openai==1.4.1",
     "langgraph==1.2.10",
     "langgraph-checkpoint-sqlite==3.1.1",
     "langsmith==0.10.15",

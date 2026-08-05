@@ -20,6 +20,7 @@ from patent_review.config import (  # noqa: E402
     ConfigError,
     load_route_snapshots,
     load_runtime_candidates,
+    load_runtime_config,
     validate_config,
 )
 from patent_review.db import MigrationError, connect, migrate  # noqa: E402
@@ -116,6 +117,15 @@ class ConfigTest(unittest.TestCase):
         secrets = self.secrets
         agents_document, _ = validate_config(agents, routing, secrets, environ={})
         snapshots = load_route_snapshots(agents, routing, secrets, environ={})
+        bound_snapshots, bound_runtime = load_runtime_config(
+            agents, routing, secrets, environ={}
+        )
+        self.assertEqual(bound_snapshots, snapshots)
+        self.assertTrue(all(
+            candidate.config_sha256 == snapshots[agent_name]["config_sha256"]
+            for agent_name, candidates in bound_runtime.items()
+            for candidate in candidates
+        ))
         self.assertEqual(set(snapshots), {
             "coordinator", "judge", "feature", "compare", "screen", "search", "report", "fetch"
         })
@@ -157,7 +167,7 @@ class ConfigTest(unittest.TestCase):
             self.assertNotEqual(
                 changed["feature"]["config_sha256"], snapshots["feature"]["config_sha256"]
             )
-        key_overridden = load_route_snapshots(
+        key_overridden, key_runtime = load_runtime_config(
             agents, routing, secrets,
             environ={"PATENT_OPENCODEGO_API_KEY": "override-secret"},
         )
@@ -165,14 +175,23 @@ class ConfigTest(unittest.TestCase):
             key_overridden["feature"]["config_sha256"],
             snapshots["feature"]["config_sha256"],
         )
+        self.assertEqual(
+            key_runtime["feature"][0].config_sha256,
+            snapshots["feature"]["config_sha256"],
+        )
+        self.assertEqual(key_runtime["feature"][0].api_key, "override-secret")
         endpoint = "https://override.example.invalid/v1"
-        endpoint_overridden = load_route_snapshots(
+        endpoint_overridden, endpoint_runtime = load_runtime_config(
             agents, routing, secrets,
             environ={"PATENT_OPENCODEGO_BASE_URL": endpoint},
         )
         self.assertNotEqual(
             endpoint_overridden["feature"]["config_sha256"],
             snapshots["feature"]["config_sha256"],
+        )
+        self.assertEqual(
+            endpoint_runtime["feature"][0].config_sha256,
+            endpoint_overridden["feature"]["config_sha256"],
         )
         trailing_slash = load_route_snapshots(
             agents, routing, secrets,
@@ -294,17 +313,24 @@ class ConfigTest(unittest.TestCase):
         self.assertIs(response_candidate.store, False)
         self.assertIsNone(response_candidate.reasoning_effort_applied)
         self.assertEqual(response_candidate.effort_mode, "model_tier_only")
-        self.assertEqual(response_candidate.compatibility_error, "adapter_unwired")
+        self.assertIsNone(response_candidate.compatibility_error)
+        self.assertEqual(response_candidate.transport, "langchain_openai_responses")
 
         with tempfile.TemporaryDirectory() as directory:
             enabled = write_test_secrets(Path(directory), effort=True)
             chat, response = load_runtime_candidates(
-                "feature", agents, routing, enabled, environ={}
+                "coordinator", agents, routing, enabled, environ={}
             )[:2]
-            self.assertEqual(chat.reasoning_effort_applied, "max")
+            self.assertEqual(chat.reasoning_effort_applied, "high")
             self.assertEqual(chat.effort_mode, "api_parameter")
-            self.assertEqual(response.reasoning_effort_applied, "max")
+            self.assertEqual(response.reasoning_effort_applied, "high")
             self.assertEqual(response.effort_mode, "api_parameter")
+            feature = load_runtime_candidates(
+                "feature", agents, routing, enabled, environ={}
+            )[0]
+            self.assertEqual(feature.reasoning_effort_requested, "max")
+            self.assertIsNone(feature.reasoning_effort_applied)
+            self.assertEqual(feature.effort_mode, "model_tier_only")
 
     def test_missing_provider_model_alias_is_audited(self):
         agents = ROOT / "agents" / "agents.toml"
@@ -328,6 +354,7 @@ class ConfigTest(unittest.TestCase):
                 "feature", agents, routing, secrets, environ={}
             )[0]
             self.assertEqual(candidate.compatibility_error, "model_alias_unavailable")
+            self.assertEqual(candidate.config_sha256, snapshot["config_sha256"])
 
     def test_example_and_missing_required_capabilities_fail_closed(self):
         agents = ROOT / "agents" / "agents.toml"

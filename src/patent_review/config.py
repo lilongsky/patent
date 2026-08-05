@@ -3,7 +3,7 @@ import json
 import os
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Mapping
 from urllib.parse import urlsplit
@@ -12,8 +12,8 @@ from urllib.parse import urlsplit
 PROTOCOLS = {"anthropic", "openai_responses", "openai_chat_completions"}
 TRANSPORTS = {
     "anthropic": "langchain_anthropic_unwired",
-    "openai_responses": "langchain_openai_responses_unwired",
-    "openai_chat_completions": "langchain_openai_chat_completions_unwired",
+    "openai_responses": "langchain_openai_responses",
+    "openai_chat_completions": "langchain_openai_chat_completions",
 }
 MODEL_FIELDS = {"kind", "tier", "capabilities"}
 AGENT_FIELDS = {"model", "reasoning_effort", "required_capabilities"}
@@ -46,6 +46,7 @@ class RuntimeCandidate:
     store: bool | None
     supports_reasoning_effort: bool
     compatibility_error: str | None
+    config_sha256: str | None = None
 
     def __repr__(self) -> str:
         return (
@@ -299,11 +300,20 @@ def _runtime_candidates(
             reasoning_effort_requested=agent["reasoning_effort"],
             reasoning_effort_applied=(
                 agent["reasoning_effort"]
-                if providers[provider_name]["supports_reasoning_effort"] else None
+                if providers[provider_name]["supports_reasoning_effort"]
+                and providers[provider_name]["protocol"] in {
+                    "openai_responses", "openai_chat_completions"
+                }
+                and agent["reasoning_effort"] in {"low", "medium", "high"}
+                else None
             ),
             effort_mode=(
                 "api_parameter"
                 if providers[provider_name]["supports_reasoning_effort"]
+                and providers[provider_name]["protocol"] in {
+                    "openai_responses", "openai_chat_completions"
+                }
+                and agent["reasoning_effort"] in {"low", "medium", "high"}
                 else "model_tier_only"
             ),
             capabilities=tuple(catalog["capabilities"]),
@@ -316,6 +326,8 @@ def _runtime_candidates(
                 "model_alias_unavailable"
                 if model_alias not in providers[provider_name]["models"]
                 else "adapter_unwired"
+                if providers[provider_name]["protocol"] == "anthropic"
+                else None
             ),
         )
         for provider_name in routing_document["provider_priority"]
@@ -333,7 +345,10 @@ def load_runtime_candidates(
     documents = _load_validated(
         agents_path, routing_path, secrets_path, environ=environ
     )
-    return _runtime_candidates(agent_name, *documents)
+    snapshots, runtime = _runtime_config(*documents)
+    if agent_name not in snapshots:
+        raise ConfigError(f"unknown agent: {agent_name}")
+    return runtime[agent_name]
 
 
 def load_route_snapshots(
@@ -346,6 +361,14 @@ def load_route_snapshots(
     agents_document, routing_document, providers = _load_validated(
         agents_path, routing_path, secrets_path, environ=environ
     )
+    return _route_snapshots(agents_document, routing_document, providers)
+
+
+def _route_snapshots(
+    agents_document: dict,
+    routing_document: dict,
+    providers: dict[str, dict],
+) -> dict[str, dict]:
     snapshots = {}
     for agent_name, agent in agents_document["agents"].items():
         runtime = _runtime_candidates(
@@ -405,3 +428,33 @@ def load_route_snapshots(
             )
         snapshots[agent_name] = snapshot
     return snapshots
+
+
+def load_runtime_config(
+    agents_path: Path,
+    routing_path: Path,
+    secrets_path: Path = Path("config/secrets.local.toml"),
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[dict[str, dict], dict[str, list[RuntimeCandidate]]]:
+    return _runtime_config(*_load_validated(
+        agents_path, routing_path, secrets_path, environ=environ
+    ))
+
+
+def _runtime_config(
+    agents_document: dict,
+    routing_document: dict,
+    providers: dict[str, dict],
+) -> tuple[dict[str, dict], dict[str, list[RuntimeCandidate]]]:
+    snapshots = _route_snapshots(agents_document, routing_document, providers)
+    runtime = {
+        agent_name: [
+            replace(candidate, config_sha256=snapshots[agent_name]["config_sha256"])
+            for candidate in _runtime_candidates(
+                agent_name, agents_document, routing_document, providers
+            )
+        ]
+        for agent_name in agents_document["agents"]
+    }
+    return snapshots, runtime

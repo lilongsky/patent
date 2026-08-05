@@ -4,7 +4,7 @@ from pathlib import Path
 
 import langsmith as ls
 
-from .config import ConfigError, load_route_snapshots, validate_config
+from .config import ConfigError, load_runtime_config, validate_config
 from .db import BusinessRuleError, case_status
 from .runner import create_case_from_identifier, create_case_from_pdf, provide_pdf, run_case
 
@@ -51,12 +51,13 @@ def _fixture_pdf(document: dict):
     return None if not isinstance(value, dict) else lambda _path: value
 
 
-def _runtime(args) -> tuple[str, dict | None]:
+def _runtime(args) -> tuple[str, dict | None, dict | None]:
     if args.fixture is not None:
-        return "fixture", None
-    return "formal", load_route_snapshots(
+        return "fixture", None, None
+    routes, runtime = load_runtime_config(
         args.agents_config, args.routing_config, args.secrets_file
     )
+    return "formal", routes, runtime
 
 
 def _add_runtime_options(parser: argparse.ArgumentParser) -> None:
@@ -123,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("configuration valid")
             elif action == ("case", "create"):
                 document = _fixture(args.fixture)
-                execution_profile, routes = _runtime(args)
+                execution_profile, routes, _runtime_candidates = _runtime(args)
                 pdf_processor = _fixture_pdf(document)
                 if args.pdf is not None:
                     if pdf_processor is None:
@@ -147,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(result, ensure_ascii=False))
             elif action in {("case", "run"), ("case", "resume")}:
                 document = _fixture(args.fixture)
-                execution_profile, routes = _runtime(args)
+                execution_profile, routes, runtime_candidates = _runtime(args)
                 task_value = document.get("task_info")
                 result = run_case(
                     args.workspace_root,
@@ -160,11 +161,12 @@ def main(argv: list[str] | None = None) -> int:
                     resume=action == ("case", "resume"),
                     execution_profile=execution_profile,
                     routes=routes,
+                    runtime_candidates=runtime_candidates,
                 )
                 print(json.dumps(result, ensure_ascii=False))
             elif action == ("case", "provide-pdf"):
                 document = _fixture(args.fixture)
-                execution_profile, routes = _runtime(args)
+                execution_profile, routes, _runtime_candidates = _runtime(args)
                 processor = _fixture_pdf(document)
                 if processor is None:
                     raise BusinessRuleError("provide-pdf adapter is not configured")
