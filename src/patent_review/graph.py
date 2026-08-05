@@ -1,6 +1,6 @@
 import asyncio
 from pathlib import Path
-from typing import TypedDict
+from typing import Callable, TypedDict
 
 import langsmith as ls
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -43,6 +43,55 @@ def _build_graph(checkpointer: AsyncSqliteSaver):
     return builder.compile(checkpointer=checkpointer, interrupt_before=["finish"])
 
 
+def _build_m2_graph(
+    checkpointer: AsyncSqliteSaver,
+    coordinator: Callable[[TechnicalState], TechnicalState],
+    target_fetch: Callable[[TechnicalState], TechnicalState],
+    task_info: Callable[[TechnicalState], TechnicalState],
+    feature: Callable[[TechnicalState], TechnicalState],
+):
+    async def call(
+        callback: Callable[[TechnicalState], TechnicalState], state: TechnicalState
+    ) -> TechnicalState:
+        result = await asyncio.to_thread(callback, state)
+        _validate_state(result, state["case_id"])
+        return result
+
+    async def coordinator_node(state: TechnicalState) -> TechnicalState:
+        return await call(coordinator, state)
+
+    async def target_fetch_node(state: TechnicalState) -> TechnicalState:
+        return await call(target_fetch, state)
+
+    async def task_info_node(state: TechnicalState) -> TechnicalState:
+        return await call(task_info, state)
+
+    async def feature_node(state: TechnicalState) -> TechnicalState:
+        return await call(feature, state)
+
+    builder = StateGraph(TechnicalState)
+    builder.add_node("coordinator", coordinator_node)
+    builder.add_node("target_fetch", target_fetch_node)
+    builder.add_node("task_info", task_info_node)
+    builder.add_node("feature", feature_node)
+    builder.add_edge(START, "coordinator")
+    builder.add_conditional_edges(
+        "coordinator",
+        lambda state: state["node_position"],
+        {
+            "target_fetch": "target_fetch",
+            "task_info": "task_info",
+            "feature": "feature",
+            "complete": END,
+            "waiting": END,
+            "blocked": END,
+        },
+    )
+    for node in ("target_fetch", "task_info", "feature"):
+        builder.add_edge(node, "coordinator")
+    return builder.compile(checkpointer=checkpointer)
+
+
 async def run_checkpoint(
     database: Path,
     thread_id: str,
@@ -66,3 +115,38 @@ async def run_checkpoint(
                 await cursor.close()
             await checkpointer.setup()
             return await _build_graph(checkpointer).ainvoke(state, config)
+
+
+async def run_m2_graph(
+    database: Path,
+    thread_id: str,
+    state: TechnicalState,
+    *,
+    coordinator: Callable[[TechnicalState], TechnicalState],
+    target_fetch: Callable[[TechnicalState], TechnicalState],
+    task_info: Callable[[TechnicalState], TechnicalState],
+    feature: Callable[[TechnicalState], TechnicalState],
+    resume: bool,
+) -> TechnicalState:
+    _validate_state(state, thread_id)
+    await asyncio.to_thread(migrate, database)
+    config = {"configurable": {"thread_id": thread_id}}
+    with ls.tracing_context(enabled=False):
+        async with AsyncSqliteSaver.from_conn_string(str(database)) as checkpointer:
+            for pragma in (
+                "PRAGMA journal_mode=WAL",
+                "PRAGMA synchronous=FULL",
+                "PRAGMA foreign_keys=ON",
+                "PRAGMA busy_timeout=30000",
+            ):
+                cursor = await checkpointer.conn.execute(pragma)
+                await cursor.close()
+            await checkpointer.setup()
+            graph = _build_m2_graph(
+                checkpointer, coordinator, target_fetch, task_info, feature
+            )
+            checkpoint = await graph.aget_state(config)
+            graph_input = None if resume and checkpoint.next else state
+            result = await graph.ainvoke(graph_input, config)
+    _validate_state(result, thread_id)
+    return result

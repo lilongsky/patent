@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -6,6 +7,7 @@ import shutil
 import sqlite3
 import stat
 import tempfile
+import time
 import unicodedata
 from contextlib import closing, contextmanager
 from datetime import datetime
@@ -33,6 +35,7 @@ from .db import (
     _advisory_lock,
     _workspace_root,
 )
+from .graph import TechnicalState, run_m2_graph
 
 
 IDENTITY_SOURCES = ("google_patents", "epo_bibliographic", "opened_web_source")
@@ -44,7 +47,9 @@ TARGET_FETCH_SOURCES = (
 )
 APPLICANT_TYPES = {"university", "research_institute", "enterprise", "individual", "unknown"}
 CLAIM_TYPES = {"independent", "dependent"}
-ROUTE_HASH = hashlib.sha256(b"patent-review-m2-local-runner-v1").hexdigest()
+EXECUTION_PROFILES = {"fixture", "formal"}
+FIXTURE_CONFIG_HASH = hashlib.sha256(b"patent-review-m2-explicit-fixture-v1").hexdigest()
+TASK_INFO_PROMPT_HASH = hashlib.sha256(b"patent-review-task-info-contract-v1").hexdigest()
 
 
 class TaskInfoSchema(TypedDict):
@@ -87,6 +92,37 @@ class M2Error(BusinessRuleError):
     pass
 
 
+def _execution_routes(profile: str, routes: Mapping[str, dict] | None) -> dict[str, dict]:
+    if profile not in EXECUTION_PROFILES:
+        raise M2Error("execution_profile must be fixture or formal")
+    if profile == "fixture":
+        if routes is not None:
+            raise M2Error("fixture execution cannot use formal route snapshots")
+        return {
+            role: {
+                "primary_provider": "local-fixture",
+                "primary_protocol": "openai_chat_completions",
+                "primary_model": f"fake-{role}",
+                "config_sha256": FIXTURE_CONFIG_HASH,
+            }
+            for role in ("coordinator", "fetch", "feature")
+        }
+    if routes is None:
+        raise M2Error("formal execution requires validated route snapshots")
+    missing = sorted({"coordinator", "fetch", "feature"} - set(routes))
+    if missing:
+        raise M2Error(f"formal route snapshots are missing: {', '.join(missing)}")
+    return {role: dict(routes[role]) for role in ("coordinator", "fetch", "feature")}
+
+
+def _validate_evidence_profile(reference: object, profile: str) -> None:
+    is_fixture = isinstance(reference, str) and reference.startswith("fixture://")
+    if profile == "fixture" and not is_fixture:
+        raise M2Error("fixture evidence_ref must use fixture://")
+    if profile == "formal" and is_fixture:
+        raise M2Error("formal execution cannot use fixture evidence")
+
+
 def _now() -> str:
     return datetime.now().astimezone().isoformat()
 
@@ -110,6 +146,7 @@ def _identity_from_evidence(
     evidence: object,
     *,
     extracted_text: str | None = None,
+    execution_profile: str,
 ) -> tuple[str, tuple[str, ...]]:
     _identifier_kind(requested_identifier)
     if not isinstance(evidence, dict) or evidence.get("status") not in {"confirmed", "success"}:
@@ -138,7 +175,15 @@ def _identity_from_evidence(
         evidence_ref = evidence.get("evidence_ref")
         if not isinstance(evidence_ref, str) or not evidence_ref.strip():
             raise M2Error("identity confirmation requires an opened-source evidence_ref")
+        _validate_evidence_profile(evidence_ref, execution_profile)
     else:
+        method = evidence.get("method")
+        if execution_profile == "fixture" and method != "fixture_ocr":
+            raise M2Error("fixture PDF processing must declare method=fixture_ocr")
+        if execution_profile == "formal" and (
+            not isinstance(method, str) or method.startswith("fixture")
+        ):
+            raise M2Error("formal PDF processing requires a non-fixture method")
         normalized = _normalized_text(extracted_text).upper()
         if any(_normalized_text(identifier).upper() not in normalized for identifier in identifiers):
             raise M2Error("PDF text does not contain every confirmed exact identifier")
@@ -163,33 +208,58 @@ def _aliases(database: Path, case_id: str) -> set[str]:
         }
 
 
-def _ensure_task(database: Path, case_id: str, task_key: str, role: str) -> None:
+def _ensure_task(
+    database: Path,
+    case_id: str,
+    task_key: str,
+    role: str,
+    route_snapshot: Mapping[str, object],
+) -> int:
     with closing(sqlite3.connect(database)) as connection:
         task = connection.execute(
             "SELECT role FROM tasks WHERE case_id = ? AND task_key = ?", (case_id, task_key)
         ).fetchone()
-        route = connection.execute(
+        routes = connection.execute(
             """
-            SELECT 1 FROM route_snapshots
-            WHERE case_id = ? AND task_key = ? AND execution_version = 1
+            SELECT execution_version, primary_provider, primary_protocol, primary_model,
+                   fallback_provider, fallback_protocol, fallback_model, config_sha256
+            FROM route_snapshots
+            WHERE case_id = ? AND task_key = ?
+            ORDER BY execution_version
             """,
             (case_id, task_key),
-        ).fetchone()
+        ).fetchall()
     if task is None:
         create_task(database, case_id, task_key, role)
     elif task[0] != role:
         raise M2Error(f"task role mismatch for {task_key}")
-    if route is None:
-        record_route_snapshot(
-            database,
-            case_id,
-            task_key,
-            1,
-            primary_provider="local-fixture",
-            primary_protocol="openai_chat_completions",
-            primary_model="fake",
-            config_sha256=ROUTE_HASH,
-        )
+    expected = (
+        route_snapshot["primary_provider"],
+        route_snapshot["primary_protocol"],
+        route_snapshot["primary_model"],
+        route_snapshot.get("fallback_provider"),
+        route_snapshot.get("fallback_protocol"),
+        route_snapshot.get("fallback_model"),
+        route_snapshot["config_sha256"],
+    )
+    for route in routes:
+        if route[1:] == expected:
+            return int(route[0])
+    execution_version = int(routes[-1][0]) + 1 if routes else 1
+    record_route_snapshot(
+        database,
+        case_id,
+        task_key,
+        execution_version,
+        primary_provider=str(route_snapshot["primary_provider"]),
+        primary_protocol=str(route_snapshot["primary_protocol"]),
+        primary_model=str(route_snapshot["primary_model"]),
+        fallback_provider=route_snapshot.get("fallback_provider"),
+        fallback_protocol=route_snapshot.get("fallback_protocol"),
+        fallback_model=route_snapshot.get("fallback_model"),
+        config_sha256=str(route_snapshot["config_sha256"]),
+    )
+    return execution_version
 
 
 def _start_attempt(
@@ -198,11 +268,12 @@ def _start_attempt(
     case_id: str,
     task_key: str,
     role: str,
+    route_snapshot: Mapping[str, object],
     *,
     execution_mode: str = "run",
     source_attempt_id: str | None = None,
 ) -> tuple[str, str]:
-    _ensure_task(database, case_id, task_key, role)
+    execution_version = _ensure_task(database, case_id, task_key, role, route_snapshot)
     with closing(sqlite3.connect(database)) as connection:
         identifiers = [
             row[0]
@@ -229,7 +300,7 @@ def _start_attempt(
         case_id,
         task_key,
         attempt_id,
-        1,
+        execution_version,
         attempt_dir,
         capacity_acquired=True,
         execution_mode=execution_mode,
@@ -362,9 +433,16 @@ def _record_identity(
     requested_identifier: str,
     source: str,
     evidence: dict,
+    route_snapshot: Mapping[str, object],
+    execution_profile: str,
 ) -> None:
     attempt_id, attempt_dir = _start_attempt(
-        database, case_workspace, case_id, "case-identity", "coordinator"
+        database,
+        case_workspace,
+        case_id,
+        "case-identity",
+        "coordinator",
+        route_snapshot,
     )
     result = {
         "schema_version": 1,
@@ -374,6 +452,7 @@ def _record_identity(
         "publication_number": evidence.get("publication_number"),
         "application_number": evidence.get("application_number"),
         "evidence_ref": evidence["evidence_ref"],
+        "execution_profile": execution_profile,
         "status": "confirmed",
     }
     artifact = _register_json(
@@ -405,21 +484,44 @@ def create_case_from_identifier(
     workspace_root: Path,
     identifier: str,
     identity_sources: Mapping[str, Callable[[str], object]],
+    *,
+    execution_profile: str = "fixture",
+    routes: Mapping[str, dict] | None = None,
 ) -> dict:
     _identifier_kind(identifier)
+    route_snapshots = _execution_routes(execution_profile, routes)
     existing = resolve_case(workspace_root, identifier)
     if existing is not None:
         return case_status(workspace_root, identifier)
+    if not identity_sources:
+        return {
+            "status": "blocked_configuration",
+            "barrier": "identity_adapters_missing",
+            "required_adapters": list(IDENTITY_SOURCES),
+            "requested_identifier": identifier,
+            "workspace_created": False,
+        }
     tried = []
     for source in IDENTITY_SOURCES:
         resolver = identity_sources.get(source)
         if resolver is None:
+            if execution_profile == "formal":
+                return {
+                    "status": "blocked_configuration",
+                    "barrier": "identity_adapter_missing",
+                    "required_adapter": source,
+                    "requested_identifier": identifier,
+                    "sources_tried": tried,
+                    "workspace_created": False,
+                }
             continue
         tried.append(source)
         evidence = resolver(identifier)
         if evidence is None or (isinstance(evidence, dict) and evidence.get("status") == "failed"):
             continue
-        case_id, aliases = _identity_from_evidence(identifier, evidence)
+        case_id, aliases = _identity_from_evidence(
+            identifier, evidence, execution_profile=execution_profile
+        )
         created = create_case(workspace_root, case_id, identifier, aliases)
         case_workspace = workspace_root / case_id
         with case_lock(case_workspace):
@@ -430,6 +532,8 @@ def create_case_from_identifier(
                 identifier,
                 source,
                 evidence,
+                route_snapshots["coordinator"],
+                execution_profile,
             )
         return {**created, "confirmation_source": source}
     return {
@@ -447,6 +551,9 @@ def _record_tool_start(
     attempt_id: str,
     call_seq: int,
     source: str,
+    *,
+    execution_profile: str,
+    args: dict | None = None,
 ) -> None:
     with transaction(database) as connection:
         connection.execute(
@@ -464,7 +571,10 @@ def _record_tool_start(
                 f"{attempt_id}:{call_seq}",
                 source,
                 _now(),
-                json.dumps({"case_id": case_id}, sort_keys=True),
+                json.dumps(
+                    {"case_id": case_id, "execution_profile": execution_profile, **(args or {})},
+                    sort_keys=True,
+                ),
             ),
         )
 
@@ -478,6 +588,7 @@ def _record_tool_end(
     response: object,
     *,
     validation_error: str | None = None,
+    error_class: str | None = None,
 ) -> None:
     succeeded = (
         validation_error is None
@@ -499,9 +610,10 @@ def _record_tool_end(
                 "completed" if succeeded else "failed",
                 _now(),
                 json.dumps(summary, ensure_ascii=False, sort_keys=True),
-                None if succeeded else (
-                    "fetch_validation_failed" if validation_error else "source_failed"
-                ),
+                None
+                if succeeded
+                else error_class
+                or ("fetch_validation_failed" if validation_error else "source_failed"),
                 case_id,
                 task_key,
                 attempt_id,
@@ -510,7 +622,116 @@ def _record_tool_end(
         )
 
 
-def _validate_fetch_response(case_id: str, aliases: set[str], source: str, response: object) -> dict:
+def _record_tool_artifact(
+    database: Path,
+    case_id: str,
+    task_key: str,
+    attempt_id: str,
+    call_seq: int,
+    artifact: Mapping[str, object],
+) -> None:
+    with transaction(database) as connection:
+        row = connection.execute(
+            """
+            SELECT result_summary_json FROM tool_calls
+            WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND call_seq = ?
+              AND status = 'completed'
+            """,
+            (case_id, task_key, attempt_id, call_seq),
+        ).fetchone()
+        if row is None:
+            return
+        summary = json.loads(row[0])
+        summary["size_bytes"] = int(artifact["size_bytes"])
+        connection.execute(
+            """
+            UPDATE tool_calls
+            SET result_summary_json = ?, artifact_path = ?, artifact_sha256 = ?
+            WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND call_seq = ?
+              AND status = 'completed'
+            """,
+            (
+                json.dumps(summary, ensure_ascii=False, sort_keys=True),
+                artifact["relative_path"],
+                artifact["sha256"],
+                case_id,
+                task_key,
+                attempt_id,
+                call_seq,
+            ),
+        )
+
+
+def _record_model_start(
+    database: Path,
+    case_id: str,
+    task_key: str,
+    attempt_id: str,
+    call_seq: int,
+    route_snapshot: Mapping[str, object],
+    prompt_sha256: str,
+) -> float:
+    with transaction(database) as connection:
+        connection.execute(
+            """
+            INSERT INTO model_calls(
+                case_id, task_key, attempt_id, call_seq, provider, protocol, model,
+                route_step, status, prompt_sha256, config_sha256, started_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'primary', 'running', ?, ?, ?)
+            """,
+            (
+                case_id,
+                task_key,
+                attempt_id,
+                call_seq,
+                route_snapshot["primary_provider"],
+                route_snapshot["primary_protocol"],
+                route_snapshot["primary_model"],
+                prompt_sha256,
+                route_snapshot["config_sha256"],
+                _now(),
+            ),
+        )
+    return time.monotonic()
+
+
+def _record_model_end(
+    database: Path,
+    case_id: str,
+    task_key: str,
+    attempt_id: str,
+    call_seq: int,
+    started: float,
+    *,
+    error_class: str | None = None,
+) -> None:
+    with transaction(database) as connection:
+        connection.execute(
+            """
+            UPDATE model_calls
+            SET status = ?, duration_ms = ?, error_class = ?, finished_at = ?
+            WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND call_seq = ?
+            """,
+            (
+                "failed" if error_class else "completed",
+                max(0, round((time.monotonic() - started) * 1000)),
+                error_class,
+                _now(),
+                case_id,
+                task_key,
+                attempt_id,
+                call_seq,
+            ),
+        )
+
+
+def _validate_fetch_response(
+    case_id: str,
+    aliases: set[str],
+    source: str,
+    response: object,
+    execution_profile: str,
+) -> dict:
     if not isinstance(response, dict) or response.get("status") != "success":
         raise M2Error("fetch source did not return success")
     publication = response.get("publication_number")
@@ -529,6 +750,7 @@ def _validate_fetch_response(case_id: str, aliases: set[str], source: str, respo
         raise M2Error("target Fetch fulltext does not contain its exact identifier")
     if not isinstance(response.get("evidence_ref"), str) or not response["evidence_ref"].strip():
         raise M2Error("target Fetch requires an evidence_ref")
+    _validate_evidence_profile(response["evidence_ref"], execution_profile)
 
     source_format = response.get("source_format")
     if source == "google_patents_html":
@@ -624,6 +846,8 @@ def _reuse_fetch(
     case_id: str,
     source_attempt_id: str,
     source_result: dict,
+    route_snapshot: Mapping[str, object],
+    execution_profile: str,
 ) -> dict:
     _selected_target_from_result(database, case_workspace, case_id, source_result)
     attempt_id, attempt_dir = _start_attempt(
@@ -632,6 +856,7 @@ def _reuse_fetch(
         case_id,
         "target-fetch",
         "fetch",
+        route_snapshot,
         execution_mode="reuse",
         source_attempt_id=source_attempt_id,
     )
@@ -641,6 +866,7 @@ def _reuse_fetch(
         "execution_mode": "reuse",
         "source_attempt_id": source_attempt_id,
         "source": "same_case_verified_artifact",
+        "execution_profile": execution_profile,
     }
     artifact = _register_json(
         database,
@@ -676,6 +902,7 @@ def _latest_valid_fetch(
     database: Path,
     case_workspace: Path,
     case_id: str,
+    execution_profile: str,
 ) -> tuple[str, dict] | None:
     with closing(sqlite3.connect(database)) as connection:
         rows = connection.execute(
@@ -692,6 +919,8 @@ def _latest_valid_fetch(
     for attempt_id, path in rows:
         try:
             result = json.loads((case_workspace / path).read_text(encoding="utf-8"))
+            if result.get("execution_profile") != execution_profile:
+                continue
             _selected_target_from_result(database, case_workspace, case_id, result)
             return attempt_id, result
         except (M2Error, OSError, UnicodeError, json.JSONDecodeError):
@@ -750,17 +979,33 @@ def _run_online_fetch(
     case_workspace: Path,
     case_id: str,
     fetch_sources: Mapping[str, Callable[[dict], object]],
+    route_snapshot: Mapping[str, object],
+    execution_profile: str,
 ) -> dict:
-    reusable = _latest_valid_fetch(database, case_workspace, case_id)
+    reusable = _latest_valid_fetch(
+        database, case_workspace, case_id, execution_profile
+    )
     if reusable is not None:
-        return _reuse_fetch(database, case_workspace, case_id, *reusable)
+        return _reuse_fetch(
+            database,
+            case_workspace,
+            case_id,
+            *reusable,
+            route_snapshot,
+            execution_profile,
+        )
     called_sources, receipts, exhausted = _online_fetch_history(database, case_id)
     if exhausted:
         _update_case(database, case_id, "waiting_user", "awaiting_target_pdf")
         return {"status": "waiting_user_pdf", "reason": "online_fetch_not_repeated"}
 
     attempt_id, attempt_dir = _start_attempt(
-        database, case_workspace, case_id, "target-fetch", "fetch"
+        database,
+        case_workspace,
+        case_id,
+        "target-fetch",
+        "fetch",
+        route_snapshot,
     )
     aliases = _aliases(database, case_id)
     call_seq = 0
@@ -776,6 +1021,46 @@ def _run_online_fetch(
             continue
         fetch = fetch_sources.get(source)
         if fetch is None:
+            if execution_profile == "formal":
+                _register_json(
+                    database,
+                    case_workspace,
+                    case_id,
+                    "target-fetch",
+                    attempt_id,
+                    attempt_dir,
+                    "result.json",
+                    "fetch_result",
+                    {
+                        "schema_version": 1,
+                        "case_id": case_id,
+                        "task_key": "target-fetch",
+                        "attempt_id": attempt_id,
+                        "status": "blocked_configuration",
+                        "execution_mode": "run",
+                        "execution_profile": execution_profile,
+                        "required_adapter": source,
+                        "receipts": [
+                            receipts[name]
+                            for name in TARGET_FETCH_SOURCES
+                            if name in receipts
+                        ],
+                    },
+                )
+                terminate_attempt(
+                    database,
+                    case_id,
+                    "target-fetch",
+                    attempt_id,
+                    "failed",
+                    error_class="adapter_unavailable",
+                )
+                _update_case(database, case_id, "active", "blocked_adapter")
+                return {
+                    "status": "blocked_configuration",
+                    "barrier": "fetch_adapter_missing",
+                    "required_adapter": source,
+                }
             receipts[source] = {
                 "source": source,
                 "status": "failed",
@@ -783,7 +1068,16 @@ def _run_online_fetch(
             }
             continue
         call_seq += 1
-        _record_tool_start(database, case_id, "target-fetch", attempt_id, call_seq, source)
+        _record_tool_start(
+            database,
+            case_id,
+            "target-fetch",
+            attempt_id,
+            call_seq,
+            source,
+            execution_profile=execution_profile,
+            args={"aliases": sorted(aliases)},
+        )
         try:
             response = fetch({"case_id": case_id, "aliases": sorted(aliases), "source": source})
         except Exception as error:
@@ -800,7 +1094,9 @@ def _run_online_fetch(
             )
             continue
         try:
-            response = _validate_fetch_response(case_id, aliases, source, response)
+            response = _validate_fetch_response(
+                case_id, aliases, source, response, execution_profile
+            )
         except M2Error as error:
             receipt.update(status="failed", error=str(error))
             _record_tool_end(
@@ -835,6 +1131,9 @@ def _run_online_fetch(
             database, case_workspace, case_id, "target-fetch", attempt_id,
             attempt_dir, "fulltext.md", "target_fulltext", response["fulltext"].encode(),
         )
+        _record_tool_artifact(
+            database, case_id, "target-fetch", attempt_id, call_seq, fulltext
+        )
         result = {
             "schema_version": 1,
             "case_id": case_id,
@@ -842,6 +1141,7 @@ def _run_online_fetch(
             "attempt_id": attempt_id,
             "status": "success",
             "execution_mode": "run",
+            "execution_profile": execution_profile,
             "source": source,
             "source_format": response["source_format"],
             "evidence_ref": response["evidence_ref"],
@@ -871,6 +1171,7 @@ def _run_online_fetch(
         "attempt_id": attempt_id,
         "status": "needs_pdf",
         "execution_mode": "run",
+        "execution_profile": execution_profile,
         "receipts": [receipts[name] for name in TARGET_FETCH_SOURCES if name in receipts],
     }
     _register_json(
@@ -923,6 +1224,7 @@ def _existing_pdf_result(
     case_workspace: Path,
     case_id: str,
     pdf_sha256: str,
+    execution_profile: str,
 ) -> tuple[str, dict] | None:
     with closing(sqlite3.connect(database)) as connection:
         rows = connection.execute(
@@ -941,6 +1243,8 @@ def _existing_pdf_result(
     for attempt_id, path in rows:
         try:
             result = json.loads((case_workspace / path).read_text(encoding="utf-8"))
+            if result.get("execution_profile") != execution_profile:
+                continue
             _selected_target_from_result(database, case_workspace, case_id, result)
             return attempt_id, result
         except (M2Error, OSError, UnicodeError, json.JSONDecodeError):
@@ -954,16 +1258,32 @@ def _ingest_pdf(
     case_id: str,
     pdf_path: Path,
     pdf_processor: Callable[[Path], object],
+    route_snapshot: Mapping[str, object],
+    execution_profile: str,
     *,
     processed: object | None = None,
 ) -> dict:
     pdf_sha256, _ = _validate_pdf(pdf_path)
-    reusable = _existing_pdf_result(database, case_workspace, case_id, pdf_sha256)
+    reusable = _existing_pdf_result(
+        database, case_workspace, case_id, pdf_sha256, execution_profile
+    )
     if reusable is not None:
-        return _reuse_fetch(database, case_workspace, case_id, *reusable)
+        return _reuse_fetch(
+            database,
+            case_workspace,
+            case_id,
+            *reusable,
+            route_snapshot,
+            execution_profile,
+        )
 
     attempt_id, attempt_dir = _start_attempt(
-        database, case_workspace, case_id, "target-fetch", "fetch"
+        database,
+        case_workspace,
+        case_id,
+        "target-fetch",
+        "fetch",
+        route_snapshot,
     )
     original = _register_bytes(
         database,
@@ -975,6 +1295,16 @@ def _ingest_pdf(
         "inputs/original.pdf",
         "original_pdf",
         pdf_path.read_bytes(),
+    )
+    _record_tool_start(
+        database,
+        case_id,
+        "target-fetch",
+        attempt_id,
+        1,
+        "pdf_processor",
+        execution_profile=execution_profile,
+        args={"input_sha256": pdf_sha256},
     )
     try:
         result_value = pdf_processor(pdf_path) if processed is None else processed
@@ -992,11 +1322,20 @@ def _ingest_pdf(
             } else next(iter(_aliases(database, case_id))),
             result_value,
             extracted_text=extracted_text,
+            execution_profile=execution_profile,
         )
         del canonical
         if not set(identifiers) <= _aliases(database, case_id):
             raise M2Error("PDF identity does not exactly match registered case aliases")
     except Exception as error:
+        _record_tool_end(
+            database,
+            case_id,
+            "target-fetch",
+            attempt_id,
+            1,
+            {"status": "failed", "error": type(error).__name__},
+        )
         _register_json(
             database,
             case_workspace,
@@ -1013,6 +1352,7 @@ def _ingest_pdf(
                 "attempt_id": attempt_id,
                 "status": "failed",
                 "execution_mode": "run",
+                "execution_profile": execution_profile,
                 "source": "user_pdf",
                 "original_pdf_path": original["relative_path"],
                 "original_pdf_sha256": original["sha256"],
@@ -1032,6 +1372,17 @@ def _ingest_pdf(
         database, case_workspace, case_id, "target-fetch", attempt_id,
         attempt_dir, "fulltext.md", "target_fulltext", fulltext.encode(),
     )
+    _record_tool_end(
+        database,
+        case_id,
+        "target-fetch",
+        attempt_id,
+        1,
+        {"status": "success"},
+    )
+    _record_tool_artifact(
+        database, case_id, "target-fetch", attempt_id, 1, normalized
+    )
     result = {
         "schema_version": 1,
         "case_id": case_id,
@@ -1039,6 +1390,7 @@ def _ingest_pdf(
         "attempt_id": attempt_id,
         "status": "success",
         "execution_mode": "run",
+        "execution_profile": execution_profile,
         "source": "user_pdf",
         "source_format": "pdf",
         "method": result_value.get("method", "local_pdf_text_or_ocr"),
@@ -1065,8 +1417,12 @@ def create_case_from_pdf(
     identifier: str,
     pdf_path: Path,
     pdf_processor: Callable[[Path], object],
+    *,
+    execution_profile: str = "fixture",
+    routes: Mapping[str, dict] | None = None,
 ) -> dict:
     _identifier_kind(identifier)
+    route_snapshots = _execution_routes(execution_profile, routes)
     with _pdf_snapshot(pdf_path) as temporary_pdf:
         existing = resolve_case(workspace_root, identifier)
         if existing is not None:
@@ -1078,6 +1434,8 @@ def create_case_from_pdf(
                     case_id,
                     temporary_pdf,
                     pdf_processor,
+                    route_snapshots["fetch"],
+                    execution_profile,
                 )
             return {
                 **case_status(workspace_root, identifier),
@@ -1093,8 +1451,13 @@ def create_case_from_pdf(
             extracted = processed.get("extracted_text")
             if not isinstance(extracted, str) or not extracted.strip():
                 raise M2Error("PDF bootstrap produced no text extraction/OCR artifact")
+            if not isinstance(processed.get("fulltext"), str) or not processed["fulltext"].strip():
+                raise M2Error("PDF bootstrap produced no normalized fulltext")
             case_id, aliases = _identity_from_evidence(
-                identifier, processed, extracted_text=extracted
+                identifier,
+                processed,
+                extracted_text=extracted,
+                execution_profile=execution_profile,
             )
             staging_root = Path(staging_directory)
             create_case(staging_root, case_id, identifier, aliases)
@@ -1106,6 +1469,8 @@ def create_case_from_pdf(
                     case_id,
                     temporary_pdf,
                     pdf_processor,
+                    route_snapshots["fetch"],
+                    execution_profile,
                     processed=processed,
                 )
             with _advisory_lock(root / ".case-registration.lock", nonblocking=False):
@@ -1123,11 +1488,23 @@ def provide_pdf(
     identifier: str,
     pdf_path: Path,
     pdf_processor: Callable[[Path], object],
+    *,
+    execution_profile: str = "fixture",
+    routes: Mapping[str, dict] | None = None,
 ) -> dict:
+    route_snapshots = _execution_routes(execution_profile, routes)
     with _pdf_snapshot(pdf_path) as snapshot:
         case_id, case_workspace, database = _case_paths(workspace_root, identifier)
         with case_lock(case_workspace):
-            return _ingest_pdf(database, case_workspace, case_id, snapshot, pdf_processor)
+            return _ingest_pdf(
+                database,
+                case_workspace,
+                case_id,
+                snapshot,
+                pdf_processor,
+                route_snapshots["fetch"],
+                execution_profile,
+            )
 
 
 def _date(value: object, field: str, *, nullable: bool = False) -> str | None:
@@ -1224,6 +1601,8 @@ def _materialize_task_info(
     case_workspace: Path,
     case_id: str,
     task_info_builder: Callable[[dict], object] | None,
+    route_snapshot: Mapping[str, object],
+    execution_profile: str,
 ) -> dict | None:
     target = _selected_target(database, case_workspace, case_id)
     if target is None:
@@ -1240,28 +1619,85 @@ def _materialize_task_info(
         return validated
     if task_info_builder is None:
         return None
-
-    value = task_info_builder(
-        {
-            "case_id": case_id,
-            "workspace": str(case_workspace),
-            "target_fetch_result": fetch_result,
-            "target_fulltext_path": fetch_result["fulltext_path"],
-        }
-    )
-    validated = validate_task_info(case_id, aliases, value, fulltext)
-    payload = (json.dumps(validated, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
-    expected_sha256 = hashlib.sha256(payload).hexdigest()
-    root = case_workspace / "task_info.json"
-    if root.exists() and sha256_file(root)[0] != expected_sha256:
-        raise M2Error("immutable task_info.json already exists with different content")
     attempt_id, attempt_dir = _start_attempt(
-        database, case_workspace, case_id, "task-info", "coordinator"
+        database,
+        case_workspace,
+        case_id,
+        "task-info",
+        "coordinator",
+        route_snapshot,
     )
-    artifact = _register_json(
-        database, case_workspace, case_id, "task-info", attempt_id,
-        attempt_dir, "result.json", "task_info", validated,
+    model_started = _record_model_start(
+        database,
+        case_id,
+        "task-info",
+        attempt_id,
+        1,
+        route_snapshot,
+        TASK_INFO_PROMPT_HASH,
     )
+    try:
+        value = task_info_builder(
+            {
+                "case_id": case_id,
+                "workspace": str(case_workspace),
+                "target_fetch_result": fetch_result,
+                "target_fulltext_path": fetch_result["fulltext_path"],
+                "execution_profile": execution_profile,
+            }
+        )
+    except Exception:
+        _record_model_end(
+            database,
+            case_id,
+            "task-info",
+            attempt_id,
+            1,
+            model_started,
+            error_class="model_invocation_failed",
+        )
+        terminate_attempt(
+            database,
+            case_id,
+            "task-info",
+            attempt_id,
+            "failed",
+            error_class="task_info_builder_failed",
+        )
+        raise
+    _record_model_end(
+        database, case_id, "task-info", attempt_id, 1, model_started
+    )
+    try:
+        validated = validate_task_info(case_id, aliases, value, fulltext)
+        payload = (
+            json.dumps(validated, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        ).encode()
+        expected_sha256 = hashlib.sha256(payload).hexdigest()
+        root = case_workspace / "task_info.json"
+        if root.exists() and sha256_file(root)[0] != expected_sha256:
+            raise M2Error("immutable task_info.json already exists with different content")
+        artifact = _register_json(
+            database,
+            case_workspace,
+            case_id,
+            "task-info",
+            attempt_id,
+            attempt_dir,
+            "result.json",
+            "task_info",
+            validated,
+        )
+    except Exception:
+        terminate_attempt(
+            database,
+            case_id,
+            "task-info",
+            attempt_id,
+            "failed",
+            error_class="task_info_validation_failed",
+        )
+        raise
     terminate_attempt(database, case_id, "task-info", attempt_id, "completed")
     if not root.exists():
         temporary = case_workspace / ".task_info.json.tmp"
@@ -1290,14 +1726,64 @@ def _feature_prompt() -> str:
 
 def create_langchain_feature_agent(model: object, case_workspace: Path) -> Callable[[dict], object]:
     from langchain.agents import create_agent
+    from langchain_core.callbacks import BaseCallbackHandler
     import langsmith as ls
+
+    active_context: dict = {}
+    tool_call_seq = 0
 
     def read_file(relative_path: str) -> str:
         """Read one UTF-8 text artifact from this case workspace."""
-        path = secure_path(case_workspace, relative_path, must_exist=True)
-        if not path.is_file():
-            raise M2Error("Feature read_file requires a regular file")
-        return path.read_text(encoding="utf-8")
+        nonlocal tool_call_seq
+        telemetry = active_context.get("_database") is not None
+        if telemetry:
+            tool_call_seq += 1
+            _record_tool_start(
+                active_context["_database"],
+                active_context["case_id"],
+                "feature",
+                active_context["_attempt_id"],
+                tool_call_seq,
+                "read_file",
+                execution_profile=active_context["execution_profile"],
+                args={"relative_path": relative_path},
+            )
+        try:
+            path = secure_path(case_workspace, relative_path, must_exist=True)
+            if not path.is_file():
+                raise M2Error("Feature read_file requires a regular file")
+            text = path.read_text(encoding="utf-8")
+        except Exception:
+            if telemetry:
+                _record_tool_end(
+                    active_context["_database"],
+                    active_context["case_id"],
+                    "feature",
+                    active_context["_attempt_id"],
+                    tool_call_seq,
+                    {"status": "failed", "error": "read_failed"},
+                    error_class="artifact_read_failed",
+                )
+            raise
+        if telemetry:
+            sha256, size = sha256_file(path)
+            _record_tool_end(
+                active_context["_database"],
+                active_context["case_id"],
+                "feature",
+                active_context["_attempt_id"],
+                tool_call_seq,
+                {"status": "success"},
+            )
+            _record_tool_artifact(
+                active_context["_database"],
+                active_context["case_id"],
+                "feature",
+                active_context["_attempt_id"],
+                tool_call_seq,
+                {"relative_path": relative_path, "sha256": sha256, "size_bytes": size},
+            )
+        return text
 
     graph = create_agent(
         model=model,
@@ -1310,6 +1796,9 @@ def create_langchain_feature_agent(model: object, case_workspace: Path) -> Calla
     )
 
     def invoke(context: dict) -> object:
+        nonlocal active_context, tool_call_seq
+        active_context = context
+        tool_call_seq = 0
         message = {
             key: context[key]
             for key in (
@@ -1317,12 +1806,62 @@ def create_langchain_feature_agent(model: object, case_workspace: Path) -> Calla
                 "target_fulltext_path", "target_fulltext_sha256",
             )
         }
+        callbacks = []
+        if context.get("_database") is not None:
+            database = context["_database"]
+            case_id = context["case_id"]
+            attempt_id = context["_attempt_id"]
+            route_snapshot = context["_route_snapshot"]
+            prompt_sha256 = hashlib.sha256(_feature_prompt().encode()).hexdigest()
+
+            class Telemetry(BaseCallbackHandler):
+                def __init__(self) -> None:
+                    self.call_seq = 0
+                    self.started = {}
+
+                def on_chat_model_start(self, _serialized, _messages, *, run_id, **_kwargs):
+                    self.call_seq += 1
+                    self.started[run_id] = (
+                        self.call_seq,
+                        _record_model_start(
+                            database,
+                            case_id,
+                            "feature",
+                            attempt_id,
+                            self.call_seq,
+                            route_snapshot,
+                            prompt_sha256,
+                        ),
+                    )
+
+                def on_llm_end(self, _response, *, run_id, **_kwargs):
+                    call = self.started.pop(run_id, None)
+                    if call is not None:
+                        _record_model_end(
+                            database, case_id, "feature", attempt_id, *call
+                        )
+
+                def on_llm_error(self, _error, *, run_id, **_kwargs):
+                    call = self.started.pop(run_id, None)
+                    if call is not None:
+                        _record_model_end(
+                            database,
+                            case_id,
+                            "feature",
+                            attempt_id,
+                            *call,
+                            error_class="model_invocation_failed",
+                        )
+
+            callbacks.append(Telemetry())
         with ls.tracing_context(enabled=False):
-            result = graph.invoke({"messages": [{"role": "user", "content": json.dumps(message)}]})
+            payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
+            result = graph.invoke(payload, {"callbacks": callbacks}) if callbacks else graph.invoke(payload)
         if not isinstance(result, dict) or "structured_response" not in result:
             raise M2Error("Feature Agent returned no structured_response")
         return result["structured_response"]
 
+    invoke._records_model_calls = True
     return invoke
 
 
@@ -1387,6 +1926,8 @@ def _run_feature(
     case_workspace: Path,
     case_id: str,
     feature_agent: Callable[[dict], object] | None,
+    route_snapshot: Mapping[str, object],
+    execution_profile: str,
 ) -> dict | None:
     target = _selected_target(database, case_workspace, case_id)
     task_selection = _selection_json(database, case_workspace, case_id, "task-info")
@@ -1417,13 +1958,45 @@ def _run_feature(
         "task_info_sha256": root_sha256,
         "target_fulltext_path": fetch_result["fulltext_path"],
         "target_fulltext_sha256": fetch_result["fulltext_sha256"],
+        "execution_profile": execution_profile,
     }
     attempt_id, attempt_dir = _start_attempt(
-        database, case_workspace, case_id, "feature", "feature"
+        database,
+        case_workspace,
+        case_id,
+        "feature",
+        "feature",
+        route_snapshot,
     )
+    context.update(
+        _database=database,
+        _attempt_id=attempt_id,
+        _route_snapshot=route_snapshot,
+    )
+    model_started = None
+    if not getattr(feature_agent, "_records_model_calls", False):
+        model_started = _record_model_start(
+            database,
+            case_id,
+            "feature",
+            attempt_id,
+            1,
+            route_snapshot,
+            hashlib.sha256(context["prompt"].encode()).hexdigest(),
+        )
     try:
         feature_value = feature_agent(context)
     except Exception:
+        if model_started is not None:
+            _record_model_end(
+                database,
+                case_id,
+                "feature",
+                attempt_id,
+                1,
+                model_started,
+                error_class="model_invocation_failed",
+            )
         terminate_attempt(
             database,
             case_id,
@@ -1433,6 +2006,10 @@ def _run_feature(
             error_class="feature_agent_failed",
         )
         raise
+    if model_started is not None:
+        _record_model_end(
+            database, case_id, "feature", attempt_id, 1, model_started
+        )
     try:
         validated = _validate_feature_result(
             case_id,
@@ -1492,9 +2069,115 @@ def _interrupt_running(database: Path, case_id: str) -> None:
                 """,
                 (_now(), case_id, task_key, attempt_id),
             )
+            connection.execute(
+                """
+                UPDATE model_calls
+                SET status = 'failed', finished_at = ?, error_class = 'runner_interrupted'
+                WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND status = 'running'
+                """,
+                (_now(), case_id, task_key, attempt_id),
+            )
         terminate_attempt(
             database, case_id, task_key, attempt_id, "failed", error_class="runner_interrupted"
         )
+
+
+def _technical_state(
+    database: Path,
+    case_id: str,
+    node_position: str,
+    *,
+    task_key: str = "",
+    waiting_input_type: str = "",
+) -> TechnicalState:
+    selection = current_selection(database, case_id, task_key) if task_key else None
+    with closing(sqlite3.connect(database)) as connection:
+        latest = (
+            connection.execute(
+                """
+                SELECT attempt_id FROM attempts
+                WHERE case_id = ? AND task_key = ?
+                ORDER BY started_at DESC, attempt_id DESC LIMIT 1
+                """,
+                (case_id, task_key),
+            ).fetchone()
+            if task_key
+            else None
+        )
+    return {
+        "case_id": case_id,
+        "task_id": task_key,
+        "attempt_id": selection["attempt_id"] if selection else (latest[0] if latest else ""),
+        "artifact_path": selection["artifact_path"] if selection else "",
+        "waiting_input_type": waiting_input_type,
+        "node_position": node_position,
+    }
+
+
+def _coordinate_m2(
+    database: Path,
+    case_workspace: Path,
+    case_id: str,
+    fetch_sources: Mapping[str, Callable[[dict], object]],
+    task_info_builder: Callable[[dict], object] | None,
+    feature_agent: Callable[[dict], object] | None,
+    execution_profile: str,
+) -> TechnicalState:
+    if _selection_json(database, case_workspace, case_id, "feature") is not None:
+        return _technical_state(database, case_id, "complete", task_key="feature")
+
+    target = _selected_target(database, case_workspace, case_id)
+    if target is None:
+        called, _, exhausted = _online_fetch_history(database, case_id)
+        if exhausted:
+            return _technical_state(
+                database,
+                case_id,
+                "waiting",
+                task_key="target-fetch",
+                waiting_input_type="user_pdf",
+            )
+        if execution_profile == "formal":
+            pending = next(
+                (
+                    source
+                    for source in TARGET_FETCH_SOURCES
+                    if source not in called
+                    and not (source == "epo_fulltext" and case_id.startswith("CN"))
+                ),
+                None,
+            )
+            if pending is not None and pending not in fetch_sources:
+                return _technical_state(
+                    database,
+                    case_id,
+                    "blocked",
+                    task_key="target-fetch",
+                    waiting_input_type=f"fetch_adapter:{pending}",
+                )
+        return _technical_state(database, case_id, "target_fetch", task_key="target-fetch")
+
+    if target[0].get("execution_profile") != execution_profile:
+        raise M2Error("selected target Fetch belongs to a different execution profile")
+    if _selection_json(database, case_workspace, case_id, "task-info") is None:
+        if task_info_builder is None:
+            return _technical_state(
+                database,
+                case_id,
+                "blocked",
+                task_key="task-info",
+                waiting_input_type="task_info_model",
+            )
+        return _technical_state(database, case_id, "task_info", task_key="task-info")
+    if feature_agent is None:
+        return _technical_state(
+            database,
+            case_id,
+            "blocked",
+            task_key="feature",
+            waiting_input_type="feature_model",
+        )
+    return _technical_state(database, case_id, "feature", task_key="feature")
 
 
 def run_case(
@@ -1506,24 +2189,96 @@ def run_case(
     feature_agent: Callable[[dict], object] | None = None,
     resume: bool = False,
     feature_only: bool = False,
+    execution_profile: str = "fixture",
+    routes: Mapping[str, dict] | None = None,
 ) -> dict:
+    route_snapshots = _execution_routes(execution_profile, routes)
     case_id, case_workspace, database = _case_paths(workspace_root, identifier)
     with case_lock(case_workspace):
         if resume:
             _interrupt_running(database, case_id)
         if feature_only:
-            result = _run_feature(database, case_workspace, case_id, feature_agent)
+            result = _run_feature(
+                database,
+                case_workspace,
+                case_id,
+                feature_agent,
+                route_snapshots["feature"],
+                execution_profile,
+            )
             return {"case_id": case_id, "status": "feature_selected", "feature": result}
-        if _selected_target(database, case_workspace, case_id) is None:
-            fetch = _run_online_fetch(database, case_workspace, case_id, fetch_sources)
-            if fetch["status"] == "waiting_user_pdf":
-                return {"case_id": case_id, **fetch}
-        task_info_value = _materialize_task_info(
-            database, case_workspace, case_id, task_info_builder
+        initial = _technical_state(database, case_id, "coordinator")
+
+        def target_fetch_node(_state: TechnicalState) -> TechnicalState:
+            _run_online_fetch(
+                database,
+                case_workspace,
+                case_id,
+                fetch_sources,
+                route_snapshots["fetch"],
+                execution_profile,
+            )
+            return _technical_state(
+                database, case_id, "coordinator", task_key="target-fetch"
+            )
+
+        def task_info_node(_state: TechnicalState) -> TechnicalState:
+            _materialize_task_info(
+                database,
+                case_workspace,
+                case_id,
+                task_info_builder,
+                route_snapshots["coordinator"],
+                execution_profile,
+            )
+            return _technical_state(
+                database, case_id, "coordinator", task_key="task-info"
+            )
+
+        def feature_node(_state: TechnicalState) -> TechnicalState:
+            _run_feature(
+                database,
+                case_workspace,
+                case_id,
+                feature_agent,
+                route_snapshots["feature"],
+                execution_profile,
+            )
+            return _technical_state(
+                database, case_id, "coordinator", task_key="feature"
+            )
+
+        final = asyncio.run(
+            run_m2_graph(
+                database,
+                case_id,
+                initial,
+                coordinator=lambda _state: _coordinate_m2(
+                    database,
+                    case_workspace,
+                    case_id,
+                    fetch_sources,
+                    task_info_builder,
+                    feature_agent,
+                    execution_profile,
+                ),
+                target_fetch=target_fetch_node,
+                task_info=task_info_node,
+                feature=feature_node,
+                resume=resume,
+            )
         )
-        if task_info_value is None:
+        waiting = final["waiting_input_type"]
+        if final["node_position"] == "complete":
+            return {"case_id": case_id, "status": "feature_selected"}
+        if waiting == "user_pdf":
+            return {"case_id": case_id, "status": "waiting_user_pdf"}
+        if waiting == "task_info_model":
             return {"case_id": case_id, "status": "blocked_task_info_builder"}
-        feature = _run_feature(database, case_workspace, case_id, feature_agent)
-        if feature is None:
+        if waiting == "feature_model":
             return {"case_id": case_id, "status": "blocked_feature_agent"}
-        return {"case_id": case_id, "status": "feature_selected"}
+        return {
+            "case_id": case_id,
+            "status": "blocked_configuration",
+            "barrier": waiting,
+        }

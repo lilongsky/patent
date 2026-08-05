@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from patent_review import cli  # noqa: E402
-from patent_review.config import ConfigError, validate_config  # noqa: E402
+from patent_review.config import ConfigError, load_route_snapshots, validate_config  # noqa: E402
 from patent_review.db import MigrationError, connect, migrate  # noqa: E402
 from patent_review.graph import TECHNICAL_FIELDS, run_checkpoint  # noqa: E402
 
@@ -79,6 +79,12 @@ class ConfigTest(unittest.TestCase):
         agents = ROOT / "agents" / "agents.toml"
         routing = ROOT / "config" / "model-routing.toml"
         validate_config(agents, routing, environ={"DEEPSEEK_API_KEY": "test"})
+        snapshots = load_route_snapshots(
+            agents, routing, environ={"DEEPSEEK_API_KEY": "test"}
+        )
+        self.assertEqual(set(snapshots), {"coordinator", "feature", "fetch"})
+        self.assertEqual(snapshots["feature"]["primary_provider"], "deepseek")
+        self.assertRegex(snapshots["feature"]["config_sha256"], r"^[0-9a-f]{64}$")
         with self.assertRaisesRegex(ConfigError, "DEEPSEEK_API_KEY is not set"):
             validate_config(agents, routing, environ={})
 

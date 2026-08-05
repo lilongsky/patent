@@ -5,3 +5,7 @@ required_capabilities = ["text", "tool_calling", "structured_output"]
 [agents.feature]
 route = "coordinator"
 required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[agents.fetch]
+route = "coordinator"
+required_capabilities = ["text", "tool_calling", "structured_output"]

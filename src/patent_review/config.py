@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 import re
 import tomllib
@@ -117,3 +119,45 @@ def validate_config(
     if errors:
         raise ConfigError("; ".join(errors))
     return agents_document, routing_document
+
+
+def load_route_snapshots(
+    agents_path: Path,
+    routing_path: Path,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, dict]:
+    agents_document, routing_document = validate_config(
+        agents_path, routing_path, environ=environ
+    )
+    snapshots = {}
+    for agent_name, agent in agents_document["agents"].items():
+        route = routing_document["routes"][agent["route"]]
+        primary = routing_document["models"][route["primary"]]
+        fallback = (
+            routing_document["models"][route["fallback"]]
+            if route.get("fallback") is not None
+            else None
+        )
+        frozen = {
+            "agent": agent,
+            "route": route,
+            "primary": primary,
+            "fallback": fallback,
+        }
+        snapshot = {
+            "primary_provider": primary["provider"],
+            "primary_protocol": primary["protocol"],
+            "primary_model": primary["model"],
+            "config_sha256": hashlib.sha256(
+                json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest(),
+        }
+        if fallback is not None:
+            snapshot.update(
+                fallback_provider=fallback["provider"],
+                fallback_protocol=fallback["protocol"],
+                fallback_model=fallback["model"],
+            )
+        snapshots[agent_name] = snapshot
+    return snapshots

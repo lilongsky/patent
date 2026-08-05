@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import sqlite3
@@ -14,9 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from patent_review import cli  # noqa: E402
-from patent_review.db import current_selection  # noqa: E402
+from patent_review.db import current_selection, terminate_attempt  # noqa: E402
 from patent_review.runner import (  # noqa: E402
     M2Error,
+    _start_attempt,
     create_case_from_identifier,
     create_case_from_pdf,
     create_langchain_feature_agent,
@@ -49,6 +51,15 @@ Application number: {APPLICATION_ID}
 
 {CLAIM_TWO}
 """
+FORMAL_ROUTES = {
+    role: {
+        "primary_provider": "test-provider",
+        "primary_protocol": "openai_chat_completions",
+        "primary_model": f"test-{role}",
+        "config_sha256": "a" * 64,
+    }
+    for role in ("coordinator", "fetch", "feature")
+}
 
 
 def identity(publication=CASE_ID, application=APPLICATION_ID):
@@ -186,6 +197,145 @@ class M2Test(unittest.TestCase):
         materialized = json.loads((case_workspace / "task_info.json").read_text(encoding="utf-8"))
         self.assertEqual(materialized["prior_art_cutoff_date"], "20220102")
         self.assertEqual(materialized["publication_date"], "20210101")
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            self.assertGreater(
+                connection.execute("SELECT count(*) FROM checkpoints").fetchone()[0], 0
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT DISTINCT primary_provider FROM route_snapshots"
+                ).fetchall(),
+                [("local-fixture",)],
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT task_key, status FROM model_calls ORDER BY task_key"
+                ).fetchall(),
+                [("feature", "completed"), ("task-info", "completed")],
+            )
+            self.assertIsNotNone(
+                connection.execute(
+                    """
+                    SELECT artifact_path FROM tool_calls
+                    WHERE task_key = 'target-fetch' AND status = 'completed'
+                    """
+                ).fetchone()[0]
+            )
+        self.assertNotIn(CLAIM_ONE.encode(), database.read_bytes())
+
+    def test_formal_adapter_barrier_is_recoverable_and_rejects_fixture_evidence(self):
+        formal_root = Path(self.temporary.name) / "formal"
+        with self.assertRaisesRegex(M2Error, "fixture evidence"):
+            create_case_from_identifier(
+                formal_root,
+                APPLICATION_ID,
+                {"google_patents": lambda _identifier: identity()},
+                execution_profile="formal",
+                routes=FORMAL_ROUTES,
+            )
+
+        formal_identity = {
+            **identity(),
+            "evidence_ref": f"https://patents.google.com/patent/{CASE_ID}/en",
+        }
+        create_case_from_identifier(
+            formal_root,
+            APPLICATION_ID,
+            {"google_patents": lambda _identifier: formal_identity},
+            execution_profile="formal",
+            routes=FORMAL_ROUTES,
+        )
+        blocked = run_case(
+            formal_root,
+            CASE_ID,
+            fetch_sources={},
+            execution_profile="formal",
+            routes=FORMAL_ROUTES,
+        )
+        database = formal_root / CASE_ID / "workflow.sqlite"
+        self.assertEqual(blocked["status"], "blocked_configuration")
+        self.assertEqual(blocked["barrier"], "fetch_adapter:google_patents_pdf")
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT count(*) FROM attempts WHERE task_key = 'target-fetch'"
+                ).fetchone()[0],
+                0,
+            )
+
+        resumed = run_case(
+            formal_root,
+            CASE_ID,
+            fetch_sources={
+                "google_patents_pdf": lambda _context: {"status": "failed"},
+                "google_patents_html": lambda _context: {
+                    "status": "success",
+                    "publication_number": CASE_ID,
+                    "application_number": APPLICATION_ID,
+                    "source_format": "html",
+                    "complete": True,
+                    "sections": {
+                        "abstract": "用于测试的摘要。",
+                        "description": "这里是完整说明书。",
+                        "claims": f"{CLAIM_ONE}\n\n{CLAIM_TWO}",
+                    },
+                    "fulltext": FULLTEXT,
+                    "evidence_ref": f"https://patents.google.com/patent/{CASE_ID}/en",
+                },
+            },
+            resume=True,
+            execution_profile="formal",
+            routes=FORMAL_ROUTES,
+        )
+        self.assertEqual(resumed["status"], "blocked_task_info_builder")
+        self.assertIsNotNone(current_selection(database, CASE_ID, "target-fetch"))
+
+    def test_new_formal_route_gets_next_execution_version_without_mutating_old_records(self):
+        formal_root = Path(self.temporary.name) / "route-versions"
+        formal_identity = {
+            **identity(),
+            "evidence_ref": f"https://patents.google.com/patent/{CASE_ID}/en",
+        }
+        create_case_from_identifier(
+            formal_root,
+            APPLICATION_ID,
+            {"google_patents": lambda _identifier: formal_identity},
+            execution_profile="formal",
+            routes=FORMAL_ROUTES,
+        )
+        case_workspace = formal_root / CASE_ID
+        database = case_workspace / "workflow.sqlite"
+        route_a = FORMAL_ROUTES["feature"]
+        for snapshot in (route_a, dict(route_a)):
+            attempt_id, _ = _start_attempt(
+                database, case_workspace, CASE_ID, "feature", "feature", snapshot
+            )
+            terminate_attempt(database, CASE_ID, "feature", attempt_id, "cancelled")
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            old_route = connection.execute(
+                "SELECT * FROM route_snapshots WHERE task_key = 'feature'"
+            ).fetchone()
+            old_attempts = connection.execute(
+                "SELECT * FROM attempts WHERE task_key = 'feature' ORDER BY attempt_id"
+            ).fetchall()
+
+        route_b = {**route_a, "primary_model": "test-feature-v2", "config_sha256": "b" * 64}
+        attempt_id, _ = _start_attempt(
+            database, case_workspace, CASE_ID, "feature", "feature", route_b
+        )
+        terminate_attempt(database, CASE_ID, "feature", attempt_id, "cancelled")
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            routes = connection.execute(
+                "SELECT * FROM route_snapshots WHERE task_key = 'feature' ORDER BY execution_version"
+            ).fetchall()
+            attempts = connection.execute(
+                "SELECT * FROM attempts WHERE task_key = 'feature' ORDER BY attempt_id"
+            ).fetchall()
+
+        self.assertEqual(routes[0], old_route)
+        self.assertEqual(attempts[:2], old_attempts)
+        self.assertEqual([row[2] for row in routes], [1, 2])
+        self.assertEqual([row[3] for row in attempts], [1, 1, 2])
 
     def test_case_identity_uses_contract_order_and_never_creates_on_conflict(self):
         calls = []
@@ -312,9 +462,11 @@ class M2Test(unittest.TestCase):
                 WHERE task_key = 'target-fetch' ORDER BY started_at, tool_call_id
                 """
             ).fetchall()
+            checkpoints = connection.execute("SELECT count(*) FROM checkpoints").fetchone()[0]
         self.assertEqual(attempts, [("failed", "runner_interrupted"), ("completed", None)])
         self.assertEqual(tools[0], ("google_patents_pdf", "interrupted", "runner_interrupted"))
         self.assertEqual(tools[1], ("google_patents_html", "completed", None))
+        self.assertGreater(checkpoints, 0)
 
     def test_fetch_validator_failure_marks_tool_call_failed(self):
         case_workspace = self.create_confirmed_case()
@@ -498,15 +650,24 @@ class M2Test(unittest.TestCase):
                 WHERE task_key = 'feature' ORDER BY started_at, attempt_id
                 """
             ).fetchall()
+            model_call = connection.execute(
+                """
+                SELECT status, error_class, config_sha256 FROM model_calls
+                WHERE task_key = 'feature'
+                """
+            ).fetchone()
         self.assertEqual(attempts, [("failed", "feature_agent_failed")])
+        self.assertEqual(model_call[:2], ("failed", "model_invocation_failed"))
+        self.assertRegex(model_call[2], r"^[0-9a-f]{64}$")
         self.assertIsNone(current_selection(case_workspace / "workflow.sqlite", CASE_ID, "feature"))
 
     def test_feature_factory_uses_create_agent_without_checkpoint(self):
         captured = {}
 
         class Graph:
-            def invoke(self, value):
+            def invoke(self, value, config=None):
                 captured["invoke"] = value
+                captured["tool_result"] = captured["tools"][0]("task_info.json")
                 return {"structured_response": {"schema_version": 1}}
 
         def create_agent(**kwargs):
@@ -524,8 +685,14 @@ class M2Test(unittest.TestCase):
         agents.create_agent = create_agent
         langsmith = types.ModuleType("langsmith")
         langsmith.tracing_context = tracing_context
-        case_workspace = Path(self.temporary.name) / "case"
-        case_workspace.mkdir()
+        case_workspace = self.create_confirmed_case()
+        private_text = "private feature input"
+        (case_workspace / "task_info.json").write_text(private_text, encoding="utf-8")
+        database = case_workspace / "workflow.sqlite"
+        route = FORMAL_ROUTES["feature"]
+        attempt_id, _ = _start_attempt(
+            database, case_workspace, CASE_ID, "feature", "feature", route
+        )
         with mock.patch.dict(sys.modules, {
             "langchain": langchain,
             "langchain.agents": agents,
@@ -538,13 +705,31 @@ class M2Test(unittest.TestCase):
                 "task_info_sha256": "a" * 64,
                 "target_fulltext_path": "attempts/target/fulltext.md",
                 "target_fulltext_sha256": "b" * 64,
+                "execution_profile": "fixture",
+                "_database": database,
+                "_attempt_id": attempt_id,
+                "_route_snapshot": route,
             })
+        terminate_attempt(database, CASE_ID, "feature", attempt_id, "cancelled")
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            tool_call = connection.execute(
+                """
+                SELECT args_json, result_summary_json, artifact_path, artifact_sha256
+                FROM tool_calls WHERE task_key = 'feature' AND tool_name = 'read_file'
+                """
+            ).fetchone()
 
         self.assertEqual(result, {"schema_version": 1})
+        self.assertEqual(captured["tool_result"], private_text)
         self.assertIs(captured["checkpointer"], False)
         self.assertIsNone(captured["store"])
         self.assertEqual(captured["tracing"], {"enabled": False})
         self.assertEqual(captured["invoke"]["messages"][0]["role"], "user")
+        self.assertEqual(json.loads(tool_call[0])["relative_path"], "task_info.json")
+        self.assertEqual(json.loads(tool_call[1])["size_bytes"], len(private_text.encode()))
+        self.assertEqual(tool_call[2], "task_info.json")
+        self.assertEqual(tool_call[3], hashlib.sha256(private_text.encode()).hexdigest())
+        self.assertNotIn(private_text.encode(), database.read_bytes())
 
     def test_cli_create_run_resume_and_provide_pdf_are_available(self):
         fixture = Path(self.temporary.name) / "fixture.json"
@@ -600,6 +785,22 @@ class M2Test(unittest.TestCase):
             self.assertEqual(
                 cli.main(["case", "provide-pdf", CASE_ID, str(pdf), *common]), 0
             )
+
+    def test_cli_formal_default_fails_closed_on_missing_secret(self):
+        error = io.StringIO()
+        with mock.patch.dict("os.environ", {}, clear=True), contextlib.redirect_stderr(error):
+            with self.assertRaises(SystemExit) as status:
+                cli.main(
+                    [
+                        "case",
+                        "create",
+                        APPLICATION_ID,
+                        "--workspace-root",
+                        str(self.workspace_root),
+                    ]
+                )
+        self.assertEqual(status.exception.code, 2)
+        self.assertIn("DEEPSEEK_API_KEY is not set", error.getvalue())
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import langsmith as ls
 
-from .config import ConfigError, validate_config
+from .config import ConfigError, load_route_snapshots, validate_config
 from .db import BusinessRuleError, case_status
 from .runner import create_case_from_identifier, create_case_from_pdf, provide_pdf, run_case
 
@@ -51,6 +51,18 @@ def _fixture_pdf(document: dict):
     return None if not isinstance(value, dict) else lambda _path: value
 
 
+def _runtime(args) -> tuple[str, dict | None]:
+    if args.fixture is not None:
+        return "fixture", None
+    return "formal", load_route_snapshots(args.agents_config, args.routing_config)
+
+
+def _add_runtime_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--fixture", type=Path, help="explicit offline fake adapter/model fixture")
+    parser.add_argument("--agents-config", type=Path, default=Path("agents/agents.toml"))
+    parser.add_argument("--routing-config", type=Path, default=Path("config/model-routing.toml"))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="patent")
     parser.add_argument("--version", action="version", version="%(prog)s 0.1.0")
@@ -65,17 +77,17 @@ def build_parser() -> argparse.ArgumentParser:
     create = case_commands.add_parser("create", help="confirm an identifier and create a case")
     create.add_argument("case_id")
     create.add_argument("--pdf", type=Path, help="bootstrap identity from one user PDF")
-    create.add_argument("--fixture", type=Path, help="offline fake source/model fixture")
+    _add_runtime_options(create)
     create.add_argument("--workspace-root", type=Path, default=Path("workspace"))
     for command in ("run", "resume"):
         action = case_commands.add_parser(command, help=f"{command} the M2 case workflow")
         action.add_argument("case_id")
-        action.add_argument("--fixture", type=Path, help="offline fake source/model fixture")
+        _add_runtime_options(action)
         action.add_argument("--workspace-root", type=Path, default=Path("workspace"))
     provide = case_commands.add_parser("provide-pdf", help="submit one local target PDF")
     provide.add_argument("case_id")
     provide.add_argument("file", type=Path)
-    provide.add_argument("--fixture", type=Path, help="offline fake PDF extraction/OCR fixture")
+    _add_runtime_options(provide)
     provide.add_argument("--workspace-root", type=Path, default=Path("workspace"))
     status = case_commands.add_parser("status", help="show local case status")
     status.add_argument("case_id")
@@ -107,22 +119,31 @@ def main(argv: list[str] | None = None) -> int:
                 print("configuration valid")
             elif action == ("case", "create"):
                 document = _fixture(args.fixture)
+                execution_profile, routes = _runtime(args)
                 pdf_processor = _fixture_pdf(document)
                 if args.pdf is not None:
                     if pdf_processor is None:
-                        raise BusinessRuleError("PDF bootstrap requires an offline fixture PDF processor")
+                        raise BusinessRuleError("PDF bootstrap adapter is not configured")
                     result = create_case_from_pdf(
-                        args.workspace_root, args.case_id, args.pdf, pdf_processor
+                        args.workspace_root,
+                        args.case_id,
+                        args.pdf,
+                        pdf_processor,
+                        execution_profile=execution_profile,
+                        routes=routes,
                     )
                 else:
                     result = create_case_from_identifier(
                         args.workspace_root,
                         args.case_id,
                         _constant_calls(document.get("identity")),
+                        execution_profile=execution_profile,
+                        routes=routes,
                     )
                 print(json.dumps(result, ensure_ascii=False))
             elif action in {("case", "run"), ("case", "resume")}:
                 document = _fixture(args.fixture)
+                execution_profile, routes = _runtime(args)
                 task_value = document.get("task_info")
                 result = run_case(
                     args.workspace_root,
@@ -133,14 +154,25 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                     feature_agent=_fixture_feature(document),
                     resume=action == ("case", "resume"),
+                    execution_profile=execution_profile,
+                    routes=routes,
                 )
                 print(json.dumps(result, ensure_ascii=False))
             elif action == ("case", "provide-pdf"):
-                processor = _fixture_pdf(_fixture(args.fixture))
+                document = _fixture(args.fixture)
+                execution_profile, routes = _runtime(args)
+                processor = _fixture_pdf(document)
                 if processor is None:
-                    raise BusinessRuleError("provide-pdf requires an offline fixture PDF processor")
+                    raise BusinessRuleError("provide-pdf adapter is not configured")
                 print(json.dumps(
-                    provide_pdf(args.workspace_root, args.case_id, args.file, processor),
+                    provide_pdf(
+                        args.workspace_root,
+                        args.case_id,
+                        args.file,
+                        processor,
+                        execution_profile=execution_profile,
+                        routes=routes,
+                    ),
                     ensure_ascii=False,
                 ))
             else:
