@@ -98,21 +98,77 @@ def _execution_routes(profile: str, routes: Mapping[str, dict] | None) -> dict[s
     if profile == "fixture":
         if routes is not None:
             raise M2Error("fixture execution cannot use formal route snapshots")
-        return {
-            role: {
+        snapshots = {}
+        for role in ("coordinator", "fetch", "feature"):
+            model = f"fake-{role}"
+            candidate = {
+                "provider": "local-fixture",
+                "protocol": "openai_chat_completions",
+                "model_alias": model,
+                "model": model,
+                "kind": "chat",
+                "tier": "fixture",
+                "reasoning_effort_requested": "low",
+                "reasoning_effort_applied": None,
+                "effort_mode": "model_tier_only",
+                "capabilities": ["text", "tool_calling", "structured_output"],
+                "transport": "fixture",
+                "compatibility_error": None,
+            }
+            snapshots[role] = {
+                "agent": role,
+                "model_alias": model,
+                "reasoning_effort_requested": "low",
+                "configured_provider_priority": ["local-fixture"],
+                "candidates": [candidate],
                 "primary_provider": "local-fixture",
                 "primary_protocol": "openai_chat_completions",
-                "primary_model": f"fake-{role}",
+                "primary_model": model,
                 "config_sha256": FIXTURE_CONFIG_HASH,
             }
-            for role in ("coordinator", "fetch", "feature")
-        }
+        return snapshots
     if routes is None:
         raise M2Error("formal execution requires validated route snapshots")
     missing = sorted({"coordinator", "fetch", "feature"} - set(routes))
     if missing:
         raise M2Error(f"formal route snapshots are missing: {', '.join(missing)}")
     return {role: dict(routes[role]) for role in ("coordinator", "fetch", "feature")}
+
+
+def _route_candidates(route_snapshot: Mapping[str, object]) -> list[dict]:
+    candidates = route_snapshot.get("candidates")
+    if isinstance(candidates, list) and candidates:
+        return [dict(candidate) for candidate in candidates]
+    legacy = [{
+        "provider": route_snapshot["primary_provider"],
+        "protocol": route_snapshot["primary_protocol"],
+        "model_alias": route_snapshot["primary_model"],
+        "model": route_snapshot["primary_model"],
+        "kind": "chat",
+        "tier": "legacy",
+        "reasoning_effort_requested": "low",
+        "reasoning_effort_applied": None,
+        "effort_mode": "model_tier_only",
+        "capabilities": [],
+        "transport": "legacy",
+        "compatibility_error": None,
+    }]
+    if route_snapshot.get("fallback_provider") is not None:
+        legacy.append({
+            "provider": route_snapshot["fallback_provider"],
+            "protocol": route_snapshot["fallback_protocol"],
+            "model_alias": route_snapshot["fallback_model"],
+            "model": route_snapshot["fallback_model"],
+            "kind": "chat",
+            "tier": "legacy",
+            "reasoning_effort_requested": "low",
+            "reasoning_effort_applied": None,
+            "effort_mode": "model_tier_only",
+            "capabilities": [],
+            "transport": "legacy",
+            "compatibility_error": None,
+        })
+    return legacy
 
 
 def _validate_evidence_profile(reference: object, profile: str) -> None:
@@ -221,11 +277,8 @@ def _ensure_task(
         ).fetchone()
         routes = connection.execute(
             """
-            SELECT execution_version, primary_provider, primary_protocol, primary_model,
-                   fallback_provider, fallback_protocol, fallback_model, config_sha256
-            FROM route_snapshots
-            WHERE case_id = ? AND task_key = ?
-            ORDER BY execution_version
+            SELECT execution_version, config_sha256 FROM route_snapshots
+            WHERE case_id = ? AND task_key = ? ORDER BY execution_version
             """,
             (case_id, task_key),
         ).fetchall()
@@ -233,18 +286,35 @@ def _ensure_task(
         create_task(database, case_id, task_key, role)
     elif task[0] != role:
         raise M2Error(f"task role mismatch for {task_key}")
-    expected = (
-        route_snapshot["primary_provider"],
-        route_snapshot["primary_protocol"],
-        route_snapshot["primary_model"],
-        route_snapshot.get("fallback_provider"),
-        route_snapshot.get("fallback_protocol"),
-        route_snapshot.get("fallback_model"),
-        route_snapshot["config_sha256"],
-    )
-    for route in routes:
-        if route[1:] == expected:
-            return int(route[0])
+    candidates = _route_candidates(route_snapshot)
+    expected = [
+        (
+            position, candidate["provider"], candidate["protocol"],
+            candidate["model_alias"], candidate["model"], candidate["kind"],
+            candidate["tier"], candidate["reasoning_effort_requested"],
+            candidate["reasoning_effort_applied"], candidate["effort_mode"],
+            json.dumps(candidate["capabilities"], ensure_ascii=False, separators=(",", ":")),
+            candidate["transport"], candidate["compatibility_error"],
+        )
+        for position, candidate in enumerate(candidates, 1)
+    ]
+    with closing(sqlite3.connect(database)) as connection:
+        for execution_version, config_sha256 in routes:
+            if config_sha256 != route_snapshot["config_sha256"]:
+                continue
+            existing = connection.execute(
+                """
+                SELECT position, provider, protocol, model_alias, model, kind, tier,
+                       reasoning_effort_requested, reasoning_effort_applied, effort_mode,
+                       capabilities_json, transport, compatibility_error
+                FROM route_candidates
+                WHERE case_id = ? AND task_key = ? AND execution_version = ?
+                ORDER BY position
+                """,
+                (case_id, task_key, execution_version),
+            ).fetchall()
+            if existing == expected:
+                return int(execution_version)
     execution_version = int(routes[-1][0]) + 1 if routes else 1
     record_route_snapshot(
         database,
@@ -258,6 +328,7 @@ def _ensure_task(
         fallback_protocol=route_snapshot.get("fallback_protocol"),
         fallback_model=route_snapshot.get("fallback_model"),
         config_sha256=str(route_snapshot["config_sha256"]),
+        candidates=candidates,
     )
     return execution_version
 
@@ -272,6 +343,7 @@ def _start_attempt(
     *,
     execution_mode: str = "run",
     source_attempt_id: str | None = None,
+    candidate_position: int = 1,
 ) -> tuple[str, str]:
     execution_version = _ensure_task(database, case_id, task_key, role, route_snapshot)
     with closing(sqlite3.connect(database)) as connection:
@@ -305,6 +377,7 @@ def _start_attempt(
         capacity_acquired=True,
         execution_mode=execution_mode,
         source_attempt_id=source_attempt_id,
+        candidate_position=candidate_position,
     )
     return attempt_id, attempt_dir
 
@@ -670,26 +743,42 @@ def _record_model_start(
     call_seq: int,
     route_snapshot: Mapping[str, object],
     prompt_sha256: str,
+    *,
+    candidate_position: int = 1,
 ) -> float:
+    candidates = _route_candidates(route_snapshot)
+    if candidate_position < 1 or candidate_position > len(candidates):
+        raise M2Error("model candidate position is outside the route snapshot")
+    candidate = candidates[candidate_position - 1]
+    if candidate["compatibility_error"] is not None or candidate["model"] is None:
+        raise M2Error("model candidate is technically incompatible")
     with transaction(database) as connection:
         connection.execute(
             """
             INSERT INTO model_calls(
                 case_id, task_key, attempt_id, call_seq, provider, protocol, model,
-                route_step, status, prompt_sha256, config_sha256, started_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'primary', 'running', ?, ?, ?)
+                route_step, status, prompt_sha256, config_sha256, started_at,
+                transport, candidate_position, reasoning_effort_requested,
+                reasoning_effort_applied, effort_mode
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 case_id,
                 task_key,
                 attempt_id,
                 call_seq,
-                route_snapshot["primary_provider"],
-                route_snapshot["primary_protocol"],
-                route_snapshot["primary_model"],
+                candidate["provider"],
+                candidate["protocol"],
+                candidate["model"],
+                "primary" if candidate_position == 1 else "fallback",
                 prompt_sha256,
                 route_snapshot["config_sha256"],
                 _now(),
+                candidate["transport"],
+                candidate_position,
+                candidate["reasoning_effort_requested"],
+                candidate["reasoning_effort_applied"],
+                candidate["effort_mode"],
             ),
         )
     return time.monotonic()
@@ -1619,55 +1708,37 @@ def _materialize_task_info(
         return validated
     if task_info_builder is None:
         return None
+    candidate = _route_candidates(route_snapshot)[0]
+    if candidate["compatibility_error"] is not None:
+        raise M2Error("model execution adapter is not configured")
     attempt_id, attempt_dir = _start_attempt(
-        database,
-        case_workspace,
-        case_id,
-        "task-info",
-        "coordinator",
-        route_snapshot,
+        database, case_workspace, case_id, "task-info", "coordinator", route_snapshot
     )
     model_started = _record_model_start(
-        database,
-        case_id,
-        "task-info",
-        attempt_id,
-        1,
-        route_snapshot,
+        database, case_id, "task-info", attempt_id, 1, route_snapshot,
         TASK_INFO_PROMPT_HASH,
     )
     try:
-        value = task_info_builder(
-            {
-                "case_id": case_id,
-                "workspace": str(case_workspace),
-                "target_fetch_result": fetch_result,
-                "target_fulltext_path": fetch_result["fulltext_path"],
-                "execution_profile": execution_profile,
-            }
-        )
+        value = task_info_builder({
+            "case_id": case_id,
+            "workspace": str(case_workspace),
+            "target_fetch_result": fetch_result,
+            "target_fulltext_path": fetch_result["fulltext_path"],
+            "execution_profile": execution_profile,
+            "_candidate": candidate,
+            "_candidate_position": 1,
+        })
     except Exception:
         _record_model_end(
-            database,
-            case_id,
-            "task-info",
-            attempt_id,
-            1,
-            model_started,
+            database, case_id, "task-info", attempt_id, 1, model_started,
             error_class="model_invocation_failed",
         )
         terminate_attempt(
-            database,
-            case_id,
-            "task-info",
-            attempt_id,
-            "failed",
+            database, case_id, "task-info", attempt_id, "failed",
             error_class="task_info_builder_failed",
         )
         raise
-    _record_model_end(
-        database, case_id, "task-info", attempt_id, 1, model_started
-    )
+    _record_model_end(database, case_id, "task-info", attempt_id, 1, model_started)
     try:
         validated = validate_task_info(case_id, aliases, value, fulltext)
         payload = (
@@ -1678,23 +1749,12 @@ def _materialize_task_info(
         if root.exists() and sha256_file(root)[0] != expected_sha256:
             raise M2Error("immutable task_info.json already exists with different content")
         artifact = _register_json(
-            database,
-            case_workspace,
-            case_id,
-            "task-info",
-            attempt_id,
-            attempt_dir,
-            "result.json",
-            "task_info",
-            validated,
+            database, case_workspace, case_id, "task-info", attempt_id,
+            attempt_dir, "result.json", "task_info", validated,
         )
     except Exception:
         terminate_attempt(
-            database,
-            case_id,
-            "task-info",
-            attempt_id,
-            "failed",
+            database, case_id, "task-info", attempt_id, "failed",
             error_class="task_info_validation_failed",
         )
         raise
@@ -1831,6 +1891,7 @@ def create_langchain_feature_agent(model: object, case_workspace: Path) -> Calla
                             self.call_seq,
                             route_snapshot,
                             prompt_sha256,
+                            candidate_position=context.get("_candidate_position", 1),
                         ),
                     )
 
@@ -1950,6 +2011,9 @@ def _run_feature(
     if feature_agent is None:
         return None
 
+    candidate = _route_candidates(route_snapshot)[0]
+    if candidate["compatibility_error"] is not None:
+        raise M2Error("model execution adapter is not configured")
     context = {
         "case_id": case_id,
         "workspace": str(case_workspace),
@@ -1959,14 +2023,11 @@ def _run_feature(
         "target_fulltext_path": fetch_result["fulltext_path"],
         "target_fulltext_sha256": fetch_result["fulltext_sha256"],
         "execution_profile": execution_profile,
+        "_candidate": candidate,
+        "_candidate_position": 1,
     }
     attempt_id, attempt_dir = _start_attempt(
-        database,
-        case_workspace,
-        case_id,
-        "feature",
-        "feature",
-        route_snapshot,
+        database, case_workspace, case_id, "feature", "feature", route_snapshot
     )
     context.update(
         _database=database,
@@ -1976,12 +2037,7 @@ def _run_feature(
     model_started = None
     if not getattr(feature_agent, "_records_model_calls", False):
         model_started = _record_model_start(
-            database,
-            case_id,
-            "feature",
-            attempt_id,
-            1,
-            route_snapshot,
+            database, case_id, "feature", attempt_id, 1, route_snapshot,
             hashlib.sha256(context["prompt"].encode()).hexdigest(),
         )
     try:
@@ -1989,42 +2045,24 @@ def _run_feature(
     except Exception:
         if model_started is not None:
             _record_model_end(
-                database,
-                case_id,
-                "feature",
-                attempt_id,
-                1,
-                model_started,
+                database, case_id, "feature", attempt_id, 1, model_started,
                 error_class="model_invocation_failed",
             )
         terminate_attempt(
-            database,
-            case_id,
-            "feature",
-            attempt_id,
-            "failed",
+            database, case_id, "feature", attempt_id, "failed",
             error_class="feature_agent_failed",
         )
         raise
     if model_started is not None:
-        _record_model_end(
-            database, case_id, "feature", attempt_id, 1, model_started
-        )
+        _record_model_end(database, case_id, "feature", attempt_id, 1, model_started)
     try:
         validated = _validate_feature_result(
-            case_id,
-            feature_value,
-            task_info,
-            fetch_result["fulltext_path"],
-            root_sha256,
+            case_id, feature_value, task_info,
+            fetch_result["fulltext_path"], root_sha256,
         )
     except Exception:
         terminate_attempt(
-            database,
-            case_id,
-            "feature",
-            attempt_id,
-            "failed",
+            database, case_id, "feature", attempt_id, "failed",
             error_class="feature_validation_failed",
         )
         raise
@@ -2035,11 +2073,7 @@ def _run_feature(
         )
     except Exception:
         terminate_attempt(
-            database,
-            case_id,
-            "feature",
-            attempt_id,
-            "failed",
+            database, case_id, "feature", attempt_id, "failed",
             error_class="feature_artifact_failed",
         )
         raise

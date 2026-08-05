@@ -54,13 +54,16 @@ def _fixture_pdf(document: dict):
 def _runtime(args) -> tuple[str, dict | None]:
     if args.fixture is not None:
         return "fixture", None
-    return "formal", load_route_snapshots(args.agents_config, args.routing_config)
+    return "formal", load_route_snapshots(
+        args.agents_config, args.routing_config, args.secrets_file
+    )
 
 
 def _add_runtime_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--fixture", type=Path, help="explicit offline fake adapter/model fixture")
     parser.add_argument("--agents-config", type=Path, default=Path("agents/agents.toml"))
     parser.add_argument("--routing-config", type=Path, default=Path("config/model-routing.toml"))
+    parser.add_argument("--secrets-file", type=Path, default=Path("config/secrets.local.toml"))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -72,6 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     validate = config_commands.add_parser("validate", help="validate local TOML configuration")
     validate.add_argument("--agents-config", type=Path, default=Path("agents/agents.toml"))
     validate.add_argument("--routing-config", type=Path, default=Path("config/model-routing.toml"))
+    validate.add_argument("--secrets-file", type=Path, default=Path("config/secrets.local.toml"))
     case = commands.add_parser("case", help="case operations")
     case_commands = case.add_subparsers(dest="case_command")
     create = case_commands.add_parser("create", help="confirm an identifier and create a case")
@@ -115,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with ls.tracing_context(enabled=False):
             if action == ("config", "validate"):
-                validate_config(args.agents_config, args.routing_config)
+                validate_config(args.agents_config, args.routing_config, args.secrets_file)
                 print("configuration valid")
             elif action == ("case", "create"):
                 document = _fixture(args.fixture)

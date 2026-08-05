@@ -1,11 +1,12 @@
 import fcntl
 import hashlib
+import json
 import re
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Iterator, Mapping, Sequence
 
 from .artifacts import ArtifactError, SHA256, commit_file, relative_path, secure_path, sha256_file
 
@@ -315,6 +316,7 @@ def record_route_snapshot(
     fallback_provider: str | None = None,
     fallback_protocol: str | None = None,
     fallback_model: str | None = None,
+    candidates: Sequence[Mapping[str, object]] | None = None,
 ) -> None:
     primary = (primary_provider, primary_protocol, primary_model)
     fallback = (fallback_provider, fallback_protocol, fallback_model)
@@ -324,6 +326,98 @@ def record_route_snapshot(
         raise BusinessRuleError("fallback route snapshot must be complete")
     if not SHA256.fullmatch(config_sha256):
         raise BusinessRuleError("config_sha256 must be a lowercase SHA-256")
+    if candidates is None:
+        legacy = [
+            {
+                "provider": primary_provider,
+                "protocol": primary_protocol,
+                "model_alias": primary_model,
+                "model": primary_model,
+                "kind": "chat",
+                "tier": "legacy",
+                "reasoning_effort_requested": "low",
+                "reasoning_effort_applied": None,
+                "effort_mode": "model_tier_only",
+                "capabilities": [],
+                "transport": "legacy",
+                "compatibility_error": None,
+            }
+        ]
+        if fallback_provider is not None:
+            legacy.append(
+                {
+                    "provider": fallback_provider,
+                    "protocol": fallback_protocol,
+                    "model_alias": fallback_model,
+                    "model": fallback_model,
+                    "kind": "chat",
+                    "tier": "legacy",
+                    "reasoning_effort_requested": "low",
+                    "reasoning_effort_applied": None,
+                    "effort_mode": "model_tier_only",
+                    "capabilities": [],
+                    "transport": "legacy",
+                    "compatibility_error": None,
+                }
+            )
+        candidates = legacy
+    required = {
+        "provider", "protocol", "model_alias", "model", "kind", "tier",
+        "reasoning_effort_requested", "reasoning_effort_applied", "effort_mode",
+        "capabilities", "transport", "compatibility_error",
+    }
+    normalized = []
+    for position, candidate in enumerate(candidates, 1):
+        if set(candidate) != required:
+            raise BusinessRuleError("route candidate fields are invalid")
+        values = tuple(
+            candidate[field]
+            for field in (
+                "provider", "protocol", "model_alias", "kind", "tier",
+                "reasoning_effort_requested", "effort_mode", "transport",
+            )
+        )
+        capabilities = candidate["capabilities"]
+        model = candidate["model"]
+        compatibility_error = candidate["compatibility_error"]
+        applied = candidate["reasoning_effort_applied"]
+        if (
+            not all(isinstance(value, str) and value for value in values)
+            or (model is not None and (not isinstance(model, str) or not model))
+            or candidate["protocol"] not in PROTOCOLS
+            or candidate["reasoning_effort_requested"] not in {"low", "medium", "high", "max"}
+            or applied not in {None, "low", "medium", "high", "max"}
+            or candidate["effort_mode"] not in {"api_parameter", "model_tier_only"}
+            or (candidate["effort_mode"] == "api_parameter") != (applied is not None)
+            or not isinstance(capabilities, list)
+            or not all(isinstance(value, str) and value for value in capabilities)
+            or compatibility_error not in {
+                None, "model_alias_unavailable", "adapter_unwired",
+            }
+            or (compatibility_error == "model_alias_unavailable") != (model is None)
+        ):
+            raise BusinessRuleError("route candidate is invalid")
+        normalized.append((
+            position, candidate["provider"], candidate["protocol"],
+            candidate["model_alias"], candidate["model"], candidate["kind"],
+            candidate["tier"], candidate["reasoning_effort_requested"],
+            applied, candidate["effort_mode"],
+            json.dumps(capabilities, ensure_ascii=False, separators=(",", ":")),
+            candidate["transport"], compatibility_error,
+        ))
+    if not normalized:
+        raise BusinessRuleError("route candidates must be non-empty")
+    if (
+        normalized[0][1], normalized[0][2], normalized[0][4] or normalized[0][3]
+    ) != primary:
+        raise BusinessRuleError("primary route does not match first candidate")
+    if fallback_provider is not None and (
+        len(normalized) < 2
+        or (
+            normalized[1][1], normalized[1][2], normalized[1][4] or normalized[1][3]
+        ) != fallback
+    ):
+        raise BusinessRuleError("fallback route does not match second candidate")
     with transaction(database) as connection:
         connection.execute(
             """
@@ -340,6 +434,20 @@ def record_route_snapshot(
                 fallback_provider, fallback_protocol, fallback_model,
                 config_sha256, _now(),
             ),
+        )
+        connection.executemany(
+            """
+            INSERT INTO route_candidates(
+                case_id, task_key, execution_version, position, provider, protocol,
+                model_alias, model, kind, tier, reasoning_effort_requested,
+                reasoning_effort_applied, effort_mode, capabilities_json,
+                transport, compatibility_error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (case_id, task_key, execution_version, *candidate)
+                for candidate in normalized
+            ],
         )
 
 
@@ -361,11 +469,14 @@ def create_running_attempt(
     capacity_acquired: bool,
     execution_mode: str = "run",
     source_attempt_id: str | None = None,
+    candidate_position: int = 1,
 ) -> None:
     if capacity_acquired is not True:
         raise BusinessRuleError("capacity must be acquired before creating an attempt")
     if (execution_mode == "run") != (source_attempt_id is None) or execution_mode not in {"run", "reuse"}:
         raise BusinessRuleError("reuse attempts require one source_attempt_id")
+    if candidate_position < 1:
+        raise BusinessRuleError("candidate_position must be positive")
     _require_case_database(database, case_workspace, case_id)
     relative_attempt_dir = relative_path(attempt_dir)
     if relative_attempt_dir.parts[0] != "attempts":
@@ -384,12 +495,14 @@ def create_running_attempt(
                 """
                 INSERT INTO attempts(
                     case_id, task_key, attempt_id, execution_version,
-                    attempt_dir, status, execution_mode, source_attempt_id, started_at
-                ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)
+                    attempt_dir, status, execution_mode, source_attempt_id, started_at,
+                    candidate_position
+                ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)
                 """,
                 (
                     case_id, task_key, attempt_id, execution_version,
                     relative_attempt_dir.as_posix(), execution_mode, source_attempt_id, _now(),
+                    candidate_position,
                 ),
             )
     except sqlite3.IntegrityError as error:

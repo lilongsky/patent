@@ -1,11 +1,39 @@
 [agents.coordinator]
-route = "coordinator"
+model = "deepseek_pro"
+reasoning_effort = "high"
+required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[agents.judge]
+model = "deepseek_pro"
+reasoning_effort = "max"
 required_capabilities = ["text", "tool_calling", "structured_output"]
 
 [agents.feature]
-route = "coordinator"
+model = "deepseek_pro"
+reasoning_effort = "max"
+required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[agents.compare]
+model = "deepseek_pro"
+reasoning_effort = "max"
+required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[agents.screen]
+model = "deepseek_pro"
+reasoning_effort = "max"
+required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[agents.search]
+model = "deepseek_pro"
+reasoning_effort = "high"
+required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[agents.report]
+model = "deepseek_flash"
+reasoning_effort = "max"
 required_capabilities = ["text", "tool_calling", "structured_output"]
 
 [agents.fetch]
-route = "coordinator"
+model = "deepseek_flash"
+reasoning_effort = "high"
 required_capabilities = ["text", "tool_calling", "structured_output"]

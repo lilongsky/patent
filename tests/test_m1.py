@@ -144,7 +144,7 @@ class MigrationAndCaseTest(M1TestCase):
         with contextlib.closing(connect(database)) as connection:
             self.assertEqual(
                 connection.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall(),
-                [(1,), (2,)],
+                [(1,), (2,), (3,)],
             )
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
@@ -170,10 +170,13 @@ class MigrationAndCaseTest(M1TestCase):
             {
                 "cases", "case_aliases", "tasks", "attempts", "task_selections",
                 "artifacts", "model_calls", "tool_calls", "route_snapshots",
+                "route_candidates",
             }
             <= tables
         )
-        self.assertEqual(versions, [(1, "001_core.sql"), (2, "002_business_core.sql")])
+        self.assertEqual(versions, [
+            (1, "001_core.sql"), (2, "002_business_core.sql"), (3, "003_ordered_routes.sql")
+        ])
 
     def test_resolve_forward_migrates_001_only_database(self):
         legacy_root = Path(self.temporary.name) / "legacy-workspace"
@@ -199,7 +202,10 @@ class MigrationAndCaseTest(M1TestCase):
                 connection.execute(
                     "SELECT version, name FROM schema_migrations ORDER BY version"
                 ).fetchall(),
-                [(1, "001_core.sql"), (2, "002_business_core.sql")],
+                [
+                    (1, "001_core.sql"), (2, "002_business_core.sql"),
+                    (3, "003_ordered_routes.sql"),
+                ],
             )
             self.assertEqual(
                 connection.execute(
@@ -213,6 +219,123 @@ class MigrationAndCaseTest(M1TestCase):
             hashlib.sha256((ROOT / "migrations" / "001_core.sql").read_bytes()).hexdigest(),
             "cf385e114c3225c373c5b2a14243ec1955286542e5a55a539981d0458754c574",
         )
+
+    def test_v2_same_provider_fallback_migrates_without_losing_attribution(self):
+        legacy = Path(self.temporary.name) / "legacy-v2"
+        migrations = legacy / "migrations"
+        migrations.mkdir(parents=True)
+        for name in ("001_core.sql", "002_business_core.sql"):
+            shutil.copy(ROOT / "migrations" / name, migrations)
+        database = legacy / "workflow.sqlite"
+        migrate(database, migrations)
+        digest = "a" * 64
+        config_digest = "b" * 64
+        with contextlib.closing(connect(database)) as connection:
+            connection.execute(
+                "INSERT INTO cases(case_id, original_input) VALUES (?, ?)",
+                (self.case_id, self.case_id),
+            )
+            connection.execute(
+                "INSERT INTO tasks VALUES (?, 'feature', 'feature', '2026-01-01T00:00:00Z')",
+                (self.case_id,),
+            )
+            connection.execute(
+                """
+                INSERT INTO route_snapshots VALUES (
+                    ?, 'feature', 1,
+                    'same-provider', 'openai_chat_completions', 'legacy-pro',
+                    'same-provider', 'openai_responses', 'legacy-flash',
+                    ?, '2026-01-01T00:00:00Z'
+                )
+                """,
+                (self.case_id, config_digest),
+            )
+            connection.execute(
+                """
+                INSERT INTO attempts VALUES (
+                    ?, 'feature', 'attempt-1', 1, 'attempts/feature/attempt-1',
+                    'completed', 'run', NULL,
+                    '2026-01-01T00:00:00Z', '2026-01-01T00:00:03Z', NULL
+                )
+                """,
+                (self.case_id,),
+            )
+            connection.execute(
+                """
+                INSERT INTO artifacts VALUES (
+                    ?, 'feature', 'attempt-1', 'attempts/feature/attempt-1/result.json',
+                    'feature_result', ?, 2, 'passed', '2026-01-01T00:00:03Z'
+                )
+                """,
+                (self.case_id, digest),
+            )
+            connection.execute(
+                """
+                INSERT INTO task_selections VALUES (
+                    ?, 'feature', 1, 'select', 'attempt-1',
+                    'attempts/feature/attempt-1/result.json', ?,
+                    'coordinator', '2026-01-01T00:00:04Z'
+                )
+                """,
+                (self.case_id, digest),
+            )
+            connection.executemany(
+                """
+                INSERT INTO model_calls(
+                    case_id, task_key, attempt_id, call_seq,
+                    provider, protocol, model, route_step, status,
+                    prompt_sha256, config_sha256, started_at, finished_at
+                ) VALUES (?, 'feature', 'attempt-1', ?, 'same-provider', ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        self.case_id, 1, "openai_chat_completions", "legacy-pro",
+                        "primary", "failed", digest, config_digest,
+                        "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z",
+                    ),
+                    (
+                        self.case_id, 2, "openai_responses", "legacy-flash",
+                        "fallback", "failed", digest, config_digest,
+                        "2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z",
+                    ),
+                    (
+                        self.case_id, 3, "openai_responses", "legacy-flash",
+                        "retry", "completed", digest, config_digest,
+                        "2026-01-01T00:00:02Z", "2026-01-01T00:00:03Z",
+                    ),
+                ],
+            )
+            connection.commit()
+
+        migrate(database)
+        with contextlib.closing(connect(database)) as connection:
+            candidates = connection.execute(
+                """
+                SELECT position, provider, protocol, model
+                FROM route_candidates ORDER BY position
+                """
+            ).fetchall()
+            model_positions = connection.execute(
+                "SELECT call_seq, candidate_position FROM model_calls ORDER BY call_seq"
+            ).fetchall()
+            selected = connection.execute(
+                """
+                SELECT a.candidate_position, c.provider, c.protocol, c.model
+                FROM task_selections AS s
+                JOIN attempts AS a USING(case_id, task_key, attempt_id)
+                JOIN route_candidates AS c
+                  ON c.case_id = a.case_id AND c.task_key = a.task_key
+                 AND c.execution_version = a.execution_version
+                 AND c.position = a.candidate_position
+                WHERE s.action = 'select'
+                """
+            ).fetchone()
+        self.assertEqual(candidates, [
+            (1, "same-provider", "openai_chat_completions", "legacy-pro"),
+            (2, "same-provider", "openai_responses", "legacy-flash"),
+        ])
+        self.assertEqual(model_positions, [(1, 1), (2, 2), (3, 2)])
+        self.assertEqual(selected, (2, "same-provider", "openai_responses", "legacy-flash"))
 
     def test_concurrent_case_creation_cannot_duplicate_alias(self):
         concurrent_root = Path(self.temporary.name) / "concurrent-workspace"

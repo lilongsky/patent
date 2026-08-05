@@ -18,6 +18,8 @@ from patent_review import cli  # noqa: E402
 from patent_review.db import current_selection, terminate_attempt  # noqa: E402
 from patent_review.runner import (  # noqa: E402
     M2Error,
+    _route_candidates,
+    _run_feature,
     _start_attempt,
     create_case_from_identifier,
     create_case_from_pdf,
@@ -661,6 +663,87 @@ class M2Test(unittest.TestCase):
         self.assertRegex(model_call[2], r"^[0-9a-f]{64}$")
         self.assertIsNone(current_selection(case_workspace / "workflow.sqlite", CASE_ID, "feature"))
 
+        validator_calls = []
+
+        def invalid_agent(context):
+            validator_calls.append(context["_candidate"]["provider"])
+            return {"invalid": True}
+
+        with self.assertRaisesRegex(M2Error, "fields do not exactly match"):
+            _run_feature(
+                case_workspace / "workflow.sqlite",
+                case_workspace,
+                CASE_ID,
+                invalid_agent,
+                FORMAL_ROUTES["feature"],
+                "fixture",
+            )
+        self.assertEqual(validator_calls, ["test-provider"])
+        with contextlib.closing(sqlite3.connect(case_workspace / "workflow.sqlite")) as connection:
+            validation_attempts = connection.execute(
+                """
+                SELECT candidate_position, status, error_class FROM attempts
+                WHERE task_key = 'feature' ORDER BY attempt_id
+                """
+            ).fetchall()
+        self.assertEqual(validation_attempts[-1], (1, "failed", "feature_validation_failed"))
+
+    def test_fixed_feature_agent_does_not_fake_provider_fallback(self):
+        case_workspace = self.create_confirmed_case()
+        prepared = run_case(
+            self.workspace_root,
+            CASE_ID,
+            fetch_sources={"google_patents_html": lambda _context: {
+                "status": "success",
+                "publication_number": CASE_ID,
+                "application_number": APPLICATION_ID,
+                "source_format": "html",
+                "complete": True,
+                "sections": {
+                    "abstract": "用于测试的摘要。",
+                    "description": "这里是完整说明书。",
+                    "claims": f"{CLAIM_ONE}\n\n{CLAIM_TWO}",
+                },
+                "fulltext": FULLTEXT,
+                "evidence_ref": "fixture://complete-google-html",
+            }},
+            task_info_builder=lambda _context: task_info(),
+        )
+        self.assertEqual(prepared["status"], "blocked_feature_agent")
+        database = case_workspace / "workflow.sqlite"
+        route = json.loads(json.dumps(FORMAL_ROUTES["feature"]))
+        candidate = _route_candidates(route)[0]
+        route["configured_provider_priority"] = ["one", "two", "three"]
+        route["candidates"] = [
+            {**candidate, "provider": provider, "model": f"model-{provider}"}
+            for provider in route["configured_provider_priority"]
+        ]
+        route["primary_provider"] = "one"
+        route["primary_model"] = "model-one"
+        route["fallback_provider"] = "two"
+        route["fallback_protocol"] = route["primary_protocol"]
+        route["fallback_model"] = "model-two"
+        route["config_sha256"] = hashlib.sha256(b"fixed-model-no-fake-fallback").hexdigest()
+        fixed_model = object()
+        calls = []
+
+        def failed_agent(context):
+            calls.append((fixed_model, context["_candidate"]["provider"]))
+            raise RuntimeError("technical call failed")
+
+        with self.assertRaisesRegex(RuntimeError, "technical call failed"):
+            _run_feature(database, case_workspace, CASE_ID, failed_agent, route, "fixture")
+
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            model_calls = connection.execute(
+                """
+                SELECT provider, model, candidate_position, route_step
+                FROM model_calls WHERE task_key = 'feature'
+                """
+            ).fetchall()
+        self.assertEqual(calls, [(fixed_model, "one")])
+        self.assertEqual(model_calls, [("one", "model-one", 1, "primary")])
+
     def test_feature_factory_uses_create_agent_without_checkpoint(self):
         captured = {}
 
@@ -800,7 +883,7 @@ class M2Test(unittest.TestCase):
                     ]
                 )
         self.assertEqual(status.exception.code, 2)
-        self.assertIn("DEEPSEEK_API_KEY is not set", error.getvalue())
+        self.assertIn("cannot load configuration file: config/secrets.local.toml", error.getvalue())
 
 
 if __name__ == "__main__":

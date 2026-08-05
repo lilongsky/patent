@@ -61,11 +61,13 @@
 - Agent 配置：`agents/agents.toml`。
 - 模型路由：`config/model-routing.toml`。
 - Prompt：`agents/prompts/*.md`。
-- Secrets 只从环境变量读取，不得写入 SQLite、attempt 或 artifact。
-- 每个 Agent 可以独立配置 provider、protocol、model、primary 和 fallback。
+- Secrets 默认从 Git 忽略的 `config/secrets.local.toml` 读取，环境变量只作可选覆盖；CLI 可用 `--secrets-file` 指向其他只读本地文件。
+- `model-routing.toml` 只保存全局 `provider_priority` 和 model catalog；每个 Agent 在 `agents.toml` 固定绑定 model alias 与 requested reasoning effort。
+- 技术调用失败才按全局顺序换 provider；schema/validator/业务失败不换 provider，任何路径都不自动换 model。
 - task 派发时冻结路由快照和配置哈希；运行中配置变化只影响新的 task execution version。
 - 启动时进行静态 capability 校验，不调用 provider 做在线探针。
-- Primary 和 fallback 必须同时满足该角色的统一能力要求。
+- Agent 的 `required_capabilities` 必须全部由其固定 model catalog 条目满足。
+- 快照保存 Agent/model/requested effort、完整 configured priority 与 provider/protocol/model/transport；调用另存 applied effort 和 `api_parameter`/`model_tier_only`。
 
 ### 3.3 统一合同
 

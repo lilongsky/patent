@@ -3,25 +3,66 @@ import json
 import os
 import re
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
+from urllib.parse import urlsplit
 
 
 PROTOCOLS = {"anthropic", "openai_responses", "openai_chat_completions"}
-SECRET_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
-MODEL_FIELDS = {"provider", "protocol", "model", "base_url", "secret_env", "capabilities", "store"}
+TRANSPORTS = {
+    "anthropic": "langchain_anthropic_unwired",
+    "openai_responses": "langchain_openai_responses_unwired",
+    "openai_chat_completions": "langchain_openai_chat_completions_unwired",
+}
+MODEL_FIELDS = {"kind", "tier", "capabilities"}
+AGENT_FIELDS = {"model", "reasoning_effort", "required_capabilities"}
+REASONING_EFFORTS = {"low", "medium", "high", "max"}
+PROVIDER_FIELDS = {
+    "protocol", "base_url", "api_key", "models", "store", "supports_reasoning_effort"
+}
+NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 
 
 class ConfigError(ValueError):
     pass
 
 
+@dataclass(frozen=True, repr=False)
+class RuntimeCandidate:
+    provider: str
+    protocol: str
+    model_alias: str
+    model: str | None
+    kind: str
+    tier: str
+    reasoning_effort_requested: str
+    reasoning_effort_applied: str | None
+    effort_mode: str
+    capabilities: tuple[str, ...]
+    transport: str
+    base_url: str
+    api_key: str
+    store: bool | None
+    supports_reasoning_effort: bool
+    compatibility_error: str | None
+
+    def __repr__(self) -> str:
+        return (
+            f"RuntimeCandidate(provider={self.provider!r}, protocol={self.protocol!r}, "
+            f"model={self.model!r}, compatibility_error={self.compatibility_error!r})"
+        )
+
+
 def _read(path: Path) -> dict:
     try:
         with path.open("rb") as file:
-            return tomllib.load(file)
-    except (OSError, tomllib.TOMLDecodeError) as error:
-        raise ConfigError(f"cannot load {path}: {error}") from error
+            value = tomllib.load(file)
+    except (OSError, tomllib.TOMLDecodeError):
+        raise ConfigError(f"cannot load configuration file: {path}") from None
+    if not isinstance(value, dict):
+        raise ConfigError(f"configuration file must contain a TOML document: {path}")
+    return value
 
 
 def _string_list(value: object) -> bool:
@@ -33,131 +74,334 @@ def _string_list(value: object) -> bool:
     )
 
 
-def validate_config(
+def _env_prefix(provider: str) -> str:
+    return "PATENT_" + re.sub(r"[^A-Za-z0-9]", "_", provider).upper()
+
+
+def _override(
+    environment: Mapping[str, str], provider: str, field: str, current: object
+) -> object:
+    name = f"{_env_prefix(provider)}_{field.upper()}"
+    return environment[name] if name in environment else current
+
+
+def _valid_url(value: object) -> bool:
+    if not isinstance(value, str) or not value or value != value.strip():
+        return False
+    parsed = urlsplit(value)
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and bool(parsed.netloc)
+        and bool(parsed.hostname)
+        and not any(character.isspace() for character in parsed.netloc)
+        and parsed.username is None
+        and parsed.password is None
+        and (port is None or 0 < port < 65536)
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
+def _base_url_sha256(value: str) -> str:
+    parsed = urlsplit(value)
+    normalized = parsed._replace(
+        netloc=parsed.netloc.lower(), path=parsed.path.rstrip("/")
+    ).geturl()
+    return hashlib.sha256(normalized.encode()).hexdigest()
+
+
+def _load_validated(
     agents_path: Path,
     routing_path: Path,
+    secrets_path: Path,
     *,
-    environ: Mapping[str, str] | None = None,
-) -> tuple[dict, dict]:
+    environ: Mapping[str, str] | None,
+) -> tuple[dict, dict, dict[str, dict]]:
     agents_document = _read(agents_path)
     routing_document = _read(routing_path)
+    secrets_document = _read(secrets_path)
     agents = agents_document.get("agents")
-    routes = routing_document.get("routes")
     models = routing_document.get("models")
+    provider_priority = routing_document.get("provider_priority")
+    provider_values = secrets_document.get("providers")
     errors: list[str] = []
+    for label, document, allowed in (
+        ("agents", agents_document, {"agents"}),
+        ("routing", routing_document, {"provider_priority", "models"}),
+        ("secrets", secrets_document, {"providers"}),
+    ):
+        unknown = sorted(set(document) - allowed)
+        if unknown:
+            errors.append(f"{label} has unsupported top-level fields: {', '.join(unknown)}")
     if not isinstance(agents, dict) or not agents:
         errors.append("agents must be a non-empty table")
         agents = {}
-    if not isinstance(routes, dict) or not routes:
-        errors.append("routes must be a non-empty table")
-        routes = {}
     if not isinstance(models, dict) or not models:
         errors.append("models must be a non-empty table")
         models = {}
+    if not _string_list(provider_priority):
+        errors.append("provider_priority must contain unique provider names")
+        provider_priority = []
+    if not isinstance(provider_values, dict) or not provider_values:
+        errors.append("providers must be a non-empty table")
+        provider_values = {}
 
-    environment = os.environ if environ is None else environ
     for name, model in models.items():
-        if not isinstance(model, dict):
-            errors.append(f"model {name} must be a table")
+        if not NAME.fullmatch(name) or not isinstance(model, dict):
+            errors.append(f"model {name} must be a named table")
             continue
         unknown = sorted(set(model) - MODEL_FIELDS)
         if unknown:
             errors.append(f"model {name} has unsupported fields: {', '.join(unknown)}")
-        for field in ("provider", "protocol", "model", "secret_env"):
+        for field in ("kind", "tier"):
             if not isinstance(model.get(field), str) or not model[field]:
                 errors.append(f"model {name}.{field} must be a non-empty string")
-        protocol = model.get("protocol")
-        if protocol not in PROTOCOLS:
-            errors.append(f"model {name}.protocol is unsupported: {protocol}")
-        capabilities = model.get("capabilities")
-        if not _string_list(capabilities):
+        if not _string_list(model.get("capabilities")):
             errors.append(f"model {name}.capabilities must be unique non-empty strings")
-        secret_env = model.get("secret_env")
-        if isinstance(secret_env, str) and not SECRET_NAME.fullmatch(secret_env):
-            errors.append(f"model {name}.secret_env must be an environment variable name")
-        elif isinstance(secret_env, str) and not environment.get(secret_env):
-            errors.append(f"environment variable {secret_env} is not set")
-        if any(key.lower() in {"api_key", "secret", "token", "password"} for key in model):
-            errors.append(f"model {name} contains a secret value; use secret_env")
-        if protocol == "openai_responses" and model.get("store") is not False:
-            errors.append(f"model {name}.store must be false for OpenAI Responses")
+
+    environment = os.environ if environ is None else environ
+    providers: dict[str, dict] = {}
+    for name, provider in provider_values.items():
+        if not NAME.fullmatch(name) or not isinstance(provider, dict):
+            errors.append(f"provider {name} must be a named table")
+            continue
+        unknown = sorted(set(provider) - PROVIDER_FIELDS)
+        if unknown:
+            errors.append(f"provider {name} has unsupported fields: {', '.join(unknown)}")
+        protocol = provider.get("protocol")
+        base_url = _override(environment, name, "base_url", provider.get("base_url"))
+        api_key = _override(environment, name, "api_key", provider.get("api_key"))
+        provider_models = provider.get("models")
+        if protocol not in PROTOCOLS:
+            errors.append(f"provider {name}.protocol is unsupported")
+        if not _valid_url(base_url):
+            errors.append(f"provider {name}.base_url is missing or malformed")
+        if (
+            not isinstance(api_key, str)
+            or not api_key
+            or api_key != api_key.strip()
+            or any(character.isspace() for character in api_key)
+        ):
+            errors.append(f"provider {name}.api_key is missing or malformed")
+        if not isinstance(provider_models, dict) or not provider_models:
+            errors.append(f"provider {name}.models must be a non-empty table")
+            provider_models = {}
+        resolved_models = {
+            alias: _override(environment, name, f"model_{alias}", value)
+            for alias, value in provider_models.items()
+        }
+        for alias, value in resolved_models.items():
+            if (
+                not NAME.fullmatch(alias)
+                or not isinstance(value, str)
+                or not value
+                or value != value.strip()
+            ):
+                errors.append(f"provider {name}.models.{alias} is missing or malformed")
+            elif alias not in models:
+                errors.append(f"provider {name}.models references unknown model {alias}")
+        if protocol == "openai_responses" and provider.get("store") is not False:
+            errors.append(f"provider {name}.store must be false for OpenAI Responses")
+        if protocol != "openai_responses" and "store" in provider:
+            errors.append(f"provider {name}.store is only valid for OpenAI Responses")
+        supports_reasoning = provider.get("supports_reasoning_effort", False)
+        if not isinstance(supports_reasoning, bool):
+            errors.append(f"provider {name}.supports_reasoning_effort must be boolean")
+            supports_reasoning = False
+        providers[name] = {
+            "protocol": protocol,
+            "base_url": base_url,
+            "api_key": api_key,
+            "models": resolved_models,
+            "store": provider.get("store"),
+            "supports_reasoning_effort": supports_reasoning,
+        }
 
     for name, agent in agents.items():
-        if not isinstance(agent, dict):
-            errors.append(f"agent {name} must be a table")
+        if not NAME.fullmatch(name) or not isinstance(agent, dict):
+            errors.append(f"agent {name} must be a named table")
             continue
-        unknown = sorted(set(agent) - {"route", "required_capabilities"})
+        unknown = sorted(set(agent) - AGENT_FIELDS)
         if unknown:
             errors.append(f"agent {name} has unsupported fields: {', '.join(unknown)}")
-        route_name = agent.get("route")
-        required = agent.get("required_capabilities")
-        if not _string_list(required):
-            errors.append(f"agent {name}.required_capabilities must be unique non-empty strings")
-            required = []
-        route = routes.get(route_name) if isinstance(route_name, str) else None
-        if not isinstance(route_name, str) or not isinstance(route, dict):
-            errors.append(f"agent {name} references unknown route {route_name}")
-            continue
-        unknown = sorted(set(route) - {"primary", "fallback"})
-        if unknown:
-            errors.append(f"route {route_name} has unsupported fields: {', '.join(unknown)}")
-        for slot in ("primary", "fallback"):
-            model_name = route.get(slot)
-            if slot == "fallback" and model_name is None:
-                continue
-            model = models.get(model_name) if isinstance(model_name, str) else None
-            if not isinstance(model_name, str) or not isinstance(model, dict):
-                errors.append(f"route {route_name}.{slot} references unknown model {model_name}")
-                continue
-            available = model.get("capabilities")
-            missing = sorted(set(required) - set(available if _string_list(available) else []))
+        model_alias = agent.get("model")
+        effort = agent.get("reasoning_effort")
+        required_capabilities = agent.get("required_capabilities")
+        if not isinstance(model_alias, str) or model_alias not in models:
+            errors.append(f"agent {name} references unknown model {model_alias}")
+        elif effort not in REASONING_EFFORTS:
+            errors.append(f"agent {name}.reasoning_effort is unsupported")
+        if not _string_list(required_capabilities):
+            errors.append(
+                f"agent {name}.required_capabilities must be unique non-empty strings"
+            )
+        elif (
+            isinstance(model_alias, str)
+            and isinstance(models.get(model_alias), dict)
+            and _string_list(models[model_alias].get("capabilities"))
+        ):
+            missing = sorted(
+                set(required_capabilities) - set(models[model_alias]["capabilities"])
+            )
             if missing:
                 errors.append(
-                    f"route {route_name}.{slot} lacks capabilities: {', '.join(missing)}"
+                    f"agent {name} model {model_alias} lacks required capabilities: "
+                    f"{', '.join(missing)}"
                 )
+
+    for provider_name in provider_priority:
+        provider = providers.get(provider_name)
+        if provider is None:
+            errors.append(f"provider_priority references unknown provider {provider_name}")
+            continue
 
     if errors:
         raise ConfigError("; ".join(errors))
-    return agents_document, routing_document
+    return agents_document, routing_document, providers
+
+
+def validate_config(
+    agents_path: Path,
+    routing_path: Path,
+    secrets_path: Path = Path("config/secrets.local.toml"),
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[dict, dict]:
+    agents, routing, _ = _load_validated(
+        agents_path, routing_path, secrets_path, environ=environ
+    )
+    return agents, routing
+
+
+def _runtime_candidates(
+    agent_name: str,
+    agents_document: dict,
+    routing_document: dict,
+    providers: dict[str, dict],
+) -> list[RuntimeCandidate]:
+    agent = agents_document["agents"].get(agent_name)
+    if not isinstance(agent, dict):
+        raise ConfigError(f"unknown agent: {agent_name}")
+    model_alias = agent["model"]
+    catalog = routing_document["models"][model_alias]
+    return [
+        RuntimeCandidate(
+            provider=provider_name,
+            protocol=providers[provider_name]["protocol"],
+            model_alias=model_alias,
+            model=providers[provider_name]["models"].get(model_alias),
+            kind=catalog["kind"],
+            tier=catalog["tier"],
+            reasoning_effort_requested=agent["reasoning_effort"],
+            reasoning_effort_applied=(
+                agent["reasoning_effort"]
+                if providers[provider_name]["supports_reasoning_effort"] else None
+            ),
+            effort_mode=(
+                "api_parameter"
+                if providers[provider_name]["supports_reasoning_effort"]
+                else "model_tier_only"
+            ),
+            capabilities=tuple(catalog["capabilities"]),
+            transport=TRANSPORTS[providers[provider_name]["protocol"]],
+            base_url=providers[provider_name]["base_url"],
+            api_key=providers[provider_name]["api_key"],
+            store=providers[provider_name]["store"],
+            supports_reasoning_effort=providers[provider_name]["supports_reasoning_effort"],
+            compatibility_error=(
+                "model_alias_unavailable"
+                if model_alias not in providers[provider_name]["models"]
+                else "adapter_unwired"
+            ),
+        )
+        for provider_name in routing_document["provider_priority"]
+    ]
+
+
+def load_runtime_candidates(
+    agent_name: str,
+    agents_path: Path,
+    routing_path: Path,
+    secrets_path: Path = Path("config/secrets.local.toml"),
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> list[RuntimeCandidate]:
+    documents = _load_validated(
+        agents_path, routing_path, secrets_path, environ=environ
+    )
+    return _runtime_candidates(agent_name, *documents)
 
 
 def load_route_snapshots(
     agents_path: Path,
     routing_path: Path,
+    secrets_path: Path = Path("config/secrets.local.toml"),
     *,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, dict]:
-    agents_document, routing_document = validate_config(
-        agents_path, routing_path, environ=environ
+    agents_document, routing_document, providers = _load_validated(
+        agents_path, routing_path, secrets_path, environ=environ
     )
     snapshots = {}
     for agent_name, agent in agents_document["agents"].items():
-        route = routing_document["routes"][agent["route"]]
-        primary = routing_document["models"][route["primary"]]
-        fallback = (
-            routing_document["models"][route["fallback"]]
-            if route.get("fallback") is not None
-            else None
+        runtime = _runtime_candidates(
+            agent_name, agents_document, routing_document, providers
         )
+        candidates = [
+            {
+                "provider": candidate.provider,
+                "protocol": candidate.protocol,
+                "model_alias": candidate.model_alias,
+                "model": candidate.model,
+                "kind": candidate.kind,
+                "tier": candidate.tier,
+                "reasoning_effort_requested": candidate.reasoning_effort_requested,
+                "reasoning_effort_applied": candidate.reasoning_effort_applied,
+                "effort_mode": candidate.effort_mode,
+                "capabilities": list(candidate.capabilities),
+                "transport": candidate.transport,
+                "compatibility_error": candidate.compatibility_error,
+            }
+            for candidate in runtime
+        ]
         frozen = {
             "agent": agent,
-            "route": route,
-            "primary": primary,
-            "fallback": fallback,
+            "model": routing_document["models"][runtime[0].model_alias],
+            "provider_priority": routing_document["provider_priority"],
+            "candidates": [
+                {
+                    **candidate,
+                    "base_url_sha256": _base_url_sha256(private.base_url),
+                    "supports_reasoning_effort": private.supports_reasoning_effort,
+                    "store": private.store,
+                }
+                for candidate, private in zip(candidates, runtime, strict=True)
+            ],
         }
+        primary = candidates[0]
         snapshot = {
+            "agent": agent_name,
+            "model_alias": primary["model_alias"],
+            "reasoning_effort_requested": primary["reasoning_effort_requested"],
+            "configured_provider_priority": list(routing_document["provider_priority"]),
+            "candidates": candidates,
             "primary_provider": primary["provider"],
             "primary_protocol": primary["protocol"],
-            "primary_model": primary["model"],
+            "primary_model": primary["model"] or primary["model_alias"],
             "config_sha256": hashlib.sha256(
                 json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()
             ).hexdigest(),
         }
-        if fallback is not None:
+        if len(candidates) > 1:
+            fallback = candidates[1]
             snapshot.update(
                 fallback_provider=fallback["provider"],
                 fallback_protocol=fallback["protocol"],
-                fallback_model=fallback["model"],
+                fallback_model=fallback["model"] or fallback["model_alias"],
             )
         snapshots[agent_name] = snapshot
     return snapshots

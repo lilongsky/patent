@@ -1,8 +1,10 @@
 import contextlib
 import io
+import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,9 +16,34 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from patent_review import cli  # noqa: E402
-from patent_review.config import ConfigError, load_route_snapshots, validate_config  # noqa: E402
+from patent_review.config import (  # noqa: E402
+    ConfigError,
+    load_route_snapshots,
+    load_runtime_candidates,
+    validate_config,
+)
 from patent_review.db import MigrationError, connect, migrate  # noqa: E402
 from patent_review.graph import TECHNICAL_FIELDS, run_checkpoint  # noqa: E402
+from patent_review.runner import create_case_from_identifier  # noqa: E402
+
+
+def write_test_secrets(directory: Path, *, effort: bool = False) -> Path:
+    source = (ROOT / "config" / "secrets.example.toml").read_text(encoding="utf-8")
+    replacements = {
+        'base_url = ""': 'base_url = "https://example.invalid/v1"',
+        'api_key = ""': 'api_key = "test-only-key"',
+        'deepseek_pro = ""': 'deepseek_pro = "test-pro"',
+        'deepseek_flash = ""': 'deepseek_flash = "test-flash"',
+    }
+    for old, new in replacements.items():
+        source = source.replace(old, new)
+    if effort:
+        source = source.replace(
+            "supports_reasoning_effort = false", "supports_reasoning_effort = true"
+        )
+    path = directory / "secrets.toml"
+    path.write_text(source, encoding="utf-8")
+    return path
 
 
 class MigrationTest(unittest.TestCase):
@@ -75,51 +102,264 @@ class MigrationTest(unittest.TestCase):
 
 
 class ConfigTest(unittest.TestCase):
-    def test_environment_capabilities_and_secret_references(self):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.secrets = write_test_secrets(self.root)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_global_priority_agent_bindings_and_optional_env_override(self):
         agents = ROOT / "agents" / "agents.toml"
         routing = ROOT / "config" / "model-routing.toml"
-        validate_config(agents, routing, environ={"DEEPSEEK_API_KEY": "test"})
-        snapshots = load_route_snapshots(
-            agents, routing, environ={"DEEPSEEK_API_KEY": "test"}
+        secrets = self.secrets
+        agents_document, _ = validate_config(agents, routing, secrets, environ={})
+        snapshots = load_route_snapshots(agents, routing, secrets, environ={})
+        self.assertEqual(set(snapshots), {
+            "coordinator", "judge", "feature", "compare", "screen", "search", "report", "fetch"
+        })
+        self.assertEqual(
+            {name: (value["model_alias"], value["reasoning_effort_requested"])
+             for name, value in snapshots.items()},
+            {
+                "coordinator": ("deepseek_pro", "high"),
+                "judge": ("deepseek_pro", "max"),
+                "feature": ("deepseek_pro", "max"),
+                "compare": ("deepseek_pro", "max"),
+                "screen": ("deepseek_pro", "max"),
+                "search": ("deepseek_pro", "high"),
+                "report": ("deepseek_flash", "max"),
+                "fetch": ("deepseek_flash", "high"),
+            },
         )
-        self.assertEqual(set(snapshots), {"coordinator", "feature", "fetch"})
-        self.assertEqual(snapshots["feature"]["primary_provider"], "deepseek")
+        required = ["text", "tool_calling", "structured_output"]
+        self.assertTrue(all(
+            agent["required_capabilities"] == required
+            for agent in agents_document["agents"].values()
+        ))
+        priority = ["opencodeGO", "volcengine_coding_plan", "packyapi"]
+        self.assertTrue(all(value["configured_provider_priority"] == priority for value in snapshots.values()))
+        self.assertTrue(all([candidate["provider"] for candidate in value["candidates"]] == priority for value in snapshots.values()))
         self.assertRegex(snapshots["feature"]["config_sha256"], r"^[0-9a-f]{64}$")
-        with self.assertRaisesRegex(ConfigError, "DEEPSEEK_API_KEY is not set"):
-            validate_config(agents, routing, environ={})
-
         with tempfile.TemporaryDirectory() as directory:
-            invalid = Path(directory) / "routing.toml"
-            text = routing.read_text(encoding="utf-8")
-            invalid.write_text(text.replace(', "structured_output"', ""), encoding="utf-8")
-            with self.assertRaisesRegex(ConfigError, "lacks capabilities: structured_output"):
-                validate_config(agents, invalid, environ={"DEEPSEEK_API_KEY": "test"})
-            invalid.write_text(
-                text.replace('secret_env = "DEEPSEEK_API_KEY"', 'secret_env = "DEEPSEEK_API_KEY"\napi_key = "leak"'),
-                encoding="utf-8",
-            )
-            with self.assertRaisesRegex(ConfigError, "contains a secret value"):
-                validate_config(agents, invalid, environ={"DEEPSEEK_API_KEY": "test"})
-
-    def test_responses_protocol_requires_store_false(self):
-        agents = ROOT / "agents" / "agents.toml"
-        source = (ROOT / "config" / "model-routing.toml").read_text(encoding="utf-8")
-        with tempfile.TemporaryDirectory() as directory:
-            routing = Path(directory) / "routing.toml"
-            routing.write_text(
-                source.replace("openai_chat_completions", "openai_responses"),
-                encoding="utf-8",
-            )
-            with self.assertRaisesRegex(ConfigError, "store must be false"):
-                validate_config(agents, routing, environ={"DEEPSEEK_API_KEY": "test"})
-            routing.write_text(
-                source.replace(
-                    'protocol = "openai_chat_completions"',
-                    'protocol = "openai_responses"\nstore = false',
+            changed_agents = Path(directory) / "agents.toml"
+            changed_agents.write_text(
+                agents.read_text(encoding="utf-8").replace(
+                    '[agents.feature]\nmodel = "deepseek_pro"\nreasoning_effort = "max"',
+                    '[agents.feature]\nmodel = "deepseek_pro"\nreasoning_effort = "high"',
                 ),
                 encoding="utf-8",
             )
-            validate_config(agents, routing, environ={"DEEPSEEK_API_KEY": "test"})
+            changed = load_route_snapshots(
+                changed_agents, routing, secrets, environ={}
+            )
+            self.assertNotEqual(
+                changed["feature"]["config_sha256"], snapshots["feature"]["config_sha256"]
+            )
+        key_overridden = load_route_snapshots(
+            agents, routing, secrets,
+            environ={"PATENT_OPENCODEGO_API_KEY": "override-secret"},
+        )
+        self.assertEqual(
+            key_overridden["feature"]["config_sha256"],
+            snapshots["feature"]["config_sha256"],
+        )
+        endpoint = "https://override.example.invalid/v1"
+        endpoint_overridden = load_route_snapshots(
+            agents, routing, secrets,
+            environ={"PATENT_OPENCODEGO_BASE_URL": endpoint},
+        )
+        self.assertNotEqual(
+            endpoint_overridden["feature"]["config_sha256"],
+            snapshots["feature"]["config_sha256"],
+        )
+        trailing_slash = load_route_snapshots(
+            agents, routing, secrets,
+            environ={"PATENT_OPENCODEGO_BASE_URL": "https://example.invalid/v1/"},
+        )
+        self.assertEqual(
+            trailing_slash["feature"]["config_sha256"],
+            snapshots["feature"]["config_sha256"],
+        )
+        runtime = load_runtime_candidates(
+            "feature", agents, routing, secrets,
+            environ={"PATENT_OPENCODEGO_API_KEY": "override-secret"},
+        )
+        self.assertEqual(runtime[0].api_key, "override-secret")
+        self.assertNotIn("override-secret", repr(runtime[0]))
+        for private in ("override-secret", endpoint, "https://example.invalid/v1"):
+            self.assertNotIn(private, json.dumps(key_overridden))
+            self.assertNotIn(private, json.dumps(endpoint_overridden))
+
+    def test_key_and_raw_endpoint_are_not_persisted(self):
+        snapshots = load_route_snapshots(
+            ROOT / "agents" / "agents.toml",
+            ROOT / "config" / "model-routing.toml",
+            self.secrets,
+            environ={},
+        )
+        workspace = self.root / "workspace"
+        create_case_from_identifier(
+            workspace,
+            "CN202211360506.7",
+            {"google_patents": lambda _identifier: {
+                "status": "confirmed",
+                "publication_number": "CN115600578A",
+                "application_number": "CN202211360506.7",
+                "evidence_ref": "https://patents.google.com/patent/CN115600578A/en",
+            }},
+            execution_profile="formal",
+            routes=snapshots,
+        )
+        public_snapshot = json.dumps(snapshots)
+        persisted = b"".join(
+            path.read_bytes() for path in workspace.rglob("*") if path.is_file()
+        )
+        for private in ("test-only-key", "https://example.invalid/v1"):
+            self.assertNotIn(private, public_snapshot)
+            self.assertNotIn(private.encode(), persisted)
+
+    def test_malformed_secrets_and_agent_effort_fail_closed_without_leaking_values(self):
+        agents = ROOT / "agents" / "agents.toml"
+        routing = ROOT / "config" / "model-routing.toml"
+        source = (ROOT / "config" / "secrets.example.toml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = write_test_secrets(root).read_text(encoding="utf-8")
+            invalid = root / "secrets.toml"
+            invalid.write_text(source.replace("store = false", "", 1), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "store must be false"):
+                validate_config(agents, routing, invalid, environ={})
+            invalid.write_text(source.replace('api_key = "test-only-key"', 'api_key = ""', 1), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "api_key is missing or malformed"):
+                validate_config(agents, routing, invalid, environ={})
+            invalid.write_text(
+                source.replace(
+                    'base_url = "https://example.invalid/v1"',
+                    'base_url = "https://example.invalid:bad/v1"',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ConfigError, "base_url is missing or malformed"):
+                validate_config(agents, routing, invalid, environ={})
+            env_override = root / "env-override.toml"
+            env_override.write_text(
+                source.replace('api_key = "test-only-key"', 'api_key = ""', 1),
+                encoding="utf-8",
+            )
+            validate_config(
+                agents, routing, env_override,
+                environ={"PATENT_OPENCODEGO_API_KEY": "env-only-secret"},
+            )
+            sentinel = "secret-sentinel-value"
+            invalid.write_text(source.replace('api_key = "test-only-key"', f'api_key = "{sentinel}', 1), encoding="utf-8")
+            with self.assertRaises(ConfigError) as error:
+                validate_config(agents, routing, invalid, environ={})
+            self.assertNotIn(sentinel, str(error.exception))
+
+            invalid_agents = root / "agents.toml"
+            invalid_agents.write_text(
+                agents.read_text(encoding="utf-8").replace('reasoning_effort = "max"', 'reasoning_effort = "ultra"', 1),
+                encoding="utf-8",
+            )
+            valid = root / "valid.toml"
+            valid.write_text(source, encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "reasoning_effort is unsupported"):
+                validate_config(invalid_agents, routing, valid, environ={})
+            invalid_routing = root / "routing.toml"
+            invalid_routing.write_text(
+                routing.read_text(encoding="utf-8") + "\n[routes.legacy]\nprimary = 'old'\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ConfigError, "unsupported top-level fields: routes"):
+                validate_config(agents, invalid_routing, valid, environ={})
+            duplicate_priority = root / "duplicate-priority.toml"
+            duplicate_priority.write_text(
+                routing.read_text(encoding="utf-8").replace(
+                    '  "packyapi",', '  "opencodeGO",', 1
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ConfigError, "unique provider names"):
+                validate_config(agents, duplicate_priority, valid, environ={})
+
+    def test_response_store_and_effort_audit_match_endpoint_support(self):
+        agents = ROOT / "agents" / "agents.toml"
+        routing = ROOT / "config" / "model-routing.toml"
+        secrets = self.secrets
+        runtime = load_runtime_candidates("feature", agents, routing, secrets, environ={})
+        response_candidate = runtime[1]
+        self.assertIs(response_candidate.store, False)
+        self.assertIsNone(response_candidate.reasoning_effort_applied)
+        self.assertEqual(response_candidate.effort_mode, "model_tier_only")
+        self.assertEqual(response_candidate.compatibility_error, "adapter_unwired")
+
+        with tempfile.TemporaryDirectory() as directory:
+            enabled = write_test_secrets(Path(directory), effort=True)
+            chat, response = load_runtime_candidates(
+                "feature", agents, routing, enabled, environ={}
+            )[:2]
+            self.assertEqual(chat.reasoning_effort_applied, "max")
+            self.assertEqual(chat.effort_mode, "api_parameter")
+            self.assertEqual(response.reasoning_effort_applied, "max")
+            self.assertEqual(response.effort_mode, "api_parameter")
+
+    def test_missing_provider_model_alias_is_audited(self):
+        agents = ROOT / "agents" / "agents.toml"
+        routing = ROOT / "config" / "model-routing.toml"
+        source = self.secrets.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            secrets = Path(directory) / "secrets.toml"
+            secrets.write_text(
+                source.replace('deepseek_pro = "test-pro"\n', "", 1),
+                encoding="utf-8",
+            )
+            snapshot = load_route_snapshots(
+                agents, routing, secrets, environ={}
+            )["feature"]
+            self.assertEqual(
+                snapshot["candidates"][0]["compatibility_error"],
+                "model_alias_unavailable",
+            )
+            self.assertIsNone(snapshot["candidates"][0]["model"])
+            candidate = load_runtime_candidates(
+                "feature", agents, routing, secrets, environ={}
+            )[0]
+            self.assertEqual(candidate.compatibility_error, "model_alias_unavailable")
+
+    def test_example_and_missing_required_capabilities_fail_closed(self):
+        agents = ROOT / "agents" / "agents.toml"
+        routing = ROOT / "config" / "model-routing.toml"
+        example = (ROOT / "config" / "secrets.example.toml").read_text(encoding="utf-8")
+        for protocol in (
+            "anthropic", "openai_responses", "openai_chat_completions"
+        ):
+            self.assertIn(f'protocol = "{protocol}"', example)
+        with self.assertRaisesRegex(ConfigError, "missing or malformed"):
+            validate_config(
+                agents, routing, ROOT / "config" / "secrets.example.toml", environ={}
+            )
+
+        for capability in ("tool_calling", "structured_output"):
+            changed = self.root / f"routing-{capability}.toml"
+            changed.write_text(
+                routing.read_text(encoding="utf-8").replace(
+                    f', "{capability}"', ""
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ConfigError, "lacks required capabilities"):
+                validate_config(agents, changed, self.secrets, environ={})
+
+    def test_local_secrets_path_is_git_ignored(self):
+        ignored = subprocess.run(
+            ["git", "check-ignore", "-q", "config/secrets.local.toml"],
+            cwd=ROOT,
+            check=False,
+        )
+        self.assertEqual(ignored.returncode, 0)
 
 
 class CheckpointTest(unittest.IsolatedAsyncioTestCase):
@@ -176,7 +416,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(exit_status.exception.code, 0)
         self.assertIn("usage: patent", output.getvalue())
 
-        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test"}), contextlib.redirect_stdout(output):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(output):
             self.assertEqual(
                 cli.main(
                     [
@@ -186,6 +426,8 @@ class CliTest(unittest.TestCase):
                         str(ROOT / "agents" / "agents.toml"),
                         "--routing-config",
                         str(ROOT / "config" / "model-routing.toml"),
+                        "--secrets-file",
+                        str(write_test_secrets(Path(directory))),
                     ]
                 ),
                 0,
