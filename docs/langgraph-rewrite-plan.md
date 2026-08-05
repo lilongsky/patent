@@ -1,0 +1,220 @@
+# LangGraph 重构实施计划
+
+状态：规划基线
+
+规划日期：2026-08-05
+
+需求来源：[`langgraph-rewrite-requirements.md`](langgraph-rewrite-requirements.md)
+
+目标：在不污染原 `patent/main`、不双写旧状态的前提下，用 Python、LangGraph 和案件级 SQLite 完整替换 Claude Code 运行时。
+
+## 1. 当前起点
+
+- 当前分支：`codex/langgraph-rewrite-baseline`，基于 `main@5c0bab9`。
+- 已有：九个 Claude Code Agent 合同、专利/论文流程规则、Fetch 脚本、结果校验器、EPO/AMiner/PDF/OCR MCP 服务及其部分测试。
+- 尚无：根级 Python 包、LangGraph Runner、案件级 SQLite schema、模型路由实现、新 CLI。
+- 旧 `workflow_state.json`、selected pointer、Claude Agent 配置只作为迁移参考，不作为新系统运行时依赖。
+
+## 2. 复用与退出边界
+
+| 现有内容 | 处理方式 | 退出条件 |
+| --- | --- | --- |
+| `mcp_servers_mac/` | 原地复用；只在工具合同不满足新 Runner 时做最小修补 | 不退出 |
+| `fetch_google_patent.py`、Fetch 校验逻辑 | 提取为普通 Python 函数并保留现有测试样本 | 新 Fetch 纵向链路通过 |
+| `.claude/agents/*.md` | 迁移业务方法和输出合同到 `agents/prompts/*.md` | 对应新 Agent 验收通过 |
+| `.claude/skills/*/references/` | 作为检索轮次、barrier、恢复规则的迁移清单 | 对应新规则有代码和回归检查 |
+| `scripts/update_workflow_state.py` | 不复用；由 SQLite 事务替代 | 最终切换时删除 |
+| `scripts/validate_workflow_contract.py` | 拆出仍适用的业务校验，不保留 JSON 状态校验入口 | SQLite 验收器覆盖后删除 |
+| `scripts/report_json_to_md.py` | 不进入新链路；报告由 Report Agent 直接成文 | 最终切换时删除 |
+| `.claude/`、`CLAUDE.md` 的运行入口 | 实施期间只读保留，不双跑、不双写 | 所有最终验收门通过后删除 |
+
+## 3. 最小目标结构
+
+目录只随里程碑增加，不预建空模块：
+
+```text
+pyproject.toml
+src/patent_review/
+  cli.py
+  db.py
+  artifacts.py
+  model_client.py
+  runner.py
+  graph.py
+migrations/
+  001_core.sql
+agents/
+  agents.toml
+  prompts/
+config/
+  model-routing.toml
+tests/
+```
+
+- `db.py` 使用 `sqlite3` 和显式 SQL，不增加 ORM/repository 层。
+- `artifacts.py` 只负责受限路径、SHA-256、原子提交和登记。
+- `model_client.py` 只适配三种已确认协议，不建设通用 provider 框架。
+- `graph.py` 只保存外层技术断点；内部 Agent 图全部无 checkpoint。
+
+## 4. 实施里程碑
+
+### M0：工程壳与持久化可行性
+
+交付：
+
+- 根级 `pyproject.toml`、可安装的 `patent` CLI 和现有 `unittest` 发现入口。
+- 最小 LangGraph 图接入案件 SQLite，验证业务表与 checkpoint 表可共存。
+- TOML 配置读取、环境变量 secret 引用和启动时静态配置校验。
+
+验收门：
+
+- `patent --help` 可运行。
+- 空数据库迁移可重复执行，migration checksum 变化会拒绝启动。
+- 进程重启后可从只含技术字段的 checkpoint 恢复；checkpoint/state 中不含模型消息或用户对话正文。
+- LangSmith 在代码层强制关闭。
+
+### M1：SQLite 业务内核
+
+交付：
+
+- 首批表：`cases`、`case_aliases`、`tasks`、`attempts`、`task_selections`、`artifacts`、`model_calls`、`tool_calls`、路由快照。
+- 每案件 advisory lock、WAL/FULL/foreign keys/busy timeout 配置。
+- attempt 创建/终止、append-only selection、artifact 原子提交及同事务校验函数。
+- 已确认 canonical case 的内部建案 primitive，以及 `case status` 的非模型路径；用户侧 `case create` 到 M2 才接通编号确认流程。
+
+验收门：
+
+- alias 能稳定解析到同一 canonical case；模糊编号不能建案。
+- 同一 `(case_id, task_key)` 不能出现两个 running attempts。
+- 终态 attempt 不可修改；selection 清除和替换只追加历史。
+- 路径逃逸、文件哈希篡改、非法 selection 会使整个事务回滚。
+- SQLite、artifact 和日志中不出现 secret 值。
+
+### M2：首条真实纵向链路
+
+范围：
+
+```text
+Coordinator → Target Fetch → TaskInfo → Feature
+```
+
+交付：
+
+- 编号确认与 CN canonical case ID/alias 逻辑。
+- Target Fetch：同案复用 → Google PDF → 完整 HTML → 其他公开/官方来源 → 适用辖区 EPO → 请求 PDF。
+- 用户 PDF bootstrap、不可变原始 PDF、OCR/规范化全文及身份校验。
+- `TaskInfoSchema`、cutoff 确定性计算、claim 原文连续匹配校验。
+- Feature Agent prompt、结构化结果合同和 selection。
+- `case run`、`case resume`、`case provide-pdf` 首次可用。
+
+验收门：
+
+- 离线 fixture 能从建案跑到 selected Feature。
+- 在线来源全部失败时只请求用户 PDF，不使用同族替代、不自动重复在线 Fetch。
+- 用户 PDF attempt 不联网；同哈希文件可建立 reuse attempt且不重复 OCR。
+- 没有 selected target fulltext 或有效 `task_info.json` 时 Feature 必须 fail closed。
+- 一次受控真实 CN canary 通过后才进入 M3。
+
+### M3：单文献检索纵向链路
+
+范围：
+
+```text
+Search → Screen → Fetch → Compare
+```
+
+交付：
+
+- EPO 搜索工具接入、调用前后 `tool_calls` 记录及 24 次上限。
+- 单轮 Screen、单文献 Fetch/Compare 合同和 selected 输入 packet。
+- Search/Screen/Fetch/Compare 容量组 semaphore；取得容量后才创建 attempt。
+- 模型调用遥测、100 次紧急熔断和结构化错误分类。
+
+验收门：
+
+- 一个候选文献能从 Search 走到 selected Compare，所有引用路径和 SHA 可复核。
+- Search 合法 partial 可进入 Screen，但不得关闭 coverage barrier。
+- Fetch 无有效全文时不能启动 Compare。
+- MCP/网络错误返回 Agent；路径、哈希、SQLite、submit validator 错误直接终止 attempt。
+
+### M4：完整检索与论文分支
+
+交付：
+
+- 多轮专利检索、去重、gap source routing、coverage/round barriers。
+- Paper 与 PScreen 独立 Agent，复用 Search/Screen 容量组。
+- 论文轮数、停滞终止、人工全文 barrier 和公知常识证据分支。
+- 同轮 Fetch/Compare 流水并发及全部汇合规则。
+
+验收门：
+
+- barrier 只由已验证并 selected 的结果关闭；scheduler/Agent 完成状态不能代替业务完成。
+- 并发 10 个 Fetch 和 10 个 Compare 时仍满足同 task 单 running attempt。
+- 同一文献不会因别名、大小写或格式差异重复进入正式链路。
+- Paper MCP 不可用时按合同失败，不由 Coordinator 代做检索。
+
+### M5：Judge、Report、中断与恢复
+
+交付：
+
+- Judge 输入 packet、公知常识补强回路和结构化法律结论。
+- Report 确定性 packet、纯 Markdown 输出、不可变 `report_attempt_XXX.md` 及 selection。
+- Coordinator 自然语言 interrupt；只持久化等待类型和关联 task/doc。
+- Primary retry/fallback、route snapshot、崩溃恢复和 `runner_interrupted` 新 attempt。
+- 显式 `--capture-model-io` 脱敏本地调试模式。
+
+验收门：
+
+- 注入瞬时错误时严格执行 Primary 1 → Primary 2 → Fallback 1；配置错误直接 fallback。
+- 本地/MCP/schema/validator/业务上限错误不触发模型 fallback。
+- 强制终止 Fetch/Compare 后，旧 attempt 正确终止，新 attempt 可复用已验证 artifact，但不复制旧 tool calls。
+- Report 正文不被 Runner 改写；完成事务会复核全部依赖、barrier 和文件哈希。
+- 正式模式不保存模型正文和用户互动正文。
+
+### M6：整体验收与切换
+
+按需求基线第 19 节逐项执行：
+
+- 一个全新真实 CN 案件完整生成并选中最终报告。
+- 同案至少两种协议；三种协议分别完成真实 smoke test。
+- retry/fallback、崩溃恢复、用户 PDF、并发、复用、篡改检测、selection 回滚全部通过。
+- 用户人工审核真实 Judge 结论、证据链和最终报告。
+
+只有全部通过后：
+
+- 删除 Claude Code 入口、旧状态写入器和旧报告转换器。
+- 更新 README 为 Python/LangGraph 唯一运行方式。
+- 旧案件 importer 仍不实现，另立后续任务。
+
+## 5. 测试策略
+
+- 延续标准库 `unittest`，不引入第二套测试框架。
+- 每个不可变业务约束至少有一个能失败的回归检查；不按函数机械铺测试。
+- 默认测试使用临时案件目录、fake model 和 fake MCP，不访问真实 provider。
+- 真实联网/API 检查单独标记为 smoke/canary，不混入离线单元测试。
+- 每个里程碑同时报告：自动测试、业务 validator、真实 canary，三者不能互相替代。
+
+统一离线入口：
+
+```bash
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
+
+## 6. 第一批实现任务
+
+按以下顺序开始，前一项验收通过后再扩展：
+
+1. 建立根级 Python 包、CLI 入口和依赖锁定。
+2. 实现 migration runner 与最小案件 SQLite schema。
+3. 实现案件锁、artifact 原子提交、哈希和 selection 事务。
+4. 用 fake graph 验证 checkpoint 重启及正式模式隐私边界。
+5. 实现 TOML 路由加载和薄 `model_client.py`，先用 fake clients 验证 retry/fallback。
+6. 接入现有 Google Patents/OCR 能力，开始 M2 纵向链路。
+
+## 7. 明确暂缓
+
+- 前端、HTTP/WebSocket、远程 Agent 服务。
+- ORM、Alembic、全局数据库、UUID、repository/factory 抽象。
+- 旧案件 importer、修改后权利要求、意见答复。
+- 自研 provider 框架、LiteLLM、LangSmith tracing、自动模型上限调参。
+- 在最终验收前删除或修改旧 Claude Code 生产入口。
