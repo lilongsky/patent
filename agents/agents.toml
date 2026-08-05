@@ -1,0 +1,3 @@
+[agents.coordinator]
+route = "coordinator"
+required_capabilities = ["text", "tool_calling", "structured_output"]

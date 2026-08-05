@@ -1,0 +1,10 @@
+[models.deepseek_pro]
+provider = "deepseek"
+protocol = "openai_chat_completions"
+model = "deepseek-v4-pro"
+base_url = "https://api.deepseek.com"
+secret_env = "DEEPSEEK_API_KEY"
+capabilities = ["text", "tool_calling", "structured_output"]
+
+[routes.coordinator]
+primary = "deepseek_pro"
