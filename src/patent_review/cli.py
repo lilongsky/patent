@@ -133,7 +133,13 @@ def build_parser() -> argparse.ArgumentParser:
     for command in ("run", "resume"):
         action = case_commands.add_parser(command, help=f"{command} the case workflow")
         action.add_argument("case_id")
-        action.add_argument("--m4-1", action="store_true", help="run the fixed patent-only M4.1 slice")
+        milestone = action.add_mutually_exclusive_group()
+        milestone.add_argument(
+            "--m4-1", action="store_true", help="run the fixed patent-only M4.1 slice"
+        )
+        milestone.add_argument(
+            "--m4-2", action="store_true", help="continue rejected patent candidates in-round"
+        )
         _add_runtime_options(action)
         action.add_argument(
             "--patent-source-root", type=Path, default=Path.home() / "Desktop" / "patent"
@@ -232,6 +238,7 @@ def main(argv: list[str] | None = None) -> int:
                         ),
                         feature_agent=_fixture_feature(document),
                         m4_1=args.m4_1,
+                        m4_2=args.m4_2,
                         resume=action == ("case", "resume"),
                         execution_profile=execution_profile,
                         routes=routes,
