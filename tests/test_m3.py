@@ -41,6 +41,7 @@ from patent_review.runner import (  # noqa: E402
     _invoke_candidate_model,
     _record_model_end,
     _record_model_start,
+    _m3_prompt,
     create_case_from_identifier,
     create_langchain_m3_agent,
     run_case,
@@ -696,6 +697,14 @@ class M3Test(unittest.TestCase):
 
 
 class M32FormalTest(unittest.TestCase):
+    def test_source_contract_is_preserved_before_runner_path_overlay(self):
+        source = "read(file_path={project_path}/workspace/{publication_number}/legacy.json)"
+        prompt = _m3_prompt("screen", source)
+        self.assertIn(source, prompt)
+        self.assertGreater(prompt.rfind("M3 RUNTIME PATH CONTRACT"), prompt.index(source))
+        self.assertIn("Never prepend project_path, workspace, or case_id", prompt)
+        self.assertIn("never use absolute paths or invent legacy fixed names", prompt)
+
     def test_all_formal_agents_construct_with_langchain_tools_and_no_checkpointer(self):
         for role in ("search", "screen", "fetch", "compare"):
             self.assertTrue(callable(

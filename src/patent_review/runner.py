@@ -90,6 +90,12 @@ appended source patent contract for professional policy. The Runner owns input p
 persistence; ignore legacy Write/Bash/output mechanics. Use read_file, cover every Feature
 in packet order, and do not make a final legal judgment or close the barrier.""",
 }
+M3_RUNTIME_PATH_OVERLAY = """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
+Every read_file argument must be the exact Runner-provided path relative to the current
+case workspace. Use the supplied task_info_path, feature_path, search_path, screen_path,
+and packet input paths exactly as given. Never prepend project_path, workspace, or case_id;
+never use absolute paths or invent legacy fixed names such as feature_result.json. Use
+task_info.json only when it is the supplied task_info_path. Do not read any other path."""
 DOC_ID = re.compile(r"^[A-Z]{2}[A-Z0-9.]{3,30}$")
 TASK_INFO_PROMPT = """Create TaskInfoSchema version 1 for the selected target patent.
 Use read_file on the exact Runner-provided target_fulltext_path before answering. Do not
@@ -2777,6 +2783,16 @@ def _m3_capacities() -> dict[str, threading.BoundedSemaphore]:
     }
 
 
+def _m3_prompt(role: str, source_contract: str) -> str:
+    return (
+        M3_PROMPTS[role]
+        + "\n\nSOURCE PATENT CONTRACT:\n"
+        + source_contract
+        + "\n\n"
+        + M3_RUNTIME_PATH_OVERLAY
+    )
+
+
 def _m3_model(
     database: Path, workspace: Path, case_id: str, task_key: str, role: str,
     route: Mapping[str, object], profile: str, semaphore: threading.BoundedSemaphore,
@@ -3556,8 +3572,7 @@ def run_case(
         ):
             raise M2Error("formal M3 source contracts are not configured")
     prompts = {
-        role: M3_PROMPTS[role]
-        + ("\n\nSOURCE PATENT CONTRACT:\n" + m3_prompts[role] if m3_prompts else "")
+        role: _m3_prompt(role, m3_prompts[role]) if m3_prompts else M3_PROMPTS[role]
         for role in M3_MODELS
     }
     capacities = _m3_capacities() if m3_requested else None
