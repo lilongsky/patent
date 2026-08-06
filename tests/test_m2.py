@@ -746,6 +746,11 @@ class M2Test(unittest.TestCase):
         with self.assertRaisesRegex(M2Error, "strictly increasing"):
             validate_task_info(CASE_ID, {CASE_ID, APPLICATION_ID}, invalid, FULLTEXT)
 
+        tampered = task_info()
+        tampered["claims"][0]["text"] = "篡改后的权利要求"
+        with self.assertRaisesRegex(M2Error, "claim 1 is not a continuous match"):
+            validate_task_info(CASE_ID, {CASE_ID, APPLICATION_ID}, tampered, FULLTEXT)
+
         wrong_cutoff = task_info()
         wrong_cutoff["prior_art_cutoff_date"] = wrong_cutoff["publication_date"]
         with self.assertRaisesRegex(M2Error, "prior_art_cutoff_date"):

@@ -55,6 +55,31 @@ def _publication(value: object) -> str:
     return normalized
 
 
+def _pdf_page_publications(first_page: str) -> list[str]:
+    lines = [re.sub(r"\s+", "", line).upper() for line in first_page.splitlines()]
+    return list(dict.fromkeys(
+        value
+        for line in lines
+        for value in re.findall(r"(?<![A-Z0-9])CN\d{6,12}[A-Z]\d?(?![A-Z0-9])", line)
+        if not (len(re.match(r"CN(\d+)", value).group(1)) == 12)
+    ))
+
+
+def _strip_cn_pdf_page_footers(pages: list[str]) -> list[str]:
+    publications = _pdf_page_publications(pages[0])
+    if len(publications) != 1:
+        return pages
+    space = r"[ \t\u3000]*"
+    spaced_publication = space.join(map(re.escape, publications[0]))
+    # ponytail: CN footer formats only; extend this anchored format only for a validated new layout.
+    footer = re.compile(
+        rf"\n(?:权{space}利{space}要{space}求{space}书|说{space}明{space}书"
+        rf"(?:{space}附{space}图)?)\n\d{{1,4}}{space}/{space}\d{{1,4}}{space}页\n"
+        rf"(?P<page>\d{{1,4}}){space}\n{spaced_publication}{space}\n(?P=page){space}$"
+    )
+    return [footer.sub("", page) for page in pages]
+
+
 def _application(value: object) -> str:
     normalized = re.sub(r"\s+", "", value).upper() if isinstance(value, str) else ""
     match = re.fullmatch(r"(CN\d{12}\.\d)(?:[A-Z]\d?)?", normalized)
@@ -437,6 +462,7 @@ def _extract_pdf(payload: bytes) -> tuple[str, str]:
         raise
     except Exception:
         raise GooglePatentsError("pdf_unreadable") from None
+    first_page = pages[0]
     text = "\n\n".join(pages).strip()
     normalized = re.sub(r"\s+", "", text).lower()
     markers = (("abstract", "摘要"), ("description", "说明书"), ("claims", "权利要求"))
@@ -445,7 +471,7 @@ def _extract_pdf(payload: bytes) -> tuple[str, str]:
         not any(marker in normalized for marker in group) for group in markers
     ):
         raise GooglePatentsError("pdf_text_incomplete")
-    return text, pages[0]
+    return "\n\n".join(_strip_cn_pdf_page_footers(pages)).strip(), first_page
 
 
 def fetch_google_pdf(context: dict, *, client: httpx.Client | None = None) -> dict:
@@ -560,12 +586,7 @@ def process_local_pdf(path: Path, requested_identifier: str) -> dict:
             r"(?<![A-Z0-9])(?:CN)?\d{12}\.\d(?:[A-Z]\d?)?(?![A-Z0-9])", line
         )
     ))
-    publications = list(dict.fromkeys(
-        value
-        for line in lines
-        for value in re.findall(r"(?<![A-Z0-9])CN\d{6,12}[A-Z]\d?(?![A-Z0-9])", line)
-        if not (len(re.match(r"CN(\d+)", value).group(1)) == 12)
-    ))
+    publications = _pdf_page_publications(first_page)
     if len(applications) != 1 or len(publications) > 1:
         raise GooglePatentsError("pdf_identity_not_unique")
     publication = publications[0] if publications else None

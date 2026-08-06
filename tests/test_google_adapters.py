@@ -33,6 +33,7 @@ from patent_review.runner import (  # noqa: E402
     create_case_from_identifier,
     create_case_from_pdf,
     run_case,
+    validate_task_info,
 )
 
 
@@ -389,6 +390,54 @@ class GoogleAdaptersTest(unittest.TestCase):
         short.close()
         with self.assertRaisesRegex(GooglePatentsError, "pdf_text_incomplete"):
             process_local_pdf(short_pdf, CASE_ID)
+
+    def test_cn_pdf_page_footer_is_removed_without_weakening_claim_continuity(self):
+        claim = "6.一种跨页方法，其特征在于，包括：获取数据。"
+        split = claim.index("取")
+        footer = "\n权　利　要　求　书\n1/2 页\n2\nCN 115600578 A\n2"
+        ordinary_identifier = "正文中保留编号 CN 115600578 A，但没有分页格式。"
+        pages = [
+            (
+                "(21)申请号 202211394832.7\nCN 115600578 A\n"
+                "Abstract\nDescription\nClaims\n" + "intro " * 250
+            ),
+            f"{claim[:split]}{footer}",
+            f"{claim[split:]}\n{ordinary_identifier}",
+        ]
+        document = mock.MagicMock()
+        document.needs_pass = False
+        document.page_count = len(pages)
+        document.__enter__.return_value = document
+        document.__iter__.return_value = [
+            mock.Mock(get_text=mock.Mock(return_value=page)) for page in pages
+        ]
+        pdf = Path(self.temporary.name) / "pagination.pdf"
+        pdf.write_bytes(b"%PDF-1.4")
+        with mock.patch("fitz.open", return_value=document):
+            extracted = process_local_pdf(pdf, CASE_ID)["fulltext"]
+
+        self.assertNotIn("1/2 页\n2\nCN 115600578 A\n2", extracted)
+        self.assertIn(ordinary_identifier, extracted)
+        value = {
+            "schema_version": 1,
+            "case_id": CASE_ID,
+            "publication_number": CASE_ID,
+            "application_number": APPLICATION_ID,
+            "patent_title": "测试专利",
+            "abstract": "测试摘要",
+            "ipc_classifications": ["G06F40/20"],
+            "applicants": ["测试公司"],
+            "applicant_type": "enterprise",
+            "claims": [{"claim_number": 6, "text": claim}],
+            "priority_dates": [],
+            "filing_date": "20221108",
+            "publication_date": "20230113",
+            "prior_art_cutoff_date": "20221108",
+        }
+        self.assertEqual(
+            validate_task_info(CASE_ID, {CASE_ID, APPLICATION_ID}, value, extracted)["claims"],
+            [{"claim_number": 6, "text": claim}],
+        )
 
     def test_local_pdf_official_cn_first_page_identity_and_fails_closed(self):
         pdf = Path(self.temporary.name) / "identity.pdf"
