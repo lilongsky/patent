@@ -99,7 +99,9 @@ invent legacy fixed names. Missing paths must not be guessed, derived, or read."
 This role may call read_file only with the exact supplied search_path value. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names.
 Missing paths must not be guessed, derived, or read.""",
     "fetch": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
+The SOURCE PATENT CONTRACT and every references/ file it mentions are already embedded above for professional policy only. Do not use case read_file to reread any source-contract, Skill, or reference path; those are not case artifacts.
 This role may call read_file only with the exact supplied screen_path value. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names.
+After that, call fetch(doc_id) directly. Do not look for or read legacy/fulltext/reference files first.
 Missing paths must not be guessed, derived, or read.""",
     "compare": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
 This role may call read_file only with the exact paths listed in packet.inputs. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names. Missing paths must not be guessed, derived, or read.""",

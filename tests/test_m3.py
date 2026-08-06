@@ -714,6 +714,23 @@ class M32FormalTest(unittest.TestCase):
         self.assertIn("search_path", prompts["screen"])
         self.assertNotIn("task_info_path", prompts["screen"])
         self.assertIn("screen_path", prompts["fetch"])
+        self.assertIn(
+            "The SOURCE PATENT CONTRACT and every references/ file it mentions are already embedded above",
+            prompts["fetch"],
+        )
+        self.assertIn(
+            "Do not use case read_file to reread any source-contract, Skill, or reference path",
+            prompts["fetch"],
+        )
+        self.assertIn(
+            "read_file only with the exact supplied screen_path value",
+            prompts["fetch"],
+        )
+        self.assertIn("After that, call fetch(doc_id) directly", prompts["fetch"])
+        self.assertIn(
+            "Do not look for or read legacy/fulltext/reference files first",
+            prompts["fetch"],
+        )
         self.assertNotIn("task_info_path", prompts["fetch"])
         self.assertNotIn("feature_path", prompts["fetch"])
         self.assertNotIn("search_path", prompts["fetch"])
