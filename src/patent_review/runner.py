@@ -3423,6 +3423,19 @@ def _run_m3(
             ),
         )
         try:
+            if value == {"decision": "rejected", "doc_id": candidate["doc_id"]}:
+                _register_json(
+                    database, workspace, case_id, screen_key, attempt_id, attempt_dir,
+                    "normalization.json", "screen_normalization",
+                    {
+                        "schema_version": 1,
+                        "status": "normalized",
+                        "normalization": "rejected_candidate_doc_id_to_null",
+                        "decision": "rejected",
+                        "doc_id_matches_candidate": True,
+                    },
+                )
+                value = {"decision": "rejected", "doc_id": None}
             if not isinstance(value, dict) or set(value) != {"decision", "doc_id"} or (
                 value["decision"] not in {"selected", "rejected"}
                 or value["doc_id"] != (
@@ -3455,6 +3468,25 @@ def _run_m3(
                 "result.json", "screen_result", result,
             )
         except Exception:
+            decision = value.get("decision") if isinstance(value, dict) else None
+            _register_json(
+                database, workspace, case_id, screen_key, attempt_id, attempt_dir,
+                "validation_failure.json", "screen_validation_failure",
+                {
+                    "schema_version": 1,
+                    "status": "failed",
+                    "error_class": "screen_validation_failed",
+                    "decision": (
+                        decision
+                        if isinstance(decision, str) and decision in {"selected", "rejected"}
+                        else "invalid"
+                    ),
+                    "doc_id_matches_candidate": (
+                        isinstance(value, dict)
+                        and value.get("doc_id") == candidate["doc_id"]
+                    ),
+                },
+            )
             terminate_attempt(
                 database, case_id, screen_key, attempt_id, "failed",
                 error_class="screen_validation_failed",

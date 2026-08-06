@@ -429,6 +429,11 @@ class M3Test(unittest.TestCase):
             (self.workspace / search_selection["artifact_path"]).read_text(encoding="utf-8")
         )
         self.assertEqual(search["coverage_barrier"], "open")
+        screen_selection = current_selection(self.database, CASE_ID, "screen:round_001")
+        screen = json.loads(
+            (self.workspace / screen_selection["artifact_path"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual((screen["decision"], screen["doc_id"]), ("selected", DOC_ID))
         with contextlib.closing(sqlite3.connect(self.database)) as connection:
             calls = connection.execute(
                 """
@@ -531,7 +536,67 @@ class M3Test(unittest.TestCase):
     def test_screen_rejection_is_selected_without_starting_fetch(self):
         result = self.run_m3(m3_agents=agents(screen_decision="rejected"))
         self.assertEqual(result["status"], "screen_rejected")
-        self.assertIsNotNone(current_selection(self.database, CASE_ID, "screen:round_001"))
+        selection = current_selection(self.database, CASE_ID, "screen:round_001")
+        screen = json.loads((self.workspace / selection["artifact_path"]).read_text())
+        self.assertEqual((screen["decision"], screen["doc_id"]), ("rejected", None))
+        with contextlib.closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM attempts WHERE task_key LIKE 'fetch:%'"
+            ).fetchone()[0], 0)
+
+    def test_screen_rejected_candidate_doc_id_is_normalized_without_fetch(self):
+        fixture_agents = agents()
+
+        def screen(context):
+            context["read_file"](context["search_path"])
+            return {"decision": "rejected", "doc_id": context["candidate"]["doc_id"]}
+
+        fixture_agents["screen"] = screen
+        result = self.run_m3(m3_agents=fixture_agents)
+        self.assertEqual(result["status"], "screen_rejected")
+        selection = current_selection(self.database, CASE_ID, "screen:round_001")
+        value = json.loads((self.workspace / selection["artifact_path"]).read_text())
+        audit = json.loads((
+            self.workspace / "attempts/screen_round_001/attempt_001/normalization.json"
+        ).read_text())
+        self.assertEqual((value["decision"], value["doc_id"]), ("rejected", None))
+        self.assertEqual(audit, {
+            "schema_version": 1,
+            "status": "normalized",
+            "normalization": "rejected_candidate_doc_id_to_null",
+            "decision": "rejected",
+            "doc_id_matches_candidate": True,
+        })
+        with contextlib.closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM attempts WHERE task_key LIKE 'fetch:%'"
+            ).fetchone()[0], 0)
+
+    def test_screen_other_doc_ids_fail_closed_with_redacted_failure(self):
+        wrong_doc_id = "US20220000001A1"
+        for decision in ("selected", "rejected"):
+            with self.subTest(decision=decision):
+                fixture_agents = agents()
+
+                def screen(context, decision=decision):
+                    context["read_file"](context["search_path"])
+                    return {"decision": decision, "doc_id": wrong_doc_id}
+
+                fixture_agents["screen"] = screen
+                with self.assertRaisesRegex(M2Error, "Screen Agent result is invalid"):
+                    self.run_m3(m3_agents=fixture_agents)
+                attempt = "attempt_001" if decision == "selected" else "attempt_002"
+                failure = json.loads((
+                    self.workspace / f"attempts/screen_round_001/{attempt}/validation_failure.json"
+                ).read_text())
+                self.assertEqual(failure, {
+                    "schema_version": 1,
+                    "status": "failed",
+                    "error_class": "screen_validation_failed",
+                    "decision": decision,
+                    "doc_id_matches_candidate": False,
+                })
+                self.assertIsNone(current_selection(self.database, CASE_ID, "screen:round_001"))
         with contextlib.closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute(
                 "SELECT count(*) FROM attempts WHERE task_key LIKE 'fetch:%'"

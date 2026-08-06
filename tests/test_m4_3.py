@@ -406,6 +406,66 @@ class M43Test(unittest.TestCase):
                 ("screen:round_001",),
             ).fetchall(), [("failed",), ("completed",)])
 
+    def test_invalid_screen_doc_id_keeps_barrier_open_and_resumes_only_screen(self):
+        doc_id, wrong_doc_id = "US20220000001A1", "US20220000002A1"
+        fixture_agents = agents(lambda _doc_id: "selected")
+
+        def invalid_screen(context):
+            context["read_file"](context["search_path"])
+            return {"decision": "selected", "doc_id": wrong_doc_id}
+
+        fixture_agents["screen"] = invalid_screen
+        initial = self.run_m4_3(
+            m3_agents=fixture_agents,
+            epo_search=lambda _request: {
+                "status": "success", "results": [candidate(doc_id)], "total_results": 1,
+            },
+            compare_fetch_source=lambda _context: self.fail("Fetch started before valid Screen"),
+        )
+        self.assertEqual(
+            (initial["status"], initial["next_state"], initial["candidate_status"]),
+            ("m4_3_round_barrier_open", "screen_candidate", "screening"),
+        )
+        failure = json.loads((
+            self.workspace / "attempts/screen_round_001/attempt_001/validation_failure.json"
+        ).read_text())
+        self.assertEqual(failure, {
+            "schema_version": 1,
+            "status": "failed",
+            "error_class": "screen_validation_failed",
+            "decision": "selected",
+            "doc_id_matches_candidate": False,
+        })
+        self.assertIsNone(current_selection(self.database, CASE_ID, "screen:round_001"))
+        barrier = current_selection(self.database, CASE_ID, "barrier:patent-coverage:m4-3")
+        barrier_value = json.loads((self.workspace / barrier["artifact_path"]).read_text())
+        self.assertEqual(
+            (barrier_value["status"], barrier_value["next_state"],
+             barrier_value["selected_compare_evidence"]),
+            ("open", "screen_candidate", []),
+        )
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM attempts WHERE task_key LIKE 'fetch:%'"
+            ).fetchone()[0], 0)
+
+        observed = []
+        resumed = self.run_m4_3(
+            m3_agents=agents(lambda _doc_id: "selected", observed=observed),
+            epo_search=lambda _request: self.fail("Search was repeated"),
+            compare_fetch_source=lambda context: fetch_success(context["doc_id"]),
+            resume=True,
+        )
+        self.assertEqual(
+            (resumed["status"], observed),
+            ("m4_3_coverage_closed", [(1, doc_id)]),
+        )
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT status FROM attempts WHERE task_key = ? ORDER BY attempt_id",
+                ("screen:round_001",),
+            ).fetchall(), [("failed",), ("completed",)])
+
     def test_completed_but_unselected_fetch_or_compare_does_not_merge(self):
         first_doc, second_doc = "US20220000001A1", "US20220000002A1"
         receipt = [candidate(first_doc), candidate(second_doc)]
