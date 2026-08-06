@@ -29,7 +29,7 @@ from patent_review.runner import M2Error, create_case_from_identifier, run_case 
 
 
 CASE_ID = "CN115600578A"
-APPLICATION_ID = "CN202211360506.7"
+APPLICATION_ID = "CN202211394832.7"
 PAGE_URL = f"https://patents.google.com/patent/{CASE_ID}/en"
 PDF_URL = f"https://patentimages.storage.googleapis.com/a/b/{CASE_ID}.pdf"
 FORMAL_ROUTES = {

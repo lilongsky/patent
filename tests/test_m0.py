@@ -221,11 +221,11 @@ class ConfigTest(unittest.TestCase):
         workspace = self.root / "workspace"
         create_case_from_identifier(
             workspace,
-            "CN202211360506.7",
+            "CN202211394832.7",
             {"google_patents": lambda _identifier: {
                 "status": "confirmed",
                 "publication_number": "CN115600578A",
-                "application_number": "CN202211360506.7",
+                "application_number": "CN202211394832.7",
                 "evidence_ref": "https://patents.google.com/patent/CN115600578A/en",
             }},
             execution_profile="formal",

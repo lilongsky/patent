@@ -177,7 +177,7 @@ cases.phase  = 沿用旧项目的流程概览
 
 - 首版仅允许 CN 顶层案件。
 - 接受 CN 公开号＋实际文献种类码，例如 `CN115600578A`。
-- 接受 CN 申请号＋校验位，例如 `CN202211360506.7`。
+- 接受 CN 申请号＋校验位，例如 `CN202211394832.7`。
 - 对比文献可以来自任意司法辖区。
 
 ### 7.2 Canonical case ID
@@ -241,7 +241,7 @@ Google Patents
   "schema_version": 1,
   "case_id": "CN115600578A",
   "publication_number": "CN115600578A",
-  "application_number": "CN202211360506.7",
+  "application_number": "CN202211394832.7",
   "patent_title": "...",
   "abstract": "...",
   "ipc_classifications": ["G06F..."],

@@ -36,7 +36,7 @@ from patent_review.runner import (  # noqa: E402
 
 
 CASE_ID = "CN115600578A"
-APPLICATION_ID = "CN202211360506.7"
+APPLICATION_ID = "CN202211394832.7"
 CLAIM_ONE = "1. 一种对象处理方法，包括：获取对象数据。"
 CLAIM_TWO = "2. 根据权利要求1所述的方法，还包括：输出处理结果。"
 FULLTEXT = f"""# 测试专利

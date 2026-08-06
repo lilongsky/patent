@@ -41,7 +41,7 @@ from patent_review.db import (  # noqa: E402
 
 class M1TestCase(unittest.TestCase):
     case_id = "CN115600578A"
-    application_id = "CN202211360506.7"
+    application_id = "CN202211394832.7"
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
