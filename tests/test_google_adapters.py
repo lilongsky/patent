@@ -28,7 +28,12 @@ from patent_review.google_patents import (  # noqa: E402
     process_local_pdf,
     resolve_google_identity,
 )
-from patent_review.runner import M2Error, create_case_from_identifier, run_case  # noqa: E402
+from patent_review.runner import (  # noqa: E402
+    M2Error,
+    create_case_from_identifier,
+    create_case_from_pdf,
+    run_case,
+)
 
 
 CASE_ID = "CN115600578A"
@@ -384,6 +389,49 @@ class GoogleAdaptersTest(unittest.TestCase):
         short.close()
         with self.assertRaisesRegex(GooglePatentsError, "pdf_text_incomplete"):
             process_local_pdf(short_pdf, CASE_ID)
+
+    def test_local_pdf_official_cn_first_page_identity_and_fails_closed(self):
+        pdf = Path(self.temporary.name) / "identity.pdf"
+        pdf.write_bytes(b"%PDF-1.4")
+        official_first_page = (
+            "(21)申请号 202211394832.7\n"
+            "CN 115600578 A\n"
+            "2023.01.13\n"
+        )
+        extracted_text = f"{official_first_page}complete extracted text"
+        with mock.patch(
+            "patent_review.google_patents._extract_pdf",
+            return_value=(extracted_text, official_first_page),
+        ) as extract:
+            result = process_local_pdf(pdf, CASE_ID)
+            self.assertEqual(result["publication_number"], CASE_ID)
+            self.assertEqual(result["application_number"], APPLICATION_ID)
+            self.assertIn(APPLICATION_ID[2:], result["extracted_text"])
+            self.assertNotIn(APPLICATION_ID, result["extracted_text"])
+            bootstrap = create_case_from_pdf(
+                self.workspace_root,
+                CASE_ID,
+                pdf,
+                lambda path: process_local_pdf(path, CASE_ID),
+                execution_profile="formal",
+                routes=FORMAL_ROUTES,
+            )
+            self.assertEqual(bootstrap["case_id"], CASE_ID)
+            self.assertEqual(bootstrap["target_fetch_status"], "target_fetch_selected")
+
+            duplicate_first_page = official_first_page.replace(
+                "2023.01.13\n", "CN 115600579 A\n2023.01.13\n"
+            )
+            extract.return_value = (
+                f"{duplicate_first_page}complete extracted text",
+                duplicate_first_page,
+            )
+            with self.assertRaisesRegex(GooglePatentsError, "pdf_identity_not_unique"):
+                process_local_pdf(pdf, CASE_ID)
+
+            extract.return_value = (extracted_text, official_first_page)
+            with self.assertRaisesRegex(GooglePatentsError, "pdf_identity_mismatch"):
+                process_local_pdf(pdf, "CN115600579A")
 
 
 if __name__ == "__main__":

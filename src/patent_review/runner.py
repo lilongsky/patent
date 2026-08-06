@@ -415,7 +415,23 @@ def _identity_from_evidence(
         ):
             raise M2Error("formal PDF processing requires a non-fixture method")
         normalized = _normalized_text(extracted_text).upper()
-        if any(_normalized_text(identifier).upper() not in normalized for identifier in identifiers):
+        bare_applications = (
+            {
+                f"CN{value}"
+                for line in extracted_text.splitlines()
+                for value in re.findall(
+                    r"(?<![A-Z0-9])(\d{12}\.\d)(?:[A-Z]\d?)?(?![A-Z0-9])",
+                    _normalized_text(line).upper(),
+                )
+            }
+            if method == "pymupdf_text"
+            else set()
+        )
+        if any(
+            _normalized_text(identifier).upper() not in normalized
+            and identifier not in bare_applications
+            for identifier in identifiers
+        ):
             raise M2Error("PDF text does not contain every confirmed exact identifier")
     return publication or application, tuple(dict.fromkeys(identifiers))
 

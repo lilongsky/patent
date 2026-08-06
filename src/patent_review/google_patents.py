@@ -552,14 +552,18 @@ def process_local_pdf(path: Path, requested_identifier: str) -> dict:
     if not payload.startswith(b"%PDF-"):
         raise GooglePatentsError("invalid_pdf_magic")
     extracted, first_page = _extract_pdf(payload)
-    compact = re.sub(r"\s+", "", first_page).upper()
+    lines = [re.sub(r"\s+", "", line).upper() for line in first_page.splitlines()]
     applications = list(dict.fromkeys(
-        _application(value)
-        for value in re.findall(r"CN\d{12}\.\d(?:[A-Z]\d?)?", compact)
+        _application(value if value.startswith("CN") else f"CN{value}")
+        for line in lines
+        for value in re.findall(
+            r"(?<![A-Z0-9])(?:CN)?\d{12}\.\d(?:[A-Z]\d?)?(?![A-Z0-9])", line
+        )
     ))
     publications = list(dict.fromkeys(
         value
-        for value in re.findall(r"CN\d{6,12}[A-Z]\d?", compact)
+        for line in lines
+        for value in re.findall(r"(?<![A-Z0-9])CN\d{6,12}[A-Z]\d?(?![A-Z0-9])", line)
         if not (len(re.match(r"CN(\d+)", value).group(1)) == 12)
     ))
     if len(applications) != 1 or len(publications) > 1:
