@@ -22,6 +22,7 @@ HEADERS = {
     "User-Agent": "patent-review/0.1 (+https://patents.google.com)",
 }
 SECTIONS = {"abstract", "description", "claims"}
+COMPARISON_PUBLICATION = re.compile(r"^[A-Z]{2}[A-Z0-9.]{3,30}$")
 BLOCK_TAGS = {
     "br", "div", "figcaption", "h1", "h2", "h3", "h4", "h5", "h6",
     "heading", "li", "p", "table", "td", "th", "tr",
@@ -60,6 +61,20 @@ def _application(value: object) -> str:
     if match is None or not APPLICATION_NUMBER.fullmatch(match.group(1)):
         raise GooglePatentsError("invalid_application_number")
     return match.group(1)
+
+
+def _comparison_publication(value: object) -> str:
+    normalized = re.sub(r"\s+", "", value).upper() if isinstance(value, str) else ""
+    if not COMPARISON_PUBLICATION.fullmatch(normalized):
+        raise GooglePatentsError("invalid_comparison_publication")
+    return normalized
+
+
+def _comparison_application(value: object) -> str:
+    normalized = re.sub(r"\s+", "", value).upper() if isinstance(value, str) else ""
+    if not normalized or not re.fullmatch(r"[A-Z0-9./,-]{3,40}", normalized):
+        raise GooglePatentsError("invalid_comparison_application")
+    return normalized
 
 
 def _validate_url(url: object, hosts: set[str], *, query: bool = False) -> str:
@@ -226,12 +241,24 @@ class PatentHTMLParser(HTMLParser):
             self.sections[self.active_section].append(data)
 
 
-def parse_patent_html(html_text: str) -> dict:
+def parse_patent_html(
+    html_text: str,
+    *,
+    publication_parser=_publication,
+    application_parser=_application,
+    require_application: bool = True,
+) -> dict:
     parser = PatentHTMLParser()
     parser.feed(html_text)
     parser.close()
-    publication = _publication(next(iter(parser.fields["publicationNumber"]), None))
-    application = _application(next(iter(parser.fields["applicationNumber"]), None))
+    publication = publication_parser(next(iter(parser.fields["publicationNumber"]), None))
+    application_value = next(iter(parser.fields["applicationNumber"]), None)
+    if application_value is None:
+        if require_application:
+            raise GooglePatentsError("invalid_application_number")
+        application = None
+    else:
+        application = application_parser(application_value)
     return {
         "title": _clean(next(iter(parser.fields["title"]), publication)),
         "publication_number": publication,
@@ -263,6 +290,31 @@ def _page(publication: str, client: httpx.Client | None = None) -> tuple[dict, s
         raise GooglePatentsError("publication_identity_mismatch")
     expected_path = f"/patent/{publication}/en"
     if urlsplit(source_url).path != expected_path:
+        raise GooglePatentsError("patent_evidence_url_mismatch")
+    return parsed, source_url
+
+
+def _comparison_page(publication: str, client: httpx.Client | None = None) -> tuple[dict, str]:
+    publication = _comparison_publication(publication)
+    payload, source_url = _read(
+        f"https://{GOOGLE_HOST}/patent/{publication}/en",
+        hosts={GOOGLE_HOST},
+        content_types={"text/html", "application/xhtml+xml"},
+        limit=MAX_HTML_BYTES,
+        client=client,
+    )
+    try:
+        parsed = parse_patent_html(
+            payload.decode("utf-8"),
+            publication_parser=_comparison_publication,
+            application_parser=_comparison_application,
+            require_application=False,
+        )
+    except (UnicodeDecodeError, GooglePatentsError):
+        raise GooglePatentsError("invalid_patent_html") from None
+    if parsed["publication_number"] != publication:
+        raise GooglePatentsError("publication_identity_mismatch")
+    if urlsplit(source_url).path != f"/patent/{publication}/en":
         raise GooglePatentsError("patent_evidence_url_mismatch")
     return parsed, source_url
 
@@ -427,6 +479,72 @@ def fetch_google_pdf(context: dict, *, client: httpx.Client | None = None) -> di
         return {"status": "failed", "error": str(error)}
 
 
+def fetch_google_compare_html(doc_id: str, *, client: httpx.Client | None = None) -> dict:
+    try:
+        publication = _comparison_publication(doc_id)
+        page, evidence_ref = _comparison_page(publication, client)
+        if not all(page["sections"].values()):
+            raise GooglePatentsError("html_sections_incomplete")
+        sections = page["sections"]
+        fulltext = (
+            _metadata(page)
+            + f"\n## Abstract\n\n{sections['abstract']}\n\n"
+            + f"## Description\n\n{sections['description']}\n\n"
+            + f"## Claims\n\n{sections['claims']}\n"
+        )
+        return {
+            "status": "success",
+            "doc_id": publication,
+            "publication_number": publication,
+            "application_number": page["application_number"],
+            "source_format": "html",
+            "complete": True,
+            "sections": sections,
+            "raw_fulltext": fulltext,
+            "fulltext": fulltext,
+            "evidence_ref": evidence_ref,
+        }
+    except GooglePatentsError as error:
+        return {"status": "failed", "error": str(error)}
+
+
+def fetch_google_compare_pdf(doc_id: str, *, client: httpx.Client | None = None) -> dict:
+    try:
+        publication = _comparison_publication(doc_id)
+        page, _ = _comparison_page(publication, client)
+        pdf_url = _validate_url(
+            page.get("pdf_url") or f"https://{GOOGLE_HOST}/patent/{publication}/pdf",
+            PDF_HOSTS,
+        )
+        payload, evidence_ref = _read(
+            pdf_url,
+            hosts=PDF_HOSTS,
+            content_types={"application/pdf"},
+            limit=MAX_PDF_BYTES,
+            client=client,
+        )
+        if not payload.startswith(b"%PDF-"):
+            raise GooglePatentsError("invalid_pdf_magic")
+        extracted, _ = _extract_pdf(payload)
+        if publication not in re.sub(r"\s+", "", extracted).upper():
+            raise GooglePatentsError("pdf_identity_mismatch")
+        fulltext = _metadata(page) + f"\n## Extracted PDF text\n\n{extracted}\n"
+        return {
+            "status": "success",
+            "doc_id": publication,
+            "publication_number": publication,
+            "application_number": page["application_number"],
+            "source_format": "pdf",
+            "complete": True,
+            "extracted_text": extracted,
+            "raw_fulltext": extracted,
+            "fulltext": fulltext,
+            "evidence_ref": evidence_ref,
+        }
+    except GooglePatentsError as error:
+        return {"status": "failed", "error": str(error)}
+
+
 def process_local_pdf(path: Path, requested_identifier: str) -> dict:
     if path.stat().st_size > MAX_PDF_BYTES:
         raise GooglePatentsError("pdf_too_large")
@@ -482,4 +600,18 @@ def formal_fetch_sources(client: httpx.Client | None = None) -> dict:
         "google_patents_html": lambda context: fetch_google_html(context, client=client),
         "public_official_pdf": _unavailable,
         "epo_fulltext": _unavailable,
+    }
+
+
+def formal_compare_fetch_sources(client: httpx.Client | None = None) -> dict:
+    return {
+        "google_patents_pdf": lambda context: fetch_google_compare_pdf(
+            context.get("doc_id") if isinstance(context, dict) else None,
+            client=client,
+        ),
+        "google_patents_html": lambda context: fetch_google_compare_html(
+            context.get("doc_id") if isinstance(context, dict) else None,
+            client=client,
+        ),
+        "public_official_pdf": _unavailable,
     }

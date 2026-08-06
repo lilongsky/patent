@@ -8,6 +8,7 @@ from .config import ConfigError, load_runtime_config, validate_config
 from .db import BusinessRuleError, case_status
 from .epo_mcp import EpoMcpClient, load_patent_source
 from .google_patents import (
+    formal_compare_fetch_sources,
     formal_fetch_sources,
     formal_identity_sources,
     process_local_pdf,
@@ -205,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
                 execution_profile, routes, runtime_candidates = _runtime(args)
                 task_value = document.get("task_info")
                 epo = None
+                compare_sources = None
                 try:
                     if execution_profile == "formal" and (
                         runtime_candidates is not None
@@ -214,6 +216,8 @@ def main(argv: list[str] | None = None) -> int:
                         source = load_patent_source(args.patent_source_root)
                         epo = EpoMcpClient(source)
                         epo.validate()
+                        compare_sources = formal_compare_fetch_sources()
+                        compare_sources["epo_fulltext"] = epo.fetch
                     result = run_case(
                         args.workspace_root,
                         args.case_id,
@@ -238,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
                                 if epo is None
                                 else {
                                     "epo_search": epo.search,
-                                    "compare_fetch_source": epo.fetch,
+                                    "compare_fetch_source": compare_sources,
                                     "m3_prompts": source.prompts,
                                 }
                             )

@@ -51,6 +51,7 @@ from patent_review.runner import (  # noqa: E402
 CASE_ID = "CN115600578A"
 APPLICATION_ID = "CN202211394832.7"
 DOC_ID = "EP3416029A1"
+COMPARE_DOC_ID = "US20220342884A1"
 CLAIM = "1. 一种对象处理方法，包括：获取对象数据。"
 TARGET_TEXT = f"""# 测试专利
 
@@ -569,6 +570,129 @@ class M3Test(unittest.TestCase):
         persisted = b"".join(path.read_bytes() for path in self.workspace.rglob("*") if path.is_file())
         self.assertNotIn(secret.encode(), persisted)
 
+    def test_compare_fetch_falls_back_with_independent_receipts_and_reuses_selection(self):
+        calls = []
+        doc_id = COMPARE_DOC_ID
+        sections = {
+            "abstract": "Abstract evidence.",
+            "description": "Description evidence.",
+            "claims": "Claims evidence.",
+        }
+        fulltext = (
+            f"# {doc_id}\n\n"
+            + "\n\n".join(f"{name.title()}\n\n{value}" for name, value in sections.items())
+        )
+
+        def unavailable(_context):
+            calls.append("pdf")
+            return {"status": "failed", "error": "network_timeout"}
+
+        def html(_context):
+            calls.append("html")
+            return {
+                "status": "success", "doc_id": doc_id, "source_format": "html",
+                "complete": True, "sections": sections, "raw_fulltext": fulltext,
+                "fulltext": fulltext, "evidence_ref": "fixture://compare-html",
+            }
+
+        sources = {
+            "google_patents_pdf": unavailable,
+            "google_patents_html": html,
+            "public_official_pdf": lambda _context: {"status": "failed"},
+            "epo_fulltext": lambda _context: {"status": "failed"},
+        }
+        search = lambda _query: {
+            "status": "success", "results": [{**CANDIDATE, "doc_id": doc_id}], "total_results": 1,
+        }
+        result = self.run_m3(
+            m3_agents=agents(selected_doc=doc_id), epo_search=search,
+            compare_fetch_source=sources,
+        )
+        self.assertEqual(result["status"], "compare_selected")
+        self.assertEqual(calls, ["pdf", "html"])
+
+        selection = current_selection(self.database, CASE_ID, f"fetch:{doc_id}")
+        fetch_result = json.loads((self.workspace / selection["artifact_path"]).read_text())
+        receipt = json.loads((self.workspace / fetch_result["receipt_path"]).read_text())
+        self.assertEqual(receipt["source"], "google_patents_html")
+        for path_key, sha_key in (
+            ("receipt_path", "receipt_sha256"),
+            ("source_path", "source_sha256"),
+            ("fulltext_path", "fulltext_sha256"),
+        ):
+            self.assertEqual(sha256_file(self.workspace / fetch_result[path_key])[0], fetch_result[sha_key])
+        with contextlib.closing(sqlite3.connect(self.database)) as connection:
+            rows = connection.execute(
+                """SELECT tool_name, status, result_summary_json FROM tool_calls
+                   WHERE task_key = ? AND tool_name IN
+                   ('google_patents_pdf', 'google_patents_html') ORDER BY call_seq""",
+                (f"fetch:{doc_id}",),
+            ).fetchall()
+        self.assertEqual([row[:2] for row in rows], [
+            ("google_patents_pdf", "failed"), ("google_patents_html", "completed"),
+        ])
+        for _name, _status, summary_json in rows:
+            summary = json.loads(summary_json)
+            self.assertEqual(
+                sha256_file(self.workspace / summary["receipt_path"])[0],
+                summary["receipt_sha256"],
+            )
+
+        resumed = run_case(
+            self.workspace_root, CASE_ID, fetch_sources={}, resume=True,
+            m3_agents=agents(selected_doc=doc_id), epo_search=search,
+            compare_fetch_source={name: lambda _context: self.fail("source was repeated") for name in sources},
+        )
+        self.assertEqual(resumed["status"], "compare_selected")
+        self.assertEqual(calls, ["pdf", "html"])
+
+    def test_compare_fetch_completeness_failure_is_fail_closed(self):
+        calls = []
+        doc_id = COMPARE_DOC_ID
+        bad = {
+            "status": "success", "doc_id": doc_id, "source_format": "pdf", "complete": True,
+            "sections": {"abstract": "A", "description": "", "claims": "C"},
+            "extracted_text": f"{doc_id}\nAbstract A\nClaims C",
+            "raw_fulltext": f"{doc_id}\nAbstract A\nClaims C",
+            "fulltext": f"{doc_id}\nAbstract A\nClaims C",
+            "evidence_ref": "fixture://compare-bad",
+        }
+
+        def first(_context):
+            calls.append("bad")
+            return bad
+
+        def later(_context):
+            calls.append("later")
+            return bad
+
+        with self.assertRaisesRegex(M2Error, "compare_fetch_incomplete"):
+            self.run_m3(
+                m3_agents=agents(selected_doc=doc_id),
+                epo_search=lambda _query: {
+                    "status": "success", "results": [{**CANDIDATE, "doc_id": doc_id}],
+                    "total_results": 1,
+                },
+                compare_fetch_source={
+                    "google_patents_pdf": first,
+                    "google_patents_html": later,
+                },
+            )
+        self.assertEqual(calls, ["bad"])
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"fetch:{doc_id}"))
+        with contextlib.closing(sqlite3.connect(self.database)) as connection:
+            tool_name, status, summary_json = connection.execute(
+                """SELECT tool_name, status, result_summary_json FROM tool_calls
+                   WHERE task_key = ? AND tool_name = 'google_patents_pdf' ORDER BY call_seq""",
+                (f"fetch:{doc_id}",),
+            ).fetchone()
+        summary = json.loads(summary_json)
+        self.assertEqual((tool_name, status, summary["error_class"]), (
+            "google_patents_pdf", "failed", "compare_fetch_incomplete",
+        ))
+        receipt = json.loads((self.workspace / summary["receipt_path"]).read_text())
+        self.assertEqual(receipt["error_class"], "compare_fetch_incomplete")
+
     def test_resume_skips_calls_and_tampered_fulltext_fails_closed(self):
         counts = {"search": 0, "fetch": 0}
 
@@ -1032,7 +1156,11 @@ class M32FormalTest(unittest.TestCase):
         ) as run, contextlib.redirect_stdout(output):
             self.assertEqual(cli.main(["case", "run", CASE_ID]), 0)
         self.assertIs(run.call_args.kwargs["epo_search"], fake_epo.search)
-        self.assertIs(run.call_args.kwargs["compare_fetch_source"], fake_epo.fetch)
+        compare_source = run.call_args.kwargs["compare_fetch_source"]
+        self.assertIs(compare_source["epo_fulltext"], fake_epo.fetch)
+        self.assertEqual(set(compare_source), {
+            "google_patents_pdf", "google_patents_html", "public_official_pdf", "epo_fulltext",
+        })
         self.assertIs(run.call_args.kwargs["m3_prompts"], source.prompts)
         fake_epo.validate.assert_called_once_with()
         fake_epo.close.assert_called_once_with()

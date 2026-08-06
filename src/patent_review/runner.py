@@ -83,8 +83,9 @@ Write/Bash/output mechanics. Use read_file, return selected with the exact candi
 or rejected with null, and do not fetch, compare, or enter later rounds.""",
     "fetch": """This is the formal M3.2 single-document Fetch slice. Follow the appended
 source patent contract for professional policy. The Runner owns immutable persistence and
-the 8-call limit; ignore legacy Write/Bash/output mechanics. Use read_file and map
-mcp__epo__get_patent_fulltext to fetch. Never substitute another publication.""",
+the 8-call limit; ignore legacy Write/Bash/output mechanics. Use read_file and call
+fetch(doc_id). The Runner applies the exact configured source order; never substitute
+another publication.""",
     "compare": """This is the formal M3.2 single-document Compare slice. Follow the
 appended source patent contract for professional policy. The Runner owns input packets and
 persistence; ignore legacy Write/Bash/output mechanics. Use read_file, cover every Feature
@@ -2551,7 +2552,7 @@ def create_langchain_m3_agent(
             return active_context["epo_search"](query)
 
     def fetch(doc_id: str) -> dict:
-        """Fetch exact EPO fulltext for one screened patent publication."""
+        """Fetch exact fulltext for one screened patent publication."""
         with tool_lock:
             return active_context["fetch"](doc_id)
 
@@ -2743,6 +2744,55 @@ def _run_feature(
 
 def _safe_error(value: object, default: str = "source_failed") -> str:
     return value if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,127}", value) else default
+
+
+def _compare_fetch_validation(
+    doc_id: str,
+    source: str,
+    response: object,
+    execution_profile: str,
+) -> dict:
+    if not isinstance(response, dict) or response.get("status") != "success":
+        raise M2Error("compare_fetch_schema_invalid")
+    if response.get("doc_id") != doc_id:
+        raise M2Error("compare_fetch_identity_mismatch")
+    if response.get("complete") is not True:
+        raise M2Error("compare_fetch_incomplete")
+    raw_fulltext = response.get("raw_fulltext")
+    fulltext = response.get("fulltext")
+    if (
+        not isinstance(raw_fulltext, str) or not raw_fulltext.strip()
+        or not isinstance(fulltext, str) or not fulltext.strip()
+    ):
+        raise M2Error("compare_fetch_fulltext_missing")
+    if _normalized_text(doc_id).upper() not in _normalized_text(fulltext).upper():
+        raise M2Error("compare_fetch_identity_mismatch")
+    evidence_ref = response.get("evidence_ref")
+    if not isinstance(evidence_ref, str) or not evidence_ref.strip():
+        raise M2Error("compare_fetch_evidence_missing")
+    _validate_evidence_profile(evidence_ref, execution_profile)
+
+    sections = response.get("sections")
+    if source in {"google_patents_html", "epo_fulltext"}:
+        expected_format = "html" if source == "google_patents_html" else "epo"
+        if response.get("source_format") != expected_format or not isinstance(sections, dict):
+            raise M2Error("compare_fetch_schema_invalid")
+        for name in ("abstract", "description", "claims"):
+            section = sections.get(name)
+            if not isinstance(section, str) or not section.strip():
+                raise M2Error("compare_fetch_incomplete")
+            if _normalized_text(section) not in _normalized_text(fulltext):
+                raise M2Error("compare_fetch_incomplete")
+    elif response.get("source_format") != "pdf":
+        raise M2Error("compare_fetch_schema_invalid")
+    elif not isinstance(response.get("extracted_text"), str) or not response["extracted_text"].strip():
+        raise M2Error("compare_fetch_incomplete")
+
+    normalized = _normalized_text(fulltext).casefold()
+    marker_groups = (("abstract", "摘要"), ("description", "说明书"), ("claims", "权利要求"))
+    if any(not any(marker in normalized for marker in group) for group in marker_groups):
+        raise M2Error("compare_fetch_incomplete")
+    return response
 
 
 def _m3_inputs(database: Path, workspace: Path, case_id: str) -> dict:
@@ -2992,7 +3042,8 @@ def _run_m3(
     database: Path, workspace: Path, case_id: str, profile: str,
     routes: Mapping[str, dict], capacities: Mapping[str, threading.BoundedSemaphore],
     agents: Mapping[str, Callable[[dict], object]],
-    epo_search: Callable[[dict], object], fetch_source: Callable[[dict], object],
+    epo_search: Callable[[dict], object],
+    fetch_source: Callable[[dict], object] | Mapping[str, Callable[[dict], object]],
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
     prompts: Mapping[str, str],
 ) -> dict:
@@ -3192,7 +3243,14 @@ def _run_m3(
     doc_id = state["screen"][1]["doc_id"]
     fetch_key = f"fetch:{doc_id}"
     if state["fetch"] is None:
-        calls = {"tool_seq": 0, "fetch": 0, "successes": []}
+        source_map = fetch_source if isinstance(fetch_source, Mapping) else None
+        calls = {
+            "tool_seq": 0,
+            "source_calls": 0,
+            "called_sources": set(),
+            "successes": [],
+            "fatal_error": None,
+        }
 
         def invoke(context, agent):
             def next_seq():
@@ -3202,21 +3260,60 @@ def _run_m3(
             def read_file(path):
                 return _read_agent_file(workspace, context, fetch_key, next_seq(), path)
 
-            def fetch(requested):
-                if requested != doc_id:
-                    return {"status": "failed", "error_class": "doc_id_mismatch"}
-                if calls["fetch"] >= 8:
-                    return {"status": "failed", "error_class": "fetch_limit_reached"}
-                calls["fetch"] += 1
+            def source_call(source_name, callback, strict):
+                calls["source_calls"] += 1
+                call_number = calls["source_calls"]
+                calls["called_sources"].add(source_name)
                 seq = next_seq()
                 _record_tool_start(
-                    database, case_id, fetch_key, context["_attempt_id"], seq, "fetch",
+                    database, case_id, fetch_key, context["_attempt_id"], seq,
+                    source_name if strict else "fetch",
                     execution_profile=profile, args={"doc_id": doc_id},
                 )
                 try:
-                    raw = fetch_source({"doc_id": doc_id})
+                    raw = callback({"doc_id": doc_id})
+                except M2Error as error:
+                    raw = {
+                        "status": "invalid",
+                        "error_class": _safe_error(str(error), "source_validation_failed"),
+                    }
                 except Exception:
                     raw = {"status": "failed", "error_class": "source_exception"}
+                if strict:
+                    try:
+                        if not isinstance(raw, dict) or raw.get("status") not in {"success", "failed"}:
+                            raise M2Error("compare_fetch_schema_invalid")
+                        if raw.get("status") == "success":
+                            raw = _compare_fetch_validation(doc_id, source_name, raw, profile)
+                    except M2Error as error:
+                        error_class = _safe_error(str(error), "compare_fetch_validation_failed")
+                        calls["fatal_error"] = error_class
+                        receipt = {
+                            "schema_version": 1, "source": source_name, "status": "failed",
+                            "doc_id": doc_id, "error_class": error_class,
+                        }
+                        receipt_artifact = _register_json(
+                            database, workspace, case_id, fetch_key, context["_attempt_id"],
+                            context["_attempt_dir"], f"receipt_{call_number:03d}.json",
+                            "fetch_receipt", receipt,
+                        )
+                        summary = {
+                            "status": "failed", "doc_id": doc_id,
+                            "receipt_path": receipt_artifact["relative_path"],
+                            "receipt_sha256": receipt_artifact["sha256"],
+                            "error_class": error_class,
+                        }
+                        _record_tool_end(
+                            database, case_id, fetch_key, context["_attempt_id"], seq,
+                            receipt, validation_error=error_class,
+                            error_class=error_class, result_summary=summary,
+                        )
+                        return {
+                            "status": "failed",
+                            "receipt_path": receipt_artifact["relative_path"],
+                            "receipt_sha256": receipt_artifact["sha256"],
+                            "error_class": error_class,
+                        }
                 valid = isinstance(raw, dict) and raw.get("status") == "success" and (
                     raw.get("doc_id") == doc_id
                     and isinstance(raw.get("raw_fulltext"), str) and raw["raw_fulltext"].strip()
@@ -3229,7 +3326,9 @@ def _run_m3(
                         valid = False
                 if not valid:
                     receipt = {
-                        "schema_version": 1, "source": "epo", "status": "failed", "doc_id": doc_id,
+                        "schema_version": 1,
+                        "source": source_name if strict else "epo",
+                        "status": "failed", "doc_id": doc_id,
                         "error_class": _safe_error(
                             raw.get("error_class") or raw.get("error") if isinstance(raw, dict) else None
                         ),
@@ -3237,23 +3336,25 @@ def _run_m3(
                 else:
                     source = _register_bytes(
                         database, workspace, case_id, fetch_key, context["_attempt_id"],
-                        context["_attempt_dir"], f"source_{calls['fetch']:03d}.txt",
+                        context["_attempt_dir"], f"source_{call_number:03d}.txt",
                         "source_fulltext", raw["raw_fulltext"].encode(),
                     )
                     fulltext = _register_bytes(
                         database, workspace, case_id, fetch_key, context["_attempt_id"],
-                        context["_attempt_dir"], f"fulltext_{calls['fetch']:03d}.md",
+                        context["_attempt_dir"], f"fulltext_{call_number:03d}.md",
                         "compare_fulltext", raw["fulltext"].encode(),
                     )
                     receipt = {
-                        "schema_version": 1, "source": "epo", "status": "success",
+                        "schema_version": 1,
+                        "source": source_name if strict else "epo",
+                        "status": "success",
                         "doc_id": doc_id, "evidence_ref": raw["evidence_ref"],
                         "source_path": source["relative_path"], "source_sha256": source["sha256"],
                         "fulltext_path": fulltext["relative_path"], "fulltext_sha256": fulltext["sha256"],
                     }
                 receipt_artifact = _register_json(
                     database, workspace, case_id, fetch_key, context["_attempt_id"],
-                    context["_attempt_dir"], f"receipt_{calls['fetch']:03d}.json",
+                    context["_attempt_dir"], f"receipt_{call_number:03d}.json",
                     "fetch_receipt", receipt,
                 )
                 summary = {
@@ -3282,6 +3383,28 @@ def _run_m3(
                     calls["successes"].append(result)
                 return result
 
+            def fetch(requested):
+                if requested != doc_id:
+                    return {"status": "failed", "error_class": "doc_id_mismatch"}
+                if calls["fatal_error"]:
+                    return {"status": "failed", "error_class": calls["fatal_error"]}
+                if source_map is None:
+                    if calls["source_calls"] >= 8:
+                        return {"status": "failed", "error_class": "fetch_limit_reached"}
+                    return source_call("epo", fetch_source, False)
+                for source_name in TARGET_FETCH_SOURCES:
+                    if source_name in calls["called_sources"]:
+                        continue
+                    callback = source_map.get(source_name)
+                    if not callable(callback):
+                        continue
+                    result = source_call(source_name, callback, True)
+                    if result["status"] == "success" or calls["fatal_error"]:
+                        return result
+                    if calls["source_calls"] >= 8:
+                        return {"status": "failed", "error_class": "fetch_limit_reached"}
+                return {"status": "failed", "error_class": "sources_exhausted"}
+
             return agent({
                 **context, "doc_id": doc_id, "fetch": fetch, "read_file": read_file,
                 "screen_path": state["screen"][0]["artifact_path"],
@@ -3296,6 +3419,8 @@ def _run_m3(
             prompts["fetch"],
         )
         try:
+            if calls["fatal_error"]:
+                raise M2Error(calls["fatal_error"])
             if value != {"doc_id": doc_id} or not calls["successes"]:
                 raise M2Error("Compare Fetch produced no valid exact-match fulltext")
             selected = calls["successes"][0]
@@ -3316,7 +3441,10 @@ def _run_m3(
         except Exception:
             terminate_attempt(
                 database, case_id, fetch_key, attempt_id, "failed",
-                error_class="fulltext_unavailable",
+                error_class=(
+                    "compare_fetch_validation_failed"
+                    if calls["fatal_error"] else "fulltext_unavailable"
+                ),
             )
             raise
         terminate_attempt(database, case_id, fetch_key, attempt_id, "completed")
@@ -3542,7 +3670,8 @@ def run_case(
     feature_agent: Callable[[dict], object] | None = None,
     m3_agents: Mapping[str, Callable[[dict], object]] | None = None,
     epo_search: Callable[[dict], object] | None = None,
-    compare_fetch_source: Callable[[dict], object] | None = None,
+    compare_fetch_source: Callable[[dict], object]
+    | Mapping[str, Callable[[dict], object]] | None = None,
     m3_prompts: Mapping[str, str] | None = None,
     resume: bool = False,
     feature_only: bool = False,

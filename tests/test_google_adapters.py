@@ -19,8 +19,11 @@ from patent_review.db import current_selection  # noqa: E402
 from patent_review.google_patents import (  # noqa: E402
     MAX_PDF_BYTES,
     GooglePatentsError,
+    fetch_google_compare_html,
+    fetch_google_compare_pdf,
     fetch_google_html,
     fetch_google_pdf,
+    formal_compare_fetch_sources,
     formal_fetch_sources,
     process_local_pdf,
     resolve_google_identity,
@@ -30,6 +33,7 @@ from patent_review.runner import M2Error, create_case_from_identifier, run_case 
 
 CASE_ID = "CN115600578A"
 APPLICATION_ID = "CN202211394832.7"
+COMPARE_DOC_ID = "US20220342884A1"
 PAGE_URL = f"https://patents.google.com/patent/{CASE_ID}/en"
 PDF_URL = f"https://patentimages.storage.googleapis.com/a/b/{CASE_ID}.pdf"
 FORMAL_ROUTES = {
@@ -57,6 +61,17 @@ def patent_html(*, application=APPLICATION_ID, claims="1. A complete claim."):
     <section itemprop="abstract"><div>A complete abstract.</div></section>
     <section itemprop="description"><p>A complete description.</p></section>
     <section itemprop="claims"><div>{claims}</div></section>
+    """.encode()
+
+
+def comparison_html():
+    return f"""
+    <meta name="DC.title" content="Comparison patent">
+    <dd itemprop="publicationNumber">{COMPARE_DOC_ID}</dd>
+    <dd itemprop="applicationNumber">US17123456</dd>
+    <section itemprop="abstract"><div>A comparison abstract.</div></section>
+    <section itemprop="description"><p>A comparison description.</p></section>
+    <section itemprop="claims"><div>1. A comparison claim.</div></section>
     """.encode()
 
 
@@ -161,6 +176,32 @@ class GoogleAdaptersTest(unittest.TestCase):
                 client=active,
             )
         self.assertEqual(result, {"status": "failed", "error": "html_sections_incomplete"})
+
+    def test_compare_html_reuses_google_parser_for_exact_non_cn_doc_id(self):
+        with client(lambda request: response(request, body=comparison_html())) as active:
+            result = fetch_google_compare_html(COMPARE_DOC_ID, client=active)
+            mapped = formal_compare_fetch_sources(active)["google_patents_html"](
+                {"doc_id": COMPARE_DOC_ID}
+            )
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["doc_id"], COMPARE_DOC_ID)
+        self.assertEqual(result["sections"], mapped["sections"])
+        self.assertIn(COMPARE_DOC_ID, result["fulltext"])
+
+    def test_compare_pdf_requires_doc_id_in_extracted_text(self):
+        def handler(request):
+            if request.url.path.endswith("/pdf"):
+                return response(
+                    request, body=b"%PDF-1.4\n%%EOF", content_type="application/pdf"
+                )
+            return response(request, body=comparison_html())
+
+        with client(handler) as active, mock.patch(
+            "patent_review.google_patents._extract_pdf",
+            return_value=("Abstract Description Claims for another document.", "first"),
+        ):
+            result = fetch_google_compare_pdf(COMPARE_DOC_ID, client=active)
+        self.assertEqual(result, {"status": "failed", "error": "pdf_identity_mismatch"})
 
     def test_pdf_rejects_magic_size_and_incomplete_extraction(self):
         cases = (
