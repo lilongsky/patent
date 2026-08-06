@@ -1,0 +1,341 @@
+import hashlib
+import json
+import os
+import queue
+import stat
+import subprocess
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+from .config import ConfigError
+
+
+CONTRACT_PATHS = (
+    ".claude/skills/patent-workflow/SKILL.md",
+    ".claude/skills/patent-workflow/references/attempt-recovery.md",
+    ".claude/skills/patent-workflow/references/patent-rounds.md",
+    ".claude/skills/fetch-document/SKILL.md",
+    ".claude/skills/fetch-document/references/patent-fulltext.md",
+    ".claude/skills/fetch-document/references/result-contract.json",
+    ".claude/agents/search.md",
+    ".claude/agents/screen.md",
+    ".claude/agents/fetch.md",
+    ".claude/agents/compare.md",
+)
+PATENT_CONTRACT_SHA256 = "201db562c4e5ef7ba0e992b50fbc9bd9e1767d051ed3fa1d6df5efdde843d85f"
+EPO_TOOL_SCHEMA_SHA256 = "396385fec681d78f84f6d7742f4a8826cd67e48b002506604704f98b3eaaba8e"
+EPO_TOOLS = {"search_patents", "get_patent_fulltext"}
+EPO_ENV_KEYS = {"EPO_CLIENT_KEY", "EPO_CLIENT_SECRET", "PATENT_WORKSPACE_ROOT"}
+ROLE_CONTRACTS = {
+    "search": (CONTRACT_PATHS[6], CONTRACT_PATHS[2]),
+    "screen": (CONTRACT_PATHS[7], CONTRACT_PATHS[2]),
+    "fetch": (CONTRACT_PATHS[3], CONTRACT_PATHS[4], CONTRACT_PATHS[5], CONTRACT_PATHS[8]),
+    "compare": (CONTRACT_PATHS[1], CONTRACT_PATHS[9]),
+}
+
+
+class PatentSourceError(ConfigError):
+    pass
+
+
+class EpoMcpError(PatentSourceError):
+    def __init__(self, error_class: str):
+        self.error_class = error_class
+        super().__init__(error_class)
+
+
+@dataclass(frozen=True, repr=False)
+class PatentSource:
+    command: tuple[str, ...]
+    environment: dict[str, str]
+    prompts: dict[str, str]
+    contract_sha256: str
+
+    def __repr__(self) -> str:
+        return "PatentSource(command=<source-managed>, environment=<redacted>)"
+
+
+def _source_file(root: Path, relative: str) -> Path:
+    path = root / relative
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        raise PatentSourceError("patent_source_unavailable") from None
+    if path.is_symlink() or not resolved.is_file() or not resolved.is_relative_to(root):
+        raise PatentSourceError("patent_source_unavailable")
+    return resolved
+
+
+def contract_sha256(root: Path) -> str:
+    try:
+        root = root.resolve(strict=True)
+    except OSError:
+        raise PatentSourceError("patent_source_unavailable") from None
+    digest = hashlib.sha256()
+    try:
+        for relative in CONTRACT_PATHS:
+            digest.update(relative.encode())
+            digest.update(b"\0")
+            digest.update(_source_file(root, relative).read_bytes())
+            digest.update(b"\0")
+    except OSError:
+        raise PatentSourceError("patent_source_unavailable") from None
+    return digest.hexdigest()
+
+
+def load_patent_source(
+    root: Path,
+    *,
+    claude_config: Path | None = None,
+    expected_contract_sha256: str = PATENT_CONTRACT_SHA256,
+) -> PatentSource:
+    try:
+        root = root.resolve(strict=True)
+    except OSError:
+        raise PatentSourceError("patent_source_unavailable") from None
+    if not root.is_dir():
+        raise PatentSourceError("patent_source_unavailable")
+    actual = contract_sha256(root)
+    if actual != expected_contract_sha256:
+        raise PatentSourceError("patent_source_contract_mismatch")
+    epo_configs = []
+    configs = [claude_config] if claude_config else [
+        root / ".claude/settings.local.json",
+        root / ".claude/settings.json",
+        Path.home() / ".claude.json",
+    ]
+    for config in configs:
+        try:
+            settings = json.loads(config.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            raise PatentSourceError("patent_source_mcp_unavailable") from None
+        servers = settings.get("mcpServers") if isinstance(settings, dict) else None
+        if isinstance(servers, dict) and isinstance(servers.get("epo"), dict):
+            epo_configs.append(servers["epo"])
+    binary = _source_file(root, "mcp_servers_mac/epo-ops-mcp/epo-ops-mcp")
+    epo = None
+    for candidate in epo_configs:
+        command, arguments, environment = (
+            candidate.get("command"), candidate.get("args", []), candidate.get("env")
+        )
+        if (
+            candidate.get("type") not in {None, "stdio"}
+            or not isinstance(command, str)
+            or not isinstance(arguments, list)
+            or any(not isinstance(value, str) for value in arguments)
+            or not isinstance(environment, dict)
+            or not EPO_ENV_KEYS <= set(environment)
+            or any(
+                not isinstance(environment[key], str) or not environment[key]
+                for key in EPO_ENV_KEYS
+            )
+        ):
+            continue
+        try:
+            if Path(command).resolve(strict=True) == binary:
+                epo = (arguments, environment)
+                break
+        except OSError:
+            continue
+    if epo is None or not stat.S_ISREG(binary.stat().st_mode) or not os.access(binary, os.X_OK):
+        raise PatentSourceError("patent_source_mcp_unavailable")
+    arguments, environment = epo
+    try:
+        texts = {
+            relative: _source_file(root, relative).read_text(encoding="utf-8")
+            for relative in CONTRACT_PATHS
+        }
+    except (OSError, UnicodeError):
+        raise PatentSourceError("patent_source_unavailable") from None
+    prompts = {
+        role: "\n\n".join(texts[relative] for relative in paths)
+        for role, paths in ROLE_CONTRACTS.items()
+    }
+    return PatentSource(
+        (str(binary), *arguments),
+        {key: environment[key] for key in EPO_ENV_KEYS},
+        prompts,
+        actual,
+    )
+
+
+class EpoMcpClient:
+    def __init__(self, source: PatentSource, timeout_seconds: int = 90):
+        self.source = source
+        self.timeout_seconds = timeout_seconds
+        self.process: subprocess.Popen | None = None
+        self.request_id = 0
+
+    def close(self) -> None:
+        process, self.process = self.process, None
+        if process is None:
+            return
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                stream.close()
+
+    def _line(self) -> str:
+        if self.process is None or self.process.stdout is None:
+            raise EpoMcpError("epo_process_failed")
+        stdout = self.process.stdout
+        output: queue.Queue[str] = queue.Queue(maxsize=1)
+        threading.Thread(target=lambda: output.put(stdout.readline()), daemon=True).start()
+        try:
+            line = output.get(timeout=self.timeout_seconds)
+        except queue.Empty:
+            self.close()
+            raise EpoMcpError("mcp_timeout") from None
+        if not line:
+            self.close()
+            raise EpoMcpError("epo_process_failed")
+        return line
+
+    def _exchange(self, method: str, params: dict) -> object:
+        if self.process is None or self.process.stdin is None:
+            raise EpoMcpError("epo_process_failed")
+        self.request_id += 1
+        request_id = self.request_id
+        try:
+            self.process.stdin.write(json.dumps({
+                "jsonrpc": "2.0", "id": request_id, "method": method, "params": params,
+            }) + "\n")
+            self.process.stdin.flush()
+            response = json.loads(self._line())
+        except EpoMcpError:
+            raise
+        except (BrokenPipeError, OSError):
+            self.close()
+            raise EpoMcpError("epo_process_failed") from None
+        except (UnicodeError, json.JSONDecodeError):
+            self.close()
+            raise EpoMcpError("mcp_protocol_error") from None
+        if (
+            not isinstance(response, dict)
+            or response.get("jsonrpc") != "2.0"
+            or response.get("id") != request_id
+        ):
+            self.close()
+            raise EpoMcpError("mcp_protocol_error")
+        if response.get("error") is not None:
+            raise EpoMcpError("mcp_rpc_error")
+        if "result" not in response:
+            raise EpoMcpError("mcp_protocol_error")
+        return response["result"]
+
+    def validate(self) -> None:
+        self._start()
+
+    def _start(self) -> None:
+        if self.process is not None:
+            return
+        environment = os.environ.copy()
+        environment.update(self.source.environment)
+        try:
+            self.process = subprocess.Popen(
+                self.source.command,
+                env=environment,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+            )
+        except (FileNotFoundError, OSError):
+            raise EpoMcpError("patent_source_mcp_unavailable") from None
+        try:
+            self._exchange("initialize", {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "patent-review", "version": "0.1.0"},
+            })
+            result = self._exchange("tools/list", {})
+            tools = {
+                tool.get("name"): tool.get("inputSchema")
+                for tool in result.get("tools", [])
+                if isinstance(tool, dict) and tool.get("name") in EPO_TOOLS
+            } if isinstance(result, dict) else {}
+            schema = hashlib.sha256(
+                json.dumps(tools, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            if set(tools) != EPO_TOOLS or schema != EPO_TOOL_SCHEMA_SHA256:
+                raise EpoMcpError("mcp_tool_contract_mismatch")
+        except Exception:
+            self.close()
+            raise
+
+    def _call(self, name: str, arguments: dict) -> dict:
+        self._start()
+        result = self._exchange("tools/call", {"name": name, "arguments": arguments})
+        if not isinstance(result, dict):
+            raise EpoMcpError("mcp_protocol_error")
+        if result.get("isError") is True:
+            raise EpoMcpError("epo_tool_failed")
+        content = result.get("content")
+        if (
+            not isinstance(content, list)
+            or len(content) != 1
+            or not isinstance(content[0], dict)
+            or content[0].get("type") != "text"
+            or not isinstance(content[0].get("text"), str)
+        ):
+            raise EpoMcpError("mcp_protocol_error")
+        try:
+            value = json.loads(content[0]["text"])
+        except json.JSONDecodeError:
+            raise EpoMcpError("mcp_protocol_error") from None
+        if not isinstance(value, dict):
+            raise EpoMcpError("mcp_protocol_error")
+        return value
+
+    def search(self, request: dict) -> dict:
+        try:
+            if set(request) != {"keywords", "max_results", "pub_date_before"}:
+                raise EpoMcpError("invalid_tool_args")
+            value = self._call("search_patents", request)
+            results = value.get("results")
+            if not isinstance(results, list) or not isinstance(value.get("total_results"), int):
+                raise EpoMcpError("mcp_protocol_error")
+            return {
+                "status": "success",
+                "total_results": value["total_results"],
+                "results": [
+                    {
+                        "doc_id": item.get("id"),
+                        "title": item.get("title"),
+                        "abstract": item.get("abstract"),
+                        "publication_date": item.get("publication_date"),
+                    }
+                    for item in results if isinstance(item, dict)
+                ],
+            }
+        except EpoMcpError as error:
+            return {"status": "failed", "error_class": error.error_class}
+
+    def fetch(self, request: dict) -> dict:
+        try:
+            if set(request) != {"doc_id"} or not isinstance(request["doc_id"], str):
+                raise EpoMcpError("invalid_tool_args")
+            value = self._call("get_patent_fulltext", request)
+            fulltext = value.get("fulltext")
+            if value.get("doc_id") != request["doc_id"] or not isinstance(fulltext, str):
+                raise EpoMcpError("mcp_protocol_error")
+            return {
+                "status": "success",
+                "doc_id": request["doc_id"],
+                "evidence_ref": "https://ops.epo.org/3.2/rest-services/published-data",
+                "raw_fulltext": fulltext,
+                "fulltext": f"# {request['doc_id']}\n\n{fulltext}",
+            }
+        except EpoMcpError as error:
+            return {"status": "failed", "error_class": error.error_class}

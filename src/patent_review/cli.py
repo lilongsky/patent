@@ -6,6 +6,7 @@ import langsmith as ls
 
 from .config import ConfigError, load_runtime_config, validate_config
 from .db import BusinessRuleError, case_status
+from .epo_mcp import EpoMcpClient, load_patent_source
 from .google_patents import (
     formal_fetch_sources,
     formal_identity_sources,
@@ -132,6 +133,9 @@ def build_parser() -> argparse.ArgumentParser:
         action = case_commands.add_parser(command, help=f"{command} the M2 case workflow")
         action.add_argument("case_id")
         _add_runtime_options(action)
+        action.add_argument(
+            "--patent-source-root", type=Path, default=Path.home() / "Desktop" / "patent"
+        )
         action.add_argument("--workspace-root", type=Path, default=Path("workspace"))
     provide = case_commands.add_parser("provide-pdf", help="submit one local target PDF")
     provide.add_argument("case_id")
@@ -200,24 +204,49 @@ def main(argv: list[str] | None = None) -> int:
                 document = _fixture(args.fixture)
                 execution_profile, routes, runtime_candidates = _runtime(args)
                 task_value = document.get("task_info")
-                result = run_case(
-                    args.workspace_root,
-                    args.case_id,
-                    fetch_sources=(
-                        _constant_calls(document.get("fetch"))
-                        if execution_profile == "fixture"
-                        else formal_fetch_sources()
-                    ),
-                    task_info_builder=(
-                        None if not isinstance(task_value, dict) else lambda _context: task_value
-                    ),
-                    feature_agent=_fixture_feature(document),
-                    resume=action == ("case", "resume"),
-                    execution_profile=execution_profile,
-                    routes=routes,
-                    runtime_candidates=runtime_candidates,
-                    **(_fixture_m3(document) if execution_profile == "fixture" else {}),
-                )
+                epo = None
+                try:
+                    if execution_profile == "formal" and (
+                        runtime_candidates is not None
+                        and {"search", "screen", "fetch", "compare"}
+                        <= set(runtime_candidates)
+                    ):
+                        source = load_patent_source(args.patent_source_root)
+                        epo = EpoMcpClient(source)
+                        epo.validate()
+                    result = run_case(
+                        args.workspace_root,
+                        args.case_id,
+                        fetch_sources=(
+                            _constant_calls(document.get("fetch"))
+                            if execution_profile == "fixture"
+                            else formal_fetch_sources()
+                        ),
+                        task_info_builder=(
+                            None if not isinstance(task_value, dict) else lambda _context: task_value
+                        ),
+                        feature_agent=_fixture_feature(document),
+                        resume=action == ("case", "resume"),
+                        execution_profile=execution_profile,
+                        routes=routes,
+                        runtime_candidates=runtime_candidates,
+                        **(
+                            _fixture_m3(document)
+                            if execution_profile == "fixture"
+                            else (
+                                {}
+                                if epo is None
+                                else {
+                                    "epo_search": epo.search,
+                                    "compare_fetch_source": epo.fetch,
+                                    "m3_prompts": source.prompts,
+                                }
+                            )
+                        ),
+                    )
+                finally:
+                    if epo is not None:
+                        epo.close()
                 print(json.dumps(result, ensure_ascii=False))
             elif action == ("case", "provide-pdf"):
                 document = _fixture(args.fixture)

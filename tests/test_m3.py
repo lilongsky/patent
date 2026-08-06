@@ -12,13 +12,28 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from pydantic import PrivateAttr
+
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from patent_review import cli  # noqa: E402
 from patent_review.artifacts import sha256_file  # noqa: E402
+from patent_review.config import RuntimeCandidate  # noqa: E402
 from patent_review.db import current_selection  # noqa: E402
+from patent_review.epo_mcp import (  # noqa: E402
+    CONTRACT_PATHS,
+    EpoMcpClient,
+    EpoMcpError,
+    PatentSourceError,
+    contract_sha256,
+    load_patent_source,
+)
+from patent_review.model_client import ModelTechnicalError  # noqa: E402
 from patent_review.runner import (  # noqa: E402
     M2Error,
     SafetyCircuitBreaker,
@@ -27,6 +42,7 @@ from patent_review.runner import (  # noqa: E402
     _record_model_end,
     _record_model_start,
     create_case_from_identifier,
+    create_langchain_m3_agent,
     run_case,
 )
 
@@ -58,6 +74,180 @@ CANDIDATE = {
     "abstract": "Obtaining and processing object data.",
     "publication_date": "20200102",
 }
+
+
+class NoopChatModel(BaseChatModel):
+    @property
+    def _llm_type(self):
+        return "noop"
+
+    def bind_tools(self, _tools, **_kwargs):
+        return self
+
+    def _generate(self, _messages, stop=None, run_manager=None, **_kwargs):
+        raise AssertionError("construction test must not call the model")
+
+
+class ParallelToolsChatModel(BaseChatModel):
+    _calls: int = PrivateAttr(default=0)
+    _tool_results: list[str] = PrivateAttr(default_factory=list)
+
+    @property
+    def _llm_type(self):
+        return "parallel-tools"
+
+    def bind_tools(self, _tools, **_kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **_kwargs):
+        self._calls += 1
+        if self._calls == 1:
+            message = AIMessage(content="", tool_calls=[
+                {"name": "read_file", "args": {"relative_path": "one"}, "id": "one"},
+                {"name": "epo_search", "args": {"query": "two"}, "id": "two"},
+            ])
+        else:
+            self._tool_results = [
+                item.content for item in messages if isinstance(item, ToolMessage)
+            ]
+            message = AIMessage(content="", tool_calls=[{
+                "name": "SearchAgentResultSchema",
+                "args": {"selected_doc_id": DOC_ID},
+                "id": "result",
+            }])
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+
+FAKE_EPO_SCHEMAS = {
+    "search_patents": {
+        "type": "object",
+        "required": ["keywords"],
+        "properties": {"keywords": {"type": "string"}},
+    },
+    "get_patent_fulltext": {
+        "type": "object",
+        "required": ["doc_id"],
+        "properties": {"doc_id": {"type": "string"}},
+    },
+}
+
+
+def fake_patent_source(parent: Path, private: str = "private-client-secret"):
+    root = parent / "source-patent"
+    for index, relative in enumerate(CONTRACT_PATHS):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"contract-{index} {root}\n", encoding="utf-8")
+    binary = root / "mcp_servers_mac/epo-ops-mcp/epo-ops-mcp"
+    binary.parent.mkdir(parents=True)
+    schemas = json.dumps(FAKE_EPO_SCHEMAS, ensure_ascii=False)
+    binary.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"schemas = json.loads({json.dumps(schemas)})\n"
+        "for line in sys.stdin:\n"
+        " request = json.loads(line)\n"
+        " method = request['method']\n"
+        " if method == 'initialize': result = {'protocolVersion': '2024-11-05'}\n"
+        " elif method == 'tools/list': result = {'tools': ["
+        "{'name': name, 'inputSchema': schema} for name, schema in schemas.items()]}\n"
+        " elif request['params']['name'] == 'search_patents': value = {"
+        "'total_results': 1, 'results': [{'id': 'EP3416029A1', "
+        "'title': 'Prior object processing', 'abstract': 'Object data.', "
+        "'publication_date': '20200102'}]}\n"
+        " else: value = {'doc_id': request['params']['arguments']['doc_id'], "
+        "'fulltext': 'Claims and description.'}\n"
+        " if method == 'tools/call': result = {'content': [{"
+        "'type': 'text', 'text': json.dumps(value)}]}\n"
+        " print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o700)
+    settings = root / ".claude/settings.json"
+    settings.write_text(json.dumps({"mcpServers": {"epo": {
+        "type": "stdio",
+        "command": str(binary),
+        "env": {
+            "EPO_CLIENT_KEY": "test-client-key",
+            "EPO_CLIENT_SECRET": private,
+            "PATENT_WORKSPACE_ROOT": str(root),
+        },
+    }}}), encoding="utf-8")
+    return root, settings
+
+
+def formal_routes():
+    providers = (
+        ("primary", "openai_chat_completions"),
+        ("fallback", "openai_responses"),
+    )
+    contracts = {
+        "coordinator": ("deepseek_pro", "high"),
+        "feature": ("deepseek_pro", "max"),
+        "search": ("deepseek_pro", "high"),
+        "screen": ("deepseek_pro", "max"),
+        "fetch": ("deepseek_flash", "high"),
+        "compare": ("deepseek_pro", "max"),
+    }
+    routes, runtime = {}, {}
+    for role, (alias, effort) in contracts.items():
+        config_sha256 = hashlib.sha256(f"formal-{role}".encode()).hexdigest()
+        private = [
+            RuntimeCandidate(
+                provider=provider,
+                protocol=protocol,
+                model_alias=alias,
+                model=f"{provider}-{alias}",
+                kind="chat",
+                tier="reasoning" if alias == "deepseek_pro" else "fast",
+                reasoning_effort_requested=effort,
+                reasoning_effort_applied=None,
+                effort_mode="model_tier_only",
+                capabilities=("text", "tool_calling", "structured_output"),
+                transport=(
+                    "langchain_openai_responses"
+                    if protocol == "openai_responses"
+                    else "langchain_openai_chat_completions"
+                ),
+                base_url="https://private.invalid/v1",
+                api_key="test-private-key",
+                store=False if protocol == "openai_responses" else None,
+                supports_reasoning_effort=False,
+                compatibility_error=None,
+                config_sha256=config_sha256,
+            )
+            for provider, protocol in providers
+        ]
+        candidates = [{
+            "provider": value.provider,
+            "protocol": value.protocol,
+            "model_alias": value.model_alias,
+            "model": value.model,
+            "kind": value.kind,
+            "tier": value.tier,
+            "reasoning_effort_requested": value.reasoning_effort_requested,
+            "reasoning_effort_applied": value.reasoning_effort_applied,
+            "effort_mode": value.effort_mode,
+            "capabilities": list(value.capabilities),
+            "transport": value.transport,
+            "compatibility_error": value.compatibility_error,
+        } for value in private]
+        routes[role] = {
+            "agent": role,
+            "model_alias": alias,
+            "reasoning_effort_requested": effort,
+            "configured_provider_priority": [item[0] for item in providers],
+            "candidates": candidates,
+            "primary_provider": candidates[0]["provider"],
+            "primary_protocol": candidates[0]["protocol"],
+            "primary_model": candidates[0]["model"],
+            "fallback_provider": candidates[1]["provider"],
+            "fallback_protocol": candidates[1]["protocol"],
+            "fallback_model": candidates[1]["model"],
+            "config_sha256": config_sha256,
+        }
+        runtime[role] = private
+    return routes, runtime
 
 
 def identity():
@@ -503,6 +693,310 @@ class M3Test(unittest.TestCase):
             [json.loads(line)["status"] for line in output.getvalue().splitlines()],
             ["compare_selected", "compare_selected"],
         )
+
+
+class M32FormalTest(unittest.TestCase):
+    def test_all_formal_agents_construct_with_langchain_tools_and_no_checkpointer(self):
+        for role in ("search", "screen", "fetch", "compare"):
+            self.assertTrue(callable(
+                create_langchain_m3_agent(role, NoopChatModel(), ROOT, "source contract")
+            ))
+
+    def test_formal_agent_serializes_parallel_tool_calls(self):
+        model = ParallelToolsChatModel()
+        agent = create_langchain_m3_agent("search", model, ROOT, "source contract")
+        state_lock = threading.Lock()
+        entered = threading.Event()
+        release = threading.Event()
+        active = maximum = calls = 0
+
+        def read_file(path):
+            nonlocal active, maximum, calls
+            with state_lock:
+                active += 1
+                calls += 1
+                maximum = max(maximum, active)
+                first = calls == 1
+            if first:
+                entered.set()
+                self.assertTrue(release.wait(2))
+            with state_lock:
+                active -= 1
+            return f"value:{path}"
+
+        releaser = threading.Thread(
+            target=lambda: (entered.wait(2), time.sleep(0.1), release.set()), daemon=True
+        )
+        releaser.start()
+        result = agent({
+            "case_id": CASE_ID,
+            "task_key": "search:round_001",
+            "task_info_path": "task_info.json",
+            "task_info_sha256": "a" * 64,
+            "feature_path": "feature.json",
+            "feature_sha256": "b" * 64,
+            "prior_art_cutoff_date": "20220102",
+            "read_file": read_file,
+            "epo_search": read_file,
+        })
+        releaser.join(2)
+        self.assertEqual(result, {"selected_doc_id": DOC_ID})
+        self.assertEqual((calls, maximum), (2, 1))
+        self.assertEqual(set(model._tool_results), {"value:one", "value:two"})
+
+    def test_formal_chain_falls_back_provider_without_changing_alias_or_effort(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace_root = Path(directory) / "workspace"
+            routes, runtime = formal_routes()
+            formal_identity = {
+                **identity(),
+                "evidence_ref": f"https://patents.google.com/patent/{CASE_ID}/en",
+            }
+            create_case_from_identifier(
+                workspace_root,
+                APPLICATION_ID,
+                {"google_patents": lambda _value: formal_identity},
+                execution_profile="formal",
+                routes=routes,
+            )
+            target = {
+                "status": "success",
+                "publication_number": CASE_ID,
+                "application_number": APPLICATION_ID,
+                "source_format": "html",
+                "complete": True,
+                "sections": {
+                    "abstract": "用于测试的摘要。",
+                    "description": "这里是完整说明书。",
+                    "claims": CLAIM,
+                },
+                "fulltext": TARGET_TEXT,
+                "evidence_ref": f"https://patents.google.com/patent/{CASE_ID}/en",
+            }
+            result = run_case(
+                workspace_root,
+                CASE_ID,
+                fetch_sources={
+                    "google_patents_pdf": lambda _context: {
+                        "status": "failed", "error": "fixture_pdf_unavailable"
+                    },
+                    "google_patents_html": lambda _context: target,
+                },
+                task_info_builder=lambda _context: task_info(),
+                feature_agent=feature,
+                execution_profile="formal",
+                routes=routes,
+                runtime_candidates=runtime,
+            )
+            self.assertEqual(result["status"], "feature_selected")
+            fixture_agents = agents()
+
+            def make_agent(role, candidate, _workspace, _prompt):
+                if role == "search" and candidate.provider == "primary":
+                    def fail(_context):
+                        raise ModelTechnicalError("model_timeout")
+
+                    return fail
+                return fixture_agents[role]
+
+            requests = []
+
+            def search(request):
+                requests.append(request)
+                return M3Test.search_success(request)
+
+            with mock.patch("patent_review.runner.build_model", side_effect=lambda value: value), mock.patch(
+                "patent_review.runner.create_langchain_m3_agent", side_effect=make_agent
+            ):
+                result = run_case(
+                    workspace_root,
+                    CASE_ID,
+                    fetch_sources={},
+                    execution_profile="formal",
+                    routes=routes,
+                    runtime_candidates=runtime,
+                    epo_search=search,
+                    compare_fetch_source=lambda _context: {
+                        **M3Test.fetch_success(_context),
+                        "evidence_ref": "https://ops.epo.org/3.2/rest-services/published-data",
+                    },
+                    m3_prompts={role: f"source contract {role}" for role in fixture_agents},
+                )
+            self.assertEqual(result["status"], "compare_selected")
+            self.assertEqual(requests[0]["pub_date_before"], "20220102")
+            database = workspace_root / CASE_ID / "workflow.sqlite"
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                attempts = connection.execute(
+                    """SELECT candidate_position, status, error_class FROM attempts
+                       WHERE task_key = 'search:round_001' ORDER BY attempt_id"""
+                ).fetchall()
+                candidates = connection.execute(
+                    """SELECT provider, model_alias, reasoning_effort_requested
+                       FROM route_candidates WHERE task_key = 'search:round_001'
+                       ORDER BY position"""
+                ).fetchall()
+            self.assertEqual(attempts, [
+                (1, "failed", "model_timeout"),
+                (2, "completed", None),
+            ])
+            self.assertEqual(candidates, [
+                ("primary", "deepseek_pro", "high"),
+                ("fallback", "deepseek_pro", "high"),
+            ])
+
+    def test_fake_source_loads_contracts_and_calls_existing_epo_mcp(self):
+        private = "private-client-secret"
+        with tempfile.TemporaryDirectory() as directory:
+            root, settings = fake_patent_source(Path(directory), private)
+            source = load_patent_source(
+                root,
+                expected_contract_sha256=contract_sha256(root),
+            )
+            self.assertEqual(set(source.prompts), {"search", "screen", "fetch", "compare"})
+            self.assertIn("contract-6", source.prompts["search"])
+            self.assertIn("contract-3", source.prompts["fetch"])
+            self.assertNotIn(private, repr(source))
+            schema_hash = hashlib.sha256(json.dumps(
+                FAKE_EPO_SCHEMAS, sort_keys=True, separators=(",", ":")
+            ).encode()).hexdigest()
+            client = EpoMcpClient(source, timeout_seconds=10)
+            with mock.patch("patent_review.epo_mcp.EPO_TOOL_SCHEMA_SHA256", schema_hash):
+                client.validate()
+                search = client.search({
+                    "keywords": "ti=object",
+                    "max_results": 100,
+                    "pub_date_before": "20220102",
+                })
+                fetch = client.fetch({"doc_id": DOC_ID})
+            client.close()
+            self.assertEqual(search["results"][0]["doc_id"], DOC_ID)
+            self.assertEqual(fetch["doc_id"], DOC_ID)
+            self.assertNotIn(private, json.dumps([search, fetch, repr(source)]))
+
+    def test_source_missing_contract_drift_and_tool_schema_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            root, settings = fake_patent_source(parent)
+            expected = contract_sha256(root)
+            with self.assertRaisesRegex(PatentSourceError, "patent_source_unavailable"):
+                load_patent_source(parent / "missing", claude_config=settings)
+            (root / CONTRACT_PATHS[0]).write_text("drifted", encoding="utf-8")
+            with self.assertRaisesRegex(PatentSourceError, "patent_source_contract_mismatch"):
+                load_patent_source(
+                    root, expected_contract_sha256=expected
+                )
+            (root / CONTRACT_PATHS[0]).write_text(
+                f"contract-0 {root}\n", encoding="utf-8"
+            )
+            source = load_patent_source(
+                root, expected_contract_sha256=contract_sha256(root)
+            )
+            client = EpoMcpClient(source, timeout_seconds=10)
+            with self.assertRaisesRegex(EpoMcpError, "mcp_tool_contract_mismatch"):
+                client.validate()
+            client.close()
+
+    def test_protocol_errors_and_formal_artifacts_never_echo_source_private_text(self):
+        private = "private-client-secret"
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            root, settings = fake_patent_source(parent, private)
+            source = load_patent_source(
+                root, expected_contract_sha256=contract_sha256(root)
+            )
+            client = EpoMcpClient(source)
+            request = {"keywords": "ti=object", "max_results": 100,
+                       "pub_date_before": "20220102"}
+            tool_error = {
+                "isError": True,
+                "content": [{"type": "text", "text": private + " upstream body"}],
+            }
+            with mock.patch.object(client, "_start"), mock.patch.object(
+                client, "_exchange", return_value=tool_error
+            ):
+                result = client.search(request)
+            self.assertEqual(result, {"status": "failed", "error_class": "epo_tool_failed"})
+            self.assertNotIn(private, json.dumps(result))
+            with mock.patch.object(client, "_start"), mock.patch.object(
+                client,
+                "_exchange",
+                return_value={"content": [{"type": "text", "text": private}]},
+            ):
+                result = client.search(request)
+            self.assertEqual(result, {"status": "failed", "error_class": "mcp_protocol_error"})
+            self.assertNotIn(private, json.dumps(result))
+
+            workspace_root = parent / "workspace"
+            routes, runtime = formal_routes()
+            create_case_from_identifier(
+                workspace_root, APPLICATION_ID,
+                {"google_patents": lambda _value: {
+                    **identity(),
+                    "evidence_ref": f"https://patents.google.com/patent/{CASE_ID}/en",
+                }},
+                execution_profile="formal", routes=routes,
+            )
+            target = {
+                "status": "success", "publication_number": CASE_ID,
+                "application_number": APPLICATION_ID, "source_format": "html",
+                "complete": True, "sections": {
+                    "abstract": "a", "description": "d", "claims": CLAIM,
+                },
+                "fulltext": TARGET_TEXT,
+                "evidence_ref": f"https://patents.google.com/patent/{CASE_ID}/en",
+            }
+            run_case(
+                workspace_root, CASE_ID,
+                fetch_sources={
+                    "google_patents_pdf": lambda _context: {"status": "failed", "error": "x"},
+                    "google_patents_html": lambda _context: target,
+                },
+                task_info_builder=lambda _context: task_info(), feature_agent=feature,
+                execution_profile="formal", routes=routes, runtime_candidates=runtime,
+            )
+            fixture_agents = agents()
+            with mock.patch("patent_review.runner.build_model", side_effect=lambda value: value), mock.patch(
+                "patent_review.runner.create_langchain_m3_agent",
+                side_effect=lambda role, _candidate, _workspace, _prompt: fixture_agents[role],
+            ):
+                run_case(
+                    workspace_root, CASE_ID, fetch_sources={}, execution_profile="formal",
+                    routes=routes, runtime_candidates=runtime,
+                    epo_search=lambda request: M3Test.search_success(request),
+                    compare_fetch_source=lambda request: {
+                        **M3Test.fetch_success(request),
+                        "evidence_ref": "https://ops.epo.org/3.2/rest-services/published-data",
+                    },
+                    m3_prompts=source.prompts,
+                )
+            persisted = b"".join(
+                path.read_bytes() for path in (workspace_root / CASE_ID).rglob("*")
+                if path.is_file()
+            )
+            self.assertNotIn(str(root).encode(), persisted)
+            self.assertNotIn(private.encode(), persisted)
+
+    def test_formal_cli_injects_epo_search_and_fetch_and_closes_client(self):
+        fake_epo = mock.Mock()
+        source = mock.Mock(prompts={role: role for role in (
+            "search", "screen", "fetch", "compare"
+        )})
+        output = io.StringIO()
+        configured = {role: [] for role in ("search", "screen", "fetch", "compare")}
+        with mock.patch("patent_review.cli._runtime", return_value=("formal", {}, configured)), mock.patch(
+            "patent_review.cli.load_patent_source", return_value=source
+        ), mock.patch("patent_review.cli.EpoMcpClient", return_value=fake_epo), mock.patch(
+            "patent_review.cli.formal_fetch_sources", return_value={}
+        ), mock.patch(
+            "patent_review.cli.run_case", return_value={"case_id": CASE_ID, "status": "compare_selected"}
+        ) as run, contextlib.redirect_stdout(output):
+            self.assertEqual(cli.main(["case", "run", CASE_ID]), 0)
+        self.assertIs(run.call_args.kwargs["epo_search"], fake_epo.search)
+        self.assertIs(run.call_args.kwargs["compare_fetch_source"], fake_epo.fetch)
+        self.assertIs(run.call_args.kwargs["m3_prompts"], source.prompts)
+        fake_epo.validate.assert_called_once_with()
+        fake_epo.close.assert_called_once_with()
+        self.assertEqual(json.loads(output.getvalue())["status"], "compare_selected")
 
 
 if __name__ == "__main__":

@@ -71,6 +71,25 @@ M3_MODELS = {
     "fetch": ("deepseek_flash", "high"),
     "compare": ("deepseek_pro", "max"),
 }
+M3_PROMPTS = {
+    "search": """This is the formal M3.2 single-round Search slice. Follow the appended
+source patent contract for professional policy. The Runner owns persistence and the 24-call
+limit; ignore legacy Write/Bash/output mechanics. Use read_file and map
+mcp__epo__search_patents to epo_search. Select exactly one doc_id from a successful receipt.
+Keep coverage_barrier open and do not enter later rounds.""",
+    "screen": """This is the formal M3.2 single-candidate Screen slice. Follow the appended
+source patent contract for professional policy. The Runner owns persistence; ignore legacy
+Write/Bash/output mechanics. Use read_file, return selected with the exact candidate doc_id
+or rejected with null, and do not fetch, compare, or enter later rounds.""",
+    "fetch": """This is the formal M3.2 single-document Fetch slice. Follow the appended
+source patent contract for professional policy. The Runner owns immutable persistence and
+the 8-call limit; ignore legacy Write/Bash/output mechanics. Use read_file and map
+mcp__epo__get_patent_fulltext to fetch. Never substitute another publication.""",
+    "compare": """This is the formal M3.2 single-document Compare slice. Follow the
+appended source patent contract for professional policy. The Runner owns input packets and
+persistence; ignore legacy Write/Bash/output mechanics. Use read_file, cover every Feature
+in packet order, and do not make a final legal judgment or close the barrier.""",
+}
 DOC_ID = re.compile(r"^[A-Z]{2}[A-Z0-9.]{3,30}$")
 TASK_INFO_PROMPT = """Create TaskInfoSchema version 1 for the selected target patent.
 Use read_file on the exact Runner-provided target_fulltext_path before answering. Do not
@@ -124,6 +143,34 @@ class FeatureResultSchema(TypedDict):
     task_info_sha256: str
     features: list[FeatureItemSchema]
     claim_relations: list[dict]
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class SearchAgentResultSchema(TypedDict):
+    selected_doc_id: str | None
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class ScreenAgentResultSchema(TypedDict):
+    decision: Literal["selected", "rejected"]
+    doc_id: str | None
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class FetchAgentResultSchema(TypedDict):
+    doc_id: str
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class ComparisonSchema(TypedDict):
+    feature_id: str
+    conclusion: Literal["disclosed", "not_disclosed", "uncertain"]
+    evidence: str
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class CompareAgentResultSchema(TypedDict):
+    feature_comparisons: list[ComparisonSchema]
 
 
 class M2Error(BusinessRuleError):
@@ -2152,6 +2199,8 @@ def _model_callbacks(context: Mapping[str, object], task_key: str, prompt_sha256
     from langchain_core.callbacks import BaseCallbackHandler
 
     class Telemetry(BaseCallbackHandler):
+        raise_error = True
+
         def __init__(self) -> None:
             self.call_seq = 0
             self.started = {}
@@ -2460,6 +2509,82 @@ def create_langchain_feature_agent(model: object, case_workspace: Path) -> Calla
     return invoke
 
 
+def create_langchain_m3_agent(
+    role: str, model: object, _case_workspace: Path, prompt: str
+) -> Callable[[dict], object]:
+    from langchain.agents import create_agent
+    import langsmith as ls
+
+    schemas = {
+        "search": SearchAgentResultSchema,
+        "screen": ScreenAgentResultSchema,
+        "fetch": FetchAgentResultSchema,
+        "compare": CompareAgentResultSchema,
+    }
+    active_context: dict = {}
+    tool_lock = threading.Lock()
+
+    def read_file(relative_path: str) -> str:
+        """Read one Runner-approved UTF-8 artifact from the current case."""
+        with tool_lock:
+            return active_context["read_file"](relative_path)
+
+    def epo_search(query: str) -> dict:
+        """Run one EPO CQL patent search; failures are returned as structured results."""
+        with tool_lock:
+            return active_context["epo_search"](query)
+
+    def fetch(doc_id: str) -> dict:
+        """Fetch exact EPO fulltext for one screened patent publication."""
+        with tool_lock:
+            return active_context["fetch"](doc_id)
+
+    tools = {
+        "search": [read_file, epo_search],
+        "screen": [read_file],
+        "fetch": [read_file, fetch],
+        "compare": [read_file],
+    }
+    graph = create_agent(
+        model=model,
+        tools=tools[role],
+        system_prompt=prompt,
+        response_format=ToolStrategy(schemas[role], handle_errors=False),
+        checkpointer=False,
+        store=None,
+        name=role,
+    )
+
+    def invoke(context: dict) -> object:
+        nonlocal active_context
+        active_context = context
+        message_fields = {
+            "search": (
+                "case_id", "task_info_path", "task_info_sha256", "feature_path",
+                "feature_sha256", "prior_art_cutoff_date",
+            ),
+            "screen": ("case_id", "search_path", "search_sha256", "candidate"),
+            "fetch": ("case_id", "doc_id", "screen_path", "screen_sha256"),
+            "compare": ("case_id", "packet"),
+        }[role]
+        message = {key: context[key] for key in message_fields}
+        callbacks = _model_callbacks(
+            context, context["task_key"], hashlib.sha256(prompt.encode()).hexdigest()
+        )
+        payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
+        with ls.tracing_context(enabled=False):
+            result = invoke_model(
+                lambda: graph.invoke(payload, {"callbacks": callbacks})
+                if callbacks else graph.invoke(payload)
+            )
+        if not isinstance(result, dict) or "structured_response" not in result:
+            raise M2Error(f"{role} Agent returned no structured_response")
+        return result["structured_response"]
+
+    invoke._records_model_calls = True
+    return invoke
+
+
 def _validate_feature_result(
     case_id: str,
     value: object,
@@ -2623,6 +2748,7 @@ def _m3_inputs(database: Path, workspace: Path, case_id: str) -> dict:
     )
     return {
         "task_info_path": "task_info.json", "task_info_sha256": task_sha,
+        "task_info": task_info,
         "feature_path": feature_selection["artifact_path"],
         "feature_sha256": feature_selection["artifact_sha256"],
         "feature": feature_value,
@@ -2654,15 +2780,31 @@ def _m3_capacities() -> dict[str, threading.BoundedSemaphore]:
 def _m3_model(
     database: Path, workspace: Path, case_id: str, task_key: str, role: str,
     route: Mapping[str, object], profile: str, semaphore: threading.BoundedSemaphore,
-    invoke: Callable[[dict], object],
+    invoke: Callable[[dict, Callable[[dict], object]], object],
+    fixed_agent: Callable[[dict], object] | None,
+    runtime_candidates: Sequence[RuntimeCandidate] | None,
+    prompt: str,
 ) -> tuple[object, str, str]:
+    fixed_invoke = (
+        None if fixed_agent is None else lambda context: invoke(context, fixed_agent)
+    )
+
+    def factory(model: object, case_workspace: Path) -> Callable[[dict], object]:
+        agent = create_langchain_m3_agent(role, model, case_workspace, prompt)
+
+        def formal(context: dict) -> object:
+            return invoke(context, agent)
+
+        formal._records_model_calls = True
+        return formal
+
     with semaphore:
         return _invoke_candidate_model(
             database, workspace, case_id, task_key, role, route,
-            hashlib.sha256(f"m3.1:{role}:v1".encode()).hexdigest(),
-            {"case_id": case_id, "execution_profile": profile},
-            fixed_invoke=invoke, runtime_candidates=None,
-            factory=lambda _model, _workspace: invoke,
+            hashlib.sha256(prompt.encode()).hexdigest(),
+            {"case_id": case_id, "task_key": task_key, "execution_profile": profile},
+            fixed_invoke=fixed_invoke, runtime_candidates=runtime_candidates,
+            factory=factory,
         )
 
 
@@ -2824,14 +2966,16 @@ def _run_m3(
     database: Path, workspace: Path, case_id: str, profile: str,
     routes: Mapping[str, dict], capacities: Mapping[str, threading.BoundedSemaphore],
     agents: Mapping[str, Callable[[dict], object]],
-    epo_search: Callable[[str], object], fetch_source: Callable[[dict], object],
+    epo_search: Callable[[dict], object], fetch_source: Callable[[dict], object],
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    prompts: Mapping[str, str],
 ) -> dict:
     state = _m3_state(database, workspace, case_id)
     inputs = state["inputs"]
     if state["search"] is None:
         calls = {"tool_seq": 0, "epo": 0, "receipts": []}
 
-        def invoke(context):
+        def invoke(context, agent):
             def next_seq():
                 calls["tool_seq"] += 1
                 return calls["tool_seq"]
@@ -2852,7 +2996,11 @@ def _run_m3(
                     args={"query_sha256": hashlib.sha256(query.encode()).hexdigest()},
                 )
                 try:
-                    raw = epo_search(query)
+                    raw = epo_search({
+                        "keywords": query,
+                        "max_results": 100,
+                        "pub_date_before": inputs["task_info"]["prior_art_cutoff_date"],
+                    })
                 except Exception:
                     raw = {"status": "failed", "error_class": "source_exception"}
                 receipt = {"schema_version": 1, "source": "epo", "query": query}
@@ -2905,13 +3053,20 @@ def _run_m3(
                 calls["receipts"].append(result)
                 return result
 
-            return agents["search"]({
-                **context, **inputs, "epo_search": search, "read_file": read_file
+            return agent({
+                **context,
+                **inputs,
+                "epo_search": search,
+                "read_file": read_file,
+                "prior_art_cutoff_date": inputs["task_info"]["prior_art_cutoff_date"],
             })
 
         value, attempt_id, attempt_dir = _m3_model(
             database, workspace, case_id, M3_TASKS["search"], "search",
             _m3_route(routes, "search"), profile, capacities["search"], invoke,
+            agents.get("search"),
+            None if runtime_candidates is None else runtime_candidates.get("search"),
+            prompts["search"],
         )
         try:
             if not isinstance(value, dict) or set(value) != {"selected_doc_id"}:
@@ -2953,7 +3108,7 @@ def _run_m3(
     if state["screen"] is None:
         search_selection, search_result = state["search"]
 
-        def invoke(context):
+        def invoke(context, agent):
             tool_seq = 0
 
             def read_file(path):
@@ -2961,14 +3116,19 @@ def _run_m3(
                 tool_seq += 1
                 return _read_agent_file(workspace, context, M3_TASKS["screen"], tool_seq, path)
 
-            return agents["screen"]({
+            return agent({
                 **context, "search_result": search_result,
-                "search_path": search_selection["artifact_path"], "read_file": read_file,
+                "search_path": search_selection["artifact_path"],
+                "search_sha256": search_selection["artifact_sha256"],
+                "candidate": search_result["candidate"], "read_file": read_file,
             })
 
         value, attempt_id, attempt_dir = _m3_model(
             database, workspace, case_id, M3_TASKS["screen"], "screen",
             _m3_route(routes, "screen"), profile, capacities["screen"], invoke,
+            agents.get("screen"),
+            None if runtime_candidates is None else runtime_candidates.get("screen"),
+            prompts["screen"],
         )
         try:
             if not isinstance(value, dict) or set(value) != {"decision", "doc_id"} or (
@@ -3008,7 +3168,7 @@ def _run_m3(
     if state["fetch"] is None:
         calls = {"tool_seq": 0, "fetch": 0, "successes": []}
 
-        def invoke(context):
+        def invoke(context, agent):
             def next_seq():
                 calls["tool_seq"] += 1
                 return calls["tool_seq"]
@@ -3096,14 +3256,18 @@ def _run_m3(
                     calls["successes"].append(result)
                 return result
 
-            return agents["fetch"]({
+            return agent({
                 **context, "doc_id": doc_id, "fetch": fetch, "read_file": read_file,
                 "screen_path": state["screen"][0]["artifact_path"],
+                "screen_sha256": state["screen"][0]["artifact_sha256"],
             })
 
         value, attempt_id, attempt_dir = _m3_model(
             database, workspace, case_id, fetch_key, "fetch", _m3_route(routes, "fetch"),
             profile, capacities["fetch"], invoke,
+            agents.get("fetch"),
+            None if runtime_candidates is None else runtime_candidates.get("fetch"),
+            prompts["fetch"],
         )
         try:
             if value != {"doc_id": doc_id} or not calls["successes"]:
@@ -3151,7 +3315,7 @@ def _run_m3(
         }
         packet_artifact = {}
 
-        def invoke(context):
+        def invoke(context, agent):
             packet_artifact.update(_register_json(
                 database, workspace, case_id, compare_key, context["_attempt_id"],
                 context["_attempt_dir"], "input_packet.json", "compare_input_packet", packet,
@@ -3163,11 +3327,14 @@ def _run_m3(
                 tool_seq += 1
                 return _read_agent_file(workspace, context, compare_key, tool_seq, path)
 
-            return agents["compare"]({**context, "packet": packet, "read_file": read_file})
+            return agent({**context, "packet": packet, "read_file": read_file})
 
         value, attempt_id, attempt_dir = _m3_model(
             database, workspace, case_id, compare_key, "compare", _m3_route(routes, "compare"),
             profile, capacities["compare"], invoke,
+            agents.get("compare"),
+            None if runtime_candidates is None else runtime_candidates.get("compare"),
+            prompts["compare"],
         )
         try:
             if not isinstance(value, dict) or set(value) != {"feature_comparisons"}:
@@ -3348,8 +3515,9 @@ def run_case(
     task_info_builder: Callable[[dict], object] | None = None,
     feature_agent: Callable[[dict], object] | None = None,
     m3_agents: Mapping[str, Callable[[dict], object]] | None = None,
-    epo_search: Callable[[str], object] | None = None,
+    epo_search: Callable[[dict], object] | None = None,
     compare_fetch_source: Callable[[dict], object] | None = None,
+    m3_prompts: Mapping[str, str] | None = None,
     resume: bool = False,
     feature_only: bool = False,
     execution_profile: str = "fixture",
@@ -3366,15 +3534,32 @@ def run_case(
         runtime_candidates.get("feature") if runtime_candidates is not None else None
     ) or None
     m3_requested = any(value is not None for value in (
-        m3_agents, epo_search, compare_fetch_source
+        m3_agents, epo_search, compare_fetch_source, m3_prompts
     ))
-    if m3_requested and (
-        not isinstance(m3_agents, Mapping)
-        or set(m3_agents) != set(M3_MODELS)
-        or epo_search is None
-        or compare_fetch_source is None
-    ):
-        raise M2Error("M3.1 requires exactly Search, Screen, Fetch, Compare agents and sources")
+    if m3_requested:
+        if epo_search is None or compare_fetch_source is None:
+            raise M2Error("M3 requires both EPO search and fulltext sources")
+        if execution_profile == "fixture" and (
+            not isinstance(m3_agents, Mapping) or set(m3_agents) != set(M3_MODELS)
+        ):
+            raise M2Error("M3 fixture requires exactly Search, Screen, Fetch, Compare agents")
+        if execution_profile == "formal" and m3_agents is not None:
+            raise M2Error("formal M3 agents are fixed by the runtime")
+        if execution_profile == "formal" and (
+            runtime_candidates is None or not set(M3_MODELS) <= set(runtime_candidates)
+        ):
+            raise M2Error("formal M3 model candidates are not configured")
+        if execution_profile == "formal" and (
+            not isinstance(m3_prompts, Mapping)
+            or set(m3_prompts) != set(M3_MODELS)
+            or any(not isinstance(value, str) or not value.strip() for value in m3_prompts.values())
+        ):
+            raise M2Error("formal M3 source contracts are not configured")
+    prompts = {
+        role: M3_PROMPTS[role]
+        + ("\n\nSOURCE PATENT CONTRACT:\n" + m3_prompts[role] if m3_prompts else "")
+        for role in M3_MODELS
+    }
     capacities = _m3_capacities() if m3_requested else None
     case_id, case_workspace, database = _case_paths(workspace_root, identifier)
     with case_lock(case_workspace):
@@ -3459,8 +3644,9 @@ def run_case(
             if m3_requested:
                 return _run_m3(
                     database, case_workspace, case_id, execution_profile,
-                    route_snapshots, capacities, m3_agents,
-                    epo_search, compare_fetch_source,
+                    route_snapshots, capacities, m3_agents or {},
+                    epo_search, compare_fetch_source, runtime_candidates,
+                    prompts,
                 )
             return {"case_id": case_id, "status": "feature_selected"}
         if waiting == "user_pdf":
