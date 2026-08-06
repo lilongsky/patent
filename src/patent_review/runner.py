@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import stat
 import tempfile
+import threading
 import time
 import unicodedata
 from contextlib import closing, contextmanager
@@ -63,6 +64,14 @@ APPLICANT_TYPES = set(get_args(ApplicantType))
 CLAIM_TYPES = {"independent", "dependent"}
 EXECUTION_PROFILES = {"fixture", "formal"}
 FIXTURE_CONFIG_HASH = hashlib.sha256(b"patent-review-m2-explicit-fixture-v1").hexdigest()
+M3_TASKS = {"search": "search:round_001", "screen": "screen:round_001"}
+M3_MODELS = {
+    "search": ("deepseek_pro", "high"),
+    "screen": ("deepseek_pro", "max"),
+    "fetch": ("deepseek_flash", "high"),
+    "compare": ("deepseek_pro", "max"),
+}
+DOC_ID = re.compile(r"^[A-Z]{2}[A-Z0-9.]{3,30}$")
 TASK_INFO_PROMPT = """Create TaskInfoSchema version 1 for the selected target patent.
 Use read_file on the exact Runner-provided target_fulltext_path before answering. Do not
 guess identifiers, dates, applicants, classifications, or claims. Copy every claim as one
@@ -121,6 +130,10 @@ class M2Error(BusinessRuleError):
     pass
 
 
+class SafetyCircuitBreaker(M2Error):
+    pass
+
+
 class _TaskInfoValidationError(M2Error):
     pass
 
@@ -132,8 +145,13 @@ def _execution_routes(profile: str, routes: Mapping[str, dict] | None) -> dict[s
         if routes is not None:
             raise M2Error("fixture execution cannot use formal route snapshots")
         snapshots = {}
-        for role in ("coordinator", "fetch", "feature"):
-            model = f"fake-{role}"
+        contracts = {
+            "coordinator": ("fake-coordinator", "low"),
+            "feature": ("fake-feature", "low"),
+            "fetch": ("deepseek_flash", "high"),
+            **M3_MODELS,
+        }
+        for role, (model, effort) in contracts.items():
             candidate = {
                 "provider": "local-fixture",
                 "protocol": "openai_chat_completions",
@@ -141,7 +159,7 @@ def _execution_routes(profile: str, routes: Mapping[str, dict] | None) -> dict[s
                 "model": model,
                 "kind": "chat",
                 "tier": "fixture",
-                "reasoning_effort_requested": "low",
+                "reasoning_effort_requested": effort,
                 "reasoning_effort_applied": None,
                 "effort_mode": "model_tier_only",
                 "capabilities": ["text", "tool_calling", "structured_output"],
@@ -151,7 +169,7 @@ def _execution_routes(profile: str, routes: Mapping[str, dict] | None) -> dict[s
             snapshots[role] = {
                 "agent": role,
                 "model_alias": model,
-                "reasoning_effort_requested": "low",
+                "reasoning_effort_requested": effort,
                 "configured_provider_priority": ["local-fixture"],
                 "candidates": [candidate],
                 "primary_provider": "local-fixture",
@@ -165,7 +183,7 @@ def _execution_routes(profile: str, routes: Mapping[str, dict] | None) -> dict[s
     missing = sorted({"coordinator", "fetch", "feature"} - set(routes))
     if missing:
         raise M2Error(f"formal route snapshots are missing: {', '.join(missing)}")
-    return {role: dict(routes[role]) for role in ("coordinator", "fetch", "feature")}
+    return {role: dict(snapshot) for role, snapshot in routes.items()}
 
 
 def _route_candidates(route_snapshot: Mapping[str, object]) -> list[dict]:
@@ -717,16 +735,18 @@ def _record_tool_end(
     *,
     validation_error: str | None = None,
     error_class: str | None = None,
+    result_summary: Mapping[str, object] | None = None,
 ) -> None:
     succeeded = (
         validation_error is None
         and isinstance(response, dict)
         and response.get("status") == "success"
     )
-    summary = {
+    default_summary = {
         "status": response.get("status") if succeeded else "failed",
         "error": validation_error or response.get("error"),
     } if isinstance(response, dict) else {"status": "failed", "error": "invalid response"}
+    summary = dict(result_summary) if result_summary is not None else default_summary
     with transaction(database) as connection:
         connection.execute(
             """
@@ -757,6 +777,8 @@ def _record_tool_artifact(
     attempt_id: str,
     call_seq: int,
     artifact: Mapping[str, object],
+    *,
+    include_size: bool = True,
 ) -> None:
     with transaction(database) as connection:
         row = connection.execute(
@@ -770,7 +792,8 @@ def _record_tool_artifact(
         if row is None:
             return
         summary = json.loads(row[0])
-        summary["size_bytes"] = int(artifact["size_bytes"])
+        if include_size:
+            summary["size_bytes"] = int(artifact["size_bytes"])
         connection.execute(
             """
             UPDATE tool_calls
@@ -808,6 +831,12 @@ def _record_model_start(
     if candidate["compatibility_error"] is not None or candidate["model"] is None:
         raise M2Error("model candidate is technically incompatible")
     with transaction(database) as connection:
+        if connection.execute(
+            """SELECT count(*) FROM model_calls
+               WHERE case_id = ? AND task_key = ? AND attempt_id = ?""",
+            (case_id, task_key, attempt_id),
+        ).fetchone()[0] >= 100:
+            raise SafetyCircuitBreaker("safety_circuit_breaker")
         connection.execute(
             """
             INSERT INTO model_calls(
@@ -1113,6 +1142,16 @@ def _invoke_candidate_model(
                 error_class="task_info_validation_failed",
             )
             raise M2Error(str(error)) from None
+        except SafetyCircuitBreaker:
+            _record_model_attempt_failure(
+                database, case_id, task_key, attempt_id, route_snapshot,
+                prompt_sha256, position, "safety_circuit_breaker",
+            )
+            terminate_attempt(
+                database, case_id, task_key, attempt_id, "failed",
+                error_class="safety_circuit_breaker",
+            )
+            raise
         except Exception:
             error_class = (
                 "model_invocation_failed"
@@ -2561,6 +2600,619 @@ def _run_feature(
     return validated
 
 
+def _safe_error(value: object, default: str = "source_failed") -> str:
+    return value if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,127}", value) else default
+
+
+def _m3_inputs(database: Path, workspace: Path, case_id: str) -> dict:
+    target = _selected_target(database, workspace, case_id)
+    task = _selection_json(database, workspace, case_id, "task-info")
+    feature = _selection_json(database, workspace, case_id, "feature")
+    root = workspace / "task_info.json"
+    if target is None or task is None or feature is None or not root.is_file():
+        raise M2Error("selected TaskInfo and Feature are required before M3")
+    fetch_result, fulltext = target
+    task_selection, task_value = task
+    feature_selection, feature_value = feature
+    task_info = validate_task_info(case_id, _aliases(database, case_id), task_value, fulltext)
+    task_sha, _ = sha256_file(root)
+    if task_sha != task_selection["artifact_sha256"]:
+        raise M2Error("task_info.json hash does not match selected TaskInfo")
+    feature_value = _validate_feature_result(
+        case_id, feature_value, task_info, fetch_result["fulltext_path"], task_sha
+    )
+    return {
+        "task_info_path": "task_info.json", "task_info_sha256": task_sha,
+        "feature_path": feature_selection["artifact_path"],
+        "feature_sha256": feature_selection["artifact_sha256"],
+        "feature": feature_value,
+    }
+
+
+def _m3_route(routes: Mapping[str, dict], role: str) -> dict:
+    route = routes.get(role)
+    model, effort = M3_MODELS[role]
+    if route is None or any(
+        candidate["model_alias"] != model
+        or candidate["reasoning_effort_requested"] != effort
+        for candidate in _route_candidates(route)
+    ):
+        raise M2Error(f"M3 route contract mismatch: {role}")
+    return route
+
+
+def _m3_capacities() -> dict[str, threading.BoundedSemaphore]:
+    # ponytail: per-run only; cross-case scheduling belongs to a later milestone.
+    return {
+        "search": threading.BoundedSemaphore(3),
+        "screen": threading.BoundedSemaphore(3),
+        "fetch": threading.BoundedSemaphore(10),
+        "compare": threading.BoundedSemaphore(10),
+    }
+
+
+def _m3_model(
+    database: Path, workspace: Path, case_id: str, task_key: str, role: str,
+    route: Mapping[str, object], profile: str, semaphore: threading.BoundedSemaphore,
+    invoke: Callable[[dict], object],
+) -> tuple[object, str, str]:
+    with semaphore:
+        return _invoke_candidate_model(
+            database, workspace, case_id, task_key, role, route,
+            hashlib.sha256(f"m3.1:{role}:v1".encode()).hexdigest(),
+            {"case_id": case_id, "execution_profile": profile},
+            fixed_invoke=invoke, runtime_candidates=None,
+            factory=lambda _model, _workspace: invoke,
+        )
+
+
+def _m3_state(database: Path, workspace: Path, case_id: str) -> dict:
+    inputs = _m3_inputs(database, workspace, case_id)
+    state = {"inputs": inputs, "search": None, "screen": None, "fetch": None, "compare": None}
+    search = _selection_json(database, workspace, case_id, M3_TASKS["search"])
+    if search is None:
+        return state
+    search_selection, search_result = search
+    if (
+        not isinstance(search_result, dict)
+        or set(search_result) != {
+            "schema_version", "case_id", "task_key", "status", "query", "candidate",
+            "receipt_path", "receipt_sha256", "feature_path", "feature_sha256",
+            "coverage_barrier",
+        }
+        or search_result["schema_version"] != 1
+        or search_result["case_id"] != case_id
+        or search_result["task_key"] != M3_TASKS["search"]
+        or search_result["status"] not in {"completed", "partial"}
+        or search_result["coverage_barrier"] != "open"
+        or (search_result["feature_path"], search_result["feature_sha256"])
+        != (inputs["feature_path"], inputs["feature_sha256"])
+    ):
+        raise M2Error("selected Search result is invalid")
+    candidate = search_result["candidate"]
+    if not isinstance(candidate, dict) or set(candidate) != {
+        "doc_id", "title", "abstract", "publication_date"
+    } or not DOC_ID.fullmatch(candidate.get("doc_id", "")):
+        raise M2Error("selected Search candidate is invalid")
+    receipt = _registered_artifact(
+        database, workspace, case_id, search_result["receipt_path"], search_result["receipt_sha256"]
+    )
+    if receipt["task_key"] != M3_TASKS["search"] or receipt["attempt_id"] != search_selection["attempt_id"]:
+        raise M2Error("selected Search receipt belongs to another attempt")
+    receipt_value = json.loads((workspace / receipt["relative_path"]).read_text(encoding="utf-8"))
+    if (
+        receipt_value.get("status") != "success"
+        or receipt_value.get("query") != search_result["query"]
+        or candidate not in receipt_value.get("candidates", [])
+    ):
+        raise M2Error("selected Search candidate is not bound to its source receipt")
+    state["search"] = (search_selection, search_result)
+
+    screen = _selection_json(database, workspace, case_id, M3_TASKS["screen"])
+    if screen is None:
+        return state
+    screen_selection, screen_result = screen
+    if (
+        not isinstance(screen_result, dict)
+        or set(screen_result) != {
+            "schema_version", "case_id", "task_key", "decision", "doc_id",
+            "search_path", "search_sha256", "coverage_barrier",
+        }
+        or screen_result["schema_version"] != 1
+        or screen_result["case_id"] != case_id
+        or screen_result["task_key"] != M3_TASKS["screen"]
+        or screen_result["decision"] not in {"selected", "rejected"}
+        or screen_result["doc_id"] != (candidate["doc_id"] if screen_result["decision"] == "selected" else None)
+        or (screen_result["search_path"], screen_result["search_sha256"])
+        != (search_selection["artifact_path"], search_selection["artifact_sha256"])
+        or screen_result["coverage_barrier"] != "open"
+    ):
+        raise M2Error("selected Screen result is invalid")
+    state["screen"] = (screen_selection, screen_result)
+    if screen_result["decision"] == "rejected":
+        return state
+
+    doc_id = candidate["doc_id"]
+    fetch_key = f"fetch:{doc_id}"
+    fetched = _selection_json(database, workspace, case_id, fetch_key)
+    if fetched is None:
+        return state
+    fetch_selection, fetch_result = fetched
+    expected_fetch = {
+        "schema_version", "case_id", "task_key", "status", "doc_id", "screen_path",
+        "screen_sha256", "receipt_path", "receipt_sha256", "source_path", "source_sha256",
+        "fulltext_path", "fulltext_sha256",
+    }
+    if (
+        not isinstance(fetch_result, dict) or set(fetch_result) != expected_fetch
+        or fetch_result["schema_version"] != 1 or fetch_result["case_id"] != case_id
+        or fetch_result["task_key"] != fetch_key or fetch_result["status"] != "completed"
+        or fetch_result["doc_id"] != doc_id
+        or (fetch_result["screen_path"], fetch_result["screen_sha256"])
+        != (screen_selection["artifact_path"], screen_selection["artifact_sha256"])
+    ):
+        raise M2Error("selected Compare Fetch result is invalid")
+    for path_key, sha_key in (
+        ("receipt_path", "receipt_sha256"), ("source_path", "source_sha256"),
+        ("fulltext_path", "fulltext_sha256"),
+    ):
+        artifact = _registered_artifact(
+            database, workspace, case_id, fetch_result[path_key], fetch_result[sha_key]
+        )
+        if artifact["task_key"] != fetch_key or artifact["attempt_id"] != fetch_selection["attempt_id"]:
+            raise M2Error("selected Compare Fetch artifact belongs to another attempt")
+    fetch_receipt = json.loads((workspace / fetch_result["receipt_path"]).read_text(encoding="utf-8"))
+    if (
+        fetch_receipt.get("doc_id") != doc_id
+        or fetch_receipt.get("status") != "success"
+        or (fetch_receipt.get("source_path"), fetch_receipt.get("source_sha256"))
+        != (fetch_result["source_path"], fetch_result["source_sha256"])
+        or (fetch_receipt.get("fulltext_path"), fetch_receipt.get("fulltext_sha256"))
+        != (fetch_result["fulltext_path"], fetch_result["fulltext_sha256"])
+    ):
+        raise M2Error("selected Compare Fetch receipt identity mismatch")
+    state["fetch"] = (fetch_selection, fetch_result)
+
+    compare_key = f"compare:{doc_id}"
+    compared = _selection_json(database, workspace, case_id, compare_key)
+    if compared is None:
+        return state
+    compare_selection, compare_result = compared
+    packet = {
+        "task_info": [inputs["task_info_path"], inputs["task_info_sha256"]],
+        "feature": [inputs["feature_path"], inputs["feature_sha256"]],
+        "screen": [screen_selection["artifact_path"], screen_selection["artifact_sha256"]],
+        "fetch": [fetch_selection["artifact_path"], fetch_selection["artifact_sha256"]],
+        "fulltext": [fetch_result["fulltext_path"], fetch_result["fulltext_sha256"]],
+    }
+    if (
+        not isinstance(compare_result, dict)
+        or set(compare_result) != {
+            "schema_version", "case_id", "task_key", "status", "source_doc_id",
+            "packet_path", "packet_sha256", "input_hashes", "feature_comparisons",
+        }
+        or compare_result["schema_version"] != 1 or compare_result["case_id"] != case_id
+        or compare_result["task_key"] != compare_key or compare_result["status"] != "completed"
+        or compare_result["source_doc_id"] != doc_id
+        or compare_result["input_hashes"] != {key: value[1] for key, value in packet.items()}
+    ):
+        raise M2Error("selected Compare result is invalid")
+    packet_artifact = _registered_artifact(
+        database, workspace, case_id, compare_result["packet_path"], compare_result["packet_sha256"]
+    )
+    if packet_artifact["task_key"] != compare_key or packet_artifact["attempt_id"] != compare_selection["attempt_id"]:
+        raise M2Error("selected Compare packet belongs to another attempt")
+    packet_value = json.loads((workspace / packet_artifact["relative_path"]).read_text(encoding="utf-8"))
+    if packet_value != {"schema_version": 1, "case_id": case_id, "doc_id": doc_id, "inputs": packet}:
+        raise M2Error("selected Compare packet bindings mismatch")
+    feature_ids = [item["feature_id"] for item in inputs["feature"]["features"]]
+    comparisons = compare_result["feature_comparisons"]
+    if not isinstance(comparisons, list) or [
+        item.get("feature_id") if isinstance(item, dict) else None for item in comparisons
+    ] != feature_ids or any(
+        set(item) != {"feature_id", "conclusion", "evidence"}
+        or item["conclusion"] not in {"disclosed", "not_disclosed", "uncertain"}
+        or not isinstance(item["evidence"], str) or not item["evidence"].strip()
+        for item in comparisons
+    ):
+        raise M2Error("Compare must cover every selected Feature exactly once")
+    state["compare"] = (compare_selection, compare_result)
+    return state
+
+
+def _run_m3(
+    database: Path, workspace: Path, case_id: str, profile: str,
+    routes: Mapping[str, dict], capacities: Mapping[str, threading.BoundedSemaphore],
+    agents: Mapping[str, Callable[[dict], object]],
+    epo_search: Callable[[str], object], fetch_source: Callable[[dict], object],
+) -> dict:
+    state = _m3_state(database, workspace, case_id)
+    inputs = state["inputs"]
+    if state["search"] is None:
+        calls = {"tool_seq": 0, "epo": 0, "receipts": []}
+
+        def invoke(context):
+            def next_seq():
+                calls["tool_seq"] += 1
+                return calls["tool_seq"]
+
+            def read_file(path):
+                return _read_agent_file(workspace, context, M3_TASKS["search"], next_seq(), path)
+
+            def search(query):
+                if not isinstance(query, str) or not query.strip() or len(query) > 4000:
+                    return {"status": "failed", "error_class": "invalid_tool_args"}
+                if calls["epo"] >= 24:
+                    return {"status": "failed", "error_class": "search_limit_reached"}
+                calls["epo"] += 1
+                seq = next_seq()
+                _record_tool_start(
+                    database, case_id, M3_TASKS["search"], context["_attempt_id"], seq,
+                    "epo_search", execution_profile=profile,
+                    args={"query_sha256": hashlib.sha256(query.encode()).hexdigest()},
+                )
+                try:
+                    raw = epo_search(query)
+                except Exception:
+                    raw = {"status": "failed", "error_class": "source_exception"}
+                receipt = {"schema_version": 1, "source": "epo", "query": query}
+                results = raw.get("results") if isinstance(raw, dict) else None
+                if isinstance(raw, dict) and raw.get("status") == "success" and isinstance(results, list):
+                    safe = [item for item in results if isinstance(item, dict) and set(item) == {
+                        "doc_id", "title", "abstract", "publication_date"
+                    } and isinstance(item.get("doc_id"), str) and DOC_ID.fullmatch(item["doc_id"])
+                        and all(isinstance(item[field], str) and item[field].strip()
+                                for field in ("title", "abstract"))
+                        and (item["publication_date"] is None or (
+                            isinstance(item["publication_date"], str)
+                            and re.fullmatch(r"\d{8}", item["publication_date"])
+                        ))]
+                    receipt.update(status="success", candidates=safe)
+                else:
+                    receipt.update(
+                        status="failed",
+                        error_class=_safe_error(
+                            raw.get("error_class") or raw.get("error") if isinstance(raw, dict) else None
+                        ),
+                    )
+                artifact = _register_json(
+                    database, workspace, case_id, M3_TASKS["search"], context["_attempt_id"],
+                    context["_attempt_dir"], f"receipts/epo_{calls['epo']:03d}.json",
+                    "search_receipt", receipt,
+                )
+                summary = {
+                    "status": receipt["status"],
+                    "candidate_count": len(receipt.get("candidates", [])),
+                    "receipt_path": artifact["relative_path"],
+                    "receipt_sha256": artifact["sha256"],
+                }
+                if receipt.get("error_class"):
+                    summary["error_class"] = receipt["error_class"]
+                _record_tool_end(
+                    database, case_id, M3_TASKS["search"], context["_attempt_id"], seq,
+                    receipt, error_class=receipt.get("error_class"), result_summary=summary,
+                )
+                if receipt["status"] == "success":
+                    _record_tool_artifact(
+                        database, case_id, M3_TASKS["search"], context["_attempt_id"], seq,
+                        artifact, include_size=False,
+                    )
+                result = {
+                    "status": receipt["status"], "query": query,
+                    "receipt_path": artifact["relative_path"], "receipt_sha256": artifact["sha256"],
+                    "candidates": receipt.get("candidates", []),
+                }
+                calls["receipts"].append(result)
+                return result
+
+            return agents["search"]({
+                **context, **inputs, "epo_search": search, "read_file": read_file
+            })
+
+        value, attempt_id, attempt_dir = _m3_model(
+            database, workspace, case_id, M3_TASKS["search"], "search",
+            _m3_route(routes, "search"), profile, capacities["search"], invoke,
+        )
+        try:
+            if not isinstance(value, dict) or set(value) != {"selected_doc_id"}:
+                raise M2Error("Search Agent result is invalid")
+            selected = next(
+                ((receipt, candidate) for receipt in calls["receipts"]
+                 for candidate in receipt["candidates"]
+                 if candidate["doc_id"] == value["selected_doc_id"]), None
+            )
+            if selected is None:
+                raise M2Error("Search Agent selected no candidate from a valid receipt")
+            receipt, candidate = selected
+            result = {
+                "schema_version": 1, "case_id": case_id, "task_key": M3_TASKS["search"],
+                "status": "partial" if calls["epo"] == 24 else "completed",
+                "query": receipt["query"], "candidate": candidate,
+                "receipt_path": receipt["receipt_path"], "receipt_sha256": receipt["receipt_sha256"],
+                "feature_path": inputs["feature_path"], "feature_sha256": inputs["feature_sha256"],
+                "coverage_barrier": "open",
+            }
+            artifact = _register_json(
+                database, workspace, case_id, M3_TASKS["search"], attempt_id, attempt_dir,
+                "result.json", "search_result", result,
+            )
+        except Exception:
+            terminate_attempt(
+                database, case_id, M3_TASKS["search"], attempt_id, "failed",
+                error_class="search_validation_failed",
+            )
+            raise
+        terminate_attempt(database, case_id, M3_TASKS["search"], attempt_id, result["status"])
+        select_attempt(
+            database, workspace, case_id, M3_TASKS["search"], attempt_id,
+            artifact["relative_path"], artifact["sha256"], actor="coordinator",
+            expected_role="search", required_task_keys=["task-info", "feature"],
+        )
+        state = _m3_state(database, workspace, case_id)
+
+    if state["screen"] is None:
+        search_selection, search_result = state["search"]
+
+        def invoke(context):
+            tool_seq = 0
+
+            def read_file(path):
+                nonlocal tool_seq
+                tool_seq += 1
+                return _read_agent_file(workspace, context, M3_TASKS["screen"], tool_seq, path)
+
+            return agents["screen"]({
+                **context, "search_result": search_result,
+                "search_path": search_selection["artifact_path"], "read_file": read_file,
+            })
+
+        value, attempt_id, attempt_dir = _m3_model(
+            database, workspace, case_id, M3_TASKS["screen"], "screen",
+            _m3_route(routes, "screen"), profile, capacities["screen"], invoke,
+        )
+        try:
+            if not isinstance(value, dict) or set(value) != {"decision", "doc_id"} or (
+                value["decision"] not in {"selected", "rejected"}
+                or value["doc_id"] != (
+                    search_result["candidate"]["doc_id"] if value["decision"] == "selected" else None
+                )
+            ):
+                raise M2Error("Screen Agent result is invalid")
+            result = {
+                "schema_version": 1, "case_id": case_id, "task_key": M3_TASKS["screen"],
+                **value, "search_path": search_selection["artifact_path"],
+                "search_sha256": search_selection["artifact_sha256"], "coverage_barrier": "open",
+            }
+            artifact = _register_json(
+                database, workspace, case_id, M3_TASKS["screen"], attempt_id, attempt_dir,
+                "result.json", "screen_result", result,
+            )
+        except Exception:
+            terminate_attempt(
+                database, case_id, M3_TASKS["screen"], attempt_id, "failed",
+                error_class="screen_validation_failed",
+            )
+            raise
+        terminate_attempt(database, case_id, M3_TASKS["screen"], attempt_id, "completed")
+        select_attempt(
+            database, workspace, case_id, M3_TASKS["screen"], attempt_id,
+            artifact["relative_path"], artifact["sha256"], actor="coordinator",
+            expected_role="screen", required_task_keys=[M3_TASKS["search"]],
+        )
+        state = _m3_state(database, workspace, case_id)
+    if state["screen"][1]["decision"] == "rejected":
+        return {"case_id": case_id, "status": "screen_rejected"}
+
+    doc_id = state["screen"][1]["doc_id"]
+    fetch_key = f"fetch:{doc_id}"
+    if state["fetch"] is None:
+        calls = {"tool_seq": 0, "fetch": 0, "successes": []}
+
+        def invoke(context):
+            def next_seq():
+                calls["tool_seq"] += 1
+                return calls["tool_seq"]
+
+            def read_file(path):
+                return _read_agent_file(workspace, context, fetch_key, next_seq(), path)
+
+            def fetch(requested):
+                if requested != doc_id:
+                    return {"status": "failed", "error_class": "doc_id_mismatch"}
+                if calls["fetch"] >= 8:
+                    return {"status": "failed", "error_class": "fetch_limit_reached"}
+                calls["fetch"] += 1
+                seq = next_seq()
+                _record_tool_start(
+                    database, case_id, fetch_key, context["_attempt_id"], seq, "fetch",
+                    execution_profile=profile, args={"doc_id": doc_id},
+                )
+                try:
+                    raw = fetch_source({"doc_id": doc_id})
+                except Exception:
+                    raw = {"status": "failed", "error_class": "source_exception"}
+                valid = isinstance(raw, dict) and raw.get("status") == "success" and (
+                    raw.get("doc_id") == doc_id
+                    and isinstance(raw.get("raw_fulltext"), str) and raw["raw_fulltext"].strip()
+                    and isinstance(raw.get("fulltext"), str) and raw["fulltext"].strip()
+                )
+                if valid:
+                    try:
+                        _validate_evidence_profile(raw.get("evidence_ref"), profile)
+                    except M2Error:
+                        valid = False
+                if not valid:
+                    receipt = {
+                        "schema_version": 1, "source": "epo", "status": "failed", "doc_id": doc_id,
+                        "error_class": _safe_error(
+                            raw.get("error_class") or raw.get("error") if isinstance(raw, dict) else None
+                        ),
+                    }
+                else:
+                    source = _register_bytes(
+                        database, workspace, case_id, fetch_key, context["_attempt_id"],
+                        context["_attempt_dir"], f"source_{calls['fetch']:03d}.txt",
+                        "source_fulltext", raw["raw_fulltext"].encode(),
+                    )
+                    fulltext = _register_bytes(
+                        database, workspace, case_id, fetch_key, context["_attempt_id"],
+                        context["_attempt_dir"], f"fulltext_{calls['fetch']:03d}.md",
+                        "compare_fulltext", raw["fulltext"].encode(),
+                    )
+                    receipt = {
+                        "schema_version": 1, "source": "epo", "status": "success",
+                        "doc_id": doc_id, "evidence_ref": raw["evidence_ref"],
+                        "source_path": source["relative_path"], "source_sha256": source["sha256"],
+                        "fulltext_path": fulltext["relative_path"], "fulltext_sha256": fulltext["sha256"],
+                    }
+                receipt_artifact = _register_json(
+                    database, workspace, case_id, fetch_key, context["_attempt_id"],
+                    context["_attempt_dir"], f"receipt_{calls['fetch']:03d}.json",
+                    "fetch_receipt", receipt,
+                )
+                summary = {
+                    "status": receipt["status"], "doc_id": doc_id,
+                    "receipt_path": receipt_artifact["relative_path"],
+                    "receipt_sha256": receipt_artifact["sha256"],
+                }
+                if receipt.get("error_class"):
+                    summary["error_class"] = receipt["error_class"]
+                _record_tool_end(
+                    database, case_id, fetch_key, context["_attempt_id"], seq, receipt,
+                    error_class=receipt.get("error_class"), result_summary=summary,
+                )
+                result = {
+                    "status": receipt["status"], "receipt_path": receipt_artifact["relative_path"],
+                    "receipt_sha256": receipt_artifact["sha256"],
+                }
+                if valid:
+                    _record_tool_artifact(
+                        database, case_id, fetch_key, context["_attempt_id"], seq,
+                        receipt_artifact, include_size=False,
+                    )
+                    result.update({key: receipt[key] for key in (
+                        "source_path", "source_sha256", "fulltext_path", "fulltext_sha256"
+                    )})
+                    calls["successes"].append(result)
+                return result
+
+            return agents["fetch"]({
+                **context, "doc_id": doc_id, "fetch": fetch, "read_file": read_file,
+                "screen_path": state["screen"][0]["artifact_path"],
+            })
+
+        value, attempt_id, attempt_dir = _m3_model(
+            database, workspace, case_id, fetch_key, "fetch", _m3_route(routes, "fetch"),
+            profile, capacities["fetch"], invoke,
+        )
+        try:
+            if value != {"doc_id": doc_id} or not calls["successes"]:
+                raise M2Error("Compare Fetch produced no valid exact-match fulltext")
+            selected = calls["successes"][0]
+            result = {
+                "schema_version": 1, "case_id": case_id, "task_key": fetch_key,
+                "status": "completed", "doc_id": doc_id,
+                "screen_path": state["screen"][0]["artifact_path"],
+                "screen_sha256": state["screen"][0]["artifact_sha256"],
+                **{key: selected[key] for key in (
+                    "receipt_path", "receipt_sha256", "source_path", "source_sha256",
+                    "fulltext_path", "fulltext_sha256",
+                )},
+            }
+            artifact = _register_json(
+                database, workspace, case_id, fetch_key, attempt_id, attempt_dir,
+                "result.json", "fetch_result", result,
+            )
+        except Exception:
+            terminate_attempt(
+                database, case_id, fetch_key, attempt_id, "failed",
+                error_class="fulltext_unavailable",
+            )
+            raise
+        terminate_attempt(database, case_id, fetch_key, attempt_id, "completed")
+        select_attempt(
+            database, workspace, case_id, fetch_key, attempt_id,
+            artifact["relative_path"], artifact["sha256"], actor="coordinator",
+            expected_role="fetch", required_task_keys=[M3_TASKS["screen"]],
+        )
+        state = _m3_state(database, workspace, case_id)
+
+    if state["compare"] is None:
+        compare_key = f"compare:{doc_id}"
+        packet = {
+            "schema_version": 1, "case_id": case_id, "doc_id": doc_id,
+            "inputs": {
+                "task_info": [inputs["task_info_path"], inputs["task_info_sha256"]],
+                "feature": [inputs["feature_path"], inputs["feature_sha256"]],
+                "screen": [state["screen"][0]["artifact_path"], state["screen"][0]["artifact_sha256"]],
+                "fetch": [state["fetch"][0]["artifact_path"], state["fetch"][0]["artifact_sha256"]],
+                "fulltext": [state["fetch"][1]["fulltext_path"], state["fetch"][1]["fulltext_sha256"]],
+            },
+        }
+        packet_artifact = {}
+
+        def invoke(context):
+            packet_artifact.update(_register_json(
+                database, workspace, case_id, compare_key, context["_attempt_id"],
+                context["_attempt_dir"], "input_packet.json", "compare_input_packet", packet,
+            ))
+            tool_seq = 0
+
+            def read_file(path):
+                nonlocal tool_seq
+                tool_seq += 1
+                return _read_agent_file(workspace, context, compare_key, tool_seq, path)
+
+            return agents["compare"]({**context, "packet": packet, "read_file": read_file})
+
+        value, attempt_id, attempt_dir = _m3_model(
+            database, workspace, case_id, compare_key, "compare", _m3_route(routes, "compare"),
+            profile, capacities["compare"], invoke,
+        )
+        try:
+            if not isinstance(value, dict) or set(value) != {"feature_comparisons"}:
+                raise M2Error("Compare Agent result is invalid")
+            comparisons = value["feature_comparisons"]
+            feature_ids = [item["feature_id"] for item in inputs["feature"]["features"]]
+            if not isinstance(comparisons, list) or [
+                item.get("feature_id") if isinstance(item, dict) else None for item in comparisons
+            ] != feature_ids or any(
+                set(item) != {"feature_id", "conclusion", "evidence"}
+                or item["conclusion"] not in {"disclosed", "not_disclosed", "uncertain"}
+                or not isinstance(item["evidence"], str) or not item["evidence"].strip()
+                for item in comparisons
+            ):
+                raise M2Error("Compare must cover every selected Feature exactly once")
+            result = {
+                "schema_version": 1, "case_id": case_id, "task_key": compare_key,
+                "status": "completed", "source_doc_id": doc_id,
+                "packet_path": packet_artifact["relative_path"],
+                "packet_sha256": packet_artifact["sha256"],
+                "input_hashes": {key: value[1] for key, value in packet["inputs"].items()},
+                "feature_comparisons": comparisons,
+            }
+            artifact = _register_json(
+                database, workspace, case_id, compare_key, attempt_id, attempt_dir,
+                "result.json", "compare_result", result,
+            )
+        except Exception:
+            terminate_attempt(
+                database, case_id, compare_key, attempt_id, "failed",
+                error_class="compare_validation_failed",
+            )
+            raise
+        terminate_attempt(database, case_id, compare_key, attempt_id, "completed")
+        select_attempt(
+            database, workspace, case_id, compare_key, attempt_id,
+            artifact["relative_path"], artifact["sha256"], actor="coordinator",
+            expected_role="compare", required_task_keys=[
+                "task-info", "feature", M3_TASKS["screen"], fetch_key,
+            ],
+        )
+        state = _m3_state(database, workspace, case_id)
+    return {"case_id": case_id, "status": "compare_selected", "task_key": state["compare"][1]["task_key"]}
+
+
 def _interrupt_running(database: Path, case_id: str) -> None:
     with closing(sqlite3.connect(database)) as connection:
         rows = connection.execute(
@@ -2695,6 +3347,9 @@ def run_case(
     fetch_sources: Mapping[str, Callable[[dict], object]],
     task_info_builder: Callable[[dict], object] | None = None,
     feature_agent: Callable[[dict], object] | None = None,
+    m3_agents: Mapping[str, Callable[[dict], object]] | None = None,
+    epo_search: Callable[[str], object] | None = None,
+    compare_fetch_source: Callable[[dict], object] | None = None,
     resume: bool = False,
     feature_only: bool = False,
     execution_profile: str = "fixture",
@@ -2710,6 +3365,17 @@ def run_case(
     feature_runtime = (
         runtime_candidates.get("feature") if runtime_candidates is not None else None
     ) or None
+    m3_requested = any(value is not None for value in (
+        m3_agents, epo_search, compare_fetch_source
+    ))
+    if m3_requested and (
+        not isinstance(m3_agents, Mapping)
+        or set(m3_agents) != set(M3_MODELS)
+        or epo_search is None
+        or compare_fetch_source is None
+    ):
+        raise M2Error("M3.1 requires exactly Search, Screen, Fetch, Compare agents and sources")
+    capacities = _m3_capacities() if m3_requested else None
     case_id, case_workspace, database = _case_paths(workspace_root, identifier)
     with case_lock(case_workspace):
         if resume:
@@ -2790,6 +3456,12 @@ def run_case(
         )
         waiting = final["waiting_input_type"]
         if final["node_position"] == "complete":
+            if m3_requested:
+                return _run_m3(
+                    database, case_workspace, case_id, execution_profile,
+                    route_snapshots, capacities, m3_agents,
+                    epo_search, compare_fetch_source,
+                )
             return {"case_id": case_id, "status": "feature_selected"}
         if waiting == "user_pdf":
             return {"case_id": case_id, "status": "waiting_user_pdf"}

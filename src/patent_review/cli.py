@@ -56,6 +56,45 @@ def _fixture_pdf(document: dict):
     return None if not isinstance(value, dict) else lambda _path: value
 
 
+def _fixture_m3(document: dict) -> dict:
+    value = document.get("m3")
+    if not isinstance(value, dict):
+        return {}
+    required = {"query", "search_response", "fetch_response", "comparisons"}
+    if set(value) != required:
+        raise BusinessRuleError("M3 fixture fields are invalid")
+
+    def search(context):
+        context["read_file"](context["task_info_path"])
+        context["read_file"](context["feature_path"])
+        receipt = context["epo_search"](value["query"])
+        candidates = receipt.get("candidates", [])
+        return {"selected_doc_id": candidates[0]["doc_id"] if candidates else None}
+
+    def screen(context):
+        context["read_file"](context["search_path"])
+        doc_id = context["search_result"]["candidate"]["doc_id"]
+        return {"decision": "selected", "doc_id": doc_id}
+
+    def fetch(context):
+        context["read_file"](context["screen_path"])
+        context["fetch"](context["doc_id"])
+        return {"doc_id": context["doc_id"]}
+
+    def compare(context):
+        for path, _sha256 in context["packet"]["inputs"].values():
+            context["read_file"](path)
+        return {"feature_comparisons": value["comparisons"]}
+
+    return {
+        "m3_agents": {
+            "search": search, "screen": screen, "fetch": fetch, "compare": compare,
+        },
+        "epo_search": lambda _query: value["search_response"],
+        "compare_fetch_source": lambda _context: value["fetch_response"],
+    }
+
+
 def _runtime(args) -> tuple[str, dict | None, dict | None]:
     if args.fixture is not None:
         return "fixture", None, None
@@ -177,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
                     execution_profile=execution_profile,
                     routes=routes,
                     runtime_candidates=runtime_candidates,
+                    **(_fixture_m3(document) if execution_profile == "fixture" else {}),
                 )
                 print(json.dumps(result, ensure_ascii=False))
             elif action == ("case", "provide-pdf"):
