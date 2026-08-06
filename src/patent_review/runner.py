@@ -234,6 +234,14 @@ class _TaskInfoValidationError(M2Error):
     pass
 
 
+class _TaskInfoClaimContinuityError(M2Error):
+    def __init__(self, claim_number: int) -> None:
+        self.claim_number = claim_number
+        super().__init__(
+            f"claim {claim_number} is not a continuous match in selected target fulltext"
+        )
+
+
 def _execution_routes(profile: str, routes: Mapping[str, dict] | None) -> dict[str, dict]:
     if profile not in EXECUTION_PROFILES:
         raise M2Error("execution_profile must be fixture or formal")
@@ -2194,7 +2202,7 @@ def validate_task_info(
         if not isinstance(text, str) or not text.strip():
             raise M2Error("claim text must be non-empty")
         if _normalized_text(text) not in normalized_fulltext:
-            raise M2Error(f"claim {number} is not a continuous match in selected target fulltext")
+            raise _TaskInfoClaimContinuityError(number)
         previous = number
 
     priority_dates = _string_list(value["priority_dates"], "priority_dates")
@@ -2206,6 +2214,21 @@ def validate_task_info(
     if value["prior_art_cutoff_date"] != cutoff:
         raise M2Error("prior_art_cutoff_date must equal earliest priority_date, otherwise filing_date")
     return json.loads(json.dumps(value, ensure_ascii=False))
+
+
+def _task_info_repair_feedback(error: M2Error) -> dict[str, object] | None:
+    if not isinstance(error, _TaskInfoClaimContinuityError):
+        return None
+    return {
+        "error_code": "claim_text_not_continuous",
+        "field": "claims[].text",
+        "claim_number": error.claim_number,
+        "instruction": (
+            "Re-read the registered selected target_fulltext_path. Replace only claim "
+            f"{error.claim_number} with one continuous passage copied from that normalized fulltext. Do not use PDF "
+            "headers, footers, or parser noise. Return one corrected object only."
+        ),
+    }
 
 
 def _read_agent_file(
@@ -2374,9 +2397,7 @@ def create_langchain_task_info_builder(
                         lambda: graph.invoke(payload, {"callbacks": callbacks})
                         if callbacks else graph.invoke(payload)
                     )
-                    break
                 except StructuredOutputValidationError as error:
-                    validation_seq += 1
                     source = error.source
                     while source is not None and not hasattr(source, "errors"):
                         source = source.__cause__
@@ -2398,6 +2419,7 @@ def create_langchain_task_info_builder(
                         "Dates must be 8-digit YYYYMMDD strings; each claim must contain only "
                         "integer claim_number and string text. Return one corrected object only."
                     )
+                    validation_seq += 1
                     raw = json.dumps(
                         error.ai_message.tool_calls,
                         ensure_ascii=False,
@@ -2428,6 +2450,49 @@ def create_langchain_task_info_builder(
                             "TaskInfoSchema repair remained invalid"
                         ) from None
                     message["validation_feedback"] = feedback
+                    continue
+                if not isinstance(result, dict) or "structured_response" not in result:
+                    raise M2Error("TaskInfo Agent returned no structured_response")
+                feedback = (
+                    context["_task_info_repair_feedback"](result["structured_response"])
+                    if callable(context.get("_task_info_repair_feedback"))
+                    else None
+                )
+                if feedback is None:
+                    break
+                validation_seq += 1
+                raw = json.dumps(
+                    result["structured_response"],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    default=str,
+                ).encode()
+                _register_json(
+                    context["_database"],
+                    case_workspace,
+                    context["case_id"],
+                    "task-info",
+                    context["_attempt_id"],
+                    context["_attempt_dir"],
+                    f"validation_feedback_{validation_seq:03d}.json",
+                    "validation_summary",
+                    {
+                        "schema_version": 1,
+                        "status": "rejected",
+                        "error_class": "task_info_business_validation_failed",
+                        "error_code": feedback["error_code"],
+                        "field": feedback["field"],
+                        "claim_number": feedback["claim_number"],
+                        "feedback": feedback["instruction"],
+                        "output_sha256": hashlib.sha256(raw).hexdigest(),
+                    },
+                )
+                if repair:
+                    raise _TaskInfoValidationError(
+                        "TaskInfo business repair remained invalid"
+                    ) from None
+                message["validation_feedback"] = feedback
         if not isinstance(result, dict) or "structured_response" not in result:
             raise M2Error("TaskInfo Agent returned no structured_response")
         return result["structured_response"]
@@ -2460,6 +2525,24 @@ def _materialize_task_info(
         return validated
     if task_info_builder is None and runtime_candidates is None:
         return None
+    context = {
+        "case_id": case_id,
+        "workspace": str(case_workspace),
+        "aliases": sorted(aliases),
+        "target_fetch_result": fetch_result,
+        "target_fulltext_path": fetch_result["fulltext_path"],
+        "target_fulltext_sha256": fetch_result["fulltext_sha256"],
+        "execution_profile": execution_profile,
+    }
+    if task_info_builder is None:
+        def repair_feedback(value: object) -> dict[str, object] | None:
+            try:
+                validate_task_info(case_id, aliases, value, fulltext)
+            except M2Error as error:
+                return _task_info_repair_feedback(error)
+            return None
+
+        context["_task_info_repair_feedback"] = repair_feedback
     value, attempt_id, attempt_dir = _invoke_candidate_model(
         database,
         case_workspace,
@@ -2468,15 +2551,7 @@ def _materialize_task_info(
         "coordinator",
         route_snapshot,
         TASK_INFO_PROMPT_HASH,
-        {
-            "case_id": case_id,
-            "workspace": str(case_workspace),
-            "aliases": sorted(aliases),
-            "target_fetch_result": fetch_result,
-            "target_fulltext_path": fetch_result["fulltext_path"],
-            "target_fulltext_sha256": fetch_result["fulltext_sha256"],
-            "execution_profile": execution_profile,
-        },
+        context,
         fixed_invoke=task_info_builder,
         runtime_candidates=runtime_candidates,
         factory=create_langchain_task_info_builder,

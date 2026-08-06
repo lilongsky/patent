@@ -810,6 +810,143 @@ class M2Test(unittest.TestCase):
                 4,
             )
 
+    def test_task_info_claim_continuity_repairs_once_on_same_candidate(self):
+        routes, runtime = candidate_routes()
+        case_workspace = self.create_formal_target(self.workspace_root, routes)
+        private = "private-api-key https://private.invalid"
+        invalid = task_info()
+        invalid["claims"][0]["text"] = private
+        model = scripted_task_info_model(invalid, task_info())
+
+        with mock.patch("patent_review.runner.build_model", return_value=model):
+            result = _materialize_task_info(
+                case_workspace / "workflow.sqlite",
+                case_workspace,
+                CASE_ID,
+                None,
+                routes["coordinator"],
+                "formal",
+                runtime["coordinator"],
+            )
+
+        self.assertEqual(result["claims"][0]["text"], task_info()["claims"][0]["text"])
+        self.assertIsNotNone(current_selection(case_workspace / "workflow.sqlite", CASE_ID, "task-info"))
+        feedback = json.loads(
+            (case_workspace / "attempts/task-info/attempt_001/validation_feedback_001.json")
+            .read_text(encoding="utf-8")
+        )
+        self.assertEqual(feedback["error_class"], "task_info_business_validation_failed")
+        self.assertEqual(feedback["error_code"], "claim_text_not_continuous")
+        self.assertEqual(feedback["field"], "claims[].text")
+        self.assertEqual(feedback["claim_number"], 1)
+        self.assertIn("selected target_fulltext_path", feedback["feedback"])
+        self.assertIn("headers, footers, or parser noise", feedback["feedback"])
+        repair_message = json.loads(model.seen_messages[2][-1].content)
+        self.assertEqual(repair_message["validation_feedback"]["claim_number"], 1)
+        self.assertNotIn(private, repair_message["validation_feedback"].values())
+        self.assertNotIn(private.encode(), b"".join(
+            path.read_bytes() for path in case_workspace.rglob("*") if path.is_file()
+        ))
+        with contextlib.closing(sqlite3.connect(case_workspace / "workflow.sqlite")) as connection:
+            self.assertEqual(
+                connection.execute(
+                    """
+                    SELECT attempt_id, candidate_position, provider, model, reasoning_effort_requested
+                    FROM model_calls WHERE task_key = 'task-info'
+                    GROUP BY attempt_id, candidate_position, provider, model, reasoning_effort_requested
+                    """
+                ).fetchall(),
+                [("attempt_001", 1, "opencodeGO", "coordinator-opencodeGO-model", "high")],
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT status FROM attempts WHERE task_key = 'task-info'"
+                ).fetchall(),
+                [("completed",)],
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT count(*) FROM model_calls WHERE task_key = 'task-info'"
+                ).fetchone()[0],
+                4,
+            )
+
+    def test_task_info_claim_continuity_second_failure_stops_without_downstream_or_leak(self):
+        routes, runtime = candidate_routes()
+        case_workspace = self.create_formal_target(self.workspace_root, routes)
+        private = "private-api-key https://private.invalid"
+        invalid = task_info()
+        invalid["claims"][0]["text"] = private
+        model = scripted_task_info_model(invalid, invalid)
+
+        with mock.patch("patent_review.runner.build_model", return_value=model):
+            with self.assertRaisesRegex(M2Error, "business repair remained invalid"):
+                _materialize_task_info(
+                    case_workspace / "workflow.sqlite",
+                    case_workspace,
+                    CASE_ID,
+                    None,
+                    routes["coordinator"],
+                    "formal",
+                    runtime["coordinator"],
+                )
+
+        database = case_workspace / "workflow.sqlite"
+        self.assertIsNone(current_selection(database, CASE_ID, "task-info"))
+        self.assertIsNone(current_selection(database, CASE_ID, "feature"))
+        self.assertFalse((case_workspace / "task_info.json").exists())
+        self.assertNotIn(private.encode(), b"".join(
+            path.read_bytes() for path in case_workspace.rglob("*") if path.is_file()
+        ))
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT candidate_position, status, error_class FROM attempts WHERE task_key = 'task-info'"
+                ).fetchall(),
+                [(1, "failed", "task_info_validation_failed")],
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT count(*) FROM artifacts WHERE task_key = 'task-info' AND kind = 'validation_summary'"
+                ).fetchone()[0],
+                2,
+            )
+
+    def test_task_info_alias_conflict_does_not_trigger_business_repair(self):
+        routes, runtime = candidate_routes()
+        case_workspace = self.create_formal_target(self.workspace_root, routes)
+        invalid = {**task_info(), "publication_number": "CN999999999A"}
+        model = scripted_task_info_model(invalid)
+
+        with mock.patch("patent_review.runner.build_model", return_value=model):
+            with self.assertRaisesRegex(M2Error, "registered alias"):
+                _materialize_task_info(
+                    case_workspace / "workflow.sqlite",
+                    case_workspace,
+                    CASE_ID,
+                    None,
+                    routes["coordinator"],
+                    "formal",
+                    runtime["coordinator"],
+                )
+
+        database = case_workspace / "workflow.sqlite"
+        self.assertIsNone(current_selection(database, CASE_ID, "task-info"))
+        self.assertEqual(len(model.seen_messages), 2)
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT candidate_position, status, error_class FROM attempts WHERE task_key = 'task-info'"
+                ).fetchall(),
+                [(1, "failed", "task_info_validation_failed")],
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT count(*) FROM artifacts WHERE task_key = 'task-info' AND kind = 'validation_summary'"
+                ).fetchone()[0],
+                0,
+            )
+
     def test_task_info_second_schema_failure_stops_without_selection_or_leak(self):
         routes, runtime = candidate_routes()
         case_workspace = self.create_formal_target(self.workspace_root, routes)
