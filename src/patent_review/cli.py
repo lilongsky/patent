@@ -131,8 +131,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_runtime_options(create)
     create.add_argument("--workspace-root", type=Path, default=Path("workspace"))
     for command in ("run", "resume"):
-        action = case_commands.add_parser(command, help=f"{command} the M2 case workflow")
+        action = case_commands.add_parser(command, help=f"{command} the case workflow")
         action.add_argument("case_id")
+        action.add_argument("--m4-1", action="store_true", help="run the fixed patent-only M4.1 slice")
         _add_runtime_options(action)
         action.add_argument(
             "--patent-source-root", type=Path, default=Path.home() / "Desktop" / "patent"
@@ -230,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
                             None if not isinstance(task_value, dict) else lambda _context: task_value
                         ),
                         feature_agent=_fixture_feature(document),
+                        m4_1=args.m4_1,
                         resume=action == ("case", "resume"),
                         execution_profile=execution_profile,
                         routes=routes,
