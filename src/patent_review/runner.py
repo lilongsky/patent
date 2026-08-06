@@ -78,9 +78,10 @@ limit; ignore legacy Write/Bash/output mechanics. Use read_file and map
 mcp__epo__search_patents to epo_search. Select exactly one doc_id from a successful receipt.
 Keep coverage_barrier open and do not enter later rounds.""",
     "screen": """This is the formal M3.2 single-candidate Screen slice. Follow the appended
-source patent contract for professional policy. The Runner owns persistence; ignore legacy
-Write/Bash/output mechanics. Use read_file, return selected with the exact candidate doc_id
-or rejected with null, and do not fetch, compare, or enter later rounds.""",
+source patent contract for professional policy. The Runner owns persistence and candidate
+identity; ignore legacy Write/Bash/output mechanics. Use read_file, return exactly
+{\"decision\":\"selected\"} or {\"decision\":\"rejected\"}, and do not fetch, compare,
+or enter later rounds.""",
     "fetch": """This is the formal M3.2 single-document Fetch slice. Follow the appended
 source patent contract for professional policy. The Runner owns immutable persistence and
 the 8-call limit; ignore legacy Write/Bash/output mechanics. Use read_file and call
@@ -98,7 +99,9 @@ values. Never prepend project_path, workspace, or case_id; never use absolute pa
 invent legacy fixed names. Missing paths must not be guessed, derived, or read.""",
     "screen": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
 This role may call read_file only with the exact supplied search_path value. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names.
-Missing paths must not be guessed, derived, or read.""",
+The Runner exclusively owns candidate identity, candidate position, and persisted doc_id.
+Return exactly one decision field with selected or rejected; never return doc_id, candidate_doc_id,
+candidate_position, receipt fields, or any other field. Missing paths must not be guessed, derived, or read.""",
     "fetch": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
 The SOURCE PATENT CONTRACT and every references/ file it mentions are already embedded above for professional policy only. Do not use case read_file to reread any source-contract, Skill, or reference path; those are not case artifacts.
 This role may call read_file only with the exact supplied screen_path value. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names.
@@ -200,7 +203,6 @@ class SearchAgentResultSchema(TypedDict):
 @with_config(ConfigDict(extra="forbid", strict=True))
 class ScreenAgentResultSchema(TypedDict):
     decision: Literal["selected", "rejected"]
-    doc_id: str | None
 
 
 @with_config(ConfigDict(extra="forbid", strict=True))
@@ -2651,10 +2653,15 @@ def create_langchain_m3_agent(
         )
         payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
         with ls.tracing_context(enabled=False):
-            result = invoke_model(
-                lambda: graph.invoke(payload, {"callbacks": callbacks})
-                if callbacks else graph.invoke(payload)
-            )
+            try:
+                result = invoke_model(
+                    lambda: graph.invoke(payload, {"callbacks": callbacks})
+                    if callbacks else graph.invoke(payload)
+                )
+            except StructuredOutputValidationError:
+                if role == "screen":
+                    return {}
+                raise
         if not isinstance(result, dict) or "structured_response" not in result:
             raise M2Error(f"{role} Agent returned no structured_response")
         return result["structured_response"]
@@ -3055,7 +3062,8 @@ def _m3_state(
     }
     if round_context is not None:
         screen_fields |= {"round_id", "search_goal", "target_feature_ids", "known_doc_ids"}
-    if candidate_position > 1:
+    screen_has_candidate_identity = candidate_position > 1 or full_receipt_screening
+    if screen_has_candidate_identity:
         screen_fields |= {"candidate_position", "candidate_doc_id"}
     if full_receipt_screening:
         screen_fields.add("candidate_mode")
@@ -3063,7 +3071,7 @@ def _m3_state(
         not isinstance(screen_result, dict)
         or set(screen_result) != screen_fields
         or screen_result["schema_version"] != (
-            4 if full_receipt_screening
+            5 if full_receipt_screening
             else 3 if candidate_position > 1 else 2 if round_context is not None else 1
         )
         or screen_result["case_id"] != case_id
@@ -3075,7 +3083,7 @@ def _m3_state(
         or screen_result["coverage_barrier"] != "open"
         or (full_receipt_screening and screen_result["candidate_mode"] != "full_receipt_screening")
         or (
-            candidate_position > 1
+            screen_has_candidate_identity
             and (screen_result["candidate_position"], screen_result["candidate_doc_id"])
             != (candidate_position, candidate["doc_id"])
         )
@@ -3423,33 +3431,21 @@ def _run_m3(
             ),
         )
         try:
-            if value == {"decision": "rejected", "doc_id": candidate["doc_id"]}:
-                _register_json(
-                    database, workspace, case_id, screen_key, attempt_id, attempt_dir,
-                    "normalization.json", "screen_normalization",
-                    {
-                        "schema_version": 1,
-                        "status": "normalized",
-                        "normalization": "rejected_candidate_doc_id_to_null",
-                        "decision": "rejected",
-                        "doc_id_matches_candidate": True,
-                    },
-                )
-                value = {"decision": "rejected", "doc_id": None}
-            if not isinstance(value, dict) or set(value) != {"decision", "doc_id"} or (
-                value["decision"] not in {"selected", "rejected"}
-                or value["doc_id"] != (
-                    candidate["doc_id"] if value["decision"] == "selected" else None
-                )
+            if (
+                not isinstance(value, dict)
+                or set(value) != {"decision"}
+                or value["decision"] not in {"selected", "rejected"}
             ):
                 raise M2Error("Screen Agent result is invalid")
             result = {
                 "schema_version": (
-                    4 if full_receipt_screening
+                    5 if full_receipt_screening
                     else 3 if candidate_position > 1 else 2 if round_context else 1
                 ),
                 "case_id": case_id, "task_key": screen_key,
-                **value, "search_path": search_selection["artifact_path"],
+                "decision": value["decision"],
+                "doc_id": candidate["doc_id"] if value["decision"] == "selected" else None,
+                "search_path": search_selection["artifact_path"],
                 "search_sha256": search_selection["artifact_sha256"], "coverage_barrier": "open",
             }
             if full_receipt_screening:
@@ -3458,7 +3454,7 @@ def _run_m3(
                 result.update({key: round_context[key] for key in (
                     "round_id", "search_goal", "target_feature_ids", "known_doc_ids",
                 )})
-            if candidate_position > 1:
+            if candidate_position > 1 or full_receipt_screening:
                 result.update(
                     candidate_position=candidate_position,
                     candidate_doc_id=candidate["doc_id"],
@@ -3481,9 +3477,8 @@ def _run_m3(
                         if isinstance(decision, str) and decision in {"selected", "rejected"}
                         else "invalid"
                     ),
-                    "doc_id_matches_candidate": (
-                        isinstance(value, dict)
-                        and value.get("doc_id") == candidate["doc_id"]
+                    "has_extra_fields": (
+                        isinstance(value, dict) and bool(set(value) - {"decision"})
                     ),
                 },
             )

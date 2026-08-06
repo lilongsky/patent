@@ -120,6 +120,32 @@ class ParallelToolsChatModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=message)])
 
 
+class ScreenDecisionChatModel(BaseChatModel):
+    _calls: int = PrivateAttr(default=0)
+
+    @property
+    def _llm_type(self):
+        return "screen-decision"
+
+    def bind_tools(self, _tools, **_kwargs):
+        return self
+
+    def _generate(self, _messages, stop=None, run_manager=None, **_kwargs):
+        self._calls += 1
+        message = AIMessage(content="", tool_calls=[
+            {
+                "name": "read_file",
+                "args": {"relative_path": "search.json"},
+                "id": "read",
+            }
+        ] if self._calls == 1 else [{
+            "name": "ScreenAgentResultSchema",
+            "args": {"decision": "selected"},
+            "id": "result",
+        }])
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+
 FAKE_EPO_SCHEMAS = {
     "search_patents": {
         "type": "object",
@@ -317,13 +343,7 @@ def agents(*, search_calls=1, fetch_calls=1, selected_doc=DOC_ID, comparisons=No
 
     def screen(context):
         context["read_file"](context["search_path"])
-        return {
-            "decision": screen_decision,
-            "doc_id": (
-                context["search_result"]["candidate"]["doc_id"]
-                if screen_decision == "selected" else None
-            ),
-        }
+        return {"decision": screen_decision}
 
     def fetch(context):
         context["read_file"](context["screen_path"])
@@ -539,48 +559,22 @@ class M3Test(unittest.TestCase):
         selection = current_selection(self.database, CASE_ID, "screen:round_001")
         screen = json.loads((self.workspace / selection["artifact_path"]).read_text())
         self.assertEqual((screen["decision"], screen["doc_id"]), ("rejected", None))
-        with contextlib.closing(sqlite3.connect(self.database)) as connection:
-            self.assertEqual(connection.execute(
-                "SELECT count(*) FROM attempts WHERE task_key LIKE 'fetch:%'"
-            ).fetchone()[0], 0)
-
-    def test_screen_rejected_candidate_doc_id_is_normalized_without_fetch(self):
-        fixture_agents = agents()
-
-        def screen(context):
-            context["read_file"](context["search_path"])
-            return {"decision": "rejected", "doc_id": context["candidate"]["doc_id"]}
-
-        fixture_agents["screen"] = screen
-        result = self.run_m3(m3_agents=fixture_agents)
-        self.assertEqual(result["status"], "screen_rejected")
-        selection = current_selection(self.database, CASE_ID, "screen:round_001")
-        value = json.loads((self.workspace / selection["artifact_path"]).read_text())
-        audit = json.loads((
+        self.assertFalse((
             self.workspace / "attempts/screen_round_001/attempt_001/normalization.json"
-        ).read_text())
-        self.assertEqual((value["decision"], value["doc_id"]), ("rejected", None))
-        self.assertEqual(audit, {
-            "schema_version": 1,
-            "status": "normalized",
-            "normalization": "rejected_candidate_doc_id_to_null",
-            "decision": "rejected",
-            "doc_id_matches_candidate": True,
-        })
+        ).exists())
         with contextlib.closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute(
                 "SELECT count(*) FROM attempts WHERE task_key LIKE 'fetch:%'"
             ).fetchone()[0], 0)
 
-    def test_screen_other_doc_ids_fail_closed_with_redacted_failure(self):
-        wrong_doc_id = "US20220000001A1"
+    def test_screen_extra_doc_id_fails_closed_with_redacted_failure(self):
         for decision in ("selected", "rejected"):
             with self.subTest(decision=decision):
                 fixture_agents = agents()
 
                 def screen(context, decision=decision):
                     context["read_file"](context["search_path"])
-                    return {"decision": decision, "doc_id": wrong_doc_id}
+                    return {"decision": decision, "doc_id": context["candidate"]["doc_id"]}
 
                 fixture_agents["screen"] = screen
                 with self.assertRaisesRegex(M2Error, "Screen Agent result is invalid"):
@@ -594,9 +588,38 @@ class M3Test(unittest.TestCase):
                     "status": "failed",
                     "error_class": "screen_validation_failed",
                     "decision": decision,
-                    "doc_id_matches_candidate": False,
+                    "has_extra_fields": True,
                 })
                 self.assertIsNone(current_selection(self.database, CASE_ID, "screen:round_001"))
+                self.assertFalse((
+                    self.workspace / f"attempts/screen_round_001/{attempt}/normalization.json"
+                ).exists())
+        with contextlib.closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM attempts WHERE task_key LIKE 'fetch:%'"
+            ).fetchone()[0], 0)
+
+    def test_screen_wrong_decision_fails_closed_with_redacted_failure(self):
+        fixture_agents = agents()
+
+        def screen(context):
+            context["read_file"](context["search_path"])
+            return {"decision": "unknown"}
+
+        fixture_agents["screen"] = screen
+        with self.assertRaisesRegex(M2Error, "Screen Agent result is invalid"):
+            self.run_m3(m3_agents=fixture_agents)
+        failure = json.loads((
+            self.workspace / "attempts/screen_round_001/attempt_001/validation_failure.json"
+        ).read_text())
+        self.assertEqual(failure, {
+            "schema_version": 1,
+            "status": "failed",
+            "error_class": "screen_validation_failed",
+            "decision": "invalid",
+            "has_extra_fields": False,
+        })
+        self.assertIsNone(current_selection(self.database, CASE_ID, "screen:round_001"))
         with contextlib.closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute(
                 "SELECT count(*) FROM attempts WHERE task_key LIKE 'fetch:%'"
@@ -902,6 +925,8 @@ class M32FormalTest(unittest.TestCase):
         self.assertNotIn("search_path", prompts["search"])
         self.assertIn("search_path", prompts["screen"])
         self.assertNotIn("task_info_path", prompts["screen"])
+        self.assertIn("Runner exclusively owns candidate identity", prompts["screen"])
+        self.assertIn("never return doc_id", prompts["screen"])
         self.assertIn("screen_path", prompts["fetch"])
         self.assertIn(
             "The SOURCE PATENT CONTRACT and every references/ file it mentions are already embedded above",
@@ -935,6 +960,19 @@ class M32FormalTest(unittest.TestCase):
             self.assertTrue(callable(
                 create_langchain_m3_agent(role, NoopChatModel(), ROOT, "source contract")
             ))
+
+    def test_formal_screen_agent_returns_only_decision(self):
+        agent = create_langchain_m3_agent(
+            "screen", ScreenDecisionChatModel(), ROOT, "source contract"
+        )
+        self.assertEqual(agent({
+            "case_id": CASE_ID,
+            "task_key": "screen:round_001",
+            "search_path": "search.json",
+            "search_sha256": "a" * 64,
+            "candidate": CANDIDATE,
+            "read_file": lambda _path: "search result",
+        }), {"decision": "selected"})
 
     def test_formal_agent_serializes_parallel_tool_calls(self):
         model = ParallelToolsChatModel()

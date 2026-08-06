@@ -45,7 +45,7 @@ def continuation_agents(decide, observed=None):
         doc_id = context["candidate"]["doc_id"]
         observed.append((context["round_id"], context["candidate_position"], doc_id))
         decision = decide(context["round_id"], doc_id)
-        return {"decision": decision, "doc_id": doc_id if decision == "selected" else None}
+        return {"decision": decision}
 
     def fetch(context):
         context["read_file"](context["screen_path"])
@@ -207,6 +207,15 @@ class M42Test(unittest.TestCase):
         self.assertEqual(
             (value["status"], value["next_state"], value["round_barrier"]),
             ("selected", "selected_compare", "closed"),
+        )
+        screen = current_selection(
+            self.database, CASE_ID, "screen:round_002:candidate_002"
+        )
+        screen_value = json.loads((self.workspace / screen["artifact_path"]).read_text())
+        self.assertEqual(
+            (screen_value["schema_version"], screen_value["candidate_position"],
+             screen_value["candidate_doc_id"]),
+            (3, 2, THIRD_DOC_ID),
         )
         self.assertEqual(
             sha256_file(self.workspace / queue["artifact_path"])[0],

@@ -59,7 +59,7 @@ def agents(decide, *, selected_doc_id=None, observed=None, compare_hook=None):
         doc_id = context["candidate"]["doc_id"]
         observed.append((context["candidate_position"], doc_id))
         decision = decide(doc_id)
-        return {"decision": decision, "doc_id": doc_id if decision == "selected" else None}
+        return {"decision": decision}
 
     def fetch(context):
         context["read_file"](context["screen_path"])
@@ -218,6 +218,19 @@ class M43Test(unittest.TestCase):
             (queue_value["status"], queue_value["round_barrier"], len(queue_value["selected"])),
             ("complete", "closed", len(selected)),
         )
+        search = current_selection(self.database, CASE_ID, "search:round_001")
+        for position, doc_id in ((1, REJECTED_DOC_ID), (3, selected[1])):
+            task_key = (
+                "screen:round_001"
+                if position == 1 else f"screen:round_001:candidate_{position:03d}"
+            )
+            screen = current_selection(self.database, CASE_ID, task_key)
+            screen_value = json.loads((self.workspace / screen["artifact_path"]).read_text())
+            self.assertEqual(
+                (screen_value["schema_version"], screen_value["candidate_position"],
+                 screen_value["candidate_doc_id"], screen_value["search_sha256"]),
+                (5, position, doc_id, search["artifact_sha256"]),
+            )
         with sqlite3.connect(self.database) as connection:
             self.assertEqual(connection.execute(
                 "SELECT count(*) FROM attempts WHERE task_key = ?", (f"fetch:{REJECTED_DOC_ID}",)
@@ -406,7 +419,7 @@ class M43Test(unittest.TestCase):
                 ("screen:round_001",),
             ).fetchall(), [("failed",), ("completed",)])
 
-    def test_invalid_screen_doc_id_keeps_barrier_open_and_resumes_only_screen(self):
+    def test_extra_screen_doc_id_keeps_barrier_open_and_resumes_only_screen(self):
         doc_id, wrong_doc_id = "US20220000001A1", "US20220000002A1"
         fixture_agents = agents(lambda _doc_id: "selected")
 
@@ -434,7 +447,7 @@ class M43Test(unittest.TestCase):
             "status": "failed",
             "error_class": "screen_validation_failed",
             "decision": "selected",
-            "doc_id_matches_candidate": False,
+            "has_extra_fields": True,
         })
         self.assertIsNone(current_selection(self.database, CASE_ID, "screen:round_001"))
         barrier = current_selection(self.database, CASE_ID, "barrier:patent-coverage:m4-3")

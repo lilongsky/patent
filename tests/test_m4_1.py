@@ -66,7 +66,7 @@ def round_agents(observed, *, close_round_2_gap=True):
 
     def screen(context):
         context["read_file"](context["search_path"])
-        return {"decision": "selected", "doc_id": context["candidate"]["doc_id"]}
+        return {"decision": "selected"}
 
     def fetch(context):
         context["read_file"](context["screen_path"])

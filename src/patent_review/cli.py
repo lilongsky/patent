@@ -75,8 +75,7 @@ def _fixture_m3(document: dict) -> dict:
 
     def screen(context):
         context["read_file"](context["search_path"])
-        doc_id = context["search_result"]["candidate"]["doc_id"]
-        return {"decision": "selected", "doc_id": doc_id}
+        return {"decision": "selected"}
 
     def fetch(context):
         context["read_file"](context["screen_path"])
