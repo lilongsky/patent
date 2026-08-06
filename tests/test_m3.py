@@ -3,15 +3,18 @@ import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
+from langchain.agents.structured_output import StructuredOutputValidationError
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -144,6 +147,93 @@ class ScreenDecisionChatModel(BaseChatModel):
             "id": "result",
         }])
         return ChatResult(generations=[ChatGeneration(message=message)])
+
+
+class SchemaValidationSource(Exception):
+    def __init__(self, field_path):
+        self.field_path = field_path
+
+    def errors(self, **_kwargs):
+        return [{"loc": self.field_path}]
+
+
+class SchemaRepairGraph:
+    def __init__(self, role, tools, *, schema_failures, response_overrides, barrier=None):
+        self.role = role
+        self.tools = tools
+        self.schema_failures = schema_failures
+        self.response_overrides = response_overrides
+        self.barrier = barrier
+        self.calls = 0
+        self.messages = []
+
+    def _callbacks(self, config):
+        callbacks = [] if config is None else config.get("callbacks", [])
+        run_id = uuid.uuid4()
+        for callback in callbacks:
+            callback.on_chat_model_start({}, [], run_id=run_id)
+        return callbacks, run_id
+
+    @staticmethod
+    def _complete(callbacks, run_id):
+        for callback in callbacks:
+            callback.on_llm_end(None, run_id=run_id)
+
+    def _invalid_output(self):
+        fields = {
+            "search": ("selected_doc_id",),
+            "screen": ("decision",),
+            "fetch": ("doc_id",),
+            "compare": ("feature_comparisons", 0, "conclusion"),
+        }
+        raw = f"raw-schema-output-{self.role}"
+        return StructuredOutputValidationError(
+            f"{self.role}-schema",
+            SchemaValidationSource(fields[self.role]),
+            AIMessage(content=raw, tool_calls=[{
+                "name": f"{self.role}-schema",
+                "args": {"raw": raw},
+                "id": "invalid",
+            }]),
+        )
+
+    def _normal_result(self, message):
+        if self.role == "search":
+            self.tools[0](message["task_info_path"])
+            self.tools[0](message["feature_path"])
+            receipt = self.tools[1]("ti=object")
+            default = {"selected_doc_id": receipt["candidates"][0]["doc_id"]}
+        elif self.role == "screen":
+            self.tools[0](message["search_path"])
+            default = {"decision": "selected"}
+        elif self.role == "fetch":
+            self.tools[0](message["screen_path"])
+            self.tools[1](message["doc_id"])
+            default = {"doc_id": message["doc_id"]}
+        else:
+            for path, _sha256 in message["packet"]["inputs"].values():
+                self.tools[0](path)
+            default = {"feature_comparisons": [{
+                "feature_id": "F1",
+                "conclusion": "disclosed",
+                "evidence": "Object data.",
+            }]}
+        override = self.response_overrides.get(self.role)
+        return default if override is None else override(message)
+
+    def invoke(self, payload, config=None):
+        self.calls += 1
+        message = json.loads(payload["messages"][0]["content"])
+        self.messages.append(message)
+        callbacks, run_id = self._callbacks(config)
+        if self.calls <= self.schema_failures:
+            if self.barrier is not None:
+                self.barrier.wait(timeout=10)
+            self._complete(callbacks, run_id)
+            raise self._invalid_output()
+        result = self._normal_result(message)
+        self._complete(callbacks, run_id)
+        return {"structured_response": result}
 
 
 FAKE_EPO_SCHEMAS = {
@@ -1273,6 +1363,269 @@ class M32FormalTest(unittest.TestCase):
         fake_epo.validate.assert_called_once_with()
         fake_epo.close.assert_called_once_with()
         self.assertEqual(json.loads(output.getvalue())["status"], "compare_selected")
+
+
+class M3SchemaRepairTest(unittest.TestCase):
+    def setUp(self):
+        self._prepare_formal_case()
+
+    def _prepare_formal_case(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.workspace_root = Path(temporary.name) / "workspace"
+        self.routes, self.runtime = formal_routes()
+        create_case_from_identifier(
+            self.workspace_root,
+            APPLICATION_ID,
+            {"google_patents": lambda _value: {
+                **identity(),
+                "evidence_ref": f"https://patents.google.com/patent/{CASE_ID}/en",
+            }},
+            execution_profile="formal",
+            routes=self.routes,
+        )
+        target = {
+            "status": "success",
+            "publication_number": CASE_ID,
+            "application_number": APPLICATION_ID,
+            "source_format": "html",
+            "complete": True,
+            "sections": {
+                "abstract": "用于测试的摘要。",
+                "description": "这里是完整说明书。",
+                "claims": CLAIM,
+            },
+            "fulltext": TARGET_TEXT,
+            "evidence_ref": f"https://patents.google.com/patent/{CASE_ID}/en",
+        }
+        self.assertEqual(
+            run_case(
+                self.workspace_root,
+                CASE_ID,
+                fetch_sources={
+                    "google_patents_pdf": lambda _context: {
+                        "status": "failed", "error": "offline_pdf_unavailable",
+                    },
+                    "google_patents_html": lambda _context: target,
+                },
+                task_info_builder=lambda _context: task_info(),
+                feature_agent=feature,
+                execution_profile="formal",
+                routes=self.routes,
+                runtime_candidates=self.runtime,
+            )["status"],
+            "feature_selected",
+        )
+        self.workspace = self.workspace_root / CASE_ID
+        self.database = self.workspace / "workflow.sqlite"
+
+    def _run_formal_m3(
+        self,
+        *,
+        schema_failures=None,
+        response_overrides=None,
+        candidates=None,
+        m4_3=False,
+        barriers=None,
+    ):
+        schema_failures = {} if schema_failures is None else schema_failures
+        response_overrides = {} if response_overrides is None else response_overrides
+        candidates = [CANDIDATE] if candidates is None else candidates
+        barriers = {} if barriers is None else barriers
+        self.graphs = {}
+        graphs_lock = threading.Lock()
+
+        def create_graph(**kwargs):
+            role = kwargs["name"]
+            graph = SchemaRepairGraph(
+                role,
+                kwargs["tools"],
+                schema_failures=schema_failures.get(role, 0),
+                response_overrides=response_overrides,
+                barrier=barriers.get(role),
+            )
+            with graphs_lock:
+                self.graphs.setdefault(role, []).append(graph)
+            return graph
+
+        def compare_source(context):
+            doc_id = context["doc_id"]
+            return {
+                "status": "success",
+                "doc_id": doc_id,
+                "evidence_ref": "https://ops.epo.org/3.2/rest-services/published-data",
+                "raw_fulltext": f"Original {doc_id} fulltext.",
+                "fulltext": f"# {doc_id}\n\nClaims\n1. Object data.",
+            }
+
+        with mock.patch(
+            "patent_review.runner.build_model", side_effect=lambda value: value
+        ), mock.patch("langchain.agents.create_agent", side_effect=create_graph):
+            return run_case(
+                self.workspace_root,
+                CASE_ID,
+                fetch_sources={},
+                epo_search=lambda _request: {
+                    "status": "success",
+                    "results": candidates,
+                    "total_results": len(candidates),
+                },
+                compare_fetch_source=compare_source,
+                m4_3=m4_3,
+                execution_profile="formal",
+                routes=self.routes,
+                runtime_candidates=self.runtime,
+                m3_prompts={
+                    role: f"source contract {role}"
+                    for role in ("search", "screen", "fetch", "compare")
+                },
+            )
+
+    def _validation_summaries(self, task_key):
+        with sqlite3.connect(self.database) as connection:
+            rows = connection.execute(
+                """
+                SELECT relative_path FROM artifacts
+                WHERE task_key = ? AND kind = 'validation_summary'
+                ORDER BY relative_path
+                """,
+                (task_key,),
+            ).fetchall()
+        return [json.loads((self.workspace / row[0]).read_text()) for row in rows]
+
+    def test_screen_schema_repair_reuses_one_attempt_and_preserves_identity(self):
+        result = self._run_formal_m3(schema_failures={"screen": 1})
+        self.assertEqual(result["status"], "compare_selected")
+        screen_graphs = self.graphs["screen"]
+        self.assertEqual((len(screen_graphs), screen_graphs[0].calls), (1, 2))
+        feedback = screen_graphs[0].messages[1]["validation_feedback"]
+        self.assertEqual(feedback["role"], "screen")
+        self.assertEqual(feedback["error_code"], "structured_output_validation_failed")
+        self.assertEqual(feedback["field_paths"], ["decision"])
+        self.assertNotIn("candidate", feedback)
+
+        selection = current_selection(self.database, CASE_ID, "screen:round_001")
+        value = json.loads((self.workspace / selection["artifact_path"]).read_text())
+        self.assertEqual((value["decision"], value["doc_id"]), ("selected", DOC_ID))
+        with sqlite3.connect(self.database) as connection:
+            attempts = connection.execute(
+                """
+                SELECT candidate_position, status, error_class FROM attempts
+                WHERE task_key = 'screen:round_001' ORDER BY attempt_id
+                """
+            ).fetchall()
+            calls = connection.execute(
+                """
+                SELECT candidate_position, provider, model, reasoning_effort_requested
+                FROM model_calls WHERE task_key = 'screen:round_001' ORDER BY call_seq
+                """
+            ).fetchall()
+        expected = self.runtime["screen"][0]
+        self.assertEqual(attempts, [(1, "completed", None)])
+        self.assertEqual(calls, [
+            (1, expected.provider, expected.model, expected.reasoning_effort_requested),
+            (1, expected.provider, expected.model, expected.reasoning_effort_requested),
+        ])
+        summaries = self._validation_summaries("screen:round_001")
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(summaries[0]["error_class"], "m3_schema_validation_failed")
+        self.assertRegex(summaries[0]["output_sha256"], r"^[0-9a-f]{64}$")
+        self.assertNotIn(
+            b"raw-schema-output-screen",
+            b"".join(path.read_bytes() for path in self.workspace.rglob("*") if path.is_file()),
+        )
+
+    def test_second_schema_failure_fails_closed_without_fallback_or_downstream_work(self):
+        with self.assertRaisesRegex(
+            M2Error, "screen:round_001 structured output validation failed"
+        ):
+            self._run_formal_m3(schema_failures={"screen": 2})
+        self.assertEqual((len(self.graphs["screen"]), self.graphs["screen"][0].calls), (1, 2))
+        self.assertIsNone(current_selection(self.database, CASE_ID, "screen:round_001"))
+        with sqlite3.connect(self.database) as connection:
+            attempts = connection.execute(
+                """
+                SELECT candidate_position, status, error_class FROM attempts
+                WHERE task_key = 'screen:round_001' ORDER BY attempt_id
+                """
+            ).fetchall()
+            fetches = connection.execute(
+                "SELECT count(*) FROM attempts WHERE task_key LIKE 'fetch:%'"
+            ).fetchone()[0]
+        self.assertEqual(attempts, [(1, "failed", "m3_schema_validation_failed")])
+        self.assertEqual(fetches, 0)
+        summaries = self._validation_summaries("screen:round_001")
+        self.assertEqual(len(summaries), 2)
+        self.assertTrue(all(
+            value["error_class"] == "m3_schema_validation_failed"
+            and re.fullmatch(r"[0-9a-f]{64}", value["output_sha256"])
+            for value in summaries
+        ))
+        persisted = b"".join(
+            path.read_bytes() for path in self.workspace.rglob("*") if path.is_file()
+        )
+        self.assertNotIn(b"raw-schema-output-screen", persisted)
+
+    def test_search_fetch_and_compare_share_the_schema_repair_loop(self):
+        for role in ("search", "fetch", "compare"):
+            with self.subTest(role=role):
+                self._prepare_formal_case()
+                self.assertEqual(
+                    self._run_formal_m3(schema_failures={role: 1})["status"],
+                    "compare_selected",
+                )
+                graphs = self.graphs[role]
+                self.assertEqual((len(graphs), graphs[0].calls), (1, 2))
+                self.assertEqual(len(self._validation_summaries(
+                    "search:round_001" if role == "search"
+                    else f"fetch:{DOC_ID}" if role == "fetch" else f"compare:{DOC_ID}"
+                )), 1)
+
+    def test_business_validation_does_not_enter_schema_repair(self):
+        with self.assertRaisesRegex(M2Error, "selected no candidate"):
+            self._run_formal_m3(response_overrides={
+                "search": lambda _message: {"selected_doc_id": "US20220000001A1"},
+            })
+        self.assertEqual(self.graphs["search"][0].calls, 1)
+        self.assertEqual(self._validation_summaries("search:round_001"), [])
+        with sqlite3.connect(self.database) as connection:
+            error_class = connection.execute(
+                "SELECT error_class FROM attempts WHERE task_key = 'search:round_001'"
+            ).fetchone()[0]
+        self.assertEqual(error_class, "search_validation_failed")
+
+    def test_m4_3_concurrent_feedback_artifacts_stay_in_their_task_attempts(self):
+        candidates = [
+            {**CANDIDATE, "doc_id": "US20220000001A1"},
+            {**CANDIDATE, "doc_id": "US20220000002A1"},
+        ]
+        result = self._run_formal_m3(
+            schema_failures={"fetch": 1},
+            candidates=candidates,
+            m4_3=True,
+            barriers={"fetch": threading.Barrier(2)},
+        )
+        self.assertEqual(result["status"], "m4_3_coverage_closed")
+        self.assertEqual(sorted(graph.calls for graph in self.graphs["fetch"]), [2, 2])
+        with sqlite3.connect(self.database) as connection:
+            rows = connection.execute(
+                """
+                SELECT task_key, attempt_id, relative_path FROM artifacts
+                WHERE task_key LIKE 'fetch:%' AND kind = 'validation_summary'
+                ORDER BY task_key
+                """
+            ).fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len({Path(row[2]).parent for row in rows}), 2)
+        for task_key, attempt_id, relative_path in rows:
+            self.assertEqual(Path(relative_path).parts[-2], attempt_id)
+            value = json.loads((self.workspace / relative_path).read_text())
+            self.assertEqual((value["role"], value["field_paths"]), ("fetch", ["doc_id"]))
+            self.assertNotIn("doc_id", value)
+        self.assertNotIn(
+            b"raw-schema-output-fetch",
+            b"".join(path.read_bytes() for path in self.workspace.rglob("*") if path.is_file()),
+        )
 
 
 if __name__ == "__main__":
