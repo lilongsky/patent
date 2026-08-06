@@ -697,13 +697,27 @@ class M3Test(unittest.TestCase):
 
 
 class M32FormalTest(unittest.TestCase):
-    def test_source_contract_is_preserved_before_runner_path_overlay(self):
+    def test_source_contract_is_preserved_before_role_aware_runner_path_overlay(self):
         source = "read(file_path={project_path}/workspace/{publication_number}/legacy.json)"
-        prompt = _m3_prompt("screen", source)
-        self.assertIn(source, prompt)
-        self.assertGreater(prompt.rfind("M3 RUNTIME PATH CONTRACT"), prompt.index(source))
-        self.assertIn("Never prepend project_path, workspace, or case_id", prompt)
-        self.assertIn("never use absolute paths or invent legacy fixed names", prompt)
+        prompts = {
+            role: _m3_prompt(role, source)
+            for role in ("search", "screen", "fetch", "compare")
+        }
+        for prompt in prompts.values():
+            self.assertIn(source, prompt)
+            self.assertGreater(prompt.rfind("M3 RUNTIME PATH CONTRACT"), prompt.index(source))
+            self.assertIn("Never prepend project_path, workspace, or case_id", prompt)
+            self.assertIn("Missing paths must not be guessed, derived, or read", prompt)
+        self.assertIn("task_info_path", prompts["search"])
+        self.assertIn("feature_path", prompts["search"])
+        self.assertNotIn("search_path", prompts["search"])
+        self.assertIn("search_path", prompts["screen"])
+        self.assertNotIn("task_info_path", prompts["screen"])
+        self.assertIn("screen_path", prompts["fetch"])
+        self.assertNotIn("task_info_path", prompts["fetch"])
+        self.assertNotIn("feature_path", prompts["fetch"])
+        self.assertNotIn("search_path", prompts["fetch"])
+        self.assertIn("packet.inputs", prompts["compare"])
 
     def test_all_formal_agents_construct_with_langchain_tools_and_no_checkpointer(self):
         for role in ("search", "screen", "fetch", "compare"):

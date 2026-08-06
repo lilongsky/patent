@@ -90,12 +90,20 @@ appended source patent contract for professional policy. The Runner owns input p
 persistence; ignore legacy Write/Bash/output mechanics. Use read_file, cover every Feature
 in packet order, and do not make a final legal judgment or close the barrier.""",
 }
-M3_RUNTIME_PATH_OVERLAY = """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
-Every read_file argument must be the exact Runner-provided path relative to the current
-case workspace. Use the supplied task_info_path, feature_path, search_path, screen_path,
-and packet input paths exactly as given. Never prepend project_path, workspace, or case_id;
-never use absolute paths or invent legacy fixed names such as feature_result.json. Use
-task_info.json only when it is the supplied task_info_path. Do not read any other path."""
+M3_RUNTIME_PATH_OVERLAY = {
+    "search": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
+This role may call read_file only with the exact supplied task_info_path or feature_path
+values. Never prepend project_path, workspace, or case_id; never use absolute paths or
+invent legacy fixed names. Missing paths must not be guessed, derived, or read.""",
+    "screen": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
+This role may call read_file only with the exact supplied search_path value. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names.
+Missing paths must not be guessed, derived, or read.""",
+    "fetch": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
+This role may call read_file only with the exact supplied screen_path value. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names.
+Missing paths must not be guessed, derived, or read.""",
+    "compare": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
+This role may call read_file only with the exact paths listed in packet.inputs. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names. Missing paths must not be guessed, derived, or read.""",
+}
 DOC_ID = re.compile(r"^[A-Z]{2}[A-Z0-9.]{3,30}$")
 TASK_INFO_PROMPT = """Create TaskInfoSchema version 1 for the selected target patent.
 Use read_file on the exact Runner-provided target_fulltext_path before answering. Do not
@@ -2789,7 +2797,7 @@ def _m3_prompt(role: str, source_contract: str) -> str:
         + "\n\nSOURCE PATENT CONTRACT:\n"
         + source_contract
         + "\n\n"
-        + M3_RUNTIME_PATH_OVERLAY
+        + M3_RUNTIME_PATH_OVERLAY[role]
     )
 
 
