@@ -20,7 +20,7 @@ from urllib.parse import unquote, urlsplit
 from langchain.agents.structured_output import StructuredOutputValidationError, ToolStrategy
 from pydantic import ConfigDict, with_config
 
-from .artifacts import secure_path, sha256_file
+from .artifacts import ArtifactError, secure_path, sha256_file
 from .config import RuntimeCandidate
 from .db import (
     APPLICATION_NUMBER,
@@ -235,6 +235,14 @@ class _TaskInfoValidationError(M2Error):
 
 
 class _M3StructuredOutputValidationError(M2Error):
+    pass
+
+
+class _M3ToolInputValidationError(M2Error):
+    pass
+
+
+class _AgentReadPathError(M2Error):
     pass
 
 
@@ -1273,6 +1281,26 @@ def _invoke_candidate_model(
                 error_class="task_info_validation_failed",
             )
             raise M2Error(str(error)) from None
+        except _M3ToolInputValidationError:
+            _record_model_attempt_failure(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                route_snapshot,
+                prompt_sha256,
+                position,
+                "m3_tool_input_failed",
+            )
+            terminate_attempt(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                "failed",
+                error_class="m3_tool_input_failed",
+            )
+            raise M2Error("M3 agent tool input validation failed") from None
         except _M3StructuredOutputValidationError:
             _record_model_attempt_failure(
                 database,
@@ -2277,7 +2305,7 @@ def _read_agent_file(
     try:
         path = secure_path(case_workspace, relative_path, must_exist=True)
         if not path.is_file():
-            raise M2Error(f"{task_key} read_file requires a regular file")
+            raise _AgentReadPathError(f"{task_key} read_file requires a regular file")
         text = path.read_text(encoding="utf-8")
     except Exception:
         if telemetry:
@@ -2695,11 +2723,17 @@ def create_langchain_m3_agent(
     active_context: dict = {}
     tool_lock = threading.Lock()
     validation_seq = 0
+    repairable_tool_error = False
 
     def read_file(relative_path: str) -> str:
         """Read one Runner-approved UTF-8 artifact from the current case."""
+        nonlocal repairable_tool_error
         with tool_lock:
-            return active_context["read_file"](relative_path)
+            try:
+                return active_context["read_file"](relative_path)
+            except (ArtifactError, _AgentReadPathError):
+                repairable_tool_error = True
+                raise
 
     def epo_search(query: str) -> dict:
         """Run one EPO CQL patent search; failures are returned as structured results."""
@@ -2728,7 +2762,7 @@ def create_langchain_m3_agent(
     )
 
     def invoke(context: dict) -> object:
-        nonlocal active_context, validation_seq
+        nonlocal active_context, validation_seq, repairable_tool_error
         active_context = context
         validation_seq = 0
 
@@ -2748,12 +2782,16 @@ def create_langchain_m3_agent(
 
         def reject_output(error_code: str, field_paths: list[str], value: object) -> dict:
             nonlocal validation_seq
+            tool_error = error_code == "artifact_read_failed"
             feedback = {
                 "role": role,
                 "error_code": error_code,
                 "field_paths": field_paths,
                 "instruction": (
-                    f"Return exactly one valid structured object for the {role} role, "
+                    "Use only the exact relative paths supplied in the Runner input. "
+                    "For Compare, copy them from packet.inputs."
+                    if tool_error
+                    else f"Return exactly one valid structured object for the {role} role, "
                     "with no prose or extra fields."
                 ),
             }
@@ -2771,9 +2809,17 @@ def create_langchain_m3_agent(
                     {
                         "schema_version": 1,
                         "status": "rejected",
-                        "error_class": "m3_schema_validation_failed",
+                        "error_class": (
+                            "m3_tool_input_failed"
+                            if tool_error else "m3_schema_validation_failed"
+                        ),
                         **feedback,
-                        "output_sha256": output_sha256(value),
+                        "output_sha256": (
+                            hashlib.sha256(
+                                b"tool:read_file:artifact_read_failed"
+                            ).hexdigest()
+                            if tool_error else output_sha256(value)
+                        ),
                     },
                 )
             return feedback
@@ -2801,6 +2847,7 @@ def create_langchain_m3_agent(
         )
         with ls.tracing_context(enabled=False):
             for repair in range(2):
+                repairable_tool_error = False
                 payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
                 try:
                     result = invoke_model(
@@ -2834,6 +2881,16 @@ def create_langchain_m3_agent(
                         fields,
                         error.ai_message.tool_calls,
                     )
+                except ModelTechnicalError:
+                    raise
+                except Exception:
+                    if not repairable_tool_error:
+                        raise
+                    feedback = reject_output(
+                        "artifact_read_failed",
+                        ["read_file.relative_path"],
+                        None,
+                    )
                 else:
                     if isinstance(result, dict) and "structured_response" in result:
                         break
@@ -2843,6 +2900,10 @@ def create_langchain_m3_agent(
                         result,
                     )
                 if repair:
+                    if feedback["error_code"] == "artifact_read_failed":
+                        raise _M3ToolInputValidationError(
+                            "M3 tool input repair remained invalid"
+                        ) from None
                     raise _M3StructuredOutputValidationError(
                         "M3 structured output repair remained invalid"
                     ) from None

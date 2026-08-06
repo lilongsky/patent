@@ -177,6 +177,9 @@ class SchemaRepairGraph:
         missing_failures=0,
         missing_non_dict=False,
         missing_unserializable=False,
+        artifact_read_failures=0,
+        artifact_read_calls=1,
+        artifact_read_path="invented-model-artifact",
         technical_error=None,
         barrier=None,
     ):
@@ -186,12 +189,16 @@ class SchemaRepairGraph:
         self.missing_failures = missing_failures
         self.missing_non_dict = missing_non_dict
         self.missing_unserializable = missing_unserializable
+        self.artifact_read_failures = artifact_read_failures
+        self.artifact_read_calls = artifact_read_calls
+        self.artifact_read_path = artifact_read_path
         self.technical_error = technical_error
         self.response_overrides = response_overrides
         self.barrier = barrier
         self.calls = 0
         self.messages = []
         self.missing_output = None
+        self.read_paths = []
 
     def _callbacks(self, config):
         callbacks = [] if config is None else config.get("callbacks", [])
@@ -235,22 +242,37 @@ class SchemaRepairGraph:
             return self.missing_output
         return [raw] if self.missing_non_dict else {"messages": [raw]}
 
+    def _read_file(self, path):
+        self.read_paths.append(path)
+        return self.tools[0](path)
+
+    def _invalid_read(self):
+        error = None
+        for _ in range(self.artifact_read_calls):
+            try:
+                self._read_file(self.artifact_read_path)
+            except Exception as value:
+                error = value
+        if error is None:
+            raise AssertionError("invalid read_file call did not fail")
+        raise error
+
     def _normal_result(self, message):
         if self.role == "search":
-            self.tools[0](message["task_info_path"])
-            self.tools[0](message["feature_path"])
+            self._read_file(message["task_info_path"])
+            self._read_file(message["feature_path"])
             receipt = self.tools[1]("ti=object")
             default = {"selected_doc_id": receipt["candidates"][0]["doc_id"]}
         elif self.role == "screen":
-            self.tools[0](message["search_path"])
+            self._read_file(message["search_path"])
             default = {"decision": "selected"}
         elif self.role == "fetch":
-            self.tools[0](message["screen_path"])
+            self._read_file(message["screen_path"])
             self.tools[1](message["doc_id"])
             default = {"doc_id": message["doc_id"]}
         else:
             for path, _sha256 in message["packet"]["inputs"].values():
-                self.tools[0](path)
+                self._read_file(path)
             default = {"feature_comparisons": [{
                 "feature_id": "F1",
                 "conclusion": "disclosed",
@@ -276,6 +298,11 @@ class SchemaRepairGraph:
         if self.calls <= self.schema_failures + self.missing_failures:
             self._complete(callbacks, run_id)
             return self._missing_output()
+        if self.calls <= (
+            self.schema_failures + self.missing_failures + self.artifact_read_failures
+        ):
+            self._complete(callbacks, run_id)
+            self._invalid_read()
         result = self._normal_result(message)
         self._complete(callbacks, run_id)
         return {"structured_response": result}
@@ -1471,6 +1498,9 @@ class M3SchemaRepairTest(unittest.TestCase):
         missing_failures=None,
         missing_non_dict_roles=(),
         missing_unserializable_roles=(),
+        artifact_read_failures=None,
+        artifact_read_calls=None,
+        artifact_read_paths=None,
         technical_failures=None,
         response_overrides=None,
         candidates=None,
@@ -1479,6 +1509,11 @@ class M3SchemaRepairTest(unittest.TestCase):
     ):
         schema_failures = {} if schema_failures is None else schema_failures
         missing_failures = {} if missing_failures is None else missing_failures
+        artifact_read_failures = (
+            {} if artifact_read_failures is None else artifact_read_failures
+        )
+        artifact_read_calls = {} if artifact_read_calls is None else artifact_read_calls
+        artifact_read_paths = {} if artifact_read_paths is None else artifact_read_paths
         technical_failures = {} if technical_failures is None else technical_failures
         response_overrides = {} if response_overrides is None else response_overrides
         candidates = [CANDIDATE] if candidates is None else candidates
@@ -1497,6 +1532,9 @@ class M3SchemaRepairTest(unittest.TestCase):
                 missing_failures=missing_failures.get(role, 0),
                 missing_non_dict=role in missing_non_dict_roles,
                 missing_unserializable=role in missing_unserializable_roles,
+                artifact_read_failures=artifact_read_failures.get(role, 0),
+                artifact_read_calls=artifact_read_calls.get(role, 1),
+                artifact_read_path=artifact_read_paths.get(role, "invented-model-artifact"),
                 technical_error=technical_failures.get((role, candidate.provider)),
                 barrier=barriers.get(role),
             )
@@ -1692,6 +1730,199 @@ class M3SchemaRepairTest(unittest.TestCase):
             b"raw-missing-output-screen",
             b"".join(path.read_bytes() for path in self.workspace.rglob("*") if path.is_file()),
         )
+
+    def test_compare_artifact_read_failure_repairs_in_one_attempt(self):
+        for wrong_path in ("invented-model-artifact", "attempts"):
+            with self.subTest(wrong_path=wrong_path):
+                self._prepare_formal_case()
+                self.assertEqual(
+                    self._run_formal_m3(
+                        artifact_read_failures={"compare": 1},
+                        artifact_read_paths={"compare": wrong_path},
+                    )["status"],
+                    "compare_selected",
+                )
+                graph = self.graphs["compare"][0]
+                self.assertEqual((len(self.graphs["compare"]), graph.calls), (1, 2))
+                feedback = graph.messages[1]["validation_feedback"]
+                self.assertEqual(feedback, {
+                    "role": "compare",
+                    "error_code": "artifact_read_failed",
+                    "field_paths": ["read_file.relative_path"],
+                    "instruction": (
+                        "Use only the exact relative paths supplied in the Runner input. "
+                        "For Compare, copy them from packet.inputs."
+                    ),
+                })
+                expected_paths = [
+                    value[0] for value in graph.messages[1]["packet"]["inputs"].values()
+                ]
+                self.assertEqual(graph.read_paths, [wrong_path, *expected_paths])
+                selection = current_selection(self.database, CASE_ID, f"compare:{DOC_ID}")
+                self.assertIsNotNone(selection)
+                with sqlite3.connect(self.database) as connection:
+                    attempts = connection.execute(
+                        """
+                        SELECT candidate_position, status, error_class FROM attempts
+                        WHERE task_key = ? ORDER BY attempt_id
+                        """,
+                        (f"compare:{DOC_ID}",),
+                    ).fetchall()
+                    calls = connection.execute(
+                        """
+                        SELECT candidate_position, provider, model, reasoning_effort_requested
+                        FROM model_calls WHERE task_key = ? ORDER BY call_seq
+                        """,
+                        (f"compare:{DOC_ID}",),
+                    ).fetchall()
+                    failed_tools = connection.execute(
+                        """
+                        SELECT count(*) FROM tool_calls
+                        WHERE task_key = ? AND status = 'failed'
+                          AND error_class = 'artifact_read_failed'
+                        """,
+                        (f"compare:{DOC_ID}",),
+                    ).fetchone()[0]
+                expected = self.runtime["compare"][0]
+                self.assertEqual(attempts, [(1, "completed", None)])
+                self.assertEqual(calls, [
+                    (1, expected.provider, expected.model, expected.reasoning_effort_requested),
+                    (1, expected.provider, expected.model, expected.reasoning_effort_requested),
+                ])
+                self.assertEqual(failed_tools, 1)
+                summaries = self._validation_summaries(f"compare:{DOC_ID}")
+                self.assertEqual(summaries, [{
+                    "schema_version": 1,
+                    "status": "rejected",
+                    "error_class": "m3_tool_input_failed",
+                    **feedback,
+                    "output_sha256": hashlib.sha256(
+                        b"tool:read_file:artifact_read_failed"
+                    ).hexdigest(),
+                }])
+                self.assertNotIn(wrong_path, json.dumps(summaries))
+
+    def test_second_artifact_read_failure_fails_closed_without_fallback(self):
+        with self.assertRaisesRegex(M2Error, "tool input validation failed"):
+            self._run_formal_m3(artifact_read_failures={"compare": 2})
+        graph = self.graphs["compare"][0]
+        self.assertEqual((len(self.graphs["compare"]), graph.calls), (1, 2))
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"compare:{DOC_ID}"))
+        with sqlite3.connect(self.database) as connection:
+            attempts = connection.execute(
+                """
+                SELECT candidate_position, status, error_class FROM attempts
+                WHERE task_key = ? ORDER BY attempt_id
+                """,
+                (f"compare:{DOC_ID}",),
+            ).fetchall()
+            tool_calls = connection.execute(
+                """
+                SELECT status, error_class FROM tool_calls
+                WHERE task_key = ? ORDER BY call_seq
+                """,
+                (f"compare:{DOC_ID}",),
+            ).fetchall()
+        self.assertEqual(attempts, [(1, "failed", "m3_tool_input_failed")])
+        self.assertEqual(tool_calls, [
+            ("failed", "artifact_read_failed"),
+            ("failed", "artifact_read_failed"),
+        ])
+        summaries = self._validation_summaries(f"compare:{DOC_ID}")
+        self.assertEqual(len(summaries), 2)
+        self.assertTrue(all(
+            value["error_class"] == "m3_tool_input_failed"
+            and value["error_code"] == "artifact_read_failed"
+            and value["field_paths"] == ["read_file.relative_path"]
+            and value["output_sha256"] == hashlib.sha256(
+                b"tool:read_file:artifact_read_failed"
+            ).hexdigest()
+            for value in summaries
+        ))
+        self.assertNotIn("invented-model-artifact", json.dumps(summaries))
+
+    def test_tool_failure_after_schema_or_missing_repair_uses_shared_budget(self):
+        for name, prior, prior_error_code in (
+            (
+                "schema",
+                {"schema_failures": {"compare": 1}},
+                "structured_output_validation_failed",
+            ),
+            (
+                "missing",
+                {"missing_failures": {"compare": 1}},
+                "structured_response_missing",
+            ),
+        ):
+            with self.subTest(name=name):
+                self._prepare_formal_case()
+                with self.assertRaisesRegex(M2Error, "tool input validation failed"):
+                    self._run_formal_m3(
+                        artifact_read_failures={"compare": 1},
+                        **prior,
+                    )
+                graph = self.graphs["compare"][0]
+                self.assertEqual((len(self.graphs["compare"]), graph.calls), (1, 2))
+                self.assertIsNone(current_selection(self.database, CASE_ID, f"compare:{DOC_ID}"))
+                summaries = self._validation_summaries(f"compare:{DOC_ID}")
+                self.assertEqual(
+                    [value["error_code"] for value in summaries],
+                    [prior_error_code, "artifact_read_failed"],
+                )
+                with sqlite3.connect(self.database) as connection:
+                    error_class = connection.execute(
+                        "SELECT error_class FROM attempts WHERE task_key = ?",
+                        (f"compare:{DOC_ID}",),
+                    ).fetchone()[0]
+                self.assertEqual(error_class, "m3_tool_input_failed")
+
+    def test_unicode_read_failure_is_not_tool_repaired(self):
+        with mock.patch(
+            "patent_review.runner._read_agent_file",
+            side_effect=UnicodeError("invalid UTF-8"),
+        ), self.assertRaisesRegex(
+            M2Error, "search:round_001 model returned no valid structured output"
+        ):
+            self._run_formal_m3()
+        self.assertEqual((len(self.graphs["search"]), self.graphs["search"][0].calls), (1, 1))
+        self.assertIsNone(current_selection(self.database, CASE_ID, "search:round_001"))
+        self.assertEqual(self._validation_summaries("search:round_001"), [])
+        with sqlite3.connect(self.database) as connection:
+            attempts = connection.execute(
+                """
+                SELECT candidate_position, status, error_class FROM attempts
+                WHERE task_key = 'search:round_001' ORDER BY attempt_id
+                """
+            ).fetchall()
+        self.assertEqual(attempts, [(1, "failed", "model_output_failed")])
+
+    def test_multiple_artifact_read_failures_in_one_graph_register_one_summary(self):
+        self.assertEqual(
+            self._run_formal_m3(
+                artifact_read_failures={"compare": 1},
+                artifact_read_calls={"compare": 5},
+            )["status"],
+            "compare_selected",
+        )
+        graph = self.graphs["compare"][0]
+        self.assertEqual((len(self.graphs["compare"]), graph.calls), (1, 2))
+        summaries = self._validation_summaries(f"compare:{DOC_ID}")
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(
+            (summaries[0]["error_code"], summaries[0]["field_paths"]),
+            ("artifact_read_failed", ["read_file.relative_path"]),
+        )
+        self.assertNotIn("invented-model-artifact", json.dumps(summaries))
+        with sqlite3.connect(self.database) as connection:
+            failed_tools = connection.execute(
+                """
+                SELECT count(*) FROM tool_calls
+                WHERE task_key = ? AND status = 'failed'
+                  AND error_class = 'artifact_read_failed'
+                """,
+                (f"compare:{DOC_ID}",),
+            ).fetchone()[0]
+        self.assertEqual(failed_tools, 5)
 
     def test_technical_failure_still_advances_only_to_the_fallback_candidate(self):
         self.assertEqual(
