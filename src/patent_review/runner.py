@@ -12,8 +12,11 @@ import unicodedata
 from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Mapping, Sequence, TypedDict
+from typing import Callable, Literal, Mapping, Sequence, TypedDict, get_args
 from urllib.parse import unquote, urlsplit
+
+from langchain.agents.structured_output import StructuredOutputValidationError, ToolStrategy
+from pydantic import ConfigDict, with_config
 
 from .artifacts import secure_path, sha256_file
 from .config import RuntimeCandidate
@@ -53,7 +56,10 @@ TARGET_FETCH_SOURCES = (
     "public_official_pdf",
     "epo_fulltext",
 )
-APPLICANT_TYPES = {"university", "research_institute", "enterprise", "individual", "unknown"}
+ApplicantType = Literal[
+    "university", "research_institute", "enterprise", "individual", "unknown"
+]
+APPLICANT_TYPES = set(get_args(ApplicantType))
 CLAIM_TYPES = {"independent", "dependent"}
 EXECUTION_PROFILES = {"fixture", "formal"}
 FIXTURE_CONFIG_HASH = hashlib.sha256(b"patent-review-m2-explicit-fixture-v1").hexdigest()
@@ -61,10 +67,20 @@ TASK_INFO_PROMPT = """Create TaskInfoSchema version 1 for the selected target pa
 Use read_file on the exact Runner-provided target_fulltext_path before answering. Do not
 guess identifiers, dates, applicants, classifications, or claims. Copy every claim as one
 continuous passage from the selected fulltext. Set prior_art_cutoff_date to the earliest
-priority date, or filing_date when there is no priority date. Return only the schema."""
+priority date, or filing_date when there is no priority date. applicant_type must be exactly
+one of university, research_institute, enterprise, individual, or unknown. Each claim must
+contain only integer claim_number and string text. Dates must be 8-digit YYYYMMDD strings.
+Return only the schema."""
 TASK_INFO_PROMPT_HASH = hashlib.sha256(TASK_INFO_PROMPT.encode()).hexdigest()
 
 
+@with_config(ConfigDict(extra="forbid", strict=True))
+class ClaimSchema(TypedDict):
+    claim_number: int
+    text: str
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
 class TaskInfoSchema(TypedDict):
     schema_version: int
     case_id: str
@@ -74,8 +90,8 @@ class TaskInfoSchema(TypedDict):
     abstract: str
     ipc_classifications: list[str]
     applicants: list[str]
-    applicant_type: str
-    claims: list[dict]
+    applicant_type: ApplicantType
+    claims: list[ClaimSchema]
     priority_dates: list[str]
     filing_date: str
     publication_date: str | None
@@ -102,6 +118,10 @@ class FeatureResultSchema(TypedDict):
 
 
 class M2Error(BusinessRuleError):
+    pass
+
+
+class _TaskInfoValidationError(M2Error):
     pass
 
 
@@ -1018,6 +1038,7 @@ def _invoke_candidate_model(
             "_candidate_position": position,
             "_database": database,
             "_attempt_id": attempt_id,
+            "_attempt_dir": attempt_dir,
             "_route_snapshot": route_snapshot,
         }
         started = None
@@ -1072,6 +1093,26 @@ def _invoke_candidate_model(
                 error_class=error.error_class,
             )
             continue
+        except _TaskInfoValidationError as error:
+            _record_model_attempt_failure(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                route_snapshot,
+                prompt_sha256,
+                position,
+                "task_info_validation_failed",
+            )
+            terminate_attempt(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                "failed",
+                error_class="task_info_validation_failed",
+            )
+            raise M2Error(str(error)) from None
         except Exception:
             error_class = (
                 "model_invocation_failed"
@@ -2126,6 +2167,7 @@ def create_langchain_task_info_builder(
 
     active_context: dict = {}
     tool_call_seq = 0
+    validation_seq = 0
 
     def read_file(relative_path: str) -> str:
         """Read one UTF-8 text artifact from this case workspace."""
@@ -2143,16 +2185,17 @@ def create_langchain_task_info_builder(
         model=model,
         tools=[read_file],
         system_prompt=TASK_INFO_PROMPT,
-        response_format=TaskInfoSchema,
+        response_format=ToolStrategy(TaskInfoSchema, handle_errors=False),
         checkpointer=False,
         store=None,
         name="task-info",
     )
 
     def invoke(context: dict) -> object:
-        nonlocal active_context, tool_call_seq
+        nonlocal active_context, tool_call_seq, validation_seq
         active_context = context
         tool_call_seq = 0
+        validation_seq = 0
         message = {
             key: context[key]
             for key in (
@@ -2162,11 +2205,69 @@ def create_langchain_task_info_builder(
         }
         callbacks = _model_callbacks(context, "task-info", TASK_INFO_PROMPT_HASH)
         with ls.tracing_context(enabled=False):
-            payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
-            result = invoke_model(
-                lambda: graph.invoke(payload, {"callbacks": callbacks})
-                if callbacks else graph.invoke(payload)
-            )
+            for repair in range(2):
+                payload = {
+                    "messages": [{"role": "user", "content": json.dumps(message)}]
+                }
+                try:
+                    result = invoke_model(
+                        lambda: graph.invoke(payload, {"callbacks": callbacks})
+                        if callbacks else graph.invoke(payload)
+                    )
+                    break
+                except StructuredOutputValidationError as error:
+                    validation_seq += 1
+                    source = error.source
+                    while source is not None and not hasattr(source, "errors"):
+                        source = source.__cause__
+                    fields = sorted({
+                        ".".join(map(str, item["loc"]))
+                        for item in (
+                            source.errors(
+                                include_url=False,
+                                include_context=False,
+                                include_input=False,
+                            )
+                            if source is not None else []
+                        )
+                    }) or ["unknown"]
+                    feedback = (
+                        f"TaskInfoSchema validation failed for field(s): {', '.join(fields)}. "
+                        "applicant_type must be one lowercase string exactly equal to one of: "
+                        "university, research_institute, enterprise, individual, unknown. "
+                        "Dates must be 8-digit YYYYMMDD strings; each claim must contain only "
+                        "integer claim_number and string text. Return one corrected object only."
+                    )
+                    raw = json.dumps(
+                        error.ai_message.tool_calls,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        default=str,
+                    ).encode()
+                    _register_json(
+                        context["_database"],
+                        case_workspace,
+                        context["case_id"],
+                        "task-info",
+                        context["_attempt_id"],
+                        context["_attempt_dir"],
+                        f"validation_feedback_{validation_seq:03d}.json",
+                        "validation_summary",
+                        {
+                            "schema_version": 1,
+                            "status": "rejected",
+                            "error_class": "task_info_schema_validation_failed",
+                            "fields": fields,
+                            "feedback": feedback,
+                            "output_sha256": hashlib.sha256(raw).hexdigest(),
+                        },
+                    )
+                    if repair:
+                        raise _TaskInfoValidationError(
+                            "TaskInfoSchema repair remained invalid"
+                        ) from None
+                    message["validation_feedback"] = feedback
         if not isinstance(result, dict) or "structured_response" not in result:
             raise M2Error("TaskInfo Agent returned no structured_response")
         return result["structured_response"]

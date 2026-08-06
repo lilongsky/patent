@@ -11,6 +11,10 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -21,6 +25,8 @@ from patent_review.db import current_selection, terminate_attempt  # noqa: E402
 from patent_review.model_client import ModelTechnicalError, build_model  # noqa: E402
 from patent_review.runner import (  # noqa: E402
     M2Error,
+    TaskInfoSchema,
+    _materialize_task_info,
     _route_candidates,
     _run_feature,
     _runtime_candidate_pairs,
@@ -198,6 +204,42 @@ def feature_agent(context):
         ],
         "claim_relations": [],
     }
+
+
+class ScriptedChatModel(BaseChatModel):
+    responses: list[AIMessage]
+    seen_messages: list[list[object]] = []
+
+    @property
+    def _llm_type(self):
+        return "scripted"
+
+    def bind_tools(self, _tools, **_kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.seen_messages.append(messages)
+        return ChatResult(generations=[ChatGeneration(message=self.responses.pop(0))])
+
+
+def scripted_task_info_model(*outputs):
+    responses = []
+    for index, output in enumerate(outputs, 1):
+        responses.extend([
+            AIMessage(content="", tool_calls=[{
+                "name": "read_file",
+                "args": {"relative_path": "attempts/target-fetch/attempt_001/fulltext.md"},
+                "id": f"read-{index}",
+                "type": "tool_call",
+            }]),
+            AIMessage(content="", tool_calls=[{
+                "name": TaskInfoSchema.__name__,
+                "args": output,
+                "id": f"task-info-{index}",
+                "type": "tool_call",
+            }]),
+        ])
+    return ScriptedChatModel(responses=responses)
 
 
 class M2Test(unittest.TestCase):
@@ -720,6 +762,86 @@ class M2Test(unittest.TestCase):
                 feature_only=True,
             )
         self.assertFalse((case_workspace / "task_info.json").exists())
+
+    def test_task_info_schema_feedback_repairs_once_on_same_candidate(self):
+        routes, runtime = candidate_routes()
+        case_workspace = self.create_formal_target(self.workspace_root, routes)
+        invalid = {**task_info(), "applicant_type": "company"}
+        invalid["claims"][0]["source"] = "model-extra"
+        model = scripted_task_info_model(invalid, task_info())
+
+        with mock.patch("patent_review.runner.build_model", return_value=model):
+            result = _materialize_task_info(
+                case_workspace / "workflow.sqlite",
+                case_workspace,
+                CASE_ID,
+                None,
+                routes["coordinator"],
+                "formal",
+                runtime["coordinator"],
+            )
+
+        self.assertEqual(result["applicant_type"], "enterprise")
+        feedback = json.loads(
+            (case_workspace / "attempts/task-info/attempt_001/validation_feedback_001.json")
+            .read_text(encoding="utf-8")
+        )
+        self.assertEqual(feedback["fields"], ["applicant_type", "claims.0.source"])
+        self.assertIn("university, research_institute, enterprise, individual, unknown", feedback["feedback"])
+        self.assertIn("one lowercase string", feedback["feedback"])
+        self.assertRegex(feedback["output_sha256"], r"^[0-9a-f]{64}$")
+        self.assertIn("validation_feedback", model.seen_messages[2][-1].content)
+        with contextlib.closing(sqlite3.connect(case_workspace / "workflow.sqlite")) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT DISTINCT candidate_position FROM model_calls WHERE task_key = 'task-info'"
+                ).fetchall(),
+                [(1,)],
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT count(*) FROM model_calls WHERE task_key = 'task-info' AND status = 'completed'"
+                ).fetchone()[0],
+                4,
+            )
+
+    def test_task_info_second_schema_failure_stops_without_selection_or_leak(self):
+        routes, runtime = candidate_routes()
+        case_workspace = self.create_formal_target(self.workspace_root, routes)
+        private = "private-api-key https://private.invalid"
+        invalid = {**task_info(), "applicant_type": private}
+        model = scripted_task_info_model(invalid, invalid)
+
+        with mock.patch("patent_review.runner.build_model", return_value=model):
+            with self.assertRaisesRegex(M2Error, "repair remained invalid"):
+                _materialize_task_info(
+                    case_workspace / "workflow.sqlite",
+                    case_workspace,
+                    CASE_ID,
+                    None,
+                    routes["coordinator"],
+                    "formal",
+                    runtime["coordinator"],
+                )
+
+        database = case_workspace / "workflow.sqlite"
+        self.assertIsNone(current_selection(database, CASE_ID, "task-info"))
+        self.assertNotIn(private.encode(), b"".join(
+            path.read_bytes() for path in case_workspace.rglob("*") if path.is_file()
+        ))
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT candidate_position, status, error_class FROM attempts WHERE task_key = 'task-info'"
+                ).fetchall(),
+                [(1, "failed", "task_info_validation_failed")],
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT count(*) FROM artifacts WHERE task_key = 'task-info' AND kind = 'validation_summary'"
+                ).fetchone()[0],
+                2,
+            )
 
     def test_feature_agent_failure_leaves_failed_attempt(self):
         case_workspace = self.create_confirmed_case()
@@ -1464,6 +1586,13 @@ class M2Test(unittest.TestCase):
         self.assertIs(captured["checkpointer"], False)
         self.assertIsNone(captured["store"])
         self.assertEqual(captured["tracing"], {"enabled": False})
+        schema = captured["response_format"].schema_specs[0].json_schema
+        self.assertFalse(schema["additionalProperties"])
+        self.assertFalse(schema["$defs"]["ClaimSchema"]["additionalProperties"])
+        self.assertEqual(
+            schema["properties"]["applicant_type"]["enum"],
+            ["university", "research_institute", "enterprise", "individual", "unknown"],
+        )
         self.assertNotIn(b"private target text", database.read_bytes())
 
     def test_cli_create_run_resume_and_provide_pdf_are_available(self):
