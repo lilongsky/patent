@@ -140,6 +140,9 @@ def build_parser() -> argparse.ArgumentParser:
         milestone.add_argument(
             "--m4-2", action="store_true", help="continue rejected patent candidates in-round"
         )
+        milestone.add_argument(
+            "--m4-3", action="store_true", help="screen the full receipt and pipeline selected patents"
+        )
         _add_runtime_options(action)
         action.add_argument(
             "--patent-source-root", type=Path, default=Path.home() / "Desktop" / "patent"
@@ -239,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
                         feature_agent=_fixture_feature(document),
                         m4_1=args.m4_1,
                         m4_2=args.m4_2,
+                        m4_3=args.m4_3,
                         resume=action == ("case", "resume"),
                         execution_profile=execution_profile,
                         routes=routes,

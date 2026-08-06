@@ -1,0 +1,508 @@
+import json
+import sqlite3
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from patent_review import runner
+from patent_review.cli import build_parser
+from patent_review.db import BusinessRuleError, clear_selection, current_selection
+from patent_review.runner import (
+    M2Error,
+    _m4_3_candidate_snapshot,
+    _m4_3_states,
+    create_case_from_identifier,
+    run_case,
+)
+from tests.test_m3 import APPLICATION_ID, CASE_ID, CLAIM, TARGET_TEXT, identity, task_info
+from tests.test_m4_1 import two_features
+
+
+REJECTED_DOC_ID = "EP3416029A1"
+
+
+def candidate(doc_id):
+    return {
+        "doc_id": doc_id,
+        "title": f"Prior art {doc_id}",
+        "abstract": f"Object data {doc_id}.",
+        "publication_date": "20200102",
+    }
+
+
+def fetch_success(doc_id):
+    return {
+        "status": "success",
+        "doc_id": doc_id,
+        "evidence_ref": f"fixture://{doc_id}",
+        "raw_fulltext": f"Original {doc_id} fulltext.",
+        "fulltext": (
+            f"# {doc_id}\n\nAbstract\nObject data.\n\n"
+            "Description\nClassification.\n\nClaims\n1. Claim."
+        ),
+    }
+
+
+def agents(decide, *, selected_doc_id=None, observed=None, compare_hook=None):
+    observed = observed if observed is not None else []
+
+    def search(context):
+        context["read_file"](context["task_info_path"])
+        context["read_file"](context["feature_path"])
+        receipt = context["epo_search"]("ti=object")
+        return {"selected_doc_id": selected_doc_id or receipt["candidates"][0]["doc_id"]}
+
+    def screen(context):
+        context["read_file"](context["search_path"])
+        doc_id = context["candidate"]["doc_id"]
+        observed.append((context["candidate_position"], doc_id))
+        decision = decide(doc_id)
+        return {"decision": decision, "doc_id": doc_id if decision == "selected" else None}
+
+    def fetch(context):
+        context["read_file"](context["screen_path"])
+        context["fetch"](context["doc_id"])
+        return {"doc_id": context["doc_id"]}
+
+    def compare(context):
+        for path, _sha256 in context["packet"]["inputs"].values():
+            context["read_file"](path)
+        if compare_hook is not None:
+            compare_hook(context["packet"]["doc_id"])
+        return {"feature_comparisons": [
+            {"feature_id": "F1", "conclusion": "disclosed", "evidence": "Object data."},
+            {"feature_id": "F2", "conclusion": "disclosed", "evidence": "Classification."},
+        ]}
+
+    return {"search": search, "screen": screen, "fetch": fetch, "compare": compare}
+
+
+class M43Test(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.workspace_root = Path(self.temporary.name) / "workspace"
+        create_case_from_identifier(
+            self.workspace_root, APPLICATION_ID,
+            {"google_patents": lambda _value: identity()},
+        )
+        run_case(
+            self.workspace_root,
+            CASE_ID,
+            fetch_sources={"google_patents_html": lambda _context: {
+                "status": "success",
+                "publication_number": CASE_ID,
+                "application_number": APPLICATION_ID,
+                "source_format": "html",
+                "complete": True,
+                "sections": {
+                    "abstract": "用于测试的摘要。",
+                    "description": "这里是完整说明书。",
+                    "claims": CLAIM,
+                },
+                "fulltext": TARGET_TEXT,
+                "evidence_ref": "fixture://target",
+            }},
+            task_info_builder=lambda _context: task_info(),
+            feature_agent=two_features,
+        )
+        self.workspace = self.workspace_root / CASE_ID
+        self.database = self.workspace / "workflow.sqlite"
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def run_m4_3(self, *, m3_agents, epo_search, compare_fetch_source, resume=False):
+        return run_case(
+            self.workspace_root,
+            CASE_ID,
+            fetch_sources={},
+            m3_agents=m3_agents,
+            epo_search=epo_search,
+            compare_fetch_source=compare_fetch_source,
+            m4_3=True,
+            resume=resume,
+        )
+
+    def test_full_receipt_pipelines_selected_candidates_concurrently(self):
+        self.assertTrue(build_parser().parse_args([
+            "case", "run", CASE_ID, "--m4-3",
+        ]).m4_3)
+        selected = [f"US2022{index:07d}A1" for index in range(1, 12)]
+        receipt = [candidate(" ep 3 416 029 a1 "), candidate(REJECTED_DOC_ID)] + [
+            candidate(doc_id) for doc_id in selected
+        ]
+        observed, stages = [], {doc_id: [] for doc_id in selected}
+        lock = threading.Lock()
+        fetch_parallel, fetch_release = threading.Event(), threading.Event()
+        compare_parallel, compare_release = threading.Event(), threading.Event()
+        wait_timeout = 20
+        active_fetch = active_compare = max_fetch = max_compare = 0
+
+        def source(context):
+            nonlocal active_fetch, max_fetch
+            doc_id = context["doc_id"]
+            with lock:
+                active_fetch += 1
+                max_fetch = max(max_fetch, active_fetch)
+                if active_fetch > 1:
+                    fetch_parallel.set()
+            if not fetch_release.wait(wait_timeout):
+                raise RuntimeError("fetch test release timed out")
+            with lock:
+                stages[doc_id].append("fetch")
+                active_fetch -= 1
+            return fetch_success(doc_id)
+
+        def compare_hook(doc_id):
+            nonlocal active_compare, max_compare
+            with lock:
+                active_compare += 1
+                max_compare = max(max_compare, active_compare)
+                if active_compare > 1:
+                    compare_parallel.set()
+            if not compare_release.wait(wait_timeout):
+                raise RuntimeError("compare test release timed out")
+            with lock:
+                stages[doc_id].append("compare")
+                active_compare -= 1
+
+        outcome = {}
+
+        def run_pipeline():
+            try:
+                outcome["result"] = self.run_m4_3(
+                    m3_agents=agents(
+                        lambda doc_id: "rejected" if doc_id == REJECTED_DOC_ID else "selected",
+                        selected_doc_id=selected[-1], observed=observed, compare_hook=compare_hook,
+                    ),
+                    epo_search=lambda _request: {
+                        "status": "success", "results": receipt, "total_results": len(receipt),
+                    },
+                    compare_fetch_source=source,
+                )
+            except BaseException as error:
+                outcome["error"] = error
+
+        thread = threading.Thread(target=run_pipeline)
+        thread.start()
+        try:
+            self.assertTrue(fetch_parallel.wait(wait_timeout))
+            fetch_release.set()
+            self.assertTrue(compare_parallel.wait(wait_timeout))
+            compare_release.set()
+        finally:
+            fetch_release.set()
+            compare_release.set()
+            thread.join(wait_timeout)
+        self.assertFalse(thread.is_alive())
+        if "error" in outcome:
+            raise outcome["error"]
+        result = outcome["result"]
+        self.assertEqual((result["status"], result["next_state"]), ("m4_3_coverage_closed", None))
+        self.assertEqual(observed, list(enumerate([REJECTED_DOC_ID, *selected], 1)))
+        self.assertLessEqual(max_fetch, 10)
+        self.assertLessEqual(max_compare, 10)
+        self.assertGreater(max_fetch, 1)
+        self.assertGreater(max_compare, 1)
+        self.assertTrue(all(stages[doc_id] == ["fetch", "compare"] for doc_id in selected))
+
+        queue = current_selection(self.database, CASE_ID, "candidate-state:m4-3:round_001")
+        queue_value = json.loads((self.workspace / queue["artifact_path"]).read_text())
+        self.assertEqual(queue_value["ordered_candidates"], [
+            {"candidate_position": position, "doc_id": doc_id}
+            for position, doc_id in enumerate([REJECTED_DOC_ID, *selected], 1)
+        ])
+        self.assertEqual(
+            (queue_value["status"], queue_value["round_barrier"], len(queue_value["selected"])),
+            ("complete", "closed", len(selected)),
+        )
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM attempts WHERE task_key = ?", (f"fetch:{REJECTED_DOC_ID}",)
+            ).fetchone()[0], 0)
+        barrier = current_selection(self.database, CASE_ID, "barrier:patent-coverage:m4-3")
+        barrier_value = json.loads((self.workspace / barrier["artifact_path"]).read_text())
+        self.assertEqual(
+            (barrier_value["status"], barrier_value["round_barriers"],
+             {item["doc_id"] for item in barrier_value["selected_compare_evidence"]}),
+            ("closed", {"round_001": "closed"}, set(selected)),
+        )
+
+    def test_failed_selected_fetch_keeps_barrier_open_and_resume_fills_only_gap(self):
+        good_doc, failed_doc = "US20220000001A1", "US20220000002A1"
+        receipt = [candidate(REJECTED_DOC_ID), candidate(good_doc), candidate(failed_doc)]
+        observed = []
+        initial = self.run_m4_3(
+            m3_agents=agents(
+                lambda doc_id: "rejected" if doc_id == REJECTED_DOC_ID else "selected",
+                observed=observed,
+            ),
+            epo_search=lambda _request: {
+                "status": "success", "results": receipt, "total_results": len(receipt),
+            },
+            compare_fetch_source=lambda context: (
+                {"status": "failed", "error_class": "source_failed"}
+                if context["doc_id"] == failed_doc else fetch_success(context["doc_id"])
+            ),
+        )
+        self.assertEqual(
+            (initial["status"], initial["next_state"], initial["failed_doc_ids"]),
+            ("m4_3_round_barrier_open", "fetch_compare", [failed_doc]),
+        )
+        queue = current_selection(self.database, CASE_ID, "candidate-state:m4-3:round_001")
+        queue_value = json.loads((self.workspace / queue["artifact_path"]).read_text())
+        self.assertEqual(
+            (queue_value["status"], queue_value["round_barrier"], queue_value["pending"]),
+            ("await_selected_compare", "open", [{
+                "candidate_position": 3, "doc_id": failed_doc, "next_state": "fetch",
+            }]),
+        )
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT status FROM attempts WHERE task_key = ? ORDER BY attempt_id",
+                (f"fetch:{failed_doc}",),
+            ).fetchall(), [("failed",)])
+
+        resumed = self.run_m4_3(
+            m3_agents=agents(
+                lambda _doc_id: self.fail("selected or rejected Screen was repeated"),
+                observed=[],
+            ),
+            epo_search=lambda _request: self.fail("selected Search was repeated"),
+            compare_fetch_source=lambda context: (
+                self.fail("selected pipeline was repeated")
+                if context["doc_id"] == good_doc else fetch_success(context["doc_id"])
+            ),
+            resume=True,
+        )
+        self.assertEqual((resumed["status"], resumed["failed_doc_ids"]), ("m4_3_coverage_closed", []))
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT status FROM attempts WHERE task_key = ? ORDER BY attempt_id",
+                (f"fetch:{failed_doc}",),
+            ).fetchall(), [("failed",), ("completed",)])
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM attempts WHERE task_key IN (?, ?)",
+                (f"fetch:{good_doc}", f"compare:{good_doc}"),
+            ).fetchone()[0], 2)
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM attempts WHERE task_key LIKE 'screen:round_001%'"
+            ).fetchone()[0], 3)
+
+    def test_failed_doc_ids_follow_receipt_order(self):
+        first_doc, second_doc = "US20220000002A1", "US20220000001A1"
+        result = self.run_m4_3(
+            m3_agents=agents(lambda _doc_id: "selected"),
+            epo_search=lambda _request: {
+                "status": "success",
+                "results": [candidate(first_doc), candidate(second_doc)],
+                "total_results": 2,
+            },
+            compare_fetch_source=lambda _context: {
+                "status": "failed", "error_class": "source_failed",
+            },
+        )
+        self.assertEqual(
+            (result["status"], result["failed_doc_ids"]),
+            ("m4_3_round_barrier_open", [first_doc, second_doc]),
+        )
+
+    def test_selected_fetch_then_compare_failure_resumes_only_compare(self):
+        doc_id = "US20220000001A1"
+
+        def fail_compare(_doc_id):
+            raise RuntimeError("simulated compare technical failure")
+
+        initial = self.run_m4_3(
+            m3_agents=agents(lambda _doc_id: "selected", compare_hook=fail_compare),
+            epo_search=lambda _request: {
+                "status": "success", "results": [candidate(doc_id)], "total_results": 1,
+            },
+            compare_fetch_source=lambda context: fetch_success(context["doc_id"]),
+        )
+        self.assertEqual(
+            (initial["status"], initial["next_state"], initial["failed_doc_ids"]),
+            ("m4_3_round_barrier_open", "fetch_compare", [doc_id]),
+        )
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT status FROM attempts WHERE task_key = ? ORDER BY attempt_id",
+                (f"fetch:{doc_id}",),
+            ).fetchall(), [("completed",)])
+            self.assertEqual(connection.execute(
+                "SELECT status FROM attempts WHERE task_key = ? ORDER BY attempt_id",
+                (f"compare:{doc_id}",),
+            ).fetchall(), [("failed",)])
+
+        resumed = self.run_m4_3(
+            m3_agents=agents(lambda _doc_id: self.fail("Screen was repeated")),
+            epo_search=lambda _request: self.fail("Search was repeated"),
+            compare_fetch_source=lambda _context: self.fail("Fetch was repeated"),
+            resume=True,
+        )
+        self.assertEqual((resumed["status"], resumed["failed_doc_ids"]), ("m4_3_coverage_closed", []))
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT status FROM attempts WHERE task_key = ? ORDER BY attempt_id",
+                (f"fetch:{doc_id}",),
+            ).fetchall(), [("completed",)])
+            self.assertEqual(connection.execute(
+                "SELECT status FROM attempts WHERE task_key = ? ORDER BY attempt_id",
+                (f"compare:{doc_id}",),
+            ).fetchall(), [("failed",), ("completed",)])
+
+    def test_first_screen_failure_keeps_screening_open_and_resumes_only_screen(self):
+        doc_id = "US20220000001A1"
+
+        def fail_screen(_doc_id):
+            raise RuntimeError("simulated screen technical failure")
+
+        initial = self.run_m4_3(
+            m3_agents=agents(fail_screen),
+            epo_search=lambda _request: {
+                "status": "success", "results": [candidate(doc_id)], "total_results": 1,
+            },
+            compare_fetch_source=lambda _context: self.fail("Fetch started before Screen"),
+        )
+        self.assertEqual(
+            (initial["status"], initial["next_state"], initial["candidate_status"]),
+            ("m4_3_round_barrier_open", "screen_candidate", "screening"),
+        )
+        queue = current_selection(self.database, CASE_ID, "candidate-state:m4-3:round_001")
+        queue_value = json.loads((self.workspace / queue["artifact_path"]).read_text())
+        self.assertEqual(queue_value["pending"], [{
+            "candidate_position": 1, "doc_id": doc_id, "next_state": "screen",
+        }])
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT status FROM attempts WHERE task_key = ? ORDER BY attempt_id",
+                ("search:round_001",),
+            ).fetchall(), [("completed",)])
+            self.assertEqual(connection.execute(
+                "SELECT status FROM attempts WHERE task_key = ? ORDER BY attempt_id",
+                ("screen:round_001",),
+            ).fetchall(), [("failed",)])
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM attempts WHERE task_key = ?", (f"fetch:{doc_id}",)
+            ).fetchone()[0], 0)
+
+        observed = []
+        resumed = self.run_m4_3(
+            m3_agents=agents(lambda _doc_id: "selected", observed=observed),
+            epo_search=lambda _request: self.fail("Search was repeated"),
+            compare_fetch_source=lambda context: fetch_success(context["doc_id"]),
+            resume=True,
+        )
+        self.assertEqual((resumed["status"], observed), ("m4_3_coverage_closed", [(1, doc_id)]))
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT status FROM attempts WHERE task_key = ? ORDER BY attempt_id",
+                ("search:round_001",),
+            ).fetchall(), [("completed",)])
+            self.assertEqual(connection.execute(
+                "SELECT status FROM attempts WHERE task_key = ? ORDER BY attempt_id",
+                ("screen:round_001",),
+            ).fetchall(), [("failed",), ("completed",)])
+
+    def test_completed_but_unselected_fetch_or_compare_does_not_merge(self):
+        first_doc, second_doc = "US20220000001A1", "US20220000002A1"
+        receipt = [candidate(first_doc), candidate(second_doc)]
+        result = self.run_m4_3(
+            m3_agents=agents(lambda _doc_id: "selected"),
+            epo_search=lambda _request: {
+                "status": "success", "results": receipt, "total_results": len(receipt),
+            },
+            compare_fetch_source=lambda context: fetch_success(context["doc_id"]),
+        )
+        self.assertEqual(result["status"], "m4_3_coverage_closed")
+        clear_selection(self.database, CASE_ID, f"fetch:{first_doc}", actor="user")
+        clear_selection(self.database, CASE_ID, f"compare:{second_doc}", actor="user")
+        snapshot = _m4_3_candidate_snapshot(
+            CASE_ID, _m4_3_states(self.database, self.workspace, CASE_ID)
+        )
+        self.assertEqual(
+            (snapshot["round_barrier"], snapshot["status"], snapshot["pending"]),
+            ("open", "await_selected_compare", [
+                {"candidate_position": 1, "doc_id": first_doc, "next_state": "fetch"},
+                {"candidate_position": 2, "doc_id": second_doc, "next_state": "compare"},
+            ]),
+        )
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM attempts WHERE task_key = ? AND status = 'completed'",
+                (f"fetch:{first_doc}",),
+            ).fetchone()[0], 1)
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM attempts WHERE task_key = ? AND status = 'completed'",
+                (f"compare:{second_doc}",),
+            ).fetchone()[0], 1)
+
+    def test_screen_selection_integrity_error_rethrows(self):
+        first_doc, second_doc = "US20220000001A1", "US20220000002A1"
+        original = runner.select_attempt
+
+        def fail_second_screen(*args, **kwargs):
+            if args[3] == "screen:round_001:candidate_002":
+                raise BusinessRuleError("simulated screen selection integrity failure")
+            return original(*args, **kwargs)
+
+        with mock.patch.object(runner, "select_attempt", side_effect=fail_second_screen):
+            with self.assertRaisesRegex(BusinessRuleError, "screen selection integrity"):
+                self.run_m4_3(
+                    m3_agents=agents(lambda _doc_id: "selected"),
+                    epo_search=lambda _request: {
+                        "status": "success",
+                        "results": [candidate(first_doc), candidate(second_doc)],
+                        "total_results": 2,
+                    },
+                    compare_fetch_source=lambda context: fetch_success(context["doc_id"]),
+                )
+
+    def test_worker_sqlite_error_rethrows(self):
+        doc_id = "US20220000001A1"
+        original = runner.select_attempt
+
+        def fail_fetch_selection(*args, **kwargs):
+            if args[3] == f"fetch:{doc_id}":
+                raise sqlite3.OperationalError("simulated sqlite failure")
+            return original(*args, **kwargs)
+
+        with mock.patch.object(runner, "select_attempt", side_effect=fail_fetch_selection):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "simulated sqlite failure"):
+                self.run_m4_3(
+                    m3_agents=agents(lambda _doc_id: "selected"),
+                    epo_search=lambda _request: {
+                        "status": "success", "results": [candidate(doc_id)], "total_results": 1,
+                    },
+                    compare_fetch_source=lambda context: fetch_success(context["doc_id"]),
+                )
+
+    def test_selected_artifact_hash_mismatch_rethrows(self):
+        doc_id = "US20220000001A1"
+        self.assertEqual(
+            self.run_m4_3(
+                m3_agents=agents(lambda _doc_id: "selected"),
+                epo_search=lambda _request: {
+                    "status": "success", "results": [candidate(doc_id)], "total_results": 1,
+                },
+                compare_fetch_source=lambda context: fetch_success(context["doc_id"]),
+            )["status"],
+            "m4_3_coverage_closed",
+        )
+        selection = current_selection(self.database, CASE_ID, f"fetch:{doc_id}")
+        artifact = self.workspace / selection["artifact_path"]
+        artifact.chmod(0o600)
+        artifact.write_text("{}\n")
+        with self.assertRaisesRegex(M2Error, "artifact hash mismatch"):
+            self.run_m4_3(
+                m3_agents=agents(lambda _doc_id: self.fail("M4.3 reran after a hash mismatch")),
+                epo_search=lambda _request: self.fail("M4.3 reran Search after a hash mismatch"),
+                compare_fetch_source=lambda _context: self.fail("M4.3 reran Fetch after a hash mismatch"),
+                resume=True,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
