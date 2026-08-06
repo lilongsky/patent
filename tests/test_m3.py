@@ -157,15 +157,41 @@ class SchemaValidationSource(Exception):
         return [{"loc": self.field_path}]
 
 
+class SensitiveOutput:
+    def __init__(self):
+        self.stringification_calls = 0
+
+    def __str__(self):
+        self.stringification_calls += 1
+        return "sensitive output"
+
+
 class SchemaRepairGraph:
-    def __init__(self, role, tools, *, schema_failures, response_overrides, barrier=None):
+    def __init__(
+        self,
+        role,
+        tools,
+        *,
+        schema_failures,
+        response_overrides,
+        missing_failures=0,
+        missing_non_dict=False,
+        missing_unserializable=False,
+        technical_error=None,
+        barrier=None,
+    ):
         self.role = role
         self.tools = tools
         self.schema_failures = schema_failures
+        self.missing_failures = missing_failures
+        self.missing_non_dict = missing_non_dict
+        self.missing_unserializable = missing_unserializable
+        self.technical_error = technical_error
         self.response_overrides = response_overrides
         self.barrier = barrier
         self.calls = 0
         self.messages = []
+        self.missing_output = None
 
     def _callbacks(self, config):
         callbacks = [] if config is None else config.get("callbacks", [])
@@ -178,6 +204,11 @@ class SchemaRepairGraph:
     def _complete(callbacks, run_id):
         for callback in callbacks:
             callback.on_llm_end(None, run_id=run_id)
+
+    @staticmethod
+    def _fail(callbacks, run_id, error):
+        for callback in callbacks:
+            callback.on_llm_error(error, run_id=run_id)
 
     def _invalid_output(self):
         fields = {
@@ -196,6 +227,13 @@ class SchemaRepairGraph:
                 "id": "invalid",
             }]),
         )
+
+    def _missing_output(self):
+        raw = f"raw-missing-output-{self.role}"
+        if self.missing_unserializable:
+            self.missing_output = SensitiveOutput()
+            return self.missing_output
+        return [raw] if self.missing_non_dict else {"messages": [raw]}
 
     def _normal_result(self, message):
         if self.role == "search":
@@ -226,11 +264,18 @@ class SchemaRepairGraph:
         message = json.loads(payload["messages"][0]["content"])
         self.messages.append(message)
         callbacks, run_id = self._callbacks(config)
+        if self.technical_error is not None:
+            error = ModelTechnicalError(self.technical_error)
+            self._fail(callbacks, run_id, error)
+            raise error
         if self.calls <= self.schema_failures:
             if self.barrier is not None:
                 self.barrier.wait(timeout=10)
             self._complete(callbacks, run_id)
             raise self._invalid_output()
+        if self.calls <= self.schema_failures + self.missing_failures:
+            self._complete(callbacks, run_id)
+            return self._missing_output()
         result = self._normal_result(message)
         self._complete(callbacks, run_id)
         return {"structured_response": result}
@@ -1423,12 +1468,18 @@ class M3SchemaRepairTest(unittest.TestCase):
         self,
         *,
         schema_failures=None,
+        missing_failures=None,
+        missing_non_dict_roles=(),
+        missing_unserializable_roles=(),
+        technical_failures=None,
         response_overrides=None,
         candidates=None,
         m4_3=False,
         barriers=None,
     ):
         schema_failures = {} if schema_failures is None else schema_failures
+        missing_failures = {} if missing_failures is None else missing_failures
+        technical_failures = {} if technical_failures is None else technical_failures
         response_overrides = {} if response_overrides is None else response_overrides
         candidates = [CANDIDATE] if candidates is None else candidates
         barriers = {} if barriers is None else barriers
@@ -1437,11 +1488,16 @@ class M3SchemaRepairTest(unittest.TestCase):
 
         def create_graph(**kwargs):
             role = kwargs["name"]
+            candidate = kwargs["model"]
             graph = SchemaRepairGraph(
                 role,
                 kwargs["tools"],
                 schema_failures=schema_failures.get(role, 0),
                 response_overrides=response_overrides,
+                missing_failures=missing_failures.get(role, 0),
+                missing_non_dict=role in missing_non_dict_roles,
+                missing_unserializable=role in missing_unserializable_roles,
+                technical_error=technical_failures.get((role, candidate.provider)),
                 barrier=barriers.get(role),
             )
             with graphs_lock:
@@ -1534,6 +1590,129 @@ class M3SchemaRepairTest(unittest.TestCase):
             b"raw-schema-output-screen",
             b"".join(path.read_bytes() for path in self.workspace.rglob("*") if path.is_file()),
         )
+
+    def test_screen_missing_structured_response_repairs_in_one_attempt(self):
+        for kind in ("dict", "non_dict", "unserializable"):
+            with self.subTest(kind=kind):
+                self._prepare_formal_case()
+                self.assertEqual(
+                    self._run_formal_m3(
+                        missing_failures={"screen": 1},
+                        missing_non_dict_roles={"screen"} if kind == "non_dict" else (),
+                        missing_unserializable_roles={"screen"}
+                        if kind == "unserializable" else (),
+                    )["status"],
+                    "compare_selected",
+                )
+                graph = self.graphs["screen"][0]
+                self.assertEqual((len(self.graphs["screen"]), graph.calls), (1, 2))
+                feedback = graph.messages[1]["validation_feedback"]
+                self.assertEqual(feedback, {
+                    "role": "screen",
+                    "error_code": "structured_response_missing",
+                    "field_paths": ["structured_response"],
+                    "instruction": (
+                        "Return exactly one valid structured object for the screen role, "
+                        "with no prose or extra fields."
+                    ),
+                })
+                selection = current_selection(self.database, CASE_ID, "screen:round_001")
+                value = json.loads((self.workspace / selection["artifact_path"]).read_text())
+                self.assertEqual((value["decision"], value["doc_id"]), ("selected", DOC_ID))
+                with sqlite3.connect(self.database) as connection:
+                    attempts = connection.execute(
+                        """
+                        SELECT candidate_position, status, error_class FROM attempts
+                        WHERE task_key = 'screen:round_001' ORDER BY attempt_id
+                        """
+                    ).fetchall()
+                    calls = connection.execute(
+                        """
+                        SELECT candidate_position, provider, model, reasoning_effort_requested
+                        FROM model_calls WHERE task_key = 'screen:round_001' ORDER BY call_seq
+                        """
+                    ).fetchall()
+                expected = self.runtime["screen"][0]
+                self.assertEqual(attempts, [(1, "completed", None)])
+                self.assertEqual(calls, [
+                    (1, expected.provider, expected.model, expected.reasoning_effort_requested),
+                    (1, expected.provider, expected.model, expected.reasoning_effort_requested),
+                ])
+                summaries = self._validation_summaries("screen:round_001")
+                self.assertEqual(len(summaries), 1)
+                self.assertEqual(
+                    (summaries[0]["error_code"], summaries[0]["field_paths"]),
+                    ("structured_response_missing", ["structured_response"]),
+                )
+                if kind == "unserializable":
+                    self.assertEqual(graph.missing_output.stringification_calls, 0)
+                    self.assertEqual(
+                        summaries[0]["output_sha256"],
+                        hashlib.sha256(
+                            f"type:{SensitiveOutput.__module__}."
+                            f"{SensitiveOutput.__qualname__}".encode()
+                        ).hexdigest(),
+                    )
+                self.assertNotIn(
+                    b"raw-missing-output-screen",
+                    b"".join(
+                        path.read_bytes() for path in self.workspace.rglob("*")
+                        if path.is_file()
+                    ),
+                )
+
+    def test_second_missing_structured_response_fails_closed(self):
+        with self.assertRaisesRegex(
+            M2Error, "screen:round_001 structured output validation failed"
+        ):
+            self._run_formal_m3(missing_failures={"screen": 2})
+        self.assertEqual((len(self.graphs["screen"]), self.graphs["screen"][0].calls), (1, 2))
+        self.assertIsNone(current_selection(self.database, CASE_ID, "screen:round_001"))
+        with sqlite3.connect(self.database) as connection:
+            attempts = connection.execute(
+                """
+                SELECT candidate_position, status, error_class FROM attempts
+                WHERE task_key = 'screen:round_001' ORDER BY attempt_id
+                """
+            ).fetchall()
+            fetches = connection.execute(
+                "SELECT count(*) FROM attempts WHERE task_key LIKE 'fetch:%'"
+            ).fetchone()[0]
+        self.assertEqual(attempts, [(1, "failed", "m3_schema_validation_failed")])
+        self.assertEqual(fetches, 0)
+        summaries = self._validation_summaries("screen:round_001")
+        self.assertEqual(len(summaries), 2)
+        self.assertTrue(all(
+            value["error_code"] == "structured_response_missing"
+            and value["field_paths"] == ["structured_response"]
+            and re.fullmatch(r"[0-9a-f]{64}", value["output_sha256"])
+            for value in summaries
+        ))
+        self.assertNotIn(
+            b"raw-missing-output-screen",
+            b"".join(path.read_bytes() for path in self.workspace.rglob("*") if path.is_file()),
+        )
+
+    def test_technical_failure_still_advances_only_to_the_fallback_candidate(self):
+        self.assertEqual(
+            self._run_formal_m3(technical_failures={
+                ("search", "primary"): "model_provider_rejected_request",
+            })["status"],
+            "compare_selected",
+        )
+        self.assertEqual([graph.calls for graph in self.graphs["search"]], [1, 1])
+        self.assertEqual(self._validation_summaries("search:round_001"), [])
+        with sqlite3.connect(self.database) as connection:
+            attempts = connection.execute(
+                """
+                SELECT candidate_position, status, error_class FROM attempts
+                WHERE task_key = 'search:round_001' ORDER BY attempt_id
+                """
+            ).fetchall()
+        self.assertEqual(attempts, [
+            (1, "failed", "model_provider_rejected_request"),
+            (2, "completed", None),
+        ])
 
     def test_second_schema_failure_fails_closed_without_fallback_or_downstream_work(self):
         with self.assertRaisesRegex(

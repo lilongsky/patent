@@ -2731,6 +2731,53 @@ def create_langchain_m3_agent(
         nonlocal active_context, validation_seq
         active_context = context
         validation_seq = 0
+
+        def output_sha256(value: object) -> str:
+            try:
+                payload = json.dumps(
+                    value,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+            except Exception:
+                payload = (
+                    f"type:{type(value).__module__}.{type(value).__qualname__}"
+                ).encode()
+            return hashlib.sha256(payload).hexdigest()
+
+        def reject_output(error_code: str, field_paths: list[str], value: object) -> dict:
+            nonlocal validation_seq
+            feedback = {
+                "role": role,
+                "error_code": error_code,
+                "field_paths": field_paths,
+                "instruction": (
+                    f"Return exactly one valid structured object for the {role} role, "
+                    "with no prose or extra fields."
+                ),
+            }
+            validation_seq += 1
+            if context.get("_database") is not None:
+                _register_json(
+                    context["_database"],
+                    case_workspace,
+                    context["case_id"],
+                    context["task_key"],
+                    context["_attempt_id"],
+                    context["_attempt_dir"],
+                    f"validation_feedback_{validation_seq:03d}.json",
+                    "validation_summary",
+                    {
+                        "schema_version": 1,
+                        "status": "rejected",
+                        "error_class": "m3_schema_validation_failed",
+                        **feedback,
+                        "output_sha256": output_sha256(value),
+                    },
+                )
+            return feedback
+
         message_fields = {
             "search": (
                 "case_id", "task_info_path", "task_info_sha256", "feature_path",
@@ -2782,48 +2829,24 @@ def create_langchain_m3_agent(
                         if (parts := [str(part) for part in item["loc"]])
                         and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*|\d+", part) for part in parts)
                     }) or ["unknown"]
-                    feedback = {
-                        "role": role,
-                        "error_code": "structured_output_validation_failed",
-                        "field_paths": fields,
-                        "instruction": (
-                            f"Return exactly one valid structured object for the {role} role, "
-                            "with no prose or extra fields."
-                        ),
-                    }
-                    validation_seq += 1
-                    raw = json.dumps(
+                    feedback = reject_output(
+                        "structured_output_validation_failed",
+                        fields,
                         error.ai_message.tool_calls,
-                        ensure_ascii=False,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                        default=str,
-                    ).encode()
-                    if context.get("_database") is not None:
-                        _register_json(
-                            context["_database"],
-                            case_workspace,
-                            context["case_id"],
-                            context["task_key"],
-                            context["_attempt_id"],
-                            context["_attempt_dir"],
-                            f"validation_feedback_{validation_seq:03d}.json",
-                            "validation_summary",
-                            {
-                                "schema_version": 1,
-                                "status": "rejected",
-                                "error_class": "m3_schema_validation_failed",
-                                **feedback,
-                                "output_sha256": hashlib.sha256(raw).hexdigest(),
-                            },
-                        )
-                    if repair:
-                        raise _M3StructuredOutputValidationError(
-                            "M3 structured output repair remained invalid"
-                        ) from None
-                    message["validation_feedback"] = feedback
-                    continue
-                break
+                    )
+                else:
+                    if isinstance(result, dict) and "structured_response" in result:
+                        break
+                    feedback = reject_output(
+                        "structured_response_missing",
+                        ["structured_response"],
+                        result,
+                    )
+                if repair:
+                    raise _M3StructuredOutputValidationError(
+                        "M3 structured output repair remained invalid"
+                    ) from None
+                message["validation_feedback"] = feedback
         if not isinstance(result, dict) or "structured_response" not in result:
             raise M2Error(f"{role} Agent returned no structured_response")
         return result["structured_response"]
