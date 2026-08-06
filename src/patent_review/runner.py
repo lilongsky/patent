@@ -103,6 +103,8 @@ Missing paths must not be guessed, derived, or read.""",
 The SOURCE PATENT CONTRACT and every references/ file it mentions are already embedded above for professional policy only. Do not use case read_file to reread any source-contract, Skill, or reference path; those are not case artifacts.
 This role may call read_file only with the exact supplied screen_path value. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names.
 After that, call fetch(doc_id) directly. Do not look for or read legacy/fulltext/reference files first.
+After fetch returns status success, call no more tools and return only the schema field doc_id,
+exactly equal to the supplied doc_id. Do not copy receipt, source, or fulltext fields into the final result.
 Missing paths must not be guessed, derived, or read.""",
     "compare": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
 This role may call read_file only with the exact paths listed in packet.inputs. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names. Missing paths must not be guessed, derived, or read.""",

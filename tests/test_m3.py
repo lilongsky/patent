@@ -852,6 +852,11 @@ class M32FormalTest(unittest.TestCase):
         )
         self.assertIn("After that, call fetch(doc_id) directly", prompts["fetch"])
         self.assertIn(
+            "After fetch returns status success, call no more tools and return only the schema field doc_id",
+            prompts["fetch"],
+        )
+        self.assertIn("Do not copy receipt, source, or fulltext fields", prompts["fetch"])
+        self.assertIn(
             "Do not look for or read legacy/fulltext/reference files first",
             prompts["fetch"],
         )
