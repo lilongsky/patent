@@ -243,6 +243,109 @@ class M43Test(unittest.TestCase):
             ("closed", {"round_001": "closed"}, set(selected)),
         )
 
+    def test_resume_recovers_round_002_from_coverage_confirmation_and_gap_docs(self):
+        first_docs = ["US20220000001A1", "US20220000002A1"]
+        first_agents = agents(lambda _doc_id: "selected")
+
+        def first_compare(context):
+            for path, _sha256 in context["packet"]["inputs"].values():
+                context["read_file"](path)
+            return {"feature_comparisons": [
+                {"feature_id": "F1", "conclusion": "disclosed", "evidence": "Object data."},
+                {"feature_id": "F2", "conclusion": "not_disclosed", "evidence": "No classification."},
+            ]}
+
+        first_agents["compare"] = first_compare
+        initial = self.run_m4_3(
+            m3_agents=first_agents,
+            epo_search=lambda _request: {
+                "status": "success", "results": [candidate(doc_id) for doc_id in first_docs],
+                "total_results": len(first_docs),
+            },
+            compare_fetch_source=lambda context: fetch_success(context["doc_id"]),
+        )
+        self.assertEqual((initial["status"], initial["next_state"]), ("m4_3_round_complete", "round_002"))
+        previous = current_selection(self.database, CASE_ID, "barrier:patent-coverage:m4-3")
+        previous_value = json.loads((self.workspace / previous["artifact_path"]).read_text())
+        observed = {}
+
+        def search(context):
+            self.assertEqual((context["round_id"], context["target_feature_ids"]), ("round_002", ["F2"]))
+            observed["evidence"] = context["previous_compare_evidence"]
+            for item in context["previous_compare_evidence"]:
+                context["read_file"](item["artifact_path"])
+            context["read_file"](context["previous_coverage_path"])
+            receipt = context["epo_search"]("ti=classification")
+            return {"selected_doc_id": receipt["candidates"][0]["doc_id"]}
+
+        def screen(context):
+            context["read_file"](context["search_path"])
+            return {"decision": "selected"}
+
+        def fetch(context):
+            context["read_file"](context["screen_path"])
+            context["fetch"](context["doc_id"])
+            return {"doc_id": context["doc_id"]}
+
+        def compare(context):
+            for key, value in context["packet"]["inputs"].items():
+                if key == "previous_compares":
+                    for path, _sha256 in value:
+                        context["read_file"](path)
+                else:
+                    context["read_file"](value[0])
+            self.assertEqual(
+                context["packet"]["inputs"]["previous_compares"],
+                [[item["artifact_path"], item["artifact_sha256"]] for item in observed["evidence"]],
+            )
+            return {"feature_comparisons": [
+                {"feature_id": "F1", "conclusion": "disclosed", "evidence": "Object data."},
+                {"feature_id": "F2", "conclusion": "disclosed", "evidence": "Classification."},
+            ]}
+
+        with mock.patch.object(runner, "run_m2_graph", side_effect=AssertionError("M2 was repeated")):
+            partial = self.run_m4_3(
+                m3_agents={"search": search, "screen": screen, "fetch": fetch, "compare": compare},
+                epo_search=lambda _request: {
+                    "status": "success", "results": [candidate("US20220000003A1")], "total_results": 1,
+                },
+                compare_fetch_source=lambda _context: {
+                    "status": "failed", "error_class": "source_failed",
+                },
+                resume=True,
+            )
+            partial_barrier = current_selection(self.database, CASE_ID, "barrier:patent-coverage:m4-3")
+            partial_value = json.loads((self.workspace / partial_barrier["artifact_path"]).read_text())
+            resumed = self.run_m4_3(
+                m3_agents={
+                    "search": lambda _context: self.fail("round_002 Search was repeated"),
+                    "screen": lambda _context: self.fail("round_002 Screen was repeated"),
+                    "fetch": fetch,
+                    "compare": compare,
+                },
+                epo_search=lambda _request: self.fail("round_002 Search was repeated"),
+                compare_fetch_source=lambda context: fetch_success(context["doc_id"]),
+                resume=True,
+            )
+        self.assertEqual(
+            (partial["status"], partial["next_state"], partial["failed_doc_ids"]),
+            ("m4_3_round_barrier_open", "fetch_compare", ["US20220000003A1"]),
+        )
+        self.assertEqual(
+            (partial_value["status"], partial_value["round_barriers"], partial_value["next_state"]),
+            ("open", {"round_001": "closed", "round_002": "open"}, "fetch_compare"),
+        )
+        self.assertEqual((resumed["status"], resumed["next_state"]), ("m4_3_coverage_closed", None))
+        search_selection = current_selection(self.database, CASE_ID, "search:round_002")
+        search_value = json.loads((self.workspace / search_selection["artifact_path"]).read_text())
+        self.assertEqual(search_value["previous_compare_evidence"], previous_value["selected_compare_evidence"])
+        with sqlite3.connect(self.database) as connection:
+            counts = dict(connection.execute(
+                "SELECT task_key, count(*) FROM attempts WHERE task_key IN (?, ?) GROUP BY task_key",
+                ("search:round_001", "search:round_002"),
+            ))
+        self.assertEqual(counts, {"search:round_001": 1, "search:round_002": 1})
+
     def test_failed_selected_fetch_keeps_barrier_open_and_resume_fills_only_gap(self):
         good_doc, failed_doc = "US20220000001A1", "US20220000002A1"
         receipt = [candidate(REJECTED_DOC_ID), candidate(good_doc), candidate(failed_doc)]

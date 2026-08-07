@@ -131,15 +131,35 @@ select another candidate or start another search round."""
 M4_3_RUNTIME_OVERLAY = {
     "search": """M4.3 ROUND OVERLAY: the Runner owns the complete canonical receipt order.
 Your selected_doc_id anchors this Search result only; it does not reorder, suppress, or
-end independent Screens for the other receipt candidates.""",
+end independent Screens for the other receipt candidates. For a gap follow-up, Runner aliases
+satisfy the legacy contract: previous_compare_evidence[*].artifact_path is previous_a_result_files
+and its doc_id is base_docs; previous_coverage_path plus previous_coverage_sha256 is the
+coordinator previous_a_confirmation and frozen gap_route_id identity; target_feature_ids is frozen
+target_features. Read every exact evidence artifact_path and that exact coverage path before
+searching. Do not report missing legacy aliases, recompute the route, or expand its target set.""",
     "screen": """M4.3 ROUND OVERLAY: screen only the supplied canonical candidate. A selected
 candidate does not stop the Runner from screening the rest of this immutable receipt queue.
-Do not fetch, compare, select another candidate, or start another round.""",
+For gap_search, read search_path first: its previous_compare_evidence[*].artifact_path values are
+the exact legacy previous_a_result_files. Do not require a separate legacy alias or recompute or
+expand the frozen target_feature_ids. Do not fetch, compare, select another candidate, or start another round.""",
     "fetch": """M4.3 ROUND OVERLAY: fetch only the supplied canonical patent doc_id. Its
 validated selection is the only input that may start this document's Compare.""",
     "compare": """M4.3 ROUND OVERLAY: evaluate only this document. The Runner aggregates every
-validated selected Compare only after the complete receipt queue has been screened.""",
+validated selected Compare only after the complete receipt queue has been screened. For gap_search,
+packet.inputs.previous_compares and previous_coverage are the exact evidence and confirmation paths:
+read them exactly, do not require legacy aliases, and do not recompute or expand packet.round.target_feature_ids.""",
 }
+ROUND_CONTEXT_FIELDS = (
+    "round_id", "search_goal", "source_round_id", "target_feature_ids", "known_doc_ids",
+    "previous_compare_path", "previous_compare_sha256",
+)
+M4_3_FOLLOWUP_CONTEXT_FIELDS = (
+    "previous_compare_evidence", "previous_coverage_path", "previous_coverage_sha256",
+)
+M4_3_CONTEXT_FIELDS = (
+    "round_id", "search_goal", "source_round_id", "target_feature_ids", "known_doc_ids",
+    *M4_3_FOLLOWUP_CONTEXT_FIELDS,
+)
 DOC_ID = re.compile(r"^[A-Z]{2}[A-Z0-9.]{3,30}$")
 TASK_INFO_PROMPT = """Create TaskInfoSchema version 1 for the selected target patent.
 Use read_file on the exact Runner-provided target_fulltext_path before answering. Do not
@@ -2837,6 +2857,7 @@ def create_langchain_m3_agent(
             "search": (
                 "round_id", "search_goal", "source_round_id", "target_feature_ids",
                 "known_doc_ids", "previous_compare_path", "previous_compare_sha256",
+                *M4_3_FOLLOWUP_CONTEXT_FIELDS,
             ),
             "screen": ("round_id", "search_goal", "target_feature_ids", "known_doc_ids"),
         }.get(role, ())
@@ -3135,6 +3156,13 @@ def _m3_inputs(database: Path, workspace: Path, case_id: str) -> dict:
     }
 
 
+def _compare_input_hashes(inputs: Mapping[str, object]) -> dict:
+    return {
+        key: [item[1] for item in value] if key == "previous_compares" else value[1]
+        for key, value in inputs.items()
+    }
+
+
 def _m3_route(routes: Mapping[str, dict], role: str) -> dict:
     route = routes.get(role)
     model, effort = M3_MODELS[role]
@@ -3229,17 +3257,17 @@ def _m3_state(
         "coverage_barrier",
     }
     if round_context is not None:
-        search_fields |= {
-            "round_id", "search_goal", "source_round_id", "target_feature_ids",
-            "known_doc_ids", "previous_compare_path", "previous_compare_sha256",
-        }
+        search_fields |= set(
+            M4_3_CONTEXT_FIELDS if full_receipt_screening else ROUND_CONTEXT_FIELDS
+        )
     if full_receipt_screening:
         search_fields.add("candidate_mode")
     if (
         not isinstance(search_result, dict)
         or set(search_result) != search_fields
         or search_result["schema_version"] != (
-            3 if full_receipt_screening else 2 if round_context is not None else 1
+            4 if full_receipt_screening and round_context is not None
+            else 3 if full_receipt_screening else 2 if round_context is not None else 1
         )
         or search_result["case_id"] != case_id
         or search_result["task_key"] != search_key
@@ -3250,10 +3278,12 @@ def _m3_state(
         != (inputs["feature_path"], inputs["feature_sha256"])
         or (
             round_context is not None
-            and any(search_result[key] != round_context[key] for key in (
-                "round_id", "search_goal", "source_round_id", "target_feature_ids",
-                "known_doc_ids", "previous_compare_path", "previous_compare_sha256",
-            ))
+            and any(
+                search_result[key] != round_context[key]
+                for key in (
+                    M4_3_CONTEXT_FIELDS if full_receipt_screening else ROUND_CONTEXT_FIELDS
+                )
+            )
         )
     ):
         raise M2Error("selected Search result is invalid")
@@ -3399,10 +3429,20 @@ def _m3_state(
         "fulltext": [fetch_result["fulltext_path"], fetch_result["fulltext_sha256"]],
     }
     if round_context is not None:
-        packet["previous_compare"] = [
-            round_context["previous_compare_path"],
-            round_context["previous_compare_sha256"],
-        ]
+        if full_receipt_screening:
+            packet["previous_compares"] = [
+                [item["artifact_path"], item["artifact_sha256"]]
+                for item in round_context["previous_compare_evidence"]
+            ]
+            packet["previous_coverage"] = [
+                round_context["previous_coverage_path"],
+                round_context["previous_coverage_sha256"],
+            ]
+        else:
+            packet["previous_compare"] = [
+                round_context["previous_compare_path"],
+                round_context["previous_compare_sha256"],
+            ]
     if (
         not isinstance(compare_result, dict)
         or set(compare_result) != {
@@ -3412,7 +3452,7 @@ def _m3_state(
         or compare_result["schema_version"] != 1 or compare_result["case_id"] != case_id
         or compare_result["task_key"] != compare_key or compare_result["status"] != "completed"
         or compare_result["source_doc_id"] != doc_id
-        or compare_result["input_hashes"] != {key: value[1] for key, value in packet.items()}
+        or compare_result["input_hashes"] != _compare_input_hashes(packet)
     ):
         raise M2Error("selected Compare result is invalid")
     packet_artifact = _registered_artifact(
@@ -3589,7 +3629,10 @@ def _run_m3(
             agents.get("search"),
             None if runtime_candidates is None else runtime_candidates.get("search"),
             prompts["search"]
-            + ("\n\n" + M4_1_RUNTIME_OVERLAY["search"] if round_context else "")
+            + (
+                "\n\n" + M4_1_RUNTIME_OVERLAY["search"]
+                if round_context and not full_receipt_screening else ""
+            )
             + ("\n\n" + M4_3_RUNTIME_OVERLAY["search"] if full_receipt_screening else ""),
         )
         try:
@@ -3604,7 +3647,10 @@ def _run_m3(
                 raise M2Error("Search Agent selected no candidate from a valid receipt")
             receipt, candidate = selected
             result = {
-                "schema_version": 3 if full_receipt_screening else 2 if round_context else 1,
+                "schema_version": (
+                    4 if full_receipt_screening and round_context is not None
+                    else 3 if full_receipt_screening else 2 if round_context else 1
+                ),
                 "case_id": case_id, "task_key": search_key,
                 "status": "partial" if calls["epo"] == 24 else "completed",
                 "query": receipt["query"], "candidate": candidate,
@@ -3615,10 +3661,12 @@ def _run_m3(
             if full_receipt_screening:
                 result["candidate_mode"] = "full_receipt_screening"
             if round_context is not None:
-                result.update({key: round_context[key] for key in (
-                    "round_id", "search_goal", "source_round_id", "target_feature_ids",
-                    "known_doc_ids", "previous_compare_path", "previous_compare_sha256",
-                )})
+                result.update({
+                    key: round_context[key]
+                    for key in (
+                        M4_3_CONTEXT_FIELDS if full_receipt_screening else ROUND_CONTEXT_FIELDS
+                    )
+                })
             artifact = _register_json(
                 database, workspace, case_id, search_key, attempt_id, attempt_dir,
                 "result.json", "search_result", result,
@@ -3669,7 +3717,10 @@ def _run_m3(
             agents.get("screen"),
             None if runtime_candidates is None else runtime_candidates.get("screen"),
             prompts["screen"]
-            + ("\n\n" + M4_1_RUNTIME_OVERLAY["screen"] if round_context else "")
+            + (
+                "\n\n" + M4_1_RUNTIME_OVERLAY["screen"]
+                if round_context and not full_receipt_screening else ""
+            )
             + (
                 "\n\n" + M4_3_RUNTIME_OVERLAY["screen"]
                 if full_receipt_screening
@@ -3984,10 +4035,20 @@ def _run_m3(
             },
         }
         if round_context is not None:
-            packet["inputs"]["previous_compare"] = [
-                round_context["previous_compare_path"],
-                round_context["previous_compare_sha256"],
-            ]
+            if full_receipt_screening:
+                packet["inputs"]["previous_compares"] = [
+                    [item["artifact_path"], item["artifact_sha256"]]
+                    for item in round_context["previous_compare_evidence"]
+                ]
+                packet["inputs"]["previous_coverage"] = [
+                    round_context["previous_coverage_path"],
+                    round_context["previous_coverage_sha256"],
+                ]
+            else:
+                packet["inputs"]["previous_compare"] = [
+                    round_context["previous_compare_path"],
+                    round_context["previous_compare_sha256"],
+                ]
             packet["round"] = {
                 key: round_context[key]
                 for key in ("round_id", "search_goal", "source_round_id", "target_feature_ids")
@@ -4014,7 +4075,10 @@ def _run_m3(
             agents.get("compare"),
             None if runtime_candidates is None else runtime_candidates.get("compare"),
             prompts["compare"]
-            + ("\n\n" + M4_1_RUNTIME_OVERLAY["compare"] if round_context else "")
+            + (
+                "\n\n" + M4_1_RUNTIME_OVERLAY["compare"]
+                if round_context and not full_receipt_screening else ""
+            )
             + ("\n\n" + M4_3_RUNTIME_OVERLAY["compare"] if full_receipt_screening else ""),
         )
         try:
@@ -4036,7 +4100,7 @@ def _run_m3(
                 "status": "completed", "source_doc_id": doc_id,
                 "packet_path": packet_artifact["relative_path"],
                 "packet_sha256": packet_artifact["sha256"],
-                "input_hashes": {key: value[1] for key, value in packet["inputs"].items()},
+                "input_hashes": _compare_input_hashes(packet["inputs"]),
                 "feature_comparisons": comparisons,
             }
             artifact = _register_json(
@@ -4340,13 +4404,23 @@ def _m4_2_round_snapshot(
     return snapshot
 
 
-def _m4_3_states(database: Path, workspace: Path, case_id: str) -> list[dict]:
-    first = _m3_state(database, workspace, case_id, full_receipt_screening=True)
+def _m4_3_states(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    round_id: str = "round_001",
+    round_context: Mapping[str, object] | None = None,
+) -> list[dict]:
+    first = _m3_state(
+        database, workspace, case_id, round_id, round_context,
+        full_receipt_screening=True,
+    )
     if first["search"] is None:
         return [first]
     return [
         _m3_state(
-            database, workspace, case_id, candidate_position=position,
+            database, workspace, case_id, round_id, round_context,
+            candidate_position=position,
             full_receipt_screening=True,
         )
         for position in range(1, len(first["candidate_queue"]) + 1)
@@ -4496,10 +4570,12 @@ def _m4_3_coverage_snapshot(
     candidate_snapshot: Mapping[str, object],
     round_selection: Mapping[str, object],
     round_snapshot: Mapping[str, object],
+    prior_coverage: Mapping[str, object] | None = None,
 ) -> dict:
     first = states[0]
     feature_ids = [item["feature_id"] for item in first["inputs"]["feature"]["features"]]
-    covered, evidence = set(), []
+    covered = set() if prior_coverage is None else set(prior_coverage["covered_feature_ids"])
+    evidence = [] if prior_coverage is None else list(prior_coverage["selected_compare_evidence"])
     for state in states:
         if (
             state["screen"] is None
@@ -4525,6 +4601,8 @@ def _m4_3_coverage_snapshot(
     gap_ids = [feature_id for feature_id in feature_ids if feature_id not in covered]
     round_closed = candidate_snapshot["round_barrier"] == "closed"
     closed = round_closed and bool(evidence) and not gap_ids
+    round_barriers = {} if prior_coverage is None else dict(prior_coverage["round_barriers"])
+    round_barriers[first["round_id"]] = candidate_snapshot["round_barrier"]
     return {
         "schema_version": 3,
         "case_id": case_id,
@@ -4533,7 +4611,7 @@ def _m4_3_coverage_snapshot(
         "status": "closed" if closed else "open",
         "covered_feature_ids": covered_ids,
         "gap_feature_ids": gap_ids,
-        "round_barriers": {first["round_id"]: candidate_snapshot["round_barrier"]},
+        "round_barriers": round_barriers,
         "selected_compare_evidence": evidence,
         "candidate_queue": {
             "task_key": candidate_snapshot["task_key"],
@@ -4548,9 +4626,9 @@ def _m4_3_coverage_snapshot(
             "artifact_sha256": round_selection["artifact_sha256"],
         },
         "advancement_authority": "validated_selected_compare_only",
-        "next_state": None if closed else (
-            "round_002" if round_closed else candidate_snapshot["next_state"]
-        ),
+        "next_state": None if closed or (
+            round_closed and first["round_id"] == "round_002"
+        ) else "round_002" if round_closed else candidate_snapshot["next_state"],
         "deferred": {
             "additional_patent_rounds": "not_started_m4_3",
             "paper_pscreen": "not_started_m4_3",
@@ -4565,6 +4643,7 @@ def _persist_m4_3_snapshots(
     case_id: str,
     route: Mapping[str, object],
     states: Sequence[Mapping[str, object]],
+    prior_coverage: Mapping[str, object] | None = None,
 ) -> tuple[dict, dict, dict, dict, dict, dict]:
     candidate_snapshot = _m4_3_candidate_snapshot(case_id, states)
     candidate_selection = _persist_m4_1_snapshot(
@@ -4583,7 +4662,7 @@ def _persist_m4_3_snapshots(
     )
     coverage = _m4_3_coverage_snapshot(
         case_id, states, candidate_selection, candidate_snapshot,
-        round_selection, round_snapshot,
+        round_selection, round_snapshot, prior_coverage,
     )
     coverage_selection = _persist_m4_1_snapshot(
         database, workspace, case_id, route, coverage, [round_snapshot["task_key"]]
@@ -4594,6 +4673,120 @@ def _persist_m4_3_snapshots(
     )
 
 
+def _m4_3_expected_coverage(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    round_id: str,
+    round_context: Mapping[str, object] | None = None,
+    prior_coverage: Mapping[str, object] | None = None,
+) -> tuple[dict, dict]:
+    states = _m4_3_states(database, workspace, case_id, round_id, round_context)
+    candidate_snapshot = _m4_3_candidate_snapshot(case_id, states)
+    candidate = _selection_json(database, workspace, case_id, candidate_snapshot["task_key"])
+    if candidate is None or candidate[1] != candidate_snapshot:
+        raise M2Error("M4.3 candidate queue does not match coverage")
+    round_snapshot = _m4_3_round_snapshot(case_id, states, candidate[0], candidate_snapshot)
+    round_state = _selection_json(database, workspace, case_id, round_snapshot["task_key"])
+    if round_state is None or round_state[1] != round_snapshot:
+        raise M2Error("M4.3 round state does not match coverage")
+    return candidate_snapshot, _m4_3_coverage_snapshot(
+        case_id, states, candidate[0], candidate_snapshot, round_state[0], round_snapshot,
+        prior_coverage,
+    )
+
+
+def _m4_3_resume_context(database: Path, workspace: Path, case_id: str) -> dict | None:
+    selected = _selection_json(database, workspace, case_id, "barrier:patent-coverage:m4-3")
+    if selected is None:
+        return None
+    coverage_selection, coverage = selected
+    if set(coverage.get("round_barriers", ())) == {"round_001", "round_002"}:
+        if coverage.get("next_state") in {"screen_candidate", "fetch_compare"}:
+            search = _selection_json(database, workspace, case_id, "search:round_002")
+            if search is None:
+                raise M2Error("M4.3 round_002 Search is missing")
+            context = {key: search[1].get(key) for key in M4_3_CONTEXT_FIELDS}
+            path, sha256 = context["previous_coverage_path"], context["previous_coverage_sha256"]
+            if not isinstance(path, str) or not isinstance(sha256, str):
+                raise M2Error("M4.3 previous coverage pointer is invalid")
+            artifact = _registered_artifact(database, workspace, case_id, path, sha256)
+            if artifact["task_key"] != "barrier:patent-coverage:m4-3":
+                raise M2Error("M4.3 previous coverage pointer is invalid")
+            try:
+                previous_coverage = json.loads(
+                    (workspace / artifact["relative_path"]).read_text(encoding="utf-8")
+                )
+            except (OSError, UnicodeError, json.JSONDecodeError) as error:
+                raise M2Error("M4.3 previous coverage is unreadable") from error
+            if not isinstance(previous_coverage, dict):
+                raise M2Error("M4.3 previous coverage is invalid")
+            previous_queue, expected_previous = _m4_3_expected_coverage(
+                database, workspace, case_id, "round_001"
+            )
+            # previous_a_confirmation/gap_route_id/base_docs/target_features map to this coverage/evidence/gap set.
+            expected_context = {
+                "round_id": "round_002", "search_goal": "gap_search",
+                "source_round_id": "round_001", "target_feature_ids": previous_coverage.get("gap_feature_ids"),
+                "known_doc_ids": [item["doc_id"] for item in previous_queue["ordered_candidates"]],
+                "previous_compare_evidence": previous_coverage.get("selected_compare_evidence"),
+                "previous_coverage_path": path, "previous_coverage_sha256": sha256,
+            }
+            if (
+                previous_coverage != expected_previous
+                or context != expected_context
+                or coverage != _m4_3_expected_coverage(
+                    database, workspace, case_id, "round_002", context, previous_coverage
+                )[1]
+            ):
+                raise M2Error("M4.3 round_002 coverage does not match selected evidence")
+            return {"round_id": "round_002", "round_context": context, "prior_coverage": previous_coverage}
+        if coverage.get("next_state") not in {None, "candidate_queue_exhausted"}:
+            raise M2Error("M4.3 coverage next state is invalid")
+        return {"result": {
+            "case_id": case_id,
+            "status": "m4_3_coverage_closed" if coverage.get("status") == "closed"
+            else "m4_3_candidate_queue_exhausted",
+            "next_state": coverage["next_state"],
+            "barrier_path": coverage_selection["artifact_path"],
+            "barrier_sha256": coverage_selection["artifact_sha256"],
+            "failed_doc_ids": [],
+        }}
+    candidate_snapshot, expected_coverage = _m4_3_expected_coverage(
+        database, workspace, case_id, "round_001"
+    )
+    if coverage != expected_coverage:
+        raise M2Error("M4.3 coverage barrier does not match selected evidence")
+    next_state = coverage["next_state"]
+    if next_state == "round_002":
+        # previous_a_confirmation/gap_route_id/base_docs/target_features map to coverage/evidence/gaps.
+        return {
+            "round_id": "round_002",
+            "round_context": {
+                "round_id": "round_002", "search_goal": "gap_search",
+                "source_round_id": "round_001", "target_feature_ids": coverage["gap_feature_ids"],
+                "known_doc_ids": [item["doc_id"] for item in candidate_snapshot["ordered_candidates"]],
+                "previous_compare_evidence": coverage["selected_compare_evidence"],
+                "previous_coverage_path": coverage_selection["artifact_path"],
+                "previous_coverage_sha256": coverage_selection["artifact_sha256"],
+            },
+            "prior_coverage": coverage,
+        }
+    if next_state in {"screen_candidate", "fetch_compare"}:
+        return {"round_id": "round_001", "round_context": None, "prior_coverage": None}
+    if next_state in {None, "candidate_queue_exhausted"}:
+        return {"result": {
+            "case_id": case_id,
+            "status": "m4_3_coverage_closed" if coverage["status"] == "closed"
+            else "m4_3_candidate_queue_exhausted",
+            "next_state": next_state,
+            "barrier_path": coverage_selection["artifact_path"],
+            "barrier_sha256": coverage_selection["artifact_sha256"],
+            "failed_doc_ids": [],
+        }}
+    raise M2Error("M4.3 coverage next state is invalid")
+
+
 def _run_m4_3(
     database: Path, workspace: Path, case_id: str, profile: str,
     routes: Mapping[str, dict], capacities: Mapping[str, threading.BoundedSemaphore],
@@ -4602,21 +4795,26 @@ def _run_m4_3(
     fetch_source: Callable[[dict], object] | Mapping[str, Callable[[dict], object]],
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
     prompts: Mapping[str, str],
+    *,
+    round_id: str = "round_001",
+    round_context: Mapping[str, object] | None = None,
+    prior_coverage: Mapping[str, object] | None = None,
 ) -> dict:
-    states = _m4_3_states(database, workspace, case_id)
+    states = _m4_3_states(database, workspace, case_id, round_id, round_context)
     if states[0]["search"] is None:
-        screen_key = "screen:round_001"
+        screen_key = f"screen:{round_id}"
         previous = _m4_3_latest_attempt(database, case_id, screen_key)
         try:
             _run_m3(
                 database, workspace, case_id, profile, routes, capacities, agents,
                 epo_search, fetch_source, runtime_candidates, prompts,
+                round_id=round_id, round_context=round_context,
                 full_receipt_screening=True, stop_after_screen=True,
             )
         except sqlite3.Error:
             raise
         except Exception:
-            states = _m4_3_states(database, workspace, case_id)
+            states = _m4_3_states(database, workspace, case_id, round_id, round_context)
             if (
                 states[0]["search"] is None
                 or not _m4_3_new_failed_attempt(
@@ -4625,7 +4823,7 @@ def _run_m4_3(
             ):
                 raise
             _, snapshot, _, _, coverage_selection, coverage = _persist_m4_3_snapshots(
-                database, workspace, case_id, routes["coordinator"], states
+                database, workspace, case_id, routes["coordinator"], states, prior_coverage
             )
             return {
                 "case_id": case_id,
@@ -4635,21 +4833,22 @@ def _run_m4_3(
                 "barrier_sha256": coverage_selection["artifact_sha256"],
                 "candidate_status": snapshot["status"],
             }
-        states = _m4_3_states(database, workspace, case_id)
+        states = _m4_3_states(database, workspace, case_id, round_id, round_context)
 
     for state in states:
         if state["screen"] is not None:
             continue
         screen_key = (
-            "screen:round_001"
+            f"screen:{round_id}"
             if state["candidate_position"] == 1
-            else f"screen:round_001:candidate_{state['candidate_position']:03d}"
+            else f"screen:{round_id}:candidate_{state['candidate_position']:03d}"
         )
         previous = _m4_3_latest_attempt(database, case_id, screen_key)
         try:
             _run_m3(
                 database, workspace, case_id, profile, routes, capacities, agents,
                 epo_search, fetch_source, runtime_candidates, prompts,
+                round_id=round_id, round_context=round_context,
                 candidate_position=state["candidate_position"],
                 full_receipt_screening=True, stop_after_screen=True,
             )
@@ -4659,9 +4858,9 @@ def _run_m4_3(
             latest = _m4_3_latest_attempt(database, case_id, screen_key)
             if not _m4_3_new_failed_attempt(previous, latest):
                 raise
-            states = _m4_3_states(database, workspace, case_id)
+            states = _m4_3_states(database, workspace, case_id, round_id, round_context)
             _, snapshot, _, _, coverage_selection, coverage = _persist_m4_3_snapshots(
-                database, workspace, case_id, routes["coordinator"], states
+                database, workspace, case_id, routes["coordinator"], states, prior_coverage
             )
             return {
                 "case_id": case_id,
@@ -4671,10 +4870,10 @@ def _run_m4_3(
                 "barrier_sha256": coverage_selection["artifact_sha256"],
                 "candidate_status": snapshot["status"],
             }
-        states = _m4_3_states(database, workspace, case_id)
+        states = _m4_3_states(database, workspace, case_id, round_id, round_context)
 
     _, snapshot, _, _, coverage_selection, coverage = _persist_m4_3_snapshots(
-        database, workspace, case_id, routes["coordinator"], states
+        database, workspace, case_id, routes["coordinator"], states, prior_coverage
     )
     if snapshot["status"] == "exhausted":
         return {
@@ -4709,6 +4908,7 @@ def _run_m4_3(
                     _run_m3,
                     database, workspace, case_id, profile, routes, capacities, agents,
                     epo_search, fetch_source, runtime_candidates, prompts,
+                    round_id=round_id, round_context=round_context,
                     candidate_position=state["candidate_position"],
                     full_receipt_screening=True,
                 )
@@ -4729,9 +4929,9 @@ def _run_m4_3(
                         raise
                     failures.append(state["candidate"]["doc_id"])
 
-    states = _m4_3_states(database, workspace, case_id)
+    states = _m4_3_states(database, workspace, case_id, round_id, round_context)
     _, snapshot, _, _, coverage_selection, coverage = _persist_m4_3_snapshots(
-        database, workspace, case_id, routes["coordinator"], states
+        database, workspace, case_id, routes["coordinator"], states, prior_coverage
     )
     if coverage["status"] == "closed":
         status = "m4_3_coverage_closed"
@@ -5107,6 +5307,19 @@ def run_case(
                 feature_runtime,
             )
             return {"case_id": case_id, "status": "feature_selected", "feature": result}
+        if m4_3 and resume:
+            m4_3_resume = _m4_3_resume_context(database, case_workspace, case_id)
+            if m4_3_resume is not None:
+                if "result" in m4_3_resume:
+                    return m4_3_resume["result"]
+                return _run_m4_3(
+                    database, case_workspace, case_id, execution_profile,
+                    route_snapshots, capacities, m3_agents or {},
+                    epo_search, compare_fetch_source, runtime_candidates, prompts,
+                    round_id=m4_3_resume["round_id"],
+                    round_context=m4_3_resume["round_context"],
+                    prior_coverage=m4_3_resume["prior_coverage"],
+                )
         initial = _technical_state(database, case_id, "coordinator")
 
         def target_fetch_node(_state: TechnicalState) -> TechnicalState:
