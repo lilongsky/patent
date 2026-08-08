@@ -24,7 +24,7 @@ from pydantic import PrivateAttr
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from patent_review import cli  # noqa: E402
+from patent_review import cli, runner  # noqa: E402
 from patent_review.artifacts import sha256_file  # noqa: E402
 from patent_review.config import RuntimeCandidate  # noqa: E402
 from patent_review.db import current_selection  # noqa: E402
@@ -182,6 +182,10 @@ class SchemaRepairGraph:
         artifact_read_path="invented-model-artifact",
         technical_error=None,
         barrier=None,
+        partial_previous_compare_reads=None,
+        repeat_partial_previous_compare_reads=False,
+        skip_required_reads=(),
+        trust_failure_after_path_error=False,
     ):
         self.role = role
         self.tools = tools
@@ -195,6 +199,10 @@ class SchemaRepairGraph:
         self.technical_error = technical_error
         self.response_overrides = response_overrides
         self.barrier = barrier
+        self.partial_previous_compare_reads = partial_previous_compare_reads
+        self.repeat_partial_previous_compare_reads = repeat_partial_previous_compare_reads
+        self.skip_required_reads = set(skip_required_reads)
+        self.trust_failure_after_path_error = trust_failure_after_path_error
         self.calls = 0
         self.messages = []
         self.missing_output = None
@@ -259,20 +267,50 @@ class SchemaRepairGraph:
 
     def _normal_result(self, message):
         if self.role == "search":
-            self._read_file(message["task_info_path"])
-            self._read_file(message["feature_path"])
+            if self.role not in self.skip_required_reads:
+                feedback = message.get("validation_feedback")
+                if (
+                    isinstance(feedback, dict)
+                    and feedback.get("error_code") == "required_artifact_read_missing"
+                    and not self.repeat_partial_previous_compare_reads
+                ):
+                    for path in feedback["missing_paths"]:
+                        self._read_file(path)
+                else:
+                    self._read_file(message["task_info_path"])
+                    self._read_file(message["feature_path"])
+                    evidence = message.get("previous_compare_evidence")
+                    if isinstance(evidence, list):
+                        if self.partial_previous_compare_reads is not None and (
+                            "validation_feedback" not in message
+                            or self.repeat_partial_previous_compare_reads
+                        ):
+                            evidence = evidence[:self.partial_previous_compare_reads]
+                        for item in evidence:
+                            self._read_file(item["artifact_path"])
+                        self._read_file(message["previous_coverage_path"])
             receipt = self.tools[1]("ti=object")
             default = {"selected_doc_id": receipt["candidates"][0]["doc_id"]}
         elif self.role == "screen":
-            self._read_file(message["search_path"])
+            if self.role not in self.skip_required_reads:
+                if self.trust_failure_after_path_error and self.calls == 1:
+                    try:
+                        self._read_file(self.artifact_read_path)
+                    except Exception:
+                        pass
+                self._read_file(message["search_path"])
             default = {"decision": "selected"}
         elif self.role == "fetch":
-            self._read_file(message["screen_path"])
+            if self.role not in self.skip_required_reads:
+                self._read_file(message["screen_path"])
             self.tools[1](message["doc_id"])
             default = {"doc_id": message["doc_id"]}
         else:
-            for path, _sha256 in message["packet"]["inputs"].values():
-                self._read_file(path)
+            if self.role not in self.skip_required_reads:
+                for key, value in message["packet"]["inputs"].items():
+                    paths = value if key == "previous_compares" else [value]
+                    for path, _sha256 in paths:
+                        self._read_file(path)
             default = {"feature_comparisons": [{
                 "feature_id": "F1",
                 "conclusion": "disclosed",
@@ -1504,8 +1542,14 @@ class M3SchemaRepairTest(unittest.TestCase):
         technical_failures=None,
         response_overrides=None,
         candidates=None,
+        candidate_batches=None,
         m4_3=False,
+        resume=False,
         barriers=None,
+        partial_previous_compare_reads=None,
+        repeat_partial_previous_compare_reads=False,
+        skip_required_reads=(),
+        trust_failure_after_path_error=False,
     ):
         schema_failures = {} if schema_failures is None else schema_failures
         missing_failures = {} if missing_failures is None else missing_failures
@@ -1537,6 +1581,10 @@ class M3SchemaRepairTest(unittest.TestCase):
                 artifact_read_path=artifact_read_paths.get(role, "invented-model-artifact"),
                 technical_error=technical_failures.get((role, candidate.provider)),
                 barrier=barriers.get(role),
+                partial_previous_compare_reads=partial_previous_compare_reads,
+                repeat_partial_previous_compare_reads=repeat_partial_previous_compare_reads,
+                skip_required_reads=skip_required_reads,
+                trust_failure_after_path_error=trust_failure_after_path_error,
             )
             with graphs_lock:
                 self.graphs.setdefault(role, []).append(graph)
@@ -1552,6 +1600,22 @@ class M3SchemaRepairTest(unittest.TestCase):
                 "fulltext": f"# {doc_id}\n\nClaims\n1. Object data.",
             }
 
+        search_calls = 0
+
+        def search_response(_request):
+            nonlocal search_calls
+            search_calls += 1
+            values = (
+                candidates
+                if candidate_batches is None
+                else candidate_batches[min(search_calls - 1, len(candidate_batches) - 1)]
+            )
+            return {
+                "status": "success",
+                "results": values,
+                "total_results": len(values),
+            }
+
         with mock.patch(
             "patent_review.runner.build_model", side_effect=lambda value: value
         ), mock.patch("langchain.agents.create_agent", side_effect=create_graph):
@@ -1559,13 +1623,10 @@ class M3SchemaRepairTest(unittest.TestCase):
                 self.workspace_root,
                 CASE_ID,
                 fetch_sources={},
-                epo_search=lambda _request: {
-                    "status": "success",
-                    "results": candidates,
-                    "total_results": len(candidates),
-                },
+                epo_search=search_response,
                 compare_fetch_source=compare_source,
                 m4_3=m4_3,
+                resume=resume,
                 execution_profile="formal",
                 routes=self.routes,
                 runtime_candidates=self.runtime,
@@ -1586,6 +1647,31 @@ class M3SchemaRepairTest(unittest.TestCase):
                 (task_key,),
             ).fetchall()
         return [json.loads((self.workspace / row[0]).read_text()) for row in rows]
+
+    @staticmethod
+    def _m4_3_gap_kwargs():
+        first = [
+            CANDIDATE,
+            {**CANDIDATE, "doc_id": "US20220000002A1"},
+        ]
+        follow_up = [{**CANDIDATE, "doc_id": "US20220000003A1"}]
+
+        def compare(message):
+            return {"feature_comparisons": [{
+                "feature_id": "F1",
+                "conclusion": (
+                    "disclosed"
+                    if "previous_compares" in message["packet"]["inputs"]
+                    else "not_disclosed"
+                ),
+                "evidence": "Object data.",
+            }]}
+
+        return {
+            "m4_3": True,
+            "candidate_batches": [first, follow_up],
+            "response_overrides": {"compare": compare},
+        }, follow_up[0]["doc_id"]
 
     def test_screen_schema_repair_reuses_one_attempt_and_preserves_identity(self):
         result = self._run_formal_m3(schema_failures={"screen": 1})
@@ -1990,6 +2076,241 @@ class M3SchemaRepairTest(unittest.TestCase):
                     "search:round_001" if role == "search"
                     else f"fetch:{DOC_ID}" if role == "fetch" else f"compare:{DOC_ID}"
                 )), 1)
+
+    def test_m4_3_gap_search_repairs_only_missing_required_reads(self):
+        values, follow_up_doc_id = self._m4_3_gap_kwargs()
+        self.assertEqual(
+            self._run_formal_m3(**values)["status"],
+            "m4_3_round_complete",
+        )
+        resume_values = {
+            **values,
+            "candidate_batches": [values["candidate_batches"][1]],
+            "resume": True,
+        }
+        result = self._run_formal_m3(
+            **resume_values,
+            partial_previous_compare_reads=1,
+        )
+        self.assertEqual(result["status"], "m4_3_coverage_closed")
+        graph = next(
+            graph for graph in self.graphs["search"]
+            if "previous_compare_evidence" in graph.messages[0]
+        )
+        self.assertEqual(len(self.graphs["search"]), 1)
+        self.assertEqual(graph.calls, 2)
+        evidence = graph.messages[0]["previous_compare_evidence"]
+        feedback = graph.messages[1]["validation_feedback"]
+        self.assertEqual(feedback, {
+            "role": "search",
+            "error_code": "required_artifact_read_missing",
+            "field_paths": ["previous_compare_evidence[1].artifact_path"],
+            "missing_paths": [evidence[1]["artifact_path"]],
+            "instruction": (
+                "First call read_file once for each missing exact relative path, then "
+                "return the original structured schema."
+            ),
+        })
+        self.assertEqual(graph.read_paths, [
+            graph.messages[0]["task_info_path"],
+            graph.messages[0]["feature_path"],
+            evidence[0]["artifact_path"],
+            graph.messages[0]["previous_coverage_path"],
+            evidence[1]["artifact_path"],
+        ])
+        summaries = self._validation_summaries("search:round_002")
+        self.assertEqual(len(summaries), 1)
+        summary = summaries[0]
+        self.assertEqual(
+            {
+                key: summary[key]
+                for key in (
+                    "error_class", "error_code", "field_paths", "missing_count",
+                    "required_read_count", "completed_read_count",
+                )
+            },
+            {
+                "error_class": "m3_required_artifact_read_failed",
+                "error_code": "required_artifact_read_missing",
+                "field_paths": ["previous_compare_evidence[1].artifact_path"],
+                "missing_count": 1,
+                "required_read_count": 5,
+                "completed_read_count": 4,
+            },
+        )
+        self.assertNotIn("missing_paths", summary)
+        self.assertNotIn("instruction", summary)
+        self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}", summary[key]) for key in (
+            "required_read_set_sha256", "completed_read_set_sha256", "output_sha256",
+        )))
+        with sqlite3.connect(self.database) as connection:
+            attempts = connection.execute(
+                """SELECT candidate_position, status, error_class FROM attempts
+                   WHERE task_key = 'search:round_002' ORDER BY attempt_id"""
+            ).fetchall()
+            calls = connection.execute(
+                """SELECT candidate_position, provider, model, reasoning_effort_requested
+                   FROM model_calls WHERE task_key = 'search:round_002' ORDER BY call_seq"""
+            ).fetchall()
+            reads = connection.execute(
+                """SELECT artifact_path FROM tool_calls
+                   WHERE task_key = 'search:round_002' AND tool_name = 'read_file'
+                     AND status = 'completed'"""
+            ).fetchall()
+        expected = self.runtime["search"][0]
+        self.assertEqual(attempts, [(1, "completed", None)])
+        self.assertEqual(calls, [
+            (1, expected.provider, expected.model, expected.reasoning_effort_requested),
+            (1, expected.provider, expected.model, expected.reasoning_effort_requested),
+        ])
+        self.assertEqual(
+            {path for path, in reads},
+            {
+                graph.messages[0]["task_info_path"],
+                graph.messages[0]["feature_path"],
+                *(item["artifact_path"] for item in evidence),
+                graph.messages[0]["previous_coverage_path"],
+            },
+        )
+        self.assertIsNotNone(current_selection(self.database, CASE_ID, "search:round_002"))
+        compare = next(
+            graph for graph in self.graphs["compare"]
+            if "previous_compares" in graph.messages[0]["packet"]["inputs"]
+        )
+        self.assertTrue({path for path, _sha256 in compare.messages[0]["packet"]["inputs"]["previous_compares"]} <= set(compare.read_paths))
+        self.assertEqual(self._validation_summaries("screen:round_002"), [])
+        self.assertEqual(self._validation_summaries(f"fetch:{follow_up_doc_id}"), [])
+
+    def test_m4_3_required_reads_fail_closed_after_their_one_repair(self):
+        values, follow_up_doc_id = self._m4_3_gap_kwargs()
+        marker = "sensitive-required-read-output"
+
+        def search(message):
+            if "previous_compare_evidence" not in message:
+                return {"selected_doc_id": CANDIDATE["doc_id"]}
+            return {"selected_doc_id": follow_up_doc_id, "raw": marker}
+
+        values["response_overrides"] = {**values["response_overrides"], "search": search}
+        self.assertEqual(
+            self._run_formal_m3(**values)["status"],
+            "m4_3_round_complete",
+        )
+        resume_values = {
+            **values,
+            "candidate_batches": [values["candidate_batches"][1]],
+            "resume": True,
+        }
+        with self.assertRaisesRegex(
+            M2Error, "search:round_002 required artifact reads were incomplete"
+        ):
+            self._run_formal_m3(
+                **resume_values,
+                partial_previous_compare_reads=1,
+                repeat_partial_previous_compare_reads=True,
+            )
+        graph = next(
+            graph for graph in self.graphs["search"]
+            if "previous_compare_evidence" in graph.messages[0]
+        )
+        self.assertEqual(len(self.graphs["search"]), 1)
+        self.assertEqual(graph.calls, 2)
+        self.assertIsNone(current_selection(self.database, CASE_ID, "search:round_002"))
+        with sqlite3.connect(self.database) as connection:
+            attempts = connection.execute(
+                """SELECT candidate_position, status, error_class FROM attempts
+                   WHERE task_key = 'search:round_002' ORDER BY attempt_id"""
+            ).fetchall()
+            downstream = connection.execute(
+                """SELECT count(*) FROM attempts
+                   WHERE task_key = 'screen:round_002' OR task_key = ?""",
+                (f"fetch:{follow_up_doc_id}",),
+            ).fetchone()[0]
+        self.assertEqual(attempts, [(1, "failed", "m3_required_artifact_read_failed")])
+        self.assertEqual(downstream, 0)
+        summaries = self._validation_summaries("search:round_002")
+        self.assertEqual(len(summaries), 2)
+        self.assertTrue(all(
+            value["error_class"] == "m3_required_artifact_read_failed"
+            and value["error_code"] == "required_artifact_read_missing"
+            and value["required_read_count"] == 5
+            and value["completed_read_count"] == 4
+            and value["missing_count"] == 1
+            and "missing_paths" not in value
+            and "instruction" not in value
+            for value in summaries
+        ))
+        self.assertNotIn(marker.encode(), b"".join(
+            path.read_bytes() for path in self.workspace.rglob("*") if path.is_file()
+        ))
+
+    def test_required_reads_share_the_existing_repair_budget(self):
+        for name, failures, first_error in (
+            ("schema", {"schema_failures": {"screen": 1}}, "structured_output_validation_failed"),
+            ("missing", {"missing_failures": {"screen": 1}}, "structured_response_missing"),
+            ("tool", {"artifact_read_failures": {"screen": 1}}, "artifact_read_failed"),
+        ):
+            with self.subTest(name=name):
+                self._prepare_formal_case()
+                with self.assertRaisesRegex(
+                    M2Error, "screen:round_001 required artifact reads were incomplete"
+                ):
+                    self._run_formal_m3(skip_required_reads={"screen"}, **failures)
+                graph = self.graphs["screen"][0]
+                self.assertEqual((len(self.graphs["screen"]), graph.calls), (1, 2))
+                self.assertIsNone(current_selection(self.database, CASE_ID, "screen:round_001"))
+                summaries = self._validation_summaries("screen:round_001")
+                self.assertEqual(
+                    [value["error_code"] for value in summaries],
+                    [first_error, "required_artifact_read_missing"],
+                )
+                with sqlite3.connect(self.database) as connection:
+                    attempt = connection.execute(
+                        """SELECT status, error_class FROM attempts
+                           WHERE task_key = 'screen:round_001'"""
+                    ).fetchone()
+                    fetches = connection.execute(
+                        "SELECT count(*) FROM attempts WHERE task_key LIKE 'fetch:%'"
+                    ).fetchone()[0]
+                self.assertEqual(attempt, ("failed", "m3_required_artifact_read_failed"))
+                self.assertEqual(fetches, 0)
+
+    def test_trust_boundary_error_after_path_error_does_not_enter_repair(self):
+        self._prepare_formal_case()
+        state = {"path_error": False}
+        original_read = runner._read_agent_file
+        original_registered = runner._registered_artifact
+
+        def read_agent_file(*args, **kwargs):
+            try:
+                return original_read(*args, **kwargs)
+            except Exception:
+                state["path_error"] = True
+                raise
+
+        def registered_artifact(*args, **kwargs):
+            if state["path_error"]:
+                raise M2Error("artifact selection hash mismatch: search.json")
+            return original_registered(*args, **kwargs)
+
+        with mock.patch.object(runner, "_read_agent_file", side_effect=read_agent_file), \
+            mock.patch.object(runner, "_registered_artifact", side_effect=registered_artifact):
+            with self.assertRaises(M2Error):
+                self._run_formal_m3(trust_failure_after_path_error=True)
+
+        graph = self.graphs["screen"][0]
+        self.assertEqual((len(self.graphs["screen"]), graph.calls), (1, 1))
+        self.assertIsNone(current_selection(self.database, CASE_ID, "screen:round_001"))
+        self.assertEqual(self._validation_summaries("screen:round_001"), [])
+        with sqlite3.connect(self.database) as connection:
+            attempt = connection.execute(
+                """SELECT status, error_class FROM attempts
+                   WHERE task_key = 'screen:round_001'"""
+            ).fetchone()
+            fetches = connection.execute(
+                "SELECT count(*) FROM attempts WHERE task_key LIKE 'fetch:%'"
+            ).fetchone()[0]
+        self.assertEqual(attempt, ("failed", "model_output_failed"))
+        self.assertEqual(fetches, 0)
 
     def test_business_validation_does_not_enter_schema_repair(self):
         with self.assertRaisesRegex(M2Error, "selected no candidate"):

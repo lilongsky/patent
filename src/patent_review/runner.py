@@ -262,6 +262,10 @@ class _M3ToolInputValidationError(M2Error):
     pass
 
 
+class _M3RequiredArtifactReadError(M2Error):
+    pass
+
+
 class _AgentReadPathError(M2Error):
     pass
 
@@ -1321,6 +1325,26 @@ def _invoke_candidate_model(
                 error_class="m3_tool_input_failed",
             )
             raise M2Error("M3 agent tool input validation failed") from None
+        except _M3RequiredArtifactReadError:
+            _record_model_attempt_failure(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                route_snapshot,
+                prompt_sha256,
+                position,
+                "m3_required_artifact_read_failed",
+            )
+            terminate_attempt(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                "failed",
+                error_class="m3_required_artifact_read_failed",
+            )
+            raise M2Error(f"{task_key} required artifact reads were incomplete") from None
         except _M3StructuredOutputValidationError:
             _record_model_attempt_failure(
                 database,
@@ -2728,6 +2752,62 @@ def create_langchain_feature_agent(model: object, case_workspace: Path) -> Calla
     return invoke
 
 
+def _m3_required_artifact_reads(
+    role: str, context: Mapping[str, object],
+) -> list[tuple[str, str, str]]:
+    def pair(field_path: str, path: object, sha256: object) -> tuple[str, str, str]:
+        if not isinstance(path, str) or not isinstance(sha256, str):
+            raise M2Error(f"{role} required artifact input is invalid: {field_path}")
+        return field_path, path, sha256
+
+    if role == "search":
+        reads = [
+            pair("task_info_path", context["task_info_path"], context["task_info_sha256"]),
+            pair("feature_path", context["feature_path"], context["feature_sha256"]),
+        ]
+        if "previous_compare_evidence" not in context and "previous_coverage_path" not in context:
+            return reads
+        evidence = context.get("previous_compare_evidence")
+        if not isinstance(evidence, list):
+            raise M2Error("search previous_compare_evidence is invalid")
+        for index, item in enumerate(evidence):
+            if not isinstance(item, Mapping):
+                raise M2Error("search previous_compare_evidence is invalid")
+            reads.append(pair(
+                f"previous_compare_evidence[{index}].artifact_path",
+                item.get("artifact_path"),
+                item.get("artifact_sha256"),
+            ))
+        reads.append(pair(
+            "previous_coverage_path",
+            context.get("previous_coverage_path"),
+            context.get("previous_coverage_sha256"),
+        ))
+        return reads
+    if role == "screen":
+        return [pair("search_path", context["search_path"], context["search_sha256"])]
+    if role == "fetch":
+        return [pair("screen_path", context["screen_path"], context["screen_sha256"])]
+    packet = context.get("packet")
+    inputs = packet.get("inputs") if isinstance(packet, Mapping) else None
+    if not isinstance(inputs, Mapping):
+        raise M2Error("compare packet inputs are invalid")
+    reads = []
+    for key, value in inputs.items():
+        if key == "previous_compares":
+            if not isinstance(value, list):
+                raise M2Error("compare previous_compares are invalid")
+            for index, item in enumerate(value):
+                if not isinstance(item, (list, tuple)) or len(item) != 2:
+                    raise M2Error("compare previous_compares are invalid")
+                reads.append(pair(f"packet.inputs.previous_compares[{index}][0]", *item))
+            continue
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            raise M2Error(f"compare packet input is invalid: {key}")
+        reads.append(pair(f"packet.inputs.{key}[0]", *value))
+    return reads
+
+
 def create_langchain_m3_agent(
     role: str, model: object, case_workspace: Path, prompt: str
 ) -> Callable[[dict], object]:
@@ -2744,16 +2824,40 @@ def create_langchain_m3_agent(
     tool_lock = threading.Lock()
     validation_seq = 0
     repairable_tool_error = False
+    required_reads: dict[str, str] = {}
+    registered_read_paths: dict[str, str] = {}
+    successful_reads: dict[str, str] = {}
 
     def read_file(relative_path: str) -> str:
         """Read one Runner-approved UTF-8 artifact from the current case."""
         nonlocal repairable_tool_error
         with tool_lock:
             try:
-                return active_context["read_file"](relative_path)
+                value = active_context["read_file"](relative_path)
             except (ArtifactError, _AgentReadPathError):
                 repairable_tool_error = True
                 raise
+            if active_context.get("_database") is not None:
+                expected_sha256 = required_reads.get(relative_path)
+                registered_path = registered_read_paths.get(relative_path, relative_path)
+                repairable_tool_error = False
+                artifact = _registered_artifact(
+                    active_context["_database"],
+                    case_workspace,
+                    active_context["case_id"],
+                    registered_path,
+                    expected_sha256,
+                )
+                if registered_path != relative_path:
+                    sha256, _size_bytes = sha256_file(
+                        secure_path(case_workspace, relative_path, must_exist=True)
+                    )
+                    if sha256 != expected_sha256:
+                        raise M2Error(f"artifact selection hash mismatch: {relative_path}")
+                    successful_reads[relative_path] = sha256
+                else:
+                    successful_reads[relative_path] = artifact["sha256"]
+            return value
 
     def epo_search(query: str) -> dict:
         """Run one EPO CQL patent search; failures are returned as structured results."""
@@ -2782,9 +2886,28 @@ def create_langchain_m3_agent(
     )
 
     def invoke(context: dict) -> object:
-        nonlocal active_context, validation_seq, repairable_tool_error
+        nonlocal active_context, validation_seq, repairable_tool_error, required_reads, registered_read_paths, successful_reads
         active_context = context
         validation_seq = 0
+        required_entries = (
+            _m3_required_artifact_reads(role, context)
+            if context.get("_database") is not None else []
+        )
+        required_reads = {}
+        for _field_path, relative_path, sha256 in required_entries:
+            previous = required_reads.setdefault(relative_path, sha256)
+            if previous != sha256:
+                raise M2Error(f"{role} required artifact paths disagree on hash")
+        registry_paths = context.get("_m3_read_artifact_paths", {})
+        if not isinstance(registry_paths, Mapping):
+            raise M2Error(f"{role} read artifact registry paths are invalid")
+        registered_read_paths = {}
+        for relative_path in required_reads:
+            registered_path = registry_paths.get(relative_path, relative_path)
+            if not isinstance(registered_path, str):
+                raise M2Error(f"{role} read artifact registry path is invalid")
+            registered_read_paths[relative_path] = registered_path
+        successful_reads = {}
 
         def output_sha256(value: object) -> str:
             try:
@@ -2840,6 +2963,63 @@ def create_langchain_m3_agent(
                             ).hexdigest()
                             if tool_error else output_sha256(value)
                         ),
+                    },
+                )
+            return feedback
+
+        def reject_required_reads(value: object) -> dict:
+            nonlocal validation_seq
+            missing = [
+                (field_path, relative_path)
+                for field_path, relative_path, _sha256 in required_entries
+                if relative_path not in successful_reads
+            ]
+            field_paths = list(dict.fromkeys(field_path for field_path, _path in missing))
+            missing_paths = list(dict.fromkeys(path for _field_path, path in missing))
+            completed = {
+                path: successful_reads[path]
+                for path in required_reads if path in successful_reads
+            }
+
+            def set_sha256(paths: Mapping[str, str]) -> str:
+                return hashlib.sha256(json.dumps(
+                    sorted(paths.items()), separators=(",", ":")
+                ).encode()).hexdigest()
+
+            feedback = {
+                "role": role,
+                "error_code": "required_artifact_read_missing",
+                "field_paths": field_paths,
+                "missing_paths": missing_paths,
+                "instruction": (
+                    "First call read_file once for each missing exact relative path, then "
+                    "return the original structured schema."
+                ),
+            }
+            validation_seq += 1
+            if context.get("_database") is not None:
+                _register_json(
+                    context["_database"],
+                    case_workspace,
+                    context["case_id"],
+                    context["task_key"],
+                    context["_attempt_id"],
+                    context["_attempt_dir"],
+                    f"validation_feedback_{validation_seq:03d}.json",
+                    "validation_summary",
+                    {
+                        "schema_version": 1,
+                        "status": "rejected",
+                        "error_class": "m3_required_artifact_read_failed",
+                        "role": role,
+                        "error_code": feedback["error_code"],
+                        "field_paths": field_paths,
+                        "missing_count": len(missing_paths),
+                        "required_read_count": len(required_reads),
+                        "required_read_set_sha256": set_sha256(required_reads),
+                        "completed_read_count": len(completed),
+                        "completed_read_set_sha256": set_sha256(completed),
+                        "output_sha256": output_sha256(value),
                     },
                 )
             return feedback
@@ -2914,16 +3094,26 @@ def create_langchain_m3_agent(
                     )
                 else:
                     if isinstance(result, dict) and "structured_response" in result:
-                        break
-                    feedback = reject_output(
-                        "structured_response_missing",
-                        ["structured_response"],
-                        result,
-                    )
+                        if not any(
+                            relative_path not in successful_reads
+                            for _field_path, relative_path, _sha256 in required_entries
+                        ):
+                            break
+                        feedback = reject_required_reads(result["structured_response"])
+                    else:
+                        feedback = reject_output(
+                            "structured_response_missing",
+                            ["structured_response"],
+                            result,
+                        )
                 if repair:
                     if feedback["error_code"] == "artifact_read_failed":
                         raise _M3ToolInputValidationError(
                             "M3 tool input repair remained invalid"
+                        ) from None
+                    if feedback["error_code"] == "required_artifact_read_missing":
+                        raise _M3RequiredArtifactReadError(
+                            "M3 required artifact read repair remained incomplete"
                         ) from None
                     raise _M3StructuredOutputValidationError(
                         "M3 structured output repair remained invalid"
@@ -3149,6 +3339,7 @@ def _m3_inputs(database: Path, workspace: Path, case_id: str) -> dict:
     )
     return {
         "task_info_path": "task_info.json", "task_info_sha256": task_sha,
+        "_m3_read_artifact_paths": {"task_info.json": task_selection["artifact_path"]},
         "task_info": task_info,
         "feature_path": feature_selection["artifact_path"],
         "feature_sha256": feature_selection["artifact_sha256"],
@@ -4067,7 +4258,12 @@ def _run_m3(
                 tool_seq += 1
                 return _read_agent_file(workspace, context, compare_key, tool_seq, path)
 
-            return agent({**context, "packet": packet, "read_file": read_file})
+            return agent({
+                **context,
+                "packet": packet,
+                "read_file": read_file,
+                "_m3_read_artifact_paths": inputs["_m3_read_artifact_paths"],
+            })
 
         value, attempt_id, attempt_dir = _m3_model(
             database, workspace, case_id, compare_key, "compare", _m3_route(routes, "compare"),
