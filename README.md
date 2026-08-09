@@ -24,6 +24,7 @@ v2.3 按实际缺失特征分别选择论文或专利来源，严格区分专利
 - **论文证据命名空间**：论文逻辑 ID 使用 `NPL:{external_doc_id}`，文件名使用 `NPL_{external_doc_id}`，避免与专利文献冲突。
 - **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
 - **轻量可读报告输出**：协调者保留机器可读 `report.json`；`report` agent 按权利要求类别和 F 直接生成中文 Markdown，逐字原文、忠实概括和无可定位原文明确分开。协调者原样写入 `report.md`，通过纯 Markdown 校验后才选择该 report attempt。
+- **回案答复 V1**：可选的 `reply_rounds/oa_NN_reply/` 分支将前次通知书、申请人意见和权利要求作本地不可变导入；`amendment-review -> reply-review -> reply` 只深化已选中的 D1/D2，不改变正常 `report.md`，且不自动启动完整审查。
 
 ## Subagent 分工
 
@@ -38,6 +39,9 @@ v2.3 按实际缺失特征分别选择论文或专利来源，严格区分专利
 | `report` | — | `haiku` | 汇集 selected feature、compare 和 judge，直接生成最终中文 Markdown |
 | `paper` | Agent G | `sonnet` | AMiner 论文检索并补 DOI / `abstract_slice` |
 | `pscreen` | Agent H | `sonnet` | 只读论文 enriched log 做摘要初筛 |
+| `amendment-review` | — | `opus` | 回案权利要求权威性、第 33 条、清楚性/支持性和实质修改门 |
+| `reply-review` | — | `opus` | 逐点映射申请人意见，仅评估已选中证据并给出 outcome |
+| `reply` | — | `haiku` | 按 selected 结构化结论返回可复制 Markdown；协调者原样写入 |
 
 ## 规则文件
 
@@ -64,6 +68,7 @@ workspace/{publication_number}/
   prior_art_literature.json
   report.json
   report.md
+  reply_rounds/oa_NN_reply/input_manifests/<sha256>.json  # 可选，回案分支的不可变版本
 ```
 
 每次 subagent 调用都是不可变 attempt；`workflow_state.json` 记录 selected attempt，重做或中断恢复必须创建新 attempt，不能覆盖旧结果。历史固定路径仅作为 legacy input。
@@ -142,6 +147,25 @@ workspace/{publication_number}/prior_art_literature.json
 ```
 
 协调者会在恢复、启动 `judge` 前和生成报告前重新计算该文件 SHA-256；内容变化会归档旧 `judge` 结果并重跑受影响的外部 `fetch`、`judge` 和报告步骤。
+
+回案答复必须由用户明确指出所答复的通知书轮次（N > 1）和申请号。先用本地导入器校验及复制输入；下面仅为格式示例，实际路径必须是用户提供的原文件：
+
+```bash
+python3 scripts/prepare_reply_inputs.py \
+  --workspace-root workspace/{publication_number} \
+  --application-number {application_number} --notice-round 3 \
+  --input previous_office_action=/absolute/path/to/previous-oa.pdf \
+  --input applicant_statement=/absolute/path/to/statement.pdf \
+  --input amended_claims=/absolute/path/to/amended-claims.pdf \
+  --input original_publication=/absolute/path/to/original-publication.pdf
+```
+
+“本次未修改”改为传入 `unchanged_declaration`，并以 `--registered-current-claims` 和 `--registered-current-claims-sha256` 指定已 completed+selected 的 `case_document/current_claims` 正规化 Markdown；不得把任意案卷内文件标为 case_verified，也不得从通知书或原始申请回退重构。导入后由 coordinator 按 `reply-office-action.md` 路由。生成正文前必须运行：
+
+```bash
+python3 scripts/validate_reply_round.py --task workspace/{publication_number}
+python3 scripts/validate_workflow_contract.py --task workspace/{publication_number}
+```
 
 ## 流程约束
 

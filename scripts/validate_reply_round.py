@@ -1,0 +1,2166 @@
+#!/usr/bin/env python3
+"""Validate the optional V1 office-action reply branch for one case workspace."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import re
+import sys
+import unicodedata
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FETCH_VALIDATOR_PATH = ROOT / ".claude/skills/fetch-document/scripts/validate_fetch_result.py"
+FETCH_VALIDATOR_SPEC = importlib.util.spec_from_file_location("reply_round_fetch_validator", FETCH_VALIDATOR_PATH)
+assert FETCH_VALIDATOR_SPEC and FETCH_VALIDATOR_SPEC.loader
+FETCH_VALIDATOR = importlib.util.module_from_spec(FETCH_VALIDATOR_SPEC)
+FETCH_VALIDATOR_SPEC.loader.exec_module(FETCH_VALIDATOR)
+CLAIM_ANCHOR_PATH = ROOT / "scripts" / "claim_anchor.py"
+CLAIM_ANCHOR_SPEC = importlib.util.spec_from_file_location("claim_anchor", CLAIM_ANCHOR_PATH)
+assert CLAIM_ANCHOR_SPEC and CLAIM_ANCHOR_SPEC.loader
+CLAIM_ANCHOR = importlib.util.module_from_spec(CLAIM_ANCHOR_SPEC)
+CLAIM_ANCHOR_SPEC.loader.exec_module(CLAIM_ANCHOR)
+
+
+ROUND_RE = re.compile(r"^oa_(\d{2})_reply$")
+INPUT_ROLES = {
+    "previous_office_action", "applicant_statement", "amended_claims", "unchanged_declaration",
+    "current_claims", "original_publication", "original_claims", "original_description",
+    "original_drawings", "original_abstract", "original_abstract_drawings",
+}
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+COPY_RE = re.compile(
+    r"^reply_rounds/(oa_\d{2}_reply)/inputs/([a-z0-9_]+)/([0-9a-f]{64})(\.[^/]+)$"
+)
+MANIFEST_RE = re.compile(r"^reply_rounds/(oa_\d{2}_reply)/input_manifests/([0-9a-f]{64})\.json$")
+REPLY_INPUT_RE = re.compile(r"reply_rounds/oa_\d{2}_reply/(?:inputs|input_manifests)/")
+CASE_DOCUMENT_ATTEMPT_RE = re.compile(
+    r"(?:^|/)(?:attempts/case_document_oa_\d{2}_[a-z0-9_]+/|reply_rounds/oa_\d{2}_reply/inputs/[a-z0-9_]+/)"
+)
+CLAIM_MARKER_RE = CLAIM_ANCHOR.CLAIM_MARKER_RE
+
+RECHECK_TASK_RE = re.compile(r"^reply-(feature|compare|judge):oa_(\d{2})(?::([A-Za-z0-9._:-]+))?$")
+RECHECK_DOC_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+CASE_TASK_RE = re.compile(r"^case-document:oa_(\d{2}):([a-z0-9_]+)$")
+OUTCOMES = {"negative", "mixed", "overcome", "unassessable"}
+ROUND_FIELDS = {
+    "notice_round", "application_number", "status", "input_manifest_file", "input_manifest_sha256",
+    "selected_case_documents",
+    "selected_amendment_review", "selected_reply_review", "selected_reply",
+    "oa_task_info_file", "oa_task_info_sha256",
+    "selected_evidence_recheck",
+}
+TASK_INFO_FIELDS = {
+    "task_id", "publication_number", "patent_title", "claims", "abstract",
+    "ipc_classifications", "applicant_type", "priority_dates", "filing_date",
+    "publication_date", "prior_art_cutoff_date", "date_boundary_status",
+}
+ROUND_STATUSES = {
+    "awaiting_input", "input_ready", "amendment_reviewed", "reply_reviewed",
+    "drafted", "completed", "awaiting_full_review", "blocked",
+}
+OUTPUT_NAMES = {
+    "negative": "office_action_response.md",
+    "mixed": "office_action_response.draft.md",
+    "overcome": "novelty_inventiveness_overcome_analysis.md",
+}
+POSITIVE_OPINION_RE = re.compile(
+    r"(?:申请人(?:的)?(?:(?:上述|相关|所作)(?:的)?)?|上述|该|相关)"
+    r"(?:意见|陈述|主张|所述|理由|说法)"
+    r"[\s，、：:；;（）()]{0,8}(?:(?:是|为|属)\s*)?(?:正确|成立|有理|合理|有道理|充分|正确无误|应予采纳|值得采纳|应予支持|值得肯定|具有说服力)"
+)
+ASSESSMENT_KINDS = {
+    "negative": "negative_reason",
+    "review_note": "review_reason",
+    "overcome": "overcome_reason",
+    "unassessable": "unassessable_reason",
+}
+
+
+def require(condition: bool, message: str, errors: list[str]) -> None:
+    if not condition:
+        errors.append(message)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_result_hash(path: Path, expected: object, label: str, errors: list[str]) -> None:
+    require(valid_hash(expected), f"{label}: result_sha256 must be SHA-256", errors)
+    if path.is_file() and valid_hash(expected):
+        require(sha256_file(path) == expected, f"{label}: result SHA-256 mismatch", errors)
+
+
+def sha256_json(value: object) -> str:
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+sha256_text = CLAIM_ANCHOR.sha256_text
+
+
+normalize_claim_text = CLAIM_ANCHOR.normalize_claim_text
+
+_claim_body = CLAIM_ANCHOR._claim_body
+
+
+extract_complete_claims = CLAIM_ANCHOR.extract_complete_claims
+
+
+
+def is_reply_input_path(value: object) -> bool:
+    return isinstance(value, str) and REPLY_INPUT_RE.search(value) is not None
+
+
+def is_case_document_path(value: object) -> bool:
+    return isinstance(value, str) and CASE_DOCUMENT_ATTEMPT_RE.search(value) is not None
+
+
+def load_json(path: Path, errors: list[str], label: str) -> dict | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        errors.append(f"{label}: unreadable JSON: {exc}")
+        return None
+    if not isinstance(value, dict):
+        errors.append(f"{label}: root must be an object")
+        return None
+    return value
+
+
+def resolve_under(root: Path, relative: object, label: str, errors: list[str]) -> Path | None:
+    if not isinstance(relative, str) or not relative:
+        errors.append(f"{label}: path must be a non-empty task-relative string")
+        return None
+    candidate = Path(relative)
+    if candidate.is_absolute():
+        errors.append(f"{label}: path must be task-relative")
+        return None
+    root = root.resolve()
+    resolved = (root / candidate).resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        errors.append(f"{label}: path escapes workspace")
+        return None
+    return resolved
+
+
+def valid_hash(value: object) -> bool:
+    return isinstance(value, str) and SHA256_RE.fullmatch(value) is not None
+
+
+def valid_numbers(value: object, *, allow_empty: bool = True) -> bool:
+    return (
+        isinstance(value, list)
+        and (allow_empty or bool(value))
+        and all(type(item) is int and item > 0 for item in value)
+        and len(value) == len(set(value))
+    )
+
+
+def reply_task_key(kind: str, notice_round: int) -> str:
+    return f"{kind}:oa_{notice_round:02d}"
+
+
+def recheck_task_key_fs(doc_id: str) -> str:
+    """Map a logical document id to a deterministic, collision-free key."""
+    if not isinstance(doc_id, str) or RECHECK_DOC_ID_RE.fullmatch(doc_id) is None:
+        raise ValueError("document id is invalid for a recheck filesystem key")
+    if re.fullmatch(r"NPL:arXiv:\d{4}\.\d{5}", doc_id):
+        return doc_id.replace(":", "_").replace(".", "_")
+    if re.fullmatch(r"[A-Za-z0-9-]+", doc_id):
+        return doc_id
+    return "~" + "".join(f"{ord(char):02X}" for char in doc_id)
+
+
+def expected_output(round_id: str, outcome: str) -> str | None:
+    filename = OUTPUT_NAMES.get(outcome)
+    return None if filename is None else f"reply_rounds/{round_id}/oa_{round_id[3:5]}_{filename}"
+
+
+def validate_manifest(
+    task_dir: Path, round_id: str, round_state: dict, errors: list[str]
+) -> tuple[dict | None, dict[str, str]]:
+    label = f"{task_dir}/workflow_state.json: reply_rounds[{round_id!r}]"
+    manifest_file = round_state.get("input_manifest_file")
+    manifest_sha = round_state.get("input_manifest_sha256")
+    match = MANIFEST_RE.fullmatch(manifest_file) if isinstance(manifest_file, str) else None
+    require(
+        match is not None and match.group(1) == round_id and match.group(2) == manifest_sha,
+        f"{label}: input_manifest_file must be a content-addressed immutable manifest",
+        errors,
+    )
+    require(valid_hash(manifest_sha), f"{label}: input_manifest_sha256 must be SHA-256", errors)
+    path = resolve_under(task_dir, manifest_file, f"{label}: input_manifest_file", errors)
+    if path is None or not path.is_file():
+        errors.append(f"{label}: immutable input manifest is missing")
+        return None, {}
+    actual_sha = sha256_file(path)
+    require(actual_sha == manifest_sha, f"{label}: input manifest SHA-256 mismatch", errors)
+    manifest = load_json(path, errors, str(path))
+    if manifest is None:
+        return None, {}
+    require(manifest.get("schema_version") == 1, f"{path}: schema_version must be 1", errors)
+    require(manifest.get("reply_round_id") == round_id, f"{path}: reply_round_id mismatch", errors)
+    require(manifest.get("notice_round") == round_state.get("notice_round"), f"{path}: notice_round mismatch", errors)
+    require(
+        manifest.get("application_number") == round_state.get("application_number"),
+        f"{path}: application_number mismatch",
+        errors,
+    )
+    entries = manifest.get("inputs")
+    require(isinstance(entries, list) and entries, f"{path}: inputs must be a non-empty array", errors)
+    hashes: dict[str, str] = {}
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            errors.append(f"{path}: input entry must be an object")
+            continue
+        role = entry.get("role")
+        copy_path = entry.get("copy_path")
+        source_sha = entry.get("source_sha256")
+        copy_sha = entry.get("copy_sha256")
+        require(isinstance(role, str) and role in INPUT_ROLES and role not in hashes, f"{path}: input role is invalid or duplicated", errors)
+        require(valid_hash(source_sha) and source_sha == copy_sha, f"{path}: {role!r} hash mismatch", errors)
+        require(entry.get("source_kind") in {"user_file", "case_verified"}, f"{path}: {role!r} source_kind is invalid", errors)
+        if role == "current_claims":
+            require(entry.get("source_kind") == "case_verified", f"{path}: current_claims must be case_verified", errors)
+        match = COPY_RE.fullmatch(copy_path) if isinstance(copy_path, str) else None
+        require(
+            match is not None and match.group(1) == round_id and match.group(2) == role and match.group(3) == copy_sha,
+            f"{path}: {role!r} copy_path must be the immutable reply input path",
+            errors,
+        )
+        copied = resolve_under(task_dir, copy_path, f"{path}: {role!r} copy_path", errors)
+        if copied is not None:
+            require(copied.is_file(), f"{path}: {role!r} immutable copy is missing", errors)
+            if copied.is_file() and valid_hash(copy_sha):
+                require(sha256_file(copied) == copy_sha, f"{path}: {role!r} immutable copy hash mismatch", errors)
+            if copied.suffix.casefold() == ".pdf":
+                try:
+                    with copied.open("rb") as handle:
+                        magic = handle.read(5)
+                    require(magic == b"%PDF-", f"{path}: {role!r} PDF magic mismatch", errors)
+                except OSError as exc:
+                    errors.append(f"{path}: {role!r} PDF unreadable: {exc}")
+        if isinstance(role, str) and valid_hash(copy_sha):
+            hashes[role] = copy_sha
+    validate_manifest_roles(path, hashes, manifest, errors)
+    return manifest, hashes
+
+
+def validate_manifest_roles(path: Path, hashes: dict[str, str], manifest: dict, errors: list[str]) -> None:
+    missing = {"previous_office_action", "applicant_statement"} - set(hashes)
+    require(not missing, f"{path}: missing required input roles {sorted(missing)}", errors)
+    changed = "amended_claims" in hashes
+    unchanged = "unchanged_declaration" in hashes
+    require(changed != unchanged, f"{path}: exactly one claims route is required", errors)
+    if unchanged:
+        entries = {entry.get("role"): entry for entry in manifest.get("inputs", []) if isinstance(entry, dict)}
+        require("current_claims" in hashes, f"{path}: unchanged route requires current_claims", errors)
+        current = entries.get("current_claims", {})
+        require(current.get("source_kind") == "case_verified", f"{path}: unchanged current_claims must be case_verified", errors)
+    has_publication = "original_publication" in hashes
+    has_parts = {"original_claims", "original_description"} <= set(hashes)
+    require(has_publication or has_parts, f"{path}: original application input is incomplete", errors)
+
+
+def selected_named_json(
+    task_dir: Path,
+    state: dict,
+    round_state: dict,
+    field: str,
+    agent: str,
+    expected_key: str,
+    round_id: str,
+    errors: list[str],
+    *,
+    require_result_hash: bool = True,
+) -> tuple[dict | None, Path | None]:
+    label = f"reply_rounds selected {field}"
+    pointer = round_state.get(field)
+    require(isinstance(pointer, dict), f"{label}: pointer is required", errors)
+    if not isinstance(pointer, dict):
+        return None, None
+    require(pointer.get("task_key") == expected_key, f"{label}: task_key must be {expected_key}", errors)
+    attempt_id = pointer.get("attempt_id")
+    result_file = pointer.get("result_file")
+    require(isinstance(attempt_id, str) and attempt_id, f"{label}: attempt_id is required", errors)
+    pointer_hash = pointer.get("result_sha256")
+    if require_result_hash:
+        require(valid_hash(pointer_hash), f"{label}: result_sha256 must be SHA-256", errors)
+    path = resolve_under(task_dir, result_file, f"{label}: result_file", errors)
+    task = state.get("tasks", {}).get(expected_key) if isinstance(state.get("tasks"), dict) else None
+    require(isinstance(task, dict) and task.get("agent") == agent, f"{label}: task is not registered", errors)
+    if isinstance(task, dict):
+        require(task.get("reply_round_id") == round_id, f"{label}: task is not bound to {round_id}", errors)
+        require(task.get("selected_attempt") == attempt_id, f"{label}: pointer must match task selected_attempt", errors)
+        attempts = task.get("attempts", [])
+        if not isinstance(attempts, list):
+            attempts = []
+        found = next((item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id), None)
+        require(
+            isinstance(found, dict) and found.get("status") in {"completed", "late_completed"} and found.get("output_file") == result_file,
+            f"{label}: selected immutable attempt is invalid",
+            errors,
+        )
+        if require_result_hash and isinstance(found, dict):
+            require(valid_hash(found.get("result_sha256")), f"{label}: selected attempt result_sha256 must be SHA-256", errors)
+            require(found.get("result_sha256") == pointer_hash, f"{label}: pointer/result attempt SHA-256 mismatch", errors)
+    if path is None or not path.is_file():
+        errors.append(f"{label}: selected result is missing")
+        return None, path
+    if require_result_hash:
+        require(sha256_file(path) == pointer_hash, f"{label}: selected result SHA-256 mismatch", errors)
+    result = load_json(path, errors, str(path))
+    if result is not None:
+        require(result.get("task_key") == expected_key, f"{path}: task_key mismatch", errors)
+        require(result.get("attempt_id") == attempt_id, f"{path}: attempt_id mismatch", errors)
+    return result, path
+
+
+def selected_json(
+    task_dir: Path,
+    state: dict,
+    round_state: dict,
+    field: str,
+    agent: str,
+    notice_round: int,
+    errors: list[str],
+) -> tuple[dict | None, Path | None]:
+    return selected_named_json(
+        task_dir,
+        state,
+        round_state,
+        field,
+        agent,
+        reply_task_key(agent, notice_round),
+        f"oa_{notice_round:02d}_reply",
+        errors,
+    )
+
+
+def validate_identity(
+    result: dict, path: Path, round_id: str, round_state: dict, manifest_hashes: dict[str, str], errors: list[str]
+) -> None:
+    require(result.get("reply_round_id") == round_id, f"{path}: reply_round_id mismatch", errors)
+    require(result.get("notice_round") == round_state.get("notice_round"), f"{path}: notice_round mismatch", errors)
+    require(result.get("application_number") == round_state.get("application_number"), f"{path}: application_number mismatch", errors)
+    require(result.get("input_manifest_file") == round_state.get("input_manifest_file"), f"{path}: input_manifest_file mismatch", errors)
+    require(result.get("input_manifest_sha256") == round_state.get("input_manifest_sha256"), f"{path}: input_manifest_sha256 mismatch", errors)
+    require(result.get("input_hashes") == manifest_hashes, f"{path}: input_hashes must exactly match immutable inputs", errors)
+
+
+def validate_issue(value: object, label: str, errors: list[str]) -> None:
+    require(isinstance(value, dict), f"{label}: must be an object", errors)
+    if not isinstance(value, dict):
+        return
+    require(value.get("outcome") in {"clear", "minor_issue", "serious_issue"}, f"{label}: outcome is invalid", errors)
+    require(valid_numbers(value.get("affected_claim_numbers")), f"{label}: affected_claim_numbers is invalid", errors)
+    require(isinstance(value.get("basis_files"), list), f"{label}: basis_files must be an array", errors)
+
+
+def _read_selected_claim_text(
+    task_dir: Path, case_document_files: dict[str, str], role: str, errors: list[str]
+) -> str | None:
+    relative = case_document_files.get(role)
+    path = resolve_under(task_dir, relative, f"selected case document {role}", errors)
+    if path is None or not path.is_file():
+        errors.append(f"selected case document {role}: claim text is missing")
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        errors.append(f"{path}: claim text is unreadable: {exc}")
+        return None
+
+
+def validate_claim_anchors(
+    task_dir: Path,
+    case_document_files: dict[str, str],
+    numbers: object,
+    checks: object,
+    errors: list[str],
+    *,
+    anchor_payload: dict | None = None,
+    require_anchor: bool = False,
+) -> None:
+    """Bind every declared complete claim to both selected normalized sources.
+
+    When *anchor_payload* is provided all mechanical fields (numbers, texts,
+    hashes) are cross‑checked against the canonical anchor file.  Otherwise a
+    direct source‑file extraction fallback is used.
+
+    When *require_anchor* is True and *anchor_payload* is None the function
+    fails immediately — no fallback to direct source parsing is permitted.
+    """
+    if not valid_numbers(numbers) or not isinstance(checks, list):
+        return
+
+    if require_anchor and anchor_payload is None:
+        errors.append("selected amendment validation requires claim_anchors.json — no source fallback permitted")
+        return
+
+    if anchor_payload is not None:
+        stmt_anchors = {
+            item["claim_number"]: item
+            for item in anchor_payload.get("statement_complete_claim_anchors", [])
+            if isinstance(item, dict)
+        }
+        auth_anchors = {
+            item["claim_number"]: item
+            for item in anchor_payload.get("authority_claim_anchors", [])
+            if isinstance(item, dict)
+        }
+        declared = numbers if isinstance(numbers, list) else []
+        require(
+            declared == sorted(stmt_anchors),
+            "selected statement_complete_claim_numbers must match anchor file",
+            errors,
+        )
+        for check in checks:
+            if not isinstance(check, dict):
+                continue
+            number = check.get("claim_number")
+            if type(number) is not int:
+                continue
+            stmt = stmt_anchors.get(number)
+            auth = auth_anchors.get(number)
+            if stmt is None:
+                errors.append(f"selected claim {number}: not in anchor file statement anchors")
+                continue
+            if auth is None:
+                errors.append(f"selected claim {number}: not in anchor file authority anchors")
+                continue
+            require(
+                check.get("statement_text") == stmt["canonical_text"],
+                f"selected claim {number}: statement_text must match anchor file",
+                errors,
+            )
+            require(
+                check.get("authority_text") == auth["canonical_text"],
+                f"selected claim {number}: authority_text must match anchor file",
+                errors,
+            )
+            require(
+                check.get("statement_hash") == stmt["hash"],
+                f"selected claim {number}: statement_hash must match anchor file",
+                errors,
+            )
+            require(
+                check.get("authority_hash") == auth["hash"],
+                f"selected claim {number}: authority_hash must match anchor file",
+                errors,
+            )
+        return
+
+    # fallback: directly re‑extract from source files
+    statement_text = _read_selected_claim_text(task_dir, case_document_files, "applicant_statement", errors)
+    authority_role = "amended_claims" if "amended_claims" in case_document_files else "current_claims"
+    authority_text = _read_selected_claim_text(task_dir, case_document_files, authority_role, errors)
+    if statement_text is None or authority_text is None:
+        return
+    statement_claims = extract_complete_claims(statement_text, explicit_only=True)
+    authority_claims = extract_complete_claims(authority_text)
+    declared = numbers if isinstance(numbers, list) else []
+    require(
+        list(statement_claims) == declared,
+        "selected applicant statement complete claims must exactly match declared claims",
+        errors,
+    )
+    for number in declared:
+        require(number in statement_claims, f"selected applicant statement claim {number} is not complete", errors)
+        require(number in authority_claims, f"selected authority claim {number} is not complete", errors)
+    for check in checks:
+        if not isinstance(check, dict):
+            continue
+        number = check.get("claim_number")
+        statement_value = check.get("statement_text")
+        authority_value = check.get("authority_text")
+        require(
+            isinstance(statement_value, str) and bool(normalize_claim_text(statement_value)),
+            f"selected claim {number}: statement_text is required",
+            errors,
+        )
+        require(
+            isinstance(authority_value, str) and bool(normalize_claim_text(authority_value)),
+            f"selected claim {number}: authority_text is required",
+            errors,
+        )
+        if not isinstance(statement_value, str) or not isinstance(authority_value, str):
+            continue
+        normalized_statement = normalize_claim_text(statement_value)
+        normalized_authority = normalize_claim_text(authority_value)
+        require(
+            valid_hash(check.get("statement_hash")) and check.get("statement_hash") == sha256_text(normalized_statement),
+            f"selected claim {number}: statement_hash must hash statement_text",
+            errors,
+        )
+        require(
+            valid_hash(check.get("authority_hash")) and check.get("authority_hash") == sha256_text(normalized_authority),
+            f"selected claim {number}: authority_hash must hash authority_text",
+            errors,
+        )
+        require(
+            statement_claims.get(number) == normalized_statement,
+            f"selected claim {number}: statement_text is not the selected complete claim",
+            errors,
+        )
+        require(
+            authority_claims.get(number) == normalized_authority,
+            f"selected claim {number}: authority_text is not the selected complete claim",
+            errors,
+        )
+
+
+def _get_amendment_attempt_dir(
+    state: dict, task_dir: Path, notice_round: int, attempt_id: str, errors: list[str],
+) -> Path | None:
+    task_key = f"amendment-review:oa_{notice_round:02d}"
+    task = state.get("tasks", {}).get(task_key) if isinstance(state.get("tasks"), dict) else None
+    if not isinstance(task, dict):
+        errors.append(f"cannot resolve amendment-review task {task_key!r}")
+        return None
+    attempts = task.get("attempts", [])
+    if not isinstance(attempts, list):
+        attempts = []
+    attempt = next(
+        (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
+        None,
+    )
+    if not isinstance(attempt, dict) or not isinstance(attempt.get("attempt_dir"), str):
+        errors.append(f"cannot resolve selected amendment-review attempt_dir for {attempt_id!r}")
+        return None
+    attempt_dir_rel = Path(attempt["attempt_dir"])
+    if attempt_dir_rel.is_absolute():
+        errors.append(f"attempt_dir is not workspace-relative: {attempt_dir_rel}")
+        return None
+    attempt_dir = (task_dir / attempt_dir_rel).resolve()
+    try:
+        attempt_dir.relative_to(task_dir)
+    except ValueError:
+        errors.append(f"attempt_dir escapes workspace: {attempt_dir}")
+        return None
+    for part in [attempt_dir] + list(attempt_dir.parents):
+        if part == task_dir:
+            break
+        try:
+            if part.is_symlink():
+                errors.append(f"attempt_dir contains symlink: {part}")
+                return None
+        except OSError:
+            pass
+    return attempt_dir
+
+
+def validate_claim_anchor_file(
+    task_dir: Path,
+    result: dict,
+    result_path: Path,
+    case_document_files: dict[str, str],
+    state: dict,
+    notice_round: int,
+    errors: list[str],
+) -> dict | None:
+    """Validate the immutable claim_anchors.json, regenerate expected anchors,
+    and return the anchor payload for cross‑checking.
+
+    Requires the anchor file to reside inside the selected amendment-review
+    attempt_dir, its hash to match *claim_anchor_sha256*, its source paths and
+    hashes to match the selected case‑document files, and its anchor content
+    to equal a freshly regenerated payload.
+    """
+    anchor_file_rel = result.get("claim_anchor_file")
+    anchor_sha = result.get("claim_anchor_sha256")
+    require(
+        isinstance(anchor_file_rel, str) and anchor_file_rel,
+        f"{result_path}: claim_anchor_file is required",
+        errors,
+    )
+    require(
+        valid_hash(anchor_sha),
+        f"{result_path}: claim_anchor_sha256 must be SHA-256",
+        errors,
+    )
+    if not isinstance(anchor_file_rel, str) or not anchor_file_rel or not valid_hash(anchor_sha):
+        return None
+
+    attempt_id = result.get("attempt_id")
+    if not isinstance(attempt_id, str):
+        errors.append(f"{result_path}: attempt_id is required")
+        return None
+
+    attempt_dir = _get_amendment_attempt_dir(state, task_dir, notice_round, attempt_id, errors)
+    if attempt_dir is None:
+        return None
+
+    # The selected attempt owns one exact, state-bound anchor.  Do not accept
+    # a merely nearby file or reconstruct mechanics from source as a fallback.
+    registered_attempt_dir_rel = None
+    task_key_state = f"amendment-review:oa_{notice_round:02d}"
+    task_state = state.get("tasks", {}).get(task_key_state) if isinstance(state.get("tasks"), dict) else None
+    reg = None
+    if isinstance(task_state, dict):
+        atts = task_state.get("attempts", [])
+        if isinstance(atts, list):
+            reg = next((a for a in atts if isinstance(a, dict) and a.get("attempt_id") == attempt_id), None)
+            if isinstance(reg, dict):
+                registered_attempt_dir_rel = reg.get("attempt_dir")
+    if not isinstance(reg, dict) or not isinstance(registered_attempt_dir_rel, str):
+        errors.append(f"{result_path}: selected amendment attempt registration is incomplete")
+        return None
+    expected_attempt_dir_rel = (
+        f"attempts/amendment_review_oa_{notice_round:02d}/{attempt_id}"
+    )
+    require(
+        registered_attempt_dir_rel == expected_attempt_dir_rel,
+        f"{result_path}: state attempt_dir must be the exact amendment-review attempt directory",
+        errors,
+    )
+    expected_anchor_rel = str(Path(registered_attempt_dir_rel) / "claim_anchors.json")
+    require(
+        anchor_file_rel == expected_anchor_rel,
+        f"{result_path}: claim_anchor_file must be exactly <attempt_dir>/claim_anchors.json",
+        errors,
+    )
+    registered_anchor_sha = reg.get("claim_anchor_sha256")
+    require(
+        reg.get("claim_anchor_file") == expected_anchor_rel,
+        f"{result_path}: state attempt claim_anchor_file must be exactly <attempt_dir>/claim_anchors.json",
+        errors,
+    )
+    require(
+        valid_hash(registered_anchor_sha) and registered_anchor_sha == anchor_sha,
+        f"{result_path}: state attempt claim_anchor_sha256 mismatch",
+        errors,
+    )
+    input_files = reg.get("input_files")
+    artifact_files = reg.get("artifact_files")
+    require(
+        isinstance(input_files, list) and input_files.count(expected_anchor_rel) == 1,
+        f"{result_path}: state attempt input_files must contain exactly one claim_anchors.json",
+        errors,
+    )
+    require(
+        isinstance(artifact_files, list) and artifact_files.count(expected_anchor_rel) == 1,
+        f"{result_path}: state attempt artifact_files must contain exactly one claim_anchors.json",
+        errors,
+    )
+
+    anchor_path = resolve_under(
+        task_dir, anchor_file_rel, f"{result_path}: claim_anchor_file", errors,
+    )
+    if anchor_path is None:
+        return None
+    require(
+        anchor_path.is_file(),
+        f"{result_path}: claim_anchor_file is missing",
+        errors,
+    )
+    if not anchor_path.is_file():
+        return None
+    require(
+        anchor_path == attempt_dir / "claim_anchors.json",
+        f"{result_path}: claim_anchors.json must be exactly the selected attempt artifact",
+        errors,
+    )
+    try:
+        if anchor_path.is_symlink():
+            errors.append(f"{result_path}: claim_anchors.json is a symlink")
+            return None
+    except OSError:
+        pass
+
+    actual_sha = sha256_file(anchor_path)
+    require(
+        actual_sha == anchor_sha,
+        f"{result_path}: claim_anchor_sha256 mismatch",
+        errors,
+    )
+
+    anchor = load_json(anchor_path, errors, str(anchor_path))
+    if anchor is None:
+        return None
+    require(
+        anchor.get("schema_version") == CLAIM_ANCHOR.ANCHOR_SCHEMA_VERSION,
+        f"{anchor_path}: anchor schema_version mismatch",
+        errors,
+    )
+
+    anchor_source = anchor.get("source", {})
+    anchor_stmt = anchor_source.get("applicant_statement", {})
+    anchor_auth = anchor_source.get("authority", {})
+    anchor_stmt_rel = anchor_stmt.get("relative_path") if isinstance(anchor_stmt, dict) else None
+    anchor_auth_rel = anchor_auth.get("relative_path") if isinstance(anchor_auth, dict) else None
+    require(
+        anchor_stmt_rel == case_document_files.get("applicant_statement"),
+        f"{anchor_path}: applicant_statement source path mismatch",
+        errors,
+    )
+    authority_role = "amended_claims" if "amended_claims" in case_document_files else "current_claims"
+    require(
+        anchor_auth_rel == case_document_files.get(authority_role),
+        f"{anchor_path}: authority source path mismatch",
+        errors,
+    )
+
+    statement_path = resolve_under(
+        task_dir, case_document_files["applicant_statement"],
+        f"{anchor_path}: applicant_statement", errors,
+    )
+    authority_path = resolve_under(
+        task_dir, case_document_files[authority_role],
+        f"{anchor_path}: {authority_role}", errors,
+    )
+    if statement_path is None or authority_path is None:
+        return None
+
+    anchor_stmt_sha = anchor_stmt.get("source_sha256") if isinstance(anchor_stmt, dict) else None
+    anchor_auth_sha = anchor_auth.get("source_sha256") if isinstance(anchor_auth, dict) else None
+    require(
+        valid_hash(anchor_stmt_sha) and anchor_stmt_sha == sha256_file(statement_path),
+        f"{anchor_path}: applicant_statement source_sha256 mismatch",
+        errors,
+    )
+    require(
+        valid_hash(anchor_auth_sha) and anchor_auth_sha == sha256_file(authority_path),
+        f"{anchor_path}: authority source_sha256 mismatch",
+        errors,
+    )
+
+    try:
+        expected = CLAIM_ANCHOR.build_anchor_payload(statement_path, authority_path, task_dir)
+    except ValueError as exc:
+        errors.append(f"{anchor_path}: containment check failed: {exc}")
+        return None
+
+    require(
+        anchor.get("statement_complete_claim_anchors") == expected.get("statement_complete_claim_anchors"),
+        f"{anchor_path}: statement anchors do not match regenerated expected",
+        errors,
+    )
+    require(
+        anchor.get("authority_claim_anchors") == expected.get("authority_claim_anchors"),
+        f"{anchor_path}: authority anchors do not match regenerated expected",
+        errors,
+    )
+
+    return anchor
+
+
+def validate_amendment(
+    task_dir: Path,
+    result: dict,
+    path: Path,
+    round_id: str,
+    round_state: dict,
+    manifest: dict,
+    hashes: dict[str, str],
+    case_document_files: dict[str, str],
+    errors: list[str],
+    *,
+    state: dict | None = None,
+) -> tuple[str | None, dict | None]:
+    validate_identity(result, path, round_id, round_state, hashes, errors)
+    require(
+        result.get("case_document_files") == case_document_files,
+        f"{path}: case_document_files must exactly match selected normalized case documents",
+        errors,
+    )
+    source = result.get("claim_source")
+    require(isinstance(source, dict), f"{path}: claim_source must be an object", errors)
+    if isinstance(source, dict):
+        expected_authority = "amended_claims" if "amended_claims" in hashes else "case_verified_current_claims"
+        require(source.get("authority") == expected_authority, f"{path}: claim authority is invalid", errors)
+        entries = {entry.get("role") for entry in manifest.get("inputs", []) if isinstance(entry, dict)}
+        expected_basis = "both_separate_parts_preferred" if {"original_publication", "original_claims", "original_description"} <= entries else (
+            "separate_parts" if {"original_claims", "original_description"} <= entries else "public_text"
+        )
+        require(source.get("original_basis") == expected_basis, f"{path}: original filing priority is invalid", errors)
+        require(isinstance(source.get("conflict"), bool), f"{path}: claim_source.conflict must be boolean", errors)
+    basis = result.get("claims_basis")
+    require(isinstance(basis, dict), f"{path}: claims_basis must be an object", errors)
+    if isinstance(basis, dict):
+        require(basis.get("kind") in {"authoritative", "hypothetical"}, f"{path}: claims_basis.kind is invalid", errors)
+        require(valid_hash(basis.get("claims_sha256")), f"{path}: claims_basis.claims_sha256 is invalid", errors)
+        source_hashes = basis.get("source_input_hashes")
+        require(
+            isinstance(source_hashes, list) and source_hashes and all(valid_hash(item) for item in source_hashes) and len(source_hashes) == len(set(source_hashes)),
+            f"{path}: claims_basis.source_input_hashes is invalid",
+            errors,
+        )
+        if isinstance(source_hashes, list):
+            require(set(source_hashes) <= set(hashes.values()), f"{path}: claims_basis must derive from immutable inputs", errors)
+            authority_role = "amended_claims" if "amended_claims" in hashes else "current_claims"
+            require(hashes.get(authority_role) in source_hashes, f"{path}: claims_basis must include the authoritative claims input", errors)
+    numbers = result.get("statement_complete_claim_numbers")
+    checks = result.get("statement_claim_checks")
+    require(valid_numbers(numbers), f"{path}: statement_complete_claim_numbers is invalid", errors)
+    require(isinstance(checks, list), f"{path}: statement_claim_checks must be an array", errors)
+    check_numbers: list[int] = []
+    for check in checks if isinstance(checks, list) else []:
+        if not isinstance(check, dict):
+            errors.append(f"{path}: statement claim check must be an object")
+            continue
+        number = check.get("claim_number")
+        check_numbers.append(number if type(number) is int else -1)
+        require(valid_hash(check.get("statement_hash")), f"{path}: statement claim hash is invalid", errors)
+        require(valid_hash(check.get("authority_hash")), f"{path}: authority claim hash is invalid", errors)
+        require(check.get("comparison") in {"match", "non_substantive_difference", "substantive_mismatch"}, f"{path}: statement claim comparison is invalid", errors)
+    require(check_numbers == (numbers or []), f"{path}: every complete statement claim must be checked in order", errors)
+    anchor = None
+    if state is not None and isinstance(round_state.get("notice_round"), int):
+        anchor = validate_claim_anchor_file(
+            task_dir, result, path, case_document_files, state,
+            round_state["notice_round"], errors,
+        )
+    validate_claim_anchors(
+        task_dir, case_document_files, numbers, checks, errors,
+        anchor_payload=anchor,
+        require_anchor=(state is not None),
+    )
+    non_substantive = result.get("non_substantive_differences")
+    require(isinstance(non_substantive, list), f"{path}: non_substantive_differences must be an array", errors)
+    non_substantive_numbers: list[int] = []
+    for difference in non_substantive if isinstance(non_substantive, list) else []:
+        if not isinstance(difference, dict):
+            errors.append(f"{path}: non-substantive difference must be an object")
+            continue
+        number = difference.get("claim_number")
+        non_substantive_numbers.append(number if type(number) is int else -1)
+        require(isinstance(difference.get("difference"), str) and difference["difference"].strip(), f"{path}: non-substantive difference needs text", errors)
+    materiality = result.get("materiality")
+    require(isinstance(materiality, dict), f"{path}: materiality must be an object", errors)
+    if isinstance(materiality, dict):
+        status = materiality.get("status")
+        require(status in {"not_material", "material", "unknown"}, f"{path}: materiality status is invalid", errors)
+        require(isinstance(materiality.get("reasons"), list), f"{path}: materiality reasons must be an array", errors)
+        require(
+            materiality.get("requires_existing_evidence_recheck") is (status == "material"),
+            f"{path}: materiality recheck flag is inconsistent",
+            errors,
+        )
+    validate_issue(result.get("article_33"), f"{path}: article_33", errors)
+    validate_issue(result.get("clarity_support"), f"{path}: clarity_support", errors)
+    entries_by_role = {
+        entry.get("role"): entry for entry in manifest.get("inputs", []) if isinstance(entry, dict)
+    }
+    permitted_basis_roles = {
+        "amended_claims", "current_claims", "original_publication", "original_claims",
+        "original_description", "original_drawings",
+    }
+    permitted_basis = permitted_basis_roles | {
+        entry.get("copy_path") for role, entry in entries_by_role.items()
+        if role in permitted_basis_roles and isinstance(entry, dict)
+    }
+    for field in ("article_33", "clarity_support"):
+        issue = result.get(field)
+        if not isinstance(issue, dict) or issue.get("outcome") == "clear":
+            continue
+        basis_files = issue.get("basis_files")
+        require(bool(basis_files), f"{path}: {field} issue needs original filing basis", errors)
+        if isinstance(basis_files, list):
+            require(all(isinstance(item, str) and item in permitted_basis for item in basis_files), f"{path}: {field} basis cannot use abstract material", errors)
+            if {"original_claims", "original_description"} <= set(entries_by_role):
+                has_primary_basis = any(
+                    item in {"original_claims", "original_description", entries_by_role["original_claims"].get("copy_path"), entries_by_role["original_description"].get("copy_path")}
+                    for item in basis_files
+                )
+                require(has_primary_basis, f"{path}: {field} issue must use original claims/description first", errors)
+    hypothesis = result.get("hypothesis")
+    require(isinstance(hypothesis, dict), f"{path}: hypothesis must be an object", errors)
+    if isinstance(hypothesis, dict):
+        hypothesis_status = hypothesis.get("status")
+        numbers = hypothesis.get("affected_claim_numbers")
+        require(hypothesis_status in {"not_needed", "unique", "ambiguous", "unreliable"}, f"{path}: hypothesis status is invalid", errors)
+        require(valid_numbers(numbers, allow_empty=hypothesis_status != "unique"), f"{path}: hypothesis affected_claim_numbers is invalid", errors)
+        affected_claims = hypothesis.get("affected_claims")
+        if hypothesis_status == "unique":
+            require(isinstance(affected_claims, list) and affected_claims, f"{path}: unique hypothesis needs complete hypothetical claims", errors)
+            claim_numbers: list[int] = []
+            for claim in affected_claims if isinstance(affected_claims, list) else []:
+                if not isinstance(claim, dict):
+                    errors.append(f"{path}: hypothetical claim must be an object")
+                    continue
+                number = claim.get("claim_number")
+                claim_numbers.append(number if type(number) is int else -1)
+                require(isinstance(claim.get("full_text"), str) and claim["full_text"].strip(), f"{path}: hypothetical claim needs full_text", errors)
+            require(claim_numbers == numbers, f"{path}: hypothetical claims must exactly match affected_claim_numbers in order", errors)
+        else:
+            require(affected_claims in (None, []), f"{path}: only a unique hypothesis may contain complete hypothetical claims", errors)
+    gate = result.get("gate")
+    require(isinstance(gate, dict), f"{path}: gate must be an object", errors)
+    gate_status = gate.get("status") if isinstance(gate, dict) else None
+    require(gate_status in {"proceed", "draft_only", "blocked_input", "blocked_full_review", "rerun_existing_evidence"}, f"{path}: amendment gate is invalid", errors)
+    comparisons = [check.get("comparison") for check in checks if isinstance(check, dict)] if isinstance(checks, list) else []
+    expected_non_substantive = [
+        check.get("claim_number") for check in checks if isinstance(check, dict) and check.get("comparison") == "non_substantive_difference"
+    ] if isinstance(checks, list) else []
+    require(non_substantive_numbers == expected_non_substantive, f"{path}: every non-substantive claim difference needs one ordered prompt", errors)
+    material_status = materiality.get("status") if isinstance(materiality, dict) else None
+    hypothesis_status = hypothesis.get("status") if isinstance(hypothesis, dict) else None
+    serious_issue = any(
+        isinstance(result.get(field), dict) and result[field].get("outcome") == "serious_issue"
+        for field in ("article_33", "clarity_support")
+    )
+    if isinstance(basis, dict):
+        expected_kind = "hypothetical" if hypothesis_status == "unique" else "authoritative"
+        require(basis.get("kind") == expected_kind, f"{path}: claims_basis.kind must match the authoritative/hypothetical review", errors)
+    if "substantive_mismatch" in comparisons or (isinstance(source, dict) and source.get("conflict") is True):
+        expected_gate = "blocked_input"
+    elif hypothesis_status in {"ambiguous", "unreliable"} or material_status == "unknown" or (serious_issue and hypothesis_status != "unique"):
+        expected_gate = "blocked_full_review"
+    elif expected_non_substantive:
+        expected_gate = "draft_only"
+    elif material_status == "material":
+        expected_gate = "rerun_existing_evidence"
+    else:
+        expected_gate = "proceed"
+    require(gate_status == expected_gate, f"{path}: amendment gate must be {expected_gate}", errors)
+    return gate_status if isinstance(gate_status, str) else None, basis if isinstance(basis, dict) else None
+
+
+def validate_selected_case_documents(
+    task_dir: Path,
+    state: dict,
+    round_id: str,
+    round_state: dict,
+    manifest: dict,
+    *,
+    require_all: bool,
+    errors: list[str],
+) -> dict[str, str]:
+    """Use the fetch validator before amendment-review may consume a normalized case document."""
+    task_dir = task_dir.resolve()
+    label = f"reply_rounds[{round_id!r}]: selected_case_documents"
+    entries = {
+        entry.get("role"): entry
+        for entry in manifest.get("inputs", [])
+        if isinstance(entry, dict) and isinstance(entry.get("role"), str)
+    }
+    pointers = round_state.get("selected_case_documents")
+    if pointers is None and not require_all:
+        return {}
+    require(isinstance(pointers, dict), f"{label} must be a role-to-pointer mapping", errors)
+    if not isinstance(pointers, dict):
+        return {}
+    if require_all:
+        require(set(pointers) == set(entries), f"{label} must select exactly every manifest role", errors)
+    else:
+        require(set(pointers) <= set(entries), f"{label} contains a role absent from the manifest", errors)
+    normalized: dict[str, str] = {}
+    notice_round = round_state.get("notice_round")
+    application_number = round_state.get("application_number")
+    for role, pointer in pointers.items():
+        entry = entries.get(role)
+        if not isinstance(entry, dict) or type(notice_round) is not int:
+            continue
+        expected_key = f"case-document:oa_{notice_round:02d}:{role}"
+        result, result_path = selected_named_json(
+            task_dir, state, {"pointer": pointer}, "pointer", "fetch", expected_key, round_id, errors,
+            require_result_hash=False,
+        )
+        task = state.get("tasks", {}).get(expected_key) if isinstance(state.get("tasks"), dict) else None
+        attempt_id = pointer.get("attempt_id") if isinstance(pointer, dict) else None
+        task_attempts = task.get("attempts", []) if isinstance(task, dict) else []
+        if not isinstance(task_attempts, list):
+            task_attempts = []
+        attempt = next(
+            (item for item in task_attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
+            None,
+        )
+        expected_attempt_dir = f"attempts/case_document_oa_{notice_round:02d}_{role}/{attempt_id}"
+        require(
+            isinstance(attempt, dict) and attempt.get("attempt_dir") == expected_attempt_dir,
+            f"{label}[{role!r}]: selected attempt_dir must be round-scoped",
+            errors,
+        )
+        if not isinstance(result, dict) or result_path is None or not isinstance(attempt_id, str) or not isinstance(attempt, dict):
+            continue
+        fetch_errors = FETCH_VALIDATOR.validate_result(
+            result, "case_document", expected_key, attempt_id,
+            result.get("file_path") if isinstance(result.get("file_path"), str) else None,
+            task_dir, result_path,
+        )
+        errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
+        require(result.get("status") == "success", f"{label}[{role!r}]: selected case document must be successful", errors)
+        require(result.get("case_document_role") == role, f"{label}[{role!r}]: case_document_role mismatch", errors)
+        require(result.get("application_number") == application_number, f"{label}[{role!r}]: application_number mismatch", errors)
+        require(result.get("notice_round") == notice_round and result.get("reply_round_id") == round_id, f"{label}[{role!r}]: round identity mismatch", errors)
+        require(result.get("source_copy_path") == entry.get("copy_path"), f"{label}[{role!r}]: source_copy_path must match manifest", errors)
+        require(result.get("source_copy_sha256") == entry.get("copy_sha256"), f"{label}[{role!r}]: source_copy_sha256 must match manifest", errors)
+        artifact = resolve_under(task_dir, result.get("file_path"), f"{label}[{role!r}]: file_path", errors)
+        attempt_dir = task_dir / expected_attempt_dir
+        require(
+            artifact is not None and artifact.is_file() and artifact.suffix == ".md" and artifact.is_relative_to(attempt_dir),
+            f"{label}[{role!r}]: normalized Markdown must stay in the selected attempt",
+            errors,
+        )
+        if artifact is not None and artifact.is_file() and artifact.suffix == ".md" and artifact.is_relative_to(attempt_dir):
+            normalized[role] = str(artifact.relative_to(task_dir))
+    return normalized
+
+
+def validate_current_claims_origin(
+    task_dir: Path, state: dict, round_id: str, manifest: dict, errors: list[str]
+) -> None:
+    """A new unchanged manifest may only copy a prior selected current-claims artifact."""
+    task_dir = task_dir.resolve()
+    entries = {
+        entry.get("role"): entry
+        for entry in manifest.get("inputs", [])
+        if isinstance(entry, dict) and isinstance(entry.get("role"), str)
+    }
+    current = entries.get("current_claims")
+    if not isinstance(current, dict):
+        return
+    origin = current.get("verified_case_document")
+    require(
+        isinstance(origin, dict)
+        and isinstance(origin.get("reply_round_id"), str)
+        and isinstance(origin.get("task_key"), str)
+        and isinstance(origin.get("attempt_id"), str)
+        and isinstance(origin.get("result_file"), str)
+        and isinstance(origin.get("file_path"), str)
+        and valid_hash(origin.get("file_sha256")),
+        f"{task_dir}: current_claims must record its selected case-document origin",
+        errors,
+    )
+    if not isinstance(origin, dict):
+        return
+    origin_round_id = origin.get("reply_round_id")
+    rounds = state.get("reply_rounds") if isinstance(state.get("reply_rounds"), dict) else {}
+    origin_state = rounds.get(origin_round_id) if isinstance(origin_round_id, str) else None
+    target_state = rounds.get(round_id)
+    require(
+        origin_round_id != round_id
+        and isinstance(origin_state, dict)
+        and isinstance(target_state, dict)
+        and origin_state.get("application_number") == target_state.get("application_number"),
+        f"{task_dir}: current_claims origin must be a prior selected reply round",
+        errors,
+    )
+    if (
+        not isinstance(origin_state, dict)
+        or not isinstance(target_state, dict)
+        or not isinstance(origin_round_id, str)
+        or origin_round_id == round_id
+        or origin_state.get("application_number") != target_state.get("application_number")
+    ):
+        return
+    origin_errors: list[str] = []
+    origin_manifest, _hashes = validate_manifest(task_dir, origin_round_id, origin_state, origin_errors)
+    if origin_manifest is None:
+        errors.extend(origin_errors)
+        return
+    normalized = validate_selected_case_documents(
+        task_dir, state, origin_round_id, origin_state, origin_manifest, require_all=False, errors=origin_errors
+    )
+    pointers = origin_state.get("selected_case_documents")
+    pointer = pointers.get("current_claims") if isinstance(pointers, dict) else None
+    expected = normalized.get("current_claims")
+    if origin_errors:
+        errors.extend(origin_errors)
+    require(not origin_errors, f"{task_dir}: current_claims origin selected case-document is invalid", errors)
+    origin_file = resolve_under(task_dir, expected, f"{task_dir}: current_claims origin file_path", errors)
+    require(
+        isinstance(pointer, dict)
+        and origin.get("task_key") == pointer.get("task_key")
+        and origin.get("attempt_id") == pointer.get("attempt_id")
+        and origin.get("result_file") == pointer.get("result_file")
+        and origin.get("file_path") == expected
+        and origin.get("file_sha256") == current.get("source_sha256"),
+        f"{task_dir}: current_claims origin must exactly match the prior selected normalized file and SHA-256",
+        errors,
+    )
+    require(
+        origin_file is not None and origin_file.is_file() and sha256_file(origin_file) == origin.get("file_sha256"),
+        f"{task_dir}: current_claims origin file SHA-256 mismatch",
+        errors,
+    )
+
+
+def validate_material_task_info(
+    task_dir: Path, round_id: str, round_state: dict, amendment: dict, errors: list[str]
+) -> tuple[dict | None, Path | None]:
+    material = amendment.get("materiality", {}).get("status") if isinstance(amendment.get("materiality"), dict) else None
+    path_field = round_state.get("oa_task_info_file")
+    sha_field = round_state.get("oa_task_info_sha256")
+    if material != "material":
+        require(
+            path_field is None and sha_field is None and round_state.get("selected_evidence_recheck") is None,
+            f"reply_rounds[{round_id!r}]: only material changes may create oa_NN_task_info.json or recheck pointers",
+            errors,
+        )
+        return None, None
+    expected = f"reply_rounds/{round_id}/oa_{round_id[3:5]}_task_info.json"
+    require(path_field == expected, f"reply_rounds[{round_id!r}]: material change requires {expected}", errors)
+    require(valid_hash(sha_field), f"reply_rounds[{round_id!r}]: oa_task_info_sha256 must be SHA-256", errors)
+    path = resolve_under(task_dir, path_field, f"reply_rounds[{round_id!r}]: oa_task_info_file", errors)
+    if path is None or not path.is_file():
+        errors.append(f"reply_rounds[{round_id!r}]: material oa_NN_task_info.json is missing")
+        return None, path
+    require(sha256_file(path) == sha_field, f"reply_rounds[{round_id!r}]: oa_NN_task_info.json hash mismatch", errors)
+    payload = load_json(path, errors, str(path))
+    if payload is not None:
+        require(payload.get("reply_round_id") == round_id, f"{path}: reply_round_id mismatch", errors)
+        require(payload.get("notice_round") == round_state.get("notice_round"), f"{path}: notice_round mismatch", errors)
+        require(payload.get("application_number") == round_state.get("application_number"), f"{path}: application_number mismatch", errors)
+        missing = sorted(TASK_INFO_FIELDS - payload.keys())
+        require(not missing, f"{path}: oa_NN_task_info.json missing existing TASK_INFO_FIELDS {missing}", errors)
+        basis = amendment.get("claims_basis")
+        if isinstance(basis, dict):
+            require(
+                sha256_json(payload.get("claims")) == basis.get("claims_sha256"),
+                f"{path}: task_info claims must match amendment claims_basis hash",
+                errors,
+            )
+        hypothesis = amendment.get("hypothesis")
+        if isinstance(hypothesis, dict) and hypothesis.get("status") == "unique":
+            for claim in hypothesis.get("affected_claims", []):
+                if not isinstance(claim, dict):
+                    continue
+                number = claim.get("claim_number")
+                matches = [
+                    item for item in payload.get("claims", [])
+                    if isinstance(item, dict) and item.get("claim_number") == number
+                ] if isinstance(payload.get("claims"), list) else []
+                require(
+                    len(matches) == 1 and matches[0].get("text") == claim.get("full_text"),
+                    f"{path}: task_info hypothetical claim {number} must match the amendment-review full_text",
+                    errors,
+                )
+    return payload, path
+
+
+def selected_fetch_fulltexts(task_dir: Path, state: dict, errors: list[str]) -> dict[str, dict[str, str]]:
+    """Return only artifacts selected by completed comparative-doc fetch attempts."""
+    selected: dict[str, dict[str, str]] = {}
+    tasks = state.get("tasks")
+    if not isinstance(tasks, dict):
+        return selected
+    for task_key, task in tasks.items():
+        if not isinstance(task, dict) or task.get("agent") != "fetch":
+            continue
+        attempt_id = task.get("selected_attempt")
+        attempts = task.get("attempts")
+        attempt = next((item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id), None) if isinstance(attempts, list) else None
+        if not isinstance(attempt, dict) or attempt.get("status") not in {"completed", "late_completed"}:
+            continue
+        result_path = resolve_under(task_dir, attempt.get("output_file"), f"selected fetch {task_key}", errors)
+        if result_path is None or not result_path.is_file():
+            continue
+        result = load_json(result_path, errors, str(result_path))
+        mode = result.get("mode") if isinstance(result, dict) else None
+        if not isinstance(result, dict) or mode not in {"comparative_docs", "external_document"} or result.get("status") != "success":
+            continue
+        fetch_errors = FETCH_VALIDATOR.validate_result(
+            result, mode, task_key, attempt_id,
+            result.get("file_path") if isinstance(result.get("file_path"), str) else None,
+            task_dir, result_path,
+        )
+        errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
+        require(result.get("task_key") == task_key and result.get("attempt_id") == attempt_id, f"{result_path}: selected fetch identity mismatch", errors)
+        doc_id = result.get("doc_id")
+        if not isinstance(doc_id, str) and mode == "external_document":
+            external_doc_id = result.get("external_doc_id")
+            if isinstance(external_doc_id, str) and external_doc_id:
+                doc_id = f"NPL:{external_doc_id}"
+        artifact = result.get("file_path")
+        fulltext = resolve_under(task_dir, artifact, f"{result_path}: file_path", errors)
+        if not isinstance(doc_id, str) or not doc_id or fulltext is None or not fulltext.is_file():
+            continue
+        relative = str(fulltext.relative_to(task_dir))
+        if is_case_document_path(relative) or is_reply_input_path(relative):
+            errors.append(f"{result_path}: case_document/reply input cannot be selected as prior-art fulltext")
+            continue
+        selected[doc_id] = {
+            "file": relative,
+            "sha256": sha256_file(fulltext),
+            "result_file": str(result_path.relative_to(task_dir)),
+            "task_key": task_key,
+        }
+    return selected
+
+
+def selected_prior_art_doc_ids(state: dict, errors: list[str]) -> set[str]:
+    """Return the pre-existing documents selected by the ordinary workflow state."""
+    documents = state.get("documents")
+    require(
+        isinstance(documents, dict) and bool(documents),
+        "reply round must preserve selected prior-art documents in workflow_state documents",
+        errors,
+    )
+    selected: set[str] = set()
+    for doc_id, record in documents.items() if isinstance(documents, dict) else []:
+        if not isinstance(doc_id, str) or not isinstance(record, dict) or doc_id.startswith("case-document:"):
+            continue
+        selected_attempt_id = record.get("selected_f_attempt")
+        attempts = record.get("f_attempts")
+        attempt = next(
+            (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == selected_attempt_id),
+            None,
+        ) if isinstance(attempts, list) else None
+        require(
+            isinstance(selected_attempt_id, str) and isinstance(attempt, dict),
+            f"workflow_state documents[{doc_id!r}] must have a selected fetch attempt",
+            errors,
+        )
+        if isinstance(attempt, dict):
+            fulltext_file = attempt.get("fulltext_file")
+            require(
+                isinstance(fulltext_file, str) and not is_case_document_path(fulltext_file) and not is_reply_input_path(fulltext_file),
+                f"workflow_state documents[{doc_id!r}] selected fulltext is invalid",
+                errors,
+            )
+            if isinstance(fulltext_file, str) and not is_case_document_path(fulltext_file) and not is_reply_input_path(fulltext_file):
+                selected.add(doc_id)
+    return selected
+
+
+def selected_evidence_files(
+    task_dir: Path,
+    state: dict,
+    errors: list[str],
+    *,
+    round_id: str | None = None,
+    allowed_doc_ids: set[str] | None = None,
+    selected_fulltexts: dict[str, dict[str, str]] | None = None,
+) -> set[str]:
+    """Return only selected, hashed compare/judge results bound to allowed literature."""
+    tasks = state.get("tasks")
+    if not isinstance(tasks, dict):
+        return set()
+    selected: list[tuple[str, dict, dict, Path]] = []
+
+    def strings(value: object):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from strings(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from strings(item)
+
+    for task_key, task in tasks.items():
+        if not isinstance(task_key, str) or not isinstance(task, dict) or task.get("agent") not in {"compare", "judge"}:
+            continue
+        task_round = task.get("reply_round_id")
+        if round_id is not None:
+            if task_key.startswith("reply-") and task_round != round_id:
+                errors.append(f"selected evidence {task_key}: reply task is not bound to {round_id}")
+                continue
+            if task_round is not None and task_round != round_id:
+                errors.append(f"selected evidence {task_key}: task is bound to another reply round")
+                continue
+        attempt_id = task.get("selected_attempt")
+        attempts = task.get("attempts")
+        attempt = next(
+            (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
+            None,
+        ) if isinstance(attempts, list) else None
+        if not isinstance(attempt, dict) or attempt.get("status") not in {"completed", "late_completed"}:
+            continue
+        result_path = resolve_under(task_dir, attempt.get("output_file"), f"selected evidence {task_key}", errors)
+        if result_path is None or not result_path.is_file():
+            continue
+        validate_result_hash(result_path, attempt.get("result_sha256"), f"selected evidence {task_key}", errors)
+        payload = load_json(result_path, errors, str(result_path))
+        if not isinstance(payload, dict):
+            continue
+        require(
+            payload.get("task_key") == task_key and payload.get("attempt_id") == attempt_id,
+            f"{result_path}: selected evidence identity mismatch",
+            errors,
+        )
+        for value in strings(payload):
+            if is_reply_input_path(value):
+                errors.append(f"{result_path}: reply input cannot be used as prior-art evidence")
+            if is_case_document_path(value):
+                errors.append(f"{result_path}: case_document artifact cannot be used as prior-art evidence")
+        selected.append((task_key, task, payload, result_path))
+
+    fetches = selected_fulltexts or {}
+    permitted = allowed_doc_ids if allowed_doc_ids is not None else set(fetches)
+    compare_files: dict[str, str] = {}
+    compare_paths: set[str] = set()
+    for task_key, _task, payload, result_path in selected:
+        if _task.get("agent") != "compare":
+            continue
+        doc_id = payload.get("doc_id")
+        require(isinstance(doc_id, str) and doc_id, f"{result_path}: selected compare doc_id is required", errors)
+        if not isinstance(doc_id, str) or not doc_id:
+            continue
+        require(doc_id in permitted, f"{result_path}: selected compare literature is not allowed", errors)
+        selected_fetch = fetches.get(doc_id)
+        if selected_fulltexts is not None:
+            require(selected_fetch is not None, f"{result_path}: selected compare has no selected fetch fulltext", errors)
+            selected_file = selected_fetch.get("file") if isinstance(selected_fetch, dict) else None
+            require(
+                payload.get("selected_fulltext_file") == selected_file,
+                f"{result_path}: selected_fulltext_file must use selected fetch artifact",
+                errors,
+            )
+            if isinstance(selected_fetch, dict) and "selected_fulltext_sha256" in payload:
+                require(
+                    payload.get("selected_fulltext_sha256") == selected_fetch.get("sha256"),
+                    f"{result_path}: selected_fulltext_sha256 mismatch",
+                    errors,
+                )
+        if task_key.startswith("reply-compare:"):
+            match = RECHECK_TASK_RE.fullmatch(task_key)
+            require(
+                match is not None and match.group(3) == doc_id,
+                f"{result_path}: recheck compare task/doc identity mismatch",
+                errors,
+            )
+        relative = str(result_path.relative_to(task_dir))
+        compare_files[doc_id] = relative
+        compare_paths.add(relative)
+
+    files = set(compare_paths)
+    for task_key, task, payload, result_path in selected:
+        if task.get("agent") != "judge":
+            continue
+        doc_values = [payload.get("closest_prior_art_id")]
+        secondary = payload.get("secondary_prior_art_ids")
+        if isinstance(secondary, list):
+            doc_values.extend(secondary)
+        doc_ids = [item for item in doc_values if isinstance(item, str) and item not in {"公知常识", "common_knowledge"}]
+        for doc_id in doc_ids:
+            require(doc_id in permitted, f"{result_path}: selected judge literature is not allowed", errors)
+        compare_refs = payload.get("compare_result_files")
+        if doc_ids:
+            require(isinstance(compare_refs, list), f"{result_path}: selected judge compare_result_files is required", errors)
+        if isinstance(compare_refs, list):
+            require(
+                all(isinstance(item, str) and item in compare_paths for item in compare_refs),
+                f"{result_path}: selected judge must bind selected compare results",
+                errors,
+            )
+            if doc_ids:
+                require(
+                    set(compare_refs) == {compare_files.get(doc_id) for doc_id in doc_ids},
+                    f"{result_path}: selected judge compare results do not match its literature",
+                    errors,
+                )
+        if task_key.startswith("reply-judge:"):
+            match = RECHECK_TASK_RE.fullmatch(task_key)
+            require(match is not None and round_id == f"oa_{match.group(2)}_reply", f"{result_path}: recheck judge is not round-bound", errors)
+        files.add(str(result_path.relative_to(task_dir)))
+    return files
+
+
+def selected_root_judge_doc_ids(task_dir: Path, state: dict, errors: list[str]) -> list[str] | None:
+    """Use the normal selected judge, when present, to prevent omitting its D1/D2."""
+    task = state.get("tasks", {}).get("judge") if isinstance(state.get("tasks"), dict) else None
+    if not isinstance(task, dict):
+        return None
+    attempt_id = task.get("selected_attempt")
+    attempts = task.get("attempts", [])
+    if not isinstance(attempts, list):
+        errors.append("selected root judge attempts must be an array")
+        attempts = []
+    attempt = next(
+        (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
+        None,
+    )
+    if not isinstance(attempt, dict) or attempt.get("status") not in {"completed", "late_completed"}:
+        return None
+    path = resolve_under(task_dir, attempt.get("output_file"), "selected root judge", errors)
+    if path is not None:
+        validate_result_hash(path, attempt.get("result_sha256"), "selected root judge", errors)
+    result = load_json(path, errors, str(path)) if path is not None and path.is_file() else None
+    if not isinstance(result, dict) or result.get("task_key") != "judge" or result.get("attempt_id") != attempt_id:
+        return None
+    secondary = result.get("secondary_prior_art_ids")
+    values = [result.get("closest_prior_art_id")] + (secondary if isinstance(secondary, list) else [])
+    doc_ids = [item for item in values if isinstance(item, str) and item and item not in {"公知常识", "common_knowledge"}]
+    return doc_ids or None
+
+
+def validate_recheck_metadata(
+    task_dir: Path,
+    result: dict,
+    path: Path,
+    task_info_path: Path,
+    task_info_sha256: str,
+    claims_sha256: object,
+    errors: list[str],
+) -> None:
+    require(result.get("task_info_file") == str(task_info_path.relative_to(task_dir)), f"{path}: task_info_file mismatch", errors)
+    require(result.get("task_info_sha256") == task_info_sha256, f"{path}: task_info_sha256 mismatch", errors)
+    require(result.get("claims_sha256") == claims_sha256, f"{path}: claims_sha256 mismatch", errors)
+
+
+def validate_evidence_recheck(
+    task_dir: Path,
+    state: dict,
+    round_id: str,
+    round_state: dict,
+    amendment: dict,
+    task_info_path: Path | None,
+    task_info: dict | None,
+    errors: list[str],
+) -> tuple[bool, set[str]]:
+    start = len(errors)
+    pointer = round_state.get("selected_evidence_recheck")
+    require(isinstance(pointer, dict), f"reply_rounds[{round_id!r}]: material amendment requires selected_evidence_recheck", errors)
+    if not isinstance(pointer, dict) or task_info_path is None or task_info is None:
+        return False, set()
+    require(set(pointer) == {"existing_doc_ids", "feature", "compares", "judge"}, f"reply_rounds[{round_id!r}]: recheck pointers are incomplete", errors)
+    doc_ids = pointer.get("existing_doc_ids")
+    require(isinstance(doc_ids, list) and doc_ids and all(isinstance(item, str) and item for item in doc_ids) and len(doc_ids) == len(set(doc_ids)), f"reply_rounds[{round_id!r}]: existing_doc_ids is invalid", errors)
+    task_info_sha256 = round_state.get("oa_task_info_sha256")
+    basis = amendment.get("claims_basis") if isinstance(amendment.get("claims_basis"), dict) else {}
+    claims_sha256 = basis.get("claims_sha256") if isinstance(basis, dict) else None
+    notice_round = round_state.get("notice_round")
+    if type(notice_round) is not int:
+        return False, set()
+    root_judge_doc_ids = selected_root_judge_doc_ids(task_dir, state, errors)
+    if root_judge_doc_ids is not None:
+        require(doc_ids == root_judge_doc_ids, f"reply_rounds[{round_id!r}]: recheck must cover every selected root-judge D1/D2", errors)
+    nested = {"feature": pointer.get("feature")}
+    feature, feature_path = selected_named_json(
+        task_dir, state, nested, "feature", "feature", f"reply-feature:oa_{notice_round:02d}", round_id, errors
+    )
+    if feature is not None and feature_path is not None:
+        validate_recheck_metadata(task_dir, feature, feature_path, task_info_path, task_info_sha256, claims_sha256, errors)
+    fetches = selected_fetch_fulltexts(task_dir, state, errors)
+    compare_pointers = pointer.get("compares")
+    require(isinstance(compare_pointers, list) and len(compare_pointers) == len(doc_ids or []), f"reply_rounds[{round_id!r}]: recheck needs one compare per existing D1/D2", errors)
+    compare_files: list[str] = []
+    for doc_id, compare_pointer in zip(doc_ids if isinstance(doc_ids, list) else [], compare_pointers if isinstance(compare_pointers, list) else []):
+        nested = {"compare": compare_pointer}
+        result, path = selected_named_json(
+            task_dir, state, nested, "compare", "compare", f"reply-compare:oa_{notice_round:02d}:{doc_id}", round_id, errors
+        )
+        base_task = state.get("tasks", {}).get(f"compare_{doc_id}") if isinstance(state.get("tasks"), dict) else None
+        require(isinstance(base_task, dict) and base_task.get("agent") == "compare" and base_task.get("selected_attempt"), f"reply_rounds[{round_id!r}]: {doc_id} is not an existing selected compare", errors)
+        if isinstance(base_task, dict):
+            base_attempt = next(
+                (item for item in base_task.get("attempts", []) if isinstance(item, dict) and item.get("attempt_id") == base_task.get("selected_attempt")),
+                None,
+            )
+            base_path = resolve_under(task_dir, base_attempt.get("output_file") if isinstance(base_attempt, dict) else None, f"reply_rounds[{round_id!r}]: {doc_id} selected compare", errors)
+            require(
+                isinstance(base_attempt, dict) and base_attempt.get("status") in {"completed", "late_completed"} and base_path is not None and base_path.is_file(),
+                f"reply_rounds[{round_id!r}]: {doc_id} selected compare attempt is invalid",
+                errors,
+            )
+            if base_path is not None and base_path.is_file():
+                validate_result_hash(base_path, base_attempt.get("result_sha256") if isinstance(base_attempt, dict) else None, f"reply_rounds[{round_id!r}]: {doc_id} selected compare", errors)
+                base_result = load_json(base_path, errors, str(base_path))
+                require(isinstance(base_result, dict) and base_result.get("task_key") == f"compare_{doc_id}" and base_result.get("attempt_id") == base_task.get("selected_attempt") and base_result.get("doc_id") == doc_id, f"reply_rounds[{round_id!r}]: {doc_id} selected compare output mismatch", errors)
+        fetched = fetches.get(doc_id)
+        require(fetched is not None, f"reply_rounds[{round_id!r}]: {doc_id} has no selected fetch fulltext", errors)
+        if result is None or path is None or fetched is None:
+            continue
+        require(result.get("doc_id") == doc_id, f"{path}: recheck compare doc_id mismatch", errors)
+        validate_recheck_metadata(task_dir, result, path, task_info_path, task_info_sha256, claims_sha256, errors)
+        require(result.get("feature_result_file") == str(feature_path.relative_to(task_dir)) if feature_path else False, f"{path}: feature_result_file mismatch", errors)
+        require(result.get("feature_result_sha256") == sha256_file(feature_path) if feature_path else False, f"{path}: feature_result_sha256 mismatch", errors)
+        require(result.get("selected_fulltext_file") == fetched["file"], f"{path}: selected_fulltext_file must use selected fetch artifact", errors)
+        require(result.get("selected_fulltext_sha256") == fetched["sha256"], f"{path}: selected_fulltext_sha256 mismatch", errors)
+        compare_files.append(str(path.relative_to(task_dir)))
+    nested = {"judge": pointer.get("judge")}
+    judge, judge_path = selected_named_json(
+        task_dir, state, nested, "judge", "judge", f"reply-judge:oa_{notice_round:02d}", round_id, errors
+    )
+    if judge is not None and judge_path is not None:
+        validate_recheck_metadata(task_dir, judge, judge_path, task_info_path, task_info_sha256, claims_sha256, errors)
+        require(judge.get("feature_result_file") == str(feature_path.relative_to(task_dir)) if feature_path else False, f"{judge_path}: feature_result_file mismatch", errors)
+        require(judge.get("feature_result_sha256") == sha256_file(feature_path) if feature_path else False, f"{judge_path}: feature_result_sha256 mismatch", errors)
+        require(judge.get("compare_result_files") == compare_files, f"{judge_path}: compare_result_files mismatch", errors)
+        require(judge.get("compare_result_sha256s") == [sha256_file(task_dir / item) for item in compare_files], f"{judge_path}: compare_result_sha256s mismatch", errors)
+    files = set(compare_files)
+    if judge_path is not None:
+        files.add(str(judge_path.relative_to(task_dir)))
+    return len(errors) == start, files
+
+
+def validate_reply_review(
+    task_dir: Path,
+    result: dict,
+    path: Path,
+    amendment_path: Path,
+    amendment: dict,
+    round_id: str,
+    round_state: dict,
+    hashes: dict[str, str],
+    selected_fulltexts: dict[str, dict[str, str]],
+    allowed_prior_art_doc_ids: set[str],
+    selected_evidence: set[str],
+    recheck_valid: bool,
+    recheck_evidence: set[str],
+    errors: list[str],
+) -> str | None:
+    validate_identity(result, path, round_id, round_state, hashes, errors)
+    require(result.get("amendment_review_file") == str(amendment_path.relative_to(task_dir)), f"{path}: amendment_review_file mismatch", errors)
+    require(result.get("amendment_review_sha256") == sha256_file(amendment_path), f"{path}: amendment_review_sha256 mismatch", errors)
+    outcome = result.get("outcome")
+    require(outcome in OUTCOMES, f"{path}: outcome is invalid", errors)
+    fulltexts = result.get("prior_art_fulltext_files")
+    require(isinstance(fulltexts, list), f"{path}: prior_art_fulltext_files must be an array", errors)
+    allowed_files = {
+        item["file"] for doc_id, item in selected_fulltexts.items()
+        if doc_id in allowed_prior_art_doc_ids
+    }
+    for relative in fulltexts if isinstance(fulltexts, list) else []:
+        require(
+            isinstance(relative, str) and relative in allowed_files,
+            f"{path}: prior-art fulltext must be a selected fetch artifact from pre-existing D1/D2",
+            errors,
+        )
+    if outcome != "unassessable":
+        require(bool(fulltexts), f"{path}: reply outcome requires selected D1/D2 fulltext", errors)
+    points = result.get("points")
+    plan = result.get("reply_plan")
+    require(isinstance(points, list) and points, f"{path}: points must be a non-empty array", errors)
+    require(isinstance(plan, list) and plan, f"{path}: reply_plan must be a non-empty array", errors)
+    point_ids = [item.get("point_id") for item in points if isinstance(item, dict)] if isinstance(points, list) else []
+    plan_ids = [item.get("point_id") for item in plan if isinstance(item, dict)] if isinstance(plan, list) else []
+    require(point_ids == list(range(1, len(point_ids) + 1)), f"{path}: points must be sequential and ordered", errors)
+    require(plan_ids == point_ids, f"{path}: every point must have one ordered reply plan", errors)
+    for item in points if isinstance(points, list) else []:
+        if not isinstance(item, dict):
+            errors.append(f"{path}: point must be an object")
+            continue
+        require(isinstance(item.get("argument_summary"), str) and item["argument_summary"].strip(), f"{path}: point argument_summary must be non-empty", errors)
+    dispositions = []
+    for item in plan if isinstance(plan, list) else []:
+        if not isinstance(item, dict):
+            errors.append(f"{path}: reply plan item must be an object")
+            continue
+        disposition = item.get("disposition")
+        dispositions.append(disposition)
+        require(disposition in {"negative", "review_note", "overcome", "unassessable"}, f"{path}: reply disposition is invalid", errors)
+        assessment = item.get("assessment")
+        require(isinstance(assessment, dict), f"{path}: reply assessment must be an object", errors)
+        if isinstance(assessment, dict):
+            require(assessment.get("kind") == ASSESSMENT_KINDS.get(disposition), f"{path}: reply assessment kind must match disposition", errors)
+            require(isinstance(assessment.get("text"), str) and assessment["text"].strip(), f"{path}: reply assessment text must be non-empty", errors)
+        evidence_files = item.get("evidence_files")
+        require(isinstance(evidence_files, list), f"{path}: reply evidence_files must be an array", errors)
+        if isinstance(evidence_files, list):
+            materiality = amendment.get("materiality")
+            allowed_evidence = recheck_evidence if isinstance(materiality, dict) and materiality.get("status") == "material" else selected_evidence
+            require(
+                all(isinstance(item, str) and item in allowed_evidence for item in evidence_files),
+                f"{path}: reply evidence_files must be selected compare/judge outputs",
+                errors,
+            )
+        if disposition in {"negative", "overcome"}:
+            require(bool(evidence_files), f"{path}: {disposition} reply point requires evidence", errors)
+    common = result.get("common_knowledge")
+    require(isinstance(common, dict), f"{path}: common_knowledge must be an object", errors)
+    if isinstance(common, dict):
+        require(common.get("evidence_status") in {"not_used", "sufficient", "needs_review", "requires_full_review"}, f"{path}: common_knowledge evidence_status is invalid", errors)
+        if common.get("used_in_prior_office_action") is False and common.get("evidence_status") != "not_used":
+            require(outcome == "unassessable", f"{path}: new common-knowledge basis requires full review", errors)
+        if common.get("evidence_status") == "needs_review":
+            require(outcome == "mixed" and "review_note" in dispositions, f"{path}: insufficient common-knowledge evidence requires mixed draft", errors)
+    require(result.get("uses_new_prior_art") is False, f"{path}: reply review must not introduce new prior art", errors)
+    require(result.get("automatic_search") is False, f"{path}: reply review must not auto-search", errors)
+    handoff = result.get("full_review_handoff")
+    require(isinstance(handoff, bool), f"{path}: full_review_handoff must be boolean", errors)
+    gate = amendment.get("gate", {}).get("status") if isinstance(amendment.get("gate"), dict) else None
+    material = amendment.get("materiality", {}).get("status") if isinstance(amendment.get("materiality"), dict) else None
+    minor_issue = any(
+        isinstance(amendment.get(field), dict) and amendment[field].get("outcome") == "minor_issue"
+        for field in ("article_33", "clarity_support")
+    )
+    require(result.get("existing_evidence_rechecked") is (material == "material"), f"{path}: existing-evidence recheck is inconsistent", errors)
+    if material == "material":
+        require(recheck_valid, f"{path}: existing_evidence_rechecked needs selected material recheck pointers", errors)
+    if minor_issue:
+        require(outcome == "mixed", f"{path}: minor Article 33/clarity/support issue requires mixed draft", errors)
+    if outcome == "negative":
+        require(all(item == "negative" for item in dispositions), f"{path}: negative outcome requires only negative replies", errors)
+        require(gate in {"proceed", "rerun_existing_evidence"} and not handoff, f"{path}: negative outcome cannot bypass an amendment gate", errors)
+    elif outcome == "mixed":
+        require("review_note" in dispositions or gate == "draft_only", f"{path}: mixed outcome requires a review note", errors)
+        require(gate in {"proceed", "draft_only", "rerun_existing_evidence"}, f"{path}: mixed outcome cannot bypass an amendment gate", errors)
+        require(not handoff, f"{path}: mixed outcome cannot be a full-review handoff", errors)
+    elif outcome == "overcome":
+        require(all(item == "overcome" for item in dispositions), f"{path}: overcome outcome requires every point overcome", errors)
+        require(not handoff, f"{path}: overcome outcome cannot be a full-review handoff", errors)
+    elif outcome == "unassessable":
+        require(handoff is True, f"{path}: unassessable outcome requires full_review_handoff", errors)
+    return outcome if outcome in OUTCOMES else None
+
+
+def validate_markdown(
+    path: Path, outcome: str, point_ids: list[int], plan: list[dict], amendment: dict, errors: list[str]
+) -> None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        errors.append(f"{path}: unreadable Markdown: {exc}")
+        return
+    stripped = [line for line in text.splitlines() if line.strip()]
+    try:
+        json.loads(text)
+        is_json = True
+    except json.JSONDecodeError:
+        is_json = False
+    require(not is_json and not any(line.lstrip().startswith("{") for line in stripped), f"{path}: output must be plain Markdown", errors)
+    require(not any(line.lstrip().startswith("#") for line in stripped), f"{path}: output must not use Markdown headings", errors)
+    require(
+        not any(line.lstrip().startswith("|") or "|---" in line for line in stripped)
+        and re.search(r"(?m)^\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$", text) is None
+        and "<table" not in text.casefold(),
+        f"{path}: output must not contain a table",
+        errors,
+    )
+    require(not re.search(r"\*\*|__", text), f"{path}: output must not contain Markdown bold", errors)
+    require(not re.search(r"\[\^[^\]\r\n]+\](?::)?", text), f"{path}: output must not contain footnotes", errors)
+    require(POSITIVE_OPINION_RE.search(text) is None, f"{path}: output cannot affirm applicant opinion", errors)
+    article_33 = amendment.get("article_33")
+    clarity_support = amendment.get("clarity_support")
+    needs_amendment_section = (
+        isinstance(article_33, dict) and article_33.get("outcome") != "clear"
+    ) or (
+        isinstance(clarity_support, dict) and clarity_support.get("outcome") == "serious_issue"
+    )
+    if needs_amendment_section:
+        if outcome == "overcome":
+            section_scope = text
+            section = re.search(r"(?m)^关于修改文本的审查\s*$", section_scope)
+            require(
+                section is not None and bool(stripped) and stripped[0] == "关于修改文本的审查",
+                f"{path}: amendment issues need an independent opening review section",
+                errors,
+            )
+        else:
+            response_title = text.find("对申请人意见的答复")
+            section_scope = text[:response_title] if response_title > 0 else ""
+            section = re.search(r"(?m)^关于修改文本的审查\s*$", section_scope)
+            require(section is not None, f"{path}: amendment issues need an independent pre-reply review section", errors)
+        if section is not None:
+            require(bool(section_scope[section.end():].strip()), f"{path}: amendment review section must state the issue", errors)
+            hypothesis = amendment.get("hypothesis")
+            if isinstance(hypothesis, dict) and hypothesis.get("status") == "unique":
+                for claim in hypothesis.get("affected_claims", []):
+                    if not isinstance(claim, dict):
+                        continue
+                    number = claim.get("claim_number")
+                    full_text = claim.get("full_text")
+                    require(
+                        isinstance(full_text, str)
+                        and re.search(rf"权利要求\s*{number}\s*[：:]\s*{re.escape(full_text)}", section_scope) is not None,
+                        f"{path}: amendment review section must list complete hypothetical claim {number}",
+                        errors,
+                    )
+    if outcome in {"negative", "mixed"}:
+        applicant_start = text.find("申请人认为：")
+        response_start = text.find("对此，审查员答复如下：")
+        require(
+            "对申请人意见的答复" in text and 0 <= applicant_start < response_start,
+            f"{path}: reply body opening is missing",
+            errors,
+        )
+        applicant_ids = [int(value) for value in re.findall(r"(?m)^\s*（(\d+)）", text[applicant_start:response_start] if applicant_start >= 0 and response_start >= 0 else "")]
+        require(applicant_ids == point_ids, f"{path}: applicant summaries must correspond one-to-one in order", errors)
+        reply_text = text[response_start:] if response_start >= 0 else ""
+        output_ids = [int(value) for value in re.findall(r"针对（(\d+)）", reply_text)]
+        require(output_ids == point_ids, f"{path}: points and replies must correspond one-to-one in order", errors)
+        if outcome == "mixed":
+            matches = list(re.finditer(r"针对（(\d+)）", reply_text))
+            segments = {
+                int(match.group(1)): reply_text[match.end():matches[index + 1].start() if index + 1 < len(matches) else len(reply_text)]
+                for index, match in enumerate(matches)
+            }
+            for item in plan:
+                if item.get("disposition") in {"review_note", "overcome"}:
+                    require("【复核注：" in segments.get(item.get("point_id"), ""), f"{path}: mixed {item.get('point_id')} needs an inline review note", errors)
+        differences = amendment.get("non_substantive_differences")
+        if isinstance(differences, list) and differences:
+            opening = text.find("对申请人意见的答复")
+            preface = text[:opening] if opening >= 0 else ""
+            note_ids = [int(value) for value in re.findall(r"【复核注：[^】]*权利要求\s*(\d+)[^】]*】", preface)]
+            expected_ids = [item.get("claim_number") for item in differences if isinstance(item, dict)]
+            require(preface.lstrip().startswith("【复核注：") and note_ids == expected_ids, f"{path}: non-substantive differences need ordered opening review prompts", errors)
+    if outcome == "negative":
+        require("【复核注：" not in text, f"{path}: final response cannot contain review notes", errors)
+        require(stripped and stripped[-1] == "综上，申请人的意见不具有说服力。", f"{path}: final response must end with the negative conclusion", errors)
+    elif outcome == "mixed":
+        require("【复核注：" in text, f"{path}: mixed response requires inline review notes", errors)
+        require("综上" not in text, f"{path}: mixed response must not contain a conclusion", errors)
+    elif outcome == "overcome":
+        require("不具有说服力" not in text, f"{path}: overcome analysis must not force a negative conclusion", errors)
+        require(
+            re.search(r"(?:现有.*(?:证据|理由)|审查(?:证据|理由).*(?:不足|未能)|证据不足|理由不足)", text) is not None,
+            f"{path}: overcome analysis must be grounded in existing evidence or insufficient reasoning",
+            errors,
+        )
+
+
+def validate_reply_output(
+    task_dir: Path, state: dict, round_id: str, round_state: dict, amendment: dict, review: dict, outcome: str, errors: list[str]
+) -> None:
+    label = f"reply_rounds selected reply"
+    pointer = round_state.get("selected_reply")
+    if outcome == "unassessable":
+        require(pointer is None, f"{label}: unassessable outcome must not generate Markdown", errors)
+        return
+    require(isinstance(pointer, dict), f"{label}: pointer is required", errors)
+    if not isinstance(pointer, dict):
+        return
+    notice_round = round_state["notice_round"]
+    expected_key = reply_task_key("reply", notice_round)
+    expected_file = expected_output(round_id, outcome)
+    require(pointer.get("task_key") == expected_key, f"{label}: task_key must be {expected_key}", errors)
+    require(pointer.get("output_file") == expected_file, f"{label}: output file does not match outcome", errors)
+    pointer_hash = pointer.get("result_sha256")
+    require(valid_hash(pointer_hash), f"{label}: result_sha256 must be SHA-256", errors)
+    attempt_output_file = pointer.get("attempt_output_file")
+    require(
+        isinstance(attempt_output_file, str) and attempt_output_file,
+        f"{label}: attempt_output_file must be the selected attempt-local Markdown",
+        errors,
+    )
+    attempt_id = pointer.get("attempt_id")
+    found = None
+    task = state.get("tasks", {}).get(expected_key) if isinstance(state.get("tasks"), dict) else None
+    require(isinstance(task, dict) and task.get("agent") == "reply", f"{label}: task is not registered", errors)
+    if isinstance(task, dict):
+        require(task.get("reply_round_id") == round_id, f"{label}: task is not bound to {round_id}", errors)
+        require(task.get("selected_attempt") == attempt_id, f"{label}: pointer must match selected_attempt", errors)
+        attempts = task.get("attempts", [])
+        require(isinstance(attempts, list), f"{label}: task attempts must be an array", errors)
+        if not isinstance(attempts, list):
+            attempts = []
+        found = next((item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id), None)
+        require(
+            isinstance(found, dict)
+            and found.get("status") in {"completed", "late_completed"}
+            and found.get("output_file") == attempt_output_file
+            and found.get("delivery_file") == expected_file,
+            f"{label}: reply attempt is invalid or does not separate attempt output from delivery file",
+            errors,
+        )
+        if isinstance(found, dict):
+            require(valid_hash(found.get("result_sha256")), f"{label}: reply attempt result_sha256 must be SHA-256", errors)
+            require(found.get("result_sha256") == pointer_hash, f"{label}: pointer/result attempt SHA-256 mismatch", errors)
+    attempt_output = resolve_under(task_dir, attempt_output_file, f"{label}: attempt_output_file", errors)
+    if attempt_output is None or not attempt_output.is_file():
+        errors.append(f"{label}: attempt-local Markdown is missing")
+        return
+    if isinstance(found, dict):
+        attempt_dir = resolve_under(task_dir, found.get("attempt_dir"), f"{label}: attempt_dir", errors)
+        require(
+            attempt_dir is not None and attempt_output.is_relative_to(attempt_dir),
+            f"{label}: attempt_output_file must stay inside the selected attempt_dir",
+            errors,
+        )
+    validate_result_hash(attempt_output, pointer_hash, f"{label}: attempt-local Markdown", errors)
+    output = resolve_under(task_dir, expected_file, f"{label}: delivery_file", errors)
+    if output is None or not output.is_file():
+        errors.append(f"{label}: root delivery Markdown is missing")
+        return
+    validate_result_hash(output, pointer_hash, f"{label}: root delivery Markdown", errors)
+    points = review.get("points", [])
+    point_ids = [item.get("point_id") for item in points if isinstance(item, dict)]
+    plan = [item for item in review.get("reply_plan", []) if isinstance(item, dict)]
+    validate_markdown(output, outcome, point_ids, plan, amendment, errors)
+    expected_paths = {task_dir / expected_output(round_id, candidate) for candidate in OUTPUT_NAMES}
+    for candidate in expected_paths - {output}:
+        require(not candidate.exists(), f"{candidate}: filename conflicts with selected reply outcome", errors)
+
+
+def validate_pending_reply_output(
+    task_dir: Path,
+    state: dict,
+    round_id: str,
+    round_state: dict,
+    amendment: dict,
+    review: dict,
+    outcome: str,
+    errors: list[str],
+) -> None:
+    """Allow only a fully registered, hash-bound reply candidate before selection.
+
+    The reply agent must materialize its attempt-local output and the current
+    delivery copy before the selector can hash and select them.  Keeping that
+    candidate under the stage helper's running marker makes the intervening
+    state revision valid without treating the Markdown as selected.
+    """
+    outputs = {candidate: task_dir / expected_output(round_id, candidate) for candidate in OUTPUT_NAMES}
+    present = {candidate: path for candidate, path in outputs.items() if path.exists()}
+    if not present:
+        return
+    require(outcome in OUTPUT_NAMES, f"reply_rounds[{round_id!r}]: pending reply has no Markdown outcome", errors)
+    expected_delivery = outputs.get(outcome)
+    require(set(present) == {outcome}, f"reply_rounds[{round_id!r}]: pending reply has conflicting delivery files", errors)
+    if expected_delivery is None:
+        return
+    notice_round = round_state.get("notice_round")
+    task_key = reply_task_key("reply", notice_round) if isinstance(notice_round, int) else None
+    tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    task = tasks.get(task_key) if isinstance(task_key, str) else None
+    require(
+        isinstance(task, dict)
+        and task.get("agent") == "reply"
+        and task.get("reply_round_id") == round_id
+        and task.get("status") == "running"
+        and task.get("selected_attempt") is None,
+        f"reply_rounds[{round_id!r}]: pending delivery lacks a running reply task",
+        errors,
+    )
+    attempts = task.get("attempts") if isinstance(task, dict) else None
+    if not isinstance(attempts, list):
+        errors.append(f"reply_rounds[{round_id!r}]: pending reply task attempts must be an array")
+        return
+    running_attempts = [item for item in attempts if isinstance(item, dict) and item.get("status") == "running"]
+    require(len(running_attempts) == 1, f"reply_rounds[{round_id!r}]: pending delivery needs one running attempt", errors)
+    if len(running_attempts) != 1:
+        return
+    attempt = running_attempts[0]
+    attempt_id = attempt.get("attempt_id")
+    expected_dir = f"attempts/reply_oa_{notice_round:02d}/{attempt_id}" if isinstance(notice_round, int) and isinstance(attempt_id, str) else None
+    expected_local = f"{expected_dir}/{expected_delivery.name}" if expected_dir else None
+    require(
+        attempt.get("attempt_dir") == expected_dir
+        and attempt.get("output_file") == expected_local
+        and attempt.get("delivery_file") == str(expected_delivery.relative_to(task_dir)),
+        f"reply_rounds[{round_id!r}]: pending reply attempt path is invalid",
+        errors,
+    )
+    local = resolve_under(task_dir, expected_local, f"reply_rounds[{round_id!r}]: pending attempt output", errors)
+    result_hash = attempt.get("result_sha256")
+    require(valid_hash(result_hash), f"reply_rounds[{round_id!r}]: pending reply result_sha256 must be SHA-256", errors)
+    if local is None or not local.is_file():
+        errors.append(f"reply_rounds[{round_id!r}]: pending attempt-local Markdown is missing")
+        return
+    validate_result_hash(local, result_hash, f"reply_rounds[{round_id!r}]: pending attempt-local Markdown", errors)
+    validate_result_hash(expected_delivery, result_hash, f"reply_rounds[{round_id!r}]: pending delivery Markdown", errors)
+    points = review.get("points", [])
+    point_ids = [item.get("point_id") for item in points if isinstance(item, dict)]
+    plan = [item for item in review.get("reply_plan", []) if isinstance(item, dict)]
+    validate_markdown(expected_delivery, outcome, point_ids, plan, amendment, errors)
+    running = state.get("running_tasks")
+    markers = [
+        item for item in running if isinstance(item, dict)
+        and item.get("task_key") == task_key and item.get("attempt_id") == attempt_id
+    ] if isinstance(running, list) else []
+    require(len(markers) == 1, f"reply_rounds[{round_id!r}]: pending reply running marker is missing", errors)
+    if len(markers) == 1:
+        marker = markers[0]
+        require(
+            marker.get("agent") == "reply"
+            and marker.get("attempt_dir") == expected_dir
+            and marker.get("output_file") == expected_local
+            and marker.get("input_files") == attempt.get("input_files")
+            and marker.get("status") == "running",
+            f"reply_rounds[{round_id!r}]: pending reply running marker is invalid",
+            errors,
+        )
+
+
+def require_no_reply_work(
+    task_dir: Path, state: dict, round_id: str, round_state: dict, *, hard: bool, errors: list[str]
+) -> None:
+    label = f"reply_rounds[{round_id!r}]"
+    require(
+        not round_state.get("selected_reply_review") and not round_state.get("selected_reply"),
+        f"{label}: blocked checkpoint cannot select reply-review/reply",
+        errors,
+    )
+    for outcome in OUTPUT_NAMES:
+        output = task_dir / expected_output(round_id, outcome)
+        require(not output.exists(), f"{output}: checkpoint must not generate Markdown", errors)
+    if hard and isinstance(round_state.get("notice_round"), int):
+        suffix = f"oa_{round_state['notice_round']:02d}"
+        tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+        downstream_keys = (f"reply-review:{suffix}", f"reply:{suffix}")
+        for task_key in downstream_keys:
+            task = tasks.get(task_key)
+            if task is None:
+                continue
+            require(isinstance(task, dict), f"{label}: hard amendment gate downstream task {task_key!r} must be an object", errors)
+            if not isinstance(task, dict):
+                continue
+            require(
+                task.get("selected_attempt") is None,
+                f"{label}: hard amendment gate downstream task {task_key!r} may not select an attempt",
+                errors,
+            )
+            require(
+                task.get("status") in {"failed", "interrupted"},
+                f"{label}: hard amendment gate downstream task {task_key!r} must remain failed or interrupted",
+                errors,
+            )
+            attempts = task.get("attempts")
+            require(isinstance(attempts, list), f"{label}: hard amendment gate downstream task {task_key!r} must retain an attempts array", errors)
+            for attempt in attempts if isinstance(attempts, list) else []:
+                require(isinstance(attempt, dict), f"{label}: hard amendment gate downstream attempt must be an object", errors)
+                if isinstance(attempt, dict):
+                    require(
+                        attempt.get("status") in {"failed", "interrupted"},
+                        f"{label}: hard amendment gate downstream attempt {task_key!r}/{attempt.get('attempt_id')!r} must remain failed or interrupted",
+                        errors,
+                    )
+        running_tasks = state.get("running_tasks")
+        if isinstance(running_tasks, list):
+            for running in running_tasks:
+                if isinstance(running, dict) and running.get("task_key") in downstream_keys:
+                    require(False, f"{label}: hard amendment gate forbids downstream running task {running.get('task_key')!r}", errors)
+
+
+def validate_round(task_dir: Path, state: dict, round_id: str, round_state: object, errors: list[str]) -> None:
+    label = f"{task_dir}/workflow_state.json: reply_rounds[{round_id!r}]"
+    require(isinstance(round_state, dict), f"{label}: must be an object", errors)
+    if not isinstance(round_state, dict):
+        return
+    require(set(round_state) <= ROUND_FIELDS, f"{label}: state must contain only reply pointers, hashes, identity and status", errors)
+    match = ROUND_RE.fullmatch(round_id)
+    require(match is not None, f"{label}: round id is invalid", errors)
+    notice_round = round_state.get("notice_round")
+    require(type(notice_round) is int and 1 < notice_round < 100, f"{label}: notice_round must be 02-99", errors)
+    if match is not None and type(notice_round) is int:
+        require(int(match.group(1)) == notice_round, f"{label}: notice_round does not match round id", errors)
+    require(isinstance(round_state.get("application_number"), str) and round_state["application_number"].strip(), f"{label}: application_number is required", errors)
+    status = round_state.get("status")
+    require(status in ROUND_STATUSES, f"{label}: status is invalid", errors)
+    if status == "awaiting_input":
+        require(not round_state.get("selected_amendment_review"), f"{label}: input gate cannot select amendment review", errors)
+        require(not round_state.get("selected_case_documents"), f"{label}: input gate cannot select case documents", errors)
+        require(not round_state.get("oa_task_info_file") and not round_state.get("oa_task_info_sha256") and not round_state.get("selected_evidence_recheck"), f"{label}: input gate cannot create recheck state", errors)
+        require_no_reply_work(task_dir, state, round_id, round_state, hard=False, errors=errors)
+        return
+    manifest, hashes = validate_manifest(task_dir, round_id, round_state, errors)
+    if manifest is None or type(notice_round) is not int:
+        return
+    validate_current_claims_origin(task_dir, state, round_id, manifest, errors)
+    if status == "input_ready":
+        validate_selected_case_documents(task_dir, state, round_id, round_state, manifest, require_all=False, errors=errors)
+        require(not round_state.get("selected_amendment_review"), f"{label}: input-ready round cannot select amendment review", errors)
+        require(not round_state.get("oa_task_info_file") and not round_state.get("oa_task_info_sha256") and not round_state.get("selected_evidence_recheck"), f"{label}: input-ready round cannot create recheck state", errors)
+        require_no_reply_work(task_dir, state, round_id, round_state, hard=False, errors=errors)
+        return
+    case_document_files = validate_selected_case_documents(
+        task_dir, state, round_id, round_state, manifest, require_all=True, errors=errors
+    )
+    amendment, amendment_path = selected_json(task_dir, state, round_state, "selected_amendment_review", "amendment-review", notice_round, errors)
+    if amendment is None or amendment_path is None:
+        return
+    gate, _basis = validate_amendment(
+        task_dir, amendment, amendment_path, round_id, round_state, manifest, hashes, case_document_files, errors,
+        state=state,
+    )
+    if gate == "blocked_input":
+        require(status == "blocked", f"{label}: blocked_input amendment gate requires status=blocked", errors)
+        require(not round_state.get("oa_task_info_file") and not round_state.get("oa_task_info_sha256") and not round_state.get("selected_evidence_recheck"), f"{label}: blocked input must not create recheck state", errors)
+        require_no_reply_work(task_dir, state, round_id, round_state, hard=True, errors=errors)
+        return
+    if gate == "blocked_full_review":
+        require(status == "awaiting_full_review", f"{label}: full-review amendment gate requires status=awaiting_full_review", errors)
+        require(not round_state.get("oa_task_info_file") and not round_state.get("oa_task_info_sha256") and not round_state.get("selected_evidence_recheck"), f"{label}: full-review gate must not create recheck state", errors)
+        require_no_reply_work(task_dir, state, round_id, round_state, hard=True, errors=errors)
+        return
+    task_info, task_info_path = validate_material_task_info(task_dir, round_id, round_state, amendment, errors)
+    if status == "blocked" or (status == "awaiting_full_review" and not round_state.get("selected_reply_review")):
+        require(False, f"{label}: {status} is valid only for a blocking amendment gate or unassessable reply review", errors)
+        require_no_reply_work(task_dir, state, round_id, round_state, hard=False, errors=errors)
+        return
+    if status == "amendment_reviewed":
+        require_no_reply_work(task_dir, state, round_id, round_state, hard=False, errors=errors)
+        return
+    material = amendment.get("materiality", {}).get("status") if isinstance(amendment.get("materiality"), dict) else None
+    selected_fulltexts = selected_fetch_fulltexts(task_dir, state, errors)
+    recheck_valid, recheck_evidence = (
+        validate_evidence_recheck(task_dir, state, round_id, round_state, amendment, task_info_path, task_info, errors)
+        if material == "material" else (False, set())
+    )
+    if material == "material":
+        pointer = round_state.get("selected_evidence_recheck")
+        existing_doc_ids = pointer.get("existing_doc_ids") if isinstance(pointer, dict) else None
+        selected_prior_art = selected_prior_art_doc_ids(state, errors)
+        recheck_doc_ids = {item for item in existing_doc_ids if isinstance(item, str)} if isinstance(existing_doc_ids, list) else set()
+        require(
+            recheck_doc_ids <= selected_prior_art,
+            f"{label}: recheck existing_doc_ids must be pre-existing selected literature",
+            errors,
+        )
+        allowed_doc_ids = recheck_doc_ids & selected_prior_art
+    else:
+        allowed_doc_ids = selected_prior_art_doc_ids(state, errors)
+    selected_evidence = selected_evidence_files(
+        task_dir, state, errors, round_id=round_id, allowed_doc_ids=allowed_doc_ids, selected_fulltexts=selected_fulltexts
+    )
+    review, review_path = selected_json(task_dir, state, round_state, "selected_reply_review", "reply-review", notice_round, errors)
+    if review is None or review_path is None:
+        return
+    outcome = validate_reply_review(
+        task_dir, review, review_path, amendment_path, amendment, round_id, round_state, hashes,
+        selected_fulltexts, allowed_doc_ids, selected_evidence, recheck_valid, recheck_evidence, errors,
+    )
+    if outcome is None:
+        return
+    if gate == "draft_only":
+        require(outcome == "mixed", f"{label}: draft_only amendment gate permits only mixed draft", errors)
+    if status == "reply_reviewed":
+        require(not round_state.get("selected_reply"), f"{label}: reply-review checkpoint cannot select Markdown", errors)
+        validate_pending_reply_output(task_dir, state, round_id, round_state, amendment, review, outcome, errors)
+        return
+    if outcome == "unassessable":
+        require(status == "awaiting_full_review", f"{label}: unassessable outcome must await full review", errors)
+        for candidate in OUTPUT_NAMES:
+            require(not (task_dir / expected_output(round_id, candidate)).exists(), f"{label}: unassessable outcome cannot generate Markdown", errors)
+    elif outcome == "mixed":
+        require(status == "drafted", f"{label}: mixed outcome must remain drafted", errors)
+    else:
+        require(status == "completed", f"{label}: {outcome} outcome must be completed", errors)
+    validate_reply_output(task_dir, state, round_id, round_state, amendment, review, outcome, errors)
+
+
+def validate_reply_task_bindings(task_dir: Path, state: dict, rounds: dict, errors: list[str]) -> None:
+    tasks = state.get("tasks")
+    if not isinstance(tasks, dict):
+        return
+    for task_key, task in tasks.items():
+        if not isinstance(task_key, str) or not isinstance(task, dict):
+            continue
+        agent = task.get("agent")
+        round_id: str | None = None
+        expected_agent: str | None = None
+        match = re.fullmatch(r"(amendment-review|reply-review|reply):oa_(\d{2})", task_key)
+        if match:
+            expected_agent, number = match.groups()
+            round_id = f"oa_{number}_reply"
+        else:
+            recheck = RECHECK_TASK_RE.fullmatch(task_key)
+            if recheck:
+                kind, number, doc_id = recheck.groups()
+                expected_agent = kind
+                round_id = f"oa_{number}_reply"
+                if (kind == "compare") != bool(doc_id):
+                    errors.append(f"workflow_state reply recheck task {task_key!r} has invalid namespace")
+                try:
+                    doc_id_fs = recheck_task_key_fs(doc_id) if doc_id else None
+                except ValueError:
+                    doc_id_fs = None
+                    errors.append(f"workflow_state reply recheck task {task_key!r} has an invalid document id")
+                expected_prefix = (
+                    f"attempts/reply_{kind}_oa_{number}_{doc_id_fs}/" if kind == "compare" and doc_id_fs
+                    else f"attempts/reply_{kind}_oa_{number}/"
+                )
+                for attempt in task.get("attempts", []) if isinstance(task.get("attempts"), list) else []:
+                    if isinstance(attempt, dict):
+                        expected_attempt_dir = expected_prefix + str(attempt.get("attempt_id", ""))
+                        require(
+                            attempt.get("attempt_dir") == expected_attempt_dir,
+                            f"workflow_state reply recheck task {task_key!r} attempt_dir is not round-scoped",
+                            errors,
+                        )
+            else:
+                case = CASE_TASK_RE.fullmatch(task_key)
+                if case:
+                    number, role = case.groups()
+                    expected_agent = "fetch"
+                    round_id = f"oa_{number}_reply"
+                    expected_prefix = f"attempts/case_document_oa_{number}_{role}/"
+                    for attempt in task.get("attempts", []) if isinstance(task.get("attempts"), list) else []:
+                        if isinstance(attempt, dict):
+                            expected_attempt_dir = expected_prefix + str(attempt.get("attempt_id", ""))
+                            require(
+                                attempt.get("attempt_dir") == expected_attempt_dir,
+                                f"workflow_state case document {task_key!r} attempt_dir is not round-scoped",
+                                errors,
+                            )
+                elif agent == "fetch":
+                    for attempt in task.get("attempts", []) if isinstance(task.get("attempts"), list) else []:
+                        if not isinstance(attempt, dict) or attempt.get("status") not in {"completed", "late_completed"}:
+                            continue
+                        result_path = resolve_under(task_dir, attempt.get("output_file"), f"workflow_state fetch {task_key!r}", errors)
+                        result = load_json(result_path, errors, str(result_path)) if result_path is not None and result_path.is_file() else None
+                        if isinstance(result, dict) and result.get("mode") == "case_document":
+                            errors.append(f"workflow_state case_document task {task_key!r} is not round-bound")
+        if round_id is None:
+            if agent in {"amendment-review", "reply-review", "reply"} or task_key.startswith(("reply-", "case-document")):
+                errors.append(f"workflow_state reply task {task_key!r} has invalid or unbound namespace")
+            continue
+        require(round_id in rounds, f"workflow_state reply task {task_key!r} has no reply_round binding", errors)
+        require(agent == expected_agent, f"workflow_state reply task {task_key!r} agent mismatch", errors)
+        require(task.get("reply_round_id") == round_id, f"workflow_state reply task {task_key!r} is not bound to {round_id}", errors)
+        if agent in {"amendment-review", "reply-review", "reply"} and task.get("status") == "completed" and not task.get("selected_attempt"):
+            errors.append(f"workflow_state reply task {task_key!r} status=completed must have selected_attempt")
+
+
+def validate_case_documents_stay_outside_prior_art(state: dict, errors: list[str]) -> None:
+    documents = state.get("documents")
+    if not isinstance(documents, dict):
+        return
+
+    def visit(value: object) -> None:
+        if isinstance(value, dict):
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+        elif is_case_document_path(value):
+            errors.append("workflow_state documents must not point to a case_document attempt")
+
+    for doc_id, record in documents.items():
+        serialized = json.dumps(record, ensure_ascii=False) if isinstance(record, (dict, list)) else str(record)
+        require(
+            not str(doc_id).startswith("case-document:") and "case-document:" not in serialized,
+            f"workflow_state documents[{doc_id!r}] must not contain a case_document task",
+            errors,
+        )
+        visit(record)
+
+
+def validate_reply_rounds(task_dir: Path, state: dict, errors: list[str]) -> None:
+    task_dir = task_dir.resolve()
+    rounds = state.get("reply_rounds")
+    if rounds is None:
+        validate_reply_task_bindings(task_dir, state, {}, errors)
+        validate_case_documents_stay_outside_prior_art(state, errors)
+        return
+    require(isinstance(rounds, dict), f"{task_dir}/workflow_state.json: reply_rounds must be an object", errors)
+    if not isinstance(rounds, dict):
+        validate_reply_task_bindings(task_dir, state, {}, errors)
+        validate_case_documents_stay_outside_prior_art(state, errors)
+        return
+    validate_reply_task_bindings(task_dir, state, rounds, errors)
+    validate_case_documents_stay_outside_prior_art(state, errors)
+    for round_id, round_state in rounds.items():
+        if not isinstance(round_id, str):
+            errors.append(f"{task_dir}/workflow_state.json: reply round id must be a string")
+            continue
+        validate_round(task_dir, state, round_id, round_state, errors)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--task", required=True, type=Path)
+    args = parser.parse_args()
+    task_dir = args.task.resolve()
+    errors: list[str] = []
+    state = load_json(task_dir / "workflow_state.json", errors, str(task_dir / "workflow_state.json"))
+    if state is not None:
+        validate_reply_rounds(task_dir, state, errors)
+    for error in errors:
+        print(f"ERROR: {error}")
+    if errors:
+        return 1
+    print("reply round: OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

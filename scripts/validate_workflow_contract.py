@@ -21,10 +21,18 @@ FETCH_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
 assert FETCH_VALIDATOR_SPEC and FETCH_VALIDATOR_SPEC.loader
 FETCH_VALIDATOR = importlib.util.module_from_spec(FETCH_VALIDATOR_SPEC)
 FETCH_VALIDATOR_SPEC.loader.exec_module(FETCH_VALIDATOR)
+REPLY_VALIDATOR_PATH = ROOT / "scripts" / "validate_reply_round.py"
+REPLY_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
+    "validate_reply_round", REPLY_VALIDATOR_PATH
+)
+assert REPLY_VALIDATOR_SPEC and REPLY_VALIDATOR_SPEC.loader
+REPLY_VALIDATOR = importlib.util.module_from_spec(REPLY_VALIDATOR_SPEC)
+REPLY_VALIDATOR_SPEC.loader.exec_module(REPLY_VALIDATOR)
 FETCH_RESULT_CONTRACT = json.loads(
     (ROOT / ".claude/skills/fetch-document/references/result-contract.json").read_text(encoding="utf-8")
 )
 EXPECTED_MODELS = {
+    "amendment-review": "opus",
     "compare": "opus",
     "feature": "fable",
     "fetch": "haiku",
@@ -32,6 +40,8 @@ EXPECTED_MODELS = {
     "paper": "sonnet",
     "pscreen": "sonnet",
     "report": "haiku",
+    "reply": "haiku",
+    "reply-review": "opus",
     "screen": "sonnet",
     "search": "fable",
 }
@@ -51,7 +61,9 @@ REQUIRED_MCP_TOOLS = {
         "mcp__DeepSeek-OCR-2__paddleocr_vl",
     },
 }
-OUTPUT_IDENTITY_AGENTS = {"feature", "search", "screen", "compare", "judge", "paper", "pscreen"}
+OUTPUT_IDENTITY_AGENTS = {
+    "amendment-review", "feature", "search", "screen", "compare", "judge", "paper", "pscreen", "reply-review",
+}
 LEGACY_INPUT_MARKERS = {
     "search": ("a_results/*.json", "/b_result.json"),
     "screen": ("a_results/*.json",),
@@ -103,6 +115,10 @@ RUNNING_TASK_FIELDS = {
     "task_key", "agent", "attempt_id", "attempt_dir", "output_file",
     "input_files", "status",
 }
+CASE_DOCUMENT_TASK_RE = re.compile(r"^case-document:oa_(\d{2}):([a-z0-9_]+)$")
+CASE_DOCUMENT_ATTEMPT_RE = re.compile(r"^attempt_\d{3}$")
+REPLY_STAGE_TASK_RE = re.compile(r"^(amendment-review|reply-review|reply):oa_(\d{2})$")
+REPLY_STAGE_ATTEMPT_RE = re.compile(r"^attempt_\d{3}$")
 PAPER_F_FIELDS = set(FETCH_RESULT_CONTRACT["common_required"]) | set(
     FETCH_RESULT_CONTRACT["modes"]["paper_doi"]["required"]
 )
@@ -204,15 +220,16 @@ def validate_contract() -> list[str]:
 
     markers = {
         "CLAUDE.md": ["claude --agent coordinator", "workspace_root", "selected pointers"],
-        ".claude/agents/coordinator.md": ["patent-workflow", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task"],
-        ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "never ask a subagent"],
-        ".claude/agents/fetch.md": ["mode\": \"target_patent", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "mcp__annas__article_download", "机器生成模板"],
-        ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
+        ".claude/agents/coordinator.md": ["patent-workflow", "reply-office-action.md", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker"],
+        ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "references/reply-office-action.md", "never ask a subagent"],
+        ".claude/agents/fetch.md": ["mode\": \"target_patent", "case_document", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "mcp__annas__article_download", "机器生成模板", "start_reply_case_document_attempt.py", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify"],
+        ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "references/case-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
         ".claude/skills/fetch-document/references/patent-fulltext.md": ["local_pdf_path", "local_pdf_ocr", "`local_pdf`", "`paddleocr_vl`", "`deepseek_ocr_2`", "Never call EPO fulltext for a CN", "fetch_google_patent.py", "never the HTML candidate or formal full text", "Copy its `attempts`", "mcp__DeepSeek-OCR-2__paddleocr_vl", "if both OCR MCPs fail", "generated result template"],
         ".claude/skills/fetch-document/references/paper-doi.md": ["mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "Never replace failed/unavailable OCR MCP calls", "public_open_access_pdf_ocr", "exact DOI only"],
         ".claude/skills/fetch-document/scripts/fetch_google_patent.py": ["--fulltext-output-file", "os.replace", '"attempts"'],
-        ".claude/skills/fetch-document/references/result-contract.json": ["common_required", "attempt_required", "identity_required", "local_pdf_ocr"],
-        ".claude/skills/fetch-document/scripts/validate_fetch_result.py": ["load_contract", "template_for_mode", "char_count mismatch", "local_pdf_ocr attempts must use only local PDF or OCR sources"],
+        ".claude/skills/fetch-document/references/result-contract.json": ["common_required", "attempt_required", "identity_required", "local_pdf_ocr", "case_document"],
+        ".claude/skills/fetch-document/references/case-document.md": ["start_reply_case_document_attempt.py", "--verify", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED"],
+        ".claude/skills/fetch-document/scripts/validate_fetch_result.py": ["load_contract", "template_for_mode", "char_count mismatch", "local_pdf_ocr attempts must use only local PDF or OCR sources", "case_document source_copy_path must be an immutable reply input path"],
         "mcp_servers_mac/epo-ops-mcp/main.go": ["EPO OPS fulltext does not support CN publications", "get_patent_fulltext"],
         ".claude/agents/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径"],
         ".claude/agents/compare.md": ["selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null", "每次调用只处理**一个** `doc_id`", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}", "compare_NPL_{external_doc_id}"],
@@ -220,13 +237,23 @@ def validate_contract() -> list[str]:
         ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败"],
         ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted"],
         ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists", "scripts/update_workflow_state.py", "同一受限", "禁止用 Edit 或全量 Write", "不构成整批屏障", "不等待其余 fetch", "有效纯 Markdown"],
-        ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}", "scripts/update_workflow_state.py", "JSON/JSONL", "report.invalid.md"],
+        ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}", "scripts/update_workflow_state.py", "JSON/JSONL", "report.invalid.md", "start_reply_stage_attempt.py", "不得手写 running marker"],
         ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id", "user_provided_local_pdf", "local_pdf_path", "source_result_file: null", "不得等待同轮其余 `fetch`", "不得在委派消息中重排来源"],
         ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "gap_source_routes", "paper_a_confirmation", "不得等待同轮其余 `fetch`"],
         ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成"],
         ".claude/rules/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
         ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts"],
-        "scripts/update_workflow_state.py": ["--expected-revision", "--ops-json", "fcntl.flock", "os.replace", "revision is managed by the helper"],
+        "scripts/update_workflow_state.py": ["--expected-revision", "--ops-json", "fcntl.flock", "os.replace", "revision is managed by the helper", "update_state_checked", "Reply V1 selection/status is reserved"],
+        "scripts/prepare_reply_inputs.py": ["immutable", "notice_round", "PDF magic", "registered_current_claims"],
+        "scripts/claim_anchor.py": ["claim_anchors.json", "--task-key", "--attempt-id", "workflow_state.json", "refusing to overwrite"],
+        "scripts/start_reply_case_document_attempt.py": ["update_workflow_state.py", "validate_workflow_contract.py", "input_ready", "--verify", "--interrupt", "untrusted symlink"],
+        "scripts/start_reply_stage_attempt.py": ["update_workflow_state.py", "validate_workflow_contract.py", "amendment-review", "reply-review", "delivery_file", "--verify", "--interrupt", "untrusted symlink"],
+        "scripts/validate_reply_round.py": ["statement_complete_claim_numbers", "points and replies", "final response cannot", "mixed response", "unassessable", "pending reply"],
+        "scripts/validate_reply_candidate.py": ["CANDIDATE GATE", "--candidate-task-key", "--candidate-attempt-id", "--apply", "update_state_checked", "candidate gate: OK"],
+        ".claude/agents/amendment-review.md": ["第 33 条", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir", "`claims_basis.kind` 与 `hypothesis.status` 的允许配对", "`claims_basis.kind = authoritative` 仅可与 `hypothesis.status`", "`claims_basis.kind = hypothetical` 仅可与 `hypothesis.status = unique` 配对", "`hypothesis.status = unique` 仅在 agent 实际采纳"],
+        ".claude/agents/reply-review.md": ["不得检索", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir"],
+        ".claude/agents/reply.md": ["原样写入", "task_key", "attempt_id", "output_file", "Markdown", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir"],
+        ".claude/skills/patent-workflow/references/reply-office-action.md": ["协调者交付边界", "协调者绝对不得直接 unlink、删除、清理或覆盖任何旧 attempt-local 输出", "删除/清理**仅**由", "验证当前 reply candidate 的轮次、outcome、路径和哈希后执行"],
     }
     for relative, expected in markers.items():
         text = read(relative)
@@ -363,6 +390,12 @@ def validate_fetch_attempt(
         result_path,
     )
     errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
+    if mode == "case_document":
+        require(
+            result.get("attempt_dir") == str(attempt_dir.relative_to(task_dir)),
+            f"{result_path}: case_document result attempt_dir must match state attempt_dir",
+            errors,
+        )
     if result.get("status") == "success":
         artifact = resolve_under(task_dir, fulltext_output_file, f"{result_path}: file_path", errors)
         require(
@@ -827,6 +860,168 @@ def validate_search_source_semantics(task_dir: Path, state: dict, errors: list[s
         f"{state_path}: judge started before fallback {fallback} gap_search terminated",
         errors,
     )
+
+
+def validate_case_document_attempt_directories(task_dir: Path, state: dict, errors: list[str]) -> None:
+    """Reject case-document attempt directories that were never state-registered."""
+    tasks = state.get("tasks")
+    registered: set[str] = set()
+    if isinstance(tasks, dict):
+        for task_key, task in tasks.items():
+            match = CASE_DOCUMENT_TASK_RE.fullmatch(task_key) if isinstance(task_key, str) else None
+            if not match or not isinstance(task, dict):
+                continue
+            number, role = match.groups()
+            attempts = task.get("attempts")
+            for attempt in attempts if isinstance(attempts, list) else []:
+                if not isinstance(attempt, dict) or not isinstance(attempt.get("attempt_id"), str):
+                    continue
+                attempt_id = attempt["attempt_id"]
+                if not CASE_DOCUMENT_ATTEMPT_RE.fullmatch(attempt_id):
+                    errors.append(f"{task_dir}/workflow_state.json: case_document {task_key!r} has invalid attempt_id")
+                    continue
+                expected = f"attempts/case_document_oa_{number}_{role}/{attempt_id}"
+                if attempt.get("attempt_dir") != expected:
+                    errors.append(f"{task_dir}/workflow_state.json: case_document {task_key!r} attempt_dir is invalid")
+                    continue
+                if attempt.get("output_file") != f"{expected}/result.json":
+                    errors.append(f"{task_dir}/workflow_state.json: case_document {task_key!r} output_file is invalid")
+                    continue
+                registered.add(expected)
+    attempts_root = task_dir / "attempts"
+    if not attempts_root.exists():
+        return
+    if attempts_root.is_symlink() or not attempts_root.is_dir():
+        errors.append(f"{attempts_root}: attempts root is not a trusted directory")
+        return
+    for family in attempts_root.iterdir():
+        family_match = re.fullmatch(r"case_document_oa_(\d{2})_([a-z0-9_]+)", family.name)
+        if not family_match:
+            continue
+        if family.is_symlink() or not family.is_dir():
+            errors.append(f"{family}: case_document attempt family is not a trusted directory")
+            continue
+        for attempt_dir in family.iterdir():
+            if not CASE_DOCUMENT_ATTEMPT_RE.fullmatch(attempt_dir.name):
+                continue
+            if attempt_dir.is_symlink() or not attempt_dir.is_dir():
+                errors.append(f"{attempt_dir}: case_document attempt directory is not a trusted directory")
+                continue
+            relative = str(attempt_dir.relative_to(task_dir))
+            if relative not in registered:
+                errors.append(f"{attempt_dir}: unregistered case_document attempt directory")
+
+
+def validate_reply_stage_attempt_directories(task_dir: Path, state: dict, errors: list[str]) -> None:
+    """Keep Reply V1 review/writing attempt paths state-registered and immutable."""
+    tasks = state.get("tasks")
+    registered: set[str] = set()
+    task_attempts: dict[tuple[str, str], dict] = {}
+    if isinstance(tasks, dict):
+        for task_key, task in tasks.items():
+            match = REPLY_STAGE_TASK_RE.fullmatch(task_key) if isinstance(task_key, str) else None
+            if match is None or not isinstance(task, dict):
+                continue
+            stage, number = match.groups()
+            attempts = task.get("attempts")
+            for attempt in attempts if isinstance(attempts, list) else []:
+                if not isinstance(attempt, dict) or not isinstance(attempt.get("attempt_id"), str):
+                    continue
+                attempt_id = attempt["attempt_id"]
+                if not REPLY_STAGE_ATTEMPT_RE.fullmatch(attempt_id):
+                    errors.append(f"{task_dir}/workflow_state.json: reply stage {task_key!r} has invalid attempt_id")
+                    continue
+                expected_dir = f"attempts/{stage.replace('-', '_')}_oa_{number}/{attempt_id}"
+                if attempt.get("attempt_dir") != expected_dir:
+                    errors.append(f"{task_dir}/workflow_state.json: reply stage {task_key!r} attempt_dir is invalid")
+                    continue
+                if stage == "reply":
+                    delivery_file = attempt.get("delivery_file")
+                    expected_output = (
+                        f"{expected_dir}/{Path(delivery_file).name}"
+                        if isinstance(delivery_file, str) and delivery_file else None
+                    )
+                else:
+                    expected_output = f"{expected_dir}/result.json"
+                if attempt.get("output_file") != expected_output:
+                    errors.append(f"{task_dir}/workflow_state.json: reply stage {task_key!r} output_file is invalid")
+                    continue
+                registered.add(expected_dir)
+                task_attempts[(task_key, attempt_id)] = attempt
+
+    attempts_root = task_dir / "attempts"
+    if attempts_root.exists() and (attempts_root.is_symlink() or not attempts_root.is_dir()):
+        errors.append(f"{attempts_root}: attempts root is not a trusted directory")
+        return
+    if attempts_root.exists():
+        family_to_stage = {
+            "amendment_review": "amendment-review",
+            "reply_review": "reply-review",
+            "reply": "reply",
+        }
+        for family in attempts_root.iterdir():
+            family_match = re.fullmatch(r"(amendment_review|reply_review|reply)_oa_(\d{2})", family.name)
+            if family_match is None:
+                continue
+            if family.is_symlink() or not family.is_dir():
+                errors.append(f"{family}: reply stage attempt family is not a trusted directory")
+                continue
+            _family_stage, _number = family_match.groups()
+            if family_to_stage.get(_family_stage) is None:
+                continue
+            for attempt_dir in family.iterdir():
+                if not REPLY_STAGE_ATTEMPT_RE.fullmatch(attempt_dir.name):
+                    continue
+                if attempt_dir.is_symlink() or not attempt_dir.is_dir():
+                    errors.append(f"{attempt_dir}: reply stage attempt directory is not a trusted directory")
+                    continue
+                relative = str(attempt_dir.relative_to(task_dir))
+                if relative not in registered:
+                    errors.append(f"{attempt_dir}: unregistered reply stage attempt directory")
+
+    running = state.get("running_tasks")
+    running_items = running if isinstance(running, list) else []
+    markers = {
+        (item.get("task_key"), item.get("attempt_id")): item
+        for item in running_items if isinstance(item, dict)
+    }
+    for (task_key, attempt_id), attempt in task_attempts.items():
+        if attempt.get("status") != "running":
+            continue
+        marker = markers.get((task_key, attempt_id))
+        if not isinstance(marker, dict):
+            errors.append(f"{task_dir}/workflow_state.json: reply stage {task_key!r}/{attempt_id} running attempt lacks marker")
+            continue
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        stage_match = REPLY_STAGE_TASK_RE.fullmatch(task_key)
+        expected_agent = stage_match.group(1) if stage_match else None
+        require(
+            isinstance(task, dict) and task.get("status") == "running" and task.get("selected_attempt") is None,
+            f"{task_dir}/workflow_state.json: reply stage {task_key!r}/{attempt_id} task is not running",
+            errors,
+        )
+        for field in ("attempt_dir", "output_file", "input_files"):
+            require(
+                marker.get(field) == attempt.get(field),
+                f"{task_dir}/workflow_state.json: reply stage {task_key!r}/{attempt_id} running marker {field} mismatch",
+                errors,
+            )
+        require(
+            marker.get("agent") == expected_agent and marker.get("status") == "running",
+            f"{task_dir}/workflow_state.json: reply stage {task_key!r}/{attempt_id} running marker identity mismatch",
+            errors,
+        )
+    for (task_key, attempt_id), marker in markers.items():
+        if not isinstance(task_key, str) or REPLY_STAGE_TASK_RE.fullmatch(task_key) is None:
+            continue
+        attempt = task_attempts.get((task_key, attempt_id))
+        require(
+            isinstance(attempt, dict) and attempt.get("status") == "running",
+            f"{task_dir}/workflow_state.json: reply stage running marker {task_key!r}/{attempt_id!r} has no running attempt",
+            errors,
+        )
+
+
 def validate_task_workspace(task_dir: Path) -> list[str]:
     errors: list[str] = []
     state_path = task_dir / "workflow_state.json"
@@ -845,6 +1040,7 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                 errors.append(f"{state_path}: tasks[{task_key!r}] must be an object")
                 continue
             is_report = task_key == "report" and task.get("agent") == "report"
+            is_reply = task.get("agent") == "reply"
             attempts = task.get("attempts")
             require(isinstance(attempts, list) and attempts, f"{state_path}: task {task_key!r} has no attempts", errors)
             by_id: dict[str, dict] = {}
@@ -881,6 +1077,28 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                             f"{state_path}: attempt {task_key!r}/{attempt_id} output_file must stay inside attempt_dir",
                             errors,
                         )
+                        if is_reply:
+                            delivery_file = attempt.get("delivery_file")
+                            delivery_path = resolve_under(
+                                task_dir,
+                                delivery_file,
+                                f"{state_path}: reply attempt {task_key!r}/{attempt_id} delivery_file",
+                                errors,
+                            )
+                            round_id = task.get("reply_round_id")
+                            expected_delivery_dir = (task_dir / "reply_rounds" / round_id).resolve() if isinstance(round_id, str) else None
+                            expected_delivery_names = {
+                                Path(REPLY_VALIDATOR.expected_output(round_id, outcome)).name
+                                for outcome in REPLY_VALIDATOR.OUTPUT_NAMES
+                            } if isinstance(round_id, str) else set()
+                            require(
+                                expected_delivery_dir is not None
+                                and delivery_path is not None
+                                and delivery_path.parent == expected_delivery_dir
+                                and delivery_path.name in expected_delivery_names,
+                                f"{state_path}: reply attempt {task_key!r}/{attempt_id} delivery_file must be the round canonical Markdown",
+                                errors,
+                            )
                     artifact_files = attempt.get("artifact_files", [])
                     require(
                         isinstance(artifact_files, list),
@@ -894,11 +1112,68 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                             f"{state_path}: attempt {task_key!r}/{attempt_id} artifact_files",
                             errors,
                         )
+                    # A selected amendment-review attempt owns one exact
+                    # immutable claim anchor.  Failed historical attempts stay
+                    # untouched and are not retroactively reshaped.
+                    if task.get("agent") == "amendment-review" and task.get("selected_attempt") == attempt_id:
+                        attempt_input_files = attempt.get("input_files", [])
+                        require(
+                            isinstance(attempt_input_files, list),
+                            f"{state_path}: amendment-review attempt {task_key!r}/{attempt_id} input_files must be an array",
+                            errors,
+                        )
+                        if isinstance(attempt_input_files, list):
+                            anchor_files = [
+                                f for f in attempt_input_files
+                                if isinstance(f, str) and f.endswith("claim_anchors.json")
+                            ]
+                            require(
+                                len(anchor_files) == 1,
+                                f"{state_path}: amendment-review attempt {task_key!r}/{attempt_id} input_files must contain exactly one claim_anchors.json",
+                                errors,
+                            )
+                            if len(anchor_files) == 1 and isinstance(artifact_files, list):
+                                require(
+                                    artifact_files.count(anchor_files[0]) == 1,
+                                    f"{state_path}: amendment-review attempt {task_key!r}/{attempt_id} artifact_files must contain exactly one claim_anchors.json",
+                                    errors,
+                                )
+                            # Verify the anchor file path matches attempt_dir/claim_anchors.json
+                            if len(anchor_files) == 1 and isinstance(attempt.get("attempt_dir"), str):
+                                expected_anchor = str(Path(attempt["attempt_dir"]) / "claim_anchors.json")
+                                require(
+                                    anchor_files[0] == expected_anchor,
+                                    f"{state_path}: amendment-review attempt {task_key!r}/{attempt_id} claim_anchors.json must be exactly <attempt_dir>/claim_anchors.json",
+                                    errors,
+                                )
+                                require(
+                                    attempt.get("claim_anchor_file") == expected_anchor,
+                                    f"{state_path}: amendment-review attempt {task_key!r}/{attempt_id} claim_anchor_file must be exact",
+                                    errors,
+                                )
+                                require(
+                                    REPLY_VALIDATOR.valid_hash(attempt.get("claim_anchor_sha256")),
+                                    f"{state_path}: amendment-review attempt {task_key!r}/{attempt_id} claim_anchor_sha256 must be SHA-256",
+                                    errors,
+                                )
                     if attempt.get("status") in {"completed", "late_completed", "superseded"}:
                         require(isinstance(output_file, str), f"{state_path}: completed attempt {task_key!r}/{attempt_id} lacks output_file", errors)
                         if result_path is not None:
-                            if is_report:
+                            if is_report or is_reply:
                                 validate_report_markdown(result_path, errors)
+                                if is_reply:
+                                    result_hash = attempt.get("result_sha256")
+                                    require(
+                                        REPLY_VALIDATOR.valid_hash(result_hash),
+                                        f"{state_path}: reply attempt {task_key!r}/{attempt_id} result_sha256 must be SHA-256",
+                                        errors,
+                                    )
+                                    if REPLY_VALIDATOR.valid_hash(result_hash):
+                                        require(
+                                            REPLY_VALIDATOR.sha256_file(result_path) == result_hash,
+                                            f"{result_path}: reply attempt result_sha256 mismatch",
+                                            errors,
+                                        )
                             else:
                                 result = load_json(result_path, errors)
                                 if result is None:
@@ -915,7 +1190,7 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                         result,
                                         errors,
                                     )
-                                elif task.get("agent") in {"feature", "search", "screen"}:
+                                elif task.get("agent") in {"feature", "search", "screen"} and not task_key.startswith("reply-"):
                                     is_legacy = attempt_id == "attempt_legacy_001"
                                     require(
                                         is_legacy or result.get("retrieval_contract_version") == 2,
@@ -939,6 +1214,16 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                         f"{state_path}: task {task_key!r} selects non-completed attempt {selected!r}",
                         errors,
                     )
+            reply_v1_agents = {"amendment-review", "reply-review", "reply"}
+            if task.get("agent") in reply_v1_agents and task.get("status") == "completed":
+                require(
+                    selected is not None,
+                    f"{state_path}: task {task_key!r} status=completed must have selected_attempt",
+                    errors,
+                )
+
+    validate_case_document_attempt_directories(task_dir, state, errors)
+    validate_reply_stage_attempt_directories(task_dir, state, errors)
 
     running_tasks = state.get("running_tasks")
     require(isinstance(running_tasks, list), f"{state_path}: running_tasks must be an array", errors)
@@ -964,6 +1249,7 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
         if result is None:
             continue
         validate_paper_f_result(task_dir, f_result_path, result, errors)
+    REPLY_VALIDATOR.validate_reply_rounds(task_dir, state, errors)
     validate_search_source_semantics(task_dir, state, errors)
     return errors
 

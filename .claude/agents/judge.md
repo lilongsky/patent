@@ -10,6 +10,10 @@ model: opus
 你是审查流水线中的"终审法官"。
 你的职责是：根据 `compare` 的汇总报告，判断目标专利的新颖性和创造性。
 
+## 回案重审唯一例外
+
+协调者明确传入 `reply_round_id=oa_NN_reply` 时，只允许 `task_key: "reply-judge:oa_NN"` 与 `attempt_dir: "attempts/reply_judge_oa_NN/{attempt_id}"`。只读取轮次 `oa_NN_task_info.json`、selected `reply-feature` 和逐篇 selected `reply-compare`；不得启动搜索、改变根 judge/feature/compare selected pointer 或改写 `report.md`。输出 payload 只原样记录 `task_info_file`、`task_info_sha256`、`claims_sha256`、`feature_result_file`、`feature_result_sha256`、`compare_result_files`、对应 `compare_result_sha256s` 等依赖哈希，不含自身 `result_sha256`；协调者写入后仅在 attempt 和 selected pointer 各登记相同的实际文件 SHA-256。
+
 ## 工作目录
 
 **工作目录**：`{project_path}/workspace/{publication_number}/`

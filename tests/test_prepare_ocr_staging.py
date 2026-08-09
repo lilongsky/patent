@@ -1,0 +1,91 @@
+import hashlib
+import importlib.util
+import tempfile
+import unittest
+from pathlib import Path
+
+
+SCRIPT = Path(__file__).parents[1] / "scripts/prepare_ocr_staging.py"
+SPEC = importlib.util.spec_from_file_location("prepare_ocr_staging", SCRIPT)
+MODULE = importlib.util.module_from_spec(SPEC)
+assert SPEC.loader
+SPEC.loader.exec_module(MODULE)
+
+
+class PrepareOcrStagingTest(unittest.TestCase):
+    def test_stages_between_different_roots_and_restores_with_hash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            worktree = root / "worktree" / "workspace" / "case"
+            configured = root / "main" / "workspace"
+            worktree.mkdir(parents=True)
+            configured.mkdir(parents=True)
+            source = worktree / "attempts/fetch_doc/attempt_002/downloads/doc.pdf"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"%PDF-1.7\nsource")
+
+            staged = MODULE.stage_input(
+                worktree, "attempts/fetch_doc/attempt_002/downloads/doc.pdf",
+                configured, ".ocr-staging/case/fetch_doc/attempt_002",
+            )
+            self.assertEqual(staged["source_sha256"], hashlib.sha256(source.read_bytes()).hexdigest())
+            self.assertEqual(staged["source_sha256"], staged["staged_sha256"])
+            self.assertTrue(Path(staged["staged_input_path"]).is_file())
+            self.assertRegex(Path(staged["staging_relative"]).name, r"^[0-9a-f]{16}-[0-9a-f]{16}$")
+
+            ocr_output = Path(staged["candidate_path"])
+            ocr_output.write_text("# OCR success", encoding="utf-8")
+            restored = MODULE.restore_output(
+                configured, staged["staging_relative"], staged["candidate_relative"],
+                worktree, "attempts/fetch_doc/attempt_002/artifacts/candidate.md",
+            )
+            self.assertEqual(restored["target_sha256"], hashlib.sha256(ocr_output.read_bytes()).hexdigest())
+            self.assertEqual(
+                (worktree / "attempts/fetch_doc/attempt_002/artifacts/candidate.md").read_text(),
+                "# OCR success",
+            )
+            cleaned = MODULE.cleanup_staging(
+                configured, staged["staging_relative"], staged["source_sha256"], restored["staged_sha256"],
+            )
+            self.assertTrue(cleaned["cleaned"])
+            self.assertFalse((configured / staged["staging_relative"]).exists())
+
+    def test_rejects_source_override_and_immutable_collision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            worktree = root / "worktree"
+            configured = root / "main"
+            worktree.mkdir()
+            configured.mkdir()
+            source = worktree / "input.pdf"
+            source.write_bytes(b"%PDF-1.7\nsource")
+            with self.assertRaisesRegex(ValueError, "source_relative"):
+                MODULE.stage_input(worktree, "../input.pdf", configured, "input.pdf")
+
+            staged = MODULE.stage_input(worktree, "input.pdf", configured, ".ocr-staging")
+            Path(staged["staged_input_path"]).write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "immutable destination collision"):
+                MODULE.copy_immutable(source, Path(staged["staged_input_path"]), staged["source_sha256"])
+            Path(staged["staged_input_path"]).write_bytes(source.read_bytes())
+            MODULE.cleanup_staging(configured, staged["staging_relative"], staged["source_sha256"])
+
+    def test_restore_rejects_target_outside_worktree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            configured = root / "main"
+            worktree = root / "worktree"
+            configured.mkdir()
+            worktree.mkdir()
+            staged_dir = configured / ".ocr-staging" / "0123456789abcdef-0123456789abcdef"
+            staged_dir.mkdir(parents=True)
+            staged = staged_dir / "candidate.md"
+            staged.write_text("OCR", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "target_relative"):
+                MODULE.restore_output(
+                    configured, str(staged_dir.relative_to(configured)),
+                    str(staged.relative_to(configured)), worktree, "../outside.md",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

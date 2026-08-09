@@ -7,15 +7,29 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = (ROOT / "workspace").resolve()
+REPLY_STAGE_TASK_ROOT_RE = re.compile(r"^/tasks/(?:amendment-review|reply-review|reply)~1oa_\d{2}$")
+REPLY_STAGE_TRANSITION_RE = re.compile(
+    r"^/tasks/(?:amendment-review|reply-review|reply)~1oa_\d{2}/(?:selected_attempt|status|attempts/(?:\d+|-)/status)$"
+)
+REPLY_STAGE_ATTEMPT_CONTAINER_RE = re.compile(
+    r"^/tasks/(?:amendment-review|reply-review|reply)~1oa_\d{2}/attempts(?:/\d+)?$"
+)
+REPLY_ROUND_STATUS_RE = re.compile(r"^/reply_rounds/oa_\d{2}_reply/status$")
+REPLY_ROUND_POINTER_RE = re.compile(
+    r"^/reply_rounds/oa_\d{2}_reply/(?:selected_amendment_review|selected_reply_review|selected_reply)$"
+)
+REPLY_ROUND_ROOT_RE = re.compile(r"^/reply_rounds/oa_\d{2}_reply$")
 
 
 def pointer_parts(pointer: str) -> list[str]:
@@ -95,7 +109,32 @@ def apply_operations(state: dict[str, Any], operations: object) -> None:
             raise ValueError(f"path is not a container: {pointer!r}")
 
 
-def update_state(state_path: Path, expected_revision: int, operations: object) -> int:
+def _write_state(state_path: Path, state: dict[str, Any]) -> None:
+    """Atomically replace state after its caller has completed all checks."""
+    payload = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode()
+    mode = stat.S_IMODE(state_path.stat().st_mode)
+    descriptor, temporary_name = tempfile.mkstemp(
+        dir=state_path.parent,
+        prefix=f".{state_path.name}.",
+        suffix=".tmp",
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, state_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _update_state(
+    state_path: Path,
+    expected_revision: int,
+    build_operations: Callable[[dict[str, Any]], object],
+) -> int:
     lock_path = state_path.with_name(f".{state_path.name}.lock")
     with lock_path.open("a+b") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
@@ -106,26 +145,80 @@ def update_state(state_path: Path, expected_revision: int, operations: object) -
         if type(revision) is not int or revision != expected_revision:
             raise ValueError(f"expected revision {expected_revision}, found {revision!r}")
 
+        # The callback receives a throwaway snapshot.  It can revalidate the
+        # current state while the lock is held, but only returned JSON Patch
+        # operations are allowed to reach the persisted state.
+        snapshot = json.loads(json.dumps(original))
+        operations = build_operations(snapshot)
         apply_operations(original, operations)
         original["revision"] = revision + 1
-        payload = (json.dumps(original, ensure_ascii=False, indent=2) + "\n").encode()
-        mode = stat.S_IMODE(state_path.stat().st_mode)
-        descriptor, temporary_name = tempfile.mkstemp(
-            dir=state_path.parent,
-            prefix=f".{state_path.name}.",
-            suffix=".tmp",
-        )
-        temporary = Path(temporary_name)
-        try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.chmod(temporary, mode)
-            os.replace(temporary, state_path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        _write_state(state_path, original)
         return original["revision"]
+
+
+def update_state(state_path: Path, expected_revision: int, operations: object) -> int:
+    """Apply a caller-supplied restricted patch transaction."""
+    return _update_state(state_path, expected_revision, lambda _snapshot: operations)
+
+
+def update_state_checked(
+    state_path: Path,
+    expected_revision: int,
+    build_operations: Callable[[dict[str, Any]], object],
+) -> int:
+    """Revalidate the locked current state, then apply one restricted patch.
+
+    This is intentionally a Python-only API.  Callers such as a candidate
+    selector can make their validation and state transition inseparable while
+    the normal CLI remains limited to explicit JSON Patch operations.
+    """
+    return _update_state(state_path, expected_revision, build_operations)
+
+
+def reject_cli_reply_selection_operations(operations: object) -> None:
+    """Reserve Reply V1 selection transitions for the checked candidate helper.
+
+    The generic CLI remains useful for ordinary workflow patches and for
+    pre-selection reply metadata (for example an anchor hash).  It cannot
+    change any Reply V1 stage task lifecycle, selected pointer, or a terminal
+    reply-round status.  Those changes must be revalidated under the lock by
+    ``validate_reply_candidate.py --apply``.
+    """
+    if not isinstance(operations, list):
+        return
+    forbidden_round_statuses = {
+        "amendment_reviewed", "reply_reviewed", "drafted", "completed", "blocked", "awaiting_full_review",
+    }
+    for operation in operations:
+        if not isinstance(operation, dict):
+            continue
+        pointer = operation.get("path")
+        if not isinstance(pointer, str):
+            continue
+        if pointer == "/tasks":
+            raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
+        if (
+            REPLY_STAGE_TASK_ROOT_RE.fullmatch(pointer)
+            or REPLY_STAGE_TRANSITION_RE.fullmatch(pointer)
+            or REPLY_STAGE_ATTEMPT_CONTAINER_RE.fullmatch(pointer)
+        ):
+            raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
+        if REPLY_ROUND_POINTER_RE.fullmatch(pointer):
+            raise ValueError("Reply V1 selected pointer is reserved for validate_reply_candidate --apply")
+        if REPLY_ROUND_STATUS_RE.fullmatch(pointer) and operation.get("value") in forbidden_round_statuses:
+            raise ValueError("Reply V1 terminal round status is reserved for validate_reply_candidate --apply")
+        if REPLY_ROUND_ROOT_RE.fullmatch(pointer):
+            value = operation.get("value")
+            if (
+                not isinstance(value, dict)
+                or value.get("status") not in {"awaiting_input", "input_ready"}
+                or any(field in value for field in (
+                    "selected_amendment_review", "selected_reply_review", "selected_reply",
+                ))
+            ):
+                raise ValueError("Reply V1 selected pointer is reserved for validate_reply_candidate --apply")
+        if pointer == "/reply_rounds":
+            raise ValueError("Reply V1 selection/status is reserved for validate_reply_candidate --apply")
 
 
 def state_path(value: str) -> Path:
@@ -143,6 +236,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         operations = json.loads(args.ops_json)
+        reject_cli_reply_selection_operations(operations)
         revision = update_state(args.state, args.expected_revision, operations)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

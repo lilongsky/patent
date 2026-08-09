@@ -137,6 +137,43 @@ class WorkflowStateUpdateTest(unittest.TestCase):
 
             self.assertEqual(state_path.read_bytes(), original_bytes)
 
+    def test_checked_callback_cannot_mutate_or_partially_write_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text('{"revision": 3, "phase": "search"}', encoding="utf-8")
+            before = state_path.read_bytes()
+
+            def invalid_builder(snapshot):
+                snapshot["phase"] = "judge"
+                raise ValueError("candidate rejected")
+
+            with self.assertRaisesRegex(ValueError, "candidate rejected"):
+                UPDATER.update_state_checked(state_path, 3, invalid_builder)
+            self.assertEqual(before, state_path.read_bytes())
+
+    def test_generic_cli_guard_reserves_reply_selection_transitions(self):
+        forbidden = [
+            {"op": "replace", "path": "/tasks", "value": {}},
+            {"op": "replace", "path": "/tasks/reply~1oa_03/status", "value": "completed"},
+            {"op": "add", "path": "/tasks/reply-review~1oa_03/selected_attempt", "value": "attempt_001"},
+            {"op": "replace", "path": "/tasks/amendment-review~1oa_03/attempts/0/status", "value": "completed"},
+            {"op": "add", "path": "/reply_rounds/oa_03_reply/selected_reply", "value": {}},
+            {"op": "replace", "path": "/reply_rounds/oa_03_reply/status", "value": "drafted"},
+            {"op": "add", "path": "/reply_rounds/oa_03_reply", "value": {"status": "completed"}},
+            {"op": "replace", "path": "/reply_rounds", "value": {}},
+        ]
+        for operation in forbidden:
+            with self.subTest(path=operation["path"]):
+                with self.assertRaisesRegex(ValueError, "reserved for validate_reply_candidate --apply"):
+                    UPDATER.reject_cli_reply_selection_operations([operation])
+
+        UPDATER.reject_cli_reply_selection_operations([
+            {"op": "add", "path": "/tasks/amendment-review~1oa_03/attempts/0/input_files/-", "value": "anchor.json"},
+            {"op": "replace", "path": "/tasks/amendment-review~1oa_03/attempts/0/claim_anchor_sha256", "value": "0" * 64},
+            {"op": "replace", "path": "/reply_rounds/oa_03_reply/status", "value": "input_ready"},
+            {"op": "add", "path": "/reply_rounds/oa_03_reply", "value": {"status": "input_ready"}},
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

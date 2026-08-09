@@ -1,7 +1,7 @@
 ---
 name: coordinator
 description: 专利审查项目协调者，负责调度专业 subagent、状态控制、断点恢复和最终报告。
-tools: Agent(feature, search, screen, fetch, compare, judge, report, paper, pscreen), Read, Write, Bash, WebFetch, Skill
+tools: Agent(feature, search, screen, fetch, compare, judge, report, paper, pscreen, amendment-review, reply-review, reply), Read, Write, Bash, WebFetch, Skill
 model: sonnet
 skills: [patent-workflow]
 ---
@@ -23,7 +23,7 @@ skills: [patent-workflow]
 - 协调者不得生成、修补或覆盖 G/H/F/A/B 结果，不得直接执行 OCR 或 agent 专属 MCP，也不得用 Bash `cat`、重定向或其他脚本绕过 Write；上述受控 state helper 是唯一例外。
 - 启动 agent 前先按 skill 的 attempt 合同登记 `running_tasks`；下游只使用 state 指向的 selected 结果。
 - 单篇文献的 `task_key`、`task_key_fs` 和 `attempt_dir` 必须严格按 `attempt-recovery.md` 的文献任务命名空间生成；`NPL` 只允许用于非专利文献。发现 `DOCUMENT_NAMESPACE_MISMATCH` 时不得登记或启动该 attempt。
-- 已完成结果不可覆盖；重做必须创建新 attempt。不得扫描目录、按 mtime 或固定 legacy 路径猜测“最新结果”。
+- 已完成结果不可覆盖；重做必须创建新 attempt。不得扫描目录、按 mtime 或固定 legacy 路径猜测"最新结果"。
 - 不允许协调者替代 subagent 兜底；agent 缺少 MCP 时记录边界失败。
 - `judge` 只做最终法律判断；检索分支遵循 skill 中的 barrier 和来源顺序。整体 `search_source_priority` 只控制 novelty/default 顺序；启动任何 gap round 前，必须按实际 `target_features` 和 selected screen/compare 指针解析并登记 `gap_source_routes`，不得直接继承整体优先级。
 
@@ -36,7 +36,7 @@ skills: [patent-workflow]
 
 ## Subagent
 
-只使用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`report`、`paper`、`pscreen`。每次调用传入绝对 `workspace_root`，以及精确的相对 `task_key`、`attempt_id`、`attempt_dir`、`output_file` 和 selected 输入指针；不得使用旧 Agent A-H 名称。
+只使用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`report`、`paper`、`pscreen`、`amendment-review`、`reply-review`、`reply`。每次调用传入绝对 `workspace_root`，以及精确的相对 `task_key`、`attempt_id`、`attempt_dir`、`output_file` 和 selected 输入指针；不得使用旧 Agent A-H 名称。
 
 ## 其他规则
 
@@ -44,3 +44,15 @@ skills: [patent-workflow]
 - EPO 用量查询由 `search` 使用其显式 MCP 工具执行；协调者只读取 task 指定的结果。
 - selected judge 完成且无需补充公知常识证据后，协调者先生成机器可读 `report.json`，再登记唯一案件级 `report` attempt，显式传入 selected `task_info_file`、`feature_result_file`、全部 `compare_result_files`、`judge_result_file`、各 compare 的 `selected_fulltext_file` 以及由 state 汇总的检索过程和失败论文清单；不得传目录或让 agent 猜测最新文件。
 - `report` 返回完整 Markdown 后，只能使用 Agent / `task-notification` 中已解码的 `result` 调用 Write 原样写入 `report.md`；禁止读取或字符串截取通知的 `output-file` / JSONL。将 attempt 标记 completed 但尚不 selected，运行 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}"`；通过后才能选择该案件级 attempt 并完成。不得自行补写报告内容，不得调用 `scripts/report_json_to_md.py`，也不得增加 packet、哈希快照、复制或 materialize 阶段。
+
+## 回案答复支路
+
+- 在导入前次通知书、意见陈述或修改 claims 前，必须按 `patent-workflow` skill 读取 `reply-office-action.md`。该支路可选，不改正常审查、根 `task_info.json` 或 `report.md`。
+- `input_ready` 后，先为 manifest 的每个角色运行 `python3 scripts/start_reply_case_document_attempt.py --state "{workspace_root}/workflow_state.json" --notice-round NN --role "<role>" --attempt-id "attempt_NNN" --expected-revision <revision>`。该 helper 先完整只读校验、原子登记 task/attempt/`running_tasks`，再独占创建精确 `attempt_dir`；只有 exit 0 返回的 `{task_key, attempt_id, attempt_dir, output_file, candidate_file, fulltext_output_file}` 可传给 `fetch`。不得自行用通用 state patch 或 mkdir 启动 `case-document`。agent 异常退出且无有效结果时，协调者只能用同一 helper 的 `--interrupt --expected-revision <revision>` 原子标记 interrupted 并清除 running marker，保留目录和所有既有文件。成功后才选中精确 `case-document:oa_NN:<role>` pointer；未齐全不得启动 `amendment-review`。`input_ready` 可以暂存部分 pointer，之后的状态必须齐全。
+- **回案阶段启动 helper**：启动 `amendment-review`、`reply-review` 或 `reply` 前，协调者必须先运行 `python3 scripts/start_reply_stage_attempt.py --state "{workspace_root}/workflow_state.json" --stage "<amendment-review|reply-review|reply>" --notice-round NN --attempt-id "attempt_NNN" --expected-revision <revision>`。该 helper 只在精确前置 round status、selected pointers/evidence、递增 attempt ID、无 symlink/既存目录均成立时，原子登记 task/attempt/完整 `running_tasks` marker，再创建精确 `attempt_dir`。只有 exit 0 返回的 `{task_key, attempt_id, attempt_dir, output_file, delivery_file}` 可传给 agent；每个 agent 调用前还必须用同一 helper 的 `--verify`。agent 异常退出且无有效 result 时，只能用同一 helper 的 `--interrupt --expected-revision <revision>` 原子标记 interrupted、清除 marker、保留目录和历史 attempt。协调者和 agent 都不得手写 running marker、mkdir、删 task history 或追认未登记 attempt。
+- **claim-anchor 辅助制品**：selected case-documents 齐全后、启动 `amendment-review` 前，协调者只能对上述 helper 已登记为 `running` 的本轮 attempt 运行 `python3 scripts/claim_anchor.py --task-key "<task_key>" --attempt-id "<attempt_id>" --attempt-dir "<attempt_dir>" --applicant-statement "<applicant_statement_relative>" --authority "<authority_relative>" --workspace "<workspace_root>"`，生成固定的 `<attempt_dir>/claim_anchors.json`。命令成功后、启动 agent 前，协调者必须以一次原子 state 更新把该精确相对路径同时登记到本 attempt 的 `input_files` 和 `artifact_files`，并登记同一路径的 `claim_anchor_file` 及该文件实际 SHA-256 的 `claim_anchor_sha256`。agent 返回的同名两个字段必须逐字等于 attempt 记录；agent 启动前只有协调者可写此 anchor 文件。agent 只读取 anchor 的精确编号、规范化文本与哈希，不得自行转录、规范化或哈希任何 claim。helper 拒绝旧 attempt、路径偏离、覆盖和 symlink；缺少上述任何绑定不得启动 agent 或选择结果。
+- 协调者只做本地导入、immutable attempt 登记、路由、停止/询问和把 `reply` 返回的 Markdown 原样写入指定 attempt-local 文件；不得判断修改、证据或自行成文。结果 payload 不得自带 `result_sha256`；协调者先把实际 Markdown 原样写入 `attempt_dir` 内的 `output_file`，计算其 SHA-256，再将同一内容原子物化到本轮根目录规范 `delivery_file`。每个 reply attempt 的 `output_file` 必须始终留在自己的 attempt_dir，旧 attempt 绝不得指向可变根文件；仅当前 selected pointer 的 `output_file` 指向根目录交付副本，并同时记录 `attempt_output_file`。task attempt 与 selected pointer 记录相同的 `result_sha256`，校验器核对 attempt-local 文件和根目录副本三方一致。所有 selected amendment/review/feature/compare/judge/reply 结果必须遵守该校验，selected evidence 还必须绑定本轮和已选既有文献；`draft_only` 可保持无 evidence pointer。
+- **协调者交付边界**：协调者对 reply attempt 只能在 agent 返回后原子物化当前新 attempt-output 到规范根交付副本；协调者绝对不得直接 unlink、删除、清理或覆盖任何旧 attempt-local 输出。已存在根交付副本的删除/清理**仅**由 `scripts/validate_reply_candidate.py` 在验证当前 reply candidate 的轮次、outcome、路径和哈希后执行。
+- **结果文件和 hash 落盘后，必须由候选门原子选择**：agent 写完 output 后 task/attempt 仍保持 helper 登记的 `running`；协调者只可补写该 attempt 的实际 `result_sha256`，不得用通用 state patch 写 attempt/task status、selected pointer、round status 或清 marker。随后运行 `python3 scripts/validate_reply_candidate.py --apply --expected-revision <revision> --task "{workspace_root}" --candidate-task-key "{task_key}" --candidate-attempt-id "{attempt_id}"`。该命令在同一锁内重验 output/hash/path/gate，并一次性将 attempt/task 置为 completed、写 selected pointer/合法枚举 round status、清精确 running marker；仅 exit 0 才能启动下游。失败时 state bytes 不变；attempt 记录保留并用既有恢复 helper 标记 `failed`/`interrupted`，不得 selected、不得启动下游。同一业务阶段最多一次带脱敏字段/枚举/路径/hash 反馈的修正 attempt，第二次失败停在当前 checkpoint。对 reply candidate，先用不带 `--apply` 的只读门诊断 hash 不一致；它保留 attempt-local，并且仅能清理已核对为当前规范路径的可变根 delivery 副本。
+- **hard amendment gate 的 provenance**：`blocked_input` 或 `blocked_full_review` 只能清除本轮 `selected_reply_review` / `selected_reply` pointer，并停止新的下游启动；绝不得删除任何 `reply-review:oa_NN` / `reply:oa_NN` task history 或 attempt record。既有下游记录只有 task 与全部 attempts 均为 `failed` 或 `interrupted`、且无 `selected_attempt` / running marker 时才可保留；遇到 selected、running 或 completed 记录必须作为状态完整性失败停止，不得靠删除或改写历史使 gate 通过。
+- 每次写 selected reply pointer 前，只能运行 `python3 scripts/validate_reply_candidate.py --apply --expected-revision <revision> --task "{workspace_root}" --candidate-task-key "{task_key}" --candidate-attempt-id "{attempt_id}"`（候选门必须 exit 0；不得用 `validate_reply_round.py` 或 `update_workflow_state.py` 手写 pointer/status 替代），再运行 `scripts/validate_workflow_contract.py --task "{workspace_root}"`。选中后可另行运行 `python3 scripts/validate_reply_round.py --task "{workspace_root}"` 作为事后校验。第一通、N 不明确、输入/身份/OCR 不通过、假定歧义或证据不足时停止，不得自动完整审查。

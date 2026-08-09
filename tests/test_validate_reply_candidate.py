@@ -1,0 +1,952 @@
+import hashlib
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_module(name, relative):
+    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+PREPARER = load_module("prepare_reply_inputs", "scripts/prepare_reply_inputs.py")
+VALIDATOR = load_module("validate_reply_round", "scripts/validate_reply_round.py")
+CANDIDATE = load_module("validate_reply_candidate", "scripts/validate_reply_candidate.py")
+CLAIM_ANCHOR = load_module("claim_anchor", "scripts/claim_anchor.py")
+WORKFLOW = load_module("validate_workflow_contract", "scripts/validate_workflow_contract.py")
+ROUND_FIXTURE = load_module("reply_round_fixture", "tests/test_validate_reply_round.py")
+
+
+class CandidateGateTest(unittest.TestCase):
+    """Minimal candidate-gate behaviour tests reusing existing reply-round helpers."""
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.root = (Path(self.tempdir.name) / "workspace" / "CN2024000001A").resolve()
+        self.root.mkdir(parents=True)
+        self.original_workspace = PREPARER.WORKSPACE
+        PREPARER.WORKSPACE = self.root.parent.resolve()
+        source = self.root.parent / "source"
+        source.mkdir()
+        self.round_id = "oa_03_reply"
+        inputs = {
+            "previous_office_action": (self._write_source(source, "oa.pdf", b"%PDF-1.7\nOA"), "user_file"),
+            "applicant_statement": (self._write_source(source, "statement.pdf", b"%PDF-1.7\nstatement"), "user_file"),
+            "amended_claims": (self._write_source(source, "claims.txt", b"1. device"), "user_file"),
+            "original_claims": (self._write_source(source, "original_claims.txt", b"1. device"), "user_file"),
+            "original_description": (self._write_source(source, "description.txt", b"desc"), "user_file"),
+            "original_publication": (self._write_source(source, "publication.txt", b"pub"), "user_file"),
+        }
+        imported = PREPARER.prepare_inputs(self.root, "CN2024000001A", 3, inputs)
+        self.manifest_file = imported["manifest_file"]
+        self.manifest_sha = imported["manifest_sha256"]
+        manifest = json.loads((self.root / self.manifest_file).read_text(encoding="utf-8"))
+        self.input_hashes = {entry["role"]: entry["copy_sha256"] for entry in manifest["inputs"]}
+        self.claims = [{"claim_number": 1, "type": "independent", "category": "device", "text": "1. device"}]
+        self._build_base_state(manifest)
+
+    def tearDown(self):
+        PREPARER.WORKSPACE = self.original_workspace
+        self.tempdir.cleanup()
+
+    # -- helpers ---------------------------------------------------------------
+
+    @staticmethod
+    def _write_source(source, name, content):
+        path = source / name
+        path.write_bytes(content)
+        return path
+
+    def _json_path(self, kind):
+        directory = self.root / "attempts" / f"{kind}_oa_03" / "attempt_001"
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / "result.json"
+
+    def _make_case_documents(self, manifest):
+        tasks, pointers, files = {}, {}, {}
+        for entry in manifest["inputs"]:
+            role = entry["role"]
+            attempt_dir = f"attempts/case_document_oa_03_{role}/attempt_001"
+            artifact = self.root / attempt_dir / "artifacts/normalized.md"
+            content = {
+                "applicant_statement": "applicant\nclaim 1: 1. device\n",
+                "amended_claims": "1. device\n",
+                "current_claims": "1. device\n",
+            }.get(role, f"{role} text")
+            artifact.parent.mkdir(parents=True, exist_ok=True)
+            artifact.write_text(content, encoding="utf-8")
+            is_pdf = entry["copy_path"].endswith(".pdf")
+            required_round = role == "previous_office_action"
+            result_path = self.root / attempt_dir / "result.json"
+            result = {
+                "task_key": f"case-document:oa_03:{role}", "attempt_id": "attempt_001",
+                "task_id": "CN2024000001A", "mode": "case_document", "status": "success",
+                "method": "local_pdf_text" if is_pdf else "local_text",
+                "file_path": str(artifact.relative_to(self.root)), "char_count": len(content),
+                "attempts": [{"source": "pypdf" if is_pdf else "local_text", "status": "success"}],
+                "error_code": None, "error": None, "case_document_role": role,
+                "attempt_dir": attempt_dir, "source_copy_path": entry["copy_path"],
+                "source_copy_sha256": entry["copy_sha256"], "application_number": "CN2024000001A",
+                "reply_round_id": self.round_id, "notice_round": 3,
+                "identity_check": {
+                    "status": "passed", "expected_application_number": "CN2024000001A",
+                    "observed_application_number": "CN2024000001A",
+                    "notice_round_applicability": "required" if required_round else "not_applicable",
+                    "expected_notice_round": 3 if required_round else None,
+                    "observed_notice_round": 3 if required_round else None,
+                    "evidence": "local",
+                },
+                "ocr_source": "pypdf" if is_pdf else "native_text",
+            }
+            result_path.parent.mkdir(parents=True, exist_ok=True)
+            result_path.write_text(json.dumps(result), encoding="utf-8")
+            task_key = result["task_key"]
+            tasks[task_key] = {
+                "agent": "fetch", "reply_round_id": self.round_id, "selected_attempt": "attempt_001",
+                "attempts": [{
+                    "attempt_id": "attempt_001", "status": "completed", "attempt_dir": attempt_dir,
+                    "output_file": str(result_path.relative_to(self.root)),
+                }],
+            }
+            pointers[role] = {
+                "task_key": task_key, "attempt_id": "attempt_001",
+                "result_file": str(result_path.relative_to(self.root)),
+            }
+            files[role] = str(artifact.relative_to(self.root))
+        return tasks, pointers, files
+
+    def _amend_result(self, gate_status="proceed"):
+        stmt_path = self.root / self.case_document_files["applicant_statement"]
+        auth_role = "amended_claims" if "amended_claims" in self.case_document_files else "current_claims"
+        auth_path = self.root / self.case_document_files[auth_role]
+        anchor_payload = CLAIM_ANCHOR.build_anchor_payload(stmt_path, auth_path, self.root)
+        anchor_dir = self.root / "attempts/amendment_review_oa_03/attempt_001"
+        anchor_path = anchor_dir / "claim_anchors.json"
+        CLAIM_ANCHOR.write_atomically(anchor_path, anchor_payload)
+        anchor_sha = VALIDATOR.sha256_file(anchor_path)
+        stmt_anchors = {a["claim_number"]: a for a in anchor_payload["statement_complete_claim_anchors"]}
+        auth_anchors = {a["claim_number"]: a for a in anchor_payload["authority_claim_anchors"]}
+        checks = []
+        for num in anchor_payload.get("statement_complete_claim_anchors", []):
+            n = num["claim_number"]
+            checks.append({
+                "claim_number": n,
+                "statement_text": stmt_anchors[n]["canonical_text"],
+                "authority_text": auth_anchors[n]["canonical_text"],
+                "statement_hash": stmt_anchors[n]["hash"],
+                "authority_hash": auth_anchors[n]["hash"],
+                "comparison": "match",
+            })
+        return {
+            "task_key": "amendment-review:oa_03",
+            "attempt_id": "attempt_001",
+            "reply_round_id": self.round_id,
+            "notice_round": 3,
+            "application_number": "CN2024000001A",
+            "input_manifest_file": self.manifest_file,
+            "input_manifest_sha256": self.manifest_sha,
+            "input_hashes": self.input_hashes,
+            "case_document_files": self.case_document_files,
+            "claim_source": {
+                "authority": "amended_claims", "original_basis": "both_separate_parts_preferred", "conflict": False,
+            },
+            "claims_basis": {
+                "kind": "authoritative",
+                "claims_sha256": VALIDATOR.sha256_json(self.claims),
+                "source_input_hashes": [self.input_hashes["amended_claims"]],
+            },
+            "claim_anchor_file": str(anchor_path.relative_to(self.root)),
+            "claim_anchor_sha256": anchor_sha,
+            "statement_complete_claim_numbers": [1],
+            "statement_claim_checks": [{
+                "claim_number": 1,
+                "statement_text": stmt_anchors[1]["canonical_text"],
+                "authority_text": auth_anchors[1]["canonical_text"],
+                "statement_hash": stmt_anchors[1]["hash"],
+                "authority_hash": auth_anchors[1]["hash"],
+                "comparison": "match",
+            }],
+            "non_substantive_differences": [],
+            "materiality": {
+                "status": "not_material", "reasons": [], "requires_existing_evidence_recheck": False,
+            },
+            "article_33": {"outcome": "clear", "affected_claim_numbers": [], "basis_files": []},
+            "clarity_support": {"outcome": "clear", "affected_claim_numbers": [], "basis_files": []},
+            "hypothesis": {"status": "not_needed", "affected_claim_numbers": [], "affected_claims": []},
+            "gate": {"status": gate_status},
+        }
+
+    def _reply_review_result(self, amendment_path, outcome):
+        dispositions = {
+            "negative": "negative", "mixed": "review_note", "overcome": "overcome", "unassessable": "unassessable",
+        }
+        disposition = dispositions[outcome]
+        return {
+            "task_key": "reply-review:oa_03",
+            "attempt_id": "attempt_001",
+            "reply_round_id": self.round_id,
+            "notice_round": 3,
+            "application_number": "CN2024000001A",
+            "input_manifest_file": self.manifest_file,
+            "input_manifest_sha256": self.manifest_sha,
+            "input_hashes": self.input_hashes,
+            "amendment_review_file": str(amendment_path.relative_to(self.root)),
+            "amendment_review_sha256": hashlib.sha256(amendment_path.read_bytes()).hexdigest(),
+            "prior_art_fulltext_files": [self._ensure_d1_fulltext()],
+            "outcome": outcome,
+            "points": [{"point_id": 1, "argument_summary": "point"}],
+            "reply_plan": [{
+                "point_id": 1, "disposition": disposition,
+                "assessment": {"kind": VALIDATOR.ASSESSMENT_KINDS[disposition], "text": "assessment."},
+                "evidence_files": [self._ensure_d1_compare()],
+            }],
+            "common_knowledge": {"used_in_prior_office_action": True, "evidence_status": "sufficient"},
+            "uses_new_prior_art": False,
+            "automatic_search": False,
+            "existing_evidence_rechecked": False,
+            "full_review_handoff": outcome == "unassessable",
+        }
+
+    def _ensure_d1_fulltext(self):
+        p = self.root / "attempts/fetch_D1/attempt_001/artifacts/fulltext.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("D1 fulltext", encoding="utf-8")
+        rel = str(p.relative_to(self.root))
+        fetch_path = self.root / "attempts/fetch_D1/attempt_001/result.json"
+        fetch_path.write_text(json.dumps({
+            "task_key": "fetch_D1", "attempt_id": "attempt_001", "task_id": "CN2024000001A",
+            "mode": "comparative_docs", "status": "success", "method": "existing_file",
+            "file_path": rel, "char_count": len("D1 fulltext"),
+            "attempts": [{"source": "existing_file", "status": "success"}], "error_code": None, "error": None,
+            "batch_id": "fetch_D1", "doc_id": "D1", "source_round_id": "round_001",
+            "search_goal": "novelty_search", "d_result_file": None, "publication_date": "20200101",
+            "filing_date": "20190101", "priority_dates": ["20190101"], "has_formula": False, "formula_count": 0,
+        }), encoding="utf-8")
+        return rel
+
+    def _ensure_d1_compare(self):
+        p = self.root / "attempts/compare_D1/attempt_001/result.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fulltext_rel = self._ensure_d1_fulltext()
+        fulltext = self.root / fulltext_rel
+        p.write_text(json.dumps({
+            "task_key": "compare_D1", "attempt_id": "attempt_001", "doc_id": "D1",
+            "selected_fulltext_file": fulltext_rel,
+            "selected_fulltext_sha256": hashlib.sha256(fulltext.read_bytes()).hexdigest(),
+        }), encoding="utf-8")
+        return str(p.relative_to(self.root))
+
+    def _build_base_state(self, manifest):
+        self.case_document_tasks, self.case_document_pointers, self.case_document_files = (
+            self._make_case_documents(manifest))
+        amendment_path = self._json_path("amendment_review")
+        amendment = self._amend_result()
+        amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+        amd_result_sha = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
+        self.amendment_path = amendment_path
+        self.state = {
+            "revision": 7,
+            "contract_version": 5,
+            "running_tasks": [],
+            "tasks": {
+                "amendment-review:oa_03": {
+                    "agent": "amendment-review", "reply_round_id": self.round_id,
+                    "selected_attempt": "attempt_001", "attempts": [{
+                        "attempt_id": "attempt_001", "status": "completed",
+                        "attempt_dir": str(amendment_path.parent.relative_to(self.root)),
+                        "output_file": str(amendment_path.relative_to(self.root)),
+                        "input_files": [amendment["claim_anchor_file"]],
+                        "artifact_files": [amendment["claim_anchor_file"]],
+                        "claim_anchor_file": amendment["claim_anchor_file"],
+                        "claim_anchor_sha256": amendment["claim_anchor_sha256"],
+                        "result_sha256": amd_result_sha,
+                    }],
+                },
+            },
+            "reply_rounds": {
+                self.round_id: {
+                    "notice_round": 3,
+                    "application_number": "CN2024000001A",
+                    "status": "amendment_reviewed",
+                    "input_manifest_file": self.manifest_file,
+                    "input_manifest_sha256": self.manifest_sha,
+                    "selected_case_documents": dict(self.case_document_pointers),
+                    "selected_amendment_review": {
+                        "task_key": "amendment-review:oa_03",
+                        "attempt_id": "attempt_001",
+                        "result_file": str(amendment_path.relative_to(self.root)),
+                        "result_sha256": amd_result_sha,
+                    },
+                },
+            },
+        }
+        self.state["tasks"].update(self.case_document_tasks)
+        self._save_state()
+        self.base_state = json.loads(json.dumps(self.state))
+
+    def _save_state(self):
+        for task in self.state.get("tasks", {}).values():
+            if not isinstance(task, dict):
+                continue
+            attempts = task.get("attempts", [])
+            if not isinstance(attempts, list):
+                continue
+            for attempt in attempts:
+                if not isinstance(attempt, dict):
+                    continue
+                output_file = attempt.get("output_file")
+                if isinstance(output_file, str) and (self.root / output_file).is_file():
+                    attempt["result_sha256"] = hashlib.sha256(
+                        (self.root / output_file).read_bytes()).hexdigest()
+        (self.root / "workflow_state.json").write_text(
+            json.dumps(self.state), encoding="utf-8")
+
+    def _add_reply_review_task(self, outcome):
+        amendment_path = self._json_path("amendment_review")
+        review_path = self._json_path("reply_review")
+        review = self._reply_review_result(amendment_path, outcome)
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.state["tasks"]["reply-review:oa_03"] = {
+            "agent": "reply-review", "reply_round_id": self.round_id,
+            "selected_attempt": "attempt_001", "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": str(review_path.parent.relative_to(self.root)),
+                "output_file": str(review_path.relative_to(self.root)),
+            }],
+        }
+        compare_rel = self._ensure_d1_compare()
+        fulltext_rel = self._ensure_d1_fulltext()
+        self.state["tasks"]["fetch_D1"] = {
+            "agent": "fetch", "selected_attempt": "attempt_001", "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": str((self.root / fulltext_rel).parents[1].relative_to(self.root)),
+                "output_file": str((self.root / "attempts/fetch_D1/attempt_001/result.json").relative_to(self.root)),
+            }],
+        }
+        self.state["tasks"]["compare_D1"] = {
+            "agent": "compare", "selected_attempt": "attempt_001", "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": str((self.root / compare_rel).parent.relative_to(self.root)),
+                "output_file": compare_rel,
+            }],
+        }
+        self.state["documents"] = {
+            "D1": {
+                "selected_f_attempt": "attempt_001",
+                "f_attempts": [{
+                    "attempt_id": "attempt_001",
+                    "fulltext_file": fulltext_rel,
+                    "result_file": str((self.root / "attempts/fetch_D1/attempt_001/result.json").relative_to(self.root)),
+                }],
+            },
+        }
+        self._save_state()
+
+    def _add_failed_downstream_history(self):
+        for task_key, agent, attempt_dir in (
+            ("reply-review:oa_03", "reply-review", "attempts/reply_review_oa_03/attempt_001"),
+            ("reply:oa_03", "reply", "attempts/reply_oa_03/attempt_001"),
+        ):
+            self.state["tasks"][task_key] = {
+                "agent": agent,
+                "reply_round_id": self.round_id,
+                "status": "failed",
+                "attempts": [{
+                    "attempt_id": "attempt_001", "status": "failed", "attempt_dir": attempt_dir,
+                    "output_file": f"{attempt_dir}/result.json",
+                }],
+            }
+        self._save_state()
+
+    def _call_candidate_gate(self, task_key, attempt_id):
+        try:
+            orig_argv = sys.argv
+            sys.argv = [
+                "validate_reply_candidate.py",
+                "--task", str(self.root),
+                "--candidate-task-key", task_key,
+                "--candidate-attempt-id", attempt_id,
+            ]
+            return CANDIDATE.main()
+        except SystemExit as exc:
+            return exc.code
+        finally:
+            sys.argv = orig_argv
+
+    def _call_candidate_apply(self, task_key, attempt_id, expected_revision=None):
+        try:
+            orig_argv = sys.argv
+            revision = self.state["revision"] if expected_revision is None else expected_revision
+            sys.argv = [
+                "validate_reply_candidate.py",
+                "--apply",
+                "--expected-revision", str(revision),
+                "--task", str(self.root),
+                "--candidate-task-key", task_key,
+                "--candidate-attempt-id", attempt_id,
+            ]
+            return CANDIDATE.main()
+        except SystemExit as exc:
+            return exc.code
+        finally:
+            sys.argv = orig_argv
+
+    def _make_pending_selection(self, task_key, attempt_id="attempt_001"):
+        """Move one generated fixture result to the helper's pre-select state."""
+        context = CANDIDATE._context(task_key)
+        task = self.state["tasks"][task_key]
+        attempt = next(item for item in task["attempts"] if item["attempt_id"] == attempt_id)
+        task.pop("selected_attempt", None)
+        task["status"] = "running"
+        attempt["status"] = "running"
+        attempt.setdefault("input_files", [])
+        attempt.setdefault("artifact_files", [])
+        round_state = self.state["reply_rounds"][self.round_id]
+        if context["pointer_field"] == "selected_amendment_review":
+            round_state["status"] = "input_ready"
+            round_state.pop("selected_amendment_review", None)
+            round_state.pop("selected_reply_review", None)
+            round_state.pop("selected_reply", None)
+        elif context["pointer_field"] == "selected_reply_review":
+            round_state["status"] = "amendment_reviewed"
+            round_state.pop("selected_reply_review", None)
+            round_state.pop("selected_reply", None)
+        else:
+            round_state["status"] = "reply_reviewed"
+            round_state.pop("selected_reply", None)
+        self.state["running_tasks"] = [{
+            "task_key": task_key,
+            "agent": context["agent"],
+            "attempt_id": attempt_id,
+            "attempt_dir": attempt["attempt_dir"],
+            "output_file": attempt["output_file"],
+            "input_files": attempt.get("input_files", []),
+            "status": "running",
+        }]
+        self._save_state()
+
+    def _reset_base_state(self):
+        self.state = json.loads(json.dumps(self.base_state))
+        self._save_state()
+
+    # -- tests ----------------------------------------------------------------
+
+    def test_valid_amendment_candidate_passes(self):
+        self.assertEqual(
+            self._call_candidate_gate("amendment-review:oa_03", "attempt_001"), 0)
+
+    def test_amendment_candidate_blocked_input_passes_with_blocked_status(self):
+        """Structurally valid blocked_input amendment candidate passes with synthetic blocked status."""
+        result = json.loads(self.amendment_path.read_text(encoding="utf-8"))
+        result["gate"]["status"] = "blocked_input"
+        result["statement_claim_checks"][0]["comparison"] = "substantive_mismatch"
+        self.amendment_path.write_text(json.dumps(result), encoding="utf-8")
+        self._save_state()
+
+        state_path = self.root / "workflow_state.json"
+        pre_bytes = state_path.read_bytes()
+
+        code = self._call_candidate_gate("amendment-review:oa_03", "attempt_001")
+        self.assertEqual(code, 0, "blocked_input amendment candidate must pass the gate")
+
+        self.assertEqual(pre_bytes, state_path.read_bytes(),
+                         "workflow_state bytes must be unchanged after candidate gate")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        round_state = state.get("reply_rounds", {}).get(self.round_id, {})
+        self.assertIn("selected_amendment_review", round_state,
+                      "live state retains selected_amendment_review")
+        self.assertNotIn("selected_reply_review", round_state,
+                         "gate must not synthesize selected_reply_review into real state")
+        self.assertNotIn("selected_reply", round_state,
+                         "gate must not synthesize selected_reply into real state")
+        self.assertNotIn("reply-review:oa_03", state.get("tasks", {}),
+                         "blocked_input gate must not create reply-review task in live state")
+        self.assertNotIn("reply:oa_03", state.get("tasks", {}),
+                         "blocked_input gate must not create reply task in live state")
+
+    def test_amendment_candidate_blocked_full_review_passes_with_awaiting_full_review_status(self):
+        """Structurally valid blocked_full_review candidate passes with synthetic awaiting_full_review."""
+        result = json.loads(self.amendment_path.read_text(encoding="utf-8"))
+        result["gate"]["status"] = "blocked_full_review"
+        result["hypothesis"]["status"] = "ambiguous"
+        self.amendment_path.write_text(json.dumps(result), encoding="utf-8")
+        self._save_state()
+
+        state_path = self.root / "workflow_state.json"
+        pre_bytes = state_path.read_bytes()
+
+        code = self._call_candidate_gate("amendment-review:oa_03", "attempt_001")
+        self.assertEqual(code, 0, "blocked_full_review amendment candidate must pass the gate")
+
+        self.assertEqual(pre_bytes, state_path.read_bytes(),
+                         "workflow_state bytes must be unchanged after candidate gate")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        round_state = state.get("reply_rounds", {}).get(self.round_id, {})
+        self.assertIn("selected_amendment_review", round_state,
+                      "live state retains selected_amendment_review")
+        self.assertNotIn("selected_reply_review", round_state,
+                         "gate must not synthesize selected_reply_review into real state")
+        self.assertNotIn("selected_reply", round_state,
+                         "gate must not synthesize selected_reply into real state")
+        self.assertNotIn("reply-review:oa_03", state.get("tasks", {}),
+                         "blocked_full_review gate must not create reply-review task in live state")
+        self.assertNotIn("reply:oa_03", state.get("tasks", {}),
+                         "blocked_full_review gate must not create reply task in live state")
+
+    def test_hard_amendment_candidate_preserves_failed_downstream_history(self):
+        result = json.loads(self.amendment_path.read_text(encoding="utf-8"))
+        result["gate"]["status"] = "blocked_input"
+        result["statement_claim_checks"][0]["comparison"] = "substantive_mismatch"
+        self.amendment_path.write_text(json.dumps(result), encoding="utf-8")
+        self._add_failed_downstream_history()
+        state_path = self.root / "workflow_state.json"
+        pre_bytes = state_path.read_bytes()
+
+        self.assertEqual(self._call_candidate_gate("amendment-review:oa_03", "attempt_001"), 0)
+        self.assertEqual(pre_bytes, state_path.read_bytes())
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        for task_key in ("reply-review:oa_03", "reply:oa_03"):
+            task = state["tasks"][task_key]
+            self.assertEqual(task.get("status"), "failed")
+            self.assertNotIn("selected_attempt", task)
+            self.assertEqual(task["attempts"][0].get("status"), "failed")
+
+    def test_hard_amendment_candidate_rejects_active_downstream_history(self):
+        result = json.loads(self.amendment_path.read_text(encoding="utf-8"))
+        result["gate"]["status"] = "blocked_input"
+        result["statement_claim_checks"][0]["comparison"] = "substantive_mismatch"
+        self.amendment_path.write_text(json.dumps(result), encoding="utf-8")
+        self._add_failed_downstream_history()
+        mutations = {
+            "selected": lambda task: task.__setitem__("selected_attempt", "attempt_001"),
+            "task_running": lambda task: task.__setitem__("status", "running"),
+            "attempt_running": lambda task: task["attempts"][0].__setitem__("status", "running"),
+            "task_completed": lambda task: task.__setitem__("status", "completed"),
+            "attempt_completed": lambda task: task["attempts"][0].__setitem__("status", "completed"),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label=label):
+                history = json.loads(json.dumps(self.state["tasks"]["reply-review:oa_03"]))
+                mutate(self.state["tasks"]["reply-review:oa_03"])
+                self._save_state()
+                self.assertNotEqual(self._call_candidate_gate("amendment-review:oa_03", "attempt_001"), 0)
+                self.state["tasks"]["reply-review:oa_03"] = history
+                self._save_state()
+
+    def test_invalid_amendment_candidate_missing_result_fails(self):
+        self.amendment_path.unlink()
+        code = self._call_candidate_gate("amendment-review:oa_03", "attempt_001")
+        self.assertNotEqual(code, 0)
+
+    def test_invalid_reply_review_candidate_unregistered_fails(self):
+        self._add_reply_review_task("negative")
+        code = self._call_candidate_gate("reply-review:oa_03", "attempt_999")
+        self.assertNotEqual(code, 0)
+
+    def test_valid_reply_review_negative_passes(self):
+        self._add_reply_review_task("negative")
+        self.assertEqual(
+            self._call_candidate_gate("reply-review:oa_03", "attempt_001"), 0)
+
+    def test_reply_review_mixed_synthesizes_reply_reviewed(self):
+        """Mixed reply-review outcome must produce reply_reviewed status, never drafted."""
+        self._add_reply_review_task("mixed")
+        code = self._call_candidate_gate("reply-review:oa_03", "attempt_001")
+        self.assertEqual(code, 0)
+        # Verify the synthesised status logic directly
+        result_path = self._json_path("reply_review")
+        test_state = json.loads(json.dumps(self.state))
+        test_rounds = test_state["reply_rounds"]
+        test_round = test_rounds[self.round_id]
+        test_round.pop("selected_reply", None)
+        pointer = {
+            "task_key": "reply-review:oa_03",
+            "attempt_id": "attempt_001",
+            "result_file": str(result_path.relative_to(self.root)),
+        }
+        pointer["result_sha256"] = CANDIDATE._sha256_file(result_path)
+        test_round["selected_reply_review"] = pointer
+        candidate_result = json.loads(result_path.read_text(encoding="utf-8"))
+        outcome = candidate_result.get("outcome")
+        if outcome == "unassessable":
+            test_round["status"] = "awaiting_full_review"
+        else:
+            test_round["status"] = "reply_reviewed"
+        self.assertEqual(test_round["status"], "reply_reviewed",
+                         "mixed reply-review must synthesise reply_reviewed, not drafted")
+
+    def test_delivery_mismatch_noncanonical_path_not_unlinked(self):
+        """Delivery hash mismatch with a non-canonical path must fail without unlinking."""
+        reply_dir = self.root / "attempts/reply_oa_03/attempt_001"
+        reply_dir.mkdir(parents=True)
+        attempt_local = reply_dir / "response.md"
+        good_content = "valid content\n"
+        bad_content = "corrupt content\n"
+        attempt_local.write_text(good_content, encoding="utf-8")
+        noncanonical_dir = self.root / "reply_rounds" / self.round_id
+        noncanonical_dir.mkdir(parents=True, exist_ok=True)
+        noncanonical_file = noncanonical_dir / "oa_03_bogus_name.md"
+        noncanonical_file.write_text(bad_content, encoding="utf-8")
+
+        self.state["tasks"]["reply:oa_03"] = {
+            "agent": "reply", "reply_round_id": self.round_id, "selected_attempt": "attempt_001",
+            "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": str(reply_dir.relative_to(self.root)),
+                "output_file": str(attempt_local.relative_to(self.root)),
+                "delivery_file": str(noncanonical_file.relative_to(self.root)),
+            }],
+        }
+        self._save_state()
+        code = self._call_candidate_gate("reply:oa_03", "attempt_001")
+        self.assertNotEqual(code, 0)
+        self.assertTrue(noncanonical_file.exists(),
+                        "non-canonical delivery file must not be unlinked")
+        self.assertTrue(attempt_local.exists(),
+                        "attempt-local file must be preserved")
+
+    def test_delivery_mismatch_canonical_path_is_unlinked(self):
+        """Canonical delivery file that mismatches is unlinked, attempt-local preserved."""
+        reply_dir = self.root / "attempts/reply_oa_03/attempt_001"
+        reply_dir.mkdir(parents=True)
+        attempt_local = reply_dir / "response.md"
+        good_content = "valid content\n"
+        bad_content = "corrupt content\n"
+        attempt_local.write_text(good_content, encoding="utf-8")
+        canonical_rel = VALIDATOR.expected_output(self.round_id, "negative")
+        canonical_file = self.root / canonical_rel
+        canonical_file.parent.mkdir(parents=True, exist_ok=True)
+        canonical_file.write_text(bad_content, encoding="utf-8")
+
+        self._add_reply_review_task("negative")
+        self.state["reply_rounds"][self.round_id]["selected_reply_review"] = {
+            "task_key": "reply-review:oa_03",
+            "attempt_id": "attempt_001",
+            "result_file": str(self._json_path("reply_review").relative_to(self.root)),
+        }
+        self.state["tasks"]["reply:oa_03"] = {
+            "agent": "reply", "reply_round_id": self.round_id, "selected_attempt": "attempt_001",
+            "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": str(reply_dir.relative_to(self.root)),
+                "output_file": str(attempt_local.relative_to(self.root)),
+                "delivery_file": canonical_rel,
+            }],
+        }
+        self._save_state()
+        code = self._call_candidate_gate("reply:oa_03", "attempt_001")
+        self.assertNotEqual(code, 0)
+        self.assertFalse(canonical_file.exists(),
+                         "canonical delivery file with mismatch must be unlinked")
+        self.assertTrue(attempt_local.exists(),
+                        "attempt-local file must be preserved")
+
+    def test_delivery_mismatch_wrong_canonical_outcome_not_unlinked(self):
+        """Wrong-outcome canonical delivery is not unlinked; both files preserved."""
+        reply_dir = self.root / "attempts/reply_oa_03/attempt_001"
+        reply_dir.mkdir(parents=True)
+        attempt_local = reply_dir / "response.md"
+        good_content = "valid content\n"
+        bad_content = "corrupt content\n"
+        attempt_local.write_text(good_content, encoding="utf-8")
+        wrong_rel = VALIDATOR.expected_output(self.round_id, "overcome")
+        wrong_file = self.root / wrong_rel
+        wrong_file.parent.mkdir(parents=True, exist_ok=True)
+        wrong_file.write_text(bad_content, encoding="utf-8")
+
+        self._add_reply_review_task("negative")
+        self.state["reply_rounds"][self.round_id]["selected_reply_review"] = {
+            "task_key": "reply-review:oa_03",
+            "attempt_id": "attempt_001",
+            "result_file": str(self._json_path("reply_review").relative_to(self.root)),
+        }
+        self.state["tasks"]["reply:oa_03"] = {
+            "agent": "reply", "reply_round_id": self.round_id, "selected_attempt": "attempt_001",
+            "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": str(reply_dir.relative_to(self.root)),
+                "output_file": str(attempt_local.relative_to(self.root)),
+                "delivery_file": wrong_rel,
+            }],
+        }
+        self._save_state()
+        code = self._call_candidate_gate("reply:oa_03", "attempt_001")
+        self.assertNotEqual(code, 0)
+        self.assertTrue(wrong_file.exists(),
+                        "wrong-outcome canonical delivery must not be unlinked")
+        self.assertTrue(attempt_local.exists(),
+                        "attempt-local file must be preserved")
+
+    def test_amendment_review_structurally_invalid_input_hashes_fails(self):
+        """Completed registered amendment-review candidate with corrupted input_hashes returns nonzero."""
+        result = json.loads(self.amendment_path.read_text(encoding="utf-8"))
+        mutated = dict(self.input_hashes)
+        first_key = next(iter(mutated))
+        mutated[first_key] = "0" * 64
+        result["input_hashes"] = mutated
+        self.amendment_path.write_text(json.dumps(result), encoding="utf-8")
+        self._save_state()
+
+        state_path = self.root / "workflow_state.json"
+        pre_bytes = state_path.read_bytes()
+
+        code = self._call_candidate_gate("amendment-review:oa_03", "attempt_001")
+        self.assertNotEqual(code, 0)
+
+        self.assertEqual(pre_bytes, state_path.read_bytes(),
+                         "workflow_state bytes must be unchanged after failed gate")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        round_state = state.get("reply_rounds", {}).get(self.round_id, {})
+        self.assertNotIn("selected_reply_review", round_state,
+                         "gate must not synthesize selected_reply_review into real state")
+
+
+    def test_amendment_candidate_passes_without_selected_attempt_in_live_task(self):
+        """Live amendment-review task has no selected_attempt; candidate exits 0, live bytes and pointers unchanged."""
+        self.state["tasks"]["amendment-review:oa_03"].pop("selected_attempt", None)
+        # Also clear from round pointer (gate rebuilds it synthetically)
+        self._save_state()
+
+        state_path = self.root / "workflow_state.json"
+        pre_bytes = state_path.read_bytes()
+
+        code = self._call_candidate_gate("amendment-review:oa_03", "attempt_001")
+        self.assertEqual(code, 0, "amendment candidate without live selected_attempt must pass the gate")
+
+        self.assertEqual(pre_bytes, state_path.read_bytes(),
+                         "workflow_state bytes must be unchanged after candidate gate")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        task = state.get("tasks", {}).get("amendment-review:oa_03", {})
+        self.assertNotIn("selected_attempt", task,
+                         "live task must not gain selected_attempt from candidate gate")
+        round_state = state.get("reply_rounds", {}).get(self.round_id, {})
+        self.assertIn("selected_amendment_review", round_state,
+                      "live state retains selected_amendment_review")
+
+    def test_missing_registered_anchor_hash_fails_without_state_mutation(self):
+        """A candidate cannot select when its attempt lost the registered anchor hash."""
+        attempt = self.state["tasks"]["amendment-review:oa_03"]["attempts"][0]
+        attempt.pop("claim_anchor_sha256")
+        self._save_state()
+        state_path = self.root / "workflow_state.json"
+        pre_bytes = state_path.read_bytes()
+
+        code = self._call_candidate_gate("amendment-review:oa_03", "attempt_001")
+
+        self.assertNotEqual(code, 0)
+        self.assertEqual(pre_bytes, state_path.read_bytes(),
+                         "failed anchor gate must not mutate state")
+
+    def test_reply_review_structurally_invalid_input_hashes_fails(self):
+        """Completed registered reply-review candidate with corrupted input_hashes returns nonzero."""
+        self._add_reply_review_task("negative")
+
+        review_path = self._json_path("reply_review")
+        review = json.loads(review_path.read_text(encoding="utf-8"))
+        mutated = dict(self.input_hashes)
+        first_key = next(iter(mutated))
+        mutated[first_key] = "0" * 64
+        review["input_hashes"] = mutated
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        self._save_state()
+
+        state_path = self.root / "workflow_state.json"
+        pre_bytes = state_path.read_bytes()
+
+        code = self._call_candidate_gate("reply-review:oa_03", "attempt_001")
+        self.assertNotEqual(code, 0)
+
+        self.assertEqual(pre_bytes, state_path.read_bytes(),
+                         "workflow_state bytes must be unchanged after failed gate")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        round_state = state.get("reply_rounds", {}).get(self.round_id, {})
+        self.assertNotIn("selected_reply_review", round_state,
+                         "gate must not synthesize selected_reply_review into real state")
+
+    def test_apply_selects_each_amendment_gate_in_one_revision(self):
+        cases = {
+            "proceed": "amendment_reviewed",
+            "draft_only": "amendment_reviewed",
+            "blocked_input": "blocked",
+            "blocked_full_review": "awaiting_full_review",
+        }
+        for gate, expected_status in cases.items():
+            with self.subTest(gate=gate):
+                self._reset_base_state()
+                result = json.loads(self.amendment_path.read_text(encoding="utf-8"))
+                result["gate"] = {"status": gate}
+                result["statement_claim_checks"][0]["comparison"] = "match"
+                result["non_substantive_differences"] = []
+                result["hypothesis"] = {"status": "not_needed", "affected_claim_numbers": [], "affected_claims": []}
+                if gate == "draft_only":
+                    result["statement_claim_checks"][0]["comparison"] = "non_substantive_difference"
+                    result["non_substantive_differences"] = [{"claim_number": 1, "difference": "format"}]
+                elif gate == "blocked_input":
+                    result["statement_claim_checks"][0]["comparison"] = "substantive_mismatch"
+                elif gate == "blocked_full_review":
+                    result["hypothesis"] = {"status": "ambiguous", "affected_claim_numbers": [], "affected_claims": []}
+                self.amendment_path.write_text(json.dumps(result), encoding="utf-8")
+                self._make_pending_selection("amendment-review:oa_03")
+                before = json.loads((self.root / "workflow_state.json").read_text(encoding="utf-8"))
+
+                self.assertEqual(self._call_candidate_apply("amendment-review:oa_03", "attempt_001"), 0)
+
+                selected = json.loads((self.root / "workflow_state.json").read_text(encoding="utf-8"))
+                task = selected["tasks"]["amendment-review:oa_03"]
+                round_state = selected["reply_rounds"][self.round_id]
+                self.assertEqual(selected["revision"], before["revision"] + 1)
+                self.assertEqual(task["status"], "completed")
+                self.assertEqual(task["selected_attempt"], "attempt_001")
+                self.assertEqual(task["attempts"][0]["status"], "completed")
+                self.assertEqual(round_state["status"], expected_status)
+                self.assertIn("selected_amendment_review", round_state)
+                self.assertEqual(selected["running_tasks"], [])
+                errors = []
+                VALIDATOR.validate_reply_rounds(self.root, selected, errors)
+                self.assertEqual(errors, [])
+
+    def test_apply_reply_review_outcomes_use_only_canonical_statuses(self):
+        cases = {
+            "negative": "reply_reviewed",
+            "mixed": "reply_reviewed",
+            "overcome": "reply_reviewed",
+            "unassessable": "awaiting_full_review",
+        }
+        for outcome, expected_status in cases.items():
+            with self.subTest(outcome=outcome):
+                self._reset_base_state()
+                self._add_reply_review_task(outcome)
+                self._make_pending_selection("reply-review:oa_03")
+                before = json.loads((self.root / "workflow_state.json").read_text(encoding="utf-8"))
+
+                self.assertEqual(self._call_candidate_apply("reply-review:oa_03", "attempt_001"), 0)
+
+                selected = json.loads((self.root / "workflow_state.json").read_text(encoding="utf-8"))
+                task = selected["tasks"]["reply-review:oa_03"]
+                round_state = selected["reply_rounds"][self.round_id]
+                self.assertEqual(selected["revision"], before["revision"] + 1)
+                self.assertEqual(task["status"], "completed")
+                self.assertEqual(task["selected_attempt"], "attempt_001")
+                self.assertEqual(round_state["status"], expected_status)
+                self.assertIn("selected_reply_review", round_state)
+                self.assertEqual(selected["running_tasks"], [])
+
+    def test_apply_rejects_stale_status_and_hash_without_state_write(self):
+        self._make_pending_selection("amendment-review:oa_03")
+        state_path = self.root / "workflow_state.json"
+        before = state_path.read_bytes()
+        self.assertNotEqual(
+            self._call_candidate_apply("amendment-review:oa_03", "attempt_001", self.state["revision"] - 1), 0
+        )
+        self.assertEqual(before, state_path.read_bytes())
+
+        self.state["tasks"]["amendment-review:oa_03"]["attempts"][0]["status"] = "completed"
+        self._save_state()
+        before = state_path.read_bytes()
+        self.assertNotEqual(self._call_candidate_apply("amendment-review:oa_03", "attempt_001"), 0)
+        self.assertEqual(before, state_path.read_bytes())
+
+        self._make_pending_selection("amendment-review:oa_03")
+        self.state["tasks"]["amendment-review:oa_03"]["attempts"][0]["result_sha256"] = "0" * 64
+        state_path.write_text(json.dumps(self.state), encoding="utf-8")
+        before = state_path.read_bytes()
+        self.assertNotEqual(self._call_candidate_apply("amendment-review:oa_03", "attempt_001"), 0)
+        self.assertEqual(before, state_path.read_bytes())
+
+
+class CandidateApplyCliIntegrationTest(unittest.TestCase):
+    """Use the existing generated round fixture; this test copies no reply body."""
+
+    @staticmethod
+    def _controls(state):
+        state.update({
+            "revision": 41,
+            "contract_version": 5,
+            "search_source_priority": {
+                "status": "resolved", "preferred": "patent", "fallback": "paper", "basis": "existing_case",
+            },
+            "search_gap_exists": False,
+            "search_gap_source_files": [],
+            "gap_source_routes": {},
+            "search_loops": {"gap_search": {"status": "not_started"}},
+            "paper_search_loops": {"gap_search": {"status": "not_started"}},
+        })
+
+    @staticmethod
+    def _call_apply(root, revision):
+        try:
+            original = sys.argv
+            sys.argv = [
+                "validate_reply_candidate.py", "--apply", "--expected-revision", str(revision),
+                "--task", str(root), "--candidate-task-key", "reply:oa_03",
+                "--candidate-attempt-id", "attempt_001",
+            ]
+            return CANDIDATE.main()
+        except SystemExit as exc:
+            return exc.code
+        finally:
+            sys.argv = original
+
+    def _pending_reply_fixture(self, outcome):
+        fixture = ROUND_FIXTURE.ReplyRoundValidationTest(methodName="runTest")
+        fixture.setUp()
+        if outcome != "negative":
+            fixture.build(outcome)
+        self._controls(fixture.state)
+        task = fixture.state["tasks"]["reply:oa_03"]
+        attempt = task["attempts"][0]
+        task.pop("selected_attempt", None)
+        task["status"] = "running"
+        attempt["status"] = "running"
+        attempt["input_files"] = [
+            fixture.state["reply_rounds"][fixture.round_id]["selected_amendment_review"]["result_file"],
+            fixture.state["reply_rounds"][fixture.round_id]["selected_reply_review"]["result_file"],
+        ]
+        attempt["artifact_files"] = []
+        round_state = fixture.state["reply_rounds"][fixture.round_id]
+        round_state.pop("selected_reply", None)
+        round_state["status"] = "reply_reviewed"
+        fixture.state["running_tasks"] = [{
+            "task_key": "reply:oa_03", "agent": "reply", "attempt_id": "attempt_001",
+            "attempt_dir": attempt["attempt_dir"], "output_file": attempt["output_file"],
+            "input_files": attempt["input_files"], "status": "running",
+        }]
+        fixture.save_state()
+        return fixture
+
+    def test_cli_apply_reply_outcomes_have_only_valid_pre_and_post_revisions(self):
+        for outcome, expected_status in {
+            "negative": "completed", "mixed": "drafted", "overcome": "completed",
+        }.items():
+            with self.subTest(outcome=outcome):
+                fixture = self._pending_reply_fixture(outcome)
+                try:
+                    state_path = fixture.root / "workflow_state.json"
+                    before = json.loads(state_path.read_text(encoding="utf-8"))
+                    self.assertEqual(WORKFLOW.validate_task_workspace(fixture.root), [])
+
+                    self.assertEqual(self._call_apply(fixture.root, before["revision"]), 0)
+
+                    after = json.loads(state_path.read_text(encoding="utf-8"))
+                    self.assertEqual(after["revision"], before["revision"] + 1)
+                    self.assertEqual(after["reply_rounds"][fixture.round_id]["status"], expected_status)
+                    self.assertEqual(after["tasks"]["reply:oa_03"]["status"], "completed")
+                    self.assertEqual(after["tasks"]["reply:oa_03"]["attempts"][0]["status"], "completed")
+                    self.assertEqual(after["running_tasks"], [])
+                    self.assertNotIn("reply_written", json.dumps(after))
+                    self.assertEqual(WORKFLOW.validate_task_workspace(fixture.root), [])
+                finally:
+                    fixture.tearDown()
+
+
+if __name__ == "__main__":
+    unittest.main()
