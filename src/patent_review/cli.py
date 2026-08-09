@@ -1,5 +1,6 @@
 import argparse
 import json
+import threading
 from pathlib import Path
 
 import langsmith as ls
@@ -41,6 +42,15 @@ def _constant_calls(values: object) -> dict:
     if not isinstance(values, dict):
         return {}
     return {name: (lambda _context, result=result: result) for name, result in values.items()}
+
+
+def _serialized_adapter(adapter, lock):
+
+    def invoke(request):
+        with lock:
+            return adapter(request)
+
+    return invoke
 
 
 def _fixture_feature(document: dict):
@@ -247,6 +257,13 @@ def _fixture_m46(document: dict) -> dict:
     }
 
 
+def _fixture_m48(document: dict) -> dict:
+    value = document.get("m4_8")
+    if not isinstance(value, dict):
+        return {}
+    return _fixture_m46({**document, "m4_6": value})
+
+
 def _runtime(args) -> tuple[str, dict | None, dict | None]:
     if args.fixture is not None:
         return "fixture", None, None
@@ -301,6 +318,9 @@ def build_parser() -> argparse.ArgumentParser:
         )
         milestone.add_argument(
             "--m4-6", action="store_true", help="run one NPL PDF normalization to Compare vertical slice"
+        )
+        milestone.add_argument(
+            "--m4-8", action="store_true", help="fan out selected NPL documents and merge Compare results"
         )
         _add_runtime_options(action)
         action.add_argument(
@@ -393,6 +413,8 @@ def main(argv: list[str] | None = None) -> int:
                 paddle_ocr = None
                 deepseek_ocr = None
                 compare_sources = None
+                locked_anna_tools = None
+                locked_pdf_tools = None
                 try:
                     if execution_profile == "formal" and args.m4_4:
                         aminer = AminerMcpClient(load_aminer_source())
@@ -400,7 +422,7 @@ def main(argv: list[str] | None = None) -> int:
                     if execution_profile == "formal" and args.m4_5:
                         anna = AnnaMcpClient(load_anna_source())
                         anna.validate()
-                    if execution_profile == "formal" and args.m4_6:
+                    if execution_profile == "formal" and (args.m4_6 or args.m4_8):
                         anna = AnnaMcpClient(load_anna_source())
                         anna.validate()
                         pdf_mcp = PdfMcpClient(load_pdf_source(args.patent_source_root))
@@ -416,7 +438,26 @@ def main(argv: list[str] | None = None) -> int:
                         deepseek_ocr.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
                         paddle_ocr.workspace_root = ocr_root
                         deepseek_ocr.workspace_root = ocr_root
-                    if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and (
+                        if args.m4_8:
+                            anna_lock = threading.Lock()
+                            paddle_ocr.validate()
+                            deepseek_ocr.validate()
+                            locked_anna_tools = {
+                                name: _serialized_adapter(adapter, anna_lock)
+                                for name, adapter in anna.tool_adapters().items()
+                            }
+                            locked_pdf_tools = {
+                                "mcp_pdf": _serialized_adapter(
+                                    pdf_mcp.extract_pdf_text, threading.Lock()
+                                ),
+                                "paddleocr_vl": _serialized_adapter(
+                                    paddle_ocr.ocr, threading.Lock()
+                                ),
+                                "deepseek_ocr_2": _serialized_adapter(
+                                    deepseek_ocr.ocr, threading.Lock()
+                                ),
+                            }
+                    if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and not args.m4_6 and not args.m4_8 and (
                         runtime_candidates is not None
                         and {"search", "screen", "fetch", "compare"}
                         <= set(runtime_candidates)
@@ -444,6 +485,7 @@ def main(argv: list[str] | None = None) -> int:
                         m4_3=args.m4_3,
                         m4_5=args.m4_5,
                         m4_6=args.m4_6,
+                        m4_8=args.m4_8,
                         resume=action == ("case", "resume"),
                         execution_profile=execution_profile,
                         routes=routes,
@@ -477,21 +519,32 @@ def main(argv: list[str] | None = None) -> int:
                             else {}
                         ),
                         **(
+                            _fixture_m48(document)
+                            if execution_profile == "fixture" and args.m4_8
+                            else {}
+                        ),
+                        **(
                             {"paper_tools": aminer.tool_adapters()}
                             if aminer is not None else {}
                         ),
                         **(
-                            {"anna_tools": anna.tool_adapters()}
+                            {"anna_tools": (
+                                locked_anna_tools
+                                if locked_anna_tools is not None
+                                else anna.tool_adapters()
+                            )}
                             if anna is not None else {}
                         ),
                         **(
-                            {
-                                "pdf_tools": {
+                            {"pdf_tools": (
+                                locked_pdf_tools
+                                if locked_pdf_tools is not None
+                                else {
                                     "mcp_pdf": pdf_mcp.extract_pdf_text,
                                     "paddleocr_vl": paddle_ocr.ocr,
                                     "deepseek_ocr_2": deepseek_ocr.ocr,
                                 }
-                            }
+                            )}
                             if pdf_mcp is not None and paddle_ocr is not None and deepseek_ocr is not None
                             else {}
                         ),

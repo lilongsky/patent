@@ -2510,7 +2510,7 @@ def provide_paper_pdf(
                 database, case_workspace, case_id, chain, input_snapshot,
                 input_selection,
             )
-            fetch_task_key = f"fetch_NPL_{chain['external_doc_id']}"
+            fetch_task_key = _m45_fetch_task_key(chain)
             _interrupt_running(database, case_id, fetch_task_key)
             manual_pdf_sha256, _size = _validate_pdf(snapshot)
             history = _m46_fetch_history(
@@ -7843,11 +7843,69 @@ def _m4_4_barrier_snapshot(
     }
 
 
+def _m48_round_token(paper_round_id: object) -> str:
+    if not isinstance(paper_round_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9._-]{1,64}", paper_round_id
+    ):
+        raise M2Error("M4.8 paper round id is not path-safe")
+    return paper_round_id
+
+
+def _m48_external_doc_id(value: object) -> str:
+    if not isinstance(value, str):
+        raise M2Error("M4.8 doc_id is required")
+    value = value.strip()
+    if value.startswith("NPL:"):
+        value = value[4:]
+    return _paper_safe_id(value)
+
+
+def _m48_namespace(paper_round_id: str, external_doc_id: str) -> dict[str, str]:
+    round_token = _m48_round_token(paper_round_id)
+    external = _paper_safe_id(external_doc_id)
+    return {
+        "fetch_task_key": f"fetch_NPL:{round_token}:{external}",
+        "compare_task_key": f"compare_NPL:{round_token}:{external}",
+        "input_task_key": f"paper-fetch-input:{round_token}:{external}",
+        "candidate_task_key": f"candidate-state:m4-8:{round_token}:{external}",
+        "barrier_task_key": f"barrier:paper-fetch-compare:m4-8:{round_token}:{external}",
+        "manual_barrier_task_key": f"barrier:manual-paper-pdf:m4-8:{round_token}:{external}",
+    }
+
+
+def _m45_fetch_task_key(chain: Mapping[str, object]) -> str:
+    value = chain.get("fetch_task_key")
+    return value if isinstance(value, str) else f"fetch_NPL_{chain['external_doc_id']}"
+
+
+def _m45_compare_task_key(chain: Mapping[str, object]) -> str:
+    value = chain.get("compare_task_key")
+    return value if isinstance(value, str) else f"compare_NPL_{chain['external_doc_id']}"
+
+
+def _m45_candidate_task_key(chain: Mapping[str, object]) -> str:
+    value = chain.get("candidate_task_key")
+    return value if isinstance(value, str) else f"candidate-state:m4-6:{chain['paper_round_id']}"
+
+
+def _m45_barrier_task_key(chain: Mapping[str, object]) -> str:
+    value = chain.get("barrier_task_key")
+    return value if isinstance(value, str) else f"barrier:paper-fetch-compare:m4-6:{chain['paper_round_id']}"
+
+
+def _m47_manual_barrier_task_key(chain: Mapping[str, object]) -> str:
+    value = chain.get("manual_barrier_task_key")
+    return value if isinstance(value, str) else f"barrier:manual-paper-pdf:{chain['paper_round_id']}"
+
+
 def _m45_selected_chain(
     database: Path,
     workspace: Path,
     case_id: str,
     paper_round_id: str,
+    *,
+    external_doc_id: str | None = None,
+    fanout_order: int | None = None,
 ) -> dict:
     paper_selected = _selection_json(database, workspace, case_id, f"paper:{paper_round_id}")
     if paper_selected is None:
@@ -7886,9 +7944,19 @@ def _m45_selected_chain(
         raise M2Error("M4.5 requires a selected PScreen result")
     pscreen_selection, pscreen_result = pscreen_chain
     need = pscreen_result["need_fulltext"]
-    if len(need) != 1:
+    if external_doc_id is None and len(need) != 1:
         raise M2Error("M4.5 requires exactly one selected PScreen need_fulltext candidate")
-    item = dict(need[0])
+    if external_doc_id is None:
+        item = dict(need[0])
+    else:
+        selected_external = _m48_external_doc_id(external_doc_id)
+        matches = [
+            item for item in need
+            if item.get("external_doc_id") == selected_external
+        ]
+        if len(matches) != 1:
+            raise M2Error("M4.8 selected PScreen doc_id is not in this round")
+        item = dict(matches[0])
     external_doc_id = _paper_safe_id(item["external_doc_id"])
     doi = _paper_doi(item["doi"])
     if doi is None or item["npl_id"] != f"NPL:{external_doc_id}":
@@ -7899,7 +7967,7 @@ def _m45_selected_chain(
     )
     if candidate is None or candidate["doi"] != doi:
         raise M2Error("M4.5 selected PScreen item is not bound to its Paper candidate")
-    return {
+    result = {
         "paper_round_id": paper_round_id,
         "source_round_id": paper_round_id,
         "inputs": inputs,
@@ -7914,6 +7982,12 @@ def _m45_selected_chain(
         "doi": doi,
         "matched_feature_ids": list(item["matched_feature_ids"]),
     }
+    if fanout_order is not None:
+        if not isinstance(fanout_order, int) or isinstance(fanout_order, bool) or fanout_order < 0:
+            raise M2Error("M4.8 fan-out order is invalid")
+        result.update(_m48_namespace(paper_round_id, item["external_doc_id"]))
+        result["fanout_order"] = fanout_order
+    return result
 
 
 def _m45_doi_sha256(chain: Mapping[str, object]) -> str:
@@ -8834,7 +8908,7 @@ def _m45_validate_fetch_result_value(
     attempt_id: str,
     result: Mapping[str, object],
 ) -> tuple[dict, dict | None, dict | None]:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     base = _m45_fetch_result_base(case_id, task_key, chain, input_snapshot)
     status = result.get("status") if isinstance(result, Mapping) else None
     success_fields = {
@@ -8926,7 +9000,7 @@ def _m45_validate_fetch_result(
     selection: Mapping[str, object],
     result: Mapping[str, object],
 ) -> dict:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     selected, _candidate, _fulltext = _m45_validate_fetch_result_value(
         database, workspace, case_id, chain, input_snapshot,
         selection["attempt_id"], result,
@@ -9257,7 +9331,7 @@ def _m45_selected_fetch(
     chain: Mapping[str, object],
     input_snapshot: Mapping[str, object],
 ) -> tuple[dict, dict] | None:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     selected = _selection_json(database, workspace, case_id, task_key)
     if selected is None:
         return None
@@ -9274,7 +9348,7 @@ def _m45_fetch_history(
     chain: Mapping[str, object],
     input_snapshot: Mapping[str, object],
 ) -> dict:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     with closing(sqlite3.connect(database)) as connection:
         attempts = connection.execute(
             """
@@ -9497,7 +9571,7 @@ def _m45_fetch_success(
     candidate: Mapping[str, object],
     fulltext: Mapping[str, object],
 ) -> tuple[dict, dict]:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     result = {
         **_m45_fetch_result_base(case_id, task_key, chain, input_snapshot),
         "status": "completed",
@@ -9549,7 +9623,7 @@ def _m45_fetch_failure(
     receipt_artifact: Mapping[str, object] | None = None,
     candidate: Mapping[str, object] | None = None,
 ) -> dict:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     is_normalization = status == "needs_normalization"
     result = {
         **_m45_fetch_result_base(case_id, task_key, chain, input_snapshot),
@@ -9599,7 +9673,7 @@ def _m45_reuse_fetch(
     input_snapshot: Mapping[str, object],
     source: Mapping[str, object],
 ) -> tuple[dict, dict]:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     with capacities["fetch"]:
         attempt_id, attempt_dir = _start_attempt(
             database, workspace, case_id, task_key, "fetch", route,
@@ -9690,7 +9764,7 @@ def _m45_reuse_needs_normalization(
     input_snapshot: Mapping[str, object],
     source: Mapping[str, object],
 ) -> dict:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     with capacities["fetch"]:
         attempt_id, attempt_dir = _start_attempt(
             database, workspace, case_id, task_key, "fetch", route,
@@ -9770,7 +9844,7 @@ def _m45_fetch_stage(
     chain: Mapping[str, object],
     input_snapshot: Mapping[str, object],
 ) -> tuple[dict, dict] | dict:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     route = _m3_route(routes, "fetch")
     history = _m45_fetch_history(
         database, workspace, case_id, chain, input_snapshot
@@ -9934,7 +10008,7 @@ def _m45_compare_packet(
     return {
         "schema_version": M45_SCHEMA_VERSION,
         "case_id": chain["inputs"]["case_id"],
-        "task_key": f"compare_NPL_{chain['external_doc_id']}",
+        "task_key": _m45_compare_task_key(chain),
         "doc_type": "scholar_paper",
         "doc_id": chain["doc_id"],
         "external_doc_id": chain["external_doc_id"],
@@ -10108,7 +10182,7 @@ def _m45_validate_compare_result_value(
     attempt_id: str,
     result: Mapping[str, object],
 ) -> dict:
-    task_key = f"compare_NPL_{chain['external_doc_id']}"
+    task_key = _m45_compare_task_key(chain)
     base = _m45_compare_result_base(
         case_id, task_key, chain, input_snapshot, fetch_selection, fetch_result
     )
@@ -10191,7 +10265,7 @@ def _m45_validate_compare_result(
     selection: Mapping[str, object],
     result: Mapping[str, object],
 ) -> dict:
-    task_key = f"compare_NPL_{chain['external_doc_id']}"
+    task_key = _m45_compare_task_key(chain)
     selected = _m45_validate_compare_result_value(
         database, workspace, case_id, chain, input_snapshot,
         fetch_selection, fetch_result, selection["attempt_id"], result,
@@ -10217,7 +10291,7 @@ def _m45_selected_compare(
     fetch_selection: Mapping[str, object],
     fetch_result: Mapping[str, object],
 ) -> tuple[dict, dict] | None:
-    task_key = f"compare_NPL_{chain['external_doc_id']}"
+    task_key = _m45_compare_task_key(chain)
     selected = _selection_json(database, workspace, case_id, task_key)
     if selected is None:
         return None
@@ -10237,7 +10311,7 @@ def _m45_compare_history(
     fetch_selection: Mapping[str, object],
     fetch_result: Mapping[str, object],
 ) -> list[dict]:
-    task_key = f"compare_NPL_{chain['external_doc_id']}"
+    task_key = _m45_compare_task_key(chain)
     with closing(sqlite3.connect(database)) as connection:
         attempts = connection.execute(
             """
@@ -10330,7 +10404,7 @@ def _m45_compare_success(
     packet_artifact: Mapping[str, object],
     comparisons: Mapping[str, object],
 ) -> tuple[dict, dict]:
-    task_key = f"compare_NPL_{chain['external_doc_id']}"
+    task_key = _m45_compare_task_key(chain)
     result = {
         **_m45_compare_result_base(
             case_id, task_key, chain, input_snapshot, fetch_selection, fetch_result
@@ -10354,7 +10428,7 @@ def _m45_compare_success(
         required_task_keys=[
             "task-info", "feature", f"paper:{chain['paper_round_id']}",
             f"pscreen:{chain['paper_round_id']}", input_snapshot["task_key"],
-            f"fetch_NPL_{chain['external_doc_id']}",
+            _m45_fetch_task_key(chain),
         ],
     )
     selected = _selection_json(database, workspace, case_id, task_key)
@@ -10377,7 +10451,7 @@ def _m45_compare_stage(
     fetch_selection: Mapping[str, object],
     fetch_result: Mapping[str, object],
 ) -> tuple[dict, dict]:
-    task_key = f"compare_NPL_{chain['external_doc_id']}"
+    task_key = _m45_compare_task_key(chain)
     route = _m3_route(routes, "compare")
     history = _m45_compare_history(
         database, workspace, case_id, chain, input_snapshot,
@@ -10979,7 +11053,7 @@ def _m46_validate_receipt(
     if (
         receipt.get("schema_version") != M46_SCHEMA_VERSION
         or receipt.get("case_id") != case_id
-        or receipt.get("task_key") != f"fetch_NPL_{chain['external_doc_id']}"
+        or receipt.get("task_key") != _m45_fetch_task_key(chain)
         or receipt.get("attempt_id") != attempt_id
         or receipt_artifact["task_key"] != receipt["task_key"]
         or receipt_artifact["attempt_id"] != attempt_id
@@ -11886,7 +11960,7 @@ def _m46_validate_fetch_result_value(
     attempt_id: str,
     result: Mapping[str, object],
 ) -> tuple[dict, dict | None, dict | None, dict | None]:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     base = _m45_fetch_result_base(case_id, task_key, chain, input_snapshot)
     status = result.get("status") if isinstance(result, Mapping) else None
     success_fields = {
@@ -12019,7 +12093,7 @@ def _m46_validate_fetch_result(
         database, workspace, case_id,
         selection["artifact_path"], selection["artifact_sha256"],
     )
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     if (
         result_artifact["task_key"] != task_key
         or result_artifact["attempt_id"] != selection["attempt_id"]
@@ -12036,7 +12110,7 @@ def _m46_selected_fetch(
     chain: Mapping[str, object],
     input_snapshot: Mapping[str, object],
 ) -> tuple[dict, dict] | None:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     selected = _selection_json(database, workspace, case_id, task_key)
     if selected is None:
         return None
@@ -12066,7 +12140,7 @@ def _m46_fetch_history(
     chain: Mapping[str, object],
     input_snapshot: Mapping[str, object],
 ) -> dict:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     with closing(sqlite3.connect(database)) as connection:
         attempts = connection.execute(
             "SELECT attempt_id, status FROM attempts WHERE case_id = ? AND task_key = ?",
@@ -12404,7 +12478,7 @@ def _m46_fetch_success(
     candidate: Mapping[str, object],
     fulltext: Mapping[str, object],
 ) -> tuple[dict, dict]:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     result = {
         **_m45_fetch_result_base(case_id, task_key, chain, input_snapshot),
         "status": "completed",
@@ -12456,7 +12530,7 @@ def _m46_fetch_failure(
     receipt_artifact: Mapping[str, object] | None = None,
     candidate: Mapping[str, object] | None = None,
 ) -> dict:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     result = {
         **_m45_fetch_result_base(case_id, task_key, chain, input_snapshot),
         "status": status,
@@ -12505,7 +12579,7 @@ def _m46_fetch_stage(
     input_snapshot: Mapping[str, object],
     manual_pdf_path: Path | None = None,
 ) -> tuple[dict, dict] | dict:
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     route = _m3_route(routes, "fetch")
     history = _m46_fetch_history(database, workspace, case_id, chain, input_snapshot)
     if manual_pdf_path is None:
@@ -12709,7 +12783,7 @@ def _m46_candidate_snapshot(
     return {
         "schema_version": M46_SCHEMA_VERSION,
         "case_id": case_id,
-        "task_key": f"candidate-state:m4-6:{chain['paper_round_id']}",
+        "task_key": _m45_candidate_task_key(chain),
         "paper_round_id": chain["paper_round_id"],
         "source_round_id": chain["source_round_id"],
         "doc_type": "scholar_paper",
@@ -12754,7 +12828,7 @@ def _m46_barrier_snapshot(
     return {
         "schema_version": M46_SCHEMA_VERSION,
         "case_id": case_id,
-        "task_key": f"barrier:paper-fetch-compare:m4-6:{chain['paper_round_id']}",
+        "task_key": _m45_barrier_task_key(chain),
         "paper_round_id": chain["paper_round_id"],
         "source_round_id": chain["source_round_id"],
         "status": status,
@@ -12894,7 +12968,7 @@ def _m47_manual_barrier_snapshot(
     return {
         "schema_version": M47_SCHEMA_VERSION,
         "case_id": case_id,
-        "task_key": f"barrier:manual-paper-pdf:{chain['paper_round_id']}",
+        "task_key": _m47_manual_barrier_task_key(chain),
         "paper_round_id": chain["paper_round_id"],
         "source_round_id": chain["source_round_id"],
         "status": status,
@@ -12949,7 +13023,7 @@ def _m47_manual_barrier(
 ) -> tuple[dict, dict]:
     selected = _selection_json(
         database, workspace, case_id,
-        f"barrier:manual-paper-pdf:{chain['paper_round_id']}",
+        _m47_manual_barrier_task_key(chain),
     )
     if selected is None:
         raise M2Error("manual paper PDF barrier is missing")
@@ -12957,7 +13031,7 @@ def _m47_manual_barrier(
     selected_value = value.get("selected")
     if selection.get("action") != "select" or not isinstance(selected_value, Mapping):
         raise M2Error("manual paper PDF barrier selection is invalid")
-    barrier_task_key = f"barrier:manual-paper-pdf:{chain['paper_round_id']}"
+    barrier_task_key = _m47_manual_barrier_task_key(chain)
     barrier_artifact = _registered_artifact(
         database, workspace, case_id,
         selection["artifact_path"], selection["artifact_sha256"],
@@ -13020,7 +13094,7 @@ def _m47_manual_barrier(
             "task_key", "attempt_id", "artifact_path", "artifact_sha256",
             "status", "reason_code",
         }
-        or upstream["task_key"] != f"fetch_NPL_{chain['external_doc_id']}"
+        or upstream["task_key"] != _m45_fetch_task_key(chain)
     ):
         raise M2Error("manual paper PDF upstream Fetch binding is invalid")
     try:
@@ -13052,7 +13126,7 @@ def _m47_manual_barrier(
     candidate_pointer = selected_value.get("candidate_snapshot")
     if not isinstance(candidate_pointer, Mapping):
         raise M2Error("manual paper PDF candidate selection is missing")
-    candidate_task_key = f"candidate-state:m4-6:{chain['paper_round_id']}"
+    candidate_task_key = _m45_candidate_task_key(chain)
     pointer_keys = {
         "task_key", "attempt_id", "artifact_path", "artifact_sha256",
     }
@@ -13290,7 +13364,7 @@ def _m47_manual_recovery_allowed(
         receipt_sha256 = failure.get("receipt_sha256")
         if not isinstance(receipt_path, str) or not isinstance(receipt_sha256, str):
             return False
-        task_key = f"fetch_NPL_{chain['external_doc_id']}"
+        task_key = _m45_fetch_task_key(chain)
         with closing(sqlite3.connect(database)) as connection:
             attempt = connection.execute(
                 "SELECT attempt_id FROM attempts WHERE case_id = ? AND task_key = ? "
@@ -13313,7 +13387,7 @@ def _m47_manual_recovery_allowed(
         return False
     if failure.get("content_type") is not None or failure.get("identity_status") != "unknown":
         return False
-    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    task_key = _m45_fetch_task_key(chain)
     with closing(sqlite3.connect(database)) as connection:
         attempt = connection.execute(
             "SELECT attempt_id FROM attempts WHERE case_id = ? AND task_key = ? "
@@ -13354,12 +13428,24 @@ def _run_m4_6(
     *,
     paper_round_id: str,
     manual_pdf_path: Path | None = None,
+    chain: Mapping[str, object] | None = None,
+    input_snapshot: Mapping[str, object] | None = None,
+    input_selection: Mapping[str, object] | None = None,
 ) -> dict:
-    chain = _m45_selected_chain(database, workspace, case_id, paper_round_id)
-    snapshot = _m45_input_snapshot(chain, case_id)
-    input_selection = _m45_freeze_input(
-        database, workspace, case_id, routes["coordinator"], snapshot
+    chain = (
+        dict(chain)
+        if chain is not None
+        else _m45_selected_chain(database, workspace, case_id, paper_round_id)
     )
+    snapshot = (
+        dict(input_snapshot)
+        if input_snapshot is not None
+        else _m45_input_snapshot(chain, case_id)
+    )
+    if input_selection is None:
+        input_selection = _m45_freeze_input(
+            database, workspace, case_id, routes["coordinator"], snapshot
+        )
     input_selection = {**input_selection, "task_key": snapshot["task_key"]}
     fetch_value = _m46_fetch_stage(
         database, workspace, case_id, profile, routes, capacities,
@@ -13403,7 +13489,7 @@ def _run_m4_6(
         elif manual_pdf_path is not None:
             current_manual = _selection_json(
                 database, workspace, case_id,
-                f"barrier:manual-paper-pdf:{paper_round_id}",
+                _m47_manual_barrier_task_key(chain),
             )
             if current_manual is None or current_manual[1].get("status") != "open":
                 raise M2Error("manual paper PDF barrier is not open")
@@ -13497,6 +13583,248 @@ def _run_m4_6(
             "manual_barrier_path": manual_barrier_selection["artifact_path"],
             "manual_barrier_sha256": manual_barrier_selection["artifact_sha256"],
         } if manual_barrier_selection is not None else {}),
+    }
+
+
+def _m48_pointer(selection: Mapping[str, object], task_key: str | None = None) -> dict:
+    selected_task_key = selection.get("task_key", task_key)
+    if not isinstance(selected_task_key, str):
+        raise M2Error("M4.8 selection task key is missing")
+    return {
+        "task_key": selected_task_key,
+        "attempt_id": selection["attempt_id"],
+        "artifact_path": selection["artifact_path"],
+        "artifact_sha256": selection["artifact_sha256"],
+    }
+
+
+def _m48_document_snapshot(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    chain: Mapping[str, object],
+    result: Mapping[str, object],
+) -> dict:
+    if result.get("status") != "m4_6_npl_fetch_compare_selected":
+        raise M2Error("M4.8 document did not reach selected Compare")
+    selections = {}
+    values = {}
+    for name, task_key in (
+        ("input", chain["input_task_key"]),
+        ("fetch", _m45_fetch_task_key(chain)),
+        ("compare", _m45_compare_task_key(chain)),
+        ("candidate", _m45_candidate_task_key(chain)),
+        ("barrier", _m45_barrier_task_key(chain)),
+    ):
+        selected = _selection_json(database, workspace, case_id, task_key)
+        if selected is None:
+            raise M2Error(f"M4.8 selected {name} pointer is missing")
+        selections[name], values[name] = selected
+    if (
+        values["fetch"].get("status") != "completed"
+        or values["compare"].get("status") != "completed"
+        or values["candidate"].get("status") != "selected"
+        or values["barrier"].get("status") != "closed"
+    ):
+        raise M2Error("M4.8 document selection is not terminal and validated")
+    return {
+        "order": chain["fanout_order"],
+        "doc_identity_sha256": hashlib.sha256(str(chain["doc_id"]).encode()).hexdigest(),
+        "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+        "input": _m48_pointer(selections["input"], chain["input_task_key"]),
+        "fetch": _m48_pointer(selections["fetch"], _m45_fetch_task_key(chain)),
+        "compare": _m48_pointer(selections["compare"], _m45_compare_task_key(chain)),
+        "candidate": _m48_pointer(selections["candidate"], _m45_candidate_task_key(chain)),
+        "barrier": _m48_pointer(selections["barrier"], _m45_barrier_task_key(chain)),
+        "status": "selected_compare",
+    }
+
+
+def _m48_run_document(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    profile: str,
+    routes: Mapping[str, dict],
+    capacities: Mapping[str, threading.BoundedSemaphore],
+    fetch_agent: Callable[[dict], object] | None,
+    compare_agent: Callable[[dict], object] | None,
+    anna_tools: Mapping[str, Callable[[dict], object]] | None,
+    pdf_tools: Mapping[str, Callable[[dict], object]] | None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    chain: Mapping[str, object],
+) -> dict:
+    snapshot = {
+        **_m45_input_snapshot(chain, case_id),
+        "task_key": chain["input_task_key"],
+        "fanout_order": chain["fanout_order"],
+    }
+    input_selection = _m45_freeze_input(
+        database, workspace, case_id, routes["coordinator"], snapshot
+    )
+    return _run_m4_6(
+        database, workspace, case_id, profile, routes, capacities,
+        fetch_agent, compare_agent, anna_tools, pdf_tools, runtime_candidates,
+        paper_round_id=chain["paper_round_id"], chain=chain,
+        input_snapshot=snapshot, input_selection=input_selection,
+    )
+
+
+def _run_m4_8(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    profile: str,
+    routes: Mapping[str, dict],
+    capacities: Mapping[str, threading.BoundedSemaphore],
+    fetch_agent: Callable[[dict], object] | None,
+    compare_agent: Callable[[dict], object] | None,
+    anna_tools: Mapping[str, Callable[[dict], object]] | None,
+    pdf_tools: Mapping[str, Callable[[dict], object]] | None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    *,
+    paper_round_id: str,
+) -> dict:
+    pscreen_selected = _selection_json(
+        database, workspace, case_id, f"pscreen:{paper_round_id}"
+    )
+    if pscreen_selected is None:
+        raise M2Error("M4.8 selected PScreen result is missing")
+    _pscreen_selection, pscreen_result = pscreen_selected
+    need = pscreen_result.get("need_fulltext")
+    if not isinstance(need, list) or not need:
+        raise M2Error("M4.8 vertical requires at least one selected PScreen document")
+    chains = [
+        _m45_selected_chain(
+            database, workspace, case_id, paper_round_id,
+            external_doc_id=item.get("external_doc_id"), fanout_order=order,
+        )
+        for order, item in enumerate(need)
+    ]
+    with ThreadPoolExecutor(max_workers=min(10, len(chains))) as executor:
+        futures = [
+            executor.submit(
+                _m48_run_document,
+                database, workspace, case_id, profile, routes, capacities,
+                fetch_agent, compare_agent, anna_tools, pdf_tools,
+                runtime_candidates, chain,
+            )
+            for chain in chains
+        ]
+        results = [future.result() for future in futures]
+    documents = [
+        _m48_document_snapshot(database, workspace, case_id, chain, result)
+        for chain, result in zip(chains, results)
+    ]
+    paper_pointer = _m4_4_pointer(chains[0]["paper_selection"], chains[0]["paper_result"])
+    pscreen_pointer = _m4_4_pointer(
+        chains[0]["pscreen_selection"], chains[0]["pscreen_result"]
+    )
+    required_common = ["task-info", "feature", paper_pointer["task_key"], pscreen_pointer["task_key"]]
+    candidate_snapshot = {
+        "schema_version": M46_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": f"candidate-state:m4-8:{paper_round_id}",
+        "paper_round_id": paper_round_id,
+        "selected": {"paper": paper_pointer, "pscreen": pscreen_pointer},
+        "documents": documents,
+        "counts": {
+            "need_fulltext": len(documents),
+            "selected_compare": len(documents),
+            "waiting_manual_pdf": 0,
+            "failed": 0,
+        },
+        "completed_orders": [item["order"] for item in documents],
+        "waiting_orders": [],
+        "failed": [],
+        "round_barrier": "closed",
+        "overall_m4_coverage": "unchanged",
+        "advancement_authority": "validated_selected_compare_for_all_need_fulltext",
+    }
+    candidate_required = required_common[:]
+    for document in documents:
+        candidate_required.extend(
+            document[name]["task_key"]
+            for name in ("input", "fetch", "compare", "candidate", "barrier")
+        )
+    candidate_selection = _persist_m4_1_snapshot(
+        database, workspace, case_id, routes["coordinator"],
+        candidate_snapshot, list(dict.fromkeys(candidate_required)),
+    )
+    round_snapshot = {
+        "schema_version": M46_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": f"paper-round:m4-8:{paper_round_id}",
+        "paper_round_id": paper_round_id,
+        "selected": {"paper": paper_pointer, "pscreen": pscreen_pointer},
+        "pscreen_input_contract": {
+            "task_key": pscreen_result["task_key"],
+            "artifact_path": pscreen_selected[0]["artifact_path"],
+            "artifact_sha256": pscreen_selected[0]["artifact_sha256"],
+            "input_contract_sha256": pscreen_result["input_contract_sha256"],
+        },
+        "candidate_snapshot": {
+            "task_key": candidate_snapshot["task_key"],
+            "attempt_id": candidate_selection["attempt_id"],
+            "artifact_path": candidate_selection["artifact_path"],
+            "artifact_sha256": candidate_selection["artifact_sha256"],
+        },
+        "documents": documents,
+        "counts": candidate_snapshot["counts"],
+        "completed_orders": candidate_snapshot["completed_orders"],
+        "waiting_orders": [],
+        "failed": [],
+        "round_barrier": "closed",
+        "overall_m4_coverage": "unchanged",
+        "advancement_authority": "validated_selected_compare_for_all_need_fulltext",
+        "deferred": {
+            "manual_multi_document_barrier": "deferred_m4_8_vertical",
+            "provider_public_doi_fallback": "deferred_m4_8",
+            "automatic_next_paper_round": "deferred_m4_8",
+            "gap_source_routing_merge": "deferred_m4_8",
+            "judge_report": "not_started_m5",
+        },
+    }
+    round_selection = _persist_m4_1_snapshot(
+        database, workspace, case_id, routes["coordinator"], round_snapshot,
+        [candidate_snapshot["task_key"]]
+        + [item["compare"]["task_key"] for item in documents],
+    )
+    barrier_snapshot = {
+        "schema_version": M46_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": f"barrier:paper-fetch-compare:m4-8:{paper_round_id}",
+        "paper_round_id": paper_round_id,
+        "status": "closed",
+        "round_barrier": "closed",
+        "selected": {"paper": paper_pointer, "pscreen": pscreen_pointer},
+        "round_state": {
+            "task_key": round_snapshot["task_key"],
+            "attempt_id": round_selection["attempt_id"],
+            "artifact_path": round_selection["artifact_path"],
+            "artifact_sha256": round_selection["artifact_sha256"],
+        },
+        "documents": documents,
+        "counts": candidate_snapshot["counts"],
+        "completed_orders": candidate_snapshot["completed_orders"],
+        "waiting_orders": [],
+        "failed": [],
+        "overall_m4_coverage": "unchanged",
+        "advancement_authority": "validated_selected_compare_for_all_need_fulltext",
+        "deferred": round_snapshot["deferred"],
+    }
+    barrier_selection = _persist_m4_1_snapshot(
+        database, workspace, case_id, routes["coordinator"], barrier_snapshot,
+        [round_snapshot["task_key"]],
+    )
+    return {
+        "case_id": case_id,
+        "status": "m4_8_npl_round_barrier_closed",
+        "paper_round_id": paper_round_id,
+        "documents": documents,
+        "round_barrier_path": barrier_selection["artifact_path"],
+        "round_barrier_sha256": barrier_selection["artifact_sha256"],
+        "deferred": round_snapshot["deferred"],
     }
 
 
@@ -13994,6 +14322,7 @@ def run_case(
     m4_4: bool = False,
     m4_5: bool = False,
     m4_6: bool = False,
+    m4_8: bool = False,
     paper_round_id: str = "paper_round_001",
     paper_search_goal: str = "novelty_search",
     known_paper_ids: Sequence[str] = (),
@@ -14006,7 +14335,7 @@ def run_case(
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None = None,
 ) -> dict:
     route_snapshots = _execution_routes(execution_profile, routes)
-    if m4_6:
+    if m4_6 or m4_8:
         m46_fetch_agent = m46_fetch_agent or m45_fetch_agent
         m46_compare_agent = m46_compare_agent or m45_compare_agent
     if execution_profile == "fixture" and runtime_candidates is not None:
@@ -14020,8 +14349,8 @@ def run_case(
     m3_requested = any(value is not None for value in (
         m3_agents, epo_search, compare_fetch_source, m3_prompts
     ))
-    if (m4_4 or m4_5 or m4_6) and m3_requested:
-        raise M2Error("M4.4/M4.5/M4.6 consume selected M2 artifacts and do not run M3")
+    if (m4_4 or m4_5 or m4_6 or m4_8) and m3_requested:
+        raise M2Error("M4.4/M4.5/M4.6/M4.8 consume selected M2 artifacts and do not run M3")
     if m3_requested:
         if epo_search is None or compare_fetch_source is None:
             raise M2Error("M3 requires both EPO search and fulltext sources")
@@ -14044,8 +14373,8 @@ def run_case(
             )
         ):
             raise M2Error("formal M3 source contracts are not configured")
-    if sum((m4_1, m4_2, m4_3, m4_4, m4_5, m4_6)) > 1:
-        raise M2Error("M4.1, M4.2, M4.3, M4.4, M4.5, and M4.6 are mutually exclusive")
+    if sum((m4_1, m4_2, m4_3, m4_4, m4_5, m4_6, m4_8)) > 1:
+        raise M2Error("M4.1, M4.2, M4.3, M4.4, M4.5, M4.6, and M4.8 are mutually exclusive")
     if (m4_1 or m4_2 or m4_3) and not m3_requested:
         raise M2Error("M4 requires the M3 Search, Screen, Fetch, Compare runtime")
     if m4_4:
@@ -14072,19 +14401,19 @@ def run_case(
             runtime_candidates is None or not {"fetch", "compare"} <= set(runtime_candidates)
         ):
             raise M2Error("formal M4.5 model candidates are not configured")
-    if m4_6:
+    if m4_6 or m4_8:
         if execution_profile == "fixture" and (
             not callable(m46_fetch_agent) or not callable(m46_compare_agent)
         ):
-            raise M2Error("M4.6 fixture requires Fetch and Compare agents")
+            raise M2Error("M4.6/M4.8 fixture requires Fetch and Compare agents")
         if execution_profile == "formal" and (
             m46_fetch_agent is not None or m46_compare_agent is not None
         ):
-            raise M2Error("formal M4.6 agents are fixed by the runtime")
+            raise M2Error("formal M4.6/M4.8 agents are fixed by the runtime")
         if execution_profile == "formal" and (
             runtime_candidates is None or not {"fetch", "compare"} <= set(runtime_candidates)
         ):
-            raise M2Error("M4.6 formal model candidates are not configured")
+            raise M2Error("M4.6/M4.8 formal model candidates are not configured")
     prompts = {
         role: (
             _m3_prompt(role, m3_prompts[role])
@@ -14093,7 +14422,7 @@ def run_case(
         )
         for role in M3_MODELS
     }
-    capacities = _m3_capacities() if (m3_requested or m4_4 or m4_5 or m4_6) else None
+    capacities = _m3_capacities() if (m3_requested or m4_4 or m4_5 or m4_6 or m4_8) else None
     case_id, case_workspace, database = _case_paths(workspace_root, identifier)
     with case_lock(case_workspace):
         if resume:
@@ -14187,6 +14516,13 @@ def run_case(
         )
         waiting = final["waiting_input_type"]
         if final["node_position"] == "complete":
+            if m4_8:
+                return _run_m4_8(
+                    database, case_workspace, case_id, execution_profile,
+                    route_snapshots, capacities, m46_fetch_agent, m46_compare_agent,
+                    anna_tools, pdf_tools, runtime_candidates,
+                    paper_round_id=paper_round_id,
+                )
             if m4_6:
                 return _run_m4_6(
                     database, case_workspace, case_id, execution_profile,
