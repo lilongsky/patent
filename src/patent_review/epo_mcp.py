@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import stat
 import subprocess
 import threading
@@ -15,23 +16,18 @@ CONTRACT_PATHS = (
     ".claude/skills/patent-workflow/SKILL.md",
     ".claude/skills/patent-workflow/references/attempt-recovery.md",
     ".claude/skills/patent-workflow/references/patent-rounds.md",
-    ".claude/skills/fetch-document/SKILL.md",
-    ".claude/skills/fetch-document/references/patent-fulltext.md",
-    ".claude/skills/fetch-document/references/result-contract.json",
     ".claude/agents/search.md",
     ".claude/agents/screen.md",
-    ".claude/agents/fetch.md",
     ".claude/agents/compare.md",
 )
-PATENT_CONTRACT_SHA256 = "201db562c4e5ef7ba0e992b50fbc9bd9e1767d051ed3fa1d6df5efdde843d85f"
+PATENT_CONTRACT_SHA256 = "cca9c412ecbdd303f3a4ad69bd307732be636d457346d9fd400b3ea656945a21"
 EPO_TOOL_SCHEMA_SHA256 = "396385fec681d78f84f6d7742f4a8826cd67e48b002506604704f98b3eaaba8e"
 EPO_TOOLS = {"search_patents", "get_patent_fulltext"}
 EPO_ENV_KEYS = {"EPO_CLIENT_KEY", "EPO_CLIENT_SECRET", "PATENT_WORKSPACE_ROOT"}
 ROLE_CONTRACTS = {
-    "search": (CONTRACT_PATHS[6], CONTRACT_PATHS[2]),
-    "screen": (CONTRACT_PATHS[7], CONTRACT_PATHS[2]),
-    "fetch": (CONTRACT_PATHS[3], CONTRACT_PATHS[4], CONTRACT_PATHS[5], CONTRACT_PATHS[8]),
-    "compare": (CONTRACT_PATHS[1], CONTRACT_PATHS[9]),
+    "search": (CONTRACT_PATHS[3], CONTRACT_PATHS[2]),
+    "screen": (CONTRACT_PATHS[4], CONTRACT_PATHS[2]),
+    "compare": (CONTRACT_PATHS[1], CONTRACT_PATHS[5]),
 }
 
 
@@ -322,6 +318,24 @@ class EpoMcpClient:
         except EpoMcpError as error:
             return {"status": "failed", "error_class": error.error_class}
 
+    @staticmethod
+    def _sections(fulltext: str) -> dict[str, str]:
+        sections: dict[str, list[str]] = {}
+        current: str | None = None
+        for line in fulltext.splitlines():
+            heading = re.sub(r"[\s【】\[\]（）()：:]+", "", line).casefold()
+            if heading in {"权利要求", "权利要求书", "claims", "claim"}:
+                current = "claims"
+            elif heading in {"说明书", "说明书正文", "description", "descriptions"}:
+                current = "description"
+            elif current is not None:
+                sections.setdefault(current, []).append(line)
+        return {
+            name: "\n".join(lines).strip()
+            for name, lines in sections.items()
+            if "\n".join(lines).strip()
+        }
+
     def fetch(self, request: dict) -> dict:
         try:
             if set(request) != {"doc_id"} or not isinstance(request["doc_id"], str):
@@ -330,9 +344,13 @@ class EpoMcpClient:
             fulltext = value.get("fulltext")
             if value.get("doc_id") != request["doc_id"] or not isinstance(fulltext, str):
                 raise EpoMcpError("mcp_protocol_error")
+            sections = self._sections(fulltext)
             return {
                 "status": "success",
                 "doc_id": request["doc_id"],
+                "source_format": "epo",
+                "complete": all(sections.get(name) for name in ("description", "claims")),
+                "sections": sections,
                 "evidence_ref": "https://ops.epo.org/3.2/rest-services/published-data",
                 "raw_fulltext": fulltext,
                 "fulltext": f"# {request['doc_id']}\n\n{fulltext}",

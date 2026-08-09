@@ -49,7 +49,13 @@ def continuation_agents(decide, observed=None):
 
     def fetch(context):
         context["read_file"](context["screen_path"])
-        context["fetch"](context["doc_id"])
+        receipt = context["fetch_source"]("epo_fulltext", context["doc_id"])
+        if receipt["status"] == "success":
+            context["submit_fetch"](receipt["receipt_id"])
+        else:
+            context["finish_fetch"](
+                "needs_input", receipt.get("reason_code", "source_unavailable")
+            )
         return {"doc_id": context["doc_id"]}
 
     def compare(context):
@@ -122,6 +128,9 @@ class M42Test(unittest.TestCase):
         return {
             "status": "success",
             "doc_id": doc_id,
+            "source_format": "epo",
+            "complete": True,
+            "sections": {"description": "Classification.", "claims": "1. Claim."},
             "evidence_ref": f"fixture://{doc_id}",
             "raw_fulltext": f"Original {doc_id} fulltext.",
             "fulltext": f"# {doc_id}\n\nAbstract\nObject data.\n\nDescription\nClassification.\n\nClaims\n1. Claim.",

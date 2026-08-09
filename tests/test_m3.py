@@ -181,6 +181,8 @@ class SchemaRepairGraph:
         artifact_read_calls=1,
         artifact_read_path="invented-model-artifact",
         technical_error=None,
+        technical_error_after_tools=None,
+        fetch_until_success=False,
         barrier=None,
         partial_previous_compare_reads=None,
         repeat_partial_previous_compare_reads=False,
@@ -197,6 +199,8 @@ class SchemaRepairGraph:
         self.artifact_read_calls = artifact_read_calls
         self.artifact_read_path = artifact_read_path
         self.technical_error = technical_error
+        self.technical_error_after_tools = technical_error_after_tools
+        self.fetch_until_success = fetch_until_success
         self.response_overrides = response_overrides
         self.barrier = barrier
         self.partial_previous_compare_reads = partial_previous_compare_reads
@@ -303,8 +307,27 @@ class SchemaRepairGraph:
         elif self.role == "fetch":
             if self.role not in self.skip_required_reads:
                 self._read_file(message["screen_path"])
-            self.tools[1](message["doc_id"])
-            default = {"doc_id": message["doc_id"]}
+            sources = message.get("source_priority") or ["epo_fulltext"]
+            if self.fetch_until_success:
+                result = {"status": "failed"}
+                for source in sources:
+                    result = self.tools[1](source, message["doc_id"])
+                    if result.get("status") in {"success", "fatal"}:
+                        break
+                if result.get("status") == "success":
+                    default = self.tools[2](result["receipt_id"])
+                elif result.get("status") == "fatal":
+                    default = result
+                else:
+                    default = self.tools[3]("needs_input", "sources_exhausted")
+            else:
+                result = self.tools[1](
+                    sources[min(self.calls - 1, len(sources) - 1)], message["doc_id"]
+                )
+                if result.get("status") == "success":
+                    default = self.tools[2](result["receipt_id"])
+                else:
+                    default = self.tools[3]("needs_input", "sources_exhausted")
         else:
             if self.role not in self.skip_required_reads:
                 for key, value in message["packet"]["inputs"].items():
@@ -342,6 +365,10 @@ class SchemaRepairGraph:
             self._complete(callbacks, run_id)
             self._invalid_read()
         result = self._normal_result(message)
+        if self.technical_error_after_tools is not None:
+            error = ModelTechnicalError(self.technical_error_after_tools)
+            self._fail(callbacks, run_id, error)
+            raise error
         self._complete(callbacks, run_id)
         return {"structured_response": result}
 
@@ -384,7 +411,7 @@ def fake_patent_source(parent: Path, private: str = "private-client-secret"):
         "'title': 'Prior object processing', 'abstract': 'Object data.', "
         "'publication_date': '20200102'}]}\n"
         " else: value = {'doc_id': request['params']['arguments']['doc_id'], "
-        "'fulltext': 'Claims and description.'}\n"
+        "'fulltext': '【说明书】\\nDescription.\\n【权利要求书】\\n1. Object data.'}\n"
         " if method == 'tools/call': result = {'content': [{"
         "'type': 'text', 'text': json.dumps(value)}]}\n"
         " print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\n",
@@ -547,9 +574,16 @@ def agents(*, search_calls=1, fetch_calls=1, selected_doc=DOC_ID, comparisons=No
 
     def fetch(context):
         context["read_file"](context["screen_path"])
-        for _ in range(fetch_calls):
-            context["fetch"](context["doc_id"])
-        return {"doc_id": context["doc_id"]}
+        sources = context.get("source_priority") or ["epo_fulltext"]
+        for index in range(fetch_calls):
+            result = context["fetch_source"](
+                sources[min(index, len(sources) - 1)], context["doc_id"]
+            )
+            if result.get("status") == "success":
+                return context["submit_fetch"](result["receipt_id"])
+            if result.get("status") == "fatal":
+                return result
+        return context["finish_fetch"]("needs_input", "sources_exhausted")
 
     def compare(context):
         for path, _sha256 in context["packet"]["inputs"].values():
@@ -599,12 +633,22 @@ class M3Test(unittest.TestCase):
 
     @staticmethod
     def fetch_success(_context):
+        fulltext = (
+            f"# {DOC_ID}\n\nDescription\n\nDescription for object data.\n\n"
+            "Claims\n\n1. Object data is obtained and processed."
+        )
         return {
             "status": "success",
             "doc_id": DOC_ID,
+            "source_format": "epo",
+            "complete": True,
+            "sections": {
+                "description": "Description for object data.",
+                "claims": "1. Object data is obtained and processed.",
+            },
             "evidence_ref": "fixture://epo-fulltext",
-            "raw_fulltext": "Original patent fulltext for object data.",
-            "fulltext": "# Fulltext\n\nObject data is obtained and processed.",
+            "raw_fulltext": fulltext,
+            "fulltext": fulltext,
         }
 
     def run_m3(self, **overrides):
@@ -675,7 +719,7 @@ class M3Test(unittest.TestCase):
         tools = [(name, status) for name, status, _summary in tool_rows]
         summaries = {
             name: json.loads(summary) for name, _status, summary in tool_rows
-            if name in {"epo_search", "fetch"}
+            if name in {"epo_search", "fetch_source"}
         }
         self.assertEqual(calls, [
             ("search", "deepseek_pro", "high", "local-fixture", 1),
@@ -684,16 +728,18 @@ class M3Test(unittest.TestCase):
             ("compare", "deepseek_pro", "max", "local-fixture", 1),
         ])
         self.assertIn(("epo_search", "completed"), tools)
-        self.assertIn(("fetch", "completed"), tools)
+        self.assertIn(("fetch_source", "completed"), tools)
+        self.assertIn(("submit_fetch", "completed"), tools)
         self.assertGreaterEqual(tools.count(("read_file", "completed")), 9)
         self.assertEqual(set(summaries["epo_search"]), {
             "status", "candidate_count", "receipt_path", "receipt_sha256",
         })
-        self.assertEqual(set(summaries["fetch"]), {
-            "status", "doc_id", "receipt_path", "receipt_sha256",
+        self.assertEqual(set(summaries["fetch_source"]), {
+            "status", "receipt_id", "source", "doc_id", "format", "acquired", "complete",
+            "identity_status", "remaining_budget", "receipt_path", "receipt_sha256",
         })
         self.assertEqual(summaries["epo_search"]["candidate_count"], 1)
-        self.assertEqual(summaries["fetch"]["doc_id"], DOC_ID)
+        self.assertEqual(summaries["fetch_source"]["source"], "epo_fulltext")
         for summary in summaries.values():
             self.assertEqual(
                 sha256_file(self.workspace / summary["receipt_path"])[0],
@@ -832,18 +878,20 @@ class M3Test(unittest.TestCase):
         def failed(_context):
             nonlocal source_calls
             source_calls += 1
-            return {"status": "failed", "error": secret}
+            return {
+                "status": "failed", "error": "network_failed", "detail": secret,
+            }
 
-        with self.assertRaisesRegex(M2Error, "no valid exact-match fulltext"):
+        with self.assertRaisesRegex(M2Error, "fetch_needs_input:sources_exhausted"):
             self.run_m3(
                 m3_agents=agents(fetch_calls=8), compare_fetch_source=failed
             )
-        self.assertEqual(source_calls, 8)
+        self.assertEqual(source_calls, 1)
         self.assertIsNone(current_selection(self.database, CASE_ID, f"fetch:{DOC_ID}"))
         self.assertIsNone(current_selection(self.database, CASE_ID, f"compare:{DOC_ID}"))
         with contextlib.closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute(
-                "SELECT count(*) FROM tool_calls WHERE task_key = ? AND tool_name = 'fetch'",
+                "SELECT count(*) FROM tool_calls WHERE task_key = ? AND tool_name = 'fetch_source'",
                 (f"fetch:{DOC_ID}",),
             ).fetchone()[0], 8)
             self.assertEqual(connection.execute(
@@ -851,14 +899,14 @@ class M3Test(unittest.TestCase):
                 (f"compare:{DOC_ID}",),
             ).fetchone()[0], 0)
             summaries = connection.execute(
-                "SELECT result_summary_json FROM tool_calls WHERE task_key = ? AND tool_name = 'fetch'",
+                "SELECT result_summary_json FROM tool_calls WHERE task_key = ? AND tool_name = 'fetch_source'",
                 (f"fetch:{DOC_ID}",),
             ).fetchall()
         self.assertNotIn(secret, "".join(row[0] for row in summaries))
         persisted = b"".join(path.read_bytes() for path in self.workspace.rglob("*") if path.is_file())
         self.assertNotIn(secret.encode(), persisted)
 
-    def test_compare_fetch_falls_back_with_independent_receipts_and_reuses_selection(self):
+    def test_fetch_agent_chooses_next_source_with_independent_receipts_and_reuses_selection(self):
         calls = []
         doc_id = COMPARE_DOC_ID
         sections = {
@@ -893,7 +941,7 @@ class M3Test(unittest.TestCase):
             "status": "success", "results": [{**CANDIDATE, "doc_id": doc_id}], "total_results": 1,
         }
         result = self.run_m3(
-            m3_agents=agents(selected_doc=doc_id), epo_search=search,
+            m3_agents=agents(selected_doc=doc_id, fetch_calls=2), epo_search=search,
             compare_fetch_source=sources,
         )
         self.assertEqual(result["status"], "compare_selected")
@@ -912,13 +960,16 @@ class M3Test(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.database)) as connection:
             rows = connection.execute(
                 """SELECT tool_name, status, result_summary_json FROM tool_calls
-                   WHERE task_key = ? AND tool_name IN
-                   ('google_patents_pdf', 'google_patents_html') ORDER BY call_seq""",
+                   WHERE task_key = ? AND tool_name = 'fetch_source' ORDER BY call_seq""",
                 (f"fetch:{doc_id}",),
             ).fetchall()
         self.assertEqual([row[:2] for row in rows], [
-            ("google_patents_pdf", "failed"), ("google_patents_html", "completed"),
+            ("fetch_source", "failed"), ("fetch_source", "completed"),
         ])
+        self.assertEqual(
+            [json.loads(row[2])["source"] for row in rows],
+            ["google_patents_pdf", "google_patents_html"],
+        )
         for _name, _status, summary_json in rows:
             summary = json.loads(summary_json)
             self.assertEqual(
@@ -928,13 +979,170 @@ class M3Test(unittest.TestCase):
 
         resumed = run_case(
             self.workspace_root, CASE_ID, fetch_sources={}, resume=True,
-            m3_agents=agents(selected_doc=doc_id), epo_search=search,
+            m3_agents=agents(selected_doc=doc_id, fetch_calls=2), epo_search=search,
             compare_fetch_source={name: lambda _context: self.fail("source was repeated") for name in sources},
         )
         self.assertEqual(resumed["status"], "compare_selected")
         self.assertEqual(calls, ["pdf", "html"])
 
-    def test_compare_fetch_completeness_failure_is_fail_closed(self):
+    def test_fetch_writes_running_before_adapter_and_finishes_same_call(self):
+        seen = []
+
+        def source(_context):
+            with sqlite3.connect(self.database) as connection:
+                seen.append(connection.execute(
+                    """
+                    SELECT status FROM tool_calls
+                    WHERE task_key = ? AND tool_name = 'fetch_source'
+                    ORDER BY call_seq DESC LIMIT 1
+                    """,
+                    (f"fetch:{DOC_ID}",),
+                ).fetchone()[0])
+            return self.fetch_success(_context)
+
+        self.run_m3(compare_fetch_source=source)
+        self.assertEqual(seen, ["running"])
+        with sqlite3.connect(self.database) as connection:
+            row = connection.execute(
+                """
+                SELECT status, result_summary_json FROM tool_calls
+                WHERE task_key = ? AND tool_name = 'fetch_source'
+                ORDER BY call_seq DESC LIMIT 1
+                """,
+                (f"fetch:{DOC_ID}",),
+            ).fetchone()
+        self.assertEqual(row[0], "completed")
+        self.assertEqual(json.loads(row[1])["doc_id"], DOC_ID)
+
+    def test_interrupted_fetch_is_uncertain_on_resume_without_adapter_retry(self):
+        calls = 0
+
+        def interrupted(_context):
+            nonlocal calls
+            calls += 1
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_m3(compare_fetch_source=interrupted)
+        with self.assertRaisesRegex(M2Error, "fetch_source_uncertain"):
+            run_case(
+                self.workspace_root,
+                CASE_ID,
+                fetch_sources={},
+                m3_agents=agents(),
+                epo_search=self.search_success,
+                compare_fetch_source=interrupted,
+                resume=True,
+            )
+        self.assertEqual(calls, 1)
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute(
+                """
+                SELECT status, error_class FROM tool_calls
+                WHERE task_key = ? AND tool_name = 'fetch_source'
+                """,
+                (f"fetch:{DOC_ID}",),
+            ).fetchone(), ("interrupted", "runner_interrupted"))
+
+    def test_fetch_budget_counts_cached_source_calls_and_rejects_ninth(self):
+        adapter_calls = 0
+        observed = []
+
+        def unavailable(_context):
+            nonlocal adapter_calls
+            adapter_calls += 1
+            return {"status": "failed", "error": "network_failed"}
+
+        def fetch(context):
+            context["read_file"](context["screen_path"])
+            for _index in range(9):
+                result = context["fetch_source"]("epo_fulltext", context["doc_id"])
+                observed.append((
+                    result["status"], result.get("error_class"), result["remaining_budget"]
+                ))
+            return context["finish_fetch"]("needs_input", "sources_exhausted")
+
+        with self.assertRaisesRegex(M2Error, "fetch_needs_input:sources_exhausted"):
+            self.run_m3(
+                m3_agents={**agents(), "fetch": fetch},
+                compare_fetch_source=unavailable,
+            )
+        self.assertEqual(adapter_calls, 1)
+        self.assertEqual([item[2] for item in observed], list(range(7, -1, -1)) + [0])
+        self.assertEqual(observed[-1][1], "fetch_limit_reached")
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute(
+                """
+                SELECT count(*) FROM tool_calls
+                WHERE task_key = ? AND tool_name = 'fetch_source'
+                """,
+                (f"fetch:{DOC_ID}",),
+            ).fetchone()[0], 9)
+
+    def test_failed_fetch_resume_materializes_receipt_and_rejects_old_direct_submit(self):
+        adapter_calls = 0
+        old_receipt_ids = []
+
+        def source(_context):
+            nonlocal adapter_calls
+            adapter_calls += 1
+            return self.fetch_success(_context)
+
+        def first_fetch(context):
+            context["read_file"](context["screen_path"])
+            result = context["fetch_source"]("epo_fulltext", context["doc_id"])
+            old_receipt_ids.append(result["receipt_id"])
+            return {"doc_id": context["doc_id"]}
+
+        with self.assertRaisesRegex(M2Error, "fetch_terminal_missing"):
+            self.run_m3(
+                m3_agents={**agents(), "fetch": first_fetch},
+                compare_fetch_source=source,
+            )
+        self.assertEqual(adapter_calls, 1)
+        observed = []
+
+        def forged_submit(context):
+            context["read_file"](context["screen_path"])
+            observed.append(context["submit_fetch"](old_receipt_ids[0]))
+            return context["finish_fetch"]("needs_input", "sources_exhausted")
+
+        with self.assertRaisesRegex(M2Error, "fetch_needs_input:sources_exhausted"):
+            run_case(
+                self.workspace_root,
+                CASE_ID,
+                fetch_sources={},
+                m3_agents={**agents(), "fetch": forged_submit},
+                epo_search=self.search_success,
+                compare_fetch_source=source,
+                resume=True,
+            )
+        self.assertEqual(observed[0]["error_class"], "invalid_receipt_id")
+        self.assertEqual(adapter_calls, 1)
+
+        resumed = run_case(
+            self.workspace_root,
+            CASE_ID,
+            fetch_sources={},
+            m3_agents=agents(),
+            epo_search=self.search_success,
+            compare_fetch_source=lambda _context: self.fail("adapter repeated"),
+            resume=True,
+        )
+        self.assertEqual(resumed["status"], "compare_selected")
+        with sqlite3.connect(self.database) as connection:
+            attempts = connection.execute(
+                """
+                SELECT attempt_id, execution_mode, source_attempt_id, status
+                FROM attempts WHERE task_key = ? ORDER BY attempt_id
+                """,
+                (f"fetch:{DOC_ID}",),
+            ).fetchall()
+        self.assertEqual(attempts[0][1:], ("run", None, "failed"))
+        self.assertEqual(attempts[1][1:], ("reuse", attempts[0][0], "failed"))
+        self.assertEqual(attempts[2][1:], ("reuse", attempts[0][0], "completed"))
+
+    def test_incomplete_pdf_is_recoverable_and_agent_chooses_html(self):
         calls = []
         doc_id = COMPARE_DOC_ID
         bad = {
@@ -952,34 +1160,102 @@ class M3Test(unittest.TestCase):
 
         def later(_context):
             calls.append("later")
-            return bad
+            sections = {
+                "abstract": "Abstract evidence.",
+                "description": "Description evidence.",
+                "claims": "Claims evidence.",
+            }
+            fulltext = f"# {doc_id}\n\n" + "\n\n".join(
+                f"{name.title()}\n\n{value}" for name, value in sections.items()
+            )
+            return {
+                "status": "success", "doc_id": doc_id, "source_format": "html",
+                "complete": True, "sections": sections, "raw_fulltext": fulltext,
+                "fulltext": fulltext, "evidence_ref": "fixture://compare-good",
+            }
 
-        with self.assertRaisesRegex(M2Error, "compare_fetch_incomplete"):
+        result = self.run_m3(
+            m3_agents=agents(selected_doc=doc_id, fetch_calls=2),
+            epo_search=lambda _query: {
+                "status": "success", "results": [{**CANDIDATE, "doc_id": doc_id}],
+                "total_results": 1,
+            },
+            compare_fetch_source={
+                "google_patents_pdf": first,
+                "google_patents_html": later,
+            },
+        )
+        self.assertEqual(result["status"], "compare_selected")
+        self.assertEqual(calls, ["bad", "later"])
+        selection = current_selection(self.database, CASE_ID, f"fetch:{doc_id}")
+        fetch_result = json.loads((self.workspace / selection["artifact_path"]).read_text())
+        receipt = json.loads((self.workspace / fetch_result["receipt_path"]).read_text())
+        self.assertEqual(receipt["source"], "google_patents_html")
+        with contextlib.closing(sqlite3.connect(self.database)) as connection:
+            rows = connection.execute(
+                """SELECT tool_name, status, result_summary_json FROM tool_calls
+                   WHERE task_key = ? AND tool_name = 'fetch_source' ORDER BY call_seq""",
+                (f"fetch:{doc_id}",),
+            ).fetchall()
+        self.assertEqual([row[:2] for row in rows], [
+            ("fetch_source", "failed"), ("fetch_source", "completed"),
+        ])
+        self.assertEqual(json.loads(rows[0][2])["error_class"], "compare_fetch_incomplete")
+
+    def test_identity_mismatch_is_fatal_without_trying_next_source(self):
+        calls = []
+
+        def mismatch(_context):
+            calls.append("mismatch")
+            return {
+                "status": "success", "doc_id": "US20220000001A1",
+                "source_format": "html", "complete": True,
+                "sections": {"abstract": "A", "description": "D", "claims": "C"},
+                "raw_fulltext": "US20220000001A1 A D C",
+                "fulltext": "# US20220000001A1\n\nAbstract\nA\nDescription\nD\nClaims\nC",
+                "evidence_ref": "fixture://mismatch",
+            }
+
+        def should_not_run(_context):
+            calls.append("unexpected")
+            return self.fetch_success(_context)
+
+        with self.assertRaisesRegex(M2Error, "compare_fetch_identity_mismatch"):
             self.run_m3(
-                m3_agents=agents(selected_doc=doc_id),
-                epo_search=lambda _query: {
-                    "status": "success", "results": [{**CANDIDATE, "doc_id": doc_id}],
-                    "total_results": 1,
-                },
+                m3_agents=agents(fetch_calls=2),
                 compare_fetch_source={
-                    "google_patents_pdf": first,
-                    "google_patents_html": later,
+                    "google_patents_pdf": mismatch,
+                    "google_patents_html": should_not_run,
                 },
             )
-        self.assertEqual(calls, ["bad"])
-        self.assertIsNone(current_selection(self.database, CASE_ID, f"fetch:{doc_id}"))
-        with contextlib.closing(sqlite3.connect(self.database)) as connection:
-            tool_name, status, summary_json = connection.execute(
-                """SELECT tool_name, status, result_summary_json FROM tool_calls
-                   WHERE task_key = ? AND tool_name = 'google_patents_pdf' ORDER BY call_seq""",
-                (f"fetch:{doc_id}",),
-            ).fetchone()
-        summary = json.loads(summary_json)
-        self.assertEqual((tool_name, status, summary["error_class"]), (
-            "google_patents_pdf", "failed", "compare_fetch_incomplete",
-        ))
-        receipt = json.loads((self.workspace / summary["receipt_path"]).read_text())
-        self.assertEqual(receipt["error_class"], "compare_fetch_incomplete")
+        self.assertEqual(calls, ["mismatch"])
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"fetch:{DOC_ID}"))
+
+    def test_missing_terminal_fails_closed_without_compare(self):
+        def no_terminal(context):
+            context["read_file"](context["screen_path"])
+            context["fetch_source"]("epo_fulltext", context["doc_id"])
+            return {"doc_id": context["doc_id"]}
+
+        with self.assertRaisesRegex(M2Error, "fetch_terminal_missing"):
+            self.run_m3(m3_agents={**agents(), "fetch": no_terminal})
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"fetch:{DOC_ID}"))
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"compare:{DOC_ID}"))
+
+    def test_submit_is_idempotent_and_blocks_a_second_source(self):
+        calls = []
+
+        def agent(context):
+            context["read_file"](context["screen_path"])
+            receipt = context["fetch_source"]("epo_fulltext", context["doc_id"])
+            submitted = context["submit_fetch"](receipt["receipt_id"])
+            after = context["fetch_source"]("epo_fulltext", context["doc_id"])
+            calls.append(after["status"])
+            return submitted
+
+        result = self.run_m3(m3_agents={**agents(), "fetch": agent})
+        self.assertEqual(result["status"], "compare_selected")
+        self.assertEqual(calls, ["attempt_already_submitted"])
 
     def test_resume_skips_calls_and_tampered_fulltext_fails_closed(self):
         counts = {"search": 0, "fetch": 0}
@@ -1115,7 +1391,15 @@ class M32FormalTest(unittest.TestCase):
             role: _m3_prompt(role, source)
             for role in ("search", "screen", "fetch", "compare")
         }
-        for prompt in prompts.values():
+        for role, prompt in prompts.items():
+            if role == "fetch":
+                self.assertNotIn(source, prompt)
+                self.assertNotIn("SOURCE PATENT CONTRACT", prompt)
+                self.assertIn("fetch_source(source, doc_id)", prompt)
+                self.assertIn("submit_fetch(receipt_id)", prompt)
+                self.assertIn("finish_fetch", prompt)
+                self.assertNotIn("fetch(doc_id)", prompt)
+                continue
             self.assertIn(source, prompt)
             self.assertGreater(prompt.rfind("M3 RUNTIME PATH CONTRACT"), prompt.index(source))
             self.assertIn("Never prepend project_path, workspace, or case_id", prompt)
@@ -1129,27 +1413,10 @@ class M32FormalTest(unittest.TestCase):
         self.assertIn("never return doc_id", prompts["screen"])
         self.assertIn("screen_path", prompts["fetch"])
         self.assertIn(
-            "The SOURCE PATENT CONTRACT and every references/ file it mentions are already embedded above",
+            "Read only the exact supplied screen_path with read_file",
             prompts["fetch"],
         )
-        self.assertIn(
-            "Do not use case read_file to reread any source-contract, Skill, or reference path",
-            prompts["fetch"],
-        )
-        self.assertIn(
-            "read_file only with the exact supplied screen_path value",
-            prompts["fetch"],
-        )
-        self.assertIn("After that, call fetch(doc_id) directly", prompts["fetch"])
-        self.assertIn(
-            "After fetch returns status success, call no more tools and return only the schema field doc_id",
-            prompts["fetch"],
-        )
-        self.assertIn("Do not copy receipt, source, or fulltext fields", prompts["fetch"])
-        self.assertIn(
-            "Do not look for or read legacy/fulltext/reference files first",
-            prompts["fetch"],
-        )
+        self.assertIn("Read only the exact supplied screen_path", prompts["fetch"])
         self.assertNotIn("task_info_path", prompts["fetch"])
         self.assertNotIn("feature_path", prompts["fetch"])
         self.assertNotIn("search_path", prompts["fetch"])
@@ -1160,6 +1427,28 @@ class M32FormalTest(unittest.TestCase):
             self.assertTrue(callable(
                 create_langchain_m3_agent(role, NoopChatModel(), ROOT, "source contract")
             ))
+
+    def test_fetch_request_shape_has_atomic_tools_without_schema_tool(self):
+        captured = []
+
+        def create_graph(**kwargs):
+            captured.append(kwargs)
+            return lambda _payload, _config=None: {"messages": []}
+
+        with mock.patch("langchain.agents.create_agent", side_effect=create_graph):
+            create_langchain_m3_agent("fetch", NoopChatModel(), ROOT, "fetch prompt")
+
+        self.assertEqual(len(captured), 1)
+        request = captured[0]
+        self.assertIsNone(request.get("response_format"))
+        self.assertEqual(
+            [getattr(tool, "name", getattr(tool, "__name__", None)) for tool in request["tools"]],
+            ["read_file", "fetch_source", "submit_fetch", "finish_fetch"],
+        )
+        self.assertFalse(any(
+            "FetchAgentResultSchema" in getattr(tool, "name", "")
+            for tool in request["tools"]
+        ))
 
     def test_formal_screen_agent_returns_only_decision(self):
         agent = create_langchain_m3_agent(
@@ -1292,7 +1581,10 @@ class M32FormalTest(unittest.TestCase):
                         **M3Test.fetch_success(_context),
                         "evidence_ref": "https://ops.epo.org/3.2/rest-services/published-data",
                     },
-                    m3_prompts={role: f"source contract {role}" for role in fixture_agents},
+                    m3_prompts={
+                        role: f"source contract {role}"
+                        for role in ("search", "screen", "compare")
+                    },
                 )
             self.assertEqual(result["status"], "compare_selected")
             self.assertEqual(requests[0]["pub_date_before"], "20220102")
@@ -1324,9 +1616,8 @@ class M32FormalTest(unittest.TestCase):
                 root,
                 expected_contract_sha256=contract_sha256(root),
             )
-            self.assertEqual(set(source.prompts), {"search", "screen", "fetch", "compare"})
-            self.assertIn("contract-6", source.prompts["search"])
-            self.assertIn("contract-3", source.prompts["fetch"])
+            self.assertEqual(set(source.prompts), {"search", "screen", "compare"})
+            self.assertIn("contract-3", source.prompts["search"])
             self.assertNotIn(private, repr(source))
             schema_hash = hashlib.sha256(json.dumps(
                 FAKE_EPO_SCHEMAS, sort_keys=True, separators=(",", ":")
@@ -1343,7 +1634,24 @@ class M32FormalTest(unittest.TestCase):
             client.close()
             self.assertEqual(search["results"][0]["doc_id"], DOC_ID)
             self.assertEqual(fetch["doc_id"], DOC_ID)
+            self.assertTrue(fetch["complete"])
+            self.assertEqual(set(fetch["sections"]), {"description", "claims"})
+            validated = runner._compare_fetch_validation(
+                DOC_ID, "epo_fulltext", fetch, "formal"
+            )
+            self.assertEqual(validated["source_format"], "epo")
             self.assertNotIn(private, json.dumps([search, fetch, repr(source)]))
+
+    def test_epo_sections_accept_only_exact_heading_lines(self):
+        fulltext = (
+            "【说明书】\n"
+            "说明书正文。根据权利要求1记载的对象数据。\n"
+            "【权利要求书】\n"
+            "1. 对象数据处理方法。"
+        )
+        sections = EpoMcpClient._sections(fulltext)
+        self.assertEqual(sections["description"], "说明书正文。根据权利要求1记载的对象数据。")
+        self.assertEqual(sections["claims"], "1. 对象数据处理方法。")
 
     def test_source_missing_contract_drift_and_tool_schema_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1450,9 +1758,7 @@ class M32FormalTest(unittest.TestCase):
 
     def test_formal_cli_injects_epo_search_and_fetch_and_closes_client(self):
         fake_epo = mock.Mock()
-        source = mock.Mock(prompts={role: role for role in (
-            "search", "screen", "fetch", "compare"
-        )})
+        source = mock.Mock(prompts={role: role for role in ("search", "screen", "compare")})
         output = io.StringIO()
         configured = {role: [] for role in ("search", "screen", "fetch", "compare")}
         with mock.patch("patent_review.cli._runtime", return_value=("formal", {}, configured)), mock.patch(
@@ -1477,6 +1783,7 @@ class M32FormalTest(unittest.TestCase):
 
 class M3SchemaRepairTest(unittest.TestCase):
     def setUp(self):
+        self.formal_fetch_calls = 0
         self._prepare_formal_case()
 
     def _prepare_formal_case(self):
@@ -1529,6 +1836,47 @@ class M3SchemaRepairTest(unittest.TestCase):
         self.workspace = self.workspace_root / CASE_ID
         self.database = self.workspace / "workflow.sqlite"
 
+    def _replacement_artifact(
+        self, receipt, original_path, attempt_id, attempt_dir, filename,
+    ):
+        payload = (
+            json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True)
+            + "\n"
+        ).encode()
+        relative_path = f"{attempt_dir}/receipts/{filename}"
+        replacement_file = self.workspace / relative_path
+        replacement_file.parent.mkdir(parents=True, exist_ok=True)
+        replacement_file.write_bytes(payload)
+        os.chmod(replacement_file, 0o444)
+        replacement = {
+            "relative_path": relative_path,
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "size_bytes": len(payload),
+        }
+        with sqlite3.connect(self.database) as connection:
+            kind, validation_status, created_at = connection.execute(
+                """
+                SELECT kind, validation_status, created_at FROM artifacts
+                WHERE case_id = ? AND relative_path = ?
+                """,
+                (CASE_ID, original_path),
+            ).fetchone()
+            connection.execute(
+                """
+                INSERT INTO artifacts(
+                    case_id, task_key, attempt_id, relative_path, kind,
+                    sha256, size_bytes, validation_status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    CASE_ID, f"fetch:{DOC_ID}", attempt_id,
+                    replacement["relative_path"], kind,
+                    replacement["sha256"], replacement["size_bytes"],
+                    validation_status, created_at,
+                ),
+            )
+        return replacement
+
     def _run_formal_m3(
         self,
         *,
@@ -1550,6 +1898,10 @@ class M3SchemaRepairTest(unittest.TestCase):
         repeat_partial_previous_compare_reads=False,
         skip_required_reads=(),
         trust_failure_after_path_error=False,
+        fetch_responses=None,
+        fetch_until_success=False,
+        post_tool_technical_failures=(),
+        fetch_source_map=False,
     ):
         schema_failures = {} if schema_failures is None else schema_failures
         missing_failures = {} if missing_failures is None else missing_failures
@@ -1562,6 +1914,8 @@ class M3SchemaRepairTest(unittest.TestCase):
         response_overrides = {} if response_overrides is None else response_overrides
         candidates = [CANDIDATE] if candidates is None else candidates
         barriers = {} if barriers is None else barriers
+        fetch_responses = [] if fetch_responses is None else list(fetch_responses)
+        post_tool_technical_failures = set(post_tool_technical_failures)
         self.graphs = {}
         graphs_lock = threading.Lock()
 
@@ -1580,6 +1934,12 @@ class M3SchemaRepairTest(unittest.TestCase):
                 artifact_read_calls=artifact_read_calls.get(role, 1),
                 artifact_read_path=artifact_read_paths.get(role, "invented-model-artifact"),
                 technical_error=technical_failures.get((role, candidate.provider)),
+                technical_error_after_tools=(
+                    "model_timeout"
+                    if (role, candidate.provider) in post_tool_technical_failures
+                    else None
+                ),
+                fetch_until_success=fetch_until_success,
                 barrier=barriers.get(role),
                 partial_previous_compare_reads=partial_previous_compare_reads,
                 repeat_partial_previous_compare_reads=repeat_partial_previous_compare_reads,
@@ -1591,13 +1951,26 @@ class M3SchemaRepairTest(unittest.TestCase):
             return graph
 
         def compare_source(context):
+            self.formal_fetch_calls += 1
+            if fetch_responses:
+                return fetch_responses.pop(0)
             doc_id = context["doc_id"]
+            fulltext = (
+                f"# {doc_id}\n\nDescription\n\nDescription.\n\n"
+                "Claims\n\n1. Object data."
+            )
             return {
                 "status": "success",
                 "doc_id": doc_id,
+                "source_format": "epo",
+                "complete": True,
+                "sections": {
+                    "description": "Description.",
+                    "claims": "1. Object data.",
+                },
                 "evidence_ref": "https://ops.epo.org/3.2/rest-services/published-data",
-                "raw_fulltext": f"Original {doc_id} fulltext.",
-                "fulltext": f"# {doc_id}\n\nClaims\n1. Object data.",
+                "raw_fulltext": fulltext,
+                "fulltext": fulltext,
             }
 
         search_calls = 0
@@ -1619,12 +1992,22 @@ class M3SchemaRepairTest(unittest.TestCase):
         with mock.patch(
             "patent_review.runner.build_model", side_effect=lambda value: value
         ), mock.patch("langchain.agents.create_agent", side_effect=create_graph):
+            compare_fetch_source = (
+                {
+                    source: compare_source
+                    for source in (
+                        "google_patents_pdf", "google_patents_html",
+                        "public_official_pdf", "epo_fulltext",
+                    )
+                }
+                if fetch_source_map else compare_source
+            )
             return run_case(
                 self.workspace_root,
                 CASE_ID,
                 fetch_sources={},
                 epo_search=search_response,
-                compare_fetch_source=compare_source,
+                compare_fetch_source=compare_fetch_source,
                 m4_3=m4_3,
                 resume=resume,
                 execution_profile="formal",
@@ -1632,7 +2015,7 @@ class M3SchemaRepairTest(unittest.TestCase):
                 runtime_candidates=self.runtime,
                 m3_prompts={
                     role: f"source contract {role}"
-                    for role in ("search", "screen", "fetch", "compare")
+                    for role in ("search", "screen", "compare")
                 },
             )
 
@@ -1647,6 +2030,568 @@ class M3SchemaRepairTest(unittest.TestCase):
                 (task_key,),
             ).fetchall()
         return [json.loads((self.workspace / row[0]).read_text()) for row in rows]
+
+    def test_formal_google_source_errors_are_recoverable_and_agent_selects_html(self):
+        sections = {
+            "abstract": "Abstract evidence.",
+            "description": "Description evidence.",
+            "claims": "1. Object data.",
+        }
+        fulltext = f"# {DOC_ID}\n\n" + "\n\n".join(
+            f"{name.title()}\n\n{value}" for name, value in sections.items()
+        )
+        html = {
+            "status": "success",
+            "doc_id": DOC_ID,
+            "source_format": "html",
+            "complete": True,
+            "sections": sections,
+            "raw_fulltext": fulltext,
+            "fulltext": fulltext,
+            "evidence_ref": f"https://patents.google.com/patent/{DOC_ID}/en",
+        }
+        for reason in ("invalid_pdf_magic", "invalid_content_type", "http_status_503"):
+            with self.subTest(reason=reason):
+                self._prepare_formal_case()
+                before = self.formal_fetch_calls
+                result = self._run_formal_m3(
+                    fetch_responses=[
+                        {"status": "failed", "error": reason}, html,
+                    ],
+                    fetch_until_success=True,
+                    fetch_source_map=True,
+                )
+                self.assertEqual(result["status"], "compare_selected")
+                self.assertEqual(self.formal_fetch_calls - before, 2)
+                with sqlite3.connect(self.database) as connection:
+                    rows = connection.execute(
+                        """
+                        SELECT status, error_class, result_summary_json FROM tool_calls
+                        WHERE task_key = ? AND tool_name = 'fetch_source'
+                        ORDER BY call_seq
+                        """,
+                        (f"fetch:{DOC_ID}",),
+                    ).fetchall()
+                self.assertEqual(rows[0][0:2], ("failed", reason))
+                self.assertEqual(rows[1][0:2], ("completed", None))
+                with sqlite3.connect(self.database) as connection:
+                    tool_rows = connection.execute(
+                        """
+                        SELECT tool_name, status FROM tool_calls
+                        WHERE task_key = ? ORDER BY call_seq
+                        """,
+                        (f"fetch:{DOC_ID}",),
+                    ).fetchall()
+                self.assertEqual([row[:2] for row in tool_rows], [
+                    ("read_file", "completed"),
+                    ("fetch_source", "failed"),
+                    ("fetch_source", "completed"),
+                    ("submit_fetch", "completed"),
+                ])
+
+    def test_formal_unknown_adapter_error_is_fatal_without_fallback(self):
+        with self.assertRaisesRegex(M2Error, "fetch_source_protocol_error"):
+            self._run_formal_m3(
+                fetch_responses=[{
+                    "status": "failed", "error": "IDENTITY_MISMATCH",
+                }],
+                fetch_until_success=True,
+                fetch_source_map=True,
+            )
+        self.assertEqual(self.formal_fetch_calls, 1)
+        with sqlite3.connect(self.database) as connection:
+            rows = connection.execute(
+                """
+                SELECT tool_name, status, error_class, result_summary_json
+                FROM tool_calls WHERE task_key = ? ORDER BY call_seq
+                """,
+                (f"fetch:{DOC_ID}",),
+            ).fetchall()
+        self.assertEqual([row[:3] for row in rows], [
+            ("read_file", "completed", None),
+            ("fetch_source", "failed", "fetch_source_protocol_error"),
+        ])
+        self.assertNotIn("IDENTITY_MISMATCH", rows[-1][3])
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"fetch:{DOC_ID}"))
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"compare:{DOC_ID}"))
+
+    def test_formal_malformed_history_is_rejected_before_fetch_agent(self):
+        secret = "sensitive-untrusted-reason"
+        with self.assertRaisesRegex(M2Error, "fetch_needs_input:sources_exhausted"):
+            self._run_formal_m3(
+                fetch_responses=[{
+                    "status": "failed", "error": "network_failed",
+                }],
+                fetch_source_map=True,
+            )
+        self.assertEqual(self.formal_fetch_calls, 1)
+        with sqlite3.connect(self.database) as connection:
+            row = connection.execute(
+                """
+                SELECT attempt_id, call_seq, result_summary_json
+                FROM tool_calls WHERE task_key = ? AND tool_name = 'fetch_source'
+                ORDER BY call_seq DESC LIMIT 1
+                """,
+                (f"fetch:{DOC_ID}",),
+            ).fetchone()
+            before = connection.execute(
+                """
+                SELECT
+                    (SELECT count(*) FROM attempts WHERE task_key = ?) AS attempts,
+                    (SELECT count(*) FROM model_calls WHERE task_key = ?) AS models,
+                    (SELECT count(*) FROM tool_calls WHERE task_key = ?) AS tools
+                """,
+                (f"fetch:{DOC_ID}", f"fetch:{DOC_ID}", f"fetch:{DOC_ID}"),
+            ).fetchone()
+            artifact_paths = [item[0] for item in connection.execute(
+                "SELECT relative_path FROM artifacts WHERE task_key = ?",
+                (f"fetch:{DOC_ID}",),
+            ).fetchall()]
+        attempt_id, call_seq, summary_json = row
+        summary = json.loads(summary_json)
+        summary["reason_code"] = secret
+        with sqlite3.connect(self.database) as connection:
+            connection.execute(
+                """
+                UPDATE tool_calls SET result_summary_json = ?
+                WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND call_seq = ?
+                """,
+                (
+                    json.dumps(summary, ensure_ascii=False, sort_keys=True),
+                    CASE_ID, f"fetch:{DOC_ID}", attempt_id, call_seq,
+                ),
+            )
+        with self.assertRaisesRegex(M2Error, "fetch_receipt_"):
+            self._run_formal_m3(
+                fetch_responses=[], fetch_source_map=True, resume=True,
+            )
+        self.assertEqual(self.formal_fetch_calls, 1)
+        self.assertEqual(self.graphs.get("fetch", []), [])
+        with sqlite3.connect(self.database) as connection:
+            after = connection.execute(
+                """
+                SELECT
+                    (SELECT count(*) FROM attempts WHERE task_key = ?) AS attempts,
+                    (SELECT count(*) FROM model_calls WHERE task_key = ?) AS models,
+                    (SELECT count(*) FROM tool_calls WHERE task_key = ?) AS tools
+                """,
+                (f"fetch:{DOC_ID}", f"fetch:{DOC_ID}", f"fetch:{DOC_ID}"),
+            ).fetchone()
+        self.assertEqual(after, before)
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"fetch:{DOC_ID}"))
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"compare:{DOC_ID}"))
+        self.assertTrue(all(
+            secret.encode() not in (self.workspace / path).read_bytes()
+            for path in artifact_paths
+        ))
+
+    def test_formal_historical_recoverable_receipt_contract_is_bound(self):
+        html = {
+            "status": "success",
+            "doc_id": DOC_ID,
+            "source_format": "html",
+            "complete": True,
+            "sections": {
+                "abstract": "Abstract evidence.",
+                "description": "Description evidence.",
+                "claims": "1. Object data.",
+            },
+            "raw_fulltext": (
+                f"# {DOC_ID}\n\nAbstract\n\nAbstract evidence.\n\n"
+                "Description\n\nDescription evidence.\n\n"
+                "Claims\n\n1. Object data."
+            ),
+            "fulltext": (
+                f"# {DOC_ID}\n\nAbstract\n\nAbstract evidence.\n\n"
+                "Description\n\nDescription evidence.\n\n"
+                "Claims\n\n1. Object data."
+            ),
+            "evidence_ref": f"https://patents.google.com/patent/{DOC_ID}/en",
+        }
+
+        for case in ("missing_receipt_fields", "source_binding", "valid"):
+            with self.subTest(case=case):
+                self._prepare_formal_case()
+                with self.assertRaisesRegex(M2Error, "fetch_needs_input:sources_exhausted"):
+                    self._run_formal_m3(
+                        fetch_responses=[{
+                            "status": "failed", "error": "network_failed",
+                        }],
+                        fetch_source_map=True,
+                    )
+                initial_calls = self.formal_fetch_calls
+                with sqlite3.connect(self.database) as connection:
+                    row = connection.execute(
+                        """
+                        SELECT t.attempt_id, t.call_seq, t.args_json,
+                               t.result_summary_json, a.attempt_dir
+                        FROM tool_calls AS t
+                        JOIN attempts AS a
+                          ON a.case_id = t.case_id
+                         AND a.task_key = t.task_key
+                         AND a.attempt_id = t.attempt_id
+                        WHERE t.case_id = ? AND t.task_key = ?
+                          AND t.tool_name = 'fetch_source'
+                        ORDER BY t.call_seq DESC LIMIT 1
+                        """,
+                        (CASE_ID, f"fetch:{DOC_ID}"),
+                    ).fetchone()
+                attempt_id, call_seq, args_json, summary_json, attempt_dir = row
+                args = json.loads(args_json)
+                summary = json.loads(summary_json)
+                self.assertEqual(args["source"], "google_patents_pdf")
+                if case == "missing_receipt_fields":
+                    receipt = json.loads(
+                        (self.workspace / summary["receipt_path"]).read_text(encoding="utf-8")
+                    )
+                    for key in ("receipt_id", "complete", "acquired", "identity_status"):
+                        receipt.pop(key)
+                    replacement = self._replacement_artifact(
+                        receipt, summary["receipt_path"], attempt_id, attempt_dir,
+                        "review_bad.json",
+                    )
+                    summary.update(
+                        receipt_path=replacement["relative_path"],
+                        receipt_sha256=replacement["sha256"],
+                    )
+                elif case == "source_binding":
+                    receipt = json.loads(
+                        (self.workspace / summary["receipt_path"]).read_text(encoding="utf-8")
+                    )
+                    receipt.update(
+                        source="google_patents_html",
+                        receipt_id=f"{attempt_id}:google_patents_html:{DOC_ID}",
+                    )
+                    replacement = self._replacement_artifact(
+                        receipt, summary["receipt_path"], attempt_id, attempt_dir,
+                        "review_rebound.json",
+                    )
+                    summary.update(
+                        source="google_patents_html",
+                        receipt_id=receipt["receipt_id"],
+                        receipt_path=replacement["relative_path"],
+                        receipt_sha256=replacement["sha256"],
+                    )
+                if case != "valid":
+                    with sqlite3.connect(self.database) as connection:
+                        connection.execute(
+                            """
+                            UPDATE tool_calls SET result_summary_json = ?
+                            WHERE case_id = ? AND task_key = ?
+                              AND attempt_id = ? AND call_seq = ?
+                            """,
+                            (
+                                json.dumps(summary, ensure_ascii=False, sort_keys=True),
+                                CASE_ID, f"fetch:{DOC_ID}", attempt_id, call_seq,
+                            ),
+                        )
+                if case == "valid":
+                    result = self._run_formal_m3(
+                        fetch_responses=[
+                            {"status": "failed", "error": "network_failed"}, html,
+                        ],
+                        fetch_until_success=True,
+                        fetch_source_map=True,
+                        resume=True,
+                    )
+                    self.assertEqual(result["status"], "compare_selected")
+                    self.assertEqual(self.formal_fetch_calls - initial_calls, 2)
+                    facts = self.graphs["fetch"][0].messages[0]["existing_receipts"]
+                    self.assertEqual(len(facts), 1)
+                    self.assertEqual(
+                        (facts[0]["source"], facts[0]["status"], facts[0]["reason_code"]),
+                        ("google_patents_pdf", "recoverable", "network_failed"),
+                    )
+                else:
+                    with self.assertRaisesRegex(M2Error, "fetch_receipt_"):
+                        self._run_formal_m3(
+                            fetch_responses=[html],
+                            fetch_until_success=True,
+                            fetch_source_map=True,
+                            resume=True,
+                        )
+                    self.assertEqual(self.formal_fetch_calls, initial_calls)
+                    self.assertIsNone(current_selection(
+                        self.database, CASE_ID, f"fetch:{DOC_ID}"
+                    ))
+                    self.assertIsNone(current_selection(
+                        self.database, CASE_ID, f"compare:{DOC_ID}"
+                    ))
+
+    def test_formal_historical_fatal_receipt_blocks_a_different_source_on_resume(self):
+        html = {
+            "status": "success",
+            "doc_id": DOC_ID,
+            "source_format": "html",
+            "complete": True,
+            "sections": {
+                "abstract": "Abstract evidence.",
+                "description": "Description evidence.",
+                "claims": "1. Object data.",
+            },
+            "raw_fulltext": f"# {DOC_ID}\n\nAbstract\n\nDescription\n\nClaims",
+            "fulltext": f"# {DOC_ID}\n\nAbstract\n\nDescription\n\nClaims",
+            "evidence_ref": f"https://patents.google.com/patent/{DOC_ID}/en",
+        }
+        with self.assertRaisesRegex(M2Error, "identity_mismatch"):
+            self._run_formal_m3(
+                fetch_responses=[
+                    {"status": "failed", "error": "identity_mismatch"},
+                ],
+                fetch_source_map=True,
+            )
+        self.assertEqual(self.formal_fetch_calls, 1)
+        with self.assertRaisesRegex(M2Error, "identity_mismatch"):
+            self._run_formal_m3(
+                fetch_responses=[html], fetch_source_map=True, resume=True,
+            )
+        self.assertEqual(self.formal_fetch_calls, 1)
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"fetch:{DOC_ID}"))
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"compare:{DOC_ID}"))
+
+    def test_formal_unknown_historical_fatal_error_class_is_sanitized(self):
+        secret = "private_secret_token"
+        with self.assertRaisesRegex(M2Error, "identity_mismatch"):
+            self._run_formal_m3(
+                fetch_responses=[{
+                    "status": "failed", "error": "identity_mismatch",
+                }],
+                fetch_source_map=True,
+            )
+        self.assertEqual(self.formal_fetch_calls, 1)
+        with sqlite3.connect(self.database) as connection:
+            row = connection.execute(
+                """
+                SELECT t.attempt_id, t.call_seq, t.result_summary_json,
+                       a.attempt_dir
+                FROM tool_calls AS t
+                JOIN attempts AS a
+                  ON a.case_id = t.case_id
+                 AND a.task_key = t.task_key
+                 AND a.attempt_id = t.attempt_id
+                WHERE t.case_id = ? AND t.task_key = ?
+                  AND t.tool_name = 'fetch_source'
+                ORDER BY t.call_seq DESC LIMIT 1
+                """,
+                (CASE_ID, f"fetch:{DOC_ID}"),
+            ).fetchone()
+        attempt_id, call_seq, summary_json, attempt_dir = row
+        summary = json.loads(summary_json)
+        receipt = json.loads(
+            (self.workspace / summary["receipt_path"]).read_text(encoding="utf-8")
+        )
+        receipt.update(reason_code=secret, error_class=secret)
+        replacement = self._replacement_artifact(
+            receipt, summary["receipt_path"], attempt_id, attempt_dir,
+            "review_bad_fatal_error_class.json",
+        )
+        summary.update(
+            reason_code=secret,
+            error_class=secret,
+            receipt_path=replacement["relative_path"],
+            receipt_sha256=replacement["sha256"],
+        )
+        with sqlite3.connect(self.database) as connection:
+            connection.execute(
+                """
+                UPDATE tool_calls
+                SET result_summary_json = ?, error_class = ?
+                WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND call_seq = ?
+                """,
+                (
+                    json.dumps(summary, ensure_ascii=False, sort_keys=True), secret,
+                    CASE_ID, f"fetch:{DOC_ID}", attempt_id, call_seq,
+                ),
+            )
+            before = connection.execute(
+                """
+                SELECT
+                    (SELECT count(*) FROM attempts WHERE task_key = ?) AS attempts,
+                    (SELECT count(*) FROM model_calls WHERE task_key = ?) AS models,
+                    (SELECT count(*) FROM tool_calls WHERE task_key = ?) AS tools,
+                    (SELECT count(*) FROM artifacts WHERE task_key = ?) AS artifacts
+                """,
+                (
+                    f"fetch:{DOC_ID}", f"fetch:{DOC_ID}",
+                    f"fetch:{DOC_ID}", f"fetch:{DOC_ID}",
+                ),
+            ).fetchone()
+
+        with self.assertRaisesRegex(M2Error, "fetch_receipt_error_class_invalid"):
+            self._run_formal_m3(
+                fetch_responses=[], fetch_source_map=True, resume=True,
+            )
+        self.assertEqual(self.formal_fetch_calls, 1)
+        self.assertEqual(self.graphs.get("fetch", []), [])
+        with sqlite3.connect(self.database) as connection:
+            after = connection.execute(
+                """
+                SELECT
+                    (SELECT count(*) FROM attempts WHERE task_key = ?) AS attempts,
+                    (SELECT count(*) FROM model_calls WHERE task_key = ?) AS models,
+                    (SELECT count(*) FROM tool_calls WHERE task_key = ?) AS tools,
+                    (SELECT count(*) FROM artifacts WHERE task_key = ?) AS artifacts
+                """,
+                (
+                    f"fetch:{DOC_ID}", f"fetch:{DOC_ID}",
+                    f"fetch:{DOC_ID}", f"fetch:{DOC_ID}",
+                ),
+            ).fetchone()
+        self.assertEqual(after, before)
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"fetch:{DOC_ID}"))
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"compare:{DOC_ID}"))
+
+    def test_formal_historical_tampered_success_blocks_a_different_source_on_resume(self):
+        pdf_text = (
+            f"{DOC_ID}\n\nAbstract evidence.\n\nDescription evidence.\n\n"
+            "Claims evidence."
+        )
+        pdf = {
+            "status": "success",
+            "doc_id": DOC_ID,
+            "source_format": "pdf",
+            "complete": True,
+            "extracted_text": pdf_text,
+            "raw_fulltext": pdf_text,
+            "fulltext": pdf_text,
+            "evidence_ref": f"https://patents.google.com/patent/{DOC_ID}/en",
+        }
+        with self.assertRaisesRegex(M2Error, "all fetch"):
+            self._run_formal_m3(
+                fetch_responses=[pdf],
+                fetch_source_map=True,
+                post_tool_technical_failures={
+                    ("fetch", "primary"), ("fetch", "fallback"),
+                },
+            )
+        self.assertEqual(self.formal_fetch_calls, 1)
+        with sqlite3.connect(self.database) as connection:
+            row = connection.execute(
+                """
+                SELECT result_summary_json FROM tool_calls
+                WHERE task_key = ? AND tool_name = 'fetch_source'
+                ORDER BY rowid LIMIT 1
+                """,
+                (f"fetch:{DOC_ID}",),
+            ).fetchone()
+        receipt_path = json.loads(row[0])["receipt_path"]
+        receipt = json.loads((self.workspace / receipt_path).read_text(encoding="utf-8"))
+        source_artifact = self.workspace / receipt["source_path"]
+        os.chmod(source_artifact, 0o644)
+        source_artifact.write_text(
+            "tampered", encoding="utf-8"
+        )
+        html = {
+            "status": "success",
+            "doc_id": DOC_ID,
+            "source_format": "html",
+            "complete": True,
+            "sections": {
+                "abstract": "Abstract evidence.",
+                "description": "Description evidence.",
+                "claims": "1. Object data.",
+            },
+            "raw_fulltext": f"# {DOC_ID}\n\nAbstract\n\nDescription\n\nClaims",
+            "fulltext": f"# {DOC_ID}\n\nAbstract\n\nDescription\n\nClaims",
+            "evidence_ref": f"https://patents.google.com/patent/{DOC_ID}/en",
+        }
+        with self.assertRaisesRegex(M2Error, "fetch_receipt_integrity_failed"):
+            self._run_formal_m3(
+                fetch_responses=[html], fetch_source_map=True, resume=True,
+            )
+        self.assertEqual(self.formal_fetch_calls, 1)
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"fetch:{DOC_ID}"))
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"compare:{DOC_ID}"))
+
+    def test_formal_fetch_cannot_skip_screen_read(self):
+        with self.assertRaisesRegex(M2Error, "screen_read_required"):
+            self._run_formal_m3(
+                skip_required_reads={"fetch"}, fetch_source_map=True,
+            )
+        self.assertEqual(self.formal_fetch_calls, 0)
+        self.assertEqual(self.graphs["fetch"][0].read_paths, [])
+        with sqlite3.connect(self.database) as connection:
+            rows = connection.execute(
+                """
+                SELECT tool_name, status, error_class FROM tool_calls
+                WHERE task_key = ? ORDER BY call_seq
+                """,
+                (f"fetch:{DOC_ID}",),
+            ).fetchall()
+        self.assertEqual(rows, [
+            ("fetch_source", "failed", "screen_read_required"),
+            ("finish_fetch", "completed", None),
+        ])
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"fetch:{DOC_ID}"))
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"compare:{DOC_ID}"))
+
+    def test_formal_fetch_fatal_state_is_shared_and_does_not_fallback(self):
+        bad = {
+            "status": "success",
+            "doc_id": "EP3416029A2",
+            "source_format": "pdf",
+            "complete": True,
+            "raw_fulltext": "EP3416029A2 text",
+            "fulltext": "EP3416029A2 text",
+            "evidence_ref": "https://patents.google.com/patent/EP3416029A2/en",
+            "extracted_text": "EP3416029A2 text",
+        }
+        with self.assertRaisesRegex(M2Error, "compare_fetch_identity_mismatch"):
+            self._run_formal_m3(
+                fetch_responses=[bad],
+                fetch_source_map=True,
+            )
+        self.assertEqual(len(self.graphs["fetch"]), 1)
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT status, error_class FROM attempts WHERE task_key = ?",
+                (f"fetch:{DOC_ID}",),
+            ).fetchone(), ("failed", "compare_fetch_identity_mismatch"))
+
+    def test_formal_fetch_does_not_require_legacy_fetch_prompt(self):
+        self.assertEqual(
+            self._run_formal_m3()["status"],
+            "compare_selected",
+        )
+
+    def test_formal_fetch_transport_fallback_reuses_persisted_receipt(self):
+        raw_fulltext = (
+            "【说明书】\n"
+            "Description.\n"
+            "【权利要求书】\n"
+            "1. Object data."
+        )
+        epo = {
+            "status": "success",
+            "doc_id": DOC_ID,
+            "source_format": "epo",
+            "complete": True,
+            "sections": {
+                "description": "Description.",
+                "claims": "1. Object data.",
+            },
+            "evidence_ref": "https://ops.epo.org/3.2/rest-services/published-data",
+            "raw_fulltext": raw_fulltext,
+            "fulltext": f"# {DOC_ID}\n\n{raw_fulltext}",
+        }
+        result = self._run_formal_m3(
+            fetch_responses=[epo],
+            post_tool_technical_failures={("fetch", "primary")},
+        )
+        self.assertEqual(result["status"], "compare_selected")
+        self.assertEqual(self.formal_fetch_calls, 1)
+        self.assertNotIn(DOC_ID, raw_fulltext)
+        with sqlite3.connect(self.database) as connection:
+            attempts = connection.execute(
+                """
+                SELECT attempt_id, candidate_position, status,
+                       execution_mode, source_attempt_id
+                FROM attempts WHERE task_key = ? ORDER BY attempt_id
+                """,
+                (f"fetch:{DOC_ID}",),
+            ).fetchall()
+        self.assertEqual(attempts[0][1:], (1, "failed", "run", None))
+        self.assertEqual(attempts[1][1:], (2, "completed", "reuse", attempts[0][0]))
 
     @staticmethod
     def _m4_3_gap_kwargs():
@@ -2063,7 +3008,7 @@ class M3SchemaRepairTest(unittest.TestCase):
         self.assertNotIn(b"raw-schema-output-screen", persisted)
 
     def test_search_fetch_and_compare_share_the_schema_repair_loop(self):
-        for role in ("search", "fetch", "compare"):
+        for role in ("search", "compare"):
             with self.subTest(role=role):
                 self._prepare_formal_case()
                 self.assertEqual(
@@ -2074,8 +3019,22 @@ class M3SchemaRepairTest(unittest.TestCase):
                 self.assertEqual((len(graphs), graphs[0].calls), (1, 2))
                 self.assertEqual(len(self._validation_summaries(
                     "search:round_001" if role == "search"
-                    else f"fetch:{DOC_ID}" if role == "fetch" else f"compare:{DOC_ID}"
+                    else f"compare:{DOC_ID}"
                 )), 1)
+
+    def test_fetch_schema_failure_does_not_replay_or_fallback(self):
+        with self.assertRaisesRegex(M2Error, "fetch:EP3416029A1 model returned no valid structured output"):
+            self._run_formal_m3(schema_failures={"fetch": 1})
+        graph = self.graphs["fetch"][0]
+        self.assertEqual((len(self.graphs["fetch"]), graph.calls), (1, 1))
+        self.assertEqual(self._validation_summaries(f"fetch:{DOC_ID}"), [])
+        self.assertIsNone(current_selection(self.database, CASE_ID, f"fetch:{DOC_ID}"))
+        with sqlite3.connect(self.database) as connection:
+            attempt = connection.execute(
+                "SELECT status, error_class FROM attempts WHERE task_key = ?",
+                (f"fetch:{DOC_ID}",),
+            ).fetchone()
+        self.assertEqual(attempt, ("failed", "model_output_failed"))
 
     def test_m4_3_gap_search_repairs_only_missing_required_reads(self):
         values, follow_up_doc_id = self._m4_3_gap_kwargs()
@@ -2336,8 +3295,8 @@ class M3SchemaRepairTest(unittest.TestCase):
             m4_3=True,
             barriers={"fetch": threading.Barrier(2)},
         )
-        self.assertEqual(result["status"], "m4_3_coverage_closed")
-        self.assertEqual(sorted(graph.calls for graph in self.graphs["fetch"]), [2, 2])
+        self.assertEqual(result["status"], "m4_3_round_barrier_open")
+        self.assertEqual(sorted(graph.calls for graph in self.graphs["fetch"]), [1, 1])
         with sqlite3.connect(self.database) as connection:
             rows = connection.execute(
                 """
@@ -2346,13 +3305,7 @@ class M3SchemaRepairTest(unittest.TestCase):
                 ORDER BY task_key
                 """
             ).fetchall()
-        self.assertEqual(len(rows), 2)
-        self.assertEqual(len({Path(row[2]).parent for row in rows}), 2)
-        for task_key, attempt_id, relative_path in rows:
-            self.assertEqual(Path(relative_path).parts[-2], attempt_id)
-            value = json.loads((self.workspace / relative_path).read_text())
-            self.assertEqual((value["role"], value["field_paths"]), ("fetch", ["doc_id"]))
-            self.assertNotIn("doc_id", value)
+        self.assertEqual(rows, [])
         self.assertNotIn(
             b"raw-schema-output-fetch",
             b"".join(path.read_bytes() for path in self.workspace.rglob("*") if path.is_file()),

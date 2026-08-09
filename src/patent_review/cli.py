@@ -79,8 +79,12 @@ def _fixture_m3(document: dict) -> dict:
 
     def fetch(context):
         context["read_file"](context["screen_path"])
-        context["fetch"](context["doc_id"])
-        return {"doc_id": context["doc_id"]}
+        result = context["fetch_source"](
+            context["source_priority"][0], context["doc_id"]
+        )
+        if result.get("status") == "success":
+            return context["submit_fetch"](result["receipt_id"])
+        return context["finish_fetch"]("needs_input", "sources_exhausted")
 
     def compare(context):
         for path, _sha256 in context["packet"]["inputs"].values():

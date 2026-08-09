@@ -58,6 +58,7 @@ TARGET_FETCH_SOURCES = (
     "public_official_pdf",
     "epo_fulltext",
 )
+FETCH_SOURCE_LIMIT = 8
 ApplicantType = Literal[
     "university", "research_institute", "enterprise", "individual", "unknown"
 ]
@@ -82,11 +83,18 @@ source patent contract for professional policy. The Runner owns persistence and 
 identity; ignore legacy Write/Bash/output mechanics. Use read_file, return exactly
 {\"decision\":\"selected\"} or {\"decision\":\"rejected\"}, and do not fetch, compare,
 or enter later rounds.""",
-    "fetch": """This is the formal M3.2 single-document Fetch slice. Follow the appended
-source patent contract for professional policy. The Runner owns immutable persistence and
-the 8-call limit; ignore legacy Write/Bash/output mechanics. Use read_file and call
-fetch(doc_id). The Runner applies the exact configured source order; never substitute
-another publication.""",
+    "fetch": """You are the single-document M3 Fetch Agent. The Runner supplies the canonical
+doc_id, jurisdiction, document category/format, allowed sources, default source priority,
+existing receipt facts, and remaining source-call budget. Read the exact screen_path first.
+Choose one allowed source at a time with fetch_source(source, doc_id); the Runner never
+performs fallback for you. A result with acquired=true, complete=true, and
+identity_status=confirmed may be committed only by calling submit_fetch(receipt_id).
+unavailable, timeout, unsupported, text_missing, and incomplete are recoverable facts:
+choose another allowed source when one exists. Identity, path, hash, evidence, or doc_id
+conflicts are fatal: stop. If no usable source remains, call finish_fetch with
+status=needs_input and a safe reason_code. After a terminal tool, call no more tools.
+Natural-language final text and a bare doc_id are never evidence. Do not use family
+substitutes or invent OCR capabilities.""",
     "compare": """This is the formal M3.2 single-document Compare slice. Follow the
 appended source patent contract for professional policy. The Runner owns input packets and
 persistence; ignore legacy Write/Bash/output mechanics. Use read_file, cover every Feature
@@ -103,12 +111,11 @@ The Runner exclusively owns candidate identity, candidate position, and persiste
 Return exactly one decision field with selected or rejected; never return doc_id, candidate_doc_id,
 candidate_position, receipt fields, or any other field. Missing paths must not be guessed, derived, or read.""",
     "fetch": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
-The SOURCE PATENT CONTRACT and every references/ file it mentions are already embedded above for professional policy only. Do not use case read_file to reread any source-contract, Skill, or reference path; those are not case artifacts.
-This role may call read_file only with the exact supplied screen_path value. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names.
-After that, call fetch(doc_id) directly. Do not look for or read legacy/fulltext/reference files first.
-After fetch returns status success, call no more tools and return only the schema field doc_id,
-exactly equal to the supplied doc_id. Do not copy receipt, source, or fulltext fields into the final result.
-Missing paths must not be guessed, derived, or read.""",
+Read only the exact supplied screen_path with read_file. Never prepend project_path, workspace,
+or case_id; never use absolute paths or invent legacy fixed names. Use only the Runner-provided
+allowed_sources and call fetch_source for one source at a time. Do not read source bodies into
+the model; receipt facts are sufficient. A terminal tool call is required; missing paths must
+not be guessed, derived, or read.""",
     "compare": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
 This role may call read_file only with the exact paths listed in packet.inputs. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names. Missing paths must not be guessed, derived, or read.""",
 }
@@ -226,11 +233,6 @@ class ScreenAgentResultSchema(TypedDict):
 
 
 @with_config(ConfigDict(extra="forbid", strict=True))
-class FetchAgentResultSchema(TypedDict):
-    doc_id: str
-
-
-@with_config(ConfigDict(extra="forbid", strict=True))
 class ComparisonSchema(TypedDict):
     feature_id: str
     conclusion: Literal["disclosed", "not_disclosed", "uncertain"]
@@ -264,6 +266,12 @@ class _M3ToolInputValidationError(M2Error):
 
 class _M3RequiredArtifactReadError(M2Error):
     pass
+
+
+class _M3FetchTerminalError(M2Error):
+    def __init__(self, error_class: str) -> None:
+        self.error_class = error_class
+        super().__init__(error_class)
 
 
 class _AgentReadPathError(M2Error):
@@ -1215,6 +1223,28 @@ def _invoke_candidate_model(
         raise M2Error("model execution adapter is not configured")
 
     for position, candidate, runtime in candidates:
+        execution_mode = (
+            context.get("_execution_mode", "run")
+            if isinstance(context.get("_execution_mode", "run"), str)
+            else "run"
+        )
+        source_attempt_id = (
+            context.get("_source_attempt_id")
+            if isinstance(context.get("_source_attempt_id"), str)
+            else None
+        )
+        if role == "fetch":
+            fetch_state = context.get("_fetch_state")
+            reuse_source = (
+                fetch_state.get("reuse_source")
+                if isinstance(fetch_state, dict)
+                else None
+            )
+            if isinstance(reuse_source, dict) and isinstance(
+                reuse_source.get("attempt_id"), str
+            ):
+                execution_mode = "reuse"
+                source_attempt_id = reuse_source["attempt_id"]
         attempt_id, attempt_dir = _start_attempt(
             database,
             case_workspace,
@@ -1222,6 +1252,8 @@ def _invoke_candidate_model(
             task_key,
             role,
             route_snapshot,
+            execution_mode=execution_mode,
+            source_attempt_id=source_attempt_id,
             candidate_position=position,
         )
         attempt_context = {
@@ -1284,7 +1316,44 @@ def _invoke_candidate_model(
                 "failed",
                 error_class=error.error_class,
             )
+            if role == "fetch":
+                fetch_state = context.get("_fetch_state")
+                fatal_error = (
+                    fetch_state.get("fatal_error")
+                    if isinstance(fetch_state, dict)
+                    else None
+                )
+                if isinstance(fatal_error, str):
+                    terminate_attempt(
+                        database,
+                        case_id,
+                        task_key,
+                        attempt_id,
+                        "failed",
+                        error_class=fatal_error,
+                    )
+                    raise M2Error(fatal_error) from None
             continue
+        except _M3FetchTerminalError as error:
+            _record_model_attempt_failure(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                route_snapshot,
+                prompt_sha256,
+                position,
+                error.error_class,
+            )
+            terminate_attempt(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                "failed",
+                error_class=error.error_class,
+            )
+            raise M2Error(error.error_class) from None
         except _TaskInfoValidationError as error:
             _record_model_attempt_failure(
                 database,
@@ -2817,7 +2886,6 @@ def create_langchain_m3_agent(
     schemas = {
         "search": SearchAgentResultSchema,
         "screen": ScreenAgentResultSchema,
-        "fetch": FetchAgentResultSchema,
         "compare": CompareAgentResultSchema,
     }
     active_context: dict = {}
@@ -2864,26 +2932,45 @@ def create_langchain_m3_agent(
         with tool_lock:
             return active_context["epo_search"](query)
 
-    def fetch(doc_id: str) -> dict:
-        """Fetch exact fulltext for one screened patent publication."""
+    def fetch_source(source: str, doc_id: str) -> dict:
+        """Acquire one exact publication from one Runner-approved source."""
         with tool_lock:
-            return active_context["fetch"](doc_id)
+            return active_context["fetch_source"](source, doc_id)
+
+    def submit_fetch(receipt_id: str) -> dict:
+        """Commit one Runner-validated acquisition receipt."""
+        with tool_lock:
+            result = active_context["submit_fetch"](receipt_id)
+            if isinstance(result, dict) and result.get("status") == "submitted":
+                active_context["_fetch_terminal"] = result
+            return result
+
+    def finish_fetch(status: str, reason_code: str) -> dict:
+        """End Fetch without a usable receipt, preserving a safe reason code."""
+        with tool_lock:
+            result = active_context["finish_fetch"](status, reason_code)
+            if isinstance(result, dict) and result.get("status") == "needs_input":
+                active_context["_fetch_terminal"] = result
+            return result
 
     tools = {
         "search": [read_file, epo_search],
         "screen": [read_file],
-        "fetch": [read_file, fetch],
+        "fetch": [read_file, fetch_source, submit_fetch, finish_fetch],
         "compare": [read_file],
     }
-    graph = create_agent(
-        model=model,
-        tools=tools[role],
-        system_prompt=prompt,
-        response_format=ToolStrategy(schemas[role], handle_errors=False),
-        checkpointer=False,
-        store=None,
-        name=role,
+    agent_options = {
+        "model": model,
+        "tools": tools[role],
+        "system_prompt": prompt,
+        "checkpointer": False,
+        "store": None,
+        "name": role,
+    }
+    agent_options["response_format"] = (
+        None if role == "fetch" else ToolStrategy(schemas[role], handle_errors=False)
     )
+    graph = create_agent(**agent_options)
 
     def invoke(context: dict) -> object:
         nonlocal active_context, validation_seq, repairable_tool_error, required_reads, registered_read_paths, successful_reads
@@ -3030,7 +3117,12 @@ def create_langchain_m3_agent(
                 "feature_sha256", "prior_art_cutoff_date",
             ),
             "screen": ("case_id", "search_path", "search_sha256", "candidate"),
-            "fetch": ("case_id", "doc_id", "screen_path", "screen_sha256"),
+            "fetch": (
+                "case_id", "doc_id", "screen_path", "screen_sha256",
+                "jurisdiction", "document_category", "document_format",
+                "allowed_sources", "source_priority", "existing_receipts",
+                "remaining_budget",
+            ),
             "compare": ("case_id", "packet"),
         }[role]
         optional_fields = {
@@ -3047,6 +3139,29 @@ def create_langchain_m3_agent(
             context, context["task_key"], hashlib.sha256(prompt.encode()).hexdigest()
         )
         with ls.tracing_context(enabled=False):
+            if role == "fetch":
+                payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
+                result = invoke_model(
+                    lambda: graph.invoke(payload, {"callbacks": callbacks})
+                    if callbacks else graph.invoke(payload)
+                )
+                fetch_state = context.get("_fetch_state")
+                fatal_error = (
+                    fetch_state.get("fatal_error")
+                    if isinstance(fetch_state, dict)
+                    else None
+                )
+                if isinstance(fatal_error, str):
+                    raise _M3FetchTerminalError(fatal_error)
+                if (
+                    not isinstance(fetch_state, dict)
+                    or not fetch_state.get("screen_read")
+                ):
+                    raise _M3FetchTerminalError("screen_read_required")
+                terminal = context.get("_fetch_terminal")
+                if terminal is None:
+                    raise _M3FetchTerminalError("fetch_terminal_missing")
+                return terminal
             for repair in range(2):
                 repairable_tool_error = False
                 payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
@@ -3302,7 +3417,11 @@ def _compare_fetch_validation(
         expected_format = "html" if source == "google_patents_html" else "epo"
         if response.get("source_format") != expected_format or not isinstance(sections, dict):
             raise M2Error("compare_fetch_schema_invalid")
-        for name in ("abstract", "description", "claims"):
+        required_sections = (
+            ("abstract", "description", "claims")
+            if source == "google_patents_html" else ("description", "claims")
+        )
+        for name in required_sections:
             section = sections.get(name)
             if not isinstance(section, str) or not section.strip():
                 raise M2Error("compare_fetch_incomplete")
@@ -3313,10 +3432,18 @@ def _compare_fetch_validation(
     elif not isinstance(response.get("extracted_text"), str) or not response["extracted_text"].strip():
         raise M2Error("compare_fetch_incomplete")
 
-    normalized = _normalized_text(fulltext).casefold()
-    marker_groups = (("abstract", "摘要"), ("description", "说明书"), ("claims", "权利要求"))
-    if any(not any(marker in normalized for marker in group) for group in marker_groups):
-        raise M2Error("compare_fetch_incomplete")
+    if source != "epo_fulltext":
+        normalized = _normalized_text(fulltext).casefold()
+        marker_groups = (
+            ("abstract", "摘要"),
+            ("description", "说明书"),
+            ("claims", "权利要求"),
+        )
+        if any(
+            not any(marker in normalized for marker in group)
+            for group in marker_groups
+        ):
+            raise M2Error("compare_fetch_incomplete")
     return response
 
 
@@ -3377,6 +3504,8 @@ def _m3_capacities() -> dict[str, threading.BoundedSemaphore]:
 
 
 def _m3_prompt(role: str, source_contract: str) -> str:
+    if role == "fetch":
+        return M3_PROMPTS[role] + "\n\n" + M3_RUNTIME_PATH_OVERLAY[role]
     return (
         M3_PROMPTS[role]
         + "\n\nSOURCE PATENT CONTRACT:\n"
@@ -3393,6 +3522,7 @@ def _m3_model(
     fixed_agent: Callable[[dict], object] | None,
     runtime_candidates: Sequence[RuntimeCandidate] | None,
     prompt: str,
+    attempt_context: Mapping[str, object] | None = None,
 ) -> tuple[object, str, str]:
     fixed_invoke = (
         None if fixed_agent is None else lambda context: invoke(context, fixed_agent)
@@ -3411,7 +3541,12 @@ def _m3_model(
         return _invoke_candidate_model(
             database, workspace, case_id, task_key, role, route,
             hashlib.sha256(prompt.encode()).hexdigest(),
-            {"case_id": case_id, "task_key": task_key, "execution_profile": profile},
+            {
+                "case_id": case_id,
+                "task_key": task_key,
+                "execution_profile": profile,
+                **(dict(attempt_context) if attempt_context is not None else {}),
+            },
             fixed_invoke=fixed_invoke, runtime_candidates=runtime_candidates,
             factory=factory,
         )
@@ -3996,175 +4131,854 @@ def _run_m3(
     doc_id = state["screen"][1]["doc_id"]
     fetch_key = f"fetch:{doc_id}"
     if state["fetch"] is None:
-        source_map = fetch_source if isinstance(fetch_source, Mapping) else None
+        source_map = (
+            dict(fetch_source) if isinstance(fetch_source, Mapping)
+            else {"epo_fulltext": fetch_source} if callable(fetch_source) else {}
+        )
+        allowed_sources = tuple(
+            source for source in TARGET_FETCH_SOURCES
+            if callable(source_map.get(source))
+            and not (source == "epo_fulltext" and doc_id.startswith("CN"))
+        )
         calls = {
             "tool_seq": 0,
             "source_calls": 0,
-            "called_sources": set(),
-            "successes": [],
+            "receipts": {},
             "fatal_error": None,
+            "fetch_state": {
+                "fatal_error": None,
+                "preflight_error": None,
+                "reuse_source": None,
+                "screen_read": False,
+            },
+            "terminal": None,
+            "submitted": None,
+        }
+        recoverable_source_errors = {
+            "adapter_unavailable", "epo_process_failed", "epo_tool_failed",
+            "fetch_limit_reached", "html_sections_incomplete", "incomplete",
+            "invalid_content_length",
+            "invalid_content_type", "invalid_pdf_magic", "invalid_patent_html",
+            "mcp_timeout", "mcp_unavailable", "network_failed", "network_timeout",
+            "patent_source_mcp_unavailable", "patent_source_unavailable",
+            "pdf_text_incomplete", "pdf_too_large", "pdf_unreadable",
+            "redirect_limit_exceeded", "response_too_large",
+            "screen_read_required", "source_failed", "source_unavailable", "text_missing",
+            "timeout", "unavailable", "unsupported",
         }
 
-        def invoke(context, agent):
-            def next_seq():
-                calls["tool_seq"] += 1
-                return calls["tool_seq"]
+        def recoverable_source_error(reason: str) -> bool:
+            return reason in recoverable_source_errors or re.fullmatch(
+                r"http_status_[1-5][0-9]{2}", reason
+            ) is not None
 
-            def read_file(path):
-                return _read_agent_file(workspace, context, fetch_key, next_seq(), path)
+        fatal_source_errors = {
+            "compare_fetch_evidence_missing", "compare_fetch_identity_mismatch",
+            "compare_fetch_schema_invalid", "evidence_mismatch", "fetch_identity_mismatch",
+            "hash_mismatch", "identity_conflict", "identity_mismatch",
+            "identity_not_unique", "invalid_application_number", "invalid_comparison_application",
+            "invalid_comparison_publication", "invalid_fetch_context",
+            "invalid_publication_number", "invalid_requested_identifier", "invalid_search_response",
+            "invalid_tool_args", "invalid_url", "mcp_protocol_error", "mcp_rpc_error",
+            "mcp_tool_contract_mismatch", "patent_evidence_url_mismatch",
+            "patent_source_contract_mismatch", "path_mismatch", "pdf_identity_mismatch",
+            "pdf_identity_not_unique", "publication_alias_unavailable",
+            "publication_identity_mismatch", "redirect_target_rejected",
+            "search_result_url_mismatch", "source_exception", "source_not_allowed",
+            "source_protocol_invalid", "url_boundary_rejected",
+        }
+        persisted_fatal_errors = fatal_source_errors | {
+            "fetch_artifact_failed", "fetch_source_protocol_error", "fetch_validation_failed",
+        }
 
-            def source_call(source_name, callback, strict):
-                calls["source_calls"] += 1
-                call_number = calls["source_calls"]
-                calls["called_sources"].add(source_name)
-                seq = next_seq()
-                _record_tool_start(
-                    database, case_id, fetch_key, context["_attempt_id"], seq,
-                    source_name if strict else "fetch",
-                    execution_profile=profile, args={"doc_id": doc_id},
-                )
-                try:
-                    raw = callback({"doc_id": doc_id})
-                except M2Error as error:
-                    raw = {
-                        "status": "invalid",
-                        "error_class": _safe_error(str(error), "source_validation_failed"),
-                    }
-                except Exception:
-                    raw = {"status": "failed", "error_class": "source_exception"}
-                if strict:
-                    try:
-                        if not isinstance(raw, dict) or raw.get("status") not in {"success", "failed"}:
-                            raise M2Error("compare_fetch_schema_invalid")
-                        if raw.get("status") == "success":
-                            raw = _compare_fetch_validation(doc_id, source_name, raw, profile)
-                    except M2Error as error:
-                        error_class = _safe_error(str(error), "compare_fetch_validation_failed")
-                        calls["fatal_error"] = error_class
-                        receipt = {
-                            "schema_version": 1, "source": source_name, "status": "failed",
-                            "doc_id": doc_id, "error_class": error_class,
-                        }
-                        receipt_artifact = _register_json(
-                            database, workspace, case_id, fetch_key, context["_attempt_id"],
-                            context["_attempt_dir"], f"receipt_{call_number:03d}.json",
-                            "fetch_receipt", receipt,
-                        )
-                        summary = {
-                            "status": "failed", "doc_id": doc_id,
-                            "receipt_path": receipt_artifact["relative_path"],
-                            "receipt_sha256": receipt_artifact["sha256"],
-                            "error_class": error_class,
-                        }
-                        _record_tool_end(
-                            database, case_id, fetch_key, context["_attempt_id"], seq,
-                            receipt, validation_error=error_class,
-                            error_class=error_class, result_summary=summary,
-                        )
-                        return {
-                            "status": "failed",
-                            "receipt_path": receipt_artifact["relative_path"],
-                            "receipt_sha256": receipt_artifact["sha256"],
-                            "error_class": error_class,
-                        }
-                valid = isinstance(raw, dict) and raw.get("status") == "success" and (
-                    raw.get("doc_id") == doc_id
-                    and isinstance(raw.get("raw_fulltext"), str) and raw["raw_fulltext"].strip()
-                    and isinstance(raw.get("fulltext"), str) and raw["fulltext"].strip()
-                )
-                if valid:
-                    try:
-                        _validate_evidence_profile(raw.get("evidence_ref"), profile)
-                    except M2Error:
-                        valid = False
-                if not valid:
-                    receipt = {
-                        "schema_version": 1,
-                        "source": source_name if strict else "epo",
-                        "status": "failed", "doc_id": doc_id,
-                        "error_class": _safe_error(
-                            raw.get("error_class") or raw.get("error") if isinstance(raw, dict) else None
-                        ),
-                    }
-                else:
-                    source = _register_bytes(
-                        database, workspace, case_id, fetch_key, context["_attempt_id"],
-                        context["_attempt_dir"], f"source_{call_number:03d}.txt",
-                        "source_fulltext", raw["raw_fulltext"].encode(),
-                    )
-                    fulltext = _register_bytes(
-                        database, workspace, case_id, fetch_key, context["_attempt_id"],
-                        context["_attempt_dir"], f"fulltext_{call_number:03d}.md",
-                        "compare_fulltext", raw["fulltext"].encode(),
-                    )
-                    receipt = {
-                        "schema_version": 1,
-                        "source": source_name if strict else "epo",
-                        "status": "success",
-                        "doc_id": doc_id, "evidence_ref": raw["evidence_ref"],
-                        "source_path": source["relative_path"], "source_sha256": source["sha256"],
-                        "fulltext_path": fulltext["relative_path"], "fulltext_sha256": fulltext["sha256"],
-                    }
-                receipt_artifact = _register_json(
-                    database, workspace, case_id, fetch_key, context["_attempt_id"],
-                    context["_attempt_dir"], f"receipt_{call_number:03d}.json",
-                    "fetch_receipt", receipt,
-                )
-                summary = {
-                    "status": receipt["status"], "doc_id": doc_id,
+        def classify_source_error(value: object) -> tuple[str, bool]:
+            if not isinstance(value, str) or re.fullmatch(r"[a-z][a-z0-9_]{0,127}", value) is None:
+                return "fetch_source_protocol_error", False
+            if recoverable_source_error(value):
+                return value, True
+            if value in fatal_source_errors:
+                return value, False
+            return "fetch_source_protocol_error", False
+
+        def remaining_budget() -> int:
+            return max(0, FETCH_SOURCE_LIMIT - calls["source_calls"])
+
+        def next_seq():
+            calls["tool_seq"] += 1
+            return calls["tool_seq"]
+
+        def set_fatal(reason: str) -> None:
+            calls["fatal_error"] = reason
+            calls["fetch_state"]["fatal_error"] = reason
+
+        def begin_tool(tool_name: str, args: dict) -> int:
+            seq = next_seq()
+            _record_tool_start(
+                database, case_id, fetch_key, calls["attempt_id"], seq,
+                tool_name, execution_profile=profile, args=args,
+            )
+            return seq
+
+        def finish_tool(
+            seq: int,
+            args: dict,
+            result: dict,
+            receipt_artifact: Mapping[str, object] | None = None,
+        ) -> dict:
+            summary = {
+                key: result[key] for key in (
+                    "status", "receipt_id", "source", "doc_id", "format",
+                    "acquired", "complete", "identity_status", "reason_code",
+                    "error_class", "remaining_budget",
+                ) if key in result
+            }
+            if (
+                "doc_id" not in summary
+                and isinstance(args.get("doc_id"), str)
+            ):
+                summary["doc_id"] = args["doc_id"]
+            if receipt_artifact is not None:
+                summary.update({
                     "receipt_path": receipt_artifact["relative_path"],
                     "receipt_sha256": receipt_artifact["sha256"],
-                }
-                if receipt.get("error_class"):
-                    summary["error_class"] = receipt["error_class"]
-                _record_tool_end(
-                    database, case_id, fetch_key, context["_attempt_id"], seq, receipt,
-                    error_class=receipt.get("error_class"), result_summary=summary,
-                )
-                result = {
-                    "status": receipt["status"], "receipt_path": receipt_artifact["relative_path"],
-                    "receipt_sha256": receipt_artifact["sha256"],
-                }
-                if valid:
-                    _record_tool_artifact(
-                        database, case_id, fetch_key, context["_attempt_id"], seq,
-                        receipt_artifact, include_size=False,
+                })
+            completed = result.get("status") in {"success", "submitted", "needs_input"}
+            _record_tool_end(
+                database, case_id, fetch_key, calls["attempt_id"], seq,
+                {"status": "success" if completed else "failed"},
+                error_class=(
+                    None if completed else _safe_error(
+                        result.get("error_class") or result.get("reason_code"),
+                        "fetch_tool_failed",
                     )
-                    result.update({key: receipt[key] for key in (
-                        "source_path", "source_sha256", "fulltext_path", "fulltext_sha256"
-                    )})
-                    calls["successes"].append(result)
-                return result
+                ),
+                result_summary=summary,
+            )
+            if completed and receipt_artifact is not None:
+                _record_tool_artifact(
+                    database, case_id, fetch_key, calls["attempt_id"], seq,
+                    receipt_artifact, include_size=False,
+                )
+            return result
 
-            def fetch(requested):
-                if requested != doc_id:
-                    return {"status": "failed", "error_class": "doc_id_mismatch"}
-                if calls["fatal_error"]:
-                    return {"status": "failed", "error_class": calls["fatal_error"]}
-                if source_map is None:
-                    if calls["source_calls"] >= 8:
-                        return {"status": "failed", "error_class": "fetch_limit_reached"}
-                    return source_call("epo", fetch_source, False)
-                for source_name in TARGET_FETCH_SOURCES:
-                    if source_name in calls["called_sources"]:
-                        continue
-                    callback = source_map.get(source_name)
-                    if not callable(callback):
-                        continue
-                    result = source_call(source_name, callback, True)
-                    if result["status"] == "success" or calls["fatal_error"]:
-                        return result
-                    if calls["source_calls"] >= 8:
-                        return {"status": "failed", "error_class": "fetch_limit_reached"}
-                return {"status": "failed", "error_class": "sources_exhausted"}
+        def record_tool(
+            tool_name: str,
+            args: dict,
+            result: dict,
+            receipt_artifact: Mapping[str, object] | None = None,
+        ) -> dict:
+            return finish_tool(
+                begin_tool(tool_name, args), args, result, receipt_artifact
+            )
 
-            return agent({
-                **context, "doc_id": doc_id, "fetch": fetch, "read_file": read_file,
+        def receipt_result(record: Mapping[str, object]) -> dict:
+            receipt = record["receipt"]
+            status = receipt["status"]
+            result = {
+                "status": "success" if status == "success" else status,
+                "receipt_id": receipt["receipt_id"],
+                "source": receipt["source"],
+                "doc_id": receipt["doc_id"],
+                "format": receipt.get("source_format"),
+                "acquired": status == "success",
+                "complete": receipt.get("complete") is True,
+                "identity_status": receipt.get("identity_status", "unknown"),
+                "remaining_budget": remaining_budget(),
+            }
+            if status != "success":
+                result["reason_code"] = receipt.get("reason_code", "source_failed")
+                result["error_class"] = receipt.get("error_class", result["reason_code"])
+            return result
+
+        def source_tool_result(source: object, status: str, reason: str) -> dict:
+            return {
+                "status": status,
+                "receipt_id": None,
+                "source": source,
+                "doc_id": doc_id,
+                "format": None,
+                "acquired": False,
+                "complete": False,
+                "identity_status": "conflict" if "identity" in reason else "unknown",
+                "reason_code": reason,
+                "error_class": reason,
+                "remaining_budget": remaining_budget(),
+            }
+
+        def persist_receipt(receipt: dict, name: str) -> dict:
+            return _register_json(
+                database, workspace, case_id, fetch_key, calls["attempt_id"],
+                calls["attempt_dir"], f"receipts/{name}.json",
+                "fetch_receipt", receipt,
+            )
+
+        def cache_record(
+            source: str, receipt: dict, receipt_artifact: Mapping[str, object]
+        ) -> dict:
+            record = {
+                "receipt": receipt,
+                "receipt_artifact": dict(receipt_artifact),
+            }
+            calls["receipts"][source] = record
+            if receipt.get("status") == "success":
+                calls["fetch_state"]["reuse_source"] = {
+                    "source": source,
+                    "attempt_id": calls["attempt_id"],
+                }
+            return record
+
+        def current_receipt_id(source: str) -> str:
+            return f"{calls['attempt_id']}:{source}:{doc_id}"
+
+        def _materialize_previous(source: str, receipt: dict, old_attempt: str) -> dict:
+            if receipt.get("source") != source or receipt.get("doc_id") != doc_id:
+                raise M2Error("fetch_receipt_identity_mismatch")
+            status = receipt.get("status")
+            if status != "success":
+                raise M2Error("fetch_receipt_schema_invalid")
+            receipt = {
+                key: receipt[key] for key in (
+                    "schema_version", "receipt_id", "source", "doc_id", "status",
+                    "source_format", "complete", "acquired", "identity_status",
+                    "evidence_ref", "reason_code", "error_class", "source_path",
+                    "source_sha256", "fulltext_path", "fulltext_sha256",
+                ) if key in receipt
+            }
+            receipt["receipt_id"] = current_receipt_id(source)
+            receipt["source_attempt_id"] = old_attempt
+            paths = []
+            for path_key, sha_key in (
+                ("source_path", "source_sha256"),
+                ("fulltext_path", "fulltext_sha256"),
+            ):
+                path = receipt.get(path_key)
+                sha256 = receipt.get(sha_key)
+                if not isinstance(path, str) or not isinstance(sha256, str):
+                    raise M2Error("fetch_receipt_artifact_missing")
+                artifact = _registered_artifact(database, workspace, case_id, path, sha256)
+                if artifact["attempt_id"] != old_attempt:
+                    raise M2Error("fetch_receipt_attempt_mismatch")
+                paths.append((path_key, sha_key, artifact))
+            for path_key, sha_key, artifact in paths:
+                payload = secure_path(
+                    workspace, artifact["relative_path"], must_exist=True
+                ).read_bytes()
+                filename = (
+                    f"reused/{source}_{'source' if path_key == 'source_path' else 'fulltext'}"
+                    f"_{len(calls['receipts']) + 1:03d}"
+                    f"{'.txt' if path_key == 'source_path' else '.md'}"
+                )
+                copied = _register_bytes(
+                    database, workspace, case_id, fetch_key,
+                    calls["attempt_id"], calls["attempt_dir"],
+                    filename,
+                    "source_fulltext" if path_key == "source_path" else "compare_fulltext",
+                    payload,
+                )
+                receipt[path_key] = copied["relative_path"]
+                receipt[sha_key] = copied["sha256"]
+            receipt_artifact = persist_receipt(receipt, f"{source}_reuse_{len(calls['receipts']) + 1:03d}")
+            record = cache_record(source, receipt, receipt_artifact)
+            if receipt.get("status") == "success":
+                validate_submission(record)
+            return record
+
+        def receipt_summaries() -> list[tuple[str, str, dict, dict, str | None]]:
+            with closing(sqlite3.connect(database)) as connection:
+                rows = connection.execute(
+                    """
+                    SELECT attempt_id, status, args_json, result_summary_json, error_class
+                    FROM tool_calls
+                    WHERE case_id = ? AND task_key = ? AND tool_name = 'fetch_source'
+                    ORDER BY rowid DESC
+                    """,
+                    (case_id, fetch_key),
+                ).fetchall()
+            summaries = []
+            for attempt_id, status, args_json, summary_json, error_class in rows:
+                try:
+                    args = json.loads(args_json)
+                    summary = json.loads(summary_json) if summary_json else {}
+                except (TypeError, json.JSONDecodeError):
+                    args, summary = {}, {}
+                if not isinstance(args, dict) or not isinstance(summary, dict):
+                    args, summary = {}, {}
+                summaries.append((attempt_id, status, args, summary, error_class))
+            return summaries
+
+        def validated_persisted_receipt(
+            old_attempt: str,
+            status: str,
+            args: dict,
+            summary: dict,
+            row_error: str | None = None,
+        ) -> tuple[str, dict]:
+            if not {"source", "doc_id"}.issubset(args):
+                raise M2Error("fetch_receipt_schema_invalid")
+            args_source = args.get("source")
+            summary_source = summary.get("source")
+            if (
+                not isinstance(args_source, str)
+                or args_source != summary_source
+                or args_source not in TARGET_FETCH_SOURCES
+            ):
+                raise M2Error("fetch_receipt_source_binding_mismatch")
+            source = args_source
+            args_doc_id = args.get("doc_id")
+            summary_doc_id = summary.get("doc_id")
+            if (
+                args_doc_id != doc_id
+                or summary_doc_id != doc_id
+            ):
+                raise M2Error("fetch_receipt_identity_mismatch")
+            receipt_path = summary.get("receipt_path")
+            receipt_sha256 = summary.get("receipt_sha256")
+            if (
+                not isinstance(receipt_path, str)
+                or not isinstance(receipt_sha256, str)
+            ):
+                raise M2Error("fetch_receipt_artifact_missing")
+            receipt_artifact = _registered_artifact(
+                database, workspace, case_id, receipt_path, receipt_sha256,
+            )
+            if (
+                receipt_artifact["task_key"] != fetch_key
+                or receipt_artifact["attempt_id"] != old_attempt
+                or receipt_artifact["kind"] != "fetch_receipt"
+            ):
+                raise M2Error("fetch_receipt_attempt_mismatch")
+            receipt = json.loads(
+                secure_path(workspace, receipt_path, must_exist=True)
+                .read_text(encoding="utf-8")
+            )
+            if not isinstance(receipt, dict):
+                raise M2Error("fetch_receipt_schema_invalid")
+            if receipt.get("schema_version") != 1:
+                raise M2Error("fetch_receipt_schema_invalid")
+            if (
+                receipt.get("receipt_id") != f"{old_attempt}:{source}:{doc_id}"
+                or receipt.get("source") != source
+                or receipt.get("doc_id") != doc_id
+            ):
+                raise M2Error("fetch_receipt_identity_mismatch")
+            if (
+                summary.get("status") != receipt.get("status")
+                or summary.get("receipt_id") != receipt.get("receipt_id")
+                or summary.get("source") != receipt.get("source")
+                or summary.get("doc_id") != receipt.get("doc_id")
+                or summary.get("complete") != receipt.get("complete")
+                or summary.get("acquired") != receipt.get("acquired")
+                or summary.get("identity_status") != receipt.get("identity_status")
+            ):
+                raise M2Error("fetch_receipt_summary_binding_mismatch")
+            source_attempt_id = receipt.get("source_attempt_id")
+            if (
+                source_attempt_id is not None
+                and (
+                    not isinstance(source_attempt_id, str)
+                    or re.fullmatch(r"attempt_[0-9]+", source_attempt_id) is None
+                )
+            ):
+                raise M2Error("fetch_receipt_schema_invalid")
+
+            receipt_status = receipt.get("status")
+            if receipt_status == "success":
+                if (
+                    status != "completed"
+                    or row_error is not None
+                    or summary.get("format") != receipt.get("source_format")
+                    or "reason_code" in summary
+                    or "error_class" in summary
+                    or "reason_code" in receipt
+                    or "error_class" in receipt
+                    or not isinstance(receipt.get("source_format"), str)
+                    or receipt.get("source_format")
+                    != {
+                        "google_patents_html": "html",
+                        "google_patents_pdf": "pdf",
+                        "public_official_pdf": "pdf",
+                        "epo_fulltext": "epo",
+                    }[source]
+                    or receipt.get("complete") is not True
+                    or receipt.get("acquired") is not True
+                    or receipt.get("identity_status") != "confirmed"
+                ):
+                    raise M2Error("fetch_receipt_schema_invalid")
+                for path_key, sha_key, kind in (
+                    ("source_path", "source_sha256", "source_fulltext"),
+                    ("fulltext_path", "fulltext_sha256", "compare_fulltext"),
+                ):
+                    path = receipt.get(path_key)
+                    sha256 = receipt.get(sha_key)
+                    if not isinstance(path, str) or not isinstance(sha256, str):
+                        raise M2Error("fetch_receipt_artifact_missing")
+                    artifact = _registered_artifact(
+                        database, workspace, case_id, path, sha256,
+                    )
+                    if (
+                        artifact["task_key"] != fetch_key
+                        or artifact["attempt_id"] != old_attempt
+                        or artifact["kind"] != kind
+                    ):
+                        raise M2Error("fetch_receipt_attempt_mismatch")
+                fulltext = secure_path(
+                    workspace, receipt["fulltext_path"], must_exist=True
+                ).read_text(encoding="utf-8")
+                if _normalized_text(doc_id).upper() not in _normalized_text(fulltext).upper():
+                    raise M2Error("fetch_receipt_identity_mismatch")
+                _validate_evidence_profile(receipt.get("evidence_ref"), profile)
+            elif receipt_status in {"recoverable", "fatal"}:
+                reason = receipt.get("reason_code")
+                error_class = receipt.get("error_class")
+                if receipt_status == "fatal" and (
+                    not isinstance(reason, str)
+                    or reason not in persisted_fatal_errors
+                    or error_class != reason
+                    or row_error != reason
+                    or summary.get("reason_code") != reason
+                    or summary.get("error_class") != reason
+                ):
+                    raise M2Error("fetch_receipt_error_class_invalid")
+                if (
+                    status != "failed"
+                    or row_error != error_class
+                    or "format" not in summary
+                    or summary.get("format") is not None
+                    or summary.get("reason_code") != reason
+                    or summary.get("error_class") != error_class
+                    or not isinstance(reason, str)
+                    or error_class != reason
+                    or re.fullmatch(r"[a-z][a-z0-9_]{0,127}", reason) is None
+                    or receipt.get("complete") is not False
+                    or receipt.get("acquired") is not False
+                    or receipt.get("identity_status")
+                    != ("unknown" if receipt_status == "recoverable" else
+                        "conflict" if "identity" in reason else "unknown")
+                    or any(
+                        key in receipt for key in (
+                            "source_format", "evidence_ref", "source_path",
+                            "source_sha256", "fulltext_path", "fulltext_sha256",
+                        )
+                    )
+                ):
+                    raise M2Error("fetch_receipt_schema_invalid")
+                if (
+                    receipt_status == "recoverable"
+                    and not recoverable_source_error(reason)
+                ) or (
+                    receipt_status == "fatal"
+                    and recoverable_source_error(reason)
+                ):
+                    raise M2Error("fetch_receipt_error_class_invalid")
+            else:
+                raise M2Error("fetch_receipt_schema_invalid")
+            return source, receipt
+
+        def validated_history() -> tuple[str | None, list[dict]]:
+            records = []
+            for old_attempt, status, args, summary, row_error in receipt_summaries():
+                if status in {"running", "interrupted"}:
+                    return "fetch_source_uncertain", []
+                try:
+                    source, receipt = validated_persisted_receipt(
+                        old_attempt, status, args, summary, row_error,
+                    )
+                except (
+                    ArtifactError, KeyError, M2Error, OSError,
+                    UnicodeError, json.JSONDecodeError,
+                ) as error:
+                    return _safe_error(str(error), "fetch_receipt_integrity_failed"), []
+                records.append({
+                    "attempt_id": old_attempt,
+                    "source": source,
+                    "receipt": receipt,
+                })
+                if receipt.get("status") == "fatal":
+                    return receipt["error_class"], []
+            return None, records
+
+        def prior_receipt(source: str) -> dict | None:
+            records = calls["fetch_state"].get("history_records")
+            if not isinstance(records, list):
+                return None
+            for item in records:
+                if (
+                    not isinstance(item, dict)
+                    or item.get("source") != source
+                    or not isinstance(item.get("attempt_id"), str)
+                    or not isinstance(item.get("receipt"), dict)
+                    or item["receipt"].get("status") != "success"
+                ):
+                    continue
+                old_attempt = item["attempt_id"]
+                receipt = item["receipt"]
+                try:
+                    record = _materialize_previous(source, receipt, old_attempt)
+                except (
+                    ArtifactError, KeyError, M2Error, OSError,
+                    UnicodeError, json.JSONDecodeError,
+                ):
+                    set_fatal("fetch_receipt_integrity_failed")
+                    return None
+                return record
+            return None
+
+        def verified_resume_source(records: list[dict]) -> dict | None:
+            for source in allowed_sources:
+                for item in records:
+                    if (
+                        not isinstance(item, dict)
+                        or item.get("source") != source
+                        or not isinstance(item.get("attempt_id"), str)
+                        or not isinstance(item.get("receipt"), dict)
+                        or item["receipt"].get("status") != "success"
+                    ):
+                        continue
+                    return {"source": source, "attempt_id": item["attempt_id"]}
+            return None
+
+        def existing_receipt_facts(records: list[dict]) -> list[dict]:
+            facts = []
+            seen = set()
+            for item in records:
+                source = item.get("source") if isinstance(item, dict) else None
+                if source in allowed_sources and source not in seen:
+                    receipt = item["receipt"]
+                    seen.add(source)
+                    facts.append({
+                        key: receipt[key] for key in (
+                            "receipt_id", "source", "status", "complete",
+                            "identity_status", "reason_code",
+                        ) if key in receipt
+                    })
+            return facts
+
+        def source_failure(source: str, reason: str, *, fatal: bool) -> dict:
+            status = "fatal" if fatal else "recoverable"
+            receipt = {
+                "schema_version": 1,
+                "receipt_id": current_receipt_id(source),
+                "source": source,
+                "status": status,
+                "doc_id": doc_id,
+                "complete": False,
+                "acquired": False,
+                "identity_status": "conflict" if "identity" in reason else "unknown",
+                "reason_code": reason,
+                "error_class": reason,
+            }
+            artifact = persist_receipt(
+                receipt, f"{source}_{len(calls['receipts']) + 1:03d}"
+            )
+            record = cache_record(source, receipt, artifact)
+            if fatal:
+                set_fatal(reason)
+            return record
+
+        def fetch_source_for_agent(source: str, requested: str) -> dict:
+            args = {"source": source, "doc_id": requested}
+            seq = begin_tool("fetch_source", args)
+            calls["source_calls"] += 1
+            ended = False
+
+            def finish(result: dict, receipt_artifact=None) -> dict:
+                nonlocal ended
+                if ended:
+                    return result
+                ended = True
+                return finish_tool(
+                    seq, args, result, receipt_artifact
+                )
+
+            if requested != doc_id:
+                set_fatal("fetch_identity_mismatch")
+                return finish(
+                    source_tool_result(source, "fatal", "fetch_identity_mismatch")
+                )
+            if calls["source_calls"] > FETCH_SOURCE_LIMIT:
+                return finish(
+                    source_tool_result(source, "recoverable", "fetch_limit_reached")
+                )
+            if calls["terminal"] is not None or calls["submitted"] is not None:
+                return finish(
+                    source_tool_result(
+                        source, "attempt_already_submitted", "attempt_already_submitted"
+                    )
+                )
+            if calls["fatal_error"]:
+                return finish(
+                    source_tool_result(source, "fatal", calls["fatal_error"])
+                )
+            if not calls["fetch_state"].get("screen_read"):
+                return finish(
+                    source_tool_result(source, "recoverable", "screen_read_required")
+                )
+            if source not in allowed_sources:
+                return finish(source_tool_result(source, "failed", "source_not_allowed"))
+            record = calls["receipts"].get(source) or prior_receipt(source)
+            if calls["fatal_error"]:
+                return finish(
+                    source_tool_result(source, "fatal", calls["fatal_error"])
+                )
+            if record is not None:
+                result = receipt_result(record)
+                return finish(result, record["receipt_artifact"])
+            callback = source_map[source]
+            try:
+                raw = callback({"doc_id": doc_id})
+            except M2Error as error:
+                error_class, _recoverable = classify_source_error(str(error))
+                raw = {
+                    "status": "failed",
+                    "error_class": error_class,
+                }
+            except Exception:
+                raw = {"status": "failed", "error_class": "source_exception"}
+            if not isinstance(raw, dict) or raw.get("status") not in {"success", "failed"}:
+                record = source_failure(source, "source_protocol_invalid", fatal=True)
+            elif raw.get("status") == "failed":
+                reason, recoverable = classify_source_error(
+                    raw.get("error_class") or raw.get("error")
+                )
+                record = source_failure(
+                    source, reason, fatal=not recoverable
+                )
+            else:
+                try:
+                    validated = _compare_fetch_validation(doc_id, source, raw, profile)
+                    source_format = validated.get("source_format")
+                    if not isinstance(source_format, str):
+                        raise M2Error("compare_fetch_schema_invalid")
+                    source_text = validated["raw_fulltext"].encode()
+                    fulltext_text = validated["fulltext"].encode()
+                    source_artifact = _register_bytes(
+                        database, workspace, case_id, fetch_key,
+                        calls["attempt_id"], calls["attempt_dir"],
+                        f"source_{len(calls['receipts']) + 1:03d}.txt",
+                        "source_fulltext", source_text,
+                    )
+                    fulltext_artifact = _register_bytes(
+                        database, workspace, case_id, fetch_key,
+                        calls["attempt_id"], calls["attempt_dir"],
+                        f"fulltext_{len(calls['receipts']) + 1:03d}.md",
+                        "compare_fulltext", fulltext_text,
+                    )
+                    receipt = {
+                        "schema_version": 1,
+                        "receipt_id": current_receipt_id(source),
+                        "source": source,
+                        "status": "success",
+                        "doc_id": doc_id,
+                        "source_format": source_format,
+                        "complete": True,
+                        "acquired": True,
+                        "identity_status": "confirmed",
+                        "evidence_ref": validated["evidence_ref"],
+                        "source_path": source_artifact["relative_path"],
+                        "source_sha256": source_artifact["sha256"],
+                        "fulltext_path": fulltext_artifact["relative_path"],
+                        "fulltext_sha256": fulltext_artifact["sha256"],
+                    }
+                    artifact = persist_receipt(
+                        receipt, f"{source}_{len(calls['receipts']) + 1:03d}"
+                    )
+                    record = cache_record(source, receipt, artifact)
+                except M2Error as error:
+                    reason = _safe_error(str(error), "fetch_validation_failed")
+                    record = source_failure(
+                        source,
+                        reason,
+                        fatal=reason not in {
+                            "compare_fetch_fulltext_missing", "compare_fetch_incomplete",
+                        },
+                    )
+                except (ArtifactError, KeyError, OSError, TypeError, UnicodeError):
+                    record = source_failure(source, "fetch_artifact_failed", fatal=True)
+            result = receipt_result(record)
+            return finish(result, record["receipt_artifact"])
+
+        def validate_submission(record: Mapping[str, object]) -> None:
+            receipt = record["receipt"]
+            if (
+                receipt.get("status") != "success"
+                or receipt.get("doc_id") != doc_id
+                or receipt.get("identity_status") != "confirmed"
+                or receipt.get("complete") is not True
+            ):
+                raise M2Error("fetch_receipt_not_complete")
+            for path_key, sha_key in (
+                ("source_path", "source_sha256"),
+                ("fulltext_path", "fulltext_sha256"),
+            ):
+                _registered_artifact(
+                    database, workspace, case_id,
+                    receipt[path_key], receipt[sha_key],
+                )
+            fulltext = secure_path(
+                workspace, receipt["fulltext_path"], must_exist=True
+            ).read_text(encoding="utf-8")
+            if _normalized_text(doc_id).upper() not in _normalized_text(fulltext).upper():
+                raise M2Error("fetch_receipt_identity_mismatch")
+            _validate_evidence_profile(receipt.get("evidence_ref"), profile)
+
+        def submit_fetch_for_agent(receipt_id: str) -> dict:
+            if calls["submitted"] is not None:
+                if receipt_id == calls["submitted"]:
+                    result = {
+                        "status": "submitted", "receipt_id": receipt_id,
+                        "remaining_budget": remaining_budget(),
+                    }
+                else:
+                    result = {
+                        "status": "attempt_already_submitted",
+                        "error_class": "attempt_already_submitted",
+                        "remaining_budget": remaining_budget(),
+                    }
+                return record_tool("submit_fetch", {"receipt_id": receipt_id}, result)
+            if calls["terminal"] is not None or calls["fatal_error"]:
+                return record_tool(
+                    "submit_fetch", {"receipt_id": receipt_id},
+                    {"status": "fatal", "error_class": calls["fatal_error"] or "attempt_already_submitted", "remaining_budget": remaining_budget()},
+                )
+            if not calls["fetch_state"].get("screen_read"):
+                return record_tool(
+                    "submit_fetch", {"receipt_id": receipt_id},
+                    {
+                        "status": "recoverable",
+                        "error_class": "screen_read_required",
+                        "remaining_budget": remaining_budget(),
+                    },
+                )
+            record = next(
+                (
+                    value for value in calls["receipts"].values()
+                    if value["receipt"].get("receipt_id") == receipt_id
+                ),
+                None,
+            )
+            if record is None:
+                return record_tool(
+                    "submit_fetch", {"receipt_id": receipt_id},
+                    {"status": "failed", "error_class": "invalid_receipt_id", "remaining_budget": remaining_budget()},
+                )
+            try:
+                validate_submission(record)
+            except M2Error as error:
+                reason = _safe_error(str(error), "fetch_receipt_validation_failed")
+                set_fatal(reason)
+                return record_tool(
+                    "submit_fetch", {"receipt_id": receipt_id},
+                    {"status": "fatal", "error_class": reason, "remaining_budget": remaining_budget()},
+                )
+            calls["submitted"] = receipt_id
+            result = {
+                "status": "submitted", "receipt_id": receipt_id,
+                "source": record["receipt"]["source"],
+                "remaining_budget": remaining_budget(),
+            }
+            calls["terminal"] = result
+            return record_tool("submit_fetch", {"receipt_id": receipt_id}, result)
+
+        def finish_fetch_for_agent(status: str, reason_code: str) -> dict:
+            if calls["terminal"] is not None or calls["submitted"] is not None:
+                return record_tool(
+                    "finish_fetch", {"status": status, "reason_code": reason_code},
+                    {"status": "attempt_already_submitted", "error_class": "attempt_already_submitted", "remaining_budget": remaining_budget()},
+                )
+            if calls["fatal_error"]:
+                return record_tool(
+                    "finish_fetch", {"status": status, "reason_code": reason_code},
+                    {"status": "fatal", "error_class": calls["fatal_error"], "remaining_budget": remaining_budget()},
+                )
+            if status != "needs_input" or not isinstance(reason_code, str) or not re.fullmatch(
+                r"[a-z][a-z0-9_]{0,63}", reason_code
+            ):
+                return record_tool(
+                    "finish_fetch", {"status": status, "reason_code": reason_code},
+                    {"status": "failed", "error_class": "invalid_tool_args", "remaining_budget": remaining_budget()},
+                )
+            result = {
+                "status": "needs_input", "reason_code": reason_code,
+                "remaining_budget": remaining_budget(),
+            }
+            calls["terminal"] = result
+            return record_tool(
+                "finish_fetch", {"status": status, "reason_code": reason_code}, result
+            )
+
+        def invoke(context, agent):
+            fetch_state = calls["fetch_state"]
+            calls.update({
+                "tool_seq": 0,
+                "source_calls": 0,
+                "receipts": {},
+                "fatal_error": None,
+                "terminal": None,
+                "submitted": None,
+            })
+            fetch_state["fatal_error"] = fetch_state.get("preflight_error")
+            fetch_state["screen_read"] = False
+            calls["attempt_id"] = context["_attempt_id"]
+            calls["attempt_dir"] = context["_attempt_dir"]
+            if not calls["fatal_error"]:
+                history_error, history_records = validated_history()
+                if history_error is not None:
+                    raise _M3FetchTerminalError(history_error)
+                fetch_state["history_records"] = history_records
+            reuse_source = fetch_state.get("reuse_source")
+            if isinstance(reuse_source, dict) and not calls["fatal_error"]:
+                if prior_receipt(reuse_source.get("source")) is None and not calls["fatal_error"]:
+                    set_fatal("fetch_receipt_integrity_failed")
+
+            def read_file(path):
+                value = _read_agent_file(workspace, context, fetch_key, next_seq(), path)
+                if path == state["screen"][0]["artifact_path"]:
+                    fetch_state["screen_read"] = True
+                return value
+            result = agent({
+                **context,
+                "_fetch_state": fetch_state,
+                "doc_id": doc_id,
+                "fetch_source": fetch_source_for_agent,
+                "submit_fetch": submit_fetch_for_agent,
+                "finish_fetch": finish_fetch_for_agent,
+                "allowed_sources": list(allowed_sources),
+                "source_priority": list(allowed_sources),
+                "existing_receipts": context.get("existing_receipts", []),
+                "remaining_budget": remaining_budget(),
+                "jurisdiction": doc_id[:2],
+                "document_category": "patent_publication",
+                "document_format": "pdf_or_html",
+                "read_file": read_file,
                 "screen_path": state["screen"][0]["artifact_path"],
                 "screen_sha256": state["screen"][0]["artifact_sha256"],
             })
+            if (
+                calls["terminal"] is None
+                and isinstance(result, dict)
+                and result.get("status") in {"submitted", "needs_input"}
+            ):
+                calls["terminal"] = result
+            return result
 
-        value, attempt_id, attempt_dir = _m3_model(
+        history_error, history_records = validated_history()
+        if history_error is not None:
+            raise M2Error(history_error)
+        calls["fetch_state"]["history_records"] = history_records
+        receipt_facts = existing_receipt_facts(history_records)
+        calls["fetch_state"]["reuse_source"] = verified_resume_source(history_records)
+        attempt_context = {
+            "jurisdiction": doc_id[:2],
+            "document_category": "patent_publication",
+            "document_format": "pdf_or_html",
+            "allowed_sources": list(allowed_sources),
+            "source_priority": list(allowed_sources),
+            "existing_receipts": receipt_facts,
+            "remaining_budget": FETCH_SOURCE_LIMIT,
+            "_fetch_state": calls["fetch_state"],
+        }
+
+        _value, attempt_id, attempt_dir = _m3_model(
             database, workspace, case_id, fetch_key, "fetch", _m3_route(routes, "fetch"),
             profile, capacities["fetch"], invoke,
             agents.get("fetch"),
@@ -4172,21 +4986,41 @@ def _run_m3(
             prompts["fetch"]
             + ("\n\n" + M4_1_RUNTIME_OVERLAY["fetch"] if round_context else "")
             + ("\n\n" + M4_3_RUNTIME_OVERLAY["fetch"] if full_receipt_screening else ""),
+            attempt_context=attempt_context,
         )
         try:
+            terminal = calls["terminal"]
             if calls["fatal_error"]:
                 raise M2Error(calls["fatal_error"])
-            if value != {"doc_id": doc_id} or not calls["successes"]:
-                raise M2Error("Compare Fetch produced no valid exact-match fulltext")
-            selected = calls["successes"][0]
+            if not calls["fetch_state"].get("screen_read"):
+                raise M2Error("screen_read_required")
+            if not isinstance(terminal, dict):
+                raise M2Error("fetch_terminal_missing")
+            if terminal.get("status") == "needs_input":
+                raise M2Error(
+                    f"fetch_needs_input:{_safe_error(terminal.get('reason_code'), 'source_unavailable')}"
+                )
+            if terminal.get("status") != "submitted":
+                raise M2Error("fetch_terminal_missing")
+            selected = next(
+                (
+                    record for record in calls["receipts"].values()
+                    if record["receipt"].get("receipt_id") == terminal.get("receipt_id")
+                ),
+                None,
+            )
+            if selected is None:
+                raise M2Error("fetch_receipt_not_found")
+            selected_receipt = selected["receipt"]
             result = {
                 "schema_version": 1, "case_id": case_id, "task_key": fetch_key,
                 "status": "completed", "doc_id": doc_id,
                 "screen_path": state["screen"][0]["artifact_path"],
                 "screen_sha256": state["screen"][0]["artifact_sha256"],
-                **{key: selected[key] for key in (
-                    "receipt_path", "receipt_sha256", "source_path", "source_sha256",
-                    "fulltext_path", "fulltext_sha256",
+                "receipt_path": selected["receipt_artifact"]["relative_path"],
+                "receipt_sha256": selected["receipt_artifact"]["sha256"],
+                **{key: selected_receipt[key] for key in (
+                    "source_path", "source_sha256", "fulltext_path", "fulltext_sha256",
                 )},
             }
             artifact = _register_json(
@@ -4197,8 +5031,12 @@ def _run_m3(
             terminate_attempt(
                 database, case_id, fetch_key, attempt_id, "failed",
                 error_class=(
-                    "compare_fetch_validation_failed"
-                    if calls["fatal_error"] else "fulltext_unavailable"
+                    calls["fatal_error"] or
+                    (
+                        _safe_error(terminal.get("reason_code"), "fetch_terminal_missing")
+                        if isinstance(terminal, dict) and terminal.get("status") == "needs_input"
+                        else "fetch_terminal_missing"
+                    )
                 ),
             )
             raise
@@ -5475,8 +6313,11 @@ def run_case(
             raise M2Error("formal M3 model candidates are not configured")
         if execution_profile == "formal" and (
             not isinstance(m3_prompts, Mapping)
-            or set(m3_prompts) != set(M3_MODELS)
-            or any(not isinstance(value, str) or not value.strip() for value in m3_prompts.values())
+            or not {"search", "screen", "compare"} <= set(m3_prompts)
+            or any(
+                not isinstance(m3_prompts[role], str) or not m3_prompts[role].strip()
+                for role in ("search", "screen", "compare")
+            )
         ):
             raise M2Error("formal M3 source contracts are not configured")
     if sum((m4_1, m4_2, m4_3)) > 1:
@@ -5484,7 +6325,11 @@ def run_case(
     if (m4_1 or m4_2 or m4_3) and not m3_requested:
         raise M2Error("M4 requires the M3 Search, Screen, Fetch, Compare runtime")
     prompts = {
-        role: _m3_prompt(role, m3_prompts[role]) if m3_prompts else M3_PROMPTS[role]
+        role: (
+            _m3_prompt(role, m3_prompts[role])
+            if m3_prompts and role != "fetch"
+            else M3_PROMPTS[role]
+        )
         for role in M3_MODELS
     }
     capacities = _m3_capacities() if m3_requested else None

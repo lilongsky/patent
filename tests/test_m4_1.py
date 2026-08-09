@@ -70,7 +70,13 @@ def round_agents(observed, *, close_round_2_gap=True):
 
     def fetch(context):
         context["read_file"](context["screen_path"])
-        context["fetch"](context["doc_id"])
+        receipt = context["fetch_source"]("epo_fulltext", context["doc_id"])
+        if receipt["status"] == "success":
+            context["submit_fetch"](receipt["receipt_id"])
+        else:
+            context["finish_fetch"](
+                "needs_input", receipt.get("reason_code", "source_unavailable")
+            )
         return {"doc_id": context["doc_id"]}
 
     def compare(context):
@@ -175,9 +181,17 @@ class M41Test(unittest.TestCase):
             doc_id = context["doc_id"]
             return {
                 "status": "success", "doc_id": doc_id,
+                "source_format": "epo", "complete": True,
+                "sections": {
+                    "description": "Object data and classification.",
+                    "claims": "1. Claim.",
+                },
                 "evidence_ref": f"fixture://{doc_id}",
                 "raw_fulltext": f"Original {doc_id} patent fulltext.",
-                "fulltext": f"# {doc_id}\n\nObject data and classification.",
+                "fulltext": (
+                    f"# {doc_id}\n\nDescription\nObject data and classification.\n\n"
+                    "Claims\n1. Claim."
+                ),
             }
 
         result = self.run_rounds(
@@ -277,8 +291,10 @@ class M41Test(unittest.TestCase):
         def fetch(context):
             return {
                 "status": "success", "doc_id": context["doc_id"],
+                "source_format": "epo", "complete": True,
+                "sections": {"description": "Object data only.", "claims": "1. Claim."},
                 "evidence_ref": "fixture://fulltext", "raw_fulltext": "Original fulltext.",
-                "fulltext": f"# {context['doc_id']}\n\nObject data only.",
+                "fulltext": f"# {context['doc_id']}\n\nDescription\nObject data only.\n\nClaims\n1. Claim.",
             }
 
         result = self.run_rounds(
@@ -305,8 +321,10 @@ class M41Test(unittest.TestCase):
         def fetch(context):
             return {
                 "status": "success", "doc_id": context["doc_id"],
+                "source_format": "epo", "complete": True,
+                "sections": {"description": "Object data.", "claims": "1. Claim."},
                 "evidence_ref": "fixture://fulltext", "raw_fulltext": "Original fulltext.",
-                "fulltext": f"# {context['doc_id']}\n\nObject data.",
+                "fulltext": f"# {context['doc_id']}\n\nDescription\nObject data.\n\nClaims\n1. Claim.",
             }
 
         run_case(

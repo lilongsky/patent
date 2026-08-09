@@ -36,6 +36,9 @@ def fetch_success(doc_id):
     return {
         "status": "success",
         "doc_id": doc_id,
+        "source_format": "epo",
+        "complete": True,
+        "sections": {"description": "Classification.", "claims": "1. Claim."},
         "evidence_ref": f"fixture://{doc_id}",
         "raw_fulltext": f"Original {doc_id} fulltext.",
         "fulltext": (
@@ -63,7 +66,13 @@ def agents(decide, *, selected_doc_id=None, observed=None, compare_hook=None):
 
     def fetch(context):
         context["read_file"](context["screen_path"])
-        context["fetch"](context["doc_id"])
+        receipt = context["fetch_source"]("epo_fulltext", context["doc_id"])
+        if receipt["status"] == "success":
+            context["submit_fetch"](receipt["receipt_id"])
+        else:
+            context["finish_fetch"](
+                "needs_input", receipt.get("reason_code", "source_unavailable")
+            )
         return {"doc_id": context["doc_id"]}
 
     def compare(context):
@@ -284,7 +293,13 @@ class M43Test(unittest.TestCase):
 
         def fetch(context):
             context["read_file"](context["screen_path"])
-            context["fetch"](context["doc_id"])
+            receipt = context["fetch_source"]("epo_fulltext", context["doc_id"])
+            if receipt["status"] == "success":
+                context["submit_fetch"](receipt["receipt_id"])
+            else:
+                context["finish_fetch"](
+                    "needs_input", receipt.get("reason_code", "source_unavailable")
+                )
             return {"doc_id": context["doc_id"]}
 
         def compare(context):
