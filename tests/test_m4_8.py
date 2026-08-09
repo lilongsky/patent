@@ -545,6 +545,71 @@ class M48CliTest(unittest.TestCase):
         for client in clients:
             client.close.assert_called_once_with()
 
+    def test_formal_provide_paper_pdf_validates_before_runner_exposure(self):
+        pdf = mock.Mock()
+        paddle = mock.Mock()
+        deepseek = mock.Mock()
+        paddle.source.environment = {}
+        deepseek.source.environment = {}
+        events = []
+        pdf.validate.side_effect = lambda: events.append("pdf.validate")
+        paddle.validate.side_effect = lambda: events.append("paddle.validate")
+        deepseek.validate.side_effect = lambda: events.append("deepseek.validate")
+
+        def provide(*_args, **kwargs):
+            events.append("runner")
+            self.assertEqual(events, [
+                "pdf.validate", "paddle.validate", "deepseek.validate", "runner",
+            ])
+            self.assertEqual(set(kwargs["pdf_tools"]), {
+                "mcp_pdf", "paddleocr_vl", "deepseek_ocr_2",
+            })
+            return {"case_id": "CN115600578A", "status": "ok"}
+
+        with mock.patch(
+            "patent_review.cli._runtime",
+            return_value=("formal", {}, {"fetch": [], "compare": []}),
+        ), mock.patch("patent_review.cli.load_pdf_source", return_value=mock.sentinel.pdf), mock.patch(
+            "patent_review.cli.load_ocr_source", return_value=mock.sentinel.ocr
+        ), mock.patch("patent_review.cli.PdfMcpClient", return_value=pdf), mock.patch(
+            "patent_review.cli.OcrMcpClient", side_effect=[paddle, deepseek]
+        ), mock.patch("patent_review.cli.provide_paper_pdf", side_effect=provide), mock.patch(
+            "sys.stdout", new_callable=io.StringIO
+        ):
+            self.assertEqual(cli.main([
+                "case", "provide-paper-pdf", "CN115600578A", "paper.pdf",
+                "--paper-round-id", "paper_round_001",
+            ]), 0)
+        self.assertEqual(events[-1], "runner")
+        for client in (pdf, paddle, deepseek):
+            client.close.assert_called_once_with()
+
+    def test_formal_provide_paper_pdf_validation_failure_closes_without_runner(self):
+        pdf = mock.Mock()
+        paddle = mock.Mock()
+        deepseek = mock.Mock()
+        paddle.source.environment = {}
+        deepseek.source.environment = {}
+        pdf.validate.side_effect = lambda: None
+        paddle.validate.side_effect = lambda: None
+        deepseek.validate.side_effect = RuntimeError("deepseek validation failed")
+        with mock.patch(
+            "patent_review.cli._runtime",
+            return_value=("formal", {}, {"fetch": [], "compare": []}),
+        ), mock.patch("patent_review.cli.load_pdf_source", return_value=mock.sentinel.pdf), mock.patch(
+            "patent_review.cli.load_ocr_source", return_value=mock.sentinel.ocr
+        ), mock.patch("patent_review.cli.PdfMcpClient", return_value=pdf), mock.patch(
+            "patent_review.cli.OcrMcpClient", side_effect=[paddle, deepseek]
+        ), mock.patch("patent_review.cli.provide_paper_pdf") as provide:
+            with self.assertRaisesRegex(RuntimeError, "deepseek validation failed"):
+                cli.main([
+                    "case", "provide-paper-pdf", "CN115600578A", "paper.pdf",
+                    "--paper-round-id", "paper_round_001",
+                ])
+        provide.assert_not_called()
+        for client in (pdf, paddle, deepseek):
+            client.close.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

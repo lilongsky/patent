@@ -2487,6 +2487,7 @@ def provide_paper_pdf(
     pdf_path: Path,
     *,
     paper_round_id: str,
+    doc_id: str | None = None,
     m46_fetch_agent: Callable[[dict], object] | None = None,
     m46_compare_agent: Callable[[dict], object] | None = None,
     pdf_tools: Mapping[str, Callable[[dict], object]] | None = None,
@@ -2498,6 +2499,120 @@ def provide_paper_pdf(
     case_id, case_workspace, database = _case_paths(workspace_root, identifier)
     with _pdf_snapshot(pdf_path) as snapshot:
         with case_lock(case_workspace):
+            m48_round = _selection_json(
+                database, case_workspace, case_id,
+                f"paper-round:m4-8:{paper_round_id}",
+            )
+            if m48_round is not None:
+                round_value = m48_round[1]
+                waiting_orders = round_value.get("waiting_orders")
+                need = round_value.get("documents")
+                if not isinstance(waiting_orders, list) or not isinstance(need, list):
+                    raise M2Error("M4.8 round aggregate is invalid")
+                if doc_id is None:
+                    if len(waiting_orders) != 1:
+                        raise M2Error("M4.8 provide-paper-pdf requires doc_id")
+                    order = waiting_orders[0]
+                    if not isinstance(order, int) or order < 0:
+                        raise M2Error("M4.8 waiting document order is invalid")
+                    try:
+                        selected_external_doc_id = (
+                            _selection_json(
+                                database, case_workspace, case_id,
+                                f"pscreen:{paper_round_id}",
+                            )[1]["need_fulltext"][order]["external_doc_id"]
+                        )
+                    except (KeyError, TypeError, IndexError):
+                        raise M2Error("M4.8 waiting document is invalid") from None
+                else:
+                    selected_external_doc_id = doc_id
+                normalized_external_doc_id = _m48_external_doc_id(selected_external_doc_id)
+                pscreen_value = _selection_json(
+                    database, case_workspace, case_id,
+                    f"pscreen:{paper_round_id}",
+                )
+                if pscreen_value is None:
+                    raise M2Error("M4.8 selected PScreen result is missing")
+                order = next(
+                    (
+                        index for index, item in enumerate(pscreen_value[1]["need_fulltext"])
+                        if item.get("external_doc_id") == normalized_external_doc_id
+                    ),
+                    None,
+                )
+                if order is None:
+                    raise M2Error("M4.8 selected PScreen doc_id is not in this round")
+                chain = _m45_selected_chain(
+                    database, case_workspace, case_id, paper_round_id,
+                    external_doc_id=selected_external_doc_id,
+                    fanout_order=order,
+                )
+                if chain["fanout_order"] not in waiting_orders:
+                    raise M2Error("M4.8 selected document is not waiting for manual PDF")
+                input_snapshot = _m48_input_snapshot(chain, case_id)
+                input_selected = _selection_json(
+                    database, case_workspace, case_id, input_snapshot["task_key"]
+                )
+                if input_selected is None:
+                    raise M2Error("manual paper PDF input snapshot is missing")
+                input_selection = {**input_selected[0], "task_key": input_snapshot["task_key"]}
+                manual_selected = _selection_json(
+                    database, case_workspace, case_id,
+                    _m47_manual_barrier_task_key(chain),
+                )
+                if manual_selected is None:
+                    raise M2Error("manual paper PDF barrier is missing")
+                manual_barrier_closed = manual_selected[1].get("status") == "closed"
+                barrier_selection, barrier_value = _m47_manual_barrier(
+                    database, case_workspace, case_id, chain, input_snapshot,
+                    input_selection,
+                    allow_closed=manual_barrier_closed,
+                )
+                manual_pdf_sha256, _size = _validate_pdf(snapshot)
+                if manual_barrier_closed:
+                    selected_manual_sha256 = (
+                        barrier_value["selected"]["manual_pdf"]["candidate"]["artifact_sha256"]
+                    )
+                    if manual_pdf_sha256 != selected_manual_sha256:
+                        raise M2Error("manual paper PDF closed input SHA binding is invalid")
+                history = _m46_fetch_history(
+                    database, case_workspace, case_id, chain, input_selection,
+                )
+                reused = next(
+                    (
+                        item for item in history["receipts"]
+                        if item.get("receipt", {}).get("source") == "manual_pdf"
+                        and item.get("receipt", {}).get("operation") == "manual_input"
+                        and item.get("pdf", {}).get("sha256") == manual_pdf_sha256
+                    ),
+                    None,
+                )
+                if manual_barrier_closed:
+                    if reused is None:
+                        raise M2Error("manual paper PDF barrier is already closed")
+                else:
+                    _interrupt_running(database, case_id, _m45_fetch_task_key(chain))
+                    if reused is not None:
+                        _m47_close_selected_manual(
+                            database, case_workspace, case_id, route_snapshots,
+                            chain, input_selection, manual_pdf_sha256,
+                            update_case_status=False,
+                        )
+                    else:
+                        _run_m4_6(
+                            database, case_workspace, case_id, execution_profile,
+                            route_snapshots, _m3_capacities(), m46_fetch_agent,
+                            m46_compare_agent, None, pdf_tools, runtime_candidates,
+                            paper_round_id=paper_round_id, manual_pdf_path=snapshot,
+                            chain=chain, input_snapshot=input_snapshot,
+                            input_selection=input_selection, update_case_status=False,
+                        )
+                return _run_m4_8(
+                    database, case_workspace, case_id, execution_profile,
+                    route_snapshots, _m3_capacities(), m46_fetch_agent,
+                    m46_compare_agent, None, pdf_tools, runtime_candidates,
+                    paper_round_id=paper_round_id,
+                )
             chain = _m45_selected_chain(database, case_workspace, case_id, paper_round_id)
             input_snapshot = _m45_input_snapshot(chain, case_id)
             input_selected = _selection_json(
@@ -13020,6 +13135,8 @@ def _m47_manual_barrier(
     chain: Mapping[str, object],
     input_snapshot: Mapping[str, object],
     input_selection: Mapping[str, object],
+    *,
+    allow_closed: bool = False,
 ) -> tuple[dict, dict]:
     selected = _selection_json(
         database, workspace, case_id,
@@ -13043,13 +13160,15 @@ def _m47_manual_barrier(
         or barrier_artifact["kind"] != "barrier_snapshot"
     ):
         raise M2Error("manual paper PDF barrier selection is invalid")
-    if value.get("status") == "closed":
+    if value.get("status") == "closed" and not allow_closed:
         raise M2Error("manual paper PDF barrier is already closed")
+    expected_status = "closed" if allow_closed else "open"
+    expected_round_barrier = "closed" if allow_closed else "open"
     if (
         value.get("schema_version") != M47_SCHEMA_VERSION
         or value.get("waiting_input_type") != "manual_paper_pdf"
-        or value.get("status") != "open"
-        or value.get("round_barrier") != "open"
+        or value.get("status") != expected_status
+        or value.get("round_barrier") != expected_round_barrier
         or value.get("paper_round_id") != chain["paper_round_id"]
         or value.get("source_round_id") != chain["source_round_id"]
         or value.get("candidate") != {
@@ -13221,6 +13340,52 @@ def _m47_manual_barrier(
         )
     ):
         raise M2Error("manual paper PDF candidate binding is invalid")
+    if allow_closed:
+        manual_pdf = selected_value.get("manual_pdf")
+        fetch_pointer = selected_value.get("fetch")
+        compare_pointer = selected_value.get("compare")
+        if not isinstance(manual_pdf, Mapping) or not isinstance(fetch_pointer, Mapping) or not isinstance(compare_pointer, Mapping):
+            raise M2Error("manual paper PDF closed barrier binding is invalid")
+        validation_input = {
+            **input_snapshot,
+            "artifact_path": input_selection["artifact_path"],
+            "artifact_sha256": input_selection["artifact_sha256"],
+        }
+        fetch_value = _m46_selected_fetch(
+            database, workspace, case_id, chain, validation_input,
+        )
+        if fetch_value is None:
+            raise M2Error("manual paper PDF closed Fetch binding is invalid")
+        fetch_selection, fetch_result = fetch_value
+        compare_value = _m45_selected_compare(
+            database, workspace, case_id, chain, validation_input,
+            fetch_selection, fetch_result,
+        )
+        if compare_value is None:
+            raise M2Error("manual paper PDF closed Compare binding is invalid")
+        compare_selection, _compare_result = compare_value
+        expected_fetch = {
+            "task_key": fetch_selection["task_key"],
+            "attempt_id": fetch_selection["attempt_id"],
+            "artifact_path": fetch_selection["artifact_path"],
+            "artifact_sha256": fetch_selection["artifact_sha256"],
+        }
+        expected_compare = {
+            "task_key": compare_selection["task_key"],
+            "attempt_id": compare_selection["attempt_id"],
+            "artifact_path": compare_selection["artifact_path"],
+            "artifact_sha256": compare_selection["artifact_sha256"],
+        }
+        if fetch_pointer != expected_fetch or compare_pointer != expected_compare:
+            raise M2Error("manual paper PDF closed barrier binding is invalid")
+        expected_manual = _m47_manual_pdf_pointer(
+            database, workspace, case_id, fetch_selection, fetch_result,
+        )
+        if expected_manual is None or manual_pdf != {
+            "receipt": expected_manual["receipt"],
+            "candidate": expected_manual["candidate"],
+        }:
+            raise M2Error("manual paper PDF closed input binding is invalid")
     return selection, value
 
 
@@ -13277,6 +13442,8 @@ def _m47_close_selected_manual(
     chain: Mapping[str, object],
     input_snapshot: Mapping[str, object],
     manual_pdf_sha256: str,
+    *,
+    update_case_status: bool = True,
 ) -> dict | None:
     fetch_value = _m46_selected_fetch(
         database, workspace, case_id, chain, input_snapshot,
@@ -13331,7 +13498,8 @@ def _m47_close_selected_manual(
         database, workspace, case_id, routes["coordinator"], manual_barrier,
         [candidate_snapshot["task_key"]],
     )
-    _update_case(database, case_id, "active", "m4_7_manual_paper_pdf_resumed")
+    if update_case_status:
+        _update_case(database, case_id, "active", "m4_7_manual_paper_pdf_resumed")
     return {
         "case_id": case_id,
         "status": "m4_6_npl_fetch_compare_selected",
@@ -13431,6 +13599,7 @@ def _run_m4_6(
     chain: Mapping[str, object] | None = None,
     input_snapshot: Mapping[str, object] | None = None,
     input_selection: Mapping[str, object] | None = None,
+    update_case_status: bool = True,
 ) -> dict:
     chain = (
         dict(chain)
@@ -13485,7 +13654,8 @@ def _run_m4_6(
                 database, workspace, case_id, routes["coordinator"], manual_barrier,
                 [candidate_snapshot["task_key"]],
             )
-            _update_case(database, case_id, "waiting_user", "manual_paper_pdf")
+            if update_case_status:
+                _update_case(database, case_id, "waiting_user", "manual_paper_pdf")
         elif manual_pdf_path is not None:
             current_manual = _selection_json(
                 database, workspace, case_id,
@@ -13502,7 +13672,8 @@ def _run_m4_6(
                 database, workspace, case_id, routes["coordinator"], manual_barrier,
                 [candidate_snapshot["task_key"]],
             )
-            _update_case(database, case_id, "waiting_user", "manual_paper_pdf")
+            if update_case_status:
+                _update_case(database, case_id, "waiting_user", "manual_paper_pdf")
         return {
             "case_id": case_id,
             "status": "m4_6_fetch_needs_normalization"
@@ -13566,7 +13737,8 @@ def _run_m4_6(
             database, workspace, case_id, routes["coordinator"], manual_barrier,
             [candidate_snapshot["task_key"]],
         )
-        _update_case(database, case_id, "active", "m4_7_manual_paper_pdf_resumed")
+        if update_case_status:
+            _update_case(database, case_id, "active", "m4_7_manual_paper_pdf_resumed")
     return {
         "case_id": case_id,
         "status": "m4_6_npl_fetch_compare_selected",
@@ -13598,6 +13770,14 @@ def _m48_pointer(selection: Mapping[str, object], task_key: str | None = None) -
     }
 
 
+def _m48_input_snapshot(chain: Mapping[str, object], case_id: str) -> dict:
+    return {
+        **_m45_input_snapshot(chain, case_id),
+        "task_key": chain["input_task_key"],
+        "fanout_order": chain["fanout_order"],
+    }
+
+
 def _m48_document_snapshot(
     database: Path,
     workspace: Path,
@@ -13605,6 +13785,54 @@ def _m48_document_snapshot(
     chain: Mapping[str, object],
     result: Mapping[str, object],
 ) -> dict:
+    input_selected = _selection_json(
+        database, workspace, case_id, chain["input_task_key"]
+    )
+    if input_selected is None:
+        raise M2Error("M4.8 selected input pointer is missing")
+    input_selection, input_value = input_selected
+    manual_selected = _selection_json(
+        database, workspace, case_id, _m47_manual_barrier_task_key(chain)
+    )
+    if manual_selected is not None and manual_selected[1].get("status") == "open":
+        _m47_manual_barrier(
+            database, workspace, case_id, chain, input_value,
+            {**input_selection, "task_key": chain["input_task_key"]},
+        )
+        upstream = manual_selected[1]["selected"]["upstream_fetch"]
+        candidate = manual_selected[1]["selected"]["candidate_snapshot"]
+        barrier = _selection_json(
+            database, workspace, case_id, _m45_barrier_task_key(chain)
+        )
+        if barrier is None or barrier[1].get("round_barrier") != "open":
+            raise M2Error("M4.8 manual document barrier is invalid")
+        if result.get("status") not in {
+            "m4_6_fetch_failed", "m4_6_fetch_needs_normalization",
+            "m4_6_npl_fetch_compare_selected",
+        }:
+            raise M2Error("M4.8 manual document result is invalid")
+        return {
+            "order": chain["fanout_order"],
+            "doc_identity_sha256": hashlib.sha256(str(chain["doc_id"]).encode()).hexdigest(),
+            "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+            "input": _m48_pointer(input_selection, chain["input_task_key"]),
+            "fetch": {
+                key: upstream[key]
+                for key in ("task_key", "attempt_id", "artifact_path", "artifact_sha256")
+            },
+            "compare": None,
+            "candidate": {
+                key: candidate[key]
+                for key in ("task_key", "attempt_id", "artifact_path", "artifact_sha256")
+            },
+            "barrier": _m48_pointer(barrier[0], _m45_barrier_task_key(chain)),
+            "manual_barrier": _m48_pointer(
+                manual_selected[0], _m47_manual_barrier_task_key(chain)
+            ),
+            "status": "waiting_manual_pdf",
+        }
+    if manual_selected is not None and manual_selected[1].get("status") != "closed":
+        raise M2Error("M4.8 manual document barrier is invalid")
     if result.get("status") != "m4_6_npl_fetch_compare_selected":
         raise M2Error("M4.8 document did not reach selected Compare")
     selections = {}
@@ -13627,7 +13855,7 @@ def _m48_document_snapshot(
         or values["barrier"].get("status") != "closed"
     ):
         raise M2Error("M4.8 document selection is not terminal and validated")
-    return {
+    document = {
         "order": chain["fanout_order"],
         "doc_identity_sha256": hashlib.sha256(str(chain["doc_id"]).encode()).hexdigest(),
         "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
@@ -13638,6 +13866,18 @@ def _m48_document_snapshot(
         "barrier": _m48_pointer(selections["barrier"], _m45_barrier_task_key(chain)),
         "status": "selected_compare",
     }
+    document["manual_barrier"] = (
+        None if manual_selected is None else _m48_pointer(
+            manual_selected[0], _m47_manual_barrier_task_key(chain)
+        )
+    )
+    if manual_selected is not None:
+        _m47_manual_barrier(
+            database, workspace, case_id, chain, input_value,
+            {**input_selection, "task_key": chain["input_task_key"]},
+            allow_closed=True,
+        )
+    return document
 
 
 def _m48_run_document(
@@ -13654,11 +13894,7 @@ def _m48_run_document(
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
     chain: Mapping[str, object],
 ) -> dict:
-    snapshot = {
-        **_m45_input_snapshot(chain, case_id),
-        "task_key": chain["input_task_key"],
-        "fanout_order": chain["fanout_order"],
-    }
+    snapshot = _m48_input_snapshot(chain, case_id)
     input_selection = _m45_freeze_input(
         database, workspace, case_id, routes["coordinator"], snapshot
     )
@@ -13667,6 +13903,7 @@ def _m48_run_document(
         fetch_agent, compare_agent, anna_tools, pdf_tools, runtime_candidates,
         paper_round_id=chain["paper_round_id"], chain=chain,
         input_snapshot=snapshot, input_selection=input_selection,
+        update_case_status=False,
     )
 
 
@@ -13690,10 +13927,17 @@ def _run_m4_8(
     )
     if pscreen_selected is None:
         raise M2Error("M4.8 selected PScreen result is missing")
-    _pscreen_selection, pscreen_result = pscreen_selected
+    pscreen_selection, pscreen_result = pscreen_selected
     need = pscreen_result.get("need_fulltext")
-    if not isinstance(need, list) or not need:
-        raise M2Error("M4.8 vertical requires at least one selected PScreen document")
+    if not isinstance(need, list):
+        raise M2Error("M4.8 selected PScreen need_fulltext is invalid")
+    paper_selected = _selection_json(
+        database, workspace, case_id, f"paper:{paper_round_id}"
+    )
+    if paper_selected is None:
+        raise M2Error("M4.8 selected Paper result is missing")
+    paper_pointer = _m4_4_pointer(paper_selected[0], paper_selected[1])
+    pscreen_pointer = _m4_4_pointer(pscreen_selection, pscreen_result)
     chains = [
         _m45_selected_chain(
             database, workspace, case_id, paper_round_id,
@@ -13701,25 +13945,50 @@ def _run_m4_8(
         )
         for order, item in enumerate(need)
     ]
-    with ThreadPoolExecutor(max_workers=min(10, len(chains))) as executor:
-        futures = [
-            executor.submit(
-                _m48_run_document,
-                database, workspace, case_id, profile, routes, capacities,
-                fetch_agent, compare_agent, anna_tools, pdf_tools,
-                runtime_candidates, chain,
-            )
-            for chain in chains
-        ]
-        results = [future.result() for future in futures]
+    if chains:
+        with ThreadPoolExecutor(max_workers=min(10, len(chains))) as executor:
+            futures = [
+                executor.submit(
+                    _m48_run_document,
+                    database, workspace, case_id, profile, routes, capacities,
+                    fetch_agent, compare_agent, anna_tools, pdf_tools,
+                    runtime_candidates, chain,
+                )
+                for chain in chains
+            ]
+            results = [future.result() for future in futures]
+    else:
+        results = []
     documents = [
         _m48_document_snapshot(database, workspace, case_id, chain, result)
         for chain, result in zip(chains, results)
     ]
-    paper_pointer = _m4_4_pointer(chains[0]["paper_selection"], chains[0]["paper_result"])
-    pscreen_pointer = _m4_4_pointer(
-        chains[0]["pscreen_selection"], chains[0]["pscreen_result"]
+    selected_documents = [
+        item for item in documents if item["status"] == "selected_compare"
+    ]
+    waiting_documents = [
+        item for item in documents if item["status"] == "waiting_manual_pdf"
+    ]
+    counts = {
+        "need_fulltext": len(documents),
+        "selected_compare": len(selected_documents),
+        "waiting_manual_pdf": len(waiting_documents),
+        "failed": 0,
+    }
+    completed_orders = [item["order"] for item in selected_documents]
+    waiting_orders = [item["order"] for item in waiting_documents]
+    round_barrier = "closed" if not waiting_documents else "open"
+    advancement_authority = (
+        "validated_selected_compare_for_all_need_fulltext"
+        if round_barrier == "closed"
+        else "validated_selected_compare_or_manual_barrier_for_all_need_fulltext"
     )
+    deferred = {
+        "provider_public_doi_fallback": "deferred_m4_9",
+        "automatic_next_paper_round": "deferred_m4_9",
+        "gap_source_routing_merge": "deferred_m4_9",
+        "judge_report": "not_started_m5",
+    }
     required_common = ["task-info", "feature", paper_pointer["task_key"], pscreen_pointer["task_key"]]
     candidate_snapshot = {
         "schema_version": M46_SCHEMA_VERSION,
@@ -13728,24 +13997,23 @@ def _run_m4_8(
         "paper_round_id": paper_round_id,
         "selected": {"paper": paper_pointer, "pscreen": pscreen_pointer},
         "documents": documents,
-        "counts": {
-            "need_fulltext": len(documents),
-            "selected_compare": len(documents),
-            "waiting_manual_pdf": 0,
-            "failed": 0,
-        },
-        "completed_orders": [item["order"] for item in documents],
-        "waiting_orders": [],
+        "counts": counts,
+        "completed_orders": completed_orders,
+        "waiting_orders": waiting_orders,
         "failed": [],
-        "round_barrier": "closed",
+        "round_barrier": round_barrier,
         "overall_m4_coverage": "unchanged",
-        "advancement_authority": "validated_selected_compare_for_all_need_fulltext",
+        "advancement_authority": advancement_authority,
     }
     candidate_required = required_common[:]
     for document in documents:
+        names = ["input", "candidate", "barrier", "manual_barrier"]
+        if document["status"] == "selected_compare":
+            names[1:1] = ["fetch", "compare"]
         candidate_required.extend(
             document[name]["task_key"]
-            for name in ("input", "fetch", "compare", "candidate", "barrier")
+            for name in names
+            if document.get(name) is not None
         )
     candidate_selection = _persist_m4_1_snapshot(
         database, workspace, case_id, routes["coordinator"],
@@ -13770,33 +14038,32 @@ def _run_m4_8(
             "artifact_sha256": candidate_selection["artifact_sha256"],
         },
         "documents": documents,
-        "counts": candidate_snapshot["counts"],
-        "completed_orders": candidate_snapshot["completed_orders"],
-        "waiting_orders": [],
+        "counts": counts,
+        "completed_orders": completed_orders,
+        "waiting_orders": waiting_orders,
         "failed": [],
-        "round_barrier": "closed",
+        "round_barrier": round_barrier,
         "overall_m4_coverage": "unchanged",
-        "advancement_authority": "validated_selected_compare_for_all_need_fulltext",
-        "deferred": {
-            "manual_multi_document_barrier": "deferred_m4_8_vertical",
-            "provider_public_doi_fallback": "deferred_m4_8",
-            "automatic_next_paper_round": "deferred_m4_8",
-            "gap_source_routing_merge": "deferred_m4_8",
-            "judge_report": "not_started_m5",
-        },
+        "advancement_authority": advancement_authority,
+        "deferred": deferred,
     }
     round_selection = _persist_m4_1_snapshot(
         database, workspace, case_id, routes["coordinator"], round_snapshot,
         [candidate_snapshot["task_key"]]
-        + [item["compare"]["task_key"] for item in documents],
+        + [
+            item[name]["task_key"]
+            for item in documents
+            for name in ("compare", "manual_barrier")
+            if item.get(name) is not None
+        ],
     )
     barrier_snapshot = {
         "schema_version": M46_SCHEMA_VERSION,
         "case_id": case_id,
         "task_key": f"barrier:paper-fetch-compare:m4-8:{paper_round_id}",
         "paper_round_id": paper_round_id,
-        "status": "closed",
-        "round_barrier": "closed",
+        "status": round_barrier,
+        "round_barrier": round_barrier,
         "selected": {"paper": paper_pointer, "pscreen": pscreen_pointer},
         "round_state": {
             "task_key": round_snapshot["task_key"],
@@ -13805,25 +14072,38 @@ def _run_m4_8(
             "artifact_sha256": round_selection["artifact_sha256"],
         },
         "documents": documents,
-        "counts": candidate_snapshot["counts"],
-        "completed_orders": candidate_snapshot["completed_orders"],
-        "waiting_orders": [],
+        "counts": counts,
+        "completed_orders": completed_orders,
+        "waiting_orders": waiting_orders,
         "failed": [],
         "overall_m4_coverage": "unchanged",
-        "advancement_authority": "validated_selected_compare_for_all_need_fulltext",
-        "deferred": round_snapshot["deferred"],
+        "advancement_authority": advancement_authority,
+        "deferred": deferred,
     }
     barrier_selection = _persist_m4_1_snapshot(
         database, workspace, case_id, routes["coordinator"], barrier_snapshot,
         [round_snapshot["task_key"]],
     )
+    _update_case(
+        database, case_id,
+        "active" if round_barrier == "closed" else "waiting_user",
+        "m4_9_npl_round_closed" if round_barrier == "closed" else "manual_paper_pdf",
+    )
     return {
         "case_id": case_id,
-        "status": "m4_8_npl_round_barrier_closed",
+        "status": (
+            "m4_8_npl_round_barrier_closed"
+            if round_barrier == "closed"
+            else "m4_8_npl_round_barrier_open"
+        ),
         "paper_round_id": paper_round_id,
         "documents": documents,
         "round_barrier_path": barrier_selection["artifact_path"],
         "round_barrier_sha256": barrier_selection["artifact_sha256"],
+        "counts": counts,
+        "completed_orders": completed_orders,
+        "waiting_orders": waiting_orders,
+        "round_barrier": round_barrier,
         "deferred": round_snapshot["deferred"],
     }
 

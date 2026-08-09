@@ -338,6 +338,7 @@ def build_parser() -> argparse.ArgumentParser:
     provide_paper.add_argument("case_id")
     provide_paper.add_argument("file", type=Path)
     provide_paper.add_argument("--paper-round-id", required=True)
+    provide_paper.add_argument("--doc-id")
     provide_paper.add_argument(
         "--patent-source-root", type=Path, default=Path.home() / "Desktop" / "patent"
     )
@@ -592,7 +593,7 @@ def main(argv: list[str] | None = None) -> int:
                 pdf_mcp = paddle_ocr = deepseek_ocr = None
                 try:
                     if execution_profile == "fixture":
-                        fixture = _fixture_m46(document)
+                        fixture = _fixture_m48(document) or _fixture_m46(document)
                         fetch_agent = fixture.get("m46_fetch_agent")
                         compare_agent = fixture.get("m46_compare_agent")
                         pdf_tools = fixture.get("pdf_tools")
@@ -610,6 +611,8 @@ def main(argv: list[str] | None = None) -> int:
                         deepseek_ocr.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
                         paddle_ocr.workspace_root = ocr_root
                         deepseek_ocr.workspace_root = ocr_root
+                        paddle_ocr.validate()
+                        deepseek_ocr.validate()
                         pdf_tools = {
                             "mcp_pdf": pdf_mcp.extract_pdf_text,
                             "paddleocr_vl": paddle_ocr.ocr,
@@ -623,6 +626,7 @@ def main(argv: list[str] | None = None) -> int:
                             args.case_id,
                             args.file,
                             paper_round_id=args.paper_round_id,
+                            doc_id=args.doc_id,
                             m46_fetch_agent=fetch_agent,
                             m46_compare_agent=compare_agent,
                             pdf_tools=pdf_tools,
