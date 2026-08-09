@@ -9,6 +9,7 @@ from .db import BusinessRuleError, case_status
 from .aminer_mcp import AminerMcpClient, load_aminer_source
 from .anna_mcp import AnnaMcpClient, load_anna_source
 from .epo_mcp import EpoMcpClient, load_patent_source
+from .pdf_mcp import OcrMcpClient, PdfMcpClient, load_ocr_source, load_pdf_source
 from .google_patents import (
     formal_compare_fetch_sources,
     formal_fetch_sources,
@@ -170,6 +171,76 @@ def _fixture_m45(document: dict) -> dict:
     }
 
 
+def _fixture_m46(document: dict) -> dict:
+    value = document.get("m4_6")
+    if not isinstance(value, dict):
+        return {}
+    anna_value = value.get("anna", {})
+    pdf_value = value.get("pdf", {})
+    ocr_value = value.get("ocr", {})
+    if not isinstance(anna_value, dict) or not isinstance(pdf_value, dict) or not isinstance(ocr_value, dict):
+        raise BusinessRuleError("M4.6 fixture fields are invalid")
+
+    def anna(request):
+        result = dict(anna_value)
+        if isinstance(result.get("pdf_bytes"), str):
+            path = Path(request["download_root"]) / "fixture.pdf"
+            path.write_bytes(result.pop("pdf_bytes").encode())
+            result["file_path"] = str(path)
+        return result
+
+    def pdf_adapter(request):
+        result = pdf_value.get("mcp_pdf", {})
+        return dict(result) if isinstance(result, dict) else {"status": "failed", "error_class": "fixture_invalid"}
+
+    def ocr_adapter(request, source):
+        result = ocr_value.get(source, {})
+        if not isinstance(result, dict):
+            return {"status": "failed", "error_class": "fixture_invalid"}
+        result = dict(result)
+        if isinstance(result.get("text"), str):
+            Path(request["output_file"]).write_text(result.pop("text"), encoding="utf-8")
+            result.setdefault("status", "success")
+            result.setdefault("output_file", request["output_file"])
+            result.setdefault("char_count", len(Path(request["output_file"]).read_text(encoding="utf-8")))
+        return result
+
+    def fetch(context):
+        context["read_file"](context["pscreen_path"])
+        context["read_file"](context["input_packet_path"])
+        allowed = context.get("allowed_sources", [])
+        source = value.get("ocr_source") if "ocr_source" in allowed else allowed[0] if allowed else None
+        if source is None:
+            return context["finish_fetch"]("needs_input", "sources_exhausted")
+        result = context["fetch_source"](source, context["doc_id"])
+        if result.get("status") == "success":
+            return context["submit_fetch"](result["receipt_id"])
+        if result.get("status") in {"needs_normalization", "no_text"}:
+            next_source = context.get("allowed_sources", [])
+            if next_source:
+                return fetch(context)
+            return context["finish_fetch"]("needs_input", "needs_normalization")
+        return context["finish_fetch"]("needs_input", result.get("reason_code", "sources_exhausted"))
+
+    def compare(context):
+        for path, _sha256 in context["packet"]["inputs"].values():
+            context["read_file"](path)
+        return {"feature_comparisons": value.get("comparisons", [])}
+
+    return {
+        "m46_fetch_agent": fetch,
+        "m46_compare_agent": compare,
+        "anna_tools": {"fetch_source": anna},
+        "pdf_tools": {
+            "mcp_pdf": pdf_adapter,
+            **{
+                source: (lambda request, source=source: ocr_adapter(request, source))
+                for source in ("paddleocr_vl", "deepseek_ocr_2")
+            },
+        },
+    }
+
+
 def _runtime(args) -> tuple[str, dict | None, dict | None]:
     if args.fixture is not None:
         return "fixture", None, None
@@ -221,6 +292,9 @@ def build_parser() -> argparse.ArgumentParser:
         )
         milestone.add_argument(
             "--m4-5", action="store_true", help="run one NPL DOI Fetch to Compare vertical slice"
+        )
+        milestone.add_argument(
+            "--m4-6", action="store_true", help="run one NPL PDF normalization to Compare vertical slice"
         )
         _add_runtime_options(action)
         action.add_argument(
@@ -297,6 +371,9 @@ def main(argv: list[str] | None = None) -> int:
                 epo = None
                 aminer = None
                 anna = None
+                pdf_mcp = None
+                paddle_ocr = None
+                deepseek_ocr = None
                 compare_sources = None
                 try:
                     if execution_profile == "formal" and args.m4_4:
@@ -305,6 +382,22 @@ def main(argv: list[str] | None = None) -> int:
                     if execution_profile == "formal" and args.m4_5:
                         anna = AnnaMcpClient(load_anna_source())
                         anna.validate()
+                    if execution_profile == "formal" and args.m4_6:
+                        anna = AnnaMcpClient(load_anna_source())
+                        anna.validate()
+                        pdf_mcp = PdfMcpClient(load_pdf_source(args.patent_source_root))
+                        pdf_mcp.validate()
+                        paddle_ocr = OcrMcpClient(
+                            load_ocr_source(args.patent_source_root, "paddleocr_vl")
+                        )
+                        deepseek_ocr = OcrMcpClient(
+                            load_ocr_source(args.patent_source_root, "deepseek_ocr_2")
+                        )
+                        ocr_root = args.workspace_root.resolve()
+                        paddle_ocr.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
+                        deepseek_ocr.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
+                        paddle_ocr.workspace_root = ocr_root
+                        deepseek_ocr.workspace_root = ocr_root
                     if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and (
                         runtime_candidates is not None
                         and {"search", "screen", "fetch", "compare"}
@@ -332,6 +425,7 @@ def main(argv: list[str] | None = None) -> int:
                         m4_2=args.m4_2,
                         m4_3=args.m4_3,
                         m4_5=args.m4_5,
+                        m4_6=args.m4_6,
                         resume=action == ("case", "resume"),
                         execution_profile=execution_profile,
                         routes=routes,
@@ -360,12 +454,28 @@ def main(argv: list[str] | None = None) -> int:
                             else {}
                         ),
                         **(
+                            _fixture_m46(document)
+                            if execution_profile == "fixture" and args.m4_6
+                            else {}
+                        ),
+                        **(
                             {"paper_tools": aminer.tool_adapters()}
                             if aminer is not None else {}
                         ),
                         **(
                             {"anna_tools": anna.tool_adapters()}
                             if anna is not None else {}
+                        ),
+                        **(
+                            {
+                                "pdf_tools": {
+                                    "mcp_pdf": pdf_mcp.extract_pdf_text,
+                                    "paddleocr_vl": paddle_ocr.ocr,
+                                    "deepseek_ocr_2": deepseek_ocr.ocr,
+                                }
+                            }
+                            if pdf_mcp is not None and paddle_ocr is not None and deepseek_ocr is not None
+                            else {}
                         ),
                     )
                 finally:
@@ -375,6 +485,12 @@ def main(argv: list[str] | None = None) -> int:
                         epo.close()
                     if anna is not None:
                         anna.close()
+                    if pdf_mcp is not None:
+                        pdf_mcp.close()
+                    if paddle_ocr is not None:
+                        paddle_ocr.close()
+                    if deepseek_ocr is not None:
+                        deepseek_ocr.close()
                 print(json.dumps(result, ensure_ascii=False))
             elif action == ("case", "provide-pdf"):
                 document = _fixture(args.fixture)
