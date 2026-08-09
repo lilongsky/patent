@@ -117,7 +117,7 @@ RUNNING_TASK_FIELDS = {
 }
 CASE_DOCUMENT_TASK_RE = re.compile(r"^case-document:oa_(\d{2}):([a-z0-9_]+)$")
 CASE_DOCUMENT_ATTEMPT_RE = re.compile(r"^attempt_\d{3}$")
-REPLY_STAGE_TASK_RE = re.compile(r"^(amendment-review|reply-review|reply):oa_(\d{2})$")
+REPLY_STAGE_TASK_RE = re.compile(r"^(amendment-review|reply-review-precheck|reply-review|reply):oa_(\d{2})$")
 REPLY_STAGE_ATTEMPT_RE = re.compile(r"^attempt_\d{3}$")
 PAPER_F_FIELDS = set(FETCH_RESULT_CONTRACT["common_required"]) | set(
     FETCH_RESULT_CONTRACT["modes"]["paper_doi"]["required"]
@@ -243,15 +243,15 @@ def validate_contract() -> list[str]:
         ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成"],
         ".claude/rules/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
         ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts"],
-        "scripts/update_workflow_state.py": ["--expected-revision", "--ops-json", "fcntl.flock", "os.replace", "revision is managed by the helper", "update_state_checked", "Reply V1 selection/status is reserved"],
+        "scripts/update_workflow_state.py": ["--expected-revision", "--ops-json", "fcntl.flock", "os.replace", "revision is managed by the helper", "update_state_checked", "Reply V1 selection/status is reserved", "selected_reply_precheck", "reply_prechecked"],
         "scripts/prepare_reply_inputs.py": ["immutable", "notice_round", "PDF magic", "registered_current_claims"],
         "scripts/claim_anchor.py": ["claim_anchors.json", "--task-key", "--attempt-id", "workflow_state.json", "refusing to overwrite"],
         "scripts/start_reply_case_document_attempt.py": ["update_workflow_state.py", "validate_workflow_contract.py", "input_ready", "--verify", "--interrupt", "untrusted symlink"],
-        "scripts/start_reply_stage_attempt.py": ["update_workflow_state.py", "validate_workflow_contract.py", "amendment-review", "reply-review", "delivery_file", "--verify", "--interrupt", "untrusted symlink"],
-        "scripts/validate_reply_round.py": ["statement_complete_claim_numbers", "points and replies", "final response cannot", "mixed response", "unassessable", "pending reply"],
-        "scripts/validate_reply_candidate.py": ["CANDIDATE GATE", "--candidate-task-key", "--candidate-attempt-id", "--apply", "update_state_checked", "candidate gate: OK"],
+        "scripts/start_reply_stage_attempt.py": ["update_workflow_state.py", "validate_workflow_contract.py", "amendment-review", "reply-review-precheck", "reply-review", "delivery_file", "--verify", "--interrupt", "untrusted symlink"],
+        "scripts/validate_reply_round.py": ["statement_complete_claim_numbers", "points and replies", "final response cannot", "mixed response", "unassessable", "pending reply", "selected_reply_precheck", "judge_only", "claim_projection"],
+        "scripts/validate_reply_candidate.py": ["CANDIDATE GATE", "--candidate-task-key", "--candidate-attempt-id", "--apply", "update_state_checked", "candidate gate: OK", "reply-review-precheck"],
         ".claude/agents/amendment-review.md": ["第 33 条", "直接地、毫无疑义", "清楚性", "支持性", "prior_review_files", "amendment_changes", "clarity_support.clarity", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir", "`claims_basis.kind` 与 `hypothesis.status` 的允许配对", "`claims_basis.kind = authoritative` 仅可与 `hypothesis.status`", "`claims_basis.kind = hypothetical` 仅可与 `hypothesis.status = unique` 配对", "`hypothesis.status = unique` 仅在 agent 实际采纳"],
-        ".claude/agents/reply-review.md": ["不得检索", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir"],
+        ".claude/agents/reply-review.md": ["申请人的主张", "claim_basis", "argument_merit", "chain_coverage", "reuse_feature_compare_rerun_judge", "不得检索", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir"],
         ".claude/agents/reply.md": ["原样写入", "task_key", "attempt_id", "output_file", "Markdown", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir"],
         ".claude/skills/patent-workflow/references/reply-office-action.md": ["协调者交付边界", "协调者绝对不得直接 unlink、删除、清理或覆盖任何旧 attempt-local 输出", "删除/清理**仅**由", "验证当前 reply candidate 的轮次、outcome、路径和哈希后执行"],
     }
@@ -956,11 +956,15 @@ def validate_reply_stage_attempt_directories(task_dir: Path, state: dict, errors
     if attempts_root.exists():
         family_to_stage = {
             "amendment_review": "amendment-review",
+            "reply_review_precheck": "reply-review-precheck",
             "reply_review": "reply-review",
             "reply": "reply",
         }
         for family in attempts_root.iterdir():
-            family_match = re.fullmatch(r"(amendment_review|reply_review|reply)_oa_(\d{2})", family.name)
+            family_match = re.fullmatch(
+                r"(amendment_review|reply_review_precheck|reply_review|reply)_oa_(\d{2})",
+                family.name,
+            )
             if family_match is None:
                 continue
             if family.is_symlink() or not family.is_dir():
@@ -994,7 +998,10 @@ def validate_reply_stage_attempt_directories(task_dir: Path, state: dict, errors
             continue
         task = tasks.get(task_key) if isinstance(tasks, dict) else None
         stage_match = REPLY_STAGE_TASK_RE.fullmatch(task_key)
-        expected_agent = stage_match.group(1) if stage_match else None
+        expected_agent = (
+            "reply-review" if stage_match and stage_match.group(1) == "reply-review-precheck"
+            else stage_match.group(1) if stage_match else None
+        )
         require(
             isinstance(task, dict) and task.get("status") == "running" and task.get("selected_attempt") is None,
             f"{task_dir}/workflow_state.json: reply stage {task_key!r}/{attempt_id} task is not running",

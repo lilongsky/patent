@@ -24,7 +24,7 @@ v2.3 按实际缺失特征分别选择论文或专利来源，严格区分专利
 - **论文证据命名空间**：论文逻辑 ID 使用 `NPL:{external_doc_id}`，文件名使用 `NPL_{external_doc_id}`，避免与专利文献冲突。
 - **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
 - **轻量可读报告输出**：协调者保留机器可读 `report.json`；`report` agent 按权利要求类别和 F 直接生成中文 Markdown，逐字原文、忠实概括和无可定位原文明确分开。协调者原样写入 `report.md`，通过纯 Markdown 校验后才选择该 report attempt。
-- **回案答复 V1**：可选的 `reply_rounds/oa_NN_reply/` 分支将前次通知书、申请人意见和权利要求作本地不可变导入；`amendment-review -> reply-review -> reply` 只深化已选中的 D1/D2，不改变正常 `report.md`，且不自动启动完整审查。
+- **回案答复 V1**：可选的 `reply_rounds/oa_NN_reply/` 分支将前次通知书、申请人意见和权利要求作本地不可变导入；`amendment-review -> reply-review precheck -> 按需重审 -> reply-review final -> reply` 只深化已选中的 D1/D2，不改变正常 `report.md`，且不自动启动完整审查。既有从属限定原样合并时可复用 feature/compare，仅重跑 judge。
 
 ## Subagent 分工
 
@@ -40,7 +40,7 @@ v2.3 按实际缺失特征分别选择论文或专利来源，严格区分专利
 | `paper` | Agent G | `sonnet` | AMiner 论文检索并补 DOI / `abstract_slice` |
 | `pscreen` | Agent H | `sonnet` | 只读论文 enriched log 做摘要初筛 |
 | `amendment-review` | — | `opus` | 回案权利要求权威性、第 33 条、清楚性/支持性和实质修改门 |
-| `reply-review` | — | `opus` | 逐点映射申请人意见，仅评估已选中证据并给出 outcome |
+| `reply-review` | — | `opus` | 先判断申请人主张是否有权利要求依据及证据链复用路线，再给出 final outcome |
 | `reply` | — | `haiku` | 按 selected 结构化结论返回可复制 Markdown；协调者原样写入 |
 
 ## 规则文件

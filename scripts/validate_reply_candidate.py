@@ -35,6 +35,7 @@ VALIDATOR = _load_module("reply_validator", ROOT / "scripts" / "validate_reply_r
 UPDATER = _load_module("reply_candidate_updater", ROOT / "scripts" / "update_workflow_state.py")
 
 AMENDMENT_RE = re.compile(r"^amendment-review:oa_(\d{2})$")
+PRECHECK_RE = re.compile(r"^reply-review-precheck:oa_(\d{2})$")
 REVIEW_RE = re.compile(r"^reply-review:oa_(\d{2})$")
 REPLY_RE = re.compile(r"^reply:oa_(\d{2})$")
 
@@ -100,16 +101,18 @@ def _json_pointer_token(value: str) -> str:
 
 
 def _context(candidate_key: str) -> dict[str, str]:
-    for expression, agent, pointer_field in (
-        (AMENDMENT_RE, "amendment-review", "selected_amendment_review"),
-        (REVIEW_RE, "reply-review", "selected_reply_review"),
-        (REPLY_RE, "reply", "selected_reply"),
+    for expression, stage, agent, pointer_field in (
+        (AMENDMENT_RE, "amendment-review", "amendment-review", "selected_amendment_review"),
+        (PRECHECK_RE, "reply-review-precheck", "reply-review", "selected_reply_precheck"),
+        (REVIEW_RE, "reply-review", "reply-review", "selected_reply_review"),
+        (REPLY_RE, "reply", "reply", "selected_reply"),
     ):
         match = expression.fullmatch(candidate_key)
         if match:
             number = match.group(1)
             return {
                 "number": number,
+                "stage": stage,
                 "agent": agent,
                 "pointer_field": pointer_field,
                 "round_id": f"oa_{number}_reply",
@@ -153,7 +156,7 @@ def _exact_attempt_paths(
     outcome: str | None,
     strict_reply: bool,
 ) -> tuple[Path, Path | None]:
-    attempt_dir = f"attempts/{context['agent'].replace('-', '_')}_oa_{context['number']}/{attempt_id}"
+    attempt_dir = f"attempts/{context['stage'].replace('-', '_')}_oa_{context['number']}/{attempt_id}"
     if attempt.get("attempt_dir") != attempt_dir:
         raise CandidateError("candidate attempt_dir is not exact")
     if context["agent"] == "reply":
@@ -295,16 +298,21 @@ def _require_pending_round(round_state: dict[str, Any], context: dict[str, str])
     pointer = context["pointer_field"]
     expected_status = {
         "selected_amendment_review": "input_ready",
-        "selected_reply_review": "amendment_reviewed",
+        "selected_reply_precheck": "amendment_reviewed",
+        "selected_reply_review": (
+            "reply_prechecked" if round_state.get("selected_reply_precheck") is not None else "amendment_reviewed"
+        ),
         "selected_reply": "reply_reviewed",
     }[pointer]
     if round_state.get("status") != expected_status or round_state.get(pointer) is not None:
         raise CandidateError("reply round is not pending this candidate")
     if pointer == "selected_amendment_review" and (
-        round_state.get("selected_reply_review") is not None or round_state.get("selected_reply") is not None
+        round_state.get("selected_reply_precheck") is not None
+        or round_state.get("selected_reply_review") is not None
+        or round_state.get("selected_reply") is not None
     ):
         raise CandidateError("input-ready round has downstream selected pointers")
-    if pointer == "selected_reply_review" and round_state.get("selected_reply") is not None:
+    if pointer in {"selected_reply_precheck", "selected_reply_review"} and round_state.get("selected_reply") is not None:
         raise CandidateError("amendment-review checkpoint has reply pointer")
 
 
@@ -384,6 +392,12 @@ def evaluate_candidate(
         if gate_status not in status_by_gate:
             raise CandidateError("amendment gate.status is invalid")
         round_status = status_by_gate[gate_status]
+    elif context["pointer_field"] == "selected_reply_precheck":
+        assert candidate_result is not None
+        route = candidate_result.get("route")
+        if route not in VALIDATOR.PRECHECK_ROUTES:
+            raise CandidateError("reply-review precheck route is invalid")
+        round_status = "awaiting_full_review" if route == "full_review_required" else "reply_prechecked"
     elif context["agent"] == "reply-review":
         assert candidate_result is not None
         review_outcome = candidate_result.get("outcome")
@@ -412,6 +426,10 @@ def evaluate_candidate(
     synthetic_round = synthetic["reply_rounds"][context["round_id"]]
     synthetic_round[context["pointer_field"]] = pointer
     if context["pointer_field"] == "selected_amendment_review":
+        synthetic_round.pop("selected_reply_precheck", None)
+        synthetic_round.pop("selected_reply_review", None)
+        synthetic_round.pop("selected_reply", None)
+    elif context["pointer_field"] == "selected_reply_precheck":
         synthetic_round.pop("selected_reply_review", None)
         synthetic_round.pop("selected_reply", None)
     elif context["pointer_field"] == "selected_reply_review":

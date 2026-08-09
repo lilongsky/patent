@@ -47,10 +47,16 @@ RECHECK_TASK_RE = re.compile(r"^reply-(feature|compare|judge):oa_(\d{2})(?::([A-
 RECHECK_DOC_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 CASE_TASK_RE = re.compile(r"^case-document:oa_(\d{2}):([a-z0-9_]+)$")
 OUTCOMES = {"negative", "mixed", "overcome", "unassessable"}
+PRECHECK_ROUTES = {
+    "reuse_existing_chain",
+    "reuse_feature_compare_rerun_judge",
+    "rerun_feature_compare_judge",
+    "full_review_required",
+}
 ROUND_FIELDS = {
     "notice_round", "application_number", "status", "input_manifest_file", "input_manifest_sha256",
     "selected_case_documents",
-    "selected_amendment_review", "selected_reply_review", "selected_reply",
+    "selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply",
     "oa_task_info_file", "oa_task_info_sha256",
     "selected_evidence_recheck",
 }
@@ -60,7 +66,7 @@ TASK_INFO_FIELDS = {
     "publication_date", "prior_art_cutoff_date", "date_boundary_status",
 }
 ROUND_STATUSES = {
-    "awaiting_input", "input_ready", "amendment_reviewed", "reply_reviewed",
+    "awaiting_input", "input_ready", "amendment_reviewed", "reply_prechecked", "reply_reviewed",
     "drafted", "completed", "awaiting_full_review", "blocked",
 }
 OUTPUT_NAMES = {
@@ -79,6 +85,10 @@ ASSESSMENT_KINDS = {
     "overcome": "overcome_reason",
     "unassessable": "unassessable_reason",
 }
+CLAIM_BASIS_STATUSES = {"explicit", "necessarily_implied", "absent", "ambiguous"}
+ARGUMENT_MERITS = {"supported", "unsupported", "needs_recheck"}
+OUTCOME_IMPACTS = {"none", "may_change", "changes"}
+CHAIN_COVERAGE = {"covered", "not_covered", "uncertain"}
 
 
 def require(condition: bool, message: str, errors: list[str]) -> None:
@@ -787,6 +797,165 @@ def validate_claim_anchor_file(
     return anchor
 
 
+def selected_root_result(
+    task_dir: Path, state: dict, task_key: str, agent: str, errors: list[str]
+) -> tuple[dict | None, Path | None]:
+    """Resolve one immutable selected result from the ordinary (non-reply) chain."""
+    task = state.get("tasks", {}).get(task_key) if isinstance(state.get("tasks"), dict) else None
+    require(
+        isinstance(task, dict) and task.get("agent") == agent and task.get("reply_round_id") is None,
+        f"selected root {task_key}: task is not registered",
+        errors,
+    )
+    if not isinstance(task, dict):
+        return None, None
+    attempt_id = task.get("selected_attempt")
+    attempts = task.get("attempts")
+    attempt = next(
+        (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
+        None,
+    ) if isinstance(attempts, list) else None
+    require(
+        isinstance(attempt, dict) and attempt.get("status") in {"completed", "late_completed"},
+        f"selected root {task_key}: selected attempt is invalid",
+        errors,
+    )
+    if not isinstance(attempt, dict):
+        return None, None
+    path = resolve_under(task_dir, attempt.get("output_file"), f"selected root {task_key}", errors)
+    if path is None or not path.is_file():
+        errors.append(f"selected root {task_key}: result is missing")
+        return None, path
+    validate_result_hash(path, attempt.get("result_sha256"), f"selected root {task_key}", errors)
+    result = load_json(path, errors, str(path))
+    if isinstance(result, dict):
+        require(result.get("task_key") == task_key, f"{path}: task_key mismatch", errors)
+        require(result.get("attempt_id") == attempt_id, f"{path}: attempt_id mismatch", errors)
+    return result, path
+
+
+def selected_root_compares(
+    task_dir: Path, state: dict, doc_ids: list[str], errors: list[str]
+) -> list[tuple[dict, Path]]:
+    """Resolve root selected compares in the requested document order."""
+    tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    by_doc: dict[str, tuple[dict, Path]] = {}
+    for task_key, task in tasks.items():
+        if not isinstance(task_key, str) or not isinstance(task, dict):
+            continue
+        if (
+            task.get("agent") != "compare"
+            or task.get("reply_round_id") is not None
+            or not isinstance(task.get("selected_attempt"), str)
+        ):
+            continue
+        result, path = selected_root_result(task_dir, state, task_key, "compare", errors)
+        if isinstance(result, dict) and path is not None and isinstance(result.get("doc_id"), str):
+            by_doc[result["doc_id"]] = (result, path)
+    require(set(doc_ids) <= set(by_doc), "selected root compares do not cover every requested D1/D2", errors)
+    return [by_doc[doc_id] for doc_id in doc_ids if doc_id in by_doc]
+
+
+def validate_claim_reuse(
+    task_dir: Path, state: dict | None, result: dict, path: Path, material_status: object,
+    errors: list[str],
+) -> None:
+    change_type = result.get("claim_change_type")
+    projections = result.get("claim_projection")
+    feature_reusable = result.get("feature_reusable")
+    compare_reusable = result.get("compare_reusable")
+    judge_recheck = result.get("judge_recheck_required")
+    require(
+        change_type in {"unchanged", "exact_recomposition", "semantic_change", "uncertain"},
+        f"{path}: claim_change_type is invalid",
+        errors,
+    )
+    require(isinstance(projections, list), f"{path}: claim_projection must be an array", errors)
+    expected = {
+        "unchanged": (True, True, False, "not_material"),
+        "exact_recomposition": (True, True, True, "material"),
+        "semantic_change": (False, False, True, "material"),
+        "uncertain": (False, False, False, "unknown"),
+    }.get(change_type)
+    if expected is not None:
+        require(
+            (feature_reusable, compare_reusable, judge_recheck, material_status) == expected,
+            f"{path}: claim reuse flags are inconsistent with claim_change_type",
+            errors,
+        )
+    if change_type != "exact_recomposition":
+        require(projections == [], f"{path}: only exact_recomposition may contain claim_projection", errors)
+        return
+    require(bool(projections), f"{path}: exact_recomposition needs claim_projection", errors)
+    projected_claims: list[int] = []
+    all_feature_ids: set[str] = set()
+    for projection in projections if isinstance(projections, list) else []:
+        if not isinstance(projection, dict):
+            errors.append(f"{path}: claim_projection item must be an object")
+            continue
+        claim_number = projection.get("new_claim_number")
+        source_claims = projection.get("source_claim_numbers")
+        feature_ids = projection.get("reused_feature_ids")
+        projected_claims.append(claim_number if type(claim_number) is int else -1)
+        require(type(claim_number) is int and claim_number > 0, f"{path}: projected claim number is invalid", errors)
+        require(
+            valid_numbers(source_claims, allow_empty=False) and len(source_claims) >= 2,
+            f"{path}: exact recomposition must combine at least two source claims",
+            errors,
+        )
+        require(
+            isinstance(feature_ids, list) and bool(feature_ids)
+            and all(isinstance(item, str) and item for item in feature_ids)
+            and len(feature_ids) == len(set(feature_ids)),
+            f"{path}: reused_feature_ids is invalid",
+            errors,
+        )
+        require(projection.get("new_or_changed_feature_exists") is False, f"{path}: exact recomposition cannot add a feature", errors)
+        require(projection.get("relationship_changed") is False, f"{path}: exact recomposition cannot change relationships", errors)
+        if isinstance(feature_ids, list):
+            for feature_id in feature_ids:
+                if isinstance(feature_id, str):
+                    all_feature_ids.add(feature_id)
+    require(len(projected_claims) == len(set(projected_claims)), f"{path}: projected claims must be unique", errors)
+    if state is None:
+        return
+    feature, _feature_path = selected_root_result(task_dir, state, "feature", "feature", errors)
+    atomic = feature.get("atomic_features") if isinstance(feature, dict) else None
+    require(isinstance(atomic, list) and atomic, f"{path}: exact recomposition needs selected root atomic_features", errors)
+    if not isinstance(atomic, list):
+        return
+    indexed = {
+        item.get("id"): item for item in atomic
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+    require(all_feature_ids <= set(indexed), f"{path}: claim_projection references unknown feature ids", errors)
+    for projection in projections:
+        if not isinstance(projection, dict):
+            continue
+        source_claims = projection.get("source_claim_numbers")
+        feature_ids = projection.get("reused_feature_ids")
+        if not isinstance(source_claims, list) or not isinstance(feature_ids, list):
+            continue
+        expected_feature_ids = {
+            feature_id for feature_id, item in indexed.items()
+            if item.get("source_claim") in source_claims
+        }
+        represented_claims = {
+            item.get("source_claim") for item in indexed.values()
+            if item.get("source_claim") in source_claims
+        }
+        require(
+            set(source_claims) == represented_claims,
+            f"{path}: every source claim must exist in selected root features",
+            errors,
+        )
+        require(
+            set(feature_ids) == expected_feature_ids,
+            f"{path}: projected features must exactly cover their source_claim_numbers",
+            errors,
+        )
+
+
 def validate_amendment(
     task_dir: Path,
     result: dict,
@@ -802,8 +971,8 @@ def validate_amendment(
 ) -> tuple[str | None, dict | None]:
     validate_identity(result, path, round_id, round_state, hashes, errors)
     schema_version = result.get("schema_version", 1)
-    require(schema_version in {1, 2}, f"{path}: amendment schema_version is invalid", errors)
-    reasoned = schema_version == 2
+    require(schema_version in {1, 2, 3}, f"{path}: amendment schema_version is invalid", errors)
+    reasoned = schema_version in {2, 3}
     require(
         result.get("case_document_files") == case_document_files,
         f"{path}: case_document_files must exactly match selected normalized case documents",
@@ -919,6 +1088,8 @@ def validate_amendment(
             f"{path}: materiality recheck flag is inconsistent",
             errors,
         )
+        if schema_version == 3:
+            validate_claim_reuse(task_dir, state, result, path, status, errors)
     validate_issue(result.get("article_33"), f"{path}: article_33", errors, reasoned=reasoned)
     validate_issue(result.get("clarity_support"), f"{path}: clarity_support", errors)
     if reasoned:
@@ -1194,20 +1365,27 @@ def validate_current_claims_origin(
 
 
 def validate_material_task_info(
-    task_dir: Path, round_id: str, round_state: dict, amendment: dict, errors: list[str]
+    task_dir: Path,
+    round_id: str,
+    round_state: dict,
+    amendment: dict,
+    errors: list[str],
+    *,
+    required: bool | None = None,
 ) -> tuple[dict | None, Path | None]:
     material = amendment.get("materiality", {}).get("status") if isinstance(amendment.get("materiality"), dict) else None
+    required = material == "material" if required is None else required
     path_field = round_state.get("oa_task_info_file")
     sha_field = round_state.get("oa_task_info_sha256")
-    if material != "material":
+    if not required:
         require(
             path_field is None and sha_field is None and round_state.get("selected_evidence_recheck") is None,
-            f"reply_rounds[{round_id!r}]: only material changes may create oa_NN_task_info.json or recheck pointers",
+            f"reply_rounds[{round_id!r}]: only material changes may create recheck state without a selected evidence-recheck route",
             errors,
         )
         return None, None
     expected = f"reply_rounds/{round_id}/oa_{round_id[3:5]}_task_info.json"
-    require(path_field == expected, f"reply_rounds[{round_id!r}]: material change requires {expected}", errors)
+    require(path_field == expected, f"reply_rounds[{round_id!r}]: evidence recheck requires {expected}", errors)
     require(valid_hash(sha_field), f"reply_rounds[{round_id!r}]: oa_task_info_sha256 must be SHA-256", errors)
     path = resolve_under(task_dir, path_field, f"reply_rounds[{round_id!r}]: oa_task_info_file", errors)
     if path is None or not path.is_file():
@@ -1522,7 +1700,14 @@ def validate_evidence_recheck(
     require(isinstance(pointer, dict), f"reply_rounds[{round_id!r}]: material amendment requires selected_evidence_recheck", errors)
     if not isinstance(pointer, dict) or task_info_path is None or task_info is None:
         return False, set()
-    require(set(pointer) == {"existing_doc_ids", "feature", "compares", "judge"}, f"reply_rounds[{round_id!r}]: recheck pointers are incomplete", errors)
+    mode = pointer.get("mode", "full")
+    require(mode in {"full", "judge_only"}, f"reply_rounds[{round_id!r}]: recheck mode is invalid", errors)
+    expected_fields = (
+        {"mode", "existing_doc_ids", "judge"}
+        if mode == "judge_only"
+        else ({"existing_doc_ids", "feature", "compares", "judge"} | ({"mode"} if "mode" in pointer else set()))
+    )
+    require(set(pointer) == expected_fields, f"reply_rounds[{round_id!r}]: recheck pointers are incomplete", errors)
     doc_ids = pointer.get("existing_doc_ids")
     require(isinstance(doc_ids, list) and doc_ids and all(isinstance(item, str) and item for item in doc_ids) and len(doc_ids) == len(set(doc_ids)), f"reply_rounds[{round_id!r}]: existing_doc_ids is invalid", errors)
     task_info_sha256 = round_state.get("oa_task_info_sha256")
@@ -1534,6 +1719,48 @@ def validate_evidence_recheck(
     root_judge_doc_ids = selected_root_judge_doc_ids(task_dir, state, errors)
     if root_judge_doc_ids is not None:
         require(doc_ids == root_judge_doc_ids, f"reply_rounds[{round_id!r}]: recheck must cover every selected root-judge D1/D2", errors)
+    if mode == "judge_only":
+        require(
+            amendment.get("schema_version") == 3
+            and amendment.get("claim_change_type") in {"unchanged", "exact_recomposition"},
+            f"reply_rounds[{round_id!r}]: judge-only recheck requires reusable unchanged or recomposed claims",
+            errors,
+        )
+        feature, feature_path = selected_root_result(task_dir, state, "feature", "feature", errors)
+        compares = selected_root_compares(task_dir, state, doc_ids if isinstance(doc_ids, list) else [], errors)
+        compare_files = [str(path.relative_to(task_dir)) for _result, path in compares]
+        projected_feature_ids = {
+            feature_id
+            for projection in amendment.get("claim_projection", [])
+            if isinstance(projection, dict)
+            for feature_id in projection.get("reused_feature_ids", [])
+            if isinstance(feature_id, str)
+        }
+        for compare, compare_path in compares:
+            matrix = compare.get("feature_matrix")
+            matrix_ids = {
+                item.get("feature_id") for item in matrix if isinstance(item, dict)
+            } if isinstance(matrix, list) else set()
+            require(
+                isinstance(matrix, list) and projected_feature_ids <= matrix_ids,
+                f"{compare_path}: root compare must map every reused projected feature",
+                errors,
+            )
+        nested = {"judge": pointer.get("judge")}
+        judge, judge_path = selected_named_json(
+            task_dir, state, nested, "judge", "judge", f"reply-judge:oa_{notice_round:02d}", round_id, errors
+        )
+        if judge is not None and judge_path is not None:
+            validate_recheck_metadata(task_dir, judge, judge_path, task_info_path, task_info_sha256, claims_sha256, errors)
+            require(feature_path is not None and judge.get("feature_result_file") == str(feature_path.relative_to(task_dir)), f"{judge_path}: feature_result_file must reuse selected root feature", errors)
+            require(feature_path is not None and judge.get("feature_result_sha256") == sha256_file(feature_path), f"{judge_path}: feature_result_sha256 mismatch", errors)
+            require(judge.get("compare_result_files") == compare_files, f"{judge_path}: compare_result_files must reuse selected root compares", errors)
+            require(judge.get("compare_result_sha256s") == [sha256_file(task_dir / item) for item in compare_files], f"{judge_path}: compare_result_sha256s mismatch", errors)
+            require(judge.get("claim_projection") == amendment.get("claim_projection"), f"{judge_path}: claim_projection mismatch", errors)
+        files = set(compare_files)
+        if judge_path is not None:
+            files.add(str(judge_path.relative_to(task_dir)))
+        return len(errors) == start, files
     nested = {"feature": pointer.get("feature")}
     feature, feature_path = selected_named_json(
         task_dir, state, nested, "feature", "feature", f"reply-feature:oa_{notice_round:02d}", round_id, errors
@@ -1593,6 +1820,81 @@ def validate_evidence_recheck(
     return len(errors) == start, files
 
 
+def validate_argument_points(result: dict, path: Path, errors: list[str]) -> list[int]:
+    points = result.get("points")
+    require(isinstance(points, list) and points, f"{path}: points must be a non-empty array", errors)
+    point_ids = [item.get("point_id") for item in points if isinstance(item, dict)] if isinstance(points, list) else []
+    require(point_ids == list(range(1, len(point_ids) + 1)), f"{path}: points must be sequential and ordered", errors)
+    for item in points if isinstance(points, list) else []:
+        if not isinstance(item, dict):
+            errors.append(f"{path}: point must be an object")
+            continue
+        require(isinstance(item.get("argument_summary"), str) and item["argument_summary"].strip(), f"{path}: point argument_summary must be non-empty", errors)
+        require(item.get("claim_basis") in CLAIM_BASIS_STATUSES, f"{path}: point claim_basis is invalid", errors)
+        require(item.get("argument_merit") in ARGUMENT_MERITS, f"{path}: point argument_merit is invalid", errors)
+        require(item.get("outcome_impact") in OUTCOME_IMPACTS, f"{path}: point outcome_impact is invalid", errors)
+        require(item.get("chain_coverage") in CHAIN_COVERAGE, f"{path}: point chain_coverage is invalid", errors)
+        if item.get("claim_basis") == "absent":
+            require(item.get("outcome_impact") == "none", f"{path}: absent limitation cannot directly affect the current claim outcome", errors)
+        counterfactual = item.get("counterfactual_issue")
+        if counterfactual is not None:
+            require(isinstance(counterfactual, dict), f"{path}: counterfactual_issue must be an object", errors)
+            if isinstance(counterfactual, dict):
+                require(
+                    item.get("claim_basis") == "absent"
+                    and isinstance(counterfactual.get("assumption"), str)
+                    and counterfactual["assumption"].strip()
+                    and isinstance(counterfactual.get("requires_evidence_recheck"), bool),
+                    f"{path}: counterfactual_issue is invalid",
+                    errors,
+                )
+    return point_ids
+
+
+def validate_reply_precheck(
+    task_dir: Path,
+    result: dict,
+    path: Path,
+    amendment_path: Path,
+    amendment: dict,
+    round_id: str,
+    round_state: dict,
+    hashes: dict[str, str],
+    errors: list[str],
+) -> str | None:
+    validate_identity(result, path, round_id, round_state, hashes, errors)
+    require(result.get("phase") == "precheck", f"{path}: phase must be precheck", errors)
+    require(result.get("amendment_review_file") == str(amendment_path.relative_to(task_dir)), f"{path}: amendment_review_file mismatch", errors)
+    require(result.get("amendment_review_sha256") == sha256_file(amendment_path), f"{path}: amendment_review_sha256 mismatch", errors)
+    route = result.get("route")
+    require(route in PRECHECK_ROUTES, f"{path}: precheck route is invalid", errors)
+    validate_argument_points(result, path, errors)
+    require(result.get("uses_new_prior_art") is False, f"{path}: precheck must not introduce new prior art", errors)
+    require(result.get("automatic_search") is False, f"{path}: precheck must not auto-search", errors)
+    change_type = amendment.get("claim_change_type")
+    points = result.get("points")
+    if isinstance(points, list):
+        require(
+            route == "full_review_required"
+            or all(item.get("claim_basis") != "ambiguous" and item.get("chain_coverage") != "not_covered" for item in points if isinstance(item, dict)),
+            f"{path}: ambiguous claim basis or uncovered argument requires full review",
+            errors,
+        )
+    if amendment.get("schema_version") == 3:
+        if change_type == "exact_recomposition":
+            require(route != "reuse_existing_chain", f"{path}: exact recomposition must re-judge the new claim combination", errors)
+        elif change_type == "semantic_change":
+            require(route in {"rerun_feature_compare_judge", "full_review_required"}, f"{path}: semantic change must rerun the full existing chain", errors)
+        elif change_type == "uncertain":
+            require(route == "full_review_required", f"{path}: uncertain claim change requires full review", errors)
+        require(
+            route != "reuse_feature_compare_rerun_judge" or change_type in {"unchanged", "exact_recomposition"},
+            f"{path}: feature/compare reuse is limited to unchanged claims or exact recomposition",
+            errors,
+        )
+    return route if route in PRECHECK_ROUTES else None
+
+
 def validate_reply_review(
     task_dir: Path,
     result: dict,
@@ -1608,8 +1910,14 @@ def validate_reply_review(
     recheck_valid: bool,
     recheck_evidence: set[str],
     errors: list[str],
+    *,
+    precheck_route: str | None = None,
+    precheck: dict | None = None,
 ) -> str | None:
     validate_identity(result, path, round_id, round_state, hashes, errors)
+    if "phase" in result:
+        require(result.get("phase") == "final", f"{path}: selected reply-review must be final", errors)
+        require(result.get("route") == precheck_route, f"{path}: final route must match selected precheck", errors)
     require(result.get("amendment_review_file") == str(amendment_path.relative_to(task_dir)), f"{path}: amendment_review_file mismatch", errors)
     require(result.get("amendment_review_sha256") == sha256_file(amendment_path), f"{path}: amendment_review_sha256 mismatch", errors)
     outcome = result.get("outcome")
@@ -1630,18 +1938,38 @@ def validate_reply_review(
         require(bool(fulltexts), f"{path}: reply outcome requires selected D1/D2 fulltext", errors)
     points = result.get("points")
     plan = result.get("reply_plan")
-    require(isinstance(points, list) and points, f"{path}: points must be a non-empty array", errors)
+    if result.get("phase") == "final":
+        point_ids = validate_argument_points(result, path, errors)
+        precheck_points = precheck.get("points") if isinstance(precheck, dict) else None
+        if isinstance(precheck_points, list) and isinstance(points, list):
+            require(len(points) == len(precheck_points), f"{path}: final points must match selected precheck", errors)
+            for current, prior in zip(points, precheck_points):
+                if isinstance(current, dict) and isinstance(prior, dict):
+                    require(
+                        current.get("point_id") == prior.get("point_id")
+                        and current.get("argument_summary") == prior.get("argument_summary")
+                        and current.get("claim_basis") == prior.get("claim_basis"),
+                        f"{path}: final point identity and claim basis must match selected precheck",
+                        errors,
+                    )
+    else:
+        require(isinstance(points, list) and points, f"{path}: points must be a non-empty array", errors)
+        point_ids = [item.get("point_id") for item in points if isinstance(item, dict)] if isinstance(points, list) else []
+        require(point_ids == list(range(1, len(point_ids) + 1)), f"{path}: points must be sequential and ordered", errors)
+        for item in points if isinstance(points, list) else []:
+            if not isinstance(item, dict):
+                errors.append(f"{path}: point must be an object")
+                continue
+            require(isinstance(item.get("argument_summary"), str) and item["argument_summary"].strip(), f"{path}: point argument_summary must be non-empty", errors)
     require(isinstance(plan, list) and plan, f"{path}: reply_plan must be a non-empty array", errors)
-    point_ids = [item.get("point_id") for item in points if isinstance(item, dict)] if isinstance(points, list) else []
     plan_ids = [item.get("point_id") for item in plan if isinstance(item, dict)] if isinstance(plan, list) else []
-    require(point_ids == list(range(1, len(point_ids) + 1)), f"{path}: points must be sequential and ordered", errors)
     require(plan_ids == point_ids, f"{path}: every point must have one ordered reply plan", errors)
-    for item in points if isinstance(points, list) else []:
-        if not isinstance(item, dict):
-            errors.append(f"{path}: point must be an object")
-            continue
-        require(isinstance(item.get("argument_summary"), str) and item["argument_summary"].strip(), f"{path}: point argument_summary must be non-empty", errors)
     dispositions = []
+    uses_recheck = (
+        precheck_route in {"reuse_feature_compare_rerun_judge", "rerun_feature_compare_judge"}
+        if precheck_route is not None
+        else amendment.get("materiality", {}).get("status") == "material"
+    )
     for item in plan if isinstance(plan, list) else []:
         if not isinstance(item, dict):
             errors.append(f"{path}: reply plan item must be an object")
@@ -1657,8 +1985,7 @@ def validate_reply_review(
         evidence_files = item.get("evidence_files")
         require(isinstance(evidence_files, list), f"{path}: reply evidence_files must be an array", errors)
         if isinstance(evidence_files, list):
-            materiality = amendment.get("materiality")
-            allowed_evidence = recheck_evidence if isinstance(materiality, dict) and materiality.get("status") == "material" else selected_evidence
+            allowed_evidence = recheck_evidence if uses_recheck else selected_evidence
             require(
                 all(isinstance(item, str) and item in allowed_evidence for item in evidence_files),
                 f"{path}: reply evidence_files must be selected compare/judge outputs",
@@ -1679,14 +2006,15 @@ def validate_reply_review(
     handoff = result.get("full_review_handoff")
     require(isinstance(handoff, bool), f"{path}: full_review_handoff must be boolean", errors)
     gate = amendment.get("gate", {}).get("status") if isinstance(amendment.get("gate"), dict) else None
-    material = amendment.get("materiality", {}).get("status") if isinstance(amendment.get("materiality"), dict) else None
     minor_issue = any(
         isinstance(amendment.get(field), dict) and amendment[field].get("outcome") == "minor_issue"
         for field in ("article_33", "clarity_support")
     )
-    require(result.get("existing_evidence_rechecked") is (material == "material"), f"{path}: existing-evidence recheck is inconsistent", errors)
-    if material == "material":
-        require(recheck_valid, f"{path}: existing_evidence_rechecked needs selected material recheck pointers", errors)
+    require(result.get("existing_evidence_rechecked") is uses_recheck, f"{path}: existing-evidence recheck is inconsistent", errors)
+    if uses_recheck:
+        require(recheck_valid, f"{path}: existing_evidence_rechecked needs selected recheck pointers", errors)
+    if precheck_route is not None:
+        require(precheck_route != "full_review_required", f"{path}: full-review precheck cannot produce a final reply review", errors)
     if minor_issue:
         require(outcome == "mixed", f"{path}: minor Article 33/clarity/support issue requires mixed draft", errors)
     if outcome == "negative":
@@ -1977,8 +2305,8 @@ def require_no_reply_work(
 ) -> None:
     label = f"reply_rounds[{round_id!r}]"
     require(
-        not round_state.get("selected_reply_review") and not round_state.get("selected_reply"),
-        f"{label}: blocked checkpoint cannot select reply-review/reply",
+        not round_state.get("selected_reply_precheck") and not round_state.get("selected_reply_review") and not round_state.get("selected_reply"),
+        f"{label}: blocked checkpoint cannot select reply-review/reply work",
         errors,
     )
     for outcome in OUTPUT_NAMES:
@@ -1987,7 +2315,7 @@ def require_no_reply_work(
     if hard and isinstance(round_state.get("notice_round"), int):
         suffix = f"oa_{round_state['notice_round']:02d}"
         tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
-        downstream_keys = (f"reply-review:{suffix}", f"reply:{suffix}")
+        downstream_keys = (f"reply-review-precheck:{suffix}", f"reply-review:{suffix}", f"reply:{suffix}")
         for task_key in downstream_keys:
             task = tasks.get(task_key)
             if task is None:
@@ -2073,22 +2401,79 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
         require(not round_state.get("oa_task_info_file") and not round_state.get("oa_task_info_sha256") and not round_state.get("selected_evidence_recheck"), f"{label}: full-review gate must not create recheck state", errors)
         require_no_reply_work(task_dir, state, round_id, round_state, hard=True, errors=errors)
         return
-    task_info, task_info_path = validate_material_task_info(task_dir, round_id, round_state, amendment, errors)
-    if status == "blocked" or (status == "awaiting_full_review" and not round_state.get("selected_reply_review")):
+    material = amendment.get("materiality", {}).get("status") if isinstance(amendment.get("materiality"), dict) else None
+    if status == "blocked" or (
+        status == "awaiting_full_review"
+        and not round_state.get("selected_reply_review")
+        and not round_state.get("selected_reply_precheck")
+    ):
         require(False, f"{label}: {status} is valid only for a blocking amendment gate or unassessable reply review", errors)
         require_no_reply_work(task_dir, state, round_id, round_state, hard=False, errors=errors)
         return
     if status == "amendment_reviewed":
+        validate_material_task_info(task_dir, round_id, round_state, amendment, errors)
         require_no_reply_work(task_dir, state, round_id, round_state, hard=False, errors=errors)
         return
-    material = amendment.get("materiality", {}).get("status") if isinstance(amendment.get("materiality"), dict) else None
+    precheck_route: str | None = None
+    precheck_result: dict | None = None
+    precheck_checkpoint = False
+    precheck_pointer = round_state.get("selected_reply_precheck")
+    if precheck_pointer is not None:
+        precheck, precheck_path = selected_named_json(
+            task_dir,
+            state,
+            round_state,
+            "selected_reply_precheck",
+            "reply-review",
+            f"reply-review-precheck:oa_{notice_round:02d}",
+            round_id,
+            errors,
+        )
+        if precheck is None or precheck_path is None:
+            return
+        precheck_result = precheck
+        precheck_route = validate_reply_precheck(
+            task_dir, precheck, precheck_path, amendment_path, amendment,
+            round_id, round_state, hashes, errors,
+        )
+        if status == "reply_prechecked" and not round_state.get("selected_reply_review"):
+            require(not round_state.get("selected_reply"), f"{label}: precheck checkpoint cannot select Markdown", errors)
+            precheck_checkpoint = True
+    else:
+        require(status != "reply_prechecked", f"{label}: reply_prechecked status requires selected_reply_precheck", errors)
+    needs_recheck = (
+        precheck_route in {"reuse_feature_compare_rerun_judge", "rerun_feature_compare_judge"}
+        if precheck_route is not None else material == "material"
+    )
+    recheck_state_started = any(
+        round_state.get(field) is not None
+        for field in ("oa_task_info_file", "oa_task_info_sha256", "selected_evidence_recheck")
+    )
+    task_info, task_info_path = validate_material_task_info(
+        task_dir, round_id, round_state, amendment, errors,
+        required=material == "material" or (needs_recheck and recheck_state_started),
+    )
+    if precheck_route == "full_review_required":
+        require(status == "awaiting_full_review", f"{label}: full-review precheck must await full review", errors)
+        require(not round_state.get("selected_reply_review") and not round_state.get("selected_reply"), f"{label}: full-review precheck cannot select final reply work", errors)
+        for candidate in OUTPUT_NAMES:
+            require(not (task_dir / expected_output(round_id, candidate)).exists(), f"{label}: full-review precheck cannot generate Markdown", errors)
+        return
     selected_fulltexts = selected_fetch_fulltexts(task_dir, state, errors)
+    has_recheck = isinstance(round_state.get("selected_evidence_recheck"), dict)
     recheck_valid, recheck_evidence = (
         validate_evidence_recheck(task_dir, state, round_id, round_state, amendment, task_info_path, task_info, errors)
-        if material == "material" else (False, set())
+        if has_recheck else (False, set())
     )
-    if material == "material":
+    if needs_recheck and round_state.get("selected_reply_review"):
+        require(has_recheck and recheck_valid, f"{label}: final reply-review requires selected_evidence_recheck", errors)
+    if has_recheck:
         pointer = round_state.get("selected_evidence_recheck")
+        if precheck_route in {"reuse_feature_compare_rerun_judge", "rerun_feature_compare_judge"}:
+            expected_mode = (
+                "judge_only" if precheck_route == "reuse_feature_compare_rerun_judge" else "full"
+            )
+            require(pointer.get("mode", "full") == expected_mode, f"{label}: recheck mode must match precheck route", errors)
         existing_doc_ids = pointer.get("existing_doc_ids") if isinstance(pointer, dict) else None
         selected_prior_art = selected_prior_art_doc_ids(state, errors)
         recheck_doc_ids = {item for item in existing_doc_ids if isinstance(item, str)} if isinstance(existing_doc_ids, list) else set()
@@ -2103,12 +2488,15 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
     selected_evidence = selected_evidence_files(
         task_dir, state, errors, round_id=round_id, allowed_doc_ids=allowed_doc_ids, selected_fulltexts=selected_fulltexts
     )
+    if precheck_checkpoint:
+        return
     review, review_path = selected_json(task_dir, state, round_state, "selected_reply_review", "reply-review", notice_round, errors)
     if review is None or review_path is None:
         return
     outcome = validate_reply_review(
         task_dir, review, review_path, amendment_path, amendment, round_id, round_state, hashes,
         selected_fulltexts, allowed_doc_ids, selected_evidence, recheck_valid, recheck_evidence, errors,
+        precheck_route=precheck_route, precheck=precheck_result,
     )
     if outcome is None:
         return
@@ -2139,9 +2527,11 @@ def validate_reply_task_bindings(task_dir: Path, state: dict, rounds: dict, erro
         agent = task.get("agent")
         round_id: str | None = None
         expected_agent: str | None = None
-        match = re.fullmatch(r"(amendment-review|reply-review|reply):oa_(\d{2})", task_key)
+        match = re.fullmatch(r"(amendment-review|reply-review-precheck|reply-review|reply):oa_(\d{2})", task_key)
         if match:
             expected_agent, number = match.groups()
+            if expected_agent == "reply-review-precheck":
+                expected_agent = "reply-review"
             round_id = f"oa_{number}_reply"
         else:
             recheck = RECHECK_TASK_RE.fullmatch(task_key)

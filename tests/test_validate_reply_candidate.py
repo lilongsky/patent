@@ -351,6 +351,43 @@ class CandidateGateTest(unittest.TestCase):
         }
         self._save_state()
 
+    def _add_reply_precheck_task(self, route="reuse_existing_chain"):
+        path = self._json_path("reply_review_precheck")
+        result = {
+            "phase": "precheck",
+            "task_key": "reply-review-precheck:oa_03",
+            "attempt_id": "attempt_001",
+            "reply_round_id": self.round_id,
+            "notice_round": 3,
+            "application_number": "CN2024000001A",
+            "input_manifest_file": self.manifest_file,
+            "input_manifest_sha256": self.manifest_sha,
+            "input_hashes": self.input_hashes,
+            "amendment_review_file": str(self.amendment_path.relative_to(self.root)),
+            "amendment_review_sha256": hashlib.sha256(self.amendment_path.read_bytes()).hexdigest(),
+            "points": [{
+                "point_id": 1,
+                "argument_summary": "申请人主张未被 D1 公开",
+                "claim_basis": "explicit",
+                "argument_merit": "unsupported",
+                "outcome_impact": "none",
+                "chain_coverage": "covered",
+            }],
+            "route": route,
+            "uses_new_prior_art": False,
+            "automatic_search": False,
+        }
+        path.write_text(json.dumps(result), encoding="utf-8")
+        self.state["tasks"]["reply-review-precheck:oa_03"] = {
+            "agent": "reply-review", "reply_round_id": self.round_id,
+            "selected_attempt": "attempt_001", "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": str(path.parent.relative_to(self.root)),
+                "output_file": str(path.relative_to(self.root)),
+            }],
+        }
+        self._save_state()
+
     def _add_failed_downstream_history(self):
         for task_key, agent, attempt_dir in (
             ("reply-review:oa_03", "reply-review", "attempts/reply_review_oa_03/attempt_001"),
@@ -416,8 +453,15 @@ class CandidateGateTest(unittest.TestCase):
             round_state.pop("selected_amendment_review", None)
             round_state.pop("selected_reply_review", None)
             round_state.pop("selected_reply", None)
-        elif context["pointer_field"] == "selected_reply_review":
+        elif context["pointer_field"] == "selected_reply_precheck":
             round_state["status"] = "amendment_reviewed"
+            round_state.pop("selected_reply_precheck", None)
+            round_state.pop("selected_reply_review", None)
+            round_state.pop("selected_reply", None)
+        elif context["pointer_field"] == "selected_reply_review":
+            round_state["status"] = (
+                "reply_prechecked" if round_state.get("selected_reply_precheck") is not None else "amendment_reviewed"
+            )
             round_state.pop("selected_reply_review", None)
             round_state.pop("selected_reply", None)
         else:
@@ -556,6 +600,24 @@ class CandidateGateTest(unittest.TestCase):
         self._add_reply_review_task("negative")
         self.assertEqual(
             self._call_candidate_gate("reply-review:oa_03", "attempt_001"), 0)
+
+    def test_precheck_candidate_selects_same_agent_and_reply_prechecked_status(self):
+        self._add_reply_review_task("negative")
+        self.state["tasks"].pop("reply-review:oa_03")
+        self._add_reply_precheck_task("reuse_feature_compare_rerun_judge")
+        self._make_pending_selection("reply-review-precheck:oa_03")
+
+        self.assertEqual(self._call_candidate_apply("reply-review-precheck:oa_03", "attempt_001"), 0)
+
+        selected = json.loads((self.root / "workflow_state.json").read_text(encoding="utf-8"))
+        task = selected["tasks"]["reply-review-precheck:oa_03"]
+        round_state = selected["reply_rounds"][self.round_id]
+        self.assertEqual(task["agent"], "reply-review")
+        self.assertEqual(round_state["status"], "reply_prechecked")
+        self.assertEqual(
+            round_state["selected_reply_precheck"]["task_key"],
+            "reply-review-precheck:oa_03",
+        )
 
     def test_reply_review_mixed_synthesizes_reply_reviewed(self):
         """Mixed reply-review outcome must produce reply_reviewed status, never drafted."""

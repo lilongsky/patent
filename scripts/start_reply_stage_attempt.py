@@ -2,7 +2,7 @@
 """Atomically register one Reply V1 review/writing attempt before an agent runs.
 
 This is deliberately separate from ``start_reply_case_document_attempt.py``: the
-case-document lifecycle has a role-specific import contract, while these three
+case-document lifecycle has a role-specific import contract, while these reply
 stages have a small ordered state machine.  Both use the same atomic workflow
 state updater.
 """
@@ -43,11 +43,19 @@ REPLY_VALIDATOR_SPEC.loader.exec_module(REPLY_VALIDATOR)
 
 
 ATTEMPT_RE = re.compile(r"^attempt_(\d{3})$")
-STAGE_RE = re.compile(r"^(amendment-review|reply-review|reply)$")
-STAGE_TASK_RE = re.compile(r"^(amendment-review|reply-review|reply):oa_(\d{2})$")
+STAGE_RE = re.compile(r"^(amendment-review|reply-review-precheck|reply-review|reply)$")
+STAGE_TASK_RE = re.compile(r"^(amendment-review|reply-review-precheck|reply-review|reply):oa_(\d{2})$")
+
+STAGE_AGENT = {
+    "amendment-review": "amendment-review",
+    "reply-review-precheck": "reply-review",
+    "reply-review": "reply-review",
+    "reply": "reply",
+}
 
 STAGE_STATUS = {
     "amendment-review": "input_ready",
+    "reply-review-precheck": "amendment_reviewed",
     "reply-review": "amendment_reviewed",
     "reply": "reply_reviewed",
 }
@@ -240,6 +248,26 @@ def _selected_json_input(
     return result, str(path.relative_to(root))
 
 
+def _selected_precheck_input(
+    root: Path, state: dict, round_id: str, round_state: dict, notice_round: int
+) -> tuple[dict, str]:
+    errors: list[str] = []
+    result, path = REPLY_VALIDATOR.selected_named_json(
+        root,
+        state,
+        round_state,
+        "selected_reply_precheck",
+        "reply-review",
+        f"reply-review-precheck:oa_{notice_round:02d}",
+        round_id,
+        errors,
+    )
+    _first_error(errors, "reply-review precheck prerequisite")
+    if not isinstance(result, dict) or path is None or not path.is_file():
+        raise ValueError("reply-review precheck prerequisite is unavailable")
+    return result, str(path.relative_to(root))
+
+
 def _selected_prior_art_inputs(root: Path, state: dict) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     doc_ids = REPLY_VALIDATOR.selected_prior_art_doc_ids(state, errors)
@@ -316,6 +344,8 @@ def stage_context(
     if round_state.get("notice_round") != notice_round:
         raise ValueError("reply round notice number mismatch")
     expected_status = STAGE_STATUS[stage]
+    if stage == "reply-review" and round_state.get("selected_reply_precheck") is not None:
+        expected_status = "reply_prechecked"
     if round_state.get("status") != expected_status:
         raise ValueError(f"{stage} start requires {expected_status} round")
 
@@ -334,7 +364,7 @@ def stage_context(
         prior_review_files = _selected_root_review_inputs(root, state)
         input_files.extend(prior_review_files)
         output_file = f"{attempt_dir}/result.json"
-    elif stage == "reply-review":
+    elif stage in {"reply-review-precheck", "reply-review"}:
         amendment, amendment_file = _selected_json_input(
             root, state, round_state, "selected_amendment_review", "amendment-review", notice_round
         )
@@ -342,11 +372,30 @@ def stage_context(
         if gate.get("status") not in {"proceed", "draft_only", "rerun_existing_evidence"}:
             raise ValueError("reply-review requires an actionable amendment gate")
         evidence_files, evidence_doc_ids = _selected_prior_art_inputs(root, state)
-        recheck_files = (
-            _selected_recheck_inputs(root, state, round_id, round_state, amendment)
-            if gate.get("status") == "rerun_existing_evidence" else []
-        )
-        input_files = [amendment_file, *evidence_files, *recheck_files]
+        case_files = _selected_case_document_inputs(root, state, round_id, round_state)
+        root_review_files = _selected_root_review_inputs(root, state)
+        precheck_file: str | None = None
+        recheck_files: list[str] = []
+        if stage == "reply-review":
+            if round_state.get("selected_reply_precheck") is not None:
+                precheck, precheck_file = _selected_precheck_input(
+                    root, state, round_id, round_state, notice_round
+                )
+                route = precheck.get("route")
+                if route == "full_review_required":
+                    raise ValueError("full-review precheck cannot start final reply-review")
+                if route in {"reuse_feature_compare_rerun_judge", "rerun_feature_compare_judge"}:
+                    recheck_files = _selected_recheck_inputs(root, state, round_id, round_state, amendment)
+            elif gate.get("status") == "rerun_existing_evidence":
+                recheck_files = _selected_recheck_inputs(root, state, round_id, round_state, amendment)
+        input_files = list(dict.fromkeys([
+            amendment_file,
+            *([precheck_file] if precheck_file else []),
+            *case_files,
+            *evidence_files,
+            *root_review_files,
+            *recheck_files,
+        ]))
         output_file = f"{attempt_dir}/result.json"
     else:
         _amendment, amendment_file = _selected_json_input(
@@ -369,6 +418,7 @@ def stage_context(
         "round_id": round_id,
         "task_key": task_key,
         "stage": stage,
+        "agent": STAGE_AGENT[stage],
         "attempt_id": attempt_id,
         "attempt_dir": attempt_dir,
         "output_file": output_file,
@@ -382,7 +432,7 @@ def stage_context(
 def _restartable_task(task: object, context: dict, attempt_id: str) -> None:
     if not isinstance(task, dict):
         raise ValueError("existing stage task is invalid")
-    if task.get("agent") != context["stage"] or task.get("reply_round_id") != context["round_id"]:
+    if task.get("agent") != context["agent"] or task.get("reply_round_id") != context["round_id"]:
         raise ValueError("existing stage task identity is invalid")
     if task.get("selected_attempt") is not None or task.get("status") not in {"failed", "interrupted"}:
         raise ValueError("existing stage task is not restartable")
@@ -424,7 +474,7 @@ def start_attempt(
         attempt["delivery_file"] = context["delivery_file"]
     running_record = {
         "task_key": context["task_key"],
-        "agent": context["stage"],
+        "agent": context["agent"],
         "attempt_id": attempt_id,
         "attempt_dir": context["attempt_dir"],
         "output_file": context["output_file"],
@@ -435,7 +485,7 @@ def start_attempt(
     if task is None:
         operations = [{
             "op": "add", "path": f"/tasks/{task_token}", "value": {
-                "agent": context["stage"], "reply_round_id": context["round_id"],
+                "agent": context["agent"], "reply_round_id": context["round_id"],
                 "status": "running", "attempts": [attempt],
             },
         }]
@@ -469,7 +519,7 @@ def mark_interrupted(state_path: Path, expected_revision: int, task_key: str, at
     if (
         match is None
         or not isinstance(task, dict)
-        or task.get("agent") != match.group(1)
+        or task.get("agent") != STAGE_AGENT[match.group(1)]
         or task.get("reply_round_id") != f"oa_{match.group(2)}_reply"
         or task.get("selected_attempt") is not None
         or task.get("status") != "running"
@@ -506,7 +556,7 @@ def verify_attempt(state_value: Path, stage: str, notice_round: int, attempt_id:
     task = tasks.get(context["task_key"]) if isinstance(tasks, dict) else None
     if (
         not isinstance(task, dict)
-        or task.get("agent") != stage
+        or task.get("agent") != context["agent"]
         or task.get("reply_round_id") != context["round_id"]
         or task.get("selected_attempt") is not None
         or task.get("status") != "running"
@@ -532,7 +582,7 @@ def verify_attempt(state_value: Path, stage: str, notice_round: int, attempt_id:
         (item for item in running if isinstance(item, dict) and item.get("task_key") == context["task_key"] and item.get("attempt_id") == attempt_id),
         None,
     ) if isinstance(running, list) else None
-    marker_required = {**required, "agent": stage}
+    marker_required = {**required, "agent": context["agent"]}
     marker_required.pop("delivery_file", None)
     if not isinstance(marker, dict) or any(marker.get(key) != value for key, value in marker_required.items()):
         raise ValueError("stage running marker is missing")

@@ -24,7 +24,7 @@
 
 ## 回案 V1 受限例外
 
-`amendment-review:oa_NN`、`reply-review:oa_NN` 与 `reply:oa_NN` 也必须使用 `scripts/start_reply_stage_attempt.py`。该 helper 在调用 agent 前原子写入完整 `running_tasks` marker 与 state attempt、再独占创建 `attempts/amendment_review_oa_NN/attempt_NNN/`、`attempts/reply_review_oa_NN/attempt_NNN/` 或 `attempts/reply_oa_NN/attempt_NNN/`。agent 只可对 helper `--verify` 成功的精确目录写结果；失败恢复也只可用 helper `--interrupt`。不得手写 running marker、mkdir、删除 history 或把孤立目录追认为 attempt。
+`amendment-review:oa_NN`、`reply-review-precheck:oa_NN`、`reply-review:oa_NN` 与 `reply:oa_NN` 也必须使用 `scripts/start_reply_stage_attempt.py`。precheck 与 final 的 task agent 都是 `reply-review`，但 attempt family 分别是 `reply_review_precheck_oa_NN` 和 `reply_review_oa_NN`。该 helper 在调用 agent 前原子写入完整 `running_tasks` marker 与 state attempt、再独占创建精确 attempt 目录。agent 只可对 helper `--verify` 成功的精确目录写结果；失败恢复也只可用 helper `--interrupt`。不得手写 running marker、mkdir、删除 history 或把孤立目录追认为 attempt。
 
 仅在已加载 `reply-office-action.md` 且 state 有对应 `reply_rounds.oa_NN_reply` 时，允许 `case-document:oa_NN:<role>` / `attempts/case_document_oa_NN_<role>/...`，以及实质修改后的 `reply-feature:oa_NN`、`reply-compare:oa_NN:<doc_id>`、`reply-judge:oa_NN` / 对应 `attempts/reply_<agent>_oa_NN.../`。这些 key 必须带 `reply_round_id`，只能消费轮次 task_info 和既有 selected D1/D2，绝不替代根任务或通用调度。`reply` attempt 的 `output_file` 必须位于 `attempts/reply_oa_NN/<attempt_id>/`；本轮固定 `reply_rounds/oa_NN_reply/` 文件名只是当前 selected 的 `delivery_file` 副本。旧 attempt/result 永远只指向自己的 attempt-local Markdown，不得指向会被后续 attempt 更新的根文件。
 
@@ -35,7 +35,7 @@
 1. 协调者先在 `workflow_state.json.running_tasks` 登记 `task_key`、`agent`、`attempt_id`、输入文件、`output_file`、`attempt_dir`、`status: running`，再启动 agent。`case-document:oa_NN:<role>` 必须调用 `start_reply_case_document_attempt.py --expected-revision` 完成这一步；agent 只可在 `--verify` 成功后执行。后续推进依赖该结果时必须等待其完成或按本合同标记失败/中断；不得以后台启动代替结果确认。
 2. 每次调用只包含一个 agent 合同允许的最小任务：一个 round、一个文献或一次 judge。`fetch` / `compare` 禁止接收文献列表。
 3. 协调者必须传入绝对 `workspace_root`；agent 必须使用任务消息传入的精确输入和输出指针，并把每个相对指针解析为 `workspace_root/{relative_path}`，不得扫描目录猜测“最新”文件、相对进程 cwd 解析或回退到固定旧路径。
-4. 除 `case-document` 与回案 `amendment-review` / `reply-review` / `reply` 外，agent 开始时用 Bash `mkdir -p "{workspace_root}/{attempt_dir}"`；需要子目录时一并创建。四类受限回案任务的根 attempt 目录仅能由相应 start helper 创建，agent 在 `--verify` 后只能创建任务指定的 attempt 内子文件。Bash 只用于目录创建和合同明确允许的原子移动，不得用 `cat`、重定向或脚本写 JSON。
+4. 除 `case-document` 与回案 `amendment-review` / `reply-review-precheck` / `reply-review` / `reply` 外，agent 开始时用 Bash `mkdir -p "{workspace_root}/{attempt_dir}"`；需要子目录时一并创建。这些受限回案任务的根 attempt 目录仅能由相应 start helper 创建，agent 在 `--verify` 后只能创建任务指定的 attempt 内子文件。Bash 只用于目录创建和合同明确允许的原子移动，不得用 `cat`、重定向或脚本写 JSON。
 5. 非 `report` 的 `output_file` 已存在时先 Read：JSON 完整且 `task_key` / `attempt_id` 匹配则直接复用；无效或身份不匹配则报告 `output_collision`，不得覆盖。`report.md` 已存在时不得启动 `report` agent，先按下述中断恢复规则处理。
 
 ## 结果选择

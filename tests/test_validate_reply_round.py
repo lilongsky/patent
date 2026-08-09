@@ -404,7 +404,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         for round_state in self.state.get("reply_rounds", {}).values():
             if not isinstance(round_state, dict):
                 continue
-            for field in ("selected_amendment_review", "selected_reply_review", "selected_reply"):
+            for field in ("selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply"):
                 pointer = round_state.get(field)
                 if not isinstance(pointer, dict):
                     continue
@@ -791,6 +791,146 @@ class ReplyRoundValidationTest(unittest.TestCase):
 
     def test_material_amendment_requires_existing_evidence_recheck(self):
         self.enable_material_recheck()
+        self.assertEqual(self.errors(), [])
+
+    def test_judge_only_recheck_reuses_root_feature_compare_for_recomposition_or_argument(self):
+        amendment_path, _task_info, _reply_feature, _reply_compare, judge_path = self.enable_material_recheck()
+        root_feature = self.root / "attempts/feature/attempt_001/result.json"
+        root_feature.parent.mkdir(parents=True, exist_ok=True)
+        root_feature.write_text(json.dumps({
+            "task_key": "feature", "attempt_id": "attempt_001",
+            "atomic_features": [
+                {"id": "F1", "source_claim": 1},
+                {"id": "F2", "source_claim": 2},
+            ],
+        }), encoding="utf-8")
+        self.state["tasks"]["feature"] = {
+            "agent": "feature", "selected_attempt": "attempt_001", "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": "attempts/feature/attempt_001",
+                "output_file": str(root_feature.relative_to(self.root)),
+            }],
+        }
+        amendment = json.loads(amendment_path.read_text(encoding="utf-8"))
+        amendment.update({
+            "schema_version": 3,
+            "amendment_changes": [{
+                "claim_number": 1, "kinds": ["add"],
+                "summary": "合并既有从属限定", "basis_locations": ["original_claims: claim 1"],
+            }],
+            "claim_change_type": "exact_recomposition",
+            "claim_projection": [{
+                "new_claim_number": 1,
+                "source_claim_numbers": [1, 2],
+                "reused_feature_ids": ["F1", "F2"],
+                "new_or_changed_feature_exists": False,
+                "relationship_changed": False,
+            }],
+            "feature_reusable": True,
+            "compare_reusable": True,
+            "judge_recheck_required": True,
+        })
+        amendment["article_33"]["reasons"] = ["修改未引入原申请以外的技术信息。"]
+        amendment["clarity_support"].update({
+            "clarity": {"outcome": "clear", "affected_claim_numbers": [], "reasons": ["保护范围明确。"]},
+            "support": {"outcome": "clear", "affected_claim_numbers": [], "reasons": ["完整方案得到支持。"]},
+        })
+        amendment["hypothesis"]["reason"] = "权威文本完整，无需假定。"
+        amendment["gate"]["reason"] = "精确重组需要重新评价整体组合。"
+        amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+        root_compare = self.json_path("compare_D1")
+        root_compare_result = json.loads(root_compare.read_text(encoding="utf-8"))
+        root_compare_result["feature_matrix"] = [
+            {"feature_id": "F1", "match_status": "full"},
+            {"feature_id": "F2", "match_status": "full"},
+        ]
+        root_compare.write_text(json.dumps(root_compare_result), encoding="utf-8")
+        judge = json.loads(judge_path.read_text(encoding="utf-8"))
+        judge.update({
+            "feature_result_file": str(root_feature.relative_to(self.root)),
+            "feature_result_sha256": hashlib.sha256(root_feature.read_bytes()).hexdigest(),
+            "compare_result_files": [str(root_compare.relative_to(self.root))],
+            "compare_result_sha256s": [hashlib.sha256(root_compare.read_bytes()).hexdigest()],
+            "claim_projection": amendment["claim_projection"],
+        })
+        judge_path.write_text(json.dumps(judge), encoding="utf-8")
+        round_state = self.state["reply_rounds"][self.round_id]
+        round_state["selected_evidence_recheck"] = {
+            "mode": "judge_only",
+            "existing_doc_ids": ["D1"],
+            "judge": {
+                "task_key": "reply-judge:oa_03", "attempt_id": "attempt_001",
+                "result_file": str(judge_path.relative_to(self.root)),
+            },
+        }
+        self.state["tasks"].pop("reply-feature:oa_03")
+        self.state["tasks"].pop("reply-compare:oa_03:D1")
+        review_path = self.json_path("reply_review")
+        review = json.loads(review_path.read_text(encoding="utf-8"))
+        review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
+        review["reply_plan"][0]["evidence_files"] = [str(judge_path.relative_to(self.root))]
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.save_state()
+
+        self.assertEqual(self.errors(), [])
+
+        amendment["claim_change_type"] = "unchanged"
+        amendment["claim_projection"] = []
+        amendment["judge_recheck_required"] = False
+        amendment["materiality"] = {
+            "status": "not_material", "reasons": ["仅文字调整。"],
+            "requires_existing_evidence_recheck": False,
+        }
+        amendment["amendment_changes"] = [{
+            "claim_number": 1, "kinds": ["text_only"],
+            "summary": "仅文字调整", "basis_locations": ["original_claims: claim 1"],
+        }]
+        amendment["gate"] = {"status": "proceed", "reason": "修改本身不要求重审。"}
+        amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+        judge["claim_projection"] = []
+        judge_path.write_text(json.dumps(judge), encoding="utf-8")
+        precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+        precheck_path.parent.mkdir(parents=True, exist_ok=True)
+        precheck = {
+            "phase": "precheck", "task_key": "reply-review-precheck:oa_03",
+            "attempt_id": "attempt_001", "reply_round_id": self.round_id,
+            "notice_round": 3, "application_number": "CN2024000001A",
+            "input_manifest_file": self.manifest_file,
+            "input_manifest_sha256": self.manifest_sha,
+            "input_hashes": self.input_hashes,
+            "amendment_review_file": str(amendment_path.relative_to(self.root)),
+            "amendment_review_sha256": hashlib.sha256(amendment_path.read_bytes()).hexdigest(),
+            "points": [{
+                "point_id": 1, "argument_summary": "申请人主张",
+                "claim_basis": "explicit", "argument_merit": "needs_recheck",
+                "outcome_impact": "may_change", "chain_coverage": "covered",
+            }],
+            "route": "reuse_feature_compare_rerun_judge",
+            "uses_new_prior_art": False, "automatic_search": False,
+        }
+        precheck_path.write_text(json.dumps(precheck), encoding="utf-8")
+        self.state["tasks"]["reply-review-precheck:oa_03"] = {
+            "agent": "reply-review", "reply_round_id": self.round_id,
+            "selected_attempt": "attempt_001", "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": "attempts/reply_review_precheck_oa_03/attempt_001",
+                "output_file": str(precheck_path.relative_to(self.root)),
+            }],
+        }
+        round_state["selected_reply_precheck"] = {
+            "task_key": "reply-review-precheck:oa_03", "attempt_id": "attempt_001",
+            "result_file": str(precheck_path.relative_to(self.root)),
+        }
+        review = json.loads(review_path.read_text(encoding="utf-8"))
+        review.update({"phase": "final", "route": "reuse_feature_compare_rerun_judge"})
+        review["points"][0].update({
+            "claim_basis": "explicit", "argument_merit": "unsupported",
+            "outcome_impact": "none", "chain_coverage": "covered",
+        })
+        review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.save_state()
+
         self.assertEqual(self.errors(), [])
 
     def test_material_recheck_accepts_npl_doc_id_and_safe_round_paths(self):

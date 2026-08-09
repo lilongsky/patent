@@ -25,17 +25,23 @@ case document 绝不进入 `documents`、D1/D2、prior-art 或普通检索轮次
 
 ## 可选状态分支
 
-不提升核心合同版本，也不迁移旧案。需要写入时，在既有 `workflow_state.json` 用 `scripts/update_workflow_state.py` 原子新增可选 `reply_rounds.oa_NN_reply`。state 仅保存短 status、申请号/轮次、input manifest 指针与哈希、逐角色 `selected_case_documents` pointer、`oa_NN_task_info.json`（仅实质影响时）的指针与哈希、selected evidence-recheck 及 selected amendment/reply-review/reply pointers；详情在不可变 attempt JSON 和 manifest。`input_ready` 可只完成导入；从 `amendment_reviewed` 起，manifest 的每个角色必须有已选中、成功、身份通过的 case-document 正规化 Markdown。
+不提升核心合同版本，也不迁移旧案。需要写入时，在既有 `workflow_state.json` 用 `scripts/update_workflow_state.py` 原子新增可选 `reply_rounds.oa_NN_reply`。state 仅保存短 status、申请号/轮次、input manifest 指针与哈希、逐角色 `selected_case_documents` pointer、`oa_NN_task_info.json`（需证据重审时）的指针与哈希、selected evidence-recheck 及 selected amendment/precheck/final-review/reply pointers；详情在不可变 attempt JSON 和 manifest。`input_ready` 可只完成导入；从 `amendment_reviewed` 起，manifest 的每个角色必须有已选中、成功、身份通过的 case-document 正规化 Markdown。precheck 选中后使用 `reply_prechecked`；final 选中后使用 `reply_reviewed`。
 
 任务键固定为：
 
 - `amendment-review:oa_NN`
+- `reply-review-precheck:oa_NN`（agent 仍为 `reply-review`）
 - `reply-review:oa_NN`
 - `reply:oa_NN`
 
-实质影响时另用不污染根 selected 的受限 namespace：`reply-feature:oa_NN`、每篇 `reply-compare:oa_NN:<D>`、`reply-judge:oa_NN`。state 的 `selected_evidence_recheck` 只保存 `existing_doc_ids`、一个 feature pointer、逐篇 compare pointers 和一个 judge pointer；全部必须是 completed+selected immutable attempt。轮次 task_info 必须拥有既有完整 `TASK_INFO_FIELDS`，其 canonical `claims` hash 必须等于 amendment-review 锁定的 authoritative/hypothetical claims basis；每个 recheck result 记录同一 task_info/claims hash 和前一 selected pointer。普通 D1/D2 fetch/compare/judge、根 `task_info.json` 和 `report.md` 不得改写。
+证据重审使用不污染根 selected 的受限 namespace。`selected_evidence_recheck` 有两种精确形状：
 
-前两项在 `attempts/amendment_review_oa_NN/attempt_NNN/result.json`、`attempts/reply_review_oa_NN/attempt_NNN/result.json` 产生 JSON；payload 只含其依赖的其他结果哈希，不含自身 `result_sha256`。`reply` 是 `report` 的受限同类例外：它返回完整 Markdown，协调者先原样写入 `attempts/reply_oa_NN/attempt_NNN/` 内的 attempt-local `output_file`，再把同一内容原子物化为根目录规范 `delivery_file`。每一项均先登记 immutable attempt / `running_tasks`，完成后协调者对实际 JSON/Markdown 文件计算一次 SHA-256，仅在 attempt 和 selected pointer 各记录该值并校验 attempt-local 文件、attempt、selected pointer 与根交付副本一致；旧 attempt 不得指向根交付文件。
+- `mode=judge_only`：`{mode, existing_doc_ids, judge}`。用于 `claim_change_type=unchanged` 但申请人有效意见要求重新判断前次结论，或 `exact_recomposition`；`reply-judge:oa_NN` 绑定根 selected feature/compare，重组时还绑定 amendment 的 `claim_projection`。
+- `mode=full`：`{mode, existing_doc_ids, feature, compares, judge}`。使用 `reply-feature:oa_NN`、每篇 `reply-compare:oa_NN:<D>`、`reply-judge:oa_NN`。旧案缺省 `mode` 时按 full 兼容。
+
+全部 pointer 必须是 completed+selected immutable attempt。轮次 task_info 必须拥有既有完整 `TASK_INFO_FIELDS`，其 canonical `claims` hash 必须等于 amendment-review 锁定的 authoritative/hypothetical claims basis；每个 recheck result 记录同一 task_info/claims hash 和依赖 pointer。普通 D1/D2 fetch/compare/judge、根 `task_info.json` 和 `report.md` 不得改写。
+
+三个审查阶段分别在 `attempts/amendment_review_oa_NN/...`、`attempts/reply_review_precheck_oa_NN/...`、`attempts/reply_review_oa_NN/...` 产生 JSON；payload 只含其依赖的其他结果哈希，不含自身 `result_sha256`。`reply` 是 `report` 的受限同类例外：它返回完整 Markdown，协调者先原样写入 `attempts/reply_oa_NN/attempt_NNN/` 内的 attempt-local `output_file`，再把同一内容原子物化为根目录规范 `delivery_file`。每一项均先登记 immutable attempt / `running_tasks`，完成后协调者对实际 JSON/Markdown 文件计算一次 SHA-256，仅在 attempt 和 selected pointer 各记录该值并校验 attempt-local 文件、attempt、selected pointer 与根交付副本一致；旧 attempt 不得指向根交付文件。
 
 **协调者交付边界**：协调者对 reply attempt 只能在 agent 返回后原子物化当前新 attempt-output 到规范根交付副本；协调者绝对不得直接 unlink、删除、清理或覆盖任何旧 attempt-local 输出。已存在根交付副本的删除/清理**仅**由 `scripts/validate_reply_candidate.py` 在验证当前 reply candidate 的轮次、outcome、路径和哈希后执行。
 
@@ -45,9 +51,10 @@ case document 绝不进入 `documents`、D1/D2、prior-art 或普通检索轮次
 
 对 reply candidate（`task_key` 为 `reply:oa_NN`），候选门在运行主校验前先验证 attempt-local `output_file` 与根 directory `delivery_file` 的 SHA-256 一致。不一致时：保留 attempt-local 文件，移除可变根 delivery 副本，返回失败退出码，不得选择该 candidate。
 
-不带 `--apply` 的候选门只读合成 candidate pointer/status 并运行现有 Reply V1 校验；`--apply` 必须重做相同校验并在 updater 锁内选择，不能先通过后另用 generic patch 选择。覆盖三种任务：
-- `amendment-review:oa_NN`：合成 `selected_amendment_review` pointer，status 按 gate 映射（proceed/draft_only/rerun_existing_evidence→amendment_reviewed，blocked_input→blocked，blocked_full_review→awaiting_full_review），移除 reply-review/reply pointers；hard gate 只能保留 failed/interrupted 的既有下游 task/attempt provenance，绝不删除 task 或 attempt 记录，且拒绝 selected/running/completed 下游记录
-- `reply-review:oa_NN`：合成 `selected_reply_review` pointer，保持 amendment pointer，status 按 outcome 推断
+不带 `--apply` 的候选门只读合成 candidate pointer/status 并运行现有 Reply V1 校验；`--apply` 必须重做相同校验并在 updater 锁内选择，不能先通过后另用 generic patch 选择。覆盖四种任务：
+- `amendment-review:oa_NN`：合成 `selected_amendment_review` pointer，status 按 gate 映射（proceed/draft_only/rerun_existing_evidence→amendment_reviewed，blocked_input→blocked，blocked_full_review→awaiting_full_review），移除 precheck/final-review/reply pointers；hard gate 只能保留 failed/interrupted 的既有下游 task/attempt provenance，绝不删除 task 或 attempt 记录，且拒绝 selected/running/completed 下游记录
+- `reply-review-precheck:oa_NN`：合成 `selected_reply_precheck` pointer；普通 route→`reply_prechecked`，`full_review_required`→`awaiting_full_review`
+- `reply-review:oa_NN`：只能选择 final 结果，合成 `selected_reply_review` pointer，保持 amendment/precheck pointer，status 按 outcome 推断
 - `reply:oa_NN`：合成 `selected_reply` pointer，保持上游 pointers，status 按 outcome 推断
 
 无效时 nonzero 退出，错误信息脱敏（只含字段/枚举/路径/hash，不泄露业务正文）。
@@ -55,9 +62,9 @@ case document 绝不进入 `documents`、D1/D2、prior-art 或普通检索轮次
 ## 路由
 
 1. `amendment-review` 只读取 selected case-document 正规化文本和启动 helper 返回的 `prior_review_files`，审查当前文本权威性、完整单项 claim 对照、第 33 条、清楚性、支持性、唯一假定和实质影响，并在 result 的 `case_document_files` 精确回写所消费的角色到文件 mapping。第 33 条按申请日原说明书、权利要求和附图“直接、毫无疑义”测试；清楚性按权利要求自身能否唯一确定保护范围测试；支持性按完整方案是否可从说明书充分公开中得到或合理概括测试，三者不得合并。意见书完整载有某项 claim 时，逐项比对同编号权威 claim；`statement_claim_checks` 必须携带对应完整 `statement_text`/`authority_text` 及其规范化 SHA-256，且两段文本必须命中 selected 案卷；片段和修改说明只能理解主张，不能冒充完整 claim。实质不一致、原始分件冲突或原始申请依据不足为 `blocked_input` 且轮次 `blocked`；假定歧义/不可靠、materiality unknown、或严重问题不能形成唯一可靠假定为 `blocked_full_review` 且轮次 `awaiting_full_review`。两者均禁止 reply-review/reply/Markdown。非实质书写差异只能 `draft_only`、mixed draft，全文开头逐项列出差异和复核提示。
-2. “实质影响”只决定是否重跑既有证据链：把本轮最终 authoritative/hypothetical claims 与 `prior_review_files` 中上次实际审查的 task_info/feature/compare/judge 比较。修改会改变原子特征、功能/因果/顺序、范围、技术问题/效果、D1 或组合结论时，才命中实质影响门；存在技术性修改但既有审查基线不足时必须 `unknown`，不能猜成非实质。命中后只生成轮次级 `oa_NN_task_info.json`，按需复用既有 `feature -> compare existing D1/D2 -> judge`；不覆盖根 `task_info.json`，不搜索新 D1/D2。文字搬移和不改变保护范围/映射的同义改写不重跑。
+2. “实质影响”只决定是否需要证据重审；`claim_change_type` 再标明最小重跑边界。`exact_recomposition` 仅指把根 feature 已完整拆分、根 compare 已完整映射的既有从属限定原样组合到新权利要求，且不新增/改变特征关系；复用根 feature/compare，但必须以新组合重跑 judge。`semantic_change` 必须重跑轮次级 `feature -> compare existing D1/D2 -> judge`。`uncertain` 停止请求完整审查。均不覆盖根 `task_info.json`，不搜索新 D1/D2。
 3. 第 33 条、严重清楚性或支持性问题先走独立正文路线。“唯一假定”不是法定推定；只有输入锁定的申请人意图和原始依据共同导向唯一一个最小文本时才可采用，并在 amendment result 按编号完整列出所有受影响的 `{claim_number, full_text}` 后重新评述；轮次 task_info 的同编号 claim 文本必须精确一致。negative/mixed 的 reply 在"对申请人意见的答复"前用普通文本"关于修改文本的审查"分别使用 amendment result 的第 33 条、清楚性、支持性理由并完整列出这些 claims；overcome 则以该独立段开头、随后写克服分析，不要求答复标题。不得简单退回上一版权利要求。多种同等合理假定、无法可靠理解、缺 D1/D2 完整文本或有效材料证据不足时不生成 Markdown，询问用户是否确认完整审查。
-4. `reply-review` 只映射申请人意见、以每个非空 `argument_summary` 和结构化非空 `assessment` 逐点评估现有证据并给出 outcome；不检索、不成文。前次 OA 已用公知常识时可以评估有关既有证据，证据不足只能 mixed draft 并逐点复核；前次 OA 未使用时不得静默引入新常识基础，须请求完整审查。V1 不自动搜索常识。
+4. `reply-review` 先以 `reply-review-precheck:oa_NN` 逐点判断申请人主张的 `claim_basis`、`argument_merit`、`outcome_impact` 和 `chain_coverage`。被评估的主体是申请人主张；现有权利要求、前次 OA 和证据链只是裁判依据。权利要求未体现的限定对当前新颖性/创造性判断无直接影响，但须明确指出，并可作“即使写入”反事实覆盖检查。precheck 选择 `reuse_existing_chain`、`reuse_feature_compare_rerun_judge`、`rerun_feature_compare_judge` 或 `full_review_required`；完成所需重审后，同一 agent 再以 `reply-review:oa_NN` 输出 final outcome/reply_plan。不检索、不成文。前次 OA 已用公知常识时可以评估有关既有证据，证据不足只能 mixed draft 并逐点复核；前次 OA 未使用时不得静默引入新常识基础，须请求完整审查。V1 不自动搜索常识。
 
    ### common_knowledge 合同
 
@@ -79,4 +86,4 @@ case document 绝不进入 `documents`、D1/D2、prior-art 或普通检索轮次
 
 正式答复使用普通文本 `对申请人意见的答复`、`申请人认为：`、`对此，审查员答复如下：`。申请人摘要编号和 `针对（n）` 都须按原顺序一一对应；仅包含独立主张的单项才可拆分。所有输出不得写申请人意见正确、成立或具有说服力。mixed 固定 draft，所有 review-note/克服点都在其对应位置写 `【复核注：……】`，不写"综上"；overcome 只从既有审查证据或理由不足表达。所有输出不得有首页表格、Markdown 表格、Markdown 重标题、Word 或 PDF。
 
-每次选择或写出回复后运行 `scripts/validate_workflow_contract.py --task "{workspace_root}"`。校验不通过不得选择 reply attempt。启动 `amendment-review`、`reply-review` 或 `reply` 时，先由 `scripts/start_reply_stage_attempt.py` 完整校验前置状态、selected pointers/evidence 和递增 ID，原子登记 running marker 后创建精确 attempt 目录；每个 agent 调用前再 `--verify`，异常只能 `--interrupt`。不得手写 running marker、mkdir、追认孤立目录或删除历史 attempts。
+每次选择或写出回复后运行 `scripts/validate_workflow_contract.py --task "{workspace_root}"`。校验不通过不得选择 reply attempt。启动 `amendment-review`、`reply-review-precheck`、`reply-review` 或 `reply` 时，先由 `scripts/start_reply_stage_attempt.py` 完整校验前置状态、selected pointers/evidence 和递增 ID，原子登记 running marker 后创建精确 attempt 目录；每个 agent 调用前再 `--verify`，异常只能 `--interrupt`。不得手写 running marker、mkdir、追认孤立目录或删除历史 attempts。

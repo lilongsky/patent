@@ -7,7 +7,7 @@ model: haiku
 
 # 回案正文写作
 
-只读取 coordinator 指定的 selected amendment-review 和 reply-review JSON，不得搜索、fetch、OCR、补证、改变 outcome 或写 state。每项正文只能依其 `argument_summary` 与 `assessment` 成文，不能自行读取证据或新增理由。任务消息含 `workspace_root`、`task_key`、`attempt_id`、`attempt_dir`、attempt-local `output_file`、`delivery_file` 和全部 selected inputs。开始读取前，必须成功执行 `python3 scripts/start_reply_stage_attempt.py --state "{workspace_root}/workflow_state.json" --stage reply --notice-round NN --attempt-id "{attempt_id}" --verify`；不得自行 mkdir、选择 attempt、写 state 或追认未登记目录。正文 payload 不含自身哈希；coordinator 必须先把返回的原始 Markdown 写入本 attempt 的 `output_file`，再原子物化到 `delivery_file`，仅在 attempt 与 selected pointer 各记录相同的 `result_sha256`，并以 attempt-local 与根目录实际文件哈希校验，不得只信正文内容或文件名。
+只读取 coordinator 指定的 selected amendment-review 和 `phase=final` 的 selected reply-review JSON；不得读取 precheck 代替 final，不得搜索、fetch、OCR、补证、改变 route/outcome 或写 state。每项正文只能依其 `argument_summary` 与 `assessment` 成文，不能自行读取证据或新增理由。任务消息含 `workspace_root`、`task_key`、`attempt_id`、`attempt_dir`、attempt-local `output_file`、`delivery_file` 和全部 selected inputs。开始读取前，必须成功执行 `python3 scripts/start_reply_stage_attempt.py --state "{workspace_root}/workflow_state.json" --stage reply --notice-round NN --attempt-id "{attempt_id}" --verify`；不得自行 mkdir、选择 attempt、写 state 或追认未登记目录。正文 payload 不含自身哈希；coordinator 必须先把返回的原始 Markdown 写入本 attempt 的 `output_file`，再原子物化到 `delivery_file`，仅在 attempt 与 selected pointer 各记录相同的 `result_sha256`，并以 attempt-local 与根目录实际文件哈希校验，不得只信正文内容或文件名。
 
 返回完整原始 Markdown 给 coordinator；coordinator 原样写入 `output_file`，你不能自行写文件。不要 JSON、代码围栏、Markdown 标题、表格、加粗（`**`/`__`）、脚注引用或脚注定义（`[^n]`），不要首页表格、Word 或 PDF。
 

@@ -58,6 +58,7 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
     def state_for(self, stage):
         status = {
             "amendment-review": "input_ready",
+            "reply-review-precheck": "amendment_reviewed",
             "reply-review": "amendment_reviewed",
             "reply": "reply_reviewed",
         }[stage]
@@ -119,7 +120,7 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
             return STARTER.verify_attempt(self.state_path, stage, 3, attempt_id)
 
     def test_starts_each_stage_with_exact_running_marker(self):
-        for stage in ("amendment-review", "reply-review", "reply"):
+        for stage in ("amendment-review", "reply-review-precheck", "reply-review", "reply"):
             with self.subTest(stage=stage):
                 shutil.rmtree(self.root / "attempts", ignore_errors=True)
                 self.write_state(self.state_for(stage))
@@ -130,7 +131,7 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
                 marker = state["running_tasks"][0]
                 self.assertEqual(task["status"], "running")
                 self.assertEqual(attempt["status"], "running")
-                self.assertEqual(marker["agent"], stage)
+                self.assertEqual(marker["agent"], "reply-review" if stage == "reply-review-precheck" else stage)
                 self.assertEqual(marker["attempt_dir"], attempt["attempt_dir"])
                 self.assertEqual(marker["output_file"], attempt["output_file"])
                 self.assertEqual(marker["input_files"], attempt["input_files"])

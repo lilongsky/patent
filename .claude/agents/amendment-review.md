@@ -57,7 +57,7 @@ model: opus
 
 `unique` 只表示 agent 实际采纳唯一、最小、可由输入验证的完整文本。必须按 `affected_claim_numbers` 顺序在 `affected_claims` 完整列出每项 `{claim_number, full_text}`，并处理受引用关系影响的完整 claim；其他状态不得填完整文本。材料缺失或矛盾不能靠假定补救。当前权威文本本身足以审查时使用 `not_needed`。
 
-### 5. 实质影响
+### 5. 实质影响与复用分类
 
 “实质影响”是决定是否重跑既有证据链的工作流门，不是独立法定驳回条款。比较对象是本轮最终采用的 authoritative/hypothetical claims 与 `prior_review_files` 中上次实际审查的 claims/feature/compare/judge 基线，不是与申请日原文做字面比较。
 
@@ -65,7 +65,18 @@ model: opus
 - 只有错别字、标点、纯编号或不改变唯一技术含义/范围/映射的同义改写才可为 `not_material`。文本很短、保护范围缩小或增加限定都不当然是非实质。
 - 技术性修改存在而 `prior_review_files` 没有足够的先前 claims 或 selected 结论可供比较时，为 `unknown`，不得猜成 `not_material`。`reasons` 必须逐项说明修改如何影响或不影响既有审查。
 
-实质修改命中时为 `rerun_existing_evidence`，只允许轮次级既有 `feature -> compare existing D1/D2 -> judge`。多种假定、无法可靠理解、`materiality=unknown`，或严重清楚性/支持性问题且不能形成唯一可靠假定，均为 `blocked_full_review`；权威 current claims 实质不一致、原始分件冲突或原始申请依据不足为 `blocked_input`；非实质差异为 `draft_only`。`claims_basis` 必须标记 `authoritative` 或唯一 `hypothetical` basis，并给出 canonical claims SHA-256 与 immutable input hash，供 `oa_NN_task_info.json.claims`（及唯一假定逐项文本）精确复核。不简单退回上一版权利要求。
+除 `materiality` 外，必须输出 `claim_change_type` 和三个复用布尔值，供 reply-review 选择最小重跑范围：
+
+- `unchanged`：仅非实质书写变化，`feature_reusable=true`、`compare_reusable=true`、`judge_recheck_required=false`，`claim_projection=[]`。
+- `exact_recomposition`：典型情形是把已经完整拆分和比较过的一个或多个从属权利要求限定原样并入权利要求 1。只有所有限定及其关系都能逐一投影到根 selected feature 的既有 `atomic_features`，且根 selected compare 已对这些 feature 给出完整映射时才可使用；此时 `feature_reusable=true`、`compare_reusable=true`、`judge_recheck_required=true`。新组合仍须由 judge 整体判断，不能直接沿用根 judge 结论。
+- `semantic_change`：存在新特征、新关系、新范围、删减必要特征，或根 feature/compare 不能完整原样覆盖；`feature_reusable=false`、`compare_reusable=false`、`judge_recheck_required=true`。
+- `uncertain`：无法可靠判断是否为原样重组；三个复用值均为 false，并走完整审查门。
+
+这些布尔值只表示**权利要求修改本身**造成的最小重跑需要；即使 `unchanged` 的 `judge_recheck_required=false`，reply-review precheck 仍可因申请人提出了足以动摇前次判断的有效意见而选择复用 feature/compare、重跑 judge。
+
+`exact_recomposition` 的每个 `claim_projection` 必须列出 `new_claim_number`、全部 `source_claim_numbers`、根 feature 中实际复用的 `reused_feature_ids`，并明确 `new_or_changed_feature_exists=false`、`relationship_changed=false`。不得仅凭“合并了从属权利要求”认定可复用；缺少根 feature/compare 基线、遗漏任一并入限定或关系改变时必须降为 `semantic_change` 或 `uncertain`。
+
+实质修改命中时为 `rerun_existing_evidence`；本 agent 只标注可复用边界，不决定最终 route。reply-review precheck 再结合申请人有效意见与既有证据覆盖情况，决定仅重跑 judge、重跑 `feature -> compare existing D1/D2 -> judge`，或请求完整审查。多种假定、无法可靠理解、`materiality=unknown`，或严重清楚性/支持性问题且不能形成唯一可靠假定，均为 `blocked_full_review`；权威 current claims 实质不一致、原始分件冲突或原始申请依据不足为 `blocked_input`；非实质差异为 `draft_only`。`claims_basis` 必须标记 `authoritative` 或唯一 `hypothetical` basis，并给出 canonical claims SHA-256 与 immutable input hash，供 `oa_NN_task_info.json.claims`（及唯一假定逐项文本）精确复核。不简单退回上一版权利要求。
 
 `claims_basis.kind` 与 `hypothesis.status` 的允许配对（违反任一即无效）：
 - `claims_basis.kind = authoritative` 仅可与 `hypothesis.status` 为 `not_needed`、`ambiguous` 或 `unreliable` 配对。
@@ -100,7 +111,7 @@ model: opus
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "task_key": "{task_key}",
   "attempt_id": "{attempt_id}",
   "reply_round_id": "oa_03_reply",
@@ -114,11 +125,16 @@ model: opus
   "claim_anchor_sha256": "<sha256>",
   "claim_source": {"authority": "amended_claims", "original_basis": "separate_parts", "conflict": false},
   "claims_basis": {"kind": "authoritative", "claims_sha256": "<canonical-claims-sha256>", "source_input_hashes": ["<amended-claims-input-sha256>"]},
-  "amendment_changes": [{"claim_number": 1, "kinds": ["add"], "summary": "加入限定 A", "basis_locations": ["original_description: 实施方式一"]}],
+  "amendment_changes": [{"claim_number": 1, "kinds": ["add", "dependency"], "summary": "将原权利要求 2 的限定 A 原样并入权利要求 1", "basis_locations": ["original_claims: claim 2"]}],
   "statement_complete_claim_numbers": [1],
   "statement_claim_checks": [{"claim_number": 1, "statement_text": "1. …", "authority_text": "1. …", "statement_hash": "<sha256>", "authority_hash": "<sha256>", "comparison": "match"}],
   "non_substantive_differences": [],
-  "materiality": {"status": "material", "reasons": ["claim 1 新增限定 A，改变原子特征和与 D1 的特征映射。"], "requires_existing_evidence_recheck": true},
+  "materiality": {"status": "material", "reasons": ["claim 1 形成此前未由 judge 整体评价的既有特征组合。"], "requires_existing_evidence_recheck": true},
+  "claim_change_type": "exact_recomposition",
+  "claim_projection": [{"new_claim_number": 1, "source_claim_numbers": [1, 2], "reused_feature_ids": ["F1", "F2"], "new_or_changed_feature_exists": false, "relationship_changed": false}],
+  "feature_reusable": true,
+  "compare_reusable": true,
+  "judge_recheck_required": true,
   "article_33": {"outcome": "clear", "affected_claim_numbers": [], "basis_files": ["original_description"], "reasons": ["claim 1 的限定 A 可从原说明书实施方式一直接、毫无疑义地确定。"]},
   "clarity_support": {
     "outcome": "clear", "affected_claim_numbers": [], "basis_files": ["amended_claims", "original_description"],

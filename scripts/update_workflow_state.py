@@ -18,16 +18,18 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = (ROOT / "workspace").resolve()
-REPLY_STAGE_TASK_ROOT_RE = re.compile(r"^/tasks/(?:amendment-review|reply-review|reply)~1oa_\d{2}$")
+REPLY_STAGE_TASK_ROOT_RE = re.compile(
+    r"^/tasks/(?:amendment-review|reply-review-precheck|reply-review|reply)~1oa_\d{2}$"
+)
 REPLY_STAGE_TRANSITION_RE = re.compile(
-    r"^/tasks/(?:amendment-review|reply-review|reply)~1oa_\d{2}/(?:selected_attempt|status|attempts/(?:\d+|-)/status)$"
+    r"^/tasks/(?:amendment-review|reply-review-precheck|reply-review|reply)~1oa_\d{2}/(?:selected_attempt|status|attempts/(?:\d+|-)/status)$"
 )
 REPLY_STAGE_ATTEMPT_CONTAINER_RE = re.compile(
-    r"^/tasks/(?:amendment-review|reply-review|reply)~1oa_\d{2}/attempts(?:/\d+)?$"
+    r"^/tasks/(?:amendment-review|reply-review-precheck|reply-review|reply)~1oa_\d{2}/attempts(?:/\d+)?$"
 )
 REPLY_ROUND_STATUS_RE = re.compile(r"^/reply_rounds/oa_\d{2}_reply/status$")
 REPLY_ROUND_POINTER_RE = re.compile(
-    r"^/reply_rounds/oa_\d{2}_reply/(?:selected_amendment_review|selected_reply_review|selected_reply)$"
+    r"^/reply_rounds/oa_\d{2}_reply/(?:selected_amendment_review|selected_reply_precheck|selected_reply_review|selected_reply)$"
 )
 REPLY_ROUND_ROOT_RE = re.compile(r"^/reply_rounds/oa_\d{2}_reply$")
 
@@ -187,7 +189,7 @@ def reject_cli_reply_selection_operations(operations: object) -> None:
     if not isinstance(operations, list):
         return
     forbidden_round_statuses = {
-        "amendment_reviewed", "reply_reviewed", "drafted", "completed", "blocked", "awaiting_full_review",
+        "amendment_reviewed", "reply_prechecked", "reply_reviewed", "drafted", "completed", "blocked", "awaiting_full_review",
     }
     for operation in operations:
         if not isinstance(operation, dict):
@@ -213,7 +215,7 @@ def reject_cli_reply_selection_operations(operations: object) -> None:
                 not isinstance(value, dict)
                 or value.get("status") not in {"awaiting_input", "input_ready"}
                 or any(field in value for field in (
-                    "selected_amendment_review", "selected_reply_review", "selected_reply",
+                    "selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply",
                 ))
             ):
                 raise ValueError("Reply V1 selected pointer is reserved for validate_reply_candidate --apply")
