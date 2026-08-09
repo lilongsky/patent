@@ -38,7 +38,7 @@
 | 里程碑 | 状态 | 内容 | 主要文件 | 验收门槛 |
 |---|---|---|---|---|
 | M0 | completed | 计划落盘与协作基线 | 本文件 | 文档完整、工作树仅含计划文件 |
-| M1 | pending | Retrieval contract v3 与 Feature 中文检索素材 | `.claude/agents/feature.md`, validator, tests | 新 attempt 要求 `synonyms_cn` 非空、`key_terms_cn` 为 2–4 项；v2 历史输入保持有效 |
+| M1 | completed | Retrieval contract v3 与 Feature 中文检索素材 | `.claude/agents/feature.md`, validator, tests | 新 attempt 要求 `synonyms_cn` 非空、`key_terms_cn` 为 2–4 项；v2 历史输入保持有效 |
 | M2 | pending | 最小 PatSnap MCP：P002 + P011 | `mcp_servers_mac/patsnap-search-mcp/`, `.env.example`, README | 假 HTTP 单测覆盖鉴权、业务错误、工作区约束、原子写入、P011 100 条上限；无真实 API 调用 |
 | M3 | pending | Search 路由、中文优先语法、100→150 收敛证据 | `.claude/agents/search.md`, `patent-rounds.md`, validator, tests | PatSnap 只能用于 patent gap；中文先于英文；TACD、`$W2`、`$SEN` 和超限证据 fail-closed |
 | M4 | pending | 双语去重、P011 enriched log 与 Screen provider 上限 | `.claude/agents/screen.md`, validator, tests | 中文 provenance 优先；P011 按 100 分批；EPO 1–80、PatSnap 1–100/150 分别校验 |
@@ -126,3 +126,4 @@ Go 测试在各自 module 目录执行；全仓命令按实际 module 布局逐�
 ## 进度记录
 
 - 2026-08-10：创建计划基线；M0 验收完成。
+- 2026-08-10：M1 实现完成；Luna Max 离线测试通过，Sol xhigh 独立复审 PASS。

@@ -126,6 +126,7 @@ EXPRESSION_PURPOSES = {
     "machine_translation_proximity": "translation_variants_en",
     "native_expression_proximity": "feature_native_en+synonyms_en",
 }
+_CLEAN_CN_TERM_RE = re.compile(r"^[\u3400-\u9fffA-Za-z0-9](?:[\u3400-\u9fffA-Za-z0-9 /-]*[\u3400-\u9fffA-Za-z0-9])?$")
 
 
 def read(relative: str) -> str:
@@ -135,6 +136,16 @@ def read(relative: str) -> str:
 def require(condition: bool, message: str, errors: list[str]) -> None:
     if not condition:
         errors.append(message)
+
+
+def is_clean_cn_term(value: object, *, require_chinese: bool = False) -> bool:
+    # ponytail: syntax-only gate; dictionary/NLP semantic validation stays out of M1.
+    if not isinstance(value, str):
+        return False
+    value = value.strip()
+    return bool(_CLEAN_CN_TERM_RE.fullmatch(value)) and (
+        not require_chinese or bool(re.search(r"[\u3400-\u9fff]", value))
+    )
 
 
 def is_unique_string_list(value: object, *, nonempty: bool = True) -> bool:
@@ -216,7 +227,18 @@ def validate_contract() -> list[str]:
         "mcp_servers_mac/epo-ops-mcp/main.go": ["EPO OPS fulltext does not support CN publications", "get_patent_fulltext"],
         ".claude/agents/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径"],
         ".claude/agents/compare.md": ["selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null", "每次调用只处理**一个** `doc_id`", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}", "compare_NPL_{external_doc_id}"],
-        ".claude/agents/feature.md": ["retrieval_contract_version", "translation_variants_en", "机器翻译变体"],
+        ".claude/agents/feature.md": [
+            "retrieval_contract_version",
+            '"retrieval_contract_version": 3',
+            "translation_variants_en",
+            "机器翻译变体",
+            "synonyms_cn",
+            "key_terms_cn",
+            "TACD:(...)",
+            "$W2",
+            "$SEN",
+            "PatSnap 查询",
+        ],
         ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败"],
         ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted"],
         ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists", "scripts/update_workflow_state.py", "同一受限", "禁止用 Edit 或全量 Write", "不构成整批屏障", "不等待其余 fetch", "有效纯 Markdown"],
@@ -373,6 +395,12 @@ def validate_fetch_attempt(
 
 
 def validate_feature_result(result_path: Path, result: dict, errors: list[str]) -> None:
+    version = result.get("retrieval_contract_version")
+    require(
+        version in {2, 3},
+        f"{result_path}: Feature retrieval_contract_version must be 2 or 3",
+        errors,
+    )
     features = result.get("atomic_features")
     require(isinstance(features, list) and features, f"{result_path}: atomic_features must be a non-empty array", errors)
     for feature in features if isinstance(features, list) else []:
@@ -383,6 +411,24 @@ def validate_feature_result(result_path: Path, result: dict, errors: list[str]) 
         require(
             isinstance(variants, list) and 2 <= len(variants) <= 5 and all(isinstance(item, str) and item.strip() for item in variants),
             f"{result_path}: feature {feature.get('id')!r} requires 2-5 translation_variants_en",
+            errors,
+        )
+        if version != 3:
+            continue
+        synonyms_cn = feature.get("synonyms_cn")
+        require(
+            isinstance(synonyms_cn, list)
+            and bool(synonyms_cn)
+            and all(is_clean_cn_term(item) for item in synonyms_cn),
+            f"{result_path}: feature {feature.get('id')!r} v3 requires non-empty clean synonyms_cn string array",
+            errors,
+        )
+        key_terms_cn = feature.get("key_terms_cn")
+        require(
+            isinstance(key_terms_cn, list)
+            and 2 <= len(key_terms_cn) <= 4
+            and all(is_clean_cn_term(item, require_chinese=True) for item in key_terms_cn),
+            f"{result_path}: feature {feature.get('id')!r} v3 requires 2-4 non-empty Chinese key_terms_cn with clean term syntax",
             errors,
         )
 
@@ -915,7 +961,17 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                         result,
                                         errors,
                                     )
-                                elif task.get("agent") in {"feature", "search", "screen"}:
+                                elif task.get("agent") == "feature":
+                                    is_legacy = attempt_id == "attempt_legacy_001"
+                                    version = result.get("retrieval_contract_version")
+                                    require(
+                                        is_legacy or version in {2, 3},
+                                        f"{result_path}: Feature retrieval_contract_version 2 or 3 required",
+                                        errors,
+                                    )
+                                    if not is_legacy and version in {2, 3}:
+                                        validate_feature_result(result_path, result, errors)
+                                elif task.get("agent") in {"search", "screen"}:
                                     is_legacy = attempt_id == "attempt_legacy_001"
                                     require(
                                         is_legacy or result.get("retrieval_contract_version") == 2,
@@ -924,7 +980,6 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                     )
                                     if not is_legacy and result.get("retrieval_contract_version") == 2:
                                         validators = {
-                                            "feature": validate_feature_result,
                                             "search": validate_search_result,
                                             "screen": validate_screen_result,
                                         }

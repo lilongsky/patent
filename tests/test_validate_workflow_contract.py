@@ -61,13 +61,70 @@ def valid_screen_result():
     }
 
 
+def valid_feature_result(version=3):
+    result = {
+        "retrieval_contract_version": version,
+        "atomic_features": [{
+            "id": "F1",
+            "translation_variants_en": ["data gathering", "data summation"],
+        }],
+    }
+    if version == 3:
+        result["atomic_features"][0].update({
+            "synonyms_cn": ["数据聚合"],
+            "key_terms_cn": ["数据统计", "日志聚合"],
+        })
+    return result
+
+
 class RetrievalContractValidationTest(unittest.TestCase):
     def test_feature_requires_machine_translation_variants(self):
         errors = []
-        VALIDATOR.validate_feature_result(Path("feature.json"), {
-            "atomic_features": [{"id": "F1", "translation_variants_en": ["one"]}],
-        }, errors)
+        result = valid_feature_result(version=2)
+        result["atomic_features"][0]["translation_variants_en"] = ["one"]
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors)
         self.assertTrue(any("requires 2-5 translation_variants_en" in error for error in errors))
+
+    def test_v3_feature_requires_synonyms_cn(self):
+        for synonyms in (None, []):
+            with self.subTest(synonyms=synonyms):
+                result = valid_feature_result()
+                if synonyms is None:
+                    result["atomic_features"][0].pop("synonyms_cn")
+                else:
+                    result["atomic_features"][0]["synonyms_cn"] = synonyms
+                errors = []
+                VALIDATOR.validate_feature_result(Path("feature.json"), result, errors)
+                self.assertTrue(any("synonyms_cn" in error for error in errors))
+
+    def test_v3_feature_requires_two_to_four_chinese_key_terms(self):
+        for key_terms in (["数据"], ["数据", "日志", "聚合", "参数", "关系"]):
+            with self.subTest(key_terms=key_terms):
+                result = valid_feature_result()
+                result["atomic_features"][0]["key_terms_cn"] = key_terms
+                errors = []
+                VALIDATOR.validate_feature_result(Path("feature.json"), result, errors)
+                self.assertTrue(any("2-4 non-empty Chinese key_terms_cn" in error for error in errors))
+
+    def test_v3_feature_accepts_valid_chinese_material(self):
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), valid_feature_result(), errors)
+        self.assertEqual(errors, [])
+
+    def test_v3_feature_accepts_clean_technical_forms(self):
+        result = valid_feature_result()
+        result["atomic_features"][0].update({
+            "synonyms_cn": ["5G通信"],
+            "key_terms_cn": ["温度/压力传感器", "锂离子电池-热管理"],
+        })
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors)
+        self.assertEqual(errors, [])
+
+    def test_v2_feature_keeps_old_rules(self):
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), valid_feature_result(version=2), errors)
+        self.assertEqual(errors, [])
 
     def test_search_accepts_distinct_machine_native_and_functional_tracks(self):
         errors = []
@@ -220,9 +277,9 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         }
         state_path.write_text(json.dumps(state), encoding="utf-8")
 
-    def add_retrieval_task(self, root, attempt_id="attempt_001", result=None):
-        task_key = "search:round_001"
-        output = root / "attempts" / "search_round_001" / attempt_id / "result.json"
+    def add_retrieval_task(self, root, attempt_id="attempt_001", result=None, agent="search"):
+        task_key = f"{agent}:round_001"
+        output = root / "attempts" / f"{agent}_round_001" / attempt_id / "result.json"
         output.parent.mkdir(parents=True)
         payload = {"task_key": task_key, "attempt_id": attempt_id}
         payload.update(result or {})
@@ -230,7 +287,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         state_path = root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         state["tasks"][task_key] = {
-            "agent": "search",
+            "agent": agent,
             "selected_attempt": attempt_id,
             "attempts": [{
                 "attempt_id": attempt_id,
@@ -508,9 +565,50 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         errors = VALIDATOR.validate_task_workspace(root)
         self.assertTrue(any("retrieval_contract_version 2 required" in error for error in errors))
 
+    def test_feature_v2_dispatch_passes_through_task_workspace(self):
+        root = self.make_task()
+        self.add_retrieval_task(root, agent="feature", result=valid_feature_result(version=2))
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_feature_v3_dispatch_passes_through_task_workspace(self):
+        root = self.make_task()
+        result = valid_feature_result()
+        result["atomic_features"][0].update({
+            "synonyms_cn": ["5G通信"],
+            "key_terms_cn": ["温度/压力传感器", "锂离子电池-热管理"],
+        })
+        self.add_retrieval_task(root, agent="feature", result=result)
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_task_workspace_rejects_punctuation_only_synonyms_cn(self):
+        root = self.make_task()
+        result = valid_feature_result()
+        result["atomic_features"][0]["synonyms_cn"] = ["，。；"]
+        self.add_retrieval_task(root, agent="feature", result=result)
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("clean synonyms_cn" in error for error in errors))
+
+    def test_task_workspace_rejects_punctuation_wrapped_key_terms_cn(self):
+        root = self.make_task()
+        result = valid_feature_result()
+        result["atomic_features"][0]["key_terms_cn"] = ["。中。", "；文；"]
+        self.add_retrieval_task(root, agent="feature", result=result)
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("clean term syntax" in error for error in errors))
+
     def test_legacy_retrieval_attempt_remains_immutable_and_valid(self):
         root = self.make_task()
         self.add_retrieval_task(root, attempt_id="attempt_legacy_001")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_legacy_feature_attempt_remains_valid(self):
+        root = self.make_task()
+        self.add_retrieval_task(
+            root,
+            attempt_id="attempt_legacy_001",
+            agent="feature",
+            result={"atomic_features": [{"translation_variants_en": ["one", "two"]}]},
+        )
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 
     def test_attempt_output_cannot_escape_workspace(self):
