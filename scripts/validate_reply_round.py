@@ -361,13 +361,42 @@ def validate_identity(
     require(result.get("input_hashes") == manifest_hashes, f"{path}: input_hashes must exactly match immutable inputs", errors)
 
 
-def validate_issue(value: object, label: str, errors: list[str]) -> None:
+def validate_issue(value: object, label: str, errors: list[str], *, reasoned: bool = False) -> None:
     require(isinstance(value, dict), f"{label}: must be an object", errors)
     if not isinstance(value, dict):
         return
     require(value.get("outcome") in {"clear", "minor_issue", "serious_issue"}, f"{label}: outcome is invalid", errors)
     require(valid_numbers(value.get("affected_claim_numbers")), f"{label}: affected_claim_numbers is invalid", errors)
     require(isinstance(value.get("basis_files"), list), f"{label}: basis_files must be an array", errors)
+    if reasoned:
+        reasons = value.get("reasons")
+        require(
+            isinstance(reasons, list) and bool(reasons)
+            and all(isinstance(item, str) and item.strip() for item in reasons),
+            f"{label}: reasons must contain non-empty analysis",
+            errors,
+        )
+
+
+def validate_issue_part(value: object, label: str, errors: list[str]) -> None:
+    require(isinstance(value, dict), f"{label}: must be an object", errors)
+    if not isinstance(value, dict):
+        return
+    outcome = value.get("outcome")
+    numbers = value.get("affected_claim_numbers")
+    reasons = value.get("reasons")
+    require(outcome in {"clear", "minor_issue", "serious_issue"}, f"{label}: outcome is invalid", errors)
+    require(valid_numbers(numbers), f"{label}: affected_claim_numbers is invalid", errors)
+    require(
+        isinstance(reasons, list) and bool(reasons)
+        and all(isinstance(item, str) and item.strip() for item in reasons),
+        f"{label}: reasons must contain non-empty analysis",
+        errors,
+    )
+    if outcome == "clear":
+        require(numbers == [], f"{label}: clear outcome cannot have affected claims", errors)
+    else:
+        require(bool(numbers), f"{label}: issue outcome needs affected claims", errors)
 
 
 def _read_selected_claim_text(
@@ -772,6 +801,9 @@ def validate_amendment(
     state: dict | None = None,
 ) -> tuple[str | None, dict | None]:
     validate_identity(result, path, round_id, round_state, hashes, errors)
+    schema_version = result.get("schema_version", 1)
+    require(schema_version in {1, 2}, f"{path}: amendment schema_version is invalid", errors)
+    reasoned = schema_version == 2
     require(
         result.get("case_document_files") == case_document_files,
         f"{path}: case_document_files must exactly match selected normalized case documents",
@@ -803,6 +835,36 @@ def validate_amendment(
             require(set(source_hashes) <= set(hashes.values()), f"{path}: claims_basis must derive from immutable inputs", errors)
             authority_role = "amended_claims" if "amended_claims" in hashes else "current_claims"
             require(hashes.get(authority_role) in source_hashes, f"{path}: claims_basis must include the authoritative claims input", errors)
+    if reasoned:
+        changes = result.get("amendment_changes")
+        require(isinstance(changes, list), f"{path}: amendment_changes must be an array", errors)
+        change_numbers: list[int] = []
+        allowed_kinds = {"add", "delete", "replace", "reorder", "dependency", "subject_or_category", "text_only"}
+        for change in changes if isinstance(changes, list) else []:
+            if not isinstance(change, dict):
+                errors.append(f"{path}: amendment change must be an object")
+                continue
+            number = change.get("claim_number")
+            change_numbers.append(number if type(number) is int else -1)
+            kinds = change.get("kinds")
+            locations = change.get("basis_locations")
+            require(type(number) is int and number > 0, f"{path}: amendment change claim_number is invalid", errors)
+            require(
+                isinstance(kinds, list) and bool(kinds)
+                and all(isinstance(item, str) for item in kinds)
+                and len(kinds) == len(set(kinds)) and set(kinds) <= allowed_kinds,
+                f"{path}: amendment change kinds are invalid",
+                errors,
+            )
+            require(isinstance(change.get("summary"), str) and change["summary"].strip(), f"{path}: amendment change needs summary", errors)
+            require(
+                isinstance(locations, list) and bool(locations)
+                and all(isinstance(item, str) and item.strip() for item in locations),
+                f"{path}: amendment change needs basis_locations",
+                errors,
+            )
+        require(len(change_numbers) == len(set(change_numbers)), f"{path}: amendment_changes must have one entry per claim", errors)
+        require(bool(changes) is ("amended_claims" in hashes), f"{path}: amendment_changes must match the amended/unchanged route", errors)
     numbers = result.get("statement_complete_claim_numbers")
     checks = result.get("statement_claim_checks")
     require(valid_numbers(numbers), f"{path}: statement_complete_claim_numbers is invalid", errors)
@@ -844,14 +906,51 @@ def validate_amendment(
     if isinstance(materiality, dict):
         status = materiality.get("status")
         require(status in {"not_material", "material", "unknown"}, f"{path}: materiality status is invalid", errors)
-        require(isinstance(materiality.get("reasons"), list), f"{path}: materiality reasons must be an array", errors)
+        reasons = materiality.get("reasons")
+        require(isinstance(reasons, list), f"{path}: materiality reasons must be an array", errors)
+        if reasoned:
+            require(
+                bool(reasons) and all(isinstance(item, str) and item.strip() for item in reasons),
+                f"{path}: materiality reasons must contain non-empty analysis",
+                errors,
+            )
         require(
             materiality.get("requires_existing_evidence_recheck") is (status == "material"),
             f"{path}: materiality recheck flag is inconsistent",
             errors,
         )
-    validate_issue(result.get("article_33"), f"{path}: article_33", errors)
+    validate_issue(result.get("article_33"), f"{path}: article_33", errors, reasoned=reasoned)
     validate_issue(result.get("clarity_support"), f"{path}: clarity_support", errors)
+    if reasoned:
+        article = result.get("article_33")
+        if isinstance(article, dict):
+            require(article.get("outcome") in {"clear", "serious_issue"}, f"{path}: Article 33 has no minor_issue outcome", errors)
+            require(
+                article.get("affected_claim_numbers") == [] if article.get("outcome") == "clear" else bool(article.get("affected_claim_numbers")),
+                f"{path}: Article 33 affected claims are inconsistent with outcome",
+                errors,
+            )
+        combined = result.get("clarity_support")
+        if isinstance(combined, dict):
+            clarity = combined.get("clarity")
+            support = combined.get("support")
+            validate_issue_part(clarity, f"{path}: clarity_support.clarity", errors)
+            validate_issue_part(support, f"{path}: clarity_support.support", errors)
+            if isinstance(clarity, dict) and isinstance(support, dict):
+                severity = {"clear": 0, "minor_issue": 1, "serious_issue": 2}
+                clarity_numbers = clarity.get("affected_claim_numbers") if isinstance(clarity.get("affected_claim_numbers"), list) else []
+                support_numbers = support.get("affected_claim_numbers") if isinstance(support.get("affected_claim_numbers"), list) else []
+                expected_outcome = max(
+                    (clarity.get("outcome"), support.get("outcome")),
+                    key=lambda item: severity.get(item, -1),
+                )
+                expected_numbers = list(dict.fromkeys([
+                    *clarity_numbers,
+                    *support_numbers,
+                ]))
+                combined_numbers = combined.get("affected_claim_numbers") if isinstance(combined.get("affected_claim_numbers"), list) else []
+                require(combined.get("outcome") == expected_outcome, f"{path}: clarity_support outcome must aggregate clarity/support", errors)
+                require(set(combined_numbers) == set(expected_numbers), f"{path}: clarity_support affected claims must aggregate clarity/support", errors)
     entries_by_role = {
         entry.get("role"): entry for entry in manifest.get("inputs", []) if isinstance(entry, dict)
     }
@@ -898,10 +997,14 @@ def validate_amendment(
             require(claim_numbers == numbers, f"{path}: hypothetical claims must exactly match affected_claim_numbers in order", errors)
         else:
             require(affected_claims in (None, []), f"{path}: only a unique hypothesis may contain complete hypothetical claims", errors)
+        if reasoned:
+            require(isinstance(hypothesis.get("reason"), str) and hypothesis["reason"].strip(), f"{path}: hypothesis needs a reason", errors)
     gate = result.get("gate")
     require(isinstance(gate, dict), f"{path}: gate must be an object", errors)
     gate_status = gate.get("status") if isinstance(gate, dict) else None
     require(gate_status in {"proceed", "draft_only", "blocked_input", "blocked_full_review", "rerun_existing_evidence"}, f"{path}: amendment gate is invalid", errors)
+    if reasoned and isinstance(gate, dict):
+        require(isinstance(gate.get("reason"), str) and gate["reason"].strip(), f"{path}: amendment gate needs a reason", errors)
     comparisons = [check.get("comparison") for check in checks if isinstance(check, dict)] if isinstance(checks, list) else []
     expected_non_substantive = [
         check.get("claim_number") for check in checks if isinstance(check, dict) and check.get("comparison") == "non_substantive_difference"

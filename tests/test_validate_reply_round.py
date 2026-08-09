@@ -667,6 +667,41 @@ class ReplyRoundValidationTest(unittest.TestCase):
         amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
         self.assertTrue(any("amendment gate must be blocked_full_review" in error for error in self.errors()))
 
+    def test_amendment_schema_v2_requires_separate_reasoned_issues(self):
+        amendment_path = self.json_path("amendment_review")
+        amendment = json.loads(amendment_path.read_text(encoding="utf-8"))
+        amendment.update({
+            "schema_version": 2,
+            "amendment_changes": [{
+                "claim_number": 1,
+                "kinds": ["text_only"],
+                "summary": "统一标点",
+                "basis_locations": ["original_claims: claim 1"],
+            }],
+        })
+        amendment["materiality"]["reasons"] = ["只统一标点，不改变保护范围或既有特征映射。"]
+        amendment["article_33"]["reasons"] = ["修改没有引入新的技术信息。"]
+        amendment["clarity_support"].update({
+            "clarity": {"outcome": "clear", "affected_claim_numbers": [], "reasons": ["保护范围明确。"]},
+            "support": {"outcome": "clear", "affected_claim_numbers": [], "reasons": ["完整方案得到说明书支持。"]},
+        })
+        amendment["hypothesis"]["reason"] = "权威权利要求完整且无需假定。"
+        amendment["gate"]["reason"] = "法律审查通过且无实质影响。"
+        amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+        review_path = self.json_path("reply_review")
+        review = json.loads(review_path.read_text(encoding="utf-8"))
+        review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.save_state()
+        self.assertEqual(self.errors(), [])
+
+        amendment["clarity_support"]["support"]["reasons"] = []
+        amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+        review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.save_state()
+        self.assertTrue(any("support: reasons must contain non-empty analysis" in error for error in self.errors()))
+
     def test_original_parts_take_priority_and_conflict_stops(self):
         amendment_path = self.json_path("amendment_review")
         amendment = json.loads(amendment_path.read_text(encoding="utf-8"))

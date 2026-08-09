@@ -171,6 +171,62 @@ def _selected_case_document_inputs(root: Path, state: dict, round_id: str, round
     return [normalized[role] for role in roles]
 
 
+def _selected_task_output(root: Path, state: dict, task_key: str) -> str | None:
+    tasks = state.get("tasks")
+    task = tasks.get(task_key) if isinstance(tasks, dict) else None
+    if task is None:
+        return None
+    if not isinstance(task, dict):
+        raise ValueError(f"selected prior review {task_key} is malformed")
+    attempt_id = task.get("selected_attempt")
+    if attempt_id is None:
+        return None
+    attempts = task.get("attempts")
+    attempt = next(
+        (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
+        None,
+    ) if isinstance(attempts, list) else None
+    if not isinstance(attempt, dict) or attempt.get("status") not in {"completed", "late_completed"}:
+        raise ValueError(f"selected prior review {task_key} is incomplete")
+    relative = attempt.get("output_file")
+    resolve_regular_file(root, relative, f"selected prior review {task_key}")
+    return relative
+
+
+def _selected_root_review_inputs(root: Path, state: dict) -> list[str]:
+    """Expose only the selected baseline needed to decide amendment materiality."""
+    files: list[str] = []
+    task_info = root / "task_info.json"
+    if task_info.exists():
+        resolve_regular_file(root, "task_info.json", "prior review task_info")
+        files.append("task_info.json")
+    feature = _selected_task_output(root, state, "feature")
+    if feature is not None:
+        files.append(feature)
+    errors: list[str] = []
+    root_state = dict(state)
+    root_state["tasks"] = {
+        key: task for key, task in state.get("tasks", {}).items()
+        if isinstance(key, str) and isinstance(task, dict)
+        and task.get("reply_round_id") is None and not key.startswith("reply-")
+    } if isinstance(state.get("tasks"), dict) else {}
+    if not isinstance(state.get("documents"), dict) or not state["documents"]:
+        if any(
+            task.get("agent") in {"compare", "judge"} and task.get("selected_attempt") is not None
+            for task in root_state["tasks"].values()
+        ):
+            raise ValueError("selected prior review evidence has no selected documents")
+        return files
+    fulltexts = REPLY_VALIDATOR.selected_fetch_fulltexts(root, state, errors)
+    doc_ids = REPLY_VALIDATOR.selected_prior_art_doc_ids(state, errors)
+    evidence = REPLY_VALIDATOR.selected_evidence_files(
+        root, root_state, errors, allowed_doc_ids=doc_ids, selected_fulltexts=fulltexts
+    )
+    _first_error(errors, "selected prior review prerequisites")
+    files.extend(sorted(evidence))
+    return files
+
+
 def _selected_json_input(
     root: Path, state: dict, round_state: dict, field: str, agent: str, notice_round: int
 ) -> tuple[dict, str]:
@@ -268,12 +324,15 @@ def stage_context(
     attempt_dir = f"attempts/{stage.replace('-', '_')}_oa_{notice_round:02d}/{attempt_id}"
     input_files: list[str]
     evidence_doc_ids: list[str] = []
+    prior_review_files: list[str] = []
     delivery_file: str | None = None
 
     if stage == "amendment-review":
         if round_state.get("selected_amendment_review"):
             raise ValueError("amendment-review is already selected")
         input_files = _selected_case_document_inputs(root, state, round_id, round_state)
+        prior_review_files = _selected_root_review_inputs(root, state)
+        input_files.extend(prior_review_files)
         output_file = f"{attempt_dir}/result.json"
     elif stage == "reply-review":
         amendment, amendment_file = _selected_json_input(
@@ -315,6 +374,7 @@ def stage_context(
         "output_file": output_file,
         "delivery_file": delivery_file,
         "input_files": input_files,
+        "prior_review_files": prior_review_files,
         "evidence_doc_ids": evidence_doc_ids,
     }
 

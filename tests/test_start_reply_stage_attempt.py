@@ -107,14 +107,15 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
                     ["D1", "D2"],
                 ),
             ),
+            mock.patch.object(STARTER, "_selected_root_review_inputs", return_value=[]),
         )
 
     def start(self, stage, attempt_id="attempt_001"):
-        with self.stage_patches()[0], self.stage_patches()[1], self.stage_patches()[2], self.stage_patches()[3]:
+        with self.stage_patches()[0], self.stage_patches()[1], self.stage_patches()[2], self.stage_patches()[3], self.stage_patches()[4]:
             return STARTER.start_attempt(self.state_path, self.read_state()["revision"], stage, 3, attempt_id)
 
     def verify(self, stage, attempt_id="attempt_001"):
-        with self.stage_patches()[1], self.stage_patches()[2], self.stage_patches()[3]:
+        with self.stage_patches()[1], self.stage_patches()[2], self.stage_patches()[3], self.stage_patches()[4]:
             return STARTER.verify_attempt(self.state_path, stage, 3, attempt_id)
 
     def test_starts_each_stage_with_exact_running_marker(self):
@@ -138,6 +139,20 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
                 errors = []
                 WORKFLOW.validate_reply_stage_attempt_directories(self.root, state, errors)
                 self.assertEqual(errors, [])
+
+    def test_amendment_stage_registers_selected_prior_review_files(self):
+        prior = [self.files["d1_receipt"], self.files["d2_receipt"]]
+        patches = self.stage_patches()
+        with patches[0], patches[1], patches[2], patches[3], mock.patch.object(
+            STARTER, "_selected_root_review_inputs", return_value=prior
+        ):
+            context = STARTER.start_attempt(self.state_path, 0, "amendment-review", 3, "attempt_001")
+        self.assertEqual(context["prior_review_files"], prior)
+        self.assertEqual(context["input_files"], [self.files["case"], *prior])
+        self.assertEqual(
+            self.read_state()["tasks"]["amendment-review:oa_03"]["attempts"][0]["input_files"],
+            [self.files["case"], *prior],
+        )
 
     def test_rejects_wrong_prerequisite_and_non_next_attempt_without_mutating_state(self):
         before = self.state_path.read_bytes()
