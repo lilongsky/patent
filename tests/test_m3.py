@@ -1836,47 +1836,6 @@ class M3SchemaRepairTest(unittest.TestCase):
         self.workspace = self.workspace_root / CASE_ID
         self.database = self.workspace / "workflow.sqlite"
 
-    def _replacement_artifact(
-        self, receipt, original_path, attempt_id, attempt_dir, filename,
-    ):
-        payload = (
-            json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True)
-            + "\n"
-        ).encode()
-        relative_path = f"{attempt_dir}/receipts/{filename}"
-        replacement_file = self.workspace / relative_path
-        replacement_file.parent.mkdir(parents=True, exist_ok=True)
-        replacement_file.write_bytes(payload)
-        os.chmod(replacement_file, 0o444)
-        replacement = {
-            "relative_path": relative_path,
-            "sha256": hashlib.sha256(payload).hexdigest(),
-            "size_bytes": len(payload),
-        }
-        with sqlite3.connect(self.database) as connection:
-            kind, validation_status, created_at = connection.execute(
-                """
-                SELECT kind, validation_status, created_at FROM artifacts
-                WHERE case_id = ? AND relative_path = ?
-                """,
-                (CASE_ID, original_path),
-            ).fetchone()
-            connection.execute(
-                """
-                INSERT INTO artifacts(
-                    case_id, task_key, attempt_id, relative_path, kind,
-                    sha256, size_bytes, validation_status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    CASE_ID, f"fetch:{DOC_ID}", attempt_id,
-                    replacement["relative_path"], kind,
-                    replacement["sha256"], replacement["size_bytes"],
-                    validation_status, created_at,
-                ),
-            )
-        return replacement
-
     def _run_formal_m3(
         self,
         *,
@@ -2115,7 +2074,7 @@ class M3SchemaRepairTest(unittest.TestCase):
         self.assertIsNone(current_selection(self.database, CASE_ID, f"fetch:{DOC_ID}"))
         self.assertIsNone(current_selection(self.database, CASE_ID, f"compare:{DOC_ID}"))
 
-    def test_formal_malformed_history_is_rejected_before_fetch_agent(self):
+    def test_formal_terminal_history_mutation_is_rejected_before_fetch_agent(self):
         secret = "sensitive-untrusted-reason"
         with self.assertRaisesRegex(M2Error, "fetch_needs_input:sources_exhausted"):
             self._run_formal_m3(
@@ -2148,25 +2107,56 @@ class M3SchemaRepairTest(unittest.TestCase):
                 (f"fetch:{DOC_ID}",),
             ).fetchall()]
         attempt_id, call_seq, summary_json = row
-        summary = json.loads(summary_json)
-        summary["reason_code"] = secret
+        summary = {**json.loads(summary_json), "reason_code": secret}
         with sqlite3.connect(self.database) as connection:
-            connection.execute(
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "terminal tool call is immutable"):
+                connection.execute(
+                    """
+                    UPDATE tool_calls SET result_summary_json = ?
+                    WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND call_seq = ?
+                    """,
+                    (
+                        json.dumps(summary, ensure_ascii=False, sort_keys=True),
+                        CASE_ID, f"fetch:{DOC_ID}", attempt_id, call_seq,
+                    ),
+                )
+            self.assertEqual(connection.execute(
                 """
-                UPDATE tool_calls SET result_summary_json = ?
+                SELECT result_summary_json FROM tool_calls
                 WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND call_seq = ?
                 """,
-                (
-                    json.dumps(summary, ensure_ascii=False, sort_keys=True),
-                    CASE_ID, f"fetch:{DOC_ID}", attempt_id, call_seq,
-                ),
-            )
-        with self.assertRaisesRegex(M2Error, "fetch_receipt_"):
-            self._run_formal_m3(
-                fetch_responses=[], fetch_source_map=True, resume=True,
-            )
-        self.assertEqual(self.formal_fetch_calls, 1)
-        self.assertEqual(self.graphs.get("fetch", []), [])
+                (CASE_ID, f"fetch:{DOC_ID}", attempt_id, call_seq),
+            ).fetchone()[0], summary_json)
+        html = {
+            "status": "success",
+            "doc_id": DOC_ID,
+            "source_format": "html",
+            "complete": True,
+            "sections": {
+                "abstract": "Abstract evidence.",
+                "description": "Description evidence.",
+                "claims": "1. Object data.",
+            },
+            "raw_fulltext": (
+                f"# {DOC_ID}\n\nAbstract\n\nAbstract evidence.\n\n"
+                "Description\n\nDescription evidence.\n\n"
+                "Claims\n\n1. Object data."
+            ),
+            "fulltext": (
+                f"# {DOC_ID}\n\nAbstract\n\nAbstract evidence.\n\n"
+                "Description\n\nDescription evidence.\n\n"
+                "Claims\n\n1. Object data."
+            ),
+            "evidence_ref": f"https://patents.google.com/patent/{DOC_ID}/en",
+        }
+        result = self._run_formal_m3(
+            fetch_responses=[
+                {"status": "failed", "error": "network_failed"}, html,
+            ],
+            fetch_until_success=True, fetch_source_map=True, resume=True,
+        )
+        self.assertEqual(result["status"], "compare_selected")
+        self.assertEqual(self.formal_fetch_calls, 3)
         with sqlite3.connect(self.database) as connection:
             after = connection.execute(
                 """
@@ -2177,15 +2167,13 @@ class M3SchemaRepairTest(unittest.TestCase):
                 """,
                 (f"fetch:{DOC_ID}", f"fetch:{DOC_ID}", f"fetch:{DOC_ID}"),
             ).fetchone()
-        self.assertEqual(after, before)
-        self.assertIsNone(current_selection(self.database, CASE_ID, f"fetch:{DOC_ID}"))
-        self.assertIsNone(current_selection(self.database, CASE_ID, f"compare:{DOC_ID}"))
+        self.assertGreater(after[0], before[0])
         self.assertTrue(all(
             secret.encode() not in (self.workspace / path).read_bytes()
             for path in artifact_paths
         ))
 
-    def test_formal_historical_recoverable_receipt_contract_is_bound(self):
+    def test_formal_terminal_receipt_binding_is_immutable(self):
         html = {
             "status": "success",
             "doc_id": DOC_ID,
@@ -2240,83 +2228,59 @@ class M3SchemaRepairTest(unittest.TestCase):
                 args = json.loads(args_json)
                 summary = json.loads(summary_json)
                 self.assertEqual(args["source"], "google_patents_pdf")
+                tampered = None
                 if case == "missing_receipt_fields":
-                    receipt = json.loads(
-                        (self.workspace / summary["receipt_path"]).read_text(encoding="utf-8")
-                    )
-                    for key in ("receipt_id", "complete", "acquired", "identity_status"):
-                        receipt.pop(key)
-                    replacement = self._replacement_artifact(
-                        receipt, summary["receipt_path"], attempt_id, attempt_dir,
-                        "review_bad.json",
-                    )
-                    summary.update(
-                        receipt_path=replacement["relative_path"],
-                        receipt_sha256=replacement["sha256"],
-                    )
+                    tampered = {
+                        **summary,
+                        "receipt_path": "forged-receipt.json",
+                        "receipt_sha256": "0" * 64,
+                    }
                 elif case == "source_binding":
-                    receipt = json.loads(
-                        (self.workspace / summary["receipt_path"]).read_text(encoding="utf-8")
-                    )
-                    receipt.update(
-                        source="google_patents_html",
-                        receipt_id=f"{attempt_id}:google_patents_html:{DOC_ID}",
-                    )
-                    replacement = self._replacement_artifact(
-                        receipt, summary["receipt_path"], attempt_id, attempt_dir,
-                        "review_rebound.json",
-                    )
-                    summary.update(
-                        source="google_patents_html",
-                        receipt_id=receipt["receipt_id"],
-                        receipt_path=replacement["relative_path"],
-                        receipt_sha256=replacement["sha256"],
-                    )
-                if case != "valid":
+                    tampered = {
+                        **summary,
+                        "source": "google_patents_html",
+                        "receipt_id": f"{attempt_id}:google_patents_html:{DOC_ID}",
+                    }
+                if tampered is not None:
                     with sqlite3.connect(self.database) as connection:
-                        connection.execute(
+                        with self.assertRaisesRegex(
+                            sqlite3.IntegrityError, "terminal tool call is immutable"
+                        ):
+                            connection.execute(
+                                """
+                                UPDATE tool_calls SET result_summary_json = ?
+                                WHERE case_id = ? AND task_key = ?
+                                  AND attempt_id = ? AND call_seq = ?
+                                """,
+                                (
+                                    json.dumps(tampered, ensure_ascii=False, sort_keys=True),
+                                    CASE_ID, f"fetch:{DOC_ID}", attempt_id, call_seq,
+                                ),
+                            )
+                        self.assertEqual(connection.execute(
                             """
-                            UPDATE tool_calls SET result_summary_json = ?
+                            SELECT result_summary_json FROM tool_calls
                             WHERE case_id = ? AND task_key = ?
                               AND attempt_id = ? AND call_seq = ?
                             """,
-                            (
-                                json.dumps(summary, ensure_ascii=False, sort_keys=True),
-                                CASE_ID, f"fetch:{DOC_ID}", attempt_id, call_seq,
-                            ),
-                        )
-                if case == "valid":
-                    result = self._run_formal_m3(
-                        fetch_responses=[
-                            {"status": "failed", "error": "network_failed"}, html,
-                        ],
-                        fetch_until_success=True,
-                        fetch_source_map=True,
-                        resume=True,
-                    )
-                    self.assertEqual(result["status"], "compare_selected")
-                    self.assertEqual(self.formal_fetch_calls - initial_calls, 2)
-                    facts = self.graphs["fetch"][0].messages[0]["existing_receipts"]
-                    self.assertEqual(len(facts), 1)
-                    self.assertEqual(
-                        (facts[0]["source"], facts[0]["status"], facts[0]["reason_code"]),
-                        ("google_patents_pdf", "recoverable", "network_failed"),
-                    )
-                else:
-                    with self.assertRaisesRegex(M2Error, "fetch_receipt_"):
-                        self._run_formal_m3(
-                            fetch_responses=[html],
-                            fetch_until_success=True,
-                            fetch_source_map=True,
-                            resume=True,
-                        )
-                    self.assertEqual(self.formal_fetch_calls, initial_calls)
-                    self.assertIsNone(current_selection(
-                        self.database, CASE_ID, f"fetch:{DOC_ID}"
-                    ))
-                    self.assertIsNone(current_selection(
-                        self.database, CASE_ID, f"compare:{DOC_ID}"
-                    ))
+                            (CASE_ID, f"fetch:{DOC_ID}", attempt_id, call_seq),
+                        ).fetchone()[0], summary_json)
+                result = self._run_formal_m3(
+                    fetch_responses=[
+                        {"status": "failed", "error": "network_failed"}, html,
+                    ],
+                    fetch_until_success=True,
+                    fetch_source_map=True,
+                    resume=True,
+                )
+                self.assertEqual(result["status"], "compare_selected")
+                self.assertEqual(self.formal_fetch_calls - initial_calls, 2)
+                facts = self.graphs["fetch"][0].messages[0]["existing_receipts"]
+                self.assertEqual(len(facts), 1)
+                self.assertEqual(
+                    (facts[0]["source"], facts[0]["status"], facts[0]["reason_code"]),
+                    ("google_patents_pdf", "recoverable", "network_failed"),
+                )
 
     def test_formal_historical_fatal_receipt_blocks_a_different_source_on_resume(self):
         html = {
@@ -2362,7 +2326,7 @@ class M3SchemaRepairTest(unittest.TestCase):
         with sqlite3.connect(self.database) as connection:
             row = connection.execute(
                 """
-                SELECT t.attempt_id, t.call_seq, t.result_summary_json,
+                SELECT t.attempt_id, t.call_seq, t.result_summary_json, t.error_class,
                        a.attempt_dir
                 FROM tool_calls AS t
                 JOIN attempts AS a
@@ -2375,34 +2339,32 @@ class M3SchemaRepairTest(unittest.TestCase):
                 """,
                 (CASE_ID, f"fetch:{DOC_ID}"),
             ).fetchone()
-        attempt_id, call_seq, summary_json, attempt_dir = row
-        summary = json.loads(summary_json)
-        receipt = json.loads(
-            (self.workspace / summary["receipt_path"]).read_text(encoding="utf-8")
-        )
-        receipt.update(reason_code=secret, error_class=secret)
-        replacement = self._replacement_artifact(
-            receipt, summary["receipt_path"], attempt_id, attempt_dir,
-            "review_bad_fatal_error_class.json",
-        )
-        summary.update(
-            reason_code=secret,
-            error_class=secret,
-            receipt_path=replacement["relative_path"],
-            receipt_sha256=replacement["sha256"],
-        )
+        attempt_id, call_seq, summary_json, error_class, _attempt_dir = row
+        summary = {
+            **json.loads(summary_json),
+            "reason_code": secret,
+            "error_class": secret,
+        }
         with sqlite3.connect(self.database) as connection:
-            connection.execute(
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "terminal tool call is immutable"):
+                connection.execute(
+                    """
+                    UPDATE tool_calls
+                    SET result_summary_json = ?, error_class = ?
+                    WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND call_seq = ?
+                    """,
+                    (
+                        json.dumps(summary, ensure_ascii=False, sort_keys=True), secret,
+                        CASE_ID, f"fetch:{DOC_ID}", attempt_id, call_seq,
+                    ),
+                )
+            self.assertEqual(connection.execute(
                 """
-                UPDATE tool_calls
-                SET result_summary_json = ?, error_class = ?
+                SELECT result_summary_json, error_class FROM tool_calls
                 WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND call_seq = ?
                 """,
-                (
-                    json.dumps(summary, ensure_ascii=False, sort_keys=True), secret,
-                    CASE_ID, f"fetch:{DOC_ID}", attempt_id, call_seq,
-                ),
-            )
+                (CASE_ID, f"fetch:{DOC_ID}", attempt_id, call_seq),
+            ).fetchone(), (summary_json, error_class))
             before = connection.execute(
                 """
                 SELECT
@@ -2417,7 +2379,7 @@ class M3SchemaRepairTest(unittest.TestCase):
                 ),
             ).fetchone()
 
-        with self.assertRaisesRegex(M2Error, "fetch_receipt_error_class_invalid"):
+        with self.assertRaisesRegex(M2Error, "identity_mismatch"):
             self._run_formal_m3(
                 fetch_responses=[], fetch_source_map=True, resume=True,
             )

@@ -59,6 +59,8 @@ TARGET_FETCH_SOURCES = (
     "epo_fulltext",
 )
 FETCH_SOURCE_LIMIT = 8
+M45_SCHEMA_VERSION = 2
+M45_ANNA_RESPONSE_SCHEMA_VERSION = 1
 ApplicantType = Literal[
     "university", "research_institute", "enterprise", "individual", "unknown"
 ]
@@ -104,6 +106,21 @@ appended source patent contract for professional policy. The Runner owns input p
 persistence; ignore legacy Write/Bash/output mechanics. Use read_file, cover every Feature
 in packet order, and do not make a final legal judgment or close the barrier.""",
 }
+M45_FETCH_PROMPT = """You are the formal single-document NPL Fetch Agent for M4.5. Read
+both exact Runner paths in the supplied packet first: the selected PScreen result and the
+canonical frozen input packet. The Runner owns identity, paths, hashes, and persistence.
+Call fetch_source(\"anna\", doc_id) exactly once. It performs the canonical exact-DOI
+search and download internally; never infer or broaden identity, invoke another source, or
+repeat the tool. A PDF download is only a candidate until the Runner confirms normalized
+readable fulltext and identity. Submit only a Runner-issued receipt; otherwise finish with a
+bounded reason code. Do not invent a path, scan latest files, expose provider bodies, or call
+tools after a terminal result."""
+M45_COMPARE_PROMPT = """You are the formal single-document NPL Compare Agent for M4.5.
+Read every exact file in packet.inputs, including selected TaskInfo, complete Feature,
+selected PScreen result, selected Fetch result, and normalized fulltext. Compare only the
+canonical NPL document against every Feature in order. Return the existing structured
+feature_comparisons schema; do not close overall M4 coverage, select another document, or
+use any source outside the packet."""
 M3_RUNTIME_PATH_OVERLAY = {
     "search": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
 This role may call read_file only with the exact supplied task_info_path or feature_path
@@ -957,6 +974,8 @@ def _record_tool_end(
     validation_error: str | None = None,
     error_class: str | None = None,
     result_summary: Mapping[str, object] | None = None,
+    artifact: Mapping[str, object] | None = None,
+    include_size: bool = True,
 ) -> None:
     succeeded = (
         validation_error is None
@@ -968,17 +987,23 @@ def _record_tool_end(
         "error": validation_error or response.get("error"),
     } if isinstance(response, dict) else {"status": "failed", "error": "invalid response"}
     summary = dict(result_summary) if result_summary is not None else default_summary
+    if artifact is not None and include_size:
+        summary["size_bytes"] = int(artifact["size_bytes"])
     with transaction(database) as connection:
-        connection.execute(
+        cursor = connection.execute(
             """
             UPDATE tool_calls
-            SET status = ?, finished_at = ?, result_summary_json = ?, error_class = ?
+            SET status = ?, finished_at = ?, result_summary_json = ?,
+                artifact_path = ?, artifact_sha256 = ?, error_class = ?
             WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND call_seq = ?
+              AND status = 'running'
             """,
             (
                 "completed" if succeeded else "failed",
                 _now(),
                 json.dumps(summary, ensure_ascii=False, sort_keys=True),
+                artifact["relative_path"] if artifact is not None else None,
+                artifact["sha256"] if artifact is not None else None,
                 None
                 if succeeded
                 else error_class
@@ -989,49 +1014,48 @@ def _record_tool_end(
                 call_seq,
             ),
         )
+        if cursor.rowcount != 1:
+            raise M2Error("tool call must terminate exactly once")
 
 
-def _record_tool_artifact(
+def _validated_history_tool_calls(
     database: Path,
     case_id: str,
     task_key: str,
-    attempt_id: str,
-    call_seq: int,
-    artifact: Mapping[str, object],
     *,
-    include_size: bool = True,
-) -> None:
-    with transaction(database) as connection:
-        row = connection.execute(
-            """
-            SELECT result_summary_json FROM tool_calls
-            WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND call_seq = ?
-              AND status = 'completed'
-            """,
-            (case_id, task_key, attempt_id, call_seq),
-        ).fetchone()
-        if row is None:
-            return
-        summary = json.loads(row[0])
-        if include_size:
-            summary["size_bytes"] = int(artifact["size_bytes"])
-        connection.execute(
-            """
-            UPDATE tool_calls
-            SET result_summary_json = ?, artifact_path = ?, artifact_sha256 = ?
-            WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND call_seq = ?
-              AND status = 'completed'
-            """,
-            (
-                json.dumps(summary, ensure_ascii=False, sort_keys=True),
-                artifact["relative_path"],
-                artifact["sha256"],
-                case_id,
-                task_key,
-                attempt_id,
-                call_seq,
-            ),
-        )
+    tool_names: Sequence[str] | None = None,
+    uncertain_error: str = "fetch_source_uncertain",
+) -> tuple[str | None, list[tuple[str, str, dict, dict, str | None]]]:
+    """Read immutable tool history once; interrupted side effects are never replayable."""
+    clauses = ["case_id = ?", "task_key = ?"]
+    params: list[object] = [case_id, task_key]
+    if tool_names is not None:
+        names = tuple(dict.fromkeys(tool_names))
+        if not names:
+            return None, []
+        clauses.append("tool_name IN (" + ", ".join("?" for _ in names) + ")")
+        params.extend(names)
+    with closing(sqlite3.connect(database)) as connection:
+        rows = connection.execute(
+            "SELECT attempt_id, status, args_json, result_summary_json, error_class "
+            "FROM tool_calls WHERE " + " AND ".join(clauses) + " ORDER BY rowid DESC",
+            params,
+        ).fetchall()
+    records = []
+    for attempt_id, status, args_json, summary_json, error_class in rows:
+        if status in {"running", "interrupted"}:
+            return uncertain_error, []
+        if status not in {"completed", "failed"}:
+            return "fetch_receipt_integrity_failed", []
+        try:
+            args = json.loads(args_json)
+            summary = json.loads(summary_json)
+        except (TypeError, UnicodeError, json.JSONDecodeError):
+            return "fetch_receipt_integrity_failed", []
+        if not isinstance(args, dict) or not isinstance(summary, dict):
+            return "fetch_receipt_integrity_failed", []
+        records.append((attempt_id, status, args, summary, error_class))
+    return None, records
 
 
 def _record_model_start(
@@ -1959,13 +1983,15 @@ def _run_online_fetch(
                 validation_error=str(error),
             )
             continue
-        _record_tool_end(database, case_id, "target-fetch", attempt_id, call_seq, response)
-
         original = None
         raw_pdf = response.get("raw_pdf")
         if raw_pdf is not None:
             if not isinstance(raw_pdf, bytes) or not raw_pdf.startswith(b"%PDF-"):
                 receipt.update(status="failed", error="invalid PDF payload")
+                _record_tool_end(
+                    database, case_id, "target-fetch", attempt_id, call_seq, response,
+                    validation_error="invalid PDF payload",
+                )
                 continue
             original = _register_bytes(
                 database, case_workspace, case_id, "target-fetch", attempt_id,
@@ -1981,8 +2007,9 @@ def _run_online_fetch(
             database, case_workspace, case_id, "target-fetch", attempt_id,
             attempt_dir, "fulltext.md", "target_fulltext", response["fulltext"].encode(),
         )
-        _record_tool_artifact(
-            database, case_id, "target-fetch", attempt_id, call_seq, fulltext
+        _record_tool_end(
+            database, case_id, "target-fetch", attempt_id, call_seq, response,
+            artifact=fulltext,
         )
         result = {
             "schema_version": 1,
@@ -2229,9 +2256,7 @@ def _ingest_pdf(
         attempt_id,
         1,
         {"status": "success"},
-    )
-    _record_tool_artifact(
-        database, case_id, "target-fetch", attempt_id, 1, normalized
+        artifact=normalized,
     )
     result = {
         "schema_version": 1,
@@ -2506,14 +2531,7 @@ def _read_agent_file(
             context["_attempt_id"],
             call_seq,
             {"status": "success"},
-        )
-        _record_tool_artifact(
-            context["_database"],
-            context["case_id"],
-            task_key,
-            context["_attempt_id"],
-            call_seq,
-            {"relative_path": relative_path, "sha256": sha256, "size_bytes": size},
+            artifact={"relative_path": relative_path, "sha256": sha256, "size_bytes": size},
         )
     return text
 
@@ -3117,6 +3135,15 @@ def _m3_required_artifact_reads(
         return reads
     if role == "screen":
         return [pair("search_path", context["search_path"], context["search_sha256"])]
+    if role == "npl_fetch":
+        return [
+            pair("pscreen_path", context["pscreen_path"], context["pscreen_sha256"]),
+            pair(
+                "input_packet_path",
+                context["input_packet_path"],
+                context["input_packet_sha256"],
+            ),
+        ]
     if role == "fetch":
         return [pair("screen_path", context["screen_path"], context["screen_sha256"])]
     packet = context.get("packet")
@@ -3219,6 +3246,7 @@ def create_langchain_m3_agent(
         "search": [read_file, epo_search],
         "screen": [read_file],
         "fetch": [read_file, fetch_source, submit_fetch, finish_fetch],
+        "npl_fetch": [read_file, fetch_source, submit_fetch, finish_fetch],
         "compare": [read_file],
     }
     agent_options = {
@@ -3230,7 +3258,8 @@ def create_langchain_m3_agent(
         "name": role,
     }
     agent_options["response_format"] = (
-        None if role == "fetch" else ToolStrategy(schemas[role], handle_errors=False)
+        None if role in {"fetch", "npl_fetch"}
+        else ToolStrategy(schemas[role], handle_errors=False)
     )
     graph = create_agent(**agent_options)
 
@@ -3385,6 +3414,11 @@ def create_langchain_m3_agent(
                 "allowed_sources", "source_priority", "existing_receipts",
                 "remaining_budget",
             ),
+            "npl_fetch": (
+                "case_id", "task_key", "doc_type", "doc_id", "external_doc_id",
+                "source_round_id", "pscreen_path", "pscreen_sha256",
+                "input_packet_path", "input_packet_sha256", "remaining_budget",
+            ),
             "compare": ("case_id", "packet"),
         }[role]
         optional_fields = {
@@ -3401,7 +3435,7 @@ def create_langchain_m3_agent(
             context, context["task_key"], hashlib.sha256(prompt.encode()).hexdigest()
         )
         with ls.tracing_context(enabled=False):
-            if role == "fetch":
+            if role in {"fetch", "npl_fetch"}:
                 payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
                 result = invoke_model(
                     lambda: graph.invoke(payload, {"callbacks": callbacks})
@@ -3415,11 +3449,14 @@ def create_langchain_m3_agent(
                 )
                 if isinstance(fatal_error, str):
                     raise _M3FetchTerminalError(fatal_error)
-                if (
-                    not isinstance(fetch_state, dict)
-                    or not fetch_state.get("screen_read")
-                ):
+                if not isinstance(fetch_state, dict):
+                    raise _M3FetchTerminalError("fetch_input_read_required")
+                if role == "fetch" and not fetch_state.get("screen_read"):
                     raise _M3FetchTerminalError("screen_read_required")
+                if role == "npl_fetch" and not {
+                    "pscreen_read", "packet_read",
+                } <= set(fetch_state.get("required_reads", ())):
+                    raise _M3FetchTerminalError("npl_fetch_input_read_required")
                 terminal = context.get("_fetch_terminal")
                 if terminal is None:
                     raise _M3FetchTerminalError("fetch_terminal_missing")
@@ -3838,7 +3875,7 @@ def _m4_4_model(
     runtime_candidates: Sequence[RuntimeCandidate] | None,
     prompt: str,
     attempt_context: Mapping[str, object],
-    role: Literal["paper", "pscreen"],
+    role: str,
     agent_factory: Callable[[object, Path, str], Callable[[dict], object]],
 ) -> tuple[object, str, str]:
     fixed_invoke = (
@@ -4904,12 +4941,9 @@ def _run_m3(
                 _record_tool_end(
                     database, case_id, search_key, context["_attempt_id"], seq,
                     receipt, error_class=receipt.get("error_class"), result_summary=summary,
+                    artifact=artifact if receipt["status"] == "success" else None,
+                    include_size=False,
                 )
-                if receipt["status"] == "success":
-                    _record_tool_artifact(
-                        database, case_id, search_key, context["_attempt_id"], seq,
-                        artifact, include_size=False,
-                    )
                 result = {
                     "status": receipt["status"], "query": query,
                     "receipt_path": artifact["relative_path"], "receipt_sha256": artifact["sha256"],
@@ -5234,12 +5268,9 @@ def _run_m3(
                     )
                 ),
                 result_summary=summary,
+                artifact=receipt_artifact if completed else None,
+                include_size=False,
             )
-            if completed and receipt_artifact is not None:
-                _record_tool_artifact(
-                    database, case_id, fetch_key, calls["attempt_id"], seq,
-                    receipt_artifact, include_size=False,
-                )
             return result
 
         def record_tool(
@@ -5365,27 +5396,12 @@ def _run_m3(
             return record
 
         def receipt_summaries() -> list[tuple[str, str, dict, dict, str | None]]:
-            with closing(sqlite3.connect(database)) as connection:
-                rows = connection.execute(
-                    """
-                    SELECT attempt_id, status, args_json, result_summary_json, error_class
-                    FROM tool_calls
-                    WHERE case_id = ? AND task_key = ? AND tool_name = 'fetch_source'
-                    ORDER BY rowid DESC
-                    """,
-                    (case_id, fetch_key),
-                ).fetchall()
-            summaries = []
-            for attempt_id, status, args_json, summary_json, error_class in rows:
-                try:
-                    args = json.loads(args_json)
-                    summary = json.loads(summary_json) if summary_json else {}
-                except (TypeError, json.JSONDecodeError):
-                    args, summary = {}, {}
-                if not isinstance(args, dict) or not isinstance(summary, dict):
-                    args, summary = {}, {}
-                summaries.append((attempt_id, status, args, summary, error_class))
-            return summaries
+            error, records = _validated_history_tool_calls(
+                database, case_id, fetch_key, tool_names=("fetch_source",),
+            )
+            if error is not None:
+                raise M2Error(error)
+            return records
 
         def validated_persisted_receipt(
             old_attempt: str,
@@ -5557,9 +5573,11 @@ def _run_m3(
 
         def validated_history() -> tuple[str | None, list[dict]]:
             records = []
-            for old_attempt, status, args, summary, row_error in receipt_summaries():
-                if status in {"running", "interrupted"}:
-                    return "fetch_source_uncertain", []
+            try:
+                summaries = receipt_summaries()
+            except M2Error as error:
+                return _safe_error(str(error), "fetch_receipt_integrity_failed"), []
+            for old_attempt, status, args, summary, row_error in summaries:
                 try:
                     source, receipt = validated_persisted_receipt(
                         old_attempt, status, args, summary, row_error,
@@ -7660,6 +7678,2840 @@ def _m4_4_barrier_snapshot(
     }
 
 
+def _m45_selected_chain(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    paper_round_id: str,
+) -> dict:
+    paper_selected = _selection_json(database, workspace, case_id, f"paper:{paper_round_id}")
+    if paper_selected is None:
+        raise M2Error("M4.5 requires a selected Paper result")
+    paper_selection, paper_result = paper_selected
+    contract = paper_result.get("input_contract")
+    if not isinstance(contract, Mapping):
+        raise M2Error("M4.5 selected Paper input contract is missing")
+    if paper_result.get("input_contract_sha256") != _paper_contract_sha256(contract):
+        raise M2Error("M4.5 selected Paper input contract hash mismatch")
+    gap = contract.get("gap")
+    if gap is not None and not isinstance(gap, Mapping):
+        raise M2Error("M4.5 selected Paper gap contract is invalid")
+    inputs = _paper_inputs(
+        database,
+        workspace,
+        case_id,
+        paper_round_id,
+        contract.get("paper_search_goal"),
+        contract.get("known_paper_ids", ()),
+        contract.get("known_dois", ()),
+        gap,
+    )
+    paper_chain = _paper_selected(
+        database, workspace, case_id, paper_round_id, inputs
+    )
+    if paper_chain is None:
+        raise M2Error("M4.5 selected Paper chain disappeared")
+    paper_selection, paper_result, candidates = paper_chain
+    feature_ids = [item["feature_id"] for item in inputs["feature"]["features"]]
+    pscreen_chain = _pscreen_selected(
+        database, workspace, case_id, paper_round_id,
+        paper_selection, paper_result, candidates, feature_ids, inputs,
+    )
+    if pscreen_chain is None:
+        raise M2Error("M4.5 requires a selected PScreen result")
+    pscreen_selection, pscreen_result = pscreen_chain
+    need = pscreen_result["need_fulltext"]
+    if len(need) != 1:
+        raise M2Error("M4.5 requires exactly one selected PScreen need_fulltext candidate")
+    item = dict(need[0])
+    external_doc_id = _paper_safe_id(item["external_doc_id"])
+    doi = _paper_doi(item["doi"])
+    if doi is None or item["npl_id"] != f"NPL:{external_doc_id}":
+        raise M2Error("M4.5 selected PScreen item has no exact NPL DOI identity")
+    candidate = next(
+        (dict(value) for value in candidates if value["external_doc_id"] == external_doc_id),
+        None,
+    )
+    if candidate is None or candidate["doi"] != doi:
+        raise M2Error("M4.5 selected PScreen item is not bound to its Paper candidate")
+    return {
+        "paper_round_id": paper_round_id,
+        "source_round_id": paper_round_id,
+        "inputs": inputs,
+        "paper_selection": paper_selection,
+        "paper_result": paper_result,
+        "pscreen_selection": pscreen_selection,
+        "pscreen_result": pscreen_result,
+        "pscreen_item": item,
+        "candidate": candidate,
+        "external_doc_id": external_doc_id,
+        "doc_id": f"NPL:{external_doc_id}",
+        "doi": doi,
+        "matched_feature_ids": list(item["matched_feature_ids"]),
+    }
+
+
+def _m45_doi_sha256(chain: Mapping[str, object]) -> str:
+    return hashlib.sha256(str(chain["doi"]).encode()).hexdigest()
+
+
+def _m45_candidate_identity_sha256(chain: Mapping[str, object]) -> str:
+    candidate = chain["candidate"]
+    return hashlib.sha256(json.dumps({
+        "external_doc_id": candidate["external_doc_id"], "doi": candidate["doi"],
+        "title": candidate["title"], "year": candidate["year"],
+        "authors": candidate["authors"],
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _m45_input_snapshot(chain: Mapping[str, object], case_id: str) -> dict:
+    inputs = chain["inputs"]
+    paper_selection = chain["paper_selection"]
+    paper_result = chain["paper_result"]
+    pscreen_selection = chain["pscreen_selection"]
+    return {
+        "schema_version": M45_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": f"paper-fetch-input:{chain['paper_round_id']}",
+        "paper_round_id": chain["paper_round_id"],
+        "source_round_id": chain["source_round_id"],
+        "doc_type": "scholar_paper",
+        "doc_id": chain["doc_id"],
+        "external_doc_id": chain["external_doc_id"],
+        "doi_sha256": _m45_doi_sha256(chain),
+        "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+        "matched_feature_count": len(chain["matched_feature_ids"]),
+        "selected": {
+            "task_info": {
+                "artifact_path": inputs["input_contract"]["selected_task_info"]["artifact_path"],
+                "artifact_sha256": inputs["input_contract"]["selected_task_info"]["artifact_sha256"],
+            },
+            "feature": {
+                "artifact_path": inputs["input_contract"]["selected_feature"]["artifact_path"],
+                "artifact_sha256": inputs["input_contract"]["selected_feature"]["artifact_sha256"],
+            },
+            "paper": {
+                "artifact_path": paper_selection["artifact_path"],
+                "artifact_sha256": paper_selection["artifact_sha256"],
+            },
+            "paper_log": {
+                "artifact_path": paper_result["enriched_candidates_path"],
+                "artifact_sha256": paper_result["enriched_candidates_sha256"],
+            },
+            "pscreen": {
+                "artifact_path": pscreen_selection["artifact_path"],
+                "artifact_sha256": pscreen_selection["artifact_sha256"],
+            },
+        },
+    }
+
+
+def _m45_freeze_input(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    route: Mapping[str, object],
+    snapshot: dict,
+) -> dict:
+    current = _selection_json(database, workspace, case_id, snapshot["task_key"])
+    if current is not None:
+        if current[1] != snapshot:
+            raise M2Error("M4.5 frozen input contract changed")
+        return current[0]
+    return _persist_m4_1_snapshot(
+        database,
+        workspace,
+        case_id,
+        route,
+        snapshot,
+        [
+            "task-info",
+            "feature",
+            f"paper:{snapshot['paper_round_id']}",
+            f"pscreen:{snapshot['paper_round_id']}",
+        ],
+    )
+
+
+def _m45_fetch_packet_value(
+    case_id: str,
+    task_key: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+) -> dict:
+    return {
+        "schema_version": M45_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": task_key,
+        "doc_type": "scholar_paper",
+        "doc_id": chain["doc_id"],
+        "external_doc_id": chain["external_doc_id"],
+        "source_round_id": chain["source_round_id"],
+        "doi_sha256": _m45_doi_sha256(chain),
+        "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+        "matched_feature_count": len(chain["matched_feature_ids"]),
+        "pscreen_path": chain["pscreen_selection"]["artifact_path"],
+        "pscreen_sha256": chain["pscreen_selection"]["artifact_sha256"],
+        "input_snapshot_path": input_snapshot["artifact_path"],
+        "input_snapshot_sha256": input_snapshot["artifact_sha256"],
+    }
+
+
+def _m45_read_file(
+    workspace: Path,
+    context: dict,
+    relative_path: str,
+    call_seq: int,
+) -> str:
+    required = context.get("_m45_required_paths", {})
+    if not isinstance(relative_path, str) or relative_path not in required:
+        raise _AgentReadPathError("M4.5 read_file path is not Runner-approved")
+    value = _read_agent_file(
+        workspace, context, context["task_key"], call_seq, relative_path
+    )
+    artifact = _registered_artifact(
+        context["_database"], workspace, context["case_id"],
+        relative_path, required[relative_path],
+    )
+    if artifact["sha256"] != required[relative_path]:
+        raise M2Error(f"M4.5 selected artifact hash mismatch: {relative_path}")
+    state = context.get("_fetch_state")
+    if isinstance(state, dict):
+        if relative_path == context.get("pscreen_path"):
+            state.setdefault("required_reads", set()).add("pscreen_read")
+        if relative_path == context.get("input_packet_path"):
+            state.setdefault("required_reads", set()).add("packet_read")
+    context.setdefault("_m45_reads", set()).add(relative_path)
+    return value
+
+
+def _m45_identity_check(
+    value: object,
+    candidate: Mapping[str, object],
+    doi: str,
+) -> tuple[bool, str]:
+    if not isinstance(value, Mapping) or _paper_doi(value.get("doi")) != doi:
+        return False, "anna_identity_mismatch"
+    title = value.get("title")
+    if title is not None and (
+        not isinstance(title, str) or not title.strip()
+        or _paper_title_key(title) != _paper_title_key(str(candidate["title"]))
+    ):
+        return False, "anna_identity_mismatch"
+    year = value.get("year")
+    if year is not None and (
+        not isinstance(year, int) or isinstance(year, bool)
+        or (candidate.get("year") is not None and year != candidate["year"])
+    ):
+        return False, "anna_identity_mismatch"
+    authors = value.get("authors")
+    if not isinstance(authors, list) or any(
+        not isinstance(item, str) or not item.strip() for item in authors
+    ):
+        return False, "anna_response_invalid"
+    if authors and candidate.get("authors"):
+        expected = {_paper_title_key(item) for item in candidate["authors"]}
+        observed = {_paper_title_key(item) for item in authors}
+        if expected.isdisjoint(observed):
+            return False, "anna_identity_mismatch"
+    return True, "identity_passed"
+
+
+def _m45_text_is_html(value: str) -> bool:
+    sample = value.lstrip().casefold()
+    return sample.startswith("<!doctype html") or sample.startswith("<html") or (
+        "<html" in sample[:500]
+    )
+
+
+def _m45_normalized_text(
+    value: object,
+    candidate: Mapping[str, object],
+    doi: str,
+) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise M2Error("anna_empty_fulltext")
+    text = unicodedata.normalize("NFKC", value).strip()
+    if _m45_text_is_html(text):
+        raise M2Error("anna_html_content")
+    normalized = _normalized_text(text).casefold()
+    markers = (
+        _normalized_text(doi).casefold(),
+        _normalized_text(str(candidate["external_doc_id"])).casefold(),
+        _paper_title_key(str(candidate["title"])),
+    )
+    if not any(marker and marker in normalized for marker in markers):
+        raise M2Error("anna_fulltext_identity_mismatch")
+    return text
+
+
+def _m45_download_root(workspace: Path, attempt_dir: str) -> Path:
+    root = secure_path(workspace, attempt_dir, must_exist=True) / "anna-downloads"
+    root.mkdir(exist_ok=False)
+    return root.resolve(strict=True)
+
+
+def _m45_downloaded_file(value: object, root: Path) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise M2Error("anna_candidate_unreadable")
+    path = Path(value)
+    if not path.is_absolute() or path.is_symlink() or ".." in path.parts:
+        raise M2Error("anna_candidate_unreadable")
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        raise M2Error("anna_candidate_unreadable") from None
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        relative = None
+    if relative is not None:
+        current = root
+        for part in relative.parts:
+            current /= part
+            if current.is_symlink():
+                raise M2Error("anna_candidate_unreadable")
+    if (
+        not resolved.is_file()
+        or resolved.is_symlink()
+        or not stat.S_ISREG(resolved.stat().st_mode)
+        or not resolved.is_relative_to(root)
+    ):
+        raise M2Error("anna_candidate_unreadable")
+    return resolved
+
+
+def _m45_adapter_response(
+    value: object,
+    context: Mapping[str, object],
+) -> dict:
+    if not isinstance(value, Mapping):
+        raise M2Error("anna_response_invalid")
+    if value.get("status") != "success":
+        raise M2Error(_safe_error(value.get("error_class"), "anna_tool_failed"))
+    required = {
+        "schema_version", "status", "doi", "title", "year", "authors",
+    }
+    payloads = {"file_path", "normalized_fulltext"}
+    if (
+        not required <= set(value)
+        or set(value) - required - payloads
+        or len(payloads & set(value)) != 1
+        or value.get("schema_version") != M45_ANNA_RESPONSE_SCHEMA_VERSION
+    ):
+        raise M2Error("anna_response_invalid")
+    passed, reason = _m45_identity_check(
+        value, context["candidate"], str(context["doi"])
+    )
+    if not passed:
+        raise M2Error(reason)
+    if "normalized_fulltext" in value and context["execution_profile"] != "fixture":
+        raise M2Error("anna_normalization_unavailable")
+    return dict(value)
+
+
+def _m45_fetch_invoke(
+    workspace: Path,
+    context: dict,
+    agent: Callable[[dict], object],
+) -> object:
+    state = context.setdefault("_fetch_state", {})
+    if not isinstance(state, dict):
+        raise M2Error("M4.5 Fetch state is invalid")
+    state.clear()
+    state.update({
+        "required_reads": set(),
+        "source_call_count": 0,
+        "pending": None,
+        "terminal": None,
+        "fatal_error": None,
+    })
+    seq = 0
+
+    def next_seq() -> int:
+        nonlocal seq
+        seq += 1
+        return seq
+
+    input_packet = _m45_fetch_packet_value(
+        context["case_id"], context["task_key"], context["chain"],
+        context["input_snapshot"],
+    )
+    packet_artifact = _register_json(
+        context["_database"], workspace, context["case_id"], context["task_key"],
+        context["_attempt_id"], context["_attempt_dir"],
+        "input_packet.json", "fetch_input_packet", input_packet,
+    )
+    context["input_packet_path"] = packet_artifact["relative_path"]
+    context["input_packet_sha256"] = packet_artifact["sha256"]
+    context["_m45_required_paths"] = {
+        context["pscreen_path"]: context["pscreen_sha256"],
+        context["input_packet_path"]: context["input_packet_sha256"],
+    }
+    context["_m3_read_artifact_paths"] = {
+        path: path for path in context["_m45_required_paths"]
+    }
+    context["read_file"] = lambda path: _m45_read_file(
+        workspace, context, path, next_seq()
+    )
+    download_root = _m45_download_root(workspace, context["_attempt_dir"])
+
+    def remaining_budget() -> int:
+        return max(0, FETCH_SOURCE_LIMIT - state["source_call_count"])
+
+    def finish_tool(
+        call_seq: int,
+        result: Mapping[str, object],
+        *,
+        candidate: Mapping[str, object] | None = None,
+        receipt_artifact: Mapping[str, object] | None = None,
+    ) -> dict:
+        status = result.get("status")
+        summary = {
+            "status": status,
+            "source": "anna",
+            "doc_id": context["doc_id"],
+            "doi_sha256": context["doi_sha256"],
+            "candidate_identity_sha256": context["candidate_identity_sha256"],
+            "remaining_budget": remaining_budget(),
+        }
+        for key in (
+            "receipt_id", "content_type", "identity_status", "reason_code",
+            "error_class", "receipt_path", "receipt_sha256", "candidate_path",
+            "candidate_sha256", "fulltext_path", "fulltext_sha256",
+        ):
+            if key in result:
+                summary[key] = result[key]
+        if receipt_artifact is not None:
+            summary.update({
+                "receipt_path": receipt_artifact["relative_path"],
+                "receipt_sha256": receipt_artifact["sha256"],
+            })
+        if candidate is not None:
+            summary.update({
+                "candidate_path": candidate["relative_path"],
+                "candidate_sha256": candidate["sha256"],
+            })
+        completed = status in {"success", "needs_normalization", "submitted", "needs_input"}
+        _record_tool_end(
+            context["_database"], context["case_id"], context["task_key"],
+            context["_attempt_id"], call_seq,
+            {"status": "success" if completed else "failed"},
+            error_class=None if completed else _safe_error(
+                result.get("error_class"), "anna_tool_failed"
+            ),
+            result_summary=summary,
+            artifact=candidate if completed else None,
+        )
+        return dict(result)
+
+    def record_terminal(tool_name: str, args: dict, result: dict) -> dict:
+        call_seq = next_seq()
+        args = {**args, "source": "anna"}
+        _record_tool_start(
+            context["_database"], context["case_id"], context["task_key"],
+            context["_attempt_id"], call_seq, tool_name,
+            execution_profile=context["execution_profile"], args=args,
+        )
+        return finish_tool(call_seq, result)
+
+    def fetch_source(source: str, requested_doc_id: str) -> dict:
+        call_seq = next_seq()
+        args = {"source": source, "doc_id": requested_doc_id}
+        _record_tool_start(
+            context["_database"], context["case_id"], context["task_key"],
+            context["_attempt_id"], call_seq, "fetch_source",
+            execution_profile=context["execution_profile"], args=args,
+        )
+        state["source_call_count"] += 1
+
+        def failed(error_class: str) -> dict:
+            return finish_tool(call_seq, {
+                "status": "failed",
+                "error_class": error_class,
+            })
+
+        if state["source_call_count"] > FETCH_SOURCE_LIMIT:
+            state["fatal_error"] = "fetch_source_budget_exhausted"
+            return failed("fetch_source_budget_exhausted")
+        if source != "anna":
+            state["fatal_error"] = "source_not_allowed"
+            return failed("source_not_allowed")
+        if requested_doc_id != context["doc_id"]:
+            state["fatal_error"] = "anna_doc_id_mismatch"
+            return failed("anna_doc_id_mismatch")
+        if {"pscreen_read", "packet_read"} - set(state["required_reads"]):
+            state["fatal_error"] = "npl_fetch_input_read_required"
+            return failed("npl_fetch_input_read_required")
+        if state["terminal"] is not None:
+            state["fatal_error"] = "fetch_source_already_called"
+            return failed("fetch_source_already_called")
+        if state.get("source_called"):
+            state["fatal_error"] = "fetch_source_already_called"
+            return failed("fetch_source_already_called")
+        state["source_called"] = True
+        adapter = context.get("anna_tools", {}).get("fetch_source")
+        if not callable(adapter):
+            return failed("anna_mcp_unavailable")
+        try:
+            raw = adapter({
+                "doi": context["doi"],
+                "download_root": str(download_root),
+            })
+        except Exception as error:
+            return failed(_safe_error(
+                getattr(error, "error_class", None), "anna_tool_failed"
+            ))
+        if not isinstance(raw, Mapping) or raw.get("status") != "success":
+            return failed(_safe_error(
+                raw.get("error_class") if isinstance(raw, Mapping) else None,
+                "anna_tool_failed",
+            ))
+        try:
+            response = _m45_adapter_response(raw, context)
+            if "normalized_fulltext" in response:
+                text = _m45_normalized_text(
+                    response["normalized_fulltext"], context["candidate"], context["doi"]
+                )
+                candidate = _register_bytes(
+                    context["_database"], workspace, context["case_id"],
+                    context["task_key"], context["_attempt_id"], context["_attempt_dir"],
+                    "fulltext_candidate.md", "npl_fulltext_candidate", text.encode("utf-8"),
+                )
+                fulltext = _register_bytes(
+                    context["_database"], workspace, context["case_id"],
+                    context["task_key"], context["_attempt_id"], context["_attempt_dir"],
+                    "fulltext.md", "npl_fulltext", text.encode("utf-8"),
+                )
+                outcome = "success"
+                content_type = "normalized_text"
+            else:
+                path = _m45_downloaded_file(response["file_path"], download_root)
+                content = path.read_bytes()
+                if not content:
+                    raise M2Error("anna_empty_content")
+                if not content.startswith(b"%PDF-"):
+                    raise M2Error("anna_invalid_content")
+                candidate = _register_bytes(
+                    context["_database"], workspace, context["case_id"],
+                    context["task_key"], context["_attempt_id"], context["_attempt_dir"],
+                    "candidate.pdf", "npl_candidate_pdf", content,
+                )
+                fulltext = None
+                outcome = "needs_normalization"
+                content_type = "pdf"
+        except Exception as error:
+            return failed(_safe_error(
+                str(error) if isinstance(error, (M2Error, OSError, UnicodeError)) else None,
+                "anna_candidate_registration_failed",
+            ))
+
+        receipt = {
+            "schema_version": M45_SCHEMA_VERSION,
+            "receipt_id": f"{context['task_key']}:{context['_attempt_id']}:receipt",
+            "case_id": context["case_id"],
+            "task_key": context["task_key"],
+            "attempt_id": context["_attempt_id"],
+            "source": "anna",
+            "operation": "fetch_source",
+            "status": outcome,
+            "doc_type": context["doc_type"],
+            "source_round_id": context["source_round_id"],
+            "doc_id": context["doc_id"],
+            "external_doc_id": context["external_doc_id"],
+            "doi_sha256": context["doi_sha256"],
+            "candidate_identity_sha256": context["candidate_identity_sha256"],
+            "matched_feature_count": context["matched_feature_count"],
+            "content_type": content_type,
+            "identity_status": "passed",
+            "input_snapshot_path": context["input_snapshot_path"],
+            "input_snapshot_sha256": context["input_snapshot_sha256"],
+            "input_packet_path": context["input_packet_path"],
+            "input_packet_sha256": context["input_packet_sha256"],
+            "pscreen_path": context["pscreen_path"],
+            "pscreen_sha256": context["pscreen_sha256"],
+            "tool_call_seq": call_seq,
+            "candidate_path": candidate["relative_path"],
+            "candidate_sha256": candidate["sha256"],
+        }
+        if fulltext is not None:
+            receipt.update({
+                "fulltext_path": fulltext["relative_path"],
+                "fulltext_sha256": fulltext["sha256"],
+                "content_sha256": fulltext["sha256"],
+            })
+        receipt_artifact = _register_json(
+            context["_database"], workspace, context["case_id"], context["task_key"],
+            context["_attempt_id"], context["_attempt_dir"],
+            "receipt.json", "fetch_receipt", receipt,
+        )
+        result = {
+            "status": outcome,
+            "receipt_id": receipt["receipt_id"],
+            "content_type": content_type,
+            "identity_status": "passed",
+            "remaining_budget": remaining_budget(),
+        }
+        finished = finish_tool(
+            call_seq, result, candidate=candidate, receipt_artifact=receipt_artifact
+        )
+        state["pending"] = {
+            "receipt": receipt,
+            "receipt_artifact": receipt_artifact,
+            "candidate": candidate,
+            "fulltext": fulltext,
+            "outcome": outcome,
+        }
+        return finished
+
+    def submit_fetch(receipt_id: str) -> dict:
+        pending = state.get("pending")
+        if state["terminal"] is not None:
+            return record_terminal("submit_fetch", {"receipt_id": receipt_id}, {
+                "status": "failed", "error_class": "attempt_already_submitted",
+            })
+        if state.get("fatal_error") is not None:
+            return record_terminal("submit_fetch", {"receipt_id": receipt_id}, {
+                "status": "failed", "error_class": state["fatal_error"],
+            })
+        if (
+            not isinstance(pending, Mapping)
+            or pending.get("outcome") != "success"
+            or receipt_id != pending["receipt"]["receipt_id"]
+        ):
+            return record_terminal("submit_fetch", {"receipt_id": receipt_id}, {
+                "status": "failed", "error_class": "anna_receipt_mismatch",
+            })
+        terminal = {
+            "status": "submitted",
+            "receipt_id": receipt_id,
+            "content_type": "normalized_text",
+            "identity_status": "passed",
+            "receipt_path": pending["receipt_artifact"]["relative_path"],
+            "receipt_sha256": pending["receipt_artifact"]["sha256"],
+            "candidate_path": pending["candidate"]["relative_path"],
+            "candidate_sha256": pending["candidate"]["sha256"],
+            "fulltext_path": pending["fulltext"]["relative_path"],
+            "fulltext_sha256": pending["fulltext"]["sha256"],
+        }
+        state["terminal"] = terminal
+        context["_fetch_terminal"] = terminal
+        return record_terminal("submit_fetch", {"receipt_id": receipt_id}, terminal)
+
+    def finish_fetch(status: str, reason_code: str) -> dict:
+        pending = state.get("pending")
+        if state["terminal"] is not None:
+            return record_terminal("finish_fetch", {
+                "status": status, "reason_code": reason_code,
+            }, {"status": "failed", "error_class": "attempt_already_submitted"})
+        if state.get("fatal_error") is not None:
+            return record_terminal("finish_fetch", {
+                "status": status, "reason_code": reason_code,
+            }, {"status": "failed", "error_class": state["fatal_error"]})
+        if (
+            status != "needs_input"
+            or not isinstance(reason_code, str)
+            or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason_code) is None
+        ):
+            return record_terminal("finish_fetch", {
+                "status": status, "reason_code": reason_code,
+            }, {"status": "failed", "error_class": "invalid_fetch_terminal"})
+        terminal = {"status": "needs_input", "reason_code": reason_code}
+        if isinstance(pending, Mapping) and pending.get("outcome") == "needs_normalization":
+            if reason_code != "needs_normalization":
+                return record_terminal("finish_fetch", {
+                    "status": status, "reason_code": reason_code,
+                }, {"status": "failed", "error_class": "invalid_fetch_terminal"})
+            terminal.update({
+                "receipt_id": pending["receipt"]["receipt_id"],
+                "content_type": "pdf",
+                "identity_status": "passed",
+                "receipt_path": pending["receipt_artifact"]["relative_path"],
+                "receipt_sha256": pending["receipt_artifact"]["sha256"],
+                "candidate_path": pending["candidate"]["relative_path"],
+                "candidate_sha256": pending["candidate"]["sha256"],
+            })
+        state["terminal"] = terminal
+        context["_fetch_terminal"] = terminal
+        return record_terminal("finish_fetch", {
+            "status": status, "reason_code": reason_code,
+        }, terminal)
+
+    context["fetch_source"] = fetch_source
+    context["submit_fetch"] = submit_fetch
+    context["finish_fetch"] = finish_fetch
+    return agent(context)
+
+
+def _m45_validate_required_reads(
+    database: Path,
+    case_id: str,
+    task_key: str,
+    attempt_id: str,
+    required_paths: Mapping[str, str],
+    *,
+    before_call_seq: int | None = None,
+) -> None:
+    with closing(sqlite3.connect(database)) as connection:
+        rows = connection.execute(
+            """
+            SELECT call_seq, status, args_json, result_summary_json, artifact_path,
+                   artifact_sha256, error_class
+            FROM tool_calls
+            WHERE case_id = ? AND task_key = ? AND attempt_id = ?
+              AND tool_name = 'read_file'
+            ORDER BY call_seq
+            """,
+            (case_id, task_key, attempt_id),
+        ).fetchall()
+    observed = set()
+    for call_seq, status, args_json, summary_json, artifact_path, artifact_sha256, error_class in rows:
+        try:
+            args = json.loads(args_json)
+            summary = json.loads(summary_json)
+        except (TypeError, UnicodeError, json.JSONDecodeError) as error:
+            raise M2Error("M4.5 read history is invalid") from error
+        if (
+            status != "completed"
+            or error_class is not None
+            or not isinstance(args, Mapping)
+            or not isinstance(summary, Mapping)
+            or set(args) != {"case_id", "execution_profile", "relative_path"}
+            or args.get("case_id") != case_id
+            or args.get("execution_profile") not in EXECUTION_PROFILES
+            or not isinstance(args.get("relative_path"), str)
+            or args["relative_path"] not in required_paths
+            or artifact_path != args["relative_path"]
+            or artifact_sha256 != required_paths[args["relative_path"]]
+            or set(summary) != {"status", "error", "size_bytes"}
+            or summary.get("status") != "success"
+            or summary.get("error") is not None
+            or not isinstance(summary.get("size_bytes"), int)
+            or summary["size_bytes"] < 0
+            or (before_call_seq is not None and call_seq >= before_call_seq)
+        ):
+            raise M2Error("M4.5 read history is invalid")
+        observed.add(args["relative_path"])
+    if observed != set(required_paths):
+        raise M2Error("M4.5 required read history is incomplete")
+
+
+def _m45_validate_receipt(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    task_key: str,
+    attempt_id: str,
+    receipt_path: str,
+    receipt_sha256: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    *,
+    _seen: set[tuple[str, str]] | None = None,
+) -> tuple[dict, dict, dict | None]:
+    receipt_artifact = _registered_artifact(
+        database, workspace, case_id, receipt_path, receipt_sha256
+    )
+    if (
+        receipt_artifact["task_key"] != task_key
+        or receipt_artifact["attempt_id"] != attempt_id
+        or receipt_artifact["kind"] != "fetch_receipt"
+    ):
+        raise M2Error("M4.5 receipt is not bound to its Fetch attempt")
+    marker = (attempt_id, receipt_path)
+    if _seen is not None and marker in _seen:
+        raise M2Error("M4.5 receipt reuse chain is cyclic")
+    seen = set() if _seen is None else set(_seen)
+    seen.add(marker)
+    try:
+        receipt = json.loads(
+            secure_path(workspace, receipt_path, must_exist=True).read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("M4.5 receipt is unreadable") from error
+    common = {
+        "schema_version", "receipt_id", "case_id", "task_key", "attempt_id",
+        "source", "operation", "status", "doc_type", "source_round_id", "doc_id",
+        "external_doc_id", "doi_sha256", "candidate_identity_sha256",
+        "matched_feature_count", "content_type", "identity_status",
+        "input_snapshot_path", "input_snapshot_sha256", "input_packet_path",
+        "input_packet_sha256", "pscreen_path", "pscreen_sha256",
+        "candidate_path", "candidate_sha256",
+    }
+    success_fields = {"fulltext_path", "fulltext_sha256", "content_sha256"}
+    reuse_fields = {
+        "source_attempt_id", "source_receipt_path", "source_receipt_sha256",
+    }
+    if not isinstance(receipt, Mapping):
+        raise M2Error("M4.5 receipt schema is invalid")
+    status = receipt.get("status")
+    operation = receipt.get("operation")
+    required = common | (success_fields if status == "success" else set())
+    if operation == "fetch_source":
+        required |= {"tool_call_seq"}
+    elif operation == "reuse":
+        required |= reuse_fields
+    else:
+        raise M2Error("M4.5 receipt operation is invalid")
+    if status not in {"success", "needs_normalization"} or set(receipt) != required:
+        raise M2Error("M4.5 receipt schema is invalid")
+    if (
+        receipt["schema_version"] != M45_SCHEMA_VERSION
+        or receipt["receipt_id"] != f"{task_key}:{attempt_id}:receipt"
+        or receipt["case_id"] != case_id
+        or receipt["task_key"] != task_key
+        or receipt["attempt_id"] != attempt_id
+        or receipt["source"] != "anna"
+        or receipt["doc_type"] != "scholar_paper"
+        or receipt["source_round_id"] != chain["source_round_id"]
+        or receipt["doc_id"] != chain["doc_id"]
+        or receipt["external_doc_id"] != chain["external_doc_id"]
+        or receipt["doi_sha256"] != _m45_doi_sha256(chain)
+        or receipt["candidate_identity_sha256"] != _m45_candidate_identity_sha256(chain)
+        or receipt["matched_feature_count"] != len(chain["matched_feature_ids"])
+        or receipt["input_snapshot_path"] != input_snapshot["artifact_path"]
+        or receipt["input_snapshot_sha256"] != input_snapshot["artifact_sha256"]
+        or receipt["pscreen_path"] != chain["pscreen_selection"]["artifact_path"]
+        or receipt["pscreen_sha256"] != chain["pscreen_selection"]["artifact_sha256"]
+        or receipt["identity_status"] != "passed"
+        or (status == "success" and receipt["content_type"] != "normalized_text")
+        or (status == "needs_normalization" and receipt["content_type"] != "pdf")
+    ):
+        raise M2Error("M4.5 receipt identity or input binding is invalid")
+    packet_artifact = _registered_artifact(
+        database, workspace, case_id,
+        receipt["input_packet_path"], receipt["input_packet_sha256"],
+    )
+    if (
+        packet_artifact["task_key"] != task_key
+        or packet_artifact["attempt_id"] != attempt_id
+        or packet_artifact["kind"] != "fetch_input_packet"
+    ):
+        raise M2Error("M4.5 receipt input packet binding is invalid")
+    try:
+        packet = json.loads(
+            secure_path(workspace, packet_artifact["relative_path"], must_exist=True)
+            .read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("M4.5 input packet is unreadable") from error
+    if packet != _m45_fetch_packet_value(case_id, task_key, chain, input_snapshot):
+        raise M2Error("M4.5 input packet changed")
+    candidate_artifact = _registered_artifact(
+        database, workspace, case_id,
+        receipt["candidate_path"], receipt["candidate_sha256"],
+    )
+    if (
+        candidate_artifact["task_key"] != task_key
+        or candidate_artifact["attempt_id"] != attempt_id
+        or candidate_artifact["kind"] != (
+            "npl_fulltext_candidate" if status == "success" else "npl_candidate_pdf"
+        )
+    ):
+        raise M2Error("M4.5 candidate artifact is not bound to its Fetch attempt")
+    fulltext_artifact = None
+    if status == "success":
+        fulltext_artifact = _registered_artifact(
+            database, workspace, case_id,
+            receipt["fulltext_path"], receipt["fulltext_sha256"],
+        )
+        if (
+            fulltext_artifact["task_key"] != task_key
+            or fulltext_artifact["attempt_id"] != attempt_id
+            or fulltext_artifact["kind"] != "npl_fulltext"
+            or receipt["content_sha256"] != fulltext_artifact["sha256"]
+        ):
+            raise M2Error("M4.5 receipt fulltext binding is invalid")
+        try:
+            text = secure_path(
+                workspace, fulltext_artifact["relative_path"], must_exist=True
+            ).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise M2Error("M4.5 fulltext is unreadable") from error
+        _m45_normalized_text(text, chain["candidate"], chain["doi"])
+    else:
+        try:
+            candidate_bytes = secure_path(
+                workspace, candidate_artifact["relative_path"], must_exist=True
+            ).read_bytes()
+        except OSError as error:
+            raise M2Error("M4.5 candidate is unreadable") from error
+        if not candidate_bytes.startswith(b"%PDF-"):
+            raise M2Error("M4.5 candidate content is invalid")
+
+    if operation == "fetch_source":
+        call_seq = receipt["tool_call_seq"]
+        if not isinstance(call_seq, int) or isinstance(call_seq, bool) or call_seq < 1:
+            raise M2Error("M4.5 receipt tool binding is invalid")
+        with closing(sqlite3.connect(database)) as connection:
+            row = connection.execute(
+                """
+                SELECT status, args_json, result_summary_json, artifact_path, artifact_sha256,
+                       error_class
+                FROM tool_calls
+                WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND call_seq = ?
+                """,
+                (case_id, task_key, attempt_id, call_seq),
+            ).fetchone()
+        if row is None or row[0] != "completed" or row[5] is not None:
+            raise M2Error("M4.5 receipt tool binding is invalid")
+        try:
+            args = json.loads(row[1])
+            summary = json.loads(row[2])
+        except (TypeError, UnicodeError, json.JSONDecodeError) as error:
+            raise M2Error("M4.5 receipt tool binding is invalid") from error
+        if (
+            not isinstance(args, Mapping)
+            or not isinstance(summary, Mapping)
+            or set(args) != {"case_id", "execution_profile", "source", "doc_id"}
+            or args["case_id"] != case_id
+            or args["execution_profile"] not in EXECUTION_PROFILES
+            or args["source"] != "anna"
+            or args["doc_id"] != chain["doc_id"]
+            or row[3] != candidate_artifact["relative_path"]
+            or row[4] != candidate_artifact["sha256"]
+            or set(summary) != {
+                "status", "source", "doc_id", "doi_sha256",
+                "candidate_identity_sha256", "remaining_budget", "receipt_id",
+                "content_type", "identity_status", "receipt_path",
+                "receipt_sha256", "candidate_path", "candidate_sha256",
+                "size_bytes",
+            }
+            or summary.get("status") != status
+            or summary.get("source") != "anna"
+            or summary.get("doc_id") != chain["doc_id"]
+            or summary.get("doi_sha256") != receipt["doi_sha256"]
+            or summary.get("candidate_identity_sha256")
+            != receipt["candidate_identity_sha256"]
+            or summary.get("receipt_id") != receipt["receipt_id"]
+            or summary.get("receipt_path") != receipt_path
+            or summary.get("receipt_sha256") != receipt_sha256
+            or summary.get("candidate_path") != candidate_artifact["relative_path"]
+            or summary.get("candidate_sha256") != candidate_artifact["sha256"]
+            or summary.get("content_type") != receipt["content_type"]
+            or summary.get("identity_status") != "passed"
+            or not isinstance(summary.get("remaining_budget"), int)
+            or not isinstance(summary.get("size_bytes"), int)
+        ):
+            raise M2Error("M4.5 receipt tool binding is invalid")
+        _m45_validate_required_reads(
+            database, case_id, task_key, attempt_id,
+            {
+                receipt["pscreen_path"]: receipt["pscreen_sha256"],
+                receipt["input_packet_path"]: receipt["input_packet_sha256"],
+            },
+            before_call_seq=call_seq,
+        )
+    else:
+        source_attempt_id = receipt["source_attempt_id"]
+        if (
+            not isinstance(source_attempt_id, str)
+            or source_attempt_id == attempt_id
+            or not isinstance(receipt["source_receipt_path"], str)
+            or not isinstance(receipt["source_receipt_sha256"], str)
+        ):
+            raise M2Error("M4.5 receipt reuse binding is invalid")
+        source, source_candidate, source_fulltext = _m45_validate_receipt(
+            database, workspace, case_id, task_key, source_attempt_id,
+            receipt["source_receipt_path"], receipt["source_receipt_sha256"],
+            chain, input_snapshot, _seen=seen,
+        )
+        if status == "success":
+            if (
+                source["status"] != "success"
+                or source_fulltext is None
+                or source["content_sha256"] != receipt["content_sha256"]
+                or source_fulltext["sha256"] != receipt["fulltext_sha256"]
+            ):
+                raise M2Error("M4.5 receipt reuse binding is invalid")
+        elif (
+            source["status"] != "needs_normalization"
+            or source["operation"] != "fetch_source"
+            or source_fulltext is not None
+            or source["content_type"] != receipt["content_type"]
+            or source_candidate["sha256"] != candidate_artifact["sha256"]
+        ):
+            raise M2Error("M4.5 receipt reuse binding is invalid")
+    return dict(receipt), candidate_artifact, fulltext_artifact
+
+
+def _m45_fetch_result_base(
+    case_id: str,
+    task_key: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+) -> dict:
+    return {
+        "schema_version": M45_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": task_key,
+        "role": "fetch",
+        "doc_type": "scholar_paper",
+        "doc_id": chain["doc_id"],
+        "external_doc_id": chain["external_doc_id"],
+        "source_round_id": chain["source_round_id"],
+        "doi_sha256": _m45_doi_sha256(chain),
+        "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+        "matched_feature_count": len(chain["matched_feature_ids"]),
+        "input_snapshot_path": input_snapshot["artifact_path"],
+        "input_snapshot_sha256": input_snapshot["artifact_sha256"],
+        "pscreen_path": chain["pscreen_selection"]["artifact_path"],
+        "pscreen_sha256": chain["pscreen_selection"]["artifact_sha256"],
+    }
+
+
+def _m45_validate_fetch_result_value(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    attempt_id: str,
+    result: Mapping[str, object],
+) -> tuple[dict, dict | None, dict | None]:
+    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    base = _m45_fetch_result_base(case_id, task_key, chain, input_snapshot)
+    status = result.get("status") if isinstance(result, Mapping) else None
+    success_fields = {
+        "status", "receipt_id", "receipt_path", "receipt_sha256",
+        "candidate_path", "candidate_sha256", "fulltext_path", "fulltext_sha256",
+        "content_type", "identity_status", "execution",
+    }
+    failure_fields = {
+        "status", "reason_code", "receipt_path", "receipt_sha256",
+        "candidate_path", "candidate_sha256", "content_type", "identity_status",
+        "execution",
+    }
+    required = set(base) | (success_fields if status == "completed" else failure_fields)
+    if not isinstance(result, Mapping) or set(result) != required:
+        raise M2Error("M4.5 Fetch result schema is invalid")
+    if (
+        any(result[key] != value for key, value in base.items())
+        or not isinstance(result["execution"], Mapping)
+    ):
+        raise M2Error("M4.5 Fetch result input binding is invalid")
+    if status == "completed":
+        if (
+            result["content_type"] != "normalized_text"
+            or result["identity_status"] != "passed"
+            or result["receipt_id"] != f"{task_key}:{attempt_id}:receipt"
+            or not all(isinstance(result[key], str) for key in (
+                "receipt_path", "receipt_sha256", "candidate_path", "candidate_sha256",
+                "fulltext_path", "fulltext_sha256",
+            ))
+        ):
+            raise M2Error("M4.5 Fetch result identity binding is invalid")
+        receipt, candidate, fulltext = _m45_validate_receipt(
+            database, workspace, case_id, task_key, attempt_id,
+            result["receipt_path"], result["receipt_sha256"], chain, input_snapshot,
+        )
+        if (
+            receipt["status"] != "success"
+            or receipt["receipt_id"] != result["receipt_id"]
+            or candidate["relative_path"] != result["candidate_path"]
+            or candidate["sha256"] != result["candidate_sha256"]
+            or fulltext is None
+            or fulltext["relative_path"] != result["fulltext_path"]
+            or fulltext["sha256"] != result["fulltext_sha256"]
+        ):
+            raise M2Error("M4.5 Fetch result receipt binding is invalid")
+        return dict(result), candidate, fulltext
+    if status != "needs_normalization":
+        if (
+            status != "failed"
+            or not isinstance(result["reason_code"], str)
+            or re.fullmatch(r"[a-z][a-z0-9_]{0,127}", result["reason_code"]) is None
+            or any(result[key] is not None for key in (
+                "receipt_path", "receipt_sha256", "candidate_path", "candidate_sha256",
+                "content_type",
+            ))
+            or result["identity_status"] != "unknown"
+        ):
+            raise M2Error("M4.5 Fetch failure result is invalid")
+        return dict(result), None, None
+    if (
+        result["reason_code"] != "needs_normalization"
+        or result["content_type"] != "pdf"
+        or result["identity_status"] != "passed"
+        or not all(isinstance(result[key], str) for key in (
+            "receipt_path", "receipt_sha256", "candidate_path", "candidate_sha256",
+        ))
+    ):
+        raise M2Error("M4.5 Fetch needs_normalization result is invalid")
+    receipt, candidate, fulltext = _m45_validate_receipt(
+        database, workspace, case_id, task_key, attempt_id,
+        result["receipt_path"], result["receipt_sha256"], chain, input_snapshot,
+    )
+    if (
+        receipt["status"] != "needs_normalization"
+        or fulltext is not None
+        or candidate["relative_path"] != result["candidate_path"]
+        or candidate["sha256"] != result["candidate_sha256"]
+    ):
+        raise M2Error("M4.5 Fetch needs_normalization receipt binding is invalid")
+    return dict(result), candidate, None
+
+
+def _m45_validate_fetch_result(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    selection: Mapping[str, object],
+    result: Mapping[str, object],
+) -> dict:
+    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    selected, _candidate, _fulltext = _m45_validate_fetch_result_value(
+        database, workspace, case_id, chain, input_snapshot,
+        selection["attempt_id"], result,
+    )
+    if selected["status"] != "completed":
+        raise M2Error("M4.5 selected Fetch result is not completed")
+    result_artifact = _registered_artifact(
+        database, workspace, case_id, selection["artifact_path"], selection["artifact_sha256"]
+    )
+    if (
+        result_artifact["task_key"] != task_key
+        or result_artifact["attempt_id"] != selection["attempt_id"]
+        or result_artifact["kind"] != "fetch_result"
+    ):
+        raise M2Error("M4.5 selected Fetch result belongs to another attempt")
+    return selected
+
+
+def _m45_validate_fetch_terminal_history(
+    database: Path,
+    case_id: str,
+    task_key: str,
+    chain: Mapping[str, object],
+    receipts: Mapping[tuple[str, str], tuple[dict, dict, dict | None, dict]],
+    results: Sequence[Mapping[str, object]],
+) -> None:
+    """Bind terminal tool rows to the already validated immutable Fetch artifacts."""
+    with closing(sqlite3.connect(database)) as connection:
+        rows = connection.execute(
+            """
+            SELECT attempt_id, call_seq, tool_name, status, args_json,
+                   result_summary_json, artifact_path, artifact_sha256, error_class
+            FROM tool_calls
+            WHERE case_id = ? AND task_key = ?
+            ORDER BY attempt_id, call_seq
+            """,
+            (case_id, task_key),
+        ).fetchall()
+    calls_by_attempt: dict[str, list[dict]] = {}
+    for attempt_id, call_seq, tool_name, status, args_json, summary_json, path, sha256, error in rows:
+        try:
+            args = json.loads(args_json)
+            summary = json.loads(summary_json)
+        except (TypeError, UnicodeError, json.JSONDecodeError) as exception:
+            raise M2Error("fetch_receipt_integrity_failed") from exception
+        if (
+            not isinstance(attempt_id, str)
+            or not isinstance(call_seq, int)
+            or isinstance(call_seq, bool)
+            or call_seq < 1
+            or not isinstance(tool_name, str)
+            or not isinstance(args, Mapping)
+            or not isinstance(summary, Mapping)
+        ):
+            raise M2Error("fetch_receipt_integrity_failed")
+        calls_by_attempt.setdefault(attempt_id, []).append({
+            "call_seq": call_seq,
+            "tool_name": tool_name,
+            "status": status,
+            "args": dict(args),
+            "summary": dict(summary),
+            "artifact_path": path,
+            "artifact_sha256": sha256,
+            "error_class": error,
+        })
+
+    results_by_attempt: dict[str, Mapping[str, object]] = {}
+    for item in results:
+        attempt_id = item.get("attempt_id") if isinstance(item, Mapping) else None
+        result = item.get("result") if isinstance(item, Mapping) else None
+        if (
+            not isinstance(attempt_id, str)
+            or not isinstance(result, Mapping)
+            or attempt_id in results_by_attempt
+        ):
+            raise M2Error("fetch_receipt_integrity_failed")
+        results_by_attempt[attempt_id] = result
+
+    receipts_by_attempt: dict[str, list[tuple[dict, dict, dict | None, dict]]] = {}
+    for (attempt_id, _path), record in receipts.items():
+        if not isinstance(attempt_id, str):
+            raise M2Error("fetch_receipt_integrity_failed")
+        receipts_by_attempt.setdefault(attempt_id, []).append(record)
+
+    def receipt_for(
+        attempt_id: str, result: Mapping[str, object],
+    ) -> tuple[dict, dict, dict | None, dict]:
+        matches = [
+            record for record in receipts_by_attempt.get(attempt_id, [])
+            if record[3]["relative_path"] == result.get("receipt_path")
+            and record[3]["sha256"] == result.get("receipt_sha256")
+        ]
+        if len(matches) != 1 or len(receipts_by_attempt.get(attempt_id, [])) != 1:
+            raise M2Error("fetch_receipt_integrity_failed")
+        return matches[0]
+
+    def summary_common(remaining_budget: int) -> dict:
+        return {
+            "source": "anna",
+            "doc_id": chain["doc_id"],
+            "doi_sha256": _m45_doi_sha256(chain),
+            "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+            "remaining_budget": remaining_budget,
+        }
+
+    def validate_terminal(
+        calls: Sequence[Mapping[str, object]],
+        terminals: Sequence[Mapping[str, object]],
+        *,
+        tool_name: str,
+        args_extra: Mapping[str, object],
+        expected_summary: Mapping[str, object],
+        source_call_seq: int | None,
+    ) -> None:
+        if len(terminals) != 1:
+            raise M2Error("fetch_receipt_integrity_failed")
+        terminal = terminals[0]
+        args = terminal["args"]
+        summary = terminal["summary"]
+        expected_keys = {"case_id", "execution_profile", "source"} | set(args_extra)
+        if (
+            terminal["tool_name"] != tool_name
+            or terminal["status"] != "completed"
+            or terminal["error_class"] is not None
+            or terminal["artifact_path"] is not None
+            or terminal["artifact_sha256"] is not None
+            or not isinstance(args, Mapping)
+            or set(args) != expected_keys
+            or args.get("case_id") != case_id
+            or args.get("execution_profile") not in EXECUTION_PROFILES
+            or args.get("source") != "anna"
+            or any(args.get(key) != value for key, value in args_extra.items())
+            or not isinstance(summary, Mapping)
+            or set(summary) != set(expected_summary)
+            or summary != expected_summary
+            or not isinstance(summary.get("remaining_budget"), int)
+            or isinstance(summary.get("remaining_budget"), bool)
+            or terminal["call_seq"] != calls[-1]["call_seq"]
+            or (
+                source_call_seq is not None
+                and terminal["call_seq"] <= source_call_seq
+            )
+        ):
+            raise M2Error("fetch_receipt_integrity_failed")
+
+    allowed_tools = {"read_file", "fetch_source", "submit_fetch", "finish_fetch"}
+    relevant_attempts = set(calls_by_attempt) | set(receipts_by_attempt) | set(results_by_attempt)
+    for attempt_id in relevant_attempts:
+        calls = calls_by_attempt.get(attempt_id, [])
+        if any(call["tool_name"] not in allowed_tools for call in calls):
+            raise M2Error("fetch_receipt_integrity_failed")
+        if any(
+            current["call_seq"] <= previous["call_seq"]
+            for previous, current in zip(calls, calls[1:])
+        ):
+            raise M2Error("fetch_receipt_integrity_failed")
+        source_calls = [call for call in calls if call["tool_name"] == "fetch_source"]
+        for index, source_call in enumerate(source_calls, start=1):
+            remaining_budget = source_call["summary"].get("remaining_budget")
+            if (
+                not isinstance(remaining_budget, int)
+                or isinstance(remaining_budget, bool)
+                or remaining_budget != max(0, FETCH_SOURCE_LIMIT - index)
+            ):
+                raise M2Error("fetch_receipt_integrity_failed")
+        terminals = [
+            call for call in calls
+            if call["tool_name"] in {"submit_fetch", "finish_fetch"}
+        ]
+        result = results_by_attempt.get(attempt_id)
+        attempt_receipts = receipts_by_attempt.get(attempt_id, [])
+
+        if result is None:
+            if not attempt_receipts:
+                if terminals:
+                    raise M2Error("fetch_receipt_integrity_failed")
+                continue
+            if len(attempt_receipts) != 1:
+                raise M2Error("fetch_receipt_integrity_failed")
+            receipt, candidate, fulltext, receipt_artifact = attempt_receipts[0]
+            if receipt["operation"] != "fetch_source":
+                raise M2Error("fetch_receipt_integrity_failed")
+            remaining_budget = max(0, FETCH_SOURCE_LIMIT - len(source_calls))
+            if receipt["status"] == "success":
+                if fulltext is None:
+                    raise M2Error("fetch_receipt_integrity_failed")
+                if not terminals:
+                    continue  # A crash after a fully validated source receipt remains reusable.
+                validate_terminal(
+                    calls, terminals,
+                    tool_name="submit_fetch",
+                    args_extra={"receipt_id": receipt["receipt_id"]},
+                    expected_summary={
+                        **summary_common(remaining_budget),
+                        "status": "submitted",
+                        "receipt_id": receipt["receipt_id"],
+                        "content_type": "normalized_text",
+                        "identity_status": "passed",
+                        "receipt_path": receipt_artifact["relative_path"],
+                        "receipt_sha256": receipt_artifact["sha256"],
+                        "candidate_path": candidate["relative_path"],
+                        "candidate_sha256": candidate["sha256"],
+                        "fulltext_path": fulltext["relative_path"],
+                        "fulltext_sha256": fulltext["sha256"],
+                    },
+                    source_call_seq=receipt["tool_call_seq"],
+                )
+                continue
+            if receipt["status"] != "needs_normalization" or fulltext is not None:
+                raise M2Error("fetch_receipt_integrity_failed")
+            if not terminals:
+                continue
+            validate_terminal(
+                calls, terminals,
+                tool_name="finish_fetch",
+                args_extra={"status": "needs_input", "reason_code": "needs_normalization"},
+                expected_summary={
+                    **summary_common(remaining_budget),
+                    "status": "needs_input",
+                    "reason_code": "needs_normalization",
+                    "receipt_id": receipt["receipt_id"],
+                    "content_type": "pdf",
+                    "identity_status": "passed",
+                    "receipt_path": receipt_artifact["relative_path"],
+                    "receipt_sha256": receipt_artifact["sha256"],
+                    "candidate_path": candidate["relative_path"],
+                    "candidate_sha256": candidate["sha256"],
+                },
+                source_call_seq=receipt["tool_call_seq"],
+            )
+            continue
+
+        status = result["status"]
+        if status == "completed":
+            receipt, candidate, fulltext, receipt_artifact = receipt_for(attempt_id, result)
+            if (
+                receipt["status"] != "success"
+                or fulltext is None
+                or result["receipt_id"] != receipt["receipt_id"]
+                or result["candidate_path"] != candidate["relative_path"]
+                or result["candidate_sha256"] != candidate["sha256"]
+                or result["fulltext_path"] != fulltext["relative_path"]
+                or result["fulltext_sha256"] != fulltext["sha256"]
+            ):
+                raise M2Error("fetch_receipt_integrity_failed")
+            if receipt["operation"] == "reuse":
+                if calls or terminals:
+                    raise M2Error("fetch_receipt_integrity_failed")
+                continue
+            if receipt["operation"] != "fetch_source":
+                raise M2Error("fetch_receipt_integrity_failed")
+            validate_terminal(
+                calls, terminals,
+                tool_name="submit_fetch",
+                args_extra={"receipt_id": receipt["receipt_id"]},
+                expected_summary={
+                    **summary_common(max(0, FETCH_SOURCE_LIMIT - len(source_calls))),
+                    "status": "submitted",
+                    "receipt_id": receipt["receipt_id"],
+                    "content_type": "normalized_text",
+                    "identity_status": "passed",
+                    "receipt_path": receipt_artifact["relative_path"],
+                    "receipt_sha256": receipt_artifact["sha256"],
+                    "candidate_path": candidate["relative_path"],
+                    "candidate_sha256": candidate["sha256"],
+                    "fulltext_path": fulltext["relative_path"],
+                    "fulltext_sha256": fulltext["sha256"],
+                },
+                source_call_seq=receipt["tool_call_seq"],
+            )
+            continue
+
+        if status == "needs_normalization":
+            receipt, candidate, fulltext, receipt_artifact = receipt_for(attempt_id, result)
+            if (
+                receipt["status"] != "needs_normalization"
+                or fulltext is not None
+                or result["candidate_path"] != candidate["relative_path"]
+                or result["candidate_sha256"] != candidate["sha256"]
+            ):
+                raise M2Error("fetch_receipt_integrity_failed")
+            if receipt["operation"] == "reuse":
+                if calls or terminals:
+                    raise M2Error("fetch_receipt_integrity_failed")
+                continue
+            if receipt["operation"] != "fetch_source":
+                raise M2Error("fetch_receipt_integrity_failed")
+            validate_terminal(
+                calls, terminals,
+                tool_name="finish_fetch",
+                args_extra={"status": "needs_input", "reason_code": "needs_normalization"},
+                expected_summary={
+                    **summary_common(max(0, FETCH_SOURCE_LIMIT - len(source_calls))),
+                    "status": "needs_input",
+                    "reason_code": "needs_normalization",
+                    "receipt_id": receipt["receipt_id"],
+                    "content_type": "pdf",
+                    "identity_status": "passed",
+                    "receipt_path": receipt_artifact["relative_path"],
+                    "receipt_sha256": receipt_artifact["sha256"],
+                    "candidate_path": candidate["relative_path"],
+                    "candidate_sha256": candidate["sha256"],
+                },
+                source_call_seq=receipt["tool_call_seq"],
+            )
+            continue
+
+        if status != "failed":
+            raise M2Error("fetch_receipt_integrity_failed")
+        reason_code = result["reason_code"]
+        validate_terminal(
+            calls, terminals,
+            tool_name="finish_fetch",
+            args_extra={"status": "needs_input", "reason_code": reason_code},
+            expected_summary={
+                **summary_common(max(0, FETCH_SOURCE_LIMIT - len(source_calls))),
+                "status": "needs_input",
+                "reason_code": reason_code,
+            },
+            source_call_seq=(source_calls[-1]["call_seq"] if source_calls else None),
+        )
+
+
+def _m45_selected_fetch(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+) -> tuple[dict, dict] | None:
+    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    selected = _selection_json(database, workspace, case_id, task_key)
+    if selected is None:
+        return None
+    selection, result = selected
+    return {**selection, "task_key": task_key}, _m45_validate_fetch_result(
+        database, workspace, case_id, chain, input_snapshot, selection, result
+    )
+
+
+def _m45_fetch_history(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+) -> dict:
+    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    with closing(sqlite3.connect(database)) as connection:
+        attempts = connection.execute(
+            """
+            SELECT attempt_id, status FROM attempts
+            WHERE case_id = ? AND task_key = ?
+            ORDER BY started_at DESC, attempt_id DESC
+            """,
+            (case_id, task_key),
+        ).fetchall()
+        artifact_rows = connection.execute(
+            """
+            SELECT attempt_id, relative_path, sha256, kind
+            FROM artifacts
+            WHERE case_id = ? AND task_key = ?
+              AND kind IN ('fetch_receipt', 'fetch_result')
+            ORDER BY rowid DESC
+            """,
+            (case_id, task_key),
+        ).fetchall()
+        source_rows = connection.execute(
+            """
+            SELECT attempt_id, call_seq, status, args_json, result_summary_json,
+                   artifact_path, artifact_sha256, error_class
+            FROM tool_calls
+            WHERE case_id = ? AND task_key = ? AND tool_name = 'fetch_source'
+            ORDER BY rowid DESC
+            """,
+            (case_id, task_key),
+        ).fetchall()
+    if any(status == "running" for _attempt_id, status in attempts):
+        raise M2Error("fetch_source_uncertain")
+    if any(status not in {"completed", "partial", "failed", "cancelled"} for _attempt_id, status in attempts):
+        raise M2Error("fetch_receipt_integrity_failed")
+    error, _records = _validated_history_tool_calls(
+        database, case_id, task_key, uncertain_error="fetch_source_uncertain",
+    )
+    if error is not None:
+        raise M2Error(error)
+
+    receipts: dict[tuple[str, str], tuple[dict, dict, dict | None, dict]] = {}
+    results: list[dict] = []
+    for expected_kind in ("fetch_receipt", "fetch_result"):
+        for attempt_id, path, sha256, kind in artifact_rows:
+            if kind != expected_kind:
+                continue
+            try:
+                artifact = _registered_artifact(database, workspace, case_id, path, sha256)
+                value = json.loads(
+                    secure_path(workspace, artifact["relative_path"], must_exist=True)
+                    .read_text(encoding="utf-8")
+                )
+                if kind == "fetch_receipt":
+                    receipt, candidate, fulltext = _m45_validate_receipt(
+                        database, workspace, case_id, task_key, attempt_id,
+                        path, sha256, chain, input_snapshot,
+                    )
+                    receipts[(attempt_id, path)] = (receipt, candidate, fulltext, artifact)
+                else:
+                    result, candidate, fulltext = _m45_validate_fetch_result_value(
+                        database, workspace, case_id, chain, input_snapshot,
+                        attempt_id, value,
+                    )
+                    results.append({
+                        "attempt_id": attempt_id,
+                        "result": result,
+                        "artifact": artifact,
+                        "candidate": candidate,
+                        "fulltext": fulltext,
+                    })
+            except (
+                ArtifactError, KeyError, M2Error, OSError, UnicodeError, json.JSONDecodeError,
+            ) as error:
+                error_class = (
+                    "fetch_receipt_integrity_failed"
+                    if kind == "fetch_receipt" else "fetch_result_integrity_failed"
+                )
+                raise M2Error(error_class) from error
+
+    result_attempt_ids = {item["attempt_id"] for item in results}
+    success_receipt_attempt_ids = {
+        receipt["attempt_id"]
+        for receipt, _candidate, fulltext, _artifact in receipts.values()
+        if receipt["status"] == "success" and fulltext is not None
+    }
+    for attempt_id, call_seq, status, args_json, summary_json, artifact_path, artifact_sha256, error_class in source_rows:
+        try:
+            args = json.loads(args_json)
+            summary = json.loads(summary_json)
+        except (TypeError, UnicodeError, json.JSONDecodeError) as error:
+            raise M2Error("fetch_receipt_integrity_failed") from error
+        if (
+            not isinstance(args, Mapping)
+            or not isinstance(summary, Mapping)
+            or set(args) != {"case_id", "execution_profile", "source", "doc_id"}
+            or args.get("case_id") != case_id
+            or args.get("execution_profile") not in EXECUTION_PROFILES
+            or args.get("source") != "anna"
+            or args.get("doc_id") != chain["doc_id"]
+        ):
+            raise M2Error("fetch_receipt_integrity_failed")
+        if status == "failed":
+            if (
+                not isinstance(error_class, str)
+                or re.fullmatch(r"[a-z][a-z0-9_]{0,127}", error_class) is None
+                or summary.get("error_class") != error_class
+                or set(summary) != {
+                    "status", "source", "doc_id", "doi_sha256",
+                    "candidate_identity_sha256", "remaining_budget", "error_class",
+                }
+                or summary.get("status") != "failed"
+                or artifact_path is not None
+                or artifact_sha256 is not None
+            ):
+                raise M2Error("fetch_receipt_integrity_failed")
+            if (
+                attempt_id not in result_attempt_ids
+                or attempt_id in success_receipt_attempt_ids
+            ):
+                raise M2Error("fetch_source_uncertain")
+            continue
+        if status != "completed":
+            raise M2Error("fetch_source_uncertain")
+        receipt_path = summary.get("receipt_path")
+        receipt_sha256 = summary.get("receipt_sha256")
+        if not isinstance(receipt_path, str) or not isinstance(receipt_sha256, str):
+            raise M2Error("fetch_receipt_integrity_failed")
+        record = receipts.get((attempt_id, receipt_path))
+        if record is None or receipt_sha256 != record[3]["sha256"]:
+            raise M2Error("fetch_receipt_integrity_failed")
+        receipt, candidate, _fulltext, _artifact = record
+        if (
+            receipt.get("operation") != "fetch_source"
+            or receipt.get("tool_call_seq") != call_seq
+            or summary.get("status") != receipt.get("status")
+            or artifact_path != candidate["relative_path"]
+            or artifact_sha256 != candidate["sha256"]
+        ):
+            raise M2Error("fetch_receipt_integrity_failed")
+
+    _m45_validate_fetch_terminal_history(
+        database, case_id, task_key, chain, receipts, results,
+    )
+
+    terminal = next(
+        (item for item in results if item["result"]["status"] in {
+            "needs_normalization", "failed",
+        }),
+        None,
+    )
+    success = next(
+        (
+            {
+                "attempt_id": receipt["attempt_id"],
+                "receipt": receipt,
+                "receipt_artifact": artifact,
+                "candidate": candidate,
+                "fulltext": fulltext,
+            }
+            for receipt, candidate, fulltext, artifact in receipts.values()
+            if receipt["status"] == "success" and fulltext is not None
+        ),
+        None,
+    )
+    normalization = next(
+        (
+            {
+                "attempt_id": receipt["attempt_id"],
+                "receipt": receipt,
+                "receipt_artifact": artifact,
+                "candidate": candidate,
+            }
+            for receipt, candidate, fulltext, artifact in receipts.values()
+            if (
+                receipt["status"] == "needs_normalization"
+                and receipt["operation"] == "fetch_source"
+                and fulltext is None
+                and receipt["attempt_id"] not in result_attempt_ids
+            )
+        ),
+        None,
+    )
+    return {"terminal": terminal, "success": success, "normalization": normalization}
+
+
+def _m45_reuse_source(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    history: Mapping[str, object] | None = None,
+) -> dict | None:
+    value = (
+        _m45_fetch_history(database, workspace, case_id, chain, input_snapshot)
+        if history is None else history
+    )
+    source = value.get("success") if isinstance(value, Mapping) else None
+    return dict(source) if isinstance(source, Mapping) else None
+
+
+def _attempt_is_running(database: Path, case_id: str, task_key: str, attempt_id: str) -> bool:
+    with closing(sqlite3.connect(database)) as connection:
+        row = connection.execute(
+            "SELECT status FROM attempts WHERE case_id = ? AND task_key = ? AND attempt_id = ?",
+            (case_id, task_key, attempt_id),
+        ).fetchone()
+    return row is not None and row[0] == "running"
+
+
+def _m45_fetch_success(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    route: Mapping[str, object],
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    attempt_id: str,
+    attempt_dir: str,
+    receipt: Mapping[str, object],
+    candidate: Mapping[str, object],
+    fulltext: Mapping[str, object],
+) -> tuple[dict, dict]:
+    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    result = {
+        **_m45_fetch_result_base(case_id, task_key, chain, input_snapshot),
+        "status": "completed",
+        "receipt_id": receipt["receipt_id"],
+        "receipt_path": receipt["receipt_path"],
+        "receipt_sha256": receipt["receipt_sha256"],
+        "candidate_path": candidate["relative_path"],
+        "candidate_sha256": candidate["sha256"],
+        "fulltext_path": fulltext["relative_path"],
+        "fulltext_sha256": fulltext["sha256"],
+        "content_type": "normalized_text",
+        "identity_status": "passed",
+        "execution": _attempt_execution_snapshot(
+            database, case_id, task_key, attempt_id, route, "fetch"
+        ),
+    }
+    artifact = _register_json(
+        database, workspace, case_id, task_key, attempt_id, attempt_dir,
+        "result.json", "fetch_result", result,
+    )
+    terminate_attempt(database, case_id, task_key, attempt_id, "completed")
+    select_attempt(
+        database, workspace, case_id, task_key, attempt_id,
+        artifact["relative_path"], artifact["sha256"], actor="coordinator",
+        expected_role="fetch",
+        required_task_keys=[
+            "task-info", "feature", f"paper:{chain['paper_round_id']}",
+            f"pscreen:{chain['paper_round_id']}", input_snapshot["task_key"],
+        ],
+    )
+    selected = _selection_json(database, workspace, case_id, task_key)
+    if selected is None:
+        raise M2Error("M4.5 Fetch selection disappeared")
+    return {**selected[0], "task_key": task_key}, selected[1]
+
+
+def _m45_fetch_failure(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    route: Mapping[str, object],
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    attempt_id: str,
+    attempt_dir: str,
+    status: str,
+    reason_code: str,
+    receipt: Mapping[str, object] | None = None,
+    receipt_artifact: Mapping[str, object] | None = None,
+    candidate: Mapping[str, object] | None = None,
+) -> dict:
+    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    is_normalization = status == "needs_normalization"
+    result = {
+        **_m45_fetch_result_base(case_id, task_key, chain, input_snapshot),
+        "status": status,
+        "reason_code": reason_code,
+        "receipt_path": (
+            receipt_artifact["relative_path"] if receipt_artifact is not None else None
+        ),
+        "receipt_sha256": receipt_artifact["sha256"] if receipt_artifact is not None else None,
+        "candidate_path": candidate["relative_path"] if candidate is not None else None,
+        "candidate_sha256": candidate["sha256"] if candidate is not None else None,
+        "content_type": "pdf" if is_normalization else None,
+        "identity_status": "passed" if is_normalization else "unknown",
+        "execution": _attempt_execution_snapshot(
+            database, case_id, task_key, attempt_id, route, "fetch"
+        ),
+    }
+    if (
+        is_normalization
+        and (
+            receipt is None
+            or receipt_artifact is None
+            or candidate is None
+            or receipt.get("status") != "needs_normalization"
+        )
+    ):
+        raise M2Error("M4.5 needs_normalization receipt is missing")
+    artifact = _register_json(
+        database, workspace, case_id, task_key, attempt_id, attempt_dir,
+        "result.json", "fetch_result", result,
+    )
+    terminate_status = "partial" if is_normalization else "failed"
+    terminate_attempt(
+        database, case_id, task_key, attempt_id, terminate_status,
+        error_class=None if is_normalization else reason_code,
+    )
+    return {"result": result, "artifact": artifact}
+
+
+def _m45_reuse_fetch(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    route: Mapping[str, object],
+    capacities: Mapping[str, threading.BoundedSemaphore],
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    source: Mapping[str, object],
+) -> tuple[dict, dict]:
+    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    with capacities["fetch"]:
+        attempt_id, attempt_dir = _start_attempt(
+            database, workspace, case_id, task_key, "fetch", route,
+            execution_mode="reuse", source_attempt_id=source["attempt_id"],
+        )
+        try:
+            packet = _register_json(
+                database, workspace, case_id, task_key, attempt_id, attempt_dir,
+                "input_packet.json", "fetch_input_packet",
+                _m45_fetch_packet_value(case_id, task_key, chain, input_snapshot),
+            )
+            candidate_bytes = secure_path(
+                workspace, source["candidate"]["relative_path"], must_exist=True
+            ).read_bytes()
+            fulltext_bytes = secure_path(
+                workspace, source["fulltext"]["relative_path"], must_exist=True
+            ).read_bytes()
+            candidate = _register_bytes(
+                database, workspace, case_id, task_key, attempt_id, attempt_dir,
+                "fulltext_candidate.md", "npl_fulltext_candidate", candidate_bytes,
+            )
+            fulltext = _register_bytes(
+                database, workspace, case_id, task_key, attempt_id, attempt_dir,
+                "fulltext.md", "npl_fulltext", fulltext_bytes,
+            )
+            receipt = {
+                "schema_version": M45_SCHEMA_VERSION,
+                "receipt_id": f"{task_key}:{attempt_id}:receipt",
+                "case_id": case_id,
+                "task_key": task_key,
+                "attempt_id": attempt_id,
+                "source": "anna",
+                "operation": "reuse",
+                "status": "success",
+                "doc_type": "scholar_paper",
+                "source_round_id": chain["source_round_id"],
+                "doc_id": chain["doc_id"],
+                "external_doc_id": chain["external_doc_id"],
+                "doi_sha256": _m45_doi_sha256(chain),
+                "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+                "matched_feature_count": len(chain["matched_feature_ids"]),
+                "content_type": "normalized_text",
+                "identity_status": "passed",
+                "input_snapshot_path": input_snapshot["artifact_path"],
+                "input_snapshot_sha256": input_snapshot["artifact_sha256"],
+                "input_packet_path": packet["relative_path"],
+                "input_packet_sha256": packet["sha256"],
+                "pscreen_path": chain["pscreen_selection"]["artifact_path"],
+                "pscreen_sha256": chain["pscreen_selection"]["artifact_sha256"],
+                "candidate_path": candidate["relative_path"],
+                "candidate_sha256": candidate["sha256"],
+                "fulltext_path": fulltext["relative_path"],
+                "fulltext_sha256": fulltext["sha256"],
+                "content_sha256": fulltext["sha256"],
+                "source_attempt_id": source["attempt_id"],
+                "source_receipt_path": source["receipt_artifact"]["relative_path"],
+                "source_receipt_sha256": source["receipt_artifact"]["sha256"],
+            }
+            receipt_artifact = _register_json(
+                database, workspace, case_id, task_key, attempt_id, attempt_dir,
+                "receipt.json", "fetch_receipt", receipt,
+            )
+            receipt = {
+                **receipt,
+                "receipt_path": receipt_artifact["relative_path"],
+                "receipt_sha256": receipt_artifact["sha256"],
+            }
+            return _m45_fetch_success(
+                database, workspace, case_id, route, chain, input_snapshot,
+                attempt_id, attempt_dir, receipt, candidate, fulltext,
+            )
+        except Exception:
+            if _attempt_is_running(database, case_id, task_key, attempt_id):
+                terminate_attempt(
+                    database, case_id, task_key, attempt_id, "failed",
+                    error_class="fetch_reuse_failed",
+                )
+            raise
+
+
+def _m45_reuse_needs_normalization(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    route: Mapping[str, object],
+    capacities: Mapping[str, threading.BoundedSemaphore],
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    source: Mapping[str, object],
+) -> dict:
+    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    with capacities["fetch"]:
+        attempt_id, attempt_dir = _start_attempt(
+            database, workspace, case_id, task_key, "fetch", route,
+            execution_mode="reuse", source_attempt_id=source["attempt_id"],
+        )
+        try:
+            packet = _register_json(
+                database, workspace, case_id, task_key, attempt_id, attempt_dir,
+                "input_packet.json", "fetch_input_packet",
+                _m45_fetch_packet_value(case_id, task_key, chain, input_snapshot),
+            )
+            candidate = _register_bytes(
+                database, workspace, case_id, task_key, attempt_id, attempt_dir,
+                "candidate.pdf", "npl_candidate_pdf",
+                secure_path(
+                    workspace, source["candidate"]["relative_path"], must_exist=True
+                ).read_bytes(),
+            )
+            receipt = {
+                "schema_version": M45_SCHEMA_VERSION,
+                "receipt_id": f"{task_key}:{attempt_id}:receipt",
+                "case_id": case_id,
+                "task_key": task_key,
+                "attempt_id": attempt_id,
+                "source": "anna",
+                "operation": "reuse",
+                "status": "needs_normalization",
+                "doc_type": "scholar_paper",
+                "source_round_id": chain["source_round_id"],
+                "doc_id": chain["doc_id"],
+                "external_doc_id": chain["external_doc_id"],
+                "doi_sha256": _m45_doi_sha256(chain),
+                "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+                "matched_feature_count": len(chain["matched_feature_ids"]),
+                "content_type": "pdf",
+                "identity_status": "passed",
+                "input_snapshot_path": input_snapshot["artifact_path"],
+                "input_snapshot_sha256": input_snapshot["artifact_sha256"],
+                "input_packet_path": packet["relative_path"],
+                "input_packet_sha256": packet["sha256"],
+                "pscreen_path": chain["pscreen_selection"]["artifact_path"],
+                "pscreen_sha256": chain["pscreen_selection"]["artifact_sha256"],
+                "candidate_path": candidate["relative_path"],
+                "candidate_sha256": candidate["sha256"],
+                "source_attempt_id": source["attempt_id"],
+                "source_receipt_path": source["receipt_artifact"]["relative_path"],
+                "source_receipt_sha256": source["receipt_artifact"]["sha256"],
+            }
+            receipt_artifact = _register_json(
+                database, workspace, case_id, task_key, attempt_id, attempt_dir,
+                "receipt.json", "fetch_receipt", receipt,
+            )
+            return _m45_fetch_failure(
+                database, workspace, case_id, route, chain, input_snapshot,
+                attempt_id, attempt_dir, "needs_normalization", "needs_normalization",
+                receipt, receipt_artifact, candidate,
+            )
+        except Exception:
+            if _attempt_is_running(database, case_id, task_key, attempt_id):
+                terminate_attempt(
+                    database, case_id, task_key, attempt_id, "failed",
+                    error_class="fetch_reuse_failed",
+                )
+            raise
+
+
+def _m45_fetch_stage(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    profile: str,
+    routes: Mapping[str, dict],
+    capacities: Mapping[str, threading.BoundedSemaphore],
+    m45_fetch_agent: Callable[[dict], object] | None,
+    anna_tools: Mapping[str, Callable[[dict], object]] | None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+) -> tuple[dict, dict] | dict:
+    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    route = _m3_route(routes, "fetch")
+    history = _m45_fetch_history(
+        database, workspace, case_id, chain, input_snapshot
+    )
+    existing = _m45_selected_fetch(database, workspace, case_id, chain, input_snapshot)
+    if existing is not None:
+        return existing
+    terminal = history["terminal"]
+    if isinstance(terminal, Mapping):
+        return {"result": terminal["result"], "artifact": terminal["artifact"]}
+    reuse = _m45_reuse_source(
+        database, workspace, case_id, chain, input_snapshot, history
+    )
+    if reuse is not None:
+        return _m45_reuse_fetch(
+            database, workspace, case_id, route, capacities,
+            chain, input_snapshot, reuse,
+        )
+    normalization = history.get("normalization")
+    if isinstance(normalization, Mapping):
+        return _m45_reuse_needs_normalization(
+            database, workspace, case_id, route, capacities,
+            chain, input_snapshot, normalization,
+        )
+
+    context = {
+        "case_id": case_id,
+        "task_key": task_key,
+        "execution_profile": profile,
+        "doc_type": "scholar_paper",
+        "doc_id": chain["doc_id"],
+        "external_doc_id": chain["external_doc_id"],
+        "doi": chain["doi"],
+        "doi_sha256": _m45_doi_sha256(chain),
+        "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+        "matched_feature_count": len(chain["matched_feature_ids"]),
+        "source_round_id": chain["source_round_id"],
+        "candidate": chain["candidate"],
+        "pscreen_path": chain["pscreen_selection"]["artifact_path"],
+        "pscreen_sha256": chain["pscreen_selection"]["artifact_sha256"],
+        "input_snapshot_path": input_snapshot["artifact_path"],
+        "input_snapshot_sha256": input_snapshot["artifact_sha256"],
+        "input_snapshot": input_snapshot,
+        "chain": chain,
+        "anna_tools": anna_tools or {},
+        "_fetch_state": {},
+    }
+
+    def invoke(attempt_context: dict, agent: Callable[[dict], object]) -> object:
+        return _m45_fetch_invoke(workspace, attempt_context, agent)
+
+    value, attempt_id, attempt_dir = _m4_4_model(
+        database, workspace, case_id, task_key, route, profile, capacities["fetch"],
+        invoke, m45_fetch_agent,
+        None if runtime_candidates is None else runtime_candidates.get("fetch"),
+        M45_FETCH_PROMPT, context, "fetch",
+        lambda model, case_workspace, prompt: create_langchain_m3_agent(
+            "npl_fetch", model, case_workspace, prompt
+        ),
+    )
+    terminal = value if isinstance(value, Mapping) else {}
+    if terminal.get("status") == "submitted":
+        receipt_path = terminal.get("receipt_path")
+        receipt_sha256 = terminal.get("receipt_sha256")
+        if not isinstance(receipt_path, str) or not isinstance(receipt_sha256, str):
+            terminate_attempt(
+                database, case_id, task_key, attempt_id, "failed",
+                error_class="fetch_receipt_invalid",
+            )
+            raise M2Error("M4.5 Fetch submitted receipt is incomplete")
+        try:
+            receipt_artifact = _registered_artifact(
+                database, workspace, case_id, receipt_path, receipt_sha256
+            )
+            receipt, candidate, fulltext = _m45_validate_receipt(
+                database, workspace, case_id, task_key, attempt_id,
+                receipt_path, receipt_sha256, chain, input_snapshot,
+            )
+            if (
+                receipt["status"] != "success"
+                or fulltext is None
+                or terminal.get("candidate_path") != candidate["relative_path"]
+                or terminal.get("candidate_sha256") != candidate["sha256"]
+                or terminal.get("fulltext_path") != fulltext["relative_path"]
+                or terminal.get("fulltext_sha256") != fulltext["sha256"]
+            ):
+                raise M2Error("M4.5 Fetch terminal binding is invalid")
+        except M2Error as error:
+            terminate_attempt(
+                database, case_id, task_key, attempt_id, "failed",
+                error_class="fetch_receipt_invalid",
+            )
+            raise M2Error("M4.5 Fetch receipt is invalid") from error
+        receipt = {
+            **receipt,
+            "receipt_path": receipt_artifact["relative_path"],
+            "receipt_sha256": receipt_artifact["sha256"],
+        }
+        try:
+            return _m45_fetch_success(
+                database, workspace, case_id, route, chain, input_snapshot,
+                attempt_id, attempt_dir, receipt, candidate, fulltext,
+            )
+        except Exception:
+            if _attempt_is_running(database, case_id, task_key, attempt_id):
+                terminate_attempt(
+                    database, case_id, task_key, attempt_id, "failed",
+                    error_class="fetch_validation_failed",
+                )
+            raise
+    if terminal.get("status") == "needs_input":
+        reason = _safe_error(terminal.get("reason_code"), "fetch_needs_input")
+        if reason != "needs_normalization":
+            return _m45_fetch_failure(
+                database, workspace, case_id, route, chain, input_snapshot,
+                attempt_id, attempt_dir, "failed", reason,
+            )
+        receipt_path = terminal.get("receipt_path")
+        receipt_sha256 = terminal.get("receipt_sha256")
+        try:
+            if not isinstance(receipt_path, str) or not isinstance(receipt_sha256, str):
+                raise M2Error("M4.5 Fetch needs_normalization receipt is incomplete")
+            receipt_artifact = _registered_artifact(
+                database, workspace, case_id, receipt_path, receipt_sha256
+            )
+            receipt, candidate, fulltext = _m45_validate_receipt(
+                database, workspace, case_id, task_key, attempt_id,
+                receipt_path, receipt_sha256, chain, input_snapshot,
+            )
+            if (
+                receipt["status"] != "needs_normalization"
+                or fulltext is not None
+                or terminal.get("candidate_path") != candidate["relative_path"]
+                or terminal.get("candidate_sha256") != candidate["sha256"]
+            ):
+                raise M2Error("M4.5 Fetch needs_normalization terminal is invalid")
+        except M2Error as error:
+            terminate_attempt(
+                database, case_id, task_key, attempt_id, "failed",
+                error_class="fetch_receipt_invalid",
+            )
+            raise M2Error("M4.5 Fetch receipt is invalid") from error
+        return _m45_fetch_failure(
+            database, workspace, case_id, route, chain, input_snapshot,
+            attempt_id, attempt_dir, "needs_normalization", reason,
+            receipt, receipt_artifact, candidate,
+        )
+    if _attempt_is_running(database, case_id, task_key, attempt_id):
+        terminate_attempt(
+            database, case_id, task_key, attempt_id, "failed",
+            error_class="fetch_terminal_missing",
+        )
+    raise M2Error("M4.5 Fetch terminal result is invalid")
+
+def _m45_compare_packet(
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    fetch_selection: Mapping[str, object],
+    fetch_result: Mapping[str, object],
+) -> dict:
+    return {
+        "schema_version": M45_SCHEMA_VERSION,
+        "case_id": chain["inputs"]["case_id"],
+        "task_key": f"compare_NPL_{chain['external_doc_id']}",
+        "doc_type": "scholar_paper",
+        "doc_id": chain["doc_id"],
+        "external_doc_id": chain["external_doc_id"],
+        "source_round_id": chain["source_round_id"],
+        "doi_sha256": _m45_doi_sha256(chain),
+        "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+        "matched_feature_count": len(chain["matched_feature_ids"]),
+        "input_contract_path": input_snapshot["artifact_path"],
+        "input_contract_sha256": input_snapshot["artifact_sha256"],
+        "inputs": {
+            "task_info": [
+                chain["inputs"]["input_contract"]["selected_task_info"]["artifact_path"],
+                chain["inputs"]["input_contract"]["selected_task_info"]["artifact_sha256"],
+            ],
+            "feature": [
+                chain["inputs"]["input_contract"]["selected_feature"]["artifact_path"],
+                chain["inputs"]["input_contract"]["selected_feature"]["artifact_sha256"],
+            ],
+            "pscreen": [
+                chain["pscreen_selection"]["artifact_path"],
+                chain["pscreen_selection"]["artifact_sha256"],
+            ],
+            "fetch": [fetch_selection["artifact_path"], fetch_selection["artifact_sha256"]],
+            "fulltext": [fetch_result["fulltext_path"], fetch_result["fulltext_sha256"]],
+        },
+    }
+
+
+def _m45_compare_invoke(
+    workspace: Path,
+    context: dict,
+    agent: Callable[[dict], object],
+) -> object:
+    packet = context["packet"]
+    packet_artifact = _register_json(
+        context["_database"], workspace, context["case_id"], context["task_key"],
+        context["_attempt_id"], context["_attempt_dir"],
+        "packet.json", "compare_packet", packet,
+    )
+    context["packet_path"] = packet_artifact["relative_path"]
+    context["packet_sha256"] = packet_artifact["sha256"]
+    packet_state = context.get("_m45_packet_state")
+    if isinstance(packet_state, dict):
+        packet_state.update({
+            "packet_path": packet_artifact["relative_path"],
+            "packet_sha256": packet_artifact["sha256"],
+        })
+    required = {
+        value[0]: value[1]
+        for value in packet["inputs"].values()
+    }
+    context["_m45_compare_required_paths"] = required
+    context["_m3_read_artifact_paths"] = {path: path for path in required}
+    context["_m45_compare_reads"] = set()
+    seq = 0
+
+    def read_file(path: str) -> str:
+        nonlocal seq
+        seq += 1
+        if path not in required:
+            raise _AgentReadPathError("M4.5 Compare read_file path is not Runner-approved")
+        value = _read_agent_file(
+            workspace, context, context["task_key"], seq, path
+        )
+        artifact = _registered_artifact(
+            context["_database"], workspace, context["case_id"], path, required[path]
+        )
+        if artifact["sha256"] != required[path]:
+            raise M2Error(f"M4.5 Compare selected artifact hash mismatch: {path}")
+        context["_m45_compare_reads"].add(path)
+        return value
+
+    context["read_file"] = read_file
+    value = agent(context)
+    if set(context["_m45_compare_reads"]) != set(required):
+        raise _M3RequiredArtifactReadError("M4.5 Compare required artifact reads were incomplete")
+    return value
+
+
+def _m45_restricted_identity_text(chain: Mapping[str, object]) -> tuple[str, ...]:
+    candidate = chain["candidate"]
+    values = [str(chain["doi"]), str(candidate["title"]), *candidate["authors"]]
+    return tuple(
+        normalized for value in values
+        if (normalized := _normalized_text(value).casefold())
+    )
+
+
+def _m45_compare_value(
+    value: object,
+    feature_ids: Sequence[str],
+    *,
+    restricted_identity_text: Sequence[str] = (),
+    forbidden_fulltext: str | None = None,
+) -> dict:
+    if not isinstance(value, Mapping) or set(value) != {"feature_comparisons"}:
+        raise M2Error("M4.5 Compare result schema is invalid")
+    comparisons = value["feature_comparisons"]
+    if not isinstance(comparisons, list) or len(comparisons) != len(feature_ids):
+        raise M2Error("M4.5 Compare must cover every Feature exactly once")
+    normalized = []
+    seen = set()
+    for item in comparisons:
+        if not isinstance(item, Mapping) or set(item) != {"feature_id", "conclusion", "evidence"}:
+            raise M2Error("M4.5 Compare feature comparison schema is invalid")
+        if (
+            not isinstance(item["feature_id"], str)
+            or item["feature_id"] not in feature_ids
+            or item["feature_id"] in seen
+            or item["conclusion"] not in {"disclosed", "not_disclosed", "uncertain"}
+            or not isinstance(item["evidence"], str)
+            or not item["evidence"].strip()
+        ):
+            raise M2Error("M4.5 Compare feature comparison is invalid")
+        evidence = _normalized_text(item["evidence"]).casefold()
+        if any(value in evidence for value in restricted_identity_text):
+            raise M2Error("M4.5 Compare result contains restricted identity")
+        if (
+            isinstance(forbidden_fulltext, str)
+            and len(evidence) >= 24
+            and evidence in _normalized_text(forbidden_fulltext).casefold()
+        ):
+            raise M2Error("M4.5 Compare result contains raw fulltext")
+        seen.add(item["feature_id"])
+        normalized.append(dict(item))
+    if seen != set(feature_ids):
+        raise M2Error("M4.5 Compare did not cover every selected Feature")
+    if [item["feature_id"] for item in normalized] != list(feature_ids):
+        raise M2Error("M4.5 Compare Feature order is not deterministic")
+    return {"feature_comparisons": normalized}
+
+
+def _m45_compare_result_base(
+    case_id: str,
+    task_key: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    fetch_selection: Mapping[str, object],
+    fetch_result: Mapping[str, object],
+) -> dict:
+    return {
+        "schema_version": M45_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": task_key,
+        "role": "compare",
+        "status": "completed",
+        "doc_type": "scholar_paper",
+        "doc_id": chain["doc_id"],
+        "external_doc_id": chain["external_doc_id"],
+        "source_round_id": chain["source_round_id"],
+        "doi_sha256": _m45_doi_sha256(chain),
+        "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+        "matched_feature_count": len(chain["matched_feature_ids"]),
+        "input_contract_path": input_snapshot["artifact_path"],
+        "input_contract_sha256": input_snapshot["artifact_sha256"],
+        "fetch_path": fetch_selection["artifact_path"],
+        "fetch_sha256": fetch_selection["artifact_sha256"],
+        "fulltext_path": fetch_result["fulltext_path"],
+        "fulltext_sha256": fetch_result["fulltext_sha256"],
+    }
+
+
+def _m45_validate_compare_result_value(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    fetch_selection: Mapping[str, object],
+    fetch_result: Mapping[str, object],
+    attempt_id: str,
+    result: Mapping[str, object],
+) -> dict:
+    task_key = f"compare_NPL_{chain['external_doc_id']}"
+    base = _m45_compare_result_base(
+        case_id, task_key, chain, input_snapshot, fetch_selection, fetch_result
+    )
+    required = set(base) | {
+        "packet_path", "packet_sha256", "feature_comparisons", "execution",
+    }
+    if (
+        not isinstance(result, Mapping)
+        or set(result) != required
+        or any(result[key] != value for key, value in base.items())
+        or not isinstance(result["execution"], Mapping)
+        or not isinstance(result["packet_path"], str)
+        or not isinstance(result["packet_sha256"], str)
+    ):
+        raise M2Error("M4.5 Compare result input binding is invalid")
+    packet_artifact = _registered_artifact(
+        database, workspace, case_id, result["packet_path"], result["packet_sha256"]
+    )
+    if (
+        packet_artifact["task_key"] != task_key
+        or packet_artifact["attempt_id"] != attempt_id
+        or packet_artifact["kind"] != "compare_packet"
+    ):
+        raise M2Error("M4.5 Compare packet belongs to another attempt")
+    try:
+        packet = json.loads(
+            secure_path(workspace, packet_artifact["relative_path"], must_exist=True)
+            .read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("M4.5 Compare packet is unreadable") from error
+    if packet != _m45_compare_packet(chain, input_snapshot, fetch_selection, fetch_result):
+        raise M2Error("M4.5 Compare packet changed")
+    with closing(sqlite3.connect(database)) as connection:
+        attempt = connection.execute(
+            """
+            SELECT execution_mode, source_attempt_id FROM attempts
+            WHERE case_id = ? AND task_key = ? AND attempt_id = ?
+            """,
+            (case_id, task_key, attempt_id),
+        ).fetchone()
+    if attempt is None:
+        raise M2Error("M4.5 Compare attempt is missing")
+    if attempt[0] == "run":
+        _m45_validate_required_reads(
+            database, case_id, task_key, attempt_id,
+            {value[0]: value[1] for value in packet["inputs"].values()},
+        )
+    elif attempt[0] != "reuse" or not isinstance(attempt[1], str):
+        raise M2Error("M4.5 Compare attempt mode is invalid")
+    fulltext = _registered_artifact(
+        database, workspace, case_id,
+        fetch_result["fulltext_path"], fetch_result["fulltext_sha256"],
+    )
+    if fulltext["kind"] != "npl_fulltext":
+        raise M2Error("M4.5 Compare fulltext binding is invalid")
+    try:
+        fulltext_value = secure_path(
+            workspace, fulltext["relative_path"], must_exist=True
+        ).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise M2Error("M4.5 Compare fulltext is unreadable") from error
+    _m45_compare_value(
+        {"feature_comparisons": result["feature_comparisons"]},
+        chain["matched_feature_ids"],
+        restricted_identity_text=_m45_restricted_identity_text(chain),
+        forbidden_fulltext=fulltext_value,
+    )
+    return dict(result)
+
+
+def _m45_validate_compare_result(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    fetch_selection: Mapping[str, object],
+    fetch_result: Mapping[str, object],
+    selection: Mapping[str, object],
+    result: Mapping[str, object],
+) -> dict:
+    task_key = f"compare_NPL_{chain['external_doc_id']}"
+    selected = _m45_validate_compare_result_value(
+        database, workspace, case_id, chain, input_snapshot,
+        fetch_selection, fetch_result, selection["attempt_id"], result,
+    )
+    result_artifact = _registered_artifact(
+        database, workspace, case_id, selection["artifact_path"], selection["artifact_sha256"]
+    )
+    if (
+        result_artifact["task_key"] != task_key
+        or result_artifact["attempt_id"] != selection["attempt_id"]
+        or result_artifact["kind"] != "compare_result"
+    ):
+        raise M2Error("M4.5 selected Compare result belongs to another attempt")
+    return selected
+
+
+def _m45_selected_compare(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    fetch_selection: Mapping[str, object],
+    fetch_result: Mapping[str, object],
+) -> tuple[dict, dict] | None:
+    task_key = f"compare_NPL_{chain['external_doc_id']}"
+    selected = _selection_json(database, workspace, case_id, task_key)
+    if selected is None:
+        return None
+    selection, result = selected
+    return {**selection, "task_key": task_key}, _m45_validate_compare_result(
+        database, workspace, case_id, chain, input_snapshot,
+        fetch_selection, fetch_result, selection, result,
+    )
+
+
+def _m45_compare_history(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    fetch_selection: Mapping[str, object],
+    fetch_result: Mapping[str, object],
+) -> list[dict]:
+    task_key = f"compare_NPL_{chain['external_doc_id']}"
+    with closing(sqlite3.connect(database)) as connection:
+        attempts = connection.execute(
+            """
+            SELECT attempt_id, status FROM attempts
+            WHERE case_id = ? AND task_key = ?
+            ORDER BY started_at DESC, attempt_id DESC
+            """,
+            (case_id, task_key),
+        ).fetchall()
+        rows = connection.execute(
+            """
+            SELECT attempt_id, relative_path, sha256
+            FROM artifacts
+            WHERE case_id = ? AND task_key = ? AND kind = 'compare_result'
+            ORDER BY rowid DESC
+            """,
+            (case_id, task_key),
+        ).fetchall()
+    if any(status == "running" for _attempt_id, status in attempts):
+        raise M2Error("compare_history_uncertain")
+    if any(status not in {"completed", "partial", "failed", "cancelled"} for _attempt_id, status in attempts):
+        raise M2Error("compare_result_integrity_failed")
+    error, _records = _validated_history_tool_calls(
+        database, case_id, task_key, uncertain_error="compare_history_uncertain",
+    )
+    if error is not None:
+        raise M2Error(error)
+    records = []
+    for attempt_id, path, sha256 in rows:
+        try:
+            artifact = _registered_artifact(database, workspace, case_id, path, sha256)
+            value = json.loads(
+                secure_path(workspace, artifact["relative_path"], must_exist=True)
+                .read_text(encoding="utf-8")
+            )
+            result = _m45_validate_compare_result_value(
+                database, workspace, case_id, chain, input_snapshot,
+                fetch_selection, fetch_result, attempt_id, value,
+            )
+        except (
+            ArtifactError, KeyError, M2Error, OSError, UnicodeError, json.JSONDecodeError,
+        ) as error:
+            raise M2Error("compare_result_integrity_failed") from error
+        records.append({
+            "attempt_id": attempt_id,
+            "result": result,
+            "artifact": artifact,
+        })
+    return records
+
+
+def _m45_compare_reuse_source(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    fetch_selection: Mapping[str, object],
+    fetch_result: Mapping[str, object],
+    history: Sequence[Mapping[str, object]] | None = None,
+) -> tuple[str, dict] | None:
+    records = (
+        _m45_compare_history(
+            database, workspace, case_id, chain, input_snapshot,
+            fetch_selection, fetch_result,
+        ) if history is None else history
+    )
+    for item in records:
+        if (
+            isinstance(item, Mapping)
+            and isinstance(item.get("attempt_id"), str)
+            and isinstance(item.get("result"), Mapping)
+            and item["result"].get("status") == "completed"
+        ):
+            return item["attempt_id"], dict(item["result"])
+    return None
+
+
+def _m45_compare_success(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    route: Mapping[str, object],
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    fetch_selection: Mapping[str, object],
+    fetch_result: Mapping[str, object],
+    attempt_id: str,
+    attempt_dir: str,
+    packet_artifact: Mapping[str, object],
+    comparisons: Mapping[str, object],
+) -> tuple[dict, dict]:
+    task_key = f"compare_NPL_{chain['external_doc_id']}"
+    result = {
+        **_m45_compare_result_base(
+            case_id, task_key, chain, input_snapshot, fetch_selection, fetch_result
+        ),
+        "packet_path": packet_artifact["relative_path"],
+        "packet_sha256": packet_artifact["sha256"],
+        "feature_comparisons": comparisons["feature_comparisons"],
+        "execution": _attempt_execution_snapshot(
+            database, case_id, task_key, attempt_id, route, "compare"
+        ),
+    }
+    artifact = _register_json(
+        database, workspace, case_id, task_key, attempt_id, attempt_dir,
+        "result.json", "compare_result", result,
+    )
+    terminate_attempt(database, case_id, task_key, attempt_id, "completed")
+    select_attempt(
+        database, workspace, case_id, task_key, attempt_id,
+        artifact["relative_path"], artifact["sha256"], actor="coordinator",
+        expected_role="compare",
+        required_task_keys=[
+            "task-info", "feature", f"paper:{chain['paper_round_id']}",
+            f"pscreen:{chain['paper_round_id']}", input_snapshot["task_key"],
+            f"fetch_NPL_{chain['external_doc_id']}",
+        ],
+    )
+    selected = _selection_json(database, workspace, case_id, task_key)
+    if selected is None:
+        raise M2Error("M4.5 Compare selection disappeared")
+    return {**selected[0], "task_key": task_key}, selected[1]
+
+
+def _m45_compare_stage(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    profile: str,
+    routes: Mapping[str, dict],
+    capacities: Mapping[str, threading.BoundedSemaphore],
+    m45_compare_agent: Callable[[dict], object] | None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    fetch_selection: Mapping[str, object],
+    fetch_result: Mapping[str, object],
+) -> tuple[dict, dict]:
+    task_key = f"compare_NPL_{chain['external_doc_id']}"
+    route = _m3_route(routes, "compare")
+    history = _m45_compare_history(
+        database, workspace, case_id, chain, input_snapshot,
+        fetch_selection, fetch_result,
+    )
+    existing = _m45_selected_compare(
+        database, workspace, case_id, chain, input_snapshot,
+        fetch_selection, fetch_result,
+    )
+    if existing is not None:
+        return existing
+    reuse = _m45_compare_reuse_source(
+        database, workspace, case_id, chain, input_snapshot,
+        fetch_selection, fetch_result, history,
+    )
+    if reuse is not None:
+        source_attempt_id, source_result = reuse
+        with capacities["compare"]:
+            attempt_id, attempt_dir = _start_attempt(
+                database, workspace, case_id, task_key, "compare", route,
+                execution_mode="reuse", source_attempt_id=source_attempt_id,
+            )
+            try:
+                packet_artifact = _register_json(
+                    database, workspace, case_id, task_key, attempt_id, attempt_dir,
+                    "packet.json", "compare_packet",
+                    _m45_compare_packet(
+                        chain, input_snapshot, fetch_selection, fetch_result
+                    ),
+                )
+                return _m45_compare_success(
+                    database, workspace, case_id, route, chain, input_snapshot,
+                    fetch_selection, fetch_result, attempt_id, attempt_dir,
+                    packet_artifact,
+                    {"feature_comparisons": source_result["feature_comparisons"]},
+                )
+            except Exception:
+                if _attempt_is_running(database, case_id, task_key, attempt_id):
+                    terminate_attempt(
+                        database, case_id, task_key, attempt_id, "failed",
+                        error_class="compare_reuse_failed",
+                    )
+                raise
+
+    packet = _m45_compare_packet(chain, input_snapshot, fetch_selection, fetch_result)
+    context = {
+        "case_id": case_id,
+        "task_key": task_key,
+        "execution_profile": profile,
+        "packet": packet,
+        "_m45_packet_state": {},
+    }
+
+    def invoke(attempt_context: dict, agent: Callable[[dict], object]) -> object:
+        return _m45_compare_invoke(workspace, attempt_context, agent)
+
+    value, attempt_id, attempt_dir = _m4_4_model(
+        database, workspace, case_id, task_key, route, profile, capacities["compare"],
+        invoke, m45_compare_agent,
+        None if runtime_candidates is None else runtime_candidates.get("compare"),
+        M45_COMPARE_PROMPT, context, "compare",
+        lambda model, case_workspace, prompt: create_langchain_m3_agent(
+            "compare", model, case_workspace, prompt
+        ),
+    )
+    try:
+        fulltext_value = secure_path(
+            workspace, fetch_result["fulltext_path"], must_exist=True
+        ).read_text(encoding="utf-8")
+        comparisons = _m45_compare_value(
+            value, chain["matched_feature_ids"],
+            restricted_identity_text=_m45_restricted_identity_text(chain),
+            forbidden_fulltext=fulltext_value,
+        )
+        packet_state = context["_m45_packet_state"]
+        packet_artifact = _registered_artifact(
+            database, workspace, case_id, packet_state["packet_path"], packet_state["packet_sha256"]
+        )
+        return _m45_compare_success(
+            database, workspace, case_id, route, chain, input_snapshot,
+            fetch_selection, fetch_result, attempt_id, attempt_dir,
+            packet_artifact, comparisons,
+        )
+    except Exception:
+        if _attempt_is_running(database, case_id, task_key, attempt_id):
+            terminate_attempt(
+                database, case_id, task_key, attempt_id, "failed",
+                error_class="compare_validation_failed",
+            )
+        raise
+
+def _m45_candidate_snapshot(
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    fetch: Mapping[str, object] | None,
+    compare: Mapping[str, object] | None,
+    *,
+    status: str,
+    reason_code: str | None = None,
+) -> dict:
+    return {
+        "schema_version": M45_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": f"candidate-state:m4-5:{chain['paper_round_id']}",
+        "paper_round_id": chain["paper_round_id"],
+        "source_round_id": chain["source_round_id"],
+        "doc_type": "scholar_paper",
+        "doc_id": chain["doc_id"],
+        "external_doc_id": chain["external_doc_id"],
+        "doi_sha256": _m45_doi_sha256(chain),
+        "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+        "matched_feature_count": len(chain["matched_feature_ids"]),
+        "input_snapshot": {
+            "task_key": input_snapshot["task_key"],
+            "attempt_id": input_snapshot["attempt_id"],
+            "artifact_path": input_snapshot["artifact_path"],
+            "artifact_sha256": input_snapshot["artifact_sha256"],
+        },
+        "fetch": None if fetch is None else {
+            "task_key": fetch["task_key"],
+            "attempt_id": fetch["attempt_id"],
+            "artifact_path": fetch["artifact_path"],
+            "artifact_sha256": fetch["artifact_sha256"],
+        },
+        "compare": None if compare is None else {
+            "task_key": compare["task_key"],
+            "attempt_id": compare["attempt_id"],
+            "artifact_path": compare["artifact_path"],
+            "artifact_sha256": compare["artifact_sha256"],
+        },
+        "status": status,
+        "reason_code": reason_code,
+        "round_barrier": "closed" if compare is not None else "open",
+        "advancement_authority": "validated_selected_fetch_and_compare_only",
+    }
+
+
+def _m45_barrier_snapshot(
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    candidate_selection: Mapping[str, object],
+    candidate_snapshot: Mapping[str, object],
+    fetch: Mapping[str, object] | None,
+    compare: Mapping[str, object] | None,
+    *,
+    status: str,
+    reason_code: str | None = None,
+) -> dict:
+    return {
+        "schema_version": M45_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": f"barrier:paper-fetch-compare:{chain['paper_round_id']}",
+        "paper_round_id": chain["paper_round_id"],
+        "source_round_id": chain["source_round_id"],
+        "status": status,
+        "round_barrier": "closed" if compare is not None else "open",
+        "selected": {
+            "input_snapshot": {
+                "task_key": input_snapshot["task_key"],
+                "attempt_id": input_snapshot["attempt_id"],
+                "artifact_path": input_snapshot["artifact_path"],
+                "artifact_sha256": input_snapshot["artifact_sha256"],
+            },
+            "candidate_snapshot": {
+                "task_key": candidate_snapshot["task_key"],
+                "attempt_id": candidate_selection["attempt_id"],
+                "artifact_path": candidate_selection["artifact_path"],
+                "artifact_sha256": candidate_selection["artifact_sha256"],
+            },
+            "fetch": None if fetch is None else {
+                "task_key": fetch["task_key"],
+                "attempt_id": fetch["attempt_id"],
+                "artifact_path": fetch["artifact_path"],
+                "artifact_sha256": fetch["artifact_sha256"],
+            },
+            "compare": None if compare is None else {
+                "task_key": compare["task_key"],
+                "attempt_id": compare["attempt_id"],
+                "artifact_path": compare["artifact_path"],
+                "artifact_sha256": compare["artifact_sha256"],
+            },
+        },
+        "candidate": {
+            "doc_type": "scholar_paper",
+            "doc_id": chain["doc_id"],
+            "external_doc_id": chain["external_doc_id"],
+            "doi_sha256": _m45_doi_sha256(chain),
+            "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+            "matched_feature_count": len(chain["matched_feature_ids"]),
+        },
+        "overall_m4_coverage": "unchanged",
+        "advancement_authority": "validated_selected_fetch_and_compare_only",
+        "reason_code": reason_code,
+        "deferred": {
+            "additional_paper_candidates_and_rounds": "deferred",
+            "public_doi_fallback": "deferred_m4_5",
+            "manual_fulltext_and_user_recovery": "deferred_m4_5",
+            "gap_source_routing_merge": "deferred_m4_5",
+            "m4_overall_coverage": "not_closed_by_m4_5",
+            "judge_report": "not_started_m5",
+        },
+    }
+
+
+def _run_m4_5(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    profile: str,
+    routes: Mapping[str, dict],
+    capacities: Mapping[str, threading.BoundedSemaphore],
+    m45_fetch_agent: Callable[[dict], object] | None,
+    m45_compare_agent: Callable[[dict], object] | None,
+    anna_tools: Mapping[str, Callable[[dict], object]] | None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    *,
+    paper_round_id: str,
+) -> dict:
+    chain = _m45_selected_chain(database, workspace, case_id, paper_round_id)
+    snapshot = _m45_input_snapshot(chain, case_id)
+    input_selection = _m45_freeze_input(
+        database, workspace, case_id, routes["coordinator"], snapshot
+    )
+    input_selection = {**input_selection, "task_key": snapshot["task_key"]}
+    fetch_value = _m45_fetch_stage(
+        database, workspace, case_id, profile, routes, capacities,
+        m45_fetch_agent, anna_tools, runtime_candidates,
+        chain, input_selection,
+    )
+    if not isinstance(fetch_value, tuple):
+        failure = fetch_value["result"]
+        candidate_snapshot = _m45_candidate_snapshot(
+            case_id, chain, input_selection, None, None,
+            status=failure["status"], reason_code=failure["reason_code"],
+        )
+        candidate_selection = _persist_m4_1_snapshot(
+            database, workspace, case_id, routes["coordinator"], candidate_snapshot,
+            [input_selection["task_key"]],
+        )
+        barrier = _m45_barrier_snapshot(
+            case_id, chain, input_selection, candidate_selection, candidate_snapshot,
+            None, None, status="open", reason_code=failure["reason_code"],
+        )
+        barrier_selection = _persist_m4_1_snapshot(
+            database, workspace, case_id, routes["coordinator"], barrier,
+            [candidate_snapshot["task_key"]],
+        )
+        return {
+            "case_id": case_id,
+            "status": "m4_5_fetch_needs_normalization"
+            if failure["status"] == "needs_normalization"
+            else "m4_5_fetch_failed",
+            "paper_round_id": paper_round_id,
+            "doc_id": chain["doc_id"],
+            "fetch_result_path": fetch_value["artifact"]["relative_path"],
+            "fetch_result_sha256": fetch_value["artifact"]["sha256"],
+            "barrier_path": barrier_selection["artifact_path"],
+            "barrier_sha256": barrier_selection["artifact_sha256"],
+            "deferred": barrier["deferred"],
+        }
+    fetch_selection, fetch_result = fetch_value
+    compare_selection, compare_result = _m45_compare_stage(
+        database, workspace, case_id, profile, routes, capacities,
+        m45_compare_agent, runtime_candidates, chain, input_selection,
+        fetch_selection, fetch_result,
+    )
+    candidate_snapshot = _m45_candidate_snapshot(
+        case_id, chain, input_selection, fetch_selection, compare_selection,
+        status="selected",
+    )
+    candidate_selection = _persist_m4_1_snapshot(
+        database, workspace, case_id, routes["coordinator"], candidate_snapshot,
+        [input_selection["task_key"], fetch_selection["task_key"], compare_selection["task_key"]],
+    )
+    barrier = _m45_barrier_snapshot(
+        case_id, chain, input_selection, candidate_selection, candidate_snapshot,
+        fetch_selection, compare_selection, status="closed",
+    )
+    barrier_selection = _persist_m4_1_snapshot(
+        database, workspace, case_id, routes["coordinator"], barrier,
+        [candidate_snapshot["task_key"]],
+    )
+    return {
+        "case_id": case_id,
+        "status": "m4_5_npl_fetch_compare_selected",
+        "paper_round_id": paper_round_id,
+        "doc_id": chain["doc_id"],
+        "fetch_result_path": fetch_selection["artifact_path"],
+        "fetch_result_sha256": fetch_selection["artifact_sha256"],
+        "compare_result_path": compare_selection["artifact_path"],
+        "compare_result_sha256": compare_selection["artifact_sha256"],
+        "barrier_path": barrier_selection["artifact_path"],
+        "barrier_sha256": barrier_selection["artifact_sha256"],
+        "deferred": barrier["deferred"],
+    }
+
+
 def _run_m4_4(
     database: Path,
     workspace: Path,
@@ -8040,6 +10892,9 @@ def run_case(
     paper_agent: Callable[[dict], object] | None = None,
     pscreen_agent: Callable[[dict], object] | None = None,
     paper_tools: Mapping[str, Callable[[dict], object]] | None = None,
+    anna_tools: Mapping[str, Callable[[dict], object]] | None = None,
+    m45_fetch_agent: Callable[[dict], object] | None = None,
+    m45_compare_agent: Callable[[dict], object] | None = None,
     m3_agents: Mapping[str, Callable[[dict], object]] | None = None,
     epo_search: Callable[[dict], object] | None = None,
     compare_fetch_source: Callable[[dict], object]
@@ -8049,6 +10904,7 @@ def run_case(
     m4_2: bool = False,
     m4_3: bool = False,
     m4_4: bool = False,
+    m4_5: bool = False,
     paper_round_id: str = "paper_round_001",
     paper_search_goal: str = "novelty_search",
     known_paper_ids: Sequence[str] = (),
@@ -8072,8 +10928,8 @@ def run_case(
     m3_requested = any(value is not None for value in (
         m3_agents, epo_search, compare_fetch_source, m3_prompts
     ))
-    if m4_4 and m3_requested:
-        raise M2Error("M4.4 consumes selected M2 artifacts and does not run M3")
+    if (m4_4 or m4_5) and m3_requested:
+        raise M2Error("M4.4/M4.5 consume selected M2 artifacts and do not run M3")
     if m3_requested:
         if epo_search is None or compare_fetch_source is None:
             raise M2Error("M3 requires both EPO search and fulltext sources")
@@ -8096,8 +10952,8 @@ def run_case(
             )
         ):
             raise M2Error("formal M3 source contracts are not configured")
-    if sum((m4_1, m4_2, m4_3, m4_4)) > 1:
-        raise M2Error("M4.1, M4.2, M4.3, and M4.4 are mutually exclusive")
+    if sum((m4_1, m4_2, m4_3, m4_4, m4_5)) > 1:
+        raise M2Error("M4.1, M4.2, M4.3, M4.4, and M4.5 are mutually exclusive")
     if (m4_1 or m4_2 or m4_3) and not m3_requested:
         raise M2Error("M4 requires the M3 Search, Screen, Fetch, Compare runtime")
     if m4_4:
@@ -8111,6 +10967,19 @@ def run_case(
             runtime_candidates is None or not set(PAPER_MODELS) <= set(runtime_candidates)
         ):
             raise M2Error("formal M4.4 model candidates are not configured")
+    if m4_5:
+        if execution_profile == "fixture" and (
+            not callable(m45_fetch_agent) or not callable(m45_compare_agent)
+        ):
+            raise M2Error("M4.5 fixture requires Fetch and Compare agents")
+        if execution_profile == "formal" and (
+            m45_fetch_agent is not None or m45_compare_agent is not None
+        ):
+            raise M2Error("formal M4.5 agents are fixed by the runtime")
+        if execution_profile == "formal" and (
+            runtime_candidates is None or not {"fetch", "compare"} <= set(runtime_candidates)
+        ):
+            raise M2Error("formal M4.5 model candidates are not configured")
     prompts = {
         role: (
             _m3_prompt(role, m3_prompts[role])
@@ -8119,7 +10988,7 @@ def run_case(
         )
         for role in M3_MODELS
     }
-    capacities = _m3_capacities() if (m3_requested or m4_4) else None
+    capacities = _m3_capacities() if (m3_requested or m4_4 or m4_5) else None
     case_id, case_workspace, database = _case_paths(workspace_root, identifier)
     with case_lock(case_workspace):
         if resume:
@@ -8213,6 +11082,12 @@ def run_case(
         )
         waiting = final["waiting_input_type"]
         if final["node_position"] == "complete":
+            if m4_5:
+                return _run_m4_5(
+                    database, case_workspace, case_id, execution_profile,
+                    route_snapshots, capacities, m45_fetch_agent, m45_compare_agent,
+                    anna_tools, runtime_candidates, paper_round_id=paper_round_id,
+                )
             if m4_4:
                 return _run_m4_4(
                     database, case_workspace, case_id, execution_profile,

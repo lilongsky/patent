@@ -16,7 +16,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from patent_review import cli  # noqa: E402
+from patent_review import cli, runner  # noqa: E402
 import patent_review.db as db_module  # noqa: E402
 from patent_review.artifacts import ArtifactError  # noqa: E402
 from patent_review.db import (  # noqa: E402
@@ -144,7 +144,7 @@ class MigrationAndCaseTest(M1TestCase):
         with contextlib.closing(connect(database)) as connection:
             self.assertEqual(
                 connection.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall(),
-                [(1,), (2,), (3,)],
+                [(1,), (2,), (3,), (4,)],
             )
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
@@ -164,6 +164,9 @@ class MigrationAndCaseTest(M1TestCase):
             versions = connection.execute(
                 "SELECT version, name FROM schema_migrations ORDER BY version"
             ).fetchall()
+            migration_004_sha256 = connection.execute(
+                "SELECT sha256 FROM schema_migrations WHERE version = 4"
+            ).fetchone()[0]
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
         self.assertTrue(
@@ -175,8 +178,14 @@ class MigrationAndCaseTest(M1TestCase):
             <= tables
         )
         self.assertEqual(versions, [
-            (1, "001_core.sql"), (2, "002_business_core.sql"), (3, "003_ordered_routes.sql")
+            (1, "001_core.sql"), (2, "002_business_core.sql"),
+            (3, "003_ordered_routes.sql"), (4, "004_tool_calls_immutable.sql"),
         ])
+        self.assertEqual(
+            migration_004_sha256,
+            hashlib.sha256((ROOT / "migrations" / "004_tool_calls_immutable.sql").read_bytes()).hexdigest(),
+        )
+        migrate(self.database)
 
     def test_resolve_forward_migrates_001_only_database(self):
         legacy_root = Path(self.temporary.name) / "legacy-workspace"
@@ -205,6 +214,7 @@ class MigrationAndCaseTest(M1TestCase):
                 [
                     (1, "001_core.sql"), (2, "002_business_core.sql"),
                     (3, "003_ordered_routes.sql"),
+                    (4, "004_tool_calls_immutable.sql"),
                 ],
             )
             self.assertEqual(
@@ -219,6 +229,70 @@ class MigrationAndCaseTest(M1TestCase):
             hashlib.sha256((ROOT / "migrations" / "001_core.sql").read_bytes()).hexdigest(),
             "cf385e114c3225c373c5b2a14243ec1955286542e5a55a539981d0458754c574",
         )
+
+    def test_004_upgrades_001_to_003_database(self):
+        legacy = Path(self.temporary.name) / "legacy-v3"
+        migrations = legacy / "migrations"
+        migrations.mkdir(parents=True)
+        for name in (
+            "001_core.sql", "002_business_core.sql", "003_ordered_routes.sql",
+        ):
+            shutil.copy(ROOT / "migrations" / name, migrations)
+        database = legacy / "workflow.sqlite"
+        migrate(database, migrations)
+        with contextlib.closing(connect(database)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall(), [(1,), (2,), (3,)])
+            connection.execute(
+                "INSERT INTO cases(case_id, original_input) VALUES (?, ?)",
+                (self.case_id, self.case_id),
+            )
+            connection.execute(
+                "INSERT INTO tasks VALUES (?, 'feature', 'feature', 'created')",
+                (self.case_id,),
+            )
+            connection.execute(
+                """
+                INSERT INTO route_snapshots VALUES (
+                    ?, 'feature', 1, 'provider', 'openai_chat_completions', 'model',
+                    NULL, NULL, NULL, ?, 'created'
+                )
+                """,
+                (self.case_id, "a" * 64),
+            )
+            connection.execute(
+                """
+                INSERT INTO attempts(
+                    case_id, task_key, attempt_id, execution_version, attempt_dir,
+                    status, execution_mode, source_attempt_id, started_at, finished_at, error_class
+                ) VALUES (?, 'feature', 'attempt_001', 1, 'attempts/feature/attempt_001',
+                          'completed', 'run', NULL, 'started', 'finished', NULL)
+                """,
+                (self.case_id,),
+            )
+            connection.execute(
+                """
+                INSERT INTO tool_calls(
+                    case_id, task_key, attempt_id, call_seq, tool_call_id, tool_name,
+                    status, started_at, finished_at, args_json, result_summary_json
+                ) VALUES (?, 'feature', 'attempt_001', 1, 'tool-1', 'read_file',
+                          'completed', 'started', 'finished', '{}', '{"status":"success"}')
+                """,
+                (self.case_id,),
+            )
+        shutil.copy(ROOT / "migrations" / "004_tool_calls_immutable.sql", migrations)
+        migrate(database, migrations)
+        with contextlib.closing(connect(database)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT version, name FROM schema_migrations ORDER BY version"
+            ).fetchall(), [
+                (1, "001_core.sql"), (2, "002_business_core.sql"),
+                (3, "003_ordered_routes.sql"), (4, "004_tool_calls_immutable.sql"),
+            ])
+            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "tool calls cannot be deleted"):
+                connection.execute("DELETE FROM tool_calls WHERE call_seq = 1")
 
     def test_v2_same_provider_fallback_migrates_without_losing_attribution(self):
         legacy = Path(self.temporary.name) / "legacy-v2"
@@ -506,6 +580,127 @@ class AttemptTest(M1TestCase):
                 ).fetchone()[0],
                 "completed",
             )
+
+
+class ToolCallTest(M1TestCase):
+    def test_tool_calls_are_immutable_and_atomically_bind_artifacts(self):
+        self.add_task("feature", "feature")
+        directory = self.create_attempt("feature", "attempt_001")
+        with contextlib.closing(connect(self.database)) as connection:
+            for call_seq in range(1, 5):
+                connection.execute(
+                    """
+                    INSERT INTO tool_calls(
+                        case_id, task_key, attempt_id, call_seq, tool_call_id,
+                        tool_name, status, started_at, args_json
+                    ) VALUES (?, 'feature', 'attempt_001', ?, ?, 'read_file',
+                              'running', 'started', ?)
+                    """,
+                    (self.case_id, call_seq, f"tool-{call_seq}", '{"path":"input"}'),
+                )
+            for statement, params in (
+                (
+                    "UPDATE tool_calls SET args_json = ? WHERE call_seq = 1",
+                    ('{"path":"forged"}',),
+                ),
+                (
+                    "UPDATE tool_calls SET tool_name = 'forged' WHERE call_seq = 1",
+                    (),
+                ),
+                (
+                    "UPDATE tool_calls SET started_at = 'forged' WHERE call_seq = 1",
+                    (),
+                ),
+                (
+                    "UPDATE tool_calls SET call_seq = 9 WHERE call_seq = 1",
+                    (),
+                ),
+            ):
+                with self.subTest(statement=statement), self.assertRaisesRegex(
+                    sqlite3.IntegrityError, "tool call identity is immutable"
+                ):
+                    connection.execute(statement, params)
+            with self.assertRaisesRegex(
+                sqlite3.IntegrityError, "running tool call may only terminate"
+            ):
+                connection.execute(
+                    "UPDATE tool_calls SET status = 'completed' WHERE call_seq = 1"
+                )
+            with self.assertRaisesRegex(
+                sqlite3.IntegrityError, "running tool call may only terminate"
+            ):
+                connection.execute(
+                    "UPDATE tool_calls SET status = 'completed', finished_at = ' ' WHERE call_seq = 1"
+                )
+            with self.assertRaisesRegex(
+                sqlite3.IntegrityError, "running tool call may only terminate"
+            ):
+                connection.execute(
+                    "UPDATE tool_calls SET result_summary_json = '{}' WHERE call_seq = 1"
+                )
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "tool calls cannot be deleted"):
+                connection.execute("DELETE FROM tool_calls WHERE call_seq = 4")
+            for call_seq, status in enumerate(("completed", "failed", "interrupted"), 1):
+                connection.execute(
+                    """
+                    UPDATE tool_calls
+                    SET status = ?, finished_at = 'finished', result_summary_json = ?,
+                        error_class = ?
+                    WHERE call_seq = ?
+                    """,
+                    (
+                        status, json.dumps({"status": status}),
+                        None if status == "completed" else "runner_interrupted",
+                        call_seq,
+                    ),
+                )
+            with self.assertRaisesRegex(
+                sqlite3.IntegrityError, "terminal tool call is immutable"
+            ):
+                connection.execute(
+                    "UPDATE tool_calls SET result_summary_json = '{}' WHERE call_seq = 1"
+                )
+            with self.assertRaisesRegex(
+                sqlite3.IntegrityError, "terminal tool call is immutable"
+            ):
+                connection.execute(
+                    "UPDATE tool_calls SET status = 'running', finished_at = NULL WHERE call_seq = 1"
+                )
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "tool calls cannot be deleted"):
+                connection.execute("DELETE FROM tool_calls WHERE call_seq = 1")
+            self.assertEqual(connection.execute(
+                "SELECT status, finished_at FROM tool_calls WHERE call_seq = 1"
+            ).fetchone(), ("completed", "finished"))
+
+        temporary = directory / ".tool.tmp"
+        final = directory / "tool.json"
+        payload = b"tool artifact"
+        temporary.write_bytes(payload)
+        artifact = register_artifact(
+            self.database, self.case_workspace, self.case_id, "feature", "attempt_001",
+            temporary.relative_to(self.case_workspace).as_posix(),
+            final.relative_to(self.case_workspace).as_posix(), "tool_result",
+            hashlib.sha256(payload).hexdigest(),
+        )
+        runner._record_tool_start(
+            self.database, self.case_id, "feature", "attempt_001", 5, "read_file",
+            execution_profile="fixture", args={"relative_path": artifact["relative_path"]},
+        )
+        runner._record_tool_end(
+            self.database, self.case_id, "feature", "attempt_001", 5,
+            {"status": "success"}, artifact=artifact,
+        )
+        with contextlib.closing(connect(self.database)) as connection:
+            row = connection.execute(
+                """
+                SELECT status, finished_at, result_summary_json, artifact_path, artifact_sha256
+                FROM tool_calls WHERE call_seq = 5
+                """
+            ).fetchone()
+        self.assertEqual(row[0], "completed")
+        self.assertTrue(row[1])
+        self.assertEqual(json.loads(row[2])["size_bytes"], len(payload))
+        self.assertEqual(row[3:], (artifact["relative_path"], artifact["sha256"]))
 
 
 class ArtifactTest(M1TestCase):

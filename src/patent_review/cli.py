@@ -7,6 +7,7 @@ import langsmith as ls
 from .config import ConfigError, load_runtime_config, validate_config
 from .db import BusinessRuleError, case_status
 from .aminer_mcp import AminerMcpClient, load_aminer_source
+from .anna_mcp import AnnaMcpClient, load_anna_source
 from .epo_mcp import EpoMcpClient, load_patent_source
 from .google_patents import (
     formal_compare_fetch_sources,
@@ -139,6 +140,36 @@ def _fixture_paper(document: dict) -> dict:
     }
 
 
+def _fixture_m45(document: dict) -> dict:
+    value = document.get("m4_5")
+    if not isinstance(value, dict):
+        return {}
+    anna_values = value.get("anna")
+    if not isinstance(anna_values, dict):
+        anna_values = {}
+
+    def fetch(context):
+        context["read_file"](context["pscreen_path"])
+        context["read_file"](context["input_packet_path"])
+        fetched = context["fetch_source"]("anna", context["doc_id"])
+        if fetched.get("status") == "success":
+            return context["submit_fetch"](fetched["receipt_id"])
+        return context["finish_fetch"](
+            "needs_input", fetched.get("error_class", "needs_normalization")
+        )
+
+    def compare(context):
+        for path, _sha256 in context["packet"]["inputs"].values():
+            context["read_file"](path)
+        return {"feature_comparisons": value.get("comparisons", [])}
+
+    return {
+        "m45_fetch_agent": fetch,
+        "m45_compare_agent": compare,
+        "anna_tools": _constant_calls(anna_values),
+    }
+
+
 def _runtime(args) -> tuple[str, dict | None, dict | None]:
     if args.fixture is not None:
         return "fixture", None, None
@@ -187,6 +218,9 @@ def build_parser() -> argparse.ArgumentParser:
         )
         milestone.add_argument(
             "--m4-4", action="store_true", help="run one Paper to PScreen vertical slice"
+        )
+        milestone.add_argument(
+            "--m4-5", action="store_true", help="run one NPL DOI Fetch to Compare vertical slice"
         )
         _add_runtime_options(action)
         action.add_argument(
@@ -262,12 +296,16 @@ def main(argv: list[str] | None = None) -> int:
                 task_value = document.get("task_info")
                 epo = None
                 aminer = None
+                anna = None
                 compare_sources = None
                 try:
                     if execution_profile == "formal" and args.m4_4:
                         aminer = AminerMcpClient(load_aminer_source())
                         aminer.validate()
-                    if execution_profile == "formal" and not args.m4_4 and (
+                    if execution_profile == "formal" and args.m4_5:
+                        anna = AnnaMcpClient(load_anna_source())
+                        anna.validate()
+                    if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and (
                         runtime_candidates is not None
                         and {"search", "screen", "fetch", "compare"}
                         <= set(runtime_candidates)
@@ -293,6 +331,7 @@ def main(argv: list[str] | None = None) -> int:
                         m4_1=args.m4_1,
                         m4_2=args.m4_2,
                         m4_3=args.m4_3,
+                        m4_5=args.m4_5,
                         resume=action == ("case", "resume"),
                         execution_profile=execution_profile,
                         routes=routes,
@@ -316,8 +355,17 @@ def main(argv: list[str] | None = None) -> int:
                             else {}
                         ),
                         **(
+                            _fixture_m45(document)
+                            if execution_profile == "fixture" and args.m4_5
+                            else {}
+                        ),
+                        **(
                             {"paper_tools": aminer.tool_adapters()}
                             if aminer is not None else {}
+                        ),
+                        **(
+                            {"anna_tools": anna.tool_adapters()}
+                            if anna is not None else {}
                         ),
                     )
                 finally:
@@ -325,6 +373,8 @@ def main(argv: list[str] | None = None) -> int:
                         aminer.close()
                     if epo is not None:
                         epo.close()
+                    if anna is not None:
+                        anna.close()
                 print(json.dumps(result, ensure_ascii=False))
             elif action == ("case", "provide-pdf"):
                 document = _fixture(args.fixture)
