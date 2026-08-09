@@ -62,8 +62,11 @@ FETCH_SOURCE_LIMIT = 8
 M45_SCHEMA_VERSION = 2
 M45_ANNA_RESPONSE_SCHEMA_VERSION = 1
 M46_SCHEMA_VERSION = 3
+M47_SCHEMA_VERSION = 1
 M46_SOURCES = ("anna", "mcp_pdf", "paddleocr_vl", "deepseek_ocr_2")
 M46_OCR_SOURCES = M46_SOURCES[2:]
+M47_MANUAL_REASON_CODES = {"manual_fulltext", "needs_normalization", "no_text"}
+M47_ANNA_MANUAL_ERROR_CLASSES = {"anna_no_exact_match"}
 ApplicantType = Literal[
     "university", "research_institute", "enterprise", "individual", "unknown"
 ]
@@ -127,6 +130,12 @@ to choose exactly one configured OCR source. The Runner never chooses OCR for yo
 repeat Anna, mcp_pdf, or OCR; do not invent paths, scan latest files, or expose source bodies.
 Submit only a Runner-issued receipt after normalized UTF-8 fulltext is verified. Otherwise
 finish with a bounded reason code. Do not call tools after a terminal result."""
+M47_MANUAL_FETCH_PROMPT = M46_FETCH_PROMPT + """
+
+This is manual-PDF recovery. The supplied PDF is already the only input artifact.
+Anna and every network source are forbidden. Your first fetch_source call must be
+fetch_source(\"mcp_pdf\", doc_id); after no_text, choose at most one configured OCR
+source. Keep the same four Runner tools and terminate through submit_fetch or finish_fetch."""
 M45_COMPARE_PROMPT = """You are the formal single-document NPL Compare Agent for M4.5.
 Read every exact file in packet.inputs, including selected TaskInfo, complete Feature,
 selected PScreen result, selected Fetch result, and normalized fulltext. Compare only the
@@ -2102,29 +2111,88 @@ def _validate_pdf(path: Path) -> tuple[str, int]:
     return sha256, size
 
 
-@contextmanager
-def _pdf_snapshot(pdf_path: Path):
+def _pdf_path(pdf_path: Path) -> Path:
     path = Path(pdf_path)
+    if not path.parts or ".." in path.parts:
+        raise M2Error("PDF input path is invalid")
     try:
-        if not stat.S_ISREG(path.lstat().st_mode):
+        path = Path(os.path.abspath(os.fspath(path)))
+        if path.anchor == os.sep and len(path.parts) > 2:
+            alias = Path(path.anchor, path.parts[1])
+            private = Path(path.anchor, "private", path.parts[1])
+            if (
+                alias.is_symlink()
+                and private.exists()
+                and os.path.realpath(alias) == os.fspath(private)
+            ):
+                path = private.joinpath(*path.parts[2:])
+        return path
+    except (OSError, TypeError, ValueError) as error:
+        raise M2Error("PDF input path is invalid") from error
+
+
+def _pdf_identity(info: os.stat_result) -> tuple[int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _pdf_open_fd(path: Path) -> tuple[int, int]:
+    root = Path(path.anchor)
+    root_fd = -1
+    try:
+        root_fd = os.open(str(root), _m46_fd_flags(directory=True))
+        file_fd = _m46_open_target(root_fd, path.relative_to(root).parts)
+        return root_fd, file_fd
+    except (M2Error, OSError, ValueError) as error:
+        if root_fd >= 0:
+            os.close(root_fd)
+        raise M2Error("PDF input must be a regular non-symlink file") from error
+
+
+def _pdf_visible_identity(path: Path) -> tuple[int, int, int, int]:
+    root_fd, file_fd = _pdf_open_fd(path)
+    try:
+        info = os.fstat(file_fd)
+        if not stat.S_ISREG(info.st_mode):
             raise M2Error("PDF input must be a regular non-symlink file")
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        return _pdf_identity(info)
     except M2Error:
         raise
     except OSError as error:
         raise M2Error("PDF input must be a regular non-symlink file") from error
+    finally:
+        os.close(file_fd)
+        os.close(root_fd)
+
+
+@contextmanager
+def _pdf_snapshot(pdf_path: Path):
+    path = _pdf_path(pdf_path)
+    root_fd, descriptor = _pdf_open_fd(path)
     try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise M2Error("PDF input must be a regular non-symlink file")
+        before, data, digest = _m46_fd_snapshot(descriptor)
+        after = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or _pdf_identity(before) != _pdf_identity(after)
+            or _pdf_visible_identity(path) != _pdf_identity(before)
+            or len(data) < 8
+            or not data.startswith(b"%PDF-")
+        ):
+            raise M2Error("PDF input changed during stable read")
         with tempfile.TemporaryDirectory(prefix="patent-pdf-input-") as directory:
             snapshot = Path(directory) / "original.pdf"
-            with os.fdopen(descriptor, "rb", closefd=False) as source, snapshot.open("xb") as target:
-                shutil.copyfileobj(source, target)
+            snapshot.write_bytes(data)
             os.chmod(snapshot, 0o444)
-            _validate_pdf(snapshot)
+            if sha256_file(snapshot) != (digest, len(data)):
+                raise M2Error("PDF snapshot hash verification failed")
             yield snapshot
+    except M2Error:
+        raise
+    except OSError as error:
+        raise M2Error("PDF input changed during stable read") from error
     finally:
         os.close(descriptor)
+        os.close(root_fd)
 
 
 def _existing_pdf_result(
@@ -2410,6 +2478,69 @@ def provide_pdf(
                 pdf_processor,
                 route_snapshots["fetch"],
                 execution_profile,
+            )
+
+
+def provide_paper_pdf(
+    workspace_root: Path,
+    identifier: str,
+    pdf_path: Path,
+    *,
+    paper_round_id: str,
+    m46_fetch_agent: Callable[[dict], object] | None = None,
+    m46_compare_agent: Callable[[dict], object] | None = None,
+    pdf_tools: Mapping[str, Callable[[dict], object]] | None = None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None = None,
+    execution_profile: str = "fixture",
+    routes: Mapping[str, dict] | None = None,
+) -> dict:
+    route_snapshots = _execution_routes(execution_profile, routes)
+    case_id, case_workspace, database = _case_paths(workspace_root, identifier)
+    with _pdf_snapshot(pdf_path) as snapshot:
+        with case_lock(case_workspace):
+            chain = _m45_selected_chain(database, case_workspace, case_id, paper_round_id)
+            input_snapshot = _m45_input_snapshot(chain, case_id)
+            input_selected = _selection_json(
+                database, case_workspace, case_id, input_snapshot["task_key"]
+            )
+            if input_selected is None:
+                raise M2Error("manual paper PDF input snapshot is missing")
+            input_selection = {**input_selected[0], "task_key": input_snapshot["task_key"]}
+            barrier_selection, barrier_value = _m47_manual_barrier(
+                database, case_workspace, case_id, chain, input_snapshot,
+                input_selection,
+            )
+            fetch_task_key = f"fetch_NPL_{chain['external_doc_id']}"
+            _interrupt_running(database, case_id, fetch_task_key)
+            manual_pdf_sha256, _size = _validate_pdf(snapshot)
+            history = _m46_fetch_history(
+                database, case_workspace, case_id, chain, input_selection,
+            )
+            reused = next(
+                (
+                    item for item in history["receipts"]
+                    if item.get("receipt", {}).get("source") == "manual_pdf"
+                    and item.get("receipt", {}).get("operation") == "manual_input"
+                    and item.get("pdf", {}).get("sha256") == manual_pdf_sha256
+                ),
+                None,
+            )
+            if reused is not None:
+                selected = _m47_close_selected_manual(
+                    database, case_workspace, case_id, route_snapshots,
+                    chain, input_selection, manual_pdf_sha256,
+                )
+                if selected is not None:
+                    return selected
+                return _m47_manual_reuse_result(
+                    case_id, paper_round_id, chain, barrier_selection,
+                    barrier_value, reused, history,
+                )
+            return _run_m4_6(
+                database, case_workspace, case_id, execution_profile,
+                route_snapshots, _m3_capacities(), m46_fetch_agent,
+                m46_compare_agent, None, pdf_tools, runtime_candidates,
+                paper_round_id=paper_round_id, manual_pdf_path=snapshot,
             )
 
 
@@ -10871,13 +11002,16 @@ def _m46_validate_receipt(
     source = receipt["source"]
     status = receipt["status"]
     operation = receipt["operation"]
-    if source not in M46_SOURCES or operation not in {"fetch_source", "reuse"}:
+    if source not in {*M46_SOURCES, "manual_pdf"} or operation not in {
+        "fetch_source", "manual_input", "reuse"
+    }:
         raise M2Error("fetch_receipt_integrity_failed")
     phases = {
         "anna": ("acquire", {"candidate", "failed"}),
         "mcp_pdf": ("text_extraction", {"no_text", "success", "failed"}),
         "paddleocr_vl": ("ocr", {"success", "failed"}),
         "deepseek_ocr_2": ("ocr", {"success", "failed"}),
+        "manual_pdf": ("manual_input", {"candidate"}),
     }
     expected_phase, allowed_statuses = phases[source]
     if receipt["phase"] != expected_phase or status not in allowed_statuses:
@@ -10903,6 +11037,13 @@ def _m46_validate_receipt(
                 or receipt["receipt_id"] != (
                     f"{receipt['task_key']}:{attempt_id}:{receipt['tool_call_seq']}:{source}"
                 )
+            )
+        )
+        or (
+            operation == "manual_input"
+            and (
+                receipt["tool_call_seq"] is not None
+                or receipt["receipt_id"] != f"{receipt['task_key']}:{attempt_id}:manual_pdf"
             )
         )
         or (
@@ -11034,7 +11175,7 @@ def _m46_validate_receipt(
             )
         ):
             raise M2Error("fetch_receipt_integrity_failed")
-    elif source == "anna":
+    elif source in {"anna", "manual_pdf"}:
         if receipt["prior_receipt_path"] is not None or receipt["prior_receipt_sha256"] is not None:
             raise M2Error("fetch_receipt_integrity_failed")
         if receipt["source_attempt_id"] != attempt_id:
@@ -11057,7 +11198,7 @@ def _m46_validate_receipt(
             raise M2Error("fetch_receipt_integrity_failed")
         if source == "mcp_pdf" and not (
             (
-                prior_record.get("source") == "anna"
+                prior_record.get("source") in {"anna", "manual_pdf"}
                 and prior_record.get("status") in {"candidate", "needs_normalization"}
             )
             or (prior_record.get("source") == source and prior_record.get("status") == "success")
@@ -11071,6 +11212,8 @@ def _m46_validate_receipt(
             or (prior_record.get("source") == source and prior_record.get("status") == "success")
         ):
             raise M2Error("fetch_receipt_integrity_failed")
+    if operation == "manual_input":
+        return dict(receipt), candidate_artifact, fulltext_artifact, pdf_artifact, receipt_artifact
     if operation == "fetch_source" and (
         not isinstance(receipt["tool_call_seq"], int) or receipt["tool_call_seq"] < 1
     ):
@@ -11189,8 +11332,39 @@ def _m46_fetch_invoke(
         workspace, context, path, next_seq()
     )
 
+    manual_pdf_path = context.get("_m47_manual_pdf_path")
+    if manual_pdf_path is not None:
+        if not isinstance(manual_pdf_path, str):
+            raise M2Error("manual PDF path is invalid")
+        manual_path = Path(manual_pdf_path)
+        _validate_pdf(manual_path)
+        manual_candidate = _register_bytes(
+            context["_database"], workspace, context["case_id"], context["task_key"],
+            context["_attempt_id"], context["_attempt_dir"], "candidate.pdf",
+            "npl_candidate_pdf", manual_path.read_bytes(),
+        )
+        manual_receipt = _m46_receipt_value(
+            context, call_seq=None, source="manual_pdf", operation="manual_input",
+            status="candidate", phase="manual_input", content_type="pdf",
+            identity_status="passed", source_attempt_id=context["_attempt_id"],
+            prior=None, pdf_candidate=manual_candidate, candidate=manual_candidate,
+            fulltext=None, reason_code=None,
+            receipt_id=f"{context['task_key']}:{context['_attempt_id']}:manual_pdf",
+        )
+        manual_receipt_artifact = _register_json(
+            context["_database"], workspace, context["case_id"], context["task_key"],
+            context["_attempt_id"], context["_attempt_dir"],
+            "receipts/00-manual_pdf.json", "fetch_receipt", manual_receipt,
+        )
+        state["pdf_candidate"] = manual_candidate
+        state["prior_receipt"] = _m46_receipt_context(
+            manual_receipt, manual_receipt_artifact
+        )
+        state["allowed_sources"] = ["mcp_pdf"]
+        context["phase"] = "text_extraction"
+
     resume_source = context.get("_m46_resume_source")
-    if isinstance(resume_source, Mapping):
+    if manual_pdf_path is None and isinstance(resume_source, Mapping):
         try:
             source_candidate = resume_source.get("candidate")
             if not isinstance(source_candidate, Mapping):
@@ -11674,7 +11848,7 @@ def _m46_fetch_invoke(
                 "status": status, "reason_code": reason_code,
             }, {"status": "failed", "error_class": "invalid_fetch_terminal"})
         if isinstance(pending, Mapping) and pending.get("outcome") in {"candidate", "no_text"}:
-            if reason_code not in {"needs_normalization", "no_text"}:
+            if reason_code not in M47_MANUAL_REASON_CODES:
                 return record_terminal("finish_fetch", {
                     "status": status, "reason_code": reason_code,
                 }, {"status": "failed", "error_class": "invalid_fetch_terminal"})
@@ -11802,7 +11976,7 @@ def _m46_validate_fetch_result_value(
                 or result["candidate_sha256"] != pdf["sha256"]
                 or result["content_type"] != "pdf"
                 or result["identity_status"] != "passed"
-                or result["reason_code"] not in {"needs_normalization", "no_text"}
+                or result["reason_code"] not in M47_MANUAL_REASON_CODES
             ):
                 raise M2Error("fetch_result_integrity_failed")
         elif status == "failed":
@@ -12329,19 +12503,21 @@ def _m46_fetch_stage(
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
     chain: Mapping[str, object],
     input_snapshot: Mapping[str, object],
+    manual_pdf_path: Path | None = None,
 ) -> tuple[dict, dict] | dict:
     task_key = f"fetch_NPL_{chain['external_doc_id']}"
     route = _m3_route(routes, "fetch")
     history = _m46_fetch_history(database, workspace, case_id, chain, input_snapshot)
-    existing = _m46_selected_fetch(database, workspace, case_id, chain, input_snapshot)
-    if existing is not None:
-        return existing
-    if isinstance(history.get("terminal"), Mapping):
-        return {
-            "result": history["terminal"]["result"],
-            "artifact": history["terminal"]["artifact"],
-        }
-    success = history.get("success")
+    if manual_pdf_path is None:
+        existing = _m46_selected_fetch(database, workspace, case_id, chain, input_snapshot)
+        if existing is not None:
+            return existing
+        if isinstance(history.get("terminal"), Mapping):
+            return {
+                "result": history["terminal"]["result"],
+                "artifact": history["terminal"]["artifact"],
+            }
+    success = history.get("success") if manual_pdf_path is None else None
     if isinstance(success, Mapping):
         if success.get("schema_version") == M45_SCHEMA_VERSION:
             return _m45_reuse_fetch(
@@ -12411,7 +12587,7 @@ def _m46_fetch_stage(
                 if _attempt_is_running(database, case_id, task_key, attempt_id):
                     terminate_attempt(database, case_id, task_key, attempt_id, "failed", error_class="fetch_reuse_failed")
                 raise
-    normalization = history.get("normalization")
+    normalization = history.get("normalization") if manual_pdf_path is None else None
     context = {
         "case_id": case_id,
         "task_key": task_key,
@@ -12436,6 +12612,8 @@ def _m46_fetch_stage(
         "_m46": True,
         "_fetch_state": {},
     }
+    if manual_pdf_path is not None:
+        context["_m47_manual_pdf_path"] = str(manual_pdf_path)
     if isinstance(normalization, Mapping):
         context["_m46_resume_source"] = normalization
         context["_m46_prior_receipts"] = [
@@ -12449,7 +12627,8 @@ def _m46_fetch_stage(
         database, workspace, case_id, task_key, route, profile, capacities["fetch"],
         invoke, m46_fetch_agent,
         None if runtime_candidates is None else runtime_candidates.get("fetch"),
-        M46_FETCH_PROMPT, context, "fetch",
+        M47_MANUAL_FETCH_PROMPT if manual_pdf_path is not None else M46_FETCH_PROMPT,
+        context, "fetch",
         lambda model, case_workspace, prompt: create_langchain_m3_agent(
             "npl_fetch", model, case_workspace, prompt
         ),
@@ -12500,7 +12679,11 @@ def _m46_fetch_stage(
             except (ArtifactError, KeyError, M2Error, OSError, UnicodeError, json.JSONDecodeError) as error:
                 terminate_attempt(database, case_id, task_key, attempt_id, "failed", error_class="fetch_receipt_invalid")
                 raise M2Error("M4.6 Fetch receipt is invalid") from error
-        status = "needs_normalization" if reason in {"needs_normalization", "no_text"} and candidate is not None else "failed"
+        status = (
+            "needs_normalization"
+            if reason in M47_MANUAL_REASON_CODES and candidate is not None
+            else "failed"
+        )
         return _m46_fetch_failure(
             database, workspace, case_id, route, chain, input_snapshot,
             attempt_id, attempt_dir, status, reason,
@@ -12619,6 +12802,543 @@ def _m46_barrier_snapshot(
     }
 
 
+def _m47_fetch_pointer(fetch_value: Mapping[str, object]) -> dict:
+    result = fetch_value["result"]
+    artifact = fetch_value["artifact"]
+    attempt_id = artifact.get("attempt_id") or Path(artifact["relative_path"]).parent.name
+    return {
+        "task_key": result["task_key"],
+        "attempt_id": attempt_id,
+        "artifact_path": artifact["relative_path"],
+        "artifact_sha256": artifact["sha256"],
+        "status": result["status"],
+        "reason_code": result.get("reason_code"),
+    }
+
+
+def _m47_manual_pdf_pointer(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    fetch_selection: Mapping[str, object],
+    fetch_result: Mapping[str, object],
+) -> dict | None:
+    receipt_path = fetch_result.get("receipt_path")
+    receipt_sha256 = fetch_result.get("receipt_sha256")
+    if not isinstance(receipt_path, str) or not isinstance(receipt_sha256, str):
+        return None
+    receipt, _artifact = _m46_read_receipt(
+        database, workspace, case_id, receipt_path, receipt_sha256
+    )
+    seen = set()
+    manual_receipt = receipt
+    manual_artifact = _artifact
+    while manual_receipt.get("source") != "manual_pdf":
+        prior_path = manual_receipt.get("prior_receipt_path")
+        prior_sha256 = manual_receipt.get("prior_receipt_sha256")
+        if (
+            not isinstance(prior_path, str)
+            or not isinstance(prior_sha256, str)
+            or (prior_path, prior_sha256) in seen
+        ):
+            return None
+        seen.add((prior_path, prior_sha256))
+        manual_receipt, manual_artifact = _m46_read_receipt(
+            database, workspace, case_id, prior_path, prior_sha256
+        )
+    if manual_receipt.get("operation") != "manual_input":
+        raise M2Error("manual PDF receipt binding is invalid")
+    candidate_path = manual_receipt.get("pdf_candidate_path")
+    candidate_sha256 = manual_receipt.get("pdf_candidate_sha256")
+    if not isinstance(candidate_path, str) or not isinstance(candidate_sha256, str):
+        raise M2Error("manual PDF candidate binding is invalid")
+    candidate = _registered_artifact(
+        database, workspace, case_id, candidate_path, candidate_sha256
+    )
+    if candidate["attempt_id"] != fetch_selection["attempt_id"]:
+        raise M2Error("manual PDF candidate attempt binding is invalid")
+    return {
+        "receipt": {
+            "task_key": manual_artifact["task_key"],
+            "attempt_id": manual_artifact["attempt_id"],
+            "artifact_path": manual_artifact["relative_path"],
+            "artifact_sha256": manual_artifact["sha256"],
+        },
+        "candidate": {
+            "task_key": candidate["task_key"],
+            "attempt_id": candidate["attempt_id"],
+            "artifact_path": candidate["relative_path"],
+            "artifact_sha256": candidate["sha256"],
+        },
+    }
+
+
+def _m47_manual_barrier_snapshot(
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    candidate_selection: Mapping[str, object],
+    candidate_snapshot: Mapping[str, object],
+    upstream_fetch: Mapping[str, object],
+    *,
+    status: str,
+    reason_code: str,
+    manual_pdf: Mapping[str, object] | None = None,
+    fetch: Mapping[str, object] | None = None,
+    compare: Mapping[str, object] | None = None,
+) -> dict:
+    pointer = lambda value: None if value is None else {
+        "task_key": value["task_key"], "attempt_id": value["attempt_id"],
+        "artifact_path": value["artifact_path"], "artifact_sha256": value["artifact_sha256"],
+    }
+    return {
+        "schema_version": M47_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": f"barrier:manual-paper-pdf:{chain['paper_round_id']}",
+        "paper_round_id": chain["paper_round_id"],
+        "source_round_id": chain["source_round_id"],
+        "status": status,
+        "waiting_input_type": "manual_paper_pdf",
+        "round_barrier": "closed" if compare is not None else "open",
+        "selected": {
+            "input_snapshot": pointer(input_snapshot),
+            "candidate_snapshot": {
+                "task_key": candidate_snapshot["task_key"],
+                "selection_seq": candidate_selection["selection_seq"],
+                "attempt_id": candidate_selection["attempt_id"],
+                "artifact_path": candidate_selection["artifact_path"],
+                "artifact_sha256": candidate_selection["artifact_sha256"],
+            },
+            "upstream_fetch": dict(upstream_fetch),
+            "manual_pdf": None if manual_pdf is None else {
+                "receipt": pointer(manual_pdf["receipt"]),
+                "candidate": pointer(manual_pdf["candidate"]),
+            },
+            "fetch": pointer(fetch),
+            "compare": pointer(compare),
+        },
+        "candidate": {
+            "doc_type": "scholar_paper", "doc_id": chain["doc_id"],
+            "external_doc_id": chain["external_doc_id"],
+            "doi_sha256": _m45_doi_sha256(chain),
+            "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+            "matched_feature_count": len(chain["matched_feature_ids"]),
+        },
+        "input_contract_sha256": chain["paper_result"]["input_contract_sha256"],
+        "overall_m4_coverage": "unchanged",
+        "advancement_authority": "validated_selected_fetch_and_compare_only",
+        "reason_code": reason_code,
+        "deferred": {
+            "public_doi_fallback": "deferred_m4_7",
+            "additional_paper_candidates_and_rounds": "deferred_m4_7",
+            "automatic_next_paper_round_and_stagnation": "deferred_m4_7",
+            "gap_source_routing_merge": "deferred_m4_7",
+            "m4_overall_coverage": "not_closed_by_m4_7",
+            "judge_report": "not_started_m5",
+        },
+    }
+
+
+def _m47_manual_barrier(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    input_selection: Mapping[str, object],
+) -> tuple[dict, dict]:
+    selected = _selection_json(
+        database, workspace, case_id,
+        f"barrier:manual-paper-pdf:{chain['paper_round_id']}",
+    )
+    if selected is None:
+        raise M2Error("manual paper PDF barrier is missing")
+    selection, value = selected
+    selected_value = value.get("selected")
+    if selection.get("action") != "select" or not isinstance(selected_value, Mapping):
+        raise M2Error("manual paper PDF barrier selection is invalid")
+    barrier_task_key = f"barrier:manual-paper-pdf:{chain['paper_round_id']}"
+    barrier_artifact = _registered_artifact(
+        database, workspace, case_id,
+        selection["artifact_path"], selection["artifact_sha256"],
+    )
+    if (
+        value.get("task_key") != barrier_task_key
+        or barrier_artifact["task_key"] != barrier_task_key
+        or barrier_artifact["attempt_id"] != selection["attempt_id"]
+        or barrier_artifact["kind"] != "barrier_snapshot"
+    ):
+        raise M2Error("manual paper PDF barrier selection is invalid")
+    if value.get("status") == "closed":
+        raise M2Error("manual paper PDF barrier is already closed")
+    if (
+        value.get("schema_version") != M47_SCHEMA_VERSION
+        or value.get("waiting_input_type") != "manual_paper_pdf"
+        or value.get("status") != "open"
+        or value.get("round_barrier") != "open"
+        or value.get("paper_round_id") != chain["paper_round_id"]
+        or value.get("source_round_id") != chain["source_round_id"]
+        or value.get("candidate") != {
+            "doc_type": "scholar_paper", "doc_id": chain["doc_id"],
+            "external_doc_id": chain["external_doc_id"],
+            "doi_sha256": _m45_doi_sha256(chain),
+            "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+            "matched_feature_count": len(chain["matched_feature_ids"]),
+        }
+        or value.get("input_contract_sha256") != chain["paper_result"]["input_contract_sha256"]
+        or selected_value.get("input_snapshot") != {
+            "task_key": input_snapshot["task_key"],
+            "attempt_id": input_selection["attempt_id"],
+            "artifact_path": input_selection["artifact_path"],
+            "artifact_sha256": input_selection["artifact_sha256"],
+        }
+    ):
+        raise M2Error("manual paper PDF barrier binding is invalid")
+    input_artifact = _registered_artifact(
+        database, workspace, case_id,
+        input_selection["artifact_path"], input_selection["artifact_sha256"],
+    )
+    try:
+        input_value = json.loads(
+            secure_path(workspace, input_selection["artifact_path"], must_exist=True)
+            .read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("manual paper PDF input snapshot is invalid") from error
+    if (
+        input_artifact["task_key"] != input_snapshot["task_key"]
+        or input_artifact["attempt_id"] != input_selection["attempt_id"]
+        or input_artifact["kind"] != "barrier_snapshot"
+        or input_value != input_snapshot
+    ):
+        raise M2Error("manual paper PDF input snapshot is invalid")
+
+    upstream = selected_value.get("upstream_fetch")
+    if (
+        not isinstance(upstream, Mapping)
+        or set(upstream) != {
+            "task_key", "attempt_id", "artifact_path", "artifact_sha256",
+            "status", "reason_code",
+        }
+        or upstream["task_key"] != f"fetch_NPL_{chain['external_doc_id']}"
+    ):
+        raise M2Error("manual paper PDF upstream Fetch binding is invalid")
+    try:
+        upstream_artifact = _registered_artifact(
+            database, workspace, case_id,
+            upstream["artifact_path"], upstream["artifact_sha256"],
+        )
+        upstream_value = json.loads(
+            secure_path(workspace, upstream["artifact_path"], must_exist=True)
+            .read_text(encoding="utf-8")
+        )
+        if not isinstance(upstream_value, Mapping):
+            raise M2Error("manual paper PDF upstream Fetch result is invalid")
+        validated_upstream, _candidate, _fulltext, _pdf = _m46_validate_fetch_result_value(
+            database, workspace, case_id, chain, input_selection,
+            upstream["attempt_id"], upstream_value,
+        )
+    except (ArtifactError, KeyError, M2Error, OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("manual paper PDF upstream Fetch binding is invalid") from error
+    if (
+        upstream_artifact["task_key"] != upstream["task_key"]
+        or upstream_artifact["attempt_id"] != upstream["attempt_id"]
+        or upstream_artifact["kind"] != "fetch_result"
+        or validated_upstream["status"] != upstream["status"]
+        or validated_upstream.get("reason_code") != upstream["reason_code"]
+    ):
+        raise M2Error("manual paper PDF upstream Fetch binding is invalid")
+
+    candidate_pointer = selected_value.get("candidate_snapshot")
+    if not isinstance(candidate_pointer, Mapping):
+        raise M2Error("manual paper PDF candidate selection is missing")
+    candidate_task_key = f"candidate-state:m4-6:{chain['paper_round_id']}"
+    pointer_keys = {
+        "task_key", "attempt_id", "artifact_path", "artifact_sha256",
+    }
+    selection_seq = candidate_pointer.get("selection_seq")
+    if selection_seq is not None:
+        pointer_keys.add("selection_seq")
+    if (
+        set(candidate_pointer) != pointer_keys
+        or candidate_pointer.get("task_key") != candidate_task_key
+        or not isinstance(candidate_pointer.get("attempt_id"), str)
+        or not isinstance(candidate_pointer.get("artifact_path"), str)
+        or not isinstance(candidate_pointer.get("artifact_sha256"), str)
+        or (
+            selection_seq is not None
+            and (not isinstance(selection_seq, int) or isinstance(selection_seq, bool))
+        )
+    ):
+        raise M2Error("manual paper PDF candidate selection is invalid")
+    with closing(sqlite3.connect(database)) as connection:
+        connection.row_factory = sqlite3.Row
+        if selection_seq is None:
+            historical_rows = connection.execute(
+                "SELECT selection_seq, action, attempt_id, artifact_path, artifact_sha256, actor "
+                "FROM task_selections WHERE case_id = ? AND task_key = ? "
+                "AND action = 'select' AND attempt_id = ? AND artifact_path = ? "
+                "AND artifact_sha256 = ?",
+                (
+                    case_id, candidate_task_key, candidate_pointer["attempt_id"],
+                    candidate_pointer["artifact_path"], candidate_pointer["artifact_sha256"],
+                ),
+            ).fetchall()
+        else:
+            historical_rows = connection.execute(
+                "SELECT selection_seq, action, attempt_id, artifact_path, artifact_sha256, actor "
+                "FROM task_selections WHERE case_id = ? AND task_key = ? "
+                "AND selection_seq = ? AND action = 'select'",
+                (case_id, candidate_task_key, selection_seq),
+            ).fetchall()
+    if len(historical_rows) != 1:
+        raise M2Error("manual paper PDF candidate selection is missing")
+    candidate_selection = dict(historical_rows[0])
+    if any(
+        candidate_selection[key] != candidate_pointer[key]
+        for key in ("attempt_id", "artifact_path", "artifact_sha256")
+    ) or (
+        selection_seq is not None
+        and candidate_selection["selection_seq"] != selection_seq
+    ):
+        raise M2Error("manual paper PDF candidate selection is invalid")
+    candidate_artifact = _registered_artifact(
+        database, workspace, case_id,
+        candidate_pointer["artifact_path"], candidate_pointer["artifact_sha256"],
+    )
+    try:
+        candidate_value = json.loads(
+            secure_path(workspace, candidate_pointer["artifact_path"], must_exist=True)
+            .read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("manual paper PDF candidate snapshot is invalid") from error
+    expected_candidate_fields = {
+        "schema_version", "case_id", "task_key", "paper_round_id", "source_round_id",
+        "doc_type", "doc_id", "external_doc_id", "doi_sha256",
+        "candidate_identity_sha256", "matched_feature_count", "input_snapshot", "fetch",
+        "compare", "status", "reason_code", "round_barrier", "advancement_authority",
+    }
+    expected_candidate_identity = {
+        "schema_version": M46_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": candidate_task_key,
+        "paper_round_id": chain["paper_round_id"],
+        "source_round_id": chain["source_round_id"],
+        "doc_type": "scholar_paper",
+        "doc_id": chain["doc_id"],
+        "external_doc_id": chain["external_doc_id"],
+        "doi_sha256": _m45_doi_sha256(chain),
+        "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+        "matched_feature_count": len(chain["matched_feature_ids"]),
+        "input_snapshot": dict(selected_value["input_snapshot"]),
+        "advancement_authority": "validated_selected_fetch_and_compare_only",
+    }
+    if (
+        candidate_artifact["task_key"] != candidate_task_key
+        or candidate_artifact["attempt_id"] != candidate_pointer["attempt_id"]
+        or candidate_artifact["kind"] != "candidate_queue_snapshot"
+        or not isinstance(candidate_value, Mapping)
+        or set(candidate_value) != expected_candidate_fields
+        or any(candidate_value[key] != expected for key, expected in expected_candidate_identity.items())
+        or candidate_value["status"] not in {"failed", "needs_normalization", "selected"}
+        or candidate_value["round_barrier"] != (
+            "closed" if candidate_value["status"] == "selected" else "open"
+        )
+    ):
+        raise M2Error("manual paper PDF candidate binding is invalid")
+    return selection, value
+
+
+def _m47_manual_reuse_result(
+    case_id: str,
+    paper_round_id: str,
+    chain: Mapping[str, object],
+    barrier_selection: Mapping[str, object],
+    barrier: Mapping[str, object],
+    manual_record: Mapping[str, object],
+    history: Mapping[str, object],
+) -> dict:
+    result_record = next(
+        (
+            item for item in history["results"]
+            if item.get("attempt_id") == manual_record.get("attempt_id")
+        ),
+        None,
+    )
+    result = None if result_record is None else result_record.get("result")
+    artifact = None if result_record is None else result_record.get("artifact")
+    status = (
+        "m4_6_fetch_needs_normalization"
+        if isinstance(result, Mapping) and result.get("status") == "needs_normalization"
+        else "m4_6_fetch_failed"
+        if isinstance(result, Mapping) and result.get("status") == "failed"
+        else "m4_7_manual_pdf_reused"
+    )
+    pdf = manual_record.get("pdf")
+    return {
+        "case_id": case_id,
+        "status": status,
+        "paper_round_id": paper_round_id,
+        "doc_id": chain["doc_id"],
+        "fetch_result_path": None if artifact is None else artifact["relative_path"],
+        "fetch_result_sha256": None if artifact is None else artifact["sha256"],
+        "barrier_path": barrier_selection["artifact_path"],
+        "barrier_sha256": barrier_selection["artifact_sha256"],
+        "waiting_input_type": "manual_paper_pdf",
+        "manual_barrier_path": barrier_selection["artifact_path"],
+        "manual_barrier_sha256": barrier_selection["artifact_sha256"],
+        "manual_pdf_attempt_id": manual_record["attempt_id"],
+        "manual_pdf_candidate_path": None if not isinstance(pdf, Mapping) else pdf["relative_path"],
+        "manual_pdf_candidate_sha256": None if not isinstance(pdf, Mapping) else pdf["sha256"],
+        "deferred": barrier["deferred"],
+    }
+
+
+def _m47_close_selected_manual(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    routes: Mapping[str, dict],
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    manual_pdf_sha256: str,
+) -> dict | None:
+    fetch_value = _m46_selected_fetch(
+        database, workspace, case_id, chain, input_snapshot,
+    )
+    if fetch_value is None:
+        return None
+    fetch_selection, fetch_result = fetch_value
+    compare_value = _m45_selected_compare(
+        database, workspace, case_id, chain, input_snapshot,
+        fetch_selection, fetch_result,
+    )
+    if compare_value is None:
+        return None
+    compare_selection, _compare_result = compare_value
+    candidate_snapshot = _m46_candidate_snapshot(
+        case_id, chain, input_snapshot, fetch_selection, compare_selection,
+        status="selected",
+    )
+    candidate_selection = _persist_m4_1_snapshot(
+        database, workspace, case_id, routes["coordinator"], candidate_snapshot,
+        [input_snapshot["task_key"], fetch_selection["task_key"], compare_selection["task_key"]],
+    )
+    barrier = _m46_barrier_snapshot(
+        case_id, chain, input_snapshot, candidate_selection, candidate_snapshot,
+        fetch_selection, compare_selection, status="closed",
+    )
+    barrier_selection = _persist_m4_1_snapshot(
+        database, workspace, case_id, routes["coordinator"], barrier,
+        [candidate_snapshot["task_key"]],
+    )
+    manual_pdf = _m47_manual_pdf_pointer(
+        database, workspace, case_id, fetch_selection, fetch_result,
+    )
+    if manual_pdf is None:
+        raise M2Error("manual PDF receipt is not bound to selected Fetch")
+    if manual_pdf["candidate"]["artifact_sha256"] != manual_pdf_sha256:
+        return None
+    manual_barrier = _m47_manual_barrier_snapshot(
+        case_id, chain, input_snapshot, candidate_selection, candidate_snapshot,
+        _m47_fetch_pointer({
+            "result": fetch_result,
+            "artifact": {
+                "attempt_id": fetch_selection["attempt_id"],
+                "relative_path": fetch_selection["artifact_path"],
+                "sha256": fetch_selection["artifact_sha256"],
+            },
+        }),
+        status="closed", reason_code="manual_fulltext", manual_pdf=manual_pdf,
+        fetch=fetch_selection, compare=compare_selection,
+    )
+    manual_barrier_selection = _persist_m4_1_snapshot(
+        database, workspace, case_id, routes["coordinator"], manual_barrier,
+        [candidate_snapshot["task_key"]],
+    )
+    _update_case(database, case_id, "active", "m4_7_manual_paper_pdf_resumed")
+    return {
+        "case_id": case_id,
+        "status": "m4_6_npl_fetch_compare_selected",
+        "paper_round_id": chain["paper_round_id"],
+        "doc_id": chain["doc_id"],
+        "fetch_result_path": fetch_selection["artifact_path"],
+        "fetch_result_sha256": fetch_selection["artifact_sha256"],
+        "compare_result_path": compare_selection["artifact_path"],
+        "compare_result_sha256": compare_selection["artifact_sha256"],
+        "barrier_path": barrier_selection["artifact_path"],
+        "barrier_sha256": barrier_selection["artifact_sha256"],
+        "deferred": barrier["deferred"],
+        "manual_barrier_path": manual_barrier_selection["artifact_path"],
+        "manual_barrier_sha256": manual_barrier_selection["artifact_sha256"],
+    }
+
+
+def _m47_manual_recovery_allowed(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    chain: Mapping[str, object],
+    input_snapshot: Mapping[str, object],
+    failure: Mapping[str, object],
+) -> bool:
+    if failure.get("status") == "needs_normalization":
+        if not isinstance(failure.get("candidate_path"), str):
+            return False
+        receipt_path = failure.get("receipt_path")
+        receipt_sha256 = failure.get("receipt_sha256")
+        if not isinstance(receipt_path, str) or not isinstance(receipt_sha256, str):
+            return False
+        task_key = f"fetch_NPL_{chain['external_doc_id']}"
+        with closing(sqlite3.connect(database)) as connection:
+            attempt = connection.execute(
+                "SELECT attempt_id FROM attempts WHERE case_id = ? AND task_key = ? "
+                "ORDER BY rowid DESC LIMIT 1",
+                (case_id, task_key),
+            ).fetchone()
+        if attempt is None:
+            return False
+        try:
+            receipt, _candidate, _fulltext, _pdf, _artifact = _m46_validate_receipt(
+                database, workspace, case_id, chain, input_snapshot,
+                attempt[0], receipt_path, receipt_sha256,
+            )
+        except (ArtifactError, KeyError, M2Error, OSError, UnicodeError, json.JSONDecodeError):
+            return False
+        return receipt["source"] == "mcp_pdf" and receipt["status"] == "no_text"
+    if failure.get("status") != "failed":
+        return False
+    if failure.get("candidate_path") is not None:
+        return False
+    if failure.get("content_type") is not None or failure.get("identity_status") != "unknown":
+        return False
+    task_key = f"fetch_NPL_{chain['external_doc_id']}"
+    with closing(sqlite3.connect(database)) as connection:
+        attempt = connection.execute(
+            "SELECT attempt_id FROM attempts WHERE case_id = ? AND task_key = ? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (case_id, task_key),
+        ).fetchone()
+        rows = [] if attempt is None else connection.execute(
+        "SELECT status, args_json, error_class FROM tool_calls "
+            "WHERE case_id = ? AND task_key = ? AND attempt_id = ? "
+            "AND tool_name = 'fetch_source' ORDER BY call_seq",
+            (case_id, task_key, attempt[0]),
+        ).fetchall()
+    try:
+        sources = [(status, json.loads(args), error_class) for status, args, error_class in rows]
+    except (TypeError, UnicodeError, json.JSONDecodeError):
+        return False
+    return bool(sources) and all(
+        status == "failed"
+        and args.get("source") == "anna"
+        and error_class in M47_ANNA_MANUAL_ERROR_CLASSES
+        for status, args, error_class in sources
+        if isinstance(args, Mapping)
+    ) and all(isinstance(args, Mapping) for _status, args, _error_class in sources)
+
+
 def _run_m4_6(
     database: Path,
     workspace: Path,
@@ -12633,6 +13353,7 @@ def _run_m4_6(
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
     *,
     paper_round_id: str,
+    manual_pdf_path: Path | None = None,
 ) -> dict:
     chain = _m45_selected_chain(database, workspace, case_id, paper_round_id)
     snapshot = _m45_input_snapshot(chain, case_id)
@@ -12644,6 +13365,7 @@ def _run_m4_6(
         database, workspace, case_id, profile, routes, capacities,
         m46_fetch_agent, anna_tools, pdf_tools, runtime_candidates,
         chain, input_selection,
+        manual_pdf_path,
     )
     if not isinstance(fetch_value, tuple):
         failure = fetch_value["result"]
@@ -12663,6 +13385,38 @@ def _run_m4_6(
             database, workspace, case_id, routes["coordinator"], barrier,
             [candidate_snapshot["task_key"]],
         )
+        manual_barrier_selection = None
+        manual_barrier = None
+        if manual_pdf_path is None and _m47_manual_recovery_allowed(
+            database, workspace, case_id, chain, input_selection, failure
+        ):
+            manual_barrier = _m47_manual_barrier_snapshot(
+                case_id, chain, input_selection, candidate_selection, candidate_snapshot,
+                _m47_fetch_pointer(fetch_value), status="open",
+                reason_code=failure["reason_code"],
+            )
+            manual_barrier_selection = _persist_m4_1_snapshot(
+                database, workspace, case_id, routes["coordinator"], manual_barrier,
+                [candidate_snapshot["task_key"]],
+            )
+            _update_case(database, case_id, "waiting_user", "manual_paper_pdf")
+        elif manual_pdf_path is not None:
+            current_manual = _selection_json(
+                database, workspace, case_id,
+                f"barrier:manual-paper-pdf:{paper_round_id}",
+            )
+            if current_manual is None or current_manual[1].get("status") != "open":
+                raise M2Error("manual paper PDF barrier is not open")
+            manual_barrier = _m47_manual_barrier_snapshot(
+                case_id, chain, input_selection, candidate_selection, candidate_snapshot,
+                _m47_fetch_pointer(fetch_value), status="open",
+                reason_code=current_manual[1].get("reason_code") or "manual_fulltext",
+            )
+            manual_barrier_selection = _persist_m4_1_snapshot(
+                database, workspace, case_id, routes["coordinator"], manual_barrier,
+                [candidate_snapshot["task_key"]],
+            )
+            _update_case(database, case_id, "waiting_user", "manual_paper_pdf")
         return {
             "case_id": case_id,
             "status": "m4_6_fetch_needs_normalization"
@@ -12674,6 +13428,11 @@ def _run_m4_6(
             "barrier_path": barrier_selection["artifact_path"],
             "barrier_sha256": barrier_selection["artifact_sha256"],
             "deferred": barrier["deferred"],
+            **({
+                "waiting_input_type": "manual_paper_pdf",
+                "manual_barrier_path": manual_barrier_selection["artifact_path"],
+                "manual_barrier_sha256": manual_barrier_selection["artifact_sha256"],
+            } if manual_barrier_selection is not None else {}),
         }
     fetch_selection, fetch_result = fetch_value
     compare_selection, compare_result = _m45_compare_stage(
@@ -12697,6 +13456,31 @@ def _run_m4_6(
         database, workspace, case_id, routes["coordinator"], barrier,
         [candidate_snapshot["task_key"]],
     )
+    manual_barrier_selection = None
+    if manual_pdf_path is not None:
+        manual_pdf = _m47_manual_pdf_pointer(
+            database, workspace, case_id, fetch_selection, fetch_result
+        )
+        if manual_pdf is None:
+            raise M2Error("manual PDF receipt is not bound to selected Fetch")
+        manual_barrier = _m47_manual_barrier_snapshot(
+            case_id, chain, input_selection, candidate_selection, candidate_snapshot,
+            _m47_fetch_pointer({
+                "result": fetch_result,
+                "artifact": {
+                    "attempt_id": fetch_selection["attempt_id"],
+                    "relative_path": fetch_selection["artifact_path"],
+                    "sha256": fetch_selection["artifact_sha256"],
+                },
+            }),
+            status="closed", reason_code="manual_fulltext", manual_pdf=manual_pdf,
+            fetch=fetch_selection, compare=compare_selection,
+        )
+        manual_barrier_selection = _persist_m4_1_snapshot(
+            database, workspace, case_id, routes["coordinator"], manual_barrier,
+            [candidate_snapshot["task_key"]],
+        )
+        _update_case(database, case_id, "active", "m4_7_manual_paper_pdf_resumed")
     return {
         "case_id": case_id,
         "status": "m4_6_npl_fetch_compare_selected",
@@ -12709,6 +13493,10 @@ def _run_m4_6(
         "barrier_path": barrier_selection["artifact_path"],
         "barrier_sha256": barrier_selection["artifact_sha256"],
         "deferred": barrier["deferred"],
+        **({
+            "manual_barrier_path": manual_barrier_selection["artifact_path"],
+            "manual_barrier_sha256": manual_barrier_selection["artifact_sha256"],
+        } if manual_barrier_selection is not None else {}),
     }
 
 
@@ -13048,12 +13836,16 @@ def _run_m4_1(
     }
 
 
-def _interrupt_running(database: Path, case_id: str) -> None:
+def _interrupt_running(
+    database: Path, case_id: str, task_key: str | None = None,
+) -> None:
+    query = "SELECT task_key, attempt_id FROM attempts WHERE case_id = ? AND status = 'running'"
+    parameters: list[object] = [case_id]
+    if task_key is not None:
+        query += " AND task_key = ?"
+        parameters.append(task_key)
     with closing(sqlite3.connect(database)) as connection:
-        rows = connection.execute(
-            "SELECT task_key, attempt_id FROM attempts WHERE case_id = ? AND status = 'running'",
-            (case_id,),
-        ).fetchall()
+        rows = connection.execute(query, parameters).fetchall()
     for task_key, attempt_id in rows:
         with transaction(database) as connection:
             connection.execute(

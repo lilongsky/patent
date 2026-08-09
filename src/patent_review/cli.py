@@ -16,7 +16,13 @@ from .google_patents import (
     formal_identity_sources,
     process_local_pdf,
 )
-from .runner import create_case_from_identifier, create_case_from_pdf, provide_pdf, run_case
+from .runner import (
+    create_case_from_identifier,
+    create_case_from_pdf,
+    provide_paper_pdf,
+    provide_pdf,
+    run_case,
+)
 
 
 def _fixture(path: Path | None) -> dict:
@@ -306,6 +312,17 @@ def build_parser() -> argparse.ArgumentParser:
     provide.add_argument("file", type=Path)
     _add_runtime_options(provide)
     provide.add_argument("--workspace-root", type=Path, default=Path("workspace"))
+    provide_paper = case_commands.add_parser(
+        "provide-paper-pdf", help="submit one local PDF for the selected NPL manual barrier"
+    )
+    provide_paper.add_argument("case_id")
+    provide_paper.add_argument("file", type=Path)
+    provide_paper.add_argument("--paper-round-id", required=True)
+    provide_paper.add_argument(
+        "--patent-source-root", type=Path, default=Path.home() / "Desktop" / "patent"
+    )
+    _add_runtime_options(provide_paper)
+    provide_paper.add_argument("--workspace-root", type=Path, default=Path("workspace"))
     status = case_commands.add_parser("status", help="show local case status")
     status.add_argument("case_id")
     status.add_argument("--workspace-root", type=Path, default=Path("workspace"))
@@ -325,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
         ("case", "run"),
         ("case", "resume"),
         ("case", "provide-pdf"),
+        ("case", "provide-paper-pdf"),
         ("case", "status"),
     }:
         parser.print_help()
@@ -513,6 +531,61 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                     ensure_ascii=False,
                 ))
+            elif action == ("case", "provide-paper-pdf"):
+                document = _fixture(args.fixture)
+                execution_profile, routes, runtime_candidates = _runtime(args)
+                fetch_agent = compare_agent = None
+                pdf_tools = None
+                pdf_mcp = paddle_ocr = deepseek_ocr = None
+                try:
+                    if execution_profile == "fixture":
+                        fixture = _fixture_m46(document)
+                        fetch_agent = fixture.get("m46_fetch_agent")
+                        compare_agent = fixture.get("m46_compare_agent")
+                        pdf_tools = fixture.get("pdf_tools")
+                    else:
+                        pdf_mcp = PdfMcpClient(load_pdf_source(args.patent_source_root))
+                        pdf_mcp.validate()
+                        paddle_ocr = OcrMcpClient(
+                            load_ocr_source(args.patent_source_root, "paddleocr_vl")
+                        )
+                        deepseek_ocr = OcrMcpClient(
+                            load_ocr_source(args.patent_source_root, "deepseek_ocr_2")
+                        )
+                        ocr_root = args.workspace_root.resolve()
+                        paddle_ocr.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
+                        deepseek_ocr.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
+                        paddle_ocr.workspace_root = ocr_root
+                        deepseek_ocr.workspace_root = ocr_root
+                        pdf_tools = {
+                            "mcp_pdf": pdf_mcp.extract_pdf_text,
+                            "paddleocr_vl": paddle_ocr.ocr,
+                            "deepseek_ocr_2": deepseek_ocr.ocr,
+                        }
+                    if not callable(fetch_agent) and execution_profile == "fixture":
+                        raise BusinessRuleError("M4.7 fixture requires a Fetch Agent")
+                    print(json.dumps(
+                        provide_paper_pdf(
+                            args.workspace_root,
+                            args.case_id,
+                            args.file,
+                            paper_round_id=args.paper_round_id,
+                            m46_fetch_agent=fetch_agent,
+                            m46_compare_agent=compare_agent,
+                            pdf_tools=pdf_tools,
+                            execution_profile=execution_profile,
+                            routes=routes,
+                            runtime_candidates=runtime_candidates,
+                        ),
+                        ensure_ascii=False,
+                    ))
+                finally:
+                    if pdf_mcp is not None:
+                        pdf_mcp.close()
+                    if paddle_ocr is not None:
+                        paddle_ocr.close()
+                    if deepseek_ocr is not None:
+                        deepseek_ocr.close()
             else:
                 print(json.dumps(case_status(args.workspace_root, args.case_id), ensure_ascii=False))
     except (ConfigError, BusinessRuleError) as error:
