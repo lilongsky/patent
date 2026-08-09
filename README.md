@@ -80,6 +80,39 @@ workspace/{publication_number}/
 | AMiner MCP | 论文标题检索、DOI/摘要补齐 | Python 服务在 `mcp_servers_mac/aminer_mcp/`，论文分支条件触发 | `AMINER_API_KEY` 或 `AMINER_TOKEN` |
 | Anna's Archive MCP | 按 DOI 下载 `pscreen` 放行论文全文 | 本仓库不提交平台二进制；从上游 releases 下载或自行构建到 settings 指定路径 | `ANNAS_SECRET_KEY`, `ANNAS_DOWNLOAD_PATH`, `ANNAS_BASE_URL` |
 
+### PatSnap Gap Search MCP（M2）
+
+构建独立 Go stdio MCP：
+
+```bash
+cd mcp_servers_mac/patsnap-search-mcp
+go build -o patsnap-search-mcp .
+```
+
+运行环境只读取 `PATSNAP_API_KEY` 和 `PATENT_WORKSPACE_ROOT`；后者必须是用于保存证据的绝对工作区路径。凭据放在 CC Switch/Claude 的用户级 MCP 设置中，不写入仓库。
+
+在 CC Switch 的用户级 MCP 中注册 stdio 服务（将路径替换为实际绝对路径）：
+
+```json
+{
+  "patsnap-search-mcp": {
+    "type": "stdio",
+    "command": "/absolute/path/to/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp",
+    "env": {
+      "PATSNAP_API_KEY": "<user-managed-api-key>",
+      "PATENT_WORKSPACE_ROOT": "/absolute/path/to/patent/workspace"
+    }
+  }
+}
+```
+
+仅提供两个工具：
+
+- `search_patents`：P002 POST 检索；`query_text` 必须包含 `TACD`，支持 `probe`、1–150 的物化上限、`pub_date_before` 和工作区内的 `output_file`。返回总数/条数、最终查询哈希和证据路径。
+- `get_simple_bibliography`：P011 GET 著录项；每批使用 `patent_ids` 或 `patent_numbers` 之一，最多 100 条，完整响应写入 `output_file`。
+
+两项调用都只返回精简摘要；完整成功或失败 provider 响应和不含密钥的请求元数据写入原子证据文件。M2 测试只使用 fake HTTP，不执行真实智慧芽请求。
+
 本机 MCP 由 CC Switch 统一管理并同步到用户级 `~/.claude.json`。仓库不得提交 `.mcp.json`：同名的项目级 MCP 会覆盖 CC Switch 配置，并可能把未展开的凭据占位符传给服务。本地二进制和私密 settings 仍被 `.gitignore` 忽略。公开示例请使用 `{publication_number}`、`{doc_id}` 等语义占位符。
 
 ## 安装

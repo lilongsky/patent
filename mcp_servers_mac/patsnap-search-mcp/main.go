@@ -1,0 +1,772 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	officialBaseURL = "https://connect.zhihuiya.com"
+	p002Path        = "/search/patent/query-search-patent/v2"
+	p011Path        = "/basic-patent-data/simple-bibliography"
+	defaultMax      = 100
+	maxResults      = 150
+	maxQueryChars   = 12000
+)
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      interface{}     `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type rpcResponse struct {
+	JSONRPC string      `json:"jsonrpc"`
+	ID      interface{} `json:"id"`
+	Result  interface{} `json:"result,omitempty"`
+	Error   *rpcError   `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type toolCallParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+type toolContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type toolResult struct {
+	Content []toolContent `json:"content"`
+	IsError bool          `json:"isError,omitempty"`
+}
+
+type searchArgs struct {
+	QueryText     string `json:"query_text"`
+	Probe         bool   `json:"probe"`
+	MaxResults    int    `json:"max_results"`
+	PubDateBefore string `json:"pub_date_before"`
+	OutputFile    string `json:"output_file"`
+}
+
+type bibliographyArgs struct {
+	PatentIDs     []string `json:"patent_ids"`
+	PatentNumbers []string `json:"patent_numbers"`
+	OutputFile    string   `json:"output_file"`
+}
+
+type searchRequestBody struct {
+	QueryText string `json:"query_text"`
+	Limit     int    `json:"limit"`
+	Offset    int    `json:"offset"`
+}
+
+type requestEvidence struct {
+	Method string            `json:"method"`
+	Path   string            `json:"path"`
+	Query  map[string]string `json:"query,omitempty"`
+	Body   json.RawMessage   `json:"body,omitempty"`
+}
+
+type responseEvidence struct {
+	HTTPStatus int    `json:"http_status,omitempty"`
+	Body       string `json:"body,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+type evidence struct {
+	SchemaVersion string           `json:"schema_version"`
+	Provider      string           `json:"provider"`
+	Tool          string           `json:"tool"`
+	RecordedAt    string           `json:"recorded_at"`
+	QuerySHA256   string           `json:"query_sha256,omitempty"`
+	PubDateBefore string           `json:"pub_date_before,omitempty"`
+	Request       requestEvidence  `json:"request"`
+	Response      responseEvidence `json:"response"`
+}
+
+type httpCall struct {
+	Request      requestEvidence
+	HTTPStatus   int
+	Body         string
+	TransportErr string
+}
+
+type providerEnvelope struct {
+	Status    *bool           `json:"status"`
+	ErrorCode *int            `json:"error_code"`
+	ErrorMsg  string          `json:"error_msg"`
+	Data      json.RawMessage `json:"data"`
+}
+
+type searchData struct {
+	Results                []json.RawMessage `json:"results"`
+	ResultCount            int               `json:"result_count"`
+	TotalSearchResultCount *int64            `json:"total_search_result_count"`
+}
+
+type patsnapClient struct {
+	apiKey     string
+	baseURL    string
+	httpClient *http.Client
+}
+
+func newPatsnapClient(apiKey string, httpClient *http.Client, baseURL string) *patsnapClient {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	if baseURL == "" {
+		baseURL = officialBaseURL
+	}
+	return &patsnapClient{apiKey: apiKey, baseURL: strings.TrimRight(baseURL, "/"), httpClient: httpClient}
+}
+
+func (c *patsnapClient) redact(value string) string {
+	if c.apiKey == "" {
+		return value
+	}
+	return strings.ReplaceAll(value, c.apiKey, "[REDACTED]")
+}
+
+func (c *patsnapClient) call(ctx context.Context, method, path string, query url.Values, body []byte) (httpCall, error) {
+	call := httpCall{Request: requestEvidence{Method: method, Path: path}}
+	if len(query) > 0 {
+		call.Request.Query = make(map[string]string, len(query))
+		for key := range query {
+			call.Request.Query[key] = c.redact(query.Get(key))
+		}
+	}
+	if len(body) > 0 {
+		call.Request.Body = json.RawMessage(c.redact(string(body)))
+	}
+
+	endpoint, err := url.Parse(c.baseURL + path)
+	if err != nil {
+		return call, fmt.Errorf("build provider request: %w", err)
+	}
+	endpoint.RawQuery = query.Encode()
+	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return call, fmt.Errorf("build provider request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("Accept", "application/json")
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		call.TransportErr = c.redact(err.Error())
+		return call, fmt.Errorf("provider request failed")
+	}
+	defer resp.Body.Close()
+	call.HTTPStatus = resp.StatusCode
+	bodyBytes, readErr := io.ReadAll(resp.Body)
+	call.Body = c.redact(string(bodyBytes))
+	if readErr != nil {
+		call.TransportErr = c.redact(readErr.Error())
+		return call, fmt.Errorf("read provider response failed")
+	}
+	return call, nil
+}
+
+func validateProviderResponse(c *patsnapClient, call httpCall, callErr error) (providerEnvelope, error) {
+	if callErr != nil {
+		if call.TransportErr != "" {
+			return providerEnvelope{}, fmt.Errorf("provider request failed: %s", call.TransportErr)
+		}
+		return providerEnvelope{}, callErr
+	}
+	if call.HTTPStatus < http.StatusOK || call.HTTPStatus >= http.StatusMultipleChoices {
+		return providerEnvelope{}, fmt.Errorf("provider returned HTTP %d", call.HTTPStatus)
+	}
+	var envelope providerEnvelope
+	if err := json.Unmarshal([]byte(call.Body), &envelope); err != nil {
+		return providerEnvelope{}, fmt.Errorf("provider returned invalid JSON")
+	}
+	if envelope.Status == nil {
+		return providerEnvelope{}, fmt.Errorf("provider response missing status")
+	}
+	if envelope.ErrorCode == nil {
+		return providerEnvelope{}, fmt.Errorf("provider response missing error_code")
+	}
+	if !*envelope.Status {
+		return providerEnvelope{}, providerError(c, "status=false", envelope.ErrorCode, envelope.ErrorMsg)
+	}
+	if *envelope.ErrorCode != 0 {
+		return providerEnvelope{}, providerError(c, "error_code", envelope.ErrorCode, envelope.ErrorMsg)
+	}
+	return envelope, nil
+}
+
+func providerError(c *patsnapClient, kind string, code *int, message string) error {
+	message = c.redact(strings.TrimSpace(message))
+	if code != nil && message != "" {
+		return fmt.Errorf("provider %s=%d: %s", kind, *code, message)
+	}
+	if code != nil {
+		return fmt.Errorf("provider %s=%d", kind, *code)
+	}
+	if message != "" {
+		return fmt.Errorf("provider %s: %s", kind, message)
+	}
+	return fmt.Errorf("provider %s", kind)
+}
+
+func makeEvidence(tool string, call httpCall, queryHash, cutoff string) evidence {
+	return evidence{
+		SchemaVersion: "patsnap-mcp-evidence-v1",
+		Provider:      "patsnap",
+		Tool:          tool,
+		RecordedAt:    time.Now().UTC().Format(time.RFC3339Nano),
+		QuerySHA256:   queryHash,
+		PubDateBefore: cutoff,
+		Request:       call.Request,
+		Response: responseEvidence{
+			HTTPStatus: call.HTTPStatus,
+			Body:       call.Body,
+			Error:      call.TransportErr,
+		},
+	}
+}
+
+func writeEvidence(outputFile string, item evidence) error {
+	temporary, err := os.CreateTemp(filepath.Dir(outputFile), ".patsnap-evidence-*.json")
+	if err != nil {
+		return fmt.Errorf("create output file: %w", err)
+	}
+	temporaryName := temporary.Name()
+	defer os.Remove(temporaryName)
+
+	encoder := json.NewEncoder(temporary)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(item); err != nil {
+		temporary.Close()
+		return fmt.Errorf("encode output: %w", err)
+	}
+	if err := temporary.Sync(); err != nil {
+		temporary.Close()
+		return fmt.Errorf("sync output: %w", err)
+	}
+	if err := temporary.Close(); err != nil {
+		return fmt.Errorf("close output: %w", err)
+	}
+	if err := os.Link(temporaryName, outputFile); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("output_collision: output_file already exists")
+		}
+		return fmt.Errorf("commit output: %w", err)
+	}
+	return nil
+}
+
+func writeClientEvidence(c *patsnapClient, outputFile string, item evidence) error {
+	if err := writeEvidence(outputFile, item); err != nil {
+		return fmt.Errorf("%s", c.redact(err.Error()))
+	}
+	return nil
+}
+
+func ensureOutputAvailable(outputFile string) error {
+	if _, err := os.Lstat(outputFile); err == nil {
+		return fmt.Errorf("output_collision: output_file already exists")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("check output_file: %w", err)
+	}
+	return nil
+}
+
+func workspaceOutputPath(outputFile string) (string, error) {
+	if !filepath.IsAbs(outputFile) {
+		return "", fmt.Errorf("output_file must be an absolute path under PATENT_WORKSPACE_ROOT")
+	}
+	root := strings.TrimSpace(os.Getenv("PATENT_WORKSPACE_ROOT"))
+	if root == "" {
+		return "", fmt.Errorf("PATENT_WORKSPACE_ROOT must be set before writing output_file")
+	}
+	rootPath, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("invalid PATENT_WORKSPACE_ROOT: %w", err)
+	}
+	rootPath, err = filepath.EvalSymlinks(rootPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve PATENT_WORKSPACE_ROOT: %w", err)
+	}
+	outputPath, err := filepath.Abs(outputFile)
+	if err != nil {
+		return "", fmt.Errorf("invalid output_file: %w", err)
+	}
+	outputDir, err := filepath.EvalSymlinks(filepath.Dir(outputPath))
+	if err != nil {
+		return "", fmt.Errorf("output_file parent must already exist: %w", err)
+	}
+	outputPath = filepath.Join(outputDir, filepath.Base(outputPath))
+	relative, err := filepath.Rel(rootPath, outputPath)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("output_file must stay under PATENT_WORKSPACE_ROOT")
+	}
+	return outputPath, nil
+}
+
+func effectiveSearchQuery(queryText, pubDateBefore string) (string, error) {
+	queryText = strings.TrimSpace(queryText)
+	if queryText == "" {
+		return "", fmt.Errorf("query_text must not be empty")
+	}
+	if utf8.RuneCountInString(queryText) > maxQueryChars {
+		return "", fmt.Errorf("query_text must be at most %d characters", maxQueryChars)
+	}
+	if !hasTACDField(queryText) {
+		return "", fmt.Errorf("query_text must contain a TACD field")
+	}
+	if pubDateBefore == "" {
+		return queryText, nil
+	}
+	date, err := time.Parse("20060102", pubDateBefore)
+	if err != nil || date.Format("20060102") != pubDateBefore {
+		return "", fmt.Errorf("pub_date_before must be a real YYYYMMDD date")
+	}
+	return fmt.Sprintf("%s AND PBDT:[* TO %s]", queryText, pubDateBefore), nil
+}
+
+// ponytail: token-level TACD guard only; full query grammar remains M3 validation.
+func hasTACDField(queryText string) bool {
+	var parens []bool
+	fieldValueDepth := 0
+	fieldPending := false
+	unparenthesizedField := false
+	var quote rune
+	escaped := false
+
+	for i := 0; i < len(queryText); {
+		r, size := utf8.DecodeRuneInString(queryText[i:])
+		if escaped {
+			escaped = false
+			i += size
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			i += size
+			continue
+		}
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+			}
+			i += size
+			continue
+		}
+		if r == '"' || r == '\'' {
+			quote = r
+			i += size
+			continue
+		}
+
+		if fieldPending {
+			if unicode.IsSpace(r) {
+				i += size
+				continue
+			}
+			fieldPending = false
+			if r == '(' {
+				parens = append(parens, true)
+				fieldValueDepth++
+				i += size
+				continue
+			}
+			unparenthesizedField = true
+		}
+
+		switch r {
+		case '(':
+			parens = append(parens, false)
+			i += size
+			continue
+		case ')':
+			if n := len(parens); n > 0 {
+				if parens[n-1] {
+					fieldValueDepth--
+				}
+				parens = parens[:n-1]
+			}
+			fieldPending = false
+			unparenthesizedField = false
+			i += size
+			continue
+		}
+
+		if fieldValueDepth > 0 {
+			i += size
+			continue
+		}
+		if isFieldNameStart(queryText[i]) {
+			end := i + 1
+			for end < len(queryText) && isFieldNameChar(queryText[end]) {
+				end++
+			}
+			name := queryText[i:end]
+			colon := end
+			for colon < len(queryText) {
+				space, spaceSize := utf8.DecodeRuneInString(queryText[colon:])
+				if !unicode.IsSpace(space) {
+					break
+				}
+				colon += spaceSize
+			}
+			if colon < len(queryText) && queryText[colon] == ':' {
+				if strings.EqualFold(name, "TACD") && !unparenthesizedField {
+					return true
+				}
+				fieldPending = true
+				i = colon + 1
+				continue
+			}
+			if unparenthesizedField && (strings.EqualFold(name, "AND") || strings.EqualFold(name, "OR")) {
+				unparenthesizedField = false
+			}
+			i = end
+			continue
+		}
+		i += size
+	}
+	return false
+}
+
+func isFieldNameStart(value byte) bool {
+	return value >= 'A' && value <= 'Z' || value >= 'a' && value <= 'z'
+}
+
+func isFieldNameChar(value byte) bool {
+	return isFieldNameStart(value) || value >= '0' && value <= '9' || value == '_'
+}
+
+func querySHA256(query string) string {
+	hash := sha256.Sum256([]byte(query))
+	return fmt.Sprintf("%x", hash[:])
+}
+
+func normalizeBatch(values []string, field string) ([]string, error) {
+	if len(values) == 0 {
+		return nil, fmt.Errorf("%s must contain at least one value", field)
+	}
+	if len(values) > 100 {
+		return nil, fmt.Errorf("%s must contain at most 100 values", field)
+	}
+	result := make([]string, len(values))
+	for i, value := range values {
+		if strings.IndexFunc(value, unicode.IsControl) >= 0 {
+			return nil, fmt.Errorf("%s values must not contain control characters", field)
+		}
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return nil, fmt.Errorf("%s must not contain empty values", field)
+		}
+		if strings.Contains(value, ",") {
+			return nil, fmt.Errorf("%s values must not contain commas or control characters", field)
+		}
+		result[i] = value
+	}
+	return result, nil
+}
+
+func handleSearchPatents(ctx context.Context, c *patsnapClient, raw json.RawMessage) (string, error) {
+	var args searchArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", fmt.Errorf("invalid search_patents arguments")
+	}
+	outputFile, err := workspaceOutputPath(args.OutputFile)
+	if err != nil {
+		return "", err
+	}
+	if err := ensureOutputAvailable(outputFile); err != nil {
+		return "", err
+	}
+	effectiveQuery, err := effectiveSearchQuery(args.QueryText, args.PubDateBefore)
+	if err != nil {
+		return "", err
+	}
+	if args.MaxResults == 0 {
+		args.MaxResults = defaultMax
+	}
+	if !args.Probe && (args.MaxResults < 1 || args.MaxResults > maxResults) {
+		return "", fmt.Errorf("max_results must be between 1 and %d", maxResults)
+	}
+	limit := args.MaxResults
+	if args.Probe {
+		limit = 1
+	}
+	body, err := json.Marshal(searchRequestBody{QueryText: effectiveQuery, Limit: limit, Offset: 0})
+	if err != nil {
+		return "", fmt.Errorf("encode search request: %w", err)
+	}
+	queryHash := querySHA256(effectiveQuery)
+	call, callErr := c.call(ctx, http.MethodPost, p002Path, nil, body)
+	evidenceItem := makeEvidence("search_patents", call, queryHash, args.PubDateBefore)
+	provider, providerErr := validateProviderResponse(c, call, callErr)
+	if providerErr == nil {
+		var data searchData
+		if err := json.Unmarshal(provider.Data, &data); err != nil {
+			providerErr = fmt.Errorf("provider response has invalid search data")
+		} else if bytes.Equal(bytes.TrimSpace(provider.Data), []byte("null")) || data.TotalSearchResultCount == nil {
+			providerErr = fmt.Errorf("provider response missing data.total_search_result_count")
+		}
+		if providerErr == nil {
+			result := map[string]interface{}{
+				"provider":      "patsnap",
+				"tool":          "search_patents",
+				"probe":         args.Probe,
+				"total_results": *data.TotalSearchResultCount,
+				"limit":         limit,
+				"query_sha256":  queryHash,
+				"saved_to":      c.redact(outputFile),
+			}
+			if !args.Probe {
+				result["returned_results"] = data.ResultCount
+			}
+			if err := writeClientEvidence(c, outputFile, evidenceItem); err != nil {
+				return "", err
+			}
+			return marshalSummary(result)
+		}
+	}
+	if err := writeClientEvidence(c, outputFile, evidenceItem); err != nil {
+		return "", err
+	}
+	return "", providerErr
+}
+
+func handleSimpleBibliography(ctx context.Context, c *patsnapClient, raw json.RawMessage) (string, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return "", fmt.Errorf("invalid get_simple_bibliography arguments")
+	}
+	var args bibliographyArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", fmt.Errorf("invalid get_simple_bibliography arguments")
+	}
+	if _, idsProvided := fields["patent_ids"]; idsProvided {
+		if _, numbersProvided := fields["patent_numbers"]; numbersProvided {
+			return "", fmt.Errorf("provide exactly one of patent_ids or patent_numbers")
+		}
+	}
+	if _, numbersProvided := fields["patent_numbers"]; numbersProvided {
+		if _, idsProvided := fields["patent_ids"]; idsProvided {
+			return "", fmt.Errorf("provide exactly one of patent_ids or patent_numbers")
+		}
+	}
+
+	var values []string
+	var field string
+	if _, ok := fields["patent_ids"]; ok {
+		field, values = "patent_ids", args.PatentIDs
+	} else if _, ok := fields["patent_numbers"]; ok {
+		field, values = "patent_numbers", args.PatentNumbers
+	} else {
+		return "", fmt.Errorf("provide exactly one of patent_ids or patent_numbers")
+	}
+	values, err := normalizeBatch(values, field)
+	if err != nil {
+		return "", err
+	}
+	outputFile, err := workspaceOutputPath(args.OutputFile)
+	if err != nil {
+		return "", err
+	}
+	if err := ensureOutputAvailable(outputFile); err != nil {
+		return "", err
+	}
+	query := url.Values{}
+	if field == "patent_ids" {
+		query.Set("patent_id", strings.Join(values, ","))
+	} else {
+		query.Set("patent_number", strings.Join(values, ","))
+	}
+	call, callErr := c.call(ctx, http.MethodGet, p011Path, query, nil)
+	evidenceItem := makeEvidence("get_simple_bibliography", call, "", "")
+	provider, providerErr := validateProviderResponse(c, call, callErr)
+	if providerErr == nil {
+		var data []json.RawMessage
+		if err := json.Unmarshal(provider.Data, &data); err != nil {
+			providerErr = fmt.Errorf("provider response has invalid bibliography data")
+		} else if bytes.Equal(bytes.TrimSpace(provider.Data), []byte("null")) || provider.Data == nil {
+			providerErr = fmt.Errorf("provider response data must be a non-null array")
+		}
+		if providerErr == nil {
+			if err := writeClientEvidence(c, outputFile, evidenceItem); err != nil {
+				return "", err
+			}
+			return marshalSummary(map[string]interface{}{
+				"provider":       "patsnap",
+				"tool":           "get_simple_bibliography",
+				"input_count":    len(values),
+				"returned_count": len(data),
+				"saved_to":       c.redact(outputFile),
+			})
+		}
+	}
+	if err := writeClientEvidence(c, outputFile, evidenceItem); err != nil {
+		return "", err
+	}
+	return "", providerErr
+}
+
+func marshalSummary(value interface{}) (string, error) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "", fmt.Errorf("encode summary: %w", err)
+	}
+	return string(encoded), nil
+}
+
+func toolsListResult() interface{} {
+	return map[string]interface{}{
+		"tools": []map[string]interface{}{
+			{
+				"name":        "search_patents",
+				"description": "调用智慧芽 P002 检索专利；query_text 必须包含 TACD 字段。probe 只取总数，完整 provider 证据写入 output_file。",
+				"inputSchema": map[string]interface{}{
+					"type":     "object",
+					"required": []string{"query_text", "output_file"},
+					"properties": map[string]interface{}{
+						"query_text": map[string]interface{}{
+							"type": "string", "minLength": 1, "maxLength": maxQueryChars,
+							"description": "PatSnap 检索式，必须包含 TACD 字段。",
+						},
+						"probe": map[string]interface{}{
+							"type": "boolean", "default": false, "description": "仅获取总数，服务端 limit 固定为 1。",
+						},
+						"max_results": map[string]interface{}{
+							"type": "integer", "minimum": 1, "maximum": maxResults, "default": defaultMax,
+							"description": "非 probe 请求的返回上限，1–150；证据资格由 M3 validator 决定。",
+						},
+						"pub_date_before": map[string]interface{}{
+							"type": "string", "pattern": "^[0-9]{8}$", "description": "可选，公开日截止条件，格式 YYYYMMDD。",
+						},
+						"output_file": map[string]interface{}{
+							"type": "string", "description": "PATENT_WORKSPACE_ROOT 下、父目录已存在的绝对证据文件路径。",
+						},
+					},
+				},
+			},
+			{
+				"name":        "get_simple_bibliography",
+				"description": "调用智慧芽 P011 获取一批专利简单著录项；每批使用 patent_ids 或 patent_numbers，最多 100 条。",
+				"inputSchema": map[string]interface{}{
+					"type":     "object",
+					"required": []string{"output_file"},
+					"properties": map[string]interface{}{
+						"patent_ids": map[string]interface{}{
+							"type": "array", "minItems": 1, "maxItems": 100, "items": map[string]string{"type": "string"},
+						},
+						"patent_numbers": map[string]interface{}{
+							"type": "array", "minItems": 1, "maxItems": 100, "items": map[string]string{"type": "string"},
+						},
+						"output_file": map[string]interface{}{
+							"type": "string", "description": "PATENT_WORKSPACE_ROOT 下、父目录已存在的绝对证据文件路径。",
+						},
+					},
+					"oneOf": []map[string]interface{}{
+						{"required": []string{"patent_ids"}},
+						{"required": []string{"patent_numbers"}},
+					},
+				},
+			},
+		},
+	}
+}
+
+func writeResponse(w io.Writer, response rpcResponse) error {
+	return json.NewEncoder(w).Encode(response)
+}
+
+func serve(in io.Reader, out io.Writer, client *patsnapClient) error {
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 64*1024), 10*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var request rpcRequest
+		if err := json.Unmarshal(line, &request); err != nil || request.ID == nil {
+			continue
+		}
+		response := rpcResponse{JSONRPC: "2.0", ID: request.ID}
+		switch request.Method {
+		case "initialize":
+			response.Result = map[string]interface{}{
+				"protocolVersion": "2024-11-05",
+				"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
+				"serverInfo":      map[string]interface{}{"name": "patsnap-search-mcp", "version": "0.1.0"},
+			}
+		case "tools/list":
+			response.Result = toolsListResult()
+		case "tools/call":
+			var params toolCallParams
+			if err := json.Unmarshal(request.Params, &params); err != nil {
+				response.Error = &rpcError{Code: -32602, Message: "invalid params"}
+				if err := writeResponse(out, response); err != nil {
+					return err
+				}
+				continue
+			}
+			var text string
+			var callErr error
+			switch params.Name {
+			case "search_patents":
+				text, callErr = handleSearchPatents(context.Background(), client, params.Arguments)
+			case "get_simple_bibliography":
+				text, callErr = handleSimpleBibliography(context.Background(), client, params.Arguments)
+			default:
+				callErr = fmt.Errorf("unknown tool: %s", params.Name)
+			}
+			if callErr != nil {
+				response.Result = toolResult{Content: []toolContent{{Type: "text", Text: callErr.Error()}}, IsError: true}
+			} else {
+				response.Result = toolResult{Content: []toolContent{{Type: "text", Text: text}}}
+			}
+		default:
+			response.Error = &rpcError{Code: -32601, Message: "method not found"}
+		}
+		if err := writeResponse(out, response); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+func main() {
+	apiKey := strings.TrimSpace(os.Getenv("PATSNAP_API_KEY"))
+	if apiKey == "" {
+		fmt.Fprintln(os.Stderr, "PATSNAP_API_KEY must be set")
+		os.Exit(1)
+	}
+	client := newPatsnapClient(apiKey, nil, officialBaseURL)
+	if err := serve(os.Stdin, os.Stdout, client); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
