@@ -6,6 +6,7 @@ import langsmith as ls
 
 from .config import ConfigError, load_runtime_config, validate_config
 from .db import BusinessRuleError, case_status
+from .aminer_mcp import AminerMcpClient, load_aminer_source
 from .epo_mcp import EpoMcpClient, load_patent_source
 from .google_patents import (
     formal_compare_fetch_sources,
@@ -100,6 +101,44 @@ def _fixture_m3(document: dict) -> dict:
     }
 
 
+def _fixture_paper(document: dict) -> dict:
+    value = document.get("paper")
+    if not isinstance(value, dict):
+        return {}
+    candidates = value.get("candidates", [])
+    pscreen = value.get("pscreen")
+    if not isinstance(candidates, list) or not isinstance(pscreen, dict):
+        raise BusinessRuleError("Paper fixture fields are invalid")
+    tool_values = value.get("tools")
+    if not isinstance(tool_values, dict):
+        tool_values = {
+            "search_papers": {"status": "success", "results": candidates},
+        }
+
+    def paper(context):
+        context["read_file"](context["task_info_path"])
+        context["read_file"](context["feature_path"])
+        context["search_papers"](value.get("query", "fixture paper search"))
+        result = value.get("result", {
+            "schema_version": 1, "status": "completed", "candidates": candidates,
+        })
+        return result
+
+    def screen(context):
+        for key in (
+            "task_info_path", "feature_path", "paper_result_path",
+            "enriched_candidates_path",
+        ):
+            context["read_file"](context[key])
+        return pscreen
+
+    return {
+        "paper_agent": paper,
+        "pscreen_agent": screen,
+        "paper_tools": _constant_calls(tool_values),
+    }
+
+
 def _runtime(args) -> tuple[str, dict | None, dict | None]:
     if args.fixture is not None:
         return "fixture", None, None
@@ -145,6 +184,9 @@ def build_parser() -> argparse.ArgumentParser:
         )
         milestone.add_argument(
             "--m4-3", action="store_true", help="screen the full receipt and pipeline selected patents"
+        )
+        milestone.add_argument(
+            "--m4-4", action="store_true", help="run one Paper to PScreen vertical slice"
         )
         _add_runtime_options(action)
         action.add_argument(
@@ -219,9 +261,13 @@ def main(argv: list[str] | None = None) -> int:
                 execution_profile, routes, runtime_candidates = _runtime(args)
                 task_value = document.get("task_info")
                 epo = None
+                aminer = None
                 compare_sources = None
                 try:
-                    if execution_profile == "formal" and (
+                    if execution_profile == "formal" and args.m4_4:
+                        aminer = AminerMcpClient(load_aminer_source())
+                        aminer.validate()
+                    if execution_profile == "formal" and not args.m4_4 and (
                         runtime_candidates is not None
                         and {"search", "screen", "fetch", "compare"}
                         <= set(runtime_candidates)
@@ -243,6 +289,7 @@ def main(argv: list[str] | None = None) -> int:
                             None if not isinstance(task_value, dict) else lambda _context: task_value
                         ),
                         feature_agent=_fixture_feature(document),
+                        m4_4=args.m4_4,
                         m4_1=args.m4_1,
                         m4_2=args.m4_2,
                         m4_3=args.m4_3,
@@ -263,8 +310,19 @@ def main(argv: list[str] | None = None) -> int:
                                 }
                             )
                         ),
+                        **(
+                            _fixture_paper(document)
+                            if execution_profile == "fixture" and args.m4_4
+                            else {}
+                        ),
+                        **(
+                            {"paper_tools": aminer.tool_adapters()}
+                            if aminer is not None else {}
+                        ),
                     )
                 finally:
+                    if aminer is not None:
+                        aminer.close()
                     if epo is not None:
                         epo.close()
                 print(json.dumps(result, ensure_ascii=False))

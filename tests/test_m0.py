@@ -127,7 +127,8 @@ class ConfigTest(unittest.TestCase):
             for candidate in candidates
         ))
         self.assertEqual(set(snapshots), {
-            "coordinator", "judge", "feature", "compare", "screen", "search", "report", "fetch"
+            "coordinator", "judge", "feature", "compare", "screen", "search", "paper",
+            "pscreen", "report", "fetch"
         })
         self.assertEqual(
             {name: (value["model_alias"], value["reasoning_effort_requested"])
@@ -139,6 +140,8 @@ class ConfigTest(unittest.TestCase):
                 "compare": ("deepseek_pro", "max"),
                 "screen": ("deepseek_pro", "max"),
                 "search": ("deepseek_pro", "high"),
+                "paper": ("deepseek_pro", "high"),
+                "pscreen": ("deepseek_pro", "max"),
                 "report": ("deepseek_flash", "max"),
                 "fetch": ("deepseek_flash", "high"),
             },

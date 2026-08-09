@@ -28,6 +28,16 @@ model = "deepseek_pro"
 reasoning_effort = "high"
 required_capabilities = ["text", "tool_calling", "structured_output"]
 
+[agents.paper]
+model = "deepseek_pro"
+reasoning_effort = "high"
+required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[agents.pscreen]
+model = "deepseek_pro"
+reasoning_effort = "max"
+required_capabilities = ["text", "tool_calling", "structured_output"]
+
 [agents.report]
 model = "deepseek_flash"
 reasoning_effort = "max"

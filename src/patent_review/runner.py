@@ -72,6 +72,10 @@ M3_MODELS = {
     "fetch": ("deepseek_flash", "high"),
     "compare": ("deepseek_pro", "max"),
 }
+PAPER_MODELS = {
+    "paper": ("deepseek_pro", "high"),
+    "pscreen": ("deepseek_pro", "max"),
+}
 M3_PROMPTS = {
     "search": """This is the formal M3.2 single-round Search slice. Follow the appended
 source patent contract for professional policy. The Runner owns persistence and the 24-call
@@ -244,6 +248,43 @@ class CompareAgentResultSchema(TypedDict):
     feature_comparisons: list[ComparisonSchema]
 
 
+@with_config(ConfigDict(extra="forbid", strict=True))
+class PaperCandidateSchema(TypedDict):
+    paper_id: str
+    doi: str | None
+    title: str
+    year: int | None
+    venue: str | None
+    authors: list[str]
+    abstract_slice: str | None
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class PaperAgentResultSchema(TypedDict):
+    schema_version: int
+    status: Literal["completed"]
+    candidates: list[PaperCandidateSchema]
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class PScreenItemSchema(TypedDict):
+    external_doc_id: str
+    npl_id: str
+    doi: str | None
+    matched_feature_ids: list[str]
+    reason_code: str
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class PScreenAgentResultSchema(TypedDict):
+    schema_version: int
+    status: Literal["completed"]
+    high_relevance: list[PScreenItemSchema]
+    not_relevant: list[PScreenItemSchema]
+    blocked_fulltext: list[PScreenItemSchema]
+    need_fulltext: list[PScreenItemSchema]
+
+
 class M2Error(BusinessRuleError):
     pass
 
@@ -257,6 +298,14 @@ class _TaskInfoValidationError(M2Error):
 
 
 class _M3StructuredOutputValidationError(M2Error):
+    pass
+
+
+class _PaperStructuredOutputValidationError(M2Error):
+    pass
+
+
+class _PScreenStructuredOutputValidationError(M2Error):
     pass
 
 
@@ -298,6 +347,7 @@ def _execution_routes(profile: str, routes: Mapping[str, dict] | None) -> dict[s
             "feature": ("fake-feature", "low"),
             "fetch": ("deepseek_flash", "high"),
             **M3_MODELS,
+            **PAPER_MODELS,
         }
         for role, (model, effort) in contracts.items():
             candidate = {
@@ -1432,6 +1482,21 @@ def _invoke_candidate_model(
                 attempt_id,
                 "failed",
                 error_class="m3_schema_validation_failed",
+            )
+            raise M2Error(f"{task_key} structured output validation failed") from None
+        except (_PaperStructuredOutputValidationError, _PScreenStructuredOutputValidationError) as error:
+            error_class = (
+                "paper_schema_validation_failed"
+                if isinstance(error, _PaperStructuredOutputValidationError)
+                else "pscreen_schema_validation_failed"
+            )
+            _record_model_attempt_failure(
+                database, case_id, task_key, attempt_id, route_snapshot,
+                prompt_sha256, position, error_class,
+            )
+            terminate_attempt(
+                database, case_id, task_key, attempt_id, "failed",
+                error_class=error_class,
             )
             raise M2Error(f"{task_key} structured output validation failed") from None
         except SafetyCircuitBreaker:
@@ -2766,6 +2831,23 @@ def _feature_prompt() -> str:
         raise M2Error(f"cannot load Feature prompt: {path}") from error
 
 
+def _agent_prompt(filename: str, label: str) -> str:
+    installed = Path(__file__).with_name("prompts") / filename
+    path = installed if installed.is_file() else Path(__file__).parents[2] / "agents" / "prompts" / filename
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise M2Error(f"cannot load {label} prompt: {path}") from error
+
+
+def _paper_prompt() -> str:
+    return _agent_prompt("paper.md", "Paper")
+
+
+def _pscreen_prompt() -> str:
+    return _agent_prompt("pscreen.md", "PScreen")
+
+
 def create_langchain_feature_agent(model: object, case_workspace: Path) -> Callable[[dict], object]:
     from langchain.agents import create_agent
     import langsmith as ls
@@ -2815,6 +2897,186 @@ def create_langchain_feature_agent(model: object, case_workspace: Path) -> Calla
             )
         if not isinstance(result, dict) or "structured_response" not in result:
             raise M2Error("Feature Agent returned no structured_response")
+        return result["structured_response"]
+
+    invoke._records_model_calls = True
+    return invoke
+
+
+def create_langchain_paper_agent(
+    model: object, case_workspace: Path, prompt: str | None = None
+) -> Callable[[dict], object]:
+    from langchain.agents import create_agent
+    import langsmith as ls
+
+    active_context: dict = {}
+    tool_lock = threading.Lock()
+
+    def read_file(relative_path: str) -> str:
+        """Read one exact selected artifact from the current paper context."""
+        with tool_lock:
+            return active_context["read_file"](relative_path)
+
+    def search_papers(
+        query: str | None = None,
+        topic_high: list[str] | None = None,
+        topic_middle: list[str] | None = None,
+        topic_low: list[str] | None = None,
+        title: list[str] | None = None,
+        year: list[int] | None = None,
+        sci_flag: bool | None = None,
+        size: int = 20,
+        offset: int = 0,
+        author_terms: list[str] | None = None,
+        org_terms: list[str] | None = None,
+        force_citation_sort: bool = False,
+        force_year_sort: bool = False,
+    ) -> dict:
+        """Run the free AMiner paper QA search tool."""
+        with tool_lock:
+            return active_context["paper_tool_functions"]["search_papers"](
+                query, topic_high, topic_middle, topic_low, title, year, sci_flag,
+                size, offset, author_terms, org_terms,
+                force_citation_sort, force_year_sort,
+            )
+
+    def search_papers_pro(
+        title: str | None = None,
+        keyword: str | None = None,
+        abstract: str | None = None,
+        author: str | None = None,
+        org: str | None = None,
+        venue: str | None = None,
+        order: str | None = None,
+        page: int = 0,
+        size: int = 10,
+    ) -> dict:
+        """Run the AMiner Pro metadata search tool."""
+        with tool_lock:
+            return active_context["paper_tool_functions"]["search_papers_pro"](
+                title, keyword, abstract, author, org, venue, order, page, size
+            )
+
+    def search_papers_by_title(title: str, page: int = 1, size: int = 10) -> dict:
+        """Run the AMiner title lookup tool for DOI supplementation."""
+        with tool_lock:
+            return active_context["paper_tool_functions"]["search_papers_by_title"](
+                title, page, size
+            )
+
+    def get_paper_info(ids: list[str]) -> dict:
+        """Run the AMiner lightweight paper-info tool."""
+        with tool_lock:
+            return active_context["paper_tool_functions"]["get_paper_info"](ids)
+
+    system_prompt = _paper_prompt() if prompt is None else prompt
+    graph = create_agent(
+        model=model,
+        tools=[
+            read_file, search_papers, search_papers_pro,
+            search_papers_by_title, get_paper_info,
+        ],
+        system_prompt=system_prompt,
+        response_format=ToolStrategy(PaperAgentResultSchema, handle_errors=False),
+        checkpointer=False,
+        store=None,
+        name="paper",
+    )
+
+    def invoke(context: dict) -> object:
+        nonlocal active_context
+        active_context = context
+        message_fields = (
+            "case_id", "paper_round_id", "paper_search_goal", "task_info_path",
+            "task_info_sha256", "feature_path", "feature_sha256",
+            "known_paper_ids", "known_dois", "input_contract",
+            "input_contract_sha256",
+        )
+        message = {key: context[key] for key in message_fields}
+        message.update({
+            key: context[key]
+            for key in (
+                "target_feature_ids", "base_selected_evidence_pointers",
+                "previous_compare_pointers",
+            )
+            if key in context
+        })
+        callbacks = _model_callbacks(
+            context, "paper", hashlib.sha256(system_prompt.encode()).hexdigest()
+        )
+        with ls.tracing_context(enabled=False):
+            payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
+            try:
+                result = invoke_model(
+                    lambda: graph.invoke(payload, {"callbacks": callbacks})
+                    if callbacks else graph.invoke(payload)
+                )
+            except StructuredOutputValidationError as error:
+                raise _PaperStructuredOutputValidationError(
+                    "Paper structured output validation failed"
+                ) from error
+        if not isinstance(result, dict) or "structured_response" not in result:
+            raise M2Error("Paper Agent returned no structured_response")
+        if set(context.get("_paper_reads", ())) != set(context["_paper_required_paths"]):
+            raise _M3RequiredArtifactReadError("Paper required artifact reads were incomplete")
+        return result["structured_response"]
+
+    invoke._records_model_calls = True
+    return invoke
+
+
+def create_langchain_pscreen_agent(
+    model: object, case_workspace: Path, prompt: str | None = None
+) -> Callable[[dict], object]:
+    from langchain.agents import create_agent
+    import langsmith as ls
+
+    active_context: dict = {}
+
+    def read_file(relative_path: str) -> str:
+        """Read one exact selected artifact from the current PScreen context."""
+        return active_context["read_file"](relative_path)
+
+    system_prompt = _pscreen_prompt() if prompt is None else prompt
+    graph = create_agent(
+        model=model,
+        tools=[read_file],
+        system_prompt=system_prompt,
+        response_format=ToolStrategy(PScreenAgentResultSchema, handle_errors=False),
+        checkpointer=False,
+        store=None,
+        name="pscreen",
+    )
+
+    def invoke(context: dict) -> object:
+        nonlocal active_context
+        active_context = context
+        message_fields = (
+            "case_id", "paper_round_id", "task_info_path", "task_info_sha256",
+            "feature_path", "feature_sha256", "paper_result_path",
+            "paper_result_sha256", "enriched_candidates_path",
+            "enriched_candidates_sha256", "input_contract",
+            "input_contract_sha256",
+        )
+        message = {key: context[key] for key in message_fields}
+        callbacks = _model_callbacks(
+            context, "pscreen", hashlib.sha256(system_prompt.encode()).hexdigest()
+        )
+        with ls.tracing_context(enabled=False):
+            payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
+            try:
+                result = invoke_model(
+                    lambda: graph.invoke(payload, {"callbacks": callbacks})
+                    if callbacks else graph.invoke(payload)
+                )
+            except StructuredOutputValidationError as error:
+                raise _PScreenStructuredOutputValidationError(
+                    "PScreen structured output validation failed"
+                ) from error
+        if not isinstance(result, dict) or "structured_response" not in result:
+            raise M2Error("PScreen Agent returned no structured_response")
+        if set(context.get("_paper_reads", ())) != set(context["_paper_required_paths"]):
+            raise _M3RequiredArtifactReadError("PScreen required artifact reads were incomplete")
         return result["structured_response"]
 
     invoke._records_model_calls = True
@@ -3493,11 +3755,27 @@ def _m3_route(routes: Mapping[str, dict], role: str) -> dict:
     return route
 
 
+def _paper_route(routes: Mapping[str, dict], role: str) -> dict:
+    route = routes.get(role)
+    model, effort = PAPER_MODELS[role]
+    if route is None or any(
+        candidate["model_alias"] != model
+        or candidate["reasoning_effort_requested"] != effort
+        for candidate in _route_candidates(route)
+    ):
+        raise M2Error(f"M4.4 route contract mismatch: {role}")
+    return route
+
+
 def _m3_capacities() -> dict[str, threading.BoundedSemaphore]:
     # ponytail: per-run only; cross-case scheduling belongs to a later milestone.
+    search = threading.BoundedSemaphore(3)
+    screen = threading.BoundedSemaphore(3)
     return {
-        "search": threading.BoundedSemaphore(3),
-        "screen": threading.BoundedSemaphore(3),
+        "search": search,
+        "paper": search,
+        "screen": screen,
+        "pscreen": screen,
         "fetch": threading.BoundedSemaphore(10),
         "compare": threading.BoundedSemaphore(10),
     }
@@ -3550,6 +3828,709 @@ def _m3_model(
             fixed_invoke=fixed_invoke, runtime_candidates=runtime_candidates,
             factory=factory,
         )
+
+
+def _m4_4_model(
+    database: Path, workspace: Path, case_id: str, task_key: str,
+    route: Mapping[str, object], profile: str, semaphore: threading.BoundedSemaphore,
+    invoke: Callable[[dict, Callable[[dict], object]], object],
+    fixed_agent: Callable[[dict], object] | None,
+    runtime_candidates: Sequence[RuntimeCandidate] | None,
+    prompt: str,
+    attempt_context: Mapping[str, object],
+    role: Literal["paper", "pscreen"],
+    agent_factory: Callable[[object, Path, str], Callable[[dict], object]],
+) -> tuple[object, str, str]:
+    fixed_invoke = (
+        None if fixed_agent is None else lambda context: invoke(context, fixed_agent)
+    )
+
+    def factory(model: object, case_workspace: Path) -> Callable[[dict], object]:
+        agent = agent_factory(model, case_workspace, prompt)
+
+        def formal(context: dict) -> object:
+            return invoke(context, agent)
+
+        formal._records_model_calls = True
+        return formal
+
+    with semaphore:
+        return _invoke_candidate_model(
+            database, workspace, case_id, task_key, role, route,
+            hashlib.sha256(prompt.encode()).hexdigest(),
+            {
+                "case_id": case_id,
+                "task_key": task_key,
+                "execution_profile": profile,
+                **dict(attempt_context),
+            },
+            fixed_invoke=fixed_invoke,
+            runtime_candidates=runtime_candidates,
+            factory=factory,
+        )
+
+
+def _paper_safe_id(value: object) -> str:
+    if not isinstance(value, str):
+        raise M2Error("paper external_doc_id must be a string")
+    value = unicodedata.normalize("NFKC", value).strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", value):
+        raise M2Error("paper external_doc_id is not path-safe")
+    if _looks_like_patent_id(value):
+        raise M2Error("paper candidate is a patent and cannot enter the NPL boundary")
+    return value
+
+
+def _looks_like_patent_id(value: str) -> bool:
+    return re.fullmatch(
+        r"(?:CN|US|EP|WO|JP|KR|DE|FR|GB|CA|AU|IN|RU|TW|HK)\d{6,}(?:[A-Z]\d?)?",
+        re.sub(r"[ ./_-]", "", value.upper()),
+    ) is not None
+
+
+def _paper_doi(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise M2Error("paper DOI must be a string or null")
+    doi = value.strip().lower()
+    doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", doi)
+    doi = re.sub(r"^doi:", "", doi).strip()
+    if not doi:
+        return None
+    if not re.fullmatch(r"10\.\d{4,9}/[^\s\"<>]+", doi):
+        raise M2Error("paper DOI is invalid")
+    return doi
+
+
+def _paper_title_key(value: str) -> str:
+    return re.sub(r"[^\w]+", "", unicodedata.normalize("NFKC", value).casefold())
+
+
+def _paper_candidate_from_value(value: object) -> dict:
+    if not isinstance(value, Mapping):
+        raise M2Error("Paper candidate must be an object")
+    aliases = {
+        "external_doc_id": "paper_id", "id": "paper_id", "_id": "paper_id",
+        "title_zh": "title", "abstract": "abstract_slice",
+    }
+    normalized = dict(value)
+    for source, target in aliases.items():
+        if target not in normalized and source in normalized:
+            normalized[target] = normalized[source]
+        normalized.pop(source, None)
+    allowed = {
+        "paper_id", "doi", "title", "year", "venue", "authors", "abstract_slice",
+    }
+    if set(normalized) - allowed:
+        raise M2Error("Paper candidate contains unsupported fields")
+    paper_id = _paper_safe_id(normalized.get("paper_id"))
+    title = normalized.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise M2Error("paper title must be non-empty")
+    year = normalized.get("year")
+    if isinstance(year, str) and year.isdigit():
+        year = int(year)
+    if year is not None and (not isinstance(year, int) or isinstance(year, bool) or not 1800 <= year <= 2200):
+        raise M2Error("paper year is invalid")
+    venue = normalized.get("venue")
+    if venue is not None and (not isinstance(venue, str) or not venue.strip()):
+        raise M2Error("paper venue must be a non-empty string or null")
+    authors = normalized.get("authors", [])
+    if not isinstance(authors, list) or any(not isinstance(item, str) or not item.strip() for item in authors):
+        raise M2Error("paper authors must be a string array")
+    abstract_slice = normalized.get("abstract_slice")
+    if abstract_slice is not None and not isinstance(abstract_slice, str):
+        raise M2Error("paper abstract_slice must be a string or null")
+    if isinstance(abstract_slice, str):
+        abstract_slice = abstract_slice.strip()[:2000]
+    return {
+        "paper_id": paper_id,
+        "external_doc_id": paper_id,
+        "npl_id": f"NPL:{paper_id}",
+        "doi": _paper_doi(normalized.get("doi")),
+        "title": unicodedata.normalize("NFKC", title).strip(),
+        "year": year,
+        "venue": None if venue is None else unicodedata.normalize("NFKC", venue).strip(),
+        "authors": list(dict.fromkeys(authors)),
+        "abstract_slice": abstract_slice or None,
+    }
+
+
+def _paper_candidate_records(value: object, *, depth: int = 0) -> list[dict]:
+    if depth > 4:
+        return []
+    if isinstance(value, list):
+        records = []
+        for item in value:
+            records.extend(_paper_candidate_records(item, depth=depth + 1))
+        return records
+    if not isinstance(value, Mapping):
+        return []
+    has_identity = any(key in value for key in ("paper_id", "external_doc_id", "id", "_id"))
+    has_title = any(key in value for key in ("title", "title_zh"))
+    if has_identity and has_title:
+        return [dict(value)]
+    records = []
+    for key in ("results", "papers", "data", "items", "records", "list"):
+        if key in value:
+            records.extend(_paper_candidate_records(value[key], depth=depth + 1))
+    return records
+
+
+def _paper_source_identity(value: object) -> dict:
+    if not isinstance(value, Mapping):
+        raise M2Error("AMiner candidate record is invalid")
+    paper_id = next(
+        (value.get(field) for field in ("paper_id", "external_doc_id", "id", "_id")
+         if value.get(field) is not None),
+        None,
+    )
+    title = next(
+        (value.get(field) for field in ("title", "title_zh")
+         if value.get(field) is not None),
+        None,
+    )
+    if not isinstance(title, str) or not title.strip():
+        raise M2Error("AMiner candidate record title is missing")
+    normalized_title = unicodedata.normalize("NFKC", title).strip()
+    return {
+        "paper_id": _paper_safe_id(paper_id),
+        "doi": _paper_doi(value.get("doi", value.get("DOI"))),
+        "title_key": _paper_title_key(normalized_title),
+    }
+
+
+def _paper_bind_candidates(
+    candidates: Sequence[dict], raw_records: Sequence[object],
+) -> None:
+    source_records = [_paper_source_identity(item) for item in raw_records]
+    for candidate in candidates:
+        if not any(
+            source["paper_id"] == candidate["paper_id"]
+            and source["doi"] == candidate["doi"]
+            and source["title_key"] == _paper_title_key(candidate["title"])
+            for source in source_records
+        ):
+            raise M2Error(
+                "Paper candidate DOI/title is not bound to the same AMiner record"
+            )
+
+
+def _paper_tool_summary(raw: object, candidates: Sequence[object]) -> tuple[bool, str | None]:
+    if not isinstance(raw, Mapping):
+        return False, "paper_tool_failed"
+    if raw.get("error") or raw.get("error_class") or raw.get("isError") is True:
+        return False, _safe_error(raw.get("error_class"), "paper_tool_failed")
+    if raw.get("status") == "failed":
+        return False, "paper_tool_failed"
+    return True, None
+
+
+def _paper_tools(
+    database: Path,
+    case_id: str,
+    task_key: str,
+    profile: str,
+    context: Mapping[str, object],
+) -> tuple[dict[str, Callable], dict]:
+    adapters = context.get("paper_tools")
+    adapters = adapters if isinstance(adapters, Mapping) else {}
+    calls = {"count": 0, "successful": 0, "candidate_records": [], "tool_counts": {}}
+
+    def call(name: str, params: dict) -> dict:
+        calls["count"] += 1
+        calls["tool_counts"][name] = calls["tool_counts"].get(name, 0) + 1
+        call_seq = context["_paper_tool_seq"]()
+        safe_args = {}
+        for field in ("query", "title"):
+            if isinstance(params.get(field), str):
+                safe_args[f"{field}_sha256"] = hashlib.sha256(params[field].encode()).hexdigest()
+        if isinstance(params.get("ids"), list):
+            ids = [item for item in params["ids"] if isinstance(item, str)]
+            safe_args.update(
+                paper_id_count=len(ids),
+                paper_ids_sha256=hashlib.sha256(
+                    json.dumps(ids, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest(),
+            )
+        _record_tool_start(
+            database, case_id, task_key, context["_attempt_id"], call_seq,
+            name, execution_profile=profile, args=safe_args,
+        )
+        adapter = adapters.get(name)
+        if not callable(adapter):
+            raw = {"error_class": "paper_mcp_unavailable"}
+            error_class = "paper_mcp_unavailable"
+        else:
+            try:
+                raw = adapter(params)
+            except Exception:
+                raw = {"error_class": "paper_mcp_unavailable"}
+            extracted = _paper_candidate_records(raw)
+            ok, error_class = _paper_tool_summary(raw, extracted)
+            if ok:
+                calls["successful"] += 1
+                calls["candidate_records"].extend(extracted)
+        extracted = _paper_candidate_records(raw)
+        _record_tool_end(
+            database, case_id, task_key, context["_attempt_id"], call_seq,
+            {"status": "success" if error_class is None else "failed"},
+            error_class=error_class,
+            result_summary={
+                "status": "success" if error_class is None else "failed",
+                "candidate_count": len(extracted),
+                **({"error_class": error_class} if error_class else {}),
+            },
+        )
+        return dict(raw) if isinstance(raw, Mapping) else {"error_class": "paper_tool_failed"}
+
+    def search_papers(
+        query: str | None = None,
+        topic_high: list[str] | None = None,
+        topic_middle: list[str] | None = None,
+        topic_low: list[str] | None = None,
+        title: list[str] | None = None,
+        year: list[int] | None = None,
+        sci_flag: bool | None = None,
+        size: int = 20,
+        offset: int = 0,
+        author_terms: list[str] | None = None,
+        org_terms: list[str] | None = None,
+        force_citation_sort: bool = False,
+        force_year_sort: bool = False,
+    ) -> dict:
+        return call("search_papers", {
+            key: value for key, value in {
+                "query": query, "topic_high": topic_high, "topic_middle": topic_middle,
+                "topic_low": topic_low, "title": title, "year": year,
+                "sci_flag": sci_flag, "size": size, "offset": offset,
+                "author_terms": author_terms, "org_terms": org_terms,
+                "force_citation_sort": force_citation_sort,
+                "force_year_sort": force_year_sort,
+            }.items() if value is not None
+        })
+
+    def search_papers_pro(
+        title: str | None = None,
+        keyword: str | None = None,
+        abstract: str | None = None,
+        author: str | None = None,
+        org: str | None = None,
+        venue: str | None = None,
+        order: str | None = None,
+        page: int = 0,
+        size: int = 10,
+    ) -> dict:
+        return call("search_papers_pro", {
+            key: value for key, value in {
+                "title": title, "keyword": keyword, "abstract": abstract,
+                "author": author, "org": org, "venue": venue, "order": order,
+                "page": page, "size": size,
+            }.items() if value is not None
+        })
+
+    def search_papers_by_title(title: str, page: int = 1, size: int = 10) -> dict:
+        return call("search_papers_by_title", {
+            "title": title, "page": page, "size": size,
+        })
+
+    def get_paper_info(ids: list[str]) -> dict:
+        return call("get_paper_info", {"ids": ids})
+
+    return {
+        "search_papers": search_papers,
+        "search_papers_pro": search_papers_pro,
+        "search_papers_by_title": search_papers_by_title,
+        "get_paper_info": get_paper_info,
+    }, calls
+
+
+def _paper_pointer(value: object, field: str) -> dict:
+    if not isinstance(value, Mapping) or set(value) != {"artifact_path", "artifact_sha256"}:
+        raise M2Error(f"{field} must contain artifact_path and artifact_sha256")
+    path = value["artifact_path"]
+    sha256 = value["artifact_sha256"]
+    if not isinstance(path, str) or not isinstance(sha256, str):
+        raise M2Error(f"{field} pointer is invalid")
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        raise M2Error(f"{field} pointer hash is invalid")
+    return {"artifact_path": path, "artifact_sha256": sha256}
+
+
+def _paper_contract_sha256(value: Mapping[str, object]) -> str:
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _paper_input_contract(context: Mapping[str, object]) -> dict:
+    selected_paths = context["_paper_read_artifact_paths"]
+    gap = None
+    if context["paper_search_goal"] == "gap_search":
+        gap = {
+            "target_feature_ids": sorted(context["target_feature_ids"]),
+            "base_selected_evidence_pointers": context[
+                "base_selected_evidence_pointers"
+            ],
+            "previous_compare_pointers": context["previous_compare_pointers"],
+        }
+    return {
+        "schema_version": 1,
+        "case_id": context["case_id"],
+        "selected_task_info": {
+            "artifact_path": selected_paths[context["task_info_path"]],
+            "artifact_sha256": context["task_info_sha256"],
+        },
+        "selected_feature": {
+            "artifact_path": selected_paths[context["feature_path"]],
+            "artifact_sha256": context["feature_sha256"],
+        },
+        "paper_round_id": context["paper_round_id"],
+        "paper_search_goal": context["paper_search_goal"],
+        "known_paper_ids": sorted(context["known_paper_ids"], key=str.casefold),
+        "known_dois": sorted(context["known_dois"]),
+        "gap": gap,
+    }
+
+
+def _paper_assert_contract(
+    value: Mapping[str, object], expected: Mapping[str, object], field: str,
+) -> None:
+    if (
+        value.get("input_contract") != expected.get("input_contract")
+        or value.get("input_contract_sha256") != expected.get("input_contract_sha256")
+        or not isinstance(value.get("input_contract"), Mapping)
+        or _paper_contract_sha256(value["input_contract"]) != value.get("input_contract_sha256")
+    ):
+        raise M2Error(f"{field} input contract does not match current Runner inputs")
+
+
+def _pscreen_input_contract(
+    paper_inputs: Mapping[str, object],
+    paper_selection: Mapping[str, object],
+    paper_result: Mapping[str, object],
+) -> dict:
+    contract = json.loads(json.dumps(paper_inputs["input_contract"]))
+    contract.update({
+        "paper_selection": {
+            "task_key": paper_result["task_key"],
+            "attempt_id": paper_selection["attempt_id"],
+            "artifact_path": paper_selection["artifact_path"],
+            "artifact_sha256": paper_selection["artifact_sha256"],
+        },
+        "paper_result": {
+            "artifact_path": paper_selection["artifact_path"],
+            "artifact_sha256": paper_selection["artifact_sha256"],
+        },
+        "enriched_candidates": {
+            "artifact_path": paper_result["enriched_candidates_path"],
+            "artifact_sha256": paper_result["enriched_candidates_sha256"],
+        },
+    })
+    return contract
+
+
+def _paper_inputs(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    paper_round_id: str,
+    paper_search_goal: str,
+    known_paper_ids: Sequence[str],
+    known_dois: Sequence[str],
+    gap_context: Mapping[str, object] | None,
+) -> dict:
+    if not re.fullmatch(r"paper_round_[0-9]{3}", paper_round_id):
+        raise M2Error("paper_round_id must use paper_round_NNN")
+    if paper_search_goal not in {"novelty_search", "gap_search"}:
+        raise M2Error("paper_search_goal is invalid")
+    base = _m3_inputs(database, workspace, case_id)
+    paper_ids = [_paper_safe_id(value) for value in known_paper_ids]
+    if len(paper_ids) != len(set(paper_ids)):
+        raise M2Error("known_paper_ids must not contain duplicates")
+    dois = []
+    for value in known_dois:
+        normalized = _paper_doi(value)
+        if normalized is None:
+            raise M2Error("known_dois must contain non-empty DOIs")
+        dois.append(normalized)
+    if len(dois) != len(set(dois)):
+        raise M2Error("known_dois must not contain duplicates")
+    feature_ids = [item["feature_id"] for item in base["feature"]["features"]]
+    context = {
+        "case_id": case_id,
+        "paper_round_id": paper_round_id,
+        "paper_search_goal": paper_search_goal,
+        "task_info_path": base["task_info_path"],
+        "task_info_sha256": base["task_info_sha256"],
+        "feature_path": base["feature_path"],
+        "feature_sha256": base["feature_sha256"],
+        "feature": base["feature"],
+        "known_paper_ids": paper_ids,
+        "known_dois": dois,
+        "feature_ids": feature_ids,
+        "_paper_read_artifact_paths": {
+            **base["_m3_read_artifact_paths"],
+            base["feature_path"]: base["feature_path"],
+        },
+        "_paper_read_hashes": {
+            base["task_info_path"]: base["task_info_sha256"],
+            base["feature_path"]: base["feature_sha256"],
+        },
+    }
+    if paper_search_goal == "gap_search":
+        if not isinstance(gap_context, Mapping):
+            raise M2Error("gap_search requires frozen gap context")
+        target_ids = gap_context.get("target_feature_ids")
+        if (
+            not isinstance(target_ids, list)
+            or not target_ids
+            or any(item not in feature_ids for item in target_ids)
+            or len(target_ids) != len(set(target_ids))
+        ):
+            raise M2Error("gap_search target_feature_ids are invalid")
+        base_pointers = gap_context.get("base_selected_evidence_pointers")
+        compare_pointers = gap_context.get("previous_compare_pointers")
+        if not isinstance(base_pointers, list) or not base_pointers:
+            raise M2Error("gap_search requires base selected evidence pointers")
+        if not isinstance(compare_pointers, list) or not compare_pointers:
+            raise M2Error("gap_search requires previous compare pointers")
+        normalized_base = [_paper_pointer(item, "base_selected_evidence_pointers") for item in base_pointers]
+        normalized_compare = [_paper_pointer(item, "previous_compare_pointers") for item in compare_pointers]
+        for pointer in [*normalized_base, *normalized_compare]:
+            _registered_artifact(
+                database, workspace, case_id,
+                pointer["artifact_path"], pointer["artifact_sha256"],
+            )
+        context.update(
+            target_feature_ids=list(target_ids),
+            base_selected_evidence_pointers=sorted(
+                normalized_base, key=lambda item: (item["artifact_path"], item["artifact_sha256"])
+            ),
+            previous_compare_pointers=sorted(
+                normalized_compare, key=lambda item: (item["artifact_path"], item["artifact_sha256"])
+            ),
+        )
+        for pointer in [*normalized_base, *normalized_compare]:
+            path = pointer["artifact_path"]
+            context["_paper_read_artifact_paths"][path] = path
+            context["_paper_read_hashes"][path] = pointer["artifact_sha256"]
+    elif gap_context is not None:
+        raise M2Error("novelty_search cannot carry gap context")
+    context["input_contract"] = _paper_input_contract(context)
+    context["input_contract_sha256"] = _paper_contract_sha256(context["input_contract"])
+    context["_paper_required_paths"] = list(context["_paper_read_hashes"])
+    return context
+
+
+def _paper_read_file(
+    workspace: Path,
+    context: dict,
+    relative_path: str,
+    call_seq: int,
+) -> str:
+    required = context.get("_paper_required_paths", ())
+    if relative_path not in required:
+        raise _AgentReadPathError("Paper/PScreen read_file path is not Runner-approved")
+    value = _read_agent_file(
+        workspace, context, context["task_key"], call_seq, relative_path
+    )
+    registered_path = context["_paper_read_artifact_paths"].get(relative_path, relative_path)
+    expected_sha256 = context["_paper_read_hashes"][relative_path]
+    artifact = _registered_artifact(
+        context["_database"], workspace, context["case_id"],
+        registered_path, expected_sha256,
+    )
+    if registered_path != relative_path:
+        actual_sha256, _size_bytes = sha256_file(
+            secure_path(workspace, relative_path, must_exist=True)
+        )
+        if actual_sha256 != expected_sha256:
+            raise M2Error(f"selected artifact hash mismatch: {relative_path}")
+    if artifact["sha256"] != expected_sha256:
+        raise M2Error(f"selected artifact hash mismatch: {relative_path}")
+    context.setdefault("_paper_reads", set()).add(relative_path)
+    return value
+
+
+def _paper_validate_agent_result(value: object) -> list[dict]:
+    if not isinstance(value, Mapping) or set(value) != {"schema_version", "status", "candidates"}:
+        raise M2Error("Paper Agent result schema is invalid")
+    if value["schema_version"] != 1 or value["status"] != "completed":
+        raise M2Error("Paper Agent result status is invalid")
+    candidates = value["candidates"]
+    if not isinstance(candidates, list):
+        raise M2Error("Paper Agent candidates must be an array")
+    return [_paper_candidate_from_value(item) for item in candidates]
+
+
+def _paper_prior_candidates(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    current_task_key: str,
+) -> list[dict]:
+    with closing(sqlite3.connect(database)) as connection:
+        task_keys = [
+            row[0] for row in connection.execute(
+                "SELECT task_key FROM tasks WHERE case_id = ? AND role = 'paper' ORDER BY task_key",
+                (case_id,),
+            )
+        ]
+    candidates = []
+    for task_key in task_keys:
+        if task_key == current_task_key:
+            continue
+        selected = current_selection(database, case_id, task_key)
+        if selected is None:
+            continue
+        _registered_artifact(
+            database, workspace, case_id,
+            selected["artifact_path"], selected["artifact_sha256"],
+        )
+        try:
+            result = json.loads(
+                (workspace / selected["artifact_path"]).read_text(encoding="utf-8")
+            )
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise M2Error("selected previous Paper result is unreadable") from error
+        log_path = result.get("enriched_candidates_path") if isinstance(result, Mapping) else None
+        log_sha = result.get("enriched_candidates_sha256") if isinstance(result, Mapping) else None
+        if not isinstance(log_path, str) or not isinstance(log_sha, str):
+            raise M2Error("selected previous Paper log pointer is invalid")
+        log = _registered_artifact(database, workspace, case_id, log_path, log_sha)
+        if log["task_key"] != task_key or log["attempt_id"] != selected["attempt_id"]:
+            raise M2Error("selected previous Paper log belongs to another attempt")
+        try:
+            log_value = json.loads((workspace / log_path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise M2Error("selected previous Paper log is unreadable") from error
+        candidates.extend(
+            _validate_paper_log(
+                log_value, case_id, task_key, result.get("paper_round_id", "")
+            )
+        )
+    return candidates
+
+
+def _paper_deduplicate(
+    candidates: Sequence[dict],
+    known_paper_ids: Sequence[str],
+    known_dois: Sequence[str],
+    known_title_keys: Sequence[str] = (),
+) -> tuple[list[dict], int]:
+    known_ids = {value.casefold() for value in known_paper_ids}
+    known_doi_set = set(known_dois)
+    by_id: dict[str, dict] = {}
+    by_doi: dict[str, dict] = {}
+    by_title: dict[str, dict] = {key: {} for key in known_title_keys}
+    selected = []
+    excluded = 0
+    for candidate in candidates:
+        paper_id = candidate["paper_id"]
+        doi = candidate["doi"]
+        title_key = _paper_title_key(candidate["title"])
+        if paper_id.casefold() in known_ids or (doi is not None and doi in known_doi_set):
+            excluded += 1
+            continue
+        previous = by_id.get(paper_id.casefold())
+        if previous is not None and previous["doi"] not in {None, doi}:
+            raise M2Error("paper candidate identity conflicts by paper_id")
+        previous = by_doi.get(doi) if doi is not None else None
+        if previous is not None and previous["paper_id"] != paper_id:
+            raise M2Error("paper candidate identity conflicts by DOI")
+        if paper_id.casefold() in by_id or (doi is not None and doi in by_doi) or title_key in by_title:
+            excluded += 1
+            continue
+        by_id[paper_id.casefold()] = candidate
+        if doi is not None:
+            by_doi[doi] = candidate
+        by_title[title_key] = candidate
+        selected.append(candidate)
+    selected.sort(key=lambda item: (item["paper_id"].casefold(), item["doi"] or "", _paper_title_key(item["title"])))
+    return selected, excluded
+
+
+def _paper_log_value(
+    case_id: str,
+    task_key: str,
+    paper_round_id: str,
+    candidates: Sequence[dict],
+    *,
+    excluded_duplicate_count: int,
+    tool_calls: Mapping[str, object],
+    input_contract: Mapping[str, object],
+    input_contract_sha256: str,
+) -> dict:
+    return {
+        "schema_version": 1,
+        "case_id": case_id,
+        "task_key": task_key,
+        "paper_round_id": paper_round_id,
+        "input_contract": dict(input_contract),
+        "input_contract_sha256": input_contract_sha256,
+        "deduplication": "paper_id_then_doi_then_normalized_title",
+        "candidates": [dict(item) for item in candidates],
+        "candidate_count": len(candidates),
+        "excluded_duplicate_count": excluded_duplicate_count,
+        "tool_call_count": int(tool_calls["count"]),
+        "successful_tool_call_count": int(tool_calls["successful"]),
+        "tool_counts": dict(sorted(tool_calls["tool_counts"].items())),
+    }
+
+
+def _validate_paper_log(
+    value: object,
+    case_id: str,
+    task_key: str,
+    paper_round_id: str,
+    expected_inputs: Mapping[str, object] | None = None,
+) -> list[dict]:
+    required = {
+        "schema_version", "case_id", "task_key", "paper_round_id", "deduplication",
+        "input_contract", "input_contract_sha256",
+        "candidates", "candidate_count", "excluded_duplicate_count", "tool_call_count",
+        "successful_tool_call_count", "tool_counts",
+    }
+    if not isinstance(value, Mapping) or set(value) != required:
+        raise M2Error("enriched Paper candidate log schema is invalid")
+    if expected_inputs is not None:
+        _paper_assert_contract(value, expected_inputs, "Paper log")
+    if (
+        value["schema_version"] != 1 or value["case_id"] != case_id
+        or value["task_key"] != task_key or value["paper_round_id"] != paper_round_id
+        or value["deduplication"] != "paper_id_then_doi_then_normalized_title"
+        or not isinstance(value["input_contract"], Mapping)
+        or not isinstance(value["input_contract_sha256"], str)
+        or _paper_contract_sha256(value["input_contract"]) != value["input_contract_sha256"]
+        or not isinstance(value["candidates"], list)
+        or value["candidate_count"] != len(value["candidates"])
+        or not isinstance(value["excluded_duplicate_count"], int)
+        or not isinstance(value["tool_call_count"], int)
+        or not isinstance(value["successful_tool_call_count"], int)
+        or not isinstance(value["tool_counts"], Mapping)
+    ):
+        raise M2Error("enriched Paper candidate log is invalid")
+    candidates = []
+    for item in value["candidates"]:
+        if not isinstance(item, Mapping) or set(item) != {
+            "paper_id", "external_doc_id", "npl_id", "doi", "title", "year", "venue",
+            "authors", "abstract_slice",
+        }:
+            raise M2Error("enriched Paper candidate fields are invalid")
+        normalized = _paper_candidate_from_value({
+            key: item[key]
+            for key in ("paper_id", "doi", "title", "year", "venue", "authors", "abstract_slice")
+        })
+        if item["external_doc_id"] != normalized["external_doc_id"] or item["npl_id"] != normalized["npl_id"]:
+            raise M2Error("enriched Paper candidate logical ID is invalid")
+        if dict(item) != normalized:
+            raise M2Error("enriched Paper candidate is not canonical")
+        candidates.append(normalized)
+    if candidates != sorted(candidates, key=lambda item: (item["paper_id"].casefold(), item["doi"] or "", _paper_title_key(item["title"]))):
+        raise M2Error("enriched Paper candidates are not deterministic")
+    return candidates
 
 
 def _m3_state(
@@ -5365,8 +6346,10 @@ def _persist_m4_1_snapshot(
         database, workspace, case_id, task_key, attempt_id, attempt_dir,
         "result.json",
         (
-            "round_snapshot" if task_key.startswith("round-state:")
-            else "candidate_queue_snapshot" if task_key.startswith("candidate-state:")
+            "round_snapshot"
+            if task_key.startswith(("round-state:", "paper-round:"))
+            else "candidate_queue_snapshot"
+            if task_key.startswith(("candidate-state:", "paper-candidates:"))
             else "barrier_snapshot"
         ),
         snapshot,
@@ -5983,6 +6966,788 @@ def _run_m4_3(
     }
 
 
+def _attempt_execution_snapshot(
+    database: Path,
+    case_id: str,
+    task_key: str,
+    attempt_id: str,
+    route: Mapping[str, object],
+    role: str,
+) -> dict:
+    with closing(sqlite3.connect(database)) as connection:
+        row = connection.execute(
+            "SELECT execution_version, candidate_position FROM attempts "
+            "WHERE case_id = ? AND task_key = ? AND attempt_id = ?",
+            (case_id, task_key, attempt_id),
+        ).fetchone()
+    if row is None:
+        raise M2Error("attempt execution snapshot is missing")
+    execution_version, candidate_position = row
+    candidates = _route_candidates(route)
+    if not 1 <= candidate_position <= len(candidates):
+        raise M2Error("attempt route candidate is invalid")
+    candidate = candidates[candidate_position - 1]
+    return {
+        "agent": role,
+        "model": candidate["model"] or candidate["model_alias"],
+        "effort_requested": candidate["reasoning_effort_requested"],
+        "effort_applied": candidate["reasoning_effort_applied"],
+        "actual_provider": candidate["provider"],
+        "protocol": candidate["protocol"],
+        "config_sha256": route["config_sha256"],
+        "execution_version": execution_version,
+        "candidate_position": candidate_position,
+    }
+
+
+def _paper_selected(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    paper_round_id: str,
+    inputs: Mapping[str, object],
+) -> tuple[dict, dict, list[dict]] | None:
+    task_key = f"paper:{paper_round_id}"
+    selected = _selection_json(database, workspace, case_id, task_key)
+    if selected is None:
+        return None
+    selection, result = selected
+    required = {
+        "schema_version", "case_id", "task_key", "role", "status", "paper_round_id",
+        "paper_search_goal", "enriched_candidates_path", "enriched_candidates_sha256",
+        "input_contract", "input_contract_sha256",
+        "candidate_count", "excluded_duplicate_count", "tool_call_count",
+        "successful_tool_call_count", "tool_counts", "execution",
+    }
+    if (
+        set(result) != required or result["schema_version"] != 1
+        or result["case_id"] != case_id or result["task_key"] != task_key
+        or result["role"] != "paper" or result["status"] != "completed"
+        or result["paper_round_id"] != paper_round_id
+        or result["paper_search_goal"] != inputs["paper_search_goal"]
+    ):
+        raise M2Error("selected Paper result is invalid")
+    _paper_assert_contract(result, inputs, "selected Paper result")
+    log = _registered_artifact(
+        database, workspace, case_id,
+        result["enriched_candidates_path"], result["enriched_candidates_sha256"],
+    )
+    if log["task_key"] != task_key or log["attempt_id"] != selection["attempt_id"]:
+        raise M2Error("selected Paper enriched log belongs to another attempt")
+    try:
+        log_value = json.loads(
+            (workspace / log["relative_path"]).read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("selected Paper enriched log is unreadable") from error
+    candidates = _validate_paper_log(
+        log_value, case_id, task_key, paper_round_id, inputs
+    )
+    if result["candidate_count"] != len(candidates):
+        raise M2Error("selected Paper candidate count does not match its log")
+    return selection, result, candidates
+
+
+def _paper_reuse_source(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    task_key: str,
+    paper_round_id: str,
+    inputs: Mapping[str, object],
+) -> tuple[str, dict, list[dict]] | None:
+    with closing(sqlite3.connect(database)) as connection:
+        attempts = connection.execute(
+            "SELECT attempt_id FROM attempts WHERE case_id = ? AND task_key = ? "
+            "AND status = 'failed' ORDER BY started_at DESC, attempt_id DESC",
+            (case_id, task_key),
+        ).fetchall()
+    for (attempt_id,) in attempts:
+        with closing(sqlite3.connect(database)) as connection:
+            row = connection.execute(
+                "SELECT relative_path, sha256 FROM artifacts "
+                "WHERE case_id = ? AND task_key = ? AND attempt_id = ? "
+                "AND kind = 'enriched_candidate_log' ORDER BY relative_path LIMIT 1",
+                (case_id, task_key, attempt_id),
+            ).fetchone()
+        if row is None:
+            continue
+        artifact = _registered_artifact(database, workspace, case_id, row[0], row[1])
+        try:
+            value = json.loads((workspace / artifact["relative_path"]).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        try:
+            candidates = _validate_paper_log(value, case_id, task_key, paper_round_id)
+            _paper_assert_contract(value, inputs, "reused Paper log")
+        except M2Error:
+            continue
+        return attempt_id, value, candidates
+    return None
+
+
+def _paper_stage(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    profile: str,
+    routes: Mapping[str, dict],
+    capacities: Mapping[str, threading.BoundedSemaphore],
+    paper_agent: Callable[[dict], object] | None,
+    paper_tools: Mapping[str, Callable[[dict], object]] | None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    *,
+    paper_round_id: str,
+    paper_search_goal: str,
+    known_paper_ids: Sequence[str],
+    known_dois: Sequence[str],
+    gap_context: Mapping[str, object] | None,
+) -> tuple[dict, dict, list[dict]]:
+    inputs = _paper_inputs(
+        database, workspace, case_id, paper_round_id, paper_search_goal,
+        known_paper_ids, known_dois, gap_context,
+    )
+    existing = _paper_selected(database, workspace, case_id, paper_round_id, inputs)
+    if existing is not None:
+        return existing
+    task_key = f"paper:{paper_round_id}"
+    reuse = _paper_reuse_source(
+        database, workspace, case_id, task_key, paper_round_id, inputs
+    )
+    if reuse is not None:
+        source_attempt_id, log_value, candidates = reuse
+        with capacities["paper"]:
+            attempt_id, attempt_dir = _start_attempt(
+                database, workspace, case_id, task_key, "paper",
+                _paper_route(routes, "paper"), execution_mode="reuse",
+                source_attempt_id=source_attempt_id,
+            )
+            try:
+                log_artifact = _register_json(
+                    database, workspace, case_id, task_key, attempt_id, attempt_dir,
+                    "enriched_candidates.json", "enriched_candidate_log", log_value,
+                )
+                result = {
+                    "schema_version": 1,
+                    "case_id": case_id,
+                    "task_key": task_key,
+                    "role": "paper",
+                    "status": "completed",
+                    "paper_round_id": paper_round_id,
+                    "paper_search_goal": paper_search_goal,
+                    "input_contract": inputs["input_contract"],
+                    "input_contract_sha256": inputs["input_contract_sha256"],
+                    "enriched_candidates_path": log_artifact["relative_path"],
+                    "enriched_candidates_sha256": log_artifact["sha256"],
+                    "candidate_count": len(candidates),
+                    "excluded_duplicate_count": log_value["excluded_duplicate_count"],
+                    "tool_call_count": log_value["tool_call_count"],
+                    "successful_tool_call_count": log_value["successful_tool_call_count"],
+                    "tool_counts": log_value["tool_counts"],
+                    "execution": {
+                        **_attempt_execution_snapshot(
+                            database, case_id, task_key, attempt_id,
+                            _paper_route(routes, "paper"), "paper",
+                        ),
+                        "execution_mode": "reuse",
+                        "source_attempt_id": source_attempt_id,
+                    },
+                }
+                result_artifact = _register_json(
+                    database, workspace, case_id, task_key, attempt_id, attempt_dir,
+                    "result.json", "paper_result", result,
+                )
+            except Exception:
+                terminate_attempt(
+                    database, case_id, task_key, attempt_id, "failed",
+                    error_class="paper_reuse_failed",
+                )
+                raise
+            terminate_attempt(database, case_id, task_key, attempt_id, "completed")
+            select_attempt(
+                database, workspace, case_id, task_key, attempt_id,
+                result_artifact["relative_path"], result_artifact["sha256"],
+                actor="coordinator", expected_role="paper",
+                required_task_keys=["task-info", "feature"],
+            )
+        return current_selection(database, case_id, task_key), result, candidates
+    call_state = {"calls": None}
+
+    def invoke(context: dict, agent: Callable[[dict], object]) -> object:
+        seq = 0
+
+        def next_seq() -> int:
+            nonlocal seq
+            seq += 1
+            return seq
+
+        context["_paper_tool_seq"] = next_seq
+        context["_paper_reads"] = set()
+        context["_paper_required_paths"] = list(inputs["_paper_required_paths"])
+        context["_paper_read_artifact_paths"] = dict(inputs["_paper_read_artifact_paths"])
+        context["_paper_read_hashes"] = dict(inputs["_paper_read_hashes"])
+        context["read_file"] = lambda path: _paper_read_file(
+            workspace, context, path, next_seq()
+        )
+        tool_functions, calls = _paper_tools(
+            database, case_id, task_key, profile, context,
+        )
+        call_state["calls"] = calls
+        context["paper_tool_functions"] = tool_functions
+        context.update(tool_functions)
+        return agent(context)
+
+    context = {
+        **inputs,
+        "paper_tools": paper_tools,
+        "execution_profile": profile,
+        "workspace": str(workspace),
+    }
+    value, attempt_id, attempt_dir = _m4_4_model(
+        database, workspace, case_id, task_key,
+        _paper_route(routes, "paper"), profile, capacities["paper"], invoke,
+        paper_agent,
+        None if runtime_candidates is None else runtime_candidates.get("paper"),
+        _paper_prompt(), context, "paper", create_langchain_paper_agent,
+    )
+    try:
+        candidates = _paper_validate_agent_result(value)
+        calls = call_state["calls"]
+        if not isinstance(calls, Mapping) or int(calls["successful"]) < 1:
+            raise M2Error("paper_mcp_unavailable")
+        _paper_bind_candidates(candidates, calls["candidate_records"])
+        prior = _paper_prior_candidates(database, workspace, case_id, task_key)
+        candidates, excluded = _paper_deduplicate(
+            candidates,
+            [*inputs["known_paper_ids"], *(item["paper_id"] for item in prior)],
+            [*inputs["known_dois"], *(item["doi"] for item in prior if item["doi"] is not None)],
+            [_paper_title_key(item["title"]) for item in prior],
+        )
+        log_value = _paper_log_value(
+            case_id, task_key, paper_round_id, candidates,
+            excluded_duplicate_count=excluded, tool_calls=calls,
+            input_contract=inputs["input_contract"],
+            input_contract_sha256=inputs["input_contract_sha256"],
+        )
+        log_artifact = _register_json(
+            database, workspace, case_id, task_key, attempt_id, attempt_dir,
+            "enriched_candidates.json", "enriched_candidate_log", log_value,
+        )
+        result = {
+            "schema_version": 1,
+            "case_id": case_id,
+            "task_key": task_key,
+            "role": "paper",
+            "status": "completed",
+            "paper_round_id": paper_round_id,
+            "paper_search_goal": paper_search_goal,
+            "input_contract": inputs["input_contract"],
+            "input_contract_sha256": inputs["input_contract_sha256"],
+            "enriched_candidates_path": log_artifact["relative_path"],
+            "enriched_candidates_sha256": log_artifact["sha256"],
+            "candidate_count": len(candidates),
+            "excluded_duplicate_count": excluded,
+            "tool_call_count": calls["count"],
+            "successful_tool_call_count": calls["successful"],
+            "tool_counts": dict(sorted(calls["tool_counts"].items())),
+            "execution": _attempt_execution_snapshot(
+                database, case_id, task_key, attempt_id,
+                _paper_route(routes, "paper"), "paper",
+            ),
+        }
+        result_artifact = _register_json(
+            database, workspace, case_id, task_key, attempt_id, attempt_dir,
+            "result.json", "paper_result", result,
+        )
+    except Exception as error:
+        terminate_attempt(
+            database, case_id, task_key, attempt_id, "failed",
+            error_class=_safe_error(str(error), "paper_validation_failed"),
+        )
+        raise
+    terminate_attempt(database, case_id, task_key, attempt_id, "completed")
+    select_attempt(
+        database, workspace, case_id, task_key, attempt_id,
+        result_artifact["relative_path"], result_artifact["sha256"],
+        actor="coordinator", expected_role="paper",
+        required_task_keys=["task-info", "feature"],
+    )
+    return (
+        current_selection(database, case_id, task_key), result, candidates
+    )
+
+
+def _pscreen_item(value: object, candidates: Mapping[str, dict], feature_ids: Sequence[str]) -> dict:
+    if not isinstance(value, Mapping) or set(value) != {
+        "external_doc_id", "npl_id", "doi", "matched_feature_ids", "reason_code",
+    }:
+        raise M2Error("PScreen item schema is invalid")
+    external = _paper_safe_id(value["external_doc_id"])
+    candidate = candidates.get(external)
+    if candidate is None or value["npl_id"] != f"NPL:{external}":
+        raise M2Error("PScreen item does not map to a Paper candidate")
+    doi = _paper_doi(value["doi"])
+    if doi != candidate["doi"]:
+        raise M2Error("PScreen DOI does not match the Paper candidate")
+    features = value["matched_feature_ids"]
+    if (
+        not isinstance(features, list)
+        or len(features) != len(set(features))
+        or any(item not in feature_ids for item in features)
+    ):
+        raise M2Error("PScreen matched_feature_ids are invalid")
+    reason = value["reason_code"]
+    if not isinstance(reason, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
+        raise M2Error("PScreen reason_code is invalid")
+    return {
+        "external_doc_id": external,
+        "npl_id": f"NPL:{external}",
+        "doi": doi,
+        "matched_feature_ids": list(features),
+        "reason_code": reason,
+    }
+
+
+def _pscreen_validate_agent_result(
+    value: object, candidates: Sequence[dict], feature_ids: Sequence[str]
+) -> dict:
+    fields = {"schema_version", "status", "high_relevance", "not_relevant", "blocked_fulltext", "need_fulltext"}
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise M2Error("PScreen Agent result schema is invalid")
+    if value["schema_version"] != 1 or value["status"] != "completed":
+        raise M2Error("PScreen Agent result status is invalid")
+    by_id = {item["external_doc_id"]: item for item in candidates}
+    normalized = {}
+    for category in ("high_relevance", "not_relevant", "blocked_fulltext", "need_fulltext"):
+        items = value[category]
+        if not isinstance(items, list):
+            raise M2Error(f"PScreen {category} must be an array")
+        normalized[category] = [_pscreen_item(item, by_id, feature_ids) for item in items]
+    primary = [
+        item for category in ("high_relevance", "not_relevant", "blocked_fulltext")
+        for item in normalized[category]
+    ]
+    primary_ids = [item["external_doc_id"] for item in primary]
+    expected_ids = set(by_id)
+    if len(primary_ids) != len(set(primary_ids)) or set(primary_ids) != expected_ids:
+        raise M2Error("PScreen categories do not cover every Paper candidate exactly once")
+    high = {item["external_doc_id"]: item for item in normalized["high_relevance"]}
+    for item in normalized["high_relevance"]:
+        if item["doi"] is None or not item["matched_feature_ids"]:
+            raise M2Error("high_relevance requires DOI and matched features")
+    for item in normalized["not_relevant"]:
+        if item["matched_feature_ids"]:
+            raise M2Error("not_relevant cannot carry matched features")
+    for item in normalized["blocked_fulltext"]:
+        if item["doi"] is None and item["reason_code"] != "doi_missing":
+            raise M2Error("missing DOI must use reason_code=doi_missing")
+        if item["matched_feature_ids"]:
+            raise M2Error("blocked_fulltext cannot carry matched features")
+    need_ids = []
+    for item in normalized["need_fulltext"]:
+        external = item["external_doc_id"]
+        need_ids.append(external)
+        if item["doi"] is None or not item["matched_feature_ids"] or external not in high:
+            raise M2Error("need_fulltext must map to high_relevance with DOI and features")
+        if item["matched_feature_ids"] != high[external]["matched_feature_ids"]:
+            raise M2Error("need_fulltext feature mapping does not match high_relevance")
+    if len(need_ids) != len(set(need_ids)):
+        raise M2Error("need_fulltext contains duplicate candidates")
+    blocked_ids = {item["external_doc_id"] for item in normalized["blocked_fulltext"]}
+    for candidate in candidates:
+        if candidate["doi"] is None and candidate["external_doc_id"] not in blocked_ids:
+            raise M2Error("candidate without DOI must be blocked_fulltext")
+    return normalized
+
+
+def _pscreen_selected(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    paper_round_id: str,
+    paper_selection: Mapping[str, object],
+    paper_result: Mapping[str, object],
+    candidates: Sequence[dict],
+    feature_ids: Sequence[str],
+    paper_inputs: Mapping[str, object],
+) -> tuple[dict, dict] | None:
+    task_key = f"pscreen:{paper_round_id}"
+    selected = _selection_json(database, workspace, case_id, task_key)
+    if selected is None:
+        return None
+    selection, result = selected
+    required = {
+        "schema_version", "case_id", "task_key", "role", "status", "paper_round_id",
+        "paper_result_path", "paper_result_sha256", "enriched_candidates_path",
+        "enriched_candidates_sha256", "execution", "high_relevance", "not_relevant",
+        "blocked_fulltext", "need_fulltext", "input_contract",
+        "input_contract_sha256",
+    }
+    if (
+        set(result) != required or result["schema_version"] != 1
+        or result["case_id"] != case_id or result["task_key"] != task_key
+        or result["role"] != "pscreen" or result["status"] != "completed"
+        or result["paper_round_id"] != paper_round_id
+        or result["paper_result_path"] != paper_selection["artifact_path"]
+        or result["paper_result_sha256"] != paper_selection["artifact_sha256"]
+        or result["enriched_candidates_path"] != paper_result["enriched_candidates_path"]
+        or result["enriched_candidates_sha256"] != paper_result["enriched_candidates_sha256"]
+    ):
+        raise M2Error("selected PScreen result is invalid")
+    expected_contract = _pscreen_input_contract(
+        paper_inputs, paper_selection, paper_result,
+    )
+    _paper_assert_contract(
+        result,
+        {
+            "input_contract": expected_contract,
+            "input_contract_sha256": _paper_contract_sha256(expected_contract),
+        },
+        "selected PScreen result",
+    )
+    normalized = _pscreen_validate_agent_result(
+        {"schema_version": 1, "status": "completed", **{
+            category: result[category]
+            for category in ("high_relevance", "not_relevant", "blocked_fulltext", "need_fulltext")
+        }},
+        candidates, feature_ids,
+    )
+    return selection, {**result, **normalized}
+
+
+def _pscreen_stage(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    profile: str,
+    routes: Mapping[str, dict],
+    capacities: Mapping[str, threading.BoundedSemaphore],
+    pscreen_agent: Callable[[dict], object] | None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    paper_selection: Mapping[str, object],
+    paper_result: Mapping[str, object],
+    candidates: Sequence[dict],
+    feature_ids: Sequence[str],
+    paper_inputs: Mapping[str, object],
+    *,
+    paper_round_id: str,
+) -> tuple[dict, dict]:
+    existing = _pscreen_selected(
+        database, workspace, case_id, paper_round_id,
+        paper_selection, paper_result, candidates, feature_ids, paper_inputs,
+    )
+    if existing is not None:
+        return existing
+    task_key = f"pscreen:{paper_round_id}"
+    read_hashes = {
+        "task_info.json": paper_inputs["task_info_sha256"],
+        paper_result["enriched_candidates_path"]: paper_result["enriched_candidates_sha256"],
+        paper_selection["artifact_path"]: paper_selection["artifact_sha256"],
+    }
+    read_hashes[paper_inputs["feature_path"]] = paper_inputs["feature_sha256"]
+    read_paths = list(read_hashes)
+    read_artifacts = {
+        **paper_inputs["_paper_read_artifact_paths"],
+        paper_inputs["feature_path"]: paper_inputs["feature_path"],
+        paper_result["enriched_candidates_path"]: paper_result["enriched_candidates_path"],
+        paper_selection["artifact_path"]: paper_selection["artifact_path"],
+    }
+    input_contract = _pscreen_input_contract(
+        paper_inputs, paper_selection, paper_result,
+    )
+    input_contract_sha256 = _paper_contract_sha256(input_contract)
+    def invoke(context: dict, agent: Callable[[dict], object]) -> object:
+        seq = 0
+
+        def next_seq() -> int:
+            nonlocal seq
+            seq += 1
+            return seq
+
+        context["_paper_tool_seq"] = next_seq
+        context["_paper_reads"] = set()
+        context["_paper_required_paths"] = read_paths
+        context["_paper_read_artifact_paths"] = read_artifacts
+        context["_paper_read_hashes"] = read_hashes
+        context["read_file"] = lambda path: _paper_read_file(
+            workspace, context, path, next_seq()
+        )
+        return agent(context)
+
+    context = {
+        "case_id": case_id,
+        "paper_round_id": paper_round_id,
+        "paper_search_goal": paper_inputs["paper_search_goal"],
+        "task_info_path": "task_info.json",
+        "task_info_sha256": paper_inputs["task_info_sha256"],
+        "feature_path": paper_inputs["feature_path"],
+        "feature_sha256": paper_inputs["feature_sha256"],
+        "paper_result_path": paper_selection["artifact_path"],
+        "paper_result_sha256": paper_selection["artifact_sha256"],
+        "enriched_candidates_path": paper_result["enriched_candidates_path"],
+        "enriched_candidates_sha256": paper_result["enriched_candidates_sha256"],
+        "known_paper_ids": paper_inputs["known_paper_ids"],
+        "known_dois": paper_inputs["known_dois"],
+        "input_contract": input_contract,
+        "input_contract_sha256": input_contract_sha256,
+        "execution_profile": profile,
+        "workspace": str(workspace),
+        "_paper_required_paths": read_paths,
+    }
+    value, attempt_id, attempt_dir = _m4_4_model(
+        database, workspace, case_id, task_key,
+        _paper_route(routes, "pscreen"), profile, capacities["pscreen"],
+        invoke,
+        pscreen_agent,
+        None if runtime_candidates is None else runtime_candidates.get("pscreen"),
+        _pscreen_prompt(), context, "pscreen", create_langchain_pscreen_agent,
+    )
+    try:
+        normalized = _pscreen_validate_agent_result(value, candidates, feature_ids)
+        result = {
+            "schema_version": 1,
+            "case_id": case_id,
+            "task_key": task_key,
+            "role": "pscreen",
+            "status": "completed",
+            "paper_round_id": paper_round_id,
+            "input_contract": input_contract,
+            "input_contract_sha256": input_contract_sha256,
+            "paper_result_path": paper_selection["artifact_path"],
+            "paper_result_sha256": paper_selection["artifact_sha256"],
+            "enriched_candidates_path": paper_result["enriched_candidates_path"],
+            "enriched_candidates_sha256": paper_result["enriched_candidates_sha256"],
+            **normalized,
+            "execution": _attempt_execution_snapshot(
+                database, case_id, task_key, attempt_id,
+                _paper_route(routes, "pscreen"), "pscreen",
+            ),
+        }
+        artifact = _register_json(
+            database, workspace, case_id, task_key, attempt_id, attempt_dir,
+            "result.json", "pscreen_result", result,
+        )
+    except Exception as error:
+        terminate_attempt(
+            database, case_id, task_key, attempt_id, "failed",
+            error_class=_safe_error(str(error), "pscreen_validation_failed"),
+        )
+        raise
+    terminate_attempt(database, case_id, task_key, attempt_id, "completed")
+    select_attempt(
+        database, workspace, case_id, task_key, attempt_id,
+        artifact["relative_path"], artifact["sha256"], actor="coordinator",
+        expected_role="pscreen",
+        required_task_keys=["task-info", "feature", f"paper:{paper_round_id}"],
+    )
+    return current_selection(database, case_id, task_key), result
+
+
+def _m4_4_pointer(selection: Mapping[str, object], result: Mapping[str, object]) -> dict:
+    return {
+        "task_key": result["task_key"],
+        "attempt_id": selection["attempt_id"],
+        "artifact_path": selection["artifact_path"],
+        "artifact_sha256": selection["artifact_sha256"],
+    }
+
+
+def _m4_4_candidate_snapshot(
+    case_id: str,
+    paper_round_id: str,
+    paper_selection: Mapping[str, object],
+    paper_result: Mapping[str, object],
+    pscreen_selection: Mapping[str, object],
+    pscreen_result: Mapping[str, object],
+    candidates: Sequence[dict],
+) -> dict:
+    return {
+        "schema_version": 1,
+        "case_id": case_id,
+        "task_key": f"paper-candidates:{paper_round_id}",
+        "paper_round_id": paper_round_id,
+        "ordered_candidates": [
+            {
+                "external_doc_id": item["external_doc_id"],
+                "npl_id": item["npl_id"],
+                "doi": item["doi"],
+                "title": item["title"],
+            }
+            for item in candidates
+        ],
+        "paper": _m4_4_pointer(paper_selection, paper_result),
+        "pscreen": _m4_4_pointer(pscreen_selection, pscreen_result),
+        "round_barrier": "closed",
+        "advancement_authority": "validated_selected_paper_and_pscreen_only",
+    }
+
+
+def _m4_4_round_snapshot(
+    case_id: str,
+    paper_round_id: str,
+    candidate_selection: Mapping[str, object],
+    candidate_snapshot: Mapping[str, object],
+    paper_selection: Mapping[str, object],
+    paper_result: Mapping[str, object],
+    pscreen_selection: Mapping[str, object],
+    pscreen_result: Mapping[str, object],
+) -> dict:
+    return {
+        "schema_version": 1,
+        "case_id": case_id,
+        "task_key": f"paper-round:{paper_round_id}",
+        "paper_round_id": paper_round_id,
+        "selected": {
+            "paper": _m4_4_pointer(paper_selection, paper_result),
+            "pscreen": _m4_4_pointer(pscreen_selection, pscreen_result),
+        },
+        "candidate_snapshot": {
+            "task_key": candidate_snapshot["task_key"],
+            "attempt_id": candidate_selection["attempt_id"],
+            "artifact_path": candidate_selection["artifact_path"],
+            "artifact_sha256": candidate_selection["artifact_sha256"],
+        },
+        "round_barrier": "closed",
+        "advancement_authority": "validated_selected_paper_and_pscreen_only",
+    }
+
+
+def _m4_4_barrier_snapshot(
+    case_id: str,
+    paper_round_id: str,
+    paper_selection: Mapping[str, object],
+    paper_result: Mapping[str, object],
+    pscreen_selection: Mapping[str, object],
+    pscreen_result: Mapping[str, object],
+    round_selection: Mapping[str, object],
+    round_snapshot: Mapping[str, object],
+) -> dict:
+    need = sorted(
+        [dict(item) for item in pscreen_result["need_fulltext"]],
+        key=lambda item: item["external_doc_id"],
+    )
+    blocked = sorted(
+        [dict(item) for item in pscreen_result["blocked_fulltext"]],
+        key=lambda item: item["external_doc_id"],
+    )
+    return {
+        "schema_version": 1,
+        "case_id": case_id,
+        "task_key": "barrier:paper-pscreen",
+        "paper_round_id": paper_round_id,
+        "status": "closed",
+        "round_barrier": "closed",
+        "selected": {
+            "paper": _m4_4_pointer(paper_selection, paper_result),
+            "pscreen": _m4_4_pointer(pscreen_selection, pscreen_result),
+        },
+        "round_state": {
+            "task_key": round_snapshot["task_key"],
+            "attempt_id": round_selection["attempt_id"],
+            "artifact_path": round_selection["artifact_path"],
+            "artifact_sha256": round_selection["artifact_sha256"],
+        },
+        "need_fulltext": need,
+        "blocked_fulltext": blocked,
+        "advancement_authority": "validated_selected_paper_and_pscreen_only",
+        "deferred": {
+            "doi_fetch_compare": "not_started_m4_4",
+            "additional_paper_rounds_and_stagnation": "not_started_m4_4",
+            "manual_fulltext_barrier": "not_started_m4_4",
+            "gap_source_routing_merge": "not_started_m4_4",
+            "judge_report": "not_started_m5",
+        },
+    }
+
+
+def _run_m4_4(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    profile: str,
+    routes: Mapping[str, dict],
+    capacities: Mapping[str, threading.BoundedSemaphore],
+    paper_agent: Callable[[dict], object] | None,
+    pscreen_agent: Callable[[dict], object] | None,
+    paper_tools: Mapping[str, Callable[[dict], object]] | None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    *,
+    paper_round_id: str,
+    paper_search_goal: str,
+    known_paper_ids: Sequence[str],
+    known_dois: Sequence[str],
+    gap_context: Mapping[str, object] | None,
+) -> dict:
+    paper_selection, paper_result, candidates = _paper_stage(
+        database, workspace, case_id, profile, routes, capacities,
+        paper_agent, paper_tools, runtime_candidates,
+        paper_round_id=paper_round_id, paper_search_goal=paper_search_goal,
+        known_paper_ids=known_paper_ids, known_dois=known_dois,
+        gap_context=gap_context,
+    )
+    paper_inputs = _paper_inputs(
+        database, workspace, case_id, paper_round_id, paper_search_goal,
+        known_paper_ids, known_dois, gap_context,
+    )
+    pscreen_selection, pscreen_result = _pscreen_stage(
+        database, workspace, case_id, profile, routes, capacities,
+        pscreen_agent, runtime_candidates,
+        paper_selection, paper_result, candidates,
+        [item["feature_id"] for item in paper_inputs["feature"]["features"]],
+        paper_inputs,
+        paper_round_id=paper_round_id,
+    )
+    paper_chain = _paper_selected(
+        database, workspace, case_id, paper_round_id, paper_inputs,
+    )
+    if paper_chain is None:
+        raise M2Error("selected Paper chain disappeared before M4.4 barrier")
+    paper_selection, paper_result, candidates = paper_chain
+    pscreen_chain = _pscreen_selected(
+        database, workspace, case_id, paper_round_id,
+        paper_selection, paper_result, candidates,
+        [item["feature_id"] for item in paper_inputs["feature"]["features"]],
+        paper_inputs,
+    )
+    if pscreen_chain is None:
+        raise M2Error("selected PScreen chain disappeared before M4.4 barrier")
+    pscreen_selection, pscreen_result = pscreen_chain
+    candidate_snapshot = _m4_4_candidate_snapshot(
+        case_id, paper_round_id, paper_selection, paper_result,
+        pscreen_selection, pscreen_result, candidates,
+    )
+    candidate_selection = _persist_m4_1_snapshot(
+        database, workspace, case_id, routes["coordinator"], candidate_snapshot,
+        [f"paper:{paper_round_id}", f"pscreen:{paper_round_id}"],
+    )
+    round_snapshot = _m4_4_round_snapshot(
+        case_id, paper_round_id, candidate_selection, candidate_snapshot,
+        paper_selection, paper_result, pscreen_selection, pscreen_result,
+    )
+    round_selection = _persist_m4_1_snapshot(
+        database, workspace, case_id, routes["coordinator"], round_snapshot,
+        [candidate_snapshot["task_key"]],
+    )
+    barrier_snapshot = _m4_4_barrier_snapshot(
+        case_id, paper_round_id, paper_selection, paper_result,
+        pscreen_selection, pscreen_result, round_selection, round_snapshot,
+    )
+    barrier_selection = _persist_m4_1_snapshot(
+        database, workspace, case_id, routes["coordinator"], barrier_snapshot,
+        [round_snapshot["task_key"]],
+    )
+    return {
+        "case_id": case_id,
+        "status": "m4_4_paper_pscreen_barrier_closed",
+        "paper_round_id": paper_round_id,
+        "need_fulltext": barrier_snapshot["need_fulltext"],
+        "blocked_fulltext": barrier_snapshot["blocked_fulltext"],
+        "barrier_path": barrier_selection["artifact_path"],
+        "barrier_sha256": barrier_selection["artifact_sha256"],
+        "deferred": barrier_snapshot["deferred"],
+    }
+
+
 def _run_m4_1(
     database: Path, workspace: Path, case_id: str, profile: str,
     routes: Mapping[str, dict], capacities: Mapping[str, threading.BoundedSemaphore],
@@ -6272,6 +8037,9 @@ def run_case(
     fetch_sources: Mapping[str, Callable[[dict], object]],
     task_info_builder: Callable[[dict], object] | None = None,
     feature_agent: Callable[[dict], object] | None = None,
+    paper_agent: Callable[[dict], object] | None = None,
+    pscreen_agent: Callable[[dict], object] | None = None,
+    paper_tools: Mapping[str, Callable[[dict], object]] | None = None,
     m3_agents: Mapping[str, Callable[[dict], object]] | None = None,
     epo_search: Callable[[dict], object] | None = None,
     compare_fetch_source: Callable[[dict], object]
@@ -6280,6 +8048,12 @@ def run_case(
     m4_1: bool = False,
     m4_2: bool = False,
     m4_3: bool = False,
+    m4_4: bool = False,
+    paper_round_id: str = "paper_round_001",
+    paper_search_goal: str = "novelty_search",
+    known_paper_ids: Sequence[str] = (),
+    known_dois: Sequence[str] = (),
+    paper_gap_context: Mapping[str, object] | None = None,
     resume: bool = False,
     feature_only: bool = False,
     execution_profile: str = "fixture",
@@ -6298,6 +8072,8 @@ def run_case(
     m3_requested = any(value is not None for value in (
         m3_agents, epo_search, compare_fetch_source, m3_prompts
     ))
+    if m4_4 and m3_requested:
+        raise M2Error("M4.4 consumes selected M2 artifacts and does not run M3")
     if m3_requested:
         if epo_search is None or compare_fetch_source is None:
             raise M2Error("M3 requires both EPO search and fulltext sources")
@@ -6320,10 +8096,21 @@ def run_case(
             )
         ):
             raise M2Error("formal M3 source contracts are not configured")
-    if sum((m4_1, m4_2, m4_3)) > 1:
-        raise M2Error("M4.1, M4.2, and M4.3 are mutually exclusive")
+    if sum((m4_1, m4_2, m4_3, m4_4)) > 1:
+        raise M2Error("M4.1, M4.2, M4.3, and M4.4 are mutually exclusive")
     if (m4_1 or m4_2 or m4_3) and not m3_requested:
         raise M2Error("M4 requires the M3 Search, Screen, Fetch, Compare runtime")
+    if m4_4:
+        if execution_profile == "fixture" and (
+            not callable(paper_agent) or not callable(pscreen_agent)
+        ):
+            raise M2Error("M4.4 fixture requires Paper and PScreen agents")
+        if execution_profile == "formal" and (paper_agent is not None or pscreen_agent is not None):
+            raise M2Error("formal M4.4 agents are fixed by the runtime")
+        if execution_profile == "formal" and (
+            runtime_candidates is None or not set(PAPER_MODELS) <= set(runtime_candidates)
+        ):
+            raise M2Error("formal M4.4 model candidates are not configured")
     prompts = {
         role: (
             _m3_prompt(role, m3_prompts[role])
@@ -6332,7 +8119,7 @@ def run_case(
         )
         for role in M3_MODELS
     }
-    capacities = _m3_capacities() if m3_requested else None
+    capacities = _m3_capacities() if (m3_requested or m4_4) else None
     case_id, case_workspace, database = _case_paths(workspace_root, identifier)
     with case_lock(case_workspace):
         if resume:
@@ -6426,6 +8213,17 @@ def run_case(
         )
         waiting = final["waiting_input_type"]
         if final["node_position"] == "complete":
+            if m4_4:
+                return _run_m4_4(
+                    database, case_workspace, case_id, execution_profile,
+                    route_snapshots, capacities, paper_agent, pscreen_agent,
+                    paper_tools, runtime_candidates,
+                    paper_round_id=paper_round_id,
+                    paper_search_goal=paper_search_goal,
+                    known_paper_ids=known_paper_ids,
+                    known_dois=known_dois,
+                    gap_context=paper_gap_context,
+                )
             if m3_requested:
                 if m4_3:
                     return _run_m4_3(
@@ -6461,8 +8259,8 @@ def run_case(
             return {"case_id": case_id, "status": "blocked_task_info_builder"}
         if waiting == "feature_model":
             return {"case_id": case_id, "status": "blocked_feature_agent"}
-        return {
-            "case_id": case_id,
-            "status": "blocked_configuration",
-            "barrier": waiting,
-        }
+    return {
+        "case_id": case_id,
+        "status": "blocked_configuration",
+        "barrier": waiting,
+    }
