@@ -619,6 +619,21 @@ class CandidateGateTest(unittest.TestCase):
             "reply-review-precheck:oa_03",
         )
 
+    def test_precheck_needing_recheck_cannot_reuse_existing_chain(self):
+        self._add_reply_review_task("negative")
+        self.state["tasks"].pop("reply-review:oa_03")
+        self._add_reply_precheck_task("reuse_existing_chain")
+        path = self._json_path("reply_review_precheck")
+        result = json.loads(path.read_text(encoding="utf-8"))
+        result["points"][0]["argument_merit"] = "needs_recheck"
+        result["points"][0]["outcome_impact"] = "may_change"
+        path.write_text(json.dumps(result), encoding="utf-8")
+        self._make_pending_selection("reply-review-precheck:oa_03")
+
+        self.assertNotEqual(
+            self._call_candidate_apply("reply-review-precheck:oa_03", "attempt_001"), 0
+        )
+
     def test_reply_review_mixed_synthesizes_reply_reviewed(self):
         """Mixed reply-review outcome must produce reply_reviewed status, never drafted."""
         self._add_reply_review_task("mixed")
@@ -875,6 +890,74 @@ class CandidateGateTest(unittest.TestCase):
                 errors = []
                 VALIDATOR.validate_reply_rounds(self.root, selected, errors)
                 self.assertEqual(errors, [])
+
+    def test_material_amendment_selects_before_precheck_builds_recheck_state(self):
+        result = json.loads(self.amendment_path.read_text(encoding="utf-8"))
+        result.update({
+            "schema_version": 3,
+            "amendment_changes": [{
+                "claim_number": 1, "kinds": ["add"],
+                "summary": "combine existing limitation", "basis_locations": ["original_claims: claim 2"],
+            }],
+            "materiality": {
+                "status": "material", "reasons": ["the claim combination changed"],
+                "requires_existing_evidence_recheck": True,
+            },
+            "claim_change_type": "exact_recomposition",
+            "claim_projection": [{
+                "new_claim_number": 1, "source_claim_numbers": [1, 2],
+                "reused_feature_ids": ["F1", "F2"],
+                "new_or_changed_feature_exists": False, "relationship_changed": False,
+            }],
+            "feature_reusable": True,
+            "compare_reusable": True,
+            "judge_recheck_required": True,
+        })
+        result["article_33"]["reasons"] = ["the original filing supports the combination"]
+        result["clarity_support"].update({
+            "clarity": {"outcome": "clear", "affected_claim_numbers": [], "reasons": ["clear"]},
+            "support": {"outcome": "clear", "affected_claim_numbers": [], "reasons": ["supported"]},
+        })
+        result["hypothesis"]["reason"] = "no hypothesis needed"
+        result["gate"] = {"status": "rerun_existing_evidence", "reason": "precheck must choose the rerun route"}
+        self.amendment_path.write_text(json.dumps(result), encoding="utf-8")
+
+        feature_path = self.root / "attempts/feature/attempt_001/result.json"
+        feature_path.parent.mkdir(parents=True)
+        feature_path.write_text(json.dumps({
+            "task_key": "feature", "attempt_id": "attempt_001",
+            "atomic_features": [{"id": "F1", "source_claim": 1}, {"id": "F2", "source_claim": 2}],
+        }), encoding="utf-8")
+        self.state["tasks"]["feature"] = {
+            "agent": "feature", "selected_attempt": "attempt_001", "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": "attempts/feature/attempt_001",
+                "output_file": str(feature_path.relative_to(self.root)),
+            }],
+        }
+        self._make_pending_selection("amendment-review:oa_03")
+
+        self.assertEqual(self._call_candidate_apply("amendment-review:oa_03", "attempt_001"), 0)
+        selected = json.loads((self.root / "workflow_state.json").read_text(encoding="utf-8"))
+        round_state = selected["reply_rounds"][self.round_id]
+        self.assertEqual(round_state["status"], "amendment_reviewed")
+        self.assertNotIn("oa_task_info_file", round_state)
+        self.assertNotIn("selected_evidence_recheck", round_state)
+
+        self.state = selected
+        self._add_reply_review_task("negative")
+        self.state["tasks"].pop("reply-review:oa_03")
+        self._add_reply_precheck_task("reuse_feature_compare_rerun_judge")
+        self._make_pending_selection("reply-review-precheck:oa_03")
+
+        self.assertEqual(
+            self._call_candidate_apply("reply-review-precheck:oa_03", "attempt_001"), 0
+        )
+        selected = json.loads((self.root / "workflow_state.json").read_text(encoding="utf-8"))
+        round_state = selected["reply_rounds"][self.round_id]
+        self.assertEqual(round_state["status"], "reply_prechecked")
+        self.assertNotIn("oa_task_info_file", round_state)
+        self.assertNotIn("selected_evidence_recheck", round_state)
 
     def test_apply_reply_review_outcomes_use_only_canonical_statuses(self):
         cases = {

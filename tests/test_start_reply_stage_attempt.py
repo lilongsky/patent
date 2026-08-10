@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 import shutil
@@ -136,7 +137,11 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
                 self.assertEqual(marker["output_file"], attempt["output_file"])
                 self.assertEqual(marker["input_files"], attempt["input_files"])
                 self.assertTrue((self.root / context["attempt_dir"]).is_dir())
-                self.assertEqual(self.verify(stage)["attempt_dir"], context["attempt_dir"])
+                if stage == "amendment-review":
+                    with self.assertRaisesRegex(ValueError, "claim_anchor_file"):
+                        self.verify(stage)
+                else:
+                    self.assertEqual(self.verify(stage)["attempt_dir"], context["attempt_dir"])
                 errors = []
                 WORKFLOW.validate_reply_stage_attempt_directories(self.root, state, errors)
                 self.assertEqual(errors, [])
@@ -154,6 +159,41 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
             self.read_state()["tasks"]["amendment-review:oa_03"]["attempts"][0]["input_files"],
             [self.files["case"], *prior],
         )
+
+    def test_amendment_verify_accepts_exact_registered_claim_anchor(self):
+        context = self.start("amendment-review")
+        anchor = f"{context['attempt_dir']}/claim_anchors.json"
+        anchor_path = self.root / anchor
+        anchor_path.write_text("{}\n", encoding="utf-8")
+        state = self.read_state()
+        attempt = state["tasks"][context["task_key"]]["attempts"][0]
+        attempt["input_files"].append(anchor)
+        attempt["artifact_files"].append(anchor)
+        attempt["claim_anchor_file"] = anchor
+        attempt["claim_anchor_sha256"] = hashlib.sha256(anchor_path.read_bytes()).hexdigest()
+        state["running_tasks"][0]["input_files"] = attempt["input_files"]
+        self.write_state(state)
+
+        verified = self.verify("amendment-review")
+
+        self.assertEqual(verified["input_files"], attempt["input_files"])
+
+    def test_amendment_can_interrupt_before_claim_anchor_is_registered(self):
+        context = self.start("amendment-review")
+        patches = self.stage_patches()
+        with patches[1], patches[2], patches[3], patches[4]:
+            verified = STARTER.verify_attempt(
+                self.state_path, "amendment-review", 3, "attempt_001", require_ready=False
+            )
+
+        revision = STARTER.mark_interrupted(
+            self.state_path, verified["revision"], context["task_key"], "attempt_001"
+        )
+
+        state = self.read_state()
+        self.assertEqual(revision, 2)
+        self.assertEqual(state["tasks"][context["task_key"]]["status"], "interrupted")
+        self.assertEqual(state["running_tasks"], [])
 
     def test_rejects_wrong_prerequisite_and_non_next_attempt_without_mutating_state(self):
         before = self.state_path.read_bytes()
@@ -181,12 +221,13 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
         self.assertEqual(context["attempt_id"], "attempt_003")
 
     def test_string_running_marker_is_not_a_verifiable_stage_registration(self):
-        self.start("amendment-review")
+        self.write_state(self.state_for("reply-review"))
+        self.start("reply-review")
         state = self.read_state()
         state["running_tasks"] = ["malformed"]
         self.write_state(state)
         with self.assertRaisesRegex(ValueError, "running marker"):
-            self.verify("amendment-review")
+            self.verify("reply-review")
         errors = []
         WORKFLOW.validate_reply_stage_attempt_directories(self.root, self.read_state(), errors)
         self.assertTrue(any("lacks marker" in error for error in errors))

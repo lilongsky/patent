@@ -933,6 +933,12 @@ class ReplyRoundValidationTest(unittest.TestCase):
 
         self.assertEqual(self.errors(), [])
 
+        review.pop("phase")
+        review.pop("route")
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.save_state()
+        self.assertTrue(any("phase must be final" in error for error in self.errors()))
+
     def test_material_recheck_accepts_npl_doc_id_and_safe_round_paths(self):
         _amendment, task_info, feature_path, d1_compare_path, judge_path = self.enable_material_recheck()
         d2_doc_id = "NPL:arXiv:2211.04337"

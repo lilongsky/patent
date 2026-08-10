@@ -549,7 +549,14 @@ def mark_interrupted(state_path: Path, expected_revision: int, task_key: str, at
     ])
 
 
-def verify_attempt(state_value: Path, stage: str, notice_round: int, attempt_id: str) -> dict:
+def verify_attempt(
+    state_value: Path,
+    stage: str,
+    notice_round: int,
+    attempt_id: str,
+    *,
+    require_ready: bool = True,
+) -> dict:
     state_path, state = read_state(state_value)
     context = stage_context(state_path, state, stage, notice_round, attempt_id)
     tasks = state.get("tasks")
@@ -567,6 +574,22 @@ def verify_attempt(state_value: Path, stage: str, notice_round: int, attempt_id:
         (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
         None,
     ) if isinstance(attempts, list) else None
+    if not isinstance(attempt, dict):
+        raise ValueError("stage attempt is not registered as running")
+    anchor_registered = stage == "amendment-review" and attempt.get("claim_anchor_file") is not None
+    if stage == "amendment-review" and (require_ready or anchor_registered):
+        anchor = f"{context['attempt_dir']}/claim_anchors.json"
+        expected_inputs = [*context["input_files"], anchor]
+        anchor_path = resolve_regular_file(state_path.parent, anchor, "registered claim_anchor_file")
+        if (
+            attempt.get("input_files") != expected_inputs
+            or attempt.get("artifact_files") != [anchor]
+            or attempt.get("claim_anchor_file") != anchor
+            or not REPLY_VALIDATOR.valid_hash(attempt.get("claim_anchor_sha256"))
+            or REPLY_VALIDATOR.sha256_file(anchor_path) != attempt.get("claim_anchor_sha256")
+        ):
+            raise ValueError("amendment-review claim anchor binding is invalid")
+        context["input_files"] = expected_inputs
     required = {
         "status": "running",
         "attempt_dir": context["attempt_dir"],
@@ -575,7 +598,7 @@ def verify_attempt(state_value: Path, stage: str, notice_round: int, attempt_id:
     }
     if context["delivery_file"] is not None:
         required["delivery_file"] = context["delivery_file"]
-    if not isinstance(attempt, dict) or any(attempt.get(key) != value for key, value in required.items()):
+    if any(attempt.get(key) != value for key, value in required.items()):
         raise ValueError("stage attempt is not registered as running")
     running = state.get("running_tasks")
     marker = next(
@@ -616,7 +639,9 @@ def main() -> int:
         elif args.interrupt:
             if args.expected_revision is None:
                 raise ValueError("--interrupt requires --expected-revision")
-            result = verify_attempt(args.state, args.stage, args.notice_round, args.attempt_id)
+            result = verify_attempt(
+                args.state, args.stage, args.notice_round, args.attempt_id, require_ready=False
+            )
             if result["revision"] != args.expected_revision:
                 raise ValueError(f"expected revision {args.expected_revision}, found {result['revision']}")
             result["revision"] = mark_interrupted(

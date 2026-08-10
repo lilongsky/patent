@@ -1880,6 +1880,20 @@ def validate_reply_precheck(
             f"{path}: ambiguous claim basis or uncovered argument requires full review",
             errors,
         )
+        needs_recheck = any(
+            item.get("argument_merit") == "needs_recheck"
+            or item.get("chain_coverage") == "uncertain"
+            or (
+                isinstance(item.get("counterfactual_issue"), dict)
+                and item["counterfactual_issue"].get("requires_evidence_recheck") is True
+            )
+            for item in points if isinstance(item, dict)
+        )
+        require(
+            not needs_recheck or route != "reuse_existing_chain",
+            f"{path}: a point needing evidence recheck cannot reuse the existing chain unchanged",
+            errors,
+        )
     if amendment.get("schema_version") == 3:
         if change_type == "exact_recomposition":
             require(route != "reuse_existing_chain", f"{path}: exact recomposition must re-judge the new claim combination", errors)
@@ -1915,7 +1929,10 @@ def validate_reply_review(
     precheck: dict | None = None,
 ) -> str | None:
     validate_identity(result, path, round_id, round_state, hashes, errors)
-    if "phase" in result:
+    if precheck is not None:
+        require(result.get("phase") == "final", f"{path}: phase must be final", errors)
+        require(result.get("route") == precheck_route, f"{path}: final route must match selected precheck", errors)
+    elif "phase" in result:
         require(result.get("phase") == "final", f"{path}: selected reply-review must be final", errors)
         require(result.get("route") == precheck_route, f"{path}: final route must match selected precheck", errors)
     require(result.get("amendment_review_file") == str(amendment_path.relative_to(task_dir)), f"{path}: amendment_review_file mismatch", errors)
@@ -2402,6 +2419,10 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
         require_no_reply_work(task_dir, state, round_id, round_state, hard=True, errors=errors)
         return
     material = amendment.get("materiality", {}).get("status") if isinstance(amendment.get("materiality"), dict) else None
+    recheck_state_started = any(
+        round_state.get(field) is not None
+        for field in ("oa_task_info_file", "oa_task_info_sha256", "selected_evidence_recheck")
+    )
     if status == "blocked" or (
         status == "awaiting_full_review"
         and not round_state.get("selected_reply_review")
@@ -2411,7 +2432,10 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
         require_no_reply_work(task_dir, state, round_id, round_state, hard=False, errors=errors)
         return
     if status == "amendment_reviewed":
-        validate_material_task_info(task_dir, round_id, round_state, amendment, errors)
+        validate_material_task_info(
+            task_dir, round_id, round_state, amendment, errors,
+            required=recheck_state_started,
+        )
         require_no_reply_work(task_dir, state, round_id, round_state, hard=False, errors=errors)
         return
     precheck_route: str | None = None
@@ -2445,13 +2469,13 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
         precheck_route in {"reuse_feature_compare_rerun_judge", "rerun_feature_compare_judge"}
         if precheck_route is not None else material == "material"
     )
-    recheck_state_started = any(
-        round_state.get(field) is not None
-        for field in ("oa_task_info_file", "oa_task_info_sha256", "selected_evidence_recheck")
-    )
     task_info, task_info_path = validate_material_task_info(
         task_dir, round_id, round_state, amendment, errors,
-        required=material == "material" or (needs_recheck and recheck_state_started),
+        required=(
+            material == "material"
+            if precheck_route is None
+            else needs_recheck and recheck_state_started
+        ),
     )
     if precheck_route == "full_review_required":
         require(status == "awaiting_full_review", f"{label}: full-review precheck must await full review", errors)
