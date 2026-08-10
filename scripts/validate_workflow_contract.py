@@ -26,7 +26,26 @@ FETCH_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
 assert FETCH_VALIDATOR_SPEC and FETCH_VALIDATOR_SPEC.loader
 FETCH_VALIDATOR = importlib.util.module_from_spec(FETCH_VALIDATOR_SPEC)
 FETCH_VALIDATOR_SPEC.loader.exec_module(FETCH_VALIDATOR)
-FETCH_RESULT_CONTRACT = json.loads(
+
+
+class _DuplicateJSONKey(ValueError):
+    pass
+
+
+def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    value: dict[str, object] = {}
+    for key, item in pairs:
+        if key in value:
+            raise _DuplicateJSONKey(f"duplicate JSON key {key!r}")
+        value[key] = item
+    return value
+
+
+def _strict_json_loads(value: str | bytes) -> object:
+    return json.loads(value, object_pairs_hook=_strict_object_pairs)
+
+
+FETCH_RESULT_CONTRACT = _strict_json_loads(
     (ROOT / ".claude/skills/fetch-document/references/result-contract.json").read_text(encoding="utf-8")
 )
 EXPECTED_MODELS = {
@@ -41,7 +60,7 @@ EXPECTED_MODELS = {
     "search": "fable",
 }
 REQUIRED_MCP_TOOLS = {
-    "search": {"mcp__epo__search_patents", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents"},
+    "search": {"mcp__epo__search_patents", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents", "mcp__patsnap-search-mcp__get_simple_bibliography"},
     "paper": {
         "mcp__aminer_mcp__search_papers",
         "mcp__aminer_mcp__search_papers_pro",
@@ -133,7 +152,7 @@ EXPRESSION_PURPOSES = {
 }
 _CLEAN_CN_TERM_RE = re.compile(r"^[\u3400-\u9fffA-Za-z0-9](?:[\u3400-\u9fffA-Za-z0-9 /-]*[\u3400-\u9fffA-Za-z0-9])?$")
 V3_RESULT_REQUIRED_KEYS = {"retrieval_contract_version", "task_key", "attempt_id", "round_id", "search_goal", "input_feature", "gap_route_id", "prior_art_cutoff_date", "patsnap_queries", "patsnap_calls"}
-V3_RESULT_OPTIONAL_KEYS = {"fallback_reason", "fallback_source_files", "search_queries", "query_diversity"}
+V3_RESULT_OPTIONAL_KEYS = {"fallback_reason", "fallback_source_files", "search_queries", "query_diversity", "query_diagnostics", "enrichment_manifest"}
 V3_PURPOSES = {"gap_feature_proximity", "gap_feature_proxy", "gap_technical_relation"}
 V3_EXCEPTIONS = {"single_target_feature_no_sen", "single_word_group_no_w2", "explicit_proximity_relation"}
 V3_EVIDENCE_KEYS = {"schema_version", "evidence_schema_version", "provider", "tool", "recorded_at", "query_sha256", "pub_date_before", "call_role", "call_receipt", "query_validation", "request", "response"}
@@ -141,8 +160,37 @@ V3_REQUEST_REQUIRED_KEYS = {"method", "path", "body", "output_file", "call_role"
 V3_TERM_FIELDS = {"zh": ("feature_cn", "synonyms_cn", "key_terms_cn"), "en_native": ("feature_native_en", "synonyms_en"), "en_machine": ("translation_variants_en",)}
 V3_FORBIDDEN_FIELDS_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(TTL|ABST|CLMS|ICLMS|DESC|TA|TAC)\s*:")
 V3_RECORDED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$")
-SEARCH_FRONTMATTER_TOOLS = ["Read", "Write", "Bash", "WebFetch", "WebSearch", "mcp__epo__search_patents", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents"]
+M4_ROUND_ID_RE = re.compile(r"^round_(\d{3})$")
+M4_TRACK_PURPOSES = {
+    "machine_translation_track": "machine_translation_proximity",
+    "native_expression_track": "native_expression_proximity",
+    "functional_chain_track": "functional_chain",
+}
+SEARCH_FRONTMATTER_TOOLS = ["Read", "Write", "Bash", "WebFetch", "WebSearch", "mcp__epo__search_patents", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents", "mcp__patsnap-search-mcp__get_simple_bibliography"]
 SEARCH_FRONTMATTER_SERVERS = ["epo", "patsnap-search-mcp"]
+M4_MANIFEST_KEYS = {"enriched_candidate_log", "p011_evidence_files"}
+M4_LOG_KEYS = {"schema_version", "candidates"}
+M4_CANDIDATE_KEYS = {"candidate_key", "identity", "primary_provenance", "supplemental_provenance", "p011"}
+M4_PROVENANCE_KEYS = {"language", "query_id", "evidence_file", "result_index"}
+M4_P011_REF_KEYS = {"evidence_file", "response_index"}
+M4_P011_EVIDENCE_KEYS = {"schema_version", "evidence_schema_version", "provider", "tool", "recorded_at", "call_role", "call_receipt", "request", "response"}
+M4_P011_EVIDENCE_OPTIONAL_KEYS = {"query_sha256", "pub_date_before", "query_validation"}
+M4_P011_REQUEST_KEYS = {"method", "path", "query", "output_file", "call_role"}
+M4_SCREEN_REQUIRED_KEYS = {"retrieval_contract_version", "task_key", "attempt_id", "round_id", "search_goal", "input_search", "candidate_rankings"}
+M4_SCREEN_OPTIONAL_KEYS = {
+    "task_id", "target_features", "is_valid_round", "re_search_needed", "novelty_stop_blocker",
+    "coverage_observations", "re_search_suggestion", "high_relevance", "low_relevance", "not_relevant",
+    "duplicate_doc_ids", "excluded_results", "new_candidate_doc_ids", "summary", "need_fulltext", "optional_fulltext", "enriched_candidate_log",
+}
+M4_RANKING_KEYS = {"provider", "query_id", "candidate_key", "rank", "evidence_file"}
+M4_ID_FIELDS = ("patent_id", "patentId", "id")
+M4_PN_FIELDS = ("pn", "patent_number", "patentNumber", "publication_number", "publicationNumber")
+M4_LOG_IDENTITY_KEYS = {"patent_id", "pn"}
+M4_EPO_POINTER_FIELDS = ("log_file", "evidence_file")
+M4_EPO_SCHEMA_VERSION = 3
+M4_EPO_OUTPUT_KEYS = {"evidence_schema_version", "query_id", "request", "query_sha256", "request_sha256", "results", "total_results", "range"}
+M4_EPO_REQUEST_KEYS = {"original_keywords", "normalized_cql", "cutoff", "max_results", "output_path"}
+M4_EPO_RESULT_KEYS = {"id", "title", "abstract", "rank"}
 
 
 def read(relative: str) -> str:
@@ -323,11 +371,11 @@ def validate_contract() -> list[str]:
             "$SEN",
             "PatSnap 查询",
         ],
-        ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败"],
-        ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted"],
+        ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败", "get_simple_bibliography", "enrichment_manifest", "不得把 P011 混入 canonical `patsnap_calls`", "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql", "raw_sha256"],
+        ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted", "enriched candidate log", "candidate_rankings", "P011 不得在 Screen 之后调用", "selected Feature v3", "accepted 查询"],
         ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists", "scripts/update_workflow_state.py", "同一受限", "禁止用 Edit 或全量 Write", "不构成整批屏障", "不等待其余 fetch", "有效纯 Markdown"],
         ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}", "scripts/update_workflow_state.py", "JSON/JSONL", "report.invalid.md"],
-        ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id", "user_provided_local_pdf", "local_pdf_path", "source_result_file: null", "不得等待同轮其余 `fetch`", "不得在委派消息中重排来源"],
+        ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id", "user_provided_local_pdf", "local_pdf_path", "source_result_file: null", "不得等待同轮其余 `fetch`", "不得在委派消息中重排来源", "current_patent_gap_round_id", "validator 只用这个 state pointer 选择当前轮", "历史/非 selected M3 gap 不使用 P011，历史 Screen 版本为 v2", "evidence_schema_version: 3", "request.original_keywords"],
         ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "gap_source_routes", "paper_a_confirmation", "不得等待同轮其余 `fetch`"],
         ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成"],
         ".claude/rules/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
@@ -338,6 +386,8 @@ def validate_contract() -> list[str]:
         text = read(relative)
         for marker in expected:
             require(marker in text, f"{relative}: missing contract marker {marker!r}", errors)
+
+    require("patsnap" not in read(".claude/agents/fetch.md").casefold(), ".claude/agents/fetch.md: Fetch must remain free of PatSnap", errors)
 
     for name in declared:
         if name == "coordinator":
@@ -367,8 +417,8 @@ def validate_contract() -> list[str]:
 
 def load_json(path: Path, errors: list[str]) -> dict | None:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        value = _strict_json_loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError, _DuplicateJSONKey) as exc:
         errors.append(f"{path}: unreadable JSON: {exc}")
         return None
     if not isinstance(value, dict):
@@ -379,8 +429,8 @@ def load_json(path: Path, errors: list[str]) -> dict | None:
 
 def is_json(text: str) -> bool:
     try:
-        json.loads(text)
-    except json.JSONDecodeError:
+        _strict_json_loads(text)
+    except (json.JSONDecodeError, _DuplicateJSONKey):
         return False
     return True
 
@@ -552,8 +602,8 @@ def _v3_read_json(path: Path, label: str, errors: list[str]) -> tuple[bytes, obj
         errors.append(f"{label}: file identity changed during read")
         return None
     try:
-        value = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        value = _strict_json_loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, _DuplicateJSONKey) as exc:
         errors.append(f"{label}: invalid JSON bytes: {exc}")
         return None
     return raw, value
@@ -674,11 +724,119 @@ def _v3_term_in_tacd(term: str, tacd_text: list[str]) -> bool:
     wanted = _v3_tokens(term)
     if not wanted or any("*" in token and not token.endswith("*") for token in wanted): return False
     return any(
-        all(actual[start + offset].startswith(token[:-1]) if token.endswith("*") else actual[start + offset] == token for offset, token in enumerate(wanted))
+        all(actual[start + offset] == token for offset, token in enumerate(wanted))
         for text in tacd_text
         for actual in [_v3_tokens(text)]
         for start in range(max(0, len(actual) - len(wanted) + 1))
     )
+
+
+def _v3_marked_tokens(text: str) -> list[tuple[str, int]]:
+    return [(match.group().casefold(), match.start()) for match in V3_TERM_TOKEN_RE.finditer(text)]
+
+
+def _v3_term_span(tokens: list[str], wanted: list[str], start: int = 0) -> tuple[int, int] | None:
+    words = [(index, token) for index, token in enumerate(tokens) if not token.startswith("$")]
+    for offset in range(len(words) - len(wanted) + 1):
+        if words[offset][0] < start:
+            continue
+        if all(words[offset + index][1] == token for index, token in enumerate(wanted)):
+            return words[offset][0], words[offset + len(wanted) - 1][0]
+    return None
+
+
+def _v3_group_spans(query: dict) -> tuple[list[str], dict[str, tuple[int, int]]] | None:
+    text = " ".join(_v3_tacd_text(str(query.get("query_text", ""))))
+    marked = _v3_marked_tokens(text)
+    tokens = [token for token, _ in marked]
+    spans: dict[str, tuple[int, int]] = {}
+    cursor = 0
+    for group in query.get("term_groups", []) if isinstance(query.get("term_groups"), list) else []:
+        if not isinstance(group, dict):
+            return None
+        target = group.get("target_feature_id")
+        terms = group.get("terms")
+        if not isinstance(target, str) or not isinstance(terms, list):
+            return None
+        group_spans: list[tuple[int, int]] = []
+        for term in terms:
+            wanted = [token for token in _v3_term_tokens(term) if not token.startswith("$")] if isinstance(term, str) else []
+            span = _v3_term_span(tokens, wanted, cursor) if wanted else None
+            if span is None:
+                return None
+            group_spans.append(span)
+            cursor = span[1] + 1
+        if not group_spans:
+            return None
+        spans[target] = (min(start for start, _ in group_spans), max(end for _, end in group_spans))
+    return tokens, spans
+
+
+def _v3_term_tokens(term: str) -> list[str]:
+    return [token.casefold() for token in V3_TERM_TOKEN_RE.findall(term)]
+
+
+def _v3_token_matches_declared(actual: str, declared: str) -> bool:
+    return actual == declared
+
+
+def _v3_tacd_provenance_closed(tacd_text: list[str], declared_terms: list[str]) -> bool:
+    declared = [token for term in declared_terms for token in _v3_term_tokens(term) if not token.startswith("$")]
+    syntax = {"and", "or", "not"}
+    for text in tacd_text:
+        for token, _ in _v3_marked_tokens(text):
+            if token.startswith("$") or token in syntax:
+                continue
+            if not any(_v3_token_matches_declared(token, item) for item in declared):
+                return False
+    return True
+
+
+def _v3_groups_have_w2(query: dict) -> bool:
+    marked = _v3_group_spans(query)
+    if marked is None:
+        return False
+    tokens, spans = marked
+    for group in query.get("term_groups", []) if isinstance(query.get("term_groups"), list) else []:
+        terms = group.get("terms") if isinstance(group, dict) else None
+        target = group.get("target_feature_id") if isinstance(group, dict) else None
+        if not isinstance(terms, list) or not isinstance(target, str) or target not in spans:
+            return False
+        start, end = spans[target]
+        if len(terms) > 1 and "$w2" not in tokens[max(0, start - 1):end + 1]:
+            return False
+        for term in terms:
+            wanted = [token for token in _v3_term_tokens(term) if not token.startswith("$")]
+            if len(wanted) > 1:
+                span = _v3_term_span(tokens, wanted, start)
+                if span is None or "$w2" not in tokens[max(0, span[0] - 1):span[1] + 1]:
+                    return False
+    return True
+
+
+def _v3_feature_relation_is_explicit(query: dict) -> bool:
+    scope = query.get("scope") if isinstance(query, dict) else None
+    targets = scope.get("target_feature_ids") if isinstance(scope, dict) else None
+    grouped = _v3_group_spans(query)
+    if not isinstance(targets, list) or len(targets) < 2 or grouped is None or not _v3_groups_have_w2(query):
+        return False
+    tokens, spans = grouped
+    if any(target not in spans for target in targets):
+        return False
+    sen_positions = {index for index, token in enumerate(tokens) if token == "$sen"}
+    expected_positions: set[int] = set()
+    for left, right in zip(targets, targets[1:]):
+        between = {
+            index
+            for index in range(spans[left][1] + 1, spans[right][0])
+            if tokens[index] == "$sen"
+        }
+        if len(between) != 1:
+            return False
+        expected_positions.update(between)
+    return len(sen_positions) == len(targets) - 1 and sen_positions == expected_positions
+
+
 def _v3_int64(value: object) -> bool:
     return type(value) is int and 0 <= value < (1 << 63)
 def _v3_recorded_at(value: object) -> bool:
@@ -713,7 +871,173 @@ def _v3_feature_context(task_dir: Path, state: dict, result_path: Path, result: 
     features = feature_result.get("atomic_features")
     by_id = {feature["id"]: feature for feature in (features if isinstance(features, list) else []) if isinstance(feature, dict) and isinstance(feature.get("id"), str) and feature["id"]}
     return by_id
-def _v3_route_context(task_dir: Path, state: dict, result_path: Path, result: dict, feature_ids: set[str], task_key: str, errors: list[str]) -> tuple[str, set[str]] | None:
+
+
+def _m4_authoritative_round(
+    state: dict,
+    task_key: str,
+    agent: str,
+    result_path: Path,
+    result: dict,
+    errors: list[str],
+) -> tuple[str, dict] | None:
+    rounds = state.get("rounds")
+    field = "search_task_key" if agent == "search" else "screen_task_key" if agent == "screen" else None
+    if not isinstance(rounds, dict) or field is None:
+        errors.append(f"{result_path}: state.rounds/{field or agent} is required for authoritative round binding")
+        return None
+    matches = [
+        (round_id, round_state)
+        for round_id, round_state in rounds.items()
+        if isinstance(round_state, dict) and round_state.get(field) == task_key
+    ]
+    require(len(matches) == 1, f"{result_path}: {task_key!r} must have exactly one authoritative round task mapping", errors)
+    if len(matches) != 1:
+        return None
+    round_id, round_state = matches[0]
+    require(isinstance(result.get("round_id"), str) and result.get("round_id") == round_id, f"{result_path}: result.round_id must equal the authoritative round id", errors)
+    return round_id, round_state
+
+
+def _m4_round_task_registered(state: dict, task_key: str, agent: str) -> bool:
+    field = "search_task_key" if agent == "search" else "screen_task_key" if agent == "screen" else None
+    rounds = state.get("rounds")
+    return field is not None and isinstance(rounds, dict) and any(
+        isinstance(round_state, dict) and round_state.get(field) == task_key
+        for round_state in rounds.values()
+    )
+
+
+def _m4_gap_completion_claimed(state: dict) -> bool:
+    loops = state.get("search_loops")
+    gap_loop = loops.get("gap_search") if isinstance(loops, dict) else None
+    if isinstance(gap_loop, dict) and gap_loop.get("status") == "completed":
+        return True
+    routes = state.get("gap_source_routes")
+    if isinstance(routes, dict):
+        for route in routes.values():
+            if not isinstance(route, dict):
+                continue
+            if route.get("status") == "completed" or route.get("completion_reason") is not None:
+                return True
+            progress = route.get("source_progress")
+            if isinstance(progress, dict) and progress.get("patent") == "completed":
+                return True
+    return state.get("current_patent_gap_round_id") is not None
+
+
+def _m4_current_gap_pointer(
+    task_dir: Path,
+    state: dict,
+    result_path: Path,
+    errors: list[str],
+) -> tuple[str, dict] | None:
+    pointer = state.get("current_patent_gap_round_id")
+    require(isinstance(pointer, str) and M4_ROUND_ID_RE.fullmatch(pointer) is not None and pointer != "round_000", f"{result_path}: contract-5 selected patent gap requires a canonical state-owned current_patent_gap_round_id", errors)
+    rounds = state.get("rounds")
+    current = rounds.get(pointer) if isinstance(rounds, dict) and isinstance(pointer, str) else None
+    if not isinstance(current, dict):
+        errors.append(f"{result_path}: current_patent_gap_round_id must point to one state.rounds entry")
+        return None
+    require(current.get("source") == "patent" and current.get("search_goal") == "gap_search" and current.get("retrieval_contract_version") == 3 and isinstance(current.get("gap_route_id"), str) and bool(current.get("gap_route_id")), f"{result_path}: current patent gap pointer targets an invalid round entry", errors)
+    tasks = state.get("tasks")
+    for agent, field in (("search", "search_task_key"), ("screen", "screen_task_key")):
+        task_key = current.get(field)
+        matches = [round_id for round_id, value in rounds.items() if isinstance(value, dict) and value.get(field) == task_key]
+        require(isinstance(task_key, str) and len(matches) == 1 and matches[0] == pointer, f"{result_path}: current round {field} must have one authoritative reverse binding", errors)
+        task = tasks.get(task_key) if isinstance(tasks, dict) and isinstance(task_key, str) else None
+        selected = task.get("selected_attempt") if isinstance(task, dict) else None
+        attempt = next((item for item in task.get("attempts", []) if isinstance(item, dict) and item.get("attempt_id") == selected), None) if isinstance(task, dict) and isinstance(selected, str) else None
+        output = resolve_under(task_dir, attempt.get("output_file") if isinstance(attempt, dict) else None, f"{result_path}: current {agent} selected output", errors)
+        loaded = load_json(output, errors) if output is not None else None
+        require(isinstance(task, dict) and task.get("agent") == agent and isinstance(selected, str) and isinstance(attempt, dict) and attempt.get("status") in {"completed", "late_completed"} and isinstance(loaded, dict) and loaded.get("retrieval_contract_version") == 3 and loaded.get("task_key") == task_key and loaded.get("attempt_id") == selected and loaded.get("round_id") == pointer and loaded.get("search_goal") == "gap_search", f"{result_path}: current {agent} task must be selected and v3-bound to the state pointer", errors)
+    return pointer, current
+
+
+def _m4_patsnap_tracks(query: dict) -> set[str]:
+    scope = query.get("scope") if isinstance(query, dict) else None
+    if not isinstance(scope, dict) or scope.get("language") != "en":
+        return set()
+    tracks: set[str] = set()
+    expression = query.get("expression_source")
+    sources = {
+        group.get("source", "").rsplit(".", 1)[-1]
+        for group in query.get("term_groups", [])
+        if isinstance(group, dict) and isinstance(group.get("source"), str)
+    }
+    if expression == "translation_variants_en" and sources == {"translation_variants_en"}:
+        tracks.add("machine_translation_track")
+    if expression in {"feature_native_en", "synonyms_en", "feature_native_en+synonyms_en"} and sources <= {"feature_native_en", "synonyms_en"} and sources:
+        tracks.add("native_expression_track")
+    if (
+        scope.get("purpose") == "gap_technical_relation"
+        and len(scope.get("target_feature_ids", [])) > 1
+        and _v3_feature_relation_is_explicit(query)
+    ):
+        tracks.add("functional_chain_track")
+    return tracks
+
+
+def _m4_epo_track(purpose: object) -> str | None:
+    return next((track for track, expected in M4_TRACK_PURPOSES.items() if purpose == expected), None)
+
+
+def _m4_query_diagnostics(by_query: dict[str, dict], states: dict[str, dict], result: dict) -> dict[str, object]:
+    attempted: set[str] = set()
+    accepted: set[str] = set()
+    claim_scope = False
+    accepted_queries: list[dict] = []
+    for query_id, query in by_query.items():
+        tracks = _m4_patsnap_tracks(query)
+        attempted.update(tracks)
+        if states.get(query_id, {}).get("last_accepted") is not None:
+            accepted.update(tracks)
+            accepted_queries.append(query)
+    epo_queries = result.get("search_queries", {}).get("epo", []) if isinstance(result.get("search_queries"), dict) else []
+    for query in epo_queries if isinstance(epo_queries, list) else []:
+        if not isinstance(query, dict):
+            continue
+        track = _m4_epo_track(query.get("purpose"))
+        if track is not None:
+            attempted.add(track)
+            if query.get("accepted") is True:
+                accepted.add(track)
+        if query.get("accepted") is True:
+            accepted_queries.append(query)
+    claim_scope = any(query.get("purpose") == "claim_scope_recall" for query in accepted_queries)
+    narrowing_sets = [
+        {item.strip() for item in query.get("mandatory_terms_not_in_feature", []) if isinstance(item, str) and item.strip()}
+        if isinstance(query.get("mandatory_terms_not_in_feature"), list) else set()
+        for query in accepted_queries
+    ]
+    narrowing = sorted(set.intersection(*narrowing_sets)) if narrowing_sets else []
+    return {
+        "attempted_tracks": sorted(attempted),
+        "accepted_tracks": sorted(accepted),
+        "claim_scope_recall_query_present": claim_scope,
+        "narrowing_terms_required_by_all_accepted_queries": narrowing,
+    }
+
+
+def _m4_validate_query_diagnostics(result_path: Path, result: dict, expected: dict[str, object], errors: list[str]) -> None:
+    label = f"{result_path}: query_diagnostics"
+    if not _v3_keys(result.get("query_diagnostics"), set(expected), set(), label, errors):
+        return
+    actual = result.get("query_diagnostics")
+    require(actual == expected, f"{label}: diagnostics must equal Search provenance-derived authoritative values", errors)
+
+
+def _v3_route_context(
+    task_dir: Path,
+    state: dict,
+    result_path: Path,
+    result: dict,
+    feature_ids: set[str],
+    task_key: str,
+    round_id: str,
+    round_state: dict,
+    errors: list[str],
+) -> tuple[str, set[str]] | None:
     cutoff = result.get("prior_art_cutoff_date")
     valid_cutoff = _v3_date(cutoff)
     require(valid_cutoff, f"{result_path}: prior_art_cutoff_date must be a real YYYYMMDD date", errors)
@@ -729,9 +1053,7 @@ def _v3_route_context(task_dir: Path, state: dict, result_path: Path, result: di
         errors.append(f"{result_path}: gap_route_id/route target is invalid")
         return None
     require(feature_ids.issuperset(set(targets)), f"{result_path}: route target is absent from Feature", errors)
-    rounds = state.get("rounds")
-    round_state = rounds.get(result.get("round_id")) if isinstance(rounds, dict) else None
-    require(isinstance(round_state, dict) and round_state.get("search_goal") == "gap_search" and round_state.get("gap_route_id") == route_id and round_state.get("search_task_key") == task_key and round_state.get("source") == "patent", f"{result_path}: route/round pointer mismatch", errors)
+    require(round_state.get("search_goal") == "gap_search" and round_state.get("gap_route_id") == route_id and round_state.get("search_task_key") == task_key and round_state.get("source") == "patent" and round_id == result.get("round_id"), f"{result_path}: route/round pointer mismatch", errors)
     return cutoff, set(targets)
 def _v3_validate_query(result_path: Path, query: object, feature_map: dict[str, dict], route_id: str, route_targets: set[str], errors: list[str]) -> dict | None:
     label = f"{result_path}: patsnap query"
@@ -763,6 +1085,7 @@ def _v3_validate_query(result_path: Path, query: object, feature_map: dict[str, 
     tacd_text = _v3_tacd_text(raw)
     declared_terms = [term for group in groups if isinstance(group, dict) and isinstance(group.get("terms"), list) for term in group["terms"] if isinstance(term, str)]
     require(tacd_text and all(_v3_term_in_tacd(term, tacd_text) for term in declared_terms), f"{label} {query_id!r}: terms must occur in real TACD", errors)
+    require(_v3_tacd_provenance_closed(tacd_text, declared_terms), f"{label} {query_id!r}: TACD contains an undeclared technical term", errors)
     require(V3_FORBIDDEN_FIELDS_RE.search(raw) is None, f"{label} {query_id!r}: forbidden technical field", errors)
     if language == "zh":
         require(not any(char in raw for char in "*?#"), f"{label} {query_id!r}: Chinese query wildcard is forbidden", errors)
@@ -775,20 +1098,28 @@ def _v3_validate_query(result_path: Path, query: object, feature_map: dict[str, 
     exception = query.get("narrow_syntax_exception_reason")
     require(exception is None or (isinstance(exception, str) and exception in V3_EXCEPTIONS), f"{label} {query_id!r}: syntax exception is invalid", errors)
     has_sen, has_w2 = "$SEN" in raw.upper(), "$W2" in raw.upper()
-    if len(target_ids) > 1 and not has_sen:
-        require(exception == "explicit_proximity_relation" and "prox" in raw.lower(), f"{label} {query_id!r}: multiple features require $SEN", errors)
+    relation_explicit = _v3_feature_relation_is_explicit(query)
     multiword = any(isinstance(group, dict) and isinstance(group.get("terms"), list) and (len(group["terms"]) > 1 or any(isinstance(term, str) and any(char.isspace() for char in term) for term in group["terms"])) for group in groups)
-    if multiword and not has_w2:
-        require(exception == "explicit_proximity_relation" and "prox" in raw.lower(), f"{label} {query_id!r}: multi-term group requires $W2", errors)
+    if language == "en" and multiword:
+        require(_v3_groups_have_w2(query), f"{label} {query_id!r}: every multi-word term/group requires its own $W2", errors)
+    if len(target_ids) == 1:
+        require(not has_sen, f"{label} {query_id!r}: single feature queries must contain zero $SEN", errors)
+    elif len(target_ids) > 1:
+        require(relation_explicit, f"{label} {query_id!r}: $SEN must connect every feature group", errors)
     if exception == "single_target_feature_no_sen":
         require(len(target_ids) == 1 and not has_sen, f"{label} {query_id!r}: invalid single-target exception", errors)
     if exception == "single_word_group_no_w2":
         require(not multiword and not has_w2, f"{label} {query_id!r}: invalid single-word exception", errors)
-    if exception == "explicit_proximity_relation":
-        require("prox" in raw.lower(), f"{label} {query_id!r}: proximity exception lacks prox", errors)
     return query
-def _v3_receipt(request: dict, response: dict) -> str:
-    values = [request.get("method", ""), request.get("path", ""), "", request.get("body", ""), request.get("output_file", ""), request.get("call_role", ""), str(request.get("probe", False)).lower(), str(response.get("http_status", 0)), response.get("body", ""), response.get("error", "")]
+def _v3_receipt(request: dict, response: dict, recorded_at: str | None = None) -> str:
+    query_value = request.get("query", {})
+    if recorded_at is not None and isinstance(query_value, dict):
+        query = "&".join(f"{key}={query_value[key]}" for key in sorted(query_value))
+    else:
+        query = ""
+    values = [request.get("method", ""), request.get("path", ""), query, request.get("body", ""), request.get("output_file", ""), request.get("call_role", ""), str(request.get("probe", False)).lower(), str(response.get("http_status", 0)), response.get("body", ""), response.get("error", "")]
+    if recorded_at is not None:
+        values.append(recorded_at if isinstance(recorded_at, str) else "")
     return hashlib.sha256("".join(f"{len(value.encode('utf-8'))}:{value}" for value in values).encode("utf-8")).hexdigest()
 def _v3_evidence(task_dir: Path, attempt_dir: Path, attempt: dict, call: dict, query: dict, cutoff: str, result_path: Path, errors: list[str], identities: set) -> dict | None:
     label = f"{result_path}: evidence call {call.get('evidence_file')!r}"
@@ -802,7 +1133,8 @@ def _v3_evidence(task_dir: Path, attempt_dir: Path, attempt: dict, call: dict, q
     raw, evidence = loaded
     receipt = evidence.get("call_receipt") if isinstance(evidence, dict) else None
     if not isinstance(evidence, dict) or not _v3_keys(evidence, V3_EVIDENCE_KEYS, set(), label, errors) or not isinstance(receipt, str): return None
-    require(evidence.get("schema_version") == "patsnap-mcp-evidence-v1" and type(evidence.get("evidence_schema_version")) is int and evidence.get("evidence_schema_version") == 2 and evidence.get("provider") == "patsnap" and evidence.get("tool") == "search_patents", f"{label}: evidence identity/schema is invalid", errors)
+    schema = evidence.get("evidence_schema_version")
+    require(evidence.get("schema_version") == "patsnap-mcp-evidence-v1" and type(schema) is int and schema in {2, 3} and evidence.get("provider") == "patsnap" and evidence.get("tool") == "search_patents", f"{label}: evidence identity/schema is invalid", errors)
     require(_v3_recorded_at(evidence.get("recorded_at")), f"{label}: recorded_at is invalid", errors)
     request, response = evidence.get("request"), evidence.get("response")
     if not _v3_keys(request, V3_REQUEST_REQUIRED_KEYS, {"probe"}, f"{label}: request", errors) or not _v3_keys(response, set(), {"http_status", "body", "error"}, f"{label}: response", errors): return None
@@ -815,7 +1147,7 @@ def _v3_evidence(task_dir: Path, attempt_dir: Path, attempt: dict, call: dict, q
     probe = request.get("probe", False)
     if type(probe) is not bool or request.get("method") != "POST" or request.get("path") != "/search/patent/query-search-patent/v2" or evidence.get("call_role") != request.get("call_role") or request.get("call_role") != call.get("role") or request.get("output_file") != str(path):
         errors.append(f"{label}: role/output binding is invalid")
-    if _v3_receipt(request, response) != receipt:
+    if _v3_receipt(request, response, evidence.get("recorded_at") if schema == 3 else None) != receipt:
         errors.append(f"{label}: call_receipt mismatch")
     identity = (("raw", hashlib.sha256(raw).hexdigest()), ("receipt", receipt))
     if any(item in identities for item in identity):
@@ -823,8 +1155,9 @@ def _v3_evidence(task_dir: Path, attempt_dir: Path, attempt: dict, call: dict, q
     identities.update(identity)
     body = request.get("body")
     try:
-        body_value = json.loads(body) if isinstance(body, str) else None
-    except json.JSONDecodeError:
+        body_value = _strict_json_loads(body) if isinstance(body, str) else None
+    except (json.JSONDecodeError, _DuplicateJSONKey) as exc:
+        errors.append(f"{label}: request.body invalid JSON: {exc}")
         body_value = None
     if not _v3_keys(body_value, {"query_text", "limit", "offset"}, set(), f"{label}: request.body", errors): return None
     expected = query["query_text"].strip() + f" AND PBDT:[* TO {cutoff}]"
@@ -840,45 +1173,627 @@ def _v3_evidence(task_dir: Path, attempt_dir: Path, attempt: dict, call: dict, q
         require(not probe and 1 <= limit <= 150, f"{label}: materialize request is invalid", errors)
     status = response.get("http_status", 0)
     if status == 0:
-        return {"path": call["evidence_file"], "role": call["role"], "error": "transport", "query_id": call["query_id"]} if response.get("error") else None
+        return {"path": call["evidence_file"], "role": call["role"], "error": "transport", "query_id": call["query_id"], "recorded_at": evidence["recorded_at"], "evidence_schema_version": schema} if response.get("error") else None
     if status < 200 or status >= 300:
-        return {"path": call["evidence_file"], "role": call["role"], "error": "http", "query_id": call["query_id"]}
+        return {"path": call["evidence_file"], "role": call["role"], "error": "http", "query_id": call["query_id"], "recorded_at": evidence["recorded_at"], "evidence_schema_version": schema}
     body = response.get("body", "")
-    envelope = json.loads(body) if is_json(body) else None
+    try:
+        envelope = _strict_json_loads(body) if isinstance(body, str) else None
+    except (json.JSONDecodeError, _DuplicateJSONKey) as exc:
+        errors.append(f"{label}: response body invalid JSON: {exc}")
+        envelope = None
     data = envelope.get("data") if isinstance(envelope, dict) else None
     valid = isinstance(envelope, dict) and type(envelope.get("status")) is bool and envelope.get("status") is True and type(envelope.get("error_code")) is int and envelope.get("error_code") == 0
     if not valid or not isinstance(data, dict) or not isinstance(data.get("results"), list) or not _v3_int64(data.get("result_count")) or not _v3_int64(data.get("total_search_result_count")):
-        return {"path": call["evidence_file"], "role": call["role"], "error": "provider", "query_id": call["query_id"]}
-    return {"path": call["evidence_file"], "role": call["role"], "query_id": call["query_id"], "total": data["total_search_result_count"], "limit": limit, "normalized_query": expected, "query_sha256": evidence["query_sha256"], "pub_date_before": evidence["pub_date_before"]}
+        return {"path": call["evidence_file"], "role": call["role"], "error": "provider", "query_id": call["query_id"], "recorded_at": evidence["recorded_at"], "evidence_schema_version": schema}
+    return {"path": call["evidence_file"], "role": call["role"], "query_id": call["query_id"], "total": data["total_search_result_count"], "limit": limit, "normalized_query": expected, "query_sha256": evidence["query_sha256"], "pub_date_before": evidence["pub_date_before"], "recorded_at": evidence["recorded_at"], "evidence_schema_version": schema}
+
+
+def _m4_normalize(value: object, *, patent_number: bool = False) -> str | None:
+    if not isinstance(value, str) or not value.strip() or any(ord(char) < 32 for char in value):
+        return None
+    value = unicodedata.normalize("NFKC", value).strip().casefold()
+    if patent_number:
+        value = "".join(char for char in value if char.isalnum())
+    else:
+        value = re.sub(r"\s+", "", value)
+    return value or None
+
+
+def _m4_alias(item: dict, fields: tuple[str, ...], label: str, errors: list[str], *, patent_number: bool) -> tuple[object, str] | None | bool:
+    values = []
+    for field in fields:
+        if field not in item or item[field] in (None, ""):
+            continue
+        normalized = _m4_normalize(item[field], patent_number=patent_number)
+        if normalized is None:
+            errors.append(f"{label}: {field} is invalid")
+            return False
+        values.append((item[field], normalized))
+    if not values:
+        return None
+    normalized_values = {normalized for _, normalized in values}
+    if len(normalized_values) > 1:
+        kind = "pn" if patent_number else "patent_id"
+        errors.append(f"{label}: ambiguous {kind} aliases")
+        return False
+    return values[0]
+
+
+def _m4_identity(item: object, label: str, errors: list[str]) -> dict | None:
+    if not isinstance(item, dict):
+        errors.append(f"{label}: candidate must be an object")
+        return None
+    patent_id = _m4_alias(item, M4_ID_FIELDS, label, errors, patent_number=False)
+    pn = _m4_alias(item, M4_PN_FIELDS, label, errors, patent_number=True)
+    if patent_id is False or pn is False:
+        return None
+    if patent_id is not None:
+        raw_id, normalized_id = patent_id
+        return {
+            "key": f"patent_id:{normalized_id}",
+            "kind": "patent_id",
+            "value": raw_id,
+            "patent_id": raw_id,
+            "pn": pn[0] if pn is not None else None,
+        }
+    if pn is None:
+        errors.append(f"{label}: candidate needs patent_id or pn")
+        return None
+    raw_pn, normalized_pn = pn
+    return {"key": f"pn:{normalized_pn}", "kind": "pn", "value": raw_pn, "patent_id": None, "pn": raw_pn}
+
+
+def _m4_identity_for_kind(identity: dict, kind: str, label: str, errors: list[str]) -> str | None:
+    field = "patent_id" if kind == "patent_id" else "pn"
+    normalized = _m4_normalize(identity.get(field), patent_number=kind == "pn")
+    if normalized is None:
+        errors.append(f"{label}: response is missing requested {kind}")
+        return None
+    return f"{kind}:{normalized}"
+
+
+def _m4_provider_results(evidence: dict, label: str, errors: list[str]) -> list[dict] | None:
+    response = evidence.get("response") if isinstance(evidence, dict) else None
+    if not isinstance(response, dict) or type(response.get("http_status")) is not int:
+        errors.append(f"{label}: response identity/schema is invalid")
+        return None
+    if response["http_status"] < 200 or response["http_status"] >= 300:
+        errors.append(f"{label}: P011 response must be successful")
+        return None
+    body = response.get("body")
+    try:
+        envelope = _strict_json_loads(body) if isinstance(body, str) else None
+    except (json.JSONDecodeError, _DuplicateJSONKey) as exc:
+        errors.append(f"{label}: response body invalid JSON: {exc}")
+        envelope = None
+    valid = (
+        isinstance(envelope, dict)
+        and type(envelope.get("status")) is bool
+        and envelope.get("status") is True
+        and type(envelope.get("error_code")) is int
+        and envelope.get("error_code") == 0
+    )
+    data = envelope.get("data") if isinstance(envelope, dict) else None
+    if not valid or not isinstance(data, list):
+        errors.append(f"{label}: P011 response schema is invalid")
+        return None
+    identities = []
+    valid_identities = True
+    for index, item in enumerate(data):
+        item_label = f"{label}: response[{index}]"
+        require(isinstance(item, dict), f"{item_label}: bibliography item must be an object", errors)
+        bibliography = item.get("bibliographic_data") if isinstance(item, dict) else None
+        abstracts = bibliography.get("abstracts") if isinstance(bibliography, dict) else None
+        require(isinstance(bibliography, dict) and isinstance(abstracts, list) and bool(abstracts), f"{item_label}: bibliographic_data.abstracts must be a non-empty array", errors)
+        has_text = False
+        for abstract_index, abstract in enumerate(abstracts if isinstance(abstracts, list) else []):
+            abstract_label = f"{item_label}.abstracts[{abstract_index}]"
+            require(isinstance(abstract, dict), f"{abstract_label}: abstract must be an object", errors)
+            if not isinstance(abstract, dict):
+                continue
+            if "lang" in abstract:
+                require(isinstance(abstract.get("lang"), str), f"{abstract_label}: lang must be a string", errors)
+            if isinstance(abstract.get("text"), str) and abstract["text"].strip():
+                has_text = True
+        require(has_text, f"{item_label}: at least one abstract text must be non-empty", errors)
+        identity = _m4_identity(item, item_label, errors)
+        if identity is None:
+            valid_identities = False
+        else:
+            identities.append(identity)
+    return identities if valid_identities else None
+
+
+def _m4_load_artifact(path: Path, label: str, identities: set, errors: list[str]) -> tuple[bytes, object] | None:
+    loaded = _v3_read_json(path, label, errors)
+    if loaded is None:
+        return None
+    raw, value = loaded
+    raw_identity = ("raw", hashlib.sha256(raw).hexdigest())
+    if raw_identity in identities:
+        errors.append(f"{label}: raw evidence/log bytes were replayed")
+    identities.add(raw_identity)
+    return raw, value
+
+
+def _m4_provenance(value: object, label: str, errors: list[str]) -> tuple[str, str, str, int] | None:
+    if not _v3_keys(value, M4_PROVENANCE_KEYS, set(), label, errors):
+        return None
+    language, query_id, evidence_file, result_index = value.get("language"), value.get("query_id"), value.get("evidence_file"), value.get("result_index")
+    valid = language in {"zh", "en"} and isinstance(query_id, str) and bool(query_id) and isinstance(evidence_file, str) and bool(evidence_file) and type(result_index) is int and result_index >= 0
+    require(valid, f"{label}: provenance identity is invalid", errors)
+    return (language, query_id, evidence_file, result_index) if valid else None
+
+
+def _m4_alias_maps(occurrences: list[dict], label: str, errors: list[str]) -> tuple[dict[str, set[str]], dict[str, set[str]]] | None:
+    pn_to_ids: dict[str, set[str]] = {}
+    id_to_pns: dict[str, set[str]] = {}
+    for occurrence in occurrences:
+        identity = occurrence["identity"]
+        pn = _m4_normalize(identity.get("pn"), patent_number=True)
+        patent_id = _m4_normalize(identity.get("patent_id"))
+        if pn and patent_id:
+            pn_to_ids.setdefault(pn, set()).add(patent_id)
+            id_to_pns.setdefault(patent_id, set()).add(pn)
+    ambiguous = False
+    for pn, patent_ids in pn_to_ids.items():
+        if len(patent_ids) > 1:
+            errors.append(f"{label}: normalized pn {pn!r} maps to multiple patent_id aliases")
+            ambiguous = True
+    for patent_id, pns in id_to_pns.items():
+        if len(pns) > 1:
+            errors.append(f"{label}: patent_id {patent_id!r} maps to multiple normalized pn aliases")
+            ambiguous = True
+    return None if ambiguous else (pn_to_ids, id_to_pns)
+
+
+def _m4_canonical_key(identity: dict, pn_to_ids: dict[str, set[str]]) -> str:
+    patent_id = _m4_normalize(identity.get("patent_id"))
+    pn = _m4_normalize(identity.get("pn"), patent_number=True)
+    if patent_id:
+        return f"patent_id:{patent_id}"
+    mapped_ids = pn_to_ids.get(pn, set()) if pn else set()
+    if len(mapped_ids) == 1:
+        return f"patent_id:{next(iter(mapped_ids))}"
+    return f"pn:{pn}"
+
+
+def _m4_canonical_key_from_kind_key(key: str, pn_to_ids: dict[str, set[str]]) -> str:
+    kind, value = key.split(":", 1)
+    if kind == "patent_id":
+        return f"patent_id:{value}"
+    mapped_ids = pn_to_ids.get(value, set())
+    if len(mapped_ids) == 1:
+        return f"patent_id:{next(iter(mapped_ids))}"
+    return key
+
+
+def _m4_framed_sha256(*parts: str) -> str:
+    digest = hashlib.sha256()
+    for part in parts:
+        encoded = part.encode("utf-8")
+        digest.update(str(len(encoded)).encode("ascii"))
+        digest.update(b":")
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
+def _m4_validate_p011(
+    task_dir: Path,
+    attempt_dir: Path,
+    attempt: dict,
+    relative: str,
+    identities: set,
+    result_path: Path,
+    errors: list[str],
+) -> dict | None:
+    label = f"{result_path}: P011 evidence {relative!r}"
+    require(isinstance(attempt.get("artifact_files"), list) and relative in attempt["artifact_files"], f"{label}: evidence_file is not registered", errors)
+    path = resolve_under(task_dir, relative, label, errors)
+    if path is None or not is_under(path, attempt_dir / "evidence"):
+        errors.append(f"{label}: P011 evidence must stay under current attempt/evidence")
+        return None
+    loaded = _m4_load_artifact(path, label, identities, errors)
+    if loaded is None:
+        return None
+    _, evidence = loaded
+    receipt = evidence.get("call_receipt") if isinstance(evidence, dict) else None
+    if not isinstance(evidence, dict) or not _v3_keys(evidence, M4_P011_EVIDENCE_KEYS, M4_P011_EVIDENCE_OPTIONAL_KEYS, label, errors) or not isinstance(receipt, str):
+        return None
+    schema = evidence.get("evidence_schema_version")
+    require(evidence.get("schema_version") == "patsnap-mcp-evidence-v1" and type(schema) is int and schema == 3 and evidence.get("provider") == "patsnap" and evidence.get("tool") == "get_simple_bibliography", f"{label}: evidence identity/schema is invalid", errors)
+    require(_v3_recorded_at(evidence.get("recorded_at")), f"{label}: recorded_at is invalid", errors)
+    request, response = evidence.get("request"), evidence.get("response")
+    if not _v3_keys(request, M4_P011_REQUEST_KEYS, set(), f"{label}: request", errors) or not _v3_keys(response, set(), {"http_status", "body", "error"}, f"{label}: response", errors):
+        return None
+    if not all(isinstance(request.get(field), str) for field in ("method", "path", "output_file", "call_role")) or not isinstance(request.get("query"), dict) or any(not isinstance(key, str) or not isinstance(value, str) for key, value in request["query"].items()) or not isinstance(response.get("http_status"), int) or any(field in response and not isinstance(response[field], str) for field in ("body", "error")):
+        errors.append(f"{label}: request types are invalid")
+        return None
+    require(request.get("method") == "GET" and request.get("path") == "/basic-patent-data/simple-bibliography" and request.get("call_role") == "bibliography" and evidence.get("call_role") == "bibliography" and request.get("output_file") == str(path), f"{label}: request role/output binding is invalid", errors)
+    require(_v3_receipt(request, response, evidence.get("recorded_at")) == receipt, f"{label}: call_receipt mismatch", errors)
+    query = request["query"]
+    fields = [field for field in ("patent_id", "patent_number") if field in query]
+    require(set(query) <= {"patent_id", "patent_number"} and len(fields) == 1, f"{label}: request must use exactly one identity query field", errors)
+    if set(query) - {"patent_id", "patent_number"} or len(fields) != 1:
+        return None
+    kind = "patent_id" if fields[0] == "patent_id" else "pn"
+    requested_values = [value.strip() for value in query[fields[0]].split(",")]
+    requested_keys = [f"{kind}:{_m4_normalize(value, patent_number=kind == 'pn')}" for value in requested_values]
+    valid_values = bool(requested_values) and all(value and not key.endswith(":None") for value, key in zip(requested_values, requested_keys))
+    require(valid_values and len(requested_keys) == len(set(requested_keys)), f"{label}: request identities are invalid or duplicated", errors)
+    data = _m4_provider_results(evidence, label, errors)
+    if data is None or not valid_values:
+        return None
+    response_keys: list[str] = []
+    response_items: list[dict] = []
+    for index, identity in enumerate(data):
+        field = "patent_id" if kind == "patent_id" else "pn"
+        key = _m4_identity_for_kind(identity, kind, f"{label}: response[{index}]", errors) if identity.get(field) is not None else None
+        if key is not None:
+            response_keys.append(key)
+        response_items.append({
+            "response_index": index,
+            "kind_key": key,
+            "identity": {
+                "patent_id": _m4_normalize(identity.get("patent_id")),
+                "pn": _m4_normalize(identity.get("pn"), patent_number=True),
+            },
+        })
+    require(len(response_keys) == len(set(response_keys)), f"{label}: response identities are duplicated", errors)
+    require(len(response_items) == len(requested_keys), f"{label}: response item count does not exactly match request", errors)
+    if len(response_items) != len(requested_keys):
+        return None
+    identities.add(("receipt", receipt))
+    return {"path": relative, "kind": kind, "requested": requested_keys, "response_keys": response_keys, "response_items": response_items, "recorded_at": evidence["recorded_at"]}
+
+
+def _m4_validate_enrichment(
+    task_dir: Path,
+    attempt_dir: Path,
+    attempt: dict,
+    result_path: Path,
+    result: dict,
+    queries: dict[str, dict],
+    calls: list[dict],
+    records: list[dict],
+    identities: set,
+    errors: list[str],
+) -> dict | None:
+    manifest = result.get("enrichment_manifest")
+    if not _v3_keys(manifest, M4_MANIFEST_KEYS, set(), f"{result_path}: enrichment_manifest", errors):
+        return None
+    log_relative, p011_files = manifest.get("enriched_candidate_log"), manifest.get("p011_evidence_files")
+    require(isinstance(log_relative, str) and bool(log_relative) and is_unique_string_list(p011_files, nonempty=False), f"{result_path}: enrichment_manifest pointers are invalid", errors)
+    if not isinstance(log_relative, str) or not is_unique_string_list(p011_files, nonempty=False):
+        return None
+    log_path = resolve_under(task_dir, log_relative, f"{result_path}: enriched_candidate_log", errors)
+    if log_path is None or not is_under(log_path, attempt_dir) or is_under(log_path, attempt_dir / "evidence"):
+        errors.append(f"{result_path}: enriched_candidate_log must be a new artifact outside evidence")
+        return None
+    require(isinstance(attempt.get("artifact_files"), list) and log_relative in attempt["artifact_files"], f"{result_path}: enriched_candidate_log is not registered", errors)
+
+    query_languages = {query_id: query.get("scope", {}).get("language") for query_id, query in queries.items()}
+    materialize_calls = [call for call in calls if call.get("role") == "materialize" and call.get("query_id") in queries]
+    by_query = {query_id: [call for call in materialize_calls if call.get("query_id") == query_id] for query_id in queries}
+    require(all(len(items) == 1 for items in by_query.values()), f"{result_path}: M4 requires exactly one successful materialize per P002 query", errors)
+    if not all(len(items) == 1 for items in by_query.values()):
+        return None
+    last_call = calls[-1] if calls else None
+    require(isinstance(last_call, dict) and last_call.get("role") == "materialize" and query_languages.get(last_call.get("query_id")) == "en", f"{result_path}: all bilingual P002 calls must finish before P011", errors)
+
+    p002_records = [record for record in records if record.get("query_id") in queries and record.get("role") in {"probe", "materialize"}]
+    require(p002_records and all(record.get("evidence_schema_version") == 3 and not record.get("error") and _v3_recorded_at(record.get("recorded_at")) for record in p002_records), f"{result_path}: current M4 enrichment requires schema3 successful P002 evidence", errors)
+    p002_times = [datetime.fromisoformat(record["recorded_at"].replace("Z", "+00:00")) for record in p002_records if _v3_recorded_at(record.get("recorded_at"))]
+
+    raw_occurrences: list[dict] = []
+    for query_id, query in queries.items():
+        call = by_query[query_id][0]
+        relative = call.get("evidence_file")
+        path = resolve_under(task_dir, relative, f"{result_path}: P002 source {relative!r}", errors)
+        if path is None or not is_under(path, attempt_dir / "evidence"):
+            errors.append(f"{result_path}: P002 materialize evidence must stay under current attempt/evidence")
+            continue
+        loaded = _v3_read_json(path, f"{result_path}: P002 source {relative!r}", errors) if path else None
+        if loaded is None:
+            continue
+        _, evidence = loaded
+        body = evidence.get("response", {}).get("body") if isinstance(evidence, dict) and isinstance(evidence.get("response"), dict) else None
+        try:
+            envelope = _strict_json_loads(body) if isinstance(body, str) else None
+        except (json.JSONDecodeError, _DuplicateJSONKey):
+            envelope = None
+        response = evidence.get("response") if isinstance(evidence, dict) else None
+        require(isinstance(response, dict) and type(response.get("http_status")) is int and 200 <= response["http_status"] < 300 and isinstance(envelope, dict) and envelope.get("status") is True and type(envelope.get("error_code")) is int and envelope.get("error_code") == 0, f"{result_path}: P002 materialize response is not a successful provider response", errors)
+        data = envelope.get("data") if isinstance(envelope, dict) else None
+        raw_results = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(raw_results, list):
+            errors.append(f"{result_path}: P002 materialize {relative!r} results are invalid")
+            continue
+        for index, item in enumerate(raw_results):
+            identity = _m4_identity(item, f"{result_path}: P002 {relative!r} results[{index}]", errors)
+            if identity is None:
+                continue
+            raw_occurrences.append({"language": query_languages[query_id], "query_id": query_id, "evidence_file": relative, "result_index": index, "identity": identity})
+
+    p011_records = []
+    p011_occurrences: list[dict] = []
+    previous_p011_time: datetime | None = None
+    for relative in p011_files:
+        record = _m4_validate_p011(task_dir, attempt_dir, attempt, relative, identities, result_path, errors)
+        if record is not None:
+            p011_records.append(record)
+            current = datetime.fromisoformat(record["recorded_at"].replace("Z", "+00:00"))
+            if p002_times:
+                require(current > max(p002_times), f"{result_path}: P011 evidence must follow all bilingual P002 evidence", errors)
+            require(previous_p011_time is None or current > previous_p011_time, f"{result_path}: P011 batch recorded_at must be strictly increasing", errors)
+            previous_p011_time = current
+            p011_occurrences.extend({"identity": item["identity"]} for item in record["response_items"])
+    require(len(p011_records) == len(p011_files), f"{result_path}: every manifest P011 evidence file must validate", errors)
+
+    alias_maps = _m4_alias_maps(raw_occurrences + p011_occurrences, str(result_path), errors)
+    if alias_maps is None:
+        return None
+    pn_to_ids, _ = alias_maps
+    occurrences: dict[str, list[dict]] = {}
+    first_order: list[str] = []
+    for occurrence in raw_occurrences:
+        identity = occurrence["identity"]
+        key = _m4_canonical_key(identity, pn_to_ids)
+        occurrence["canonical_key"] = key
+        if key not in occurrences:
+            occurrences[key] = []
+            first_order.append(key)
+        occurrences[key].append(occurrence)
+
+    loaded_log = _m4_load_artifact(log_path, f"{result_path}: enriched_candidate_log", identities, errors)
+    if loaded_log is None:
+        return None
+    _, log = loaded_log
+    if not isinstance(log, dict) or not _v3_keys(log, M4_LOG_KEYS, set(), f"{result_path}: enriched_candidate_log", errors) or log.get("schema_version") != "patsnap-enriched-candidate-log-v1" or not isinstance(log.get("candidates"), list):
+        errors.append(f"{result_path}: enriched_candidate_log schema is invalid")
+        return None
+    candidates = log["candidates"]
+    candidate_by_key: dict[str, dict] = {}
+    for index, candidate in enumerate(candidates):
+        label = f"{result_path}: enriched candidate[{index}]"
+        if not _v3_keys(candidate, M4_CANDIDATE_KEYS, set(), label, errors):
+            continue
+        key = candidate.get("candidate_key")
+        require(isinstance(key, str) and key in occurrences and key not in candidate_by_key, f"{label}: candidate_key is not a unique P002 identity", errors)
+        if isinstance(key, str) and key in occurrences and key not in candidate_by_key:
+            candidate_by_key[key] = candidate
+    require([candidate.get("candidate_key") for candidate in candidates if isinstance(candidate, dict)] == first_order, f"{result_path}: enriched candidate order is not deterministic P002 order", errors)
+    require(set(candidate_by_key) == set(occurrences), f"{result_path}: enriched candidates omit or add P002 identities", errors)
+
+    for key, candidate in candidate_by_key.items():
+        label = f"{result_path}: enriched candidate {key!r}"
+        identity = candidate.get("identity")
+        require(isinstance(identity, dict) and bool(identity) and set(identity) <= M4_LOG_IDENTITY_KEYS, f"{label}: identity may contain only patent_id/pn", errors)
+        log_identity = _m4_identity(identity, f"{label} identity", errors)
+        require(log_identity is not None and _m4_canonical_key(log_identity, pn_to_ids) == key, f"{label}: identity does not match candidate_key", errors)
+        expected_occurrences = occurrences[key]
+        if log_identity is not None:
+            for field in ("patent_id", "pn"):
+                if identity.get(field) is not None:
+                    expected = next((item["identity"].get(field) for item in expected_occurrences if item["identity"].get(field) is not None), None)
+                    require(expected is not None and _m4_normalize(identity[field], patent_number=field == "pn") == _m4_normalize(expected, patent_number=field == "pn"), f"{label}: identity field {field} is not bound to P002 bytes", errors)
+        primary = _m4_provenance(candidate.get("primary_provenance"), f"{label} primary_provenance", errors)
+        supplemental = candidate.get("supplemental_provenance")
+        require(isinstance(supplemental, list), f"{label}: supplemental_provenance must be an array", errors)
+        supplemental_refs = []
+        for item_index, item in enumerate(supplemental if isinstance(supplemental, list) else []):
+            ref = _m4_provenance(item, f"{label} supplemental_provenance[{item_index}]", errors)
+            if ref is not None:
+                supplemental_refs.append(ref)
+        expected_primary = next((item for item in expected_occurrences if item["language"] == "zh"), expected_occurrences[0])
+        expected_refs = [(item["language"], item["query_id"], item["evidence_file"], item["result_index"]) for item in expected_occurrences]
+        expected_supplemental = [ref for ref in expected_refs if ref != (expected_primary["language"], expected_primary["query_id"], expected_primary["evidence_file"], expected_primary["result_index"])]
+        require(primary == (expected_primary["language"], expected_primary["query_id"], expected_primary["evidence_file"], expected_primary["result_index"]), f"{label}: primary provenance must prefer Chinese P002", errors)
+        require(supplemental_refs == expected_supplemental, f"{label}: supplemental provenance is incomplete or reordered", errors)
+
+    expected_keys = list(candidate_by_key)
+    actual_keys: list[str] = []
+    response_refs: dict[str, tuple[str, int]] = {}
+    for record in p011_records:
+        requested = [_m4_canonical_key_from_kind_key(key, pn_to_ids) for key in record["requested"]]
+        response_keys = [_m4_canonical_key(item["identity"], pn_to_ids) for item in record["response_items"]]
+        require(len(response_keys) == len(set(response_keys)), f"{result_path}: P011 response identities are duplicated after alias bridging", errors)
+        require(set(response_keys) == set(requested) and len(response_keys) == len(requested), f"{result_path}: P011 response identities do not exactly match request after alias bridging", errors)
+        actual_keys.extend(requested)
+        for item, key in zip(record["response_items"], response_keys):
+            response_refs[key] = (record["path"], item["response_index"])
+    require(actual_keys == expected_keys, f"{result_path}: P011 batches must cover deduplicated candidates exactly once in order", errors)
+    require(all(len(record["requested"]) <= 100 for record in p011_records), f"{result_path}: P011 batch exceeds 100 candidates", errors)
+    if expected_keys:
+        require(bool(p011_files) and len(response_refs) == len(expected_keys), f"{result_path}: P011 enrichment is incomplete", errors)
+    else:
+        require(not p011_files, f"{result_path}: empty deduplicated input must not have P011 batches", errors)
+    for key, candidate in candidate_by_key.items():
+        reference = candidate.get("p011")
+        if not _v3_keys(reference, M4_P011_REF_KEYS, set(), f"{result_path}: enriched candidate {key!r} p011", errors):
+            continue
+        path, index = reference.get("evidence_file"), reference.get("response_index")
+        require((path, index) == response_refs.get(key), f"{result_path}: P011 response identity is not bound to candidate {key!r}", errors)
+    require(set(p011_files) == {record["path"] for record in p011_records}, f"{result_path}: P011 manifest pointers are not exact", errors)
+    return {"log": log, "candidates": candidate_by_key, "p011": p011_records, "p002_calls": calls}
+
+
+def _m4_validate_epo_fallback(
+    task_dir: Path,
+    attempt_dir: Path,
+    attempt: dict,
+    result_path: Path,
+    result: dict,
+    identities: set,
+    errors: list[str],
+) -> list[tuple[str, str, str, int, str]] | None:
+    search_queries = result.get("search_queries")
+    epo_queries = search_queries.get("epo") if isinstance(search_queries, dict) else None
+    require(isinstance(epo_queries, list), f"{result_path}: selected EPO fallback requires search_queries.epo", errors)
+    if not isinstance(epo_queries, list):
+        return None
+    accepted_ids: set[str] = set()
+    expected: list[tuple[str, str, str, int, str]] = []
+    valid = True
+    for index, query in enumerate(epo_queries):
+        label = f"{result_path}: EPO fallback query[{index}]"
+        if not isinstance(query, dict):
+            errors.append(f"{label}: query must be an object")
+            valid = False
+            continue
+        if query.get("accepted") is not True:
+            continue
+        query_id = query.get("query_id")
+        require(isinstance(query_id, str) and bool(query_id) and query_id not in accepted_ids, f"{label}: accepted EPO query_id must be unique and non-empty", errors)
+        if not isinstance(query_id, str) or not query_id or query_id in accepted_ids:
+            valid = False
+            continue
+        accepted_ids.add(query_id)
+        pointers = [field for field in M4_EPO_POINTER_FIELDS if isinstance(query.get(field), str) and query[field]]
+        require(len(pointers) == 1, f"{label}: accepted EPO query needs exactly one log_file/evidence_file pointer", errors)
+        if len(pointers) != 1:
+            valid = False
+            continue
+        relative = query[pointers[0]]
+        require(isinstance(attempt.get("artifact_files"), list) and relative in attempt["artifact_files"], f"{label}: raw EPO output is not registered in Search attempt", errors)
+        path = resolve_under(task_dir, relative, label, errors)
+        if path is None or not is_under(path, attempt_dir / "evidence"):
+            errors.append(f"{label}: raw EPO output must stay under the Search attempt/evidence directory")
+            valid = False
+            continue
+        loaded = _m4_load_artifact(path, label, identities, errors)
+        if loaded is None:
+            valid = False
+            continue
+        raw_bytes, output = loaded
+        if not _v3_keys(output, M4_EPO_OUTPUT_KEYS, set(), f"{label}: SearchOutput", errors):
+            valid = False
+            continue
+        request = output.get("request")
+        if not _v3_keys(request, M4_EPO_REQUEST_KEYS, set(), f"{label}: SearchOutput.request", errors):
+            valid = False
+            continue
+        cql = query.get("cql")
+        cutoff = query.get("cutoff")
+        max_results = query.get("max_results")
+        query_total = query.get("total_results")
+        query_keywords = query.get("original_keywords")
+        raw_sha256 = query.get("raw_sha256")
+        request_valid = (
+            isinstance(cql, str) and bool(cql.strip())
+            and _v3_date(cutoff)
+            and type(max_results) is int and 1 <= max_results <= 80
+            and type(query_total) is int and 1 <= query_total <= 80
+            and isinstance(query_keywords, str) and bool(query_keywords.strip())
+            and isinstance(raw_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", raw_sha256) is not None
+            and type(output.get("evidence_schema_version")) is int and output["evidence_schema_version"] == M4_EPO_SCHEMA_VERSION
+            and isinstance(output.get("query_id"), str) and output["query_id"] == query_id
+            and output.get("query_id") == output.get("query_sha256")
+            and all(isinstance(request.get(field), str) for field in ("original_keywords", "normalized_cql", "cutoff", "output_path"))
+            and type(request.get("max_results")) is int
+        )
+        require(request_valid, f"{label}: accepted query/raw request metadata types are invalid", errors)
+        if not request_valid:
+            valid = False
+            continue
+        query_hash = _m4_framed_sha256("epo-search-query-v1", request["normalized_cql"])
+        request_hash = _m4_framed_sha256(
+            "epo-search-request-v1",
+            request["original_keywords"],
+            request["normalized_cql"],
+            request["cutoff"],
+            str(request["max_results"]),
+            request["output_path"],
+        )
+        binding_valid = (
+            request["original_keywords"] == query_keywords
+            and request["normalized_cql"] == cql
+            and request["cutoff"] == cutoff
+            and request["max_results"] == max_results
+            and request["output_path"] == str(path)
+            and output.get("query_sha256") == query_hash
+            and output.get("request_sha256") == request_hash
+            and hashlib.sha256(raw_bytes).hexdigest() == raw_sha256
+        )
+        require(binding_valid, f"{label}: accepted EPO query is not bound to tool-owned request/hash/path", errors)
+        if not binding_valid:
+            valid = False
+            continue
+        results = output.get("results")
+        total_results = output.get("total_results")
+        range_value = output.get("range")
+        result_set_valid = isinstance(results, list) and 1 <= len(results) <= 80 and type(total_results) is int and 1 <= total_results <= 80 and len(results) <= total_results and total_results == query_total and range_value == f"1-{len(results)}"
+        require(result_set_valid, f"{label}: raw EPO SearchOutput must bind accepted total and contain a real 1..80 result set", errors)
+        if not result_set_valid:
+            valid = False
+            continue
+        seen_candidates: set[str] = set()
+        for result_index, item in enumerate(results):
+            item_label = f"{label}: results[{result_index}]"
+            if not _v3_keys(item, M4_EPO_RESULT_KEYS, {"publication_date"}, item_label, errors):
+                valid = False
+                continue
+            candidate_key = item.get("id")
+            item_valid = (
+                isinstance(item.get("id"), str)
+                and item["id"].strip()
+                and all(isinstance(item.get(field), str) for field in ("title", "abstract"))
+                and type(item.get("rank")) is int and item["rank"] == result_index + 1
+                and ("publication_date" not in item or isinstance(item.get("publication_date"), str))
+            )
+            require(item_valid, f"{item_label}: EPO result identity/title/abstract types are invalid", errors)
+            if not item_valid:
+                valid = False
+                continue
+            if not isinstance(candidate_key, str) or not candidate_key.strip() or candidate_key in seen_candidates:
+                valid = False
+                continue
+            seen_candidates.add(candidate_key)
+            expected.append(("epo", query_id, candidate_key, result_index + 1, relative))
+    return expected if valid else None
+
+
 def _v3_probe_state(state: dict, record: dict) -> None:
     total = record["total"]
     if total == 0:
         state.update(over=0, cap=100, last_accepted=None)
         return
-    if 0 < total <= state["cap"]:
-        if state["cap"] == 100:
-            state["over"] = 0
-        state["last_accepted"] = record
-        return
     if state["cap"] == 100:
+        if 0 < total <= 100:
+            state["over"] = 0
+            state["last_accepted"] = record
+            return
+        state["last_accepted"] = None
         state["over"] += 1
         if state["over"] >= 2:
             state["cap"] = 150
-            state["last_accepted"] = record
-def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: Path, task_key: str, attempt_id: str, task: dict, attempt: dict, state: dict, result: dict, errors: list[str]) -> None:
+        return
+    if 0 < total <= 150:
+        state["last_accepted"] = record
+    else:
+        state["last_accepted"] = None
+def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: Path, task_key: str, attempt_id: str, task: dict, attempt: dict, state: dict, result: dict, errors: list[str], *, require_enrichment: bool = False) -> tuple[list[tuple[str, str, str, int, str]], dict | None, dict[str, int], dict[str, object]] | None:
     label = str(result_path)
-    if not _v3_keys(result, V3_RESULT_REQUIRED_KEYS, V3_RESULT_OPTIONAL_KEYS, label, errors): return
+    if not _v3_keys(result, V3_RESULT_REQUIRED_KEYS, V3_RESULT_OPTIONAL_KEYS, label, errors): return None
     require(type(result.get("retrieval_contract_version")) is int and result.get("retrieval_contract_version") == 3 and result.get("task_key") == task_key and result.get("attempt_id") == attempt_id and result.get("search_goal") == "gap_search", f"{label}: Search v3 identity/goal is invalid", errors)
+    binding = _m4_authoritative_round(state, task_key, "search", result_path, result, errors) if state.get("contract_version") == 5 else None
+    if state.get("contract_version") == 5 and binding is None:
+        return None
+    round_id, round_state = binding if binding is not None else (result.get("round_id"), {})
+    require(isinstance(round_state, dict) and type(round_state.get("retrieval_contract_version")) is int and round_state.get("retrieval_contract_version") == 3, f"{label}: Search v3 requires the explicit round migration marker 3", errors)
+    if not isinstance(round_state, dict) or round_state.get("retrieval_contract_version") != 3:
+        return None
     if not isinstance(result.get("round_id"), str) or not isinstance(result.get("gap_route_id"), str):
         errors.append(f"{label}: round_id/gap_route_id must be strings")
-        return
+        return None
     features = _v3_feature_context(task_dir, state, result_path, result, task, attempt_id, errors)
-    route = _v3_route_context(task_dir, state, result_path, result, set(features or {}), task_key, errors) if features is not None else None
-    if features is None or route is None: return
+    route = _v3_route_context(task_dir, state, result_path, result, set(features or {}), task_key, round_id, round_state, errors) if features is not None else None
+    if features is None or route is None: return None
     cutoff, route_targets = route
     queries, calls = result.get("patsnap_queries"), result.get("patsnap_calls")
     require(isinstance(queries, list) and bool(queries) and isinstance(calls, list) and bool(calls), f"{label}: patsnap_queries/calls must be non-empty arrays", errors)
-    if not isinstance(queries, list) or not isinstance(calls, list): return
+    if not isinstance(queries, list) or not isinstance(calls, list): return None
     by_query = {}
     for query in queries:
         valid = _v3_validate_query(result_path, query, features, result["gap_route_id"], route_targets, errors)
@@ -918,14 +1833,45 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
     languages = {by_query[record["query_id"]]["scope"]["language"] for record in records if record["query_id"] in by_query}
     require(languages == {"zh", "en"}, f"{label}: both zh and en tracks are required", errors)
     accepted = [qstate["last_accepted"] for qstate in states.values() if qstate["last_accepted"] is not None]
-    fallback_keys = {key for key in V3_RESULT_OPTIONAL_KEYS if key in result}
-    if accepted:
+    all_accepted = bool(states) and len(accepted) == len(states)
+    caps = {query_id: qstate["cap"] for query_id, qstate in states.items()}
+    accepted_feature_ids: set[str] = set()
+    for query_id, qstate in states.items():
+        if qstate["last_accepted"] is not None:
+            accepted_feature_ids.update(by_query[query_id]["scope"]["target_feature_ids"])
+    for query in result.get("search_queries", {}).get("epo", []) if isinstance(result.get("search_queries"), dict) else []:
+        if isinstance(query, dict) and query.get("accepted") is True:
+            accepted_feature_ids.update(feature_id for feature_id in query.get("basis_feature_ids", []) if isinstance(feature_id, str))
+    query_diagnostics = _m4_query_diagnostics(by_query, states, result)
+    if require_enrichment or "query_diagnostics" in result:
+        _m4_validate_query_diagnostics(result_path, result, query_diagnostics, errors)
+    diagnostics = {
+        "features": features,
+        "accepted_feature_ids": accepted_feature_ids,
+        **query_diagnostics,
+    }
+    fallback_keys = {key for key in ("fallback_reason", "fallback_source_files", "search_queries", "query_diversity") if key in result}
+    if require_enrichment and all_accepted:
+        require(not any(record.get("error") for record in records), f"{label}: accepted PatSnap enrichment cannot follow P002 errors", errors)
+        require(not fallback_keys and "enrichment_manifest" in result, f"{label}: selected accepted PatSnap requires enrichment_manifest and no EPO fallback fields", errors)
+        if "enrichment_manifest" not in result:
+            return [], None, caps, diagnostics
+        enrichment = _m4_validate_enrichment(task_dir, attempt_dir, attempt, result_path, result, by_query, calls, records, identities, errors)
+        return [], enrichment, caps, diagnostics
+    if require_enrichment and accepted:
+        errors.append(f"{label}: selected Search has an accepted PatSnap track and cannot use EPO fallback")
+        return [], None, caps, diagnostics
+    if accepted and not require_enrichment:
         require(not any(record.get("error") and states[record["query_id"]]["last_accepted"] is None for record in records), f"{label}: query with provider error has no accepted probe", errors)
         require(not fallback_keys, f"{label}: accepted PatSnap cannot contain fallback/EPO fields", errors)
-        return
+        enrichment = None
+        if "enrichment_manifest" in result:
+            enrichment = _m4_validate_enrichment(task_dir, attempt_dir, attempt, result_path, result, by_query, calls, records, identities, errors)
+        return [], enrichment, caps, diagnostics
+    require("enrichment_manifest" not in result, f"{label}: EPO fallback cannot contain enrichment_manifest", errors)
     reason, sources = result.get("fallback_reason"), result.get("fallback_source_files")
     require(isinstance(reason, str) and isinstance(sources, list), f"{label}: no accepted result needs fallback_reason/source_files", errors)
-    if not isinstance(reason, str) or not isinstance(sources, list): return
+    if not isinstance(reason, str) or not isinstance(sources, list): return [], None, caps, diagnostics
     error_records = [record for record in records if record.get("error")]
     if error_records:
         expected = {"http": "patsnap_http_error", "transport": "patsnap_transport_error", "provider": "patsnap_provider_error"}
@@ -938,6 +1884,12 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
     require(is_unique_string_list(sources) and set(sources) == expected_sources and (error_records or languages == {"zh", "en"}), f"{label}: fallback_source_files are not exact", errors)
     require({"search_queries", "query_diversity"} <= set(result), f"{label}: EPO fallback structure is missing", errors)
     validate_search_result(result_path, result, errors)
+    epo_expected = []
+    if require_enrichment:
+        epo_expected = _m4_validate_epo_fallback(task_dir, attempt_dir, attempt, result_path, result, identities, errors)
+        if epo_expected is None:
+            return [], None, caps, diagnostics
+    return epo_expected, None, caps, diagnostics
 def query_terms(query: dict) -> set[str]:
     terms: set[str] = set()
     for group in query.get("term_groups") if isinstance(query.get("term_groups"), list) else []:
@@ -1052,6 +2004,307 @@ def validate_screen_result(result_path: Path, result: dict, errors: list[str]) -
     )
     if blocked:
         require(result.get("novelty_stop_blocker") is True, f"{result_path}: incomplete expression/recall coverage requires novelty_stop_blocker=true", errors)
+
+
+def _m4_validate_screen_business(
+    result_path: Path,
+    result: dict,
+    errors: list[str],
+    *,
+    selected_feature_ids: set[str] | None = None,
+    accepted_feature_ids: set[str] | None = None,
+    attempted_tracks: set[str] | None = None,
+    accepted_tracks: set[str] | None = None,
+    query_diagnostics: dict[str, object] | None = None,
+) -> None:
+    label = str(result_path)
+    for field in ("is_valid_round", "re_search_needed"):
+        require(isinstance(result.get(field), bool), f"{label}: {field} must be boolean", errors)
+    coverage = result.get("coverage_observations")
+    require(isinstance(coverage, dict), f"{label}: v3 coverage_observations is required", errors)
+    if not isinstance(coverage, dict):
+        return
+    for field in (
+        "machine_translation_track_attempted", "machine_translation_track_accepted",
+        "native_expression_track_attempted", "native_expression_track_accepted",
+        "functional_chain_track_attempted", "functional_chain_track_accepted",
+        "claim_scope_recall_query_present",
+    ):
+        require(isinstance(coverage.get(field), bool), f"{label}: coverage_observations.{field} must be boolean", errors)
+    for field in ("covered_feature_ids", "unsearched_essential_feature_ids", "gap_features_for_search", "narrowing_terms_required_by_all_accepted_queries", "ungrounded_covered_feature_ids"):
+        require(is_unique_string_list(coverage.get(field), nonempty=False), f"{label}: coverage_observations.{field} must be a unique string array", errors)
+    covered_feature_ids = set(coverage.get("covered_feature_ids", [])) if isinstance(coverage.get("covered_feature_ids"), list) else set()
+    if selected_feature_ids is not None:
+        require(covered_feature_ids <= selected_feature_ids, f"{label}: covered_feature_ids must be selected Feature v3 IDs", errors)
+    if accepted_feature_ids is not None:
+        require(covered_feature_ids <= accepted_feature_ids, f"{label}: covered_feature_ids must be covered by accepted Search query targets", errors)
+    if attempted_tracks is not None and accepted_tracks is not None:
+        require(accepted_tracks <= attempted_tracks, f"{label}: accepted Search tracks must be a subset of attempted tracks", errors)
+        for track in M4_TRACK_PURPOSES:
+            attempted = coverage.get(f"{track}_attempted") is True
+            accepted = coverage.get(f"{track}_accepted") is True
+            require(attempted == (track in attempted_tracks), f"{label}: {track}_attempted is not bound to Search provenance", errors)
+            require(accepted == (track in accepted_tracks), f"{label}: {track}_accepted is not bound to Search provenance", errors)
+            require(not accepted or attempted, f"{label}: {track}_accepted cannot be true without an attempted track", errors)
+    if query_diagnostics is not None:
+        require(coverage.get("claim_scope_recall_query_present") is query_diagnostics.get("claim_scope_recall_query_present"), f"{label}: claim_scope_recall_query_present is not bound to Search diagnostics", errors)
+        require(coverage.get("narrowing_terms_required_by_all_accepted_queries") == query_diagnostics.get("narrowing_terms_required_by_all_accepted_queries"), f"{label}: narrowing_terms_required_by_all_accepted_queries is not bound to Search diagnostics", errors)
+
+    rankings = result.get("candidate_rankings")
+    require(isinstance(rankings, list), f"{label}: candidate_rankings must be an array", errors)
+    ranked_ids = [
+        item["candidate_key"]
+        for item in rankings if isinstance(item, dict) and isinstance(item.get("candidate_key"), str) and item["candidate_key"]
+    ] if isinstance(rankings, list) else []
+    require(not rankings or ranked_ids, f"{label}: non-empty candidate_rankings needs candidate_key values", errors)
+    ranked_set = set(ranked_ids)
+
+    def ids(field: str) -> list[str]:
+        value = result.get(field)
+        require(isinstance(value, list), f"{label}: {field} must be an array", errors)
+        values = list(value) if isinstance(value, list) else []
+        require(is_unique_string_list(values, nonempty=False), f"{label}: {field} doc_ids must be unique strings", errors)
+        return values
+
+    high = result.get("high_relevance")
+    low = result.get("low_relevance")
+    not_relevant = result.get("not_relevant")
+    for field, value in (("high_relevance", high), ("low_relevance", low), ("not_relevant", not_relevant)):
+        require(isinstance(value, list), f"{label}: {field} must be an array", errors)
+    high_ids: list[str] = []
+    low_ids: list[str] = []
+    high_matched_features: set[str] = set()
+    for field, value, minimum, maximum, target in (("high_relevance", high, 0.8, 1.0, high_ids), ("low_relevance", low, 0.4, 0.8, low_ids)):
+        for index, item in enumerate(value if isinstance(value, list) else []):
+            item_label = f"{label}: {field}[{index}]"
+            required = {"doc_id", "doc_type", "title", "relevance_score", "matched_features", "unmatched_features", "technical_field_match", "reason"}
+            if not _v3_keys(item, required, set(), item_label, errors):
+                continue
+            score = item.get("relevance_score")
+            valid_score = isinstance(score, (int, float)) and not isinstance(score, bool) and minimum <= score <= maximum and (field != "low_relevance" or score < maximum)
+            require(isinstance(item.get("doc_id"), str) and bool(item["doc_id"]) and item.get("doc_type") == "patent" and isinstance(item.get("title"), str) and isinstance(item.get("matched_features"), list) and isinstance(item.get("unmatched_features"), list) and isinstance(item.get("technical_field_match"), bool) and isinstance(item.get("reason"), str) and bool(item["reason"].strip()) and valid_score, f"{item_label}: relevance classification is invalid", errors)
+            matched = item.get("matched_features") if isinstance(item, dict) else None
+            unmatched = item.get("unmatched_features") if isinstance(item, dict) else None
+            require(is_unique_string_list(matched, nonempty=False), f"{item_label}: matched_features must be unique strings", errors)
+            require(is_unique_string_list(unmatched, nonempty=False), f"{item_label}: unmatched_features must be unique strings", errors)
+            if isinstance(matched, list) and isinstance(unmatched, list):
+                require(not set(matched) & set(unmatched), f"{item_label}: matched_features and unmatched_features must be mutually exclusive", errors)
+                if selected_feature_ids is not None:
+                    require(set(matched) <= selected_feature_ids and set(unmatched) <= selected_feature_ids, f"{item_label}: matched/unmatched features must be selected Feature v3 IDs", errors)
+                if field == "high_relevance":
+                    high_matched_features.update(matched)
+            if isinstance(item.get("doc_id"), str):
+                target.append(item["doc_id"])
+    not_ids: list[str] = []
+    for index, item in enumerate(not_relevant if isinstance(not_relevant, list) else []):
+        item_label = f"{label}: not_relevant[{index}]"
+        if _v3_keys(item, {"doc_id"}, set(), item_label, errors) and isinstance(item.get("doc_id"), str) and item["doc_id"]:
+            not_ids.append(item["doc_id"])
+    classified = set(high_ids) | set(low_ids) | set(not_ids)
+    require(len(classified) == len(high_ids) + len(low_ids) + len(not_ids), f"{label}: classification arrays must be mutually exclusive", errors)
+    require(result.get("is_valid_round") is bool(high_ids or low_ids), f"{label}: is_valid_round must equal bool(high_relevance or low_relevance)", errors)
+    for field, values in (("high_relevance", high_ids), ("low_relevance", low_ids), ("not_relevant", not_ids)):
+        require(is_unique_string_list(values, nonempty=False), f"{label}: {field} doc_ids must be unique", errors)
+
+    duplicate_ids = ids("duplicate_doc_ids")
+    excluded = result.get("excluded_results")
+    require(isinstance(excluded, list), f"{label}: excluded_results must be an array", errors)
+    excluded_ids: list[str] = []
+    for index, item in enumerate(excluded if isinstance(excluded, list) else []):
+        item_label = f"{label}: excluded_results[{index}]"
+        if _v3_keys(item, {"doc_id", "reason"}, set(), item_label, errors) and isinstance(item.get("doc_id"), str) and isinstance(item.get("reason"), str) and item["doc_id"] and item["reason"]:
+            excluded_ids.append(item["doc_id"])
+    require(is_unique_string_list(excluded_ids, nonempty=False), f"{label}: excluded_results doc_ids must be unique strings", errors)
+    new_ids = ids("new_candidate_doc_ids")
+    new_set = set(new_ids)
+    duplicate_set, excluded_set = set(duplicate_ids), set(excluded_ids)
+    all_groups = [high_ids, low_ids, not_ids, duplicate_ids, excluded_ids]
+    all_partition_ids = [item for group in all_groups for item in group]
+    require(len(set(all_partition_ids)) == len(all_partition_ids), f"{label}: high/low/not/duplicate/excluded candidates must be mutually exclusive", errors)
+    require(set(all_partition_ids) == ranked_set, f"{label}: every ranked candidate must enter exactly one business result class", errors)
+    require(new_set == classified, f"{label}: new_candidate_doc_ids must equal high/low/not candidates exactly", errors)
+    require(new_set <= ranked_set and duplicate_set <= ranked_set and excluded_set <= ranked_set, f"{label}: business candidates must come from candidate_rankings", errors)
+
+    if selected_feature_ids is not None and accepted_feature_ids is not None:
+        expected_covered = high_matched_features & selected_feature_ids & accepted_feature_ids
+        expected_unsearched = selected_feature_ids - accepted_feature_ids
+        expected_gap = selected_feature_ids - expected_covered
+        require(covered_feature_ids == expected_covered, f"{label}: covered_feature_ids must equal high-relevance matched features intersected with accepted targets", errors)
+        require(coverage.get("unsearched_essential_feature_ids") == sorted(expected_unsearched), f"{label}: unsearched_essential_feature_ids is not derived from selected/accepted targets", errors)
+        require(coverage.get("gap_features_for_search") == sorted(expected_gap), f"{label}: gap_features_for_search is not derived from selected/covered features", errors)
+        require(result.get("re_search_needed") is (bool(expected_gap)), f"{label}: re_search_needed is inconsistent with uncovered features", errors)
+
+    fulltext_ids: list[str] = []
+    for field in ("need_fulltext", "optional_fulltext"):
+        value = result.get(field)
+        require(isinstance(value, list), f"{label}: {field} must be an array", errors)
+        for index, item in enumerate(value if isinstance(value, list) else []):
+            item_label = f"{label}: {field}[{index}]"
+            required = {"doc_id", "doc_type", "source_round_id", "search_goal", "d_result_file"}
+            if not _v3_keys(item, required, set(), item_label, errors):
+                continue
+            valid = isinstance(item.get("doc_id"), str) and item["doc_id"] and item.get("doc_type") == "patent" and item.get("source_round_id") == result.get("round_id") and item.get("search_goal") == result.get("search_goal") and item.get("d_result_file") == str(result_path)
+            require(valid, f"{item_label}: fulltext pointer is not bound to this Screen result", errors)
+            if isinstance(item.get("doc_id"), str):
+                fulltext_ids.append(item["doc_id"])
+    require(is_unique_string_list(fulltext_ids, nonempty=False) and set(fulltext_ids) <= set(new_ids) and not set(fulltext_ids) & (set(duplicate_ids) | set(excluded_ids)), f"{label}: fulltext queues are incomplete, duplicated, or out of scope", errors)
+    need_ids = [item.get("doc_id") for item in result.get("need_fulltext", []) if isinstance(item, dict)]
+    optional_ids = [item.get("doc_id") for item in result.get("optional_fulltext", []) if isinstance(item, dict)]
+    require(not set(need_ids) & set(optional_ids), f"{label}: need_fulltext and optional_fulltext must be mutually exclusive", errors)
+    require(isinstance(result.get("summary"), str) and bool(result["summary"].strip()), f"{label}: summary is required", errors)
+    if selected_feature_ids is not None and isinstance(result.get("re_search_needed"), bool):
+        expected_summary = "Coverage incomplete; re-search is required." if result["re_search_needed"] else "Coverage complete for this selected gap round."
+        require(result.get("summary") == expected_summary, f"{label}: summary must be the canonical completion statement for re_search_needed", errors)
+    if result.get("re_search_needed") is True:
+        suggestion = result.get("re_search_suggestion")
+        require(isinstance(suggestion, dict) and isinstance(suggestion.get("reason"), str) and isinstance(suggestion.get("keyword_adjustment"), str), f"{label}: re_search_suggestion is required when re_search_needed=true", errors)
+
+
+def _m4_search_context(task_dir: Path, state: dict, result_path: Path, result: dict, errors: list[str]) -> tuple[Path, Path, dict, dict, dict, str] | None:
+    pointer = result.get("input_search")
+    if not _v3_keys(pointer, {"task_key", "attempt_id", "result_file", "sha256"}, set(), f"{result_path}: input_search", errors):
+        return None
+    if not all(isinstance(pointer.get(field), str) and pointer[field] for field in ("task_key", "attempt_id", "result_file")) or not isinstance(pointer.get("sha256"), str) or re.fullmatch(r"[0-9a-f]{64}", pointer["sha256"]) is None:
+        errors.append(f"{result_path}: input_search identity/hash is invalid")
+        return None
+    tasks = state.get("tasks")
+    search_task = tasks.get(pointer["task_key"]) if isinstance(tasks, dict) else None
+    attempts = search_task.get("attempts") if isinstance(search_task, dict) and search_task.get("agent") == "search" else None
+    search_attempt = next((item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == pointer["attempt_id"]), None) if isinstance(attempts, list) else None
+    require(isinstance(search_attempt, dict), f"{result_path}: input_search attempt is not registered", errors)
+    if not isinstance(search_task, dict) or not isinstance(search_attempt, dict):
+        return None
+    screen_binding = _m4_authoritative_round(state, result.get("task_key"), "screen", result_path, result, errors) if state.get("contract_version") == 5 else None
+    search_binding = _m4_authoritative_round(state, pointer["task_key"], "search", result_path, {"round_id": result.get("round_id")}, errors) if state.get("contract_version") == 5 else None
+    if state.get("contract_version") == 5 and (screen_binding is None or search_binding is None):
+        return None
+    if screen_binding is not None and search_binding is not None:
+        require(screen_binding[0] == search_binding[0], f"{result_path}: Screen and Search must share the authoritative round", errors)
+    require(search_task.get("selected_attempt") == pointer["attempt_id"], f"{result_path}: input_search must reference selected Search attempt", errors)
+    require(search_attempt.get("status") in {"completed", "late_completed"} and search_attempt.get("output_file") == pointer["result_file"], f"{result_path}: input_search pointer is not frozen", errors)
+    search_path = resolve_under(task_dir, pointer["result_file"], f"{result_path}: input_search.result_file", errors)
+    search_attempt_dir = resolve_under(task_dir, search_attempt.get("attempt_dir"), f"{result_path}: input_search.attempt_dir", errors)
+    loaded = _v3_read_json(search_path, f"{result_path}: input_search", errors) if search_path else None
+    if loaded is None or search_attempt_dir is None:
+        return None
+    raw, search_result = loaded
+    require(hashlib.sha256(raw).hexdigest() == pointer["sha256"], f"{result_path}: input_search.sha256 mismatch", errors)
+    round_id, round_state = search_binding if search_binding is not None else (result.get("round_id"), {})
+    require(isinstance(search_result, dict) and search_result.get("retrieval_contract_version") == 3 and search_result.get("search_goal") == "gap_search" and search_result.get("round_id") == round_id, f"{result_path}: input_search must be current Search v3 gap result", errors)
+    require(isinstance(round_state, dict) and type(round_state.get("retrieval_contract_version")) is int and round_state.get("retrieval_contract_version") == 3 and round_state.get("search_task_key") == pointer["task_key"] and round_state.get("screen_task_key") == result.get("task_key"), f"{result_path}: input_search round marker/search/screen task pointers are invalid", errors)
+    return search_path, search_attempt_dir, search_result, search_attempt, search_task, pointer["task_key"]
+
+
+def validate_screen_v3_attempt(
+    task_dir: Path,
+    attempt_dir: Path,
+    result_path: Path,
+    task_key: str,
+    attempt_id: str,
+    task: dict,
+    attempt: dict,
+    state: dict,
+    result: dict,
+    errors: list[str],
+    search_validation_cache: dict[tuple[str, str, bool], object] | None = None,
+) -> None:
+    label = str(result_path)
+    if not _v3_keys(result, M4_SCREEN_REQUIRED_KEYS, M4_SCREEN_OPTIONAL_KEYS, label, errors):
+        return
+    require(type(result.get("retrieval_contract_version")) is int and result.get("retrieval_contract_version") == 3 and result.get("task_key") == task_key and result.get("attempt_id") == attempt_id and result.get("search_goal") == "gap_search", f"{label}: Screen v3 identity/goal is invalid", errors)
+    context = _m4_search_context(task_dir, state, result_path, result, errors)
+    if context is None:
+        return
+    search_path, search_attempt_dir, search_result, search_attempt, search_task, search_task_key = context
+    cache_key = (search_task_key, search_attempt["attempt_id"], True)
+    if search_validation_cache is not None and cache_key in search_validation_cache:
+        search_validation = search_validation_cache[cache_key]
+    else:
+        search_errors = len(errors)
+        search_validation = validate_search_v3_attempt(
+            task_dir,
+            search_attempt_dir,
+            search_path,
+            search_task_key,
+            search_attempt["attempt_id"],
+            search_task,
+            search_attempt,
+            state,
+            search_result,
+            errors,
+            require_enrichment=True,
+        )
+        if search_validation_cache is not None:
+            search_validation_cache[cache_key] = search_validation if len(errors) == search_errors else None
+    if search_validation is None:
+        return
+    epo_expected, chain, caps, diagnostics = search_validation
+    _m4_validate_screen_business(
+        result_path,
+        result,
+        errors,
+        selected_feature_ids=set(diagnostics["features"]),
+        accepted_feature_ids=set(diagnostics["accepted_feature_ids"]),
+        attempted_tracks=set(diagnostics["attempted_tracks"]),
+        accepted_tracks=set(diagnostics["accepted_tracks"]),
+        query_diagnostics=diagnostics,
+    )
+    validate_screen_result(result_path, result, errors)
+
+    manifest = search_result.get("enrichment_manifest")
+    rankings = result.get("candidate_rankings")
+    require(isinstance(rankings, list), f"{label}: candidate_rankings must be an array", errors)
+    registered = set(search_attempt.get("artifact_files", [])) if isinstance(search_attempt.get("artifact_files"), list) else set()
+
+    if isinstance(manifest, dict):
+        log_pointer = result.get("enriched_candidate_log")
+        if not _v3_keys(log_pointer, {"result_file", "sha256"}, set(), f"{label}: enriched_candidate_log", errors):
+            return
+        log_relative = manifest.get("enriched_candidate_log")
+        require(log_pointer.get("result_file") == log_relative and isinstance(log_pointer.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", log_pointer["sha256"]) is not None, f"{label}: Screen must read the Search-selected enriched candidate log", errors)
+        log_path = resolve_under(task_dir, log_pointer.get("result_file"), f"{label}: enriched_candidate_log.result_file", errors)
+        loaded_log = _v3_read_json(log_path, f"{label}: enriched_candidate_log", errors) if log_path else None
+        if loaded_log is None:
+            return
+        raw_log, _ = loaded_log
+        require(hashlib.sha256(raw_log).hexdigest() == log_pointer.get("sha256"), f"{label}: enriched_candidate_log.sha256 mismatch", errors)
+        if chain is None:
+            return
+        expected: list[tuple[str, str, str, int, str]] = []
+        for candidate_key, candidate in chain["candidates"].items():
+            refs = [candidate.get("primary_provenance")] + (candidate.get("supplemental_provenance") if isinstance(candidate.get("supplemental_provenance"), list) else [])
+            for ref in refs:
+                if isinstance(ref, dict):
+                    expected.append(("patsnap", ref.get("query_id"), candidate_key, ref.get("result_index", -1) + 1, ref.get("evidence_file")))
+        require(len(expected) == len(set(expected)), f"{label}: enriched provenance contains duplicate ranking identities", errors)
+        actual: list[tuple[str, str, str, int, str]] = []
+        for index, ranking in enumerate(rankings if isinstance(rankings, list) else []):
+            item_label = f"{label}: candidate_rankings[{index}]"
+            if not _v3_keys(ranking, M4_RANKING_KEYS, set(), item_label, errors):
+                continue
+            provider, query_id, candidate_key, rank, evidence_file = ranking.get("provider"), ranking.get("query_id"), ranking.get("candidate_key"), ranking.get("rank"), ranking.get("evidence_file")
+            valid = provider == "patsnap" and isinstance(query_id, str) and isinstance(candidate_key, str) and type(rank) is int and isinstance(evidence_file, str) and evidence_file in registered
+            require(valid, f"{item_label}: accepted PatSnap ranking must be PatSnap-only and registered", errors)
+            if not valid:
+                continue
+            cap = caps.get(query_id)
+            require(cap is not None and rank <= cap and rank == next((item[3] for item in expected if item[1] == query_id and item[2] == candidate_key and item[4] == evidence_file), -1), f"{item_label}: ranking is not bound to exact P002 result_index/cap", errors)
+            actual.append(("patsnap", query_id, candidate_key, rank, evidence_file))
+        require(actual == expected, f"{label}: PatSnap rankings must exactly cover every enriched P002 provenance in deterministic order", errors)
+        return
+
+    require("enriched_candidate_log" not in result, f"{label}: EPO fallback Screen must not contain an enriched candidate log pointer", errors)
+    actual: list[tuple[str, str, str, int, str]] = []
+    for index, ranking in enumerate(rankings if isinstance(rankings, list) else []):
+        item_label = f"{label}: candidate_rankings[{index}]"
+        if not _v3_keys(ranking, M4_RANKING_KEYS, set(), item_label, errors):
+            continue
+        provider, query_id, candidate_key, rank, evidence_file = ranking.get("provider"), ranking.get("query_id"), ranking.get("candidate_key"), ranking.get("rank"), ranking.get("evidence_file")
+        valid = provider == "epo" and isinstance(query_id, str) and isinstance(candidate_key, str) and type(rank) is int and 1 <= rank <= 80 and isinstance(evidence_file, str) and evidence_file in registered
+        require(valid, f"{item_label}: EPO fallback must be EPO-only with rank 1..80 and Search evidence provenance", errors)
+        if valid:
+            actual.append(("epo", query_id, candidate_key, rank, evidence_file))
+    require(epo_expected is not None and actual == epo_expected, f"{label}: EPO rankings must exactly cover accepted raw SearchOutput results in order", errors)
 
 
 def selected_result_paths(state: dict) -> set[str]:
@@ -1386,6 +2639,11 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
     require(isinstance(tasks, dict), f"{state_path}: tasks must be an object", errors)
 
     task_attempt_ids: dict[str, set[str]] = {}
+    search_validation_cache: dict[tuple[str, str, bool], object] = {}
+    gap_completion_claimed = _m4_gap_completion_claimed(state)
+    pointer_declared = state.get("current_patent_gap_round_id") is not None
+    current_pointer = _m4_current_gap_pointer(task_dir, state, state_path, errors) if gap_completion_claimed or pointer_declared else None
+    requires_binding = current_pointer is not None
     if isinstance(tasks, dict):
         for task_key, task in tasks.items():
             if not isinstance(task, dict):
@@ -1472,25 +2730,41 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                         errors,
                                     )
                                 elif task.get("agent") == "feature":
-                                    is_legacy = attempt_id == "attempt_legacy_001"
                                     version = result.get("retrieval_contract_version")
                                     require(
-                                        is_legacy or version in {2, 3},
+                                        version in {2, 3},
                                         f"{result_path}: Feature retrieval_contract_version 2 or 3 required",
                                         errors,
                                     )
-                                    if not is_legacy and version in {2, 3}:
+                                    if version in {2, 3}:
                                         validate_feature_result(result_path, result, errors)
                                 elif task.get("agent") in {"search", "screen"}:
-                                    is_legacy = attempt_id == "attempt_legacy_001"
                                     version = result.get("retrieval_contract_version")
-                                    rounds = state.get("rounds")
-                                    selected_gap = state.get("contract_version") == 5 and task.get("agent") == "search" and task.get("selected_attempt") == attempt_id and isinstance(rounds, dict) and any(isinstance(round_state, dict) and round_state.get("search_goal") == "gap_search" and round_state.get("source") == "patent" and round_state.get("search_task_key") == task_key for round_state in rounds.values())
-                                    required_versions = {3} if selected_gap else {2} if task.get("agent") == "screen" else {2, 3}
-                                    require((is_legacy and not selected_gap) or version in required_versions, f"{result_path}: retrieval_contract_version 2 required for v2 (or 3 canonical); selected contract-5 gap Search requires v3", errors)
-                                    if not is_legacy and task.get("agent") == "search" and version == 3 and attempt_dir is not None:
-                                        validate_search_v3_attempt(task_dir, attempt_dir, result_path, task_key, attempt_id, task, attempt, state, result, errors)
-                                    elif not is_legacy and version == 2:
+                                    binding_required = requires_binding and _m4_round_task_registered(state, task_key, task["agent"])
+                                    binding = _m4_authoritative_round(state, task_key, task["agent"], result_path, result, errors) if binding_required else None
+                                    if binding_required and binding is None:
+                                        continue
+                                    authoritative_round_id, current_round = binding if binding is not None else (result.get("round_id"), {})
+                                    round_is_current_gap = current_pointer is not None and authoritative_round_id == current_pointer[0]
+                                    marker = current_round.get("retrieval_contract_version") if isinstance(current_round, dict) else None
+                                    selected_current_attempt = task.get("selected_attempt") == attempt_id
+                                    if round_is_current_gap:
+                                        require(marker == 3, f"{result_path}: current contract-5 patent gap round requires migration marker 3", errors)
+                                        required_versions = {3} if selected_current_attempt else ({2, 3} if task.get("agent") == "search" else {2, 3})
+                                    else:
+                                        required_versions = {2} if task.get("agent") == "screen" else {2, 3}
+                                    selected_gap = round_is_current_gap and selected_current_attempt and marker == 3 and task.get("agent") == "search" and isinstance(current_round, dict)
+                                    require(version in required_versions, f"{result_path}: retrieval_contract_version 2 required for historical/non-current artifacts; current contract-5 gap Search/Screen requires v3", errors)
+                                    if task.get("agent") == "search" and version == 3 and attempt_dir is not None:
+                                        cache_key = (task_key, attempt_id, selected_gap)
+                                        if cache_key not in search_validation_cache:
+                                            search_errors = len(errors)
+                                            search_validation_cache[cache_key] = validate_search_v3_attempt(task_dir, attempt_dir, result_path, task_key, attempt_id, task, attempt, state, result, errors, require_enrichment=selected_gap)
+                                            if len(errors) != search_errors:
+                                                search_validation_cache[cache_key] = None
+                                    elif task.get("agent") == "screen" and version == 3 and attempt_dir is not None:
+                                        validate_screen_v3_attempt(task_dir, attempt_dir, result_path, task_key, attempt_id, task, attempt, state, result, errors, search_validation_cache)
+                                    elif version == 2:
                                         if task["agent"] == "search" and result.get("search_goal") in {"novelty_search", "common_knowledge_evidence"}:
                                             require("patsnap" not in json.dumps(result, ensure_ascii=False).casefold(), f"{result_path}: novelty/common Search v2 is EPO-only", errors)
                                         (validate_search_result if task["agent"] == "search" else validate_screen_result)(result_path, result, errors)
@@ -1537,8 +2811,8 @@ def inspect_workspace(workspace: Path) -> list[str]:
     warnings: list[str] = []
     for task_info_path in workspace.glob("*/task_info.json"):
         try:
-            task_info = json.loads(task_info_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            task_info = _strict_json_loads(task_info_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, _DuplicateJSONKey) as exc:
             warnings.append(f"{task_info_path}: unreadable JSON: {exc}")
             continue
         missing = sorted(TASK_INFO_FIELDS - task_info.keys())
@@ -1555,8 +2829,8 @@ def inspect_workspace(workspace: Path) -> list[str]:
 
     for state_path in workspace.glob("*/workflow_state.json"):
         try:
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            state = _strict_json_loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, _DuplicateJSONKey) as exc:
             warnings.append(f"{state_path}: unreadable JSON: {exc}")
             continue
         novelty = state.get("search_loops", {}).get("novelty_search", {})

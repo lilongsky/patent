@@ -49,7 +49,8 @@
 禁止用含糊的 `sufficient_evidence_collected`。受控终止原因：`full_coverage_doc_found` / `coverage_complete_no_more_direction` / `stagnation_with_incomplete_coverage` / `max_rounds_with_incomplete_coverage` / `tool_failure`。
 
 `coverage_complete` 至少满足：
-- 当前 contract-5 selected gap patent `search` 必须为 `retrieval_contract_version: 3`；历史未 selected 的 Search v2 保持 immutable 兼容，Screen 仍为 v2。缺少该字段的 `attempt_legacy_001` 可继续提供历史候选与证据，但不能单独证明当前检索覆盖完成。
+- contract-5 新建 selected gap patent round 必须由 state-owned `current_patent_gap_round_id` 明确指向唯一 `round_NNN` entry；该 entry 必须是 `source: patent`、`search_goal: gap_search`、`retrieval_contract_version: 3`，并唯一反向绑定 selected v3 `search_task_key` / `screen_task_key`。validator 只用这个 state pointer 选择当前轮，绝不按序号、dict 顺序、attempt 名或 result.round_id 推导；result.round_id 只能与 pointer 选出的权威 round 相等。明确封存的历史 `round_000` 及更早唯一反向绑定历史轮、未 selected round、novelty/common 的 Search/Screen v2 保持 immutable 兼容；历史 artifact 可读不等于当前覆盖完成，不能单独证明当前检索覆盖完成；state 只有在该 pointer 指向 marker3 并闭合 selected Search/Screen v3 时才可宣称当前 gap 已完成。
+- 当前 selected EPO fallback v3 的 accepted query 必须引用 EPO MCP 新 raw `SearchOutput`：`evidence_schema_version: 3`、`request.original_keywords`、`request.normalized_cql`、`request.cutoff`、`request.max_results`、`request.output_path`、tool-generated `query_id`/`query_sha256`/`request_sha256`、`results[*].rank`、`total_results` 和 `range`；Search 的 `log_file`/`raw_sha256` 必须与一次读取的 raw path/bytes 完全匹配，历史 v2 raw 不倒读该 schema。
 - 每个独立权利要求的必要特征均被至少一条 accepted CQL 覆盖。
 - `search` 的 `covered_feature_ids`、`screen` 的 `coverage_observations`、`compare` 的 `unmatched_features` / `partially_matched_features` 交叉检查后，不存在未检索或仅部分确认的必要特征。
 - 机器翻译表达轨与地道英文表达轨均有 accepted 查询，且核心词组实质不同；novelty search 还须有 accepted 功能链查询。
@@ -117,4 +118,4 @@ gap route 的专利 Search v3 只有一个 canonical schema：`input_feature` �
 
 `patsnap_queries` 的 query scope 必须包含 route、`zh`/`en`、严格 purpose 和排序去重的目标 Feature IDs；term groups 逐值来自 Feature v3，expression source 区分中文、native English、machine translation。每个 P002 evidence 必须是 Go 已验证的 TACD query，`role=materialize` 必须对应 `request.probe=false`、同 query 最后 accepted probe 的 query/hash/cutoff，并使用独立 receipt、bytes 和 inode。
 
-`patsnap_calls` 数组位置就是唯一调用顺序；所有中文 calls 完成后才能有英文 calls。accepted、total、cap、query hash、provider success 和 cutoff 均从一次读取的真实 P002 evidence bytes 推导，不在 Search result 重复保存。无 accepted 只允许真实双语无 accepted 或真实 HTTP/transport/provider error fallback；有 accepted 的同轮不写 EPO fallback。M3 不使用 P011，Screen 保持 v2，novelty/common knowledge 保持 EPO-only 旧功能链。
+`patsnap_calls` 数组位置就是唯一调用顺序；所有中文 calls 完成后才能有英文 calls。accepted、total、cap、query hash、provider success 和 cutoff 均从一次读取的真实 P002 evidence bytes 推导，不在 Search result 重复保存。无 accepted 只允许真实双语无 accepted 或真实 HTTP/transport/provider error fallback；有 accepted 的同轮不写 EPO fallback。历史/非 selected M3 gap 不使用 P011，历史 Screen 版本为 v2；当前 selected contract-5 gap 的 accepted PatSnap 按 M4 顺序完成 P011、enriched log 后使用 Screen v3，EPO fallback 为 EPO-only v3；novelty/common knowledge 继续 EPO-only 旧功能链。

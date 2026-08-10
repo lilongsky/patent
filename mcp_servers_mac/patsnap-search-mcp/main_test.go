@@ -270,7 +270,7 @@ func TestSimpleBibliographyUsesExclusiveInputAndCorrectQueryParameters(t *testin
 		} else if r.URL.Query().Get("patent_number") != "US1A1,US2A1" || r.URL.Query().Get("patent_id") != "" {
 			t.Errorf("unexpected patent_number query: %v", r.URL.Query())
 		}
-		_, _ = io.WriteString(w, `{"status":true,"error_code":0,"data":[{"pn":"US1A1"}],"debug":"bibliography-secret"}`)
+		_, _ = io.WriteString(w, `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"text":"summary"}]}}],"debug":"bibliography-secret"}`)
 	}))
 	defer server.Close()
 	client := fakeClient(server, key)
@@ -460,7 +460,7 @@ func TestSearchEvidenceBindsRoleOutputAndReceipt(t *testing.T) {
 	if err := json.Unmarshal(contents, &stored); err != nil {
 		t.Fatal(err)
 	}
-	if stored.EvidenceSchema != 2 || stored.CallRole != "probe" {
+	if stored.EvidenceSchema != 3 || stored.CallRole != "probe" {
 		t.Fatalf("unexpected evidence identity: %#v", stored)
 	}
 	if stored.Request.OutputFile != resolvedOutput || !stored.Request.Probe || stored.Request.CallRole != "probe" {
@@ -469,7 +469,7 @@ func TestSearchEvidenceBindsRoleOutputAndReceipt(t *testing.T) {
 	if stored.QueryValidation == nil || stored.QueryValidation.NormalizedQuery != "TACD:(battery) AND PBDT:[* TO 20240201]" || !stored.QueryValidation.HasTACD {
 		t.Fatalf("missing query validation facts: %#v", stored.QueryValidation)
 	}
-	if stored.CallReceipt == "" || stored.CallReceipt != callReceipt(stored.Request, stored.Response) {
+	if stored.CallReceipt == "" || stored.CallReceipt != callReceipt(stored.Request, stored.Response, stored.RecordedAt) {
 		t.Fatalf("invalid call receipt: %q", stored.CallReceipt)
 	}
 }
@@ -497,7 +497,7 @@ func TestHTTP500EmptyBodyEvidenceIsRepresentable(t *testing.T) {
 	if stored.Response.HTTPStatus != http.StatusInternalServerError || stored.Response.Body != "" || stored.Response.Error != "" {
 		t.Fatalf("empty HTTP error body was not preserved: %#v", stored.Response)
 	}
-	if stored.CallReceipt == "" || stored.CallReceipt != callReceipt(stored.Request, stored.Response) {
+	if stored.CallReceipt == "" || stored.CallReceipt != callReceipt(stored.Request, stored.Response, stored.RecordedAt) {
 		t.Fatalf("invalid error receipt: %q", stored.CallReceipt)
 	}
 }
@@ -507,11 +507,16 @@ func TestBibliographyDataSchemaFailsClosedButEmptyArraySucceeds(t *testing.T) {
 		body      string
 		wantError bool
 	}{
-		"missing data": {body: `{"status":true,"error_code":0}`, wantError: true},
-		"null data":    {body: `{"status":true,"error_code":0,"data":null}`, wantError: true},
-		"object data":  {body: `{"status":true,"error_code":0,"data":{}}`, wantError: true},
-		"string data":  {body: `{"status":true,"error_code":0,"data":"wrong"}`, wantError: true},
-		"empty array":  {body: `{"status":true,"error_code":0,"data":[]}`, wantError: false},
+		"missing data":       {body: `{"status":true,"error_code":0}`, wantError: true},
+		"null data":          {body: `{"status":true,"error_code":0,"data":null}`, wantError: true},
+		"object data":        {body: `{"status":true,"error_code":0,"data":{}}`, wantError: true},
+		"string data":        {body: `{"status":true,"error_code":0,"data":"wrong"}`, wantError: true},
+		"missing abstracts":  {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{}}]}`, wantError: true},
+		"empty abstracts":    {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[]}}]}`, wantError: true},
+		"blank abstract":     {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"text":" "}]}}]}`, wantError: true},
+		"non-string lang":    {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"lang":1,"text":"summary"}]}}]}`, wantError: true},
+		"valid bibliography": {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"lang":"en","text":"summary"}]}}]}`, wantError: false},
+		"empty array":        {body: `{"status":true,"error_code":0,"data":[]}`, wantError: false},
 	}
 	for name, test := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -530,8 +535,8 @@ func TestBibliographyDataSchemaFailsClosedButEmptyArraySucceeds(t *testing.T) {
 				if err == nil || summary != "" {
 					t.Fatalf("schema failure was reported as success: summary=%q err=%v", summary, err)
 				}
-			} else if err != nil || !strings.Contains(summary, `"returned_count":0`) {
-				t.Fatalf("empty array should succeed: summary=%q err=%v", summary, err)
+			} else if err != nil || !strings.Contains(summary, `"returned_count":`) {
+				t.Fatalf("valid bibliography should succeed: summary=%q err=%v", summary, err)
 			}
 			if hits != 1 {
 				t.Fatalf("got %d provider requests, want 1", hits)

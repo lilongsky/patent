@@ -29,6 +29,7 @@ def search_query(purpose, source, terms, term_source):
 
 def valid_search_result():
     return {
+        "retrieval_contract_version": 2,
         "search_goal": "novelty_search",
         "search_queries": {"epo": [
             search_query("machine_translation_proximity", "translation_variants_en", ["blood relationship", "grammar"], "F1.translation_variants_en"),
@@ -47,9 +48,15 @@ def valid_search_result():
 
 def valid_screen_result():
     return {
+        "retrieval_contract_version": 2,
         "search_goal": "novelty_search",
+        "is_valid_round": True,
+        "re_search_needed": False,
         "novelty_stop_blocker": False,
         "coverage_observations": {
+            "covered_feature_ids": ["F1"],
+            "unsearched_essential_feature_ids": [],
+            "gap_features_for_search": [],
             "machine_translation_track_attempted": True,
             "machine_translation_track_accepted": True,
             "native_expression_track_attempted": True,
@@ -60,6 +67,15 @@ def valid_screen_result():
             "narrowing_terms_required_by_all_accepted_queries": [],
             "ungrounded_covered_feature_ids": [],
         },
+        "high_relevance": [],
+        "low_relevance": [],
+        "not_relevant": [],
+        "duplicate_doc_ids": [],
+        "excluded_results": [],
+        "new_candidate_doc_ids": [],
+        "summary": "Coverage complete for this selected gap round.",
+        "need_fulltext": [],
+        "optional_fulltext": [],
     }
 
 
@@ -79,14 +95,14 @@ def valid_feature_result(version=3):
     return result
 
 
-def write_v3_evidence(path, query_text, cutoff, total, *, probe=True, role="probe", body_override=None):
+def write_v3_evidence(path, query_text, cutoff, total, *, probe=True, role="probe", body_override=None, results=None, limit=None, evidence_schema_version=2, recorded_at="2026-08-10T00:00:00Z"):
     normalized = f"{query_text} AND PBDT:[* TO {cutoff}]"
-    limit = 1 if probe else 20
+    limit = 1 if probe else (20 if limit is None else limit)
     request_body = body_override or json.dumps({"query_text": normalized, "limit": limit, "offset": 0}, ensure_ascii=False, separators=(",", ":"))
     response_body = json.dumps({
         "status": True,
         "error_code": 0,
-        "data": {"results": [], "result_count": 0, "total_search_result_count": total},
+        "data": {"results": results or [], "result_count": len(results or []), "total_search_result_count": total},
     }, ensure_ascii=False, separators=(",", ":"))
     request = {
         "method": "POST",
@@ -100,10 +116,10 @@ def write_v3_evidence(path, query_text, cutoff, total, *, probe=True, role="prob
     response = {"http_status": 200, "body": response_body}
     evidence = {
         "schema_version": "patsnap-mcp-evidence-v1",
-        "evidence_schema_version": 2,
+        "evidence_schema_version": evidence_schema_version,
         "provider": "patsnap",
         "tool": "search_patents",
-        "recorded_at": "2026-08-10T00:00:00Z",
+        "recorded_at": recorded_at,
         "query_sha256": hashlib.sha256(normalized.encode()).hexdigest(),
         "pub_date_before": cutoff,
         "call_role": role,
@@ -111,9 +127,111 @@ def write_v3_evidence(path, query_text, cutoff, total, *, probe=True, role="prob
         "request": request,
         "response": response,
     }
-    evidence["call_receipt"] = VALIDATOR._v3_receipt(request, response)
+    evidence["call_receipt"] = VALIDATOR._v3_receipt(request, response, recorded_at if evidence_schema_version == 3 else None)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def write_p011_evidence(path, values, field, response_items, *, recorded_at="2026-08-10T00:00:00Z", evidence_schema_version=3):
+    normalized_items = []
+    for item in response_items:
+        if isinstance(item, dict) and "bibliographic_data" not in item:
+            item = dict(item)
+            abstract = item.pop("abstract", "summary")
+            item["bibliographic_data"] = {"abstracts": [{"text": abstract}]}
+        normalized_items.append(item)
+    query = {field: ",".join(values)}
+    response_body = json.dumps({
+        "status": True,
+        "error_code": 0,
+        "data": normalized_items,
+    }, ensure_ascii=False, separators=(",", ":"))
+    request = {
+        "method": "GET",
+        "path": "/basic-patent-data/simple-bibliography",
+        "query": query,
+        "output_file": str(path.resolve()),
+        "call_role": "bibliography",
+    }
+    response = {"http_status": 200, "body": response_body}
+    evidence = {
+        "schema_version": "patsnap-mcp-evidence-v1",
+        "evidence_schema_version": evidence_schema_version,
+        "provider": "patsnap",
+        "tool": "get_simple_bibliography",
+        "recorded_at": recorded_at,
+        "call_role": "bibliography",
+        "request": request,
+        "response": response,
+    }
+    evidence["call_receipt"] = VALIDATOR._v3_receipt(request, response, recorded_at if evidence_schema_version == 3 else None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def epo_framed_sha256(*parts):
+    digest = hashlib.sha256()
+    for part in parts:
+        encoded = part.encode("utf-8")
+        digest.update(str(len(encoded)).encode("ascii"))
+        digest.update(b":")
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
+def write_epo_search_output(path, result_ids, *, total_results=None, keywords="ta=fixture", normalized_query=None, cutoff="20240201", max_results=80):
+    results = [
+        {"id": result_id, "title": f"Title {result_id}", "abstract": f"Abstract {result_id}", "rank": index}
+        for index, result_id in enumerate(result_ids, start=1)
+    ]
+    normalized_query = keywords if normalized_query is None else normalized_query
+    output_file = str(path.resolve())
+    query_sha256 = epo_framed_sha256("epo-search-query-v1", normalized_query)
+    request_sha256 = epo_framed_sha256(
+        "epo-search-request-v1", keywords, normalized_query, cutoff, str(max_results), output_file
+    )
+    output = {
+        "evidence_schema_version": 3,
+        "query_id": query_sha256,
+        "request": {
+            "original_keywords": keywords,
+            "normalized_cql": normalized_query,
+            "cutoff": cutoff,
+            "max_results": max_results,
+            "output_path": output_file,
+        },
+        "query_sha256": query_sha256,
+        "request_sha256": request_sha256,
+        "results": results,
+        "total_results": len(results) if total_results is None else total_results,
+        "range": f"1-{len(results)}",
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return output
+
+
+def screen_business(candidate_keys):
+    return {
+        "high_relevance": [
+            {
+                "doc_id": key,
+                "doc_type": "patent",
+                "title": f"Title {key}",
+                "relevance_score": 0.85,
+                "matched_features": ["F1"],
+                "unmatched_features": [],
+                "technical_field_match": True,
+                "reason": "Candidate is retained for the selected gap round.",
+            }
+            for key in candidate_keys
+        ],
+        "low_relevance": [],
+        "not_relevant": [],
+        "duplicate_doc_ids": [],
+        "excluded_results": [],
+        "new_candidate_doc_ids": list(candidate_keys),
+    }
 
 
 GO_SCANNER_CASES = (
@@ -184,6 +302,12 @@ def canonical_v3_fixture(root, *, zh_total=10, en_total=10, search_selected="att
             {"query_id": "q_zh", "role": "probe", "evidence_file": evidence_rels[0]},
             {"query_id": "q_en", "role": "probe", "evidence_file": evidence_rels[1]},
         ],
+        "query_diagnostics": {
+            "attempted_tracks": ["machine_translation_track"],
+            "accepted_tracks": ["machine_translation_track"],
+            "claim_scope_recall_query_present": False,
+            "narrowing_terms_required_by_all_accepted_queries": [],
+        },
     }
     search_path = root / search_rel
     search_path.parent.mkdir(parents=True, exist_ok=True)
@@ -195,7 +319,7 @@ def canonical_v3_fixture(root, *, zh_total=10, en_total=10, search_selected="att
         "search_gap_exists": True,
         "search_gap_source_files": ["gap-source.json"],
         "gap_source_routes": {"gap_route_001": {"status": "running", "target_feature_ids": ["F1"], "source_files": ["gap-source.json"], "preferred": "patent", "fallback": "paper", "confidence": "high", "reason_codes": ["device_structure_or_relationship"], "source_progress": {"patent": "completed", "paper": "not_started"}, "completion_reason": None}},
-        "rounds": {"round_001": {"search_goal": "gap_search", "gap_route_id": "gap_route_001", "search_task_key": search_task_key, "source": "patent"}},
+        "rounds": {"round_001": {"retrieval_contract_version": 3, "search_goal": "gap_search", "gap_route_id": "gap_route_001", "search_task_key": search_task_key, "source": "patent"}},
         "search_loops": {"novelty_search": {"status": "not_started"}, "gap_search": {"status": "completed"}},
         "paper_search_loops": {"novelty_search": {"status": "not_started"}, "gap_search": {"status": "not_started"}},
         "tasks": {
@@ -204,9 +328,278 @@ def canonical_v3_fixture(root, *, zh_total=10, en_total=10, search_selected="att
         },
         "running_tasks": [],
     }
+    if search_selected is None:
+        state["search_gap_exists"] = False
+        state["gap_source_routes"]["gap_route_001"]["source_progress"]["patent"] = "running"
+        state["search_loops"]["gap_search"]["status"] = "running"
     (root / "task_info.json").write_text(json.dumps({"prior_art_cutoff_date": cutoff}, indent=2) + "\n", encoding="utf-8")
     (root / "workflow_state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return root, search_path
+
+
+def m4_fixture(root, *, count=3, identity_case=False, split_batches=False):
+    root, search_path = canonical_v3_fixture(root, zh_total=count if count <= 100 else 101, en_total=count if count <= 100 else 101, search_selected="attempt_001")
+    root = Path(root).resolve()
+    result = json.loads(search_path.read_text(encoding="utf-8"))
+    cutoff = "20240201"
+    evidence_dir = root / "attempts/search_round_001/attempt_001/evidence"
+    zh_query = next(item for item in result["patsnap_queries"] if item["query_id"] == "q_zh")
+    en_query = next(item for item in result["patsnap_queries"] if item["query_id"] == "q_en")
+    if identity_case:
+        zh_results = [{"patent_id": "ID-1", "pn": "CN-1-A1"}, {"pn": "CN-2-A1"}]
+        en_results = [{"pn": "CN1 A1"}, {"pn": "CN-3-A1"}]
+    else:
+        zh_results = [{"pn": f"PN-{index}"} for index in range(count)]
+        en_results = [{"pn": "PN-0"}]
+    total = count if count <= 100 else 101
+    unlocked_total = 150 if 140 < count <= 150 else 140
+    calls = []
+    evidence_files = []
+
+    timeline = iter(f"2026-08-10T00:00:{index:02d}Z" for index in range(30))
+
+    def add_probe(query, name, total_value, recorded_at):
+        path = evidence_dir / name
+        write_v3_evidence(path, query["query_text"], cutoff, total_value, evidence_schema_version=3, recorded_at=recorded_at)
+        relative = str(path.relative_to(root))
+        calls.append({"query_id": query["query_id"], "role": "probe", "evidence_file": relative})
+        evidence_files.append(relative)
+
+    def add_materialize(query, name, results, total_value, recorded_at):
+        path = evidence_dir / name
+        write_v3_evidence(path, query["query_text"], cutoff, total_value, probe=False, role="materialize", results=results, limit=total_value, evidence_schema_version=3, recorded_at=recorded_at)
+        relative = str(path.relative_to(root))
+        calls.append({"query_id": query["query_id"], "role": "materialize", "evidence_file": relative})
+        evidence_files.append(relative)
+        return relative
+
+    add_probe(zh_query, "zh_probe.json", total, next(timeline))
+    if total > 100:
+        add_probe(zh_query, "zh_probe_2.json", 101, next(timeline))
+        add_probe(zh_query, "zh_probe_3.json", unlocked_total, next(timeline))
+        zh_total = unlocked_total
+    else:
+        zh_total = total
+    zh_materialize = add_materialize(zh_query, "zh_materialize.json", zh_results, zh_total, next(timeline))
+    add_probe(en_query, "en_probe.json", total, next(timeline))
+    if total > 100:
+        add_probe(en_query, "en_probe_2.json", 101, next(timeline))
+        add_probe(en_query, "en_probe_3.json", unlocked_total, next(timeline))
+        en_total = unlocked_total
+    else:
+        en_total = total
+    en_materialize = add_materialize(en_query, "en_materialize.json", en_results, en_total, next(timeline))
+
+    candidates = []
+    if identity_case:
+        candidates = [
+            {
+                "candidate_key": "patent_id:id-1",
+                "identity": {"patent_id": "ID-1", "pn": "CN-1-A1"},
+                "primary_provenance": {"language": "zh", "query_id": "q_zh", "evidence_file": zh_materialize, "result_index": 0},
+                "supplemental_provenance": [{"language": "en", "query_id": "q_en", "evidence_file": en_materialize, "result_index": 0}],
+            },
+            {
+                "candidate_key": "pn:cn2a1",
+                "identity": {"pn": "CN-2-A1"},
+                "primary_provenance": {"language": "zh", "query_id": "q_zh", "evidence_file": zh_materialize, "result_index": 1},
+                "supplemental_provenance": [],
+            },
+            {
+                "candidate_key": "pn:cn3a1",
+                "identity": {"pn": "CN-3-A1"},
+                "primary_provenance": {"language": "en", "query_id": "q_en", "evidence_file": en_materialize, "result_index": 1},
+                "supplemental_provenance": [],
+            },
+        ]
+        p011_batches = [
+            ("patent_id", ["ID-1"], [{"patent_id": "ID-1", "pn": "CN-1-A1", "abstract": "summary-1"}]),
+            ("patent_number", ["CN-2-A1", "CN-3-A1"], [{"pn": "CN-2-A1", "abstract": "summary-2"}, {"pn": "CN-3-A1", "abstract": "summary-3"}]),
+        ]
+    else:
+        candidates = [
+            {
+                "candidate_key": f"pn:pn{index}",
+                "identity": {"pn": f"PN-{index}"},
+                "primary_provenance": {"language": "zh", "query_id": "q_zh", "evidence_file": zh_materialize, "result_index": index},
+                "supplemental_provenance": [{"language": "en", "query_id": "q_en", "evidence_file": en_materialize, "result_index": 0}] if index == 0 else [],
+            }
+            for index in range(count)
+        ]
+        values = [f"PN-{index}" for index in range(count)]
+        items = [{"pn": value, "abstract": f"summary-{index}"} for index, value in enumerate(values)]
+        p011_batches = [("patent_number", values, items)]
+        if split_batches and count > 100:
+            p011_batches = [("patent_number", values[:100], items[:100]), ("patent_number", values[100:], items[100:])]
+
+    p011_files = []
+    response_refs = {}
+    for batch_index, (field, values, response_items) in enumerate(p011_batches, start=1):
+        path = evidence_dir / f"p011_batch_{batch_index:03d}.json"
+        write_p011_evidence(path, values, field, response_items, recorded_at=next(timeline))
+        relative = str(path.relative_to(root))
+        p011_files.append(relative)
+        if identity_case and batch_index == 1:
+            response_refs["patent_id:id-1"] = {"evidence_file": relative, "response_index": 0}
+        if identity_case and batch_index == 2:
+            response_refs["pn:cn2a1"] = {"evidence_file": relative, "response_index": 0}
+            response_refs["pn:cn3a1"] = {"evidence_file": relative, "response_index": 1}
+        if not identity_case:
+            for response_index, value in enumerate(values):
+                response_refs[f"pn:{str(value).casefold().replace('-', '')}"] = {"evidence_file": relative, "response_index": response_index}
+    for candidate in candidates:
+        candidate["p011"] = response_refs[candidate["candidate_key"]]
+    log_relative = "attempts/search_round_001/attempt_001/enriched_candidates.json"
+    log_path = root / log_relative
+    log_path.write_text(json.dumps({"schema_version": "patsnap-enriched-candidate-log-v1", "candidates": candidates}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    result["patsnap_calls"] = calls
+    result["enrichment_manifest"] = {"enriched_candidate_log": log_relative, "p011_evidence_files": p011_files}
+    search_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    state_path = root / "workflow_state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["tasks"]["search:round_001"]["attempts"][0]["artifact_files"] = evidence_files + p011_files + [log_relative]
+    state["rounds"]["round_001"]["screen_task_key"] = "screen:round_001"
+    state["current_patent_gap_round_id"] = "round_001"
+    screen_rel = "attempts/screen_round_001/attempt_001/result.json"
+    screen_path = root / screen_rel
+    screen = valid_screen_result()
+    screen.update({
+        "retrieval_contract_version": 3,
+        "task_key": "screen:round_001",
+        "attempt_id": "attempt_001",
+        "round_id": "round_001",
+        "search_goal": "gap_search",
+        "input_search": {"task_key": "search:round_001", "attempt_id": "attempt_001", "result_file": str(search_path.relative_to(root)), "sha256": hashlib.sha256(search_path.read_bytes()).hexdigest()},
+        "enriched_candidate_log": {"result_file": log_relative, "sha256": hashlib.sha256(log_path.read_bytes()).hexdigest()},
+        "candidate_rankings": [
+            {
+                "provider": "patsnap",
+                "query_id": ref["query_id"],
+                "candidate_key": candidate["candidate_key"],
+                "rank": ref["result_index"] + 1,
+                "evidence_file": ref["evidence_file"],
+            }
+            for candidate in candidates
+            for ref in [candidate["primary_provenance"]] + candidate["supplemental_provenance"]
+        ],
+    })
+    screen.update(screen_business([candidate["candidate_key"] for candidate in candidates]))
+    screen["coverage_observations"].update({
+        "machine_translation_track_attempted": True,
+        "machine_translation_track_accepted": True,
+        "native_expression_track_attempted": False,
+        "native_expression_track_accepted": False,
+        "functional_chain_track_attempted": False,
+        "functional_chain_track_accepted": False,
+        "claim_scope_recall_query_present": False,
+        "narrowing_terms_required_by_all_accepted_queries": [],
+        "covered_feature_ids": ["F1"],
+        "unsearched_essential_feature_ids": [],
+        "gap_features_for_search": [],
+        "ungrounded_covered_feature_ids": [],
+    })
+    screen_path.parent.mkdir(parents=True, exist_ok=True)
+    screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    state["tasks"]["screen:round_001"] = {"agent": "screen", "selected_attempt": "attempt_001", "attempts": [{"attempt_id": "attempt_001", "attempt_dir": "attempts/screen_round_001/attempt_001", "output_file": screen_rel, "artifact_files": [], "status": "completed"}]}
+    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return root, search_path, screen_path
+
+
+def epo_fallback_fixture(root, result_ids):
+    root, search_path, screen_path = m4_fixture(root, identity_case=True)
+    root = Path(root)
+    state_path = root / "workflow_state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    search = json.loads(search_path.read_text(encoding="utf-8"))
+    probes = []
+    for call in search["patsnap_calls"]:
+        if call["role"] != "probe":
+            continue
+        probes.append(call)
+        evidence_path = root / call["evidence_file"]
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+        body = json.loads(evidence["response"]["body"])
+        body["data"]["total_search_result_count"] = 0
+        evidence["response"]["body"] = json.dumps(body, separators=(",", ":"))
+        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence["recorded_at"])
+        evidence_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    old = valid_search_result()
+    epo_queries = old["search_queries"]["epo"]
+    raw_relative = "attempts/search_round_001/attempt_001/evidence/epo_q_1.json"
+    accepted_query = epo_queries[0]
+    original_cql = accepted_query["cql"]
+    normalized_cql = f'{original_cql} AND pd within "19000101 20240131"'
+    raw_total = len(result_ids) if len(result_ids) >= 80 else len(result_ids) + 1
+    raw_output = write_epo_search_output(
+        root / raw_relative,
+        result_ids,
+        total_results=raw_total,
+        keywords=original_cql,
+        normalized_query=normalized_cql,
+        cutoff="20240201",
+        max_results=80,
+    )
+    for index, query in enumerate(epo_queries, start=1):
+        query["query_id"] = raw_output["query_id"] if index == 1 else f"epo_q_{index}"
+        query["accepted"] = index == 1
+        query["total_results"] = raw_total if index == 1 else 0
+        if index == 1:
+            query["original_keywords"] = original_cql
+            query["cql"] = normalized_cql
+            query["cutoff"] = "20240201"
+            query["max_results"] = 80
+            query["log_file"] = raw_relative
+            query["raw_sha256"] = hashlib.sha256((root / raw_relative).read_bytes()).hexdigest()
+        else:
+            query.pop("log_file", None)
+
+    search["patsnap_calls"] = probes
+    search.pop("enrichment_manifest", None)
+    search["fallback_reason"] = "patsnap_bilingual_no_accepted"
+    search["fallback_source_files"] = [call["evidence_file"] for call in probes]
+    search["search_queries"], search["query_diversity"] = old["search_queries"], old["query_diversity"]
+    search["query_diagnostics"] = {
+        "attempted_tracks": ["functional_chain_track", "machine_translation_track", "native_expression_track"],
+        "accepted_tracks": ["machine_translation_track"],
+        "claim_scope_recall_query_present": False,
+        "narrowing_terms_required_by_all_accepted_queries": [],
+    }
+    search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    state["tasks"]["search:round_001"]["attempts"][0]["artifact_files"].append(raw_relative)
+    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    screen = json.loads(screen_path.read_text(encoding="utf-8"))
+    screen.pop("enriched_candidate_log", None)
+    screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
+    screen["candidate_rankings"] = [
+        {
+            "provider": "epo",
+            "query_id": raw_output["query_id"],
+            "candidate_key": result_id,
+            "rank": index,
+            "evidence_file": raw_relative,
+        }
+        for index, result_id in enumerate(result_ids, start=1)
+    ]
+    screen.update(screen_business(result_ids))
+    screen["coverage_observations"].update({
+        "machine_translation_track_attempted": True,
+        "machine_translation_track_accepted": True,
+        "native_expression_track_attempted": True,
+        "native_expression_track_accepted": False,
+        "functional_chain_track_attempted": True,
+        "functional_chain_track_accepted": False,
+        "claim_scope_recall_query_present": False,
+        "narrowing_terms_required_by_all_accepted_queries": [],
+        "covered_feature_ids": ["F1"],
+        "unsearched_essential_feature_ids": [],
+        "gap_features_for_search": [],
+        "ungrounded_covered_feature_ids": [],
+    })
+    screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return root, search_path, screen_path, raw_relative
 
 
 class RetrievalContractValidationTest(unittest.TestCase):
@@ -216,6 +609,73 @@ class RetrievalContractValidationTest(unittest.TestCase):
         self.assertIsNotNone(frontmatter)
         self.assertEqual(frontmatter["tools"], VALIDATOR.SEARCH_FRONTMATTER_TOOLS)
         self.assertEqual(frontmatter["mcpServers"], VALIDATOR.SEARCH_FRONTMATTER_SERVERS)
+
+    def test_m4_prompt_has_one_ordered_contract_and_no_stale_conflicts(self):
+        search = (SCRIPT.parents[1] / ".claude/agents/search.md").read_text(encoding="utf-8")
+        screen = (SCRIPT.parents[1] / ".claude/agents/screen.md").read_text(encoding="utf-8")
+        self.assertIn("P002 中文+英文完成 → 去重 → P011 → enriched log → Screen v3", search)
+        self.assertNotIn("gap 的 PatSnap 主路径优先且不调用 EPO，也不生成 P011 batch", search)
+        self.assertNotIn("gap 的 PatSnap 主路径优先，不调用 AMiner、P011", search)
+        self.assertIn("恰好有 N-1 枚 `$SEN`", search)
+        self.assertIn("wildcard 是字面 token", search)
+        self.assertIn("current_patent_gap_round_id", screen)
+        self.assertNotIn("新 attempt 必须输出", screen)
+        self.assertNotIn('"coverage_observations": {}', screen)
+
+    def test_selected_gap_fallback_version_contract_is_v3_everywhere(self):
+        root = SCRIPT.parents[1]
+        search = (root / ".claude/agents/search.md").read_text(encoding="utf-8")
+        screen = (root / ".claude/agents/screen.md").read_text(encoding="utf-8")
+        rounds = (root / ".claude/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
+        self.assertIn("当前 contract-5 selected gap（PatSnap accepted 或 EPO fallback）输出 v3", search)
+        self.assertNotIn("真实 PatSnap fallback 或历史未 selected gap 的新 attempt 输出 `retrieval_contract_version: 2`", search)
+        self.assertIn("current_patent_gap_round_id", screen)
+        self.assertIn("current_patent_gap_round_id", rounds)
+        self.assertNotIn("当前 contract-5 selected gap patent `search` 必须为 `retrieval_contract_version: 3`；历史未 selected 的 Search v2 保持 immutable 兼容，Screen 仍为 v2", rounds)
+        self.assertIn("unique `candidate_key`", screen)
+        self.assertIn("100/150", search)
+
+    def test_screen_is_valid_round_has_one_business_definition(self):
+        root = SCRIPT.parents[1]
+        screen = (root / ".claude/agents/screen.md").read_text(encoding="utf-8")
+        rounds = (root / ".claude/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
+        self.assertIn("严格等于 `bool(high_relevance or low_relevance)`", screen)
+        self.assertNotIn("is_valid_round: true` 要求至少一条 accepted 查询", screen)
+        self.assertNotIn("candidate_rankings` 完整时，`is_valid_round` 必须为 `true`", screen)
+        self.assertIn("历史 artifact 可读不等于当前覆盖完成", rounds)
+
+    def test_epo_v3_prompt_names_tool_owned_search_output_contract(self):
+        search = (SCRIPT.parents[1] / ".claude/agents/search.md").read_text(encoding="utf-8")
+        for field in (
+            "evidence_schema_version",
+            '"original_keywords"',
+            '"normalized_cql"',
+            '"cutoff"',
+            '"max_results"',
+            '"output_path"',
+            '"raw_sha256"',
+            '"query_id"',
+            '"total_results"',
+            '"range"',
+            '"rank"',
+        ):
+            self.assertIn(field, search)
+        self.assertIn("EPO v3 SearchOutput", search)
+
+    def test_no_stale_m4_prompt_contract_across_claude_files(self):
+        root = SCRIPT.parents[1]
+        files = [root / "CLAUDE.md", *(root / ".claude").rglob("*.md")]
+        text = "\n".join(path.read_text(encoding="utf-8") for path in files if path.is_file())
+        for stale in (
+            "gap 的 PatSnap 主路径优先且不调用 EPO，也不生成 P011 batch",
+            "gap 的 PatSnap 主路径优先，不调用 AMiner、P011",
+            "真实 PatSnap fallback 或历史未 selected gap 的新 attempt 输出 `retrieval_contract_version: 2`",
+            "Screen 保持 v2",
+        ):
+            self.assertNotIn(stale, text)
+
+    def test_fetch_prompt_remains_free_of_patsnap(self):
+        self.assertNotIn("patsnap", (SCRIPT.parents[1] / ".claude/agents/fetch.md").read_text(encoding="utf-8").casefold())
 
     def test_frontmatter_rejects_duplicate_contract_keys(self):
         for key, value in (("name", "search"), ("tools", "[Read]"), ("mcpServers", "[epo]")):
@@ -301,6 +761,217 @@ class RetrievalContractValidationTest(unittest.TestCase):
         VALIDATOR.validate_search_result(Path("search.json"), valid_search_result(), errors)
         self.assertEqual(errors, [])
 
+    def test_patsnap_relation_can_contribute_machine_or_native_and_functional(self):
+        features = {
+            "F1": {"translation_variants_en": ["data aggregation"], "feature_native_en": "data aggregation", "synonyms_en": ["data summarization"]},
+            "F2": {"translation_variants_en": ["signal filtering"], "feature_native_en": "signal filtering", "synonyms_en": ["signal filtering"]},
+        }
+
+        def relation(expression, sources, text):
+            return {
+                "query_id": "relation",
+                "scope": {"gap_route_id": "route", "language": "en", "purpose": "gap_technical_relation", "target_feature_ids": ["F1", "F2"]},
+                "query_text": text,
+                "expression_source": expression,
+                "term_groups": [
+                    {"target_feature_id": "F1", "terms": ["data aggregation"], "source": f"F1.{sources[0]}"},
+                    {"target_feature_id": "F2", "terms": ["signal filtering"], "source": f"F2.{sources[1]}"},
+                ],
+            }
+
+        for expression, sources, expected in (
+            ("translation_variants_en", ("translation_variants_en", "translation_variants_en"), {"machine_translation_track", "functional_chain_track"}),
+            ("feature_native_en+synonyms_en", ("feature_native_en", "synonyms_en"), {"native_expression_track", "functional_chain_track"}),
+        ):
+            with self.subTest(expression=expression):
+                query = relation(expression, sources, "TACD:($W2 data aggregation $SEN $W2 signal filtering)")
+                errors = []
+                parsed = VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", {"F1", "F2"}, errors)
+                self.assertEqual(errors, [])
+                self.assertEqual(VALIDATOR._m4_patsnap_tracks(parsed), expected)
+
+        single_native = relation("feature_native_en", ("feature_native_en", "feature_native_en"), "TACD:($W2 data aggregation $SEN $W2 signal filtering)")
+        errors = []
+        parsed = VALIDATOR._v3_validate_query(Path("search.json"), single_native, features, "route", {"F1", "F2"}, errors)
+        self.assertEqual(errors, [])
+        self.assertEqual(VALIDATOR._m4_patsnap_tracks(parsed), {"native_expression_track", "functional_chain_track"})
+
+        for text in (
+            "TACD:($SEN data aggregation $W2 signal filtering)",
+            "TACD:($W2 data aggregation $SEN signal filtering)",
+        ):
+            with self.subTest(text=text):
+                query = relation("translation_variants_en", ("translation_variants_en", "translation_variants_en"), text)
+                errors = []
+                VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", {"F1", "F2"}, errors)
+                self.assertTrue(errors)
+
+    def test_sen_count_and_placement_are_exact(self):
+        features = {
+            "F1": {"translation_variants_en": ["data aggregation"]},
+            "F2": {"translation_variants_en": ["signal filtering"]},
+            "F3": {"translation_variants_en": ["packet routing"]},
+        }
+
+        def relation(targets, text):
+            terms = {"F1": "data aggregation", "F2": "signal filtering", "F3": "packet routing"}
+            return {
+                "query_id": "exact-sen",
+                "scope": {"gap_route_id": "route", "language": "en", "purpose": "gap_technical_relation", "target_feature_ids": targets},
+                "query_text": text,
+                "expression_source": "translation_variants_en",
+                "term_groups": [
+                    {"target_feature_id": target, "terms": [terms[target]], "source": f"{target}.translation_variants_en"}
+                    for target in targets
+                ],
+            }
+
+        valid_two = relation(["F1", "F2"], "TACD:($W2 data aggregation $SEN $W2 signal filtering)")
+        valid_three = relation(["F1", "F2", "F3"], "TACD:($W2 data aggregation $SEN $W2 signal filtering $SEN $W2 packet routing)")
+        for query, targets in ((valid_two, {"F1", "F2"}), (valid_three, {"F1", "F2", "F3"})):
+            errors = []
+            VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", targets, errors)
+            self.assertEqual(errors, [])
+
+        invalid = (
+            "TACD:($SEN $W2 data aggregation $SEN $W2 signal filtering)",
+            "TACD:($W2 data aggregation $SEN $W2 signal filtering $SEN)",
+            "TACD:($W2 data $SEN aggregation $SEN $W2 signal filtering)",
+            "TACD:($W2 data aggregation $SEN $W2 signal filtering $SEN $W2 packet routing $SEN)",
+        )
+        for text in invalid:
+            with self.subTest(text=text):
+                query = relation(["F1", "F2"], text) if "packet routing" not in text else relation(["F1", "F2", "F3"], text)
+                errors = []
+                VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", set(query["scope"]["target_feature_ids"]), errors)
+                self.assertTrue(errors)
+
+    def test_explicit_proximity_metadata_cannot_bypass_sen_or_w2(self):
+        features = {
+            "F1": {
+                "feature_cn": "数据聚合",
+                "translation_variants_en": ["acquisition", "data aggregation proximity"],
+            },
+            "F2": {
+                "feature_cn": "信号过滤",
+                "translation_variants_en": ["signal filtering"],
+            },
+        }
+
+        def query(language, targets, terms, text, exception=None):
+            expression = "feature_cn" if language == "zh" else "translation_variants_en"
+            result = {
+                "query_id": "proximity-metadata",
+                "scope": {"gap_route_id": "route", "language": language, "purpose": "gap_technical_relation", "target_feature_ids": targets},
+                "query_text": text,
+                "expression_source": expression,
+                "term_groups": [
+                    {"target_feature_id": target, "terms": [term], "source": f"{target}.{expression}"}
+                    for target, term in zip(targets, terms)
+                ],
+            }
+            if exception is not None:
+                result["narrow_syntax_exception_reason"] = exception
+            return result
+
+        bypass = query(
+            "en", ["F1", "F2"], ["data aggregation proximity", "signal filtering"],
+            "TACD:(data aggregation proximity signal filtering)", "explicit_proximity_relation",
+        )
+        errors = []
+        VALIDATOR._v3_validate_query(Path("search.json"), bypass, features, "route", {"F1", "F2"}, errors)
+        self.assertTrue(errors)
+
+        single_sen = query("en", ["F1"], ["acquisition"], "TACD:($SEN acquisition)", "explicit_proximity_relation")
+        errors = []
+        VALIDATOR._v3_validate_query(Path("search.json"), single_sen, features, "route", {"F1"}, errors)
+        self.assertTrue(errors)
+
+        valid_cases = (
+            query("zh", ["F1"], ["数据聚合"], "TACD:(数据聚合)"),
+            query("en", ["F1"], ["acquisition"], "TACD:(acquisition)"),
+            query("en", ["F1"], ["acquisition"], "TACD:(acquisition)", "explicit_proximity_relation"),
+            query("zh", ["F1", "F2"], ["数据聚合", "信号过滤"], "TACD:(数据聚合 $SEN 信号过滤)"),
+            query("en", ["F1", "F2"], ["data aggregation proximity", "signal filtering"], "TACD:($W2 data aggregation proximity $SEN $W2 signal filtering)"),
+        )
+        for valid in valid_cases:
+            with self.subTest(text=valid["query_text"]):
+                errors = []
+                VALIDATOR._v3_validate_query(Path("search.json"), valid, features, "route", set(valid["scope"]["target_feature_ids"]), errors)
+                self.assertEqual(errors, [])
+
+    def test_wildcard_is_an_exact_declared_token(self):
+        features = {"F1": {"translation_variants_en": ["acquisi*"]}}
+
+        def query(term, text):
+            return {
+                "query_id": "wildcard",
+                "scope": {"gap_route_id": "route", "language": "en", "purpose": "gap_feature_proximity", "target_feature_ids": ["F1"]},
+                "query_text": text,
+                "expression_source": "translation_variants_en",
+                "term_groups": [{"target_feature_id": "F1", "terms": [term], "source": "F1.translation_variants_en"}],
+            }
+
+        for term, text in (("acquisi*", "TACD:(acquisi*)"),):
+            errors = []
+            VALIDATOR._v3_validate_query(Path("search.json"), query(term, text), features, "route", {"F1"}, errors)
+            self.assertEqual(errors, [])
+        for text in ("TACD:(acquisi)", "TACD:(acquisition)"):
+            errors = []
+            VALIDATOR._v3_validate_query(Path("search.json"), query("acquisi*", text), features, "route", {"F1"}, errors)
+            self.assertTrue(errors)
+
+        errors = []
+        VALIDATOR._v3_validate_query(Path("search.json"), query("acquisition", "TACD:(acquisi*)"), {"F1": {"translation_variants_en": ["acquisition"]}}, "route", {"F1"}, errors)
+        self.assertTrue(errors)
+
+    def test_tacd_group_and_language_provenance_is_closed(self):
+        features = {
+            "F1": {
+                "feature_cn": "数据聚合",
+                "feature_native_en": "data aggregation",
+                "synonyms_en": ["data summarization"],
+                "translation_variants_en": ["data aggregation"],
+            },
+            "F2": {
+                "feature_cn": "信号过滤",
+                "feature_native_en": "signal filtering",
+                "synonyms_en": ["signal selection"],
+                "translation_variants_en": ["signal filtering"],
+            },
+        }
+
+        def relation(language, text):
+            if language == "zh":
+                expression, sources = "feature_cn", ("feature_cn", "feature_cn")
+                terms = ("数据聚合", "信号过滤")
+            else:
+                expression, sources = "translation_variants_en", ("translation_variants_en", "translation_variants_en")
+                terms = ("data aggregation", "signal filtering")
+            return {
+                "query_id": f"{language}_relation",
+                "scope": {"gap_route_id": "route", "language": language, "purpose": "gap_technical_relation", "target_feature_ids": ["F1", "F2"]},
+                "query_text": text,
+                "expression_source": expression,
+                "term_groups": [
+                    {"target_feature_id": "F1", "terms": [terms[0]], "source": f"F1.{sources[0]}"},
+                    {"target_feature_id": "F2", "terms": [terms[1]], "source": f"F2.{sources[1]}"},
+                ],
+            }
+
+        errors = []
+        VALIDATOR._v3_validate_query(Path("search.json"), relation("zh", "TACD:(数据聚合 $SEN 信号过滤)"), features, "route", {"F1", "F2"}, errors)
+        self.assertEqual(errors, [])
+
+        for text in (
+            "TACD:($SEN 数据聚合 信号过滤)",
+            "TACD:($W2 data aggregation $SEN $W2 signal filtering 数据聚合)",
+        ):
+            with self.subTest(text=text):
+                errors = []
+                VALIDATOR._v3_validate_query(Path("search.json"), relation("zh" if "数据" in text else "en", text), features, "route", {"F1", "F2"}, errors)
+                self.assertTrue(errors)
+
     def test_search_rejects_missing_machine_translation_track(self):
         result = valid_search_result()
         result["search_queries"]["epo"] = [
@@ -365,7 +1036,7 @@ class SearchV3FixtureTest(unittest.TestCase):
         self.tempdir.cleanup()
 
     def fixture(self):
-        return canonical_v3_fixture(tempfile.mkdtemp(dir=self.tempdir.name))
+        return canonical_v3_fixture(tempfile.mkdtemp(dir=self.tempdir.name), search_selected=None)
 
     def rewrite(self, path, mutate):
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -378,7 +1049,7 @@ class SearchV3FixtureTest(unittest.TestCase):
         evidence = json.loads(path.read_text(encoding="utf-8"))
         mutate(evidence)
         if refresh:
-            evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"])
+            evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence.get("recorded_at") if evidence.get("evidence_schema_version") == 3 else None)
         path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     def rewrite_query(self, root, result, query_id, query_text):
@@ -395,12 +1066,12 @@ class SearchV3FixtureTest(unittest.TestCase):
             evidence["request"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
             evidence["query_validation"]["normalized_query"] = normalized
             evidence["query_sha256"] = hashlib.sha256(normalized.encode()).hexdigest()
-            evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"])
+            evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence.get("recorded_at") if evidence.get("evidence_schema_version") == 3 else None)
             path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     def make_v2_result(self, result, goal):
         old = valid_search_result()
-        old.update({"task_key": "search:round_001", "attempt_id": "attempt_001", "retrieval_contract_version": 2, "search_goal": goal})
+        old.update({"task_key": "search:round_001", "attempt_id": "attempt_001", "round_id": "round_001", "retrieval_contract_version": 2, "search_goal": goal})
         result.clear()
         result.update(old)
 
@@ -426,7 +1097,7 @@ class SearchV3FixtureTest(unittest.TestCase):
             body = json.loads(evidence["request"]["body"])
             body["limit"] = limit
             evidence["request"]["body"] = json.dumps(body, separators=(",", ":"))
-            evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"])
+            evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence.get("recorded_at") if evidence.get("evidence_schema_version") == 3 else None)
             evidence_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
         relative = str(evidence_path.relative_to(root))
         index = 1 if query_id == "q_zh" else len(result["patsnap_calls"])
@@ -441,6 +1112,12 @@ class SearchV3FixtureTest(unittest.TestCase):
         result["fallback_source_files"] = [call["evidence_file"] for call in result["patsnap_calls"]]
         old = valid_search_result()
         result["search_queries"], result["query_diversity"] = old["search_queries"], old["query_diversity"]
+        result["query_diagnostics"] = {
+            "attempted_tracks": ["functional_chain_track", "machine_translation_track", "native_expression_track"],
+            "accepted_tracks": ["functional_chain_track", "machine_translation_track", "native_expression_track"],
+            "claim_scope_recall_query_present": False,
+            "narrowing_terms_required_by_all_accepted_queries": [],
+        }
 
     def update_state(self, root, mutate):
         path = Path(root) / "workflow_state.json"
@@ -505,6 +1182,12 @@ class SearchV3FixtureTest(unittest.TestCase):
             result["fallback_source_files"] = [call["evidence_file"] for call in result["patsnap_calls"]]
             old = valid_search_result()
             result["search_queries"], result["query_diversity"] = old["search_queries"], old["query_diversity"]
+            result["query_diagnostics"] = {
+                "attempted_tracks": ["functional_chain_track", "machine_translation_track", "native_expression_track"],
+                "accepted_tracks": ["functional_chain_track", "machine_translation_track", "native_expression_track"],
+                "claim_scope_recall_query_present": False,
+                "narrowing_terms_required_by_all_accepted_queries": [],
+            }
 
         cases = [
             ("Chinese declared term absent from TACD", lambda root, result: term_missing(root, result, "q_zh", "TACD:(其他)"), False),
@@ -514,7 +1197,7 @@ class SearchV3FixtureTest(unittest.TestCase):
             ("short unsafe wildcard", lambda root, result: term_missing(root, result, "q_en", "TACD:(data aggregation d*)"), False),
             ("materialize limit exceeds cap", lambda root, result: self.add_materialize(root, result, "q_zh", 10, "limit_materialize", limit=150), False),
             ("materialize total differs from accepted probe", lambda root, result: self.add_materialize(root, result, "q_zh", 0, "total_materialize"), False),
-            ("selected gap v2", lambda root, result: self.make_v2_result(result, "gap_search"), False),
+            ("historical selected gap v2", lambda root, result: (self.update_state(root, lambda state: state["tasks"]["search:round_001"].update(selected_attempt="attempt_001")), self.make_v2_result(result, "gap_search")), True),
             ("historic unselected gap v2", lambda root, result: (self.update_state(root, lambda state: state["tasks"]["search:round_001"].update(selected_attempt=None)), self.make_v2_result(result, "gap_search")), True),
             ("int64 overflow", lambda root, result: self.update_evidence(root, result, 0, lambda evidence: (lambda body: body["data"].update(total_search_result_count=2 ** 63) or evidence["response"].update(body=json.dumps(body, separators=(",", ":"))))(json.loads(evidence["response"]["body"]))), False),
             ("recorded_at object", lambda root, result: self.update_evidence(root, result, 0, lambda evidence: evidence.update(recorded_at={})), False),
@@ -787,7 +1470,7 @@ class SearchV3FixtureTest(unittest.TestCase):
             chosen = targets[0]
             evidence = json.loads(chosen.read_text(encoding="utf-8"))
             evidence["request"]["output_file"] = str(chosen.resolve())
-            evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"])
+            evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence.get("recorded_at") if evidence.get("evidence_schema_version") == 3 else None)
             chosen.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             call = result["patsnap_calls"][0]
             call["evidence_file"] = str(chosen.relative_to(root))
@@ -827,7 +1510,7 @@ class SearchV3FixtureTest(unittest.TestCase):
                 evidence_path = Path(root) / old_relative
                 evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
                 evidence["request"]["output_file"] = str(Path(root) / new_relative)
-                evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"])
+                evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence.get("recorded_at") if evidence.get("evidence_schema_version") == 3 else None)
                 evidence_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 call["evidence_file"] = new_relative
             self.update_state(root, lambda state: state["tasks"]["search:round_001"]["attempts"][0].update(
@@ -886,7 +1569,7 @@ class SearchV3FixtureTest(unittest.TestCase):
             evidence = json.loads(error_path.read_text(encoding="utf-8"))
             body = {"status": False, "error_code": 50001, "data": None}
             evidence["response"].update(body=json.dumps(body, separators=(",", ":")))
-            evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"])
+            evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence.get("recorded_at") if evidence.get("evidence_schema_version") == 3 else None)
             error_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 
         def zero_resets(root, result):
@@ -906,6 +1589,12 @@ class SearchV3FixtureTest(unittest.TestCase):
             result["fallback_source_files"] = [result["patsnap_calls"][0]["evidence_file"]]
             old = valid_search_result()
             result["search_queries"], result["query_diversity"] = old["search_queries"], old["query_diversity"]
+            result["query_diagnostics"] = {
+                "attempted_tracks": ["functional_chain_track", "machine_translation_track", "native_expression_track"],
+                "accepted_tracks": ["functional_chain_track", "machine_translation_track", "native_expression_track"],
+                "claim_scope_recall_query_present": False,
+                "narrowing_terms_required_by_all_accepted_queries": [],
+            }
 
         def wrong_no_accepted_reason(root, result):
             zero_fallback(root, result)
@@ -948,7 +1637,7 @@ class SearchV3FixtureTest(unittest.TestCase):
             ("100 passes", lambda root, result: totals(root, result, 100, 100), True),
             ("zero bilingual fallback", zero_fallback, True),
             ("first over cap fallback", lambda root, result: (totals(root, result, 101, 101), self.add_fallback(result)), True),
-            ("two over cap accepts", two_over_cap, True),
+            ("two over cap only unlocks", two_over_cap, False),
             ("cap 150 then 151 and 140", over_cap_then_151_140, True),
             ("error does not reset", error_does_not_reset, True),
             ("zero resets streak", zero_resets, False),
@@ -1095,6 +1784,959 @@ class SearchV3FixtureTest(unittest.TestCase):
                 mutate(root, result)
                 result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 self.assertTrue(VALIDATOR.validate_task_workspace(root), name)
+
+
+class M4EnrichmentValidationTest(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def fixture(self, **kwargs):
+        return m4_fixture(tempfile.mkdtemp(dir=self.tempdir.name), **kwargs)
+
+    def search_result(self, root):
+        return json.loads((Path(root) / "attempts/search_round_001/attempt_001/result.json").read_text(encoding="utf-8"))
+
+    def rewrite_p011(self, root, batch_index, mutate):
+        result = self.search_result(root)
+        relative = result["enrichment_manifest"]["p011_evidence_files"][batch_index]
+        path = Path(root) / relative
+        evidence = json.loads(path.read_text(encoding="utf-8"))
+        mutate(evidence)
+        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence.get("recorded_at") if evidence.get("evidence_schema_version") == 3 else None)
+        path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def set_p011_recorded_at(self, root, batch_index, recorded_at):
+        result = self.search_result(root)
+        path = Path(root) / result["enrichment_manifest"]["p011_evidence_files"][batch_index]
+        evidence = json.loads(path.read_text(encoding="utf-8"))
+        evidence["recorded_at"] = recorded_at
+        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], recorded_at)
+        path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def test_state_owned_current_pointer_rejects_forgery_and_ignores_unselected_rounds(self):
+        root, _, _ = self.fixture(identity_case=True)
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        for pointer in (None, "round_01", "round_999", "round_000"):
+            with self.subTest(pointer=pointer):
+                case_root, _, _ = self.fixture(identity_case=True)
+                state_path = Path(case_root) / "workflow_state.json"
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                if pointer is None:
+                    state.pop("current_patent_gap_round_id")
+                else:
+                    state["current_patent_gap_round_id"] = pointer
+                state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                self.assertTrue(VALIDATOR.validate_task_workspace(case_root))
+
+        case_root, _, _ = self.fixture(identity_case=True)
+        state_path = Path(case_root) / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["rounds"]["round_999"] = {"source": "patent", "search_goal": "gap_search", "gap_route_id": "gap_route_001"}
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(case_root), [])
+
+        state["rounds"] = dict(reversed(list(state["rounds"].items())))
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(case_root), [])
+
+    def test_gap_completion_cannot_be_reclassified_as_historical_v2(self):
+        for name in ("round_000", "strip_task_keys", "contract4"):
+            with self.subTest(name=name):
+                root, search_path, screen_path = self.fixture(identity_case=True)
+                state_path = Path(root) / "workflow_state.json"
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                state.pop("current_patent_gap_round_id", None)
+                if name == "round_000":
+                    state["rounds"]["round_000"] = state["rounds"].pop("round_001")
+                    for path in (search_path, screen_path):
+                        result = json.loads(path.read_text(encoding="utf-8"))
+                        result["round_id"] = "round_000"
+                        path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                elif name == "strip_task_keys":
+                    state["rounds"]["round_001"].pop("search_task_key")
+                    state["rounds"]["round_001"].pop("screen_task_key")
+                else:
+                    state["contract_version"] = 4
+                state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                errors = VALIDATOR.validate_task_workspace(root)
+                self.assertTrue(any("current_patent_gap_round_id" in error or "contract_version" in error for error in errors))
+
+        root, search_path = canonical_v3_fixture(tempfile.mkdtemp(dir=self.tempdir.name), search_selected=None)
+        state = json.loads((Path(root) / "workflow_state.json").read_text(encoding="utf-8"))
+        historical = valid_search_result()
+        historical.update({"task_key": "search:round_001", "attempt_id": "attempt_001", "round_id": "round_000", "search_goal": "gap_search"})
+        state["rounds"]["round_000"] = state["rounds"].pop("round_001")
+        state["tasks"]["search:round_001"]["selected_attempt"] = "attempt_001"
+        search_path.write_text(json.dumps(historical, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        state["search_gap_exists"] = True
+        (Path(root) / "workflow_state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_gap_completion_detector_uses_only_completion_signals(self):
+        for name in ("loop", "route_progress", "route_status"):
+            with self.subTest(name=name):
+                root, _ = canonical_v3_fixture(tempfile.mkdtemp(dir=self.tempdir.name), search_selected=None)
+                state_path = Path(root) / "workflow_state.json"
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                if name == "loop":
+                    state["search_loops"]["gap_search"]["status"] = "completed"
+                elif name == "route_progress":
+                    state["gap_source_routes"]["gap_route_001"]["source_progress"]["patent"] = "completed"
+                else:
+                    state["gap_source_routes"]["gap_route_001"].update({"status": "completed", "completion_reason": "covered_by_preferred_source"})
+                state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                errors = VALIDATOR.validate_task_workspace(root)
+                self.assertTrue(any("current_patent_gap_round_id" in error for error in errors))
+
+    def test_duplicate_json_keys_fail_closed_in_state_result_and_raw(self):
+        root, search_path, _ = self.fixture(identity_case=True)
+        state_path = Path(root) / "workflow_state.json"
+        state_text = state_path.read_text(encoding="utf-8")
+        state_path.write_text(state_text.replace('  "rounds": {\n', '  "rounds": {\n    "round_001": {},\n', 1), encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("duplicate JSON key" in error for error in errors))
+
+        root, search_path, _ = self.fixture(identity_case=True)
+        result_text = search_path.read_text(encoding="utf-8")
+        search_path.write_text(result_text.replace('  "task_key": "search:round_001",\n', '  "task_key": "search:round_001",\n  "task_key": "search:round_001",\n', 1), encoding="utf-8")
+        self.assertTrue(any("duplicate JSON key" in error for error in VALIDATOR.validate_task_workspace(root)))
+
+        root, search_path, _ = self.fixture(identity_case=True)
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        evidence_path = Path(root) / search["patsnap_calls"][0]["evidence_file"]
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+        evidence["response"]["body"] = '{"status":true,"status":true,"error_code":0,"data":{"results":[],"result_count":0,"total_search_result_count":3}}'
+        evidence_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(any("duplicate JSON key" in error for error in VALIDATOR.validate_task_workspace(root)))
+
+    def test_search_diagnostics_and_screen_completion_are_single_truth(self):
+        root, search_path, screen_path = self.fixture(identity_case=True)
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        search["query_diagnostics"]["claim_scope_recall_query_present"] = True
+        search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+        root, _, screen_path = self.fixture(identity_case=True)
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["coverage_observations"]["claim_scope_recall_query_present"] = True
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+        for field, value in (("is_valid_round", False), ("summary", "Coverage is complete.")):
+            with self.subTest(field=field):
+                case_root, _, case_screen = self.fixture(identity_case=True)
+                payload = json.loads(case_screen.read_text(encoding="utf-8"))
+                payload[field] = value
+                case_screen.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                self.assertTrue(VALIDATOR.validate_task_workspace(case_root))
+
+        root, _, screen_path = self.fixture(identity_case=True)
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        for item in screen["high_relevance"]:
+            item["matched_features"] = []
+        screen["coverage_observations"].update({"covered_feature_ids": [], "unsearched_essential_feature_ids": [], "gap_features_for_search": ["F1"]})
+        screen["re_search_needed"] = True
+        screen["re_search_suggestion"] = {"reason": "uncovered feature", "keyword_adjustment": "search F1"}
+        screen["summary"] = "Coverage incomplete; re-search is required."
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_claim_scope_and_narrowing_use_accepted_query_provenance_only(self):
+        claim = {"purpose": "claim_scope_recall", "accepted": False, "mandatory_terms_not_in_feature": ["narrowing"]}
+        machine = {"purpose": "machine_translation_proximity", "accepted": True, "mandatory_terms_not_in_feature": ["narrowing"]}
+        result = {"search_queries": {"epo": [claim]}}
+        self.assertEqual(
+            VALIDATOR._m4_query_diagnostics({}, {}, result),
+            {"attempted_tracks": [], "accepted_tracks": [], "claim_scope_recall_query_present": False, "narrowing_terms_required_by_all_accepted_queries": []},
+        )
+
+        result["search_queries"]["epo"].append(machine)
+        self.assertEqual(VALIDATOR._m4_query_diagnostics({}, {}, result)["claim_scope_recall_query_present"], False)
+        result["search_queries"]["epo"][0]["accepted"] = True
+        diagnostics = VALIDATOR._m4_query_diagnostics({}, {}, result)
+        self.assertTrue(diagnostics["claim_scope_recall_query_present"])
+        self.assertEqual(diagnostics["narrowing_terms_required_by_all_accepted_queries"], ["narrowing"])
+
+        patsnap_claim = {"purpose": "claim_scope_recall", "mandatory_terms_not_in_feature": ["narrowing"]}
+        self.assertFalse(VALIDATOR._m4_query_diagnostics({"claim": patsnap_claim}, {"claim": {"last_accepted": None}}, {})["claim_scope_recall_query_present"])
+        patsnap = VALIDATOR._m4_query_diagnostics({"claim": patsnap_claim}, {"claim": {"last_accepted": {}}}, {})
+        self.assertTrue(patsnap["claim_scope_recall_query_present"])
+        self.assertEqual(patsnap["narrowing_terms_required_by_all_accepted_queries"], ["narrowing"])
+
+    def test_screen_rankings_partition_every_candidate_exactly_once(self):
+        cases = {
+            "rankings_nonempty_business_empty": lambda screen, keys: screen.update({
+                "high_relevance": [], "low_relevance": [], "not_relevant": [],
+                "duplicate_doc_ids": [], "excluded_results": [], "new_candidate_doc_ids": [],
+            }),
+            "one_ranked_candidate_missing": lambda screen, keys: screen.update(screen_business(keys[:-1])),
+            "candidate_repeated_across_classes": lambda screen, keys: (
+                screen.update(screen_business(keys)),
+                screen["low_relevance"].append(dict(screen["high_relevance"][0])),
+            ),
+            "new_candidate_extra": lambda screen, keys: (
+                screen.update(screen_business(keys)),
+                screen["new_candidate_doc_ids"].append("fabricated"),
+            ),
+            "new_candidate_missing": lambda screen, keys: (
+                screen.update(screen_business(keys)),
+                screen["new_candidate_doc_ids"].pop(),
+            ),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name):
+                root, _, screen_path = self.fixture(identity_case=True)
+                screen = json.loads(screen_path.read_text(encoding="utf-8"))
+                keys = sorted({item["candidate_key"] for item in screen["candidate_rankings"]})
+                mutate(screen, keys)
+                screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+    def test_selected_epo_fallback_rankings_bind_to_raw_search_output(self):
+        def write(root, screen_path, screen):
+            screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return VALIDATOR.validate_task_workspace(root)
+
+        def missing(screen):
+            screen["candidate_rankings"].pop()
+
+        def extra(screen):
+            ranking = dict(screen["candidate_rankings"][0])
+            ranking.update(candidate_key="fabricated", rank=4)
+            screen["candidate_rankings"].append(ranking)
+            screen.update(screen_business(["EP-1", "EP-2", "EP-3", "fabricated"]))
+
+        def duplicate(screen):
+            screen["candidate_rankings"].append(dict(screen["candidate_rankings"][0]))
+
+        def mismatched_query(screen):
+            screen["candidate_rankings"][0]["query_id"] = "epo_q_2"
+
+        def fabricated_rank(screen):
+            screen["candidate_rankings"][0]["rank"] = 4
+
+        cases = {
+            "missing ranking": missing,
+            "extra ranking": extra,
+            "duplicate ranking": duplicate,
+            "unaccepted query": mismatched_query,
+            "fabricated rank": fabricated_rank,
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name):
+                root, _, screen_path, _ = epo_fallback_fixture(
+                    tempfile.mkdtemp(dir=self.tempdir.name), ["EP-1", "EP-2", "EP-3"]
+                )
+                screen = json.loads(screen_path.read_text(encoding="utf-8"))
+                mutate(screen)
+                errors = write(root, screen_path, screen)
+                self.assertTrue(any("EPO rankings" in error or "raw" in error or "exactly cover" in error for error in errors))
+
+        root, search_path, screen_path, raw_relative = epo_fallback_fixture(
+            tempfile.mkdtemp(dir=self.tempdir.name), ["EP-1", "EP-2", "EP-3"]
+        )
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+        raw_path = Path(root) / raw_relative
+        raw = json.loads(raw_path.read_text(encoding="utf-8"))
+        raw["results"][0]["id"] = "raw-mismatch"
+        raw_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+        root, search_path, screen_path, raw_relative = epo_fallback_fixture(
+            tempfile.mkdtemp(dir=self.tempdir.name), ["EP-1", "EP-2", "EP-3"]
+        )
+        raw_path = Path(root) / raw_relative
+        raw = json.loads(raw_path.read_text(encoding="utf-8"))
+        raw["results"][1]["id"] = raw["results"][0]["id"]
+        raw_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+        root, search_path, screen_path, raw_relative = epo_fallback_fixture(
+            tempfile.mkdtemp(dir=self.tempdir.name), ["EP-1", "EP-2", "EP-3"]
+        )
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        search["search_queries"]["epo"][1].update(accepted=True, query_id="epo_q_1", log_file=raw_relative)
+        search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+    def test_single_p002_and_p011_alias_conflicts_fail_closed(self):
+        root, search_path, _ = self.fixture(identity_case=True)
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        p002_path = Path(root) / next(call["evidence_file"] for call in search["patsnap_calls"] if call["query_id"] == "q_zh" and call["role"] == "materialize")
+        evidence = json.loads(p002_path.read_text(encoding="utf-8"))
+        body = json.loads(evidence["response"]["body"])
+        body["data"]["results"][0]["patent_number"] = "DIFFERENT-ALIAS"
+        evidence["response"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence["recorded_at"])
+        p002_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+        root, search_path, _ = self.fixture(identity_case=True)
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        p011_path = Path(root) / search["enrichment_manifest"]["p011_evidence_files"][0]
+        evidence = json.loads(p011_path.read_text(encoding="utf-8"))
+        body = json.loads(evidence["response"]["body"])
+        body["data"][0]["patent_number"] = "DIFFERENT-ALIAS"
+        evidence["response"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence["recorded_at"])
+        p011_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+    def test_sol_round_three_p011_identity_graph_covers_response_aliases(self):
+        root, _, _ = self.fixture(identity_case=True)
+
+        def wrong_pn(evidence):
+            body = json.loads(evidence["response"]["body"])
+            body["data"][0]["pn"] = "CN-999-A1"
+            evidence["response"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+
+        self.rewrite_p011(root, 0, wrong_pn)
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+        root, _, _ = self.fixture(identity_case=True)
+
+        def wrong_id(evidence):
+            body = json.loads(evidence["response"]["body"])
+            body["data"][0]["patent_id"] = "ID-1"
+            evidence["response"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+
+        self.rewrite_p011(root, 1, wrong_id)
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+    def test_p011_missing_alias_can_bridge_from_p002_identity(self):
+        root, _, _ = self.fixture(identity_case=True)
+
+        def omit_pn(evidence):
+            body = json.loads(evidence["response"]["body"])
+            body["data"][0].pop("pn", None)
+            evidence["response"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+
+        self.rewrite_p011(root, 0, omit_pn)
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_sol_round_three_epo_accepted_query_binds_raw_total_and_cql(self):
+        root, search_path, screen_path, _ = epo_fallback_fixture(
+            tempfile.mkdtemp(dir=self.tempdir.name), ["EP-1", "EP-2", "EP-3"]
+        )
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        accepted = next(query for query in search["search_queries"]["epo"] if query["accepted"])
+        accepted["total_results"] = 0
+        search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+        root, search_path, screen_path, _ = epo_fallback_fixture(
+            tempfile.mkdtemp(dir=self.tempdir.name), ["EP-1", "EP-2", "EP-3"]
+        )
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        accepted = next(query for query in search["search_queries"]["epo"] if query["accepted"])
+        accepted["cql"] = "ta=fabricated"
+        accepted["term_groups"] = [{"terms": ["fabricated"], "source": accepted["term_groups"][0]["source"]}]
+        search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+    def test_epo_raw_request_metadata_hash_path_and_cutoff_are_bound(self):
+        mutations = {
+            "cutoff": lambda raw: raw["request"].update(cutoff="20230101"),
+            "max_results": lambda raw: raw["request"].update(max_results=79),
+            "output_path": lambda raw: raw["request"].update(output_path="/tmp/other-epo-output.json"),
+            "query_hash": lambda raw: raw.update(query_sha256="0" * 64),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                root, _, _, raw_relative = epo_fallback_fixture(
+                    tempfile.mkdtemp(dir=self.tempdir.name), ["EP-1", "EP-2", "EP-3"]
+                )
+                raw_path = Path(root) / raw_relative
+                raw = json.loads(raw_path.read_text(encoding="utf-8"))
+                mutate(raw)
+                raw_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                self.assertTrue(VALIDATOR.validate_task_workspace(root), name)
+
+    def test_sol_round_three_historical_selected_v2_round_is_immutable(self):
+        root, _, _ = self.fixture(identity_case=True)
+        root = Path(root)
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["rounds"]["round_000"] = {
+            "search_goal": "gap_search",
+            "gap_route_id": "gap_route_001",
+            "search_task_key": "search:round_000",
+            "screen_task_key": "screen:round_000",
+            "source": "patent",
+        }
+        for agent, factory in (("search", valid_search_result), ("screen", valid_screen_result)):
+            task_key = f"{agent}:round_000"
+            relative = f"attempts/{agent}_round_000/attempt_001/result.json"
+            path = root / relative
+            result = factory()
+            result.update(retrieval_contract_version=2, task_key=task_key, attempt_id="attempt_001", round_id="round_000", search_goal="gap_search")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            state["tasks"][task_key] = {
+                "agent": agent,
+                "selected_attempt": "attempt_001",
+                "attempts": [{
+                    "attempt_id": "attempt_001",
+                    "attempt_dir": str(path.parent.relative_to(root)),
+                    "output_file": relative,
+                    "artifact_files": [],
+                    "status": "completed",
+                }],
+            }
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_current_selected_v3_requires_round_migration_marker(self):
+        root, _, _ = self.fixture(identity_case=True)
+        state_path = Path(root) / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        for marker in ("absent", None, 2):
+            if marker == "absent":
+                state["rounds"]["round_001"].pop("retrieval_contract_version", None)
+            else:
+                state["rounds"]["round_001"]["retrieval_contract_version"] = marker
+            state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            errors = VALIDATOR.validate_task_workspace(root)
+            self.assertTrue(any("migration marker" in error or "round marker" in error for error in errors), marker)
+
+    def test_pseudoleggacy_attempt_id_cannot_bypass_current_marker(self):
+        root, search_path, screen_path = self.fixture(identity_case=True)
+        root = Path(root)
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["rounds"]["round_001"].pop("retrieval_contract_version")
+        for agent, path in (("search", search_path), ("screen", screen_path)):
+            task_key = f"{agent}:round_001"
+            result = json.loads(path.read_text(encoding="utf-8"))
+            result["retrieval_contract_version"] = 2
+            result["attempt_id"] = "attempt_legacy_001"
+            path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            task = state["tasks"][task_key]
+            task["selected_attempt"] = "attempt_legacy_001"
+            task["attempts"][0]["attempt_id"] = "attempt_legacy_001"
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("contract-5" in error or "migration marker" in error for error in errors))
+
+    def test_round_task_reverse_mapping_must_be_unique_and_result_round_id_cannot_select(self):
+        for mode in ("missing", "duplicate", "result_alias"):
+            with self.subTest(mode=mode):
+                root, search_path, _ = self.fixture(identity_case=True)
+                root = Path(root)
+                state_path = root / "workflow_state.json"
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                if mode == "missing":
+                    state["rounds"]["round_001"].pop("search_task_key")
+                elif mode == "duplicate":
+                    state["rounds"]["round_002"] = dict(state["rounds"]["round_001"])
+                else:
+                    state["rounds"]["round_000"] = {
+                        "retrieval_contract_version": 3,
+                        "search_goal": "novelty_search",
+                        "gap_route_id": "gap_route_001",
+                        "search_task_key": "search:old",
+                        "source": "patent",
+                    }
+                    search = json.loads(search_path.read_text(encoding="utf-8"))
+                    search["round_id"] = "round_000"
+                    search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                errors = VALIDATOR.validate_task_workspace(root)
+                self.assertTrue(any("round" in error and ("task" in error or "authoritative" in error or "pointer" in error) for error in errors))
+
+    def test_historical_round_uses_state_sequence_not_attempt_name(self):
+        root, _, _ = self.fixture(identity_case=True)
+        root = Path(root)
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["rounds"]["round_000"] = {
+            "search_goal": "gap_search",
+            "gap_route_id": "gap_route_001",
+            "search_task_key": "search:round_000",
+            "screen_task_key": "screen:round_000",
+            "source": "patent",
+        }
+        for agent, factory in (("search", valid_search_result), ("screen", valid_screen_result)):
+            task_key = f"{agent}:round_000"
+            relative = f"attempts/{agent}_round_000/attempt_001/result.json"
+            path = root / relative
+            result = factory()
+            result.update({"retrieval_contract_version": 2, "task_key": task_key, "attempt_id": "attempt_001", "round_id": "round_000", "search_goal": "gap_search"})
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            state["tasks"][task_key] = {
+                "agent": agent,
+                "selected_attempt": "attempt_001",
+                "attempts": [{
+                    "attempt_id": "attempt_001",
+                    "attempt_dir": str(path.parent.relative_to(root)),
+                    "output_file": relative,
+                    "artifact_files": [],
+                    "status": "completed",
+                }],
+            }
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_new_contract5_gap_round_cannot_downgrade_without_marker(self):
+        root, search_path, screen_path = self.fixture(identity_case=True)
+        root = Path(root)
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["rounds"]["round_001"].pop("retrieval_contract_version")
+        search = valid_search_result()
+        search.update({
+            "retrieval_contract_version": 2,
+            "task_key": "search:round_001",
+            "attempt_id": "attempt_001",
+            "round_id": "round_001",
+            "search_goal": "gap_search",
+        })
+        screen = valid_screen_result()
+        screen.update({
+            "retrieval_contract_version": 2,
+            "task_key": "screen:round_001",
+            "attempt_id": "attempt_001",
+            "round_id": "round_001",
+            "search_goal": "gap_search",
+        })
+        search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("contract-5" in error or "migration marker" in error for error in errors))
+
+    def test_marker_three_contract5_gap_round_cannot_use_v2(self):
+        root, search_path, screen_path = self.fixture(identity_case=True)
+        search = valid_search_result()
+        search.update({
+            "retrieval_contract_version": 2,
+            "task_key": "search:round_001",
+            "attempt_id": "attempt_001",
+            "round_id": "round_001",
+            "search_goal": "gap_search",
+        })
+        screen = valid_screen_result()
+        screen.update({
+            "retrieval_contract_version": 2,
+            "task_key": "screen:round_001",
+            "attempt_id": "attempt_001",
+            "round_id": "round_001",
+            "search_goal": "gap_search",
+        })
+        search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("current contract-5 gap" in error or "retrieval_contract_version" in error for error in errors))
+
+    def test_missing_marker_cannot_be_hidden_by_unselecting_v2_attempts(self):
+        root, search_path, screen_path = self.fixture(identity_case=True)
+        root = Path(root)
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["rounds"]["round_001"].pop("retrieval_contract_version")
+        state["tasks"]["search:round_001"]["selected_attempt"] = None
+        state["tasks"]["screen:round_001"]["selected_attempt"] = None
+        search = valid_search_result()
+        search.update({
+            "retrieval_contract_version": 2,
+            "task_key": "search:round_001",
+            "attempt_id": "attempt_001",
+            "round_id": "round_001",
+            "search_goal": "gap_search",
+        })
+        screen = valid_screen_result()
+        screen.update({
+            "retrieval_contract_version": 2,
+            "task_key": "screen:round_001",
+            "attempt_id": "attempt_001",
+            "round_id": "round_001",
+            "search_goal": "gap_search",
+        })
+        search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+    def test_screen_v3_coverage_feature_ids_must_be_selected_feature_ids(self):
+        root, _, screen_path = self.fixture(identity_case=True)
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["coverage_observations"]["covered_feature_ids"] = ["fabricated"]
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("covered_feature_ids" in error for error in errors))
+
+    def test_screen_v3_accepted_track_coverage_cannot_be_false(self):
+        root, _, screen_path, _ = epo_fallback_fixture(
+            tempfile.mkdtemp(dir=self.tempdir.name), ["EP-1", "EP-2", "EP-3"]
+        )
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["coverage_observations"]["machine_translation_track_accepted"] = False
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(errors)
+
+    def test_screen_v3_track_sets_are_bound_to_real_patsnap_provenance(self):
+        root, _, screen_path = self.fixture(identity_case=True)
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertEqual(errors, [])
+
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        coverage = screen["coverage_observations"]
+        coverage["native_expression_track_attempted"] = True
+        coverage["native_expression_track_accepted"] = True
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("track" in error or "authoritative" in error for error in errors))
+
+    def test_screen_v3_matched_features_and_coverage_are_exact(self):
+        root, _, screen_path = self.fixture(identity_case=True)
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["high_relevance"][0]["matched_features"] = ["F1", "F1"]
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("matched_features" in error or "feature" in error for error in errors))
+
+        root, _, screen_path = self.fixture(identity_case=True)
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["coverage_observations"]["covered_feature_ids"] = []
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("covered_feature_ids" in error or "re_search_needed" in error for error in errors))
+
+    def test_bidirectional_pn_patent_id_alias_map_rejects_ambiguity(self):
+        root, search_path, _ = self.fixture(identity_case=True)
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        p002_path = Path(root) / next(call["evidence_file"] for call in search["patsnap_calls"] if call["query_id"] == "q_zh" and call["role"] == "materialize")
+        evidence = json.loads(p002_path.read_text(encoding="utf-8"))
+        body = json.loads(evidence["response"]["body"])
+        body["data"]["results"][1] = {"patent_id": "ID-2", "pn": "ＣＮ １ Ａ１"}
+        evidence["response"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence["recorded_at"])
+        p002_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("ambiguous" in error or "maps" in error for error in errors))
+
+        root, search_path, _ = self.fixture(identity_case=True)
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        p002_path = Path(root) / next(call["evidence_file"] for call in search["patsnap_calls"] if call["query_id"] == "q_zh" and call["role"] == "materialize")
+        evidence = json.loads(p002_path.read_text(encoding="utf-8"))
+        body = json.loads(evidence["response"]["body"])
+        body["data"]["results"][1] = {"patent_id": "ID-1", "pn": "CN-9-A1"}
+        evidence["response"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence["recorded_at"])
+        p002_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("patent_id" in error and "multiple" in error for error in errors))
+
+    def test_p002_dedup_then_p011_then_enriched_log_then_screen(self):
+        root, search_path, screen_path = self.fixture(identity_case=True)
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        log = json.loads((Path(root) / search["enrichment_manifest"]["enriched_candidate_log"]).read_text(encoding="utf-8"))
+        self.assertEqual([item["candidate_key"] for item in log["candidates"]], ["patent_id:id-1", "pn:cn2a1", "pn:cn3a1"])
+        self.assertEqual(log["candidates"][0]["primary_provenance"]["language"], "zh")
+        self.assertEqual([item["language"] for item in log["candidates"][0]["supplemental_provenance"]], ["en"])
+        self.assertEqual([item["p011"]["evidence_file"] for item in log["candidates"][0:]], [
+            search["enrichment_manifest"]["p011_evidence_files"][0],
+            search["enrichment_manifest"]["p011_evidence_files"][1],
+            search["enrichment_manifest"]["p011_evidence_files"][1],
+        ])
+        self.assertEqual(json.loads(screen_path.read_text(encoding="utf-8"))["retrieval_contract_version"], 3)
+
+    def test_p011_response_missing_extra_duplicate_and_mismatched_identity_fail_closed(self):
+        mutations = {
+            "missing": lambda evidence: (lambda body: (body["data"].pop(), evidence["response"].update(body=json.dumps(body, separators=(",", ":")))))(json.loads(evidence["response"]["body"])),
+            "extra": lambda evidence: (lambda body: (body["data"].append({"pn": "CN-99-A1", "bibliographic_data": {"abstracts": [{"text": "summary-extra"}]}}), evidence["request"]["query"].update(patent_number="CN-2-A1,CN-3-A1,CN-99-A1"), evidence["response"].update(body=json.dumps(body, separators=(",", ":")))))(json.loads(evidence["response"]["body"])),
+            "duplicate": lambda evidence: (evidence["request"]["query"].update(patent_number="CN-2-A1,CN-2-A1"), evidence["response"].update(body=json.dumps({"status": True, "error_code": 0, "data": [{"pn": "CN-2-A1", "bibliographic_data": {"abstracts": [{"text": "summary-2"}]}}, {"pn": "CN-2-A1", "bibliographic_data": {"abstracts": [{"text": "summary-2"}]}}]}, separators=(",", ":")))),
+            "mismatched": lambda evidence: (lambda body: (body["data"][0].update(pn="CN-99-A1"), evidence["response"].update(body=json.dumps(body, separators=(",", ":")))))(json.loads(evidence["response"]["body"])),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                root, _, _ = self.fixture(identity_case=True)
+                self.rewrite_p011(root, 1, mutate)
+                self.assertTrue(VALIDATOR.validate_task_workspace(root), name)
+
+    def test_p011_batch_limit_100_passes_101_fails(self):
+        root, _, _ = self.fixture(count=100)
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+        root, _, _ = self.fixture(count=101)
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("P011 batch" in error or "100" in error for error in errors))
+
+    def test_screen_provider_caps_are_per_query_and_provider(self):
+        root, _, screen_path = self.fixture(count=3)
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["candidate_rankings"][0]["rank"] = 101
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+        root, _, screen_path = self.fixture(count=150, split_batches=True)
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+        screen["candidate_rankings"][-1]["rank"] = 151
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+    def test_cap_unlock_requires_followup_probe_and_is_query_local(self):
+        zh = {"cap": 100, "over": 0, "last_accepted": None}
+        en = {"cap": 100, "over": 0, "last_accepted": None}
+        for _ in range(2):
+            VALIDATOR._v3_probe_state(zh, {"total": 151})
+        VALIDATOR._v3_probe_state(en, {"total": 151})
+        self.assertEqual(zh["cap"], 150)
+        self.assertIsNone(zh["last_accepted"])
+        self.assertEqual(en["cap"], 100)
+        VALIDATOR._v3_probe_state(zh, {"total": 151})
+        self.assertIsNone(zh["last_accepted"])
+        VALIDATOR._v3_probe_state(zh, {"total": 150})
+        self.assertIsNotNone(zh["last_accepted"])
+        VALIDATOR._v3_probe_state(zh, {"total": 151})
+        self.assertIsNone(zh["last_accepted"])
+        VALIDATOR._v3_probe_state(zh, {"total": 150})
+        self.assertIsNotNone(zh["last_accepted"])
+
+    def test_epo_80_passes_81_fails_and_selected_current_v2_is_rejected(self):
+        root, _, screen_path, _ = epo_fallback_fixture(
+            tempfile.mkdtemp(dir=self.tempdir.name), [f"EP-{index}" for index in range(1, 81)]
+        )
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["candidate_rankings"][-1]["rank"] = 81
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertNotEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        root, _, _ = self.fixture(count=3)
+        state_path = Path(root) / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        legacy_rel = "attempts/screen_round_001/attempt_legacy_001/result.json"
+        legacy_path = Path(root) / legacy_rel
+        legacy_path.parent.mkdir(parents=True, exist_ok=True)
+        legacy = valid_screen_result()
+        legacy.update({"retrieval_contract_version": 2, "task_key": "screen:round_001", "attempt_id": "attempt_legacy_001", "round_id": "round_001", "search_goal": "gap_search"})
+        legacy_path.write_text(json.dumps(legacy, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        state["tasks"]["screen:round_001"] = {"agent": "screen", "selected_attempt": "attempt_legacy_001", "attempts": [{"attempt_id": "attempt_legacy_001", "attempt_dir": "attempts/screen_round_001/attempt_legacy_001", "output_file": legacy_rel, "artifact_files": [], "status": "completed"}]}
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+        state["tasks"]["screen:round_001"]["selected_attempt"] = None
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+    def test_screen_cannot_skip_enrichment_or_move_p011_after_screen(self):
+        root, search_path, _ = self.fixture(identity_case=True)
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        search.pop("enrichment_manifest")
+        search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        screen_path = Path(root) / "attempts/screen_round_001/attempt_001/result.json"
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("enrichment_manifest" in error or "enrichment manifest" in error for error in errors))
+
+        root, search_path, screen_path = self.fixture(identity_case=True)
+        search = self.search_result(root)
+        en_query = next(item for item in search["patsnap_queries"] if item["query_id"] == "q_en")
+        evidence_path = Path(root) / "attempts/search_round_001/attempt_001/evidence/late_p002_probe.json"
+        write_v3_evidence(evidence_path, en_query["query_text"], "20240201", 3)
+        evidence_relative = str(evidence_path.relative_to(root))
+        search["patsnap_calls"].append({"query_id": "q_en", "role": "probe", "evidence_file": evidence_relative})
+        search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        state_path = Path(root) / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"]["search:round_001"]["attempts"][0]["artifact_files"].append(evidence_relative)
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("finish before P011" in error for error in errors))
+
+    def test_p011_equal_timestamp_after_p002_fails(self):
+        root, _, _ = self.fixture(identity_case=True)
+        search = self.search_result(root)
+        latest = max(
+            json.loads((Path(root) / call["evidence_file"]).read_text(encoding="utf-8"))["recorded_at"]
+            for call in search["patsnap_calls"]
+        )
+        self.set_p011_recorded_at(root, 0, latest)
+        self.assertTrue(any("follow all bilingual P002" in error for error in VALIDATOR.validate_task_workspace(root)))
+
+    def test_p011_batches_must_be_strictly_ordered(self):
+        root, _, _ = self.fixture(identity_case=True)
+        self.set_p011_recorded_at(root, 0, "2026-08-10T00:00:10Z")
+        self.set_p011_recorded_at(root, 1, "2026-08-10T00:00:09Z")
+        self.assertTrue(any("strictly increasing" in error for error in VALIDATOR.validate_task_workspace(root)))
+
+    def test_schema3_receipt_binds_recorded_at(self):
+        root, _, _ = self.fixture(identity_case=True)
+        search = self.search_result(root)
+        path = Path(root) / search["patsnap_calls"][0]["evidence_file"]
+        evidence = json.loads(path.read_text(encoding="utf-8"))
+        evidence["recorded_at"] = "2026-08-10T00:00:30Z"
+        path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(any("call_receipt mismatch" in error for error in VALIDATOR.validate_task_workspace(root)))
+
+        root, _, _ = self.fixture(identity_case=True)
+        search = self.search_result(root)
+        path = Path(root) / search["patsnap_calls"][0]["evidence_file"]
+        evidence = json.loads(path.read_text(encoding="utf-8"))
+        evidence["recorded_at"] = {}
+        path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+    def test_p011_without_abstract_is_not_enriched(self):
+        root, _, _ = self.fixture(identity_case=True)
+        def remove_abstract(evidence):
+            body = json.loads(evidence["response"]["body"])
+            body["data"][0]["bibliographic_data"]["abstracts"] = []
+            evidence["response"]["body"] = json.dumps(body, separators=(",", ":"))
+        self.rewrite_p011(root, 0, remove_abstract)
+        self.assertTrue(any("abstracts must be a non-empty array" in error for error in VALIDATOR.validate_task_workspace(root)))
+
+    def test_screen_rankings_must_be_complete_and_exact(self):
+        root, _, screen_path = self.fixture(identity_case=True)
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["candidate_rankings"].pop()
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(any("exactly cover" in error for error in VALIDATOR.validate_task_workspace(root)))
+
+        root, _, screen_path = self.fixture(identity_case=True)
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["candidate_rankings"][0]["candidate_key"] = "patent_id:fake"
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(any("exact P002" in error or "exactly cover" in error for error in VALIDATOR.validate_task_workspace(root)))
+
+    def test_screen_round_ownership_is_required(self):
+        root, _, screen_path = self.fixture(identity_case=True)
+        state_path = Path(root) / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["rounds"]["round_001"]["screen_task_key"] = "screen:other"
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(any("authoritative round" in error or "round task" in error for error in VALIDATOR.validate_task_workspace(root)))
+
+    def test_screen_v3_business_contract_is_not_optional_shell(self):
+        root, _, screen_path = self.fixture(identity_case=True)
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen.pop("is_valid_round")
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(any("is_valid_round" in error for error in VALIDATOR.validate_task_workspace(root)))
+
+        root, _, screen_path = self.fixture(identity_case=True)
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["new_candidate_doc_ids"] = ["doc-1"]
+        item = {"doc_id": "doc-1", "doc_type": "patent", "title": "d", "relevance_score": 0.9, "matched_features": ["F1"], "unmatched_features": [], "technical_field_match": True, "reason": "r"}
+        screen["high_relevance"] = [item]
+        screen["low_relevance"] = [dict(item)]
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(any("mutually exclusive" in error for error in VALIDATOR.validate_task_workspace(root)))
+
+    def test_screen_is_valid_round_is_exactly_relevant_partition_truth(self):
+        root, _, screen_path = self.fixture(identity_case=True)
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["is_valid_round"] = False
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(any("is_valid_round" in error for error in VALIDATOR.validate_task_workspace(root)))
+
+        root, _, screen_path = self.fixture(identity_case=True)
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        ranked = list(dict.fromkeys(item["candidate_key"] for item in screen["candidate_rankings"]))
+        screen["is_valid_round"] = False
+        screen["high_relevance"] = []
+        screen["low_relevance"] = []
+        screen["not_relevant"] = [{"doc_id": key} for key in ranked]
+        screen["new_candidate_doc_ids"] = ranked
+        screen["coverage_observations"].update({
+            "covered_feature_ids": [],
+            "unsearched_essential_feature_ids": [],
+            "gap_features_for_search": ["F1"],
+        })
+        screen["re_search_needed"] = True
+        screen["re_search_suggestion"] = {"reason": "no relevant candidate", "keyword_adjustment": "broaden F1"}
+        screen["summary"] = "Coverage incomplete; re-search is required."
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        screen["is_valid_round"] = True
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(any("is_valid_round" in error for error in VALIDATOR.validate_task_workspace(root)))
+
+    def test_m4_raw_enriched_alias_and_replay_fail_closed(self):
+        root, search_path, screen_path = self.fixture(identity_case=True)
+        search = self.search_result(root)
+        log_path = Path(root) / search["enrichment_manifest"]["enriched_candidate_log"]
+        real_log = log_path.with_name("enriched_real.json")
+        log_path.rename(real_log)
+        os.symlink(real_log.name, log_path)
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+        root, search_path, screen_path = self.fixture(identity_case=True)
+        search = self.search_result(root)
+        p002 = Path(root) / search["patsnap_calls"][1]["evidence_file"]
+        log_path = Path(root) / search["enrichment_manifest"]["enriched_candidate_log"]
+        log_path.unlink()
+        os.link(p002, log_path)
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+        root, search_path, screen_path = self.fixture(identity_case=True)
+        search = self.search_result(root)
+        p011_relative = search["enrichment_manifest"]["p011_evidence_files"][0]
+        p011_path = Path(root) / p011_relative
+        copied = p011_path.with_name("p011_copy.json")
+        copied.write_bytes(p011_path.read_bytes())
+        copied_relative = str(copied.relative_to(root))
+        search["enrichment_manifest"]["p011_evidence_files"].append(copied_relative)
+        search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        state_path = Path(root) / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"]["search:round_001"]["attempts"][0]["artifact_files"].append(copied_relative)
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("replayed" in error or "P011" in error for error in errors))
+
+        root, search_path, screen_path = self.fixture(identity_case=True)
+        search = self.search_result(root)
+        source_relative = search["enrichment_manifest"]["p011_evidence_files"][0]
+        source_path = Path(root) / source_relative
+        replay_path = source_path.with_name("p011_receipt_replay.json")
+        replay = json.loads(source_path.read_text(encoding="utf-8"))
+        replay["request"]["output_file"] = str(replay_path.resolve())
+        replay_relative = str(replay_path.relative_to(root))
+        replay_path.write_text(json.dumps(replay, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        search["enrichment_manifest"]["p011_evidence_files"].append(replay_relative)
+        search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        state_path = Path(root) / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"]["search:round_001"]["attempts"][0]["artifact_files"].append(replay_relative)
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("call_receipt mismatch" in error for error in errors))
 
 
 class TaskWorkspaceValidationTest(unittest.TestCase):
@@ -1264,7 +2906,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         state_path.write_text(json.dumps(state), encoding="utf-8")
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 
-    def test_contract_four_keeps_legacy_gap_routing(self):
+    def test_gap_exists_without_completion_keeps_legacy_gap_routing_readable(self):
         root = self.make_task()
         state_path = root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -1377,7 +3019,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         state_path = root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         state["search_source_priority"].update({"preferred": "paper", "fallback": "patent"})
-        state["search_gap_exists"] = True
+        state["search_gap_exists"] = False
         state["search_gap_source_files"] = ["attempts/compare_D1/attempt_001/result.json"]
         state["gap_source_routes"] = {
             "gap_route_001": {
@@ -1473,7 +3115,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         root = self.make_task()
         self.add_retrieval_task(root)
         errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("retrieval_contract_version 2 required" in error for error in errors))
+        self.assertTrue(errors)
 
     def test_feature_v2_dispatch_passes_through_task_workspace(self):
         root = self.make_task()
@@ -1506,10 +3148,10 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         errors = VALIDATOR.validate_task_workspace(root)
         self.assertTrue(any("clean term syntax" in error for error in errors))
 
-    def test_legacy_retrieval_attempt_remains_immutable_and_valid(self):
+    def test_pseudolegacy_retrieval_attempt_cannot_bypass_contract(self):
         root = self.make_task()
         self.add_retrieval_task(root, attempt_id="attempt_legacy_001")
-        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
 
     def test_legacy_feature_attempt_remains_valid(self):
         root = self.make_task()
@@ -1517,7 +3159,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
             root,
             attempt_id="attempt_legacy_001",
             agent="feature",
-            result={"atomic_features": [{"translation_variants_en": ["one", "two"]}]},
+            result=valid_feature_result(version=2),
         )
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 

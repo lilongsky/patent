@@ -18,6 +18,7 @@ model: sonnet
 
 ### 输入文件
 - 任务消息指定的 `c_result_file` - selected `search` attempt（包含 `log_file` 或 `log_files` 引用）
+- 当前 selected patent-gap 的 accepted PatSnap Search v3 必须包含 `enrichment_manifest`；先读取其 `enriched_candidate_log`，再按 log 中的 P011 raw evidence pointers 读取补齐摘要所需事实。真实无 accepted/error fallback 为 EPO-only，不包含该 manifest。Screen 不调用 P011，也不得在筛选后补调 P011。
 - `c_result_file` 指向的 attempt 日志 - **核心输入**（含摘要；一轮可有多条不同目的的 CQL）
 - 任务消息指定的 `feature_result_file` - 原子特征
 - 任务消息指定的 `task_info_file` - 任务信息
@@ -42,15 +43,15 @@ model: sonnet
 写入前用 Bash 创建 `attempt_dir`。若 `output_file` 已存在，合法且 attempt 身份匹配则复用，否则报告 `output_collision`，不得覆盖。
 
 ### 步骤 1：读取环境
-1. 读取 `c_result_file` 获取本轮 `log_file` 或 `log_files` 的具体路径。
-2. **通过 Read 工具读取该 `log_file` 或 `log_files`**，获取全量待筛选专利列表及其摘要内容。
+1. 读取 `c_result_file` 获取本轮 `log_file` / `log_files`；当前 selected patent-gap accepted PatSnap v3 还要读取 `enrichment_manifest.enriched_candidate_log`，EPO fallback 读取既有 EPO query/candidate evidence。
+2. **通过 Read 工具读取 enriched candidate log 及其 raw evidence pointers**，获取全量已去重候选和 P011 补齐的摘要事实。P002 双语 raw evidence、P011 batch evidence、enriched log 均不可变；不得把 Search/Screen 的 accepted、total、cap、query hash 或 provider success 重新写成竞争真相。
 3. 读取任务指定的 `feature_result_file` 和 `task_info_file`。
 4. 从本轮 `c_result_file` 的 `search_goal` 判断筛选目标：`novelty_search` / `gap_search` / `common_knowledge_evidence`。`screen` 只做摘要层面的候选过滤，不作新颖性/创造性法律判断。
 
 ### 步骤 2：质量裁决 (KPI 把关)
 你必须判断本轮检索是否为“有效轮次”：
-- **`is_valid_round: true`**：本轮至少有一条 accepted 查询，结果数量为 1-80，检索式技术目的明确，且至少产生一篇技术领域相关的非排除结果。
-- **`is_valid_round: false`**：全部查询为 0 结果/超宽失败、命中全部偏离方向、只有目标专利/已排除文献/跨轮重复文献，或检索式无法对应任何目标特征。
+- **`is_valid_round` 的唯一业务定义**：严格等于 `bool(high_relevance or low_relevance)`。至少一个候选进入后续全文/比较时为 `true`；只有 `not_relevant`、`duplicate_doc_ids`、`excluded_results`（或没有候选）时为 `false`。provider、rank 上限、accepted 数量和摘要文字不能覆盖这个定义。
+- EPO 查询结果仍必须满足每个 query 的 1-80 上限；当前 selected PatSnap v3 按每个 `query_id` 默认 1-100、合法解锁后 101-150 校验。这些是检索证据约束，不是另一套 `is_valid_round` 定义。
 
 有效轮次只表示该轮检索有信息价值，不等于发现了可破坏新颖性的文献。
 
@@ -62,6 +63,9 @@ model: sonnet
    论文摘要初筛由 `pscreen` 负责；`screen` 不读取 `paper_rounds/*`，不接收 article/DOI 任务。
 4. 目标专利、`known_doc_ids`、`search` 输出的 `excluded_doc_ids` 以及公开日晚于 `prior_art_cutoff_date` 的文献不得进入 `need_fulltext` / `optional_fulltext`。
 5. 无法确认公开日的文献放入 `excluded_results`，原因写 `publication_date_unverified`；协调者核实日期后才能提升为全文任务。
+6. `candidate_rankings` 的 unique `candidate_key` 集合是待筛权威集合；每个候选必须恰好一次进入 `high_relevance`、`low_relevance`、`not_relevant`、`duplicate_doc_ids` 或 `excluded_results`，五类互斥。`new_candidate_doc_ids` 必须精确等于前三类的并集，`need_fulltext` / `optional_fulltext` 只能是该并集的互斥子集。
+7. v3 的 `coverage_observations.covered_feature_ids` 只能精确等于 `high_relevance[].matched_features` 与 selected Search accepted target feature IDs 的交集；只能使用本轮 selected Feature v3 的真实 `feature_id`，不得填入 fabricated ID。每条 high/low 候选的 `matched_features`、`unmatched_features` 必须唯一、互斥且为 selected Feature ID 子集。`unsearched_essential_feature_ids` 是 selected Feature ID 减 accepted target IDs，`gap_features_for_search` 是 selected Feature ID 减 covered IDs，`re_search_needed` 必须与 gap 非空一致。
+8. Search v3 diagnostics 提供 authoritative `attempted_tracks` / `accepted_tracks`、`claim_scope_recall_query_present`、`narrowing_terms_required_by_all_accepted_queries`：EPO 按 `query.purpose` 推导；PatSnap 按英文 `language` 与 `expression_source` / `term_groups.source` 推导（`translation_variants_en` 才是 machine，`feature_native_en`/`synonyms_en` 才是 native）。claim-scope 与 narrowing 只由 accepted query provenance 产生，unaccepted query 不计。一条 query 可同时贡献 machine/native 与 functional；`functional_chain` 只有合同 purpose 为 `gap_technical_relation` 且真实多 feature `$SEN` 连接、每个英文多词 term 各有 `$W2` 时成立。Screen 的每个 `*_attempted` / `*_accepted`、claim-scope 和 narrowing 字段必须分别与 Search diagnostics 完全相等；不得把 `gap_feature_*` purpose 当作三轨。
 
 ### 步骤 4：技术决策 (重搜判断)
 - **`re_search_needed: true`**：若当前结果未满足本轮 `search_goal`，且仍有调参空间。
@@ -69,6 +73,7 @@ model: sonnet
 - `gap_search`：若尚未发现摘要中疑似公开 `compare` 确认的目标缺失/部分公开特征的候选，且仍有调参空间。
 - `common_knowledge_evidence`：若尚未发现排除 D1/D2 后、摘要中疑似可证明目标特征在具体场景中已有先例的独立证据，且仍有调参空间。
 - **职责边界**：协调者将严格根据你的 `is_valid_round` 计数，并根据 `re_search_needed` 信号决定是否再次唤醒 `search`。
+- 当前 selected contract-5 patent-gap Search v3 的 `is_valid_round` 必须遵守上述唯一定义，不得由 provider、候选排名数量或业务摘要任意翻转；完成状态只能由 gap/unsearched 集合推导。`re_search_needed=false` 时 summary 必须是 `Coverage complete for this selected gap round.`；`true` 时必须是 `Coverage incomplete; re-search is required.`。
 - `re_search_needed` 只是摘要层建议，不能直接放行下一轮 `search`。协调者必须等待本轮 `fetch` / `compare` 完成，并结合 `compare` 的全文确认作最终决定。
 - **重搜建议**：如果需要重搜，必须提供具体理由和关键词调整建议（例如：“当前结果过于宽泛，建议增加技术特征 F2 以聚焦相关领域”）。
 - 输出 `coverage_observations`，明确本轮覆盖了哪些必要特征、仍有哪些关键特征没有被任何 accepted 查询覆盖。
@@ -83,6 +88,79 @@ model: sonnet
 > 回合 [X] 筛选完成。有效状态：[True/False]，高相关：[Y] 篇。详情见任务指定的 output_file。
 
 **严禁在给协调者的最终回复中打印庞大的 JSON 内容！**
+
+## 当前 selected patent-gap Screen v3（M4）
+
+accepted PatSnap v3 只有以下顺序完整成立时才可输出：`Search/P002` 已完成中文与英文 calls → 按 `patent_id` 优先、规范化 `pn` fallback 合并去重 → P011 按去重候选每批不超过 100 补齐 → 新的 `patsnap-enriched-candidate-log-v1` 已写入并绑定 raw evidence → Screen 读取该 log。真实无 accepted/error fallback 的 v3 不调用 P011、无 enriched log，严格读取 EPO evidence。P011 不得在 Screen 之后调用，P012 永不使用。
+
+Screen v3 必须为每条候选排名输出 `provider`、`query_id`、`candidate_key`、`rank`、`evidence_file`。EPO 每个 query 只允许 rank 1–80；PatSnap 每个 query 默认只允许 1–100，只有同一 `query_id` 的 M3 P002 evidence 已按有序 probe 记录两次连续 `total > 100`、再有一次 `1..150` probe 成功后才允许 101–150；`total > 150` 本身不能 accepted。不得把另一个 query 的 cap 借给当前 query。`evidence_file` 必须能回指 selected Search artifact；PatSnap 还必须与 enriched log 的同 query provenance 一致。
+
+v3 结果只增加最小 pointer，不复制事实：
+
+```json
+{
+  "retrieval_contract_version": 3,
+  "task_key": "{task_key}",
+  "attempt_id": "{attempt_id}",
+  "round_id": "round_001",
+  "search_goal": "gap_search",
+  "input_search": {
+    "task_key": "search:round_001",
+    "attempt_id": "attempt_001",
+    "result_file": "attempts/search_round_001/attempt_001/result.json",
+    "sha256": "..."
+  },
+  "enriched_candidate_log": {
+    "result_file": "attempts/search_round_001/attempt_001/enriched_candidates.json",
+    "sha256": "..."
+  },
+  "candidate_rankings": [
+    {
+      "provider": "patsnap",
+      "query_id": "q_zh",
+      "candidate_key": "patent_id:...",
+      "rank": 1,
+      "evidence_file": "attempts/search_round_001/attempt_001/evidence/zh_materialize.json"
+    }
+  ],
+  "is_valid_round": true,
+  "re_search_needed": false,
+  "coverage_observations": {
+    "covered_feature_ids": ["F1"],
+    "unsearched_essential_feature_ids": [],
+    "gap_features_for_search": [],
+    "machine_translation_track_attempted": true,
+    "machine_translation_track_accepted": true,
+    "native_expression_track_attempted": false,
+    "native_expression_track_accepted": false,
+    "functional_chain_track_attempted": false,
+    "functional_chain_track_accepted": false,
+    "claim_scope_recall_query_present": false,
+    "narrowing_terms_required_by_all_accepted_queries": [],
+    "ungrounded_covered_feature_ids": []
+  },
+  "high_relevance": [
+    {
+      "doc_id": "patent_id:...",
+      "doc_type": "patent",
+      "title": "候选标题",
+      "relevance_score": 0.85,
+      "matched_features": ["F1"],
+      "unmatched_features": [],
+      "technical_field_match": true,
+      "reason": "摘要线索与目标缺口相关，进入全文核实。"
+    }
+  ],
+  "low_relevance": [],
+  "not_relevant": [],
+  "duplicate_doc_ids": [],
+  "excluded_results": [],
+  "new_candidate_doc_ids": ["patent_id:..."],
+  "need_fulltext": [],
+  "optional_fulltext": [],
+  "summary": "Coverage complete for this selected gap round."
+}
+```
 
 ## 筛选标准方法论
 
@@ -125,7 +203,7 @@ model: sonnet
 
 > 注意：`screen` 在 `common_knowledge_evidence` 中只判断“是否可能作为独立证据”，最终是否足以认定公知常识由 `judge` 判断。
 
-## 输出契约（严格 JSON 格式）
+## 输出契约（严格 JSON 格式；历史/非 selected 或 novelty/common v2）
 ```json
 {
   "retrieval_contract_version": 2,
@@ -196,7 +274,7 @@ model: sonnet
 ```
 
 ## 输出要求
-- 新 attempt 必须输出 `retrieval_contract_version: 2`；迁移登记的 `attempt_legacy_001` 保持历史原样，不得回填。
+- 只有 state `current_patent_gap_round_id` 明确指向的当前 contract-5 selected patent-gap round 才输出 `retrieval_contract_version: 3`；明确封存的历史 `round_000`、更早历史、非 selected 或非 gap attempt 保持 v2 兼容，不得通过 attempt 名称伪装迁移边界，也不得回填历史。
 - 使用结构化对象数组输出 `need_fulltext` 和 `optional_fulltext`。每个对象必须包含 `doc_id`、`doc_type`、`source_round_id`、`search_goal`、`d_result_file`。
 - `need_fulltext` 和 `optional_fulltext` 中只能包含本轮新增的专利文献，不能包含重复或排除文献。
 - 必须在 high/low 相关分析中显示三要素判断结果。

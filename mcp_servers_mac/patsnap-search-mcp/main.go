@@ -256,7 +256,7 @@ func makeEvidenceWithRole(tool string, call httpCall, queryHash, cutoff, outputF
 	response := responseEvidence{HTTPStatus: call.HTTPStatus, Body: call.Body, Error: call.TransportErr}
 	item := evidence{
 		SchemaVersion:  "patsnap-mcp-evidence-v1",
-		EvidenceSchema: 2,
+		EvidenceSchema: 3,
 		Provider:       "patsnap",
 		Tool:           tool,
 		RecordedAt:     time.Now().UTC().Format(time.RFC3339Nano),
@@ -269,11 +269,11 @@ func makeEvidenceWithRole(tool string, call httpCall, queryHash, cutoff, outputF
 	if normalizedQuery != "" {
 		item.QueryValidation = &queryValidationEvidence{NormalizedQuery: normalizedQuery, HasTACD: hasTACDField(normalizedQuery)}
 	}
-	item.CallReceipt = callReceipt(item.Request, response)
+	item.CallReceipt = callReceipt(item.Request, response, item.RecordedAt)
 	return item
 }
 
-func callReceipt(request requestEvidence, response responseEvidence) string {
+func callReceipt(request requestEvidence, response responseEvidence, recordedAt string) string {
 	query := ""
 	if len(request.Query) > 0 {
 		keys := make([]string, 0, len(request.Query))
@@ -298,6 +298,7 @@ func callReceipt(request requestEvidence, response responseEvidence) string {
 		strconv.Itoa(response.HTTPStatus),
 		response.Body,
 		response.Error,
+		recordedAt,
 	}
 	var framed strings.Builder
 	for _, value := range values {
@@ -638,6 +639,44 @@ func handleSearchPatents(ctx context.Context, c *patsnapClient, raw json.RawMess
 	return "", providerErr
 }
 
+func validateBibliographyData(data []json.RawMessage) error {
+	for index, raw := range data {
+		var item map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &item); err != nil || item == nil {
+			return fmt.Errorf("provider bibliography item %d must be an object", index)
+		}
+		var bibliographic map[string]json.RawMessage
+		if err := json.Unmarshal(item["bibliographic_data"], &bibliographic); err != nil || bibliographic == nil {
+			return fmt.Errorf("provider bibliography item %d missing bibliographic_data", index)
+		}
+		var abstracts []json.RawMessage
+		if err := json.Unmarshal(bibliographic["abstracts"], &abstracts); err != nil || len(abstracts) == 0 {
+			return fmt.Errorf("provider bibliography item %d abstracts must be a non-empty array", index)
+		}
+		foundText := false
+		for abstractIndex, rawAbstract := range abstracts {
+			var abstract map[string]json.RawMessage
+			if err := json.Unmarshal(rawAbstract, &abstract); err != nil || abstract == nil {
+				return fmt.Errorf("provider bibliography item %d abstract %d must be an object", index, abstractIndex)
+			}
+			if rawLang, ok := abstract["lang"]; ok {
+				var lang string
+				if err := json.Unmarshal(rawLang, &lang); err != nil {
+					return fmt.Errorf("provider bibliography item %d abstract %d lang must be a string", index, abstractIndex)
+				}
+			}
+			var text string
+			if err := json.Unmarshal(abstract["text"], &text); err == nil && strings.TrimSpace(text) != "" {
+				foundText = true
+			}
+		}
+		if !foundText {
+			return fmt.Errorf("provider bibliography item %d needs non-empty abstract text", index)
+		}
+	}
+	return nil
+}
+
 func handleSimpleBibliography(ctx context.Context, c *patsnapClient, raw json.RawMessage) (string, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
@@ -693,6 +732,8 @@ func handleSimpleBibliography(ctx context.Context, c *patsnapClient, raw json.Ra
 			providerErr = fmt.Errorf("provider response has invalid bibliography data")
 		} else if bytes.Equal(bytes.TrimSpace(provider.Data), []byte("null")) || provider.Data == nil {
 			providerErr = fmt.Errorf("provider response data must be a non-null array")
+		} else if err := validateBibliographyData(data); err != nil {
+			providerErr = err
 		}
 		if providerErr == nil {
 			if err := writeClientEvidence(c, outputFile, evidenceItem); err != nil {

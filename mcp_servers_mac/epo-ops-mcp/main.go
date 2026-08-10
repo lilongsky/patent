@@ -3,8 +3,12 @@ package main
 import (
 	"bufio"
 	"context"
+	cryptorand "crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -13,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,19 +73,66 @@ type SearchResultItem struct {
 	ID              string `json:"id"`
 	Title           string `json:"title"`
 	Abstract        string `json:"abstract"`
+	Rank            int    `json:"rank"`
 	PublicationDate string `json:"publication_date,omitempty"`
 }
 
+type SearchRequestMetadata struct {
+	OriginalKeywords string `json:"original_keywords"`
+	NormalizedCQL    string `json:"normalized_cql"`
+	Cutoff           string `json:"cutoff"`
+	MaxResults       int    `json:"max_results"`
+	OutputPath       string `json:"output_path"`
+}
+
 type SearchOutput struct {
-	Results      []SearchResultItem `json:"results"`
-	TotalResults int                `json:"total_results"`
-	Range        string             `json:"range"`
+	EvidenceSchemaVersion int                   `json:"evidence_schema_version"`
+	QueryID               string                `json:"query_id"`
+	Request               SearchRequestMetadata `json:"request"`
+	QuerySHA256           string                `json:"query_sha256"`
+	RequestSHA256         string                `json:"request_sha256"`
+	Results               []SearchResultItem    `json:"results"`
+	TotalResults          int                   `json:"total_results"`
+	Range                 string                `json:"range"`
 }
 
 type SearchSummary struct {
 	TotalResults int                `json:"total_results"`
 	SavedTo      string             `json:"saved_to"`
 	Preview      []SearchResultItem `json:"preview"`
+}
+
+const searchOutputEvidenceSchemaVersion = 3
+
+func framedSHA256(parts ...string) string {
+	hash := sha256.New()
+	for _, part := range parts {
+		encoded := []byte(part)
+		_, _ = hash.Write([]byte(strconv.Itoa(len(encoded))))
+		_, _ = hash.Write([]byte{':'})
+		_, _ = hash.Write(encoded)
+	}
+	return hex.EncodeToString(hash.Sum(nil))
+}
+
+func buildSearchMetadata(args SearchArgs, normalizedQuery, outputFile string) (SearchRequestMetadata, string, string, string) {
+	request := SearchRequestMetadata{
+		OriginalKeywords: args.Keywords,
+		NormalizedCQL:    normalizedQuery,
+		Cutoff:           args.PubDateBefore,
+		MaxResults:       args.MaxResults,
+		OutputPath:       outputFile,
+	}
+	querySHA256 := framedSHA256("epo-search-query-v1", request.NormalizedCQL)
+	requestSHA256 := framedSHA256(
+		"epo-search-request-v1",
+		request.OriginalKeywords,
+		request.NormalizedCQL,
+		request.Cutoff,
+		strconv.Itoa(request.MaxResults),
+		request.OutputPath,
+	)
+	return request, querySHA256, requestSHA256, querySHA256
 }
 
 func publicationQuery(keywords, cutoff string) (string, error) {
@@ -98,59 +150,240 @@ func publicationQuery(keywords, cutoff string) (string, error) {
 	return fmt.Sprintf(`%s AND pd within "19000101 %s"`, keywords, upper.Format("20060102")), nil
 }
 
-func workspaceOutputPath(outputFile string) (string, error) {
+type workspaceOutputHandle struct {
+	workspaceRoot       *os.Root
+	parentRoot          *os.Root
+	configuredRootPath  string
+	rootPath            string
+	requestedParentPath string
+	parentPath          string
+	outputPath          string
+	outputName          string
+	rootInfo            os.FileInfo
+	parentInfo          os.FileInfo
+}
+
+func (h *workspaceOutputHandle) Close() error {
+	var firstErr error
+	if h.parentRoot != nil {
+		if err := h.parentRoot.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	if h.workspaceRoot != nil {
+		if err := h.workspaceRoot.Close(); firstErr == nil && err != nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func resolveWorkspaceOutput(outputFile string) (string, string, string, string, error) {
 	if !filepath.IsAbs(outputFile) {
-		return "", fmt.Errorf("output_file must be an absolute path under PATENT_WORKSPACE_ROOT")
+		return "", "", "", "", fmt.Errorf("output_file must be an absolute path under PATENT_WORKSPACE_ROOT")
 	}
 	root := strings.TrimSpace(os.Getenv("PATENT_WORKSPACE_ROOT"))
 	if root == "" {
-		return "", fmt.Errorf("PATENT_WORKSPACE_ROOT must be set before writing output_file")
+		return "", "", "", "", fmt.Errorf("PATENT_WORKSPACE_ROOT must be set before writing output_file")
 	}
-	rootPath, err := filepath.Abs(root)
+	configuredRootPath, err := filepath.Abs(root)
 	if err != nil {
-		return "", fmt.Errorf("invalid PATENT_WORKSPACE_ROOT: %w", err)
+		return "", "", "", "", fmt.Errorf("invalid PATENT_WORKSPACE_ROOT: %w", err)
 	}
-	rootPath, err = filepath.EvalSymlinks(rootPath)
+	rootPath, err := filepath.EvalSymlinks(configuredRootPath)
 	if err != nil {
-		return "", fmt.Errorf("resolve PATENT_WORKSPACE_ROOT: %w", err)
+		return "", "", "", "", fmt.Errorf("resolve PATENT_WORKSPACE_ROOT: %w", err)
 	}
 	outputPath, err := filepath.Abs(outputFile)
 	if err != nil {
-		return "", fmt.Errorf("invalid output_file: %w", err)
+		return "", "", "", "", fmt.Errorf("invalid output_file: %w", err)
 	}
-	outputDir, err := filepath.EvalSymlinks(filepath.Dir(outputPath))
+	requestedParentPath := filepath.Dir(outputPath)
+	parentPath, err := filepath.EvalSymlinks(requestedParentPath)
 	if err != nil {
-		return "", fmt.Errorf("output_file parent must already exist: %w", err)
+		return "", "", "", "", fmt.Errorf("output_file parent must already exist: %w", err)
 	}
-	outputPath = filepath.Join(outputDir, filepath.Base(outputPath))
-	relative, err := filepath.Rel(rootPath, outputPath)
+	parentInfo, err := os.Stat(parentPath)
+	if err != nil || !parentInfo.IsDir() {
+		return "", "", "", "", fmt.Errorf("output_file parent must be a directory: %w", err)
+	}
+	outputPath = filepath.Join(parentPath, filepath.Base(outputPath))
+	relative, err := filepath.Rel(rootPath, parentPath)
 	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("output_file must stay under PATENT_WORKSPACE_ROOT")
+		return "", "", "", "", fmt.Errorf("output_file must stay under PATENT_WORKSPACE_ROOT")
 	}
-	return outputPath, nil
+	return outputPath, configuredRootPath, rootPath, requestedParentPath, nil
 }
 
-func writeSearchOutput(outputFile string, output SearchOutput) error {
-	dir := filepath.Dir(outputFile)
-	temporary, err := os.CreateTemp(dir, ".epo-search-*.json")
+func workspaceOutputPath(outputFile string) (string, error) {
+	outputPath, _, _, _, err := resolveWorkspaceOutput(outputFile)
+	return outputPath, err
+}
+
+func openWorkspaceOutput(outputFile string) (*workspaceOutputHandle, error) {
+	outputPath, configuredRootPath, rootPath, requestedParentPath, err := resolveWorkspaceOutput(outputFile)
 	if err != nil {
-		return fmt.Errorf("create output file: %w", err)
+		return nil, err
 	}
-	temporaryName := temporary.Name()
-	defer os.Remove(temporaryName)
+	workspaceRoot, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace root: %w", err)
+	}
+	closeRoot := true
+	defer func() {
+		if closeRoot {
+			_ = workspaceRoot.Close()
+		}
+	}()
+	rootInfo, err := workspaceRoot.Stat(".")
+	if err != nil {
+		return nil, fmt.Errorf("snapshot workspace root: %w", err)
+	}
+	parentPath := filepath.Dir(outputPath)
+	parentRelative, err := filepath.Rel(rootPath, parentPath)
+	if err != nil || parentRelative == ".." || strings.HasPrefix(parentRelative, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("output_file parent must stay under PATENT_WORKSPACE_ROOT")
+	}
+	parentRoot, err := workspaceRoot.OpenRoot(parentRelative)
+	if err != nil {
+		return nil, fmt.Errorf("open output parent: %w", err)
+	}
+	handle := &workspaceOutputHandle{
+		workspaceRoot:       workspaceRoot,
+		parentRoot:          parentRoot,
+		configuredRootPath:  configuredRootPath,
+		rootPath:            rootPath,
+		requestedParentPath: requestedParentPath,
+		parentPath:          parentPath,
+		outputPath:          outputPath,
+		outputName:          filepath.Base(outputPath),
+		rootInfo:            rootInfo,
+	}
+	handle.parentInfo, err = parentRoot.Stat(".")
+	if err != nil {
+		_ = parentRoot.Close()
+		return nil, fmt.Errorf("snapshot output parent: %w", err)
+	}
+	if err := handle.verifyDirectories(); err != nil {
+		_ = parentRoot.Close()
+		return nil, err
+	}
+	closeRoot = false
+	return handle, nil
+}
+
+func (h *workspaceOutputHandle) verifyDirectories() error {
+	currentRoot, err := os.Stat(h.configuredRootPath)
+	if err != nil || !os.SameFile(currentRoot, h.rootInfo) {
+		return fmt.Errorf("workspace root changed during output publication")
+	}
+	currentParentPath, err := filepath.EvalSymlinks(h.requestedParentPath)
+	if err != nil || filepath.Clean(currentParentPath) != filepath.Clean(h.parentPath) {
+		return fmt.Errorf("output parent changed during output publication")
+	}
+	currentParent, err := os.Stat(h.requestedParentPath)
+	if err != nil || !os.SameFile(currentParent, h.parentInfo) {
+		return fmt.Errorf("output parent changed during output publication")
+	}
+	heldRoot, err := h.workspaceRoot.Stat(".")
+	if err != nil || !os.SameFile(heldRoot, h.rootInfo) {
+		return fmt.Errorf("held workspace root identity changed")
+	}
+	heldParent, err := h.parentRoot.Stat(".")
+	if err != nil || !os.SameFile(heldParent, h.parentInfo) {
+		return fmt.Errorf("held output parent identity changed")
+	}
+	return nil
+}
+
+func (h *workspaceOutputHandle) createTemporary() (*os.File, string, error) {
+	for attempt := 0; attempt < 16; attempt++ {
+		var random [16]byte
+		if _, err := cryptorand.Read(random[:]); err != nil {
+			return nil, "", fmt.Errorf("generate temporary output name: %w", err)
+		}
+		name := ".epo-search-" + hex.EncodeToString(random[:]) + ".json"
+		file, err := h.parentRoot.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, "", fmt.Errorf("create output file: %w", err)
+		}
+		return file, name, nil
+	}
+	return nil, "", fmt.Errorf("create output file: temporary name collision")
+}
+
+func (h *workspaceOutputHandle) publish(output SearchOutput) error {
+	if err := h.verifyDirectories(); err != nil {
+		return err
+	}
+	temporary, temporaryName, err := h.createTemporary()
+	if err != nil {
+		return err
+	}
+	temporaryRemoved := false
+	defer func() {
+		if !temporaryRemoved {
+			_ = h.parentRoot.Remove(temporaryName)
+		}
+	}()
 	encoder := json.NewEncoder(temporary)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(output); err != nil {
-		temporary.Close()
+		_ = temporary.Close()
 		return fmt.Errorf("encode output: %w", err)
+	}
+	if err := temporary.Sync(); err != nil {
+		_ = temporary.Close()
+		return fmt.Errorf("sync output: %w", err)
 	}
 	if err := temporary.Close(); err != nil {
 		return fmt.Errorf("close output: %w", err)
 	}
-	if err := os.Rename(temporaryName, outputFile); err != nil {
-		return fmt.Errorf("commit output: %w", err)
+	temporaryInfo, err := h.parentRoot.Stat(temporaryName)
+	if err != nil {
+		return fmt.Errorf("stat temporary output: %w", err)
 	}
+	removePublished := func() {
+		finalInfo, statErr := h.parentRoot.Lstat(h.outputName)
+		if statErr == nil && os.SameFile(temporaryInfo, finalInfo) {
+			_ = h.parentRoot.Remove(h.outputName)
+		}
+	}
+	if err := h.verifyDirectories(); err != nil {
+		return err
+	}
+	if err := h.parentRoot.Link(temporaryName, h.outputName); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("commit output: target already exists: %w", err)
+		}
+		return fmt.Errorf("commit output without replacement: %w", err)
+	}
+	finalInfo, err := h.parentRoot.Lstat(h.outputName)
+	if err != nil || !os.SameFile(temporaryInfo, finalInfo) {
+		removePublished()
+		return fmt.Errorf("commit output: published file identity mismatch")
+	}
+	if err := h.verifyDirectories(); err != nil {
+		removePublished()
+		return err
+	}
+	if err := h.parentRoot.Remove(temporaryName); err != nil {
+		return fmt.Errorf("remove temporary output: %w", err)
+	}
+	temporaryRemoved = true
 	return nil
+}
+
+func writeSearchOutput(outputFile string, output SearchOutput) error {
+	handle, err := openWorkspaceOutput(outputFile)
+	if err != nil {
+		return err
+	}
+	defer handle.Close()
+	return handle.publish(output)
 }
 
 type publishedSearchClient struct {
@@ -804,6 +1037,17 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 	if args.MaxResults > 100 {
 		args.MaxResults = 100
 	}
+	outputFile := ""
+	var outputHandle *workspaceOutputHandle
+	if args.OutputFile != "" {
+		handle, err := openWorkspaceOutput(args.OutputFile)
+		if err != nil {
+			return "", err
+		}
+		outputHandle = handle
+		defer outputHandle.Close()
+		outputFile = handle.outputPath
+	}
 
 	if err := validateCQL(args.Keywords); err != nil {
 		return "", err
@@ -832,23 +1076,27 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 			ID:              r.PubNumber,
 			Title:           r.Title,
 			Abstract:        r.Abstract,
+			Rank:            len(items) + 1,
 			PublicationDate: r.Date,
 		})
 	}
 
 	n := len(items)
+	normalizedQuery := strings.TrimSpace(query)
+	request, querySHA256, requestSHA256, queryID := buildSearchMetadata(args, normalizedQuery, outputFile)
 	output := SearchOutput{
-		Results:      items,
-		TotalResults: totalCount,
-		Range:        fmt.Sprintf("1-%d", n),
+		EvidenceSchemaVersion: searchOutputEvidenceSchemaVersion,
+		QueryID:               queryID,
+		Request:               request,
+		QuerySHA256:           querySHA256,
+		RequestSHA256:         requestSHA256,
+		Results:               items,
+		TotalResults:          totalCount,
+		Range:                 fmt.Sprintf("1-%d", n),
 	}
 
-	if args.OutputFile != "" {
-		outputFile, err := workspaceOutputPath(args.OutputFile)
-		if err != nil {
-			return "", err
-		}
-		if err := writeSearchOutput(outputFile, output); err != nil {
+	if outputHandle != nil {
+		if err := outputHandle.publish(output); err != nil {
 			return "", err
 		}
 		preview := items

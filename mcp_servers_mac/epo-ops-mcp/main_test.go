@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,6 +77,287 @@ func TestPublicationQueryUsesStrictlyEarlierCutoff(t *testing.T) {
 	}
 	if _, err := publicationQuery("ta=battery", "20240230"); err == nil {
 		t.Fatal("expected invalid calendar date to fail")
+	}
+}
+
+func TestSearchOutputMetadataUsesDeterministicRequestBinding(t *testing.T) {
+	args := SearchArgs{Keywords: "ta=battery", MaxResults: 80, PubDateBefore: "20240201"}
+	request, queryHash, requestHash, queryID := buildSearchMetadata(args, `ta=battery AND pd within "19000101 20240131"`, "/workspace/evidence/epo.json")
+	if request.OriginalKeywords != args.Keywords || request.NormalizedCQL == request.OriginalKeywords || request.MaxResults != 80 {
+		t.Fatalf("unexpected request metadata: %#v", request)
+	}
+	if queryHash == requestHash || queryID != queryHash {
+		t.Fatalf("query/request hashes are not independently bound: %q %q %q", queryHash, requestHash, queryID)
+	}
+	if framedSHA256("ab", "c") == framedSHA256("a", "bc") {
+		t.Fatal("length framing must distinguish concatenation boundaries")
+	}
+	changed := args
+	changed.OutputFile = "/workspace/evidence/other.json"
+	_, _, changedRequestHash, _ := buildSearchMetadata(changed, request.NormalizedCQL, changed.OutputFile)
+	if changedRequestHash == requestHash {
+		t.Fatal("output path must be part of request hash")
+	}
+}
+
+func TestSearchOutputCarriesVersionedToolRequestEvidence(t *testing.T) {
+	args := SearchArgs{Keywords: "ta=battery", MaxResults: 80, PubDateBefore: "20240201"}
+	request, queryHash, requestHash, queryID := buildSearchMetadata(args, "ta=battery", "")
+	output := SearchOutput{
+		EvidenceSchemaVersion: searchOutputEvidenceSchemaVersion,
+		QueryID:               queryID,
+		Request:               request,
+		QuerySHA256:           queryHash,
+		RequestSHA256:         requestHash,
+		Results:               []SearchResultItem{{ID: "EP.1.A1", Rank: 1}},
+		TotalResults:          1,
+		Range:                 "1-1",
+	}
+	payload, err := json.Marshal(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]interface{}
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"evidence_schema_version", "query_id", "request", "query_sha256", "request_sha256", "results", "total_results", "range"} {
+		if _, ok := decoded[key]; !ok {
+			t.Fatalf("SearchOutput missing %q: %s", key, payload)
+		}
+	}
+	requestPayload, ok := decoded["request"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("SearchOutput request is not an object: %s", payload)
+	}
+	for _, key := range []string{"original_keywords", "normalized_cql", "cutoff", "max_results", "output_path"} {
+		if _, ok := requestPayload[key]; !ok {
+			t.Fatalf("SearchOutput.request missing %q: %s", key, payload)
+		}
+	}
+}
+
+func TestWriteSearchOutputDoesNotReplaceSealedTarget(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "epo-search.json")
+	t.Setenv("PATENT_WORKSPACE_ROOT", filepath.Dir(path))
+	args := SearchArgs{Keywords: "ta=battery", MaxResults: 80, PubDateBefore: "20240201"}
+	request, queryHash, requestHash, queryID := buildSearchMetadata(args, "ta=battery", path)
+	output := SearchOutput{
+		EvidenceSchemaVersion: searchOutputEvidenceSchemaVersion,
+		QueryID:               queryID,
+		Request:               request,
+		QuerySHA256:           queryHash,
+		RequestSHA256:         requestHash,
+		Results:               []SearchResultItem{{ID: "EP.1.A1", Rank: 1}},
+		TotalResults:          1,
+		Range:                 "1-1",
+	}
+	if err := writeSearchOutput(path, output); err != nil {
+		t.Fatalf("first publication failed: %v", err)
+	}
+	sealed, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output.QueryID = "replacement"
+	if err := writeSearchOutput(path, output); err == nil {
+		t.Fatal("expected existing sealed output to reject replacement")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(sealed) {
+		t.Fatalf("existing sealed output changed: before %q after %q", sealed, got)
+	}
+}
+
+func TestWriteSearchOutputRejectsHardlinkAndSymlinkTargets(t *testing.T) {
+	t.Run("hardlink", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("PATENT_WORKSPACE_ROOT", root)
+		source := filepath.Join(root, "sealed-source.json")
+		output := filepath.Join(root, "sealed-output.json")
+		sealed := []byte("sealed bytes\n")
+		if err := os.WriteFile(source, sealed, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(source, output); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.Stat(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeSearchOutput(output, testSearchOutput(output)); err == nil {
+			t.Fatal("hardlink target was replaced")
+		}
+		after, err := os.Stat(source)
+		if err != nil || !os.SameFile(before, after) {
+			t.Fatalf("hardlink inode changed: before=%v after=%v err=%v", before, after, err)
+		}
+		got, err := os.ReadFile(source)
+		if err != nil || string(got) != string(sealed) {
+			t.Fatalf("hardlink bytes changed: %q err=%v", got, err)
+		}
+	})
+
+	t.Run("symlink", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("PATENT_WORKSPACE_ROOT", root)
+		target := filepath.Join(root, "sealed-target.json")
+		output := filepath.Join(root, "sealed-output.json")
+		sealed := []byte("sealed bytes\n")
+		if err := os.WriteFile(target, sealed, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, output); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeSearchOutput(output, testSearchOutput(output)); err == nil {
+			t.Fatal("symlink target was replaced")
+		}
+		got, err := os.ReadFile(target)
+		if err != nil || string(got) != string(sealed) {
+			t.Fatalf("symlink target bytes changed: %q err=%v", got, err)
+		}
+		info, err := os.Lstat(output)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("output symlink changed: %#v err=%v", info, err)
+		}
+	})
+}
+
+func testSearchOutput(path string) SearchOutput {
+	args := SearchArgs{Keywords: "ta=battery", MaxResults: 80, PubDateBefore: "20240201", OutputFile: path}
+	request, querySHA256, requestSHA256, queryID := buildSearchMetadata(args, "ta=battery", path)
+	return SearchOutput{
+		EvidenceSchemaVersion: searchOutputEvidenceSchemaVersion,
+		QueryID:               queryID,
+		Request:               request,
+		QuerySHA256:           querySHA256,
+		RequestSHA256:         requestSHA256,
+		Results:               []SearchResultItem{{ID: "EP.1.A1", Rank: 1}},
+		TotalResults:          1,
+		Range:                 "1-1",
+	}
+}
+
+func TestWriteSearchOutputRejectsReplacedParent(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "evidence")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	output := filepath.Join(parent, "raw.json")
+	if err := os.Rename(parent, filepath.Join(root, "evidence-sealed")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSearchOutput(output, testSearchOutput(output)); err == nil {
+		t.Fatal("replaced parent was accepted")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "raw.json")); !os.IsNotExist(err) {
+		t.Fatalf("replaced parent received output: %v", err)
+	}
+	if leftovers, err := filepath.Glob(filepath.Join(outside, ".epo-search-*.json")); err != nil || len(leftovers) != 0 {
+		t.Fatalf("temporary files leaked outside held parent: %v %v", leftovers, err)
+	}
+}
+
+func TestWorkspaceOutputHandleRejectsParentReplacementAfterOpen(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "evidence")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	output := filepath.Join(parent, "raw.json")
+	handle, err := openWorkspaceOutput(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealedParent := filepath.Join(root, "evidence-sealed")
+	if err := os.Rename(parent, sealedParent); err != nil {
+		handle.Close()
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, parent); err != nil {
+		handle.Close()
+		t.Fatal(err)
+	}
+	err = handle.publish(testSearchOutput(output))
+	closeErr := handle.Close()
+	if err == nil {
+		t.Fatal("parent replacement after open was accepted")
+	}
+	if closeErr != nil {
+		t.Fatalf("closing output handle: %v", closeErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(outside, "raw.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("replaced parent received output: %v", statErr)
+	}
+	if leftovers, globErr := filepath.Glob(filepath.Join(sealedParent, ".epo-search-*.json")); globErr != nil || len(leftovers) != 0 {
+		t.Fatalf("temporary files leaked in held parent: %v %v", leftovers, globErr)
+	}
+}
+
+func TestWriteSearchOutputRejectsReplacedWorkspaceRoot(t *testing.T) {
+	root := t.TempDir()
+	rootLink := filepath.Join(t.TempDir(), "workspace")
+	if err := os.Symlink(root, rootLink); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(root, "evidence")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", rootLink)
+	output := filepath.Join(rootLink, "evidence", "raw.json")
+	if err := os.Remove(rootLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, rootLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSearchOutput(output, testSearchOutput(output)); err == nil {
+		t.Fatal("replaced workspace root was accepted")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "evidence", "raw.json")); !os.IsNotExist(err) {
+		t.Fatalf("replaced workspace root received output: %v", err)
+	}
+}
+
+func TestWriteSearchOutputRejectsReplacedParentSymlink(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "evidence-target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(root, "evidence")
+	if err := os.Symlink(target, parent); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	output := filepath.Join(parent, "raw.json")
+	if err := os.Remove(parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSearchOutput(output, testSearchOutput(output)); err == nil {
+		t.Fatal("replaced parent symlink was accepted")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "raw.json")); !os.IsNotExist(err) {
+		t.Fatalf("replaced parent symlink received output: %v", err)
 	}
 }
 
