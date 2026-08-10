@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -488,6 +489,65 @@ class CandidateGateTest(unittest.TestCase):
     def test_valid_amendment_candidate_passes(self):
         self.assertEqual(
             self._call_candidate_gate("amendment-review:oa_03", "attempt_001"), 0)
+
+    def test_candidate_result_hardlink_is_rejected_without_state_change(self):
+        alias = self.amendment_path.with_name("result-alias.json")
+        os.link(self.amendment_path, alias)
+        try:
+            state_path = self.root / "workflow_state.json"
+            before = state_path.read_bytes()
+            self.assertNotEqual(
+                self._call_candidate_gate("amendment-review:oa_03", "attempt_001"), 0
+            )
+            self.assertEqual(before, state_path.read_bytes())
+        finally:
+            alias.unlink()
+
+    def test_candidate_file_snapshot_rejects_rewrite_and_replace(self):
+        original = self.amendment_path.read_bytes()
+        read, value = CANDIDATE._read_file(
+            self.amendment_path, "candidate result", parse_json=True
+        )
+        self.assertIsInstance(value, dict)
+        self.amendment_path.write_bytes(original + b" ")
+        with self.assertRaisesRegex(CANDIDATE.CandidateError, "changed after reading"):
+            CANDIDATE._verify_file_reads([read])
+
+        self.amendment_path.write_bytes(original)
+        read, _ = CANDIDATE._read_file(self.amendment_path, "candidate result")
+        replacement = self.amendment_path.with_name("replacement.json")
+        replacement.write_bytes(original)
+        os.replace(replacement, self.amendment_path)
+        with self.assertRaisesRegex(CANDIDATE.CandidateError, "changed after reading"):
+            CANDIDATE._verify_file_reads([read])
+
+    def test_selection_operations_reject_result_drift_without_state_write(self):
+        role = "amended_claims"
+        task_key = f"case-document:oa_03:{role}"
+        task = self.state["tasks"][task_key]
+        attempt = task["attempts"][0]
+        result_path = self.root / attempt["output_file"]
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        self.state["reply_rounds"][self.round_id]["selected_case_documents"].pop(role)
+        self._make_pending_selection(task_key)
+        round_state = self.state["reply_rounds"][self.round_id]
+        round_state["status"] = "input_ready"
+        for field in ("selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply"):
+            round_state.pop(field, None)
+        attempt["input_files"] = [result["source_copy_path"]]
+        self._save_state()
+
+        state_path = self.root / "workflow_state.json"
+        live_state = json.loads(state_path.read_text(encoding="utf-8"))
+        selection = CANDIDATE.evaluate_candidate(
+            self.root, live_state, task_key, "attempt_001", cleanup_delivery=False
+        )
+        before = state_path.read_bytes()
+        original = result_path.read_bytes()
+        result_path.write_bytes(original + b" ")
+        with self.assertRaisesRegex(CANDIDATE.CandidateError, "changed after reading"):
+            CANDIDATE._selection_operations(live_state, selection, task_key, "attempt_001")
+        self.assertEqual(before, state_path.read_bytes())
 
     def test_case_document_candidate_selects_first_pointer(self):
         role = "amended_claims"

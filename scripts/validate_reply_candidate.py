@@ -13,11 +13,12 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import stat
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,6 +75,12 @@ class CandidateError(ValueError):
     """A deliberately content-free candidate eligibility failure."""
 
 
+class _FileRead(NamedTuple):
+    path: Path
+    identity: tuple[int, int, int, int, int]
+    digest: str
+
+
 def _fail(message: str) -> int:
     print(f"CANDIDATE GATE: {message}")
     return 1
@@ -89,6 +96,66 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
+
+
+def _read_file(
+    path: Path,
+    label: str,
+    *,
+    parse_json: bool = False,
+    reads: list[_FileRead] | None = None,
+) -> tuple[_FileRead, dict[str, Any] | None]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise CandidateError(f"{label} is unreadable") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise CandidateError(f"{label} is not a unique regular file")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(fd)
+        identity = _file_identity(before)
+        if _file_identity(after) != identity:
+            raise CandidateError(f"{label} changed while reading")
+    except OSError as exc:
+        raise CandidateError(f"{label} is unreadable") from exc
+    finally:
+        os.close(fd)
+
+    payload = b"".join(chunks)
+    read = _FileRead(path, identity, hashlib.sha256(payload).hexdigest())
+    if reads is not None:
+        reads.append(read)
+    if not parse_json:
+        return read, None
+    try:
+        value = json.loads(payload.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise CandidateError(f"{label} is unreadable") from exc
+    if not isinstance(value, dict):
+        raise CandidateError(f"{label} is not an object")
+    return read, value
+
+
+def _verify_file_reads(reads: list[_FileRead] | tuple[_FileRead, ...]) -> None:
+    for read in reads:
+        try:
+            info = os.stat(read.path, follow_symlinks=False)
+        except OSError as exc:
+            raise CandidateError(f"{read.path} is unreadable") from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or _file_identity(info) != read.identity:
+            raise CandidateError(f"{read.path} changed after reading")
 
 
 def _resolve(root: Path, relative: object, label: str) -> Path:
@@ -116,13 +183,14 @@ def _resolve(root: Path, relative: object, label: str) -> Path:
     return resolved
 
 
-def _load_json(path: Path, label: str) -> dict[str, Any]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise CandidateError(f"{label} is unreadable") from exc
-    if not isinstance(value, dict):
-        raise CandidateError(f"{label} is not an object")
+def _load_json(
+    path: Path,
+    label: str,
+    *,
+    reads: list[_FileRead] | None = None,
+) -> dict[str, Any]:
+    _read, value = _read_file(path, label, parse_json=True, reads=reads)
+    assert value is not None
     return value
 
 
@@ -254,22 +322,26 @@ def _exact_attempt_paths(
     return _resolve(task_dir, expected_output, "candidate result_file"), None
 
 
-def _require_stored_hash(attempt: dict[str, Any], output_path: Path) -> str:
+def _require_stored_hash(attempt: dict[str, Any], actual: str) -> str:
     stored = attempt.get("result_sha256")
     if not VALIDATOR.valid_hash(stored):
         raise CandidateError("candidate result_sha256 is invalid")
-    actual = _sha256_file(output_path)
     if stored != actual:
         raise CandidateError("candidate result_sha256 mismatch")
     return actual
 
 
-def _reply_outcome(task_dir: Path, round_state: dict[str, Any]) -> str:
+def _reply_outcome(
+    task_dir: Path,
+    round_state: dict[str, Any],
+    *,
+    reads: list[_FileRead] | None = None,
+) -> str:
     pointer = round_state.get("selected_reply_review")
     if not isinstance(pointer, dict):
         raise CandidateError("selected reply-review pointer is missing")
     result_path = _resolve(task_dir, pointer.get("result_file"), "selected reply-review result_file")
-    result = _load_json(result_path, "selected reply-review result")
+    result = _load_json(result_path, "selected reply-review result", reads=reads)
     outcome = result.get("outcome")
     if outcome not in VALIDATOR.OUTPUT_NAMES:
         raise CandidateError("selected reply-review outcome has no delivery Markdown")
@@ -412,14 +484,19 @@ def _validate_round_candidate(task_dir: Path, state: dict[str, Any]) -> None:
         raise CandidateError(_sanitize_error(errors[0]))
 
 
-def _recheck_route(task_dir: Path, round_state: dict[str, Any]) -> str:
+def _recheck_route(
+    task_dir: Path,
+    round_state: dict[str, Any],
+    *,
+    reads: list[_FileRead] | None = None,
+) -> str:
     if round_state.get("status") != "reply_prechecked":
         raise CandidateError("evidence recheck requires reply_prechecked round")
     precheck_pointer = round_state.get("selected_reply_precheck")
     if not isinstance(precheck_pointer, dict):
         raise CandidateError("evidence recheck requires selected precheck")
     precheck_path = _resolve(task_dir, precheck_pointer.get("result_file"), "selected precheck result_file")
-    route = _load_json(precheck_path, "selected precheck result").get("route")
+    route = _load_json(precheck_path, "selected precheck result", reads=reads).get("route")
     if route not in {"reuse_feature_compare_rerun_judge", "rerun_feature_compare_judge"}:
         raise CandidateError("evidence recheck route is invalid")
     return route
@@ -500,6 +577,8 @@ def _validate_reply_recheck_payload(
     context: dict[str, str],
     result: dict[str, Any],
     result_path: Path,
+    *,
+    reads: list[_FileRead] | None = None,
 ) -> None:
     amendment, task_info_path, task_info_sha256, claims_sha256 = _recheck_metadata_inputs(task_dir, state, round_state)
     metadata_errors: list[str] = []
@@ -525,7 +604,9 @@ def _validate_reply_recheck_payload(
         )
         errors: list[str] = []
         VALIDATOR.require(result.get("doc_id") == context["doc_id"], f"{result_path}: recheck compare doc_id mismatch", errors)
-        feature = _selected_recheck_pointer(task_dir, state, f"reply-feature:oa_{context['number']}")
+        feature = _selected_recheck_pointer(
+            task_dir, state, f"reply-feature:oa_{context['number']}", reads=reads
+        )
         VALIDATOR.require(result.get("feature_result_file") == feature["result_file"], f"{result_path}: feature_result_file mismatch", errors)
         VALIDATOR.require(result.get("feature_result_sha256") == feature["result_sha256"], f"{result_path}: feature_result_sha256 mismatch", errors)
         if not VALIDATOR.valid_hash(result.get("selected_fulltext_sha256")):
@@ -547,7 +628,7 @@ def _validate_reply_recheck_payload(
             raise CandidateError(_sanitize_error(errors[0]))
         return
 
-    route = _recheck_route(task_dir, round_state)
+    route = _recheck_route(task_dir, round_state, reads=reads)
     required = RECHECK_COMMON_FIELDS | {
         "feature_result_file", "feature_result_sha256", "compare_result_files", "compare_result_sha256s",
     }
@@ -564,9 +645,13 @@ def _validate_reply_recheck_payload(
     if not VALIDATOR.valid_hash(result.get("feature_result_sha256")):
         errors.append(f"{result_path}: feature_result_sha256 must be SHA-256")
     if route == "rerun_feature_compare_judge":
-        feature = _selected_recheck_pointer(task_dir, state, f"reply-feature:oa_{context['number']}")
+        feature = _selected_recheck_pointer(
+            task_dir, state, f"reply-feature:oa_{context['number']}", reads=reads
+        )
         compare_pointers = [
-            _selected_recheck_pointer(task_dir, state, f"reply-compare:oa_{context['number']}:{doc_id}")
+            _selected_recheck_pointer(
+                task_dir, state, f"reply-compare:oa_{context['number']}:{doc_id}", reads=reads
+            )
             for doc_id in _recheck_doc_ids(task_dir, state)
         ]
     else:
@@ -597,6 +682,8 @@ def _selected_recheck_pointer(
     task_dir: Path,
     state: dict[str, Any],
     task_key: str,
+    *,
+    reads: list[_FileRead] | None = None,
 ) -> dict[str, Any]:
     context = _context(task_key)
     if context["kind"] != "recheck":
@@ -623,7 +710,10 @@ def _selected_recheck_pointer(
     output_path, _ = _exact_attempt_paths(
         task_dir, attempt, context, attempt_id, outcome=None, strict_reply=True
     )
-    result_sha256 = _require_stored_hash(attempt, output_path)
+    result_read, _ = _read_file(
+        output_path, "selected recheck result", parse_json=True, reads=reads
+    )
+    result_sha256 = _require_stored_hash(attempt, result_read.digest)
     return {
         "task_key": task_key,
         "attempt_id": attempt_id,
@@ -637,6 +727,8 @@ def _full_recheck_pointer(
     state: dict[str, Any],
     candidate_key: str,
     candidate_pointer: dict[str, Any],
+    *,
+    reads: list[_FileRead] | None = None,
 ) -> dict[str, Any]:
     context = _context(candidate_key)
     if context.get("recheck_kind") != "judge":
@@ -644,13 +736,17 @@ def _full_recheck_pointer(
     doc_ids = _recheck_doc_ids(task_dir, state)
     notice_round = context["number"]
     feature_key = f"reply-feature:oa_{notice_round}"
-    feature = candidate_pointer if candidate_key == feature_key else _selected_recheck_pointer(task_dir, state, feature_key)
+    feature = (
+        candidate_pointer
+        if candidate_key == feature_key
+        else _selected_recheck_pointer(task_dir, state, feature_key, reads=reads)
+    )
     compares = []
     for doc_id in doc_ids:
         compare_key = f"reply-compare:oa_{notice_round}:{doc_id}"
         compares.append(
             candidate_pointer if candidate_key == compare_key
-            else _selected_recheck_pointer(task_dir, state, compare_key)
+            else _selected_recheck_pointer(task_dir, state, compare_key, reads=reads)
         )
     return {
         "mode": "full",
@@ -667,11 +763,13 @@ def _judge_recheck_pointer(
     round_state: dict[str, Any],
     candidate_key: str,
     judge_pointer: dict[str, Any],
+    *,
+    reads: list[_FileRead] | None = None,
 ) -> dict[str, Any]:
     """Build the first selected pointer for either recheck route."""
     if round_state.get("selected_evidence_recheck") is not None:
         raise CandidateError("evidence recheck is already selected")
-    route = _recheck_route(task_dir, round_state)
+    route = _recheck_route(task_dir, round_state, reads=reads)
     if route == "reuse_feature_compare_rerun_judge":
         doc_ids = _recheck_doc_ids(task_dir, state)
         return {
@@ -679,7 +777,7 @@ def _judge_recheck_pointer(
             "existing_doc_ids": doc_ids,
             "judge": judge_pointer,
         }
-    return _full_recheck_pointer(task_dir, state, candidate_key, judge_pointer)
+    return _full_recheck_pointer(task_dir, state, candidate_key, judge_pointer, reads=reads)
 
 
 def _sanitize_error(value: str) -> str:
@@ -702,7 +800,11 @@ def evaluate_candidate(
     if attempt.get("status") not in {"running", "completed", "late_completed"}:
         raise CandidateError("candidate attempt is not completed or pending")
 
-    reply_outcome = _reply_outcome(task_dir, round_state) if context["agent"] == "reply" else None
+    reads: list[_FileRead] = []
+    reply_outcome = (
+        _reply_outcome(task_dir, round_state, reads=reads)
+        if context["agent"] == "reply" else None
+    )
     output_path, delivery_path = _exact_attempt_paths(
         task_dir,
         attempt,
@@ -711,16 +813,24 @@ def evaluate_candidate(
         outcome=reply_outcome,
         strict_reply=not cleanup_delivery,
     )
-    result_sha256 = _require_stored_hash(attempt, output_path)
+    output_read, output_value = _read_file(
+        output_path,
+        "candidate output" if context["agent"] == "reply" else "candidate result",
+        parse_json=context["agent"] != "reply",
+        reads=reads,
+    )
+    result_sha256 = _require_stored_hash(attempt, output_read.digest)
     if delivery_path is not None:
-        if _sha256_file(delivery_path) != result_sha256:
+        delivery_read, _ = _read_file(delivery_path, "delivery file", reads=reads)
+        if delivery_read.digest != result_sha256:
             if cleanup_delivery:
                 _remove_corrupt_delivery_if_safe(task_dir, output_path, delivery_path, round_state, context)
             raise CandidateError("attempt-local and delivery hash mismatch")
 
     candidate_result: dict[str, Any] | None = None
     if context["agent"] != "reply":
-        candidate_result = _load_json(output_path, "candidate result")
+        assert output_value is not None
+        candidate_result = output_value
         if candidate_result.get("task_key") != candidate_key or candidate_result.get("attempt_id") != attempt_id:
             raise CandidateError("candidate result identity mismatch")
         if context["kind"] == "case_document":
@@ -749,18 +859,20 @@ def evaluate_candidate(
             if candidate_result.get("status") != "success" or candidate_result.get("case_document_role") != context["role"]:
                 raise CandidateError("case-document candidate is not a successful role-bound result")
         elif context["kind"] == "recheck" and context["recheck_kind"] in {"feature", "compare"}:
-            route = _recheck_route(task_dir, round_state)
+            route = _recheck_route(task_dir, round_state, reads=reads)
             if route != "rerun_feature_compare_judge":
                 raise CandidateError("feature/compare selection requires rerun_feature_compare_judge route")
             if context["recheck_kind"] == "compare":
                 _selected_recheck_pointer(
-                    task_dir, state, f"reply-feature:oa_{context['number']}"
+                    task_dir, state, f"reply-feature:oa_{context['number']}", reads=reads
                 )
             _validate_reply_recheck_payload(
-                task_dir, state, round_state, context, candidate_result, output_path
+                task_dir, state, round_state, context, candidate_result, output_path, reads=reads
             )
         elif context["kind"] == "recheck" and context["recheck_kind"] == "judge":
-            _validate_reply_recheck_payload(task_dir, state, round_state, context, candidate_result, output_path)
+            _validate_reply_recheck_payload(
+                task_dir, state, round_state, context, candidate_result, output_path, reads=reads
+            )
 
     pointer: dict[str, Any] = {
         "task_key": candidate_key,
@@ -775,7 +887,9 @@ def evaluate_candidate(
         pointer["result_file"] = attempt["output_file"]
 
     if context["kind"] == "recheck" and context["recheck_kind"] == "judge":
-        pointer = _judge_recheck_pointer(task_dir, state, round_state, candidate_key, pointer)
+        pointer = _judge_recheck_pointer(
+            task_dir, state, round_state, candidate_key, pointer, reads=reads
+        )
 
     if context["kind"] == "case_document":
         round_status = round_state.get("status")
@@ -864,6 +978,7 @@ def evaluate_candidate(
         "pointer": pointer,
         "round_status": round_status,
         "synthetic_state": synthetic,
+        "file_reads": reads,
     }
 
 
@@ -873,6 +988,7 @@ def _selection_operations(
     candidate_key: str,
     attempt_id: str,
 ) -> list[dict[str, Any]]:
+    _verify_file_reads(selection.get("file_reads", ()))
     context = selection["context"]
     task, attempt, attempt_index = _registered_attempt(state, candidate_key, attempt_id, context)
     round_state = _round_state(state, context["round_id"])
