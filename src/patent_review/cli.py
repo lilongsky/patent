@@ -1,6 +1,7 @@
 import argparse
 import json
 import threading
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import langsmith as ls
@@ -21,9 +22,11 @@ from .google_patents import (
 from .runner import (
     create_case_from_identifier,
     create_case_from_pdf,
+    decline_manual_fulltext,
     provide_paper_pdf,
     provide_pdf,
     run_case,
+    submit_manual_fulltext,
 )
 
 
@@ -52,6 +55,41 @@ def _serialized_adapter(adapter, lock):
             return adapter(request)
 
     return invoke
+
+
+@contextmanager
+def _formal_pdf_tools(args, *, serialized: bool):
+    pdf_mcp = paddle_ocr = deepseek_ocr = None
+    try:
+        pdf_mcp = PdfMcpClient(load_pdf_source(args.patent_source_root))
+        pdf_mcp.validate()
+        paddle_ocr = OcrMcpClient(
+            load_ocr_source(args.patent_source_root, "paddleocr_vl")
+        )
+        deepseek_ocr = OcrMcpClient(
+            load_ocr_source(args.patent_source_root, "deepseek_ocr_2")
+        )
+        ocr_root = args.workspace_root.resolve()
+        for client in (paddle_ocr, deepseek_ocr):
+            client.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
+            client.workspace_root = ocr_root
+        paddle_ocr.validate()
+        deepseek_ocr.validate()
+        adapters = {
+            "mcp_pdf": pdf_mcp.extract_pdf_text,
+            "paddleocr_vl": paddle_ocr.ocr,
+            "deepseek_ocr_2": deepseek_ocr.ocr,
+        }
+        if serialized:
+            adapters = {
+                name: _serialized_adapter(adapter, threading.Lock())
+                for name, adapter in adapters.items()
+            }
+        yield adapters
+    finally:
+        for client in (deepseek_ocr, paddle_ocr, pdf_mcp):
+            if client is not None:
+                client.close()
 
 
 def _fixture_feature(document: dict):
@@ -388,6 +426,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_runtime_options(provide_paper)
     provide_paper.add_argument("--workspace-root", type=Path, default=Path("workspace"))
+    manual = case_commands.add_parser(
+        "manual-fulltext", help="submit or explicitly decline one M4.12b2 candidate"
+    )
+    manual.add_argument("action", choices=("submit", "decline", "abandon"))
+    manual.add_argument("case_id")
+    manual.add_argument("external_doc_id")
+    manual.add_argument("file", type=Path, nargs="?")
+    manual.add_argument(
+        "--reason", choices=("user_declined", "manual_abandoned")
+    )
+    manual.add_argument("--barrier-path")
+    manual.add_argument("--barrier-sha256")
+    manual.add_argument(
+        "--patent-source-root", type=Path, default=Path.home() / "Desktop" / "patent"
+    )
+    _add_runtime_options(manual)
+    manual.add_argument("--workspace-root", type=Path, default=Path("workspace"))
     status = case_commands.add_parser("status", help="show local case status")
     status.add_argument("case_id")
     status.add_argument("--workspace-root", type=Path, default=Path("workspace"))
@@ -408,6 +463,7 @@ def main(argv: list[str] | None = None) -> int:
         ("case", "resume"),
         ("case", "provide-pdf"),
         ("case", "provide-paper-pdf"),
+        ("case", "manual-fulltext"),
         ("case", "status"),
     }:
         parser.print_help()
@@ -634,6 +690,65 @@ def main(argv: list[str] | None = None) -> int:
                     if public_doi is not None:
                         public_doi.close()
                 print(json.dumps(result, ensure_ascii=False))
+            elif action == ("case", "manual-fulltext"):
+                execution_profile, routes, runtime_candidates = _runtime(args)
+                if args.action in {"decline", "abandon"}:
+                    reason = "manual_abandoned" if args.action == "abandon" else args.reason
+                    if args.file is not None or reason is None:
+                        raise BusinessRuleError(
+                            "manual-fulltext decline requires --reason and no file"
+                        )
+                    print(json.dumps(
+                        decline_manual_fulltext(
+                            args.workspace_root,
+                            args.case_id,
+                            args.external_doc_id,
+                            reason,
+                            barrier_path=args.barrier_path,
+                            barrier_sha256=args.barrier_sha256,
+                            execution_profile=execution_profile,
+                            routes=routes,
+                        ),
+                        ensure_ascii=False,
+                    ))
+                else:
+                    if args.file is None or args.reason is not None:
+                        raise BusinessRuleError(
+                            "manual-fulltext submit requires a file and no --reason"
+                        )
+                    document = _fixture(args.fixture)
+                    fetch_agent = compare_agent = None
+                    if execution_profile == "fixture":
+                        fixture = _fixture_m48(document) or _fixture_m46(document)
+                        fetch_agent = fixture.get("m46_fetch_agent")
+                        compare_agent = fixture.get("m46_compare_agent")
+                        pdf_scope = nullcontext(fixture.get("pdf_tools"))
+                        if not callable(fetch_agent) or not callable(compare_agent):
+                            raise BusinessRuleError(
+                                "manual-fulltext fixture requires Fetch and Compare Agents"
+                            )
+                    elif args.file.suffix.casefold() in {".md", ".markdown"}:
+                        pdf_scope = nullcontext(None)
+                    else:
+                        pdf_scope = _formal_pdf_tools(args, serialized=True)
+                    with pdf_scope as active_pdf_tools:
+                        print(json.dumps(
+                            submit_manual_fulltext(
+                                args.workspace_root,
+                                args.case_id,
+                                args.external_doc_id,
+                                args.file,
+                                barrier_path=args.barrier_path,
+                                barrier_sha256=args.barrier_sha256,
+                                m46_fetch_agent=fetch_agent,
+                                m46_compare_agent=compare_agent,
+                                pdf_tools=active_pdf_tools,
+                                runtime_candidates=runtime_candidates,
+                                execution_profile=execution_profile,
+                                routes=routes,
+                            ),
+                            ensure_ascii=False,
+                        ))
             elif action == ("case", "provide-pdf"):
                 document = _fixture(args.fixture)
                 execution_profile, routes, _runtime_candidates = _runtime(args)
@@ -659,35 +774,14 @@ def main(argv: list[str] | None = None) -> int:
                 document = _fixture(args.fixture)
                 execution_profile, routes, runtime_candidates = _runtime(args)
                 fetch_agent = compare_agent = None
-                pdf_tools = None
-                pdf_mcp = paddle_ocr = deepseek_ocr = None
-                try:
-                    if execution_profile == "fixture":
-                        fixture = _fixture_m48(document) or _fixture_m46(document)
-                        fetch_agent = fixture.get("m46_fetch_agent")
-                        compare_agent = fixture.get("m46_compare_agent")
-                        pdf_tools = fixture.get("pdf_tools")
-                    else:
-                        pdf_mcp = PdfMcpClient(load_pdf_source(args.patent_source_root))
-                        pdf_mcp.validate()
-                        paddle_ocr = OcrMcpClient(
-                            load_ocr_source(args.patent_source_root, "paddleocr_vl")
-                        )
-                        deepseek_ocr = OcrMcpClient(
-                            load_ocr_source(args.patent_source_root, "deepseek_ocr_2")
-                        )
-                        ocr_root = args.workspace_root.resolve()
-                        paddle_ocr.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
-                        deepseek_ocr.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
-                        paddle_ocr.workspace_root = ocr_root
-                        deepseek_ocr.workspace_root = ocr_root
-                        paddle_ocr.validate()
-                        deepseek_ocr.validate()
-                        pdf_tools = {
-                            "mcp_pdf": pdf_mcp.extract_pdf_text,
-                            "paddleocr_vl": paddle_ocr.ocr,
-                            "deepseek_ocr_2": deepseek_ocr.ocr,
-                        }
+                if execution_profile == "fixture":
+                    fixture = _fixture_m48(document) or _fixture_m46(document)
+                    fetch_agent = fixture.get("m46_fetch_agent")
+                    compare_agent = fixture.get("m46_compare_agent")
+                    pdf_scope = nullcontext(fixture.get("pdf_tools"))
+                else:
+                    pdf_scope = _formal_pdf_tools(args, serialized=False)
+                with pdf_scope as active_pdf_tools:
                     if not callable(fetch_agent) and execution_profile == "fixture":
                         raise BusinessRuleError("M4.7 fixture requires a Fetch Agent")
                     print(json.dumps(
@@ -699,20 +793,13 @@ def main(argv: list[str] | None = None) -> int:
                             doc_id=args.doc_id,
                             m46_fetch_agent=fetch_agent,
                             m46_compare_agent=compare_agent,
-                            pdf_tools=pdf_tools,
+                            pdf_tools=active_pdf_tools,
                             execution_profile=execution_profile,
                             routes=routes,
                             runtime_candidates=runtime_candidates,
                         ),
                         ensure_ascii=False,
                     ))
-                finally:
-                    if pdf_mcp is not None:
-                        pdf_mcp.close()
-                    if paddle_ocr is not None:
-                        paddle_ocr.close()
-                    if deepseek_ocr is not None:
-                        deepseek_ocr.close()
             else:
                 print(json.dumps(case_status(args.workspace_root, args.case_id), ensure_ascii=False))
     except (ConfigError, BusinessRuleError) as error:

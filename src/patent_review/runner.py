@@ -11,8 +11,8 @@ import threading
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
-from datetime import datetime
+from contextlib import closing, contextmanager, nullcontext
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Literal, Mapping, Sequence, TypedDict, get_args
 from urllib.parse import unquote, urlsplit
@@ -68,7 +68,10 @@ M45_SCHEMA_VERSION = 2
 M45_ANNA_RESPONSE_SCHEMA_VERSION = 1
 M46_SCHEMA_VERSION = 3
 M47_SCHEMA_VERSION = 1
-M46_SOURCES = ("anna", "public_doi", "mcp_pdf", "paddleocr_vl", "deepseek_ocr_2")
+M46_SOURCES = (
+    "anna", "public_doi", "mcp_pdf", "paddleocr_vl", "deepseek_ocr_2",
+    "manual_markdown",
+)
 M46_OCR_SOURCES = ("paddleocr_vl", "deepseek_ocr_2")
 M47_MANUAL_REASON_CODES = {"manual_fulltext", "needs_normalization", "no_text"}
 M47_ANNA_MANUAL_ERROR_CLASSES = {"anna_no_exact_match"}
@@ -162,6 +165,12 @@ This is manual-PDF recovery. The supplied PDF is already the only input artifact
 Anna and every network source are forbidden. Your first fetch_source call must be
 fetch_source(\"mcp_pdf\", doc_id); after no_text, choose at most one configured OCR
 source. Keep the same four Runner tools and terminate through submit_fetch or finish_fetch."""
+M412B2_MANUAL_MARKDOWN_FETCH_PROMPT = M46_FETCH_PROMPT + """
+
+This is manual-Markdown recovery. The supplied local Markdown is already the only input
+artifact. Anna, PDF, OCR, and every network source are forbidden. Read the exact packet
+paths first, then call fetch_source("manual_markdown", doc_id) exactly once and terminate
+through submit_fetch or finish_fetch. Do not call tools after a terminal result."""
 M45_COMPARE_PROMPT = """You are the formal single-document NPL Compare Agent for M4.5.
 Read every exact file in packet.inputs, including selected TaskInfo, complete Feature,
 selected PScreen result, selected Fetch result, and normalized fulltext. Compare only the
@@ -2157,26 +2166,103 @@ def _pdf_path(pdf_path: Path) -> Path:
         raise M2Error("PDF input path is invalid") from error
 
 
-def _pdf_identity(info: os.stat_result) -> tuple[int, int, int, int]:
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+def _pdf_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
 
 
-def _pdf_open_fd(path: Path) -> tuple[int, int]:
+def _pdf_dir_identity(info: os.stat_result) -> tuple[int, int, int]:
+    if not stat.S_ISDIR(info.st_mode):
+        raise M2Error("PDF input parent is not a directory")
+    return info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def _pdf_parent_identities(
+    parent_chain: Sequence[tuple[int, tuple[int, int, int]]],
+) -> tuple[tuple[int, int, int], ...]:
+    return tuple(identity for _fd, identity in parent_chain)
+
+
+def _pdf_close_descriptors(
+    file_fd: int,
+    parent_chain: Sequence[tuple[int, tuple[int, int, int]]],
+) -> None:
+    if file_fd >= 0:
+        try:
+            os.close(file_fd)
+        except OSError:
+            pass
+    for descriptor, _identity in reversed(parent_chain):
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+
+
+def _pdf_validate_held_parents(
+    parent_chain: Sequence[tuple[int, tuple[int, int, int]]],
+) -> None:
+    for descriptor, expected in parent_chain:
+        try:
+            actual = _pdf_dir_identity(os.fstat(descriptor))
+        except (M2Error, OSError) as error:
+            raise M2Error("PDF input parent chain changed during stable read") from error
+        if actual != expected:
+            raise M2Error("PDF input parent chain changed during stable read")
+
+
+def _pdf_open_fd(
+    path: Path,
+) -> tuple[int, int, tuple[tuple[int, tuple[int, int, int]], ...]]:
     root = Path(path.anchor)
     root_fd = -1
+    file_fd = -1
+    parent_fds: list[int] = []
     try:
         root_fd = os.open(str(root), _m46_fd_flags(directory=True))
-        file_fd = _m46_open_target(root_fd, path.relative_to(root).parts)
-        return root_fd, file_fd
+        root_identity = _pdf_dir_identity(os.fstat(root_fd))
+        parts = path.relative_to(root).parts
+        if not parts:
+            raise M2Error("side_effect_path_invalid")
+        parent_identities: list[tuple[int, int, int]] = [root_identity]
+        parent_fd = _m46_open_dirs(
+            root_fd, parts[:-1], identity_sink=parent_identities,
+            descriptor_sink=parent_fds,
+        )
+        try:
+            file_fd = os.open(
+                parts[-1], _m46_fd_flags(directory=False), dir_fd=parent_fd
+            )
+        finally:
+            if not parent_fds:
+                os.close(parent_fd)
+        if len(parent_identities) != len(parent_fds) + 1:
+            raise M2Error("PDF input parent chain is invalid")
+        parent_chain = tuple(
+            [(root_fd, root_identity)]
+            + list(zip(parent_fds, parent_identities[1:]))
+        )
+        return root_fd, file_fd, parent_chain
     except (M2Error, OSError, ValueError) as error:
+        _pdf_close_descriptors(file_fd, [(fd, (0, 0, 0)) for fd in parent_fds])
         if root_fd >= 0:
-            os.close(root_fd)
+            try:
+                os.close(root_fd)
+            except OSError:
+                pass
         raise M2Error("PDF input must be a regular non-symlink file") from error
 
 
-def _pdf_visible_identity(path: Path) -> tuple[int, int, int, int]:
-    root_fd, file_fd = _pdf_open_fd(path)
+def _pdf_visible_identity(
+    path: Path,
+    expected_parents: tuple[tuple[int, int, int], ...] | None = None,
+) -> tuple[int, int, int, int, int]:
+    _root_fd, file_fd, parent_chain = _pdf_open_fd(path)
     try:
+        parent_identities = _pdf_parent_identities(parent_chain)
+        if expected_parents is not None and parent_identities != expected_parents:
+            raise M2Error("PDF input parent chain changed during stable read")
         info = os.fstat(file_fd)
         if not stat.S_ISREG(info.st_mode):
             raise M2Error("PDF input must be a regular non-symlink file")
@@ -2186,24 +2272,56 @@ def _pdf_visible_identity(path: Path) -> tuple[int, int, int, int]:
     except OSError as error:
         raise M2Error("PDF input must be a regular non-symlink file") from error
     finally:
-        os.close(file_fd)
-        os.close(root_fd)
+        _pdf_close_descriptors(file_fd, parent_chain)
+
+
+def _pdf_fd_snapshot(
+    descriptor: int,
+    *,
+    max_bytes: int,
+    error_message: str = "PDF input changed during stable read",
+) -> tuple[os.stat_result, bytes, str]:
+    try:
+        before, data, digest = _m46_fd_snapshot(
+            descriptor, max_bytes=max_bytes,
+        )
+        verify, verify_data, verify_digest = _m46_fd_snapshot(
+            descriptor, expected_size=before.st_size, max_bytes=max_bytes,
+        )
+    except M2Error as error:
+        if str(error) == "side_effect_file_invalid":
+            raise M2Error(error_message) from error
+        raise
+    if (
+        _pdf_identity(verify) != _pdf_identity(before)
+        or verify_data != data
+        or verify_digest != digest
+    ):
+        raise M2Error("PDF input changed during stable read")
+    return before, data, digest
 
 
 @contextmanager
-def _pdf_snapshot(pdf_path: Path):
+def _pdf_snapshot(pdf_path: Path, *, max_bytes: int = PUBLIC_DOI_MAX_BYTES):
     path = _pdf_path(pdf_path)
-    root_fd, descriptor = _pdf_open_fd(path)
+    _root_fd, descriptor, parent_chain = _pdf_open_fd(path)
+    parent_identities = _pdf_parent_identities(parent_chain)
     try:
-        before, data, digest = _m46_fd_snapshot(descriptor)
+        before, data, digest = _pdf_fd_snapshot(
+            descriptor, max_bytes=max_bytes,
+        )
+        _pdf_validate_held_parents(parent_chain)
         after = os.fstat(descriptor)
         if (
             not stat.S_ISREG(before.st_mode)
             or _pdf_identity(before) != _pdf_identity(after)
-            or _pdf_visible_identity(path) != _pdf_identity(before)
             or len(data) < 8
             or not data.startswith(b"%PDF-")
         ):
+            raise M2Error("PDF input changed during stable read")
+        visible = _pdf_visible_identity(path, parent_identities)
+        _pdf_validate_held_parents(parent_chain)
+        if visible != _pdf_identity(before):
             raise M2Error("PDF input changed during stable read")
         with tempfile.TemporaryDirectory(prefix="patent-pdf-input-") as directory:
             snapshot = Path(directory) / "original.pdf"
@@ -2217,8 +2335,63 @@ def _pdf_snapshot(pdf_path: Path):
     except OSError as error:
         raise M2Error("PDF input changed during stable read") from error
     finally:
-        os.close(descriptor)
-        os.close(root_fd)
+        _pdf_close_descriptors(descriptor, parent_chain)
+
+
+@contextmanager
+def _manual_markdown_snapshot(markdown_path: Path):
+    path = _pdf_path(markdown_path)
+    _root_fd, descriptor, parent_chain = _pdf_open_fd(path)
+    parent_identities = _pdf_parent_identities(parent_chain)
+    try:
+        before, data, digest = _pdf_fd_snapshot(
+            descriptor, max_bytes=M412B2_MANUAL_MARKDOWN_MAX_BYTES,
+            error_message="manual Markdown input changed during stable read",
+        )
+        _pdf_validate_held_parents(parent_chain)
+        after = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or _pdf_identity(before) != _pdf_identity(after)
+            or len(data) == 0
+        ):
+            raise M2Error("manual Markdown input changed during stable read")
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise M2Error("manual Markdown input encoding is invalid") from error
+        if b"\x00" in data or data.startswith(b"%PDF-"):
+            raise M2Error("manual Markdown input contains invalid control bytes")
+        _visible_root_fd, visible_descriptor, visible_chain = _pdf_open_fd(path)
+        try:
+            visible_info, visible_data, visible_digest = _pdf_fd_snapshot(
+                visible_descriptor, max_bytes=M412B2_MANUAL_MARKDOWN_MAX_BYTES,
+                error_message="manual Markdown input changed during stable read",
+            )
+            if _pdf_parent_identities(visible_chain) != parent_identities:
+                raise M2Error("manual Markdown parent chain changed during stable read")
+        finally:
+            _pdf_close_descriptors(visible_descriptor, visible_chain)
+        _pdf_validate_held_parents(parent_chain)
+        if (
+            _pdf_identity(visible_info) != _pdf_identity(before)
+            or visible_digest != digest
+            or visible_data != data
+        ):
+            raise M2Error("manual Markdown input changed during stable read")
+        with tempfile.TemporaryDirectory(prefix="patent-markdown-input-") as directory:
+            snapshot = Path(directory) / "original.md"
+            snapshot.write_bytes(data)
+            os.chmod(snapshot, 0o444)
+            if sha256_file(snapshot) != (digest, len(data)):
+                raise M2Error("manual Markdown snapshot hash verification failed")
+            yield snapshot
+    except M2Error:
+        raise
+    except OSError as error:
+        raise M2Error("manual Markdown input changed during stable read") from error
+    finally:
+        _pdf_close_descriptors(descriptor, parent_chain)
 
 
 def _existing_pdf_result(
@@ -11360,21 +11533,54 @@ def _m46_target_parts(root: Mapping[str, object], value: object) -> tuple[str, .
     return relative.parts
 
 
-def _m46_open_dirs(root_fd: int, parts: Sequence[str]) -> int:
+def _m46_open_dirs(
+    root_fd: int,
+    parts: Sequence[str],
+    *,
+    identity_sink: list[tuple[int, int, int]] | None = None,
+    descriptor_sink: list[int] | None = None,
+) -> int:
     current = os.dup(root_fd)
+    sink_start = 0 if descriptor_sink is None else len(descriptor_sink)
     try:
         for part in parts:
             next_fd = os.open(
                 part, _m46_fd_flags(directory=True), dir_fd=current
             )
-            os.close(current)
-            current = next_fd
+            try:
+                if identity_sink is not None:
+                    info = os.fstat(next_fd)
+                    if not stat.S_ISDIR(info.st_mode):
+                        raise OSError("opened path component is not a directory")
+                    identity_sink.append(
+                        (info.st_dev, info.st_ino, info.st_ctime_ns)
+                    )
+                if descriptor_sink is not None:
+                    descriptor_sink.append(next_fd)
+                if descriptor_sink is None or current not in descriptor_sink:
+                    os.close(current)
+                current = next_fd
+            except OSError:
+                if descriptor_sink is None or next_fd not in descriptor_sink:
+                    try:
+                        os.close(next_fd)
+                    except OSError:
+                        pass
+                raise
         return current
     except OSError:
-        try:
-            os.close(current)
-        except OSError:
-            pass
+        if descriptor_sink is None or current not in descriptor_sink:
+            try:
+                os.close(current)
+            except OSError:
+                pass
+        if descriptor_sink is not None:
+            for descriptor in reversed(descriptor_sink[sink_start:]):
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+            del descriptor_sink[sink_start:]
         raise
 
 
@@ -11701,6 +11907,7 @@ def _m46_validate_receipt(
         "paddleocr_vl": ("ocr", {"success", "failed"}),
         "deepseek_ocr_2": ("ocr", {"success", "failed"}),
         "manual_pdf": ("manual_input", {"candidate"}),
+        "manual_markdown": ("manual_input", {"candidate", "success"}),
     }
     expected_phase, allowed_statuses = phases[source]
     if receipt["phase"] != expected_phase or status not in allowed_statuses:
@@ -11732,7 +11939,10 @@ def _m46_validate_receipt(
             operation == "manual_input"
             and (
                 receipt["tool_call_seq"] is not None
-                or receipt["receipt_id"] != f"{receipt['task_key']}:{attempt_id}:manual_pdf"
+                or receipt["receipt_id"] != (
+                    f"{receipt['task_key']}:{attempt_id}:"
+                    f"{'manual_markdown' if source == 'manual_markdown' else 'manual_pdf'}"
+                )
             )
         )
         or (
@@ -11755,6 +11965,10 @@ def _m46_validate_receipt(
         source in {"anna", "public_doi"}
         and status == "failed"
         and receipt["content_type"] is None
+    ) and not (
+        source == "manual_markdown"
+        and status in {"candidate", "success"}
+        and receipt["content_type"] in {"markdown", "normalized_text"}
     ):
         raise M2Error("fetch_receipt_integrity_failed")
     if status == "no_text" and receipt["reason_code"] != "no_text":
@@ -11806,7 +12020,9 @@ def _m46_validate_receipt(
                 raise M2Error("fetch_receipt_integrity_failed")
         except OSError as error:
             raise M2Error("fetch_receipt_integrity_failed") from error
-    elif source not in {"anna", "public_doi"} or status != "failed":
+    elif not (
+        source == "manual_markdown" and status in {"candidate", "success"}
+    ) and (source not in {"anna", "public_doi"} or status != "failed"):
         raise M2Error("fetch_receipt_integrity_failed")
 
     candidate_artifact = None
@@ -11817,7 +12033,13 @@ def _m46_validate_receipt(
             database, workspace, case_id,
             receipt["candidate_path"], receipt["candidate_sha256"],
         )
-        expected_kind = "npl_fulltext_candidate" if status == "success" else "npl_candidate_pdf"
+        expected_kind = (
+            "npl_fulltext_candidate"
+            if status == "success"
+            else "npl_manual_markdown"
+            if source == "manual_markdown" and operation == "manual_input"
+            else "npl_candidate_pdf"
+        )
         if (
             candidate_artifact["task_key"] != receipt["task_key"]
             or candidate_artifact["attempt_id"] != attempt_id
@@ -11825,7 +12047,9 @@ def _m46_validate_receipt(
         ):
             raise M2Error("fetch_receipt_integrity_failed")
     if status == "success":
-        if candidate_artifact is None or pdf_artifact is None:
+        if candidate_artifact is None or (
+            pdf_artifact is None and source != "manual_markdown"
+        ):
             raise M2Error("fetch_receipt_integrity_failed")
         fulltext_artifact = _registered_artifact(
             database, workspace, case_id,
@@ -11869,10 +12093,28 @@ def _m46_validate_receipt(
             )
         ):
             raise M2Error("fetch_receipt_integrity_failed")
-    elif source in {"anna", "manual_pdf"}:
-        if receipt["prior_receipt_path"] is not None or receipt["prior_receipt_sha256"] is not None:
+    elif source in {"anna", "manual_pdf", "manual_markdown"}:
+        if source == "manual_markdown" and operation == "fetch_source":
+            if not isinstance(receipt["prior_receipt_path"], str) or not isinstance(
+                receipt["prior_receipt_sha256"], str
+            ):
+                raise M2Error("fetch_receipt_integrity_failed")
+            prior_record, _prior_artifact, prior_candidate, _prior_fulltext, _ = _m46_prior_receipt(
+                database, workspace, case_id, chain, input_snapshot, receipt, seen=_seen
+            )
+            if (
+                receipt["source_attempt_id"] != prior_record.get(
+                    "source_attempt_id", prior_record["attempt_id"]
+                )
+                or prior_record.get("source") != "manual_markdown"
+                or prior_record.get("status") != "candidate"
+                or prior_candidate is None
+                or pdf_artifact is not None
+            ):
+                raise M2Error("fetch_receipt_integrity_failed")
+        elif receipt["prior_receipt_path"] is not None or receipt["prior_receipt_sha256"] is not None:
             raise M2Error("fetch_receipt_integrity_failed")
-        if receipt["source_attempt_id"] != attempt_id:
+        if receipt["source_attempt_id"] != attempt_id and operation != "fetch_source":
             raise M2Error("fetch_receipt_integrity_failed")
     elif source == "public_doi":
         if not isinstance(receipt["prior_receipt_path"], str) or not isinstance(
@@ -12011,6 +12253,7 @@ def _m46_fetch_invoke(
         "terminal": None,
         "fatal_error": None,
         "pdf_candidate": None,
+        "markdown_candidate": None,
         "prior_receipt": None,
         "source_attempt_id": context["_attempt_id"],
         "public_doi_enabled": context.get("_m410_public_doi") is True,
@@ -12077,6 +12320,41 @@ def _m46_fetch_invoke(
         )
         state["allowed_sources"] = ["mcp_pdf"]
         context["phase"] = "text_extraction"
+
+    manual_markdown_path = context.get("_m412b2_manual_markdown_path")
+    if manual_markdown_path is not None:
+        if not isinstance(manual_markdown_path, str):
+            raise M2Error("manual Markdown path is invalid")
+        manual_path = Path(manual_markdown_path)
+        try:
+            markdown_bytes = manual_path.read_bytes()
+            markdown_bytes.decode("utf-8")
+        except (OSError, UnicodeError) as error:
+            raise M2Error("manual Markdown input is invalid") from error
+        manual_candidate = _register_bytes(
+            context["_database"], workspace, context["case_id"], context["task_key"],
+            context["_attempt_id"], context["_attempt_dir"], "candidate.md",
+            "npl_manual_markdown", markdown_bytes,
+        )
+        manual_receipt = _m46_receipt_value(
+            context, call_seq=None, source="manual_markdown", operation="manual_input",
+            status="candidate", phase="manual_input", content_type="markdown",
+            identity_status="passed", source_attempt_id=context["_attempt_id"],
+            prior=None, pdf_candidate=None, candidate=manual_candidate,
+            fulltext=None, reason_code=None,
+            receipt_id=f"{context['task_key']}:{context['_attempt_id']}:manual_markdown",
+        )
+        manual_receipt_artifact = _register_json(
+            context["_database"], workspace, context["case_id"], context["task_key"],
+            context["_attempt_id"], context["_attempt_dir"],
+            "receipts/00-manual_markdown.json", "fetch_receipt", manual_receipt,
+        )
+        state["markdown_candidate"] = manual_candidate
+        state["prior_receipt"] = _m46_receipt_context(
+            manual_receipt, manual_receipt_artifact
+        )
+        state["allowed_sources"] = ["manual_markdown"]
+        context["phase"] = "manual_input"
 
     resume_source = context.get("_m46_resume_source")
     if manual_pdf_path is None and isinstance(resume_source, Mapping):
@@ -12369,6 +12647,7 @@ def _m46_fetch_invoke(
             "anna": "acquire", "public_doi": "public_doi",
             "mcp_pdf": "text_extraction",
             "paddleocr_vl": "ocr", "deepseek_ocr_2": "ocr",
+            "manual_markdown": "manual_input",
         }.get(source, "acquire")
         try:
             reuse = state.pop("m46_reuse_pending", None)
@@ -12463,6 +12742,28 @@ def _m46_fetch_invoke(
                 identity_status = "passed"
                 status = "candidate"
                 reason_code = None
+            elif source == "manual_markdown":
+                markdown_candidate = state.get("markdown_candidate")
+                if markdown_candidate is None:
+                    raise M2Error("manual_markdown_candidate_missing")
+                markdown_path = secure_path(
+                    workspace, markdown_candidate["relative_path"], must_exist=True
+                )
+                text = markdown_path.read_text(encoding="utf-8")
+                text = _m46_normalized_text(text, context["candidate"], context["doi"])
+                candidate = _register_bytes(
+                    context["_database"], workspace, context["case_id"], context["task_key"],
+                    context["_attempt_id"], context["_attempt_dir"],
+                    "fulltext_candidate.md", "npl_fulltext_candidate", text.encode("utf-8"),
+                )
+                fulltext = _register_bytes(
+                    context["_database"], workspace, context["case_id"], context["task_key"],
+                    context["_attempt_id"], context["_attempt_dir"],
+                    "fulltext.md", "npl_fulltext", text.encode("utf-8"),
+                )
+                status, content_type, identity_status, reason_code = (
+                    "success", "normalized_text", "passed", None
+                )
             elif source == "mcp_pdf":
                 if pdf_candidate is None:
                     raise M2Error("pdf_candidate_missing")
@@ -13328,13 +13629,16 @@ def _m46_fetch_stage(
     input_snapshot: Mapping[str, object],
     manual_pdf_path: Path | None = None,
     public_doi_tools: Mapping[str, Callable[[dict], object]] | None = None,
+    manual_markdown_path: Path | None = None,
 ) -> tuple[dict, dict] | dict:
+    if manual_pdf_path is not None and manual_markdown_path is not None:
+        raise M2Error("M4.12b2 manual source is ambiguous")
     task_key = _m45_fetch_task_key(chain)
     route = _m3_route(routes, "fetch")
     history = _m46_fetch_history(database, workspace, case_id, chain, input_snapshot)
     if isinstance(history.get("fatal_error"), str):
         raise M2Error(history["fatal_error"])
-    if manual_pdf_path is None:
+    if manual_pdf_path is None and manual_markdown_path is None:
         existing = _m46_selected_fetch(database, workspace, case_id, chain, input_snapshot)
         if existing is not None:
             return existing
@@ -13343,7 +13647,7 @@ def _m46_fetch_stage(
                 "result": history["terminal"]["result"],
                 "artifact": history["terminal"]["artifact"],
             }
-    success = history.get("success") if manual_pdf_path is None else None
+    success = history.get("success") if manual_pdf_path is None and manual_markdown_path is None else None
     if isinstance(success, Mapping):
         if success.get("schema_version") == M45_SCHEMA_VERSION:
             return _m45_reuse_fetch(
@@ -13414,7 +13718,7 @@ def _m46_fetch_stage(
                 if _attempt_is_running(database, case_id, task_key, attempt_id):
                     terminate_attempt(database, case_id, task_key, attempt_id, "failed", error_class="fetch_reuse_failed")
                 raise
-    normalization = history.get("normalization") if manual_pdf_path is None else None
+    normalization = history.get("normalization") if manual_pdf_path is None and manual_markdown_path is None else None
     context = {
         "case_id": case_id,
         "task_key": task_key,
@@ -13443,6 +13747,8 @@ def _m46_fetch_stage(
     }
     if manual_pdf_path is not None:
         context["_m47_manual_pdf_path"] = str(manual_pdf_path)
+    if manual_markdown_path is not None:
+        context["_m412b2_manual_markdown_path"] = str(manual_markdown_path)
     if isinstance(normalization, Mapping):
         context["_m46_resume_source"] = normalization
         context["_m46_prior_receipts"] = [
@@ -13456,7 +13762,11 @@ def _m46_fetch_stage(
         database, workspace, case_id, task_key, route, profile, capacities["fetch"],
         invoke, m46_fetch_agent,
         None if runtime_candidates is None else runtime_candidates.get("fetch"),
-        M47_MANUAL_FETCH_PROMPT if manual_pdf_path is not None else M46_FETCH_PROMPT,
+        M47_MANUAL_FETCH_PROMPT
+        if manual_pdf_path is not None
+        else M412B2_MANUAL_MARKDOWN_FETCH_PROMPT
+        if manual_markdown_path is not None
+        else M46_FETCH_PROMPT,
         context, "fetch",
         lambda model, case_workspace, prompt: create_langchain_m3_agent(
             "npl_fetch", model, case_workspace, prompt
@@ -15787,7 +16097,10 @@ M412A_TASK_KEY = "barrier:paper-loop:m4-12a"
 M412A_MANUAL_STATE = "manual_scheduling_deferred_m4_12b"
 M412B1_TASK_KEY = "barrier:paper-loop:m4-12b1"
 M412B1_MANUAL_TASK_KEY = "barrier:manual-paper-fulltext:m4-12b1"
+M412B2_TASK_KEY = "barrier:manual-paper-fulltext:m4-12b2"
 M412B1_NAMESPACE = "m4-12b1"
+M412B2_MANUAL_MARKDOWN_MAX_BYTES = 16 * 1024 * 1024
+M412B2_DECLINE_REASONS = {"user_declined", "manual_abandoned"}
 
 
 def _m412a_order_hash(values: Sequence[str]) -> str:
@@ -17031,6 +17344,1225 @@ def _m412b1_persist_barrier(
         database, workspace, case_id, route, dict(barrier),
         list(dict.fromkeys(required_task_keys)),
     )
+
+
+def _m412b2_validate_token(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    barrier_path: str | None,
+    barrier_sha256: str | None,
+) -> tuple[dict, dict]:
+    selected = _selection_json(
+        database, workspace, case_id, M412B1_MANUAL_TASK_KEY
+    )
+    if selected is None:
+        raise M2Error("M4.12b2 requires the current M4.12b1 manual barrier")
+    _m412b1_validate_barrier(database, workspace, case_id, selected[1])
+    pointers = [selected[0]]
+    current_b2 = _selection_json(database, workspace, case_id, M412B2_TASK_KEY)
+    if current_b2 is not None:
+        pointers.append(current_b2[0])
+    if not isinstance(barrier_sha256, str):
+        raise M2Error("M4.12b2 barrier token is missing or stale")
+    if barrier_path is None:
+        valid = any(pointer["artifact_sha256"] == barrier_sha256 for pointer in pointers)
+    else:
+        valid = any(
+            pointer["artifact_path"] == barrier_path
+            and pointer["artifact_sha256"] == barrier_sha256
+            for pointer in pointers
+        )
+    if not valid:
+        raise M2Error("M4.12b2 barrier token is missing or stale")
+    return selected
+
+
+def _m412b2_binding(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    external_doc_id: str,
+    barrier_path: str | None,
+    barrier_sha256: str | None,
+    known_paper_ids: Sequence[str],
+    known_dois: Sequence[str],
+) -> tuple[dict, dict, dict, dict, dict]:
+    selected = _m412b2_validate_token(
+        database, workspace, case_id, barrier_path, barrier_sha256,
+    )
+    barrier_selection, barrier_value = selected
+    barrier_history = _loop_selection_records(
+        database, workspace, case_id, M412B1_MANUAL_TASK_KEY,
+        "M4.12b2 M4.12b1 barrier history integrity failure",
+    )
+    if (
+        barrier_history is None
+        or len(barrier_history["values"]) != 1
+        or barrier_history["selections"][-1] != barrier_selection
+    ):
+        raise M2Error("M4.12b2 M4.12b1 barrier history integrity failure")
+    _m412b1_validate_barrier(database, workspace, case_id, barrier_value)
+
+    source = _m412b1_source(
+        database, workspace, case_id, known_paper_ids, known_dois,
+    )
+    loop_history = _m412b1_loop_selection_history(
+        database, workspace, case_id,
+        input_known_paper_ids=source["input_known_ids"],
+        input_known_dois=source["input_known_dois"],
+    )
+    if loop_history is None:
+        raise M2Error("M4.12b2 M4.12b1 loop selection is missing")
+    loop_value = loop_history["value"]
+    rounds = _m412b1_load_rounds(
+        database, workspace, case_id, loop_value["rounds"],
+        source["input_known_ids"], source["input_known_dois"],
+    )
+    _m412b1_validate_loop_semantics(
+        database, workspace, case_id, loop_value, validated_rounds=rounds,
+        input_known_paper_ids=source["input_known_ids"],
+        input_known_dois=source["input_known_dois"],
+    )
+    covered = set().union(*(
+        set(item["coverage"]["covered_feature_ids"]) for item in rounds
+    ))
+    gap_ids = [feature for feature in source["feature_ids"] if feature not in covered]
+    candidates = _m412b1_collect_manual_candidates(
+        database, workspace, case_id, source["feature_ids"], gap_ids, rounds,
+    )
+    expected_barrier = _m412b1_barrier_snapshot(
+        case_id, source["feature_ids"], gap_ids, candidates,
+    )
+    if barrier_value != expected_barrier:
+        raise M2Error("M4.12b2 M4.12b1 barrier changed")
+    normalized = _m48_external_doc_id(external_doc_id)
+    matches = [item for item in candidates if item["external_doc_id"] == normalized]
+    if len(matches) != 1:
+        raise M2Error("M4.12b2 candidate is not a unique unresolved barrier item")
+    candidate = matches[0]
+    chain = None
+    for round_state in rounds:
+        need = round_state["pscreen_result"]["need_fulltext"]
+        documents = round_state["aggregate"]["documents"]
+        for order, item in enumerate(need):
+            if _paper_safe_id(item["external_doc_id"]) != normalized:
+                continue
+            if order >= len(documents) or documents[order]["status"] not in {
+                "waiting_manual_pdf", "deferred_manual",
+            }:
+                raise M2Error("M4.12b2 candidate is already resolved")
+            chain = _m45_selected_chain(
+                database, workspace, case_id, round_state["round_id"],
+                external_doc_id=normalized, fanout_order=order,
+            )
+            break
+        if chain is not None:
+            break
+    if chain is None:
+        raise M2Error("M4.12b2 candidate chain is missing")
+    chain["fetch_task_key"] = (
+        f"fetch_NPL:m4-12b2:{chain['paper_round_id']}:{chain['external_doc_id']}"
+    )
+    chain["compare_task_key"] = (
+        f"compare_NPL:m4-12b2:{chain['paper_round_id']}:{chain['external_doc_id']}"
+    )
+    input_snapshot = _m48_input_snapshot(chain, case_id)
+    input_selected = _selection_json(
+        database, workspace, case_id, input_snapshot["task_key"]
+    )
+    if input_selected is None:
+        raise M2Error("M4.12b2 selected manual input snapshot is missing")
+    return (
+        barrier_selection,
+        barrier_value,
+        candidate,
+        chain,
+        {**input_selected[0], "task_key": input_snapshot["task_key"]},
+    )
+
+
+def _m412b2_barrier_snapshot(
+    case_id: str,
+    barrier_selection: Mapping[str, object],
+    barrier_value: Mapping[str, object],
+    resolution: Mapping[str, object],
+    feature_ids: Sequence[str],
+    prior_covered: set[str],
+) -> dict:
+    if resolution.get("action") == "submitted":
+        compare_value = resolution.get("_compare_value")
+        if not isinstance(compare_value, Mapping):
+            raise M2Error("M4.12b2 selected Compare coverage is missing")
+        disclosed = {
+            item["feature_id"]
+            for item in compare_value["feature_comparisons"]
+            if item["conclusion"] == "disclosed"
+        }
+        persisted_resolution = {
+            key: value for key, value in resolution.items() if key != "_compare_value"
+        }
+    elif resolution.get("action") == "declined":
+        disclosed = set()
+        persisted_resolution = dict(resolution)
+    else:
+        raise M2Error("M4.12b2 resolution action is invalid")
+    covered = prior_covered | disclosed
+    previous = barrier_value.get("resolutions", ())
+    if not isinstance(previous, list):
+        raise M2Error("M4.12b2 resolution history is invalid")
+    resolutions = [*previous, persisted_resolution]
+    candidate_count = barrier_value["candidate_count"]
+    resolved = [
+        item for item in resolutions if item.get("action") == "submitted"
+    ]
+    declined = [
+        item["external_doc_id"] for item in resolutions
+        if item.get("action") == "declined"
+    ]
+    remaining = [feature for feature in feature_ids if feature not in covered]
+    closed = len(resolutions) == candidate_count
+    return {
+        "schema_version": 1,
+        "case_id": case_id,
+        "task_key": M412B2_TASK_KEY,
+        "status": "closed" if closed else "open",
+        "waiting_input_type": None if closed else "manual_paper_pdf",
+        "original_barrier": {
+            "task_key": M412B1_MANUAL_TASK_KEY,
+            "artifact_path": barrier_selection["artifact_path"],
+            "artifact_sha256": barrier_selection["artifact_sha256"],
+        },
+        "candidate_count": barrier_value["candidate_count"],
+        "candidate_order_sha256": barrier_value["candidate_order_sha256"],
+        "resolutions": resolutions,
+        "resolved_count": len(resolved),
+        "declined_count": {
+            "count": len(declined),
+            "sha256": _m412a_order_hash(declined),
+        },
+        "remaining_gap_feature_ids": {
+            "count": len(remaining),
+            "sha256": _m412a_order_hash(remaining),
+        },
+        "coverage_status": "complete" if not remaining else "incomplete",
+        "termination_reason": (
+            "manual_exhausted" if closed and remaining
+            else "candidate_resolution_complete" if closed and declined
+            else "coverage_confirmed" if closed
+            else None
+        ),
+        "advancement_authority": "validated_selected_compare_only",
+    }
+
+
+def _m412b2_pointer_equal(left: Mapping[str, object], right: Mapping[str, object]) -> bool:
+    return all(left.get(key) == right.get(key) for key in (
+        "task_key", "attempt_id", "artifact_path", "artifact_sha256"
+    ))
+
+
+def _m412b2_compare_coverage(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    external_doc_id: str,
+    chain: Mapping[str, object],
+    input_selection: Mapping[str, object],
+    fetch_pointer: Mapping[str, object],
+    compare_pointer: Mapping[str, object],
+) -> tuple[dict, list[str], tuple[dict, dict]]:
+    fetch = _m411_pointer(database, workspace, case_id, fetch_pointer, "b2 Fetch")
+    if fetch["task_key"] != _m45_fetch_task_key(chain):
+        raise M2Error("M4.12b2 Fetch task is not bound to the candidate")
+    selected_fetch = _m46_selected_fetch(
+        database, workspace, case_id, chain, input_selection,
+    )
+    if selected_fetch is None or not _m412b2_pointer_equal(selected_fetch[0], fetch):
+        raise M2Error("M4.12b2 Fetch pointer is not selected")
+    compare = _m411_pointer(database, workspace, case_id, compare_pointer, "b2 Compare")
+    if compare["task_key"] != _m45_compare_task_key(chain):
+        raise M2Error("M4.12b2 Compare task is not bound to the candidate")
+    selected_compare = _m45_selected_compare(
+        database, workspace, case_id, chain, input_selection,
+        selected_fetch[0], selected_fetch[1],
+    )
+    if selected_compare is None or not _m412b2_pointer_equal(selected_compare[0], compare):
+        raise M2Error("M4.12b2 Compare pointer is not selected")
+    result = selected_compare[1]
+    if result.get("external_doc_id") != external_doc_id:
+        raise M2Error("M4.12b2 Compare candidate binding is invalid")
+    disclosed = [
+        item["feature_id"] for item in result["feature_comparisons"]
+        if item["conclusion"] == "disclosed"
+    ]
+    return dict(result), disclosed, selected_fetch
+
+
+def _m412b2_manual_input_binding(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    chain: Mapping[str, object],
+    input_selection: Mapping[str, object],
+    fetch_selection: Mapping[str, object],
+    manual_sha256: str,
+    manual_size: int,
+    supplied: Mapping[str, object] | None = None,
+) -> dict:
+    if (
+        not isinstance(manual_sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", manual_sha256) is None
+        or not isinstance(manual_size, int)
+        or isinstance(manual_size, bool)
+        or manual_size < 1
+    ):
+        raise M2Error("M4.12b2 manual input binding is invalid")
+    expected_input = {
+        key: input_selection[key]
+        for key in ("task_key", "attempt_id", "artifact_path", "artifact_sha256")
+    }
+    _m411_pointer(
+        database, workspace, case_id, expected_input, "b2 manual input snapshot"
+    )
+    if fetch_selection.get("task_key") != _m45_fetch_task_key(chain):
+        raise M2Error("M4.12b2 manual input Fetch task is invalid")
+    history = _m46_fetch_history(
+        database, workspace, case_id, chain, input_selection,
+    )
+    manual_records = [
+        record for record in history["receipts"]
+        if record["attempt_id"] == fetch_selection["attempt_id"]
+        and record["receipt"].get("operation") == "manual_input"
+        and record["receipt"].get("source") in {"manual_pdf", "manual_markdown"}
+    ]
+    if len(manual_records) != 1:
+        raise M2Error("M4.12b2 manual input receipt binding is invalid")
+    record = manual_records[0]
+    receipt = record["receipt"]
+    candidate = record.get("candidate")
+    receipt_artifact = record["receipt_artifact"]
+    if not isinstance(candidate, Mapping):
+        raise M2Error("M4.12b2 manual input candidate is missing")
+    receipt_pointer = {
+        "task_key": receipt_artifact["task_key"],
+        "attempt_id": receipt_artifact["attempt_id"],
+        "artifact_path": receipt_artifact["relative_path"],
+        "artifact_sha256": receipt_artifact["sha256"],
+    }
+    candidate_pointer = {
+        "task_key": candidate["task_key"],
+        "attempt_id": candidate["attempt_id"],
+        "artifact_path": candidate["relative_path"],
+        "artifact_sha256": candidate["sha256"],
+    }
+    expected = {
+        "source": receipt["source"],
+        "external_doc_id": chain["external_doc_id"],
+        "receipt": receipt_pointer,
+        "candidate": candidate_pointer,
+        "input_snapshot": expected_input,
+    }
+    if supplied is not None:
+        if set(supplied) != set(expected) or any(
+            supplied.get(key) != value for key, value in expected.items()
+        ):
+            raise M2Error("M4.12b2 manual input pointer changed")
+    if (
+        receipt.get("external_doc_id") != chain["external_doc_id"]
+        or receipt.get("operation") != "manual_input"
+        or receipt.get("candidate_path") != candidate["relative_path"]
+        or receipt.get("candidate_sha256") != candidate["sha256"]
+        or receipt.get("source") == "manual_pdf"
+        and (
+            receipt.get("pdf_candidate_path") != candidate["relative_path"]
+            or receipt.get("pdf_candidate_sha256") != candidate["sha256"]
+        )
+        or receipt.get("source") == "manual_markdown"
+        and receipt.get("pdf_candidate_path") is not None
+        or candidate["size_bytes"] != manual_size
+        or candidate["sha256"] != manual_sha256
+    ):
+        raise M2Error("M4.12b2 manual input artifact binding is invalid")
+    return expected
+
+
+def _m412b2_base_coverage(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    known_paper_ids: Sequence[str],
+    known_dois: Sequence[str],
+) -> tuple[list[str], set[str]]:
+    source = _m412b1_source(
+        database, workspace, case_id, known_paper_ids, known_dois,
+    )
+    loop_history = _m412b1_loop_selection_history(
+        database, workspace, case_id,
+        input_known_paper_ids=source["input_known_ids"],
+        input_known_dois=source["input_known_dois"],
+    )
+    if loop_history is None:
+        raise M2Error("M4.12b2 M4.12b1 coverage history is missing")
+    rounds = _m412b1_load_rounds(
+        database, workspace, case_id, loop_history["value"]["rounds"],
+        source["input_known_ids"], source["input_known_dois"],
+    )
+    covered = set().union(*(
+        set(item["coverage"]["covered_feature_ids"]) for item in rounds
+    ))
+    return list(rounds[0]["feature_ids"]), covered
+
+
+def _m412b2_validate_snapshot(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    value: Mapping[str, object],
+    barrier_selection: Mapping[str, object],
+    barrier_value: Mapping[str, object],
+    known_paper_ids: Sequence[str] = (),
+    known_dois: Sequence[str] = (),
+    base_coverage: tuple[list[str], set[str]] | None = None,
+    validated_resolutions: dict[str, dict] | None = None,
+) -> None:
+    fields = {
+        "schema_version", "case_id", "task_key", "status", "waiting_input_type",
+        "original_barrier", "candidate_count", "candidate_order_sha256",
+        "resolutions", "resolved_count", "declined_count",
+        "remaining_gap_feature_ids", "coverage_status", "termination_reason",
+        "advancement_authority",
+    }
+    if set(value) != fields or value.get("schema_version") != 1:
+        raise M2Error("M4.12b2 resolution barrier is invalid")
+    original = value.get("original_barrier")
+    if (
+        not isinstance(original, Mapping)
+        or set(original) != {"task_key", "artifact_path", "artifact_sha256"}
+        or original["task_key"] != M412B1_MANUAL_TASK_KEY
+        or original["artifact_path"] != barrier_selection["artifact_path"]
+        or original["artifact_sha256"] != barrier_selection["artifact_sha256"]
+    ):
+        raise M2Error("M4.12b2 original barrier binding is invalid")
+    selected = barrier_value.get("selected")
+    if (
+        value.get("case_id") != case_id
+        or value.get("task_key") != M412B2_TASK_KEY
+        or value.get("candidate_count") != len(selected or ())
+        or value.get("candidate_count") != barrier_value.get("candidate_count")
+        or value.get("candidate_order_sha256") != barrier_value.get("candidate_order_sha256")
+        or value.get("advancement_authority") != "validated_selected_compare_only"
+    ):
+        raise M2Error("M4.12b2 resolution barrier identity is invalid")
+    if not isinstance(selected, list):
+        raise M2Error("M4.12b2 b1 candidate list is invalid")
+    allowed = [_paper_safe_id(item["external_doc_id"]) for item in selected]
+    resolutions = value.get("resolutions")
+    if not isinstance(resolutions, list) or not resolutions or len(resolutions) > len(allowed):
+        raise M2Error("M4.12b2 resolution list is invalid")
+    if base_coverage is None:
+        base_coverage = _m412b2_base_coverage(
+            database, workspace, case_id, known_paper_ids, known_dois,
+        )
+    feature_ids, base_covered = base_coverage
+    rebuilt_covered = set(base_covered)
+    seen = set()
+    submitted = declined = 0
+    declined_ids = []
+    for resolution in resolutions:
+        if not isinstance(resolution, Mapping) or not isinstance(
+            resolution.get("external_doc_id"), str
+        ):
+            raise M2Error("M4.12b2 resolution item is invalid")
+        external = _paper_safe_id(resolution["external_doc_id"])
+        if external not in allowed or external in seen:
+            raise M2Error("M4.12b2 resolution candidate order is invalid")
+        seen.add(external)
+        action = resolution.get("action")
+        if action == "submitted":
+            required = {
+                "external_doc_id", "action", "manual_sha256", "manual_size",
+                "manual_input", "fetch", "compare", "covered_feature_ids",
+            }
+            if set(resolution) != required:
+                raise M2Error("M4.12b2 submitted resolution is invalid")
+            if (
+                not isinstance(resolution["manual_sha256"], str)
+                or re.fullmatch(r"[0-9a-f]{64}", resolution["manual_sha256"]) is None
+                or not isinstance(resolution["manual_size"], int)
+                or isinstance(resolution["manual_size"], bool)
+                or resolution["manual_size"] < 1
+            ):
+                raise M2Error("M4.12b2 manual input binding is invalid")
+            (
+                _old_barrier_selection, _old_barrier_value, _old_candidate,
+                old_chain, old_input_selection,
+            ) = _m412b2_binding(
+                database, workspace, case_id, external,
+                barrier_selection["artifact_path"],
+                barrier_selection["artifact_sha256"],
+                known_paper_ids, known_dois,
+            )
+            _compare_result, disclosed, old_fetch = _m412b2_compare_coverage(
+                database, workspace, case_id, external,
+                old_chain, old_input_selection,
+                resolution["fetch"], resolution["compare"],
+            )
+            manual_input = _m412b2_manual_input_binding(
+                database, workspace, case_id, old_chain, old_input_selection,
+                old_fetch[0], resolution["manual_sha256"],
+                resolution["manual_size"], resolution["manual_input"],
+            )
+            if any(feature not in feature_ids for feature in disclosed):
+                raise M2Error("M4.12b2 Compare feature is outside the case")
+            summary = resolution["covered_feature_ids"]
+            ordered_disclosed = [
+                feature for feature in feature_ids if feature in disclosed
+            ]
+            if (
+                not isinstance(summary, Mapping)
+                or set(summary) != {"count", "sha256"}
+                or not isinstance(summary["count"], int)
+                or isinstance(summary["count"], bool)
+                or summary["count"] < 0
+                or not isinstance(summary["sha256"], str)
+                or re.fullmatch(r"[0-9a-f]{64}", summary["sha256"]) is None
+                or summary["count"] != len(ordered_disclosed)
+                or summary["sha256"] != _m412a_order_hash(ordered_disclosed)
+            ):
+                raise M2Error("M4.12b2 coverage summary is invalid")
+            if validated_resolutions is not None:
+                validated_resolutions[external] = {
+                    "manual_input": manual_input,
+                    "disclosed": list(disclosed),
+                }
+            rebuilt_covered.update(disclosed)
+            submitted += 1
+        elif action == "declined":
+            required = {"external_doc_id", "action", "reason_code", "receipt"}
+            if set(resolution) != required or resolution["reason_code"] not in {
+                "user_declined", "manual_abandoned",
+            }:
+                raise M2Error("M4.12b2 decline resolution is invalid")
+            _m411_pointer(database, workspace, case_id, resolution["receipt"], "b2 decline receipt")
+            declined += 1
+            declined_ids.append(external)
+        else:
+            raise M2Error("M4.12b2 resolution action is invalid")
+    declined_summary = value["declined_count"]
+    if (
+        not isinstance(declined_summary, Mapping)
+        or set(declined_summary) != {"count", "sha256"}
+        or declined_summary["count"] != declined
+        or declined_summary["sha256"] != _m412a_order_hash(declined_ids)
+    ):
+        raise M2Error("M4.12b2 decline summary is invalid")
+    remaining = value["remaining_gap_feature_ids"]
+    if (
+        not isinstance(remaining, Mapping)
+        or set(remaining) != {"count", "sha256"}
+        or not isinstance(remaining["count"], int)
+        or isinstance(remaining["count"], bool)
+        or remaining["count"] < 0
+        or not isinstance(remaining["sha256"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", remaining["sha256"]) is None
+    ):
+        raise M2Error("M4.12b2 remaining gap summary is invalid")
+    rebuilt_remaining = [
+        feature for feature in feature_ids if feature not in rebuilt_covered
+    ]
+    if (
+        remaining["count"] != len(rebuilt_remaining)
+        or remaining["sha256"] != _m412a_order_hash(rebuilt_remaining)
+        or value["coverage_status"] != ("complete" if not rebuilt_remaining else "incomplete")
+    ):
+        raise M2Error("M4.12b2 coverage reconstruction is invalid")
+    closed = len(resolutions) == len(allowed)
+    termination_reason = (
+        None if not closed
+        else "manual_exhausted" if rebuilt_remaining
+        else "candidate_resolution_complete" if declined
+        else "coverage_confirmed"
+    )
+    if (
+        value["resolved_count"] != submitted
+        or value["status"] != ("closed" if closed else "open")
+        or value["waiting_input_type"] != (None if closed else "manual_paper_pdf")
+        or value["termination_reason"] != termination_reason
+    ):
+        raise M2Error("M4.12b2 resolution barrier state is invalid")
+
+
+def _m412b2_history(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    barrier_selection: Mapping[str, object],
+    barrier_value: Mapping[str, object],
+    known_paper_ids: Sequence[str] = (),
+    known_dois: Sequence[str] = (),
+    base_coverage: tuple[list[str], set[str]] | None = None,
+    validated_resolutions: dict[str, dict] | None = None,
+) -> dict | None:
+    records = _loop_selection_records(
+        database, workspace, case_id, M412B2_TASK_KEY,
+        "M4.12b2 resolution barrier history integrity failure",
+    )
+    if records is None:
+        return None
+    if base_coverage is None:
+        base_coverage = _m412b2_base_coverage(
+            database, workspace, case_id, known_paper_ids, known_dois,
+        )
+    previous = None
+    for value in records["values"]:
+        _m412b2_validate_snapshot(
+            database, workspace, case_id, value, barrier_selection, barrier_value,
+            known_paper_ids, known_dois, base_coverage, validated_resolutions,
+        )
+        if previous is not None:
+            old = {item["external_doc_id"]: item for item in previous["resolutions"]}
+            current = {item["external_doc_id"]: item for item in value["resolutions"]}
+            if (
+                len(current) != len(old) + 1
+                or any(current.get(key) != item for key, item in old.items())
+            ):
+                raise M2Error("M4.12b2 resolution barrier history is not append-only")
+        previous = value
+    return records
+
+
+def _m412b2_update_case(database: Path, case_id: str, value: Mapping[str, object]) -> None:
+    if value["status"] == "closed":
+        phase = (
+            "m4_12b2_manual_exhausted"
+            if value.get("termination_reason") == "manual_exhausted"
+            else "m4_12b2_manual_fulltext"
+        )
+        _update_case(database, case_id, "active", phase)
+    else:
+        _update_case(database, case_id, "waiting_user", "manual_paper_pdf")
+
+
+def _m412b2_prior_coverage(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    resolutions: Sequence[Mapping[str, object]],
+    barrier_path: str | None,
+    barrier_sha256: str | None,
+    known_paper_ids: Sequence[str],
+    known_dois: Sequence[str],
+    base_coverage: tuple[list[str], set[str]] | None = None,
+    validated_resolutions: Mapping[str, Mapping[str, object]] | None = None,
+) -> tuple[list[str], set[str]]:
+    if base_coverage is None:
+        base_coverage = _m412b2_base_coverage(
+            database, workspace, case_id, known_paper_ids, known_dois,
+        )
+    feature_ids, base_covered = base_coverage
+    covered = set(base_covered)
+    for prior in resolutions:
+        if prior["action"] != "submitted":
+            continue
+        (
+            _old_barrier_selection, _old_barrier_value, _old_candidate,
+            old_chain, old_input_selection,
+        ) = _m412b2_binding(
+            database, workspace, case_id, prior["external_doc_id"],
+            barrier_path, barrier_sha256, known_paper_ids, known_dois,
+        )
+        validated = (
+            validated_resolutions.get(prior["external_doc_id"])
+            if isinstance(validated_resolutions, Mapping)
+            else None
+        )
+        if isinstance(validated, Mapping):
+            if validated.get("manual_input") != prior.get("manual_input"):
+                raise M2Error("M4.12b2 manual input binding is invalid")
+            disclosed = validated.get("disclosed")
+            if not isinstance(disclosed, list):
+                raise M2Error("M4.12b2 prior coverage is not validated")
+        else:
+            _compare_result, disclosed, old_fetch = _m412b2_compare_coverage(
+                database, workspace, case_id, prior["external_doc_id"],
+                old_chain, old_input_selection, prior["fetch"], prior["compare"],
+            )
+            _m412b2_manual_input_binding(
+                database, workspace, case_id, old_chain, old_input_selection,
+                old_fetch[0], prior["manual_sha256"], prior["manual_size"],
+                prior["manual_input"],
+            )
+        ordered_disclosed = [feature for feature in feature_ids if feature in disclosed]
+        summary = prior.get("covered_feature_ids")
+        if (
+            not isinstance(summary, Mapping)
+            or summary.get("count") != len(ordered_disclosed)
+            or summary.get("sha256") != _m412a_order_hash(ordered_disclosed)
+        ):
+            raise M2Error("M4.12b2 prior coverage summary changed")
+        covered.update(disclosed)
+    return feature_ids, covered
+
+
+@contextmanager
+def _m412b2_locked_snapshot(
+    case_workspace: Path,
+    snapshot_context,
+    preflight: Callable[[], dict],
+):
+    with case_lock(case_workspace):
+        state = preflight()
+        with snapshot_context as snapshot:
+            yield state, snapshot
+
+
+def submit_manual_fulltext(
+    workspace_root: Path,
+    identifier: str,
+    external_doc_id: str,
+    file_path: Path,
+    *,
+    barrier_path: str | None = None,
+    barrier_sha256: str | None = None,
+    m46_fetch_agent: Callable[[dict], object] | None = None,
+    m46_compare_agent: Callable[[dict], object] | None = None,
+    pdf_tools: Mapping[str, Callable[[dict], object]] | None = None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None = None,
+    execution_profile: str = "fixture",
+    routes: Mapping[str, dict] | None = None,
+    known_paper_ids: Sequence[str] = (),
+    known_dois: Sequence[str] = (),
+) -> dict:
+    route_snapshots = _execution_routes(execution_profile, routes)
+    case_id, case_workspace, database = _case_paths(workspace_root, identifier)
+    suffix = Path(file_path).suffix.casefold()
+    if suffix == ".pdf":
+        is_markdown = False
+    elif suffix in {".md", ".markdown"}:
+        is_markdown = True
+    else:
+        raise M2Error("M4.12b2 manual fulltext suffix is unsupported")
+    _m412b2_validate_token(
+        database, case_workspace, case_id, barrier_path, barrier_sha256,
+    )
+    snapshot_context = (
+        _manual_markdown_snapshot(file_path)
+        if is_markdown else _pdf_snapshot(file_path)
+    )
+    def preflight() -> dict:
+        (
+            barrier_selection, barrier_value, _candidate, chain, input_selection,
+        ) = _m412b2_binding(
+            database, case_workspace, case_id, external_doc_id,
+            barrier_path, barrier_sha256, known_paper_ids, known_dois,
+        )
+        base_coverage = _m412b2_base_coverage(
+            database, case_workspace, case_id, known_paper_ids, known_dois,
+        )
+        existing = _selection_json(
+            database, case_workspace, case_id, M412B2_TASK_KEY
+        )
+        validated_resolutions: dict[str, dict] = {}
+        _m412b2_history(
+            database, case_workspace, case_id,
+            barrier_selection, barrier_value,
+            known_paper_ids, known_dois, base_coverage, validated_resolutions,
+        )
+        return {
+            "barrier_selection": barrier_selection,
+            "barrier_value": barrier_value,
+            "chain": chain,
+            "input_selection": input_selection,
+            "base_coverage": base_coverage,
+            "existing": existing,
+            "validated_resolutions": validated_resolutions,
+        }
+
+    with _m412b2_locked_snapshot(
+        case_workspace, snapshot_context, preflight,
+    ) as (preflight_state, snapshot):
+        with nullcontext():
+            barrier_selection = preflight_state["barrier_selection"]
+            barrier_value = preflight_state["barrier_value"]
+            chain = preflight_state["chain"]
+            input_selection = preflight_state["input_selection"]
+            base_coverage = preflight_state["base_coverage"]
+            existing = preflight_state["existing"]
+            validated_resolutions = preflight_state["validated_resolutions"]
+            if is_markdown:
+                manual_sha256, manual_size = sha256_file(snapshot)
+            else:
+                manual_sha256, manual_size = _validate_pdf(snapshot)
+            existing_value = None
+            if existing is not None:
+                existing_value = existing[1]
+                if existing_value.get("original_barrier", {}).get("artifact_sha256") != (
+                    barrier_selection["artifact_sha256"]
+                ):
+                    raise M2Error("M4.12b2 resolution barrier binding is invalid")
+                resolutions = existing_value.get("resolutions")
+                if isinstance(resolutions, list):
+                    same = [
+                        item for item in resolutions
+                        if isinstance(item, Mapping)
+                        and item.get("external_doc_id") == _m48_external_doc_id(external_doc_id)
+                    ]
+                    if same:
+                        _m412b2_prior_coverage(
+                            database, case_workspace, case_id, resolutions,
+                            barrier_path, barrier_sha256, known_paper_ids, known_dois,
+                            base_coverage, validated_resolutions,
+                        )
+                        if same[0].get("manual_sha256") != manual_sha256:
+                            raise M2Error("M4.12b2 candidate is already resolved")
+                        _m412b2_update_case(database, case_id, existing_value)
+                        return {
+                            "case_id": case_id,
+                            "status": "m4_12b2_manual_fulltext_resolved",
+                            "external_doc_id": _m48_external_doc_id(external_doc_id),
+                            "manual_sha256": manual_sha256,
+                            "barrier_path": existing[0]["artifact_path"],
+                            "barrier_sha256": existing[0]["artifact_sha256"],
+                        }
+
+            history = _m46_fetch_history(
+                database, case_workspace, case_id, chain, input_selection,
+            )
+            reused = next(
+                (
+                    item for item in history["receipts"]
+                    if item["receipt"].get("source") == (
+                        "manual_markdown" if is_markdown else "manual_pdf"
+                    )
+                    and item["receipt"].get("operation") == "manual_input"
+                    and (
+                        item.get("candidate", {}) if is_markdown
+                        else item.get("pdf", {})
+                    ).get("sha256") == manual_sha256
+                ),
+                None,
+            )
+            if reused is not None:
+                fetch_value = _m46_selected_fetch(
+                    database, case_workspace, case_id, chain, input_selection,
+                )
+                if fetch_value is None:
+                    terminal = history.get("terminal")
+                    if not isinstance(terminal, Mapping):
+                        raise M2Error("M4.12b2 same-SHA Fetch selection is missing")
+                    return {
+                        "case_id": case_id,
+                        "status": "m4_12b2_manual_fulltext_pending",
+                        "external_doc_id": _m48_external_doc_id(external_doc_id),
+                        "fetch_result_path": terminal["artifact"]["relative_path"],
+                        "fetch_result_sha256": terminal["artifact"]["sha256"],
+                    }
+            else:
+                fetch_value = _m46_fetch_stage(
+                    database, case_workspace, case_id, execution_profile,
+                    route_snapshots, _m3_capacities(), m46_fetch_agent, {},
+                    pdf_tools, runtime_candidates, chain, input_selection,
+                    None if is_markdown else snapshot,
+                    manual_markdown_path=snapshot if is_markdown else None,
+                )
+            if not isinstance(fetch_value, tuple):
+                return {
+                    "case_id": case_id,
+                    "status": "m4_12b2_manual_fulltext_pending",
+                    "external_doc_id": _m48_external_doc_id(external_doc_id),
+                    "fetch_result_path": fetch_value["artifact"]["relative_path"],
+                    "fetch_result_sha256": fetch_value["artifact"]["sha256"],
+                }
+            fetch_selection, fetch_result = fetch_value
+            manual_input = _m412b2_manual_input_binding(
+                database, case_workspace, case_id, chain, input_selection,
+                fetch_selection, manual_sha256, manual_size,
+            )
+            compare_selection, compare_result = _m45_compare_stage(
+                database, case_workspace, case_id, execution_profile,
+                route_snapshots, _m3_capacities(), m46_compare_agent,
+                runtime_candidates, chain, input_selection,
+                fetch_selection, fetch_result,
+            )
+            prior_resolutions = (
+                [] if existing_value is None
+                else list(existing_value["resolutions"])
+            )
+            feature_ids, prior_covered = _m412b2_prior_coverage(
+                database, case_workspace, case_id, prior_resolutions,
+                barrier_path, barrier_sha256, known_paper_ids, known_dois,
+                base_coverage, validated_resolutions,
+            )
+            disclosed = {
+                item["feature_id"]
+                for item in compare_result["feature_comparisons"]
+                if item["conclusion"] == "disclosed"
+            }
+            resolution = {
+                "external_doc_id": _m48_external_doc_id(external_doc_id),
+                "action": "submitted",
+                "manual_sha256": manual_sha256,
+                "manual_size": manual_size,
+                "manual_input": manual_input,
+                "fetch": {
+                    key: fetch_selection[key]
+                    for key in ("task_key", "attempt_id", "artifact_path", "artifact_sha256")
+                },
+                "compare": {
+                    key: compare_selection[key]
+                    for key in ("task_key", "attempt_id", "artifact_path", "artifact_sha256")
+                },
+                "covered_feature_ids": {
+                    "count": len(disclosed),
+                    "sha256": _m412a_order_hash([
+                        feature for feature in feature_ids if feature in disclosed
+                    ]),
+                },
+                "_compare_value": compare_result,
+            }
+            barrier_base = (
+                existing_value
+                if existing_value is not None
+                else {
+                    "candidate_count": barrier_value["candidate_count"],
+                    "candidate_order_sha256": barrier_value["candidate_order_sha256"],
+                    "resolutions": [],
+                }
+            )
+            barrier = _m412b2_barrier_snapshot(
+                case_id, barrier_selection, barrier_base,
+                resolution,
+                feature_ids, prior_covered,
+            )
+            _m412b2_validate_snapshot(
+                database, case_workspace, case_id, barrier,
+                barrier_selection, barrier_value, known_paper_ids, known_dois,
+                base_coverage,
+            )
+            barrier_selection2 = _persist_m4_1_snapshot(
+                database, case_workspace, case_id, route_snapshots["coordinator"],
+                barrier,
+                [
+                    M412B1_MANUAL_TASK_KEY, input_selection["task_key"],
+                    fetch_selection["task_key"], compare_selection["task_key"],
+                ],
+            )
+            if barrier_selection2 is None:
+                raise M2Error("M4.12b2 resolution barrier selection is missing")
+            _m412b2_update_case(database, case_id, barrier)
+            return {
+                "case_id": case_id,
+                "status": "m4_12b2_manual_fulltext_resolved",
+                "external_doc_id": _m48_external_doc_id(external_doc_id),
+                "manual_sha256": manual_sha256,
+                "fetch_result_path": fetch_selection["artifact_path"],
+                "fetch_result_sha256": fetch_selection["artifact_sha256"],
+                "compare_result_path": compare_selection["artifact_path"],
+                "compare_result_sha256": compare_selection["artifact_sha256"],
+                "barrier_status": barrier["status"],
+                "barrier_path": barrier_selection2["artifact_path"],
+                "barrier_sha256": barrier_selection2["artifact_sha256"],
+            }
+
+
+def _m412b2_decline_receipt(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    route: Mapping[str, object],
+    barrier_selection: Mapping[str, object],
+    barrier_value: Mapping[str, object],
+    external_doc_id: str,
+    reason_code: str,
+    sequence: int,
+    declined_ids: Sequence[str],
+) -> dict:
+    task_key = f"manual-fulltext-receipt:{external_doc_id}"
+    current = _selection_json(database, workspace, case_id, task_key)
+    if current is not None:
+        _m412b2_validate_decline_receipt(
+            current[1], case_id, task_key, barrier_selection, barrier_value,
+            external_doc_id, reason_code,
+        )
+        return current[0]
+    with closing(sqlite3.connect(database)) as connection:
+        rows = connection.execute(
+            "SELECT attempt_id, relative_path, sha256 FROM artifacts "
+            "WHERE case_id = ? AND task_key = ? AND kind = 'manual_decline_receipt' "
+            "ORDER BY rowid",
+            (case_id, task_key),
+        ).fetchall()
+        attempts = connection.execute(
+            "SELECT attempt_id, status FROM attempts WHERE case_id = ? AND task_key = ?",
+            (case_id, task_key),
+        ).fetchall()
+    if len(rows) > 1:
+        raise M2Error("M4.12b2 decline receipt history is duplicated")
+    if rows:
+        attempt_id, path, sha256 = rows[0]
+        artifact = _registered_artifact(database, workspace, case_id, path, sha256)
+        if (
+            artifact["kind"] != "manual_decline_receipt"
+            or artifact["attempt_id"] != attempt_id
+            or artifact["task_key"] != task_key
+        ):
+            raise M2Error("M4.12b2 decline receipt artifact is invalid")
+        value = None
+        try:
+            value = json.loads(
+                secure_path(workspace, path, must_exist=True).read_text(encoding="utf-8")
+            )
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise M2Error("M4.12b2 decline receipt is unreadable") from error
+        _m412b2_validate_decline_receipt(
+            value, case_id, task_key, barrier_selection, barrier_value,
+            external_doc_id, reason_code,
+        )
+        status = next((item[1] for item in attempts if item[0] == attempt_id), None)
+        if status == "running":
+            terminate_attempt(database, case_id, task_key, attempt_id, "completed")
+        elif status != "completed":
+            raise M2Error("M4.12b2 decline receipt attempt is not terminal")
+        return select_attempt(
+            database, workspace, case_id, task_key, attempt_id, path, sha256,
+            actor="coordinator", expected_role="coordinator",
+            required_task_keys=[M412B1_MANUAL_TASK_KEY],
+        ) and {
+            "task_key": task_key, "attempt_id": attempt_id,
+            "artifact_path": path, "artifact_sha256": sha256,
+        }
+    attempt_id, attempt_dir = _start_attempt(
+        database, workspace, case_id, task_key, "coordinator", route,
+    )
+    timestamp = datetime.now(timezone.utc).isoformat()
+    receipt_base = {
+        "schema_version": 1,
+        "case_id": case_id,
+        "task_key": task_key,
+        "candidate_safe_id": external_doc_id,
+        "original_barrier": {
+            "task_key": M412B1_MANUAL_TASK_KEY,
+            "artifact_sha256": barrier_selection["artifact_sha256"],
+        },
+        "reason_code": reason_code,
+        "timestamp_utc": timestamp,
+        "sequence": sequence,
+        "candidate_count": barrier_value["candidate_count"],
+        "candidate_order_sha256": barrier_value["candidate_order_sha256"],
+        "declined_count": {
+            "count": len(declined_ids),
+            "sha256": _m412a_order_hash(declined_ids),
+        },
+    }
+    receipt = {
+        **receipt_base,
+        "record_sha256": hashlib.sha256(
+            json.dumps(
+                receipt_base, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode()
+        ).hexdigest(),
+    }
+    try:
+        artifact = _register_json(
+            database, workspace, case_id, task_key, attempt_id, attempt_dir,
+            "receipt.json", "manual_decline_receipt", receipt,
+        )
+        terminate_attempt(database, case_id, task_key, attempt_id, "completed")
+        select_attempt(
+            database, workspace, case_id, task_key, attempt_id,
+            artifact["relative_path"], artifact["sha256"],
+            actor="coordinator", expected_role="coordinator",
+            required_task_keys=[M412B1_MANUAL_TASK_KEY],
+        )
+        return {
+            "task_key": task_key, "attempt_id": attempt_id,
+            "artifact_path": artifact["relative_path"],
+            "artifact_sha256": artifact["sha256"],
+        }
+    except Exception:
+        if _attempt_is_running(database, case_id, task_key, attempt_id):
+            terminate_attempt(
+                database, case_id, task_key, attempt_id, "failed",
+                error_class="decline_receipt_failed",
+            )
+        raise
+
+
+def _m412b2_validate_decline_receipt(
+    value: Mapping[str, object],
+    case_id: str,
+    task_key: str,
+    barrier_selection: Mapping[str, object],
+    barrier_value: Mapping[str, object],
+    external_doc_id: str,
+    reason_code: str,
+) -> None:
+    fields = {
+        "schema_version", "case_id", "task_key", "candidate_safe_id",
+        "original_barrier", "reason_code", "timestamp_utc", "sequence",
+        "candidate_count", "candidate_order_sha256", "declined_count",
+        "record_sha256",
+    }
+    if set(value) != fields or value.get("schema_version") != 1:
+        raise M2Error("M4.12b2 decline receipt is invalid")
+    base = {key: value[key] for key in fields if key != "record_sha256"}
+    if (
+        value.get("case_id") != case_id
+        or value.get("task_key") != task_key
+        or value.get("candidate_safe_id") != external_doc_id
+        or value.get("reason_code") != reason_code
+        or reason_code not in M412B2_DECLINE_REASONS
+        or value.get("original_barrier") != {
+            "task_key": M412B1_MANUAL_TASK_KEY,
+            "artifact_sha256": barrier_selection["artifact_sha256"],
+        }
+        or value.get("candidate_count") != barrier_value["candidate_count"]
+        or value.get("candidate_order_sha256") != barrier_value["candidate_order_sha256"]
+        or not isinstance(value.get("timestamp_utc"), str)
+        or not isinstance(value.get("sequence"), int)
+        or isinstance(value.get("sequence"), bool)
+        or value["sequence"] < 1
+        or value.get("record_sha256") != hashlib.sha256(
+            json.dumps(base, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+    ):
+        raise M2Error("M4.12b2 decline receipt binding is invalid")
+    summary = value["declined_count"]
+    if (
+        not isinstance(summary, Mapping)
+        or set(summary) != {"count", "sha256"}
+        or not isinstance(summary["count"], int)
+        or isinstance(summary["count"], bool)
+        or summary["count"] < 1
+        or not isinstance(summary["sha256"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", summary["sha256"]) is None
+    ):
+        raise M2Error("M4.12b2 decline receipt summary is invalid")
+
+
+def decline_manual_fulltext(
+    workspace_root: Path,
+    identifier: str,
+    external_doc_id: str,
+    reason_code: str,
+    *,
+    barrier_path: str | None = None,
+    barrier_sha256: str | None = None,
+    execution_profile: str = "fixture",
+    routes: Mapping[str, dict] | None = None,
+    known_paper_ids: Sequence[str] = (),
+    known_dois: Sequence[str] = (),
+) -> dict:
+    if reason_code not in M412B2_DECLINE_REASONS:
+        raise M2Error("M4.12b2 decline reason is not an allowed enum")
+    route_snapshots = _execution_routes(execution_profile, routes)
+    case_id, case_workspace, database = _case_paths(workspace_root, identifier)
+    with case_lock(case_workspace):
+        barrier_selection, barrier_value, _candidate, _chain, _input_selection = (
+            _m412b2_binding(
+                database, case_workspace, case_id, external_doc_id,
+                barrier_path, barrier_sha256, known_paper_ids, known_dois,
+            )
+        )
+        base_coverage = _m412b2_base_coverage(
+            database, case_workspace, case_id, known_paper_ids, known_dois,
+        )
+        normalized = _m48_external_doc_id(external_doc_id)
+        existing = _selection_json(
+            database, case_workspace, case_id, M412B2_TASK_KEY
+        )
+        existing_value = None
+        validated_resolutions: dict[str, dict] = {}
+        _m412b2_history(
+            database, case_workspace, case_id,
+            barrier_selection, barrier_value,
+            known_paper_ids, known_dois, base_coverage, validated_resolutions,
+        )
+        if existing is not None:
+            existing_value = existing[1]
+            same = [
+                item for item in existing_value["resolutions"]
+                if item["external_doc_id"] == normalized
+            ]
+            if same:
+                _m412b2_prior_coverage(
+                    database, case_workspace, case_id, existing_value["resolutions"],
+                    barrier_path, barrier_sha256, known_paper_ids, known_dois,
+                    base_coverage, validated_resolutions,
+                )
+                if (
+                    same[0]["action"] != "declined"
+                    or same[0]["reason_code"] != reason_code
+                ):
+                    raise M2Error("M4.12b2 candidate is already resolved")
+                _m412b2_update_case(database, case_id, existing_value)
+                return {
+                    "case_id": case_id,
+                    "status": "m4_12b2_manual_declined",
+                    "external_doc_id": normalized,
+                    "reason_code": reason_code,
+                    "barrier_path": existing[0]["artifact_path"],
+                    "barrier_sha256": existing[0]["artifact_sha256"],
+                    "barrier_status": existing_value["status"],
+                }
+        prior_resolutions = (
+            [] if existing_value is None else list(existing_value["resolutions"])
+        )
+        declined_ids = [
+            item["external_doc_id"] for item in prior_resolutions
+            if item["action"] == "declined"
+        ] + [normalized]
+        receipt = _m412b2_decline_receipt(
+            database, case_workspace, case_id, route_snapshots["coordinator"],
+            barrier_selection, barrier_value, normalized,
+            reason_code, len(prior_resolutions) + 1, declined_ids,
+        )
+        resolution = {
+            "external_doc_id": normalized,
+            "action": "declined",
+            "reason_code": reason_code,
+            "receipt": receipt,
+        }
+        feature_ids, prior_covered = _m412b2_prior_coverage(
+            database, case_workspace, case_id, prior_resolutions,
+            barrier_path, barrier_sha256, known_paper_ids, known_dois,
+            base_coverage, validated_resolutions,
+        )
+        barrier_base = (
+            existing_value
+            if existing_value is not None
+            else {
+                "candidate_count": barrier_value["candidate_count"],
+                "candidate_order_sha256": barrier_value["candidate_order_sha256"],
+                "resolutions": [],
+            }
+        )
+        barrier = _m412b2_barrier_snapshot(
+            case_id, barrier_selection, barrier_base, resolution,
+            feature_ids, prior_covered,
+        )
+        _m412b2_validate_snapshot(
+            database, case_workspace, case_id, barrier,
+            barrier_selection, barrier_value, known_paper_ids, known_dois,
+            base_coverage,
+        )
+        barrier_selection2 = _persist_m4_1_snapshot(
+            database, case_workspace, case_id, route_snapshots["coordinator"],
+            barrier, [M412B1_MANUAL_TASK_KEY, receipt["task_key"]],
+        )
+        if barrier_selection2 is None:
+            raise M2Error("M4.12b2 resolution barrier selection is missing")
+        _m412b2_update_case(database, case_id, barrier)
+        return {
+            "case_id": case_id,
+            "status": "m4_12b2_manual_declined",
+            "external_doc_id": normalized,
+            "reason_code": reason_code,
+            "barrier_path": barrier_selection2["artifact_path"],
+            "barrier_sha256": barrier_selection2["artifact_sha256"],
+            "barrier_status": barrier["status"],
+        }
 
 
 def _run_m4_12b1(
