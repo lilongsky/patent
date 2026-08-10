@@ -105,19 +105,23 @@ class ReplyRoundValidationTest(unittest.TestCase):
             }
             result_path.parent.mkdir(parents=True, exist_ok=True)
             result_path.write_text(json.dumps(result), encoding="utf-8")
+            result_sha = hashlib.sha256(result_path.read_bytes()).hexdigest()
+            artifact_rel = str(artifact.relative_to(self.root))
+            artifact_sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
             task_key = result["task_key"]
             tasks[task_key] = {
                 "agent": "fetch", "reply_round_id": self.round_id, "selected_attempt": "attempt_001",
                 "attempts": [{
                     "attempt_id": "attempt_001", "status": "completed", "attempt_dir": attempt_dir,
-                    "output_file": str(result_path.relative_to(self.root)),
+                    "output_file": str(result_path.relative_to(self.root)), "result_sha256": result_sha,
                 }],
             }
             pointers[role] = {
                 "task_key": task_key, "attempt_id": "attempt_001",
-                "result_file": str(result_path.relative_to(self.root)),
+                "result_file": str(result_path.relative_to(self.root)), "result_sha256": result_sha,
+                "file_path": artifact_rel, "file_sha256": artifact_sha,
             }
-            files[role] = str(artifact.relative_to(self.root))
+            files[role] = artifact_rel
         return tasks, pointers, files
 
     def amendment(self):
@@ -404,6 +408,24 @@ class ReplyRoundValidationTest(unittest.TestCase):
         for round_state in self.state.get("reply_rounds", {}).values():
             if not isinstance(round_state, dict):
                 continue
+            selected_documents = round_state.get("selected_case_documents")
+            if isinstance(selected_documents, dict):
+                for pointer in selected_documents.values():
+                    if not isinstance(pointer, dict) or not isinstance(pointer.get("result_file"), str):
+                        continue
+                    result_path = self.root / pointer["result_file"]
+                    if not result_path.is_file():
+                        continue
+                    pointer["result_sha256"] = hashlib.sha256(result_path.read_bytes()).hexdigest()
+                    try:
+                        result = json.loads(result_path.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeError, json.JSONDecodeError):
+                        continue
+                    artifact_rel = result.get("file_path") if isinstance(result, dict) else None
+                    artifact = self.root / artifact_rel if isinstance(artifact_rel, str) else None
+                    if artifact is not None and artifact.is_file():
+                        pointer["file_path"] = artifact_rel
+                        pointer["file_sha256"] = hashlib.sha256(artifact.read_bytes()).hexdigest()
             for field in ("selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply"):
                 pointer = round_state.get(field)
                 if not isinstance(pointer, dict):
@@ -427,6 +449,60 @@ class ReplyRoundValidationTest(unittest.TestCase):
 
     def test_negative_reply_with_selected_pointers_passes(self):
         self.assertEqual(self.errors(), [])
+
+    def test_selected_case_document_pointer_requires_bound_artifact_hash(self):
+        pointer = self.state["reply_rounds"][self.round_id]["selected_case_documents"]["amended_claims"]
+        pointer.pop("file_sha256")
+        self.assertTrue(any("file_sha256 must be SHA-256" in error for error in self.errors()))
+
+    def test_selected_root_result_rejects_leaf_and_parent_symlinks(self):
+        cases = (
+            ("feature", "feature", "feature_leaf.json"),
+            ("compare_D1", "compare", "compare_leaf.json"),
+            ("judge", "judge", "judge_leaf.json"),
+        )
+        aliases = self.root / "aliases"
+        aliases.mkdir()
+        for task_key, agent, alias_name in cases:
+            with self.subTest(path=alias_name):
+                actual = self.root / "actual" / f"{task_key}.json"
+                actual.parent.mkdir(parents=True, exist_ok=True)
+                actual.write_text(json.dumps({"task_key": task_key, "attempt_id": "attempt_001"}), encoding="utf-8")
+                alias = aliases / alias_name
+                alias.symlink_to(actual)
+                state = {"tasks": {task_key: {
+                    "agent": agent, "reply_round_id": None, "selected_attempt": "attempt_001",
+                    "attempts": [{
+                        "attempt_id": "attempt_001", "status": "completed",
+                        "output_file": str(alias.relative_to(self.root)),
+                        "result_sha256": hashlib.sha256(actual.read_bytes()).hexdigest(),
+                    }],
+                }}}
+                errors = []
+                result, path = VALIDATOR.selected_root_result(self.root, state, task_key, agent, errors)
+                self.assertIsNone(result)
+                self.assertIsNone(path)
+                self.assertTrue(any("untrusted symlink" in error for error in errors))
+
+        target_dir = self.root / "actual_parent"
+        target_dir.mkdir()
+        actual = target_dir / "result.json"
+        actual.write_text(json.dumps({"task_key": "parent", "attempt_id": "attempt_001"}), encoding="utf-8")
+        parent_alias = aliases / "parent"
+        parent_alias.symlink_to(target_dir, target_is_directory=True)
+        state = {"tasks": {"parent": {
+            "agent": "feature", "reply_round_id": None, "selected_attempt": "attempt_001",
+            "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "output_file": "aliases/parent/result.json",
+                "result_sha256": hashlib.sha256(actual.read_bytes()).hexdigest(),
+            }],
+        }}}
+        errors = []
+        result, path = VALIDATOR.selected_root_result(self.root, state, "parent", "feature", errors)
+        self.assertIsNone(result)
+        self.assertIsNone(path)
+        self.assertTrue(any("untrusted symlink" in error for error in errors))
 
     def test_current_claims_origin_must_be_strictly_earlier_round(self):
         origin = {

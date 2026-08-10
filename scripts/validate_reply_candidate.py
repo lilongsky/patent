@@ -873,6 +873,7 @@ def evaluate_candidate(
         parse_json=context["agent"] != "reply",
         reads=reads,
     )
+    artifact_read: _FileRead | None = None
     result_sha256 = _require_stored_hash(attempt, output_read.digest)
     if delivery_path is not None:
         delivery_read, _ = _read_file(delivery_path, "delivery file", reads=reads)
@@ -912,6 +913,8 @@ def evaluate_candidate(
                 raise CandidateError(_sanitize_error(fetch_errors[0]))
             if candidate_result.get("status") != "success" or candidate_result.get("case_document_role") != context["role"]:
                 raise CandidateError("case-document candidate is not a successful role-bound result")
+            artifact_path = _resolve(task_dir, candidate_result.get("file_path"), "case-document artifact")
+            artifact_read, _ = _read_file(artifact_path, "case-document artifact", reads=reads)
         elif context["kind"] == "recheck" and context["recheck_kind"] in {"feature", "compare"}:
             route = _recheck_route(task_dir, round_state, reads=reads)
             if route != "rerun_feature_compare_judge":
@@ -939,6 +942,10 @@ def evaluate_candidate(
         pointer["attempt_output_file"] = attempt["output_file"]
     else:
         pointer["result_file"] = attempt["output_file"]
+    if context["kind"] == "case_document":
+        assert candidate_result is not None and artifact_read is not None
+        pointer["file_path"] = candidate_result["file_path"]
+        pointer["file_sha256"] = artifact_read.digest
 
     if context["kind"] == "recheck" and context["recheck_kind"] == "judge":
         pointer = _judge_recheck_pointer(
@@ -1137,7 +1144,15 @@ def main() -> int:
                 locked_state, selection, args.candidate_task_key, args.candidate_attempt_id
             )
 
-        revision = UPDATER.update_state_checked(state_path, args.expected_revision, build_operations)
+        def verify_before_replace() -> None:
+            _verify_file_reads(selected.get("file_reads", ()))
+
+        revision = UPDATER.update_state_checked(
+            state_path,
+            args.expected_revision,
+            build_operations,
+            before_replace=verify_before_replace,
+        )
     except (OSError, ValueError, json.JSONDecodeError, CandidateError) as exc:
         return _fail(_sanitize_error(str(exc)))
     context = selected["context"]

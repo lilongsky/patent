@@ -3,6 +3,7 @@ import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 SCRIPT = Path(__file__).parents[1] / "scripts/prepare_ocr_staging.py"
@@ -85,6 +86,40 @@ class PrepareOcrStagingTest(unittest.TestCase):
                     configured, str(staged_dir.relative_to(configured)),
                     str(staged.relative_to(configured)), worktree, "../outside.md",
                 )
+
+    def test_copy_immutable_race_keeps_different_competitor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.txt"
+            destination = root / "destination.txt"
+            source.write_text("source", encoding="utf-8")
+            expected = hashlib.sha256(source.read_bytes()).hexdigest()
+
+            def competing_link(temporary, target):
+                target.write_text("competitor", encoding="utf-8")
+                raise FileExistsError
+
+            with mock.patch.object(MODULE.os, "link", side_effect=competing_link):
+                with self.assertRaisesRegex(ValueError, "immutable destination collision"):
+                    MODULE.copy_immutable(source, destination, expected)
+            self.assertEqual(destination.read_text(encoding="utf-8"), "competitor")
+            self.assertEqual(list(root.glob(".*.tmp")), [])
+
+    def test_copy_immutable_race_accepts_same_bytes_competitor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.txt"
+            destination = root / "destination.txt"
+            source.write_text("source", encoding="utf-8")
+            expected = hashlib.sha256(source.read_bytes()).hexdigest()
+
+            def competing_link(temporary, target):
+                target.write_bytes(source.read_bytes())
+                raise FileExistsError
+
+            with mock.patch.object(MODULE.os, "link", side_effect=competing_link):
+                MODULE.copy_immutable(source, destination, expected)
+            self.assertEqual(destination.read_bytes(), source.read_bytes())
 
 
 if __name__ == "__main__":

@@ -58,6 +58,14 @@ def _regular_file(path: Path, label: str) -> None:
         raise ValueError(f"{label} must be a regular file, not a symlink or directory")
 
 
+def _link_once(temporary: Path, destination: Path) -> bool:
+    try:
+        os.link(temporary, destination)
+    except FileExistsError:
+        return False
+    return True
+
+
 def copy_immutable(source: Path, destination: Path, expected_sha256: str) -> None:
     """Copy once, refuse collisions, and verify the source did not change."""
     _regular_file(source, "source")
@@ -81,7 +89,11 @@ def copy_immutable(source: Path, destination: Path, expected_sha256: str) -> Non
             os.fsync(handle.fileno())
         if sha256_file(temporary) != expected_sha256 or sha256_file(source) != expected_sha256:
             raise ValueError("source changed while copying")
-        os.replace(temporary, destination)
+        if _link_once(temporary, destination):
+            return
+        _regular_file(destination, "immutable destination")
+        if sha256_file(destination) != expected_sha256:
+            raise ValueError(f"immutable destination collision: {destination}")
     finally:
         temporary.unlink(missing_ok=True)
 

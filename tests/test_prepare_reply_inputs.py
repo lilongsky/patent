@@ -213,8 +213,12 @@ class PrepareReplyInputsTest(unittest.TestCase):
         result_path = self.workspace / result_file
         result_path.parent.mkdir(parents=True, exist_ok=True)
         result_path.write_text(json.dumps(result), encoding="utf-8")
+        result_sha = hashlib.sha256(result_path.read_bytes()).hexdigest()
+        artifact_rel = str(artifact.relative_to(self.workspace))
+        artifact_sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
         pointer = {
             "task_key": result["task_key"], "attempt_id": "attempt_001", "result_file": result_file,
+            "result_sha256": result_sha, "file_path": artifact_rel, "file_sha256": artifact_sha,
         }
         state = {
             "tasks": {result["task_key"]: {
@@ -222,7 +226,7 @@ class PrepareReplyInputsTest(unittest.TestCase):
                 "selected_attempt": "attempt_001" if selected else None,
                 "attempts": [{
                     "attempt_id": "attempt_001", "status": "completed",
-                    "attempt_dir": result["attempt_dir"], "output_file": result_file,
+                    "attempt_dir": result["attempt_dir"], "output_file": result_file, "result_sha256": result_sha,
                 }],
             }},
             "reply_rounds": {round_id: {

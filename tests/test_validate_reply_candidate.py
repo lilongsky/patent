@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -233,19 +234,23 @@ class CandidateGateTest(unittest.TestCase):
             }
             result_path.parent.mkdir(parents=True, exist_ok=True)
             result_path.write_text(json.dumps(result), encoding="utf-8")
+            result_sha = hashlib.sha256(result_path.read_bytes()).hexdigest()
+            artifact_rel = str(artifact.relative_to(self.root))
+            artifact_sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
             task_key = result["task_key"]
             tasks[task_key] = {
                 "agent": "fetch", "reply_round_id": self.round_id, "selected_attempt": "attempt_001",
                 "attempts": [{
                     "attempt_id": "attempt_001", "status": "completed", "attempt_dir": attempt_dir,
-                    "output_file": str(result_path.relative_to(self.root)),
+                    "output_file": str(result_path.relative_to(self.root)), "result_sha256": result_sha,
                 }],
             }
             pointers[role] = {
                 "task_key": task_key, "attempt_id": "attempt_001",
-                "result_file": str(result_path.relative_to(self.root)),
+                "result_file": str(result_path.relative_to(self.root)), "result_sha256": result_sha,
+                "file_path": artifact_rel, "file_sha256": artifact_sha,
             }
-            files[role] = str(artifact.relative_to(self.root))
+            files[role] = artifact_rel
         return tasks, pointers, files
 
     def _amend_result(self, gate_status="proceed"):
@@ -431,6 +436,27 @@ class CandidateGateTest(unittest.TestCase):
                 if isinstance(output_file, str) and (self.root / output_file).is_file():
                     attempt["result_sha256"] = hashlib.sha256(
                         (self.root / output_file).read_bytes()).hexdigest()
+        for round_state in self.state.get("reply_rounds", {}).values():
+            if not isinstance(round_state, dict):
+                continue
+            selected_documents = round_state.get("selected_case_documents")
+            if isinstance(selected_documents, dict):
+                for pointer in selected_documents.values():
+                    if not isinstance(pointer, dict) or not isinstance(pointer.get("result_file"), str):
+                        continue
+                    result_path = self.root / pointer["result_file"]
+                    if not result_path.is_file():
+                        continue
+                    pointer["result_sha256"] = hashlib.sha256(result_path.read_bytes()).hexdigest()
+                    try:
+                        result = json.loads(result_path.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeError, json.JSONDecodeError):
+                        continue
+                    artifact_rel = result.get("file_path") if isinstance(result, dict) else None
+                    artifact = self.root / artifact_rel if isinstance(artifact_rel, str) else None
+                    if artifact is not None and artifact.is_file():
+                        pointer["file_path"] = artifact_rel
+                        pointer["file_sha256"] = hashlib.sha256(artifact.read_bytes()).hexdigest()
         (self.root / "workflow_state.json").write_text(
             json.dumps(self.state), encoding="utf-8")
 
@@ -911,6 +937,101 @@ class CandidateGateTest(unittest.TestCase):
             self.assertEqual(state_path.read_bytes(), before)
         finally:
             fixture.tearDown()
+
+    def test_judge_only_root_commit_window_guard_covers_feature_compare_judge(self):
+        fixture, root_compare = make_judge_only_fixture([
+            {"feature_id": "F1", "match_status": "full"},
+            {"feature_id": "F2", "match_status": "full"},
+        ])
+        try:
+            roots = {
+                "feature": fixture.root / "attempts/feature/attempt_001/result.json",
+                "compare": root_compare,
+                "judge": fixture.root / "attempts/judge/attempt_001/result.json",
+            }
+            state_path = fixture.root / "workflow_state.json"
+            for label, target in roots.items():
+                with self.subTest(root=label):
+                    before = state_path.read_bytes()
+                    original = target.read_bytes()
+                    selected = {}
+
+                    def build_operations(locked_state):
+                        selection = CANDIDATE.evaluate_candidate(
+                            fixture.root, locked_state, "reply-judge:oa_03", "attempt_001", cleanup_delivery=False
+                        )
+                        selected.update(selection)
+                        return CANDIDATE._selection_operations(
+                            locked_state, selection, "reply-judge:oa_03", "attempt_001"
+                        )
+
+                    real_write = CANDIDATE.UPDATER._write_state
+
+                    def mutate_then_write(path, state, *, before_replace=None):
+                        target.write_bytes(original + b" ")
+                        return real_write(path, state, before_replace=before_replace)
+
+                    with mock.patch.object(
+                        CANDIDATE.UPDATER, "_write_state", side_effect=mutate_then_write
+                    ):
+                        with self.assertRaisesRegex(CANDIDATE.CandidateError, "changed after reading"):
+                            CANDIDATE.UPDATER.update_state_checked(
+                                state_path, 7, build_operations,
+                                before_replace=lambda: CANDIDATE._verify_file_reads(selected["file_reads"]),
+                            )
+                    self.assertEqual(before, state_path.read_bytes())
+                    target.write_bytes(original)
+        finally:
+            fixture.tearDown()
+
+    def test_case_document_artifact_commit_window_attack_keeps_state_unchanged(self):
+        role = "amended_claims"
+        task_key = f"case-document:oa_03:{role}"
+        task = self.state["tasks"][task_key]
+        attempt = task["attempts"][0]
+        result_path = self.root / attempt["output_file"]
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        artifact = self.root / result["file_path"]
+        self.state["reply_rounds"][self.round_id]["selected_case_documents"].pop(role)
+        self._make_pending_selection(task_key)
+        round_state = self.state["reply_rounds"][self.round_id]
+        round_state["status"] = "input_ready"
+        for field in ("selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply"):
+            round_state.pop(field, None)
+        attempt["input_files"] = [result["source_copy_path"]]
+        self.state["running_tasks"][0]["input_files"] = attempt["input_files"]
+        self._save_state()
+
+        state_path = self.root / "workflow_state.json"
+        live_state = json.loads(state_path.read_text(encoding="utf-8"))
+        before = state_path.read_bytes()
+        selected = {}
+
+        def build_operations(locked_state):
+            selection = CANDIDATE.evaluate_candidate(
+                self.root, locked_state, task_key, "attempt_001", cleanup_delivery=False
+            )
+            selected.update(selection)
+            return CANDIDATE._selection_operations(locked_state, selection, task_key, "attempt_001")
+
+        original = artifact.read_bytes()
+        real_write = CANDIDATE.UPDATER._write_state
+
+        def mutate_then_write(path, state, *, before_replace=None):
+            artifact.write_text("1. hacked\n", encoding="utf-8")
+            return real_write(path, state, before_replace=before_replace)
+
+        with mock.patch.object(CANDIDATE.UPDATER, "_write_state", side_effect=mutate_then_write):
+            with self.assertRaisesRegex(CANDIDATE.CandidateError, "changed after reading"):
+                CANDIDATE.UPDATER.update_state_checked(
+                    state_path,
+                    live_state["revision"],
+                    build_operations,
+                    before_replace=lambda: CANDIDATE._verify_file_reads(selected["file_reads"]),
+                )
+        self.assertEqual(before, state_path.read_bytes())
+        self.assertEqual(artifact.read_text(encoding="utf-8"), "1. hacked\n")
+        self.assertEqual(len(original), len(artifact.read_bytes()))
 
     def test_full_recheck_cli_selects_feature_compare_then_judge(self):
         fixture = ROUND_FIXTURE.ReplyRoundValidationTest("runTest")

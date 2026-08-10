@@ -157,13 +157,19 @@ def resolve_under(root: Path, relative: object, label: str, errors: list[str]) -
         errors.append(f"{label}: path must be task-relative")
         return None
     root = root.resolve()
-    resolved = (root / candidate).resolve()
-    try:
-        resolved.relative_to(root)
-    except ValueError:
-        errors.append(f"{label}: path escapes workspace")
-        return None
-    return resolved
+    current = root
+    for part in candidate.parts:
+        if part == "..":
+            if current == root:
+                errors.append(f"{label}: path escapes workspace")
+                return None
+            current = current.parent
+            continue
+        current /= part
+        if current.is_symlink():
+            errors.append(f"{label}: path contains an untrusted symlink")
+            return None
+    return current
 
 
 def valid_hash(value: object) -> bool:
@@ -1291,7 +1297,6 @@ def validate_selected_case_documents(
         expected_key = f"case-document:oa_{notice_round:02d}:{role}"
         result, result_path = selected_named_json(
             task_dir, state, {"pointer": pointer}, "pointer", "fetch", expected_key, round_id, errors,
-            require_result_hash=False,
         )
         task = state.get("tasks", {}).get(expected_key) if isinstance(state.get("tasks"), dict) else None
         attempt_id = pointer.get("attempt_id") if isinstance(pointer, dict) else None
@@ -1322,6 +1327,17 @@ def validate_selected_case_documents(
         require(result.get("notice_round") == notice_round and result.get("reply_round_id") == round_id, f"{label}[{role!r}]: round identity mismatch", errors)
         require(result.get("source_copy_path") == entry.get("copy_path"), f"{label}[{role!r}]: source_copy_path must match manifest", errors)
         require(result.get("source_copy_sha256") == entry.get("copy_sha256"), f"{label}[{role!r}]: source_copy_sha256 must match manifest", errors)
+        require(
+            isinstance(pointer.get("file_path"), str)
+            and pointer.get("file_path") == result.get("file_path"),
+            f"{label}[{role!r}]: selected pointer must bind result file_path",
+            errors,
+        )
+        require(
+            valid_hash(pointer.get("file_sha256")),
+            f"{label}[{role!r}]: selected pointer file_sha256 must be SHA-256",
+            errors,
+        )
         artifact = resolve_under(task_dir, result.get("file_path"), f"{label}[{role!r}]: file_path", errors)
         attempt_dir = task_dir / expected_attempt_dir
         require(
@@ -1330,6 +1346,11 @@ def validate_selected_case_documents(
             errors,
         )
         if artifact is not None and artifact.is_file() and artifact.suffix == ".md" and artifact.is_relative_to(attempt_dir):
+            require(
+                sha256_file(artifact) == pointer.get("file_sha256"),
+                f"{label}[{role!r}]: selected artifact SHA-256 mismatch",
+                errors,
+            )
             normalized[role] = str(artifact.relative_to(task_dir))
     return normalized
 
@@ -1409,6 +1430,7 @@ def validate_current_claims_origin(
         and origin.get("attempt_id") == pointer.get("attempt_id")
         and origin.get("result_file") == pointer.get("result_file")
         and origin.get("file_path") == expected
+        and origin.get("file_sha256") == pointer.get("file_sha256")
         and origin.get("file_sha256") == current.get("source_sha256"),
         f"{task_dir}: current_claims origin must exactly match the prior selected normalized file and SHA-256",
         errors,

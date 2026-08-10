@@ -128,7 +128,12 @@ def apply_operations(state: dict[str, Any], operations: object) -> None:
             raise ValueError(f"path is not a container: {pointer!r}")
 
 
-def _write_state(state_path: Path, state: dict[str, Any]) -> None:
+def _write_state(
+    state_path: Path,
+    state: dict[str, Any],
+    *,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
     """Atomically replace state after its caller has completed all checks."""
     payload = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode()
     mode = stat.S_IMODE(state_path.stat().st_mode)
@@ -144,6 +149,8 @@ def _write_state(state_path: Path, state: dict[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temporary, mode)
+        if before_replace is not None:
+            before_replace()
         os.replace(temporary, state_path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -155,6 +162,7 @@ def _update_state(
     build_operations: Callable[[dict[str, Any]], object],
     *,
     protect_reply_selection: bool = False,
+    before_replace: Callable[[], None] | None = None,
 ) -> int:
     lock_path = state_path.with_name(f".{state_path.name}.lock")
     with lock_path.open("a+b") as lock:
@@ -175,7 +183,7 @@ def _update_state(
             reject_cli_reply_selection_operations(operations, original)
         apply_operations(original, operations)
         original["revision"] = revision + 1
-        _write_state(state_path, original)
+        _write_state(state_path, original, before_replace=before_replace)
         return original["revision"]
 
 
@@ -197,6 +205,8 @@ def update_state_checked(
     state_path: Path,
     expected_revision: int,
     build_operations: Callable[[dict[str, Any]], object],
+    *,
+    before_replace: Callable[[], None] | None = None,
 ) -> int:
     """Revalidate the locked current state, then apply one restricted patch.
 
@@ -204,7 +214,12 @@ def update_state_checked(
     selector can make their validation and state transition inseparable while
     the normal CLI remains limited to explicit JSON Patch operations.
     """
-    return _update_state(state_path, expected_revision, build_operations)
+    return _update_state(
+        state_path,
+        expected_revision,
+        build_operations,
+        before_replace=before_replace,
+    )
 
 
 def _path_overlaps(path: str, protected: str) -> bool:
