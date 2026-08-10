@@ -54,6 +54,9 @@ func TestStdioToolsListContainsOnlyRequiredToolsAndSchemas(t *testing.T) {
 		name := tool["name"].(string)
 		names[name] = true
 		schema := tool["inputSchema"].(map[string]interface{})
+		if schema["additionalProperties"] != false {
+			t.Fatalf("%s schema must reject unknown arguments", name)
+		}
 		properties := schema["properties"].(map[string]interface{})
 		switch name {
 		case "search_patents":
@@ -194,29 +197,51 @@ func TestSearchPatentsRejectsMissingTACDTooLongAndTooManyResults(t *testing.T) {
 	}
 }
 
-func TestTACDScannerAcceptsAuxiliaryFieldsAndRejectsPseudoFields(t *testing.T) {
-	for _, query := range []string{
-		"TACD:(battery)",
-		"((TACD:(battery)))",
-		"  ( ( tacd : (battery) ) ) AND PBDT:[* TO 20240101]",
-		"CPC:(H01M*) AND TACD:(battery)",
-		"IPC:(H01M*) AND (TACD:(battery))",
-		"TACD:(battery) AND PBDT:[* TO 20240101]",
-	} {
-		if _, err := effectiveSearchQuery(query, ""); err != nil {
-			t.Errorf("valid TACD query rejected: %q: %v", query, err)
-		}
+func TestSearchPatentsRejectsUnknownArgumentsBeforeProvider(t *testing.T) {
+	workspace := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer server.Close()
+	output := filepath.Join(workspace, "unknown.json")
+	raw := []byte(fmt.Sprintf(`{"query_text":"TACD:(battery)","output_file":%q,"accepted":true}`, output))
+	if _, err := handleSearchPatents(context.Background(), fakeClient(server, "key"), raw); err == nil {
+		t.Fatal("unknown argument was accepted")
 	}
-	for _, query := range []string{
-		`TTL:("ordinary text says TACD:(battery)")`,
-		`ABST:(ordinary text TACD: battery)`,
-		`CPC:(TACD:(battery))`,
-		`TTL:"TACD:(battery)"`,
-		`"TACD:(battery)"`,
-		`TTL:("ordinary text says \" TACD:(battery)")`,
-	} {
-		if _, err := effectiveSearchQuery(query, ""); err == nil {
-			t.Errorf("伪 TACD query accepted: %q", query)
+	if hits != 0 {
+		t.Fatalf("unknown argument made %d provider requests", hits)
+	}
+}
+
+func TestTACDScannerAcceptsAuxiliaryFieldsAndRejectsPseudoFields(t *testing.T) {
+	cases := []struct {
+		query string
+		valid bool
+	}{
+		{query: "TACD:(battery)", valid: true},
+		{query: "((TACD:(battery)))", valid: true},
+		{query: "  ( ( tacd : (battery) ) ) AND PBDT:[* TO 20240101]", valid: true},
+		{query: "CPC:(H01M*) AND TACD:(battery)", valid: true},
+		{query: "IPC:(H01M*) AND (TACD:(battery))", valid: true},
+		{query: "TACD:(battery) AND PBDT:[* TO 20240101]", valid: true},
+		{query: "TACD:($W2 data acquisition)", valid: true},
+		{query: "TACD:(acquisi*)", valid: true},
+		{query: `TACD:(CPC:(battery))`, valid: true},
+		{query: `TTL:("ordinary text says TACD:(battery)")`, valid: false},
+		{query: `ABST:(ordinary text TACD: battery)`, valid: false},
+		{query: `CPC:(TACD:(battery))`, valid: false},
+		{query: `CPC:H01M TACD:(battery)`, valid: false},
+		{query: `TTL:"TACD:(battery)"`, valid: false},
+		{query: `"TACD:(battery)"`, valid: false},
+		{query: `TTL:("ordinary text says \" TACD:(battery)")`, valid: false},
+	}
+	for _, test := range cases {
+		_, err := effectiveSearchQuery(test.query, "")
+		if test.valid && err != nil {
+			t.Errorf("valid TACD query rejected: %q: %v", test.query, err)
+		}
+		if !test.valid && err == nil {
+			t.Errorf("伪 TACD query accepted: %q", test.query)
 		}
 	}
 	withDate, err := effectiveSearchQuery("CPC:(H01M*) AND (TACD:(battery))", "20240101")
@@ -369,12 +394,16 @@ func TestProviderHTTPJSONAndBusinessErrorsAreSavedWithoutKey(t *testing.T) {
 
 func TestSearchSuccessSchemaFailsClosedAndSavesFailureEvidence(t *testing.T) {
 	cases := map[string]string{
-		"missing status":     `{"error_code":0,"data":{"total_search_result_count":1}}`,
-		"missing error code": `{"status":true,"data":{"total_search_result_count":1}}`,
-		"missing data":       `{"status":true,"error_code":0}`,
-		"null data":          `{"status":true,"error_code":0,"data":null}`,
-		"missing total":      `{"status":true,"error_code":0,"data":{}}`,
-		"null total":         `{"status":true,"error_code":0,"data":{"total_search_result_count":null}}`,
+		"missing status":        `{"error_code":0,"data":{"total_search_result_count":1}}`,
+		"missing error code":    `{"status":true,"data":{"total_search_result_count":1}}`,
+		"missing data":          `{"status":true,"error_code":0}`,
+		"null data":             `{"status":true,"error_code":0,"data":null}`,
+		"missing total":         `{"status":true,"error_code":0,"data":{}}`,
+		"null total":            `{"status":true,"error_code":0,"data":{"total_search_result_count":null}}`,
+		"object results":        `{"status":true,"error_code":0,"data":{"results":{},"result_count":1,"total_search_result_count":1}}`,
+		"string result count":   `{"status":true,"error_code":0,"data":{"results":[],"result_count":"1","total_search_result_count":1}}`,
+		"negative result count": `{"status":true,"error_code":0,"data":{"results":[],"result_count":-1,"total_search_result_count":1}}`,
+		"negative total":        `{"status":true,"error_code":0,"data":{"results":[],"result_count":0,"total_search_result_count":-1}}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -404,6 +433,72 @@ func TestSearchSuccessSchemaFailsClosedAndSavesFailureEvidence(t *testing.T) {
 				t.Fatal("failure evidence did not preserve provider response")
 			}
 		})
+	}
+}
+
+func TestSearchEvidenceBindsRoleOutputAndReceipt(t *testing.T) {
+	workspace := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"status":true,"error_code":0,"data":{"results":[],"result_count":0,"total_search_result_count":1}}`)
+	}))
+	defer server.Close()
+	output := filepath.Join(workspace, "probe.json")
+	resolvedOutput, err := workspaceOutputPath(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(searchArgs{QueryText: "TACD:(battery)", Probe: true, PubDateBefore: "20240201", OutputFile: output})
+	if _, err := handleSearchPatents(context.Background(), fakeClient(server, "receipt-key"), raw); err != nil {
+		t.Fatal(err)
+	}
+	var stored evidence
+	contents, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(contents, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.EvidenceSchema != 2 || stored.CallRole != "probe" {
+		t.Fatalf("unexpected evidence identity: %#v", stored)
+	}
+	if stored.Request.OutputFile != resolvedOutput || !stored.Request.Probe || stored.Request.CallRole != "probe" {
+		t.Fatalf("request is not bound to call role/output: %#v", stored.Request)
+	}
+	if stored.QueryValidation == nil || stored.QueryValidation.NormalizedQuery != "TACD:(battery) AND PBDT:[* TO 20240201]" || !stored.QueryValidation.HasTACD {
+		t.Fatalf("missing query validation facts: %#v", stored.QueryValidation)
+	}
+	if stored.CallReceipt == "" || stored.CallReceipt != callReceipt(stored.Request, stored.Response) {
+		t.Fatalf("invalid call receipt: %q", stored.CallReceipt)
+	}
+}
+
+func TestHTTP500EmptyBodyEvidenceIsRepresentable(t *testing.T) {
+	workspace := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	output := filepath.Join(workspace, "http-500.json")
+	raw, _ := json.Marshal(searchArgs{QueryText: "TACD:(battery)", OutputFile: output})
+	if _, err := handleSearchPatents(context.Background(), fakeClient(server, "http-key"), raw); err == nil {
+		t.Fatal("expected HTTP error")
+	}
+	var stored evidence
+	contents, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(contents, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Response.HTTPStatus != http.StatusInternalServerError || stored.Response.Body != "" || stored.Response.Error != "" {
+		t.Fatalf("empty HTTP error body was not preserved: %#v", stored.Response)
+	}
+	if stored.CallReceipt == "" || stored.CallReceipt != callReceipt(stored.Request, stored.Response) {
+		t.Fatalf("invalid error receipt: %q", stored.CallReceipt)
 	}
 }
 
@@ -543,7 +638,7 @@ func TestFakeHTTPClientNeverTargetsOfficialConnectHost(t *testing.T) {
 	workspace := t.TempDir()
 	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `{"status":true,"error_code":0,"data":{"result_count":0,"total_search_result_count":0}}`)
+		_, _ = io.WriteString(w, `{"status":true,"error_code":0,"data":{"results":[],"result_count":0,"total_search_result_count":0}}`)
 	}))
 	defer server.Close()
 	baseTransport := server.Client().Transport

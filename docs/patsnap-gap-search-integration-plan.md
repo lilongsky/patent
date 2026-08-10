@@ -13,10 +13,10 @@
 - 论文优先的 gap route 仍先走论文；进入 patent source 时才应用智慧芽顺序。
 - Fetch 不接入智慧芽：Google Patents → 其他公共来源 → EPO。
 - 智慧芽技术文本查询必须包含 `TACD:(...)`；允许 CPC、IPC、日期等辅助过滤，但不得用其他文本字段替代 TACD。
-- 中文优先；专有术语内部默认 `$W2`，不同技术特征之间默认 `$SEN`，英文词形变化优先使用 `*`、`?`、`#`。
-- 候选上限按每条 accepted query 计算：默认 100；同一 `gap_route_id + language + purpose` 连续两次超过 100 后，允许放宽至 150；错误调用不计入连续次数。
-- P002 负责检索；双语结果去重后使用 P011 分批补齐摘要；P012 不使用。
-- 新 Feature/Search/Screen attempt 使用 `retrieval_contract_version: 3`；历史 v2 和 `attempt_legacy_001` 不回填。
+- 中文优先；专有术语内部默认 `$W2`，不同技术特征之间默认 `$SEN`。中文查询不使用通配符；英文词形变化只允许安全的词尾 `*`，不使用 `?`、`#`。
+- 候选上限按每个 `query_id` 独立计算：默认 100；同一查询连续两次有效 probe 超过 100 后放宽至 150。错误既不累计也不重置，`total=0` 重置到 100；查询文本或冻结 scope 改变时使用新的 `query_id` 和状态。
+- P002 负责 M3 检索；M4 才在双语结果去重后使用 P011 分批补齐摘要；P012 不使用。
+- 新 Feature attempt 使用 v3；当前 selected patent-gap Search 在 M3 使用 v3、Screen 仍保持 v2，M4 再迁移 Screen v3。历史 v2 和 `attempt_legacy_001` 不回填。
 - 不执行真实计费 API canary，除非用户另行授权。
 
 官方参考：
@@ -40,7 +40,7 @@
 | M0 | completed | 计划落盘与协作基线 | 本文件 | 文档完整、工作树仅含计划文件 |
 | M1 | completed | Retrieval contract v3 与 Feature 中文检索素材 | `.claude/agents/feature.md`, validator, tests | 新 attempt 要求 `synonyms_cn` 非空、`key_terms_cn` 为 2–4 项；v2 历史输入保持有效 |
 | M2 | completed | 最小 PatSnap MCP：P002 + P011 | `mcp_servers_mac/patsnap-search-mcp/`, `.env.example`, README | 假 HTTP 单测覆盖鉴权、业务错误、工作区约束、原子写入、P011 100 条上限；无真实 API 调用 |
-| M3 | pending | Search 路由、中文优先语法、100→150 收敛证据 | `.claude/agents/search.md`, `patent-rounds.md`, validator, tests | PatSnap 只能用于 patent gap；中文先于英文；TACD、`$W2`、`$SEN` 和超限证据 fail-closed |
+| M3 | completed | Search 路由、中文优先语法、100→150 收敛证据 | `.claude/agents/search.md`, `patent-rounds.md`, validator, tests | PatSnap 只能用于 patent gap；中文先于英文；TACD、`$W2`、`$SEN` 和超限证据 fail-closed |
 | M4 | pending | 双语去重、P011 enriched log 与 Screen provider 上限 | `.claude/agents/screen.md`, validator, tests | 中文 provenance 优先；P011 按 100 分批；EPO 1–80、PatSnap 1–100/150 分别校验 |
 | M5 | pending | 全量离线回归与文档收口 | README、计划状态、必要契约文档 | MCP 单测、全部 unittest、workflow validator、`git diff --check` 全部通过；Fetch 无 PatSnap |
 
@@ -70,26 +70,28 @@ API Key 只从环境变量读取。不得进入查询参数、返回摘要或日
 
 ### Search
 
-PatSnap accepted query 至少记录：
+Search v3 只记录查询定义和真实 evidence 指针：
 
 ```json
 {
-  "provider": "patsnap",
-  "language": "zh",
+  "query_id": "q_zh_001",
+  "scope": {
+    "gap_route_id": "gap_route_001",
+    "language": "zh",
+    "purpose": "gap_feature_proximity",
+    "target_feature_ids": ["F1"]
+  },
   "query_text": "TACD:(...)",
-  "query_sha256": "...",
-  "basis_feature_ids": ["F1"],
-  "purpose": "gap_feature_proximity",
-  "total_results": 80,
-  "initial_result_cap": 100,
-  "effective_result_cap": 100,
-  "over_cap_threshold": 2,
-  "over_cap_evidence": [],
-  "accepted": true
+  "expression_source": "feature_cn",
+  "term_groups": [
+    {"target_feature_id": "F1", "terms": ["中文术语"], "source": "F1.feature_cn"}
+  ]
 }
 ```
 
-超限连续性作用域为 `gap_route_id + language + purpose`。route、语言、purpose 或目标特征改变时重置；HTTP、鉴权和语法错误不计数。最终物化请求必须与 accepted query 的查询哈希和截止日一致。
+唯一有序的 `patsnap_calls` 仅保存 `query_id`、`role` 和 `evidence_file`。accepted、total、cap、query hash、provider success 和 cutoff 均从不可变 P002 evidence 推导，不在 Search result 重复保存。
+
+100→150 状态只作用于同一 `query_id` 的有序 probe。查询文本、route、语言、purpose 或目标特征变化时必须使用新 `query_id`；错误既不计数也不重置，`total=0` 重置状态。最终物化请求必须与最后 accepted probe 的查询、哈希、截止日、total 和有效 cap 一致。
 
 ### 合并与 Screen
 
@@ -106,8 +108,8 @@ PatSnap accepted query 至少记录：
 - 缺少 TACD，或只有 CPC/IPC。
 - 用 CLMS、DESC、TTL、ABST 替代 TACD。
 - 多特征查询只有裸 AND 且没有明确例外理由。
-- 无两次连续超限证据却接受 101–150。
-- 超限证据的 route、语言、purpose、目标特征或最终查询不一致。
+- 同一 `query_id` 无两次连续有效超限 probe 却物化 101–150。
+- 复用其他 `query_id` 的超限状态，或最终物化与 accepted probe 的 query、cutoff、total、cap 不一致。
 - P011 单次输入超过 100。
 - 双语重复候选未去重或英文覆盖中文主 provenance。
 - Fetch 工具、方法或来源顺序出现 PatSnap。
@@ -128,3 +130,4 @@ Go 测试在各自 module 目录执行；全仓命令按实际 module 布局逐�
 - 2026-08-10：创建计划基线；M0 验收完成。
 - 2026-08-10：M1 实现完成；Luna Max 离线测试通过，Sol xhigh 独立复审 PASS。
 - 2026-08-10：M2 实现完成；修复不可变 evidence、真实 TACD 字段、P011 输入和响应 schema 边界后，Sol xhigh 独立复审 PASS。
+- 2026-08-10：M3 实现完成；canonical Search v3、P002 evidence 状态机、TACD/中文优先语法和路径/回放信任边界经 Sol xhigh 独立复审 PASS（58 个目标测试、74 个全量测试、0 skip）。M3 不含 P011，Screen 保持 v2。

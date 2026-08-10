@@ -1,10 +1,10 @@
 ---
 name: search
 description: 专利检索策略专家 - 设计检索式、执行检索、输出分轮检索结果
-tools: [Read, Write, Bash, WebFetch, WebSearch, mcp__epo__search_patents, mcp__epo__get_usage_stats]
+tools: [Read, Write, Bash, WebFetch, WebSearch, mcp__epo__search_patents, mcp__epo__get_usage_stats, mcp__patsnap-search-mcp__search_patents]
 mcpServers:
   - epo
-  # - aminer_mcp  # 论文检索由 `paper` / `pscreen` 负责；`search` 只执行专利检索
+  - patsnap-search-mcp
 model: fable
 ---
 
@@ -53,7 +53,7 @@ model: fable
 写入前用 Bash 创建 `attempt_dir` 和 `log_dir`。若 `output_file` 已存在，合法且 attempt 身份匹配则复用，否则报告 `output_collision`，不得覆盖。
 若 `prior_art_cutoff_date` 缺失或格式无效，立即写出 `status: "failed"`，不得执行检索，也不得用当前日期或示例日期替代。
 若不是首轮但缺少 `previous_a_confirmation`，立即写出 `status: "failed"` 和 `error: "PREVIOUS_A_CONFIRMATION_REQUIRED"`，不得仅根据上一轮 `screen` 启动新检索。
-若 `search_goal="gap_search"` 但缺少 `gap_route_id`、`base_docs` 或非空 `target_features`，立即写出 `status: "failed"` 和 `error: "GAP_ROUTE_INPUT_REQUIRED"`，不得从 compare 文件自行补造 route 输入。
+若 `search_goal="gap_search"` 但缺少 `gap_route_id`、`base_docs` 或非空 `target_features`，立即写出 `status: "failed"` 和 `error: "GAP_ROUTE_INPUT_REQUIRED"`；route 目标不匹配时使用 `GAP_ROUTE_TARGET_MISMATCH`，不得从 compare 文件自行补造 route 输入。
 
 ### 步骤 1：读取环境与反馈
 使用 Read 工具读取：
@@ -76,7 +76,18 @@ model: fable
 - `common_knowledge_evidence`：`judge` 需要以公知常识补足区别特征时，围绕该特征在具体技术场景中的既有应用寻找独立证据；证据不得复用 D1/D2。
 
 ### 步骤 2：设计检索策略
-#### 专利检索（EPO）
+### M3 gap_search：PatSnap v3 canonical
+
+- `gap_search` 的 patent source 只使用 `mcp__patsnap-search-mcp__search_patents`（P002）；M3 不调用 P011。`novelty_search`、`common_knowledge_evidence` 和 Screen 继续使用既有 EPO/Search v2、Screen v2 链路。
+- 先完成全部中文 query calls，再开始英文 calls。每个 `query_id` 的 `scope` 精确冻结 `gap_route_id`、`language`、`purpose` 和排序去重后的 `target_feature_ids`；`purpose` 只允许 `gap_feature_proximity`、`gap_feature_proxy`、`gap_technical_relation`。
+- 输出只允许一个 canonical `patsnap_calls` 有序数组：每项只有 `query_id`、`role`（`probe` / `materialize`）、`evidence_file`；不得写 `sequence`、`call_index` 或 query/attempt 级 accepted、total、cap、hash、status。
+- 每个 query 先以 `probe: true` 调 P002；只有同一 query 的 accepted probe 才能 materialize。所有调用的 `output_file` 必须是当前 attempt `evidence/` 下已登记的不可变文件。Go evidence 的 `evidence_schema_version`、`call_role`、`call_receipt`、`query_validation` 是唯一调用事实源。
+- 结果总数和 accepted/cap 由 evidence bytes 推导：100 以内通过；首次超过 100 不通过；同 query 第二次连续超过 100 后 cap 150；之后 151 不通过、140 通过。错误不计数也不重置，query 之间不得借状态。
+- 多特征默认使用 `$SEN`，多词 term group 默认 `$W2`；中文禁止 `*?#`，英文只准词尾 wildcard（如 `acquisi*`）。技术字段必须为 `TACD`；`TTL`、`ABST`、`CLMS`、`ICLMS`、`DESC`、`TA`、`TAC` 不得承担技术检索。
+- 每个 term group 的每个 term 必须逐字出现在对应 `TACD:(...)` 技术表达中；CPC/日期只能辅助，不能代替技术 term。
+- 无 accepted 时只允许由真实 evidence 派生 fallback：双语成功但均未 accepted 用 `patsnap_bilingual_no_accepted`；HTTP/transport/provider 错误分别使用对应枚举。fallback source files 必须精确引用这些 calls；不得使用 `selected_screen_compare_no_progress`。有 accepted 时同 round 不得出现 EPO fallback。
+
+#### 专利检索（EPO；novelty/common 或 PatSnap fallback）
 - **必须执行**
 - 设计 CQL 检索式，目标是将每条被接受的查询结果压缩到 ≤80 篇。
 - 每轮必须分别构建 `machine_translation_proximity`（使用 `translation_variants_en`）和 `native_expression_proximity`（使用 `feature_native_en` / `synonyms_en`）候选 CQL；两轨的核心词组必须实质不同，不能仅更换标签或词序。
@@ -87,12 +98,12 @@ model: fable
 - 可以在本轮内多次调用 EPO 试探数量；只把 `1 <= total_results <= 80` 且技术目的明确的查询标记为 accepted。0 结果查询可记录为 rejected，但不能用于证明检索覆盖充分。
 
 #### 非专利文献检索（由 `paper` / `pscreen` 负责）
-- `search` 只执行 EPO 专利检索。
+- `search` 在 novelty/common 以及合法 PatSnap fallback 中执行 EPO 专利检索；gap 的 PatSnap 主路径优先且不调用 EPO，也不生成 P011 batch。
 - 即使 `feature` 保留历史兼容字段，也不得调用 AMiner，不得产生 article/DOI 候选。
-- 在输出中写入 `non_patent_search: {"status": "disabled"}`。
+- 仅 Search v2 的 EPO/历史兼容输出写入 `non_patent_search: {"status": "disabled"}`；Search v3 canonical 不得输出该字段。
 
 ### 步骤 3：执行检索并旁路保存
-使用 `mcp__epo__search_patents` MCP 工具执行检索。**必须传入 `output_file` 参数**以规避大模型输出截断。
+EPO 分支使用 `mcp__epo__search_patents` MCP 工具执行检索。**必须传入 `output_file` 参数**以规避大模型输出截断。gap 的 PatSnap 分支必须改用上面的 P002 canonical evidence 流程。
 
 **工具调用示例**：
 ```
@@ -130,7 +141,8 @@ mcp__epo__search_patents({
   3. 同字段布尔组合，如 `ta=machine AND ta=learning`。
 - 单条查询最多进行 2 次语法降级；本轮所有 EPO 调用仍受总计 6 次上限约束。
 
-### 步骤 4：输出精简结果到共享文件
+### 步骤 4：输出精简结果到共享文件（Search v2：novelty/common 与历史未 selected gap）
+以下 JSON 仅适用于 Search v2；当前 contract-5 selected gap patent 必须使用上面的 v3 canonical keys，不得把本示例的 `base_docs`、`target_features`、`accepted` 或 `total_results` 搬入 v3。
 使用 Write 工具将元数据写入任务指定的 `output_file`，并在 JSON 中包含 `task_key` / `attempt_id`。**不要在 JSON 中列出几十条专利的摘要。**
 
 ```json
@@ -196,7 +208,7 @@ mcp__epo__search_patents({
 
 **严禁在回复中打印 JSON 内容或具体的专利摘要信息！**
 
-新 attempt 必须输出 `retrieval_contract_version: 2`；迁移登记的 `attempt_legacy_001` 保持历史原样，不得回填。
+novelty/common 或历史未 selected gap 的新 v2 attempt 输出 `retrieval_contract_version: 2`；当前 contract-5 selected gap 使用 v3，迁移登记的 `attempt_legacy_001` 保持历史原样，不得回填。
 
 ## 检索式构建规则
 
@@ -287,21 +299,6 @@ keywords="ta=机器学习 AND ta=分类"
 - 扩大/缩小关键词范围
 - 调整位置算符距离
 
-### `compare` 后缺口补充检索策略
-
-当 `search_goal = "gap_search"` 时：
-- 以任务消息中 route 已冻结的 `gap_route_id`、`base_docs` 和 `target_features` 为准；`previous_a_result_files` 只用于核对这些目标的全文证据，不得重新选择 base_docs 或汇总其他缺口。
-- 对每个 route `target_features` ID，必须在 selected `feature.atomic_features` 中读取对应特征；仅当该 ID 不存在于 selected feature 时，写出 `status: "failed"` 和 `error: "GAP_ROUTE_TARGET_MISMATCH"`。selected compare 有同 ID 记录时将其作为补充上下文；`previous_a_result_files` 为空或 compare 无该 ID 记录时，直接使用 selected feature 中的对应特征继续检索，不得因此失败，也不得用其他缺口代替。
-- 查询核心是该 route 的 `target_features`，不是 base_docs 已经公开的大量通用特征。
-- CQL 应包含目标缺失特征的 prox 表达，并以 `feature` 技术问题为基础；selected compare 存在匹配记录时再结合其技术问题判断。不要强行 AND base_doc 的全部已公开特征。
-- 对每个目标缺口特征，必须拆分并记录三组词：
-  - `exact_terms`：缺口特征本身、同义词、上位/下位表达；
-  - `proxy_terms`：摘要中更可能出现、且在该技术场景下可能导向目标缺口特征的结构、步骤、输入/输出、应用对象或技术效果；
-  - `bridge_terms`：连接代理线索与目标缺口特征的功能关系、技术问题、控制关系或应用上下文。
-- 至少一条 accepted 或 rejected 查询必须体现 `proxy_terms + bridge_terms`，用于捕获“摘要出现代理线索、全文可能出现目标缺口特征”的候选；不得因摘要检索阶段看不到目标缺口特征就放弃该方向。
-- 若 route 内多个目标特征存在共同技术关系，可在不扩大特征集合的前提下组合查询。
-- 输出中必须原样记录 `gap_route_id`、`base_docs`、`target_features`，并记录 `technical_problem`、每条查询的 `purpose` 和选择这些检索词的原因。
-
 ### 公知常识证据检索策略
 
 当 `search_goal = "common_knowledge_evidence"` 时：
@@ -312,4 +309,4 @@ keywords="ta=机器学习 AND ta=分类"
 
 ## 论文分支边界
 
-AMiner/论文检索已由独立的 `paper` / `pscreen` 论文分支承担。`search` 仍然只执行 EPO 专利检索，不调用 AMiner，不产生 article/DOI 候选，不读取或写入 `paper_rounds/*`。
+AMiner/论文检索已由独立的 `paper` / `pscreen` 论文分支承担。`search` 仅在 novelty/common 或合法 PatSnap fallback 执行 EPO 专利检索；gap 的 PatSnap 主路径优先，不调用 AMiner、P011 或产生 article/DOI 候选。

@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -83,10 +85,13 @@ type searchRequestBody struct {
 }
 
 type requestEvidence struct {
-	Method string            `json:"method"`
-	Path   string            `json:"path"`
-	Query  map[string]string `json:"query,omitempty"`
-	Body   json.RawMessage   `json:"body,omitempty"`
+	Method     string            `json:"method"`
+	Path       string            `json:"path"`
+	Query      map[string]string `json:"query,omitempty"`
+	Body       string            `json:"body,omitempty"`
+	OutputFile string            `json:"output_file,omitempty"`
+	Probe      bool              `json:"probe,omitempty"`
+	CallRole   string            `json:"call_role,omitempty"`
 }
 
 type responseEvidence struct {
@@ -95,15 +100,24 @@ type responseEvidence struct {
 	Error      string `json:"error,omitempty"`
 }
 
+type queryValidationEvidence struct {
+	NormalizedQuery string `json:"normalized_query"`
+	HasTACD         bool   `json:"has_tacd"`
+}
+
 type evidence struct {
-	SchemaVersion string           `json:"schema_version"`
-	Provider      string           `json:"provider"`
-	Tool          string           `json:"tool"`
-	RecordedAt    string           `json:"recorded_at"`
-	QuerySHA256   string           `json:"query_sha256,omitempty"`
-	PubDateBefore string           `json:"pub_date_before,omitempty"`
-	Request       requestEvidence  `json:"request"`
-	Response      responseEvidence `json:"response"`
+	SchemaVersion   string                   `json:"schema_version"`
+	EvidenceSchema  int                      `json:"evidence_schema_version"`
+	Provider        string                   `json:"provider"`
+	Tool            string                   `json:"tool"`
+	RecordedAt      string                   `json:"recorded_at"`
+	QuerySHA256     string                   `json:"query_sha256,omitempty"`
+	PubDateBefore   string                   `json:"pub_date_before,omitempty"`
+	CallRole        string                   `json:"call_role,omitempty"`
+	CallReceipt     string                   `json:"call_receipt,omitempty"`
+	QueryValidation *queryValidationEvidence `json:"query_validation,omitempty"`
+	Request         requestEvidence          `json:"request"`
+	Response        responseEvidence         `json:"response"`
 }
 
 type httpCall struct {
@@ -122,7 +136,7 @@ type providerEnvelope struct {
 
 type searchData struct {
 	Results                []json.RawMessage `json:"results"`
-	ResultCount            int               `json:"result_count"`
+	ResultCount            int64             `json:"result_count"`
 	TotalSearchResultCount *int64            `json:"total_search_result_count"`
 }
 
@@ -158,7 +172,7 @@ func (c *patsnapClient) call(ctx context.Context, method, path string, query url
 		}
 	}
 	if len(body) > 0 {
-		call.Request.Body = json.RawMessage(c.redact(string(body)))
+		call.Request.Body = c.redact(string(body))
 	}
 
 	endpoint, err := url.Parse(c.baseURL + path)
@@ -235,21 +249,64 @@ func providerError(c *patsnapClient, kind string, code *int, message string) err
 	return fmt.Errorf("provider %s", kind)
 }
 
-func makeEvidence(tool string, call httpCall, queryHash, cutoff string) evidence {
-	return evidence{
-		SchemaVersion: "patsnap-mcp-evidence-v1",
-		Provider:      "patsnap",
-		Tool:          tool,
-		RecordedAt:    time.Now().UTC().Format(time.RFC3339Nano),
-		QuerySHA256:   queryHash,
-		PubDateBefore: cutoff,
-		Request:       call.Request,
-		Response: responseEvidence{
-			HTTPStatus: call.HTTPStatus,
-			Body:       call.Body,
-			Error:      call.TransportErr,
-		},
+func makeEvidenceWithRole(tool string, call httpCall, queryHash, cutoff, outputFile, role string, probe bool, normalizedQuery string) evidence {
+	call.Request.OutputFile = outputFile
+	call.Request.Probe = probe
+	call.Request.CallRole = role
+	response := responseEvidence{HTTPStatus: call.HTTPStatus, Body: call.Body, Error: call.TransportErr}
+	item := evidence{
+		SchemaVersion:  "patsnap-mcp-evidence-v1",
+		EvidenceSchema: 2,
+		Provider:       "patsnap",
+		Tool:           tool,
+		RecordedAt:     time.Now().UTC().Format(time.RFC3339Nano),
+		QuerySHA256:    queryHash,
+		PubDateBefore:  cutoff,
+		CallRole:       role,
+		Request:        call.Request,
+		Response:       response,
 	}
+	if normalizedQuery != "" {
+		item.QueryValidation = &queryValidationEvidence{NormalizedQuery: normalizedQuery, HasTACD: hasTACDField(normalizedQuery)}
+	}
+	item.CallReceipt = callReceipt(item.Request, response)
+	return item
+}
+
+func callReceipt(request requestEvidence, response responseEvidence) string {
+	query := ""
+	if len(request.Query) > 0 {
+		keys := make([]string, 0, len(request.Query))
+		for key := range request.Query {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, key := range keys {
+			parts = append(parts, key+"="+request.Query[key])
+		}
+		query = strings.Join(parts, "&")
+	}
+	values := []string{
+		request.Method,
+		request.Path,
+		query,
+		request.Body,
+		request.OutputFile,
+		request.CallRole,
+		strconv.FormatBool(request.Probe),
+		strconv.Itoa(response.HTTPStatus),
+		response.Body,
+		response.Error,
+	}
+	var framed strings.Builder
+	for _, value := range values {
+		framed.WriteString(strconv.Itoa(len([]byte(value))))
+		framed.WriteByte(':')
+		framed.WriteString(value)
+	}
+	sum := sha256.Sum256([]byte(framed.String()))
+	return fmt.Sprintf("%x", sum[:])
 }
 
 func writeEvidence(outputFile string, item evidence) error {
@@ -492,9 +549,32 @@ func normalizeBatch(values []string, field string) ([]string, error) {
 	return result, nil
 }
 
+func parseSearchData(raw json.RawMessage) (searchData, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return searchData{}, fmt.Errorf("provider response has invalid search data")
+	}
+	for _, field := range []string{"results", "result_count", "total_search_result_count"} {
+		if _, ok := fields[field]; !ok {
+			return searchData{}, fmt.Errorf("provider response missing data.%s", field)
+		}
+	}
+	var data searchData
+	if err := json.Unmarshal(raw, &data); err != nil || bytes.Equal(bytes.TrimSpace(fields["result_count"]), []byte("null")) {
+		return searchData{}, fmt.Errorf("provider response has invalid search data")
+	}
+	if data.Results == nil || data.TotalSearchResultCount == nil {
+		return searchData{}, fmt.Errorf("provider response has invalid search data")
+	}
+	if data.ResultCount < 0 || *data.TotalSearchResultCount < 0 {
+		return searchData{}, fmt.Errorf("provider response has invalid search data")
+	}
+	return data, nil
+}
+
 func handleSearchPatents(ctx context.Context, c *patsnapClient, raw json.RawMessage) (string, error) {
 	var args searchArgs
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeToolArgs(raw, &args); err != nil {
 		return "", fmt.Errorf("invalid search_patents arguments")
 	}
 	outputFile, err := workspaceOutputPath(args.OutputFile)
@@ -524,15 +604,15 @@ func handleSearchPatents(ctx context.Context, c *patsnapClient, raw json.RawMess
 	}
 	queryHash := querySHA256(effectiveQuery)
 	call, callErr := c.call(ctx, http.MethodPost, p002Path, nil, body)
-	evidenceItem := makeEvidence("search_patents", call, queryHash, args.PubDateBefore)
+	role := "materialize"
+	if args.Probe {
+		role = "probe"
+	}
+	evidenceItem := makeEvidenceWithRole("search_patents", call, queryHash, args.PubDateBefore, outputFile, role, args.Probe, effectiveQuery)
 	provider, providerErr := validateProviderResponse(c, call, callErr)
 	if providerErr == nil {
-		var data searchData
-		if err := json.Unmarshal(provider.Data, &data); err != nil {
-			providerErr = fmt.Errorf("provider response has invalid search data")
-		} else if bytes.Equal(bytes.TrimSpace(provider.Data), []byte("null")) || data.TotalSearchResultCount == nil {
-			providerErr = fmt.Errorf("provider response missing data.total_search_result_count")
-		}
+		data, err := parseSearchData(provider.Data)
+		providerErr = err
 		if providerErr == nil {
 			result := map[string]interface{}{
 				"provider":      "patsnap",
@@ -564,7 +644,7 @@ func handleSimpleBibliography(ctx context.Context, c *patsnapClient, raw json.Ra
 		return "", fmt.Errorf("invalid get_simple_bibliography arguments")
 	}
 	var args bibliographyArgs
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeToolArgs(raw, &args); err != nil {
 		return "", fmt.Errorf("invalid get_simple_bibliography arguments")
 	}
 	if _, idsProvided := fields["patent_ids"]; idsProvided {
@@ -605,7 +685,7 @@ func handleSimpleBibliography(ctx context.Context, c *patsnapClient, raw json.Ra
 		query.Set("patent_number", strings.Join(values, ","))
 	}
 	call, callErr := c.call(ctx, http.MethodGet, p011Path, query, nil)
-	evidenceItem := makeEvidence("get_simple_bibliography", call, "", "")
+	evidenceItem := makeEvidenceWithRole("get_simple_bibliography", call, "", "", outputFile, "bibliography", false, "")
 	provider, providerErr := validateProviderResponse(c, call, callErr)
 	if providerErr == nil {
 		var data []json.RawMessage
@@ -633,6 +713,12 @@ func handleSimpleBibliography(ctx context.Context, c *patsnapClient, raw json.Ra
 	return "", providerErr
 }
 
+func decodeToolArgs(raw json.RawMessage, target interface{}) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(target)
+}
+
 func marshalSummary(value interface{}) (string, error) {
 	encoded, err := json.Marshal(value)
 	if err != nil {
@@ -648,8 +734,9 @@ func toolsListResult() interface{} {
 				"name":        "search_patents",
 				"description": "调用智慧芽 P002 检索专利；query_text 必须包含 TACD 字段。probe 只取总数，完整 provider 证据写入 output_file。",
 				"inputSchema": map[string]interface{}{
-					"type":     "object",
-					"required": []string{"query_text", "output_file"},
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"query_text", "output_file"},
 					"properties": map[string]interface{}{
 						"query_text": map[string]interface{}{
 							"type": "string", "minLength": 1, "maxLength": maxQueryChars,
@@ -675,8 +762,9 @@ func toolsListResult() interface{} {
 				"name":        "get_simple_bibliography",
 				"description": "调用智慧芽 P011 获取一批专利简单著录项；每批使用 patent_ids 或 patent_numbers，最多 100 条。",
 				"inputSchema": map[string]interface{}{
-					"type":     "object",
-					"required": []string{"output_file"},
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"output_file"},
 					"properties": map[string]interface{}{
 						"patent_ids": map[string]interface{}{
 							"type": "array", "minItems": 1, "maxItems": 100, "items": map[string]string{"type": "string"},
