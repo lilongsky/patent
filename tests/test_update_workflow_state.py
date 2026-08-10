@@ -274,6 +274,60 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             self.assertEqual(state_path.read_bytes(), before)
             self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["revision"], 1)
 
+    def test_generic_cli_guard_rejects_reply_v1_identity_and_attempt_parents(self):
+        original = {
+            "revision": 1,
+            "tasks": {
+                "reply-feature:oa_03": {
+                    "agent": "feature",
+                    "reply_round_id": "oa_03_reply",
+                    "status": "running",
+                    "attempts": [{
+                        "attempt_id": "attempt_001",
+                        "attempt_dir": "attempts/reply_feature_oa_03/attempt_001",
+                        "output_file": "attempts/reply_feature_oa_03/attempt_001/result.json",
+                        "status": "running",
+                        "input_files": [],
+                        "artifact_files": [],
+                    }],
+                }
+            },
+            "running_tasks": [],
+        }
+        forbidden_paths = [
+            "/tasks/reply-feature:oa_03",
+            "/tasks/reply-feature~1oa_03",
+            "/tasks/reply-feature:oa_03/agent",
+            "/tasks/reply-feature~1oa_03/reply_round_id",
+            "/tasks/reply-feature:oa_03/attempts",
+            "/tasks/reply-feature~1oa_03/attempts/0",
+            "/tasks/reply-feature:oa_03/attempts/-",
+            "/tasks/reply-feature:oa_03/attempts/0/attempt_id",
+            "/tasks/reply-feature~1oa_03/attempts/0/attempt_dir",
+            "/tasks/reply-feature:oa_03/attempts/0/output_file",
+            "/tasks/reply-feature:oa_03/attempts/0/delivery_file",
+            "/tasks/reply-feature:oa_03/attempts/0/task_key",
+            "/tasks/reply-feature:oa_03/attempts/00/attempt_id",
+            "/tasks/case-document~1oa_03~1current_claims/agent",
+            "/tasks/reply-compare~1oa_03~1D1/attempts/0/output_file",
+            "/tasks/reply-judge:oa_03/attempts/0/status/child",
+            "/tasks/reply-feature:oa_03/attempts/0/input_files/0/extra",
+        ]
+        for path in forbidden_paths:
+            with self.subTest(path=path):
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path = Path(directory) / "workflow_state.json"
+                    state_path.write_text(json.dumps(original), encoding="utf-8")
+                    before = state_path.read_bytes()
+                    with self.assertRaisesRegex(ValueError, "Reply V1 task identity/selection"):
+                        UPDATER.update_state(
+                            state_path, 1,
+                            [{"op": "replace", "path": path, "value": {}}],
+                            protect_reply_selection=True,
+                        )
+                    self.assertEqual(state_path.read_bytes(), before)
+                    self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["revision"], 1)
+
     def test_running_marker_index_shift_is_rejected_by_guard_function(self):
         state = {
             "running_tasks": [{"task_key": "search"}, {"task_key": "reply-feature:oa_03"}],
@@ -324,7 +378,13 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             "tasks": {
                 "reply-feature:oa_03": {
                     "status": "running",
-                    "attempts": [{"status": "running", "input_files": [], "result_sha256": None}],
+                    "attempts": [{
+                        "status": "running",
+                        "input_files": [],
+                        "artifact_files": [],
+                        "result_sha256": None,
+                        "claim_anchor_sha256": None,
+                    }],
                 }
             },
             "running_tasks": [],
@@ -337,14 +397,22 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                 1,
                 [
                     {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/input_files/-", "value": "anchor.json"},
+                    {"op": "replace", "path": "/tasks/reply-feature:oa_03/attempts/0/artifact_files", "value": ["anchor.json"]},
+                    {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/artifact_files/-", "value": "sidecar.json"},
                     {"op": "replace", "path": "/tasks/reply-feature:oa_03/attempts/0/result_sha256", "value": "0" * 64},
+                    {"op": "replace", "path": "/tasks/reply-feature:oa_03/attempts/0/claim_anchor_sha256", "value": "1" * 64},
                 ],
                 protect_reply_selection=True,
             )
             updated = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(revision, 2)
             self.assertEqual(updated["tasks"]["reply-feature:oa_03"]["attempts"][0]["input_files"], ["anchor.json"])
+            self.assertEqual(
+                updated["tasks"]["reply-feature:oa_03"]["attempts"][0]["artifact_files"],
+                ["anchor.json", "sidecar.json"],
+            )
             self.assertEqual(updated["tasks"]["reply-feature:oa_03"]["attempts"][0]["result_sha256"], "0" * 64)
+            self.assertEqual(updated["tasks"]["reply-feature:oa_03"]["attempts"][0]["claim_anchor_sha256"], "1" * 64)
 
 
 if __name__ == "__main__":

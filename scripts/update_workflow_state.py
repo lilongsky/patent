@@ -41,6 +41,10 @@ REPLY_ROUND_SELECTED_POINTERS = (
     "selected_case_documents", "selected_amendment_review", "selected_reply_precheck",
     "selected_reply_review", "selected_reply", "selected_evidence_recheck",
 )
+REPLY_ATTEMPT_METADATA_FIELDS = frozenset({
+    "result_sha256", "input_files", "artifact_files", "claim_anchor_sha256",
+})
+REPLY_ATTEMPT_LIST_FIELDS = frozenset({"input_files", "artifact_files"})
 
 
 def pointer_parts(pointer: str) -> list[str]:
@@ -241,12 +245,43 @@ def _running_marker_is_protected(
     return False
 
 
+def _reply_task_operation_is_protected(pointer: str) -> bool:
+    if not pointer.startswith("/") or pointer == "/":
+        return False
+    parts = pointer[1:].split("/")
+    if len(parts) < 2 or parts[0] != "tasks":
+        return False
+    task_key = parts[1].replace("~1", ":")
+    if not _is_reply_v1_task_key(task_key):
+        return False
+    if len(parts) == 2:
+        return True
+    if parts[2] != "attempts":
+        return True
+    if len(parts) == 3:
+        return True
+    attempt_index = parts[3]
+    if not re.fullmatch(r"(?:0|[1-9]\d*)", attempt_index):
+        return True
+    if len(parts) == 4:
+        return True
+    field = parts[4]
+    if field not in REPLY_ATTEMPT_METADATA_FIELDS:
+        return True
+    if field in REPLY_ATTEMPT_LIST_FIELDS:
+        return not (len(parts) <= 6 and (
+            len(parts) == 5
+            or re.fullmatch(r"(?:0|[1-9]\d*|-)", parts[5]) is not None
+        ))
+    return len(parts) != 5
+
+
 def reject_cli_reply_selection_operations(operations: object, state: dict[str, Any] | None = None) -> None:
     """Reserve Reply V1 selection transitions for the checked candidate helper.
 
     The generic CLI remains useful for ordinary workflow patches and for
     pre-selection reply metadata (for example an anchor hash).  It cannot
-    change any Reply V1 stage task lifecycle, selected pointer, or a terminal
+    change any Reply V1 task identity/lifecycle, selected pointer, or a terminal
     reply-round status.  Those changes must be revalidated under the lock by
     ``validate_reply_candidate.py --apply``.
     """
@@ -264,6 +299,8 @@ def reject_cli_reply_selection_operations(operations: object, state: dict[str, A
             raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
         if pointer == "/reply_rounds":
             raise ValueError("Reply V1 selection/status is reserved for validate_reply_candidate --apply")
+        if _reply_task_operation_is_protected(pointer):
+            raise ValueError("Reply V1 task identity/selection is reserved for validate_reply_candidate --apply")
 
         parts = pointer.split("/")
         if len(parts) >= 3:
