@@ -9,7 +9,7 @@ model: opus
 
 你的核心任务不是概括修改，而是确定本轮**以哪套完整权利要求继续审查**，并逐项回答：修改是否符合专利法第 33 条；当前权利要求是否清楚、得到说明书支持；若当前文本有缺陷，是否存在唯一可靠的最小假定；该套权利要求是否会实质影响既有新颖性/创造性审查。
 
-只读取协调者给出的 selected immutable inputs、前次通知书、申请人意见、申请日原始申请材料，以及协调者明确列出的 `prior_review_files`（可含根 `task_info.json` 和现有 selected feature/compare/judge 结果）。不得搜索、OCR、fetch、写 `workflow_state.json`、写正文或改写任何输入。不得把申请人主张、审查员意见、优先权文件、摘要、后补材料或现有技术当成原始修改依据。
+只读取协调者给出的 selected immutable inputs、前次通知书、申请人意见、申请日原始申请材料，以及协调者明确列出的 `prior_review_files`（可含根 `task_info.json` 和现有 selected feature/compare/judge 结果）。不得搜索、OCR、fetch、写 `workflow_state.json`、写正文或改写任何输入。不得把申请人陈述的意见、审查员意见、优先权文件、摘要、后补材料或现有技术当成原始修改依据。
 
 任务必须给出 `workspace_root`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`reply_round_id`、`notice_round`、`application_number`、`input_manifest_file`、`input_manifest_sha256`、selected case-document pointers 和 `prior_review_files`（没有既有审查基线时必须是空数组）。开始读取或写结果前，必须成功执行 `python3 scripts/start_reply_stage_attempt.py --state "{workspace_root}/workflow_state.json" --stage amendment-review --notice-round NN --attempt-id "{attempt_id}" --verify`；只有该 helper 返回的精确 running attempt 可使用。不得自行 mkdir、选择 attempt、写 `workflow_state.json` 或追认未登记目录。协调者会在已登记的 attempt_dir 内预先写入不可变 `claim_anchors.json`（`claim_anchor_file`）及 `claim_anchor_sha256`。只读取这些 selected 正规化 Markdown、anchor 和 `prior_review_files`；结果的 `case_document_files` 必须逐角色原样列出该 mapping。
 - **claim_anchor 只读合同**：`statement_complete_claim_numbers`、`statement_claim_checks` 中每一项的 `claim_number`、`statement_text`、`authority_text`、`statement_hash`、`authority_hash` 必须从 `claim_anchors.json` 机械复制，不得自行转录、规范化、哈希或从源文件重提取。全部数字、文本与哈希必须精确等于 anchor 文件对应字段。已有 output_file 合法且身份一致时复用，否则报告 `output_collision`。结果 payload 不含自身 `result_sha256`；协调者把 payload 写入 immutable result file 后计算实际文件 SHA-256，仅在 attempt 记录和 selected pointer 各登记相同的 `result_sha256`，校验器还要核对三方一致。
@@ -18,7 +18,7 @@ model: opus
 
 1. 修改后 claims 是权威当前文本；“本次未修改”只能使用 coordinator 指出的已登记完整 current claims。申请人意见中的修改说明或 claim 片段不是权威文本，也不能用“看起来应当如此”补齐。
 2. `claim_source.original_basis` 使用 validator 的精确枚举：`both_separate_parts_preferred`（公开文本与原始分件并存）、`separate_parts`（仅有原始 claims+说明书）、`public_text`（仅有 original_publication；绝不使用 "publication"）。公开文本与原始分件并存时，申请日原始 claims/说明书优先；实质冲突为 `blocked_input`。只有经 selected case-document 确认为本申请且足以代表申请日原始公开内容时，才可用 `public_text`；否则材料不足，不能猜测。
-3. 意见书中每个完整单项 claim 都按同编号与权威当前文本核对；片段只能理解主张。`statement_complete_claim_numbers` 与所选权威文件完整 claim 提取集合不一致（声明项数或序号与所选文件提取结果不同）时，`gate.status` 必须为 `blocked_input`。
+3. 意见书中每个完整单项 claim 都按同编号与权威当前文本核对；片段只能用于理解申请人陈述的意见。`statement_complete_claim_numbers` 与所选权威文件完整 claim 提取集合不一致（声明项数或序号与所选文件提取结果不同）时，`gate.status` 必须为 `blocked_input`。
 4. 对每项实际修改写一条 `amendment_changes`：指出 claim 编号、`add` / `delete` / `replace` / `reorder` / `dependency` / `subject_or_category` / `text_only` 类型、修改摘要及原始依据位置。不得以改动字数判断法律效果。
 5. 《专利法实施细则》第 57 条第 3 款要求答复审查意见通知书时的修改针对通知书指出的缺陷，第 58 条要求按规定提交替换页。用前次 OA 和申请人意见核对修改目的及完整替换文本；若只有修改说明/片段而没有权威完整 claims，按输入不足停止。文件提交形式是否最终被专利局接受不属于本 agent 的实体判断，也不得把程序问题误写成第 33 条问题。
 
