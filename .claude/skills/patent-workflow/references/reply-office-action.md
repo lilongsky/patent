@@ -41,7 +41,7 @@ case document 绝不进入 `documents`、D1/D2、prior-art 或普通检索轮次
 
 全部 pointer 必须是 completed+selected immutable attempt。轮次 task_info 必须拥有既有完整 `TASK_INFO_FIELDS`，其 canonical `claims` hash 必须等于 amendment-review 锁定的 authoritative/hypothetical claims basis；每个 recheck result 记录同一 task_info/claims hash 和依赖 pointer。普通 D1/D2 fetch/compare/judge、根 `task_info.json` 和 `report.md` 不得改写。
 
-三个审查阶段分别在 `attempts/amendment_review_oa_NN/...`、`attempts/reply_review_precheck_oa_NN/...`、`attempts/reply_review_oa_NN/...` 产生 JSON；payload 只含其依赖的其他结果哈希，不含自身 `result_sha256`。`reply` 是 `report` 的受限同类例外：它返回完整 Markdown，协调者先原样写入 `attempts/reply_oa_NN/attempt_NNN/` 内的 attempt-local `output_file`，再把同一内容原子物化为根目录规范 `delivery_file`。每一项均先登记 immutable attempt / `running_tasks`，完成后协调者对实际 JSON/Markdown 文件计算一次 SHA-256，仅在 attempt 和 selected pointer 各记录该值并校验 attempt-local 文件、attempt、selected pointer 与根交付副本一致；旧 attempt 不得指向根交付文件。
+三个审查阶段和三类重审阶段分别在 `attempts/amendment_review_oa_NN/...`、`attempts/reply_review_precheck_oa_NN/...`、`attempts/reply_review_oa_NN/...`、`attempts/reply_feature_oa_NN/...`、`attempts/reply_compare_oa_NN_<doc_id_fs>/...`、`attempts/reply_judge_oa_NN/...` 产生 JSON；payload 只含其依赖的其他结果哈希，不含自身 `result_sha256`。`reply` 是 `report` 的受限同类例外：它返回完整 Markdown，协调者先原样写入 `attempts/reply_oa_NN/attempt_NNN/` 内的 attempt-local `output_file`，再把同一内容原子物化为根目录规范 `delivery_file`。每一项均先登记 immutable attempt / `running_tasks`，完成后协调者对实际 JSON/Markdown 文件计算一次 SHA-256，仅在 attempt 和 selected pointer 各记录该值并校验 attempt-local 文件、attempt、selected pointer 与根交付副本一致；旧 attempt 不得指向根交付文件。
 
 **协调者交付边界**：协调者对 reply attempt 只能在 agent 返回后原子物化当前新 attempt-output 到规范根交付副本；协调者绝对不得直接 unlink、删除、清理或覆盖任何旧 attempt-local 输出。已存在根交付副本的删除/清理**仅**由 `scripts/validate_reply_candidate.py` 在验证当前 reply candidate 的轮次、outcome、路径和哈希后执行。
 
@@ -86,4 +86,4 @@ case document 绝不进入 `documents`、D1/D2、prior-art 或普通检索轮次
 
 正式答复使用普通文本 `对申请人意见的答复`、`申请人认为：`、`对此，审查员答复如下：`。申请人摘要编号和 `针对（n）` 都须按原顺序一一对应；仅包含独立主张的单项才可拆分。所有输出不得写申请人意见正确、成立或具有说服力。mixed 固定 draft，所有 review-note/克服点都在其对应位置写 `【复核注：……】`，不写"综上"；overcome 只从既有审查证据或理由不足表达。所有输出不得有首页表格、Markdown 表格、Markdown 重标题、Word 或 PDF。
 
-每次选择或写出回复后运行 `scripts/validate_workflow_contract.py --task "{workspace_root}"`。校验不通过不得选择 reply attempt。启动 `amendment-review`、`reply-review-precheck`、`reply-review` 或 `reply` 时，先由 `scripts/start_reply_stage_attempt.py` 完整校验前置状态、selected pointers/evidence 和递增 ID，原子登记 running marker 后创建精确 attempt 目录；每个 agent 调用前再 `--verify`，异常只能 `--interrupt`。不得手写 running marker、mkdir、追认孤立目录或删除历史 attempts。
+每次选择或写出回复后运行 `scripts/validate_workflow_contract.py --task "{workspace_root}"`。校验不通过不得选择 reply attempt。启动 `amendment-review`、`reply-review-precheck`、`reply-review` 或 `reply` 时，先由 `scripts/start_reply_stage_attempt.py` 完整校验前置状态、selected pointers/evidence 和递增 ID，原子登记 running marker 后创建精确 attempt 目录；`claim_anchor.py` 成功后必须用同一 helper 的 `--bind-claim-anchor --expected-revision` 原子同步 attempt 与 marker metadata；每个 agent 调用前再 `--verify`，异常只能 `--interrupt`。不得手写 running marker、mkdir、追认孤立目录或删除历史 attempts。

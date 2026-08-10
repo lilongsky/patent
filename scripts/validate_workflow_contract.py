@@ -119,6 +119,7 @@ CASE_DOCUMENT_TASK_RE = re.compile(r"^case-document:oa_(\d{2}):([a-z0-9_]+)$")
 CASE_DOCUMENT_ATTEMPT_RE = re.compile(r"^attempt_\d{3}$")
 REPLY_STAGE_TASK_RE = re.compile(r"^(amendment-review|reply-review-precheck|reply-review|reply):oa_(\d{2})$")
 REPLY_STAGE_ATTEMPT_RE = re.compile(r"^attempt_\d{3}$")
+REPLY_RECHECK_TASK_RE = REPLY_VALIDATOR.RECHECK_TASK_RE
 PAPER_F_FIELDS = set(FETCH_RESULT_CONTRACT["common_required"]) | set(
     FETCH_RESULT_CONTRACT["modes"]["paper_doi"]["required"]
 )
@@ -220,7 +221,7 @@ def validate_contract() -> list[str]:
 
     markers = {
         "CLAUDE.md": ["claude --agent coordinator", "workspace_root", "selected pointers"],
-        ".claude/agents/coordinator.md": ["patent-workflow", "reply-office-action.md", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker"],
+        ".claude/agents/coordinator.md": ["patent-workflow", "reply-office-action.md", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker"],
         ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "references/reply-office-action.md", "never ask a subagent"],
         ".claude/agents/fetch.md": ["mode\": \"target_patent", "case_document", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "mcp__annas__article_download", "机器生成模板", "start_reply_case_document_attempt.py", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify"],
         ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "references/case-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
@@ -247,7 +248,7 @@ def validate_contract() -> list[str]:
         "scripts/prepare_reply_inputs.py": ["immutable", "notice_round", "PDF magic", "registered_current_claims"],
         "scripts/claim_anchor.py": ["claim_anchors.json", "--task-key", "--attempt-id", "workflow_state.json", "refusing to overwrite"],
         "scripts/start_reply_case_document_attempt.py": ["update_workflow_state.py", "validate_workflow_contract.py", "input_ready", "--verify", "--interrupt", "untrusted symlink"],
-        "scripts/start_reply_stage_attempt.py": ["update_workflow_state.py", "validate_workflow_contract.py", "amendment-review", "reply-review-precheck", "reply-review", "delivery_file", "--verify", "--interrupt", "untrusted symlink"],
+        "scripts/start_reply_stage_attempt.py": ["update_workflow_state.py", "validate_workflow_contract.py", "amendment-review", "reply-review-precheck", "reply-review", "reply-feature", "reply-compare", "reply-judge", "delivery_file", "--verify", "--interrupt", "--bind-claim-anchor", "untrusted symlink"],
         "scripts/validate_reply_round.py": ["statement_complete_claim_numbers", "points and replies", "final response cannot", "mixed response", "unassessable", "pending reply", "selected_reply_precheck", "judge_only", "claim_projection"],
         "scripts/validate_reply_candidate.py": ["CANDIDATE GATE", "--candidate-task-key", "--candidate-attempt-id", "--apply", "update_state_checked", "candidate gate: OK", "reply-review-precheck"],
         ".claude/agents/amendment-review.md": ["第 33 条", "直接地、毫无疑义", "清楚性", "支持性", "prior_review_files", "amendment_changes", "clarity_support.clarity", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir", "`claims_basis.kind` 与 `hypothesis.status` 的允许配对", "`claims_basis.kind = authoritative` 仅可与 `hypothesis.status`", "`claims_basis.kind = hypothetical` 仅可与 `hypothesis.status = unique` 配对", "`hypothesis.status = unique` 仅在 agent 实际采纳"],
@@ -917,12 +918,29 @@ def validate_reply_stage_attempt_directories(task_dir: Path, state: dict, errors
     tasks = state.get("tasks")
     registered: set[str] = set()
     task_attempts: dict[tuple[str, str], dict] = {}
+
+    def task_parts(task_key: object) -> tuple[str, str, str | None, str] | None:
+        if not isinstance(task_key, str):
+            return None
+        match = REPLY_STAGE_TASK_RE.fullmatch(task_key)
+        if match:
+            stage, number = match.groups()
+            agent = "reply-review" if stage == "reply-review-precheck" else stage
+            return stage, number, None, agent
+        match = REPLY_RECHECK_TASK_RE.fullmatch(task_key)
+        if match:
+            kind, number, doc_id = match.groups()
+            if (kind == "compare") != bool(doc_id):
+                return None
+            return f"reply-{kind}", number, doc_id, kind
+        return None
+
     if isinstance(tasks, dict):
         for task_key, task in tasks.items():
-            match = REPLY_STAGE_TASK_RE.fullmatch(task_key) if isinstance(task_key, str) else None
-            if match is None or not isinstance(task, dict):
+            parts = task_parts(task_key)
+            if parts is None or not isinstance(task, dict):
                 continue
-            stage, number = match.groups()
+            stage, number, doc_id, _agent = parts
             attempts = task.get("attempts")
             for attempt in attempts if isinstance(attempts, list) else []:
                 if not isinstance(attempt, dict) or not isinstance(attempt.get("attempt_id"), str):
@@ -931,7 +949,15 @@ def validate_reply_stage_attempt_directories(task_dir: Path, state: dict, errors
                 if not REPLY_STAGE_ATTEMPT_RE.fullmatch(attempt_id):
                     errors.append(f"{task_dir}/workflow_state.json: reply stage {task_key!r} has invalid attempt_id")
                     continue
-                expected_dir = f"attempts/{stage.replace('-', '_')}_oa_{number}/{attempt_id}"
+                if doc_id is not None:
+                    try:
+                        doc_id_fs = REPLY_VALIDATOR.recheck_task_key_fs(doc_id)
+                    except ValueError:
+                        errors.append(f"{task_dir}/workflow_state.json: reply recheck {task_key!r} has invalid document id")
+                        continue
+                    expected_dir = f"attempts/reply_compare_oa_{number}_{doc_id_fs}/{attempt_id}"
+                else:
+                    expected_dir = f"attempts/{stage.replace('-', '_')}_oa_{number}/{attempt_id}"
                 if attempt.get("attempt_dir") != expected_dir:
                     errors.append(f"{task_dir}/workflow_state.json: reply stage {task_key!r} attempt_dir is invalid")
                     continue
@@ -959,10 +985,14 @@ def validate_reply_stage_attempt_directories(task_dir: Path, state: dict, errors
             "reply_review_precheck": "reply-review-precheck",
             "reply_review": "reply-review",
             "reply": "reply",
+            "reply_feature": "reply-feature",
+            "reply_compare": "reply-compare",
+            "reply_judge": "reply-judge",
         }
         for family in attempts_root.iterdir():
             family_match = re.fullmatch(
-                r"(amendment_review|reply_review_precheck|reply_review|reply)_oa_(\d{2})",
+                r"(amendment_review|reply_review_precheck|reply_review|reply|reply_feature|reply_judge)_oa_(\d{2})"
+                r"|reply_compare_oa_(\d{2})_(.+)",
                 family.name,
             )
             if family_match is None:
@@ -970,7 +1000,10 @@ def validate_reply_stage_attempt_directories(task_dir: Path, state: dict, errors
             if family.is_symlink() or not family.is_dir():
                 errors.append(f"{family}: reply stage attempt family is not a trusted directory")
                 continue
-            _family_stage, _number = family_match.groups()
+            groups = family_match.groups()
+            _family_stage, _number = groups[0], groups[1]
+            if _family_stage is None:
+                _family_stage, _number = "reply_compare", groups[2]
             if family_to_stage.get(_family_stage) is None:
                 continue
             for attempt_dir in family.iterdir():
@@ -997,11 +1030,8 @@ def validate_reply_stage_attempt_directories(task_dir: Path, state: dict, errors
             errors.append(f"{task_dir}/workflow_state.json: reply stage {task_key!r}/{attempt_id} running attempt lacks marker")
             continue
         task = tasks.get(task_key) if isinstance(tasks, dict) else None
-        stage_match = REPLY_STAGE_TASK_RE.fullmatch(task_key)
-        expected_agent = (
-            "reply-review" if stage_match and stage_match.group(1) == "reply-review-precheck"
-            else stage_match.group(1) if stage_match else None
-        )
+        parts = task_parts(task_key)
+        expected_agent = parts[3] if parts is not None else None
         require(
             isinstance(task, dict) and task.get("status") == "running" and task.get("selected_attempt") is None,
             f"{task_dir}/workflow_state.json: reply stage {task_key!r}/{attempt_id} task is not running",
@@ -1019,7 +1049,7 @@ def validate_reply_stage_attempt_directories(task_dir: Path, state: dict, errors
             errors,
         )
     for (task_key, attempt_id), marker in markers.items():
-        if not isinstance(task_key, str) or REPLY_STAGE_TASK_RE.fullmatch(task_key) is None:
+        if task_parts(task_key) is None:
             continue
         attempt = task_attempts.get((task_key, attempt_id))
         require(

@@ -10,6 +10,7 @@ state updater.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -43,14 +44,18 @@ REPLY_VALIDATOR_SPEC.loader.exec_module(REPLY_VALIDATOR)
 
 
 ATTEMPT_RE = re.compile(r"^attempt_(\d{3})$")
-STAGE_RE = re.compile(r"^(amendment-review|reply-review-precheck|reply-review|reply)$")
+STAGE_RE = re.compile(r"^(amendment-review|reply-review-precheck|reply-review|reply|reply-feature|reply-compare|reply-judge)$")
 STAGE_TASK_RE = re.compile(r"^(amendment-review|reply-review-precheck|reply-review|reply):oa_(\d{2})$")
+RECHECK_TASK_RE = re.compile(r"^reply-(feature|compare|judge):oa_(\d{2})(?::([A-Za-z0-9._:-]+))?$")
 
 STAGE_AGENT = {
     "amendment-review": "amendment-review",
     "reply-review-precheck": "reply-review",
     "reply-review": "reply-review",
     "reply": "reply",
+    "reply-feature": "feature",
+    "reply-compare": "compare",
+    "reply-judge": "judge",
 }
 
 STAGE_STATUS = {
@@ -58,6 +63,9 @@ STAGE_STATUS = {
     "reply-review-precheck": "amendment_reviewed",
     "reply-review": "amendment_reviewed",
     "reply": "reply_reviewed",
+    "reply-feature": "reply_prechecked",
+    "reply-compare": "reply_prechecked",
+    "reply-judge": "reply_prechecked",
 }
 
 
@@ -161,6 +169,42 @@ def create_attempt_dir(root: Path, relative: str) -> Path:
 def _first_error(errors: list[str], label: str) -> None:
     if errors:
         raise ValueError(f"{label}: {errors[0]}")
+
+
+def _unique_file_sha256(path: Path, label: str) -> str:
+    """Hash one unique regular file without reopening its path."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"{label} is unreadable") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ValueError(f"{label} is not a unique regular file")
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        after = os.fstat(fd)
+        identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_nlink)
+        if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_nlink) != identity:
+            raise ValueError(f"{label} changed while reading")
+        try:
+            current = os.stat(path, follow_symlinks=False)
+        except OSError as exc:
+            raise ValueError(f"{label} changed after reading") from exc
+        if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
+            raise ValueError(f"{label} is not a unique regular file")
+        if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_nlink) != identity:
+            raise ValueError(f"{label} changed after reading")
+        return digest.hexdigest()
+    except OSError as exc:
+        raise ValueError(f"{label} is unreadable") from exc
+    finally:
+        os.close(fd)
 
 
 def _selected_case_document_inputs(root: Path, state: dict, round_id: str, round_state: dict) -> list[str]:
@@ -303,6 +347,124 @@ def _selected_recheck_inputs(
     return sorted(evidence)
 
 
+def _selected_recheck_route(
+    root: Path, state: dict, round_id: str, round_state: dict, amendment: dict, amendment_file: str
+) -> tuple[str, str]:
+    """Validate the selected precheck and material task_info for recheck starts."""
+    precheck, precheck_file = _selected_precheck_input(
+        root, state, round_id, round_state, round_state["notice_round"]
+    )
+    errors: list[str] = []
+    manifest, hashes = REPLY_VALIDATOR.validate_manifest(root, round_id, round_state, errors)
+    if not isinstance(manifest, dict):
+        _first_error(errors, "reply-review precheck prerequisite")
+    amendment_path = resolve_regular_file(root, amendment_file, "selected amendment review")
+    route = REPLY_VALIDATOR.validate_reply_precheck(
+        root, precheck, root / precheck_file, amendment_path, amendment,
+        round_id, round_state, hashes, errors,
+    )
+    _first_error(errors, "reply-review precheck prerequisite")
+    if route not in {"reuse_feature_compare_rerun_judge", "rerun_feature_compare_judge"}:
+        raise ValueError("reply-review precheck route does not start evidence recheck")
+    task_info, task_info_path = REPLY_VALIDATOR.validate_material_task_info(
+        root, round_id, round_state, amendment, errors, required=True
+    )
+    _first_error(errors, "evidence recheck task_info prerequisite")
+    if not isinstance(task_info, dict) or task_info_path is None:
+        raise ValueError("evidence recheck task_info prerequisite is unavailable")
+    return route, str(task_info_path.relative_to(root))
+
+
+def _selected_recheck_result(
+    root: Path, state: dict, round_id: str, task_key: str, agent: str
+) -> tuple[dict, str]:
+    tasks = state.get("tasks")
+    task = tasks.get(task_key) if isinstance(tasks, dict) else None
+    attempts = task.get("attempts") if isinstance(task, dict) else None
+    attempt_id = task.get("selected_attempt") if isinstance(task, dict) else None
+    attempt = next(
+        (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
+        None,
+    ) if isinstance(attempts, list) else None
+    pointer = {
+        "task_key": task_key,
+        "attempt_id": attempt_id,
+        "result_file": attempt.get("output_file") if isinstance(attempt, dict) else None,
+        "result_sha256": attempt.get("result_sha256") if isinstance(attempt, dict) else None,
+    }
+    errors: list[str] = []
+    result, path = REPLY_VALIDATOR.selected_named_json(
+        root, state, {"selected": pointer}, "selected", agent, task_key, round_id, errors
+    )
+    _first_error(errors, f"selected {agent} recheck prerequisite")
+    if not isinstance(result, dict) or path is None:
+        raise ValueError(f"selected {agent} recheck prerequisite is unavailable")
+    return result, str(path.relative_to(root))
+
+
+def _recheck_context(
+    root: Path, state: dict, round_id: str, round_state: dict, stage: str, doc_id: str | None
+) -> tuple[list[str], list[str], str]:
+    amendment, amendment_file = _selected_json_input(
+        root, state, round_state, "selected_amendment_review", "amendment-review", round_state["notice_round"]
+    )
+    route, task_info_file = _selected_recheck_route(
+        root, state, round_id, round_state, amendment, amendment_file
+    )
+    errors: list[str] = []
+    root_doc_ids = REPLY_VALIDATOR.selected_root_judge_doc_ids(root, state, errors)
+    _first_error(errors, "selected root judge prerequisite")
+    if not isinstance(root_doc_ids, list) or not root_doc_ids:
+        raise ValueError("selected root judge prerequisite has no literature")
+    if stage in {"reply-feature", "reply-compare"} and route != "rerun_feature_compare_judge":
+        raise ValueError(f"{stage} requires rerun_feature_compare_judge route")
+    if stage == "reply-feature":
+        return [task_info_file], root_doc_ids, route
+    if stage == "reply-compare":
+        if not isinstance(doc_id, str) or doc_id not in root_doc_ids:
+            raise ValueError("reply-compare document is not selected by the root judge")
+        _result, feature_file = _selected_recheck_result(
+            root, state, round_id, f"reply-feature:oa_{round_state['notice_round']:02d}", "feature"
+        )
+        fetch_errors: list[str] = []
+        fetches = REPLY_VALIDATOR.selected_fetch_fulltexts(root, state, fetch_errors)
+        _first_error(fetch_errors, "selected fetch prerequisite")
+        fetched = fetches.get(doc_id)
+        if not isinstance(fetched, dict):
+            raise ValueError("reply-compare selected fetch fulltext is unavailable")
+        result_file = fetched.get("result_file")
+        fulltext_file = fetched.get("file")
+        if not isinstance(result_file, str) or not isinstance(fulltext_file, str):
+            raise ValueError("reply-compare selected fetch artifact is incomplete")
+        return [task_info_file, feature_file, result_file, fulltext_file], [doc_id], route
+    feature_file = None
+    compare_files: list[str] = []
+    if route == "reuse_feature_compare_rerun_judge":
+        root_errors: list[str] = []
+        _feature, feature_path = REPLY_VALIDATOR.selected_root_result(root, state, "feature", "feature", root_errors)
+        compares = REPLY_VALIDATOR.selected_root_compares(root, state, root_doc_ids, root_errors)
+        _first_error(root_errors, "selected root recheck prerequisite")
+        if feature_path is not None:
+            feature_file = str(feature_path.relative_to(root))
+        compare_files = [str(path.relative_to(root)) for _result, path in compares]
+    else:
+        _result, feature_file = _selected_recheck_result(
+            root, state, round_id, f"reply-feature:oa_{round_state['notice_round']:02d}", "feature"
+        )
+        for selected_doc_id in root_doc_ids:
+            _result, compare_file = _selected_recheck_result(
+                root, state, round_id,
+                f"reply-compare:oa_{round_state['notice_round']:02d}:{selected_doc_id}", "compare",
+            )
+            compare_files.append(compare_file)
+    if feature_file is None or len(compare_files) != len(root_doc_ids):
+        raise ValueError("reply-judge selected recheck inputs are incomplete")
+    input_files = [task_info_file, feature_file, *compare_files]
+    if route == "reuse_feature_compare_rerun_judge":
+        input_files.insert(1, amendment_file)
+    return list(dict.fromkeys(input_files)), root_doc_ids, route
+
+
 def _next_attempt_id(task: object) -> str:
     if task is None:
         return "attempt_001"
@@ -325,7 +487,8 @@ def _next_attempt_id(task: object) -> str:
 
 
 def stage_context(
-    state_path: Path, state: dict, stage: str, notice_round: int, attempt_id: str
+    state_path: Path, state: dict, stage: str, notice_round: int, attempt_id: str,
+    doc_id: str | None = None,
 ) -> dict:
     if not STAGE_RE.fullmatch(stage):
         raise ValueError("stage is invalid")
@@ -333,6 +496,15 @@ def stage_context(
         raise ValueError("notice_round must be 02-99")
     if not ATTEMPT_RE.fullmatch(attempt_id):
         raise ValueError("attempt_id must be attempt_NNN")
+    if stage == "reply-compare":
+        if not isinstance(doc_id, str):
+            raise ValueError("reply-compare requires --doc-id")
+        try:
+            REPLY_VALIDATOR.recheck_task_key_fs(doc_id)
+        except ValueError as exc:
+            raise ValueError("reply-compare document id is invalid") from exc
+    elif doc_id is not None:
+        raise ValueError("--doc-id is only valid for reply-compare")
     revision = state.get("revision")
     if type(revision) is not int:
         raise ValueError("state revision must be an integer")
@@ -352,15 +524,20 @@ def stage_context(
     root = state_path.parent
     task_key = f"{stage}:oa_{notice_round:02d}"
     attempt_dir = f"attempts/{stage.replace('-', '_')}_oa_{notice_round:02d}/{attempt_id}"
+    if stage == "reply-compare":
+        doc_id_fs = REPLY_VALIDATOR.recheck_task_key_fs(doc_id)
+        task_key = f"reply-compare:oa_{notice_round:02d}:{doc_id}"
+        attempt_dir = f"attempts/reply_compare_oa_{notice_round:02d}_{doc_id_fs}/{attempt_id}"
     input_files: list[str]
     evidence_doc_ids: list[str] = []
     prior_review_files: list[str] = []
     delivery_file: str | None = None
+    recheck_route: str | None = None
 
     if stage == "amendment-review":
         if round_state.get("selected_amendment_review"):
             raise ValueError("amendment-review is already selected")
-        input_files = _selected_case_document_inputs(root, state, round_id, round_state)
+        input_files = list(_selected_case_document_inputs(root, state, round_id, round_state))
         prior_review_files = _selected_root_review_inputs(root, state)
         input_files.extend(prior_review_files)
         output_file = f"{attempt_dir}/result.json"
@@ -372,7 +549,7 @@ def stage_context(
         if gate.get("status") not in {"proceed", "draft_only", "rerun_existing_evidence"}:
             raise ValueError("reply-review requires an actionable amendment gate")
         evidence_files, evidence_doc_ids = _selected_prior_art_inputs(root, state)
-        case_files = _selected_case_document_inputs(root, state, round_id, round_state)
+        case_files = list(_selected_case_document_inputs(root, state, round_id, round_state))
         root_review_files = _selected_root_review_inputs(root, state)
         precheck_file: str | None = None
         recheck_files: list[str] = []
@@ -397,7 +574,7 @@ def stage_context(
             *recheck_files,
         ]))
         output_file = f"{attempt_dir}/result.json"
-    else:
+    elif stage == "reply":
         _amendment, amendment_file = _selected_json_input(
             root, state, round_state, "selected_amendment_review", "amendment-review", notice_round
         )
@@ -410,10 +587,15 @@ def stage_context(
             raise ValueError("reply requires a selected reply-review outcome with Markdown")
         input_files = [amendment_file, review_file]
         output_file = f"{attempt_dir}/{Path(delivery_file).name}"
+    else:
+        input_files, evidence_doc_ids, recheck_route = _recheck_context(
+            root, state, round_id, round_state, stage, doc_id
+        )
+        output_file = f"{attempt_dir}/result.json"
 
     for index, relative in enumerate(input_files):
         resolve_regular_file(root, relative, f"selected input_files[{index}]")
-    return {
+    context = {
         "revision": revision,
         "round_id": round_id,
         "task_key": task_key,
@@ -427,6 +609,14 @@ def stage_context(
         "prior_review_files": prior_review_files,
         "evidence_doc_ids": evidence_doc_ids,
     }
+    if doc_id is not None:
+        context["doc_id"] = doc_id
+    if recheck_route is not None:
+        context["recheck_route"] = recheck_route
+        context["recheck_mode"] = (
+            "judge_only" if recheck_route == "reuse_feature_compare_rerun_judge" else "full"
+        )
+    return context
 
 
 def _restartable_task(task: object, context: dict, attempt_id: str) -> None:
@@ -446,107 +636,254 @@ def _restartable_task(task: object, context: dict, attempt_id: str) -> None:
 
 
 def start_attempt(
-    state_value: Path, expected_revision: int, stage: str, notice_round: int, attempt_id: str
+    state_value: Path, expected_revision: int, stage: str, notice_round: int, attempt_id: str,
+    doc_id: str | None = None,
 ) -> dict:
     state_path, state = read_state(state_value)
     preflight_state(state_path)
-    context = stage_context(state_path, state, stage, notice_round, attempt_id)
+    context = stage_context(state_path, state, stage, notice_round, attempt_id, doc_id)
     if context["revision"] != expected_revision:
         raise ValueError(f"expected revision {expected_revision}, found {context['revision']}")
     root = state_path.parent
-    attempt_path = reject_untrusted_attempt_dir(root, context["attempt_dir"])
-    tasks = state.get("tasks")
-    running = state.get("running_tasks")
-    if not isinstance(tasks, dict) or not isinstance(running, list) or any(not isinstance(item, dict) for item in running):
-        raise ValueError("state tasks/running_tasks are invalid")
-    task = tasks.get(context["task_key"])
-    if _next_attempt_id(task) != attempt_id:
-        raise ValueError(f"attempt_id must be next safe id {_next_attempt_id(task)}")
-    attempt = {
-        "attempt_id": attempt_id,
-        "status": "running",
-        "attempt_dir": context["attempt_dir"],
-        "output_file": context["output_file"],
-        "input_files": context["input_files"],
-        "artifact_files": [],
-    }
-    if context["delivery_file"] is not None:
-        attempt["delivery_file"] = context["delivery_file"]
-    running_record = {
-        "task_key": context["task_key"],
-        "agent": context["agent"],
-        "attempt_id": attempt_id,
-        "attempt_dir": context["attempt_dir"],
-        "output_file": context["output_file"],
-        "input_files": context["input_files"],
-        "status": "running",
-    }
-    task_token = json_pointer_token(context["task_key"])
-    if task is None:
-        operations = [{
-            "op": "add", "path": f"/tasks/{task_token}", "value": {
-                "agent": context["agent"], "reply_round_id": context["round_id"],
-                "status": "running", "attempts": [attempt],
-            },
-        }]
-    else:
-        _restartable_task(task, context, attempt_id)
-        operations = [
-            {"op": "add", "path": f"/tasks/{task_token}/attempts/-", "value": attempt},
-            {"op": "replace", "path": f"/tasks/{task_token}/status", "value": "running"},
-        ]
-    if any(item.get("task_key") == context["task_key"] for item in running):
-        raise ValueError("stage task already has a running marker")
-    operations.append({"op": "add", "path": "/running_tasks/-", "value": running_record})
-    revision = UPDATER.update_state(state_path, expected_revision, operations)
+    registered: dict[str, object] = {}
+
+    def build_operations(locked_state: dict) -> list[dict]:
+        fresh = stage_context(state_path, locked_state, stage, notice_round, attempt_id, doc_id)
+        if fresh["revision"] != expected_revision:
+            raise ValueError(f"expected revision {expected_revision}, found {fresh['revision']}")
+        attempt_path = reject_untrusted_attempt_dir(root, fresh["attempt_dir"])
+        tasks = locked_state.get("tasks")
+        running = locked_state.get("running_tasks")
+        if not isinstance(tasks, dict) or not isinstance(running, list) or any(not isinstance(item, dict) for item in running):
+            raise ValueError("state tasks/running_tasks are invalid")
+        task = tasks.get(fresh["task_key"])
+        next_attempt = _next_attempt_id(task)
+        if next_attempt != attempt_id:
+            raise ValueError(f"attempt_id must be next safe id {next_attempt}")
+        attempt = {
+            "attempt_id": attempt_id,
+            "status": "running",
+            "attempt_dir": fresh["attempt_dir"],
+            "output_file": fresh["output_file"],
+            "input_files": fresh["input_files"],
+            "artifact_files": [],
+        }
+        if fresh["delivery_file"] is not None:
+            attempt["delivery_file"] = fresh["delivery_file"]
+        running_record = {
+            "task_key": fresh["task_key"],
+            "agent": fresh["agent"],
+            "attempt_id": attempt_id,
+            "attempt_dir": fresh["attempt_dir"],
+            "output_file": fresh["output_file"],
+            "input_files": fresh["input_files"],
+            "status": "running",
+        }
+        task_token = json_pointer_token(fresh["task_key"])
+        if task is None:
+            operations = [{
+                "op": "add", "path": f"/tasks/{task_token}", "value": {
+                    "agent": fresh["agent"], "reply_round_id": fresh["round_id"],
+                    "status": "running", "attempts": [attempt],
+                },
+            }]
+        else:
+            _restartable_task(task, fresh, attempt_id)
+            operations = [
+                {"op": "add", "path": f"/tasks/{task_token}/attempts/-", "value": attempt},
+                {"op": "replace", "path": f"/tasks/{task_token}/status", "value": "running"},
+            ]
+        if any(item.get("task_key") == fresh["task_key"] for item in running):
+            raise ValueError("stage task already has a running marker")
+        operations.append({"op": "add", "path": "/running_tasks/-", "value": running_record})
+        registered.update(fresh)
+        registered["attempt_dir_path"] = str(attempt_path)
+        return operations
+
+    revision = UPDATER.update_state_checked(state_path, expected_revision, build_operations)
+    context = dict(registered)
     try:
         create_attempt_dir(root, context["attempt_dir"])
     except OSError:
         mark_interrupted(state_path, revision, context["task_key"], attempt_id)
         raise
     context["revision"] = revision
-    context["attempt_dir_path"] = str(attempt_path)
     return context
 
 
-def mark_interrupted(state_path: Path, expected_revision: int, task_key: str, attempt_id: str) -> int:
-    _path, state = read_state(state_path)
-    if state.get("revision") != expected_revision:
-        raise ValueError("cannot recover attempt after concurrent state change")
+def bind_claim_anchor(
+    state_value: Path, expected_revision: int, notice_round: int, attempt_id: str
+) -> dict:
+    """Bind the coordinator-generated claim anchor to one running amendment attempt."""
+    state_path, _state = read_state(state_value)
+    if type(expected_revision) is not int:
+        raise ValueError("expected revision must be an integer")
+    if type(notice_round) is not int or not 1 < notice_round < 100:
+        raise ValueError("notice_round must be 02-99")
+    if not ATTEMPT_RE.fullmatch(attempt_id):
+        raise ValueError("attempt_id must be attempt_NNN")
+    root = state_path.parent
+    task_key = f"amendment-review:oa_{notice_round:02d}"
+    task_token = json_pointer_token(task_key)
+    registered: dict[str, object] = {}
+
+    def build_operations(state: dict) -> list[dict]:
+        tasks = state.get("tasks")
+        running = state.get("running_tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if (
+            not isinstance(task, dict)
+            or task.get("agent") != "amendment-review"
+            or task.get("reply_round_id") != f"oa_{notice_round:02d}_reply"
+            or task.get("status") != "running"
+            or task.get("selected_attempt") is not None
+        ):
+            raise ValueError("amendment-review task is not registered as running")
+        attempts = task.get("attempts")
+        if not isinstance(attempts, list):
+            raise ValueError("amendment-review task has no attempts array")
+        matches = [
+            (index, item) for index, item in enumerate(attempts)
+            if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+        ]
+        if len(matches) != 1:
+            raise ValueError("amendment-review attempt is not unique")
+        attempt_index, attempt = matches[0]
+        if attempt.get("status") != "running":
+            raise ValueError("amendment-review attempt is not running")
+        if any(
+            index != attempt_index and isinstance(item, dict) and item.get("status") == "running"
+            for index, item in enumerate(attempts)
+        ):
+            raise ValueError("amendment-review has multiple running attempts")
+        expected_attempt_dir = f"attempts/amendment_review_oa_{notice_round:02d}/{attempt_id}"
+        expected_output = f"{expected_attempt_dir}/result.json"
+        if (
+            attempt.get("attempt_dir") != expected_attempt_dir
+            or attempt.get("output_file") != expected_output
+        ):
+            raise ValueError("amendment-review attempt path is not exact")
+        if not isinstance(running, list):
+            raise ValueError("running_tasks is invalid")
+        if any(not isinstance(item, dict) for item in running):
+            raise ValueError("running_tasks is malformed")
+        marker_matches = [
+            (index, item) for index, item in enumerate(running)
+            if isinstance(item, dict)
+            and item.get("task_key") == task_key
+            and item.get("attempt_id") == attempt_id
+        ]
+        if len(marker_matches) != 1:
+            raise ValueError("amendment-review running marker is not unique")
+        marker_index, marker = marker_matches[0]
+        if (
+            marker.get("agent") != "amendment-review"
+            or marker.get("attempt_dir") != expected_attempt_dir
+            or marker.get("output_file") != expected_output
+            or marker.get("status") != "running"
+        ):
+            raise ValueError("amendment-review running marker identity is invalid")
+
+        input_files = attempt.get("input_files")
+        artifact_files = attempt.get("artifact_files")
+        marker_input_files = marker.get("input_files")
+        if (
+            not isinstance(input_files, list)
+            or not isinstance(artifact_files, list)
+            or not isinstance(marker_input_files, list)
+            or marker_input_files != input_files
+            or any(not isinstance(path, str) or not path for path in input_files + artifact_files)
+            or len(input_files) != len(set(input_files))
+            or len(artifact_files) != len(set(artifact_files))
+        ):
+            raise ValueError("amendment-review input/artifact shape is invalid")
+        anchor_file = f"{expected_attempt_dir}/claim_anchors.json"
+        if (
+            anchor_file in input_files
+            or anchor_file in artifact_files
+            or any(field in attempt for field in ("claim_anchor_file", "claim_anchor_sha256"))
+        ):
+            raise ValueError("claim anchor is already registered")
+        for index, relative in enumerate(input_files + artifact_files):
+            resolve_regular_file(root, relative, f"amendment-review metadata[{index}]")
+        anchor_path = resolve_regular_file(root, anchor_file, "claim_anchors.json")
+        anchor_sha = _unique_file_sha256(anchor_path, "claim_anchors.json")
+        registered.update({
+            "task_key": task_key,
+            "attempt_id": attempt_id,
+            "claim_anchor_file": anchor_file,
+            "claim_anchor_sha256": anchor_sha,
+        })
+        return [
+            {"op": "add", "path": f"/tasks/{task_token}/attempts/{attempt_index}/input_files/-", "value": anchor_file},
+            {"op": "add", "path": f"/tasks/{task_token}/attempts/{attempt_index}/artifact_files/-", "value": anchor_file},
+            {"op": "add", "path": f"/tasks/{task_token}/attempts/{attempt_index}/claim_anchor_file", "value": anchor_file},
+            {"op": "add", "path": f"/tasks/{task_token}/attempts/{attempt_index}/claim_anchor_sha256", "value": anchor_sha},
+            {"op": "add", "path": f"/running_tasks/{marker_index}/input_files/-", "value": anchor_file},
+        ]
+
+    revision = UPDATER.update_state_checked(state_path, expected_revision, build_operations)
+    registered["revision"] = revision
+    return registered
+
+
+def _task_stage_identity(task_key: str) -> tuple[str, str, str | None, str] | None:
     match = STAGE_TASK_RE.fullmatch(task_key)
-    tasks = state.get("tasks")
-    task = tasks.get(task_key) if isinstance(tasks, dict) else None
-    if (
-        match is None
-        or not isinstance(task, dict)
-        or task.get("agent") != STAGE_AGENT[match.group(1)]
-        or task.get("reply_round_id") != f"oa_{match.group(2)}_reply"
-        or task.get("selected_attempt") is not None
-        or task.get("status") != "running"
-    ):
-        raise ValueError("registered running stage task is unavailable for interruption recovery")
-    attempts = task.get("attempts")
-    running = state.get("running_tasks")
-    if not isinstance(attempts, list) or not isinstance(running, list):
-        raise ValueError("registered running stage task is malformed")
-    index = next(
-        (i for i, item in enumerate(attempts)
-         if isinstance(item, dict) and item.get("attempt_id") == attempt_id and item.get("status") == "running"),
-        None,
-    )
-    marker_index = next(
-        (i for i, item in enumerate(running)
-         if isinstance(item, dict) and item.get("task_key") == task_key and item.get("attempt_id") == attempt_id),
-        None,
-    )
-    if index is None or marker_index is None:
-        raise ValueError("registered running stage attempt is unavailable for interruption recovery")
-    token = json_pointer_token(task_key)
-    return UPDATER.update_state(state_path, expected_revision, [
-        {"op": "replace", "path": f"/tasks/{token}/attempts/{index}/status", "value": "interrupted"},
-        {"op": "replace", "path": f"/tasks/{token}/status", "value": "interrupted"},
-        {"op": "remove", "path": f"/running_tasks/{marker_index}"},
-    ])
+    if match:
+        stage, number = match.groups()
+        return stage, number, None, STAGE_AGENT[stage]
+    match = RECHECK_TASK_RE.fullmatch(task_key)
+    if match:
+        kind, number, doc_id = match.groups()
+        if (kind == "compare") != bool(doc_id):
+            return None
+        return f"reply-{kind}", number, doc_id, kind
+    return None
+
+
+def mark_interrupted(state_path: Path, expected_revision: int, task_key: str, attempt_id: str) -> int:
+    def build_operations(state: dict) -> list[dict]:
+        identity = _task_stage_identity(task_key)
+        tasks = state.get("tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if identity is None:
+            raise ValueError("registered running stage task is unavailable for interruption recovery")
+        stage, number, _doc_id, agent = identity
+        if (
+            not isinstance(task, dict)
+            or task.get("agent") != agent
+            or task.get("reply_round_id") != f"oa_{number}_reply"
+            or task.get("selected_attempt") is not None
+            or task.get("status") != "running"
+        ):
+            raise ValueError("registered running stage task is unavailable for interruption recovery")
+        attempts = task.get("attempts")
+        running = state.get("running_tasks")
+        if not isinstance(attempts, list) or not isinstance(running, list):
+            raise ValueError("registered running stage task is malformed")
+        indexes = [
+            i for i, item in enumerate(attempts)
+            if isinstance(item, dict) and item.get("attempt_id") == attempt_id and item.get("status") == "running"
+        ]
+        marker_indexes = [
+            i for i, item in enumerate(running)
+            if isinstance(item, dict) and item.get("task_key") == task_key and item.get("attempt_id") == attempt_id
+        ]
+        if len(indexes) != 1 or len(marker_indexes) != 1:
+            raise ValueError("registered running stage attempt is unavailable for interruption recovery")
+        attempt = attempts[indexes[0]]
+        marker = running[marker_indexes[0]]
+        for field in ("agent", "attempt_dir", "output_file", "input_files"):
+            if marker.get(field) != (agent if field == "agent" else attempt.get(field)):
+                raise ValueError("registered running stage marker is inconsistent")
+        token = json_pointer_token(task_key)
+        return [
+            {"op": "replace", "path": f"/tasks/{token}/attempts/{indexes[0]}/status", "value": "interrupted"},
+            {"op": "replace", "path": f"/tasks/{token}/status", "value": "interrupted"},
+            {"op": "remove", "path": f"/running_tasks/{marker_indexes[0]}"},
+        ]
+
+    return UPDATER.update_state_checked(state_path, expected_revision, build_operations)
 
 
 def verify_attempt(
@@ -554,11 +891,12 @@ def verify_attempt(
     stage: str,
     notice_round: int,
     attempt_id: str,
+    doc_id: str | None = None,
     *,
     require_ready: bool = True,
 ) -> dict:
     state_path, state = read_state(state_value)
-    context = stage_context(state_path, state, stage, notice_round, attempt_id)
+    context = stage_context(state_path, state, stage, notice_round, attempt_id, doc_id)
     tasks = state.get("tasks")
     task = tasks.get(context["task_key"]) if isinstance(tasks, dict) else None
     if (
@@ -586,7 +924,7 @@ def verify_attempt(
             or attempt.get("artifact_files") != [anchor]
             or attempt.get("claim_anchor_file") != anchor
             or not REPLY_VALIDATOR.valid_hash(attempt.get("claim_anchor_sha256"))
-            or REPLY_VALIDATOR.sha256_file(anchor_path) != attempt.get("claim_anchor_sha256")
+            or _unique_file_sha256(anchor_path, "registered claim_anchor_file") != attempt.get("claim_anchor_sha256")
         ):
             raise ValueError("amendment-review claim anchor binding is invalid")
         context["input_files"] = expected_inputs
@@ -601,10 +939,11 @@ def verify_attempt(
     if any(attempt.get(key) != value for key, value in required.items()):
         raise ValueError("stage attempt is not registered as running")
     running = state.get("running_tasks")
-    marker = next(
-        (item for item in running if isinstance(item, dict) and item.get("task_key") == context["task_key"] and item.get("attempt_id") == attempt_id),
-        None,
-    ) if isinstance(running, list) else None
+    markers = [
+        item for item in running
+        if isinstance(item, dict) and item.get("task_key") == context["task_key"] and item.get("attempt_id") == attempt_id
+    ] if isinstance(running, list) else []
+    marker = markers[0] if len(markers) == 1 else None
     marker_required = {**required, "agent": context["agent"]}
     marker_required.pop("delivery_file", None)
     if not isinstance(marker, dict) or any(marker.get(key) != value for key, value in marker_required.items()):
@@ -614,9 +953,10 @@ def verify_attempt(
         path /= part
         if path.is_symlink():
             raise ValueError("registered attempt_dir has an untrusted symlink")
-    if not path.is_dir():
+    if not path.is_dir() and require_ready:
         raise ValueError("registered attempt_dir is unavailable")
-    context["attempt_dir_path"] = str(path)
+    if path.is_dir():
+        context["attempt_dir_path"] = str(path)
     return context
 
 
@@ -626,21 +966,26 @@ def main() -> int:
     parser.add_argument("--stage", required=True)
     parser.add_argument("--notice-round", required=True, type=int)
     parser.add_argument("--attempt-id", required=True)
+    parser.add_argument("--doc-id")
     parser.add_argument("--expected-revision", type=int)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--verify", action="store_true")
     mode.add_argument("--interrupt", action="store_true")
+    mode.add_argument("--bind-claim-anchor", action="store_true")
     args = parser.parse_args()
     try:
         if args.verify:
             if args.expected_revision is not None:
                 raise ValueError("--verify does not accept --expected-revision")
-            result = verify_attempt(args.state, args.stage, args.notice_round, args.attempt_id)
+            result = verify_attempt(
+                args.state, args.stage, args.notice_round, args.attempt_id, doc_id=args.doc_id
+            )
         elif args.interrupt:
             if args.expected_revision is None:
                 raise ValueError("--interrupt requires --expected-revision")
             result = verify_attempt(
-                args.state, args.stage, args.notice_round, args.attempt_id, require_ready=False
+                args.state, args.stage, args.notice_round, args.attempt_id,
+                doc_id=args.doc_id, require_ready=False,
             )
             if result["revision"] != args.expected_revision:
                 raise ValueError(f"expected revision {args.expected_revision}, found {result['revision']}")
@@ -648,11 +993,20 @@ def main() -> int:
                 args.state, args.expected_revision, result["task_key"], args.attempt_id
             )
             result["status"] = "interrupted"
+        elif args.bind_claim_anchor:
+            if args.stage != "amendment-review" or args.doc_id is not None:
+                raise ValueError("--bind-claim-anchor only supports amendment-review")
+            if args.expected_revision is None:
+                raise ValueError("--bind-claim-anchor requires --expected-revision")
+            result = bind_claim_anchor(
+                args.state, args.expected_revision, args.notice_round, args.attempt_id
+            )
         else:
             if args.expected_revision is None:
                 raise ValueError("--expected-revision is required to start an attempt")
             result = start_attempt(
-                args.state, args.expected_revision, args.stage, args.notice_round, args.attempt_id
+                args.state, args.expected_revision, args.stage, args.notice_round,
+                args.attempt_id, args.doc_id,
             )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

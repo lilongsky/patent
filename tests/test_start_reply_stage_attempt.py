@@ -2,6 +2,8 @@ import hashlib
 import importlib.util
 import json
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -116,9 +118,11 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
         with self.stage_patches()[0], self.stage_patches()[1], self.stage_patches()[2], self.stage_patches()[3], self.stage_patches()[4]:
             return STARTER.start_attempt(self.state_path, self.read_state()["revision"], stage, 3, attempt_id)
 
-    def verify(self, stage, attempt_id="attempt_001"):
+    def verify(self, stage, attempt_id="attempt_001", require_ready=True):
         with self.stage_patches()[1], self.stage_patches()[2], self.stage_patches()[3], self.stage_patches()[4]:
-            return STARTER.verify_attempt(self.state_path, stage, 3, attempt_id)
+            return STARTER.verify_attempt(
+                self.state_path, stage, 3, attempt_id, require_ready=require_ready
+            )
 
     def test_starts_each_stage_with_exact_running_marker(self):
         for stage in ("amendment-review", "reply-review-precheck", "reply-review", "reply"):
@@ -190,6 +194,19 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
             self.state_path, verified["revision"], context["task_key"], "attempt_001"
         )
 
+        state = self.read_state()
+        self.assertEqual(revision, 2)
+        self.assertEqual(state["tasks"][context["task_key"]]["status"], "interrupted")
+        self.assertEqual(state["running_tasks"], [])
+
+    def test_interrupt_recovers_registration_when_mkdir_was_not_observed(self):
+        self.write_state(self.state_for("reply-review"))
+        context = self.start("reply-review")
+        shutil.rmtree(self.root / context["attempt_dir"])
+        verified = self.verify("reply-review", "attempt_001", require_ready=False)
+        revision = STARTER.mark_interrupted(
+            self.state_path, verified["revision"], context["task_key"], "attempt_001"
+        )
         state = self.read_state()
         self.assertEqual(revision, 2)
         self.assertEqual(state["tasks"][context["task_key"]]["status"], "interrupted")
@@ -267,6 +284,279 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
         self.assertEqual(task["attempts"][0]["status"], "interrupted")
         self.assertEqual(state["running_tasks"], [])
         self.assertFalse((self.root / "attempts/amendment_review_oa_03/attempt_001").exists())
+
+    def _subprocess_fixture(self):
+        fixture_module = load_module("reply_round_start_fixture", "tests/test_validate_reply_round.py")
+        fixture = fixture_module.ReplyRoundValidationTest("runTest")
+        fixture.setUp()
+        amendment_path, _task_info, _feature_path, _compare_path, _judge_path = fixture.enable_material_recheck()
+        root = fixture.root
+        round_state = fixture.state["reply_rounds"][fixture.round_id]
+        round_state.pop("selected_evidence_recheck", None)
+        round_state.pop("selected_reply_review", None)
+        round_state.pop("selected_reply", None)
+        round_state["status"] = "reply_prechecked"
+        fixture.state.update({
+            "revision": 7,
+            "contract_version": 5,
+            "search_source_priority": {"status": "pending"},
+            "search_gap_exists": False,
+            "search_gap_source_files": [],
+            "running_tasks": [],
+        })
+        precheck = root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+        precheck.parent.mkdir(parents=True, exist_ok=True)
+        precheck.write_text(json.dumps({
+            "phase": "precheck", "task_key": "reply-review-precheck:oa_03", "attempt_id": "attempt_001",
+            "reply_round_id": fixture.round_id, "notice_round": 3, "application_number": "CN2024000001A",
+            "input_manifest_file": fixture.manifest_file, "input_manifest_sha256": fixture.manifest_sha,
+            "input_hashes": fixture.input_hashes,
+            "amendment_review_file": str(amendment_path.relative_to(root)),
+            "amendment_review_sha256": hashlib.sha256(amendment_path.read_bytes()).hexdigest(),
+            "points": [{
+                "point_id": 1, "argument_summary": "point", "claim_basis": "explicit",
+                "argument_merit": "unsupported", "outcome_impact": "none", "chain_coverage": "covered",
+            }],
+            "route": "rerun_feature_compare_judge", "uses_new_prior_art": False, "automatic_search": False,
+        }), encoding="utf-8")
+        precheck_file = str(precheck.relative_to(root))
+        precheck_sha = hashlib.sha256(precheck.read_bytes()).hexdigest()
+        round_state["selected_reply_precheck"] = {
+            "task_key": "reply-review-precheck:oa_03", "attempt_id": "attempt_001",
+            "result_file": precheck_file, "result_sha256": precheck_sha,
+        }
+        fixture.state["tasks"]["reply-review-precheck:oa_03"] = {
+            "agent": "reply-review", "reply_round_id": fixture.round_id,
+            "selected_attempt": "attempt_001", "status": "completed", "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": "attempts/reply_review_precheck_oa_03/attempt_001",
+                "output_file": precheck_file, "result_sha256": precheck_sha,
+                "input_files": [], "artifact_files": [],
+            }],
+        }
+        for key in ("reply-feature:oa_03", "reply-compare:oa_03:D1", "reply-judge:oa_03"):
+            fixture.state["tasks"].pop(key, None)
+        for family in ("reply_feature_oa_03", "reply_compare_oa_03_D1", "reply_judge_oa_03"):
+            shutil.rmtree(root / "attempts" / family, ignore_errors=True)
+        fixture.save_state()
+        case = ROOT / "workspace" / ".p1-6-start-feature"
+        shutil.rmtree(case, ignore_errors=True)
+        shutil.copytree(root, case)
+        return fixture, case
+
+    def _anchor_subprocess_fixture(self):
+        fixture_module = load_module("reply_anchor_start_fixture", "tests/test_validate_reply_round.py")
+        fixture = fixture_module.ReplyRoundValidationTest("runTest")
+        fixture.setUp()
+        fixture.build("negative")
+        root = fixture.root
+        round_state = fixture.state["reply_rounds"][fixture.round_id]
+        round_state["status"] = "input_ready"
+        for field in ("selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply"):
+            round_state.pop(field, None)
+        task_key = "amendment-review:oa_03"
+        task = fixture.state["tasks"][task_key]
+        attempt = task["attempts"][0]
+        (root / attempt["claim_anchor_file"]).unlink()
+        task["status"] = "running"
+        task.pop("selected_attempt", None)
+        attempt["status"] = "running"
+        for field in ("claim_anchor_file", "claim_anchor_sha256"):
+            attempt.pop(field, None)
+        fixture.state["revision"] = 1
+        original_workspace = STARTER.WORKSPACE
+        STARTER.WORKSPACE = root.parent
+        try:
+            context = STARTER.stage_context(
+                root / "workflow_state.json", fixture.state, "amendment-review", 3, "attempt_001"
+            )
+        finally:
+            STARTER.WORKSPACE = original_workspace
+        attempt["input_files"] = context["input_files"]
+        attempt["artifact_files"] = []
+        fixture.state["running_tasks"] = [{
+            "task_key": task_key,
+            "agent": "amendment-review",
+            "attempt_id": "attempt_001",
+            "attempt_dir": attempt["attempt_dir"],
+            "output_file": attempt["output_file"],
+            "input_files": list(attempt["input_files"]),
+            "status": "running",
+        }]
+        fixture.save_state()
+        case = ROOT / "workspace" / ".p1-6-anchor-bind"
+        shutil.rmtree(case, ignore_errors=True)
+        shutil.copytree(root, case)
+        statement = fixture.case_document_files["applicant_statement"]
+        authority = fixture.case_document_files["amended_claims"]
+        fixture.tearDown()
+        return case, statement, authority
+
+    @staticmethod
+    def _run_start(case, stage, revision, attempt_id="attempt_001", doc_id=None, interrupt=False):
+        command = [
+            sys.executable, "scripts/start_reply_stage_attempt.py", "--state", str(case / "workflow_state.json"),
+            "--stage", stage, "--notice-round", "3", "--attempt-id", attempt_id,
+            "--expected-revision", str(revision),
+        ]
+        if doc_id is not None:
+            command.extend(("--doc-id", doc_id))
+        if interrupt:
+            command.append("--interrupt")
+        return subprocess.run(command, capture_output=True, text=True)
+
+    def test_recheck_subprocess_start_interrupt_recovery_and_task_shapes(self):
+        fixture, case = self._subprocess_fixture()
+        try:
+            command = [
+                sys.executable, "scripts/start_reply_stage_attempt.py", "--state",
+                str(case / "workflow_state.json"), "--stage", "reply-feature",
+                "--notice-round", "3", "--attempt-id", "attempt_001", "--expected-revision", "7",
+            ]
+            processes = [subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+            results = [process.communicate() + (process.returncode,) for process in processes]
+            self.assertEqual(sorted(item[2] for item in results), [0, 1], results)
+            state = json.loads((case / "workflow_state.json").read_text())
+            self.assertEqual(len(state["tasks"]["reply-feature:oa_03"]["attempts"]), 1)
+            self.assertEqual(len(state["running_tasks"]), 1)
+
+            interrupted = self._run_start(case, "reply-feature", 8, interrupt=True)
+            self.assertEqual(interrupted.returncode, 0, interrupted.stderr)
+            restarted = self._run_start(case, "reply-feature", 9, "attempt_002")
+            self.assertEqual(restarted.returncode, 0, restarted.stderr)
+            state = json.loads((case / "workflow_state.json").read_text())
+            self.assertEqual(state["tasks"]["reply-feature:oa_03"]["attempts"][0]["status"], "interrupted")
+            self.assertEqual(state["running_tasks"][0]["task_key"], "reply-feature:oa_03")
+            self.assertEqual(state["running_tasks"][0]["attempt_id"], "attempt_002")
+            errors = []
+            WORKFLOW.validate_reply_stage_attempt_directories(case, state, errors)
+            self.assertEqual(errors, [])
+        finally:
+            shutil.rmtree(case, ignore_errors=True)
+            fixture.tearDown()
+
+    def test_recheck_task_key_shapes(self):
+        state = self.state_for("reply-review")
+        state["reply_rounds"]["oa_03_reply"]["status"] = "reply_prechecked"
+        with mock.patch.object(
+            STARTER,
+            "_recheck_context",
+            return_value=([self.files["case"]], ["D1"], "rerun_feature_compare_judge"),
+        ):
+            compare = STARTER.stage_context(
+                self.state_path, state, "reply-compare", 3, "attempt_001", "D1"
+            )
+            judge = STARTER.stage_context(
+                self.state_path, state, "reply-judge", 3, "attempt_001"
+            )
+        self.assertEqual(compare["task_key"], "reply-compare:oa_03:D1")
+        self.assertEqual(compare["attempt_dir"], "attempts/reply_compare_oa_03_D1/attempt_001")
+        self.assertEqual(judge["task_key"], "reply-judge:oa_03")
+        self.assertEqual(judge["attempt_dir"], "attempts/reply_judge_oa_03/attempt_001")
+
+    def test_claim_anchor_subprocess_bind_and_verify_is_single_transaction(self):
+        case, statement, authority = self._anchor_subprocess_fixture()
+        try:
+            claim_command = [
+                sys.executable, "scripts/claim_anchor.py",
+                "--task-key", "amendment-review:oa_03",
+                "--attempt-id", "attempt_001",
+                "--attempt-dir", "attempts/amendment_review_oa_03/attempt_001",
+                "--applicant-statement", statement,
+                "--authority", authority,
+                "--workspace", str(case),
+            ]
+            generated = subprocess.run(claim_command, capture_output=True, text=True)
+            self.assertEqual(generated.returncode, 0, generated.stderr)
+            bind_command = [
+                sys.executable, "scripts/start_reply_stage_attempt.py",
+                "--state", str(case / "workflow_state.json"),
+                "--stage", "amendment-review", "--notice-round", "3",
+                "--attempt-id", "attempt_001", "--expected-revision", "1",
+                "--bind-claim-anchor",
+            ]
+            processes = [subprocess.Popen(bind_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+            results = [process.communicate() + (process.returncode,) for process in processes]
+            self.assertEqual(sorted(item[2] for item in results), [0, 1], results)
+            state_path = case / "workflow_state.json"
+            state = json.loads(state_path.read_text())
+            attempt = state["tasks"]["amendment-review:oa_03"]["attempts"][0]
+            marker = state["running_tasks"][0]
+            anchor = "attempts/amendment_review_oa_03/attempt_001/claim_anchors.json"
+            self.assertEqual(attempt["input_files"].count(anchor), 1)
+            self.assertEqual(attempt["artifact_files"], [anchor])
+            self.assertEqual(attempt["claim_anchor_file"], anchor)
+            self.assertEqual(marker["input_files"], attempt["input_files"])
+            before_duplicate = state_path.read_bytes()
+            duplicate_command = list(bind_command)
+            duplicate_command[duplicate_command.index("--expected-revision") + 1] = "2"
+            duplicate = subprocess.run(duplicate_command, capture_output=True, text=True)
+            self.assertNotEqual(duplicate.returncode, 0)
+            self.assertEqual(before_duplicate, state_path.read_bytes())
+            verify_command = [
+                sys.executable, "scripts/start_reply_stage_attempt.py",
+                "--state", str(state_path), "--stage", "amendment-review",
+                "--notice-round", "3", "--attempt-id", "attempt_001", "--verify",
+            ]
+            verified = subprocess.run(verify_command, capture_output=True, text=True)
+            self.assertEqual(verified.returncode, 0, verified.stderr)
+        finally:
+            shutil.rmtree(case, ignore_errors=True)
+
+    def test_claim_anchor_binding_rejects_wrong_revision_and_marker_shape(self):
+        anchor_rel = "attempts/amendment_review_oa_03/attempt_001/claim_anchors.json"
+        anchor_path = self.root / anchor_rel
+        anchor_path.parent.mkdir(parents=True, exist_ok=True)
+        anchor_path.write_text("{}\n", encoding="utf-8")
+        base_attempt = {
+            "attempt_id": "attempt_001", "status": "running",
+            "attempt_dir": "attempts/amendment_review_oa_03/attempt_001",
+            "output_file": "attempts/amendment_review_oa_03/attempt_001/result.json",
+            "input_files": [self.files["case"]], "artifact_files": [],
+        }
+        base_marker = {
+            "task_key": "amendment-review:oa_03", "agent": "amendment-review",
+            "attempt_id": "attempt_001", "attempt_dir": base_attempt["attempt_dir"],
+            "output_file": base_attempt["output_file"], "input_files": [self.files["case"]],
+            "status": "running",
+        }
+
+        def write_binding_state(marker):
+            self.write_state({
+                "revision": 1,
+                "tasks": {"amendment-review:oa_03": {
+                    "agent": "amendment-review", "reply_round_id": "oa_03_reply",
+                    "status": "running", "attempts": [dict(base_attempt)],
+                }},
+                "running_tasks": [marker],
+            })
+
+        write_binding_state(dict(base_marker))
+        before = self.state_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "expected revision"):
+            STARTER.bind_claim_anchor(self.state_path, 0, 3, "attempt_001")
+        self.assertEqual(before, self.state_path.read_bytes())
+
+        malformed_marker = dict(base_marker)
+        malformed_marker["input_files"] = []
+        write_binding_state(malformed_marker)
+        before = self.state_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "input/artifact shape"):
+            STARTER.bind_claim_anchor(self.state_path, 1, 3, "attempt_001")
+        self.assertEqual(before, self.state_path.read_bytes())
+
+        write_binding_state(dict(base_marker))
+        outside = self.root / "anchor-alias-source"
+        outside.write_text("{}\n", encoding="utf-8")
+        anchor_path.unlink()
+        try:
+            anchor_path.hardlink_to(outside)
+        except OSError as exc:
+            self.skipTest(f"hardlinks unavailable: {exc}")
+        before = self.state_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "unique regular file"):
+            STARTER.bind_claim_anchor(self.state_path, 1, 3, "attempt_001")
+        self.assertEqual(before, self.state_path.read_bytes())
 
 
 if __name__ == "__main__":
