@@ -1316,8 +1316,15 @@ def validate_current_claims_origin(
     rounds = state.get("reply_rounds") if isinstance(state.get("reply_rounds"), dict) else {}
     origin_state = rounds.get(origin_round_id) if isinstance(origin_round_id, str) else None
     target_state = rounds.get(round_id)
+    origin_match = ROUND_RE.fullmatch(origin_round_id) if isinstance(origin_round_id, str) else None
+    target_match = ROUND_RE.fullmatch(round_id) if isinstance(round_id, str) else None
+    origin_is_prior = (
+        origin_match is not None
+        and target_match is not None
+        and int(origin_match.group(1)) < int(target_match.group(1))
+    )
     require(
-        origin_round_id != round_id
+        origin_is_prior
         and isinstance(origin_state, dict)
         and isinstance(target_state, dict)
         and origin_state.get("application_number") == target_state.get("application_number"),
@@ -1328,7 +1335,7 @@ def validate_current_claims_origin(
         not isinstance(origin_state, dict)
         or not isinstance(target_state, dict)
         or not isinstance(origin_round_id, str)
-        or origin_round_id == round_id
+        or not origin_is_prior
         or origin_state.get("application_number") != target_state.get("application_number")
     ):
         return
@@ -2013,10 +2020,15 @@ def validate_reply_review(
     common = result.get("common_knowledge")
     require(isinstance(common, dict), f"{path}: common_knowledge must be an object", errors)
     if isinstance(common, dict):
-        require(common.get("evidence_status") in {"not_used", "sufficient", "needs_review", "requires_full_review"}, f"{path}: common_knowledge evidence_status is invalid", errors)
-        if common.get("used_in_prior_office_action") is False and common.get("evidence_status") != "not_used":
+        evidence_status = common.get("evidence_status")
+        used_in_prior = common.get("used_in_prior_office_action")
+        require(evidence_status in {"not_used", "sufficient", "needs_review", "requires_full_review"}, f"{path}: common_knowledge evidence_status is invalid", errors)
+        require(type(used_in_prior) is bool, f"{path}: common_knowledge used_in_prior_office_action must be boolean", errors)
+        if type(used_in_prior) is bool and used_in_prior is False and evidence_status != "not_used":
             require(outcome == "unassessable", f"{path}: new common-knowledge basis requires full review", errors)
-        if common.get("evidence_status") == "needs_review":
+        if evidence_status == "requires_full_review":
+            require(outcome == "unassessable", f"{path}: common-knowledge requires full review", errors)
+        if evidence_status == "needs_review":
             require(outcome == "mixed" and "review_note" in dispositions, f"{path}: insufficient common-knowledge evidence requires mixed draft", errors)
     require(result.get("uses_new_prior_art") is False, f"{path}: reply review must not introduce new prior art", errors)
     require(result.get("automatic_search") is False, f"{path}: reply review must not auto-search", errors)

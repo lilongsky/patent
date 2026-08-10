@@ -19,19 +19,19 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = (ROOT / "workspace").resolve()
 REPLY_STAGE_TASK_ROOT_RE = re.compile(
-    r"^/tasks/(?:amendment-review|reply-review-precheck|reply-review|reply)~1oa_\d{2}$"
+    r"^/tasks/(?:amendment-review|reply-review-precheck|reply-review|reply)(?:~1|:)oa_\d{2}$"
 )
 REPLY_STAGE_TRANSITION_RE = re.compile(
-    r"^/tasks/(?:amendment-review|reply-review-precheck|reply-review|reply)~1oa_\d{2}/(?:selected_attempt|status|attempts/(?:\d+|-)/status)$"
+    r"^/tasks/(?:amendment-review|reply-review-precheck|reply-review|reply)(?:~1|:)oa_\d{2}/(?:selected_attempt|status|attempts/(?:\d+|-)/status)$"
 )
 REPLY_STAGE_ATTEMPT_CONTAINER_RE = re.compile(
-    r"^/tasks/(?:amendment-review|reply-review-precheck|reply-review|reply)~1oa_\d{2}/attempts(?:/\d+)?$"
-)
-REPLY_ROUND_STATUS_RE = re.compile(r"^/reply_rounds/oa_\d{2}_reply/status$")
-REPLY_ROUND_POINTER_RE = re.compile(
-    r"^/reply_rounds/oa_\d{2}_reply/(?:selected_amendment_review|selected_reply_precheck|selected_reply_review|selected_reply)$"
+    r"^/tasks/(?:amendment-review|reply-review-precheck|reply-review|reply)(?:~1|:)oa_\d{2}/attempts(?:/\d+)?$"
 )
 REPLY_ROUND_ROOT_RE = re.compile(r"^/reply_rounds/oa_\d{2}_reply$")
+REPLY_ROUND_INITIAL_STATUSES = {"awaiting_input", "input_ready"}
+REPLY_ROUND_PROTECTED_STATUSES = {
+    "amendment_reviewed", "reply_prechecked", "reply_reviewed", "drafted", "completed", "blocked", "awaiting_full_review",
+}
 
 
 def pointer_parts(pointer: str) -> list[str]:
@@ -136,6 +136,8 @@ def _update_state(
     state_path: Path,
     expected_revision: int,
     build_operations: Callable[[dict[str, Any]], object],
+    *,
+    protect_reply_selection: bool = False,
 ) -> int:
     lock_path = state_path.with_name(f".{state_path.name}.lock")
     with lock_path.open("a+b") as lock:
@@ -152,15 +154,26 @@ def _update_state(
         # operations are allowed to reach the persisted state.
         snapshot = json.loads(json.dumps(original))
         operations = build_operations(snapshot)
+        if protect_reply_selection:
+            reject_cli_reply_selection_operations(operations, original)
         apply_operations(original, operations)
         original["revision"] = revision + 1
         _write_state(state_path, original)
         return original["revision"]
 
 
-def update_state(state_path: Path, expected_revision: int, operations: object) -> int:
+def update_state(
+    state_path: Path,
+    expected_revision: int,
+    operations: object,
+    *,
+    protect_reply_selection: bool = False,
+) -> int:
     """Apply a caller-supplied restricted patch transaction."""
-    return _update_state(state_path, expected_revision, lambda _snapshot: operations)
+    return _update_state(
+        state_path, expected_revision, lambda _snapshot: operations,
+        protect_reply_selection=protect_reply_selection,
+    )
 
 
 def update_state_checked(
@@ -177,7 +190,15 @@ def update_state_checked(
     return _update_state(state_path, expected_revision, build_operations)
 
 
-def reject_cli_reply_selection_operations(operations: object) -> None:
+def _path_overlaps(path: str, protected: str) -> bool:
+    return (
+        path == protected
+        or path.startswith(protected + "/")
+        or protected.startswith(path + "/")
+    )
+
+
+def reject_cli_reply_selection_operations(operations: object, state: dict[str, Any] | None = None) -> None:
     """Reserve Reply V1 selection transitions for the checked candidate helper.
 
     The generic CLI remains useful for ordinary workflow patches and for
@@ -188,9 +209,6 @@ def reject_cli_reply_selection_operations(operations: object) -> None:
     """
     if not isinstance(operations, list):
         return
-    forbidden_round_statuses = {
-        "amendment_reviewed", "reply_prechecked", "reply_reviewed", "drafted", "completed", "blocked", "awaiting_full_review",
-    }
     for operation in operations:
         if not isinstance(operation, dict):
             continue
@@ -199,28 +217,67 @@ def reject_cli_reply_selection_operations(operations: object) -> None:
             continue
         if pointer == "/tasks":
             raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
-        if (
-            REPLY_STAGE_TASK_ROOT_RE.fullmatch(pointer)
-            or REPLY_STAGE_TRANSITION_RE.fullmatch(pointer)
-            or REPLY_STAGE_ATTEMPT_CONTAINER_RE.fullmatch(pointer)
-        ):
-            raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
-        if REPLY_ROUND_POINTER_RE.fullmatch(pointer):
-            raise ValueError("Reply V1 selected pointer is reserved for validate_reply_candidate --apply")
-        if REPLY_ROUND_STATUS_RE.fullmatch(pointer) and operation.get("value") in forbidden_round_statuses:
-            raise ValueError("Reply V1 terminal round status is reserved for validate_reply_candidate --apply")
-        if REPLY_ROUND_ROOT_RE.fullmatch(pointer):
-            value = operation.get("value")
-            if (
-                not isinstance(value, dict)
-                or value.get("status") not in {"awaiting_input", "input_ready"}
-                or any(field in value for field in (
-                    "selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply",
-                ))
-            ):
-                raise ValueError("Reply V1 selected pointer is reserved for validate_reply_candidate --apply")
         if pointer == "/reply_rounds":
             raise ValueError("Reply V1 selection/status is reserved for validate_reply_candidate --apply")
+
+        parts = pointer.split("/")
+        if len(parts) >= 3:
+            task_root = "/".join(parts[:3])
+            if REPLY_STAGE_TASK_ROOT_RE.fullmatch(task_root):
+                if pointer == task_root:
+                    raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
+                if len(parts) >= 4 and parts[3] in {"selected_attempt", "status"}:
+                    raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
+                if (
+                    len(parts) >= 6
+                    and parts[3] == "attempts"
+                    and re.fullmatch(r"(?:\d+|-)", parts[4])
+                    and parts[5] == "status"
+                ):
+                    raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
+                if REPLY_STAGE_TRANSITION_RE.fullmatch(pointer) or REPLY_STAGE_ATTEMPT_CONTAINER_RE.fullmatch(pointer):
+                    raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
+
+            round_root = "/".join(parts[:3])
+            if REPLY_ROUND_ROOT_RE.fullmatch(round_root):
+                round_id = parts[2]
+                rounds = state.get("reply_rounds") if isinstance(state, dict) else None
+                round_state = rounds.get(round_id) if isinstance(rounds, dict) else None
+                if pointer == round_root:
+                    if isinstance(round_state, dict):
+                        raise ValueError("Reply V1 selected pointer is reserved for validate_reply_candidate --apply")
+                    value = operation.get("value")
+                    if (
+                        operation.get("op") != "add"
+                        or not isinstance(value, dict)
+                        or value.get("status") not in REPLY_ROUND_INITIAL_STATUSES
+                        or any(field in value for field in (
+                            "selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply",
+                        ))
+                    ):
+                        raise ValueError("Reply V1 selected pointer is reserved for validate_reply_candidate --apply")
+                    continue
+                for field in ("selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply"):
+                    if _path_overlaps(pointer, f"{round_root}/{field}"):
+                        raise ValueError("Reply V1 selected pointer is reserved for validate_reply_candidate --apply")
+                status_path = f"{round_root}/status"
+                if _path_overlaps(pointer, status_path):
+                    current_status = round_state.get("status") if isinstance(round_state, dict) else None
+                    if (
+                        state is not None
+                        and (
+                            not isinstance(round_state, dict)
+                            or current_status in REPLY_ROUND_PROTECTED_STATUSES
+                            or current_status not in REPLY_ROUND_INITIAL_STATUSES
+                        )
+                    ):
+                        raise ValueError("Reply V1 terminal round status is reserved for validate_reply_candidate --apply")
+                    if (
+                        pointer != status_path
+                        or operation.get("op") != "replace"
+                        or operation.get("value") not in REPLY_ROUND_INITIAL_STATUSES
+                    ):
+                        raise ValueError("Reply V1 terminal round status is reserved for validate_reply_candidate --apply")
 
 
 def state_path(value: str) -> Path:
@@ -238,8 +295,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         operations = json.loads(args.ops_json)
-        reject_cli_reply_selection_operations(operations)
-        revision = update_state(args.state, args.expected_revision, operations)
+        revision = update_state(
+            args.state, args.expected_revision, operations, protect_reply_selection=True
+        )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

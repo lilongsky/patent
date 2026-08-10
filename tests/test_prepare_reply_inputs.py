@@ -122,8 +122,8 @@ class PrepareReplyInputsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "registered_current_claims"):
             PREPARER.prepare_inputs(self.workspace, "CN2024000001A", 3, inputs)
 
-    def write_selected_current_claims(self, *, selected=True, result_status="success"):
-        round_id = "oa_02_reply"
+    def write_selected_current_claims(self, *, round_number=2, selected=True, result_status="success"):
+        round_id = f"oa_{round_number:02d}_reply"
         entries = []
         source_values = {
             "previous_office_action": (b"%PDF-1.7\nold OA", "user_file", ".pdf"),
@@ -146,7 +146,7 @@ class PrepareReplyInputsTest(unittest.TestCase):
             })
         manifest = {
             "schema_version": 1, "reply_round_id": round_id, "application_number": "CN2024000001A",
-            "notice_round": 2, "inputs": entries,
+            "notice_round": round_number, "inputs": entries,
         }
         payload = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         manifest_sha = hashlib.sha256(payload).hexdigest()
@@ -155,12 +155,12 @@ class PrepareReplyInputsTest(unittest.TestCase):
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_path.write_bytes(payload)
         current_entry = next(item for item in entries if item["role"] == "current_claims")
-        artifact = self.workspace / "attempts/case_document_oa_02_current_claims/attempt_001/artifacts/normalized.md"
+        artifact = self.workspace / f"attempts/case_document_oa_{round_number:02d}_current_claims/attempt_001/artifacts/normalized.md"
         artifact.parent.mkdir(parents=True, exist_ok=True)
         artifact.write_text("1. registered claim", encoding="utf-8")
-        result_file = "attempts/case_document_oa_02_current_claims/attempt_001/result.json"
+        result_file = f"attempts/case_document_oa_{round_number:02d}_current_claims/attempt_001/result.json"
         result = {
-            "task_key": "case-document:oa_02:current_claims", "attempt_id": "attempt_001",
+            "task_key": f"case-document:oa_{round_number:02d}:current_claims", "attempt_id": "attempt_001",
             "task_id": "CN2024000001A", "mode": "case_document", "status": result_status,
             "method": "local_text", "file_path": str(artifact.relative_to(self.workspace)) if result_status == "success" else None,
             "char_count": len("1. registered claim") if result_status == "success" else None,
@@ -168,9 +168,9 @@ class PrepareReplyInputsTest(unittest.TestCase):
             "error_code": None if result_status == "success" else "UNREADABLE",
             "error": None if result_status == "success" else "redacted",
             "case_document_role": "current_claims",
-            "attempt_dir": "attempts/case_document_oa_02_current_claims/attempt_001",
+            "attempt_dir": f"attempts/case_document_oa_{round_number:02d}_current_claims/attempt_001",
             "source_copy_path": current_entry["copy_path"], "source_copy_sha256": current_entry["copy_sha256"],
-            "application_number": "CN2024000001A", "reply_round_id": round_id, "notice_round": 2,
+            "application_number": "CN2024000001A", "reply_round_id": round_id, "notice_round": round_number,
             "identity_check": {
                 "status": "passed", "expected_application_number": "CN2024000001A",
                 "observed_application_number": "CN2024000001A", "notice_round_applicability": "not_applicable",
@@ -194,7 +194,7 @@ class PrepareReplyInputsTest(unittest.TestCase):
                 }],
             }},
             "reply_rounds": {round_id: {
-                "notice_round": 2, "application_number": "CN2024000001A", "status": "input_ready",
+                "notice_round": round_number, "application_number": "CN2024000001A", "status": "input_ready",
                 "input_manifest_file": manifest_file, "input_manifest_sha256": manifest_sha,
                 "selected_case_documents": {"current_claims": pointer} if selected else {},
             }},
@@ -240,6 +240,14 @@ class PrepareReplyInputsTest(unittest.TestCase):
             PREPARER.prepare_inputs(
                 self.workspace, "CN2024000001A", 3, self.unchanged_inputs(unregistered),
                 registered_current_claims_sha256=PREPARER.sha256_file(unregistered),
+            )
+
+    def test_unchanged_rejects_future_selected_current_claims(self):
+        current = self.write_selected_current_claims(round_number=4)
+        with self.assertRaisesRegex(ValueError, "selected current_claims case-document"):
+            PREPARER.prepare_inputs(
+                self.workspace, "CN2024000001A", 3, self.unchanged_inputs(current),
+                registered_current_claims_sha256=PREPARER.sha256_file(current),
             )
 
     def test_unchanged_reuses_exact_selected_current_claims(self):

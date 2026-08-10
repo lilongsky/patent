@@ -177,6 +177,28 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             {"op": "add", "path": "/reply_rounds/oa_03_reply", "value": {"status": "input_ready"}},
         ])
 
+    def test_generic_cli_guard_rejects_overlapping_paths_and_terminal_round_rewrites(self):
+        state = {
+            "tasks": {"reply-review:oa_03": {"status": "completed", "attempts": [{"status": "completed"}]}},
+            "reply_rounds": {"oa_03_reply": {"status": "completed", "selected_reply": {"result_file": "old"}}},
+        }
+        forbidden = [
+            {"op": "replace", "path": "/tasks/reply-review:oa_03/status/child", "value": "running"},
+            {"op": "replace", "path": "/tasks/reply-review:oa_03/selected_attempt/child", "value": "attempt_002"},
+            {"op": "replace", "path": "/tasks/reply-review:oa_03/attempts/0/status/child", "value": "running"},
+            {"op": "replace", "path": "/reply_rounds/oa_03_reply/selected_reply/result_file", "value": "new"},
+            {"op": "remove", "path": "/reply_rounds/oa_03_reply/status"},
+            {"op": "replace", "path": "/reply_rounds/oa_03_reply/status", "value": "input_ready"},
+            {"op": "replace", "path": "/reply_rounds/oa_03_reply", "value": {"status": "input_ready"}},
+        ]
+        for operation in forbidden:
+            with self.subTest(path=operation["path"]):
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path = Path(directory) / "workflow_state.json"
+                    state_path.write_text(json.dumps({"revision": 1, **state}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "reserved for validate_reply_candidate --apply"):
+                        UPDATER.update_state(state_path, 1, [operation], protect_reply_selection=True)
+
 
 if __name__ == "__main__":
     unittest.main()

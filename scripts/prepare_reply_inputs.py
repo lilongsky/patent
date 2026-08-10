@@ -326,10 +326,18 @@ def validate_selected_current_claims(
     rounds = state.get("reply_rounds") if isinstance(state, dict) else None
     if not isinstance(rounds, dict):
         raise ValueError("registered_current_claims requires a selected current_claims case-document")
+    target_match = REPLY_VALIDATOR.ROUND_RE.fullmatch(target_round_id) if isinstance(target_round_id, str) else None
     for round_id, round_state in rounds.items():
         if not isinstance(round_id, str) or not isinstance(round_state, dict):
             continue
         if round_id == target_round_id or round_state.get("application_number") != application_number:
+            continue
+        origin_match = REPLY_VALIDATOR.ROUND_RE.fullmatch(round_id)
+        if (
+            target_match is None
+            or origin_match is None
+            or int(origin_match.group(1)) >= int(target_match.group(1))
+        ):
             continue
         errors: list[str] = []
         manifest, _hashes = REPLY_VALIDATOR.validate_manifest(

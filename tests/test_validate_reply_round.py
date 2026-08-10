@@ -428,6 +428,21 @@ class ReplyRoundValidationTest(unittest.TestCase):
     def test_negative_reply_with_selected_pointers_passes(self):
         self.assertEqual(self.errors(), [])
 
+    def test_current_claims_origin_must_be_strictly_earlier_round(self):
+        origin = {
+            "reply_round_id": "oa_04_reply", "task_key": "case-document:oa_04:current_claims",
+            "attempt_id": "attempt_001", "result_file": "attempts/origin/result.json",
+            "file_path": "attempts/origin/artifacts/normalized.md", "file_sha256": "0" * 64,
+        }
+        manifest = {"inputs": [{"role": "current_claims", "source_sha256": "0" * 64, "verified_case_document": origin}]}
+        state = {"reply_rounds": {
+            "oa_03_reply": {"application_number": "CN2024000001A"},
+            "oa_04_reply": {"application_number": "CN2024000001A"},
+        }}
+        errors = []
+        VALIDATOR.validate_current_claims_origin(self.root, state, "oa_03_reply", manifest, errors)
+        self.assertTrue(any("prior selected reply round" in error for error in errors))
+
     def test_second_reply_attempt_keeps_first_attempt_markdown_and_hash(self):
         task = self.state["tasks"]["reply:oa_03"]
         first = task["attempts"][0]
@@ -1503,6 +1518,26 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review["common_knowledge"] = {"used_in_prior_office_action": False, "evidence_status": "needs_review"}
         review_path.write_text(json.dumps(review), encoding="utf-8")
         self.assertTrue(any("new common-knowledge basis" in error for error in self.errors()))
+
+    def test_common_knowledge_prior_usage_requires_strict_boolean(self):
+        review_path = self.json_path("reply_review")
+        for value in (None, "true", 1):
+            with self.subTest(value=value):
+                self.build("negative")
+                review = json.loads(review_path.read_text(encoding="utf-8"))
+                if value is None:
+                    review["common_knowledge"].pop("used_in_prior_office_action")
+                else:
+                    review["common_knowledge"]["used_in_prior_office_action"] = value
+                review_path.write_text(json.dumps(review), encoding="utf-8")
+                self.assertTrue(any("used_in_prior_office_action must be boolean" in error for error in self.errors()))
+
+    def test_requires_full_review_common_knowledge_cannot_be_negative(self):
+        review_path = self.json_path("reply_review")
+        review = json.loads(review_path.read_text(encoding="utf-8"))
+        review["common_knowledge"] = {"used_in_prior_office_action": True, "evidence_status": "requires_full_review"}
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.assertTrue(any("common-knowledge requires full review" in error for error in self.errors()))
 
     def test_missing_existing_common_knowledge_evidence_requires_mixed_draft(self):
         review_path = self.json_path("reply_review")
