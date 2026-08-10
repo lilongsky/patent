@@ -1,6 +1,6 @@
 # 智慧芽 Gap Search 接入实施计划
 
-状态：`active`  
+状态：`completed`
 基线 HEAD：`5c0bab92b73d22ce6fc6523b613c79932374c219`  
 总控：当前 Codex 对话（验收、更新里程碑状态、提交）  
 执行：独立 Luna Max 对话（只修改分配范围，不提交）
@@ -42,7 +42,7 @@
 | M2 | completed | 最小 PatSnap MCP：P002 + P011 | `mcp_servers_mac/patsnap-search-mcp/`, `.env.example`, README | 假 HTTP 单测覆盖鉴权、业务错误、工作区约束、原子写入、P011 100 条上限；无真实 API 调用 |
 | M3 | completed | Search 路由、中文优先语法、100→150 收敛证据 | `.claude/agents/search.md`, `patent-rounds.md`, validator, tests | PatSnap 只能用于 patent gap；中文先于英文；TACD、`$W2`、`$SEN` 和超限证据 fail-closed |
 | M4 | completed | 双语去重、P011 enriched log 与 Screen provider 上限 | `.claude/agents/screen.md`, validator, tests | 中文 provenance 优先；P011 按 100 分批；EPO 1–80、PatSnap 1–100/150 分别校验 |
-| M5 | pending | 全量离线回归与文档收口 | README、计划状态、必要契约文档 | MCP 单测、全部 unittest、workflow validator、`git diff --check` 全部通过；Fetch 无 PatSnap |
+| M5 | completed | 全量离线回归与文档收口 | README、计划状态、必要契约文档 | 两个 MCP module 的 test/vet/gofmt、全部 unittest、workflow/workspace validator、Fetch 无 PatSnap 静态门禁和 `git diff --check` 全部通过；真实 canary 仅在用户明确授权后执行 |
 
 ## 设计明细
 
@@ -132,3 +132,4 @@ Go 测试在各自 module 目录执行；全仓命令按实际 module 布局逐�
 - 2026-08-10：M2 实现完成；修复不可变 evidence、真实 TACD 字段、P011 输入和响应 schema 边界后，Sol xhigh 独立复审 PASS。
 - 2026-08-10：M3 实现完成；canonical Search v3、P002 evidence 状态机、TACD/中文优先语法和路径/回放信任边界经 Sol xhigh 独立复审 PASS（58 个目标测试、74 个全量测试、0 skip）。M3 不含 P011，Screen 保持 v2。
 - 2026-08-10：M4 实现完成；双语候选去重、P011 摘要补齐、immutable enriched log、Screen v3 provider/cap 校验和 EPO no-replace evidence 写入经 Sol xhigh 独立复审 PASS（33 个查询反例、8 个 completion/历史反例、127 个全量 Python 测试，0 skip；两 MCP Go 模块测试与 vet 通过）。未运行 live/paid canary。
+- 2026-08-10：M5 完成；以 `5c2f70a652966a1661105ccc405b094ca6b7004a` 为验收基线收口 README、计划和精确 ignore 规则，固定 API Key 唯一填写位置、可执行 build、完整 MCP lifecycle handshake、reload/restart 及 accepted PatSnap/fallback 边界。Sol xhigh 独立复审 PASS：127 个 Python 测试、两 MCP module 的 test/vet/gofmt、workflow/workspace validator、Fetch no-PatSnap 和 `git diff --check` 全部通过。用户随后明确授权最小真实测试：P002 probe 与单项 P011 均鉴权及业务成功，evidence 严格 JSON 且不含 secret，临时 evidence 已清理；正式 configured command 安装后握手通过并与当前源码 fresh rebuild 逐字节一致。单次 canary 不证明性能、覆盖率、配额持续性或生产稳定性。
