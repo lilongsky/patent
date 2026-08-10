@@ -741,8 +741,21 @@ class CandidateGateTest(unittest.TestCase):
         fixture = ROUND_FIXTURE.ReplyRoundValidationTest("runTest")
         fixture.setUp()
         try:
-            amendment_path, _task_info, _feature_path, _compare_path, _judge_path = fixture.enable_material_recheck()
+            amendment_path, _task_info, feature_path, compare_path, judge_path = fixture.enable_material_recheck()
             root = fixture.root
+            feature = json.loads(feature_path.read_text(encoding="utf-8"))
+            feature["atomic_features"] = [
+                {"id": "F1", "translation_variants_en": ["device", "apparatus"]},
+                {"id": "F2", "translation_variants_en": ["sensor", "detector"]},
+            ]
+            feature_path.write_text(json.dumps(feature), encoding="utf-8")
+            compare = json.loads(compare_path.read_text(encoding="utf-8"))
+            compare["feature_result_sha256"] = hashlib.sha256(feature_path.read_bytes()).hexdigest()
+            compare["feature_matrix"] = [{"feature_id": "F1", "match_status": "missing"}]
+            compare_path.write_text(json.dumps(compare), encoding="utf-8")
+            judge = json.loads(judge_path.read_text(encoding="utf-8"))
+            judge["feature_result_sha256"] = hashlib.sha256(feature_path.read_bytes()).hexdigest()
+            judge_path.write_text(json.dumps(judge), encoding="utf-8")
             round_state = fixture.state["reply_rounds"][fixture.round_id]
             round_state.pop("selected_evidence_recheck", None)
             round_state.pop("selected_reply_review", None)
@@ -797,6 +810,52 @@ class CandidateGateTest(unittest.TestCase):
                     "input_files": attempt.get("input_files"), "status": "running",
                 }]
                 state_path.write_text(json.dumps(before), encoding="utf-8")
+                if key == "reply-compare:oa_03:D1":
+                    for invalid_matrix in (
+                        [{"feature_id": "F1", "match_status": "missing"}],
+                        [
+                            {"feature_id": "F1", "match_status": "missing"},
+                            {"feature_id": "F1", "match_status": "full"},
+                            {"feature_id": "F2", "match_status": "missing"},
+                        ],
+                        [
+                            {"feature_id": "F1", "match_status": "missing"},
+                            {"feature_id": "F2", "match_status": "missing"},
+                            {"feature_id": "F3", "match_status": "missing"},
+                        ],
+                    ):
+                        compare["feature_matrix"] = invalid_matrix
+                        compare_path.write_text(json.dumps(compare), encoding="utf-8")
+                        invalid_state = json.loads(state_path.read_text(encoding="utf-8"))
+                        invalid_state["tasks"][key]["attempts"][0]["result_sha256"] = hashlib.sha256(
+                            compare_path.read_bytes()
+                        ).hexdigest()
+                        state_path.write_text(json.dumps(invalid_state), encoding="utf-8")
+                        invalid_before = state_path.read_bytes()
+                        rejected = subprocess.run([
+                            sys.executable, "scripts/validate_reply_candidate.py", "--apply",
+                            "--task", str(root), "--candidate-task-key", key,
+                            "--candidate-attempt-id", "attempt_001", "--expected-revision", str(before["revision"]),
+                        ], capture_output=True, text=True)
+                        self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+                        self.assertIn("feature_matrix", rejected.stdout)
+                        self.assertEqual(state_path.read_bytes(), invalid_before)
+                    compare["feature_matrix"] = [
+                        {"feature_id": "F1", "match_status": "missing"},
+                        {"feature_id": "F2", "match_status": "missing"},
+                    ]
+                    compare_path.write_text(json.dumps(compare), encoding="utf-8")
+                    judge = json.loads(judge_path.read_text(encoding="utf-8"))
+                    judge["compare_result_sha256s"] = [hashlib.sha256(compare_path.read_bytes()).hexdigest()]
+                    judge_path.write_text(json.dumps(judge), encoding="utf-8")
+                    before = json.loads(state_path.read_text(encoding="utf-8"))
+                    before["tasks"][key]["attempts"][0]["result_sha256"] = hashlib.sha256(
+                        compare_path.read_bytes()
+                    ).hexdigest()
+                    before["tasks"]["reply-judge:oa_03"]["attempts"][0]["result_sha256"] = hashlib.sha256(
+                        judge_path.read_bytes()
+                    ).hexdigest()
+                    state_path.write_text(json.dumps(before), encoding="utf-8")
                 result = subprocess.run([
                     sys.executable, "scripts/validate_reply_candidate.py", "--apply",
                     "--task", str(root), "--candidate-task-key", key,

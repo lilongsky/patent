@@ -617,13 +617,9 @@ def _validate_reply_recheck_payload(
         if isinstance(fetched, dict):
             VALIDATOR.require(result.get("selected_fulltext_file") == fetched.get("file"), f"{result_path}: selected_fulltext_file must use selected fetch artifact", errors)
             VALIDATOR.require(result.get("selected_fulltext_sha256") == fetched.get("sha256"), f"{result_path}: selected_fulltext_sha256 mismatch", errors)
-        matrix = result.get("feature_matrix")
-        VALIDATOR.require(isinstance(matrix, list) and bool(matrix), f"{result_path}: feature_matrix must be a non-empty array", errors)
-        for item in matrix if isinstance(matrix, list) else []:
-            VALIDATOR.require(isinstance(item, dict), f"{result_path}: feature_matrix item must be an object", errors)
-            if isinstance(item, dict):
-                VALIDATOR.require(isinstance(item.get("feature_id"), str) and bool(item["feature_id"]), f"{result_path}: feature_matrix feature_id is invalid", errors)
-                VALIDATOR.require(item.get("match_status") in {"full", "partial", "missing"}, f"{result_path}: feature_matrix match_status is invalid", errors)
+        feature_path = _resolve(task_dir, feature.get("result_file"), "selected recheck feature result_file")
+        feature_result = _load_json(feature_path, "selected recheck feature result", reads=reads)
+        VALIDATOR.validate_feature_matrix(feature_result, result.get("feature_matrix"), result_path, errors)
         if errors:
             raise CandidateError(_sanitize_error(errors[0]))
         return

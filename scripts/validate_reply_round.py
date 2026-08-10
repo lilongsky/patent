@@ -179,6 +179,48 @@ def valid_numbers(value: object, *, allow_empty: bool = True) -> bool:
     )
 
 
+def validate_feature_matrix(feature: object, matrix: object, path: Path, errors: list[str]) -> None:
+    atomic = feature.get("atomic_features") if isinstance(feature, dict) else None
+    expected_ids = [
+        item.get("id")
+        for item in atomic
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item.get("id")
+    ] if isinstance(atomic, list) else []
+    require(
+        isinstance(atomic, list) and bool(atomic),
+        f"{path}: selected Feature.atomic_features must be a non-empty array",
+        errors,
+    )
+    require(
+        isinstance(atomic, list)
+        and len(expected_ids) == len(atomic)
+        and len(expected_ids) == len(set(expected_ids)),
+        f"{path}: selected Feature.atomic_features ids must be unique non-empty strings",
+        errors,
+    )
+    require(isinstance(matrix, list) and bool(matrix), f"{path}: feature_matrix must be a non-empty array", errors)
+    matrix_ids: list[str] = []
+    for item in matrix if isinstance(matrix, list) else []:
+        require(isinstance(item, dict), f"{path}: feature_matrix item must be an object", errors)
+        if not isinstance(item, dict):
+            continue
+        feature_id = item.get("feature_id")
+        require(isinstance(feature_id, str) and bool(feature_id), f"{path}: feature_matrix feature_id is invalid", errors)
+        require(item.get("match_status") in {"full", "partial", "missing"}, f"{path}: feature_matrix match_status is invalid", errors)
+        if isinstance(feature_id, str) and feature_id:
+            matrix_ids.append(feature_id)
+    require(
+        len(matrix_ids) == len(set(matrix_ids)),
+        f"{path}: feature_matrix feature_id must appear exactly once",
+        errors,
+    )
+    require(
+        len(matrix_ids) == len(expected_ids) and set(matrix_ids) == set(expected_ids),
+        f"{path}: feature_matrix must exactly cover selected Feature.atomic_features",
+        errors,
+    )
+
+
 def reply_task_key(kind: str, notice_round: int) -> str:
     return f"{kind}:oa_{notice_round:02d}"
 
@@ -1836,6 +1878,7 @@ def validate_evidence_recheck(
         require(result.get("feature_result_sha256") == sha256_file(feature_path) if feature_path else False, f"{path}: feature_result_sha256 mismatch", errors)
         require(result.get("selected_fulltext_file") == fetched["file"], f"{path}: selected_fulltext_file must use selected fetch artifact", errors)
         require(result.get("selected_fulltext_sha256") == fetched["sha256"], f"{path}: selected_fulltext_sha256 mismatch", errors)
+        validate_feature_matrix(feature, result.get("feature_matrix"), path, errors)
         compare_files.append(str(path.relative_to(task_dir)))
     nested = {"judge": pointer.get("judge")}
     judge, judge_path = selected_named_json(

@@ -838,6 +838,38 @@ class ReplyRoundValidationTest(unittest.TestCase):
         self.enable_material_recheck()
         self.assertEqual(self.errors(), [])
 
+    def test_full_recheck_rejects_missing_duplicate_and_extra_feature_ids(self):
+        cases = {
+            "missing": [{"feature_id": "F1", "match_status": "missing"}],
+            "duplicate": [
+                {"feature_id": "F1", "match_status": "missing"},
+                {"feature_id": "F1", "match_status": "full"},
+                {"feature_id": "F2", "match_status": "missing"},
+            ],
+            "extra": [
+                {"feature_id": "F1", "match_status": "missing"},
+                {"feature_id": "F2", "match_status": "missing"},
+                {"feature_id": "F3", "match_status": "missing"},
+            ],
+        }
+        for label, matrix in cases.items():
+            with self.subTest(case=label):
+                self.build("negative")
+                _amendment, _task_info, feature_path, compare_path, _judge = self.enable_material_recheck()
+                feature = json.loads(feature_path.read_text(encoding="utf-8"))
+                feature["atomic_features"] = [
+                    {"id": "F1", "translation_variants_en": ["device", "apparatus"]},
+                    {"id": "F2", "translation_variants_en": ["sensor", "detector"]},
+                ]
+                feature_path.write_text(json.dumps(feature), encoding="utf-8")
+                compare = json.loads(compare_path.read_text(encoding="utf-8"))
+                compare["feature_result_sha256"] = hashlib.sha256(feature_path.read_bytes()).hexdigest()
+                compare["feature_matrix"] = matrix
+                compare_path.write_text(json.dumps(compare), encoding="utf-8")
+                self.save_state()
+                errors = self.errors()
+                self.assertTrue(any("feature_matrix" in error for error in errors), errors)
+
     def test_judge_only_recheck_reuses_root_feature_compare_for_recomposition_or_argument(self):
         amendment_path, _task_info, _reply_feature, _reply_compare, judge_path = self.enable_material_recheck()
         root_feature = self.root / "attempts/feature/attempt_001/result.json"
@@ -1022,6 +1054,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "feature_result_sha256": hashlib.sha256(feature_path.read_bytes()).hexdigest(),
             "selected_fulltext_file": str(d2_fulltext.relative_to(self.root)),
             "selected_fulltext_sha256": hashlib.sha256(d2_fulltext.read_bytes()).hexdigest(),
+            "feature_matrix": [{"feature_id": "F1", "match_status": "missing"}],
         }), encoding="utf-8")
         base_compare = self.root / f"attempts/compare_{VALIDATOR.recheck_task_key_fs(d2_doc_id)}/attempt_001/result.json"
         base_compare.parent.mkdir(parents=True, exist_ok=True)
