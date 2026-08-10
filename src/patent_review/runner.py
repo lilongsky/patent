@@ -4571,6 +4571,7 @@ def _m411_loop_contract(
     paper_round_id: str,
     feature_ids: Sequence[str],
     value: object,
+    aggregate_namespace: str = "m4-10",
 ) -> dict:
     if paper_round_id != "paper_round_002" or not isinstance(value, Mapping):
         raise M2Error("M4.11 requires a paper_round_002 loop contract")
@@ -4600,9 +4601,24 @@ def _m411_loop_contract(
     expected_tasks = {
         "selected_paper": "paper:paper_round_001",
         "selected_pscreen": "pscreen:paper_round_001",
-        "selected_round_aggregate": "paper-round:m4-10:paper_round_001",
+        "selected_round_aggregate": f"paper-round:{aggregate_namespace}:paper_round_001",
     }
-    if any(selected[name]["task_key"] != task for name, task in expected_tasks.items()):
+    invalid_aggregate = selected["selected_round_aggregate"]["task_key"] != expected_tasks[
+        "selected_round_aggregate"
+    ]
+    if aggregate_namespace == M412B1_NAMESPACE and invalid_aggregate:
+        invalid_aggregate = selected["selected_round_aggregate"]["task_key"] not in {
+            "paper-round:m4-10:paper_round_001",
+            f"paper-round:{M412B1_NAMESPACE}:paper_round_001",
+        }
+    if (
+        any(
+            selected[name]["task_key"] != task
+            for name, task in expected_tasks.items()
+            if name != "selected_round_aggregate"
+        )
+        or invalid_aggregate
+    ):
         raise M2Error("M4.11 loop round pointers are invalid")
     previous = value["previous_a_result_files"]
     if not isinstance(previous, list) or not previous:
@@ -4642,6 +4658,7 @@ def _m412a_loop_contract(
     case_id: str,
     feature_ids: Sequence[str],
     value: object,
+    aggregate_namespace: str = "m4-10",
 ) -> dict:
     if not isinstance(value, Mapping):
         raise M2Error("M4.12a round3 loop contract is missing")
@@ -4673,9 +4690,24 @@ def _m412a_loop_contract(
         expected_tasks = {
             "selected_paper": f"paper:{expected_round}",
             "selected_pscreen": f"pscreen:{expected_round}",
-            "selected_round_aggregate": f"paper-round:m4-10:{expected_round}",
+            "selected_round_aggregate": f"paper-round:{aggregate_namespace}:{expected_round}",
         }
-        if any(pointers[name]["task_key"] != task for name, task in expected_tasks.items()):
+        invalid_aggregate = pointers["selected_round_aggregate"]["task_key"] != expected_tasks[
+            "selected_round_aggregate"
+        ]
+        if aggregate_namespace == M412B1_NAMESPACE and invalid_aggregate:
+            invalid_aggregate = pointers["selected_round_aggregate"]["task_key"] not in {
+                f"paper-round:m4-10:{expected_round}",
+                f"paper-round:{M412B1_NAMESPACE}:{expected_round}",
+            }
+        if (
+            any(
+                pointers[name]["task_key"] != task
+                for name, task in expected_tasks.items()
+                if name != "selected_round_aggregate"
+            )
+            or invalid_aggregate
+        ):
             raise M2Error("M4.12a historical round pointer task is invalid")
         covered = item["covered_feature_ids"]
         gaps = item["gap_feature_ids"]
@@ -4969,14 +5001,22 @@ def _paper_inputs(
     elif gap_context is not None:
         raise M2Error("novelty_search cannot carry gap context")
     if paper_loop_context is not None:
+        aggregate_namespace = paper_loop_context.get("aggregate_namespace", "m4-10")
+        if aggregate_namespace not in {"m4-10", M412B1_NAMESPACE}:
+            raise M2Error("paper loop aggregate namespace is invalid")
+        loop_context_value = {
+            key: value for key, value in paper_loop_context.items()
+            if key != "aggregate_namespace"
+        }
         if paper_round_id == "paper_round_002":
             loop = _m411_loop_contract(
                 database, workspace, case_id, paper_round_id, feature_ids,
-                paper_loop_context,
+                loop_context_value, aggregate_namespace=aggregate_namespace,
             )
         elif paper_round_id == "paper_round_003":
             loop = _m412a_loop_contract(
-                database, workspace, case_id, feature_ids, paper_loop_context,
+                database, workspace, case_id, feature_ids, loop_context_value,
+                aggregate_namespace=aggregate_namespace,
             )
         else:
             raise M2Error("paper loop round is invalid")
@@ -12524,11 +12564,12 @@ def _m46_fetch_invoke(
 
     def record_terminal(tool_name: str, args: dict, result: dict) -> dict:
         call_seq = next_seq()
+        prior_receipt = state.get("prior_receipt") or {}
         _record_tool_start(
             context["_database"], context["case_id"], context["task_key"],
             context["_attempt_id"], call_seq, tool_name,
             execution_profile=context["execution_profile"],
-            args={**args, "source": state.get("prior_receipt", {}).get("source", "anna")},
+            args={**args, "source": prior_receipt.get("source", "anna")},
         )
         _record_tool_end(
             context["_database"], context["case_id"], context["task_key"],
@@ -12539,7 +12580,7 @@ def _m46_fetch_invoke(
             else _m46_safe_reason(result.get("error_class"), "fetch_terminal_failed"),
             result_summary={
                 "status": result.get("status"),
-                "source": state.get("prior_receipt", {}).get("source", "anna"),
+                "source": prior_receipt.get("source", "anna"),
                 "doc_id": context["doc_id"],
                 "doi_sha256": context["doi_sha256"],
                 "candidate_identity_sha256": context["candidate_identity_sha256"],
@@ -13266,7 +13307,10 @@ def _m46_fetch_failure(
         "partial" if status == "needs_normalization" else "failed",
         error_class=None if status == "needs_normalization" else reason_code,
     )
-    return {"result": result, "artifact": artifact}
+    return {
+        "result": result,
+        "artifact": {**artifact, "task_key": task_key, "attempt_id": attempt_id},
+    }
 
 
 def _m46_fetch_stage(
@@ -14120,8 +14164,12 @@ def _m47_manual_recovery_allowed(
     chain: Mapping[str, object],
     input_snapshot: Mapping[str, object],
     failure: Mapping[str, object],
+    *,
+    strict: bool = False,
 ) -> bool:
     if failure.get("status") == "needs_normalization":
+        if strict and failure.get("reason_code") not in {"no_text", "needs_normalization"}:
+            return False
         if not isinstance(failure.get("candidate_path"), str):
             return False
         receipt_path = failure.get("receipt_path")
@@ -14144,8 +14192,59 @@ def _m47_manual_recovery_allowed(
             )
         except (ArtifactError, KeyError, M2Error, OSError, UnicodeError, json.JSONDecodeError):
             return False
-        return receipt["source"] == "mcp_pdf" and receipt["status"] == "no_text"
+        if not (receipt["source"] == "mcp_pdf" and receipt["status"] == "no_text"):
+            return False
+        if not strict:
+            return True
+        try:
+            history = _m46_fetch_history(
+                database, workspace, case_id, chain, input_snapshot,
+            )
+        except (ArtifactError, KeyError, M2Error, OSError, UnicodeError, json.JSONDecodeError):
+            return False
+        normalization = history.get("normalization")
+        if (
+            history.get("fatal_error") is not None
+            or not isinstance(normalization, Mapping)
+            or normalization.get("receipt", {}).get("source") != "mcp_pdf"
+            or normalization.get("receipt", {}).get("status") not in {
+                "no_text", "needs_normalization",
+            }
+        ):
+            return False
+        with closing(sqlite3.connect(database)) as connection:
+            rows = connection.execute(
+                "SELECT status, args_json, error_class FROM tool_calls "
+                "WHERE case_id = ? AND task_key = ? AND attempt_id = ? "
+                "AND tool_name = 'fetch_source' ORDER BY call_seq",
+                (case_id, task_key, attempt[0]),
+            ).fetchall()
+        try:
+            calls = [(status, json.loads(args), error_class) for status, args, error_class in rows]
+        except (TypeError, UnicodeError, json.JSONDecodeError):
+            return False
+        if not all(
+            isinstance(args, Mapping)
+            for _status, args, _error_class in calls
+        ):
+            return False
+        return [
+            (status, args["source"], error_class)
+            for status, args, error_class in calls
+        ] in (
+            [
+                ("completed", "anna", None),
+                ("completed", "mcp_pdf", None),
+            ],
+            [
+                ("failed", "anna", "anna_no_exact_match"),
+                ("completed", "public_doi", None),
+                ("completed", "mcp_pdf", None),
+            ],
+        )
     if failure.get("status") != "failed":
+        return False
+    if strict and failure.get("reason_code") != "sources_exhausted":
         return False
     if failure.get("candidate_path") is not None:
         return False
@@ -14173,18 +14272,27 @@ def _m47_manual_recovery_allowed(
     if len(sources) == 1:
         status, args, error_class = sources[0]
         return (
-            status == "failed"
+            not strict
+            and status == "failed"
             and args.get("source") == "anna"
             and error_class in M47_ANNA_MANUAL_ERROR_CLASSES
         )
     if len(sources) == 2:
         first, second = sources
+        anna_errors = (
+            M47_ANNA_MANUAL_ERROR_CLASSES
+            if strict else M410_ANNA_PUBLIC_FALLBACK_ERROR_CLASSES
+        )
+        public_errors = (
+            {"public_doi_unavailable"}
+            if strict else M410_PUBLIC_RECOVERABLE_ERROR_CLASSES
+        )
         return (
             first[0] == second[0] == "failed"
             and first[1].get("source") == "anna"
-            and first[2] in M410_ANNA_PUBLIC_FALLBACK_ERROR_CLASSES
+            and first[2] in anna_errors
             and second[1].get("source") == "public_doi"
-            and second[2] in M410_PUBLIC_RECOVERABLE_ERROR_CLASSES
+            and second[2] in public_errors
         )
     return False
 
@@ -14209,6 +14317,7 @@ def _run_m4_6(
     input_snapshot: Mapping[str, object] | None = None,
     input_selection: Mapping[str, object] | None = None,
     update_case_status: bool = True,
+    defer_manual_barrier: bool = False,
 ) -> dict:
     chain = (
         dict(chain)
@@ -14234,6 +14343,14 @@ def _run_m4_6(
     )
     if not isinstance(fetch_value, tuple):
         failure = fetch_value["result"]
+        manual_allowed = None
+        if defer_manual_barrier and manual_pdf_path is None:
+            manual_allowed = _m47_manual_recovery_allowed(
+                database, workspace, case_id, chain, input_selection, failure,
+                strict=True,
+            )
+            if not manual_allowed:
+                raise M2Error("M4.12b1 manual recovery result is not allowlisted")
         candidate_snapshot = _m46_candidate_snapshot(
             case_id, chain, input_selection, None, None,
             status=failure["status"], reason_code=failure.get("reason_code"),
@@ -14252,9 +14369,46 @@ def _run_m4_6(
         )
         manual_barrier_selection = None
         manual_barrier = None
-        if manual_pdf_path is None and _m47_manual_recovery_allowed(
-            database, workspace, case_id, chain, input_selection, failure
-        ):
+        if not defer_manual_barrier:
+            manual_allowed = _m47_manual_recovery_allowed(
+                database, workspace, case_id, chain, input_selection, failure,
+            )
+        deferred_manual = None
+        if defer_manual_barrier and manual_pdf_path is None and manual_allowed:
+            fetch_artifact = fetch_value["artifact"]
+            fetch_selection = {
+                "task_key": fetch_artifact["task_key"],
+                "attempt_id": fetch_artifact["attempt_id"],
+                "artifact_path": fetch_artifact["relative_path"],
+                "artifact_sha256": fetch_artifact["sha256"],
+            }
+            pointer_keys = ("task_key", "attempt_id", "artifact_path", "artifact_sha256")
+            deferred_manual = {
+                "status": "deferred",
+                "failure_status": failure["status"],
+                "reason_code": failure["reason_code"],
+                "fetch": {key: fetch_selection[key] for key in pointer_keys},
+                "receipt": (
+                    {
+                        "task_key": _m45_fetch_task_key(chain),
+                        "attempt_id": fetch_selection["attempt_id"],
+                        "artifact_path": failure["receipt_path"],
+                        "artifact_sha256": failure["receipt_sha256"],
+                    }
+                    if isinstance(failure.get("receipt_path"), str)
+                    and isinstance(failure.get("receipt_sha256"), str)
+                    else None
+                ),
+                "candidate": {
+                    "task_key": candidate_snapshot["task_key"],
+                    **{key: candidate_selection[key] for key in pointer_keys if key != "task_key"},
+                },
+                "barrier": {
+                    "task_key": barrier["task_key"],
+                    **{key: barrier_selection[key] for key in pointer_keys if key != "task_key"},
+                },
+            }
+        elif manual_pdf_path is None and manual_allowed:
             manual_barrier = _m47_manual_barrier_snapshot(
                 case_id, chain, input_selection, candidate_selection, candidate_snapshot,
                 _m47_fetch_pointer(fetch_value), status="open",
@@ -14295,6 +14449,7 @@ def _run_m4_6(
             "barrier_path": barrier_selection["artifact_path"],
             "barrier_sha256": barrier_selection["artifact_sha256"],
             "deferred": barrier["deferred"],
+            **({"deferred_manual": deferred_manual} if deferred_manual is not None else {}),
             **({
                 "waiting_input_type": "manual_paper_pdf",
                 "manual_barrier_path": manual_barrier_selection["artifact_path"],
@@ -14394,6 +14549,8 @@ def _m48_document_snapshot(
     case_id: str,
     chain: Mapping[str, object],
     result: Mapping[str, object],
+    *,
+    defer_manual_barrier: bool = False,
 ) -> dict:
     input_selected = _selection_json(
         database, workspace, case_id, chain["input_task_key"]
@@ -14401,6 +14558,102 @@ def _m48_document_snapshot(
     if input_selected is None:
         raise M2Error("M4.8 selected input pointer is missing")
     input_selection, input_value = input_selected
+    if defer_manual_barrier and isinstance(result.get("deferred_manual"), Mapping):
+        deferred = result["deferred_manual"]
+        if result.get("status") not in {
+            "m4_6_fetch_failed", "m4_6_fetch_needs_normalization",
+        }:
+            raise M2Error("M4.12b1 deferred document result is invalid")
+        if _selection_json(
+            database, workspace, case_id, _m47_manual_barrier_task_key(chain)
+        ) is not None:
+            raise M2Error("M4.12b1 created an old manual barrier")
+        selected = {}
+        values = {}
+        fetch_task_key = _m45_fetch_task_key(chain)
+        fetch_selected = _selection_json(database, workspace, case_id, fetch_task_key)
+        fetch_pointer = deferred.get("fetch")
+        if not isinstance(fetch_pointer, Mapping):
+            raise M2Error("M4.12b1 deferred Fetch pointer is invalid")
+        if fetch_selected is None:
+            selected["fetch"] = _m411_pointer(
+                database, workspace, case_id, fetch_pointer, "deferred Fetch"
+            )
+            try:
+                values["fetch"] = json.loads(
+                    secure_path(
+                        workspace, selected["fetch"]["artifact_path"], must_exist=True
+                    ).read_text(encoding="utf-8")
+                )
+            except (OSError, UnicodeError, json.JSONDecodeError) as error:
+                raise M2Error("M4.12b1 deferred Fetch result is unreadable") from error
+        else:
+            selected["fetch"], values["fetch"] = fetch_selected
+            if any(
+                fetch_pointer.get(key) != selected["fetch"].get(key)
+                for key in ("task_key", "attempt_id", "artifact_path", "artifact_sha256")
+            ):
+                raise M2Error("M4.12b1 deferred Fetch pointer changed")
+        for name, task_key in (
+            ("candidate", _m45_candidate_task_key(chain)),
+            ("barrier", _m45_barrier_task_key(chain)),
+        ):
+            current = _selection_json(database, workspace, case_id, task_key)
+            if current is None:
+                raise M2Error(f"M4.12b1 deferred {name} selection is missing")
+            selected[name], values[name] = current
+            selected[name] = {"task_key": task_key, **selected[name]}
+            selected_pointer = selected[name]
+            pointer = deferred.get(name)
+            if not isinstance(pointer, Mapping) or any(
+                pointer.get(key) != selected_pointer.get(key)
+                for key in ("task_key", "attempt_id", "artifact_path", "artifact_sha256")
+            ):
+                raise M2Error(f"M4.12b1 deferred {name} pointer changed")
+        fetch_value, _candidate, _fulltext, _pdf = _m46_validate_fetch_result_value(
+            database, workspace, case_id, chain,
+            {**input_selection, "task_key": chain["input_task_key"]},
+            selected["fetch"]["attempt_id"], values["fetch"],
+        )
+        expected_result_status = (
+            "m4_6_fetch_needs_normalization"
+            if fetch_value["status"] == "needs_normalization"
+            else "m4_6_fetch_failed"
+        )
+        if expected_result_status != result["status"]:
+            raise M2Error("M4.12b1 deferred Fetch status changed")
+        expected_candidate = _m46_candidate_snapshot(
+            case_id, chain,
+            {**input_selection, "task_key": chain["input_task_key"]},
+            None, None,
+            status=fetch_value["status"], reason_code=fetch_value.get("reason_code"),
+        )
+        if values["candidate"] != expected_candidate:
+            raise M2Error("M4.12b1 deferred candidate changed")
+        expected_barrier = _m46_barrier_snapshot(
+            case_id, chain,
+            {**input_selection, "task_key": chain["input_task_key"]},
+            selected["candidate"], values["candidate"],
+            None, None, status="open", reason_code=fetch_value.get("reason_code"),
+        )
+        if values["barrier"] != expected_barrier:
+            raise M2Error("M4.12b1 deferred Fetch barrier changed")
+        pointer_keys = ("task_key", "attempt_id", "artifact_path", "artifact_sha256")
+        return {
+            "order": chain["fanout_order"],
+            "doc_identity_sha256": hashlib.sha256(str(chain["doc_id"]).encode()).hexdigest(),
+            "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+            "external_doc_id": chain["external_doc_id"],
+            "matched_feature_ids": list(chain["matched_feature_ids"]),
+            "input": _m48_pointer(input_selection, chain["input_task_key"]),
+            "fetch": {key: selected["fetch"][key] for key in pointer_keys},
+            "compare": None,
+            "candidate": {key: selected["candidate"][key] for key in pointer_keys},
+            "barrier": {key: selected["barrier"][key] for key in pointer_keys},
+            "manual_barrier": None,
+            "deferred_manual": dict(deferred),
+            "status": "deferred_manual",
+        }
     manual_selected = _selection_json(
         database, workspace, case_id, _m47_manual_barrier_task_key(chain)
     )
@@ -14504,6 +14757,7 @@ def _m48_run_document(
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
     chain: Mapping[str, object],
     public_doi_tools: Mapping[str, Callable[[dict], object]] | None = None,
+    defer_manual_barrier: bool = False,
 ) -> dict:
     snapshot = _m48_input_snapshot(chain, case_id)
     input_selection = _m45_freeze_input(
@@ -14515,6 +14769,7 @@ def _m48_run_document(
         paper_round_id=chain["paper_round_id"], chain=chain,
         input_snapshot=snapshot, input_selection=input_selection,
         update_case_status=False, public_doi_tools=public_doi_tools,
+        defer_manual_barrier=defer_manual_barrier,
     )
 
 
@@ -14533,6 +14788,7 @@ def _run_m4_8(
     *,
     paper_round_id: str,
     public_doi_tools: Mapping[str, Callable[[dict], object]] | None = None,
+    defer_manual_barrier: bool = False,
 ) -> dict:
     pscreen_selected = _selection_json(
         database, workspace, case_id, f"pscreen:{paper_round_id}"
@@ -14540,7 +14796,10 @@ def _run_m4_8(
     if pscreen_selected is None:
         raise M2Error("M4.8 selected PScreen result is missing")
     pscreen_selection, pscreen_result = pscreen_selected
-    round_namespace = "m4-10" if public_doi_tools is not None else "m4-8"
+    round_namespace = (
+        M412B1_NAMESPACE if defer_manual_barrier
+        else "m4-10" if public_doi_tools is not None else "m4-8"
+    )
     need = pscreen_result.get("need_fulltext")
     if not isinstance(need, list):
         raise M2Error("M4.8 selected PScreen need_fulltext is invalid")
@@ -14567,21 +14826,24 @@ def _run_m4_8(
                     fetch_agent, compare_agent, anna_tools, pdf_tools,
                     runtime_candidates, chain,
                 )
+                kwargs = {"defer_manual_barrier": defer_manual_barrier}
+                if public_doi_tools is not None:
+                    kwargs["public_doi_tools"] = public_doi_tools
                 futures.append(
                     executor.submit(
                         _m48_run_document,
                         *args,
-                        **(
-                            {"public_doi_tools": public_doi_tools}
-                            if public_doi_tools is not None else {}
-                        ),
+                        **kwargs,
                     )
                 )
             results = [future.result() for future in futures]
     else:
         results = []
     documents = [
-        _m48_document_snapshot(database, workspace, case_id, chain, result)
+        _m48_document_snapshot(
+            database, workspace, case_id, chain, result,
+            defer_manual_barrier=defer_manual_barrier,
+        )
         for chain, result in zip(chains, results)
     ]
     selected_documents = [
@@ -14590,17 +14852,24 @@ def _run_m4_8(
     waiting_documents = [
         item for item in documents if item["status"] == "waiting_manual_pdf"
     ]
+    deferred_documents = [
+        item for item in documents if item["status"] == "deferred_manual"
+    ]
     counts = {
         "need_fulltext": len(documents),
         "selected_compare": len(selected_documents),
         "waiting_manual_pdf": len(waiting_documents),
         "failed": 0,
     }
+    if defer_manual_barrier:
+        counts["deferred_manual"] = len(deferred_documents)
     completed_orders = [item["order"] for item in selected_documents]
     waiting_orders = [item["order"] for item in waiting_documents]
-    round_barrier = "closed" if not waiting_documents else "open"
+    round_barrier = "closed" if defer_manual_barrier or not waiting_documents else "open"
     advancement_authority = (
-        "validated_selected_compare_for_all_need_fulltext"
+        "validated_selected_compare_only"
+        if defer_manual_barrier
+        else "validated_selected_compare_for_all_need_fulltext"
         if round_barrier == "closed"
         else "validated_selected_compare_or_manual_barrier_for_all_need_fulltext"
     )
@@ -14632,6 +14901,10 @@ def _run_m4_8(
         "overall_m4_coverage": "unchanged",
         "advancement_authority": advancement_authority,
     }
+    if defer_manual_barrier:
+        candidate_snapshot["deferred_orders"] = [
+            item["order"] for item in deferred_documents
+        ]
     candidate_required = required_common[:]
     for document in documents:
         names = ["input", "candidate", "barrier", "manual_barrier"]
@@ -14674,13 +14947,21 @@ def _run_m4_8(
         "advancement_authority": advancement_authority,
         "deferred": deferred,
     }
+    if defer_manual_barrier:
+        round_snapshot["deferred_orders"] = [
+            item["order"] for item in deferred_documents
+        ]
     round_selection = _persist_m4_1_snapshot(
         database, workspace, case_id, routes["coordinator"], round_snapshot,
         [candidate_snapshot["task_key"]]
         + [
             item[name]["task_key"]
             for item in documents
-            for name in ("compare", "manual_barrier")
+            for name in (
+                ("fetch", "compare", "manual_barrier")
+                if item["status"] == "selected_compare"
+                else ("manual_barrier",)
+            )
             if item.get(name) is not None
         ],
     )
@@ -14707,14 +14988,21 @@ def _run_m4_8(
         "advancement_authority": advancement_authority,
         "deferred": deferred,
     }
+    if defer_manual_barrier:
+        barrier_snapshot["deferred_orders"] = [
+            item["order"] for item in deferred_documents
+        ]
     barrier_selection = _persist_m4_1_snapshot(
         database, workspace, case_id, routes["coordinator"], barrier_snapshot,
         [round_snapshot["task_key"]],
     )
     _update_case(
         database, case_id,
-        "active" if round_barrier == "closed" else "waiting_user",
+        "active" if defer_manual_barrier or round_barrier == "closed" else "waiting_user",
         (
+            "m4_12b1_npl_round_closed"
+            if defer_manual_barrier
+            else
             "m4_10_npl_round_closed"
             if public_doi_tools is not None and round_barrier == "closed"
             else "m4_9_npl_round_closed"
@@ -14725,6 +15013,9 @@ def _run_m4_8(
     return {
         "case_id": case_id,
         "status": (
+            "m4_12b1_npl_round_barrier_closed"
+            if defer_manual_barrier
+            else
             "m4_10_npl_round_barrier_closed"
             if public_doi_tools is not None and round_barrier == "closed"
             else "m4_8_npl_round_barrier_closed"
@@ -14752,8 +15043,10 @@ def _m411_round_state(
     paper_round_id: str,
     known_paper_ids: Sequence[str] | None = None,
     known_dois: Sequence[str] | None = None,
+    aggregate_namespace: str = "m4-10",
+    defer_manual_barrier: bool = False,
 ) -> dict:
-    aggregate_key = f"paper-round:m4-10:{paper_round_id}"
+    aggregate_key = f"paper-round:{aggregate_namespace}:{paper_round_id}"
     aggregate_selected = _selection_json(database, workspace, case_id, aggregate_key)
     if aggregate_selected is None:
         raise M2Error("M4.11 selected round aggregate is missing")
@@ -14808,6 +15101,8 @@ def _m411_round_state(
     else:
         input_known_ids = contract_ids
         input_known_dois = contract_dois
+    if defer_manual_barrier and isinstance(paper_loop, Mapping):
+        paper_loop = {**paper_loop, "aggregate_namespace": aggregate_namespace}
     inputs = _paper_inputs(
         database, workspace, case_id, paper_round_id,
         contract.get("paper_search_goal"),
@@ -14847,16 +15142,33 @@ def _m411_round_state(
         status = stored.get("status")
         if status == "selected_compare":
             result_status = "m4_6_npl_fetch_compare_selected"
-        elif status == "waiting_manual_pdf":
+        elif status == "waiting_manual_pdf" and not defer_manual_barrier:
             result_status = "m4_6_fetch_failed"
+        elif status == "deferred_manual" and defer_manual_barrier:
+            deferred_value = stored.get("deferred_manual")
+            failure_status = (
+                deferred_value.get("failure_status")
+                if isinstance(deferred_value, Mapping) else None
+            )
+            if failure_status not in {"failed", "needs_normalization"}:
+                raise M2Error("M4.12b1 deferred Fetch status is invalid")
+            result_status = (
+                "m4_6_fetch_needs_normalization"
+                if failure_status == "needs_normalization"
+                else "m4_6_fetch_failed"
+            )
         else:
             raise M2Error("M4.11 round aggregate document status is invalid")
         chain = _m45_selected_chain(
             database, workspace, case_id, paper_round_id,
             external_doc_id=item.get("external_doc_id"), fanout_order=order,
         )
+        result_value = {"status": result_status}
+        if status == "deferred_manual":
+            result_value["deferred_manual"] = stored.get("deferred_manual")
         expected_document = _m48_document_snapshot(
-            database, workspace, case_id, chain, {"status": result_status}
+            database, workspace, case_id, chain, result_value,
+            defer_manual_barrier=defer_manual_barrier,
         )
         if dict(stored) != expected_document:
             raise M2Error("M4.11 round aggregate document pointer changed")
@@ -14890,7 +15202,8 @@ def _m411_round_state(
             comparisons = compare[1].get("feature_comparisons")
             if (
                 not isinstance(comparisons, list)
-                or [item["feature_id"] for item in comparisons] != feature_ids
+                or [item["feature_id"] for item in comparisons]
+                != list(chain["matched_feature_ids"])
             ):
                 raise M2Error("M4.11 Compare Feature order is invalid")
             compare_pointer = _m411_pointer(
@@ -14914,17 +15227,24 @@ def _m411_round_state(
         "waiting_manual_pdf": sum(item["status"] == "waiting_manual_pdf" for item in documents),
         "failed": 0,
     }
+    deferred_orders = [item["order"] for item in documents if item["status"] == "deferred_manual"]
+    if defer_manual_barrier:
+        expected_counts["deferred_manual"] = len(deferred_orders)
     if aggregate["counts"] != expected_counts:
         raise M2Error("M4.11 round aggregate counts changed")
     waiting_orders = [item["order"] for item in documents if item["status"] == "waiting_manual_pdf"]
     completed_orders = [item["order"] for item in documents if item["status"] == "selected_compare"]
     if aggregate.get("completed_orders") != completed_orders or aggregate.get("waiting_orders") != waiting_orders:
         raise M2Error("M4.11 round aggregate completion order changed")
-    expected_barrier = "closed" if not waiting_orders else "open"
+    if defer_manual_barrier and aggregate.get("deferred_orders") != deferred_orders:
+        raise M2Error("M4.12b1 deferred document order changed")
+    expected_barrier = "closed" if defer_manual_barrier or not waiting_orders else "open"
     if aggregate.get("round_barrier") != expected_barrier:
         raise M2Error("M4.11 round aggregate barrier changed")
     expected_authority = (
-        "validated_selected_compare_for_all_need_fulltext"
+        "validated_selected_compare_only"
+        if defer_manual_barrier
+        else "validated_selected_compare_for_all_need_fulltext"
         if expected_barrier == "closed"
         else "validated_selected_compare_or_manual_barrier_for_all_need_fulltext"
     )
@@ -15465,6 +15785,9 @@ def _run_m4_11(
 
 M412A_TASK_KEY = "barrier:paper-loop:m4-12a"
 M412A_MANUAL_STATE = "manual_scheduling_deferred_m4_12b"
+M412B1_TASK_KEY = "barrier:paper-loop:m4-12b1"
+M412B1_MANUAL_TASK_KEY = "barrier:manual-paper-fulltext:m4-12b1"
+M412B1_NAMESPACE = "m4-12b1"
 
 
 def _m412a_order_hash(values: Sequence[str]) -> str:
@@ -15516,8 +15839,13 @@ def _m412a_loop_snapshot(
     status: str,
     termination_reason: str,
     next_state: str | None,
+    task_key: str = M412A_TASK_KEY,
+    adopted_field: str = "adopted_m4_11_terminal",
+    source_round_id: str = "paper_round_002",
+    round_value_fn: Callable[[Mapping[str, object]], dict] | None = None,
 ) -> dict:
-    values = [_m412a_round_value(item) for item in rounds]
+    value_fn = _m412a_round_value if round_value_fn is None else round_value_fn
+    values = [value_fn(item) for item in rounds]
     covered = set().union(*(
         set(item["coverage"]["covered_feature_ids"]) for item in rounds
     )) if rounds else set()
@@ -15533,13 +15861,13 @@ def _m412a_loop_snapshot(
     return {
         "schema_version": 1,
         "case_id": case_id,
-        "task_key": M412A_TASK_KEY,
+        "task_key": task_key,
         "phase": phase,
         "status": status,
-        "adopted_m4_11_terminal": dict(adopted_m411_terminal),
+        adopted_field: dict(adopted_m411_terminal),
         "selected_task_info": dict(input_contract["selected_task_info"]),
         "selected_feature": dict(input_contract["selected_feature"]),
-        "source_round_id": "paper_round_002",
+        "source_round_id": source_round_id,
         "paper_search_goal": "novelty_search",
         "rounds": values,
         "previous_a_result_files": previous,
@@ -15671,16 +15999,25 @@ def _m412a_loop_selection_history(
     case_id: str,
     *,
     validated_rounds: Sequence[Mapping[str, object]] | None = None,
+    task_key: str = M412A_TASK_KEY,
+    variant: str = "m412a",
 ) -> dict | None:
+    if variant not in {"m412a", "m412b1"}:
+        raise M2Error("paper-loop selection history variant is invalid")
+    b1 = variant == "m412b1"
+    error_message = (
+        "M4.12b1 paper-loop selection history integrity failure"
+        if b1 else "M4.12a selection history integrity failure"
+    )
+    adopted_field = "adopted_source_terminal" if b1 else "adopted_m4_11_terminal"
     records = _loop_selection_records(
-        database, workspace, case_id, M412A_TASK_KEY,
-        "M4.12a selection history integrity failure",
+        database, workspace, case_id, task_key, error_message,
     )
     if records is None:
         return None
     fields = {
         "schema_version", "case_id", "task_key", "phase", "status",
-        "adopted_m4_11_terminal", "selected_task_info", "selected_feature",
+        adopted_field, "selected_task_info", "selected_feature",
         "source_round_id", "paper_search_goal", "rounds",
         "previous_a_result_files", "known_identities", "feature_order",
         "covered_feature_ids", "gap_feature_ids",
@@ -15689,42 +16026,68 @@ def _m412a_loop_selection_history(
     }
     values = records["values"]
     if any(not isinstance(value, Mapping) or set(value) != fields for value in values):
-        raise M2Error("M4.12a selection history integrity failure")
+        raise M2Error(error_message)
     adopted = values[0]
-    if (
-        len(values) > 2
-        or adopted["phase"] != "adopted"
-        or adopted["status"] != "open"
-        or adopted["round_count"] != 2
-        or adopted["termination_reason"] != "paper_round_003_pending"
-        or adopted["next_state"] != "paper_round_003"
-    ):
-        raise M2Error("M4.12a selection history integrity failure")
-    if len(values) == 2:
-        final = values[1]
-        waiting = (
-            final["phase"] == "waiting"
-            and final["status"] == "open"
-            and final["termination_reason"] == M412A_MANUAL_STATE
-            and final["next_state"] == M412A_MANUAL_STATE
-        )
-        terminal = (
-            final["phase"] == "terminal"
-            and final["status"] == "closed"
-            and final["round_count"] == 3
-            and (
-                final["termination_reason"] == "coverage_confirmed"
-                and final["next_state"] is None
-                or final["termination_reason"] == "max_rounds"
-                and final["next_state"] == M412A_MANUAL_STATE
+    adopted_valid = (
+        len(values) <= 2
+        and adopted["phase"] == "adopted"
+        and adopted["status"] == "open"
+        and (
+            (
+                not b1
+                and adopted["round_count"] == 2
+                and adopted["termination_reason"] == "paper_round_003_pending"
+                and adopted["next_state"] == "paper_round_003"
+            )
+            or (
+                b1
+                and adopted["round_count"] in {1, 2, 3}
+                and adopted["termination_reason"] == "automatic_rounds_pending"
+                and adopted["next_state"] in {
+                    "paper_round_002", "paper_round_003", "automatic_path_terminal",
+                }
             )
         )
-        if not waiting and not terminal:
-            raise M2Error("M4.12a selection history integrity failure")
-        _m412a_validate_terminal_semantics(
-            database, workspace, case_id, final,
-            validated_rounds=validated_rounds,
-        )
+    )
+    if not adopted_valid:
+        raise M2Error(error_message)
+    if len(values) == 2:
+        final = values[1]
+        if b1:
+            valid = (
+                final["phase"] == "terminal"
+                and final["status"] == "closed"
+                and final["round_count"] in {1, 2, 3}
+                and final["termination_reason"] in {
+                    "coverage_confirmed", "max_rounds", "no_relevant_candidates",
+                }
+            )
+        else:
+            waiting = (
+                final["phase"] == "waiting"
+                and final["status"] == "open"
+                and final["termination_reason"] == M412A_MANUAL_STATE
+                and final["next_state"] == M412A_MANUAL_STATE
+            )
+            terminal = (
+                final["phase"] == "terminal"
+                and final["status"] == "closed"
+                and final["round_count"] == 3
+                and (
+                    final["termination_reason"] == "coverage_confirmed"
+                    and final["next_state"] is None
+                    or final["termination_reason"] == "max_rounds"
+                    and final["next_state"] == M412A_MANUAL_STATE
+                )
+            )
+            valid = waiting or terminal
+        if not valid:
+            raise M2Error(error_message)
+        if not b1:
+            _m412a_validate_terminal_semantics(
+                database, workspace, case_id, final,
+                validated_rounds=validated_rounds,
+            )
     return {
         "selection": records["selections"][-1],
         "value": values[-1],
@@ -15741,27 +16104,43 @@ def _m412a_persist_loop(
     required_task_keys: Sequence[str],
     *,
     validated_rounds: Sequence[Mapping[str, object]] | None = None,
+    task_key: str = M412A_TASK_KEY,
+    variant: str = "m412a",
 ) -> dict:
-    _m412a_validate_terminal_semantics(
-        database, workspace, case_id, snapshot,
-        validated_rounds=validated_rounds,
-    )
+    if variant == "m412a":
+        _m412a_validate_terminal_semantics(
+            database, workspace, case_id, snapshot,
+            validated_rounds=validated_rounds,
+        )
     history = _m412a_loop_selection_history(
         database, workspace, case_id, validated_rounds=validated_rounds,
+        task_key=task_key, variant=variant,
     )
     if history is not None:
         previous = history["value"]
         current = history["selection"]
         if previous == snapshot:
             return current
-        if not (
-            previous["phase"] == "adopted"
-            and snapshot["phase"] in {"terminal", "waiting"}
-            and snapshot["adopted_m4_11_terminal"] == previous["adopted_m4_11_terminal"]
-            and snapshot["rounds"][:2] == previous["rounds"]
-            and snapshot["previous_a_result_files"] == previous["previous_a_result_files"]
-        ):
-            raise M2Error("M4.12a barrier changed or rolled back")
+        if variant == "m412b1":
+            valid_progression = (
+                previous["phase"] == "adopted"
+                and snapshot["phase"] == "terminal"
+                and snapshot["adopted_source_terminal"] == previous["adopted_source_terminal"]
+                and snapshot["rounds"][:previous["round_count"]] == previous["rounds"]
+                and snapshot["round_count"] >= previous["round_count"]
+            )
+            error_message = "M4.12b1 paper-loop barrier changed or rolled back"
+        else:
+            valid_progression = (
+                previous["phase"] == "adopted"
+                and snapshot["phase"] in {"terminal", "waiting"}
+                and snapshot["adopted_m4_11_terminal"] == previous["adopted_m4_11_terminal"]
+                and snapshot["rounds"][:2] == previous["rounds"]
+                and snapshot["previous_a_result_files"] == previous["previous_a_result_files"]
+            )
+            error_message = "M4.12a barrier changed or rolled back"
+        if not valid_progression:
+            raise M2Error(error_message)
     return _persist_m4_1_snapshot(
         database, workspace, case_id, route, snapshot,
         list(dict.fromkeys(required_task_keys)),
@@ -15783,6 +16162,59 @@ def _m412a_known_inputs(
         if (normalized := _paper_doi(value)) is not None
     }
     return sorted(ids), sorted(dois)
+
+
+def _m412a_paper_loop_context(
+    rounds: Sequence[Mapping[str, object]],
+    known_title_keys: Sequence[str],
+    *,
+    round_value_fn: Callable[[Mapping[str, object]], dict] = _m412a_round_value,
+    aggregate_namespace: str | None = None,
+) -> dict:
+    values = [round_value_fn(item) for item in rounds]
+    if len(values) == 1:
+        value = values[0]
+        context = {
+            "source_round_id": "paper_round_001",
+            "selected_paper": value["selected_paper"],
+            "selected_pscreen": value["selected_pscreen"],
+            "selected_round_aggregate": value["selected_round_aggregate"],
+            "previous_a_result_files": list(value["selected_compare_evidence"]),
+            "covered_feature_ids": list(value["covered_feature_ids"]),
+            "gap_feature_ids": list(value["gap_feature_ids"]),
+        }
+        if aggregate_namespace is not None:
+            context["aggregate_namespace"] = aggregate_namespace
+        return context
+    selected_rounds = [
+        {
+            key: value[key]
+            for key in (
+                "round_id", "selected_paper", "selected_pscreen",
+                "selected_round_aggregate", "selected_compare_evidence",
+                "covered_feature_ids", "gap_feature_ids", "round_barrier",
+            )
+        }
+        for value in values
+    ]
+    context = {
+        "source_round_id": "paper_round_002",
+        "selected_rounds": selected_rounds,
+        "previous_a_result_files": [
+            pointer
+            for item in selected_rounds
+            for pointer in item["selected_compare_evidence"]
+        ],
+        "covered_feature_ids": list(selected_rounds[-1]["covered_feature_ids"]),
+        "gap_feature_ids": list(selected_rounds[-1]["gap_feature_ids"]),
+        "known_titles": {
+            "count": len(set(known_title_keys)),
+            "sha256": _m412a_titles_hash(known_title_keys),
+        },
+    }
+    if aggregate_namespace is not None:
+        context["aggregate_namespace"] = aggregate_namespace
+    return context
 
 
 def _m412a_validate_old_m411(
@@ -15857,6 +16289,7 @@ def _m412a_return(
     selection: Mapping[str, object] | None,
     loop: Mapping[str, object],
     status: str,
+    barrier_selection: Mapping[str, object] | None = None,
 ) -> dict:
     return {
         "case_id": case_id,
@@ -15872,6 +16305,10 @@ def _m412a_return(
         "round_count": loop["round_count"],
         "termination_reason": loop["termination_reason"],
         "next_state": loop["next_state"],
+        **({
+            "manual_barrier_path": barrier_selection["artifact_path"],
+            "manual_barrier_sha256": barrier_selection["artifact_sha256"],
+        } if barrier_selection is not None else {}),
     }
 
 
@@ -15929,21 +16366,9 @@ def _run_m4_12a(
         raise M2Error("M4.12a M4.11 adoption eligibility is invalid")
 
     feature_ids = old["feature_ids"]
-    loop_context = {
-        "source_round_id": "paper_round_002",
-        "selected_rounds": [_m412a_round_value(item) for item in old["rounds"]],
-        "previous_a_result_files": [
-            pointer
-            for item in old["rounds"]
-            for pointer in item["selected_compare_evidence"]
-        ],
-        "covered_feature_ids": list(old_loop["covered_feature_ids"]),
-        "gap_feature_ids": list(old_loop["gap_feature_ids"]),
-        "known_titles": {
-            "count": len(old["known_title_keys"]),
-            "sha256": _m412a_titles_hash(old["known_title_keys"]),
-        },
-    }
+    loop_context = _m412a_paper_loop_context(
+        old["rounds"], old["known_title_keys"],
+    )
     adopted = _m412a_loop_snapshot(
         case_id, feature_ids, old["rounds"], old["pointer"],
         phase="adopted", status="open",
@@ -16072,6 +16497,787 @@ def _run_m4_12a(
     )
     _update_case(database, case_id, "active", case_phase)
     return _m412a_return(case_id, selection, terminal, result_status)
+
+
+def _m412b1_round_value(round_state: Mapping[str, object]) -> dict:
+    value = _m412a_round_value(round_state)
+    value["round_barrier"] = "closed"
+    return value
+
+
+def _m412b1_deferred_values(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    round_state: Mapping[str, object],
+) -> list[dict]:
+    deferred = []
+    need = round_state["pscreen_result"]["need_fulltext"]
+    documents = round_state["aggregate"]["documents"]
+    if len(need) != len(documents):
+        raise M2Error("M4.12b1 deferred document count changed")
+    for order, (item, document) in enumerate(zip(need, documents)):
+        if document["status"] not in {"waiting_manual_pdf", "deferred_manual"}:
+            continue
+        chain = _m45_selected_chain(
+            database, workspace, case_id, round_state["round_id"],
+            external_doc_id=item.get("external_doc_id"), fanout_order=order,
+        )
+        selected_h = _m4_4_pointer(
+            round_state["pscreen_selection"], round_state["pscreen_result"]
+        )
+        pointer_keys = ("task_key", "attempt_id", "artifact_path", "artifact_sha256")
+        if document["status"] == "deferred_manual":
+            source = document.get("deferred_manual")
+            if not isinstance(source, Mapping):
+                raise M2Error("M4.12b1 deferred candidate pointer is missing")
+            fetch = source.get("fetch")
+            receipt = source.get("receipt")
+            candidate = source.get("candidate")
+            barrier = source.get("barrier")
+            manual_barrier = None
+        else:
+            fetch = document.get("fetch")
+            candidate = document.get("candidate")
+            barrier = document.get("barrier")
+            manual_barrier = document.get("manual_barrier")
+            _m411_pointer(database, workspace, case_id, fetch, "historical Fetch")
+            try:
+                fetch_value = json.loads(
+                    secure_path(workspace, fetch["artifact_path"], must_exist=True)
+                    .read_text(encoding="utf-8")
+                )
+            except (OSError, UnicodeError, json.JSONDecodeError) as error:
+                raise M2Error("M4.12b1 historical Fetch receipt is unreadable") from error
+            receipt = None
+            if (
+                isinstance(fetch_value.get("receipt_path"), str)
+                and isinstance(fetch_value.get("receipt_sha256"), str)
+            ):
+                receipt = {
+                    "task_key": _m45_fetch_task_key(chain),
+                    "attempt_id": fetch["attempt_id"],
+                    "artifact_path": fetch_value["receipt_path"],
+                    "artifact_sha256": fetch_value["receipt_sha256"],
+                }
+        for name, pointer in (
+            ("fetch", fetch), ("candidate", candidate), ("barrier", barrier),
+        ):
+            _m411_pointer(database, workspace, case_id, pointer, f"deferred {name}")
+        if receipt is not None:
+            _m411_pointer(database, workspace, case_id, receipt, "deferred receipt")
+        if manual_barrier is not None:
+            _m411_pointer(
+                database, workspace, case_id, manual_barrier, "historical manual barrier"
+            )
+        features = item.get("matched_feature_ids")
+        if not isinstance(features, list) or len(features) != len(set(features)):
+            raise M2Error("M4.12b1 deferred feature mapping is invalid")
+        deferred.append({
+            "order": order,
+            "external_doc_id": chain["external_doc_id"],
+            "selected_h": selected_h,
+            "fetch": {key: fetch[key] for key in pointer_keys},
+            "receipt": None if receipt is None else {
+                key: receipt[key] for key in pointer_keys
+            },
+        })
+    return deferred
+
+
+def _m412b1_source(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    known_paper_ids: Sequence[str],
+    known_dois: Sequence[str],
+) -> dict:
+    m412a_history = _m412a_loop_selection_history(database, workspace, case_id)
+    if m412a_history is not None and m412a_history["value"]["phase"] in {
+        "terminal", "waiting",
+    }:
+        old = _m412a_validate_old_m411(
+            database, workspace, case_id, known_paper_ids, known_dois,
+        )
+        rounds = list(old["rounds"])
+        if m412a_history["value"]["round_count"] == 3:
+            rounds.append(_m411_round_state(
+                database, workspace, case_id, "paper_round_003",
+            ))
+        expected = _m412a_validate_terminal_semantics(
+            database, workspace, case_id, m412a_history["value"],
+            validated_rounds=rounds,
+        )
+        if expected is None:
+            raise M2Error("M4.12b1 M4.12a source terminal is invalid")
+        source_selection = m412a_history["selection"]
+        source_pointer = _m411_pointer(
+            database, workspace, case_id,
+            {"task_key": M412A_TASK_KEY, **{
+                key: source_selection[key]
+                for key in ("attempt_id", "artifact_path", "artifact_sha256")
+            }},
+            "adopted M4.12a terminal",
+        )
+        return {
+            **old, "rounds": rounds, "source_pointer": source_pointer,
+            "input_known_ids": list(known_paper_ids),
+            "input_known_dois": list(known_dois),
+        }
+    old = _m412a_validate_old_m411(
+        database, workspace, case_id, known_paper_ids, known_dois,
+    )
+    source_selection = old["history"]["selection"]
+    source_pointer = _m411_pointer(
+        database, workspace, case_id,
+        {"task_key": "barrier:paper-loop", **{
+            key: source_selection[key]
+            for key in ("attempt_id", "artifact_path", "artifact_sha256")
+        }},
+        "adopted M4.11 terminal",
+    )
+    return {
+        **old, "source_pointer": source_pointer,
+        "input_known_ids": list(known_paper_ids),
+        "input_known_dois": list(known_dois),
+    }
+
+
+def _m412b1_loop_snapshot(
+    case_id: str,
+    feature_ids: Sequence[str],
+    rounds: Sequence[Mapping[str, object]],
+    source_pointer: Mapping[str, object],
+    *,
+    phase: str,
+    status: str,
+    termination_reason: str,
+    next_state: str | None,
+) -> dict:
+    return _m412a_loop_snapshot(
+        case_id, feature_ids, rounds, source_pointer,
+        phase=phase, status=status, termination_reason=termination_reason,
+        next_state=next_state, task_key=M412B1_TASK_KEY,
+        adopted_field="adopted_source_terminal", source_round_id="paper_round_001",
+        round_value_fn=_m412b1_round_value,
+    )
+
+
+def _m412b1_rounds_for_snapshot(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    snapshot: Mapping[str, object],
+    input_known_paper_ids: Sequence[str],
+    input_known_dois: Sequence[str],
+) -> list[dict]:
+    values = snapshot.get("rounds")
+    if not isinstance(values, list) or not values:
+        raise M2Error("M4.12b1 paper-loop terminal rounds are invalid")
+    return _m412b1_load_rounds(
+        database, workspace, case_id, values,
+        input_known_paper_ids, input_known_dois,
+    )
+
+
+def _m412b1_validate_loop_semantics(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    snapshot: Mapping[str, object],
+    *,
+    validated_rounds: Sequence[Mapping[str, object]] | None = None,
+    input_known_paper_ids: Sequence[str],
+    input_known_dois: Sequence[str],
+) -> dict:
+    values = snapshot.get("rounds")
+    if not isinstance(values, list) or not values:
+        raise M2Error("M4.12b1 paper-loop terminal semantics invalid")
+    rounds = (
+        list(validated_rounds)
+        if validated_rounds is not None and len(validated_rounds) == len(values)
+        else _m412b1_rounds_for_snapshot(
+            database, workspace, case_id, snapshot,
+            input_known_paper_ids, input_known_dois,
+        )
+    )
+    if len(rounds) != len(values) or len(rounds) not in {1, 2, 3}:
+        raise M2Error("M4.12b1 paper-loop terminal semantics invalid")
+    feature_ids = list(rounds[0]["feature_ids"])
+    if any(item["feature_ids"] != feature_ids for item in rounds):
+        raise M2Error("M4.12b1 paper-loop terminal semantics invalid")
+    covered = set().union(*(
+        set(item["coverage"]["covered_feature_ids"]) for item in rounds
+    ))
+    covered_ids = [feature_id for feature_id in feature_ids if feature_id in covered]
+    gap_ids = [feature_id for feature_id in feature_ids if feature_id not in covered]
+    phase = snapshot.get("phase")
+    status = snapshot.get("status")
+    if phase == "adopted":
+        if len(rounds) < 3:
+            reason, next_state = "automatic_rounds_pending", f"paper_round_{len(rounds) + 1:03d}"
+        else:
+            reason, next_state = "automatic_rounds_pending", "automatic_path_terminal"
+    elif phase == "terminal":
+        last = rounds[-1]
+        if not gap_ids:
+            reason, next_state = "coverage_confirmed", None
+        elif len(rounds) == 3:
+            reason, next_state = "max_rounds", "manual_paper_fulltext"
+        elif not last["selected_compare_evidence"] or not last["aggregate"]["documents"]:
+            reason, next_state = "no_relevant_candidates", "manual_paper_fulltext"
+        else:
+            raise M2Error("M4.12b1 paper-loop terminal eligibility changed")
+    else:
+        raise M2Error("M4.12b1 paper-loop terminal semantics invalid")
+    expected = _m412b1_loop_snapshot(
+        case_id, feature_ids, rounds, snapshot["adopted_source_terminal"],
+        phase=phase, status="open" if phase == "adopted" else "closed",
+        termination_reason=reason, next_state=next_state,
+    )
+    if snapshot != expected:
+        raise M2Error("M4.12b1 paper-loop terminal semantics invalid")
+    return expected
+
+
+def _m412b1_loop_selection_history(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    *,
+    validated_rounds: Sequence[Mapping[str, object]] | None = None,
+    input_known_paper_ids: Sequence[str],
+    input_known_dois: Sequence[str],
+) -> dict | None:
+    history = _m412a_loop_selection_history(
+        database, workspace, case_id,
+        validated_rounds=validated_rounds,
+        task_key=M412B1_TASK_KEY, variant="m412b1",
+    )
+    if history is not None:
+        for value in history["values"]:
+            _m412b1_validate_loop_semantics(
+                database, workspace, case_id, value,
+                validated_rounds=(
+                    validated_rounds
+                    if validated_rounds is not None
+                    and len(validated_rounds) == len(value["rounds"])
+                    else None
+                ),
+                input_known_paper_ids=input_known_paper_ids,
+                input_known_dois=input_known_dois,
+            )
+    return history
+
+
+def _m412b1_persist_loop(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    route: Mapping[str, object],
+    snapshot: dict,
+    required_task_keys: Sequence[str],
+    *,
+    validated_rounds: Sequence[Mapping[str, object]] | None = None,
+    input_known_paper_ids: Sequence[str],
+    input_known_dois: Sequence[str],
+) -> dict:
+    _m412b1_validate_loop_semantics(
+        database, workspace, case_id, snapshot,
+        validated_rounds=validated_rounds,
+        input_known_paper_ids=input_known_paper_ids,
+        input_known_dois=input_known_dois,
+    )
+    return _m412a_persist_loop(
+        database, workspace, case_id, route, snapshot, required_task_keys,
+        task_key=M412B1_TASK_KEY, variant="m412b1",
+        validated_rounds=validated_rounds,
+    )
+
+
+def _m412b1_load_rounds(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    round_values: Sequence[Mapping[str, object]],
+    known_paper_ids: Sequence[str],
+    known_dois: Sequence[str],
+) -> list[dict]:
+    rounds = []
+    known_ids = list(known_paper_ids)
+    known_doi_values = list(known_dois)
+    for value in round_values:
+        if not isinstance(value, Mapping):
+            raise M2Error("M4.12b1 paper-loop terminal rounds are invalid")
+        aggregate = value.get("selected_round_aggregate")
+        if not isinstance(aggregate, Mapping):
+            raise M2Error("M4.12b1 selected round aggregate is missing")
+        task_key = aggregate.get("task_key")
+        if not isinstance(task_key, str):
+            raise M2Error("M4.12b1 selected round aggregate task is invalid")
+        defer = task_key.startswith("paper-round:m4-12b1:")
+        state = _m411_round_state(
+            database, workspace, case_id, value.get("round_id"),
+            known_paper_ids=known_ids,
+            known_dois=known_doi_values,
+            aggregate_namespace=M412B1_NAMESPACE if defer else "m4-10",
+            defer_manual_barrier=defer,
+        )
+        if _m412b1_round_value(state) != dict(value):
+            raise M2Error("M4.12b1 selected round pointer changed")
+        rounds.append(state)
+        known_ids, known_doi_values = _m412a_known_inputs(
+            known_ids, known_doi_values, state["candidates"],
+        )
+    return rounds
+
+
+def _m412b1_collect_manual_candidates(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    feature_ids: Sequence[str],
+    gap_ids: Sequence[str],
+    rounds: Sequence[Mapping[str, object]],
+) -> list[dict]:
+    compare_by_external: dict[str, list[dict]] = {}
+    candidates = []
+    seen = set()
+    for round_state in rounds:
+        for item, document in zip(
+            round_state["pscreen_result"]["need_fulltext"],
+            round_state["aggregate"]["documents"],
+        ):
+            if document["status"] != "selected_compare":
+                continue
+            compare = document.get("compare")
+            if compare is not None:
+                external = _paper_safe_id(item["external_doc_id"])
+                compare_by_external.setdefault(external, []).append(
+                    _m411_pointer(
+                        database, workspace, case_id, compare,
+                        "existing Compare pointer",
+                    )
+                )
+    for round_state in rounds:
+        need = round_state["pscreen_result"]["need_fulltext"]
+        documents = round_state["aggregate"]["documents"]
+        deferred = {
+            item["order"]: item
+            for item in _m412b1_deferred_values(
+                database, workspace, case_id, round_state,
+            )
+        }
+        for order, (item, document) in enumerate(zip(need, documents)):
+            external = _paper_safe_id(item["external_doc_id"])
+            if document["status"] == "selected_compare":
+                continue
+            if document["status"] not in {"waiting_manual_pdf", "deferred_manual"}:
+                raise M2Error("M4.12b1 manual candidate status is invalid")
+            matched = item.get("matched_feature_ids")
+            if not isinstance(matched, list):
+                raise M2Error("M4.12b1 manual candidate features are invalid")
+            relevant = [feature for feature in feature_ids if feature in matched and feature in gap_ids]
+            if not relevant or external in seen:
+                continue
+            deferred_item = deferred.get(order)
+            if deferred_item is None:
+                raise M2Error("M4.12b1 manual candidate binding is missing")
+            seen.add(external)
+            candidates.append({
+                "external_doc_id": external,
+                "selected_h": dict(deferred_item["selected_h"]),
+                "fetch_receipt": {
+                    "result": dict(deferred_item["fetch"]),
+                    "receipt": None if deferred_item["receipt"] is None else dict(deferred_item["receipt"]),
+                },
+                "existing_compare": list(compare_by_external.get(external, ())),
+                "gap_feature_ids": {
+                    "count": len(relevant),
+                    "sha256": _m412a_order_hash(relevant),
+                },
+            })
+    return candidates
+
+
+def _m412b1_barrier_snapshot(
+    case_id: str,
+    feature_ids: Sequence[str],
+    gap_ids: Sequence[str],
+    candidates: Sequence[Mapping[str, object]],
+) -> dict:
+    external_ids = [item["external_doc_id"] for item in candidates]
+    return {
+        "schema_version": 1,
+        "case_id": case_id,
+        "task_key": M412B1_MANUAL_TASK_KEY,
+        "status": "open",
+        "waiting_input_type": "manual_paper_pdf",
+        "selected": [dict(item) for item in candidates],
+        "gap_feature_ids": {
+            "count": len(gap_ids),
+            "sha256": _m412a_order_hash(gap_ids),
+        },
+        "candidate_count": len(candidates),
+        "candidate_order_sha256": _m412a_order_hash(external_ids),
+        "feature_order": {
+            "count": len(feature_ids),
+            "sha256": _m412a_order_hash(feature_ids),
+        },
+        "advancement_authority": "validated_selected_compare_only",
+    }
+
+
+def _m412b1_validate_barrier(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    value: Mapping[str, object],
+) -> None:
+    fields = {
+        "schema_version", "case_id", "task_key", "status", "waiting_input_type",
+        "selected", "gap_feature_ids", "candidate_count", "candidate_order_sha256",
+        "feature_order", "advancement_authority",
+    }
+    if set(value) != fields or value.get("schema_version") != 1:
+        raise M2Error("M4.12b1 consolidated manual barrier is invalid")
+    if (
+        value.get("case_id") != case_id
+        or value.get("task_key") != M412B1_MANUAL_TASK_KEY
+        or value.get("status") != "open"
+        or value.get("waiting_input_type") != "manual_paper_pdf"
+        or value.get("advancement_authority") != "validated_selected_compare_only"
+    ):
+        raise M2Error("M4.12b1 consolidated manual barrier is invalid")
+    selected = value.get("selected")
+    if not isinstance(selected, list):
+        raise M2Error("M4.12b1 consolidated candidate list is invalid")
+    external_ids = []
+    for item in selected:
+        item_fields = {
+            "external_doc_id", "selected_h", "fetch_receipt",
+            "existing_compare", "gap_feature_ids",
+        }
+        if not isinstance(item, Mapping) or set(item) != item_fields:
+            raise M2Error("M4.12b1 consolidated candidate is invalid")
+        external = _paper_safe_id(item["external_doc_id"])
+        external_ids.append(external)
+        _m411_pointer(database, workspace, case_id, item["selected_h"], "selected H")
+        receipt = item["fetch_receipt"]
+        if not isinstance(receipt, Mapping) or set(receipt) != {"result", "receipt"}:
+            raise M2Error("M4.12b1 Fetch receipt pointer is invalid")
+        _m411_pointer(database, workspace, case_id, receipt["result"], "Fetch result")
+        if receipt["receipt"] is not None:
+            _m411_pointer(database, workspace, case_id, receipt["receipt"], "Fetch receipt")
+        compares = item["existing_compare"]
+        if not isinstance(compares, list):
+            raise M2Error("M4.12b1 Compare pointers are invalid")
+        for pointer in compares:
+            _m411_pointer(database, workspace, case_id, pointer, "existing Compare")
+        gap = item["gap_feature_ids"]
+        if (
+            not isinstance(gap, Mapping) or set(gap) != {"count", "sha256"}
+            or not isinstance(gap["count"], int) or isinstance(gap["count"], bool)
+            or gap["count"] < 1
+            or not isinstance(gap["sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", gap["sha256"]) is None
+        ):
+            raise M2Error("M4.12b1 gap feature summary is invalid")
+    for name, expected in (("gap_feature_ids", {"count", "sha256"}), ("feature_order", {"count", "sha256"})):
+        summary = value[name]
+        if (
+            not isinstance(summary, Mapping) or set(summary) != expected
+            or not isinstance(summary["count"], int) or isinstance(summary["count"], bool)
+            or summary["count"] < 0
+            or not isinstance(summary["sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", summary["sha256"]) is None
+        ):
+            raise M2Error("M4.12b1 consolidated feature summary is invalid")
+    if (
+        value["candidate_count"] != len(selected)
+        or value["candidate_order_sha256"] != _m412a_order_hash(external_ids)
+        or len(external_ids) != len(set(external_ids))
+    ):
+        raise M2Error("M4.12b1 consolidated candidate order changed")
+
+
+def _m412b1_persist_barrier(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    route: Mapping[str, object],
+    barrier: Mapping[str, object] | None,
+    required_task_keys: Sequence[str],
+) -> Mapping[str, object] | None:
+    records = _loop_selection_records(
+        database, workspace, case_id, M412B1_MANUAL_TASK_KEY,
+        "M4.12b1 consolidated manual barrier history integrity failure",
+    )
+    if records is not None and len(records["values"]) != 1:
+        raise M2Error("M4.12b1 consolidated manual barrier history integrity failure")
+    current = None if records is None else (
+        records["selections"][0], records["values"][0]
+    )
+    if barrier is None:
+        if current is not None:
+            raise M2Error("M4.12b1 consolidated manual barrier cannot be cleared")
+        return None
+    _m412b1_validate_barrier(database, workspace, case_id, barrier)
+    if current is not None:
+        if current[1] != barrier:
+            raise M2Error("M4.12b1 consolidated manual barrier changed")
+        return current[0]
+    return _persist_m4_1_snapshot(
+        database, workspace, case_id, route, dict(barrier),
+        list(dict.fromkeys(required_task_keys)),
+    )
+
+
+def _run_m4_12b1(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    profile: str,
+    routes: Mapping[str, dict],
+    capacities: Mapping[str, threading.BoundedSemaphore],
+    paper_agent: Callable[[dict], object] | None,
+    pscreen_agent: Callable[[dict], object] | None,
+    paper_tools: Mapping[str, Callable[[dict], object]] | None,
+    fetch_agent: Callable[[dict], object] | None,
+    compare_agent: Callable[[dict], object] | None,
+    anna_tools: Mapping[str, Callable[[dict], object]] | None,
+    pdf_tools: Mapping[str, Callable[[dict], object]] | None,
+    public_doi_tools: Mapping[str, Callable[[dict], object]],
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    *,
+    paper_round_id: str,
+    paper_search_goal: str,
+    known_paper_ids: Sequence[str],
+    known_dois: Sequence[str],
+) -> dict:
+    if paper_round_id != "paper_round_001" or paper_search_goal != "novelty_search":
+        raise M2Error("M4.12b1 requires paper_round_001 novelty_search input")
+    if not callable(public_doi_tools.get("fetch_source")):
+        raise M2Error("M4.12b1 requires the public_doi adapter")
+
+    source = _m412b1_source(
+        database, workspace, case_id, known_paper_ids, known_dois,
+    )
+    history = _m412b1_loop_selection_history(
+        database, workspace, case_id,
+        input_known_paper_ids=source["input_known_ids"],
+        input_known_dois=source["input_known_dois"],
+    )
+    if history is None:
+        rounds = list(source["rounds"])
+        adopted = _m412b1_loop_snapshot(
+            case_id, source["feature_ids"], rounds, source["source_pointer"],
+            phase="adopted", status="open",
+            termination_reason="automatic_rounds_pending",
+            next_state=(
+                f"paper_round_{len(rounds) + 1:03d}"
+                if len(rounds) < 3 else "automatic_path_terminal"
+            ),
+        )
+        required = [
+            source["source_pointer"]["task_key"],
+            *[
+                pointer["task_key"]
+                for round_state in rounds
+                for pointer in (
+                    [round_state["aggregate_pointer"]]
+                    + list(round_state["selected_compare_evidence"])
+                )
+            ],
+        ]
+        _m412b1_persist_loop(
+            database, workspace, case_id, routes["coordinator"], adopted, required,
+            validated_rounds=rounds,
+            input_known_paper_ids=source["input_known_ids"],
+            input_known_dois=source["input_known_dois"],
+        )
+        history = _m412b1_loop_selection_history(
+            database, workspace, case_id,
+            input_known_paper_ids=source["input_known_ids"],
+            input_known_dois=source["input_known_dois"],
+        )
+        if history is None:
+            raise M2Error("M4.12b1 adoption selection is missing")
+
+    current = history["value"]
+    if current["adopted_source_terminal"] != source["source_pointer"]:
+        raise M2Error("M4.12b1 adopted source terminal changed")
+    source_known_ids = list(source["known_ids"])
+    source_known_dois = list(source["known_dois"])
+    rounds = _m412b1_load_rounds(
+        database, workspace, case_id, current["rounds"],
+        source["input_known_ids"], source["input_known_dois"],
+    )
+    expected = _m412b1_validate_loop_semantics(
+        database, workspace, case_id, current, validated_rounds=rounds,
+        input_known_paper_ids=source["input_known_ids"],
+        input_known_dois=source["input_known_dois"],
+    )
+    recomputed = _m412b1_loop_snapshot(
+        case_id, source["feature_ids"], rounds, source["source_pointer"],
+        phase=expected["phase"], status=expected["status"],
+        termination_reason=expected["termination_reason"],
+        next_state=expected["next_state"],
+    )
+    if recomputed != current:
+        raise M2Error("M4.12b1 paper-loop barrier changed")
+    final_rounds = rounds
+    if current["phase"] != "terminal":
+        known_ids = list(source_known_ids)
+        known_dois_value = list(source_known_dois)
+        for round_state in rounds:
+            known_ids, known_dois_value = _m412a_known_inputs(
+                known_ids, known_dois_value, round_state["candidates"],
+            )
+        while True:
+            covered = set().union(*(
+                set(item["coverage"]["covered_feature_ids"])
+                for item in final_rounds
+            ))
+            gap_ids = [
+                feature_id for feature_id in source["feature_ids"]
+                if feature_id not in covered
+            ]
+            last = final_rounds[-1]
+            if not gap_ids:
+                reason, next_state = "coverage_confirmed", None
+                break
+            if (
+                len(final_rounds) >= 3
+                or not last["selected_compare_evidence"]
+                or not last["aggregate"]["documents"]
+            ):
+                reason, next_state = (
+                    "max_rounds" if len(final_rounds) >= 3 else "no_relevant_candidates",
+                    "manual_paper_fulltext",
+                )
+                break
+            next_round_id = f"paper_round_{len(final_rounds) + 1:03d}"
+            aggregate_key = f"paper-round:{M412B1_NAMESPACE}:{next_round_id}"
+            aggregate_selected = _selection_json(
+                database, workspace, case_id, aggregate_key,
+            )
+            if aggregate_selected is None:
+                known_title_keys = sorted({
+                    _paper_title_key(str(candidate["title"]))
+                    for state in final_rounds
+                    for candidate in state["candidates"]
+                })
+                loop_context = _m412a_paper_loop_context(
+                    final_rounds, known_title_keys,
+                    round_value_fn=_m412b1_round_value,
+                    aggregate_namespace=M412B1_NAMESPACE,
+                )
+                paper_selection, paper_result, candidates = _paper_stage(
+                    database, workspace, case_id, profile, routes, capacities,
+                    paper_agent, paper_tools, runtime_candidates,
+                    paper_round_id=next_round_id, paper_search_goal="novelty_search",
+                    known_paper_ids=known_ids, known_dois=known_dois_value,
+                    gap_context=None, paper_loop_context=loop_context,
+                    known_title_keys=known_title_keys if next_round_id == "paper_round_003" else None,
+                )
+                paper_inputs = _paper_inputs(
+                    database, workspace, case_id, next_round_id, "novelty_search",
+                    known_ids, known_dois_value, None, loop_context,
+                    known_title_keys=known_title_keys if next_round_id == "paper_round_003" else None,
+                )
+                _pscreen_stage(
+                    database, workspace, case_id, profile, routes, capacities,
+                    pscreen_agent, runtime_candidates,
+                    paper_selection, paper_result, candidates,
+                    source["feature_ids"], paper_inputs,
+                    paper_round_id=next_round_id,
+                )
+                _run_m4_8(
+                    database, workspace, case_id, profile, routes, capacities,
+                    fetch_agent, compare_agent, anna_tools, pdf_tools, runtime_candidates,
+                    paper_round_id=next_round_id, public_doi_tools=public_doi_tools,
+                    defer_manual_barrier=True,
+                )
+            state = _m411_round_state(
+                database, workspace, case_id, next_round_id,
+                known_paper_ids=known_ids, known_dois=known_dois_value,
+                aggregate_namespace=M412B1_NAMESPACE,
+                defer_manual_barrier=True,
+            )
+            final_rounds.append(state)
+            known_ids, known_dois_value = _m412a_known_inputs(
+                known_ids, known_dois_value, state["candidates"],
+            )
+
+        terminal = _m412b1_loop_snapshot(
+            case_id, source["feature_ids"], final_rounds, source["source_pointer"],
+            phase="terminal", status="closed",
+            termination_reason=reason, next_state=next_state,
+        )
+        required = [
+            source["source_pointer"]["task_key"],
+            *[
+                pointer["task_key"]
+                for state in final_rounds
+                for pointer in (
+                    [state["aggregate_pointer"]]
+                    + list(state["selected_compare_evidence"])
+                )
+            ],
+        ]
+        _m412b1_persist_loop(
+            database, workspace, case_id, routes["coordinator"], terminal, required,
+            validated_rounds=final_rounds,
+            input_known_paper_ids=source["input_known_ids"],
+            input_known_dois=source["input_known_dois"],
+        )
+        current = terminal
+
+    covered = set().union(*(
+        set(item["coverage"]["covered_feature_ids"])
+        for item in final_rounds
+    ))
+    covered_ids = [
+        feature_id for feature_id in source["feature_ids"] if feature_id in covered
+    ]
+    gap_ids = [
+        feature_id for feature_id in source["feature_ids"] if feature_id not in covered
+    ]
+    candidates = _m412b1_collect_manual_candidates(
+        database, workspace, case_id, source["feature_ids"], gap_ids, final_rounds,
+    )
+    barrier = None if not candidates else _m412b1_barrier_snapshot(
+        case_id, source["feature_ids"], gap_ids, candidates,
+    )
+    barrier_required = [M412B1_TASK_KEY]
+    if barrier is not None:
+        barrier_required.extend(
+            pointer["task_key"]
+            for item in barrier["selected"]
+            for pointer in (
+                [item["selected_h"]] + list(item["existing_compare"])
+            )
+        )
+    barrier_selection = _m412b1_persist_barrier(
+        database, workspace, case_id, routes["coordinator"], barrier,
+        barrier_required,
+    )
+    if barrier_selection is not None:
+        _update_case(database, case_id, "waiting_user", "manual_paper_pdf")
+        status = "m4_12b1_manual_paper_fulltext"
+    elif current["termination_reason"] == "coverage_confirmed":
+        _update_case(database, case_id, "active", "m4_12b1_coverage_confirmed")
+        status = "m4_12b1_coverage_confirmed"
+    else:
+        _update_case(database, case_id, "active", f"m4_12b1_{current['termination_reason']}")
+        status = f"m4_12b1_{current['termination_reason']}"
+    loop_selection = current_selection(database, case_id, M412B1_TASK_KEY)
+    if loop_selection is None:
+        raise M2Error("M4.12b1 selected paper loop is missing")
+    return _m412a_return(
+        case_id, loop_selection, current, status, barrier_selection,
+    )
 
 
 def _run_m4_5(
@@ -16576,6 +17782,7 @@ def run_case(
     m4_10: bool = False,
     m4_11: bool = False,
     m4_12a: bool = False,
+    m4_12b1: bool = False,
     paper_round_id: str = "paper_round_001",
     paper_search_goal: str = "novelty_search",
     known_paper_ids: Sequence[str] = (),
@@ -16588,7 +17795,7 @@ def run_case(
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None = None,
 ) -> dict:
     route_snapshots = _execution_routes(execution_profile, routes)
-    if m4_6 or m4_8 or m4_10 or m4_11 or m4_12a:
+    if m4_6 or m4_8 or m4_10 or m4_11 or m4_12a or m4_12b1:
         m46_fetch_agent = m46_fetch_agent or m45_fetch_agent
         m46_compare_agent = m46_compare_agent or m45_compare_agent
     if execution_profile == "fixture" and runtime_candidates is not None:
@@ -16602,8 +17809,8 @@ def run_case(
     m3_requested = any(value is not None for value in (
         m3_agents, epo_search, compare_fetch_source, m3_prompts
     ))
-    if (m4_4 or m4_5 or m4_6 or m4_8 or m4_10 or m4_11 or m4_12a) and m3_requested:
-        raise M2Error("M4.4/M4.5/M4.6/M4.8/M4.10/M4.11/M4.12a consume selected M2 artifacts and do not run M3")
+    if (m4_4 or m4_5 or m4_6 or m4_8 or m4_10 or m4_11 or m4_12a or m4_12b1) and m3_requested:
+        raise M2Error("M4.4/M4.5/M4.6/M4.8/M4.10/M4.11/M4.12a/M4.12b1 consume selected M2 artifacts and do not run M3")
     if m3_requested:
         if epo_search is None or compare_fetch_source is None:
             raise M2Error("M3 requires both EPO search and fulltext sources")
@@ -16626,11 +17833,11 @@ def run_case(
             )
         ):
             raise M2Error("formal M3 source contracts are not configured")
-    if sum((m4_1, m4_2, m4_3, m4_4, m4_5, m4_6, m4_8, m4_10, m4_11, m4_12a)) > 1:
+    if sum((m4_1, m4_2, m4_3, m4_4, m4_5, m4_6, m4_8, m4_10, m4_11, m4_12a, m4_12b1)) > 1:
         raise M2Error("M4 milestones are mutually exclusive")
     if (m4_1 or m4_2 or m4_3) and not m3_requested:
         raise M2Error("M4 requires the M3 Search, Screen, Fetch, Compare runtime")
-    if m4_4 or m4_11 or m4_12a:
+    if m4_4 or m4_11 or m4_12a or m4_12b1:
         if execution_profile == "fixture" and (
             not callable(paper_agent) or not callable(pscreen_agent)
         ):
@@ -16654,7 +17861,7 @@ def run_case(
             runtime_candidates is None or not {"fetch", "compare"} <= set(runtime_candidates)
         ):
             raise M2Error("formal M4.5 model candidates are not configured")
-    if m4_6 or m4_8 or m4_10 or m4_11 or m4_12a:
+    if m4_6 or m4_8 or m4_10 or m4_11 or m4_12a or m4_12b1:
         if execution_profile == "fixture" and (
             not callable(m46_fetch_agent) or not callable(m46_compare_agent)
         ):
@@ -16667,7 +17874,7 @@ def run_case(
             runtime_candidates is None or not {"fetch", "compare"} <= set(runtime_candidates)
         ):
             raise M2Error("M4.6/M4.8/M4.10/M4.11/M4.12a formal model candidates are not configured")
-    if m4_11 or m4_12a:
+    if m4_11 or m4_12a or m4_12b1:
         if (
             not isinstance(public_doi_tools, Mapping)
             or not callable(public_doi_tools.get("fetch_source"))
@@ -16687,7 +17894,7 @@ def run_case(
         for role in M3_MODELS
     }
     capacities = _m3_capacities() if (
-        m3_requested or m4_4 or m4_5 or m4_6 or m4_8 or m4_10 or m4_11 or m4_12a
+        m3_requested or m4_4 or m4_5 or m4_6 or m4_8 or m4_10 or m4_11 or m4_12a or m4_12b1
     ) else None
     case_id, case_workspace, database = _case_paths(workspace_root, identifier)
     with case_lock(case_workspace):
@@ -16782,6 +17989,17 @@ def run_case(
         )
         waiting = final["waiting_input_type"]
         if final["node_position"] == "complete":
+            if m4_12b1:
+                return _run_m4_12b1(
+                    database, case_workspace, case_id, execution_profile,
+                    route_snapshots, capacities, paper_agent, pscreen_agent,
+                    paper_tools, m46_fetch_agent, m46_compare_agent,
+                    anna_tools, pdf_tools, public_doi_tools or {}, runtime_candidates,
+                    paper_round_id=paper_round_id,
+                    paper_search_goal=paper_search_goal,
+                    known_paper_ids=known_paper_ids,
+                    known_dois=known_dois,
+                )
             if m4_11:
                 return _run_m4_11(
                     database, case_workspace, case_id, execution_profile,

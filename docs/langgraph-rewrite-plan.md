@@ -191,6 +191,26 @@ round_002 仍有 gap 保持 open，并明确 `paper_round_003_deferred_m4_12`。
 barrier、用户放弃、gap route merge、公知常识、Judge/Report/M5 和真实 canary 均 deferred
 到 M4.12 或后续切片。
 
+### M4.12b1：deferred manual fulltext consolidation
+
+`--m4-12b1` 复用 M4.11/M4.12a 的 loop、coverage、selection history 和 M4.8–M4.10
+fan-out。自动 Fetch/OCR 仅在受控的人工补全文结果（identity 不可信、无法取得可比较全文或
+needs_normalization）下写入 immutable per-document deferred receipt/attempt/candidate
+指针；不创建旧 case-level manual barrier、不将案件置为 waiting_user，其他文献继续
+Fetch→Compare。下一轮只由 validated selected Compare 的真实 gap 证据推进，PScreen 建议或
+manual candidate 本身不能推进。
+
+自动 Paper 路径在 coverage、max rounds、无相关候选或技术失败后终止，且没有 running
+Paper/PScreen/Fetch/Compare 时，才按稳定顺序建立新的
+`barrier:manual-paper-fulltext:m4-12b1`。该 barrier 只保存安全 external ID、selected H、
+Fetch receipt、已有 Compare 指针以及 feature/order hash/count，不复制标题、DOI、query、
+authors、全文、URL、path 或 provider body；空 barrier 保持案件 active，非空才进入
+`waiting_user/manual_paper_pdf`。旧 M4.7/M4.9 barrier 与 M4.11/M4.12a selection 只读，
+全历史 append-only，resume 从真实 state 重建并不得重放已完成副作用。
+
+用户提交 PDF、manual abandonment、gap route merge/stagnation、公知常识、Judge/Report/M5
+和真实 provider canary deferred 到 M4.12b2 或后续切片。
+
 ### M5：Judge、Report、中断与恢复
 
 交付：
