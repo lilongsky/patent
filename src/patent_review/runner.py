@@ -3336,6 +3336,11 @@ def create_langchain_paper_agent(
                 "known_dois_count": len(context["known_dois"]),
                 "known_dois_sha256": _m411_ids_hash(context["known_dois"], doi=True),
             })
+            if "known_title_keys" in context:
+                message.update({
+                    "known_titles_count": len(context["known_title_keys"]),
+                    "known_titles_sha256": _m412a_titles_hash(context["known_title_keys"]),
+                })
         else:
             message = {key: context[key] for key in (
                 *message_fields[:3], "task_info_path", "task_info_sha256",
@@ -4620,6 +4625,121 @@ def _m411_loop_contract(
     }
 
 
+def _m412a_titles_hash(values: Sequence[str]) -> str:
+    normalized = sorted({
+        _paper_title_key(value)
+        for value in values
+        if isinstance(value, str) and _paper_title_key(value)
+    })
+    return hashlib.sha256(
+        json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _m412a_loop_contract(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    feature_ids: Sequence[str],
+    value: object,
+) -> dict:
+    if not isinstance(value, Mapping):
+        raise M2Error("M4.12a round3 loop contract is missing")
+    required = {
+        "source_round_id", "selected_rounds", "previous_a_result_files",
+        "covered_feature_ids", "gap_feature_ids", "known_titles",
+    }
+    if set(value) != required or value["source_round_id"] != "paper_round_002":
+        raise M2Error("M4.12a round3 loop source contract is invalid")
+    selected_rounds = value["selected_rounds"]
+    if not isinstance(selected_rounds, list) or len(selected_rounds) != 2:
+        raise M2Error("M4.12a historical round pointers are invalid")
+    normalized_rounds = []
+    previous = []
+    for expected_round, item in zip(("paper_round_001", "paper_round_002"), selected_rounds):
+        fields = {
+            "round_id", "selected_paper", "selected_pscreen",
+            "selected_round_aggregate", "selected_compare_evidence",
+            "covered_feature_ids", "gap_feature_ids", "round_barrier",
+        }
+        if not isinstance(item, Mapping) or set(item) != fields or item["round_id"] != expected_round:
+            raise M2Error("M4.12a historical round contract is invalid")
+        if item["round_barrier"] != "closed":
+            raise M2Error("M4.12a historical round is not closed")
+        pointers = {
+            name: _m411_pointer(database, workspace, case_id, item[name], name)
+            for name in ("selected_paper", "selected_pscreen", "selected_round_aggregate")
+        }
+        expected_tasks = {
+            "selected_paper": f"paper:{expected_round}",
+            "selected_pscreen": f"pscreen:{expected_round}",
+            "selected_round_aggregate": f"paper-round:m4-10:{expected_round}",
+        }
+        if any(pointers[name]["task_key"] != task for name, task in expected_tasks.items()):
+            raise M2Error("M4.12a historical round pointer task is invalid")
+        covered = item["covered_feature_ids"]
+        gaps = item["gap_feature_ids"]
+        if (
+            not isinstance(covered, list) or not isinstance(gaps, list)
+            or len(covered) != len(set(covered)) or len(gaps) != len(set(gaps))
+            or any(feature not in feature_ids for feature in [*covered, *gaps])
+            or set(covered) & set(gaps)
+            or set(covered) | set(gaps) != set(feature_ids)
+        ):
+            raise M2Error("M4.12a historical round coverage is invalid")
+        evidence = item["selected_compare_evidence"]
+        if not isinstance(evidence, list) or not evidence:
+            raise M2Error("M4.12a historical Compare pointers are missing")
+        normalized_evidence = [
+            _m411_pointer(database, workspace, case_id, pointer, "selected_compare_evidence")
+            for pointer in evidence
+        ]
+        if any(
+            not pointer["task_key"].startswith(f"compare_NPL:{expected_round}:")
+            for pointer in normalized_evidence
+        ):
+            raise M2Error("M4.12a historical Compare pointer source is invalid")
+        normalized = {
+            "round_id": expected_round,
+            **pointers,
+            "selected_compare_evidence": normalized_evidence,
+            "covered_feature_ids": list(covered),
+            "gap_feature_ids": list(gaps),
+            "round_barrier": "closed",
+        }
+        normalized_rounds.append(normalized)
+        previous.extend(normalized_evidence)
+    if value["previous_a_result_files"] != previous:
+        raise M2Error("M4.12a previous Compare pointers are invalid")
+    covered = value["covered_feature_ids"]
+    gaps = value["gap_feature_ids"]
+    if (
+        not isinstance(covered, list) or not isinstance(gaps, list)
+        or len(covered) != len(set(covered)) or len(gaps) != len(set(gaps))
+        or any(feature not in feature_ids for feature in [*covered, *gaps])
+        or set(covered) & set(gaps)
+        or set(covered) | set(gaps) != set(feature_ids)
+        or not gaps
+    ):
+        raise M2Error("M4.12a round3 loop coverage is invalid")
+    titles = value["known_titles"]
+    if (
+        not isinstance(titles, Mapping) or set(titles) != {"count", "sha256"}
+        or not isinstance(titles["count"], int) or isinstance(titles["count"], bool)
+        or titles["count"] < 0 or not isinstance(titles["sha256"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", titles["sha256"]) is None
+    ):
+        raise M2Error("M4.12a known title summary is invalid")
+    return {
+        "source_round_id": "paper_round_002",
+        "selected_rounds": normalized_rounds,
+        "previous_a_result_files": previous,
+        "covered_feature_ids": list(covered),
+        "gap_feature_ids": list(gaps),
+        "known_titles": {"count": titles["count"], "sha256": titles["sha256"]},
+    }
+
+
 def _paper_contract_sha256(value: Mapping[str, object]) -> str:
     return hashlib.sha256(
         json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
@@ -4679,6 +4799,12 @@ def _paper_input_contract(context: Mapping[str, object]) -> dict:
     }
     if "paper_loop" in context:
         contract["paper_loop"] = context["paper_loop"]
+    if isinstance(context.get("paper_loop"), Mapping) and "known_title_keys" in context:
+        title_keys = context["known_title_keys"]
+        contract["known_titles"] = {
+            "count": len(set(title_keys)),
+            "sha256": _m412a_titles_hash(title_keys),
+        }
     return contract
 
 
@@ -4729,12 +4855,20 @@ def _paper_inputs(
     known_dois: Sequence[str] | Mapping[str, object],
     gap_context: Mapping[str, object] | None,
     paper_loop_context: Mapping[str, object] | None = None,
+    known_title_keys: Sequence[str] | None = None,
 ) -> dict:
     if not re.fullmatch(r"paper_round_[0-9]{3}", paper_round_id):
         raise M2Error("paper_round_id must use paper_round_NNN")
     if paper_search_goal not in {"novelty_search", "gap_search"}:
         raise M2Error("paper_search_goal is invalid")
     base = _m3_inputs(database, workspace, case_id)
+    if paper_round_id == "paper_round_003" and known_title_keys is None:
+        known_title_keys = [
+            _paper_title_key(item["title"])
+            for item in _paper_prior_candidates(
+                database, workspace, case_id, "paper:paper_round_003"
+            )
+        ]
     def identity_summary(value: object, field: str) -> dict | None:
         if not isinstance(value, Mapping):
             return None
@@ -4793,6 +4927,8 @@ def _paper_inputs(
             base["feature_path"]: base["feature_sha256"],
         },
     }
+    if known_title_keys is not None:
+        context["known_title_keys"] = sorted(set(known_title_keys))
     if paper_search_goal == "gap_search":
         if not isinstance(gap_context, Mapping):
             raise M2Error("gap_search requires frozen gap context")
@@ -4833,17 +4969,44 @@ def _paper_inputs(
     elif gap_context is not None:
         raise M2Error("novelty_search cannot carry gap context")
     if paper_loop_context is not None:
-        loop = _m411_loop_contract(
-            database, workspace, case_id, paper_round_id, feature_ids,
-            paper_loop_context,
-        )
+        if paper_round_id == "paper_round_002":
+            loop = _m411_loop_contract(
+                database, workspace, case_id, paper_round_id, feature_ids,
+                paper_loop_context,
+            )
+        elif paper_round_id == "paper_round_003":
+            loop = _m412a_loop_contract(
+                database, workspace, case_id, feature_ids, paper_loop_context,
+            )
+        else:
+            raise M2Error("paper loop round is invalid")
         context["paper_loop"] = loop
-        for pointer in [
-            loop["selected_paper"], loop["selected_pscreen"],
-            loop["selected_round_aggregate"], *loop["previous_a_result_files"],
-        ]:
+        pointers = (
+            [
+                loop["selected_paper"], loop["selected_pscreen"],
+                loop["selected_round_aggregate"], *loop["previous_a_result_files"],
+            ]
+            if paper_round_id == "paper_round_002"
+            else [
+                pointer
+                for item in loop["selected_rounds"]
+                for pointer in (
+                    item["selected_paper"], item["selected_pscreen"],
+                    item["selected_round_aggregate"],
+                    *item["selected_compare_evidence"],
+                )
+            ]
+        )
+        for pointer in pointers:
             context["_paper_read_artifact_paths"][pointer["artifact_path"]] = pointer["artifact_path"]
             context["_paper_read_hashes"][pointer["artifact_path"]] = pointer["artifact_sha256"]
+        if paper_round_id == "paper_round_003":
+            expected_titles = {
+                "count": len(set(context.get("known_title_keys", ()))),
+                "sha256": _m412a_titles_hash(context.get("known_title_keys", ())),
+            }
+            if loop["known_titles"] != expected_titles:
+                raise M2Error("M4.12a known title summary changed")
     context["input_contract"] = _paper_input_contract(context)
     if paper_summary is not None:
         context["input_contract"]["known_paper_ids"] = paper_summary
@@ -7614,11 +7777,13 @@ def _paper_stage(
     known_dois: Sequence[str],
     gap_context: Mapping[str, object] | None,
     paper_loop_context: Mapping[str, object] | None = None,
+    known_title_keys: Sequence[str] | None = None,
 ) -> tuple[dict, dict, list[dict]]:
     inputs = _paper_inputs(
         database, workspace, case_id, paper_round_id, paper_search_goal,
         known_paper_ids, known_dois, gap_context,
         paper_loop_context,
+        known_title_keys=known_title_keys,
     )
     existing = _paper_selected(database, workspace, case_id, paper_round_id, inputs)
     if existing is not None:
@@ -7734,7 +7899,10 @@ def _paper_stage(
             candidates,
             [*inputs["known_paper_ids"], *(item["paper_id"] for item in prior)],
             [*inputs["known_dois"], *(item["doi"] for item in prior if item["doi"] is not None)],
-            [_paper_title_key(item["title"]) for item in prior],
+            [
+                *inputs.get("known_title_keys", ()),
+                *[_paper_title_key(item["title"]) for item in prior],
+            ],
         )
         log_value = _paper_log_value(
             case_id, task_key, paper_round_id, candidates,
@@ -14847,12 +15015,13 @@ def _m411_loop_snapshot(
     }
 
 
-def _m411_loop_selection_history(
+def _loop_selection_records(
     database: Path,
     workspace: Path,
     case_id: str,
+    task_key: str,
+    error_message: str,
 ) -> dict | None:
-    task_key = "barrier:paper-loop"
     with closing(sqlite3.connect(database)) as connection:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
@@ -14867,15 +15036,7 @@ def _m411_loop_selection_history(
         ).fetchall()
     if not rows:
         return None
-
-    def integrity_error(error: Exception | None = None):
-        raise M2Error(
-            "M4.11 paper-loop selection history integrity failure"
-        ) from error
-
-    states = []
-    values = []
-    selections = []
+    selections, values = [], []
     for expected_seq, row in enumerate(rows, 1):
         selection = dict(row)
         if (
@@ -14887,35 +15048,47 @@ def _m411_loop_selection_history(
             or not isinstance(selection["artifact_sha256"], str)
             or re.fullmatch(r"[0-9a-f]{64}", selection["artifact_sha256"]) is None
         ):
-            integrity_error()
+            raise M2Error(error_message)
         try:
             artifact = _registered_artifact(
                 database, workspace, case_id,
                 selection["artifact_path"], selection["artifact_sha256"],
             )
-        except Exception as error:
-            integrity_error(error)
-        if (
-            artifact["task_key"] != task_key
-            or artifact["attempt_id"] != selection["attempt_id"]
-            or artifact["relative_path"] != selection["artifact_path"]
-            or artifact["kind"] != "barrier_snapshot"
-        ):
-            integrity_error()
-        try:
             value = json.loads(
                 secure_path(workspace, selection["artifact_path"], must_exist=True)
                 .read_text(encoding="utf-8")
             )
         except Exception as error:
-            integrity_error(error)
+            raise M2Error(error_message) from error
         if (
-            not isinstance(value, Mapping)
+            artifact["task_key"] != task_key
+            or artifact["attempt_id"] != selection["attempt_id"]
+            or artifact["relative_path"] != selection["artifact_path"]
+            or artifact["kind"] != "barrier_snapshot"
+            or not isinstance(value, Mapping)
             or value.get("schema_version") != 1
             or value.get("case_id") != case_id
             or value.get("task_key") != task_key
         ):
-            integrity_error()
+            raise M2Error(error_message)
+        selections.append(selection)
+        values.append(dict(value))
+    return {"selections": selections, "values": values}
+
+
+def _m411_loop_selection_history(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+) -> dict | None:
+    records = _loop_selection_records(
+        database, workspace, case_id, "barrier:paper-loop",
+        "M4.11 paper-loop selection history integrity failure",
+    )
+    if records is None:
+        return None
+    states = []
+    for value in records["values"]:
         status = value.get("status")
         reason = value.get("termination_reason")
         next_state = value.get("next_state")
@@ -14950,18 +15123,16 @@ def _m411_loop_selection_history(
         ):
             state = "terminal"
         else:
-            integrity_error()
-        selections.append(selection)
-        values.append(dict(value))
+            raise M2Error("M4.11 paper-loop selection history integrity failure")
         states.append(state)
     if tuple(states) not in {
         ("terminal",), ("pending",), ("pending", "terminal"),
     }:
-        integrity_error()
+        raise M2Error("M4.11 paper-loop selection history integrity failure")
     return {
         "states": tuple(states),
-        "selection": selections[-1],
-        "value": values[-1],
+        "selection": records["selections"][-1],
+        "value": records["values"][-1],
     }
 
 
@@ -15290,6 +15461,617 @@ def _run_m4_11(
         paper_round_id=paper_round_id, paper_search_goal=paper_search_goal,
         known_paper_ids=known_paper_ids, known_dois=known_dois,
     )
+
+
+M412A_TASK_KEY = "barrier:paper-loop:m4-12a"
+M412A_MANUAL_STATE = "manual_scheduling_deferred_m4_12b"
+
+
+def _m412a_order_hash(values: Sequence[str]) -> str:
+    return hashlib.sha256(
+        json.dumps(list(values), ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _m412a_known_identities(rounds: Sequence[Mapping[str, object]]) -> dict:
+    candidates = [
+        candidate
+        for round_state in rounds[:2]
+        for candidate in round_state["candidates"]
+    ]
+    paper_ids = sorted({_paper_safe_id(item["paper_id"]).casefold() for item in candidates})
+    dois = sorted({doi for item in candidates if (doi := _paper_doi(item.get("doi"))) is not None})
+    titles = sorted({_paper_title_key(str(item["title"])) for item in candidates})
+    return {
+        "paper_ids": {"count": len(paper_ids), "sha256": _m411_ids_hash(paper_ids)},
+        "dois": {"count": len(dois), "sha256": _m411_ids_hash(dois, doi=True)},
+        "titles": {"count": len(titles), "sha256": _m412a_titles_hash(titles)},
+    }
+
+
+def _m412a_round_value(round_state: Mapping[str, object]) -> dict:
+    return {
+        "round_id": round_state["round_id"],
+        "selected_paper": _m4_4_pointer(
+            round_state["paper_selection"], round_state["paper_result"]
+        ),
+        "selected_pscreen": _m4_4_pointer(
+            round_state["pscreen_selection"], round_state["pscreen_result"]
+        ),
+        "selected_round_aggregate": round_state["aggregate_pointer"],
+        "selected_compare_evidence": list(round_state["selected_compare_evidence"]),
+        "covered_feature_ids": list(round_state["coverage"]["covered_feature_ids"]),
+        "gap_feature_ids": list(round_state["coverage"]["gap_feature_ids"]),
+        "round_barrier": round_state["aggregate"].get("round_barrier"),
+    }
+
+
+def _m412a_loop_snapshot(
+    case_id: str,
+    feature_ids: Sequence[str],
+    rounds: Sequence[Mapping[str, object]],
+    adopted_m411_terminal: Mapping[str, object],
+    *,
+    phase: str,
+    status: str,
+    termination_reason: str,
+    next_state: str | None,
+) -> dict:
+    values = [_m412a_round_value(item) for item in rounds]
+    covered = set().union(*(
+        set(item["coverage"]["covered_feature_ids"]) for item in rounds
+    )) if rounds else set()
+    covered_ids = [feature_id for feature_id in feature_ids if feature_id in covered]
+    gap_ids = [feature_id for feature_id in feature_ids if feature_id not in covered]
+    first = rounds[0]
+    input_contract = first["inputs"]["input_contract"]
+    previous = [
+        pointer
+        for item in values[:2]
+        for pointer in item["selected_compare_evidence"]
+    ]
+    return {
+        "schema_version": 1,
+        "case_id": case_id,
+        "task_key": M412A_TASK_KEY,
+        "phase": phase,
+        "status": status,
+        "adopted_m4_11_terminal": dict(adopted_m411_terminal),
+        "selected_task_info": dict(input_contract["selected_task_info"]),
+        "selected_feature": dict(input_contract["selected_feature"]),
+        "source_round_id": "paper_round_002",
+        "paper_search_goal": "novelty_search",
+        "rounds": values,
+        "previous_a_result_files": previous,
+        "known_identities": _m412a_known_identities(rounds),
+        "feature_order": {
+            "count": len(feature_ids),
+            "sha256": _m412a_order_hash(feature_ids),
+        },
+        "covered_feature_ids": covered_ids,
+        "gap_feature_ids": gap_ids,
+        "coverage_status": "complete" if not gap_ids else "incomplete",
+        "round_count": len(values),
+        "termination_reason": termination_reason,
+        "next_state": next_state,
+        "advancement_authority": "validated_selected_compare_only",
+    }
+
+
+def _m412a_terminal_rounds(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    snapshot: Mapping[str, object],
+    validated_rounds: Sequence[Mapping[str, object]] | None,
+) -> list[Mapping[str, object]]:
+    if validated_rounds is None:
+        old = _m412a_validate_old_m411(database, workspace, case_id, (), ())
+        rounds = list(old["rounds"])
+    else:
+        rounds = list(validated_rounds)
+    if snapshot.get("phase") in {"terminal", "waiting"} and len(rounds) == 2:
+        try:
+            rounds.append(_m411_round_state(
+                database, workspace, case_id, "paper_round_003",
+            ))
+        except M2Error as error:
+            raise M2Error("M4.12a terminal semantics invalid") from error
+    return rounds
+
+
+def _m412a_terminal_semantics(
+    feature_ids: Sequence[str],
+    rounds: Sequence[Mapping[str, object]],
+) -> dict:
+    if len(rounds) != 3 or any(
+        item["feature_ids"] != list(feature_ids) for item in rounds
+    ):
+        raise M2Error("M4.12a terminal semantics invalid")
+    if any(item["aggregate"]["round_barrier"] != "closed" for item in rounds[:2]):
+        raise M2Error("M4.12a terminal semantics invalid")
+    round_three_barrier = rounds[2]["aggregate"]["round_barrier"]
+    if round_three_barrier not in {"open", "closed"}:
+        raise M2Error("M4.12a terminal semantics invalid")
+    covered = set().union(*(
+        set(item["coverage"]["covered_feature_ids"]) for item in rounds
+    ))
+    covered_ids = [feature_id for feature_id in feature_ids if feature_id in covered]
+    gap_ids = [feature_id for feature_id in feature_ids if feature_id not in covered]
+    if round_three_barrier == "open":
+        if not gap_ids:
+            raise M2Error("M4.12a terminal semantics invalid")
+        phase, status = "waiting", "open"
+        reason = next_state = M412A_MANUAL_STATE
+    elif gap_ids:
+        phase, status = "terminal", "closed"
+        reason, next_state = "max_rounds", M412A_MANUAL_STATE
+    else:
+        phase, status = "terminal", "closed"
+        reason, next_state = "coverage_confirmed", None
+    return {
+        "phase": phase,
+        "status": status,
+        "termination_reason": reason,
+        "next_state": next_state,
+        "covered_feature_ids": covered_ids,
+        "gap_feature_ids": gap_ids,
+        "coverage_status": "complete" if not gap_ids else "incomplete",
+        "round_count": 3,
+        "rounds": [_m412a_round_value(item) for item in rounds],
+    }
+
+
+def _m412a_validate_terminal_semantics(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    snapshot: Mapping[str, object],
+    *,
+    validated_rounds: Sequence[Mapping[str, object]] | None = None,
+) -> dict | None:
+    if snapshot.get("phase") not in {"terminal", "waiting"}:
+        return None
+    rounds = _m412a_terminal_rounds(
+        database, workspace, case_id, snapshot, validated_rounds,
+    )
+    feature_ids = rounds[0]["feature_ids"] if rounds else []
+    expected = _m412a_terminal_semantics(feature_ids, rounds)
+    expected_feature_order = {
+        "count": len(feature_ids),
+        "sha256": _m412a_order_hash(feature_ids),
+    }
+    if (
+        any(snapshot.get(key) != expected[key] for key in (
+            "phase", "status", "termination_reason", "next_state",
+            "covered_feature_ids", "gap_feature_ids", "coverage_status",
+            "round_count", "rounds",
+        ))
+        or snapshot.get("feature_order") != expected_feature_order
+    ):
+        raise M2Error("M4.12a terminal semantics invalid")
+    if expected["phase"] == "waiting":
+        with closing(sqlite3.connect(database)) as connection:
+            current_case = connection.execute(
+                "SELECT status, phase FROM cases WHERE case_id = ?",
+                (case_id,),
+            ).fetchone()
+        case_waiting = current_case in {
+            ("waiting_user", "manual_paper_pdf"),
+            ("active", "m4_11_round_002_closed_deferred"),
+        }
+        if not case_waiting:
+            raise M2Error("M4.12a terminal semantics invalid: case waiting state")
+    return expected
+
+
+def _m412a_loop_selection_history(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    *,
+    validated_rounds: Sequence[Mapping[str, object]] | None = None,
+) -> dict | None:
+    records = _loop_selection_records(
+        database, workspace, case_id, M412A_TASK_KEY,
+        "M4.12a selection history integrity failure",
+    )
+    if records is None:
+        return None
+    fields = {
+        "schema_version", "case_id", "task_key", "phase", "status",
+        "adopted_m4_11_terminal", "selected_task_info", "selected_feature",
+        "source_round_id", "paper_search_goal", "rounds",
+        "previous_a_result_files", "known_identities", "feature_order",
+        "covered_feature_ids", "gap_feature_ids",
+        "coverage_status", "round_count", "termination_reason", "next_state",
+        "advancement_authority",
+    }
+    values = records["values"]
+    if any(not isinstance(value, Mapping) or set(value) != fields for value in values):
+        raise M2Error("M4.12a selection history integrity failure")
+    adopted = values[0]
+    if (
+        len(values) > 2
+        or adopted["phase"] != "adopted"
+        or adopted["status"] != "open"
+        or adopted["round_count"] != 2
+        or adopted["termination_reason"] != "paper_round_003_pending"
+        or adopted["next_state"] != "paper_round_003"
+    ):
+        raise M2Error("M4.12a selection history integrity failure")
+    if len(values) == 2:
+        final = values[1]
+        waiting = (
+            final["phase"] == "waiting"
+            and final["status"] == "open"
+            and final["termination_reason"] == M412A_MANUAL_STATE
+            and final["next_state"] == M412A_MANUAL_STATE
+        )
+        terminal = (
+            final["phase"] == "terminal"
+            and final["status"] == "closed"
+            and final["round_count"] == 3
+            and (
+                final["termination_reason"] == "coverage_confirmed"
+                and final["next_state"] is None
+                or final["termination_reason"] == "max_rounds"
+                and final["next_state"] == M412A_MANUAL_STATE
+            )
+        )
+        if not waiting and not terminal:
+            raise M2Error("M4.12a selection history integrity failure")
+        _m412a_validate_terminal_semantics(
+            database, workspace, case_id, final,
+            validated_rounds=validated_rounds,
+        )
+    return {
+        "selection": records["selections"][-1],
+        "value": values[-1],
+        "values": values,
+    }
+
+
+def _m412a_persist_loop(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    route: Mapping[str, object],
+    snapshot: dict,
+    required_task_keys: Sequence[str],
+    *,
+    validated_rounds: Sequence[Mapping[str, object]] | None = None,
+) -> dict:
+    _m412a_validate_terminal_semantics(
+        database, workspace, case_id, snapshot,
+        validated_rounds=validated_rounds,
+    )
+    history = _m412a_loop_selection_history(
+        database, workspace, case_id, validated_rounds=validated_rounds,
+    )
+    if history is not None:
+        previous = history["value"]
+        current = history["selection"]
+        if previous == snapshot:
+            return current
+        if not (
+            previous["phase"] == "adopted"
+            and snapshot["phase"] in {"terminal", "waiting"}
+            and snapshot["adopted_m4_11_terminal"] == previous["adopted_m4_11_terminal"]
+            and snapshot["rounds"][:2] == previous["rounds"]
+            and snapshot["previous_a_result_files"] == previous["previous_a_result_files"]
+        ):
+            raise M2Error("M4.12a barrier changed or rolled back")
+    return _persist_m4_1_snapshot(
+        database, workspace, case_id, route, snapshot,
+        list(dict.fromkeys(required_task_keys)),
+    )
+
+
+def _m412a_known_inputs(
+    caller_ids: Sequence[str],
+    caller_dois: Sequence[str],
+    candidates: Sequence[Mapping[str, object]],
+) -> tuple[list[str], list[str]]:
+    ids = {
+        _paper_safe_id(value).casefold()
+        for value in [*caller_ids, *(item["paper_id"] for item in candidates)]
+    }
+    dois = {
+        normalized
+        for value in [*caller_dois, *(item.get("doi") for item in candidates)]
+        if (normalized := _paper_doi(value)) is not None
+    }
+    return sorted(ids), sorted(dois)
+
+
+def _m412a_validate_old_m411(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    caller_ids: Sequence[str],
+    caller_dois: Sequence[str],
+) -> dict:
+    history = _m411_loop_selection_history(database, workspace, case_id)
+    if history is None:
+        raise M2Error("M4.12a requires a selected M4.11 terminal")
+    value = history["value"]
+    if history["states"] not in {("terminal",), ("pending", "terminal")}:
+        raise M2Error("M4.12a requires a terminal M4.11 barrier")
+    old_round_values = value.get("rounds")
+    if not isinstance(old_round_values, list) or not old_round_values:
+        raise M2Error("M4.12a M4.11 terminal rounds are missing")
+    round_one = _m411_round_state(database, workspace, case_id, "paper_round_001")
+    rounds = [round_one]
+    if len(old_round_values) == 2:
+        round_one_ids, round_one_dois = _m412a_known_inputs(
+            caller_ids, caller_dois, round_one["candidates"]
+        )
+        rounds.append(_m411_round_state(
+            database, workspace, case_id, "paper_round_002",
+            known_paper_ids=round_one_ids, known_dois=round_one_dois,
+        ))
+    elif len(old_round_values) != 1:
+        raise M2Error("M4.12a M4.11 terminal round count is invalid")
+    feature_ids = rounds[0]["feature_ids"]
+    known_ids, known_dois = _m412a_known_inputs(
+        caller_ids, caller_dois,
+        [candidate for round_state in rounds for candidate in round_state["candidates"]],
+    )
+    expected = _m411_loop_snapshot(
+        case_id, feature_ids, rounds, known_ids, known_dois,
+        status=value["status"], termination_reason=value["termination_reason"],
+        next_state=value["next_state"],
+    )
+    if value != expected:
+        raise M2Error("M4.12a adopted M4.11 terminal changed")
+    old_pointer = _m411_pointer(
+        database, workspace, case_id,
+        {
+            "task_key": "barrier:paper-loop",
+            **{
+                key: history["selection"][key]
+                for key in ("attempt_id", "artifact_path", "artifact_sha256")
+            },
+        },
+        "adopted_m4_11_terminal",
+    )
+    return {
+        "history": history,
+        "loop": value,
+        "rounds": rounds,
+        "feature_ids": feature_ids,
+        "known_ids": known_ids,
+        "known_dois": known_dois,
+        "known_title_keys": sorted({
+            _paper_title_key(str(candidate["title"]))
+            for round_state in rounds
+            for candidate in round_state["candidates"]
+        }),
+        "pointer": old_pointer,
+    }
+
+
+def _m412a_return(
+    case_id: str,
+    selection: Mapping[str, object] | None,
+    loop: Mapping[str, object],
+    status: str,
+) -> dict:
+    return {
+        "case_id": case_id,
+        "status": status,
+        **({
+            "paper_loop_path": selection["artifact_path"],
+            "paper_loop_sha256": selection["artifact_sha256"],
+        } if selection is not None else {}),
+        "paper_loop": dict(loop),
+        "covered_feature_ids": list(loop["covered_feature_ids"]),
+        "gap_feature_ids": list(loop["gap_feature_ids"]),
+        "coverage_status": loop["coverage_status"],
+        "round_count": loop["round_count"],
+        "termination_reason": loop["termination_reason"],
+        "next_state": loop["next_state"],
+    }
+
+
+def _run_m4_12a(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    profile: str,
+    routes: Mapping[str, dict],
+    capacities: Mapping[str, threading.BoundedSemaphore],
+    paper_agent: Callable[[dict], object] | None,
+    pscreen_agent: Callable[[dict], object] | None,
+    paper_tools: Mapping[str, Callable[[dict], object]] | None,
+    fetch_agent: Callable[[dict], object] | None,
+    compare_agent: Callable[[dict], object] | None,
+    anna_tools: Mapping[str, Callable[[dict], object]] | None,
+    pdf_tools: Mapping[str, Callable[[dict], object]] | None,
+    public_doi_tools: Mapping[str, Callable[[dict], object]],
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    *,
+    paper_round_id: str,
+    paper_search_goal: str,
+    known_paper_ids: Sequence[str],
+    known_dois: Sequence[str],
+) -> dict:
+    if paper_round_id != "paper_round_001" or paper_search_goal != "novelty_search":
+        raise M2Error("M4.12a requires paper_round_001 novelty_search input")
+    if not callable(public_doi_tools.get("fetch_source")):
+        raise M2Error("M4.12a requires the public_doi adapter")
+
+    old = _m412a_validate_old_m411(
+        database, workspace, case_id, known_paper_ids, known_dois,
+    )
+    old_loop = old["loop"]
+    if old_loop["status"] == "closed":
+        return _m412a_return(case_id, None, {
+            **old_loop,
+            "coverage_status": "complete" if not old_loop["gap_feature_ids"] else "incomplete",
+        }, "m4_12a_not_needed")
+    if old_loop["termination_reason"] != "paper_round_003_deferred_m4_12":
+        return _m412a_return(
+            case_id, None,
+            {
+                **old_loop,
+                "coverage_status": "incomplete",
+                "next_state": M412A_MANUAL_STATE,
+            },
+            "m4_12a_manual_scheduling_deferred",
+        )
+    if (
+        old_loop["round_count"] != 2
+        or not old_loop["gap_feature_ids"]
+        or any(item["aggregate"]["round_barrier"] != "closed" for item in old["rounds"])
+    ):
+        raise M2Error("M4.12a M4.11 adoption eligibility is invalid")
+
+    feature_ids = old["feature_ids"]
+    loop_context = {
+        "source_round_id": "paper_round_002",
+        "selected_rounds": [_m412a_round_value(item) for item in old["rounds"]],
+        "previous_a_result_files": [
+            pointer
+            for item in old["rounds"]
+            for pointer in item["selected_compare_evidence"]
+        ],
+        "covered_feature_ids": list(old_loop["covered_feature_ids"]),
+        "gap_feature_ids": list(old_loop["gap_feature_ids"]),
+        "known_titles": {
+            "count": len(old["known_title_keys"]),
+            "sha256": _m412a_titles_hash(old["known_title_keys"]),
+        },
+    }
+    adopted = _m412a_loop_snapshot(
+        case_id, feature_ids, old["rounds"], old["pointer"],
+        phase="adopted", status="open",
+        termination_reason="paper_round_003_pending", next_state="paper_round_003",
+    )
+    history = _m412a_loop_selection_history(
+        database, workspace, case_id, validated_rounds=old["rounds"],
+    )
+    if history is None:
+        adoption_selection = _m412a_persist_loop(
+            database, workspace, case_id, routes["coordinator"], adopted,
+            ["task-info", "feature", "barrier:paper-loop"],
+            validated_rounds=old["rounds"],
+        )
+        history = _m412a_loop_selection_history(
+            database, workspace, case_id, validated_rounds=old["rounds"],
+        )
+    else:
+        adoption_selection = history["selection"]
+        if history["value"] != adopted and history["value"]["phase"] == "adopted":
+            raise M2Error("M4.12a adoption snapshot changed")
+    if history is None:
+        raise M2Error("M4.12a adoption selection is missing")
+    if history["value"]["phase"] != "adopted":
+        # A terminal/waiting barrier is validated below without replaying round3.
+        round_three = _m411_round_state(
+            database, workspace, case_id, "paper_round_003",
+        )
+        all_rounds = [*old["rounds"], round_three]
+        expected = _m412a_validate_terminal_semantics(
+            database, workspace, case_id, history["value"],
+            validated_rounds=all_rounds,
+        )
+        final = _m412a_loop_snapshot(
+            case_id, feature_ids, all_rounds, old["pointer"],
+            phase=expected["phase"], status=expected["status"],
+            termination_reason=expected["termination_reason"],
+            next_state=expected["next_state"],
+        )
+        _m412a_validate_terminal_semantics(
+            database, workspace, case_id, final,
+            validated_rounds=all_rounds,
+        )
+        if final != history["value"]:
+            raise M2Error("M4.12a terminal barrier changed")
+        if expected["phase"] == "waiting":
+            _update_case(database, case_id, "waiting_user", "manual_paper_pdf")
+            result_status = "m4_12a_manual_scheduling_deferred"
+        else:
+            reason = expected["termination_reason"]
+            _update_case(database, case_id, "active", f"m4_12a_{reason}")
+            result_status = f"m4_12a_{reason}"
+        return _m412a_return(
+            case_id, history["selection"], history["value"], result_status,
+        )
+
+    round_three_aggregate = _selection_json(
+        database, workspace, case_id, "paper-round:m4-10:paper_round_003",
+    )
+    if round_three_aggregate is None:
+        paper_selection, paper_result, candidates = _paper_stage(
+            database, workspace, case_id, profile, routes, capacities,
+            paper_agent, paper_tools, runtime_candidates,
+            paper_round_id="paper_round_003", paper_search_goal="novelty_search",
+            known_paper_ids=old["known_ids"], known_dois=old["known_dois"],
+            gap_context=None, paper_loop_context=loop_context,
+            known_title_keys=old["known_title_keys"],
+        )
+        paper_inputs = _paper_inputs(
+            database, workspace, case_id, "paper_round_003", "novelty_search",
+            old["known_ids"], old["known_dois"], None, loop_context,
+            known_title_keys=old["known_title_keys"],
+        )
+        _pscreen_stage(
+            database, workspace, case_id, profile, routes, capacities,
+            pscreen_agent, runtime_candidates,
+            paper_selection, paper_result, candidates, feature_ids, paper_inputs,
+            paper_round_id="paper_round_003",
+        )
+        _run_m4_8(
+            database, workspace, case_id, profile, routes, capacities,
+            fetch_agent, compare_agent, anna_tools, pdf_tools, runtime_candidates,
+            paper_round_id="paper_round_003", public_doi_tools=public_doi_tools,
+        )
+    round_three = _m411_round_state(
+        database, workspace, case_id, "paper_round_003",
+    )
+    if round_three["aggregate"]["round_barrier"] == "open":
+        waiting = _m412a_loop_snapshot(
+            case_id, feature_ids, [*old["rounds"], round_three], old["pointer"],
+            phase="waiting", status="open",
+            termination_reason=M412A_MANUAL_STATE, next_state=M412A_MANUAL_STATE,
+        )
+        selection = _m412a_persist_loop(
+            database, workspace, case_id, routes["coordinator"], waiting,
+            ["paper-round:m4-10:paper_round_003"],
+            validated_rounds=[*old["rounds"], round_three],
+        )
+        _update_case(database, case_id, "waiting_user", "manual_paper_pdf")
+        return _m412a_return(
+            case_id, selection, waiting, "m4_12a_manual_scheduling_deferred",
+        )
+
+    all_rounds = [*old["rounds"], round_three]
+    gaps = _m412a_loop_snapshot(
+        case_id, feature_ids, all_rounds, old["pointer"],
+        phase="terminal", status="closed", termination_reason="max_rounds",
+        next_state=M412A_MANUAL_STATE,
+    )["gap_feature_ids"]
+    if not gaps:
+        reason, next_state, case_phase = "coverage_confirmed", None, "m4_12a_coverage_confirmed"
+        result_status = "m4_12a_coverage_confirmed"
+    else:
+        reason = "max_rounds"
+        next_state, case_phase = M412A_MANUAL_STATE, "m4_12a_max_rounds"
+        result_status = "m4_12a_max_rounds"
+    terminal = _m412a_loop_snapshot(
+        case_id, feature_ids, all_rounds, old["pointer"],
+        phase="terminal", status="closed", termination_reason=reason,
+        next_state=next_state,
+    )
+    selection = _m412a_persist_loop(
+        database, workspace, case_id, routes["coordinator"], terminal,
+        ["paper-round:m4-10:paper_round_003"],
+        validated_rounds=all_rounds,
+    )
+    _update_case(database, case_id, "active", case_phase)
+    return _m412a_return(case_id, selection, terminal, result_status)
 
 
 def _run_m4_5(
@@ -15793,6 +16575,7 @@ def run_case(
     m4_8: bool = False,
     m4_10: bool = False,
     m4_11: bool = False,
+    m4_12a: bool = False,
     paper_round_id: str = "paper_round_001",
     paper_search_goal: str = "novelty_search",
     known_paper_ids: Sequence[str] = (),
@@ -15805,7 +16588,7 @@ def run_case(
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None = None,
 ) -> dict:
     route_snapshots = _execution_routes(execution_profile, routes)
-    if m4_6 or m4_8 or m4_10 or m4_11:
+    if m4_6 or m4_8 or m4_10 or m4_11 or m4_12a:
         m46_fetch_agent = m46_fetch_agent or m45_fetch_agent
         m46_compare_agent = m46_compare_agent or m45_compare_agent
     if execution_profile == "fixture" and runtime_candidates is not None:
@@ -15819,8 +16602,8 @@ def run_case(
     m3_requested = any(value is not None for value in (
         m3_agents, epo_search, compare_fetch_source, m3_prompts
     ))
-    if (m4_4 or m4_5 or m4_6 or m4_8 or m4_10 or m4_11) and m3_requested:
-        raise M2Error("M4.4/M4.5/M4.6/M4.8/M4.10/M4.11 consume selected M2 artifacts and do not run M3")
+    if (m4_4 or m4_5 or m4_6 or m4_8 or m4_10 or m4_11 or m4_12a) and m3_requested:
+        raise M2Error("M4.4/M4.5/M4.6/M4.8/M4.10/M4.11/M4.12a consume selected M2 artifacts and do not run M3")
     if m3_requested:
         if epo_search is None or compare_fetch_source is None:
             raise M2Error("M3 requires both EPO search and fulltext sources")
@@ -15843,21 +16626,21 @@ def run_case(
             )
         ):
             raise M2Error("formal M3 source contracts are not configured")
-    if sum((m4_1, m4_2, m4_3, m4_4, m4_5, m4_6, m4_8, m4_10, m4_11)) > 1:
-        raise M2Error("M4.1, M4.2, M4.3, M4.4, M4.5, M4.6, M4.8, M4.10, and M4.11 are mutually exclusive")
+    if sum((m4_1, m4_2, m4_3, m4_4, m4_5, m4_6, m4_8, m4_10, m4_11, m4_12a)) > 1:
+        raise M2Error("M4 milestones are mutually exclusive")
     if (m4_1 or m4_2 or m4_3) and not m3_requested:
         raise M2Error("M4 requires the M3 Search, Screen, Fetch, Compare runtime")
-    if m4_4 or m4_11:
+    if m4_4 or m4_11 or m4_12a:
         if execution_profile == "fixture" and (
             not callable(paper_agent) or not callable(pscreen_agent)
         ):
-            raise M2Error("M4.4/M4.11 fixture requires Paper and PScreen agents")
+            raise M2Error("M4.4/M4.11/M4.12a fixture requires Paper and PScreen agents")
         if execution_profile == "formal" and (paper_agent is not None or pscreen_agent is not None):
-            raise M2Error("formal M4.4/M4.11 agents are fixed by the runtime")
+            raise M2Error("formal M4.4/M4.11/M4.12a agents are fixed by the runtime")
         if execution_profile == "formal" and (
             runtime_candidates is None or not set(PAPER_MODELS) <= set(runtime_candidates)
         ):
-            raise M2Error("formal M4.4/M4.11 model candidates are not configured")
+            raise M2Error("formal M4.4/M4.11/M4.12a model candidates are not configured")
     if m4_5:
         if execution_profile == "fixture" and (
             not callable(m45_fetch_agent) or not callable(m45_compare_agent)
@@ -15871,24 +16654,25 @@ def run_case(
             runtime_candidates is None or not {"fetch", "compare"} <= set(runtime_candidates)
         ):
             raise M2Error("formal M4.5 model candidates are not configured")
-    if m4_6 or m4_8 or m4_10 or m4_11:
+    if m4_6 or m4_8 or m4_10 or m4_11 or m4_12a:
         if execution_profile == "fixture" and (
             not callable(m46_fetch_agent) or not callable(m46_compare_agent)
         ):
-            raise M2Error("M4.6/M4.8/M4.10/M4.11 fixture requires Fetch and Compare agents")
+            raise M2Error("M4.6/M4.8/M4.10/M4.11/M4.12a fixture requires Fetch and Compare agents")
         if execution_profile == "formal" and (
             m46_fetch_agent is not None or m46_compare_agent is not None
         ):
-            raise M2Error("formal M4.6/M4.8/M4.10/M4.11 agents are fixed by the runtime")
+            raise M2Error("formal M4.6/M4.8/M4.10/M4.11/M4.12a agents are fixed by the runtime")
         if execution_profile == "formal" and (
             runtime_candidates is None or not {"fetch", "compare"} <= set(runtime_candidates)
         ):
-            raise M2Error("M4.6/M4.8/M4.10/M4.11 formal model candidates are not configured")
-    if m4_11 and (
-        not isinstance(public_doi_tools, Mapping)
-        or not callable(public_doi_tools.get("fetch_source"))
-    ):
-        raise M2Error("M4.11 requires the public_doi adapter")
+            raise M2Error("M4.6/M4.8/M4.10/M4.11/M4.12a formal model candidates are not configured")
+    if m4_11 or m4_12a:
+        if (
+            not isinstance(public_doi_tools, Mapping)
+            or not callable(public_doi_tools.get("fetch_source"))
+        ):
+            raise M2Error("M4.11/M4.12a requires the public_doi adapter")
     if m4_10 and (
         not isinstance(public_doi_tools, Mapping)
         or not callable(public_doi_tools.get("fetch_source"))
@@ -15903,7 +16687,7 @@ def run_case(
         for role in M3_MODELS
     }
     capacities = _m3_capacities() if (
-        m3_requested or m4_4 or m4_5 or m4_6 or m4_8 or m4_10 or m4_11
+        m3_requested or m4_4 or m4_5 or m4_6 or m4_8 or m4_10 or m4_11 or m4_12a
     ) else None
     case_id, case_workspace, database = _case_paths(workspace_root, identifier)
     with case_lock(case_workspace):
@@ -16000,6 +16784,17 @@ def run_case(
         if final["node_position"] == "complete":
             if m4_11:
                 return _run_m4_11(
+                    database, case_workspace, case_id, execution_profile,
+                    route_snapshots, capacities, paper_agent, pscreen_agent,
+                    paper_tools, m46_fetch_agent, m46_compare_agent,
+                    anna_tools, pdf_tools, public_doi_tools or {}, runtime_candidates,
+                    paper_round_id=paper_round_id,
+                    paper_search_goal=paper_search_goal,
+                    known_paper_ids=known_paper_ids,
+                    known_dois=known_dois,
+                )
+            if m4_12a:
+                return _run_m4_12a(
                     database, case_workspace, case_id, execution_profile,
                     route_snapshots, capacities, paper_agent, pscreen_agent,
                     paper_tools, m46_fetch_agent, m46_compare_agent,
