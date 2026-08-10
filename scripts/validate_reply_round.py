@@ -1804,23 +1804,9 @@ def validate_evidence_recheck(
         feature, feature_path = selected_root_result(task_dir, state, "feature", "feature", errors)
         compares = selected_root_compares(task_dir, state, doc_ids if isinstance(doc_ids, list) else [], errors)
         compare_files = [str(path.relative_to(task_dir)) for _result, path in compares]
-        projected_feature_ids = {
-            feature_id
-            for projection in amendment.get("claim_projection", [])
-            if isinstance(projection, dict)
-            for feature_id in projection.get("reused_feature_ids", [])
-            if isinstance(feature_id, str)
-        }
         for compare, compare_path in compares:
             matrix = compare.get("feature_matrix")
-            matrix_ids = {
-                item.get("feature_id") for item in matrix if isinstance(item, dict)
-            } if isinstance(matrix, list) else set()
-            require(
-                isinstance(matrix, list) and projected_feature_ids <= matrix_ids,
-                f"{compare_path}: root compare must map every reused projected feature",
-                errors,
-            )
+            validate_feature_matrix(feature, matrix, compare_path, errors)
         nested = {"judge": pointer.get("judge")}
         judge, judge_path = selected_named_json(
             task_dir, state, nested, "judge", "judge", f"reply-judge:oa_{notice_round:02d}", round_id, errors

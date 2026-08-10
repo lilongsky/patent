@@ -514,6 +514,64 @@ def _recheck_doc_ids(task_dir: Path, state: dict[str, Any]) -> list[str]:
     return doc_ids
 
 
+def _track_selected_root_result(
+    task_dir: Path,
+    state: dict[str, Any],
+    task_key: str,
+    agent: str,
+    reads: list[_FileRead],
+) -> None:
+    errors: list[str] = []
+    _result, path = VALIDATOR.selected_root_result(task_dir, state, task_key, agent, errors)
+    if errors or path is None:
+        raise CandidateError(_sanitize_error(errors[0] if errors else f"selected root {task_key} is unavailable"))
+    task = state.get("tasks", {}).get(task_key) if isinstance(state.get("tasks"), dict) else None
+    attempts = task.get("attempts") if isinstance(task, dict) else None
+    attempt_id = task.get("selected_attempt") if isinstance(task, dict) else None
+    attempt = next(
+        (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
+        None,
+    ) if isinstance(attempts, list) else None
+    if not isinstance(attempt, dict):
+        raise CandidateError(f"selected root {task_key} attempt is unavailable")
+    read, _value = _read_file(path, f"selected root {task_key}", parse_json=True, reads=reads)
+    _require_stored_hash(attempt, read.digest)
+
+
+def _track_judge_only_root_dependencies(
+    task_dir: Path, state: dict[str, Any], doc_ids: list[str], reads: list[_FileRead]
+) -> None:
+    _track_selected_root_result(task_dir, state, "feature", "feature", reads)
+    _track_selected_root_result(task_dir, state, "judge", "judge", reads)
+    errors: list[str] = []
+    compares = VALIDATOR.selected_root_compares(task_dir, state, doc_ids, errors)
+    if errors:
+        raise CandidateError(_sanitize_error(errors[0]))
+    tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    selected: dict[tuple[str, Path], str] = {}
+    for task_key, task in tasks.items():
+        if not isinstance(task_key, str) or not isinstance(task, dict):
+            continue
+        if (
+            task.get("agent") != "compare"
+            or task.get("reply_round_id") is not None
+            or not isinstance(task.get("selected_attempt"), str)
+        ):
+            continue
+        root_errors: list[str] = []
+        result, path = VALIDATOR.selected_root_result(task_dir, state, task_key, "compare", root_errors)
+        if root_errors:
+            raise CandidateError(_sanitize_error(root_errors[0]))
+        doc_id = result.get("doc_id") if isinstance(result, dict) else None
+        if isinstance(doc_id, str) and path is not None:
+            selected[(doc_id, path)] = task_key
+    for compare, path in compares:
+        task_key = selected.get((compare.get("doc_id"), path))
+        if task_key is None:
+            raise CandidateError("selected root compare attempt is unavailable")
+        _track_selected_root_result(task_dir, state, task_key, "compare", reads)
+
+
 def _recheck_metadata_inputs(
     task_dir: Path,
     state: dict[str, Any],
@@ -964,6 +1022,9 @@ def evaluate_candidate(
     if context["kind"] != "recheck":
         synthetic_round["status"] = round_status
     _validate_round_candidate(task_dir, synthetic)
+    if context["kind"] == "recheck" and context["recheck_kind"] == "judge":
+        if _recheck_route(task_dir, round_state, reads=reads) == "reuse_feature_compare_rerun_judge":
+            _track_judge_only_root_dependencies(task_dir, state, _recheck_doc_ids(task_dir, state), reads)
 
     return {
         "context": context,

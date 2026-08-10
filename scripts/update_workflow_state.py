@@ -41,6 +41,10 @@ REPLY_ROUND_SELECTED_POINTERS = (
     "selected_case_documents", "selected_amendment_review", "selected_reply_precheck",
     "selected_reply_review", "selected_reply", "selected_evidence_recheck",
 )
+REPLY_ROUND_IDENTITY_FIELDS = frozenset({
+    "notice_round", "application_number", "input_manifest_file", "input_manifest_sha256",
+    "oa_task_info_file", "oa_task_info_sha256",
+})
 REPLY_ATTEMPT_METADATA_FIELDS = frozenset({
     "result_sha256",
 })
@@ -271,6 +275,21 @@ def _reply_task_operation_is_protected(pointer: str) -> bool:
     return field == "result_sha256" or len(parts) != 5
 
 
+def _reply_round_identity_operation_is_protected(
+    pointer: str, state: dict[str, Any] | None,
+) -> bool:
+    try:
+        parts = pointer_parts(pointer)
+    except ValueError:
+        return False
+    if len(parts) < 3 or parts[0] != "reply_rounds" or not REPLY_ROUND_ROOT_RE.fullmatch(
+        f"/{parts[0]}/{parts[1]}"
+    ):
+        return False
+    rounds = state.get("reply_rounds") if isinstance(state, dict) else None
+    return isinstance(rounds, dict) and parts[1] in rounds and parts[2] in REPLY_ROUND_IDENTITY_FIELDS
+
+
 def _reply_result_hash_operation_is_allowed(
     pointer: str, operation: dict[str, Any], state: dict[str, Any] | None,
 ) -> bool:
@@ -364,6 +383,8 @@ def reject_cli_reply_selection_operations(operations: object, state: dict[str, A
             raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
         if pointer == "/reply_rounds":
             raise ValueError("Reply V1 selection/status is reserved for validate_reply_candidate --apply")
+        if _reply_round_identity_operation_is_protected(pointer, state):
+            raise ValueError("Reply V1 round identity is immutable and reserved for dedicated lifecycle helpers")
         if _reply_task_operation_is_protected(pointer):
             if _reply_result_hash_operation_is_allowed(pointer, operation, state):
                 canonical_path = tuple(pointer_parts(pointer))

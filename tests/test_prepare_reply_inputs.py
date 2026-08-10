@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "prepare_reply_inputs.py"
@@ -56,6 +57,37 @@ class PrepareReplyInputsTest(unittest.TestCase):
         inputs["previous_office_action"][0].write_bytes(b"%PDF-1.7\nchanged")
         self.assertNotEqual(PREPARER.sha256_file(copied), PREPARER.sha256_file(inputs["previous_office_action"][0]))
         self.assertTrue(inputs["previous_office_action"][0].is_file())
+
+    def test_copy_collision_race_preserves_competitor(self):
+        source = self.write("race.txt", b"source")
+        workspace = self.workspace.resolve()
+        destination = workspace / "reply_rounds/oa_03_reply/inputs/race/copy.txt"
+        destination.parent.mkdir(parents=True)
+        real_link = PREPARER.os.link
+
+        def race(temporary, target, *args, **kwargs):
+            Path(target).write_bytes(b"competitor")
+            return real_link(temporary, target, *args, **kwargs)
+
+        with mock.patch.object(PREPARER.os, "link", side_effect=race):
+            with self.assertRaisesRegex(ValueError, "immutable copy collision"):
+                PREPARER.copy_immutable(source, destination, PREPARER.sha256_file(source), workspace)
+        self.assertEqual(destination.read_bytes(), b"competitor")
+
+    def test_manifest_collision_race_preserves_competitor(self):
+        workspace = self.workspace.resolve()
+        destination = workspace / "reply_rounds/oa_03_reply/input_manifests/manifest.json"
+        real_link = PREPARER.os.link
+
+        def race(temporary, target, *args, **kwargs):
+            Path(target).parent.mkdir(parents=True, exist_ok=True)
+            Path(target).write_bytes(b"competitor")
+            return real_link(temporary, target, *args, **kwargs)
+
+        with mock.patch.object(PREPARER.os, "link", side_effect=race):
+            with self.assertRaisesRegex(ValueError, "different immutable manifest"):
+                PREPARER.write_immutable(destination, b"manifest", workspace)
+        self.assertEqual(destination.read_bytes(), b"competitor")
 
     def test_dry_run_leaves_workspace_unchanged(self):
         result = PREPARER.prepare_inputs(

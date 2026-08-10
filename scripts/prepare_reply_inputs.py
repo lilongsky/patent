@@ -135,6 +135,14 @@ def validate_write_path(path: Path, workspace_root: Path, label: str) -> Path:
     return resolved
 
 
+def _link_once(temporary: Path, destination: Path) -> bool:
+    try:
+        os.link(temporary, destination)
+    except FileExistsError:
+        return False
+    return True
+
+
 def copy_immutable(source: Path, destination: Path, expected_sha256: str, workspace_root: Path) -> None:
     destination = validate_write_path(destination, workspace_root, "immutable input destination")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -156,7 +164,10 @@ def copy_immutable(source: Path, destination: Path, expected_sha256: str, worksp
             os.fsync(handle.fileno())
         if sha256_file(temporary) != expected_sha256:
             raise ValueError(f"source changed while copying: {source}")
-        os.replace(temporary, destination)
+        if not _link_once(temporary, destination):
+            destination = validate_write_path(destination, workspace_root, "immutable input destination")
+            if not destination.is_file() or sha256_file(destination) != expected_sha256:
+                raise ValueError(f"immutable copy collision: {destination}")
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -178,7 +189,11 @@ def write_immutable(path: Path, payload: bytes, workspace_root: Path) -> bool:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        if not _link_once(temporary, path):
+            path = validate_write_path(path, workspace_root, "immutable manifest path")
+            if not path.is_file() or path.read_bytes() != payload:
+                raise ValueError(f"reply round already has a different immutable manifest: {path}")
+            return False
     finally:
         temporary.unlink(missing_ok=True)
     return True

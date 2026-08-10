@@ -183,6 +183,64 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             {"op": "add", "path": "/reply_rounds/oa_03_reply", "value": {"status": "input_ready"}},
         ])
 
+    def test_generic_cli_guard_rejects_existing_reply_round_identity(self):
+        original = {
+            "revision": 1,
+            "reply_rounds": {"oa_03_reply": {
+                "notice_round": 3,
+                "application_number": "CN2024000001A",
+                "status": "completed",
+                "input_manifest_file": "reply_rounds/oa_03_reply/input_manifests/manifest.json",
+                "input_manifest_sha256": "0" * 64,
+                "oa_task_info_file": "reply_rounds/oa_03_reply/oa_03_task_info.json",
+                "oa_task_info_sha256": "1" * 64,
+                "selected_reply": {"task_key": "reply:oa_03", "attempt_id": "attempt_001"},
+            }},
+        }
+        for field in (
+            "notice_round", "application_number", "input_manifest_file", "input_manifest_sha256",
+            "oa_task_info_file", "oa_task_info_sha256",
+        ):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                state_path = Path(directory) / "workflow_state.json"
+                state_path.write_text(json.dumps(original), encoding="utf-8")
+                before = state_path.read_bytes()
+                with self.assertRaisesRegex(ValueError, "round identity is immutable"):
+                    UPDATER.update_state(
+                        state_path, 1,
+                        [{"op": "replace", "path": f"/reply_rounds/oa_03_reply/{field}", "value": "changed"}],
+                        protect_reply_selection=True,
+                    )
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_generic_cli_rejects_move_copy_from_reply_round_identity(self):
+        original = {
+            "revision": 1,
+            "misc": "unchanged",
+            "reply_rounds": {"oa_03_reply": {
+                "application_number": "CN2024000001A",
+            }},
+        }
+        for operation in (
+            {
+                "op": "move",
+                "from": "/reply_rounds/oa_03_reply/application_number",
+                "path": "/misc",
+            },
+            {
+                "op": "copy",
+                "from": "/reply_rounds/oa_03_reply/application_number",
+                "path": "/misc",
+            },
+        ):
+            with self.subTest(operation=operation["op"]), tempfile.TemporaryDirectory() as directory:
+                state_path = Path(directory) / "workflow_state.json"
+                state_path.write_text(json.dumps(original), encoding="utf-8")
+                before = state_path.read_bytes()
+                with self.assertRaisesRegex(ValueError, "operations require op=add\\|replace\\|remove"):
+                    UPDATER.update_state(state_path, 1, [operation], protect_reply_selection=True)
+                self.assertEqual(state_path.read_bytes(), before)
+
     def test_generic_cli_guard_rejects_overlapping_paths_and_terminal_round_rewrites(self):
         state = {
             "tasks": {"reply-review:oa_03": {"status": "completed", "attempts": [{"status": "completed"}]}},
