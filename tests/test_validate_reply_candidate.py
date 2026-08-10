@@ -488,6 +488,47 @@ class CandidateGateTest(unittest.TestCase):
         self.assertEqual(
             self._call_candidate_gate("amendment-review:oa_03", "attempt_001"), 0)
 
+    def test_case_document_candidate_selects_first_pointer(self):
+        role = "amended_claims"
+        task_key = f"case-document:oa_03:{role}"
+        task = self.state["tasks"][task_key]
+        task.pop("selected_attempt", None)
+        task["status"] = "running"
+        attempt = task["attempts"][0]
+        attempt["status"] = "running"
+        result = json.loads((self.root / attempt["output_file"]).read_text(encoding="utf-8"))
+        attempt["input_files"] = [result["source_copy_path"]]
+        round_state = self.state["reply_rounds"][self.round_id]
+        round_state["status"] = "input_ready"
+        round_state["selected_case_documents"].pop(role)
+        for field in ("selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply"):
+            round_state.pop(field, None)
+        self.state["running_tasks"] = [{
+            "task_key": task_key,
+            "agent": "fetch",
+            "attempt_id": "attempt_001",
+            "attempt_dir": attempt["attempt_dir"],
+            "output_file": attempt["output_file"],
+            "input_files": attempt["input_files"],
+            "status": "running",
+        }]
+        self._save_state()
+
+        before = json.loads((self.root / "workflow_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(self._call_candidate_apply(task_key, "attempt_001"), 0)
+        after = json.loads((self.root / "workflow_state.json").read_text(encoding="utf-8"))
+        selected_task = after["tasks"][task_key]
+        self.assertEqual(after["revision"], before["revision"] + 1)
+        self.assertEqual(selected_task["selected_attempt"], "attempt_001")
+        self.assertEqual(selected_task["status"], "completed")
+        self.assertEqual(selected_task["attempts"][0]["status"], "completed")
+        self.assertIn(role, after["reply_rounds"][self.round_id]["selected_case_documents"])
+        self.assertEqual(after["reply_rounds"][self.round_id]["status"], "input_ready")
+        self.assertEqual(after["running_tasks"], [])
+        errors = []
+        VALIDATOR.validate_reply_rounds(self.root, after, errors)
+        self.assertEqual(errors, [])
+
     def test_amendment_candidate_blocked_input_passes_with_blocked_status(self):
         """Structurally valid blocked_input amendment candidate passes with synthetic blocked status."""
         result = json.loads(self.amendment_path.read_text(encoding="utf-8"))

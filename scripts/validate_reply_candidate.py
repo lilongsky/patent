@@ -38,6 +38,7 @@ AMENDMENT_RE = re.compile(r"^amendment-review:oa_(\d{2})$")
 PRECHECK_RE = re.compile(r"^reply-review-precheck:oa_(\d{2})$")
 REVIEW_RE = re.compile(r"^reply-review:oa_(\d{2})$")
 REPLY_RE = re.compile(r"^reply:oa_(\d{2})$")
+CASE_DOCUMENT_RE = re.compile(r"^case-document:oa_(\d{2}):([a-z][a-z0-9_]*)$")
 
 
 class CandidateError(ValueError):
@@ -101,6 +102,18 @@ def _json_pointer_token(value: str) -> str:
 
 
 def _context(candidate_key: str) -> dict[str, str]:
+    match = CASE_DOCUMENT_RE.fullmatch(candidate_key)
+    if match:
+        number, role = match.groups()
+        return {
+            "kind": "case_document",
+            "number": number,
+            "role": role,
+            "stage": f"case_document_oa_{number}_{role}",
+            "agent": "fetch",
+            "pointer_field": "selected_case_documents",
+            "round_id": f"oa_{number}_reply",
+        }
     for expression, stage, agent, pointer_field in (
         (AMENDMENT_RE, "amendment-review", "amendment-review", "selected_amendment_review"),
         (PRECHECK_RE, "reply-review-precheck", "reply-review", "selected_reply_precheck"),
@@ -111,6 +124,7 @@ def _context(candidate_key: str) -> dict[str, str]:
         if match:
             number = match.group(1)
             return {
+                "kind": "stage",
                 "number": number,
                 "stage": stage,
                 "agent": agent,
@@ -156,7 +170,11 @@ def _exact_attempt_paths(
     outcome: str | None,
     strict_reply: bool,
 ) -> tuple[Path, Path | None]:
-    attempt_dir = f"attempts/{context['stage'].replace('-', '_')}_oa_{context['number']}/{attempt_id}"
+    attempt_dir = (
+        f"attempts/{context['stage']}/{attempt_id}"
+        if context["kind"] == "case_document"
+        else f"attempts/{context['stage'].replace('-', '_')}_oa_{context['number']}/{attempt_id}"
+    )
     if attempt.get("attempt_dir") != attempt_dir:
         raise CandidateError("candidate attempt_dir is not exact")
     if context["agent"] == "reply":
@@ -295,6 +313,15 @@ def _pending_marker_index(
 
 
 def _require_pending_round(round_state: dict[str, Any], context: dict[str, str]) -> None:
+    if context["kind"] == "case_document":
+        if round_state.get("status") != "input_ready":
+            raise CandidateError("case-document selection requires input_ready round")
+        selected = round_state.get("selected_case_documents")
+        if selected is not None and not isinstance(selected, dict):
+            raise CandidateError("selected case-document pointers are invalid")
+        if isinstance(selected, dict) and context["role"] in selected:
+            raise CandidateError("case-document role is already selected")
+        return
     pointer = context["pointer_field"]
     expected_status = {
         "selected_amendment_review": "input_ready",
@@ -364,6 +391,31 @@ def evaluate_candidate(
         candidate_result = _load_json(output_path, "candidate result")
         if candidate_result.get("task_key") != candidate_key or candidate_result.get("attempt_id") != attempt_id:
             raise CandidateError("candidate result identity mismatch")
+        if context["kind"] == "case_document":
+            manifest_errors: list[str] = []
+            manifest, _hashes = VALIDATOR.validate_manifest(
+                task_dir, context["round_id"], round_state, manifest_errors
+            )
+            roles = {
+                entry.get("role")
+                for entry in (manifest.get("inputs", []) if isinstance(manifest, dict) else [])
+                if isinstance(entry, dict)
+            }
+            if manifest_errors or context["role"] not in roles:
+                raise CandidateError("case-document role is not in the input manifest")
+            fetch_errors = VALIDATOR.FETCH_VALIDATOR.validate_result(
+                candidate_result,
+                "case_document",
+                candidate_key,
+                attempt_id,
+                candidate_result.get("file_path") if isinstance(candidate_result.get("file_path"), str) else None,
+                task_dir,
+                output_path,
+            )
+            if fetch_errors:
+                raise CandidateError(_sanitize_error(fetch_errors[0]))
+            if candidate_result.get("status") != "success" or candidate_result.get("case_document_role") != context["role"]:
+                raise CandidateError("case-document candidate is not a successful role-bound result")
 
     pointer: dict[str, Any] = {
         "task_key": candidate_key,
@@ -377,7 +429,11 @@ def evaluate_candidate(
     else:
         pointer["result_file"] = attempt["output_file"]
 
-    if context["agent"] == "amendment-review":
+    if context["kind"] == "case_document":
+        round_status = round_state.get("status")
+        if round_status != "input_ready":
+            raise CandidateError("case-document selection requires input_ready round")
+    elif context["agent"] == "amendment-review":
         assert candidate_result is not None
         _validate_anchor(task_dir, attempt, candidate_result, context, attempt_id)
         gate = candidate_result.get("gate")
@@ -424,7 +480,16 @@ def evaluate_candidate(
         )
     ]
     synthetic_round = synthetic["reply_rounds"][context["round_id"]]
-    synthetic_round[context["pointer_field"]] = pointer
+    if context["kind"] == "case_document":
+        selected = synthetic_round.get("selected_case_documents")
+        if selected is None:
+            selected = {}
+        if not isinstance(selected, dict):
+            raise CandidateError("selected case-document pointers are invalid")
+        selected[context["role"]] = pointer
+        synthetic_round["selected_case_documents"] = selected
+    else:
+        synthetic_round[context["pointer_field"]] = pointer
     if context["pointer_field"] == "selected_amendment_review":
         synthetic_round.pop("selected_reply_precheck", None)
         synthetic_round.pop("selected_reply_review", None)
@@ -467,10 +532,26 @@ def _selection_operations(
         {"op": "replace", "path": f"/tasks/{token}/attempts/{attempt_index}/status", "value": "completed"},
         {"op": "add", "path": f"/tasks/{token}/selected_attempt", "value": attempt_id},
         {"op": "replace", "path": f"/tasks/{token}/status", "value": "completed"},
-        {"op": "add", "path": f"/reply_rounds/{round_token}/{pointer_field}", "value": selection["pointer"]},
-        {"op": "replace", "path": f"/reply_rounds/{round_token}/status", "value": selection["round_status"]},
         {"op": "remove", "path": f"/running_tasks/{marker_index}"},
     ]
+    if context["kind"] == "case_document":
+        if round_state.get("selected_case_documents") is None:
+            operations.append({
+                "op": "add",
+                "path": f"/reply_rounds/{round_token}/selected_case_documents",
+                "value": {context["role"]: selection["pointer"]},
+            })
+        else:
+            operations.append({
+                "op": "add",
+                "path": f"/reply_rounds/{round_token}/selected_case_documents/{_json_pointer_token(context['role'])}",
+                "value": selection["pointer"],
+            })
+    else:
+        operations.extend([
+            {"op": "add", "path": f"/reply_rounds/{round_token}/{pointer_field}", "value": selection["pointer"]},
+            {"op": "replace", "path": f"/reply_rounds/{round_token}/status", "value": selection["round_status"]},
+        ])
     trial = _deep_copy(state)
     UPDATER.apply_operations(trial, operations)
     if trial != selection["synthetic_state"]:
