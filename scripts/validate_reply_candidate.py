@@ -39,7 +39,7 @@ PRECHECK_RE = re.compile(r"^reply-review-precheck:oa_(\d{2})$")
 REVIEW_RE = re.compile(r"^reply-review:oa_(\d{2})$")
 REPLY_RE = re.compile(r"^reply:oa_(\d{2})$")
 CASE_DOCUMENT_RE = re.compile(r"^case-document:oa_(\d{2}):([a-z][a-z0-9_]*)$")
-RECHECK_JUDGE_RE = re.compile(r"^reply-judge:oa_(\d{2})$")
+RECHECK_TASK_RE = re.compile(r"^reply-(feature|compare|judge):oa_(\d{2})(?::([A-Za-z0-9._:-]+))?$")
 
 
 class CandidateError(ValueError):
@@ -115,14 +115,25 @@ def _context(candidate_key: str) -> dict[str, str]:
             "pointer_field": "selected_case_documents",
             "round_id": f"oa_{number}_reply",
         }
-    match = RECHECK_JUDGE_RE.fullmatch(candidate_key)
+    match = RECHECK_TASK_RE.fullmatch(candidate_key)
     if match:
-        number = match.group(1)
+        kind, number, doc_id = match.groups()
+        if (kind == "compare") != bool(doc_id):
+            raise CandidateError("recheck task namespace is invalid")
+        doc_id_fs = ""
+        if doc_id:
+            try:
+                doc_id_fs = VALIDATOR.recheck_task_key_fs(doc_id)
+            except ValueError as exc:
+                raise CandidateError("recheck document id is invalid") from exc
         return {
             "kind": "recheck",
             "number": number,
-            "stage": "reply-judge",
-            "agent": "judge",
+            "stage": f"reply-{kind}",
+            "recheck_kind": kind,
+            "doc_id": doc_id or "",
+            "doc_id_fs": doc_id_fs,
+            "agent": kind,
             "pointer_field": "selected_evidence_recheck",
             "round_id": f"oa_{number}_reply",
         }
@@ -182,11 +193,14 @@ def _exact_attempt_paths(
     outcome: str | None,
     strict_reply: bool,
 ) -> tuple[Path, Path | None]:
-    attempt_dir = (
-        f"attempts/{context['stage']}/{attempt_id}"
-        if context["kind"] == "case_document"
-        else f"attempts/{context['stage'].replace('-', '_')}_oa_{context['number']}/{attempt_id}"
-    )
+    if context["kind"] == "case_document":
+        attempt_dir = f"attempts/{context['stage']}/{attempt_id}"
+    elif context["kind"] == "recheck" and context["recheck_kind"] == "compare":
+        attempt_dir = (
+            f"attempts/reply_compare_oa_{context['number']}_{context['doc_id_fs']}/{attempt_id}"
+        )
+    else:
+        attempt_dir = f"attempts/{context['stage'].replace('-', '_')}_oa_{context['number']}/{attempt_id}"
     if attempt.get("attempt_dir") != attempt_dir:
         raise CandidateError("candidate attempt_dir is not exact")
     if context["agent"] == "reply":
@@ -370,24 +384,20 @@ def _validate_round_candidate(task_dir: Path, state: dict[str, Any]) -> None:
         raise CandidateError(_sanitize_error(errors[0]))
 
 
-def _judge_only_recheck_pointer(
-    task_dir: Path,
-    state: dict[str, Any],
-    round_state: dict[str, Any],
-    judge_pointer: dict[str, Any],
-) -> dict[str, Any]:
-    """Build the one legal first pointer for the judge-only rerun route."""
-    if round_state.get("selected_evidence_recheck") is not None:
-        raise CandidateError("evidence recheck is already selected")
+def _recheck_route(task_dir: Path, round_state: dict[str, Any]) -> str:
     if round_state.get("status") != "reply_prechecked":
-        raise CandidateError("judge-only evidence recheck requires reply_prechecked round")
+        raise CandidateError("evidence recheck requires reply_prechecked round")
     precheck_pointer = round_state.get("selected_reply_precheck")
     if not isinstance(precheck_pointer, dict):
-        raise CandidateError("judge-only evidence recheck requires selected precheck")
+        raise CandidateError("evidence recheck requires selected precheck")
     precheck_path = _resolve(task_dir, precheck_pointer.get("result_file"), "selected precheck result_file")
-    precheck = _load_json(precheck_path, "selected precheck result")
-    if precheck.get("route") != "reuse_feature_compare_rerun_judge":
-        raise CandidateError("judge-only evidence recheck requires reuse_feature_compare_rerun_judge route")
+    route = _load_json(precheck_path, "selected precheck result").get("route")
+    if route not in {"reuse_feature_compare_rerun_judge", "rerun_feature_compare_judge"}:
+        raise CandidateError("evidence recheck route is invalid")
+    return route
+
+
+def _recheck_doc_ids(task_dir: Path, state: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     doc_ids = VALIDATOR.selected_root_judge_doc_ids(task_dir, state, errors)
     if errors:
@@ -397,12 +407,157 @@ def _judge_only_recheck_pointer(
         if errors:
             raise CandidateError(_sanitize_error(errors[0]))
     if not isinstance(doc_ids, list) or not doc_ids:
-        raise CandidateError("judge-only evidence recheck requires selected root-judge literature")
+        raise CandidateError("evidence recheck requires selected literature")
+    return doc_ids
+
+
+def _recheck_metadata_inputs(
+    task_dir: Path,
+    state: dict[str, Any],
+    round_state: dict[str, Any],
+) -> tuple[dict[str, Any], Path, str, object]:
+    errors: list[str] = []
+    notice_round = round_state.get("notice_round")
+    if type(notice_round) is not int:
+        raise CandidateError("evidence recheck notice round is invalid")
+    amendment, _amendment_path = VALIDATOR.selected_json(
+        task_dir, state, round_state, "selected_amendment_review", "amendment-review", notice_round, errors
+    )
+    task_info, task_info_path = VALIDATOR.validate_material_task_info(
+        task_dir, f"oa_{notice_round:02d}_reply", round_state,
+        amendment if isinstance(amendment, dict) else {}, errors, required=True,
+    )
+    if errors or not isinstance(amendment, dict) or task_info is None or task_info_path is None:
+        raise CandidateError(_sanitize_error(errors[0] if errors else "evidence recheck metadata is unavailable"))
+    basis = amendment.get("claims_basis")
+    claims_sha256 = basis.get("claims_sha256") if isinstance(basis, dict) else None
+    task_info_sha256 = round_state.get("oa_task_info_sha256")
+    return amendment, task_info_path, task_info_sha256, claims_sha256
+
+
+def _validate_intermediate_recheck_result(
+    task_dir: Path,
+    state: dict[str, Any],
+    round_state: dict[str, Any],
+    context: dict[str, str],
+    result: dict[str, Any],
+    result_path: Path,
+) -> None:
+    _amendment, task_info_path, task_info_sha256, claims_sha256 = _recheck_metadata_inputs(
+        task_dir, state, round_state
+    )
+    errors: list[str] = []
+    VALIDATOR.validate_recheck_metadata(
+        task_dir, result, result_path, task_info_path, task_info_sha256, claims_sha256, errors
+    )
+    if context["recheck_kind"] == "compare":
+        doc_id = context["doc_id"]
+        VALIDATOR.require(result.get("doc_id") == doc_id, f"{result_path}: recheck compare doc_id mismatch", errors)
+        selected_fetches = VALIDATOR.selected_fetch_fulltexts(task_dir, state, errors)
+        fetched = selected_fetches.get(doc_id)
+        VALIDATOR.require(fetched is not None, f"{result_path}: selected fetch fulltext is missing", errors)
+        if isinstance(fetched, dict):
+            VALIDATOR.require(
+                result.get("selected_fulltext_file") == fetched.get("file"),
+                f"{result_path}: selected_fulltext_file must use selected fetch artifact",
+                errors,
+            )
+            VALIDATOR.require(
+                result.get("selected_fulltext_sha256") == fetched.get("sha256"),
+                f"{result_path}: selected_fulltext_sha256 mismatch",
+                errors,
+            )
+    if errors:
+        raise CandidateError(_sanitize_error(errors[0]))
+
+
+def _selected_recheck_pointer(
+    task_dir: Path,
+    state: dict[str, Any],
+    task_key: str,
+) -> dict[str, Any]:
+    context = _context(task_key)
+    if context["kind"] != "recheck":
+        raise CandidateError("selected recheck task key is invalid")
+    tasks = state.get("tasks")
+    task = tasks.get(task_key) if isinstance(tasks, dict) else None
+    if not isinstance(task, dict) or task.get("agent") != context["agent"]:
+        raise CandidateError("selected recheck task is not registered")
+    if task.get("reply_round_id") != context["round_id"]:
+        raise CandidateError("selected recheck task has another reply round")
+    attempt_id = task.get("selected_attempt")
+    attempts = task.get("attempts")
+    attempt = next(
+        (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
+        None,
+    ) if isinstance(attempts, list) else None
+    if (
+        not isinstance(attempt_id, str)
+        or not isinstance(attempt, dict)
+        or task.get("status") != "completed"
+        or attempt.get("status") not in {"completed", "late_completed"}
+    ):
+        raise CandidateError("selected recheck task is not completed")
+    output_path, _ = _exact_attempt_paths(
+        task_dir, attempt, context, attempt_id, outcome=None, strict_reply=True
+    )
+    result_sha256 = _require_stored_hash(attempt, output_path)
     return {
-        "mode": "judge_only",
-        "existing_doc_ids": doc_ids,
-        "judge": judge_pointer,
+        "task_key": task_key,
+        "attempt_id": attempt_id,
+        "result_file": attempt["output_file"],
+        "result_sha256": result_sha256,
     }
+
+
+def _full_recheck_pointer(
+    task_dir: Path,
+    state: dict[str, Any],
+    candidate_key: str,
+    candidate_pointer: dict[str, Any],
+) -> dict[str, Any]:
+    context = _context(candidate_key)
+    if context.get("recheck_kind") != "judge":
+        raise CandidateError("full evidence recheck selection requires judge candidate")
+    doc_ids = _recheck_doc_ids(task_dir, state)
+    notice_round = context["number"]
+    feature_key = f"reply-feature:oa_{notice_round}"
+    feature = candidate_pointer if candidate_key == feature_key else _selected_recheck_pointer(task_dir, state, feature_key)
+    compares = []
+    for doc_id in doc_ids:
+        compare_key = f"reply-compare:oa_{notice_round}:{doc_id}"
+        compares.append(
+            candidate_pointer if candidate_key == compare_key
+            else _selected_recheck_pointer(task_dir, state, compare_key)
+        )
+    return {
+        "mode": "full",
+        "existing_doc_ids": doc_ids,
+        "feature": feature,
+        "compares": compares,
+        "judge": candidate_pointer,
+    }
+
+
+def _judge_recheck_pointer(
+    task_dir: Path,
+    state: dict[str, Any],
+    round_state: dict[str, Any],
+    candidate_key: str,
+    judge_pointer: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the first selected pointer for either recheck route."""
+    if round_state.get("selected_evidence_recheck") is not None:
+        raise CandidateError("evidence recheck is already selected")
+    route = _recheck_route(task_dir, round_state)
+    if route == "reuse_feature_compare_rerun_judge":
+        doc_ids = _recheck_doc_ids(task_dir, state)
+        return {
+            "mode": "judge_only",
+            "existing_doc_ids": doc_ids,
+            "judge": judge_pointer,
+        }
+    return _full_recheck_pointer(task_dir, state, candidate_key, judge_pointer)
 
 
 def _sanitize_error(value: str) -> str:
@@ -471,6 +626,17 @@ def evaluate_candidate(
                 raise CandidateError(_sanitize_error(fetch_errors[0]))
             if candidate_result.get("status") != "success" or candidate_result.get("case_document_role") != context["role"]:
                 raise CandidateError("case-document candidate is not a successful role-bound result")
+        elif context["kind"] == "recheck" and context["recheck_kind"] in {"feature", "compare"}:
+            route = _recheck_route(task_dir, round_state)
+            if route != "rerun_feature_compare_judge":
+                raise CandidateError("feature/compare selection requires rerun_feature_compare_judge route")
+            if context["recheck_kind"] == "compare":
+                _selected_recheck_pointer(
+                    task_dir, state, f"reply-feature:oa_{context['number']}"
+                )
+            _validate_intermediate_recheck_result(
+                task_dir, state, round_state, context, candidate_result, output_path
+            )
 
     pointer: dict[str, Any] = {
         "task_key": candidate_key,
@@ -484,8 +650,8 @@ def evaluate_candidate(
     else:
         pointer["result_file"] = attempt["output_file"]
 
-    if context["kind"] == "recheck":
-        pointer = _judge_only_recheck_pointer(task_dir, state, round_state, pointer)
+    if context["kind"] == "recheck" and context["recheck_kind"] == "judge":
+        pointer = _judge_recheck_pointer(task_dir, state, round_state, candidate_key, pointer)
 
     if context["kind"] == "case_document":
         round_status = round_state.get("status")
@@ -548,9 +714,9 @@ def evaluate_candidate(
             raise CandidateError("selected case-document pointers are invalid")
         selected[context["role"]] = pointer
         synthetic_round["selected_case_documents"] = selected
-    elif context["kind"] == "recheck":
+    elif context["kind"] == "recheck" and context["recheck_kind"] == "judge":
         synthetic_round["selected_evidence_recheck"] = pointer
-    else:
+    elif context["kind"] != "recheck":
         synthetic_round[context["pointer_field"]] = pointer
     if context["pointer_field"] == "selected_amendment_review":
         synthetic_round.pop("selected_reply_precheck", None)
@@ -610,13 +776,13 @@ def _selection_operations(
                 "path": f"/reply_rounds/{round_token}/selected_case_documents/{_json_pointer_token(context['role'])}",
                 "value": selection["pointer"],
             })
-    elif context["kind"] == "recheck":
+    elif context["kind"] == "recheck" and context["recheck_kind"] == "judge":
         operations.append({
             "op": "add",
             "path": f"/reply_rounds/{round_token}/selected_evidence_recheck",
             "value": selection["pointer"],
         })
-    else:
+    elif context["kind"] != "recheck":
         operations.extend([
             {"op": "add", "path": f"/reply_rounds/{round_token}/{pointer_field}", "value": selection["pointer"]},
             {"op": "replace", "path": f"/reply_rounds/{round_token}/status", "value": selection["round_status"]},

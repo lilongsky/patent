@@ -666,6 +666,86 @@ class CandidateGateTest(unittest.TestCase):
         finally:
             fixture.tearDown()
 
+    def test_full_recheck_cli_selects_feature_compare_then_judge(self):
+        fixture = ROUND_FIXTURE.ReplyRoundValidationTest("runTest")
+        fixture.setUp()
+        try:
+            amendment_path, _task_info, _feature_path, _compare_path, _judge_path = fixture.enable_material_recheck()
+            root = fixture.root
+            round_state = fixture.state["reply_rounds"][fixture.round_id]
+            round_state.pop("selected_evidence_recheck", None)
+            round_state.pop("selected_reply_review", None)
+            round_state.pop("selected_reply", None)
+            round_state["status"] = "reply_prechecked"
+
+            precheck_path = root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+            precheck_path.parent.mkdir(parents=True, exist_ok=True)
+            precheck_path.write_text(json.dumps({
+                "phase": "precheck", "task_key": "reply-review-precheck:oa_03", "attempt_id": "attempt_001",
+                "reply_round_id": fixture.round_id, "notice_round": 3, "application_number": "CN2024000001A",
+                "input_manifest_file": fixture.manifest_file, "input_manifest_sha256": fixture.manifest_sha,
+                "input_hashes": fixture.input_hashes,
+                "amendment_review_file": str(amendment_path.relative_to(root)),
+                "amendment_review_sha256": hashlib.sha256(amendment_path.read_bytes()).hexdigest(),
+                "points": [{
+                    "point_id": 1, "argument_summary": "point", "claim_basis": "explicit",
+                    "argument_merit": "unsupported", "outcome_impact": "none", "chain_coverage": "covered",
+                }],
+                "route": "rerun_feature_compare_judge", "uses_new_prior_art": False, "automatic_search": False,
+            }), encoding="utf-8")
+            fixture.state["tasks"]["reply-review-precheck:oa_03"] = {
+                "agent": "reply-review", "reply_round_id": fixture.round_id,
+                "selected_attempt": "attempt_001", "attempts": [{
+                    "attempt_id": "attempt_001", "status": "completed",
+                    "attempt_dir": "attempts/reply_review_precheck_oa_03/attempt_001",
+                    "output_file": str(precheck_path.relative_to(root)),
+                }],
+            }
+            round_state["selected_reply_precheck"] = {
+                "task_key": "reply-review-precheck:oa_03", "attempt_id": "attempt_001",
+                "result_file": str(precheck_path.relative_to(root)),
+            }
+            fixture.state["revision"] = 7
+            candidates = ("reply-feature:oa_03", "reply-compare:oa_03:D1", "reply-judge:oa_03")
+            for key in candidates:
+                task = fixture.state["tasks"][key]
+                task.pop("selected_attempt", None)
+                task["status"] = "running"
+                task["attempts"][0]["status"] = "running"
+            fixture.state["running_tasks"] = []
+            fixture.save_state()
+
+            for key in candidates:
+                state_path = root / "workflow_state.json"
+                before = json.loads(state_path.read_text(encoding="utf-8"))
+                task = before["tasks"][key]
+                attempt = task["attempts"][0]
+                before["running_tasks"] = [{
+                    "task_key": key, "agent": task["agent"], "attempt_id": "attempt_001",
+                    "attempt_dir": attempt["attempt_dir"], "output_file": attempt["output_file"],
+                    "input_files": attempt.get("input_files"), "status": "running",
+                }]
+                state_path.write_text(json.dumps(before), encoding="utf-8")
+                result = subprocess.run([
+                    sys.executable, "scripts/validate_reply_candidate.py", "--apply",
+                    "--task", str(root), "--candidate-task-key", key,
+                    "--candidate-attempt-id", "attempt_001", "--expected-revision", str(before["revision"]),
+                ], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                after = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(after["revision"], before["revision"] + 1)
+                self.assertEqual(after["running_tasks"], [])
+                if key != "reply-judge:oa_03":
+                    self.assertNotIn("selected_evidence_recheck", after["reply_rounds"][fixture.round_id])
+            pointer = after["reply_rounds"][fixture.round_id]["selected_evidence_recheck"]
+            self.assertEqual(pointer["mode"], "full")
+            self.assertEqual(pointer["existing_doc_ids"], ["D1"])
+            errors = []
+            VALIDATOR.validate_reply_rounds(root, after, errors)
+            self.assertEqual(errors, [])
+        finally:
+            fixture.tearDown()
+
     def test_amendment_candidate_blocked_input_passes_with_blocked_status(self):
         """Structurally valid blocked_input amendment candidate passes with synthetic blocked status."""
         result = json.loads(self.amendment_path.read_text(encoding="utf-8"))
