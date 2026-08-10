@@ -42,7 +42,7 @@
 
 ## 结果选择
 
-attempt 结果不可覆盖。结果 payload 不含自身 `result_sha256`；协调者必须在显式 `workspace_root` 下校验结果最小字段和 artifact，确认结果与 artifact 均未逃逸该根目录后，才能将 attempt 写入对应 task/document 的 `attempts` 并设置 `selected_attempt`。需要选择的 JSON/Markdown 结果由协调者对实际文件计算 SHA-256，仅在 attempt 与 selected pointer 各登记相同的 `result_sha256`，并核对三方一致。下游只接收 state 指向的 selected 结果文件；不得通过固定文件名、目录顺序或修改时间选择结果。
+attempt 结果不可覆盖。结果 payload 不含自身 `result_sha256`；协调者必须在显式 `workspace_root` 下校验结果最小字段和 artifact，确认结果与 artifact 均未逃逸该根目录后，才能将 attempt 写入对应 task/document 的 `attempts` 并设置 `selected_attempt`。需要选择的 JSON/Markdown 结果由协调者对实际文件计算 SHA-256；generic CLI 仅可在当前唯一 running、未 selected attempt 上首次登记该 hash，`input_files`、`artifact_files` 和 claim-anchor metadata 只能由 checked helper 同步，历史或已有 hash 不可改写。候选门随后在锁内登记 selected pointer 的相同 `result_sha256`，并核对三方一致。下游只接收 state 指向的 selected 结果文件；不得通过固定文件名、目录顺序或修改时间选择结果。
 
 第一个通过校验并被协调者选中的 attempt 保持有效。较早的中断 attempt 延迟完成时只登记为 `late_completed`；较晚的重复结果登记为 `superseded`，二者均不得自动替换 `selected_attempt`。
 

@@ -47,7 +47,7 @@ case document 绝不进入 `documents`、D1/D2、prior-art 或普通检索轮次
 
 ## 候选门（V1 必选）
 
-结果文件和 hash 落盘后，agent 的 task/attempt 仍保持 helper 登记的 `running`。协调者只可登记该 attempt 实际的 `result_sha256`，不得用通用 state patch 写 status、selected pointer 或 round status。随后必须运行 `python3 scripts/validate_reply_candidate.py --apply --expected-revision <revision> --task "{workspace_root}" --candidate-task-key "{task_key}" --candidate-attempt-id "{attempt_id}"`。该命令在同一锁内重验 candidate 的 output/hash/path/gate，且一次性将 attempt/task 置 completed、写 selected pointer 与合法枚举 round status、清精确 running marker；失败时 state bytes 不变，attempt 记录保留并按 recovery 合同收口，不得 selected、不得启动下游。同一业务阶段最多允许一次带脱敏字段/枚举/路径/hash 反馈的修正 attempt；第二次失败停在当前 checkpoint，不可进一步 attempt。
+结果文件和 hash 落盘后，agent 的 task/attempt 仍保持 helper 登记的 `running`。协调者只能在当前唯一 running、未 selected 的 attempt 上首次登记实际的 `result_sha256`；不得重写已有 hash，`input_files`、`artifact_files`、`claim_anchor_*` 必须由 checked helper 管理，也不得用通用 state patch 写 status、selected pointer 或 round status。随后必须运行 `python3 scripts/validate_reply_candidate.py --apply --expected-revision <revision> --task "{workspace_root}" --candidate-task-key "{task_key}" --candidate-attempt-id "{attempt_id}"`。该命令在同一锁内重验 candidate 的 output/hash/path/gate，且一次性将 attempt/task 置 completed、写 selected pointer 与合法枚举 round status、清精确 running marker；失败时 state bytes 不变，attempt 记录保留并按 recovery 合同收口，不得 selected、不得启动下游。同一业务阶段最多允许一次带脱敏字段/枚举/路径/hash 反馈的修正 attempt；第二次失败停在当前 checkpoint，不可进一步 attempt。
 
 对 reply candidate（`task_key` 为 `reply:oa_NN`），候选门在运行主校验前先验证 attempt-local `output_file` 与根 directory `delivery_file` 的 SHA-256 一致。不一致时：保留 attempt-local 文件，移除可变根 delivery 副本，返回失败退出码，不得选择该 candidate。
 

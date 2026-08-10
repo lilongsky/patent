@@ -172,9 +172,13 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "reserved for validate_reply_candidate --apply"):
                     UPDATER.reject_cli_reply_selection_operations([operation])
 
-        UPDATER.reject_cli_reply_selection_operations([
+        for operation in [
             {"op": "add", "path": "/tasks/amendment-review~1oa_03/attempts/0/input_files/-", "value": "anchor.json"},
             {"op": "replace", "path": "/tasks/amendment-review~1oa_03/attempts/0/claim_anchor_sha256", "value": "0" * 64},
+        ]:
+            with self.assertRaisesRegex(ValueError, "metadata"):
+                UPDATER.reject_cli_reply_selection_operations([operation])
+        UPDATER.reject_cli_reply_selection_operations([
             {"op": "replace", "path": "/reply_rounds/oa_03_reply/status", "value": "input_ready"},
             {"op": "add", "path": "/reply_rounds/oa_03_reply", "value": {"status": "input_ready"}},
         ])
@@ -372,22 +376,33 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             self.assertEqual(updated["tasks"]["reply-feature:oa_03"]["selected_attempt"], "attempt_001")
             self.assertEqual(updated["running_tasks"], [])
 
-    def test_generic_cli_allows_candidate_attempt_metadata_registration(self):
+    def test_generic_cli_allows_first_running_result_hash_registration(self):
         original = {
             "revision": 1,
             "tasks": {
                 "reply-feature:oa_03": {
+                    "agent": "feature",
+                    "reply_round_id": "oa_03_reply",
                     "status": "running",
                     "attempts": [{
+                        "attempt_id": "attempt_001",
                         "status": "running",
                         "input_files": [],
                         "artifact_files": [],
-                        "result_sha256": None,
-                        "claim_anchor_sha256": None,
+                        "attempt_dir": "attempts/reply_feature_oa_03/attempt_001",
+                        "output_file": "attempts/reply_feature_oa_03/attempt_001/result.json",
                     }],
                 }
             },
-            "running_tasks": [],
+            "running_tasks": [{
+                "task_key": "reply-feature:oa_03",
+                "agent": "feature",
+                "attempt_id": "attempt_001",
+                "attempt_dir": "attempts/reply_feature_oa_03/attempt_001",
+                "output_file": "attempts/reply_feature_oa_03/attempt_001/result.json",
+                "input_files": [],
+                "status": "running",
+            }],
         }
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "workflow_state.json"
@@ -396,23 +411,99 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                 state_path,
                 1,
                 [
-                    {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/input_files/-", "value": "anchor.json"},
-                    {"op": "replace", "path": "/tasks/reply-feature:oa_03/attempts/0/artifact_files", "value": ["anchor.json"]},
-                    {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/artifact_files/-", "value": "sidecar.json"},
-                    {"op": "replace", "path": "/tasks/reply-feature:oa_03/attempts/0/result_sha256", "value": "0" * 64},
-                    {"op": "replace", "path": "/tasks/reply-feature:oa_03/attempts/0/claim_anchor_sha256", "value": "1" * 64},
+                    {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/result_sha256", "value": "0" * 64},
                 ],
                 protect_reply_selection=True,
             )
             updated = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(revision, 2)
-            self.assertEqual(updated["tasks"]["reply-feature:oa_03"]["attempts"][0]["input_files"], ["anchor.json"])
-            self.assertEqual(
-                updated["tasks"]["reply-feature:oa_03"]["attempts"][0]["artifact_files"],
-                ["anchor.json", "sidecar.json"],
-            )
             self.assertEqual(updated["tasks"]["reply-feature:oa_03"]["attempts"][0]["result_sha256"], "0" * 64)
-            self.assertEqual(updated["tasks"]["reply-feature:oa_03"]["attempts"][0]["claim_anchor_sha256"], "1" * 64)
+            before_retry = state_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "metadata"):
+                UPDATER.update_state(
+                    state_path,
+                    2,
+                    [{"op": "replace", "path": "/tasks/reply-feature:oa_03/attempts/0/result_sha256", "value": "1" * 64}],
+                    protect_reply_selection=True,
+                )
+            self.assertEqual(state_path.read_bytes(), before_retry)
+            state_path.write_text(json.dumps(original), encoding="utf-8")
+            before_duplicate = state_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "only once per transaction"):
+                UPDATER.update_state(
+                    state_path,
+                    1,
+                    [
+                        {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/result_sha256", "value": "0" * 64},
+                        {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/result_sha256", "value": "1" * 64},
+                    ],
+                    protect_reply_selection=True,
+                )
+            self.assertEqual(state_path.read_bytes(), before_duplicate)
+
+    def test_generic_cli_rejects_reply_metadata_without_state_change(self):
+        base = {
+            "revision": 1,
+            "tasks": {"reply-feature:oa_03": {
+                "agent": "feature", "reply_round_id": "oa_03_reply", "status": "running",
+                "attempts": [{
+                    "attempt_id": "attempt_001", "status": "running",
+                    "attempt_dir": "attempts/reply_feature_oa_03/attempt_001",
+                    "output_file": "attempts/reply_feature_oa_03/attempt_001/result.json",
+                    "input_files": [], "artifact_files": [],
+                }],
+            }},
+            "running_tasks": [{
+                "task_key": "reply-feature:oa_03", "agent": "feature", "attempt_id": "attempt_001",
+                "attempt_dir": "attempts/reply_feature_oa_03/attempt_001",
+                "output_file": "attempts/reply_feature_oa_03/attempt_001/result.json",
+                "input_files": [], "status": "running",
+            }],
+        }
+        forbidden = [
+            {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/input_files/-", "value": "x"},
+            {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/artifact_files/-", "value": "x"},
+            {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/claim_anchor_sha256", "value": "0" * 64},
+        ]
+        for operation in forbidden:
+            with self.subTest(path=operation["path"]):
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path = Path(directory) / "workflow_state.json"
+                    state_path.write_text(json.dumps(base), encoding="utf-8")
+                    before = state_path.read_bytes()
+                    with self.assertRaisesRegex(ValueError, "metadata"):
+                        UPDATER.update_state(state_path, 1, [operation], protect_reply_selection=True)
+                    self.assertEqual(state_path.read_bytes(), before)
+
+        operation = {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/result_sha256", "value": "0" * 64}
+        for task_status, attempt_status, selected_attempt in [
+            ("completed", "completed", "attempt_001"),
+            ("interrupted", "interrupted", None),
+            ("failed", "failed", None),
+        ]:
+            with self.subTest(task_status=task_status):
+                historical = json.loads(json.dumps(base))
+                historical["tasks"]["reply-feature:oa_03"].update(
+                    {"status": task_status, "selected_attempt": selected_attempt}
+                )
+                historical["tasks"]["reply-feature:oa_03"]["attempts"][0]["status"] = attempt_status
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path = Path(directory) / "workflow_state.json"
+                    state_path.write_text(json.dumps(historical), encoding="utf-8")
+                    before = state_path.read_bytes()
+                    with self.assertRaisesRegex(ValueError, "metadata"):
+                        UPDATER.update_state(state_path, 1, [operation], protect_reply_selection=True)
+                    self.assertEqual(state_path.read_bytes(), before)
+
+        mismatched = json.loads(json.dumps(base))
+        mismatched["running_tasks"][0]["input_files"] = ["desync"]
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps(mismatched), encoding="utf-8")
+            before = state_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "metadata"):
+                UPDATER.update_state(state_path, 1, [operation], protect_reply_selection=True)
+            self.assertEqual(state_path.read_bytes(), before)
 
 
 if __name__ == "__main__":

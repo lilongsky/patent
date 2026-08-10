@@ -42,9 +42,9 @@ REPLY_ROUND_SELECTED_POINTERS = (
     "selected_reply_review", "selected_reply", "selected_evidence_recheck",
 )
 REPLY_ATTEMPT_METADATA_FIELDS = frozenset({
-    "result_sha256", "input_files", "artifact_files", "claim_anchor_sha256",
+    "result_sha256",
 })
-REPLY_ATTEMPT_LIST_FIELDS = frozenset({"input_files", "artifact_files"})
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def pointer_parts(pointer: str) -> list[str]:
@@ -268,25 +268,90 @@ def _reply_task_operation_is_protected(pointer: str) -> bool:
     field = parts[4]
     if field not in REPLY_ATTEMPT_METADATA_FIELDS:
         return True
-    if field in REPLY_ATTEMPT_LIST_FIELDS:
-        return not (len(parts) <= 6 and (
-            len(parts) == 5
-            or re.fullmatch(r"(?:0|[1-9]\d*|-)", parts[5]) is not None
-        ))
-    return len(parts) != 5
+    return field == "result_sha256" or len(parts) != 5
+
+
+def _reply_result_hash_operation_is_allowed(
+    pointer: str, operation: dict[str, Any], state: dict[str, Any] | None,
+) -> bool:
+    if not isinstance(state, dict) or operation.get("op") != "add":
+        return False
+    try:
+        pointer_parts(pointer)
+    except ValueError:
+        return False
+    raw_parts = pointer[1:].split("/") if pointer.startswith("/") else []
+    if len(raw_parts) != 5 or raw_parts[0] != "tasks" or raw_parts[2] != "attempts" or raw_parts[4] != "result_sha256":
+        return False
+    task_key = raw_parts[1].replace("~1", ":").replace("~0", "~")
+    if not _is_reply_v1_task_key(task_key) or not re.fullmatch(r"(?:0|[1-9]\d*)", raw_parts[3]):
+        return False
+    value = operation.get("value")
+    if not isinstance(value, str) or SHA256_RE.fullmatch(value) is None:
+        return False
+    tasks = state.get("tasks")
+    task = tasks.get(task_key) if isinstance(tasks, dict) else None
+    if (
+        not isinstance(task, dict)
+        or task.get("status") != "running"
+        or task.get("selected_attempt") is not None
+    ):
+        return False
+    attempts = task.get("attempts")
+    index = int(raw_parts[3])
+    if not isinstance(attempts, list) or index >= len(attempts):
+        return False
+    attempt = attempts[index]
+    if (
+        not isinstance(attempt, dict)
+        or attempt.get("status") != "running"
+        or "result_sha256" in attempt
+        or any(
+            other_index != index
+            and isinstance(other, dict)
+            and other.get("status") == "running"
+            for other_index, other in enumerate(attempts)
+        )
+    ):
+        return False
+    identity_fields = ("attempt_id", "attempt_dir", "output_file")
+    if (
+        not isinstance(task.get("agent"), str)
+        or not task.get("agent")
+        or not all(isinstance(attempt.get(field), str) and attempt.get(field) for field in identity_fields)
+        or not isinstance(attempt.get("input_files"), list)
+    ):
+        return False
+    running = state.get("running_tasks")
+    markers = [
+        item for item in running
+        if isinstance(item, dict) and item.get("task_key") == task_key
+    ] if isinstance(running, list) else []
+    if len(markers) != 1:
+        return False
+    marker = markers[0]
+    return (
+        marker.get("attempt_id") == attempt.get("attempt_id")
+        and marker.get("agent") == task.get("agent")
+        and marker.get("attempt_dir") == attempt.get("attempt_dir")
+        and marker.get("output_file") == attempt.get("output_file")
+        and marker.get("input_files") == attempt.get("input_files")
+        and isinstance(marker.get("input_files"), list)
+        and marker.get("status") == "running"
+    )
 
 
 def reject_cli_reply_selection_operations(operations: object, state: dict[str, Any] | None = None) -> None:
     """Reserve Reply V1 selection transitions for the checked candidate helper.
 
-    The generic CLI remains useful for ordinary workflow patches and for
-    pre-selection reply metadata (for example an anchor hash).  It cannot
-    change any Reply V1 task identity/lifecycle, selected pointer, or a terminal
-    reply-round status.  Those changes must be revalidated under the lock by
-    ``validate_reply_candidate.py --apply``.
+    The generic CLI remains useful for ordinary workflow patches.  Reply V1
+    attempt metadata is reserved for checked lifecycle helpers, except for
+    first registration of a running attempt's result hash.  It cannot change
+    any Reply V1 task identity/lifecycle, selected pointer, or terminal status.
     """
     if not isinstance(operations, list):
         return
+    registered_result_hash_paths: set[tuple[str, ...]] = set()
     for operation in operations:
         if not isinstance(operation, dict):
             continue
@@ -300,7 +365,16 @@ def reject_cli_reply_selection_operations(operations: object, state: dict[str, A
         if pointer == "/reply_rounds":
             raise ValueError("Reply V1 selection/status is reserved for validate_reply_candidate --apply")
         if _reply_task_operation_is_protected(pointer):
-            raise ValueError("Reply V1 task identity/selection is reserved for validate_reply_candidate --apply")
+            if _reply_result_hash_operation_is_allowed(pointer, operation, state):
+                canonical_path = tuple(pointer_parts(pointer))
+                if canonical_path in registered_result_hash_paths:
+                    raise ValueError("Reply V1 result_sha256 may be registered only once per transaction")
+                registered_result_hash_paths.add(canonical_path)
+                continue
+            raise ValueError(
+                "Reply V1 task identity/selection is reserved for validate_reply_candidate --apply; "
+                "metadata requires checked lifecycle helpers"
+            )
 
         parts = pointer.split("/")
         if len(parts) >= 3:
