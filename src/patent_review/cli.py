@@ -330,6 +330,56 @@ def _fixture_m411(document: dict) -> dict:
     return {**_fixture_paper(document), **_fixture_m410(document)}
 
 
+def _fixture_m51(document: dict) -> dict:
+    value = document.get("m5_1", document.get("judge", {}))
+    if not isinstance(value, dict):
+        return {}
+
+    def judge(context):
+        packet = json.loads(context["read_file"](context["packet_path"]))
+        for path, _sha256 in packet["inputs"].values():
+            context["read_file"](path)
+        compare = packet["compares"][0]
+        configured = value.get("result", value)
+        request = configured.get("needs_common_knowledge")
+        if request is not None:
+            result = {
+                "claims": configured.get("claims", []),
+                "needs_common_knowledge": request,
+            }
+        else:
+            claims = []
+            for claim_number in packet["claim_numbers"]:
+                claims.append({
+                    "claim_number": claim_number,
+                    "novelty": configured.get("novelty", "uncertain"),
+                    "inventive_step": configured.get("inventive_step", "uncertain"),
+                    "adopted_documents": [compare["document_id"]],
+                    "combinations": [],
+                    "reasoning": configured.get("reasoning", "Fixture Judge conclusion."),
+                    "feature_conclusions": [{
+                        "feature_id": feature_id,
+                        "novelty": configured.get("novelty", "uncertain"),
+                        "inventive_step": configured.get("inventive_step", "uncertain"),
+                        "reasoning": configured.get("reasoning", "Fixture Feature conclusion."),
+                        "evidence_refs": [{
+                            "document_id": compare["document_id"],
+                            "compare_task_key": compare["task_key"],
+                            "fulltext_path": compare["fulltext"]["path"],
+                        }],
+                    } for feature_id in packet["feature_order"]],
+                    "evidence_refs": [{
+                        "document_id": compare["document_id"],
+                        "compare_task_key": compare["task_key"],
+                        "fulltext_path": compare["fulltext"]["path"],
+                    }],
+                })
+            result = {"claims": claims, "needs_common_knowledge": None}
+        return context["submit_judge"](result)
+
+    return {"judge_agent": judge}
+
+
 def _runtime(args) -> tuple[str, dict | None, dict | None]:
     if args.fixture is not None:
         return "fixture", None, None
@@ -403,6 +453,10 @@ def build_parser() -> argparse.ArgumentParser:
         milestone.add_argument(
             "--m4-12b1", action="store_true",
             help="defer manual Paper fulltext until the automatic path terminates",
+        )
+        milestone.add_argument(
+            "--m5-1", action="store_true",
+            help="run the Judge vertical slice from validated Compare inputs",
         )
         _add_runtime_options(action)
         action.add_argument(
@@ -567,7 +621,7 @@ def main(argv: list[str] | None = None) -> int:
                                 public_doi.tool_adapters()
                                 if public_doi is not None else None
                             )
-                    if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and not args.m4_6 and not args.m4_8 and not args.m4_10 and not args.m4_11 and not args.m4_12a and not args.m4_12b1 and (
+                    if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and not args.m4_6 and not args.m4_8 and not args.m4_10 and not args.m4_11 and not args.m4_12a and not args.m4_12b1 and not args.m5_1 and (
                         runtime_candidates is not None
                         and {"search", "screen", "fetch", "compare"}
                         <= set(runtime_candidates)
@@ -600,6 +654,7 @@ def main(argv: list[str] | None = None) -> int:
                         m4_11=args.m4_11,
                         m4_12a=args.m4_12a,
                         m4_12b1=args.m4_12b1,
+                        m5_1=args.m5_1,
                         resume=action == ("case", "resume"),
                         execution_profile=execution_profile,
                         routes=routes,
@@ -622,6 +677,11 @@ def main(argv: list[str] | None = None) -> int:
                             if execution_profile == "fixture" and (args.m4_11 or args.m4_12a or args.m4_12b1)
                             else _fixture_paper(document)
                             if execution_profile == "fixture" and args.m4_4
+                            else {}
+                        ),
+                        **(
+                            _fixture_m51(document)
+                            if execution_profile == "fixture" and args.m5_1
                             else {}
                         ),
                         **(
