@@ -33,6 +33,7 @@ def _load_module(name: str, path: Path):
 
 VALIDATOR = _load_module("reply_validator", ROOT / "scripts" / "validate_reply_round.py")
 UPDATER = _load_module("reply_candidate_updater", ROOT / "scripts" / "update_workflow_state.py")
+WORKFLOW = _load_module("reply_workflow_contract", ROOT / "scripts" / "validate_workflow_contract.py")
 
 AMENDMENT_RE = re.compile(r"^amendment-review:oa_(\d{2})$")
 PRECHECK_RE = re.compile(r"^reply-review-precheck:oa_(\d{2})$")
@@ -40,6 +41,33 @@ REVIEW_RE = re.compile(r"^reply-review:oa_(\d{2})$")
 REPLY_RE = re.compile(r"^reply:oa_(\d{2})$")
 CASE_DOCUMENT_RE = re.compile(r"^case-document:oa_(\d{2}):([a-z][a-z0-9_]*)$")
 RECHECK_TASK_RE = re.compile(r"^reply-(feature|compare|judge):oa_(\d{2})(?::([A-Za-z0-9._:-]+))?$")
+
+RECHECK_COMMON_FIELDS = {
+    "task_key", "attempt_id", "task_info_file", "task_info_sha256", "claims_sha256",
+}
+RECHECK_FEATURE_FIELDS = RECHECK_COMMON_FIELDS | {
+    "retrieval_contract_version", "task_id", "publication_number", "applicant_type",
+    "independent_claim_scope", "formula_detected", "formula_count", "paper_search_recommended",
+    "paper_search_reason", "paper_search_diagnostic", "suggested_paper_queries", "atomic_features",
+    "claim_relations", "technical_problem", "technical_problem_en", "technical_problem_detailed",
+    "technical_problem_detailed_en", "ipc_classification_suggestion",
+}
+RECHECK_COMPARE_FIELDS = RECHECK_COMMON_FIELDS | {
+    "task_id", "doc_id", "a_result_file", "source_round_id", "search_goal", "d_result_file", "h_result_file",
+    "doc_type", "external_doc_id", "feature_result_file", "feature_result_sha256", "selected_fulltext_file",
+    "selected_fulltext_sha256", "feature_found", "confidence", "quote_from_text", "reasoning",
+    "matched_features", "unmatched_features", "equivalent_features", "partially_matched_features",
+    "feature_matrix", "matched_claim_elements", "technical_problem_match", "d1_candidate_strength",
+    "distinguishing_features_if_d1", "novelty_destroyed", "inventive_step_concern", "inventive_step_reason",
+}
+RECHECK_JUDGE_FIELDS = RECHECK_COMMON_FIELDS | {
+    "task_id", "external_prior_art_sources", "claims_allowable", "rejection_type", "closest_prior_art_id",
+    "secondary_prior_art_ids", "missing_features", "missing_features_evidence", "common_knowledge_evidence",
+    "evidence_search_request", "not_citable_documents", "inventive_step_analysis", "technical_problem_solved",
+    "office_action_reasoning", "feature_result_file", "feature_result_sha256", "compare_result_files",
+    "compare_result_sha256s", "claim_projection",
+}
+
 
 
 class CandidateError(ValueError):
@@ -435,7 +463,39 @@ def _recheck_metadata_inputs(
     return amendment, task_info_path, task_info_sha256, claims_sha256
 
 
-def _validate_intermediate_recheck_result(
+def _validate_payload_shape(
+    result_path: Path,
+    result: dict[str, Any],
+    required: set[str],
+    allowed: set[str],
+) -> None:
+    unknown = sorted(set(result) - allowed)
+    missing = sorted(required - set(result))
+    if missing:
+        raise CandidateError(f"{result_path}: payload missing {', '.join(missing)}")
+    if unknown:
+        raise CandidateError(f"{result_path}: unknown payload fields: {', '.join(unknown)}")
+
+
+def _validate_reply_feature_payload(result_path: Path, result: dict[str, Any]) -> None:
+    _validate_payload_shape(
+        result_path,
+        result,
+        RECHECK_COMMON_FIELDS | {"retrieval_contract_version", "atomic_features"},
+        RECHECK_FEATURE_FIELDS,
+    )
+    errors: list[str] = []
+    VALIDATOR.require(
+        result.get("retrieval_contract_version") == 2,
+        f"{result_path}: retrieval_contract_version 2 required",
+        errors,
+    )
+    WORKFLOW.validate_feature_result(result_path, result, errors)
+    if errors:
+        raise CandidateError(_sanitize_error(errors[0]))
+
+
+def _validate_reply_recheck_payload(
     task_dir: Path,
     state: dict[str, Any],
     round_state: dict[str, Any],
@@ -443,34 +503,98 @@ def _validate_intermediate_recheck_result(
     result: dict[str, Any],
     result_path: Path,
 ) -> None:
-    _amendment, task_info_path, task_info_sha256, claims_sha256 = _recheck_metadata_inputs(
-        task_dir, state, round_state
-    )
-    errors: list[str] = []
+    amendment, task_info_path, task_info_sha256, claims_sha256 = _recheck_metadata_inputs(task_dir, state, round_state)
+    metadata_errors: list[str] = []
     VALIDATOR.validate_recheck_metadata(
-        task_dir, result, result_path, task_info_path, task_info_sha256, claims_sha256, errors
+        task_dir, result, result_path, task_info_path, task_info_sha256, claims_sha256, metadata_errors
     )
-    if context["recheck_kind"] == "compare":
-        doc_id = context["doc_id"]
-        VALIDATOR.require(result.get("doc_id") == doc_id, f"{result_path}: recheck compare doc_id mismatch", errors)
+    if metadata_errors:
+        raise CandidateError(_sanitize_error(metadata_errors[0]))
+    kind = context["recheck_kind"]
+    if kind == "feature":
+        _validate_reply_feature_payload(result_path, result)
+        return
+
+    if kind == "compare":
+        _validate_payload_shape(
+            result_path,
+            result,
+            RECHECK_COMMON_FIELDS | {
+                "doc_id", "feature_result_file", "feature_result_sha256", "selected_fulltext_file",
+                "selected_fulltext_sha256", "feature_matrix",
+            },
+            RECHECK_COMPARE_FIELDS,
+        )
+        errors: list[str] = []
+        VALIDATOR.require(result.get("doc_id") == context["doc_id"], f"{result_path}: recheck compare doc_id mismatch", errors)
+        feature = _selected_recheck_pointer(task_dir, state, f"reply-feature:oa_{context['number']}")
+        VALIDATOR.require(result.get("feature_result_file") == feature["result_file"], f"{result_path}: feature_result_file mismatch", errors)
+        VALIDATOR.require(result.get("feature_result_sha256") == feature["result_sha256"], f"{result_path}: feature_result_sha256 mismatch", errors)
+        if not VALIDATOR.valid_hash(result.get("selected_fulltext_sha256")):
+            errors.append(f"{result_path}: selected_fulltext_sha256 must be SHA-256")
         selected_fetches = VALIDATOR.selected_fetch_fulltexts(task_dir, state, errors)
-        fetched = selected_fetches.get(doc_id)
+        fetched = selected_fetches.get(context["doc_id"])
         VALIDATOR.require(fetched is not None, f"{result_path}: selected fetch fulltext is missing", errors)
         if isinstance(fetched, dict):
-            VALIDATOR.require(
-                result.get("selected_fulltext_file") == fetched.get("file"),
-                f"{result_path}: selected_fulltext_file must use selected fetch artifact",
-                errors,
-            )
-            VALIDATOR.require(
-                result.get("selected_fulltext_sha256") == fetched.get("sha256"),
-                f"{result_path}: selected_fulltext_sha256 mismatch",
-                errors,
-            )
+            VALIDATOR.require(result.get("selected_fulltext_file") == fetched.get("file"), f"{result_path}: selected_fulltext_file must use selected fetch artifact", errors)
+            VALIDATOR.require(result.get("selected_fulltext_sha256") == fetched.get("sha256"), f"{result_path}: selected_fulltext_sha256 mismatch", errors)
+        matrix = result.get("feature_matrix")
+        VALIDATOR.require(isinstance(matrix, list) and bool(matrix), f"{result_path}: feature_matrix must be a non-empty array", errors)
+        for item in matrix if isinstance(matrix, list) else []:
+            VALIDATOR.require(isinstance(item, dict), f"{result_path}: feature_matrix item must be an object", errors)
+            if isinstance(item, dict):
+                VALIDATOR.require(isinstance(item.get("feature_id"), str) and bool(item["feature_id"]), f"{result_path}: feature_matrix feature_id is invalid", errors)
+                VALIDATOR.require(item.get("match_status") in {"full", "partial", "missing"}, f"{result_path}: feature_matrix match_status is invalid", errors)
+        if errors:
+            raise CandidateError(_sanitize_error(errors[0]))
+        return
+
+    route = _recheck_route(task_dir, round_state)
+    required = RECHECK_COMMON_FIELDS | {
+        "feature_result_file", "feature_result_sha256", "compare_result_files", "compare_result_sha256s",
+    }
+    if route == "reuse_feature_compare_rerun_judge":
+        required.add("claim_projection")
+    _validate_payload_shape(result_path, result, required, RECHECK_JUDGE_FIELDS)
+    errors: list[str] = []
+    VALIDATOR.require(isinstance(result.get("compare_result_files"), list) and bool(result["compare_result_files"]), f"{result_path}: compare_result_files must be a non-empty array", errors)
+    hashes = result.get("compare_result_sha256s")
+    VALIDATOR.require(isinstance(hashes, list) and len(hashes) == len(result.get("compare_result_files", [])), f"{result_path}: compare_result_sha256s must match compare_result_files", errors)
+    if isinstance(hashes, list):
+        for value in hashes:
+            VALIDATOR.require(VALIDATOR.valid_hash(value), f"{result_path}: compare_result_sha256s must contain SHA-256 values", errors)
+    if not VALIDATOR.valid_hash(result.get("feature_result_sha256")):
+        errors.append(f"{result_path}: feature_result_sha256 must be SHA-256")
+    if route == "rerun_feature_compare_judge":
+        feature = _selected_recheck_pointer(task_dir, state, f"reply-feature:oa_{context['number']}")
+        compare_pointers = [
+            _selected_recheck_pointer(task_dir, state, f"reply-compare:oa_{context['number']}:{doc_id}")
+            for doc_id in _recheck_doc_ids(task_dir, state)
+        ]
+    else:
+        doc_ids = _recheck_doc_ids(task_dir, state)
+        root_errors: list[str] = []
+        _feature_result, feature_path = VALIDATOR.selected_root_result(task_dir, state, "feature", "feature", root_errors)
+        root_compares = VALIDATOR.selected_root_compares(task_dir, state, doc_ids, root_errors)
+        errors.extend(root_errors)
+        feature = {
+            "result_file": str(feature_path.relative_to(task_dir)) if feature_path is not None else None,
+            "result_sha256": VALIDATOR.sha256_file(feature_path) if feature_path is not None else None,
+        }
+        compare_pointers = [
+            {"result_file": str(path.relative_to(task_dir)), "result_sha256": VALIDATOR.sha256_file(path)}
+            for _compare, path in root_compares
+        ]
+    VALIDATOR.require(result.get("feature_result_file") == feature.get("result_file"), f"{result_path}: feature_result_file mismatch", errors)
+    VALIDATOR.require(result.get("feature_result_sha256") == feature.get("result_sha256"), f"{result_path}: feature_result_sha256 mismatch", errors)
+    expected_files = [item.get("result_file") for item in compare_pointers]
+    expected_hashes = [item.get("result_sha256") for item in compare_pointers]
+    VALIDATOR.require(result.get("compare_result_files") == expected_files, f"{result_path}: compare_result_files mismatch", errors)
+    VALIDATOR.require(result.get("compare_result_sha256s") == expected_hashes, f"{result_path}: compare_result_sha256s mismatch", errors)
+    if route == "reuse_feature_compare_rerun_judge":
+        VALIDATOR.require(result.get("claim_projection") == amendment.get("claim_projection"), f"{result_path}: claim_projection mismatch", errors)
     if errors:
         raise CandidateError(_sanitize_error(errors[0]))
-
-
 def _selected_recheck_pointer(
     task_dir: Path,
     state: dict[str, Any],
@@ -634,9 +758,11 @@ def evaluate_candidate(
                 _selected_recheck_pointer(
                     task_dir, state, f"reply-feature:oa_{context['number']}"
                 )
-            _validate_intermediate_recheck_result(
+            _validate_reply_recheck_payload(
                 task_dir, state, round_state, context, candidate_result, output_path
             )
+        elif context["kind"] == "recheck" and context["recheck_kind"] == "judge":
+            _validate_reply_recheck_payload(task_dir, state, round_state, context, candidate_result, output_path)
 
     pointer: dict[str, Any] = {
         "task_key": candidate_key,

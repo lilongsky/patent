@@ -750,8 +750,10 @@ class ReplyRoundValidationTest(unittest.TestCase):
         feature_path = self.root / "attempts/reply_feature_oa_03/attempt_001/result.json"
         feature_path.parent.mkdir(parents=True, exist_ok=True)
         feature_path.write_text(json.dumps({
+            "retrieval_contract_version": 2,
             "task_key": "reply-feature:oa_03", "attempt_id": "attempt_001", "task_info_file": task_info_file,
             "task_info_sha256": task_info_sha, "claims_sha256": VALIDATOR.sha256_json(self.claims),
+            "atomic_features": [{"id": "F1", "translation_variants_en": ["device", "apparatus"]}],
         }), encoding="utf-8")
         compare_path = self.root / "attempts/reply_compare_oa_03_D1/attempt_001/result.json"
         compare_path.parent.mkdir(parents=True, exist_ok=True)
@@ -764,6 +766,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "feature_result_sha256": hashlib.sha256(feature_path.read_bytes()).hexdigest(),
             "selected_fulltext_file": fulltext,
             "selected_fulltext_sha256": hashlib.sha256((self.root / fulltext).read_bytes()).hexdigest(),
+            "feature_matrix": [{"feature_id": "F1", "match_status": "missing"}],
         }), encoding="utf-8")
         judge_path = self.root / "attempts/reply_judge_oa_03/attempt_001/result.json"
         judge_path.parent.mkdir(parents=True, exist_ok=True)

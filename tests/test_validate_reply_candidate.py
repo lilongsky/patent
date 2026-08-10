@@ -746,6 +746,24 @@ class CandidateGateTest(unittest.TestCase):
         finally:
             fixture.tearDown()
 
+    def test_reply_feature_payload_rejects_missing_atomic_features(self):
+        with self.assertRaises(CANDIDATE.CandidateError):
+            CANDIDATE._validate_reply_feature_payload(
+                Path("attempts/reply_feature_oa_03/attempt_001/result.json"),
+                {"retrieval_contract_version": 2},
+            )
+        with self.assertRaises(CANDIDATE.CandidateError):
+            CANDIDATE._validate_reply_feature_payload(
+                Path("attempts/reply_feature_oa_03/attempt_001/result.json"),
+                {
+                    "retrieval_contract_version": 2, "task_key": "reply-feature:oa_03",
+                    "attempt_id": "attempt_001", "task_info_file": "task_info.json",
+                    "task_info_sha256": "0" * 64, "claims_sha256": "1" * 64,
+                    "atomic_features": [{"id": "F1", "translation_variants_en": ["a", "b"]}],
+                    "unexpected_top_level": True,
+                },
+            )
+
     def test_amendment_candidate_blocked_input_passes_with_blocked_status(self):
         """Structurally valid blocked_input amendment candidate passes with synthetic blocked status."""
         result = json.loads(self.amendment_path.read_text(encoding="utf-8"))
