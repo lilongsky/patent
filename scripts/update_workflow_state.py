@@ -19,13 +19,18 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = (ROOT / "workspace").resolve()
 REPLY_STAGE_TASK_ROOT_RE = re.compile(
-    r"^/tasks/(?:amendment-review|reply-review-precheck|reply-review|reply)(?:~1|:)oa_\d{2}$"
+    r"^/tasks/(?:(?:amendment-review|reply-review-precheck|reply-review|reply)(?:~1|:)oa_\d{2}"
+    r"|case-document(?:~1|:)oa_\d{2}(?:~1|:)[a-z][a-z0-9_]*"
+    r"|reply-feature(?:~1|:)oa_\d{2}"
+    r"|reply-compare(?:~1|:)oa_\d{2}(?:~1|:)[A-Za-z0-9._:-]+"
+    r"|reply-judge(?:~1|:)oa_\d{2})$"
 )
-REPLY_STAGE_TRANSITION_RE = re.compile(
-    r"^/tasks/(?:amendment-review|reply-review-precheck|reply-review|reply)(?:~1|:)oa_\d{2}/(?:selected_attempt|status|attempts/(?:\d+|-)/status)$"
-)
-REPLY_STAGE_ATTEMPT_CONTAINER_RE = re.compile(
-    r"^/tasks/(?:amendment-review|reply-review-precheck|reply-review|reply)(?:~1|:)oa_\d{2}/attempts(?:/\d+)?$"
+REPLY_V1_TASK_KEY_RE = re.compile(
+    r"^(?:(?:amendment-review|reply-review-precheck|reply-review|reply):oa_\d{2}"
+    r"|case-document:oa_\d{2}:[a-z][a-z0-9_]*"
+    r"|reply-feature:oa_\d{2}"
+    r"|reply-compare:oa_\d{2}:[A-Za-z0-9._:-]+"
+    r"|reply-judge:oa_\d{2})$"
 )
 REPLY_ROUND_ROOT_RE = re.compile(r"^/reply_rounds/oa_\d{2}_reply$")
 REPLY_ROUND_INITIAL_STATUSES = {"awaiting_input", "input_ready"}
@@ -202,6 +207,40 @@ def _path_overlaps(path: str, protected: str) -> bool:
     )
 
 
+def _is_reply_v1_task_key(value: object) -> bool:
+    return isinstance(value, str) and REPLY_V1_TASK_KEY_RE.fullmatch(value) is not None
+
+
+def _is_reply_v1_marker(value: object) -> bool:
+    return isinstance(value, dict) and _is_reply_v1_task_key(value.get("task_key"))
+
+
+def _running_marker_is_protected(
+    pointer: str,
+    operation: dict[str, Any],
+    state: dict[str, Any] | None,
+) -> bool:
+    try:
+        parts = pointer_parts(pointer)
+    except ValueError:
+        return False
+    if not parts or parts[0] != "running_tasks":
+        return False
+    running = state.get("running_tasks") if isinstance(state, dict) else None
+    if isinstance(running, list) and any(_is_reply_v1_marker(item) for item in running):
+        return True
+
+    value = operation.get("value")
+    if operation.get("op") in {"add", "replace"}:
+        if len(parts) == 1 and isinstance(value, list):
+            return any(_is_reply_v1_marker(item) for item in value)
+        if len(parts) == 2 and _is_reply_v1_marker(value):
+            return True
+        if len(parts) == 3 and parts[2] == "task_key" and _is_reply_v1_task_key(value):
+            return True
+    return False
+
+
 def reject_cli_reply_selection_operations(operations: object, state: dict[str, Any] | None = None) -> None:
     """Reserve Reply V1 selection transitions for the checked candidate helper.
 
@@ -219,6 +258,8 @@ def reject_cli_reply_selection_operations(operations: object, state: dict[str, A
         pointer = operation.get("path")
         if not isinstance(pointer, str):
             continue
+        if _running_marker_is_protected(pointer, operation, state):
+            raise ValueError("Reply V1 running marker is reserved for validate_reply_candidate --apply")
         if pointer == "/tasks":
             raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
         if pointer == "/reply_rounds":
@@ -232,14 +273,15 @@ def reject_cli_reply_selection_operations(operations: object, state: dict[str, A
                     raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
                 if len(parts) >= 4 and parts[3] in {"selected_attempt", "status"}:
                     raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
-                if (
-                    len(parts) >= 6
-                    and parts[3] == "attempts"
-                    and re.fullmatch(r"(?:\d+|-)", parts[4])
-                    and parts[5] == "status"
+                if len(parts) >= 4 and parts[3] == "attempts" and (
+                    len(parts) == 4
+                    or (len(parts) == 5 and re.fullmatch(r"(?:\d+|-)", parts[4]))
+                    or (
+                        len(parts) >= 6
+                        and re.fullmatch(r"(?:\d+|-)", parts[4])
+                        and parts[5] == "status"
+                    )
                 ):
-                    raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
-                if REPLY_STAGE_TRANSITION_RE.fullmatch(pointer) or REPLY_STAGE_ATTEMPT_CONTAINER_RE.fullmatch(pointer):
                     raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
 
             round_root = "/".join(parts[:3])

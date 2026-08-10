@@ -212,6 +212,140 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                     self.assertEqual(state_path.read_bytes(), before)
                     self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["revision"], 1)
 
+    def test_generic_cli_guard_reserves_all_reply_v1_task_namespaces(self):
+        roots = [
+            "/tasks/case-document:oa_03:current_claims",
+            "/tasks/case-document~1oa_03~1current_claims",
+            "/tasks/reply-feature:oa_03",
+            "/tasks/reply-feature~1oa_03",
+            "/tasks/reply-compare:oa_03:D1",
+            "/tasks/reply-compare~1oa_03~1D1",
+            "/tasks/reply-judge:oa_03",
+            "/tasks/reply-judge~1oa_03",
+        ]
+        suffixes = ("", "/selected_attempt", "/status", "/attempts", "/attempts/0", "/attempts/0/status")
+        for root in roots:
+            for suffix in suffixes:
+                operation = {"op": "replace", "path": root + suffix, "value": {}}
+                with self.subTest(path=operation["path"]):
+                    with self.assertRaisesRegex(ValueError, "reserved for validate_reply_candidate --apply"):
+                        UPDATER.reject_cli_reply_selection_operations([operation])
+
+    def test_generic_cli_guard_reserves_reply_v1_running_markers_and_preserves_state(self):
+        original = {
+            "revision": 1,
+            "tasks": {"reply-feature:oa_03": {"status": "running"}},
+            "running_tasks": [{"task_key": "reply-feature:oa_03", "status": "running"}],
+        }
+        forbidden = [
+            {"op": "remove", "path": "/running_tasks/0"},
+            {"op": "replace", "path": "/running_tasks/0", "value": {"task_key": "search"}},
+            {"op": "replace", "path": "/running_tasks/0/status", "value": "done"},
+            {"op": "replace", "path": "/running_tasks", "value": []},
+            {"op": "add", "path": "/running_tasks/-", "value": {"task_key": "reply-judge:oa_03"}},
+        ]
+        for operation in forbidden:
+            with self.subTest(path=operation["path"]):
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path = Path(directory) / "workflow_state.json"
+                    state_path.write_text(json.dumps(original), encoding="utf-8")
+                    before = state_path.read_bytes()
+                    with self.assertRaisesRegex(ValueError, "running marker is reserved"):
+                        UPDATER.update_state(state_path, 1, [operation], protect_reply_selection=True)
+                    self.assertEqual(state_path.read_bytes(), before)
+                    self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["revision"], 1)
+
+    def test_generic_cli_guard_rejects_running_marker_index_shift_transaction(self):
+        original = {
+            "revision": 1,
+            "tasks": {},
+            "running_tasks": [{"task_key": "search"}, {"task_key": "reply-feature:oa_03"}],
+        }
+        operations = [
+            {"op": "remove", "path": "/running_tasks/0"},
+            {"op": "remove", "path": "/running_tasks/0"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps(original), encoding="utf-8")
+            before = state_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "running marker is reserved"):
+                UPDATER.update_state(state_path, 1, operations, protect_reply_selection=True)
+            self.assertEqual(state_path.read_bytes(), before)
+            self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["revision"], 1)
+
+    def test_running_marker_index_shift_is_rejected_by_guard_function(self):
+        state = {
+            "running_tasks": [{"task_key": "search"}, {"task_key": "reply-feature:oa_03"}],
+        }
+        operations = [
+            {"op": "remove", "path": "/running_tasks/0"},
+            {"op": "remove", "path": "/running_tasks/0"},
+        ]
+        with self.assertRaisesRegex(ValueError, "running marker is reserved"):
+            UPDATER.reject_cli_reply_selection_operations(operations, state)
+
+    def test_checked_candidate_path_can_update_lifecycle_and_marker(self):
+        original = {
+            "revision": 1,
+            "tasks": {
+                "reply-feature:oa_03": {
+                    "status": "running",
+                    "selected_attempt": None,
+                    "attempts": [{"status": "running"}],
+                }
+            },
+            "running_tasks": [{"task_key": "reply-feature:oa_03", "status": "running"}],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps(original), encoding="utf-8")
+
+            revision = UPDATER.update_state_checked(
+                state_path,
+                1,
+                lambda _snapshot: [
+                    {"op": "replace", "path": "/tasks/reply-feature:oa_03/status", "value": "completed"},
+                    {"op": "replace", "path": "/tasks/reply-feature:oa_03/selected_attempt", "value": "attempt_001"},
+                    {"op": "replace", "path": "/tasks/reply-feature:oa_03/attempts/0/status", "value": "completed"},
+                    {"op": "remove", "path": "/running_tasks/0"},
+                ],
+            )
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(revision, 2)
+            self.assertEqual(updated["revision"], 2)
+            self.assertEqual(updated["tasks"]["reply-feature:oa_03"]["status"], "completed")
+            self.assertEqual(updated["tasks"]["reply-feature:oa_03"]["selected_attempt"], "attempt_001")
+            self.assertEqual(updated["running_tasks"], [])
+
+    def test_generic_cli_allows_candidate_attempt_metadata_registration(self):
+        original = {
+            "revision": 1,
+            "tasks": {
+                "reply-feature:oa_03": {
+                    "status": "running",
+                    "attempts": [{"status": "running", "input_files": [], "result_sha256": None}],
+                }
+            },
+            "running_tasks": [],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps(original), encoding="utf-8")
+            revision = UPDATER.update_state(
+                state_path,
+                1,
+                [
+                    {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/input_files/-", "value": "anchor.json"},
+                    {"op": "replace", "path": "/tasks/reply-feature:oa_03/attempts/0/result_sha256", "value": "0" * 64},
+                ],
+                protect_reply_selection=True,
+            )
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(revision, 2)
+            self.assertEqual(updated["tasks"]["reply-feature:oa_03"]["attempts"][0]["input_files"], ["anchor.json"])
+            self.assertEqual(updated["tasks"]["reply-feature:oa_03"]["attempts"][0]["result_sha256"], "0" * 64)
+
 
 if __name__ == "__main__":
     unittest.main()
