@@ -431,11 +431,9 @@ def _recheck_doc_ids(task_dir: Path, state: dict[str, Any]) -> list[str]:
     if errors:
         raise CandidateError(_sanitize_error(errors[0]))
     if doc_ids is None:
-        doc_ids = sorted(VALIDATOR.selected_prior_art_doc_ids(state, errors))
-        if errors:
-            raise CandidateError(_sanitize_error(errors[0]))
+        raise CandidateError("evidence recheck requires a selected root judge")
     if not isinstance(doc_ids, list) or not doc_ids:
-        raise CandidateError("evidence recheck requires selected literature")
+        raise CandidateError("evidence recheck requires selected root judge literature")
     return doc_ids
 
 

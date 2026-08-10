@@ -544,7 +544,24 @@ class ReplyRoundValidationTest(unittest.TestCase):
     def test_material_recheck_cannot_expand_beyond_selected_prior_art(self):
         self.enable_material_recheck()
         self.state["reply_rounds"][self.round_id]["selected_evidence_recheck"]["existing_doc_ids"] = ["D9"]
-        self.assertTrue(any("pre-existing selected literature" in error for error in self.errors()))
+        self.assertTrue(any("cover every selected root-judge" in error for error in self.errors()))
+
+    def test_material_recheck_requires_valid_selected_root_judge(self):
+        self.enable_material_recheck()
+        self.state["tasks"].pop("judge")
+        self.assertTrue(any("selected root judge: task is not registered" in error for error in self.errors()))
+
+        self.enable_material_recheck()
+        root_judge_path = self.root / "attempts/judge/attempt_001/result.json"
+        root_judge = json.loads(root_judge_path.read_text(encoding="utf-8"))
+        root_judge["secondary_prior_art_ids"] = {"D2": True}
+        root_judge_path.write_text(json.dumps(root_judge), encoding="utf-8")
+        self.save_state()
+        self.assertTrue(any("secondary_prior_art_ids must be an array" in error for error in self.errors()))
+
+        self.enable_material_recheck()
+        root_judge_path.write_text(root_judge_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        self.assertTrue(any("selected root judge: result SHA-256 mismatch" in error for error in self.errors()))
 
     def test_missing_case_document_attempt_fails_closed_without_crashing(self):
         self.state["tasks"]["case-document:oa_03:original_description"]["attempts"] = []
@@ -778,6 +795,13 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "compare_result_files": [str(compare_path.relative_to(self.root))],
             "compare_result_sha256s": [hashlib.sha256(compare_path.read_bytes()).hexdigest()],
         }), encoding="utf-8")
+        root_judge_path = self.root / "attempts/judge/attempt_001/result.json"
+        root_judge_path.parent.mkdir(parents=True, exist_ok=True)
+        root_compare_path = self.root / "attempts/compare_D1_oa_03/attempt_001/result.json"
+        root_judge_path.write_text(json.dumps({
+            "task_key": "judge", "attempt_id": "attempt_001", "closest_prior_art_id": "D1",
+            "compare_result_files": [str(root_compare_path.relative_to(self.root))],
+        }), encoding="utf-8")
         self.state["tasks"].update({
             "reply-feature:oa_03": {"agent": "feature", "reply_round_id": self.round_id, "selected_attempt": "attempt_001", "attempts": [{
                 "attempt_id": "attempt_001", "status": "completed", "attempt_dir": "attempts/reply_feature_oa_03/attempt_001", "output_file": str(feature_path.relative_to(self.root)),
@@ -787,6 +811,9 @@ class ReplyRoundValidationTest(unittest.TestCase):
             }]},
             "reply-judge:oa_03": {"agent": "judge", "reply_round_id": self.round_id, "selected_attempt": "attempt_001", "attempts": [{
                 "attempt_id": "attempt_001", "status": "completed", "attempt_dir": "attempts/reply_judge_oa_03/attempt_001", "output_file": str(judge_path.relative_to(self.root)),
+            }]},
+            "judge": {"agent": "judge", "selected_attempt": "attempt_001", "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed", "attempt_dir": "attempts/judge/attempt_001", "output_file": str(root_judge_path.relative_to(self.root)),
             }]},
         })
         round_state = self.state["reply_rounds"][self.round_id]
@@ -1037,6 +1064,14 @@ class ReplyRoundValidationTest(unittest.TestCase):
         judge["compare_result_files"].append(str(d2_compare.relative_to(self.root)))
         judge["compare_result_sha256s"].append(hashlib.sha256(d2_compare.read_bytes()).hexdigest())
         judge_path.write_text(json.dumps(judge), encoding="utf-8")
+        root_judge_path = self.root / "attempts/judge/attempt_001/result.json"
+        root_judge = json.loads(root_judge_path.read_text(encoding="utf-8"))
+        root_judge["secondary_prior_art_ids"] = [d2_doc_id]
+        root_judge["compare_result_files"] = [
+            "attempts/compare_D1_oa_03/attempt_001/result.json",
+            str(base_compare.relative_to(self.root)),
+        ]
+        root_judge_path.write_text(json.dumps(root_judge), encoding="utf-8")
         self.state["reply_rounds"][self.round_id]["selected_evidence_recheck"] = {
             "existing_doc_ids": ["D1", d2_doc_id],
             "feature": {"task_key": "reply-feature:oa_03", "attempt_id": "attempt_001", "result_file": str(feature_path.relative_to(self.root))},
@@ -1324,10 +1359,12 @@ class ReplyRoundValidationTest(unittest.TestCase):
         judge_path.parent.mkdir(parents=True, exist_ok=True)
         judge_path.write_text(json.dumps({
             "task_key": "judge", "attempt_id": "attempt_001", "closest_prior_art_id": "D1", "secondary_prior_art_ids": ["D2"],
+            "compare_result_files": ["attempts/compare_D1_oa_03/attempt_001/result.json"],
         }), encoding="utf-8")
         self.state["tasks"]["judge"] = {"agent": "judge", "selected_attempt": "attempt_001", "attempts": [{
             "attempt_id": "attempt_001", "status": "completed", "attempt_dir": "attempts/judge/attempt_001", "output_file": str(judge_path.relative_to(self.root)),
         }]}
+        self.save_state()
         self.assertTrue(any("cover every selected root-judge D1/D2" in error for error in self.errors()))
 
     def test_reply_and_case_document_tasks_cannot_be_unbound(self):

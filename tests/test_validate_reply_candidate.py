@@ -666,6 +666,17 @@ class CandidateGateTest(unittest.TestCase):
         finally:
             fixture.tearDown()
 
+    def test_judge_recheck_requires_selected_root_judge(self):
+        fixture = ROUND_FIXTURE.ReplyRoundValidationTest("runTest")
+        fixture.setUp()
+        try:
+            fixture.enable_material_recheck()
+            fixture.state["tasks"].pop("judge")
+            with self.assertRaisesRegex(CANDIDATE.CandidateError, "selected root judge"):
+                CANDIDATE._recheck_doc_ids(fixture.root, fixture.state)
+        finally:
+            fixture.tearDown()
+
     def test_full_recheck_cli_selects_feature_compare_then_judge(self):
         fixture = ROUND_FIXTURE.ReplyRoundValidationTest("runTest")
         fixture.setUp()

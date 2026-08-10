@@ -811,10 +811,17 @@ def selected_root_result(
         return None, None
     attempt_id = task.get("selected_attempt")
     attempts = task.get("attempts")
+    require(
+        isinstance(attempts, list),
+        f"selected root {task_key} attempts must be an array",
+        errors,
+    )
+    if not isinstance(attempts, list):
+        return None, None
     attempt = next(
         (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
         None,
-    ) if isinstance(attempts, list) else None
+    )
     require(
         isinstance(attempt, dict) and attempt.get("status") in {"completed", "late_completed"},
         f"selected root {task_key}: selected attempt is invalid",
@@ -1581,7 +1588,7 @@ def selected_evidence_files(
 
     fetches = selected_fulltexts or {}
     permitted = allowed_doc_ids if allowed_doc_ids is not None else set(fetches)
-    compare_files: dict[str, str] = {}
+    compare_files_by_scope: dict[object, dict[str, str]] = {}
     compare_paths: set[str] = set()
     for task_key, _task, payload, result_path in selected:
         if _task.get("agent") != "compare":
@@ -1614,13 +1621,22 @@ def selected_evidence_files(
                 errors,
             )
         relative = str(result_path.relative_to(task_dir))
-        compare_files[doc_id] = relative
+        scope = _task.get("reply_round_id")
+        if not isinstance(scope, (str, type(None))):
+            scope = "<invalid-reply-round>"
+        compare_files_by_scope.setdefault(scope, {})[doc_id] = relative
         compare_paths.add(relative)
 
     files = set(compare_paths)
     for task_key, task, payload, result_path in selected:
         if task.get("agent") != "judge":
             continue
+        scope = task.get("reply_round_id")
+        if not isinstance(scope, (str, type(None))):
+            scope = "<invalid-reply-round>"
+        compare_files = compare_files_by_scope.get(scope, {})
+        if not compare_files and task_key.startswith("reply-judge:"):
+            compare_files = compare_files_by_scope.get(None, {})
         doc_values = [payload.get("closest_prior_art_id")]
         secondary = payload.get("secondary_prior_art_ids")
         if isinstance(secondary, list):
@@ -1633,13 +1649,15 @@ def selected_evidence_files(
             require(isinstance(compare_refs, list), f"{result_path}: selected judge compare_result_files is required", errors)
         if isinstance(compare_refs, list):
             require(
-                all(isinstance(item, str) and item in compare_paths for item in compare_refs),
+                all(isinstance(item, str) and item in set(compare_files.values()) for item in compare_refs),
                 f"{result_path}: selected judge must bind selected compare results",
                 errors,
             )
             if doc_ids:
+                expected_refs = [compare_files.get(doc_id) for doc_id in doc_ids]
                 require(
-                    set(compare_refs) == {compare_files.get(doc_id) for doc_id in doc_ids},
+                    all(isinstance(item, str) for item in expected_refs)
+                    and set(compare_refs) == set(expected_refs),
                     f"{result_path}: selected judge compare results do not match its literature",
                     errors,
                 )
@@ -1651,30 +1669,38 @@ def selected_evidence_files(
 
 
 def selected_root_judge_doc_ids(task_dir: Path, state: dict, errors: list[str]) -> list[str] | None:
-    """Use the normal selected judge, when present, to prevent omitting its D1/D2."""
-    task = state.get("tasks", {}).get("judge") if isinstance(state.get("tasks"), dict) else None
-    if not isinstance(task, dict):
+    """Return literature from the selected root judge without any prior-art fallback."""
+    before = len(errors)
+    result, _path = selected_root_result(task_dir, state, "judge", "judge", errors)
+    if len(errors) != before or not isinstance(result, dict):
+        if len(errors) == before:
+            errors.append("selected root judge: result is invalid")
         return None
-    attempt_id = task.get("selected_attempt")
-    attempts = task.get("attempts", [])
-    if not isinstance(attempts, list):
-        errors.append("selected root judge attempts must be an array")
-        attempts = []
-    attempt = next(
-        (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
-        None,
-    )
-    if not isinstance(attempt, dict) or attempt.get("status") not in {"completed", "late_completed"}:
-        return None
-    path = resolve_under(task_dir, attempt.get("output_file"), "selected root judge", errors)
-    if path is not None:
-        validate_result_hash(path, attempt.get("result_sha256"), "selected root judge", errors)
-    result = load_json(path, errors, str(path)) if path is not None and path.is_file() else None
-    if not isinstance(result, dict) or result.get("task_key") != "judge" or result.get("attempt_id") != attempt_id:
-        return None
+
+    closest = result.get("closest_prior_art_id")
     secondary = result.get("secondary_prior_art_ids")
-    values = [result.get("closest_prior_art_id")] + (secondary if isinstance(secondary, list) else [])
-    doc_ids = [item for item in values if isinstance(item, str) and item and item not in {"公知常识", "common_knowledge"}]
+    require(
+        isinstance(closest, str) and closest and closest not in {"公知常识", "common_knowledge"},
+        "selected root judge: closest_prior_art_id is invalid",
+        errors,
+    )
+    if "secondary_prior_art_ids" in result:
+        require(isinstance(secondary, list), "selected root judge: secondary_prior_art_ids must be an array", errors)
+    secondary_ids = secondary if isinstance(secondary, list) else []
+    require(
+        all(isinstance(item, str) and item and item not in {"公知常识", "common_knowledge"} for item in secondary_ids),
+        "selected root judge: secondary_prior_art_ids are invalid",
+        errors,
+    )
+    valid_ids = (
+        isinstance(closest, str)
+        and bool(closest)
+        and all(isinstance(item, str) and bool(item) for item in secondary_ids)
+    )
+    doc_ids = [closest] + secondary_ids if valid_ids else []
+    require(bool(doc_ids) and len(doc_ids) == len(set(doc_ids)), "selected root judge: literature ids are invalid", errors)
+    if len(errors) != before:
+        return None
     return doc_ids or None
 
 
