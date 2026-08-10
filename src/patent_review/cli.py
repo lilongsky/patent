@@ -286,6 +286,12 @@ def _fixture_m410(document: dict) -> dict:
     return result
 
 
+def _fixture_m411(document: dict) -> dict:
+    if "m4_10" not in document and isinstance(document.get("m4_11"), dict):
+        document = {**document, "m4_10": document["m4_11"]}
+    return {**_fixture_paper(document), **_fixture_m410(document)}
+
+
 def _runtime(args) -> tuple[str, dict | None, dict | None]:
     if args.fixture is not None:
         return "fixture", None, None
@@ -347,6 +353,10 @@ def build_parser() -> argparse.ArgumentParser:
         milestone.add_argument(
             "--m4-10", action="store_true",
             help="fan out NPL documents with exact-DOI public OA fallback",
+        )
+        milestone.add_argument(
+            "--m4-11", action="store_true",
+            help="run the automatic Paper round_002 coverage foundation",
         )
         _add_runtime_options(action)
         action.add_argument(
@@ -445,16 +455,16 @@ def main(argv: list[str] | None = None) -> int:
                 locked_pdf_tools = None
                 public_doi_tools = None
                 try:
-                    if execution_profile == "formal" and args.m4_4:
+                    if execution_profile == "formal" and (args.m4_4 or args.m4_11):
                         aminer = AminerMcpClient(load_aminer_source())
                         aminer.validate()
                     if execution_profile == "formal" and args.m4_5:
                         anna = AnnaMcpClient(load_anna_source())
                         anna.validate()
-                    if execution_profile == "formal" and (args.m4_6 or args.m4_8 or args.m4_10):
+                    if execution_profile == "formal" and (args.m4_6 or args.m4_8 or args.m4_10 or args.m4_11):
                         anna = AnnaMcpClient(load_anna_source())
                         anna.validate()
-                        if args.m4_10:
+                        if args.m4_10 or args.m4_11:
                             public_doi = PublicDoiClient()
                             public_doi.validate()
                         pdf_mcp = PdfMcpClient(load_pdf_source(args.patent_source_root))
@@ -470,7 +480,7 @@ def main(argv: list[str] | None = None) -> int:
                         deepseek_ocr.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
                         paddle_ocr.workspace_root = ocr_root
                         deepseek_ocr.workspace_root = ocr_root
-                        if args.m4_8 or args.m4_10:
+                        if args.m4_8 or args.m4_10 or args.m4_11:
                             anna_lock = threading.Lock()
                             paddle_ocr.validate()
                             deepseek_ocr.validate()
@@ -493,7 +503,7 @@ def main(argv: list[str] | None = None) -> int:
                                 public_doi.tool_adapters()
                                 if public_doi is not None else None
                             )
-                    if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and not args.m4_6 and not args.m4_8 and not args.m4_10 and (
+                    if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and not args.m4_6 and not args.m4_8 and not args.m4_10 and not args.m4_11 and (
                         runtime_candidates is not None
                         and {"search", "screen", "fetch", "compare"}
                         <= set(runtime_candidates)
@@ -523,6 +533,7 @@ def main(argv: list[str] | None = None) -> int:
                         m4_6=args.m4_6,
                         m4_8=args.m4_8,
                         m4_10=args.m4_10,
+                        m4_11=args.m4_11,
                         resume=action == ("case", "resume"),
                         execution_profile=execution_profile,
                         routes=routes,
@@ -541,7 +552,9 @@ def main(argv: list[str] | None = None) -> int:
                             )
                         ),
                         **(
-                            _fixture_paper(document)
+                            _fixture_m411(document)
+                            if execution_profile == "fixture" and args.m4_11
+                            else _fixture_paper(document)
                             if execution_profile == "fixture" and args.m4_4
                             else {}
                         ),
@@ -562,7 +575,7 @@ def main(argv: list[str] | None = None) -> int:
                         ),
                         **(
                             _fixture_m410(document)
-                            if execution_profile == "fixture" and args.m4_10
+                            if execution_profile == "fixture" and args.m4_10 and not args.m4_11
                             else {}
                         ),
                         **(

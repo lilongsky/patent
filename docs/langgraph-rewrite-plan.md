@@ -176,6 +176,21 @@ Search → Screen → Fetch → Compare
 本切片验收后仍暂缓自动下一 Paper 轮、停滞终止、gap merge、Judge/Report/M5 和真实
 业务 canary。
 
+### M4.11：全自动 Paper round_002 foundation
+
+本 foundation 仅覆盖 round_001 已闭合、无人工等待、存在已验证 Compare 缺口证据时的
+一次自动 Paper→PScreen→Fetch→Compare 纵向链。Paper/PScreen、M4.10 public DOI 和
+per-document fan-out/aggregate 复用现有 contracts、selection、receipt、hash 与锁；
+Runner 只从 validated selected Compare 按 Feature 顺序计算 coverage/gap，并将
+round aggregate、selected Compare pointers、规范化 ID/DOI hash 和下一状态写入案件级
+`barrier:paper-loop` snapshot。无 gap 直接 `coverage_confirmed`，round_002 不启动；
+round_002 仍有 gap 保持 open，并明确 `paper_round_003_deferred_m4_12`。
+
+本切片不改变 M4.9 的 manual PDF 等待语义；round_001/round_002 任一 manual waiting
+均停止自动纵向链。round_003、连续停滞、novelty/gap 上限、自动路径完成后的 manual
+barrier、用户放弃、gap route merge、公知常识、Judge/Report/M5 和真实 canary 均 deferred
+到 M4.12 或后续切片。
+
 ### M5：Judge、Report、中断与恢复
 
 交付：

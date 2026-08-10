@@ -14,3 +14,10 @@ Return exactly one structured object with `schema_version: 1`,
 `paper_id`, `doi`, `title`, `year`, `venue`, `authors`, and `abstract_slice`.
 Keep `abstract_slice` to the minimum metadata needed by PScreen; never return
 provider responses, credentials, queries, or full paper text.
+
+When `paper_loop` is supplied, this is the automatic `paper_round_002` path:
+read every Runner-approved prior Paper/PScreen/round aggregate/selected Compare
+pointer, use the supplied gap feature IDs only as search guidance, and keep the
+goal `novelty_search`. Decide the retrieval expression and AMiner tool calls
+yourself; do not treat `paper_loop` or `re_search_needed` as a coordinator
+command to start another round.
