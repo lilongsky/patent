@@ -39,6 +39,7 @@ PRECHECK_RE = re.compile(r"^reply-review-precheck:oa_(\d{2})$")
 REVIEW_RE = re.compile(r"^reply-review:oa_(\d{2})$")
 REPLY_RE = re.compile(r"^reply:oa_(\d{2})$")
 CASE_DOCUMENT_RE = re.compile(r"^case-document:oa_(\d{2}):([a-z][a-z0-9_]*)$")
+RECHECK_JUDGE_RE = re.compile(r"^reply-judge:oa_(\d{2})$")
 
 
 class CandidateError(ValueError):
@@ -112,6 +113,17 @@ def _context(candidate_key: str) -> dict[str, str]:
             "stage": f"case_document_oa_{number}_{role}",
             "agent": "fetch",
             "pointer_field": "selected_case_documents",
+            "round_id": f"oa_{number}_reply",
+        }
+    match = RECHECK_JUDGE_RE.fullmatch(candidate_key)
+    if match:
+        number = match.group(1)
+        return {
+            "kind": "recheck",
+            "number": number,
+            "stage": "reply-judge",
+            "agent": "judge",
+            "pointer_field": "selected_evidence_recheck",
             "round_id": f"oa_{number}_reply",
         }
     for expression, stage, agent, pointer_field in (
@@ -322,6 +334,14 @@ def _require_pending_round(round_state: dict[str, Any], context: dict[str, str])
         if isinstance(selected, dict) and context["role"] in selected:
             raise CandidateError("case-document role is already selected")
         return
+    if context["kind"] == "recheck":
+        if (
+            round_state.get("status") != "reply_prechecked"
+            or not isinstance(round_state.get("selected_reply_precheck"), dict)
+            or round_state.get("selected_evidence_recheck") is not None
+        ):
+            raise CandidateError("evidence recheck is not pending selection")
+        return
     pointer = context["pointer_field"]
     expected_status = {
         "selected_amendment_review": "input_ready",
@@ -348,6 +368,41 @@ def _validate_round_candidate(task_dir: Path, state: dict[str, Any]) -> None:
     VALIDATOR.validate_reply_rounds(task_dir, state, errors)
     if errors:
         raise CandidateError(_sanitize_error(errors[0]))
+
+
+def _judge_only_recheck_pointer(
+    task_dir: Path,
+    state: dict[str, Any],
+    round_state: dict[str, Any],
+    judge_pointer: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the one legal first pointer for the judge-only rerun route."""
+    if round_state.get("selected_evidence_recheck") is not None:
+        raise CandidateError("evidence recheck is already selected")
+    if round_state.get("status") != "reply_prechecked":
+        raise CandidateError("judge-only evidence recheck requires reply_prechecked round")
+    precheck_pointer = round_state.get("selected_reply_precheck")
+    if not isinstance(precheck_pointer, dict):
+        raise CandidateError("judge-only evidence recheck requires selected precheck")
+    precheck_path = _resolve(task_dir, precheck_pointer.get("result_file"), "selected precheck result_file")
+    precheck = _load_json(precheck_path, "selected precheck result")
+    if precheck.get("route") != "reuse_feature_compare_rerun_judge":
+        raise CandidateError("judge-only evidence recheck requires reuse_feature_compare_rerun_judge route")
+    errors: list[str] = []
+    doc_ids = VALIDATOR.selected_root_judge_doc_ids(task_dir, state, errors)
+    if errors:
+        raise CandidateError(_sanitize_error(errors[0]))
+    if doc_ids is None:
+        doc_ids = sorted(VALIDATOR.selected_prior_art_doc_ids(state, errors))
+        if errors:
+            raise CandidateError(_sanitize_error(errors[0]))
+    if not isinstance(doc_ids, list) or not doc_ids:
+        raise CandidateError("judge-only evidence recheck requires selected root-judge literature")
+    return {
+        "mode": "judge_only",
+        "existing_doc_ids": doc_ids,
+        "judge": judge_pointer,
+    }
 
 
 def _sanitize_error(value: str) -> str:
@@ -429,6 +484,9 @@ def evaluate_candidate(
     else:
         pointer["result_file"] = attempt["output_file"]
 
+    if context["kind"] == "recheck":
+        pointer = _judge_only_recheck_pointer(task_dir, state, round_state, pointer)
+
     if context["kind"] == "case_document":
         round_status = round_state.get("status")
         if round_status != "input_ready":
@@ -460,6 +518,8 @@ def evaluate_candidate(
         if review_outcome not in VALIDATOR.OUTCOMES:
             raise CandidateError("reply-review outcome is invalid")
         round_status = "awaiting_full_review" if review_outcome == "unassessable" else "reply_reviewed"
+    elif context["kind"] == "recheck":
+        round_status = round_state.get("status")
     else:
         if reply_outcome not in {"negative", "mixed", "overcome"}:
             raise CandidateError("reply candidate has invalid outcome")
@@ -488,6 +548,8 @@ def evaluate_candidate(
             raise CandidateError("selected case-document pointers are invalid")
         selected[context["role"]] = pointer
         synthetic_round["selected_case_documents"] = selected
+    elif context["kind"] == "recheck":
+        synthetic_round["selected_evidence_recheck"] = pointer
     else:
         synthetic_round[context["pointer_field"]] = pointer
     if context["pointer_field"] == "selected_amendment_review":
@@ -499,7 +561,8 @@ def evaluate_candidate(
         synthetic_round.pop("selected_reply", None)
     elif context["pointer_field"] == "selected_reply_review":
         synthetic_round.pop("selected_reply", None)
-    synthetic_round["status"] = round_status
+    if context["kind"] != "recheck":
+        synthetic_round["status"] = round_status
     _validate_round_candidate(task_dir, synthetic)
 
     return {
@@ -547,6 +610,12 @@ def _selection_operations(
                 "path": f"/reply_rounds/{round_token}/selected_case_documents/{_json_pointer_token(context['role'])}",
                 "value": selection["pointer"],
             })
+    elif context["kind"] == "recheck":
+        operations.append({
+            "op": "add",
+            "path": f"/reply_rounds/{round_token}/selected_evidence_recheck",
+            "value": selection["pointer"],
+        })
     else:
         operations.extend([
             {"op": "add", "path": f"/reply_rounds/{round_token}/{pointer_field}", "value": selection["pointer"]},

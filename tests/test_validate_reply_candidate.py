@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -528,6 +529,142 @@ class CandidateGateTest(unittest.TestCase):
         errors = []
         VALIDATOR.validate_reply_rounds(self.root, after, errors)
         self.assertEqual(errors, [])
+
+    def test_judge_recheck_candidate_selects_first_pointer(self):
+        fixture = ROUND_FIXTURE.ReplyRoundValidationTest("runTest")
+        fixture.setUp()
+        try:
+            amendment_path, _task_info, _reply_feature, _reply_compare, judge_path = fixture.enable_material_recheck()
+            root_feature = fixture.root / "attempts/feature/attempt_001/result.json"
+            root_feature.parent.mkdir(parents=True, exist_ok=True)
+            root_feature.write_text(json.dumps({
+                "task_key": "feature", "attempt_id": "attempt_001",
+                "atomic_features": [{"id": "F1", "source_claim": 1}, {"id": "F2", "source_claim": 2}],
+            }), encoding="utf-8")
+            fixture.state["tasks"]["feature"] = {
+                "agent": "feature", "selected_attempt": "attempt_001", "attempts": [{
+                    "attempt_id": "attempt_001", "status": "completed",
+                    "attempt_dir": "attempts/feature/attempt_001",
+                    "output_file": str(root_feature.relative_to(fixture.root)),
+                }],
+            }
+            root_compare = fixture.root / "attempts/compare_D1_oa_03/attempt_001/result.json"
+            compare = json.loads(root_compare.read_text(encoding="utf-8"))
+            compare["feature_matrix"] = [
+                {"feature_id": "F1", "match_status": "full"},
+                {"feature_id": "F2", "match_status": "full"},
+            ]
+            root_compare.write_text(json.dumps(compare), encoding="utf-8")
+            root_judge = fixture.root / "attempts/judge_oa_03/attempt_001/result.json"
+            root_judge.parent.mkdir(parents=True, exist_ok=True)
+            root_judge.write_text(json.dumps({
+                "task_key": "judge", "attempt_id": "attempt_001",
+                "closest_prior_art_id": "D1",
+                "compare_result_files": [str(root_compare.relative_to(fixture.root))],
+            }), encoding="utf-8")
+            fixture.state["tasks"]["judge"] = {
+                "agent": "judge", "selected_attempt": "attempt_001", "attempts": [{
+                    "attempt_id": "attempt_001", "status": "completed",
+                    "attempt_dir": "attempts/judge_oa_03/attempt_001",
+                    "output_file": str(root_judge.relative_to(fixture.root)),
+                }],
+            }
+            amendment = json.loads(amendment_path.read_text(encoding="utf-8"))
+            amendment.update({
+                "schema_version": 3,
+                "amendment_changes": [{
+                    "claim_number": 1, "kinds": ["add"],
+                    "summary": "combine existing limitation", "basis_locations": ["original_claims: claim 1"],
+                }],
+                "claim_change_type": "exact_recomposition",
+                "claim_projection": [{
+                    "new_claim_number": 1, "source_claim_numbers": [1, 2],
+                    "reused_feature_ids": ["F1", "F2"],
+                    "new_or_changed_feature_exists": False, "relationship_changed": False,
+                }],
+                "feature_reusable": True, "compare_reusable": True, "judge_recheck_required": True,
+            })
+            amendment["article_33"]["reasons"] = ["修改未引入原申请以外的技术信息。"]
+            amendment["clarity_support"].update({
+                "clarity": {"outcome": "clear", "affected_claim_numbers": [], "reasons": ["保护范围明确。"]},
+                "support": {"outcome": "clear", "affected_claim_numbers": [], "reasons": ["完整方案得到支持。"]},
+            })
+            amendment["hypothesis"]["reason"] = "权威文本完整，无需假定。"
+            amendment["gate"]["reason"] = "精确重组需要重新评价整体组合。"
+            amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+            judge = json.loads(judge_path.read_text(encoding="utf-8"))
+            judge.update({
+                "feature_result_file": str(root_feature.relative_to(fixture.root)),
+                "feature_result_sha256": hashlib.sha256(root_feature.read_bytes()).hexdigest(),
+                "compare_result_files": [str(root_compare.relative_to(fixture.root))],
+                "compare_result_sha256s": [hashlib.sha256(root_compare.read_bytes()).hexdigest()],
+                "claim_projection": amendment["claim_projection"],
+            })
+            judge_path.write_text(json.dumps(judge), encoding="utf-8")
+            fixture.state["tasks"].pop("reply-feature:oa_03")
+            fixture.state["tasks"].pop("reply-compare:oa_03:D1")
+            precheck_path = fixture.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+            precheck_path.parent.mkdir(parents=True, exist_ok=True)
+            precheck_path.write_text(json.dumps({
+                "phase": "precheck", "task_key": "reply-review-precheck:oa_03", "attempt_id": "attempt_001",
+                "reply_round_id": fixture.round_id, "notice_round": 3, "application_number": "CN2024000001A",
+                "input_manifest_file": fixture.manifest_file, "input_manifest_sha256": fixture.manifest_sha,
+                "input_hashes": fixture.input_hashes,
+                "amendment_review_file": str(amendment_path.relative_to(fixture.root)),
+                "amendment_review_sha256": hashlib.sha256(amendment_path.read_bytes()).hexdigest(),
+                "points": [{
+                    "point_id": 1, "argument_summary": "申请人主张", "claim_basis": "explicit",
+                    "argument_merit": "unsupported", "outcome_impact": "none", "chain_coverage": "covered",
+                }],
+                "route": "reuse_feature_compare_rerun_judge", "uses_new_prior_art": False,
+                "automatic_search": False,
+            }), encoding="utf-8")
+            fixture.state["tasks"]["reply-review-precheck:oa_03"] = {
+                "agent": "reply-review", "reply_round_id": fixture.round_id,
+                "selected_attempt": "attempt_001", "attempts": [{
+                    "attempt_id": "attempt_001", "status": "completed",
+                    "attempt_dir": "attempts/reply_review_precheck_oa_03/attempt_001",
+                    "output_file": str(precheck_path.relative_to(fixture.root)),
+                }],
+            }
+            round_state = fixture.state["reply_rounds"][fixture.round_id]
+            round_state.pop("selected_evidence_recheck", None)
+            round_state.pop("selected_reply_review", None)
+            round_state.pop("selected_reply", None)
+            round_state["selected_reply_precheck"] = {
+                "task_key": "reply-review-precheck:oa_03", "attempt_id": "attempt_001",
+                "result_file": str(precheck_path.relative_to(fixture.root)),
+            }
+            round_state["status"] = "reply_prechecked"
+            fixture.state["revision"] = 7
+            task = fixture.state["tasks"]["reply-judge:oa_03"]
+            task.pop("selected_attempt", None)
+            task["status"] = "running"
+            attempt = task["attempts"][0]
+            attempt["status"] = "running"
+            fixture.state["running_tasks"] = [{
+                "task_key": "reply-judge:oa_03", "agent": "judge", "attempt_id": "attempt_001",
+                "attempt_dir": attempt["attempt_dir"], "output_file": attempt["output_file"],
+                "input_files": attempt.get("input_files"), "status": "running",
+            }]
+            fixture.save_state()
+            errors = []
+            VALIDATOR.validate_reply_rounds(fixture.root, fixture.state, errors)
+            self.assertEqual(errors, [])
+            before = json.loads((fixture.root / "workflow_state.json").read_text(encoding="utf-8"))
+            result = subprocess.run([
+                sys.executable, "scripts/validate_reply_candidate.py", "--apply",
+                "--task", str(fixture.root), "--candidate-task-key", "reply-judge:oa_03",
+                "--candidate-attempt-id", "attempt_001", "--expected-revision", str(before["revision"]),
+            ], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            after = json.loads((fixture.root / "workflow_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(after["revision"], before["revision"] + 1)
+            self.assertEqual(after["tasks"]["reply-judge:oa_03"]["status"], "completed")
+            self.assertEqual(after["running_tasks"], [])
+            self.assertEqual(after["reply_rounds"][fixture.round_id]["selected_evidence_recheck"]["mode"], "judge_only")
+        finally:
+            fixture.tearDown()
 
     def test_amendment_candidate_blocked_input_passes_with_blocked_status(self):
         """Structurally valid blocked_input amendment candidate passes with synthetic blocked status."""
