@@ -35,6 +35,13 @@ ROLE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+def _unique_attempt_indexes(attempts: object, attempt_id: object) -> list[int]:
+    return [
+        index for index, item in enumerate(attempts if isinstance(attempts, list) else [])
+        if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+    ]
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -286,11 +293,16 @@ def mark_interrupted(state_path: Path, expected_revision: int, task_key: str, at
     attempts = task.get("attempts")
     if not isinstance(attempts, list):
         raise ValueError("registered running task has no attempts array")
-    index = next((i for i, item in enumerate(attempts) if isinstance(item, dict) and item.get("attempt_id") == attempt_id and item.get("status") == "running"), None)
+    indexes = _unique_attempt_indexes(attempts, attempt_id)
+    index = indexes[0] if len(indexes) == 1 and attempts[indexes[0]].get("status") == "running" else None
     running = state.get("running_tasks")
-    running_index = next((i for i, item in enumerate(running) if isinstance(item, dict) and item.get("task_key") == task_key and item.get("attempt_id") == attempt_id), None) if isinstance(running, list) else None
-    if index is None or running_index is None:
+    running_indexes = [
+        i for i, item in enumerate(running if isinstance(running, list) else [])
+        if isinstance(item, dict) and item.get("task_key") == task_key and item.get("attempt_id") == attempt_id
+    ]
+    if index is None or len(running_indexes) != 1:
         raise ValueError("registered running attempt is unavailable for interruption recovery")
+    running_index = running_indexes[0]
     token = json_pointer_token(task_key)
     return UPDATER.update_state(state_path, expected_revision, [
         {"op": "replace", "path": f"/tasks/{token}/attempts/{index}/status", "value": "interrupted"},
@@ -312,7 +324,8 @@ def verify_attempt(state_value: Path, notice_round: int, role: str, attempt_id: 
     ):
         raise ValueError("case-document agent is not registered as running")
     attempts = task.get("attempts")
-    attempt = next((item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id), None) if isinstance(attempts, list) else None
+    indexes = _unique_attempt_indexes(attempts, attempt_id)
+    attempt = attempts[indexes[0]] if len(indexes) == 1 else None
     attempt_required = {
         "status": "running",
         "attempt_dir": context["attempt_dir"],
@@ -322,7 +335,13 @@ def verify_attempt(state_value: Path, notice_round: int, role: str, attempt_id: 
     if not isinstance(attempt, dict) or any(attempt.get(key) != value for key, value in attempt_required.items()):
         raise ValueError("case-document attempt is not registered as running")
     running = state.get("running_tasks")
-    marker = next((item for item in running if isinstance(item, dict) and item.get("task_key") == context["task_key"] and item.get("attempt_id") == attempt_id), None) if isinstance(running, list) else None
+    marker_indexes = [
+        i for i, item in enumerate(running if isinstance(running, list) else [])
+        if isinstance(item, dict)
+        and item.get("task_key") == context["task_key"]
+        and item.get("attempt_id") == attempt_id
+    ]
+    marker = running[marker_indexes[0]] if len(marker_indexes) == 1 else None
     marker_required = {**attempt_required, "agent": "fetch"}
     if not isinstance(marker, dict) or any(marker.get(key) != value for key, value in marker_required.items()):
         raise ValueError("case-document running marker is missing")

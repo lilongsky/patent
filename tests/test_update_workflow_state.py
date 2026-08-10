@@ -192,14 +192,17 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                 "status": "completed",
                 "input_manifest_file": "reply_rounds/oa_03_reply/input_manifests/manifest.json",
                 "input_manifest_sha256": "0" * 64,
+                "input_manifest_snapshot_file": ".reply-snapshots/" + "0" * 64 + ".json",
                 "oa_task_info_file": "reply_rounds/oa_03_reply/oa_03_task_info.json",
                 "oa_task_info_sha256": "1" * 64,
+                "oa_task_info_snapshot_file": ".reply-snapshots/" + "1" * 64 + ".json",
                 "selected_reply": {"task_key": "reply:oa_03", "attempt_id": "attempt_001"},
             }},
         }
         for field in (
             "notice_round", "application_number", "input_manifest_file", "input_manifest_sha256",
-            "oa_task_info_file", "oa_task_info_sha256",
+            "input_manifest_snapshot_file", "oa_task_info_file", "oa_task_info_sha256",
+            "oa_task_info_snapshot_file",
         ):
             with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
                 state_path = Path(directory) / "workflow_state.json"

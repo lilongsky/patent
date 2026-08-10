@@ -7,12 +7,16 @@ import argparse
 import hashlib
 import importlib.util
 import json
-import os
-import shutil
-import stat
 import sys
-import tempfile
 from pathlib import Path
+
+
+_SECURITY_SPEC = importlib.util.spec_from_file_location(
+    "reply_security_inputs", Path(__file__).with_name("reply_security.py")
+)
+assert _SECURITY_SPEC and _SECURITY_SPEC.loader
+SECURITY = importlib.util.module_from_spec(_SECURITY_SPEC)
+_SECURITY_SPEC.loader.exec_module(SECURITY)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,28 +44,17 @@ PDF_MAGIC = b"%PDF-"
 
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return SECURITY.read_path(path, "file").digest
 
 
-def require_regular_file(path: Path, label: str) -> None:
-    if not path.is_absolute():
-        raise ValueError(f"{label} must be an absolute path")
+def describe_file(role: str, source: Path, source_kind: str, *, content: bytes | None = None) -> dict:
     try:
-        mode = os.lstat(path).st_mode
-    except OSError as exc:
-        raise ValueError(f"{label} is unreadable: {exc}") from exc
-    if not stat.S_ISREG(mode):
-        raise ValueError(f"{label} must be a regular file, not a symlink or directory")
-
-
-def describe_file(role: str, source: Path, source_kind: str) -> dict:
-    require_regular_file(source, role)
-    with source.open("rb") as handle:
-        header = handle.read(5)
+        snapshot = SECURITY.read_path(source, role) if content is None else None
+    except SECURITY.SecurityError as exc:
+        raise ValueError(f"{role} is unreadable: {exc}") from exc
+    data = snapshot.data if snapshot is not None else content
+    assert data is not None
+    header = data[:5]
     suffix = source.suffix.casefold()
     is_pdf = suffix == ".pdf" or header == PDF_MAGIC
     if is_pdf and header != PDF_MAGIC:
@@ -70,9 +63,10 @@ def describe_file(role: str, source: Path, source_kind: str) -> dict:
         "role": role,
         "source_path": str(source),
         "source_kind": source_kind,
-        "source_sha256": sha256_file(source),
+        "source_sha256": hashlib.sha256(data).hexdigest(),
         "suffix": ".pdf" if is_pdf else (source.suffix or ".bin"),
         "media_type": "application/pdf" if is_pdf else "application/octet-stream",
+        "_content": data,
     }
 
 
@@ -111,92 +105,49 @@ def validate_workspace_root(workspace_root: Path) -> Path:
 
 def validate_write_path(path: Path, workspace_root: Path, label: str) -> Path:
     """Reject escapes and every pre-existing symlink on the write path."""
-    root = workspace_root.resolve()
+    root = workspace_root.absolute()
     if not path.is_absolute():
         raise ValueError(f"{label} must be absolute")
     try:
         relative = path.relative_to(root)
     except ValueError as exc:
         raise ValueError(f"{label} escapes case workspace") from exc
-    current = root
-    for part in relative.parts[:-1]:
-        current /= part
-        if current.is_symlink():
-            raise ValueError(f"{label} has an untrusted symlink parent")
-        if current.exists() and not current.is_dir():
-            raise ValueError(f"{label} parent is not a directory")
-    if path.is_symlink():
-        raise ValueError(f"{label} is an untrusted symlink")
-    resolved = path.resolve()
     try:
-        resolved.relative_to(root)
-    except ValueError as exc:
-        raise ValueError(f"{label} escapes case workspace") from exc
-    return resolved
+        SECURITY.relative_parts(relative)
+    except SECURITY.SecurityError as exc:
+        raise ValueError(f"{label} is not a safe relative path") from exc
+    return path
 
 
-def _link_once(temporary: Path, destination: Path) -> bool:
-    try:
-        os.link(temporary, destination)
-    except FileExistsError:
-        return False
-    return True
-
-
-def copy_immutable(source: Path, destination: Path, expected_sha256: str, workspace_root: Path) -> None:
+def copy_immutable(
+    source: Path,
+    destination: Path,
+    expected_sha256: str,
+    workspace_root: Path,
+    *,
+    source_data: bytes | None = None,
+) -> None:
     destination = validate_write_path(destination, workspace_root, "immutable input destination")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination = validate_write_path(destination, workspace_root, "immutable input destination")
-    if destination.exists():
-        if destination.is_file() and sha256_file(destination) == expected_sha256:
-            return
-        raise ValueError(f"immutable copy collision: {destination}")
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=destination.parent,
-        prefix=f".{destination.name}.",
-        suffix=".tmp",
-    )
-    temporary = Path(temporary_name)
     try:
-        with os.fdopen(descriptor, "wb") as handle, source.open("rb") as original:
-            shutil.copyfileobj(original, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if sha256_file(temporary) != expected_sha256:
-            raise ValueError(f"source changed while copying: {source}")
-        if not _link_once(temporary, destination):
-            destination = validate_write_path(destination, workspace_root, "immutable input destination")
-            if not destination.is_file() or sha256_file(destination) != expected_sha256:
-                raise ValueError(f"immutable copy collision: {destination}")
-    finally:
-        temporary.unlink(missing_ok=True)
+        SECURITY.copy_bytes(
+            source,
+            destination,
+            expected_sha256,
+            source_data=source_data,
+            label="immutable copy",
+        )
+    except (SECURITY.SecurityError, FileExistsError) as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def write_immutable(path: Path, payload: bytes, workspace_root: Path) -> bool:
     path = validate_write_path(path, workspace_root, "immutable manifest path")
-    if path.exists():
-        if path.read_bytes() != payload:
-            raise ValueError(f"reply round already has a different immutable manifest: {path}")
-        return False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path = validate_write_path(path, workspace_root, "immutable manifest path")
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
-    )
-    temporary = Path(temporary_name)
     try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if not _link_once(temporary, path):
-            path = validate_write_path(path, workspace_root, "immutable manifest path")
-            if not path.is_file() or path.read_bytes() != payload:
-                raise ValueError(f"reply round already has a different immutable manifest: {path}")
-            return False
-    finally:
-        temporary.unlink(missing_ok=True)
-    return True
+        return SECURITY.install_bytes(
+            path, payload, allow_existing_same=True, label="immutable manifest"
+        )
+    except (SECURITY.SecurityError, FileExistsError) as exc:
+        raise ValueError(f"reply round already has a different immutable manifest: {path}") from exc
 
 
 def prepare_inputs(
@@ -214,6 +165,7 @@ def prepare_inputs(
         errors.append("application_number is required")
     current_claims = inputs.get("current_claims")
     verified_current_claims = None
+    current_claims_content: bytes | None = None
     if current_claims is not None:
         try:
             verified_current_claims = validate_selected_current_claims(
@@ -221,6 +173,7 @@ def prepare_inputs(
                 f"oa_{notice_round:02d}_reply" if type(notice_round) is int else None,
                 application_number,
             )
+            current_claims_content = verified_current_claims.pop("_content")
         except ValueError as exc:
             errors.append(str(exc))
     records: list[dict] = []
@@ -232,7 +185,14 @@ def prepare_inputs(
             errors.append(f"unsupported source kind for {role}: {source_kind}")
             continue
         try:
-            records.append(describe_file(role, source, source_kind))
+            records.append(
+                describe_file(
+                    role,
+                    source,
+                    source_kind,
+                    content=current_claims_content if role == "current_claims" else None,
+                )
+            )
         except ValueError as exc:
             errors.append(str(exc))
     if errors:
@@ -279,7 +239,8 @@ def prepare_inputs(
     validate_write_path(manifest_path, workspace_root, "immutable manifest path")
     for record, entry in zip(records, entries, strict=True):
         copy_immutable(
-            Path(record["source_path"]), workspace_root / entry["copy_path"], entry["copy_sha256"], workspace_root
+            Path(record["source_path"]), workspace_root / entry["copy_path"], entry["copy_sha256"], workspace_root,
+            source_data=record.get("_content"),
         )
     created = write_immutable(manifest_path, payload, workspace_root)
     return {
@@ -300,14 +261,10 @@ def parse_input(value: str) -> tuple[str, Path]:
 
 def registered_claims_path(value: str, workspace_root: Path) -> Path:
     path = Path(value)
-    if path.is_absolute():
-        raise ValueError("registered_current_claims must be task-relative")
-    resolved = (workspace_root / path).resolve()
     try:
-        resolved.relative_to(workspace_root)
-    except ValueError as exc:
+        return SECURITY.lexical_path(workspace_root, path)
+    except SECURITY.SecurityError as exc:
         raise ValueError("registered_current_claims escapes workspace_root") from exc
-    return resolved
 
 
 def validate_selected_current_claims(
@@ -319,24 +276,26 @@ def validate_selected_current_claims(
 ) -> dict:
     """Accept unchanged claims only when a selected case-document already verified this exact file."""
     try:
-        require_regular_file(path, "registered_current_claims")
-    except ValueError as exc:
-        raise ValueError(str(exc)) from exc
-    path = path.resolve()
+        snapshot = SECURITY.read_path(path, "registered_current_claims")
+    except SECURITY.SecurityError as exc:
+        raise ValueError(f"registered_current_claims is unreadable: {exc}") from exc
     try:
-        relative = str(path.relative_to(workspace_root))
+        relative = str(snapshot.path.relative_to(workspace_root))
     except ValueError as exc:
         raise ValueError("registered_current_claims escapes workspace_root") from exc
     if not isinstance(expected_sha256, str) or len(expected_sha256) != 64 or any(
         character not in "0123456789abcdef" for character in expected_sha256
     ):
         raise ValueError("registered_current_claims_sha256 must be the selected normalized file SHA-256")
-    if sha256_file(path) != expected_sha256:
+    if snapshot.digest != expected_sha256:
         raise ValueError("registered_current_claims_sha256 does not match the supplied file")
     state_path = workspace_root / "workflow_state.json"
     try:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        state = SECURITY.parse_json(
+            SECURITY.read_path(state_path, "workflow_state.json"),
+            "workflow_state.json",
+        )
+    except SECURITY.SecurityError as exc:
         raise ValueError("registered_current_claims requires workflow_state with a selected current_claims case-document") from exc
     rounds = state.get("reply_rounds") if isinstance(state, dict) else None
     if not isinstance(rounds, dict):
@@ -372,6 +331,7 @@ def validate_selected_current_claims(
                 "result_file": pointer.get("result_file"),
                 "file_path": relative,
                 "file_sha256": expected_sha256,
+                "_content": snapshot.data,
             }
     raise ValueError("registered_current_claims must exactly match a completed selected current_claims case-document")
 

@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.reply_test_helpers import ensure_selection_snapshots
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,7 +47,7 @@ class CaseDocumentAttemptStartTest(unittest.TestCase):
             },
         )
         self.state_path = self.root / "workflow_state.json"
-        self.write_state({
+        state = {
             "revision": 0,
             "contract_version": 5,
             "search_source_priority": {
@@ -68,7 +70,9 @@ class CaseDocumentAttemptStartTest(unittest.TestCase):
                     "selected_case_documents": {},
                 },
             },
-        })
+        }
+        ensure_selection_snapshots(self.root, state, PREPARER.SECURITY)
+        self.write_state(state)
 
     def tearDown(self):
         PREPARER.WORKSPACE = self.original_preparer_workspace

@@ -43,7 +43,8 @@ REPLY_ROUND_SELECTED_POINTERS = (
 )
 REPLY_ROUND_IDENTITY_FIELDS = frozenset({
     "notice_round", "application_number", "input_manifest_file", "input_manifest_sha256",
-    "oa_task_info_file", "oa_task_info_sha256",
+    "input_manifest_snapshot_file", "oa_task_info_file", "oa_task_info_sha256",
+    "oa_task_info_snapshot_file",
 })
 REPLY_ATTEMPT_METADATA_FIELDS = frozenset({
     "result_sha256",
@@ -133,9 +134,11 @@ def _write_state(
     state: dict[str, Any],
     *,
     before_replace: Callable[[], None] | None = None,
+    after_replace: Callable[[], None] | None = None,
 ) -> None:
     """Atomically replace state after its caller has completed all checks."""
     payload = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode()
+    previous_payload = state_path.read_bytes()
     mode = stat.S_IMODE(state_path.stat().st_mode)
     descriptor, temporary_name = tempfile.mkstemp(
         dir=state_path.parent,
@@ -143,6 +146,7 @@ def _write_state(
         suffix=".tmp",
     )
     temporary = Path(temporary_name)
+    replaced = False
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
@@ -152,8 +156,30 @@ def _write_state(
         if before_replace is not None:
             before_replace()
         os.replace(temporary, state_path)
+        replaced = True
+        if after_replace is not None:
+            try:
+                after_replace()
+            except Exception:
+                rollback_fd, rollback_name = tempfile.mkstemp(
+                    dir=state_path.parent,
+                    prefix=f".{state_path.name}.rollback.",
+                    suffix=".tmp",
+                )
+                rollback = Path(rollback_name)
+                try:
+                    with os.fdopen(rollback_fd, "wb") as handle:
+                        handle.write(previous_payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.chmod(rollback, mode)
+                    os.replace(rollback, state_path)
+                finally:
+                    rollback.unlink(missing_ok=True)
+                raise
     finally:
-        temporary.unlink(missing_ok=True)
+        if not replaced:
+            temporary.unlink(missing_ok=True)
 
 
 def _update_state(
@@ -163,6 +189,7 @@ def _update_state(
     *,
     protect_reply_selection: bool = False,
     before_replace: Callable[[], None] | None = None,
+    after_replace: Callable[[], None] | None = None,
 ) -> int:
     lock_path = state_path.with_name(f".{state_path.name}.lock")
     with lock_path.open("a+b") as lock:
@@ -183,7 +210,12 @@ def _update_state(
             reject_cli_reply_selection_operations(operations, original)
         apply_operations(original, operations)
         original["revision"] = revision + 1
-        _write_state(state_path, original, before_replace=before_replace)
+        _write_state(
+            state_path,
+            original,
+            before_replace=before_replace,
+            after_replace=after_replace,
+        )
         return original["revision"]
 
 
@@ -207,6 +239,7 @@ def update_state_checked(
     build_operations: Callable[[dict[str, Any]], object],
     *,
     before_replace: Callable[[], None] | None = None,
+    after_replace: Callable[[], None] | None = None,
 ) -> int:
     """Revalidate the locked current state, then apply one restricted patch.
 
@@ -219,6 +252,7 @@ def update_state_checked(
         expected_revision,
         build_operations,
         before_replace=before_replace,
+        after_replace=after_replace,
     )
 
 

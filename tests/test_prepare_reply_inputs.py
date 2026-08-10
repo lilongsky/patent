@@ -1,10 +1,13 @@
 import importlib.util
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from tests.reply_test_helpers import ensure_selection_snapshots
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "prepare_reply_inputs.py"
@@ -63,13 +66,13 @@ class PrepareReplyInputsTest(unittest.TestCase):
         workspace = self.workspace.resolve()
         destination = workspace / "reply_rounds/oa_03_reply/inputs/race/copy.txt"
         destination.parent.mkdir(parents=True)
-        real_link = PREPARER.os.link
+        real_link = PREPARER.SECURITY.os.link
 
         def race(temporary, target, *args, **kwargs):
-            Path(target).write_bytes(b"competitor")
+            destination.write_bytes(b"competitor")
             return real_link(temporary, target, *args, **kwargs)
 
-        with mock.patch.object(PREPARER.os, "link", side_effect=race):
+        with mock.patch.object(PREPARER.SECURITY.os, "link", side_effect=race):
             with self.assertRaisesRegex(ValueError, "immutable copy collision"):
                 PREPARER.copy_immutable(source, destination, PREPARER.sha256_file(source), workspace)
         self.assertEqual(destination.read_bytes(), b"competitor")
@@ -77,17 +80,62 @@ class PrepareReplyInputsTest(unittest.TestCase):
     def test_manifest_collision_race_preserves_competitor(self):
         workspace = self.workspace.resolve()
         destination = workspace / "reply_rounds/oa_03_reply/input_manifests/manifest.json"
-        real_link = PREPARER.os.link
+        real_link = PREPARER.SECURITY.os.link
 
         def race(temporary, target, *args, **kwargs):
-            Path(target).parent.mkdir(parents=True, exist_ok=True)
-            Path(target).write_bytes(b"competitor")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(b"competitor")
             return real_link(temporary, target, *args, **kwargs)
 
-        with mock.patch.object(PREPARER.os, "link", side_effect=race):
+        with mock.patch.object(PREPARER.SECURITY.os, "link", side_effect=race):
             with self.assertRaisesRegex(ValueError, "different immutable manifest"):
                 PREPARER.write_immutable(destination, b"manifest", workspace)
         self.assertEqual(destination.read_bytes(), b"competitor")
+
+    def test_copy_rejects_hardlinked_destination(self):
+        source = self.write("hardlink-source.txt", b"source")
+        destination = self.workspace / "reply_rounds/oa_03_reply/inputs/hardlink/copy.txt"
+        alias = destination.with_name("copy-alias.txt")
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        alias.write_bytes(source.read_bytes())
+        os.link(alias, destination)
+        try:
+            with self.assertRaisesRegex(ValueError, "unique regular file"):
+                PREPARER.copy_immutable(source, destination, PREPARER.sha256_file(source), self.workspace)
+        finally:
+            destination.unlink()
+            alias.unlink()
+
+    def test_copy_parent_rename_to_symlink_stays_on_open_directory(self):
+        source = self.write("parent-race.txt", b"source")
+        parent = self.workspace / "reply_rounds/oa_03_reply/inputs/parent-race"
+        destination = parent / "copy.txt"
+        parent.mkdir(parents=True)
+        outside = self.root / "outside"
+        outside.mkdir()
+        moved = parent.with_name(parent.name + ".moved")
+        real_new_temp = PREPARER.SECURITY._new_temp
+        raced = False
+
+        def replace_parent_then_open(parent_fd, prefix, suffix):
+            nonlocal raced
+            if not raced:
+                raced = True
+                parent.rename(moved)
+                parent.symlink_to(outside, target_is_directory=True)
+            return real_new_temp(parent_fd, prefix, suffix)
+
+        try:
+            with mock.patch.object(PREPARER.SECURITY, "_new_temp", side_effect=replace_parent_then_open):
+                PREPARER.copy_immutable(source, destination, PREPARER.sha256_file(source), self.workspace)
+            self.assertTrue(raced)
+            self.assertEqual((moved / "copy.txt").read_bytes(), b"source")
+            self.assertFalse((outside / "copy.txt").exists())
+        finally:
+            if parent.is_symlink():
+                parent.unlink()
+            if moved.exists():
+                moved.rename(parent)
 
     def test_dry_run_leaves_workspace_unchanged(self):
         result = PREPARER.prepare_inputs(
@@ -235,6 +283,7 @@ class PrepareReplyInputsTest(unittest.TestCase):
                 "selected_case_documents": {"current_claims": pointer} if selected else {},
             }},
         }
+        ensure_selection_snapshots(self.workspace, state, PREPARER.SECURITY)
         (self.workspace / "workflow_state.json").write_text(json.dumps(state), encoding="utf-8")
         return artifact
 
@@ -303,6 +352,37 @@ class PrepareReplyInputsTest(unittest.TestCase):
             self.workspace, state, "oa_03_reply", manifest, errors
         )
         self.assertEqual(errors, [])
+
+    def test_unchanged_copy_binds_validation_snapshot_after_source_race(self):
+        current = self.write_selected_current_claims()
+        original = current.read_bytes()
+        expected_sha256 = PREPARER.sha256_file(current)
+        real_copy = PREPARER.SECURITY.copy_bytes
+        attacked = False
+
+        def mutate_source_before_publish(source, destination, expected, *, source_data=None, label):
+            nonlocal attacked
+            if Path(destination).name == f"{expected_sha256}.md":
+                attacked = True
+                current.write_bytes(b"1. changed after validation")
+            return real_copy(
+                source, destination, expected, source_data=source_data, label=label
+            )
+
+        with mock.patch.object(PREPARER.SECURITY, "copy_bytes", side_effect=mutate_source_before_publish):
+            result = PREPARER.prepare_inputs(
+                self.workspace, "CN2024000001A", 3, self.unchanged_inputs(current),
+                registered_current_claims_sha256=expected_sha256,
+            )
+
+        self.assertTrue(attacked)
+        manifest = json.loads((self.workspace / result["manifest_file"]).read_text(encoding="utf-8"))
+        entry = next(item for item in manifest["inputs"] if item["role"] == "current_claims")
+        copied = self.workspace / entry["copy_path"]
+        self.assertEqual(copied.read_bytes(), original)
+        self.assertEqual(entry["copy_sha256"], expected_sha256)
+        self.assertEqual(entry["verified_case_document"]["file_sha256"], expected_sha256)
+        self.assertNotEqual(current.read_bytes(), original)
 
     def test_pdf_magic_and_first_office_action_fail_closed(self):
         inputs = self.complete_inputs()

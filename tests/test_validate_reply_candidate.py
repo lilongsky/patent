@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.reply_test_helpers import ensure_selection_snapshots, rebuild_selection_binding
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -414,6 +416,8 @@ class CandidateGateTest(unittest.TestCase):
                         "attempt_id": "attempt_001",
                         "result_file": str(amendment_path.relative_to(self.root)),
                         "result_sha256": amd_result_sha,
+                        "claim_anchor_file": amendment["claim_anchor_file"],
+                        "claim_anchor_sha256": amendment["claim_anchor_sha256"],
                     },
                 },
             },
@@ -457,6 +461,7 @@ class CandidateGateTest(unittest.TestCase):
                     if artifact is not None and artifact.is_file():
                         pointer["file_path"] = artifact_rel
                         pointer["file_sha256"] = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        ensure_selection_snapshots(self.root, self.state, VALIDATOR.SECURITY)
         (self.root / "workflow_state.json").write_text(
             json.dumps(self.state), encoding="utf-8")
 
@@ -651,6 +656,19 @@ class CandidateGateTest(unittest.TestCase):
         finally:
             alias.unlink()
 
+    def test_apply_rejects_duplicate_candidate_attempt_identity_without_state_change(self):
+        self._reset_base_state()
+        self._make_pending_selection("amendment-review:oa_03")
+        task = self.state["tasks"]["amendment-review:oa_03"]
+        duplicate = dict(task["attempts"][0])
+        duplicate["status"] = "failed"
+        task["attempts"].append(duplicate)
+        state_path = self.root / "workflow_state.json"
+        state_path.write_text(json.dumps(self.state), encoding="utf-8")
+        before = state_path.read_bytes()
+        self.assertNotEqual(self._call_candidate_apply("amendment-review:oa_03", "attempt_001"), 0)
+        self.assertEqual(state_path.read_bytes(), before)
+
     def test_candidate_file_snapshot_rejects_rewrite_and_replace(self):
         original = self.amendment_path.read_bytes()
         read, value = CANDIDATE._read_file(
@@ -696,6 +714,151 @@ class CandidateGateTest(unittest.TestCase):
         with self.assertRaisesRegex(CANDIDATE.CandidateError, "changed after reading"):
             CANDIDATE._selection_operations(live_state, selection, task_key, "attempt_001")
         self.assertEqual(before, state_path.read_bytes())
+
+    def test_apply_rejects_missing_or_deleted_existing_round_snapshots(self):
+        for mode in ("field", "file", "identity"):
+            with self.subTest(mode=mode):
+                self._reset_base_state()
+                self._add_reply_review_task("negative")
+                self._make_pending_selection("reply-review:oa_03")
+                state_path = self.root / "workflow_state.json"
+                live_state = json.loads(state_path.read_text(encoding="utf-8"))
+                round_state = live_state["reply_rounds"][self.round_id]
+                if mode == "identity":
+                    snapshot_field = "input_manifest_snapshot_file"
+                    snapshot = round_state[snapshot_field]
+                    round_state.pop(snapshot_field)
+                else:
+                    pointer = round_state["selected_amendment_review"]
+                    snapshot_field = "result_snapshot_file"
+                    snapshot = pointer[snapshot_field]
+                    if mode == "field":
+                        pointer.pop(snapshot_field)
+                    else:
+                        (self.root / snapshot).unlink()
+                state_path.write_text(json.dumps(live_state), encoding="utf-8")
+                before = state_path.read_bytes()
+                self.assertNotEqual(self._call_candidate_apply("reply-review:oa_03", "attempt_001"), 0)
+                self.assertEqual(state_path.read_bytes(), before)
+                after = json.loads(before)
+                self.assertEqual(after["revision"], 7)
+                self.assertNotIn("selected_reply_review", after["reply_rounds"][self.round_id])
+
+    def test_apply_snapshot_rewrite_inside_state_replace_rolls_back(self):
+        self._add_reply_review_task("negative")
+        self._make_pending_selection("reply-review:oa_03")
+        state_path = self.root / "workflow_state.json"
+        before = state_path.read_bytes()
+        review_path = self._json_path("reply_review")
+        review_snapshot = self.root / ".reply-snapshots" / (
+            hashlib.sha256(review_path.read_bytes()).hexdigest() + ".json"
+        )
+        original_snapshot = review_path.read_bytes()
+        real_replace = CANDIDATE.UPDATER.os.replace
+        replaced = False
+
+        def replace_with_snapshot_attack(source, destination):
+            nonlocal replaced
+            if Path(destination) == state_path and not replaced:
+                replaced = True
+                review_snapshot.write_bytes(original_snapshot + b" ")
+            return real_replace(source, destination)
+
+        with mock.patch.object(CANDIDATE.UPDATER.os, "replace", side_effect=replace_with_snapshot_attack):
+            self.assertNotEqual(self._call_candidate_apply("reply-review:oa_03", "attempt_001"), 0)
+        self.assertTrue(replaced)
+        self.assertEqual(state_path.read_bytes(), before)
+        state = json.loads(before)
+        self.assertEqual(state["revision"], 7)
+        self.assertNotIn("selected_reply_review", state["reply_rounds"][self.round_id])
+        self.assertFalse(review_snapshot.exists())
+
+    def test_apply_rejects_same_identity_mtime_restore_for_feature_compare_judge(self):
+        for label in ("feature", "compare", "judge"):
+            fixture, root_compare = make_judge_only_fixture([
+                {"feature_id": "F1", "match_status": "full"},
+                {"feature_id": "F2", "match_status": "full"},
+            ])
+            try:
+                targets = {
+                    "feature": fixture.root / "attempts/feature/attempt_001/result.json",
+                    "compare": root_compare,
+                    "judge": fixture.root / "attempts/judge/attempt_001/result.json",
+                }
+                target = targets[label]
+                original = target.read_bytes()
+                stat_result = target.stat()
+                state_path = fixture.root / "workflow_state.json"
+                before = state_path.read_bytes()
+                attacked = False
+                real_replace = CANDIDATE.UPDATER.os.replace
+
+                def replace_with_mtime_restore(source, destination):
+                    nonlocal attacked
+                    if Path(destination) == state_path and not attacked:
+                        attacked = True
+                        changed = bytes([original[0] ^ 1]) + original[1:]
+                        target.write_bytes(changed)
+                        os.utime(target, ns=(stat_result.st_atime_ns, stat_result.st_mtime_ns))
+                    return real_replace(source, destination)
+
+                with mock.patch.object(CANDIDATE.UPDATER.os, "replace", side_effect=replace_with_mtime_restore):
+                    self.assertNotEqual(call_candidate_apply(fixture.root), 0)
+                self.assertTrue(attacked)
+                self.assertEqual(state_path.read_bytes(), before)
+                self.assertEqual(json.loads(before)["revision"], 7)
+                target.write_bytes(original)
+                os.utime(target, ns=(stat_result.st_atime_ns, stat_result.st_mtime_ns))
+            finally:
+                fixture.tearDown()
+
+    def test_apply_rejects_parent_symlink_in_commit_window_for_feature_compare_judge(self):
+        for label in ("feature", "compare", "judge"):
+            fixture, root_compare = make_judge_only_fixture([
+                {"feature_id": "F1", "match_status": "full"},
+                {"feature_id": "F2", "match_status": "full"},
+            ])
+            try:
+                targets = {
+                    "feature": fixture.root / "attempts/feature/attempt_001/result.json",
+                    "compare": root_compare,
+                    "judge": fixture.root / "attempts/judge/attempt_001/result.json",
+                }
+                target = targets[label]
+                parent = target.parent
+                moved = parent.with_name(parent.name + ".moved")
+                state_path = fixture.root / "workflow_state.json"
+                before = state_path.read_bytes()
+                original_inode = parent.stat().st_ino
+                attacked = False
+                real_replace = CANDIDATE.UPDATER.os.replace
+
+                def replace_with_parent_attack(source, destination):
+                    nonlocal attacked
+                    if Path(destination) == state_path and not attacked:
+                        attacked = True
+                        parent.rename(moved)
+                        parent.symlink_to(moved, target_is_directory=True)
+                    return real_replace(source, destination)
+
+                try:
+                    with mock.patch.object(
+                        CANDIDATE.UPDATER.os, "replace", side_effect=replace_with_parent_attack
+                    ):
+                        self.assertNotEqual(call_candidate_apply(fixture.root), 0)
+                except (OSError, NotImplementedError) as exc:
+                    self.skipTest(f"symlinks unavailable: {exc}")
+                self.assertTrue(attacked)
+                self.assertTrue(parent.is_symlink())
+                self.assertEqual(moved.stat().st_ino, original_inode)
+                self.assertEqual(state_path.read_bytes(), before)
+                self.assertEqual(json.loads(state_path.read_bytes()), json.loads(before))
+            finally:
+                if "parent" in locals() and parent.is_symlink():
+                    parent.unlink()
+                if "moved" in locals() and moved.exists():
+                    moved.rename(parent)
+                fixture.tearDown()
 
     def test_case_document_candidate_selects_first_pointer(self):
         role = "amended_claims"
@@ -967,9 +1130,9 @@ class CandidateGateTest(unittest.TestCase):
 
                     real_write = CANDIDATE.UPDATER._write_state
 
-                    def mutate_then_write(path, state, *, before_replace=None):
+                    def mutate_then_write(path, state, *, before_replace=None, after_replace=None):
                         target.write_bytes(original + b" ")
-                        return real_write(path, state, before_replace=before_replace)
+                        return real_write(path, state, before_replace=before_replace, after_replace=after_replace)
 
                     with mock.patch.object(
                         CANDIDATE.UPDATER, "_write_state", side_effect=mutate_then_write
@@ -1017,9 +1180,9 @@ class CandidateGateTest(unittest.TestCase):
         original = artifact.read_bytes()
         real_write = CANDIDATE.UPDATER._write_state
 
-        def mutate_then_write(path, state, *, before_replace=None):
+        def mutate_then_write(path, state, *, before_replace=None, after_replace=None):
             artifact.write_text("1. hacked\n", encoding="utf-8")
-            return real_write(path, state, before_replace=before_replace)
+            return real_write(path, state, before_replace=before_replace, after_replace=after_replace)
 
         with mock.patch.object(CANDIDATE.UPDATER, "_write_state", side_effect=mutate_then_write):
             with self.assertRaisesRegex(CANDIDATE.CandidateError, "changed after reading"):
@@ -1032,6 +1195,41 @@ class CandidateGateTest(unittest.TestCase):
         self.assertEqual(before, state_path.read_bytes())
         self.assertEqual(artifact.read_text(encoding="utf-8"), "1. hacked\n")
         self.assertEqual(len(original), len(artifact.read_bytes()))
+
+    def test_apply_rejects_anchor_and_applicant_commit_window_changes(self):
+        for label in ("claim_anchor", "applicant_statement"):
+            with self.subTest(source=label):
+                self._reset_base_state()
+                self._add_reply_review_task("negative")
+                self._make_pending_selection("reply-review:oa_03")
+                state_path = self.root / "workflow_state.json"
+                before = state_path.read_bytes()
+                round_state = self.state["reply_rounds"][self.round_id]
+                if label == "claim_anchor":
+                    target = self.root / round_state["selected_amendment_review"]["claim_anchor_file"]
+                else:
+                    target = self.root / round_state["selected_case_documents"]["applicant_statement"]["file_path"]
+                original = target.read_bytes()
+                attacked = False
+                real_replace = CANDIDATE.UPDATER.os.replace
+
+                def replace_with_source_attack(source, destination):
+                    nonlocal attacked
+                    if Path(destination) == state_path and not attacked:
+                        attacked = True
+                        target.write_bytes(original + b" ")
+                    return real_replace(source, destination)
+
+                try:
+                    with mock.patch.object(
+                        CANDIDATE.UPDATER.os, "replace", side_effect=replace_with_source_attack
+                    ):
+                        self.assertNotEqual(self._call_candidate_apply("reply-review:oa_03", "attempt_001"), 0)
+                    self.assertTrue(attacked)
+                    self.assertEqual(state_path.read_bytes(), before)
+                    self.assertEqual(json.loads(state_path.read_bytes()), json.loads(before))
+                finally:
+                    target.write_bytes(original)
 
     def test_full_recheck_cli_selects_feature_compare_then_judge(self):
         fixture = ROUND_FIXTURE.ReplyRoundValidationTest("runTest")
@@ -1196,6 +1394,7 @@ class CandidateGateTest(unittest.TestCase):
         result["gate"]["status"] = "blocked_input"
         result["statement_claim_checks"][0]["comparison"] = "substantive_mismatch"
         self.amendment_path.write_text(json.dumps(result), encoding="utf-8")
+        rebuild_selection_binding(self.root, self.state, VALIDATOR.SECURITY)
         self._save_state()
 
         state_path = self.root / "workflow_state.json"
@@ -1225,6 +1424,7 @@ class CandidateGateTest(unittest.TestCase):
         result["gate"]["status"] = "blocked_full_review"
         result["hypothesis"]["status"] = "ambiguous"
         self.amendment_path.write_text(json.dumps(result), encoding="utf-8")
+        rebuild_selection_binding(self.root, self.state, VALIDATOR.SECURITY)
         self._save_state()
 
         state_path = self.root / "workflow_state.json"
@@ -1253,6 +1453,7 @@ class CandidateGateTest(unittest.TestCase):
         result["gate"]["status"] = "blocked_input"
         result["statement_claim_checks"][0]["comparison"] = "substantive_mismatch"
         self.amendment_path.write_text(json.dumps(result), encoding="utf-8")
+        rebuild_selection_binding(self.root, self.state, VALIDATOR.SECURITY)
         self._add_failed_downstream_history()
         state_path = self.root / "workflow_state.json"
         pre_bytes = state_path.read_bytes()
@@ -1352,7 +1553,7 @@ class CandidateGateTest(unittest.TestCase):
             "attempt_id": "attempt_001",
             "result_file": str(result_path.relative_to(self.root)),
         }
-        pointer["result_sha256"] = CANDIDATE._sha256_file(result_path)
+        pointer["result_sha256"] = VALIDATOR.sha256_file(result_path)
         test_round["selected_reply_review"] = pointer
         candidate_result = json.loads(result_path.read_text(encoding="utf-8"))
         outcome = candidate_result.get("outcome")
@@ -1412,6 +1613,7 @@ class CandidateGateTest(unittest.TestCase):
             "attempt_id": "attempt_001",
             "result_file": str(self._json_path("reply_review").relative_to(self.root)),
         }
+        rebuild_selection_binding(self.root, self.state, VALIDATOR.SECURITY)
         self.state["tasks"]["reply:oa_03"] = {
             "agent": "reply", "reply_round_id": self.round_id, "selected_attempt": "attempt_001",
             "attempts": [{

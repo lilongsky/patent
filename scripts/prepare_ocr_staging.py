@@ -4,16 +4,20 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
+import importlib.util
 import json
-import os
 import re
 import secrets
-import shutil
-import stat
 import sys
-import tempfile
 from pathlib import Path
+
+
+_SECURITY_SPEC = importlib.util.spec_from_file_location(
+    "reply_security_ocr", Path(__file__).with_name("reply_security.py")
+)
+assert _SECURITY_SPEC and _SECURITY_SPEC.loader
+SECURITY = importlib.util.module_from_spec(_SECURITY_SPEC)
+_SECURITY_SPEC.loader.exec_module(SECURITY)
 
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -21,11 +25,7 @@ STAGING_DIR_RE = re.compile(r"^[0-9a-f]{16}-[0-9a-f]{16}$")
 
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return SECURITY.read_path(path, "file").digest
 
 
 def _root(value: Path, label: str) -> Path:
@@ -38,64 +38,25 @@ def _root(value: Path, label: str) -> Path:
 
 
 def _relative(root: Path, value: str, label: str) -> Path:
-    relative = Path(value)
-    if relative.is_absolute() or ".." in relative.parts:
-        raise ValueError(f"{label} must be a relative path without '..'")
-    resolved = (root / relative).resolve()
     try:
-        resolved.relative_to(root)
-    except ValueError as exc:
-        raise ValueError(f"{label} escapes its root") from exc
-    return resolved
+        return SECURITY.lexical_path(root, value)
+    except SECURITY.SecurityError as exc:
+        raise ValueError(f"{label} must be a relative path without '..'") from exc
 
 
 def _regular_file(path: Path, label: str) -> None:
     try:
-        mode = os.lstat(path).st_mode
-    except OSError as exc:
+        SECURITY.read_path(path, label)
+    except SECURITY.SecurityError as exc:
         raise ValueError(f"{label} is unreadable") from exc
-    if not stat.S_ISREG(mode):
-        raise ValueError(f"{label} must be a regular file, not a symlink or directory")
-
-
-def _link_once(temporary: Path, destination: Path) -> bool:
-    try:
-        os.link(temporary, destination)
-    except FileExistsError:
-        return False
-    return True
 
 
 def copy_immutable(source: Path, destination: Path, expected_sha256: str) -> None:
     """Copy once, refuse collisions, and verify the source did not change."""
-    _regular_file(source, "source")
-    if SHA256_RE.fullmatch(expected_sha256) is None:
-        raise ValueError("expected_sha256 must be a SHA-256 hex digest")
-    if destination.exists() or destination.is_symlink():
-        if destination.is_symlink() or not destination.is_file():
-            raise ValueError(f"immutable destination collision: {destination}")
-        if sha256_file(destination) == expected_sha256:
-            return
-        raise ValueError(f"immutable destination collision: {destination}")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=destination.parent, prefix=f".{destination.name}.", suffix=".tmp"
-    )
-    temporary = Path(temporary_name)
     try:
-        with os.fdopen(descriptor, "wb") as handle, source.open("rb") as original:
-            shutil.copyfileobj(original, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if sha256_file(temporary) != expected_sha256 or sha256_file(source) != expected_sha256:
-            raise ValueError("source changed while copying")
-        if _link_once(temporary, destination):
-            return
-        _regular_file(destination, "immutable destination")
-        if sha256_file(destination) != expected_sha256:
-            raise ValueError(f"immutable destination collision: {destination}")
-    finally:
-        temporary.unlink(missing_ok=True)
+        SECURITY.copy_bytes(source, destination, expected_sha256, label="immutable destination")
+    except (SECURITY.SecurityError, FileExistsError) as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def stage_input(
@@ -107,17 +68,29 @@ def stage_input(
     source_root = _root(source_root, "source_root")
     ocr_root = _root(ocr_root, "ocr_root")
     source = _relative(source_root, source_relative, "source_relative")
-    _regular_file(source, "source")
-    digest = sha256_file(source)
+    try:
+        source_snapshot = SECURITY.read_path(source, "source")
+    except SECURITY.SecurityError as exc:
+        raise ValueError(str(exc)) from exc
+    digest = source_snapshot.digest
     prefix = _relative(ocr_root, staging_prefix, "staging_prefix")
-    prefix.mkdir(parents=True, exist_ok=True)
+    try:
+        SECURITY.make_directory(ocr_root, prefix.relative_to(ocr_root), exist_ok=True)
+    except SECURITY.SecurityError as exc:
+        raise ValueError(str(exc)) from exc
     staging_dir = None
     for _ in range(8):
         candidate = prefix / f"{digest[:16]}-{secrets.token_hex(8)}"
         try:
-            candidate.mkdir()
+            SECURITY.make_directory(
+                ocr_root,
+                candidate.relative_to(ocr_root),
+                exist_ok=False,
+            )
         except FileExistsError:
             continue
+        except SECURITY.SecurityError as exc:
+            raise ValueError(str(exc)) from exc
         staging_dir = candidate
         break
     if staging_dir is None:
@@ -125,9 +98,15 @@ def stage_input(
     input_name = f"input{source.suffix or '.bin'}"
     staged = staging_dir / input_name
     try:
-        copy_immutable(source, staged, digest)
+        try:
+            SECURITY.copy_bytes(source, staged, digest, source_data=source_snapshot.data, label="immutable destination")
+        except (SECURITY.SecurityError, FileExistsError) as exc:
+            raise ValueError(str(exc)) from exc
     except Exception:
-        staging_dir.rmdir()
+        try:
+            SECURITY.remove_directory(ocr_root, staging_dir.relative_to(ocr_root), "OCR staging directory")
+        except (OSError, SECURITY.SecurityError):
+            pass
         raise
     relative_dir = str(staging_dir.relative_to(ocr_root))
     candidate_relative = str((staging_dir / "candidate.md").relative_to(ocr_root))
@@ -163,11 +142,17 @@ def restore_output(
     if STAGING_DIR_RE.fullmatch(staging.name) is None:
         raise ValueError("staging_relative is not an isolated OCR directory")
     target = _relative(target_root, target_relative, "target_relative")
-    _regular_file(candidate, "staged output")
-    digest = sha256_file(candidate)
+    try:
+        candidate_snapshot = SECURITY.read_path(candidate, "staged output")
+    except SECURITY.SecurityError as exc:
+        raise ValueError(str(exc)) from exc
+    digest = candidate_snapshot.digest
     if expected_sha256 is not None and (SHA256_RE.fullmatch(expected_sha256) is None or digest != expected_sha256):
         raise ValueError("staged output hash mismatch")
-    copy_immutable(candidate, target, digest)
+    try:
+        SECURITY.copy_bytes(candidate, target, digest, source_data=candidate_snapshot.data, label="immutable destination")
+    except (SECURITY.SecurityError, FileExistsError) as exc:
+        raise ValueError(str(exc)) from exc
     return {
         "staged_path": str(candidate),
         "staged_sha256": digest,

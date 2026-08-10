@@ -1,11 +1,15 @@
 import hashlib
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
+
+from tests.reply_test_helpers import ensure_selection_snapshots, rebuild_selection_binding
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -212,6 +216,10 @@ class ReplyRoundValidationTest(unittest.TestCase):
         attempt = self.state["tasks"]["amendment-review:oa_03"]["attempts"][0]
         attempt["claim_anchor_file"] = amendment["claim_anchor_file"]
         attempt["claim_anchor_sha256"] = amendment["claim_anchor_sha256"]
+        selected = self.state["reply_rounds"][self.round_id].get("selected_amendment_review")
+        if isinstance(selected, dict):
+            selected["claim_anchor_file"] = amendment["claim_anchor_file"]
+            selected["claim_anchor_sha256"] = amendment["claim_anchor_sha256"]
 
     def review(self, amendment_path, outcome):
         dispositions = {
@@ -347,6 +355,8 @@ class ReplyRoundValidationTest(unittest.TestCase):
                     "selected_amendment_review": {
                         "task_key": "amendment-review:oa_03", "attempt_id": "attempt_001",
                         "result_file": str(amendment_path.relative_to(self.root)),
+                        "claim_anchor_file": amendment["claim_anchor_file"],
+                        "claim_anchor_sha256": amendment["claim_anchor_sha256"],
                     },
                     "selected_reply_review": {
                         "task_key": "reply-review:oa_03", "attempt_id": "attempt_001",
@@ -440,12 +450,17 @@ class ReplyRoundValidationTest(unittest.TestCase):
                         path = self.root / pointer["result_file"]
                         if path.is_file():
                             pointer["result_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        ensure_selection_snapshots(self.root, self.state, VALIDATOR.SECURITY)
         (self.root / "workflow_state.json").write_text(json.dumps(self.state), encoding="utf-8")
 
     def errors(self):
         errors = []
         VALIDATOR.validate_reply_rounds(self.root, self.state, errors)
         return errors
+
+    def rebuild_binding(self):
+        rebuild_selection_binding(self.root, self.state, VALIDATOR.SECURITY)
+        (self.root / "workflow_state.json").write_text(json.dumps(self.state), encoding="utf-8")
 
     def test_negative_reply_with_selected_pointers_passes(self):
         self.assertEqual(self.errors(), [])
@@ -454,6 +469,42 @@ class ReplyRoundValidationTest(unittest.TestCase):
         pointer = self.state["reply_rounds"][self.round_id]["selected_case_documents"]["amended_claims"]
         pointer.pop("file_sha256")
         self.assertTrue(any("file_sha256 must be SHA-256" in error for error in self.errors()))
+
+    def test_selected_pointer_without_snapshot_is_rejected_without_path_fallback(self):
+        pointer = self.state["reply_rounds"][self.round_id]["selected_amendment_review"]
+        pointer.pop("result_snapshot_file")
+        errors = self.errors()
+        self.assertTrue(any("result_snapshot_file is required" in error for error in errors), errors)
+
+    def test_selected_amendment_hash_does_not_reopen_original_after_snapshot_parse(self):
+        amendment_path = self.json_path("amendment_review")
+        swapped_bytes = json.dumps(
+            json.loads(amendment_path.read_text(encoding="utf-8")),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self.assertNotEqual(swapped_bytes, amendment_path.read_bytes())
+        review_path = self.json_path("reply_review")
+        review = json.loads(review_path.read_text(encoding="utf-8"))
+        review["amendment_review_sha256"] = hashlib.sha256(swapped_bytes).hexdigest()
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.rebuild_binding()
+
+        original_selected_named_json = VALIDATOR.selected_named_json
+        attack = {"happened": False}
+
+        def swap_original_after_snapshot_parse(*args, **kwargs):
+            selected = original_selected_named_json(*args, **kwargs)
+            if len(args) > 3 and args[3] == "selected_amendment_review":
+                amendment_path.write_bytes(swapped_bytes)
+                attack["happened"] = True
+            return selected
+
+        with mock.patch.object(VALIDATOR, "selected_named_json", side_effect=swap_original_after_snapshot_parse):
+            errors = self.errors()
+        self.assertTrue(attack["happened"])
+        self.assertTrue(any("amendment_review_sha256 mismatch" in error for error in errors), errors)
 
     def test_selected_root_result_rejects_leaf_and_parent_symlinks(self):
         cases = (
@@ -479,7 +530,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
                     }],
                 }}}
                 errors = []
-                result, path = VALIDATOR.selected_root_result(self.root, state, task_key, agent, errors)
+                result, path, _result_hash = VALIDATOR.selected_root_result(self.root, state, task_key, agent, errors)
                 self.assertIsNone(result)
                 self.assertIsNone(path)
                 self.assertTrue(any("untrusted symlink" in error for error in errors))
@@ -499,10 +550,30 @@ class ReplyRoundValidationTest(unittest.TestCase):
             }],
         }}}
         errors = []
-        result, path = VALIDATOR.selected_root_result(self.root, state, "parent", "feature", errors)
+        result, path, _result_hash = VALIDATOR.selected_root_result(self.root, state, "parent", "feature", errors)
         self.assertIsNone(result)
         self.assertIsNone(path)
         self.assertTrue(any("untrusted symlink" in error for error in errors))
+
+    def test_selected_markdown_and_anchor_hardlinks_fail_closed(self):
+        cases = ("normalized", "markdown", "anchor")
+        for kind in cases:
+            with self.subTest(kind=kind):
+                self.build("negative")
+                round_state = self.state["reply_rounds"][self.round_id]
+                if kind == "normalized":
+                    target = self.root / round_state["selected_case_documents"]["amended_claims"]["file_path"]
+                elif kind == "markdown":
+                    target = self.root / round_state["selected_reply"]["output_file"]
+                else:
+                    target = self.root / round_state["selected_amendment_review"]["claim_anchor_file"]
+                alias = target.with_name(target.name + ".hardlink")
+                os.link(target, alias)
+                try:
+                    errors = self.errors()
+                    self.assertTrue(any("unique regular file" in error or "unreadable" in error for error in errors), errors)
+                finally:
+                    alias.unlink()
 
     def test_current_claims_origin_must_be_strictly_earlier_round(self):
         origin = {
@@ -547,6 +618,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "output_file": delivery_file, "attempt_output_file": second_relative,
             "result_sha256": second_hash,
         }
+        self.rebuild_binding()
 
         self.assertEqual(first_path.read_bytes(), first_bytes)
         self.assertEqual(hashlib.sha256(first_path.read_bytes()).hexdigest(), first_hash)
@@ -558,6 +630,14 @@ class ReplyRoundValidationTest(unittest.TestCase):
         self.build("negative")
         self.state["reply_rounds"][self.round_id]["selected_reply"]["result_sha256"] = "0" * 64
         self.assertTrue(any("reply" in error and "SHA-256 mismatch" in error for error in self.errors()))
+
+    def test_final_validator_rejects_duplicate_attempt_identity_without_mutating_state(self):
+        task = self.state["tasks"]["amendment-review:oa_03"]
+        task["attempts"].append(dict(task["attempts"][0]))
+        before = json.dumps(self.state, sort_keys=True)
+        errors = self.errors()
+        self.assertTrue(any("attempt identity is duplicated" in error for error in errors), errors)
+        self.assertEqual(json.dumps(self.state, sort_keys=True), before)
 
     def test_agent_result_payloads_do_not_self_hash(self):
         for relative in (".claude/agents/amendment-review.md", ".claude/agents/reply-review.md"):
@@ -615,7 +695,42 @@ class ReplyRoundValidationTest(unittest.TestCase):
     def test_material_recheck_results_require_selected_attempt_hashes(self):
         _amendment, _task_info, feature_path, _compare, _judge = self.enable_material_recheck()
         feature_path.write_text(feature_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-        self.assertTrue(any("selected result SHA-256 mismatch" in error for error in self.errors()))
+        self.assertTrue(any(
+            "selected result SHA-256 mismatch" in error or "original SHA-256 mismatch" in error
+            for error in self.errors()
+        ))
+
+    def test_selected_compare_digest_and_parse_share_one_snapshot(self):
+        amendment_path, task_info_path, _feature_path, compare_path, _judge_path = self.enable_material_recheck()
+        amendment = json.loads(amendment_path.read_text(encoding="utf-8"))
+        task_info = json.loads(task_info_path.read_text(encoding="utf-8"))
+        swapped = json.loads(compare_path.read_text(encoding="utf-8"))
+        swapped["doc_id"] = "D9"
+        swapped_bytes = json.dumps(swapped).encode("utf-8")
+        original_validate_result_hash = VALIDATOR.validate_result_hash
+        attack = {"happened": False}
+
+        def hash_then_swap(path, expected, label, errors):
+            original_validate_result_hash(path, expected, label, errors)
+            if path == compare_path:
+                compare_path.write_bytes(swapped_bytes)
+                attack["happened"] = True
+
+        errors = []
+        with mock.patch.object(VALIDATOR, "validate_result_hash", side_effect=hash_then_swap):
+            valid, _evidence = VALIDATOR.validate_evidence_recheck(
+                self.root,
+                self.state,
+                self.round_id,
+                self.state["reply_rounds"][self.round_id],
+                amendment,
+                task_info_path,
+                task_info,
+                errors,
+            )
+        self.assertTrue(valid, errors)
+        self.assertEqual(errors, [])
+        self.assertFalse(attack["happened"], "selected compare was reopened for a second hash/read")
 
     def test_material_recheck_cannot_expand_beyond_selected_prior_art(self):
         self.enable_material_recheck()
@@ -656,12 +771,14 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["points"][0]["argument_summary"] = " "
         review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("argument_summary must be non-empty" in error for error in self.errors()))
         self.build("negative")
         review_path = self.json_path("reply_review")
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["reply_plan"][0]["assessment"] = {"kind": "negative_reason", "text": ""}
         review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("assessment text must be non-empty" in error for error in self.errors()))
 
     def test_case_document_selection_is_required_after_input_ready(self):
@@ -677,6 +794,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         result["error_code"] = "OCR_UNAVAILABLE"
         result["error"] = "redacted"
         result_path.write_text(json.dumps(result), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("selected case document must be successful" in error for error in self.errors()))
         self.build("negative")
         self.state["tasks"]["case-document:oa_03:original_description"]["selected_attempt"] = None
@@ -687,6 +805,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         result = json.loads(result_path.read_text(encoding="utf-8"))
         result["source_copy_sha256"] = "0" * 64
         result_path.write_text(json.dumps(result), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("source_copy_sha256 must match manifest" in error for error in self.errors()))
         self.build("negative")
         amendment_path = self.json_path("amendment_review")
@@ -697,6 +816,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
         review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("case_document_files must exactly match" in error for error in self.errors()))
 
     def test_input_ready_allows_a_partial_case_document_checkpoint(self):
@@ -706,6 +826,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         self.state["reply_rounds"][self.round_id]["selected_case_documents"] = {
             "previous_office_action": self.case_document_pointers["previous_office_action"]
         }
+        self.rebuild_binding()
         self.assertEqual(self.errors(), [])
 
     def test_current_claims_manifest_cannot_self_attest(self):
@@ -739,9 +860,11 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
         review_path.write_text(json.dumps(review), encoding="utf-8")
         self.save_state()
+        self.rebuild_binding()
         self.assertEqual(self.errors(), [])
         amendment["statement_claim_checks"].pop()
         amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("every complete statement claim" in error for error in self.errors()))
 
     def test_fragment_is_not_treated_as_complete_claim(self):
@@ -769,10 +892,12 @@ class ReplyRoundValidationTest(unittest.TestCase):
         amendment = json.loads(amendment_path.read_text(encoding="utf-8"))
         amendment["statement_claim_checks"][0]["comparison"] = "substantive_mismatch"
         amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("amendment gate must be blocked_input" in error for error in self.errors()))
         amendment["statement_claim_checks"][0]["comparison"] = "match"
         amendment["hypothesis"]["status"] = "ambiguous"
         amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("amendment gate must be blocked_full_review" in error for error in self.errors()))
 
     def test_amendment_schema_v2_requires_separate_reasoned_issues(self):
@@ -801,6 +926,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
         review_path.write_text(json.dumps(review), encoding="utf-8")
         self.save_state()
+        self.rebuild_binding()
         self.assertEqual(self.errors(), [])
 
         amendment["clarity_support"]["support"]["reasons"] = []
@@ -808,6 +934,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
         review_path.write_text(json.dumps(review), encoding="utf-8")
         self.save_state()
+        self.rebuild_binding()
         self.assertTrue(any("support: reasons must contain non-empty analysis" in error for error in self.errors()))
 
     def test_original_parts_take_priority_and_conflict_stops(self):
@@ -816,6 +943,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         self.assertEqual(amendment["claim_source"]["original_basis"], "both_separate_parts_preferred")
         amendment["claim_source"]["conflict"] = True
         amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("amendment gate must be blocked_input" in error for error in self.errors()))
         amendment["gate"] = {"status": "blocked_input"}
         amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
@@ -1276,16 +1404,19 @@ class ReplyRoundValidationTest(unittest.TestCase):
         amendment = json.loads(amendment_path.read_text(encoding="utf-8"))
         amendment["hypothesis"]["affected_claims"] = [{"claim_number": 1}]
         amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("hypothetical claim needs full_text" in error for error in self.errors()))
         amendment_path, task_info, _feature, _compare, _judge = self.enable_unique_hypothesis_recheck()
         task_info_data = json.loads(task_info.read_text(encoding="utf-8"))
         task_info_data["claims"][0]["text"] = "1. wrong device"
         task_info.write_text(json.dumps(task_info_data), encoding="utf-8")
         self.state["reply_rounds"][self.round_id]["oa_task_info_sha256"] = hashlib.sha256(task_info.read_bytes()).hexdigest()
+        self.rebuild_binding()
         self.assertTrue(any("task_info hypothetical claim 1" in error for error in self.errors()))
         self.enable_unique_hypothesis_recheck()
         output = self.root / VALIDATOR.expected_output(self.round_id, "negative")
         output.write_text(self.markdown("negative"), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("independent pre-reply review section" in error for error in self.errors()))
 
     def stop_at_amendment(self, status):
@@ -1400,6 +1531,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         amendment["non_substantive_differences"] = [{"claim_number": 1, "difference": "标点差异"}]
         amendment["gate"] = {"status": "draft_only"}
         amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+        self.rebuild_binding()
         review_path = self.json_path("reply_review")
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
@@ -1410,8 +1542,10 @@ class ReplyRoundValidationTest(unittest.TestCase):
         attempt_output.write_text(content, encoding="utf-8")
         output.write_text(content, encoding="utf-8")
         self.save_state()
+        self.rebuild_binding()
         self.assertEqual(self.errors(), [])
         output.write_text(self.markdown("mixed"), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("ordered opening review prompts" in error for error in self.errors()))
 
     def test_draft_only_cannot_hide_an_overcome_at_reply_reviewed_checkpoint(self):
@@ -1428,6 +1562,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review["outcome"] = "overcome"
         review["reply_plan"][0]["disposition"] = "overcome"
         review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.rebuild_binding()
         self.state["reply_rounds"][self.round_id]["status"] = "reply_reviewed"
         self.state["reply_rounds"][self.round_id].pop("selected_reply")
         self.state["tasks"].pop("reply:oa_03")
@@ -1440,6 +1575,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         payload["claims"] = [{"claim_number": 1, "type": "independent", "category": "device", "text": "changed"}]
         task_info.write_text(json.dumps(payload), encoding="utf-8")
         self.state["reply_rounds"][self.round_id]["oa_task_info_sha256"] = hashlib.sha256(task_info.read_bytes()).hexdigest()
+        self.rebuild_binding()
         self.assertTrue(any("claims must match amendment claims_basis hash" in error for error in self.errors()))
         self.enable_material_recheck()
         fake = self.root / "attempts/unselected/attempt_001/result.json"
@@ -1450,6 +1586,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review["reply_plan"][0]["evidence_files"] = [str(fake.relative_to(self.root))]
         review["prior_art_fulltext_files"] = [str(fake.relative_to(self.root))]
         review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.rebuild_binding()
         errors = self.errors()
         self.assertTrue(any("selected fetch artifact" in error for error in errors))
         self.assertTrue(any("selected compare/judge outputs" in error for error in errors))
@@ -1534,11 +1671,13 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["prior_art_fulltext_files"] = [str(fulltext.relative_to(self.root))]
         review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("selected fetch artifact from pre-existing D1/D2" in error for error in self.errors()))
 
     def test_final_rejects_review_note_and_positive_expression(self):
         output = self.root / VALIDATOR.expected_output(self.round_id, "negative")
         output.write_text(self.markdown("negative") + "\n【复核注：待核对】\n申请人意见成立。\n", encoding="utf-8")
+        self.rebuild_binding()
         errors = self.errors()
         self.assertTrue(any("cannot contain review notes" in error for error in errors))
         self.assertTrue(any("cannot affirm" in error for error in errors))
@@ -1548,8 +1687,10 @@ class ReplyRoundValidationTest(unittest.TestCase):
         for phrase in ("申请人的陈述正确。", "申请人主张成立。", "申请人所述有理。", "申请人的理由应予采纳。", "申请人的上述意见正确。", "申请人相关主张成立。", "申请人所作陈述有理。", "上述陈述正确。", "该主张成立。", "相关理由充分。"):
             with self.subTest(phrase=phrase):
                 output.write_text(self.markdown("negative") + "\n" + phrase + "\n", encoding="utf-8")
+                self.rebuild_binding()
                 self.assertTrue(any("cannot affirm applicant opinion" in error for error in self.errors()))
         output.write_text(self.markdown("negative") + "\n补充文字。\n", encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("must end with the negative conclusion" in error for error in self.errors()))
         for phrase in ("申请人意见不成立，申请人的意见不具有说服力。", "申请人的上述意见不具有说服力。", "申请人所作主张不成立。"):
             with self.subTest(phrase=phrase):
@@ -1558,6 +1699,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
     def test_markdown_rejects_missing_applicant_summary_and_misplaced_mixed_note(self):
         output = self.root / VALIDATOR.expected_output(self.round_id, "negative")
         output.write_text(self.markdown("negative").replace("（1）D1", "（2）D1"), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("applicant summaries" in error for error in self.errors()))
         self.build("mixed")
         review_path = self.json_path("reply_review")
@@ -1583,19 +1725,23 @@ class ReplyRoundValidationTest(unittest.TestCase):
 
 针对（2）【复核注：此处的注释不能代替第一点。】
 """, encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("mixed 1 needs an inline review note" in error for error in self.errors()))
 
     def test_overcome_rejects_positive_applicant_assessment(self):
         self.build("overcome")
         output = self.root / VALIDATOR.expected_output(self.round_id, "overcome")
         output.write_text(self.markdown("overcome") + "\n申请人意见具有说服力。\n", encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("cannot affirm applicant opinion" in error for error in self.errors()))
         output.write_text("申请人意见克服分析\n\n仅作中性说明。\n", encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("grounded in existing evidence" in error for error in self.errors()))
 
     def test_markdown_table_is_rejected_even_without_a_leading_pipe(self):
         output = self.root / VALIDATOR.expected_output(self.round_id, "negative")
         output.write_text(self.markdown("negative") + "\n项目 | 结论\n--- | ---\nD1 | 否定\n", encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("must not contain a table" in error for error in self.errors()))
 
     def test_markdown_rejects_bold_and_footnotes(self):
@@ -1603,6 +1749,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         for marker in ("**加粗**", "__加粗__", "脚注[^1]", "[^1]: 脚注定义"):
             with self.subTest(marker=marker):
                 output.write_text(self.markdown("negative") + "\n" + marker + "\n", encoding="utf-8")
+                self.rebuild_binding()
                 errors = self.errors()
                 self.assertTrue(any("Markdown bold" in error for error in errors) if "加粗" in marker else True)
                 self.assertTrue(any("footnotes" in error for error in errors) if "脚注" in marker else True)
@@ -1612,6 +1759,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         self.assertEqual(self.errors(), [])
         output = self.root / VALIDATOR.expected_output(self.round_id, "mixed")
         output.write_text(self.markdown("mixed") + "\n综上，申请人的意见不具有说服力。\n", encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("must not contain a conclusion" in error for error in self.errors()))
 
     def test_overcome_and_unassessable_handoff(self):
@@ -1644,6 +1792,26 @@ class ReplyRoundValidationTest(unittest.TestCase):
         self.save_state()
         self.assertEqual(WORKFLOW.validate_task_workspace(self.root), [])
 
+    def test_unified_workflow_validator_rejects_selected_case_document_symlink_structured(self):
+        self.build("negative")
+        target = self.root / self.state["reply_rounds"][self.round_id]["selected_case_documents"]["amended_claims"]["file_path"]
+        moved = target.with_name(target.name + ".moved")
+        try:
+            target.rename(moved)
+            target.symlink_to(moved)
+        except (OSError, NotImplementedError) as exc:
+            if moved.exists():
+                moved.rename(target)
+            self.skipTest(f"symlinks unavailable: {exc}")
+        try:
+            errors = WORKFLOW.validate_task_workspace(self.root)
+            self.assertTrue(errors)
+            self.assertTrue(any("selected case-document" in error or "normalized Markdown" in error for error in errors), errors)
+            self.assertFalse(any("Traceback" in error or "KeyError" in error for error in errors), errors)
+        finally:
+            target.unlink()
+            moved.rename(target)
+
     def test_unified_workflow_validator_checks_material_recheck_namespace(self):
         self.enable_material_recheck()
         self.state.update({
@@ -1666,6 +1834,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["common_knowledge"] = {"used_in_prior_office_action": False, "evidence_status": "needs_review"}
         review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("new common-knowledge basis" in error for error in self.errors()))
 
     def test_common_knowledge_prior_usage_requires_strict_boolean(self):
@@ -1679,6 +1848,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
                 else:
                     review["common_knowledge"]["used_in_prior_office_action"] = value
                 review_path.write_text(json.dumps(review), encoding="utf-8")
+                self.rebuild_binding()
                 self.assertTrue(any("used_in_prior_office_action must be boolean" in error for error in self.errors()))
 
     def test_requires_full_review_common_knowledge_cannot_be_negative(self):
@@ -1686,6 +1856,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["common_knowledge"] = {"used_in_prior_office_action": True, "evidence_status": "requires_full_review"}
         review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("common-knowledge requires full review" in error for error in self.errors()))
 
     def test_missing_existing_common_knowledge_evidence_requires_mixed_draft(self):
@@ -1693,6 +1864,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["common_knowledge"] = {"used_in_prior_office_action": True, "evidence_status": "needs_review"}
         review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("requires mixed draft" in error for error in self.errors()))
 
     def test_minor_clarity_support_issue_requires_mixed_draft(self):
@@ -1704,6 +1876,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
         review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("minor Article 33" in error for error in self.errors()))
 
     def test_article_33_and_support_cannot_rely_on_abstract_or_skip_original_parts(self):
@@ -1716,9 +1889,13 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
         review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("basis cannot use abstract material" in error for error in self.errors()))
         amendment["article_33"]["basis_files"] = ["original_publication"]
         amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+        review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("must use original claims/description first" in error for error in self.errors()))
 
     def test_amendment_review_sha256_rejects_manifest_hash(self):
@@ -1728,6 +1905,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["amendment_review_sha256"] = self.manifest_sha
         review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.rebuild_binding()
         self.assertTrue(any("amendment_review_sha256 mismatch" in error for error in self.errors()))
 
 
@@ -1862,28 +2040,72 @@ class ClaimAnchorLifecycleTest(unittest.TestCase):
         self.tempdir.cleanup()
 
     def _write_state(self, task_status, attempt_status):
-        self.state_path.write_text(json.dumps({
-            "tasks": {
-                "amendment-review:oa_03": {
-                    "agent": "amendment-review",
-                    "status": task_status,
-                    "attempts": [{
-                        "attempt_id": "attempt_001",
-                        "status": attempt_status,
-                        "attempt_dir": str(self.attempt_rel),
-                    }],
+        tasks = {
+            "amendment-review:oa_03": {
+                "agent": "amendment-review",
+                "status": task_status,
+                "attempts": [{
+                    "attempt_id": "attempt_001",
+                    "status": attempt_status,
+                    "attempt_dir": str(self.attempt_rel),
+                }],
+            },
+        }
+        selected_case_documents = {}
+        for role, relative in (
+            ("applicant_statement", self.statement_rel),
+            ("amended_claims", self.authority_rel),
+        ):
+            task_key = f"case-document:oa_03:{role}"
+            attempt_dir = Path("attempts") / f"case_document_oa_03_{role}" / "attempt_001"
+            result_path = self.workspace / attempt_dir / "result.json"
+            result_path.parent.mkdir(parents=True, exist_ok=True)
+            result_path.write_text(json.dumps({
+                "task_key": task_key,
+                "attempt_id": "attempt_001",
+                "case_document_role": role,
+            }), encoding="utf-8")
+            result_sha = hashlib.sha256(result_path.read_bytes()).hexdigest()
+            file_sha = hashlib.sha256((self.workspace / relative).read_bytes()).hexdigest()
+            tasks[task_key] = {
+                "agent": "fetch",
+                "reply_round_id": "oa_03_reply",
+                "selected_attempt": "attempt_001",
+                "attempts": [{
+                    "attempt_id": "attempt_001",
+                    "status": "completed",
+                    "attempt_dir": str(attempt_dir),
+                    "output_file": str(result_path.relative_to(self.workspace)),
+                    "result_sha256": result_sha,
+                }],
+            }
+            selected_case_documents[role] = {
+                "task_key": task_key,
+                "attempt_id": "attempt_001",
+                "result_file": str(result_path.relative_to(self.workspace)),
+                "result_sha256": result_sha,
+                "file_path": str(relative),
+                "file_sha256": file_sha,
+            }
+        state = {
+            "tasks": tasks,
+            "reply_rounds": {
+                "oa_03_reply": {
+                    "selected_case_documents": selected_case_documents,
                 },
             },
-        }), encoding="utf-8")
+        }
+        ensure_selection_snapshots(self.workspace, state, VALIDATOR.SECURITY)
+        self.state_path.write_text(json.dumps(state), encoding="utf-8")
 
-    def _run_cli(self, attempt_dir=None):
+    def _run_cli(self, attempt_dir=None, statement=None, authority=None):
         command = [
             sys.executable, "-B", str(ROOT / "scripts/claim_anchor.py"),
             "--task-key", "amendment-review:oa_03",
             "--attempt-id", "attempt_001",
             "--attempt-dir", str(attempt_dir or self.attempt_rel),
-            "--applicant-statement", str(self.statement_rel),
-            "--authority", str(self.authority_rel),
+            "--applicant-statement", str(statement or self.statement_rel),
+            "--authority", str(authority or self.authority_rel),
             "--workspace", str(self.workspace),
         ]
         return subprocess.run(command, capture_output=True, text=True)
@@ -1909,6 +2131,20 @@ class ClaimAnchorLifecycleTest(unittest.TestCase):
         before = anchor.read_bytes()
         self.assertNotEqual(self._run_cli().returncode, 0)
         self.assertEqual(before, anchor.read_bytes())
+
+    def test_cli_rejects_rogue_source_paths_before_writing_anchor(self):
+        rogue_statement = self.workspace / "case_documents/rogue_statement.md"
+        rogue_authority = self.workspace / "case_documents/rogue_authority.md"
+        rogue_statement.write_text((self.workspace / self.statement_rel).read_text(), encoding="utf-8")
+        rogue_authority.write_text((self.workspace / self.authority_rel).read_text(), encoding="utf-8")
+        anchor = self.workspace / self.attempt_rel / "claim_anchors.json"
+        for statement, authority in ((Path("case_documents/rogue_statement.md"), self.authority_rel), (self.statement_rel, Path("case_documents/rogue_authority.md"))):
+            with self.subTest(source=(str(statement), str(authority))):
+                self._write_state("running", "running")
+                anchor.unlink(missing_ok=True)
+                result = self._run_cli(statement=statement, authority=authority)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(anchor.exists())
 
     def test_atomic_writer_refuses_existing_target(self):
         anchor = self.workspace / self.attempt_rel / "claim_anchors.json"

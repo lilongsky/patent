@@ -10,18 +10,22 @@ not assemble that transition with generic JSON Patch calls.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib.util
 import json
-import os
 import re
-import stat
 import sys
 from pathlib import Path
 from typing import Any, NamedTuple
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+_SECURITY_SPEC = importlib.util.spec_from_file_location(
+    "reply_security_candidate", Path(__file__).with_name("reply_security.py")
+)
+assert _SECURITY_SPEC and _SECURITY_SPEC.loader
+SECURITY = importlib.util.module_from_spec(_SECURITY_SPEC)
+_SECURITY_SPEC.loader.exec_module(SECURITY)
 
 
 def _load_module(name: str, path: Path):
@@ -79,6 +83,7 @@ class _FileRead(NamedTuple):
     path: Path
     identity: tuple[int, int, int, int, int]
     digest: str
+    data: bytes = b""
 
 
 def _fail(message: str) -> int:
@@ -90,18 +95,6 @@ def _deep_copy(value: Any) -> Any:
     return json.loads(json.dumps(value))
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
-
-
 def _read_file(
     path: Path,
     label: str,
@@ -109,32 +102,12 @@ def _read_file(
     parse_json: bool = False,
     reads: list[_FileRead] | None = None,
 ) -> tuple[_FileRead, dict[str, Any] | None]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags)
-    except OSError as exc:
+        snapshot = SECURITY.read_path(path, label)
+    except SECURITY.SecurityError as exc:
         raise CandidateError(f"{label} is unreadable") from exc
-    try:
-        before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-            raise CandidateError(f"{label} is not a unique regular file")
-        chunks: list[bytes] = []
-        while True:
-            chunk = os.read(fd, 1024 * 1024)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        after = os.fstat(fd)
-        identity = _file_identity(before)
-        if _file_identity(after) != identity:
-            raise CandidateError(f"{label} changed while reading")
-    except OSError as exc:
-        raise CandidateError(f"{label} is unreadable") from exc
-    finally:
-        os.close(fd)
-
-    payload = b"".join(chunks)
-    read = _FileRead(path, identity, hashlib.sha256(payload).hexdigest())
+    payload = snapshot.data
+    read = _FileRead(path, snapshot.identity, snapshot.digest, payload)
     if reads is not None:
         reads.append(read)
     if not parse_json:
@@ -151,36 +124,21 @@ def _read_file(
 def _verify_file_reads(reads: list[_FileRead] | tuple[_FileRead, ...]) -> None:
     for read in reads:
         try:
-            info = os.stat(read.path, follow_symlinks=False)
-        except OSError as exc:
-            raise CandidateError(f"{read.path} is unreadable") from exc
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or _file_identity(info) != read.identity:
-            raise CandidateError(f"{read.path} changed after reading")
+            SECURITY.verify(
+                SECURITY.Snapshot(read.path, read.identity, read.digest, read.data),
+                "selection dependency",
+            )
+        except SECURITY.SecurityError as exc:
+            raise CandidateError(str(exc)) from exc
 
 
 def _resolve(root: Path, relative: object, label: str) -> Path:
     if not isinstance(relative, str) or not relative:
         raise CandidateError(f"{label} is missing")
-    raw = Path(relative)
-    if raw.is_absolute() or any(part in {"", ".", ".."} for part in raw.parts):
-        raise CandidateError(f"{label} is not task-relative")
-    current = root
-    for part in raw.parts:
-        current /= part
-        if current.is_symlink():
-            raise CandidateError(f"{label} has an untrusted symlink")
     try:
-        resolved = current.resolve(strict=True)
-        resolved.relative_to(root)
-    except (OSError, ValueError) as exc:
-        raise CandidateError(f"{label} is unreadable") from exc
-    try:
-        mode = resolved.stat().st_mode
-    except OSError as exc:
-        raise CandidateError(f"{label} is unreadable") from exc
-    if not stat.S_ISREG(mode):
-        raise CandidateError(f"{label} is not a regular file")
-    return resolved
+        return SECURITY.lexical_path(root, relative)
+    except SECURITY.SecurityError as exc:
+        raise CandidateError(f"{label} is not task-relative") from exc
 
 
 def _load_json(
@@ -253,6 +211,21 @@ def _context(candidate_key: str) -> dict[str, str]:
     raise CandidateError("unsupported task key")
 
 
+def _unique_attempt(
+    attempts: object, attempt_id: object, label: str
+) -> tuple[int, dict[str, Any]]:
+    matches = [
+        (index, item)
+        for index, item in enumerate(attempts if isinstance(attempts, list) else [])
+        if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+    ]
+    if not matches:
+        raise CandidateError(f"{label} is not registered")
+    if len(matches) != 1:
+        raise CandidateError(f"{label} attempt identity is duplicated")
+    return matches[0]
+
+
 def _registered_attempt(
     state: dict[str, Any], candidate_key: str, attempt_id: str, context: dict[str, str]
 ) -> tuple[dict[str, Any], dict[str, Any], int]:
@@ -267,10 +240,8 @@ def _registered_attempt(
     attempts = task.get("attempts")
     if not isinstance(attempts, list):
         raise CandidateError("candidate task attempts are invalid")
-    for index, attempt in enumerate(attempts):
-        if isinstance(attempt, dict) and attempt.get("attempt_id") == attempt_id:
-            return task, attempt, index
-    raise CandidateError("candidate attempt is not registered")
+    index, attempt = _unique_attempt(attempts, attempt_id, "candidate attempt")
+    return task, attempt, index
 
 
 def _round_state(state: dict[str, Any], round_id: str) -> dict[str, Any]:
@@ -354,6 +325,7 @@ def _validate_anchor(
     candidate_result: dict[str, Any],
     context: dict[str, str],
     attempt_id: str,
+    reads: list[_FileRead],
 ) -> None:
     attempt_dir = f"attempts/amendment_review_oa_{context['number']}/{attempt_id}"
     expected_anchor = f"{attempt_dir}/claim_anchors.json"
@@ -373,8 +345,269 @@ def _validate_anchor(
     if candidate_result.get("claim_anchor_sha256") != registered_sha:
         raise CandidateError("candidate claim_anchor_sha256 does not match state")
     anchor_path = _resolve(task_dir, expected_anchor, "claim_anchors.json")
-    if _sha256_file(anchor_path) != registered_sha:
+    anchor_read, _anchor = _read_file(anchor_path, "claim_anchors.json", parse_json=True, reads=reads)
+    if anchor_read.digest != registered_sha:
         raise CandidateError("claim_anchor_sha256 mismatch")
+
+
+def _track_round_dependency(
+    task_dir: Path,
+    relative: object,
+    label: str,
+    reads: list[_FileRead],
+    seen: set[Path],
+    *,
+    parse_json: bool = False,
+) -> dict[str, Any] | None:
+    path = _resolve(task_dir, relative, label)
+    if path in seen:
+        for read in reads:
+            if read.path == path and parse_json:
+                try:
+                    return json.loads(read.data.decode("utf-8"))
+                except (UnicodeError, json.JSONDecodeError) as exc:
+                    raise CandidateError(f"{label} is unreadable") from exc
+        return None
+    read, value = _read_file(path, label, parse_json=parse_json, reads=reads)
+    seen.add(read.path)
+    return value
+
+
+def _track_selected_round_dependencies(
+    task_dir: Path,
+    state: dict[str, Any],
+    round_state: dict[str, Any],
+    reads: list[_FileRead],
+) -> None:
+    """Snapshot every selected result/artifact before the final projection."""
+    seen = {read.path for read in reads}
+    if round_state.get("input_manifest_file") is not None:
+        _track_round_dependency(task_dir, round_state.get("input_manifest_file"), "input manifest", reads, seen, parse_json=True)
+    _track_round_dependency(task_dir, round_state.get("oa_task_info_file"), "OA task info", reads, seen, parse_json=True) if round_state.get("oa_task_info_file") is not None else None
+
+    pointers: list[dict[str, Any]] = []
+    selected_docs = round_state.get("selected_case_documents")
+    if isinstance(selected_docs, dict):
+        pointers.extend(pointer for pointer in selected_docs.values() if isinstance(pointer, dict))
+    for field in (
+        "selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply",
+    ):
+        pointer = round_state.get(field)
+        if isinstance(pointer, dict):
+            pointers.append(pointer)
+    evidence = round_state.get("selected_evidence_recheck")
+    if isinstance(evidence, dict):
+        pointers.extend(
+            pointer for pointer in [evidence.get("feature"), evidence.get("judge"), *(evidence.get("compares") or [])]
+            if isinstance(pointer, dict)
+        )
+    for pointer in pointers:
+        result = _track_round_dependency(
+            task_dir, pointer.get("result_file", pointer.get("attempt_output_file")),
+            "selected result", reads, seen, parse_json=True,
+        ) if pointer.get("result_file", pointer.get("attempt_output_file")) is not None else None
+        for field, suffix in (("file_path", "selected artifact"), ("claim_anchor_file", "claim_anchors.json")):
+            relative = pointer.get(field)
+            if relative is None and isinstance(result, dict):
+                relative = result.get(field)
+            if relative is not None:
+                _track_round_dependency(task_dir, relative, suffix, reads, seen)
+        for field in ("output_file", "attempt_output_file"):
+            relative = pointer.get(field)
+            if relative is not None:
+                _track_round_dependency(task_dir, relative, "selected Markdown", reads, seen)
+
+
+_ROUND_SNAPSHOT_FIELDS = (
+    ("input_manifest_file", "input_manifest_snapshot_file", "input_manifest_sha256"),
+    ("oa_task_info_file", "oa_task_info_snapshot_file", "oa_task_info_sha256"),
+)
+_POINTER_SNAPSHOT_FIELDS = (
+    ("result_file", "result_snapshot_file", "result_sha256"),
+    ("output_file", "output_snapshot_file", "result_sha256"),
+    ("attempt_output_file", "attempt_output_snapshot_file", "result_sha256"),
+    ("file_path", "file_snapshot_file", "file_sha256"),
+    ("claim_anchor_file", "claim_anchor_snapshot_file", "claim_anchor_sha256"),
+)
+
+
+def _selected_pointers(round_state: dict[str, Any]) -> list[dict[str, Any]]:
+    pointers: list[dict[str, Any]] = []
+    selected_docs = round_state.get("selected_case_documents")
+    if isinstance(selected_docs, dict):
+        pointers.extend(value for value in selected_docs.values() if isinstance(value, dict))
+    for field in (
+        "selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply",
+    ):
+        pointer = round_state.get(field)
+        if isinstance(pointer, dict):
+            pointers.append(pointer)
+    evidence = round_state.get("selected_evidence_recheck")
+    if isinstance(evidence, dict):
+        pointers.extend(
+            value for value in (evidence.get("feature"), evidence.get("judge"), *(evidence.get("compares") or []))
+            if isinstance(value, dict)
+        )
+    return pointers
+
+
+def _read_guarded_snapshot(
+    task_dir: Path,
+    pointer: dict[str, Any],
+    source_field: str,
+    snapshot_field: str,
+    hash_field: str,
+    label: str,
+    reads: list[_FileRead],
+    guard_reads: list[_FileRead],
+) -> None:
+    source = pointer.get(source_field)
+    if not isinstance(source, str):
+        return
+    expected = pointer.get(hash_field)
+    if not VALIDATOR.valid_hash(expected):
+        raise CandidateError(f"{label}: {hash_field} is invalid")
+    snapshot = pointer.get(snapshot_field)
+    if not isinstance(snapshot, str):
+        raise CandidateError(f"{label}: {snapshot_field} is required")
+    parts = Path(snapshot).parts
+    if len(parts) != 2 or parts[0] != ".reply-snapshots" or parts[1] not in {
+        f"{expected}{suffix}" for suffix in (".json", ".md", ".txt", ".pdf", ".bin")
+    }:
+        raise CandidateError(f"{label}: {snapshot_field} is not content-addressed")
+    source_path = _resolve(task_dir, source, f"{label} source")
+    source_read = next((read for read in reads if read.path == source_path), None)
+    if source_read is None:
+        source_read, _ = _read_file(source_path, f"{label} source", reads=reads)
+    snapshot_path = _resolve(task_dir, snapshot, f"{label} snapshot")
+    snapshot_read = next((read for read in guard_reads if read.path == snapshot_path), None)
+    if snapshot_read is None:
+        snapshot_read, _ = _read_file(snapshot_path, f"{label} snapshot")
+        guard_reads.append(snapshot_read)
+    if source_read.digest != expected or snapshot_read.digest != expected or source_read.data != snapshot_read.data:
+        raise CandidateError(f"{label}: existing snapshot binding changed")
+
+
+def _guard_existing_round_snapshots(
+    task_dir: Path,
+    round_state: dict[str, Any],
+    reads: list[_FileRead],
+) -> list[_FileRead]:
+    """Reject old selected bindings instead of silently healing their fields."""
+    guard_reads: list[_FileRead] = []
+    has_selection = bool(_selected_pointers(round_state))
+    for source_field, snapshot_field, hash_field in _ROUND_SNAPSHOT_FIELDS:
+        source = round_state.get(source_field)
+        if not isinstance(source, str):
+            continue
+        snapshot = round_state.get(snapshot_field)
+        if snapshot is None and not has_selection:
+            continue
+        _read_guarded_snapshot(
+            task_dir, round_state, source_field, snapshot_field, hash_field,
+            f"selected round {source_field}", reads, guard_reads,
+        )
+    for index, pointer in enumerate(_selected_pointers(round_state)):
+        for source_field, snapshot_field, hash_field in _POINTER_SNAPSHOT_FIELDS:
+            _read_guarded_snapshot(
+                task_dir, pointer, source_field, snapshot_field,
+                hash_field, f"selected pointer {index} {source_field}", reads, guard_reads,
+            )
+    return guard_reads
+
+
+def _bind_snapshot_fields(task_dir: Path, selection: dict[str, Any]) -> None:
+    bindings, created = SECURITY.materialize(
+        task_dir,
+        [SECURITY.Snapshot(read.path, read.identity, read.digest, read.data) for read in selection.get("file_reads", ())],
+    )
+    selection["snapshot_bindings"] = bindings
+    selection["created_snapshots"] = created
+    selection["snapshot_reads"] = [
+        _FileRead(
+            destination,
+            snapshot.identity,
+            snapshot.digest,
+            snapshot.data,
+        )
+        for destination in bindings.values()
+        for snapshot in [SECURITY.read_path(destination, "selection snapshot")]
+    ]
+
+    def bind(value: object) -> None:
+        if isinstance(value, dict):
+            for source_field, snapshot_field in (
+                ("result_file", "result_snapshot_file"),
+                ("output_file", "output_snapshot_file"),
+                ("attempt_output_file", "attempt_output_snapshot_file"),
+                ("file_path", "file_snapshot_file"),
+                ("claim_anchor_file", "claim_anchor_snapshot_file"),
+            ):
+                relative = value.get(source_field)
+                if isinstance(relative, str):
+                    destination = bindings.get(task_dir / relative)
+                    if destination is not None:
+                        value[snapshot_field] = str(destination.relative_to(task_dir))
+            for child in value.values():
+                bind(child)
+        elif isinstance(value, list):
+            for child in value:
+                bind(child)
+
+    bind(selection.get("pointer"))
+
+
+def _bind_round_snapshot_fields(selection: dict[str, Any]) -> None:
+    """Bind already-selected round pointers to the snapshots just materialized."""
+    synthetic = selection.get("synthetic_state")
+    context = selection.get("context")
+    bindings = selection.get("snapshot_bindings")
+    if not isinstance(synthetic, dict) or not isinstance(context, dict) or not isinstance(bindings, dict):
+        raise CandidateError("selection snapshot binding is incomplete")
+    round_id = context.get("round_id")
+    rounds = synthetic.get("reply_rounds")
+    round_state = rounds.get(round_id) if isinstance(rounds, dict) else None
+    if not isinstance(round_state, dict):
+        raise CandidateError("selection reply round is missing")
+    operations: list[dict[str, Any]] = []
+    source_fields = (
+        ("input_manifest_file", "input_manifest_snapshot_file"),
+        ("oa_task_info_file", "oa_task_info_snapshot_file"),
+        ("result_file", "result_snapshot_file"),
+        ("output_file", "output_snapshot_file"),
+        ("attempt_output_file", "attempt_output_snapshot_file"),
+        ("file_path", "file_snapshot_file"),
+        ("claim_anchor_file", "claim_anchor_snapshot_file"),
+    )
+
+    def bind(value: object, path: list[str]) -> None:
+        if isinstance(value, dict):
+            for source_field, snapshot_field in source_fields:
+                relative = value.get(source_field)
+                if not isinstance(relative, str):
+                    continue
+                destination = bindings.get(selection["task_dir"] / relative)
+                if destination is None:
+                    continue
+                expected = str(destination.relative_to(selection["task_dir"]))
+                existing = value.get(snapshot_field)
+                if existing is not None and existing != expected:
+                    raise CandidateError(f"{snapshot_field} is not bound to the selected snapshot")
+                if existing is None:
+                    value[snapshot_field] = expected
+                    operations.append({
+                        "op": "add",
+                        "path": "/reply_rounds/" + "/".join(_json_pointer_token(part) for part in [str(round_id), *path, snapshot_field]),
+                        "value": expected,
+                    })
+            for key, child in list(value.items()):
+                bind(child, [*path, str(key)])
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                bind(child, [*path, str(index)])
+
+    bind(round_state, [])
+    selection["snapshot_operations"] = operations
 
 
 def _remove_corrupt_delivery_if_safe(
@@ -522,16 +755,13 @@ def _track_selected_root_result(
     reads: list[_FileRead],
 ) -> None:
     errors: list[str] = []
-    _result, path = VALIDATOR.selected_root_result(task_dir, state, task_key, agent, errors)
+    _result, path, _result_hash = VALIDATOR.selected_root_result(task_dir, state, task_key, agent, errors)
     if errors or path is None:
         raise CandidateError(_sanitize_error(errors[0] if errors else f"selected root {task_key} is unavailable"))
     task = state.get("tasks", {}).get(task_key) if isinstance(state.get("tasks"), dict) else None
     attempts = task.get("attempts") if isinstance(task, dict) else None
     attempt_id = task.get("selected_attempt") if isinstance(task, dict) else None
-    attempt = next(
-        (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
-        None,
-    ) if isinstance(attempts, list) else None
+    _attempt_index, attempt = _unique_attempt(attempts, attempt_id, f"selected recheck task {task_key}")
     if not isinstance(attempt, dict):
         raise CandidateError(f"selected root {task_key} attempt is unavailable")
     read, _value = _read_file(path, f"selected root {task_key}", parse_json=True, reads=reads)
@@ -559,13 +789,13 @@ def _track_judge_only_root_dependencies(
         ):
             continue
         root_errors: list[str] = []
-        result, path = VALIDATOR.selected_root_result(task_dir, state, task_key, "compare", root_errors)
+        result, path, _result_hash = VALIDATOR.selected_root_result(task_dir, state, task_key, "compare", root_errors)
         if root_errors:
             raise CandidateError(_sanitize_error(root_errors[0]))
         doc_id = result.get("doc_id") if isinstance(result, dict) else None
         if isinstance(doc_id, str) and path is not None:
             selected[(doc_id, path)] = task_key
-    for compare, path in compares:
+    for compare, path, _result_hash in compares:
         task_key = selected.get((compare.get("doc_id"), path))
         if task_key is None:
             raise CandidateError("selected root compare attempt is unavailable")
@@ -711,16 +941,16 @@ def _validate_reply_recheck_payload(
     else:
         doc_ids = _recheck_doc_ids(task_dir, state)
         root_errors: list[str] = []
-        _feature_result, feature_path = VALIDATOR.selected_root_result(task_dir, state, "feature", "feature", root_errors)
+        _feature_result, feature_path, feature_hash = VALIDATOR.selected_root_result(task_dir, state, "feature", "feature", root_errors)
         root_compares = VALIDATOR.selected_root_compares(task_dir, state, doc_ids, root_errors)
         errors.extend(root_errors)
         feature = {
             "result_file": str(feature_path.relative_to(task_dir)) if feature_path is not None else None,
-            "result_sha256": VALIDATOR.sha256_file(feature_path) if feature_path is not None else None,
+            "result_sha256": feature_hash,
         }
         compare_pointers = [
-            {"result_file": str(path.relative_to(task_dir)), "result_sha256": VALIDATOR.sha256_file(path)}
-            for _compare, path in root_compares
+            {"result_file": str(path.relative_to(task_dir)), "result_sha256": result_hash}
+            for _compare, path, result_hash in root_compares
         ]
     VALIDATOR.require(result.get("feature_result_file") == feature.get("result_file"), f"{result_path}: feature_result_file mismatch", errors)
     VALIDATOR.require(result.get("feature_result_sha256") == feature.get("result_sha256"), f"{result_path}: feature_result_sha256 mismatch", errors)
@@ -750,10 +980,7 @@ def _selected_recheck_pointer(
         raise CandidateError("selected recheck task has another reply round")
     attempt_id = task.get("selected_attempt")
     attempts = task.get("attempts")
-    attempt = next(
-        (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
-        None,
-    ) if isinstance(attempts, list) else None
+    _attempt_index, attempt = _unique_attempt(attempts, attempt_id, f"selected recheck task {task_key}")
     if (
         not isinstance(attempt_id, str)
         or not isinstance(attempt, dict)
@@ -839,6 +1066,14 @@ def _sanitize_error(value: str) -> str:
     return re.sub(r'(argument_summary|text|full_text)\s*[:：]\s*.{20,}', r'\1: [REDACTED]', value)
 
 
+def _cleanup_created_snapshots(selection: dict[str, Any]) -> None:
+    for snapshot in selection.get("created_snapshots", ()):
+        try:
+            SECURITY.unlink_path(snapshot, "selection snapshot")
+        except (OSError, SECURITY.SecurityError):
+            pass
+
+
 def evaluate_candidate(
     task_dir: Path,
     state: dict[str, Any],
@@ -855,6 +1090,8 @@ def evaluate_candidate(
         raise CandidateError("candidate attempt is not completed or pending")
 
     reads: list[_FileRead] = []
+    _track_selected_round_dependencies(task_dir, state, round_state, reads)
+    snapshot_guard_reads = _guard_existing_round_snapshots(task_dir, round_state, reads)
     reply_outcome = (
         _reply_outcome(task_dir, round_state, reads=reads)
         if context["agent"] == "reply" else None
@@ -958,7 +1195,9 @@ def evaluate_candidate(
             raise CandidateError("case-document selection requires input_ready round")
     elif context["agent"] == "amendment-review":
         assert candidate_result is not None
-        _validate_anchor(task_dir, attempt, candidate_result, context, attempt_id)
+        _validate_anchor(task_dir, attempt, candidate_result, context, attempt_id, reads)
+        pointer["claim_anchor_file"] = candidate_result["claim_anchor_file"]
+        pointer["claim_anchor_sha256"] = candidate_result["claim_anchor_sha256"]
         gate = candidate_result.get("gate")
         gate_status = gate.get("status") if isinstance(gate, dict) else None
         status_by_gate = {
@@ -1028,12 +1267,12 @@ def evaluate_candidate(
         synthetic_round.pop("selected_reply", None)
     if context["kind"] != "recheck":
         synthetic_round["status"] = round_status
-    _validate_round_candidate(task_dir, synthetic)
     if context["kind"] == "recheck" and context["recheck_kind"] == "judge":
         if _recheck_route(task_dir, round_state, reads=reads) == "reuse_feature_compare_rerun_judge":
             _track_judge_only_root_dependencies(task_dir, state, _recheck_doc_ids(task_dir, state), reads)
 
-    return {
+    selection = {
+        "task_dir": task_dir,
         "context": context,
         "task": task,
         "attempt": attempt,
@@ -1043,7 +1282,19 @@ def evaluate_candidate(
         "round_status": round_status,
         "synthetic_state": synthetic,
         "file_reads": reads,
+        "snapshot_guard_reads": snapshot_guard_reads,
     }
+    try:
+        # The final validator requires snapshots even for the throwaway
+        # projection. Materialize before validating it so dry-run and apply
+        # exercise the same bound state.
+        _bind_snapshot_fields(task_dir, selection)
+        _bind_round_snapshot_fields(selection)
+        _validate_round_candidate(task_dir, selection["synthetic_state"])
+    except Exception:
+        _cleanup_created_snapshots(selection)
+        raise
+    return selection
 
 
 def _selection_operations(
@@ -1053,6 +1304,18 @@ def _selection_operations(
     attempt_id: str,
 ) -> list[dict[str, Any]]:
     _verify_file_reads(selection.get("file_reads", ()))
+    _verify_file_reads(selection.get("snapshot_guard_reads", ()))
+    task_dir = selection.get("task_dir")
+    if not isinstance(task_dir, Path):
+        raise CandidateError("selection task directory is missing")
+    if "snapshot_bindings" not in selection:
+        try:
+            _bind_snapshot_fields(task_dir, selection)
+            _bind_round_snapshot_fields(selection)
+        except SECURITY.SecurityError as exc:
+            raise CandidateError(str(exc)) from exc
+    else:
+        _verify_file_reads(selection.get("snapshot_reads", ()))
     context = selection["context"]
     task, attempt, attempt_index = _registered_attempt(state, candidate_key, attempt_id, context)
     round_state = _round_state(state, context["round_id"])
@@ -1067,6 +1330,7 @@ def _selection_operations(
         {"op": "replace", "path": f"/tasks/{token}/status", "value": "completed"},
         {"op": "remove", "path": f"/running_tasks/{marker_index}"},
     ]
+    operations.extend(selection.get("snapshot_operations", ()))
     if context["kind"] == "case_document":
         if round_state.get("selected_case_documents") is None:
             operations.append({
@@ -1118,18 +1382,20 @@ def main() -> int:
     parser.add_argument("--apply", "--select", dest="apply", action="store_true")
     args = parser.parse_args()
     task_dir = args.task.resolve()
+    selected: dict[str, Any] = {}
     try:
         state_path, state = _read_state(task_dir)
         if not args.apply:
-            evaluate_candidate(
+            selection = evaluate_candidate(
                 task_dir, state, args.candidate_task_key, args.candidate_attempt_id, cleanup_delivery=True
             )
-            print("candidate gate: OK")
-            return 0
+            try:
+                print("candidate gate: OK")
+                return 0
+            finally:
+                _cleanup_created_snapshots(selection)
         if args.expected_revision is None:
             raise CandidateError("--apply requires --expected-revision")
-
-        selected: dict[str, Any] = {}
 
         def build_operations(locked_state: dict[str, Any]) -> object:
             selection = evaluate_candidate(
@@ -1140,20 +1406,28 @@ def main() -> int:
                 cleanup_delivery=False,
             )
             selected.update(selection)
-            return _selection_operations(
-                locked_state, selection, args.candidate_task_key, args.candidate_attempt_id
-            )
+            selected["_selection"] = selection
+            try:
+                return _selection_operations(
+                    locked_state, selection, args.candidate_task_key, args.candidate_attempt_id
+                )
+            finally:
+                selected.update(selection)
 
         def verify_before_replace() -> None:
             _verify_file_reads(selected.get("file_reads", ()))
+            _verify_file_reads(selected.get("snapshot_guard_reads", ()))
+            _verify_file_reads(selected.get("snapshot_reads", ()))
 
         revision = UPDATER.update_state_checked(
             state_path,
             args.expected_revision,
             build_operations,
             before_replace=verify_before_replace,
+            after_replace=verify_before_replace,
         )
     except (OSError, ValueError, json.JSONDecodeError, CandidateError) as exc:
+        _cleanup_created_snapshots(selected)
         return _fail(_sanitize_error(str(exc)))
     context = selected["context"]
     print(

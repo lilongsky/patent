@@ -27,6 +27,8 @@ case document 绝不进入 `documents`、D1/D2、prior-art 或普通检索轮次
 
 不提升核心合同版本，也不迁移旧案。需要写入时，在既有 `workflow_state.json` 用 `scripts/update_workflow_state.py` 原子新增可选 `reply_rounds.oa_NN_reply`。state 仅保存短 status、申请号/轮次、input manifest 指针与哈希、逐角色 `selected_case_documents` pointer、`oa_NN_task_info.json`（需证据重审时）的指针与哈希、selected evidence-recheck 及 selected amendment/precheck/final-review/reply pointers；详情在不可变 attempt JSON 和 manifest。`input_ready` 可只完成导入；从 `amendment_reviewed` 起，manifest 的每个角色必须有已选中、成功、身份通过的 case-document 正规化 Markdown。precheck 选中后使用 `reply_prechecked`；final 选中后使用 `reply_reviewed`。
 
+所有 selection-critical 文件 pointer 必须同时登记对应的 `*_snapshot_file`，且只能指向 `.reply-snapshots/<sha256>.<suffix>` 内容寻址快照；缺字段、缺文件或 hash 不匹配均拒绝，不从旧 pathname 自动重建或回退。校验通过 descriptor-safe 的唯一正规文件读取原件和快照，要求两者 SHA-256 与字节完全一致；`input_manifest_snapshot_file`、`oa_task_info_snapshot_file` 同样受此约束。通用 JSON Patch 不得改写这些 identity/snapshot 字段、selected pointer 或 round status。
+
 任务键固定为：
 
 - `amendment-review:oa_NN`

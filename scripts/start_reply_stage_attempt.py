@@ -69,6 +69,15 @@ STAGE_STATUS = {
 }
 
 
+def _unique_attempt(attempts: object, attempt_id: object, label: str) -> dict:
+    matches = [
+        item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+    ] if isinstance(attempts, list) else []
+    if len(matches) != 1:
+        raise ValueError(f"{label} is missing or duplicated")
+    return matches[0]
+
+
 def json_pointer_token(value: str) -> str:
     return value.replace("~", "~0").replace("/", "~1")
 
@@ -234,10 +243,7 @@ def _selected_task_output(root: Path, state: dict, task_key: str) -> str | None:
     if attempt_id is None:
         return None
     attempts = task.get("attempts")
-    attempt = next(
-        (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
-        None,
-    ) if isinstance(attempts, list) else None
+    attempt = _unique_attempt(attempts, attempt_id, f"selected prior review {task_key} attempt")
     if not isinstance(attempt, dict) or attempt.get("status") not in {"completed", "late_completed"}:
         raise ValueError(f"selected prior review {task_key} is incomplete")
     relative = attempt.get("output_file")
@@ -382,10 +388,7 @@ def _selected_recheck_result(
     task = tasks.get(task_key) if isinstance(tasks, dict) else None
     attempts = task.get("attempts") if isinstance(task, dict) else None
     attempt_id = task.get("selected_attempt") if isinstance(task, dict) else None
-    attempt = next(
-        (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
-        None,
-    ) if isinstance(attempts, list) else None
+    attempt = _unique_attempt(attempts, attempt_id, f"selected {agent} recheck {task_key} attempt")
     pointer = {
         "task_key": task_key,
         "attempt_id": attempt_id,
@@ -441,12 +444,12 @@ def _recheck_context(
     compare_files: list[str] = []
     if route == "reuse_feature_compare_rerun_judge":
         root_errors: list[str] = []
-        _feature, feature_path = REPLY_VALIDATOR.selected_root_result(root, state, "feature", "feature", root_errors)
+        _feature, feature_path, _feature_hash = REPLY_VALIDATOR.selected_root_result(root, state, "feature", "feature", root_errors)
         compares = REPLY_VALIDATOR.selected_root_compares(root, state, root_doc_ids, root_errors)
         _first_error(root_errors, "selected root recheck prerequisite")
         if feature_path is not None:
             feature_file = str(feature_path.relative_to(root))
-        compare_files = [str(path.relative_to(root)) for _result, path in compares]
+        compare_files = [str(path.relative_to(root)) for _result, path, _result_hash in compares]
     else:
         _result, feature_file = _selected_recheck_result(
             root, state, round_id, f"reply-feature:oa_{round_state['notice_round']:02d}", "feature"
@@ -908,12 +911,7 @@ def verify_attempt(
     ):
         raise ValueError("stage agent is not registered as running")
     attempts = task.get("attempts")
-    attempt = next(
-        (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
-        None,
-    ) if isinstance(attempts, list) else None
-    if not isinstance(attempt, dict):
-        raise ValueError("stage attempt is not registered as running")
+    attempt = _unique_attempt(attempts, attempt_id, "stage attempt")
     anchor_registered = stage == "amendment-review" and attempt.get("claim_anchor_file") is not None
     if stage == "amendment-review" and (require_ready or anchor_registered):
         anchor = f"{context['attempt_dir']}/claim_anchors.json"

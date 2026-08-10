@@ -1,5 +1,6 @@
 import hashlib
 import importlib.util
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -95,11 +96,11 @@ class PrepareOcrStagingTest(unittest.TestCase):
             source.write_text("source", encoding="utf-8")
             expected = hashlib.sha256(source.read_bytes()).hexdigest()
 
-            def competing_link(temporary, target):
-                target.write_text("competitor", encoding="utf-8")
+            def competing_link(temporary, target, *args, **kwargs):
+                destination.write_text("competitor", encoding="utf-8")
                 raise FileExistsError
 
-            with mock.patch.object(MODULE.os, "link", side_effect=competing_link):
+            with mock.patch.object(MODULE.SECURITY.os, "link", side_effect=competing_link):
                 with self.assertRaisesRegex(ValueError, "immutable destination collision"):
                     MODULE.copy_immutable(source, destination, expected)
             self.assertEqual(destination.read_text(encoding="utf-8"), "competitor")
@@ -113,13 +114,61 @@ class PrepareOcrStagingTest(unittest.TestCase):
             source.write_text("source", encoding="utf-8")
             expected = hashlib.sha256(source.read_bytes()).hexdigest()
 
-            def competing_link(temporary, target):
-                target.write_bytes(source.read_bytes())
+            def competing_link(temporary, target, *args, **kwargs):
+                destination.write_bytes(source.read_bytes())
                 raise FileExistsError
 
-            with mock.patch.object(MODULE.os, "link", side_effect=competing_link):
+            with mock.patch.object(MODULE.SECURITY.os, "link", side_effect=competing_link):
                 MODULE.copy_immutable(source, destination, expected)
             self.assertEqual(destination.read_bytes(), source.read_bytes())
+
+    def test_copy_immutable_rejects_hardlinked_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.txt"
+            destination = root / "destination.txt"
+            alias = root / "destination-alias.txt"
+            source.write_text("source", encoding="utf-8")
+            alias.write_bytes(source.read_bytes())
+            os.link(alias, destination)
+            try:
+                with self.assertRaisesRegex(ValueError, "unique regular file"):
+                    MODULE.copy_immutable(source, destination, hashlib.sha256(source.read_bytes()).hexdigest())
+            finally:
+                destination.unlink()
+                alias.unlink()
+
+    def test_copy_parent_rename_to_symlink_stays_on_open_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.txt"
+            parent = root / "target"
+            destination = parent / "copy.txt"
+            outside = root / "outside"
+            source.write_text("source", encoding="utf-8")
+            parent.mkdir()
+            outside.mkdir()
+            moved = root / "target-moved"
+            real_new_temp = MODULE.SECURITY._new_temp
+            raced = False
+
+            def replace_parent_then_open(parent_fd, prefix, suffix):
+                nonlocal raced
+                if not raced:
+                    raced = True
+                    parent.rename(moved)
+                    parent.symlink_to(outside, target_is_directory=True)
+                return real_new_temp(parent_fd, prefix, suffix)
+
+            try:
+                with mock.patch.object(MODULE.SECURITY, "_new_temp", side_effect=replace_parent_then_open):
+                    MODULE.copy_immutable(source, destination, hashlib.sha256(source.read_bytes()).hexdigest())
+                self.assertTrue(raced)
+                self.assertEqual((moved / "copy.txt").read_text(encoding="utf-8"), "source")
+                self.assertFalse((outside / "copy.txt").exists())
+            finally:
+                parent.unlink()
+                moved.rename(parent)
 
 
 if __name__ == "__main__":

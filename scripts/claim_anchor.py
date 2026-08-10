@@ -15,14 +15,21 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
-import os
 import re
 import sys
-import tempfile
 import unicodedata
 from pathlib import Path
 from typing import Optional
+
+
+_SECURITY_SPEC = importlib.util.spec_from_file_location(
+    "reply_security_anchor", Path(__file__).with_name("reply_security.py")
+)
+assert _SECURITY_SPEC and _SECURITY_SPEC.loader
+SECURITY = importlib.util.module_from_spec(_SECURITY_SPEC)
+_SECURITY_SPEC.loader.exec_module(SECURITY)
 
 
 # ── regex ──────────────────────────────────────────────────────────────
@@ -60,11 +67,7 @@ ANCHOR_SCHEMA_VERSION = 1
 
 def sha256_file(path: Path) -> str:
     """SHA-256 of a file's raw bytes."""
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return SECURITY.read_path(path, "file").digest
 
 
 def sha256_text(value: str) -> str:
@@ -265,6 +268,9 @@ def build_anchor_payload(
     statement_path: Path,
     authority_path: Path,
     workspace_root: Path,
+    *,
+    statement_snapshot=None,
+    authority_snapshot=None,
 ) -> dict:
     """Build a ``claim_anchors.json`` payload from two normalized Markdown
     case-document files.
@@ -272,8 +278,10 @@ def build_anchor_payload(
     Raises ``ValueError`` when a statement claim number is not present in
     the authority claims (containment check).
     """
-    statement_text = statement_path.read_text(encoding="utf-8")
-    authority_text = authority_path.read_text(encoding="utf-8")
+    statement_snapshot = statement_snapshot or SECURITY.read_path(statement_path, "applicant_statement")
+    authority_snapshot = authority_snapshot or SECURITY.read_path(authority_path, "authority")
+    statement_text = SECURITY.decode_text(statement_snapshot, "applicant_statement")
+    authority_text = SECURITY.decode_text(authority_snapshot, "authority")
 
     authority_claims = extract_complete_claims(authority_text, explicit_only=False)
     statement_claims = extract_complete_claims(
@@ -291,11 +299,11 @@ def build_anchor_payload(
         "source": {
             "applicant_statement": {
                 "relative_path": str(statement_path.relative_to(workspace_root)),
-                "source_sha256": sha256_file(statement_path),
+                "source_sha256": statement_snapshot.digest,
             },
             "authority": {
                 "relative_path": str(authority_path.relative_to(workspace_root)),
-                "source_sha256": sha256_file(authority_path),
+                "source_sha256": authority_snapshot.digest,
             },
         },
         "statement_complete_claim_anchors": [
@@ -323,34 +331,7 @@ def write_atomically(path: Path, payload: dict) -> None:
     """Create JSON atomically and refuse to replace an existing artifact."""
     content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     content_bytes = content.encode("utf-8")
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    fd = -1
-    tmp_path: str = ""
-    try:
-        fd, tmp_path = tempfile.mkstemp(
-            dir=str(path.parent), prefix=".claim_anchors_", suffix=".tmp"
-        )
-        os.write(fd, content_bytes)
-        os.fsync(fd)
-        os.close(fd)
-        fd = -1
-        # Linking a same-directory temporary file is an atomic O_EXCL-style
-        # publication: a racing writer can only get FileExistsError, never
-        # replace an immutable anchor already at the target path.
-        os.link(tmp_path, path, follow_symlinks=False)
-        os.unlink(tmp_path)
-        tmp_path = ""
-    except Exception:
-        if fd >= 0:
-            os.close(fd)
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        raise
+    SECURITY.install_bytes(path, content_bytes, allow_existing_same=False, label="claim_anchors.json")
 
 
 # ── CLI ───────────────────────────────────────────────────────────────
@@ -400,6 +381,55 @@ def _require_no_symlink(path: Path, label: str) -> None:
             raise SystemExit(f"ERROR: {label} is a symlink: {path}")
     except OSError:
         pass
+
+
+def _selected_case_document_source(
+    state: dict,
+    workspace_root: Path,
+    round_id: str,
+    role: str,
+) -> tuple[str, str, object] | None:
+    rounds = state.get("reply_rounds")
+    pointers = rounds.get(round_id, {}).get("selected_case_documents") if isinstance(rounds, dict) else None
+    pointer = pointers.get(role) if isinstance(pointers, dict) else None
+    if not isinstance(pointer, dict):
+        raise ValueError(f"selected case-document {role} is required")
+    expected_key = f"case-document:{round_id.replace('_reply', '')}:{role}"
+    if pointer.get("task_key") != expected_key:
+        raise ValueError(f"selected case-document {role} task identity is invalid")
+    file_path = pointer.get("file_path")
+    file_sha256 = pointer.get("file_sha256")
+    if not isinstance(file_path, str) or not SHA256_RE.fullmatch(file_sha256 or ""):
+        raise ValueError(f"selected case-document {role} file binding is invalid")
+    tasks = state.get("tasks")
+    task = tasks.get(expected_key) if isinstance(tasks, dict) else None
+    attempt_id = pointer.get("attempt_id")
+    attempts = task.get("attempts") if isinstance(task, dict) else None
+    matches = [
+        item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+    ] if isinstance(attempts, list) else []
+    if len(matches) != 1 or task.get("selected_attempt") != attempt_id or matches[0].get("status") not in {"completed", "late_completed"}:
+        raise ValueError(f"selected case-document {role} attempt identity is invalid")
+    if matches[0].get("output_file") != pointer.get("result_file"):
+        raise ValueError(f"selected case-document {role} result binding is invalid")
+    snapshot_file = pointer.get("file_snapshot_file")
+    parts = Path(snapshot_file).parts if isinstance(snapshot_file, str) else ()
+    if len(parts) != 2 or parts[0] != ".reply-snapshots" or parts[1] not in {
+        f"{file_sha256}{suffix}" for suffix in (".json", ".md", ".txt", ".pdf", ".bin")
+    }:
+        raise ValueError(f"selected case-document {role} snapshot binding is required and invalid")
+    snapshot_path = workspace_root / snapshot_file
+    snapshot = SECURITY.read_path(snapshot_path, f"selected case-document {role}")
+    if snapshot.digest != file_sha256:
+        raise ValueError(f"selected case-document {role} file SHA-256 mismatch")
+    try:
+        original_path = SECURITY.lexical_path(workspace_root, file_path)
+        original = SECURITY.read_path(original_path, f"selected case-document {role} original")
+    except SECURITY.SecurityError as exc:
+        raise ValueError(f"selected case-document {role} original is unreadable: {exc}") from exc
+    if original.digest != file_sha256 or original.data != snapshot.data:
+        raise ValueError(f"selected case-document {role} original and snapshot contents differ")
+    return file_path, file_sha256, snapshot
 
 
 def cli_main() -> int:
@@ -453,8 +483,8 @@ def cli_main() -> int:
 
     state_path = workspace_root / "workflow_state.json"
     try:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        state = SECURITY.parse_json(SECURITY.read_path(state_path, "workflow_state.json"), "workflow_state.json")
+    except (OSError, SECURITY.SecurityError) as exc:
         print(f"ERROR: cannot read workflow_state.json: {exc}", file=sys.stderr)
         return 1
     if not isinstance(state, dict):
@@ -483,10 +513,11 @@ def cli_main() -> int:
     if not isinstance(attempts, list):
         print(f"ERROR: task {task_key!r} has no attempts array", file=sys.stderr)
         return 1
-    attempt = next(
-        (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
-        None,
-    )
+    matches = [item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id]
+    if len(matches) != 1:
+        print(f"ERROR: attempt {attempt_id!r} is missing or duplicated in task {task_key!r}", file=sys.stderr)
+        return 1
+    attempt = matches[0]
     if attempt is None:
         print(f"ERROR: attempt {attempt_id!r} not found in task {task_key!r}", file=sys.stderr)
         return 1
@@ -549,17 +580,16 @@ def cli_main() -> int:
         return 1
 
     # Reject existing output — never overwrite
-    if output_path.exists():
-        print(f"ERROR: claim_anchors.json already exists in attempt directory — refusing to overwrite", file=sys.stderr)
-        return 1
+    try:
+        if SECURITY.read_path(output_path, "claim_anchors.json") is not None:
+            print(f"ERROR: claim_anchors.json already exists in attempt directory — refusing to overwrite", file=sys.stderr)
+            return 1
+    except SECURITY.SecurityError:
+        if output_path.exists() or output_path.is_symlink():
+            print(f"ERROR: claim_anchors.json already exists or is unsafe", file=sys.stderr)
+            return 1
 
     # Source files must be regular .md files
-    if not statement_path.is_file():
-        print(f"ERROR: applicant_statement file not found: {statement_rel}", file=sys.stderr)
-        return 1
-    if not authority_path.is_file():
-        print(f"ERROR: authority file not found: {authority_rel}", file=sys.stderr)
-        return 1
     if not statement_path.suffix.casefold() == ".md":
         print(f"ERROR: applicant_statement must be .md", file=sys.stderr)
         return 1
@@ -568,14 +598,34 @@ def cli_main() -> int:
         return 1
 
     try:
-        payload = build_anchor_payload(statement_path, authority_path, workspace_root)
-    except ValueError as exc:
+        round_id = f"oa_{oa_num}_reply"
+        selected = state.get("reply_rounds", {}).get(round_id) if isinstance(state.get("reply_rounds"), dict) else None
+        if not isinstance(selected, dict):
+            raise ValueError("reply round is not registered")
+        applicant = _selected_case_document_source(state, workspace_root, round_id, "applicant_statement")
+        authority_roles = [role for role in ("amended_claims", "current_claims") if isinstance(selected.get("selected_case_documents"), dict) and role in selected["selected_case_documents"]]
+        if len(authority_roles) != 1:
+            raise ValueError("selected case-document authority must be exactly amended_claims or current_claims")
+        authority = _selected_case_document_source(state, workspace_root, round_id, authority_roles[0])
+        assert applicant is not None and authority is not None
+        if str(args.applicant_statement) != applicant[0] or str(args.authority) != authority[0]:
+            raise ValueError("CLI source paths must exactly match selected case-document paths")
+        statement_snapshot = applicant[2]
+        authority_snapshot = authority[2]
+        payload = build_anchor_payload(
+            statement_path,
+            authority_path,
+            workspace_root,
+            statement_snapshot=statement_snapshot,
+            authority_snapshot=authority_snapshot,
+        )
+    except (ValueError, SECURITY.SecurityError) as exc:
         print(f"ERROR: containment check failed: {exc}", file=sys.stderr)
         return 1
 
     try:
         write_atomically(output_path, payload)
-    except OSError as exc:
+    except (OSError, ValueError, SECURITY.SecurityError) as exc:
         print(f"ERROR: cannot write claim_anchors.json: {exc}", file=sys.stderr)
         return 1
 
