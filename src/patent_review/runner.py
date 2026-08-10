@@ -49,6 +49,11 @@ from .model_client import (
     invoke_model,
     technical_error_class,
 )
+from .public_doi import (
+    PUBLIC_DOI_ERROR_CLASSES,
+    PUBLIC_DOI_MAX_BYTES,
+    PUBLIC_DOI_MIN_BYTES,
+)
 
 
 IDENTITY_SOURCES = ("google_patents", "epo_bibliographic", "opened_web_source")
@@ -63,10 +68,29 @@ M45_SCHEMA_VERSION = 2
 M45_ANNA_RESPONSE_SCHEMA_VERSION = 1
 M46_SCHEMA_VERSION = 3
 M47_SCHEMA_VERSION = 1
-M46_SOURCES = ("anna", "mcp_pdf", "paddleocr_vl", "deepseek_ocr_2")
-M46_OCR_SOURCES = M46_SOURCES[2:]
+M46_SOURCES = ("anna", "public_doi", "mcp_pdf", "paddleocr_vl", "deepseek_ocr_2")
+M46_OCR_SOURCES = ("paddleocr_vl", "deepseek_ocr_2")
 M47_MANUAL_REASON_CODES = {"manual_fulltext", "needs_normalization", "no_text"}
 M47_ANNA_MANUAL_ERROR_CLASSES = {"anna_no_exact_match"}
+M410_ANNA_PUBLIC_FALLBACK_ERROR_CLASSES = {
+    "anna_no_exact_match", "anna_mcp_unavailable", "anna_tool_failed",
+    "mcp_timeout", "mcp_protocol_error", "mcp_rpc_error", "source_unavailable",
+    "unavailable", "timeout", "network_timeout", "network_failed",
+    "anna_network_failed",
+    "anna_invalid_content",
+}
+M410_ANNA_FATAL_ERROR_CLASSES = {
+    "anna_identity_mismatch", "anna_fulltext_identity_mismatch",
+    "anna_response_invalid", "anna_download_path_invalid",
+    "anna_candidate_unreadable", "anna_normalization_unavailable",
+}
+M410_PUBLIC_RECOVERABLE_ERROR_CLASSES = {
+    "public_doi_unavailable", "public_doi_timeout", "public_doi_http_error",
+    "public_doi_http_429", "public_doi_http_5xx",
+}
+M410_PUBLIC_FATAL_ERROR_CLASSES = set(PUBLIC_DOI_ERROR_CLASSES) - (
+    M410_PUBLIC_RECOVERABLE_ERROR_CLASSES
+)
 ApplicantType = Literal[
     "university", "research_institute", "enterprise", "individual", "unknown"
 ]
@@ -124,12 +148,14 @@ tools after a terminal result."""
 M46_FETCH_PROMPT = """You are the formal single-document NPL Fetch Agent for M4.6. Read
 both exact Runner paths in the supplied packet first. The Runner owns DOI identity, paths,
 hashes, persistence, phase order, and the eight-call source budget. Use only the exact
-fetch_source(source, doc_id) tool. The normal phase order is Anna exact DOI PDF acquisition,
-then mcp_pdf text extraction; only an auditable no_text or technical MCP result permits you
-to choose exactly one configured OCR source. The Runner never chooses OCR for you. Do not
-repeat Anna, mcp_pdf, or OCR; do not invent paths, scan latest files, or expose source bodies.
-Submit only a Runner-issued receipt after normalized UTF-8 fulltext is verified. Otherwise
-finish with a bounded reason code. Do not call tools after a terminal result."""
+fetch_source(source, doc_id) tool. The normal phase order is Anna exact DOI PDF acquisition;
+when Anna has an auditable no-exact/technical/unavailable result and public_doi is allowed,
+you may choose public_doi exactly once; after a public PDF, call mcp_pdf. Only an auditable
+no_text or technical MCP result permits you to choose exactly one configured OCR source.
+The Runner never chooses fallback or OCR for you. Do not repeat a source, invent paths, scan
+latest files, or expose source bodies. Submit only a Runner-issued receipt after normalized
+UTF-8 fulltext is verified. Otherwise finish with a bounded reason code. Do not call tools
+after a terminal result."""
 M47_MANUAL_FETCH_PROMPT = M46_FETCH_PROMPT + """
 
 This is manual-PDF recovery. The supplied PDF is already the only input artifact.
@@ -2491,6 +2517,7 @@ def provide_paper_pdf(
     m46_fetch_agent: Callable[[dict], object] | None = None,
     m46_compare_agent: Callable[[dict], object] | None = None,
     pdf_tools: Mapping[str, Callable[[dict], object]] | None = None,
+    public_doi_tools: Mapping[str, Callable[[dict], object]] | None = None,
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None = None,
     execution_profile: str = "fixture",
     routes: Mapping[str, dict] | None = None,
@@ -2501,8 +2528,14 @@ def provide_paper_pdf(
         with case_lock(case_workspace):
             m48_round = _selection_json(
                 database, case_workspace, case_id,
-                f"paper-round:m4-8:{paper_round_id}",
+                f"paper-round:m4-10:{paper_round_id}",
             )
+            aggregate_public_doi_tools = {} if m48_round is not None else None
+            if m48_round is None:
+                m48_round = _selection_json(
+                    database, case_workspace, case_id,
+                    f"paper-round:m4-8:{paper_round_id}",
+                )
             if m48_round is not None:
                 round_value = m48_round[1]
                 waiting_orders = round_value.get("waiting_orders")
@@ -2606,12 +2639,14 @@ def provide_paper_pdf(
                             paper_round_id=paper_round_id, manual_pdf_path=snapshot,
                             chain=chain, input_snapshot=input_snapshot,
                             input_selection=input_selection, update_case_status=False,
+                            public_doi_tools=aggregate_public_doi_tools,
                         )
                 return _run_m4_8(
                     database, case_workspace, case_id, execution_profile,
                     route_snapshots, _m3_capacities(), m46_fetch_agent,
                     m46_compare_agent, None, pdf_tools, runtime_candidates,
                     paper_round_id=paper_round_id,
+                    public_doi_tools=aggregate_public_doi_tools,
                 )
             chain = _m45_selected_chain(database, case_workspace, case_id, paper_round_id)
             input_snapshot = _m45_input_snapshot(chain, case_id)
@@ -8299,8 +8334,10 @@ def _m45_normalized_text(
     return text
 
 
-def _m45_download_root(workspace: Path, attempt_dir: str) -> Path:
-    root = secure_path(workspace, attempt_dir, must_exist=True) / "anna-downloads"
+def _m45_download_root(
+    workspace: Path, attempt_dir: str, dirname: str = "anna-downloads"
+) -> Path:
+    root = secure_path(workspace, attempt_dir, must_exist=True) / dirname
     root.mkdir(exist_ok=False)
     return root.resolve(strict=True)
 
@@ -8362,6 +8399,49 @@ def _m45_adapter_response(
     if "normalized_fulltext" in value and context["execution_profile"] != "fixture":
         raise M2Error("anna_normalization_unavailable")
     return dict(value)
+
+
+def _m410_adapter_response(
+    value: object,
+    context: Mapping[str, object],
+    root: Path,
+) -> dict:
+    if not isinstance(value, Mapping):
+        raise M2Error("public_doi_response_invalid")
+    if value.get("status") != "success":
+        reason = _safe_error(value.get("error_class"), "public_doi_client_error")
+        raise M2Error(
+            reason if reason in PUBLIC_DOI_ERROR_CLASSES else "public_doi_client_error"
+        )
+    required = {
+        "schema_version", "status", "doi", "title", "year", "authors", "file_path",
+        "content_sha256", "content_size",
+    }
+    if set(value) != required or value.get("schema_version") != 1:
+        raise M2Error("public_doi_response_invalid")
+    if (
+        not isinstance(value["content_sha256"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", value["content_sha256"]) is None
+        or isinstance(value["content_size"], bool)
+        or not isinstance(value["content_size"], int)
+    ):
+        raise M2Error("public_doi_response_invalid")
+    if not PUBLIC_DOI_MIN_BYTES <= value["content_size"] <= PUBLIC_DOI_MAX_BYTES:
+        raise M2Error("public_doi_content_integrity_failed")
+    passed, reason = _m45_identity_check(
+        value, context["candidate"], str(context["doi"])
+    )
+    if not passed:
+        raise M2Error(
+            "public_doi_identity_mismatch"
+            if reason == "anna_identity_mismatch"
+            else "public_doi_response_invalid"
+        )
+    try:
+        path = _m45_downloaded_file(value["file_path"], root)
+    except M2Error as error:
+        raise M2Error("public_doi_path_invalid") from error
+    return {**dict(value), "file_path": str(path)}
 
 
 def _m45_fetch_invoke(
@@ -10797,20 +10877,45 @@ def _m46_fd_flags(*, directory: bool) -> int:
     return flags
 
 
-def _m46_fd_snapshot(fd: int) -> tuple[os.stat_result, bytes, str]:
+def _m46_fd_snapshot(
+    fd: int,
+    *,
+    expected_size: int | None = None,
+    max_bytes: int | None = None,
+) -> tuple[os.stat_result, bytes, str]:
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise M2Error("side_effect_file_invalid")
+        if (
+            expected_size is not None
+            and (isinstance(expected_size, bool) or not isinstance(expected_size, int))
+        ) or (
+            max_bytes is not None
+            and (isinstance(max_bytes, bool) or not isinstance(max_bytes, int))
+        ):
+            raise M2Error("side_effect_file_invalid")
+        if expected_size is not None and info.st_size != expected_size:
+            raise M2Error("side_effect_file_invalid")
+        if max_bytes is not None and info.st_size > max_bytes:
+            raise M2Error("side_effect_file_invalid")
         os.lseek(fd, 0, os.SEEK_SET)
         digest = hashlib.sha256()
         chunks = []
+        size = 0
         while True:
             chunk = os.read(fd, 1024 * 1024)
             if not chunk:
                 break
+            size += len(chunk)
+            if (
+                expected_size is not None and size > expected_size
+            ) or (max_bytes is not None and size > max_bytes):
+                raise M2Error("side_effect_file_invalid")
             digest.update(chunk)
             chunks.append(chunk)
+        if expected_size is not None and size != expected_size:
+            raise M2Error("side_effect_file_invalid")
         return info, b"".join(chunks), digest.hexdigest()
     except OSError as error:
         raise M2Error("side_effect_file_invalid") from error
@@ -11197,6 +11302,7 @@ def _m46_validate_receipt(
         raise M2Error("fetch_receipt_integrity_failed")
     phases = {
         "anna": ("acquire", {"candidate", "failed"}),
+        "public_doi": ("public_doi", {"candidate", "failed"}),
         "mcp_pdf": ("text_extraction", {"no_text", "success", "failed"}),
         "paddleocr_vl": ("ocr", {"success", "failed"}),
         "deepseek_ocr_2": ("ocr", {"success", "failed"}),
@@ -11252,13 +11358,18 @@ def _m46_validate_receipt(
         if receipt["content_type"] != "normalized_text" or receipt["identity_status"] != "passed":
             raise M2Error("fetch_receipt_integrity_failed")
     elif receipt["content_type"] != "pdf" and not (
-        source == "anna" and status == "failed" and receipt["content_type"] is None
+        source in {"anna", "public_doi"}
+        and status == "failed"
+        and receipt["content_type"] is None
     ):
         raise M2Error("fetch_receipt_integrity_failed")
     if status == "no_text" and receipt["reason_code"] != "no_text":
         raise M2Error("fetch_receipt_integrity_failed")
-    if status == "failed" and _m46_safe_reason(receipt["reason_code"], "") != receipt["reason_code"]:
-        raise M2Error("fetch_receipt_integrity_failed")
+    if status == "failed":
+        if _m46_safe_reason(receipt["reason_code"], "") != receipt["reason_code"]:
+            raise M2Error("fetch_receipt_integrity_failed")
+        if source == "public_doi" and receipt["reason_code"] not in PUBLIC_DOI_ERROR_CLASSES:
+            raise M2Error("fetch_receipt_integrity_failed")
     if status not in {"failed", "no_text"} and receipt["reason_code"] is not None:
         raise M2Error("fetch_receipt_integrity_failed")
 
@@ -11301,7 +11412,7 @@ def _m46_validate_receipt(
                 raise M2Error("fetch_receipt_integrity_failed")
         except OSError as error:
             raise M2Error("fetch_receipt_integrity_failed") from error
-    elif source != "anna" or status != "failed":
+    elif source not in {"anna", "public_doi"} or status != "failed":
         raise M2Error("fetch_receipt_integrity_failed")
 
     candidate_artifact = None
@@ -11369,6 +11480,26 @@ def _m46_validate_receipt(
             raise M2Error("fetch_receipt_integrity_failed")
         if receipt["source_attempt_id"] != attempt_id:
             raise M2Error("fetch_receipt_integrity_failed")
+    elif source == "public_doi":
+        if not isinstance(receipt["prior_receipt_path"], str) or not isinstance(
+            receipt["prior_receipt_sha256"], str
+        ):
+            raise M2Error("fetch_receipt_integrity_failed")
+        prior_record, prior_artifact, prior_candidate, _prior_fulltext, _ = _m46_prior_receipt(
+            database, workspace, case_id, chain, input_snapshot, receipt, seen=_seen
+        )
+        if (
+            receipt["source_attempt_id"] != prior_record.get(
+                "source_attempt_id", prior_record["attempt_id"]
+            )
+            or prior_record.get("source") != "anna"
+            or prior_record.get("status") != "failed"
+            or prior_record.get("reason_code") not in M410_ANNA_PUBLIC_FALLBACK_ERROR_CLASSES
+            or prior_candidate is not None
+            or (status == "candidate" and pdf_artifact is None)
+            or (status == "failed" and pdf_artifact is not None)
+        ):
+            raise M2Error("fetch_receipt_integrity_failed")
     else:
         if not isinstance(receipt["prior_receipt_path"], str) or not isinstance(
             receipt["prior_receipt_sha256"], str
@@ -11387,7 +11518,7 @@ def _m46_validate_receipt(
             raise M2Error("fetch_receipt_integrity_failed")
         if source == "mcp_pdf" and not (
             (
-                prior_record.get("source") in {"anna", "manual_pdf"}
+                prior_record.get("source") in {"anna", "public_doi", "manual_pdf"}
                 and prior_record.get("status") in {"candidate", "needs_normalization"}
             )
             or (prior_record.get("source") == source and prior_record.get("status") == "success")
@@ -11488,6 +11619,7 @@ def _m46_fetch_invoke(
         "pdf_candidate": None,
         "prior_receipt": None,
         "source_attempt_id": context["_attempt_id"],
+        "public_doi_enabled": context.get("_m410_public_doi") is True,
         "allowed_sources": ["anna"],
     })
     context["remaining_budget"] = FETCH_SOURCE_LIMIT
@@ -11612,6 +11744,9 @@ def _m46_fetch_invoke(
         elif prior.get("source") == "anna":
             state["allowed_sources"] = ["mcp_pdf"]
             context["phase"] = "text_extraction"
+        elif prior.get("source") == "public_doi":
+            state["allowed_sources"] = ["mcp_pdf"]
+            context["phase"] = "text_extraction"
         elif prior.get("source") == "mcp_pdf":
             state["allowed_sources"] = list(M46_OCR_SOURCES)
             context["phase"] = "ocr"
@@ -11705,8 +11840,29 @@ def _m46_fetch_invoke(
                 "fulltext": state["pending"]["fulltext"],
             }
         if source == "anna":
-            state["allowed_sources"] = ["mcp_pdf"] if valid else []
-            context["phase"] = "text_extraction" if valid else "acquire"
+            if valid:
+                state["allowed_sources"] = ["mcp_pdf"]
+                context["phase"] = "text_extraction"
+            elif (
+                state["public_doi_enabled"]
+                and receipt["reason_code"] in M410_ANNA_PUBLIC_FALLBACK_ERROR_CLASSES
+            ):
+                state["allowed_sources"] = ["public_doi"]
+                context["phase"] = "public_doi"
+            else:
+                if state["public_doi_enabled"]:
+                    state["fatal_error"] = receipt["reason_code"]
+                state["allowed_sources"] = []
+                context["phase"] = "acquire"
+        elif source == "public_doi":
+            if receipt["status"] == "candidate":
+                state["allowed_sources"] = ["mcp_pdf"]
+                context["phase"] = "text_extraction"
+            else:
+                if receipt["reason_code"] not in M410_PUBLIC_RECOVERABLE_ERROR_CLASSES:
+                    state["fatal_error"] = receipt["reason_code"]
+                state["allowed_sources"] = []
+                context["phase"] = "public_doi"
         elif source == "mcp_pdf":
             state["allowed_sources"] = [] if receipt["status"] == "success" else [
                 item for item in M46_OCR_SOURCES if item not in state["used_sources"]
@@ -11816,7 +11972,8 @@ def _m46_fetch_invoke(
         content_type = "pdf" if pdf_candidate is not None else None
         identity_status = "passed" if pdf_candidate is not None else "unknown"
         phase = {
-            "anna": "acquire", "mcp_pdf": "text_extraction",
+            "anna": "acquire", "public_doi": "public_doi",
+            "mcp_pdf": "text_extraction",
             "paddleocr_vl": "ocr", "deepseek_ocr_2": "ocr",
         }.get(source, "acquire")
         try:
@@ -11842,6 +11999,66 @@ def _m46_fetch_invoke(
                     )
                 if not content or not content.startswith(b"%PDF-"):
                     raise M2Error("anna_invalid_content")
+                pdf_candidate = _register_bytes(
+                    context["_database"], workspace, context["case_id"], context["task_key"],
+                    context["_attempt_id"], context["_attempt_dir"], "candidate.pdf",
+                    "npl_candidate_pdf", content,
+                )
+                state["pdf_candidate"] = pdf_candidate
+                content_type = "pdf"
+                identity_status = "passed"
+                status = "candidate"
+                reason_code = None
+            elif source == "public_doi":
+                adapter = context.get("public_doi_tools", {}).get("fetch_source")
+                if not callable(adapter):
+                    raise M2Error("public_doi_unavailable")
+                root = _m45_download_root(
+                    workspace, context["_attempt_dir"], "public-doi-downloads"
+                )
+                with _m46_side_effect_root(root) as stable_root:
+                    expected_dev, expected_ino = stable_root["identity"]
+                    raw = adapter({
+                        "doi": context["doi"],
+                        "download_root": str(root),
+                        "expected_root_dev": expected_dev,
+                        "expected_root_ino": expected_ino,
+                    })
+                    response = _m410_adapter_response(raw, context, root)
+                    try:
+                        with _m46_side_effect_file(
+                            stable_root, response["file_path"]
+                        ) as target:
+                            try:
+                                info, content, content_sha256 = _m46_fd_snapshot(
+                                    target["fd"],
+                                    expected_size=response["content_size"],
+                                    max_bytes=PUBLIC_DOI_MAX_BYTES,
+                                )
+                            except M2Error as error:
+                                raise M2Error(
+                                    "public_doi_content_integrity_failed"
+                                ) from error
+                    except M2Error as error:
+                        if str(error) in {
+                            "side_effect_file_invalid",
+                            "side_effect_path_invalid",
+                            "side_effect_root_invalid",
+                        }:
+                            raise M2Error("public_doi_path_invalid") from error
+                        raise
+                    try:
+                        _m46_root_visible(stable_root)
+                    except M2Error as error:
+                        raise M2Error("public_doi_path_invalid") from error
+                    if (
+                        info.st_size != len(content)
+                        or response["content_size"] != len(content)
+                        or response["content_sha256"] != content_sha256
+                    ):
+                        raise M2Error("public_doi_content_integrity_failed")
+                if not content or not content.startswith(b"%PDF-"):
+                    raise M2Error("public_doi_pdf_magic_mismatch")
                 pdf_candidate = _register_bytes(
                     context["_database"], workspace, context["case_id"], context["task_key"],
                     context["_attempt_id"], context["_attempt_dir"], "candidate.pdf",
@@ -12571,12 +12788,31 @@ def _m46_fetch_history(
         ),
         None,
     )
+    fatal_error = next(
+        (
+            item["receipt"]["reason_code"]
+            for item in receipts
+            if item["receipt"].get("status") == "failed"
+            and (
+                (
+                    item["receipt"].get("source") == "public_doi"
+                    and item["receipt"].get("reason_code") in M410_PUBLIC_FATAL_ERROR_CLASSES
+                )
+                or (
+                    item["receipt"].get("source") == "anna"
+                    and item["receipt"].get("reason_code") in M410_ANNA_FATAL_ERROR_CLASSES
+                )
+            )
+        ),
+        None,
+    )
     return {
         "terminal": result_terminal,
         "success": success,
         "normalization": normalization,
         "receipts": receipts,
         "results": results,
+        "fatal_error": fatal_error,
     }
 
 
@@ -12693,10 +12929,13 @@ def _m46_fetch_stage(
     chain: Mapping[str, object],
     input_snapshot: Mapping[str, object],
     manual_pdf_path: Path | None = None,
+    public_doi_tools: Mapping[str, Callable[[dict], object]] | None = None,
 ) -> tuple[dict, dict] | dict:
     task_key = _m45_fetch_task_key(chain)
     route = _m3_route(routes, "fetch")
     history = _m46_fetch_history(database, workspace, case_id, chain, input_snapshot)
+    if isinstance(history.get("fatal_error"), str):
+        raise M2Error(history["fatal_error"])
     if manual_pdf_path is None:
         existing = _m46_selected_fetch(database, workspace, case_id, chain, input_snapshot)
         if existing is not None:
@@ -12765,7 +13004,8 @@ def _m46_fetch_stage(
                 # ponytail: reuse has no MCP side effect; its copied artifacts are the only new evidence.
                 receipt_artifact = _register_json(
                     database, workspace, case_id, task_key, attempt_id, attempt_dir,
-                    "receipts/reuse-anna.json", "fetch_receipt", receipt_value,
+                    f"receipts/reuse-{success['receipt']['source']}.json",
+                    "fetch_receipt", receipt_value,
                 )
                 receipt = _m46_receipt_context(receipt_value, receipt_artifact)
                 return _m46_fetch_success(
@@ -12797,7 +13037,9 @@ def _m46_fetch_stage(
         "input_snapshot": input_snapshot,
         "chain": chain,
         "anna_tools": anna_tools or {},
+        "public_doi_tools": public_doi_tools or {},
         "pdf_tools": pdf_tools or {},
+        "_m410_public_doi": public_doi_tools is not None,
         "_m46": True,
         "_fetch_state": {},
     }
@@ -13572,13 +13814,25 @@ def _m47_manual_recovery_allowed(
         sources = [(status, json.loads(args), error_class) for status, args, error_class in rows]
     except (TypeError, UnicodeError, json.JSONDecodeError):
         return False
-    return bool(sources) and all(
-        status == "failed"
-        and args.get("source") == "anna"
-        and error_class in M47_ANNA_MANUAL_ERROR_CLASSES
-        for status, args, error_class in sources
-        if isinstance(args, Mapping)
-    ) and all(isinstance(args, Mapping) for _status, args, _error_class in sources)
+    if not sources or any(not isinstance(args, Mapping) for _status, args, _error_class in sources):
+        return False
+    if len(sources) == 1:
+        status, args, error_class = sources[0]
+        return (
+            status == "failed"
+            and args.get("source") == "anna"
+            and error_class in M47_ANNA_MANUAL_ERROR_CLASSES
+        )
+    if len(sources) == 2:
+        first, second = sources
+        return (
+            first[0] == second[0] == "failed"
+            and first[1].get("source") == "anna"
+            and first[2] in M410_ANNA_PUBLIC_FALLBACK_ERROR_CLASSES
+            and second[1].get("source") == "public_doi"
+            and second[2] in M410_PUBLIC_RECOVERABLE_ERROR_CLASSES
+        )
+    return False
 
 
 def _run_m4_6(
@@ -13596,6 +13850,7 @@ def _run_m4_6(
     *,
     paper_round_id: str,
     manual_pdf_path: Path | None = None,
+    public_doi_tools: Mapping[str, Callable[[dict], object]] | None = None,
     chain: Mapping[str, object] | None = None,
     input_snapshot: Mapping[str, object] | None = None,
     input_selection: Mapping[str, object] | None = None,
@@ -13621,6 +13876,7 @@ def _run_m4_6(
         m46_fetch_agent, anna_tools, pdf_tools, runtime_candidates,
         chain, input_selection,
         manual_pdf_path,
+        public_doi_tools,
     )
     if not isinstance(fetch_value, tuple):
         failure = fetch_value["result"]
@@ -13893,6 +14149,7 @@ def _m48_run_document(
     pdf_tools: Mapping[str, Callable[[dict], object]] | None,
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
     chain: Mapping[str, object],
+    public_doi_tools: Mapping[str, Callable[[dict], object]] | None = None,
 ) -> dict:
     snapshot = _m48_input_snapshot(chain, case_id)
     input_selection = _m45_freeze_input(
@@ -13903,7 +14160,7 @@ def _m48_run_document(
         fetch_agent, compare_agent, anna_tools, pdf_tools, runtime_candidates,
         paper_round_id=chain["paper_round_id"], chain=chain,
         input_snapshot=snapshot, input_selection=input_selection,
-        update_case_status=False,
+        update_case_status=False, public_doi_tools=public_doi_tools,
     )
 
 
@@ -13921,6 +14178,7 @@ def _run_m4_8(
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
     *,
     paper_round_id: str,
+    public_doi_tools: Mapping[str, Callable[[dict], object]] | None = None,
 ) -> dict:
     pscreen_selected = _selection_json(
         database, workspace, case_id, f"pscreen:{paper_round_id}"
@@ -13928,6 +14186,7 @@ def _run_m4_8(
     if pscreen_selected is None:
         raise M2Error("M4.8 selected PScreen result is missing")
     pscreen_selection, pscreen_result = pscreen_selected
+    round_namespace = "m4-10" if public_doi_tools is not None else "m4-8"
     need = pscreen_result.get("need_fulltext")
     if not isinstance(need, list):
         raise M2Error("M4.8 selected PScreen need_fulltext is invalid")
@@ -13946,16 +14205,24 @@ def _run_m4_8(
         for order, item in enumerate(need)
     ]
     if chains:
-        with ThreadPoolExecutor(max_workers=min(10, len(chains))) as executor:
-            futures = [
-                executor.submit(
-                    _m48_run_document,
+        with ThreadPoolExecutor(max_workers=min(11, len(chains))) as executor:
+            futures = []
+            for chain in chains:
+                args = (
                     database, workspace, case_id, profile, routes, capacities,
                     fetch_agent, compare_agent, anna_tools, pdf_tools,
                     runtime_candidates, chain,
                 )
-                for chain in chains
-            ]
+                futures.append(
+                    executor.submit(
+                        _m48_run_document,
+                        *args,
+                        **(
+                            {"public_doi_tools": public_doi_tools}
+                            if public_doi_tools is not None else {}
+                        ),
+                    )
+                )
             results = [future.result() for future in futures]
     else:
         results = []
@@ -13984,16 +14251,22 @@ def _run_m4_8(
         else "validated_selected_compare_or_manual_barrier_for_all_need_fulltext"
     )
     deferred = {
-        "provider_public_doi_fallback": "deferred_m4_9",
-        "automatic_next_paper_round": "deferred_m4_9",
-        "gap_source_routing_merge": "deferred_m4_9",
+        "provider_public_doi_fallback": (
+            "implemented_m4_10" if public_doi_tools is not None else "deferred_m4_9"
+        ),
+        "automatic_next_paper_round": (
+            "deferred_m4_10" if public_doi_tools is not None else "deferred_m4_9"
+        ),
+        "gap_source_routing_merge": (
+            "deferred_m4_10" if public_doi_tools is not None else "deferred_m4_9"
+        ),
         "judge_report": "not_started_m5",
     }
     required_common = ["task-info", "feature", paper_pointer["task_key"], pscreen_pointer["task_key"]]
     candidate_snapshot = {
         "schema_version": M46_SCHEMA_VERSION,
         "case_id": case_id,
-        "task_key": f"candidate-state:m4-8:{paper_round_id}",
+        "task_key": f"candidate-state:{round_namespace}:{paper_round_id}",
         "paper_round_id": paper_round_id,
         "selected": {"paper": paper_pointer, "pscreen": pscreen_pointer},
         "documents": documents,
@@ -14022,7 +14295,7 @@ def _run_m4_8(
     round_snapshot = {
         "schema_version": M46_SCHEMA_VERSION,
         "case_id": case_id,
-        "task_key": f"paper-round:m4-8:{paper_round_id}",
+        "task_key": f"paper-round:{round_namespace}:{paper_round_id}",
         "paper_round_id": paper_round_id,
         "selected": {"paper": paper_pointer, "pscreen": pscreen_pointer},
         "pscreen_input_contract": {
@@ -14060,7 +14333,7 @@ def _run_m4_8(
     barrier_snapshot = {
         "schema_version": M46_SCHEMA_VERSION,
         "case_id": case_id,
-        "task_key": f"barrier:paper-fetch-compare:m4-8:{paper_round_id}",
+        "task_key": f"barrier:paper-fetch-compare:{round_namespace}:{paper_round_id}",
         "paper_round_id": paper_round_id,
         "status": round_barrier,
         "round_barrier": round_barrier,
@@ -14087,13 +14360,23 @@ def _run_m4_8(
     _update_case(
         database, case_id,
         "active" if round_barrier == "closed" else "waiting_user",
-        "m4_9_npl_round_closed" if round_barrier == "closed" else "manual_paper_pdf",
+        (
+            "m4_10_npl_round_closed"
+            if public_doi_tools is not None and round_barrier == "closed"
+            else "m4_9_npl_round_closed"
+            if round_barrier == "closed"
+            else "manual_paper_pdf"
+        ),
     )
     return {
         "case_id": case_id,
         "status": (
-            "m4_8_npl_round_barrier_closed"
+            "m4_10_npl_round_barrier_closed"
+            if public_doi_tools is not None and round_barrier == "closed"
+            else "m4_8_npl_round_barrier_closed"
             if round_barrier == "closed"
+            else "m4_10_npl_round_barrier_open"
+            if public_doi_tools is not None
             else "m4_8_npl_round_barrier_open"
         ),
         "paper_round_id": paper_round_id,
@@ -14591,6 +14874,7 @@ def run_case(
     m46_fetch_agent: Callable[[dict], object] | None = None,
     m46_compare_agent: Callable[[dict], object] | None = None,
     pdf_tools: Mapping[str, Callable[[dict], object]] | None = None,
+    public_doi_tools: Mapping[str, Callable[[dict], object]] | None = None,
     m3_agents: Mapping[str, Callable[[dict], object]] | None = None,
     epo_search: Callable[[dict], object] | None = None,
     compare_fetch_source: Callable[[dict], object]
@@ -14603,6 +14887,7 @@ def run_case(
     m4_5: bool = False,
     m4_6: bool = False,
     m4_8: bool = False,
+    m4_10: bool = False,
     paper_round_id: str = "paper_round_001",
     paper_search_goal: str = "novelty_search",
     known_paper_ids: Sequence[str] = (),
@@ -14615,7 +14900,7 @@ def run_case(
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None = None,
 ) -> dict:
     route_snapshots = _execution_routes(execution_profile, routes)
-    if m4_6 or m4_8:
+    if m4_6 or m4_8 or m4_10:
         m46_fetch_agent = m46_fetch_agent or m45_fetch_agent
         m46_compare_agent = m46_compare_agent or m45_compare_agent
     if execution_profile == "fixture" and runtime_candidates is not None:
@@ -14629,8 +14914,8 @@ def run_case(
     m3_requested = any(value is not None for value in (
         m3_agents, epo_search, compare_fetch_source, m3_prompts
     ))
-    if (m4_4 or m4_5 or m4_6 or m4_8) and m3_requested:
-        raise M2Error("M4.4/M4.5/M4.6/M4.8 consume selected M2 artifacts and do not run M3")
+    if (m4_4 or m4_5 or m4_6 or m4_8 or m4_10) and m3_requested:
+        raise M2Error("M4.4/M4.5/M4.6/M4.8/M4.10 consume selected M2 artifacts and do not run M3")
     if m3_requested:
         if epo_search is None or compare_fetch_source is None:
             raise M2Error("M3 requires both EPO search and fulltext sources")
@@ -14653,8 +14938,8 @@ def run_case(
             )
         ):
             raise M2Error("formal M3 source contracts are not configured")
-    if sum((m4_1, m4_2, m4_3, m4_4, m4_5, m4_6, m4_8)) > 1:
-        raise M2Error("M4.1, M4.2, M4.3, M4.4, M4.5, M4.6, and M4.8 are mutually exclusive")
+    if sum((m4_1, m4_2, m4_3, m4_4, m4_5, m4_6, m4_8, m4_10)) > 1:
+        raise M2Error("M4.1, M4.2, M4.3, M4.4, M4.5, M4.6, M4.8, and M4.10 are mutually exclusive")
     if (m4_1 or m4_2 or m4_3) and not m3_requested:
         raise M2Error("M4 requires the M3 Search, Screen, Fetch, Compare runtime")
     if m4_4:
@@ -14681,19 +14966,24 @@ def run_case(
             runtime_candidates is None or not {"fetch", "compare"} <= set(runtime_candidates)
         ):
             raise M2Error("formal M4.5 model candidates are not configured")
-    if m4_6 or m4_8:
+    if m4_6 or m4_8 or m4_10:
         if execution_profile == "fixture" and (
             not callable(m46_fetch_agent) or not callable(m46_compare_agent)
         ):
-            raise M2Error("M4.6/M4.8 fixture requires Fetch and Compare agents")
+            raise M2Error("M4.6/M4.8/M4.10 fixture requires Fetch and Compare agents")
         if execution_profile == "formal" and (
             m46_fetch_agent is not None or m46_compare_agent is not None
         ):
-            raise M2Error("formal M4.6/M4.8 agents are fixed by the runtime")
+            raise M2Error("formal M4.6/M4.8/M4.10 agents are fixed by the runtime")
         if execution_profile == "formal" and (
             runtime_candidates is None or not {"fetch", "compare"} <= set(runtime_candidates)
         ):
             raise M2Error("M4.6/M4.8 formal model candidates are not configured")
+    if m4_10 and (
+        not isinstance(public_doi_tools, Mapping)
+        or not callable(public_doi_tools.get("fetch_source"))
+    ):
+        raise M2Error("M4.10 requires the public_doi adapter")
     prompts = {
         role: (
             _m3_prompt(role, m3_prompts[role])
@@ -14702,7 +14992,9 @@ def run_case(
         )
         for role in M3_MODELS
     }
-    capacities = _m3_capacities() if (m3_requested or m4_4 or m4_5 or m4_6 or m4_8) else None
+    capacities = _m3_capacities() if (
+        m3_requested or m4_4 or m4_5 or m4_6 or m4_8 or m4_10
+    ) else None
     case_id, case_workspace, database = _case_paths(workspace_root, identifier)
     with case_lock(case_workspace):
         if resume:
@@ -14796,6 +15088,14 @@ def run_case(
         )
         waiting = final["waiting_input_type"]
         if final["node_position"] == "complete":
+            if m4_10:
+                return _run_m4_8(
+                    database, case_workspace, case_id, execution_profile,
+                    route_snapshots, capacities, m46_fetch_agent, m46_compare_agent,
+                    anna_tools, pdf_tools, runtime_candidates,
+                    paper_round_id=paper_round_id,
+                    public_doi_tools=public_doi_tools or {},
+                )
             if m4_8:
                 return _run_m4_8(
                     database, case_workspace, case_id, execution_profile,

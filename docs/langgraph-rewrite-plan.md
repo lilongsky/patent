@@ -153,6 +153,29 @@ Search → Screen → Fetch → Compare
 - 同一文献不会因别名、大小写或格式差异重复进入正式链路。
 - Paper MCP 不可用时按合同失败，不由 Coordinator 代做检索。
 
+### M4.10：Paper exact-DOI public OA fallback
+
+本切片只扩展 M4.9 的 Fetch source allowlist，不增加 scheduler、状态机或 Agent
+工具。正式 Fetch 仍为 `deepseek_flash/high`、四个 Runner 工具
+`read_file`/`fetch_source`/`submit_fetch`/`finish_fetch`，Compare 仍为
+`deepseek_pro/max`。
+
+- Fetch Agent 在 Anna exact DOI 无匹配、无可用 PDF 或技术性失败后，才可选择一次
+  `public_doi`；Runner 只执行 source eligibility、调用预算、路径、身份、哈希和
+  receipt 校验。
+- Adapter 只调用固定官方 OpenAlex Work exact-DOI endpoint，消费明确返回的
+  `best_oa_location`/`primary_location`/`locations` 中的 HTTPS `pdf_url`；不做标题、
+  作者、关键词搜索，不抓取 HTML landing page，不路由 Crossref/Unpaywall。
+- 下载只允许受限 HTTPS、有限 redirect、PDF content type、`%PDF-` magic 和 40 MiB
+  上限；使用 attempt-local 原子文件和 stable-FD post-check。响应正文、真实 URL、
+  DOI、title、authors、全文不进入 SQLite 或模型 telemetry。
+- HTTP timeout/429/5xx 和 404/no-OA 只作为固定 tool result；identity、schema、URL、
+  path、hash、receipt/tamper 失败不可由另一来源或人工 barrier 绕过。拿到 PDF 后仍
+  必须经过现有 `mcp_pdf` → Paddle/DeepSeek OCR → normalization → submit → Compare。
+
+本切片验收后仍暂缓自动下一 Paper 轮、停滞终止、gap merge、Judge/Report/M5 和真实
+业务 canary。
+
 ### M5：Judge、Report、中断与恢复
 
 交付：

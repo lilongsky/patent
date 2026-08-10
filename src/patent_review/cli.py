@@ -11,6 +11,7 @@ from .aminer_mcp import AminerMcpClient, load_aminer_source
 from .anna_mcp import AnnaMcpClient, load_anna_source
 from .epo_mcp import EpoMcpClient, load_patent_source
 from .pdf_mcp import OcrMcpClient, PdfMcpClient, load_ocr_source, load_pdf_source
+from .public_doi import PublicDoiClient
 from .google_patents import (
     formal_compare_fetch_sources,
     formal_fetch_sources,
@@ -264,6 +265,27 @@ def _fixture_m48(document: dict) -> dict:
     return _fixture_m46({**document, "m4_6": value})
 
 
+def _fixture_m410(document: dict) -> dict:
+    value = document.get("m4_10")
+    if not isinstance(value, dict):
+        return {}
+    result = _fixture_m46({**document, "m4_6": value})
+    public_value = value.get("public_doi", {})
+    if not isinstance(public_value, dict):
+        raise BusinessRuleError("M4.10 public_doi fixture fields are invalid")
+
+    def public(request):
+        response = dict(public_value)
+        if isinstance(response.get("pdf_bytes"), str):
+            path = Path(request["download_root"]) / "fixture.pdf"
+            path.write_bytes(response.pop("pdf_bytes").encode())
+            response["file_path"] = str(path)
+        return response
+
+    result["public_doi_tools"] = {"fetch_source": public}
+    return result
+
+
 def _runtime(args) -> tuple[str, dict | None, dict | None]:
     if args.fixture is not None:
         return "fixture", None, None
@@ -321,6 +343,10 @@ def build_parser() -> argparse.ArgumentParser:
         )
         milestone.add_argument(
             "--m4-8", action="store_true", help="fan out selected NPL documents and merge Compare results"
+        )
+        milestone.add_argument(
+            "--m4-10", action="store_true",
+            help="fan out NPL documents with exact-DOI public OA fallback",
         )
         _add_runtime_options(action)
         action.add_argument(
@@ -413,9 +439,11 @@ def main(argv: list[str] | None = None) -> int:
                 pdf_mcp = None
                 paddle_ocr = None
                 deepseek_ocr = None
+                public_doi = None
                 compare_sources = None
                 locked_anna_tools = None
                 locked_pdf_tools = None
+                public_doi_tools = None
                 try:
                     if execution_profile == "formal" and args.m4_4:
                         aminer = AminerMcpClient(load_aminer_source())
@@ -423,9 +451,12 @@ def main(argv: list[str] | None = None) -> int:
                     if execution_profile == "formal" and args.m4_5:
                         anna = AnnaMcpClient(load_anna_source())
                         anna.validate()
-                    if execution_profile == "formal" and (args.m4_6 or args.m4_8):
+                    if execution_profile == "formal" and (args.m4_6 or args.m4_8 or args.m4_10):
                         anna = AnnaMcpClient(load_anna_source())
                         anna.validate()
+                        if args.m4_10:
+                            public_doi = PublicDoiClient()
+                            public_doi.validate()
                         pdf_mcp = PdfMcpClient(load_pdf_source(args.patent_source_root))
                         pdf_mcp.validate()
                         paddle_ocr = OcrMcpClient(
@@ -439,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
                         deepseek_ocr.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
                         paddle_ocr.workspace_root = ocr_root
                         deepseek_ocr.workspace_root = ocr_root
-                        if args.m4_8:
+                        if args.m4_8 or args.m4_10:
                             anna_lock = threading.Lock()
                             paddle_ocr.validate()
                             deepseek_ocr.validate()
@@ -458,7 +489,11 @@ def main(argv: list[str] | None = None) -> int:
                                     deepseek_ocr.ocr, threading.Lock()
                                 ),
                             }
-                    if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and not args.m4_6 and not args.m4_8 and (
+                            public_doi_tools = (
+                                public_doi.tool_adapters()
+                                if public_doi is not None else None
+                            )
+                    if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and not args.m4_6 and not args.m4_8 and not args.m4_10 and (
                         runtime_candidates is not None
                         and {"search", "screen", "fetch", "compare"}
                         <= set(runtime_candidates)
@@ -487,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
                         m4_5=args.m4_5,
                         m4_6=args.m4_6,
                         m4_8=args.m4_8,
+                        m4_10=args.m4_10,
                         resume=action == ("case", "resume"),
                         execution_profile=execution_profile,
                         routes=routes,
@@ -525,6 +561,11 @@ def main(argv: list[str] | None = None) -> int:
                             else {}
                         ),
                         **(
+                            _fixture_m410(document)
+                            if execution_profile == "fixture" and args.m4_10
+                            else {}
+                        ),
+                        **(
                             {"paper_tools": aminer.tool_adapters()}
                             if aminer is not None else {}
                         ),
@@ -549,6 +590,10 @@ def main(argv: list[str] | None = None) -> int:
                             if pdf_mcp is not None and paddle_ocr is not None and deepseek_ocr is not None
                             else {}
                         ),
+                        **(
+                            {"public_doi_tools": public_doi_tools}
+                            if public_doi_tools is not None else {}
+                        ),
                     )
                 finally:
                     if aminer is not None:
@@ -563,6 +608,8 @@ def main(argv: list[str] | None = None) -> int:
                         paddle_ocr.close()
                     if deepseek_ocr is not None:
                         deepseek_ocr.close()
+                    if public_doi is not None:
+                        public_doi.close()
                 print(json.dumps(result, ensure_ascii=False))
             elif action == ("case", "provide-pdf"):
                 document = _fixture(args.fixture)
