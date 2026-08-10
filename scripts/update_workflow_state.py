@@ -32,6 +32,10 @@ REPLY_ROUND_INITIAL_STATUSES = {"awaiting_input", "input_ready"}
 REPLY_ROUND_PROTECTED_STATUSES = {
     "amendment_reviewed", "reply_prechecked", "reply_reviewed", "drafted", "completed", "blocked", "awaiting_full_review",
 }
+REPLY_ROUND_SELECTED_POINTERS = (
+    "selected_case_documents", "selected_amendment_review", "selected_reply_precheck",
+    "selected_reply_review", "selected_reply", "selected_evidence_recheck",
+)
 
 
 def pointer_parts(pointer: str) -> list[str]:
@@ -251,13 +255,11 @@ def reject_cli_reply_selection_operations(operations: object, state: dict[str, A
                         operation.get("op") != "add"
                         or not isinstance(value, dict)
                         or value.get("status") not in REPLY_ROUND_INITIAL_STATUSES
-                        or any(field in value for field in (
-                            "selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply",
-                        ))
+                        or any(field in value for field in REPLY_ROUND_SELECTED_POINTERS)
                     ):
                         raise ValueError("Reply V1 selected pointer is reserved for validate_reply_candidate --apply")
                     continue
-                for field in ("selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply"):
+                for field in REPLY_ROUND_SELECTED_POINTERS:
                     if _path_overlaps(pointer, f"{round_root}/{field}"):
                         raise ValueError("Reply V1 selected pointer is reserved for validate_reply_candidate --apply")
                 status_path = f"{round_root}/status"
