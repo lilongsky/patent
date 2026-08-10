@@ -216,6 +216,8 @@ authors、全文、URL、path 或 provider body；空 barrier 保持案件 activ
 交付：
 
 - Judge 输入 packet、公知常识补强回路和结构化法律结论。
+- M5.2 公知常识补强的有界 Search→Screen→Fetch→Compare 回路、恢复与重判见
+  `docs/m5-2-common-knowledge.md`。
 - Report 确定性 packet、纯 Markdown 输出、不可变 `report_attempt_XXX.md` 及 selection。
 - Coordinator 自然语言 interrupt；只持久化等待类型和关联 task/doc。
 - Primary retry/fallback、route snapshot、崩溃恢复和 `runner_interrupted` 新 attempt。

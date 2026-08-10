@@ -110,6 +110,10 @@ M3_MODELS = {
 JUDGE_MODELS = {"judge": ("deepseek_pro", "max")}
 M51_TASK_KEY = "judge:m5-1"
 M51_SCHEMA_VERSION = 1
+M52_TASK_KEY = "judge:m5-2"
+M52_SCHEMA_VERSION = 1
+M52_MAX_ROUNDS = 2
+M52_MAX_EVIDENCE_PER_REQUEST = 3
 PAPER_MODELS = {
     "paper": ("deepseek_pro", "high"),
     "pscreen": ("deepseek_pro", "max"),
@@ -211,6 +215,20 @@ exact target_feature_ids and reject any known_doc_id alias. Do not start another
     "fetch": """M4.1 ROUND OVERLAY: fetch only the supplied canonical patent doc_id.""",
     "compare": """M4.1 ROUND OVERLAY: evaluate every selected Feature; the Runner alone
 derives gap and barrier state from a validated selected Compare result.""",
+}
+M52_RUNTIME_OVERLAY = {
+    "search": """M5.2 common-knowledge evidence overlay: search only for the supplied
+request and target Feature. Exclude every known_doc_id, including all original Judge
+Compare documents and earlier reinforcement documents. Return one candidate from the
+current successful receipt; do not search, screen, fetch, or compare another request.""",
+    "screen": """M5.2 common-knowledge evidence overlay: screen only the supplied candidate
+for this one Feature request. The Runner owns the request and document identity; return
+only the one decision field and do not fetch or compare.""",
+    "fetch": """M5.2 common-knowledge evidence overlay: fetch only this independent
+common-knowledge candidate through the supplied normal fulltext source contract.""",
+    "compare": """M5.2 common-knowledge evidence overlay: use the ordinary fulltext Compare
+contract and conclude every selected Feature in order. The previous_compare input is
+context only; never treat the original Judge D1/D2 Compare as common-knowledge evidence.""",
 }
 M4_2_SCREEN_OVERLAY = """M4.2 CANDIDATE OVERLAY: screen only the supplied canonical
 candidate. A rejection advances only the Runner-owned ordered receipt queue; do not
@@ -7327,6 +7345,8 @@ def _persist_m4_1_snapshot(
             if task_key.startswith(("round-state:", "paper-round:"))
             else "candidate_queue_snapshot"
             if task_key.startswith(("candidate-state:", "paper-candidates:"))
+            else "common_knowledge_packet"
+            if task_key == M52_TASK_KEY
             else "barrier_snapshot"
         ),
         snapshot,
@@ -19788,6 +19808,817 @@ def _run_m5_1(
     }
 
 
+def _m52_selected_input(
+    database: Path, workspace: Path, case_id: str,
+) -> tuple[dict, dict, dict, dict, list[str]] | None:
+    selected = _selection_json(database, workspace, case_id, M51_TASK_KEY)
+    if selected is None:
+        return None
+    selection, result = selected
+    if result.get("status") != "deferred" or result.get("needs_common_knowledge") is None:
+        return None
+    packet_path = result.get("packet_path")
+    packet_sha256 = result.get("packet_sha256")
+    if not isinstance(packet_path, str) or not isinstance(packet_sha256, str):
+        raise M2Error("M5.2 selected Judge packet pointer is invalid")
+    packet_artifact = _registered_artifact(
+        database, workspace, case_id, packet_path, packet_sha256,
+    )
+    if (
+        packet_artifact["task_key"] != M51_TASK_KEY
+        or packet_artifact["attempt_id"] != selection["attempt_id"]
+    ):
+        raise M2Error("M5.2 selected Judge packet belongs to another attempt")
+    try:
+        packet = json.loads(
+            (workspace / packet_artifact["relative_path"]).read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("M5.2 selected Judge packet is unreadable") from error
+    value = {
+        "claims": result.get("claims"),
+        "needs_common_knowledge": result.get("needs_common_knowledge"),
+    }
+    normalized = _m51_validate_submission(value, packet)
+    request = normalized["needs_common_knowledge"]
+    if request is None:
+        return None
+    compares = packet.get("compares")
+    if (
+        not isinstance(compares, list) or not compares
+        or any(not isinstance(item, Mapping) for item in compares)
+    ):
+        raise M2Error("M5.2 selected Judge packet has no Compare inputs")
+    return selection, result, packet, normalized
+
+
+def _m52_contract(
+    case_id: str, selection: Mapping[str, object], result: Mapping[str, object],
+    packet: Mapping[str, object], normalized: Mapping[str, object],
+) -> tuple[dict, str]:
+    compares = packet["compares"]
+    request = normalized["needs_common_knowledge"]
+    contract = {
+        "schema_version": M52_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": M52_TASK_KEY,
+        "selected_judge": _m51_pointer({**selection, "task_key": M51_TASK_KEY}),
+        "judge_result": {
+            "path": result["packet_path"],
+            "sha256": result["packet_sha256"],
+        },
+        "requests": request["features"],
+        "excluded_doc_ids": sorted(item["document_id"] for item in compares),
+        "max_rounds": M52_MAX_ROUNDS,
+        "max_evidence_per_request": M52_MAX_EVIDENCE_PER_REQUEST,
+    }
+    digest = hashlib.sha256(
+        json.dumps(contract, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return contract, digest
+
+
+def _m52_response(
+    case_id: str, selection: Mapping[str, object], snapshot: Mapping[str, object],
+) -> dict:
+    status = snapshot["status"]
+    if status == "judge_selected":
+        public_status = "m5_2_judge_selected"
+        judge_calls = 1
+    elif status == "model_error":
+        public_status = "m5_2_model_error"
+        judge_calls = 0
+    else:
+        public_status = (
+            "common_knowledge_exhausted"
+            if snapshot.get("termination_reason") == "max_rounds"
+            else "waiting_common_knowledge"
+        )
+        judge_calls = 0
+    return {
+        "case_id": case_id,
+        "status": public_status,
+        "task_key": M52_TASK_KEY,
+        "packet_path": selection["artifact_path"],
+        "packet_sha256": selection["artifact_sha256"],
+        "evidence_count": len(snapshot.get("evidence", [])),
+        "judge_calls": judge_calls,
+        **(
+            {"waiting_input_type": "common_knowledge_evidence"}
+            if status == "waiting" else {}
+        ),
+        **(
+            {"error_class": snapshot.get("error_class", "m52_model_error")}
+            if status == "model_error" else {}
+        ),
+    }
+
+
+def _m52_error(
+    database: Path, workspace: Path, case_id: str, route: Mapping[str, object],
+    plan: Mapping[str, object], cycles: Sequence[Mapping[str, object]],
+    evidence: Sequence[Mapping[str, object]], error_class: str,
+) -> None:
+    snapshot = {
+        **dict(plan),
+        "status": "model_error",
+        "cycles": list(cycles),
+        "evidence": list(evidence),
+        "error_class": error_class,
+    }
+    _persist_m4_1_snapshot(
+        database, workspace, case_id, route, snapshot,
+        [M51_TASK_KEY, *sorted({
+            item["compare"]["task_key"] for item in cycles
+            if isinstance(item.get("compare"), Mapping)
+        })],
+    )
+    _update_case(database, case_id, "waiting_user", "m5_2_model_error")
+    raise M2Error(error_class) from None
+
+
+def _m52_judge(
+    database: Path, workspace: Path, case_id: str, profile: str,
+    routes: Mapping[str, dict], capacities: Mapping[str, threading.BoundedSemaphore],
+    packet: Mapping[str, object], judge_agent: Callable[[dict], object] | None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+) -> tuple[dict, str, str]:
+    def invoke(context: dict, agent: Callable[[dict], object]) -> object:
+        packet_artifact = _register_json(
+            database, workspace, case_id, M51_TASK_KEY, context["_attempt_id"],
+            context["_attempt_dir"], "input_packet.json", "judge_input_packet", packet,
+        )
+        allowed = {packet_artifact["relative_path"]: packet_artifact["sha256"]}
+        for value in packet["inputs"].values():
+            allowed[value[0]] = value[1]
+        calls = {"seq": 0}
+        reads = set()
+        submission = {}
+
+        def read_file(relative_path: str) -> str:
+            if relative_path not in allowed:
+                raise _AgentReadPathError("Judge read_file path is not Runner-approved")
+            _registered_artifact(
+                database, workspace, case_id, relative_path, allowed[relative_path],
+            )
+            calls["seq"] += 1
+            value = _read_agent_file(
+                workspace, context, M51_TASK_KEY, calls["seq"], relative_path,
+            )
+            reads.add(relative_path)
+            return value
+
+        def submit_judge(value: dict) -> dict:
+            if "value" in submission:
+                raise M2Error("Judge submit_judge may be called only once")
+            calls["seq"] += 1
+            _record_tool_start(
+                database, case_id, M51_TASK_KEY, context["_attempt_id"], calls["seq"],
+                "submit_judge", execution_profile=profile,
+                args={"result_sha256": hashlib.sha256(
+                    json.dumps(value, ensure_ascii=False, sort_keys=True).encode()
+                ).hexdigest()},
+            )
+            try:
+                normalized = _m51_validate_submission(value, packet)
+            except Exception as error:
+                _record_tool_end(
+                    database, case_id, M51_TASK_KEY, context["_attempt_id"], calls["seq"],
+                    {"status": "failed", "error": "judge_result_invalid"},
+                    error_class="judge_result_invalid",
+                )
+                raise error
+            _record_tool_end(
+                database, case_id, M51_TASK_KEY, context["_attempt_id"], calls["seq"],
+                {"status": "success"}, result_summary={"status": "submitted"},
+            )
+            submission["value"] = normalized
+            return {"status": "submitted"}
+
+        value_context = {
+            **context,
+            "packet": packet,
+            "packet_path": packet_artifact["relative_path"],
+            "packet_sha256": packet_artifact["sha256"],
+            "read_file": read_file,
+            "submit_judge": submit_judge,
+        }
+        agent(value_context)
+        if reads != set(allowed):
+            raise _M3RequiredArtifactReadError("Judge required artifact reads were incomplete")
+        if "value" not in submission:
+            raise M2Error("Judge Agent returned without submit_judge")
+        return submission["value"]
+
+    value, attempt_id, attempt_dir = _m4_4_model(
+        database, workspace, case_id, M51_TASK_KEY,
+        _judge_route(routes), profile, capacities["judge"], invoke, judge_agent,
+        None if runtime_candidates is None else runtime_candidates.get("judge"),
+        _judge_prompt() + "\n\nM5.2 RUNTIME OVERLAY: use the new common-knowledge Compare/fulltext inputs as evidence; the original Judge Compare inputs remain context and may not be relabeled as common knowledge.",
+        {"packet": packet}, role="judge", agent_factory=create_langchain_judge_agent,
+    )
+    try:
+        normalized = _m51_validate_submission(value, packet)
+    except Exception:
+        terminate_attempt(
+            database, case_id, M51_TASK_KEY, attempt_id, "failed",
+            error_class="judge_validation_failed",
+        )
+        raise
+    return normalized, attempt_id, attempt_dir
+
+
+def _m52_judge_packet(
+    packet: Mapping[str, object], evidence: Sequence[Mapping[str, object]],
+) -> tuple[dict, list[str]]:
+    updated = json.loads(json.dumps(packet, ensure_ascii=False))
+    updated["common_knowledge"] = {
+        "schema_version": M52_SCHEMA_VERSION,
+        "cycle_limit": M52_MAX_ROUNDS,
+        "evidence_limit_per_request": M52_MAX_EVIDENCE_PER_REQUEST,
+        "evidence": [],
+    }
+    required = ["task-info", "feature"]
+    for item in packet["compares"]:
+        required.append(item["task_key"])
+    for index, item in enumerate(evidence, 1):
+        compare = dict(item["compare"])
+        compare.update({
+            "evidence_type": "common_knowledge",
+            "request_feature_id": item["feature_id"],
+            "cycle": item["cycle"],
+        })
+        updated["compares"].append(compare)
+        compare_key = f"common_knowledge_compare_{index:03d}"
+        fulltext_key = f"common_knowledge_fulltext_{index:03d}"
+        updated["inputs"][compare_key] = [
+            compare["artifact_path"], compare["artifact_sha256"],
+        ]
+        updated["inputs"][fulltext_key] = [
+            compare["fulltext"]["path"], compare["fulltext"]["sha256"],
+        ]
+        updated["common_knowledge"]["evidence"].append({
+            "feature_id": item["feature_id"],
+            "cycle": item["cycle"],
+            "compare_task_key": compare["task_key"],
+            "document_id": compare["document_id"],
+        })
+        required.append(compare["task_key"])
+    return updated, required
+
+
+def _m52_resume_pending_judge(
+    database: Path, workspace: Path, case_id: str,
+    route: Mapping[str, object], current: tuple[dict, dict],
+    current_m51: tuple[dict, dict] | None,
+) -> dict:
+    try:
+        snapshot = current[1]
+        if snapshot.get("status") != "judge_selection_pending":
+            raise M2Error("M5.2 recovery snapshot is not pending Judge selection")
+
+        def read_pointer(pointer: object, task_key: str, label: str) -> tuple[dict, dict]:
+            if (
+                not isinstance(pointer, Mapping)
+                or pointer.get("task_key") != task_key
+                or any(
+                    not isinstance(pointer.get(field), str) or not pointer[field]
+                    for field in ("attempt_id", "artifact_path", "artifact_sha256")
+                )
+            ):
+                raise M2Error(f"M5.2 {label} pointer is invalid")
+            artifact = _registered_artifact(
+                database, workspace, case_id,
+                pointer["artifact_path"], pointer["artifact_sha256"],
+            )
+            if (
+                artifact["task_key"] != task_key
+                or artifact["attempt_id"] != pointer["attempt_id"]
+            ):
+                raise M2Error(f"M5.2 {label} belongs to another attempt")
+            try:
+                value = json.loads(
+                    (workspace / artifact["relative_path"]).read_text(encoding="utf-8")
+                )
+            except (OSError, UnicodeError, json.JSONDecodeError) as error:
+                raise M2Error(f"M5.2 {label} is unreadable") from error
+            if not isinstance(value, dict):
+                raise M2Error(f"M5.2 {label} must be an object")
+            return artifact, value
+
+        contract = snapshot.get("input_contract")
+        if not isinstance(contract, Mapping):
+            raise M2Error("M5.2 recovery contract is invalid")
+        source_pointer = contract.get("selected_judge")
+        _source_artifact, source_result = read_pointer(
+            source_pointer, M51_TASK_KEY, "source Judge result",
+        )
+        if (
+            source_result.get("case_id") != case_id
+            or source_result.get("task_key") != M51_TASK_KEY
+            or source_result.get("status") != "deferred"
+            or source_result.get("needs_common_knowledge") is None
+        ):
+            raise M2Error("M5.2 source Judge result is not the deferred input")
+        source_packet_pointer = {
+            "task_key": M51_TASK_KEY,
+            "attempt_id": source_pointer["attempt_id"],
+            "artifact_path": source_result.get("packet_path"),
+            "artifact_sha256": source_result.get("packet_sha256"),
+        }
+        _source_packet_artifact, source_packet = read_pointer(
+            source_packet_pointer, M51_TASK_KEY, "source Judge packet",
+        )
+        source_normalized = _m51_validate_submission({
+            "claims": source_result.get("claims"),
+            "needs_common_knowledge": source_result.get("needs_common_knowledge"),
+        }, source_packet)
+        expected_contract, expected_input_sha256 = _m52_contract(
+            case_id,
+            {**dict(source_pointer), "task_key": M51_TASK_KEY},
+            source_result,
+            source_packet,
+            source_normalized,
+        )
+        if (
+            dict(contract) != expected_contract
+            or snapshot.get("input_sha256") != expected_input_sha256
+        ):
+            raise M2Error("M5.2 recovery contract does not match its source Judge")
+
+        requests = expected_contract["requests"]
+        if not isinstance(requests, list) or not requests:
+            raise M2Error("M5.2 recovery requests are invalid")
+        request_order = {}
+        for index, request in enumerate(requests, 1):
+            if not isinstance(request, Mapping) or not isinstance(request.get("feature_id"), str):
+                raise M2Error("M5.2 recovery request is invalid")
+            feature_id = request["feature_id"]
+            if feature_id in request_order:
+                raise M2Error("M5.2 recovery requests contain duplicate Features")
+            request_order[feature_id] = index
+
+        evidence = snapshot.get("evidence")
+        cycles = snapshot.get("cycles")
+        if not isinstance(evidence, list) or len(evidence) != len(requests) or not isinstance(cycles, list):
+            raise M2Error("M5.2 recovery evidence is incomplete")
+        seen_documents = set(expected_contract["excluded_doc_ids"])
+        seen_features = set()
+        for item in evidence:
+            if not isinstance(item, Mapping):
+                raise M2Error("M5.2 recovery evidence item is invalid")
+            feature_id = item.get("feature_id")
+            request_index = item.get("request_index")
+            cycle = item.get("cycle")
+            if (
+                feature_id not in request_order
+                or feature_id in seen_features
+                or request_index != request_order[feature_id]
+                or not isinstance(cycle, int)
+                or isinstance(cycle, bool)
+                or not 1 <= cycle <= M52_MAX_ROUNDS
+                or not isinstance(item.get("compare"), Mapping)
+            ):
+                raise M2Error("M5.2 recovery evidence binding is invalid")
+            compare = dict(item["compare"])
+            compare_task_key = compare.get("task_key")
+            selected_compare = (
+                _selection_json(database, workspace, case_id, compare_task_key)
+                if isinstance(compare_task_key, str) else None
+            )
+            if selected_compare is None:
+                raise M2Error("M5.2 recovery Compare selection is missing")
+            normalized_compare = _m51_compare_entry(
+                database, workspace, case_id,
+                compare_task_key, selected_compare[0], selected_compare[1],
+                source_packet["feature_order"],
+            )
+            if normalized_compare != compare:
+                raise M2Error("M5.2 recovery Compare evidence changed")
+            if normalized_compare["document_id"] in seen_documents:
+                raise M2Error("M5.2 recovery evidence reuses a Judge document")
+            comparison = next(
+                (
+                    value for value in selected_compare[1].get("feature_comparisons", [])
+                    if isinstance(value, Mapping) and value.get("feature_id") == feature_id
+                ),
+            )
+            if not isinstance(comparison, Mapping) or comparison.get("conclusion") != "disclosed":
+                raise M2Error("M5.2 recovery evidence is not disclosed")
+            if not any(
+                isinstance(value, Mapping)
+                and value.get("feature_id") == feature_id
+                and value.get("request_index") == request_index
+                and value.get("cycle") == cycle
+                and value.get("status") == "disclosed"
+                and value.get("compare") == compare
+                for value in cycles
+            ):
+                raise M2Error("M5.2 recovery evidence is not present in its cycle")
+            seen_documents.add(normalized_compare["document_id"])
+            seen_features.add(feature_id)
+
+        judge_packet, judge_required = _m52_judge_packet(source_packet, evidence)
+        if snapshot.get("judge_required_task_keys") != judge_required:
+            raise M2Error("M5.2 recovery Judge prerequisites are invalid")
+
+        judge_pointer = snapshot.get("judge_result")
+        judge_artifact, judge_result = read_pointer(
+            judge_pointer, M51_TASK_KEY, "new Judge result",
+        )
+        if (
+            judge_artifact["kind"] != "judge_result"
+            or judge_result.get("case_id") != case_id
+            or judge_result.get("task_key") != M51_TASK_KEY
+            or judge_result.get("status") != "completed"
+            or judge_result.get("needs_common_knowledge") is not None
+        ):
+            raise M2Error("M5.2 new Judge result is not completed")
+        with closing(sqlite3.connect(database)) as connection:
+            attempt = connection.execute(
+                "SELECT status FROM attempts WHERE case_id = ? AND task_key = ? AND attempt_id = ?",
+                (case_id, M51_TASK_KEY, judge_pointer["attempt_id"]),
+            ).fetchone()
+        if attempt != ("completed",):
+            raise M2Error("M5.2 new Judge attempt is not completed")
+        judge_packet_pointer = {
+            "task_key": M51_TASK_KEY,
+            "attempt_id": judge_pointer["attempt_id"],
+            "artifact_path": judge_result.get("packet_path"),
+            "artifact_sha256": judge_result.get("packet_sha256"),
+        }
+        _judge_packet_artifact, selected_judge_packet = read_pointer(
+            judge_packet_pointer, M51_TASK_KEY, "new Judge packet",
+        )
+        if selected_judge_packet != judge_packet:
+            raise M2Error("M5.2 new Judge packet does not match its evidence")
+        if _m51_validate_submission({
+            "claims": judge_result.get("claims"),
+            "needs_common_knowledge": judge_result.get("needs_common_knowledge"),
+        }, selected_judge_packet)["needs_common_knowledge"] is not None:
+            raise M2Error("M5.2 new Judge still requests common knowledge")
+
+        if current_m51 is None:
+            raise M2Error("M5.2 current M5.1 selection is missing")
+        current_pointer = current_m51[0]
+        same_source = all(
+            current_pointer.get(field) == source_pointer.get(field)
+            for field in ("attempt_id", "artifact_path", "artifact_sha256")
+        )
+        same_new = all(
+            current_pointer.get(field) == judge_pointer.get(field)
+            for field in ("attempt_id", "artifact_path", "artifact_sha256")
+        )
+        if not same_source and not same_new:
+            raise M2Error("M5.2 current M5.1 selection does not match recovery state")
+    except M2Error:
+        raise
+    except Exception as error:
+        raise M2Error("m52_recovery_state_invalid") from error
+
+    if same_source:
+        try:
+            select_attempt(
+                database, workspace, case_id, M51_TASK_KEY,
+                judge_pointer["attempt_id"], judge_pointer["artifact_path"],
+                judge_pointer["artifact_sha256"], actor="coordinator",
+                expected_role="judge", required_task_keys=judge_required,
+            )
+        except BusinessRuleError as error:
+            raise M2Error("m52_recovery_selection_failed") from error
+    _update_case(database, case_id, "active", "m5_2_judge_selected")
+    completed = {**snapshot, "status": "judge_selected"}
+    selection = _persist_m4_1_snapshot(
+        database, workspace, case_id, route, completed,
+        [M51_TASK_KEY, *judge_required[2:]],
+    )
+    return _m52_response(case_id, selection, completed)
+
+
+def _run_m5_2(
+    database: Path, workspace: Path, case_id: str, profile: str,
+    routes: Mapping[str, dict], capacities: Mapping[str, threading.BoundedSemaphore],
+    judge_agent: Callable[[dict], object] | None,
+    m3_agents: Mapping[str, Callable[[dict], object]],
+    epo_search: Callable[[dict], object],
+    compare_fetch_source: Callable[[dict], object] | Mapping[str, Callable[[dict], object]],
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    prompts: Mapping[str, str],
+) -> dict:
+    if profile == "formal" and (
+        runtime_candidates is None or "judge" not in runtime_candidates
+    ):
+        raise M2Error("M5.2 formal model candidates are not configured")
+    current = _selection_json(database, workspace, case_id, M52_TASK_KEY)
+    current_m51 = _selection_json(database, workspace, case_id, M51_TASK_KEY)
+    if current is not None and current[1].get("status") == "judge_selection_pending":
+        return _m52_resume_pending_judge(
+            database, workspace, case_id, routes["coordinator"], current, current_m51,
+        )
+    if current is not None and current_m51 is not None and current[1].get("status") in {
+        "judge_selected", "waiting", "model_error",
+    }:
+        snapshot = current[1]
+        expected_attempt = snapshot.get("input_contract", {}).get(
+            "selected_judge", {}
+        ).get("attempt_id")
+        if snapshot.get("status") == "judge_selected":
+            expected_attempt = snapshot.get("judge_result", {}).get("attempt_id")
+        if current_m51[0].get("attempt_id") == expected_attempt:
+            return _m52_response(case_id, current[0], snapshot)
+    selected_input = _m52_selected_input(database, workspace, case_id)
+    if selected_input is None:
+        return {
+            "case_id": case_id,
+            "status": "waiting_m5_1_common_knowledge",
+            "waiting_input_type": "selected_m5_1_needs_common_knowledge",
+            "judge_calls": 0,
+        }
+    m51_selection, m51_result, packet, normalized = selected_input
+    contract, input_sha256 = _m52_contract(
+        case_id, m51_selection, m51_result, packet, normalized,
+    )
+    if current is not None and (
+        current[1].get("input_sha256") == input_sha256
+        and current[1].get("input_contract") == contract
+        and current[1].get("status") in {"judge_selected", "waiting", "model_error"}
+    ):
+        return _m52_response(case_id, current[0], current[1])
+
+    plan = {
+        "schema_version": M52_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": M52_TASK_KEY,
+        "status": "planned",
+        "input_contract": contract,
+        "input_sha256": input_sha256,
+        "requests": contract["requests"],
+        "excluded_doc_ids": contract["excluded_doc_ids"],
+        "limits": {
+            "max_rounds": M52_MAX_ROUNDS,
+            "max_evidence_per_request": M52_MAX_EVIDENCE_PER_REQUEST,
+        },
+        "cycles": [],
+        "evidence": [],
+    }
+    if current is not None and current[1].get("input_sha256") == input_sha256:
+        plan.update({
+            "cycles": current[1].get("cycles", []),
+            "evidence": current[1].get("evidence", []),
+        })
+    _persist_m4_1_snapshot(
+        database, workspace, case_id, routes["coordinator"], plan,
+        [M51_TASK_KEY],
+    )
+    cycles = list(plan["cycles"])
+    evidence = list(plan["evidence"])
+    used_doc_ids = set(plan["excluded_doc_ids"])
+    for item in evidence:
+        compare = item.get("compare")
+        if isinstance(compare, Mapping):
+            used_doc_ids.add(compare["document_id"])
+    original_compare = packet["compares"][0]
+    round_prompts = {
+        role: prompts[role] + "\n\n" + M52_RUNTIME_OVERLAY[role]
+        for role in M3_MODELS
+    }
+    request_features = plan["requests"]
+    try:
+        for request_index, request in enumerate(request_features, 1):
+            feature_id = request["feature_id"]
+            if any(item["feature_id"] == feature_id for item in evidence):
+                continue
+            for cycle in range(1, M52_MAX_ROUNDS + 1):
+                round_id = f"m52_{input_sha256[:16]}_q{request_index:03d}_r{cycle:03d}"
+                round_context = {
+                    "round_id": round_id,
+                    "search_goal": "common_knowledge_evidence",
+                    "source_round_id": M51_TASK_KEY,
+                    "target_feature_ids": [feature_id],
+                    "known_doc_ids": sorted(used_doc_ids),
+                    "previous_compare_path": original_compare["artifact_path"],
+                    "previous_compare_sha256": original_compare["artifact_sha256"],
+                }
+
+                def bounded_search(query: dict, known=set(used_doc_ids)):
+                    raw = epo_search(query)
+                    if not isinstance(raw, dict) or raw.get("status") != "success":
+                        return raw
+                    results = raw.get("results")
+                    if not isinstance(results, list):
+                        return raw
+                    safe, seen = [], set()
+                    for item in results:
+                        doc_id = _canonical_doc_id(
+                            item.get("doc_id") if isinstance(item, Mapping) else None
+                        )
+                        if doc_id is None or doc_id in known or doc_id in seen:
+                            continue
+                        seen.add(doc_id)
+                        safe.append(item)
+                        if len(safe) == M52_MAX_EVIDENCE_PER_REQUEST:
+                            break
+                    return {**raw, "results": safe}
+
+                state, _candidate_selection, candidate_snapshot = _run_m4_2_round(
+                    database, workspace, case_id, profile, routes, capacities,
+                    m3_agents, bounded_search, compare_fetch_source, runtime_candidates,
+                    round_prompts, round_id=round_id, round_context=round_context,
+                )
+                for attempted in candidate_snapshot.get("attempted", []):
+                    used_doc_ids.add(attempted["doc_id"])
+                compare_entry = None
+                conclusion = "not_disclosed"
+                if state["compare"] is not None:
+                    compare_entry = _m51_compare_entry(
+                        database, workspace, case_id,
+                        state["compare"][1]["task_key"], state["compare"][0],
+                        state["compare"][1], packet["feature_order"],
+                    )
+                    used_doc_ids.add(compare_entry["document_id"])
+                    conclusion = next(
+                        item["conclusion"]
+                        for item in state["compare"][1]["feature_comparisons"]
+                        if item["feature_id"] == feature_id
+                    )
+                cycle_record = {
+                    "request_index": request_index,
+                    "feature_id": feature_id,
+                    "cycle": cycle,
+                    "round_id": round_id,
+                    "status": conclusion if compare_entry is not None else "screen_rejected",
+                    **({"compare": compare_entry} if compare_entry is not None else {}),
+                }
+                cycles = [
+                    item for item in cycles
+                    if not (
+                        item.get("request_index") == request_index
+                        and item.get("cycle") == cycle
+                    )
+                ]
+                cycles.append(cycle_record)
+                if conclusion == "disclosed" and compare_entry is not None:
+                    evidence.append({
+                        "request_index": request_index,
+                        "feature_id": feature_id,
+                        "cycle": cycle,
+                        "round_id": round_id,
+                        "compare": compare_entry,
+                    })
+                    progress = {**plan, "cycles": cycles, "evidence": evidence}
+                    _persist_m4_1_snapshot(
+                        database, workspace, case_id, routes["coordinator"], progress,
+                        [
+                            M51_TASK_KEY,
+                            *sorted({
+                                item["compare"]["task_key"] for item in cycles
+                                if isinstance(item.get("compare"), Mapping)
+                            }),
+                        ],
+                    )
+                    break
+                progress = {**plan, "cycles": cycles, "evidence": evidence}
+                _persist_m4_1_snapshot(
+                    database, workspace, case_id, routes["coordinator"], progress,
+                    [
+                        M51_TASK_KEY,
+                        *sorted({
+                            item["compare"]["task_key"] for item in cycles
+                            if isinstance(item.get("compare"), Mapping)
+                        }),
+                    ],
+                )
+    except Exception:
+        _m52_error(
+            database, workspace, case_id, routes["coordinator"],
+            plan, cycles, evidence, "m52_model_output_or_run_failed",
+        )
+
+    if len(evidence) != len(request_features):
+        exhausted = {
+            **plan,
+            "status": "waiting",
+            "termination_reason": "max_rounds",
+            "cycles": cycles,
+            "evidence": evidence,
+        }
+        selection = _persist_m4_1_snapshot(
+            database, workspace, case_id, routes["coordinator"], exhausted,
+            [
+                M51_TASK_KEY,
+                *sorted({
+                    item["compare"]["task_key"] for item in cycles
+                    if isinstance(item.get("compare"), Mapping)
+                }),
+            ],
+        )
+        _update_case(database, case_id, "waiting_user", "m5_2_common_knowledge")
+        return _m52_response(case_id, selection, exhausted)
+
+    judge_packet, judge_required = _m52_judge_packet(packet, evidence)
+    try:
+        normalized_judge, attempt_id, attempt_dir = _m52_judge(
+            database, workspace, case_id, profile, routes, capacities,
+            judge_packet, judge_agent, runtime_candidates,
+        )
+    except Exception:
+        _m52_error(
+            database, workspace, case_id, routes["coordinator"],
+            {**plan, "cycles": cycles, "evidence": evidence}, cycles, evidence,
+            "m52_judge_failed",
+        )
+    result = {
+        "schema_version": M51_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": M51_TASK_KEY,
+        "status": (
+            "deferred" if normalized_judge["needs_common_knowledge"] is not None
+            else "completed"
+        ),
+        "packet_path": f"{attempt_dir}/input_packet.json",
+        "packet_sha256": sha256_file(workspace / f"{attempt_dir}/input_packet.json")[0],
+        "claims": normalized_judge["claims"],
+        "needs_common_knowledge": normalized_judge["needs_common_knowledge"],
+    }
+    try:
+        result_artifact = _register_json(
+            database, workspace, case_id, M51_TASK_KEY, attempt_id, attempt_dir,
+            "result.json", "judge_result", result,
+        )
+    except Exception:
+        terminate_attempt(
+            database, case_id, M51_TASK_KEY, attempt_id, "failed",
+            error_class="judge_result_persist_failed",
+        )
+        _m52_error(
+            database, workspace, case_id, routes["coordinator"],
+            {**plan, "cycles": cycles, "evidence": evidence}, cycles, evidence,
+            "m52_judge_result_persist_failed",
+        )
+    terminate_attempt(database, case_id, M51_TASK_KEY, attempt_id, "completed")
+    if result["status"] == "deferred":
+        waiting = {
+            **plan,
+            "status": "waiting",
+            "termination_reason": "judge_requested_more_common_knowledge",
+            "cycles": cycles,
+            "evidence": evidence,
+            "judge_result": {
+                "task_key": M51_TASK_KEY,
+                "attempt_id": attempt_id,
+                "artifact_path": result_artifact["relative_path"],
+                "artifact_sha256": result_artifact["sha256"],
+            },
+        }
+        selection = _persist_m4_1_snapshot(
+            database, workspace, case_id, routes["coordinator"], waiting,
+            [M51_TASK_KEY, *judge_required[2:]],
+        )
+        _update_case(database, case_id, "waiting_user", "m5_2_common_knowledge")
+        return _m52_response(case_id, selection, waiting)
+    pending = {
+        **plan,
+        "status": "judge_selection_pending",
+        "cycles": cycles,
+        "evidence": evidence,
+        "judge_required_task_keys": judge_required,
+        "judge_result": {
+            "task_key": M51_TASK_KEY,
+            "attempt_id": attempt_id,
+            "artifact_path": result_artifact["relative_path"],
+            "artifact_sha256": result_artifact["sha256"],
+        },
+    }
+    _persist_m4_1_snapshot(
+        database, workspace, case_id, routes["coordinator"], pending,
+        [M51_TASK_KEY, *judge_required[2:]],
+    )
+    select_attempt(
+        database, workspace, case_id, M51_TASK_KEY, attempt_id,
+        result_artifact["relative_path"], result_artifact["sha256"], actor="coordinator",
+        expected_role="judge", required_task_keys=judge_required,
+    )
+    _update_case(database, case_id, "active", "m5_2_judge_selected")
+    completed = {
+        **plan,
+        "status": "judge_selected",
+        "cycles": cycles,
+        "evidence": evidence,
+        "judge_required_task_keys": judge_required,
+        "judge_result": {
+            "task_key": M51_TASK_KEY,
+            "attempt_id": attempt_id,
+            "artifact_path": result_artifact["relative_path"],
+            "artifact_sha256": result_artifact["sha256"],
+        },
+    }
+    selection = _persist_m4_1_snapshot(
+        database, workspace, case_id, routes["coordinator"], completed,
+        [M51_TASK_KEY, *judge_required[2:]],
+    )
+    return _m52_response(case_id, selection, completed)
+
+
 def _interrupt_running(
     database: Path, case_id: str, task_key: str | None = None,
 ) -> None:
@@ -19954,6 +20785,7 @@ def run_case(
     m4_12a: bool = False,
     m4_12b1: bool = False,
     m5_1: bool = False,
+    m5_2: bool = False,
     paper_round_id: str = "paper_round_001",
     paper_search_goal: str = "novelty_search",
     known_paper_ids: Sequence[str] = (),
@@ -19971,9 +20803,11 @@ def run_case(
         m46_compare_agent = m46_compare_agent or m45_compare_agent
     if execution_profile == "fixture" and runtime_candidates is not None:
         raise M2Error("fixture execution cannot use private runtime candidates")
-    if m5_1:
+    if m5_1 or m5_2:
+        if execution_profile == "fixture" and not callable(judge_agent):
+            raise M2Error("M5.1/M5.2 fixture requires a Judge agent")
         if execution_profile == "formal" and judge_agent is not None:
-            raise M2Error("formal M5.1 Judge is fixed by the runtime")
+            raise M2Error("formal M5.1/M5.2 Judge is fixed by the runtime")
     task_info_runtime = (
         runtime_candidates.get("coordinator") if runtime_candidates is not None else None
     ) or None
@@ -20007,7 +20841,7 @@ def run_case(
             )
         ):
             raise M2Error("formal M3 source contracts are not configured")
-    if sum((m4_1, m4_2, m4_3, m4_4, m4_5, m4_6, m4_8, m4_10, m4_11, m4_12a, m4_12b1, m5_1)) > 1:
+    if sum((m4_1, m4_2, m4_3, m4_4, m4_5, m4_6, m4_8, m4_10, m4_11, m4_12a, m4_12b1, m5_1, m5_2)) > 1:
         raise M2Error("M4/M5 milestones are mutually exclusive")
     if (m4_1 or m4_2 or m4_3) and not m3_requested:
         raise M2Error("M4 requires the M3 Search, Screen, Fetch, Compare runtime")
@@ -20068,7 +20902,7 @@ def run_case(
         for role in M3_MODELS
     }
     capacities = _m3_capacities() if (
-        m3_requested or m4_4 or m4_5 or m4_6 or m4_8 or m4_10 or m4_11 or m4_12a or m4_12b1 or m5_1
+        m3_requested or m4_4 or m4_5 or m4_6 or m4_8 or m4_10 or m4_11 or m4_12a or m4_12b1 or m5_1 or m5_2
     ) else None
     case_id, case_workspace, database = _case_paths(workspace_root, identifier)
     with case_lock(case_workspace):
@@ -20163,6 +20997,14 @@ def run_case(
         )
         waiting = final["waiting_input_type"]
         if final["node_position"] == "complete":
+            if m5_2:
+                if not m3_requested:
+                    raise M2Error("M5.2 requires the M3 Search, Screen, Fetch, Compare runtime")
+                return _run_m5_2(
+                    database, case_workspace, case_id, execution_profile,
+                    route_snapshots, capacities, judge_agent, m3_agents or {},
+                    epo_search, compare_fetch_source, runtime_candidates, prompts,
+                )
             if m5_1:
                 return _run_m5_1(
                     database, case_workspace, case_id, execution_profile,

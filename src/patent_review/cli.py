@@ -127,6 +127,8 @@ def _fixture_m3(document: dict) -> dict:
     def search(context):
         context["read_file"](context["task_info_path"])
         context["read_file"](context["feature_path"])
+        if "previous_compare_path" in context:
+            context["read_file"](context["previous_compare_path"])
         receipt = context["epo_search"](value["query"])
         candidates = receipt.get("candidates", [])
         return {"selected_doc_id": candidates[0]["doc_id"] if candidates else None}
@@ -380,6 +382,13 @@ def _fixture_m51(document: dict) -> dict:
     return {"judge_agent": judge}
 
 
+def _fixture_m52(document: dict) -> dict:
+    value = document.get("m5_2")
+    if not isinstance(value, dict):
+        value = document.get("m5_1", document.get("judge", {}))
+    return _fixture_m51({"m5_1": value})
+
+
 def _runtime(args) -> tuple[str, dict | None, dict | None]:
     if args.fixture is not None:
         return "fixture", None, None
@@ -457,6 +466,10 @@ def build_parser() -> argparse.ArgumentParser:
         milestone.add_argument(
             "--m5-1", action="store_true",
             help="run the Judge vertical slice from validated Compare inputs",
+        )
+        milestone.add_argument(
+            "--m5-2", action="store_true",
+            help="reinforce a selected Judge common-knowledge request and re-run Judge",
         )
         _add_runtime_options(action)
         action.add_argument(
@@ -621,7 +634,7 @@ def main(argv: list[str] | None = None) -> int:
                                 public_doi.tool_adapters()
                                 if public_doi is not None else None
                             )
-                    if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and not args.m4_6 and not args.m4_8 and not args.m4_10 and not args.m4_11 and not args.m4_12a and not args.m4_12b1 and not args.m5_1 and (
+                    if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and not args.m4_6 and not args.m4_8 and not args.m4_10 and not args.m4_11 and not args.m4_12a and not args.m4_12b1 and not args.m5_1 and not args.m5_2 and (
                         runtime_candidates is not None
                         and {"search", "screen", "fetch", "compare"}
                         <= set(runtime_candidates)
@@ -655,6 +668,7 @@ def main(argv: list[str] | None = None) -> int:
                         m4_12a=args.m4_12a,
                         m4_12b1=args.m4_12b1,
                         m5_1=args.m5_1,
+                        m5_2=args.m5_2,
                         resume=action == ("case", "resume"),
                         execution_profile=execution_profile,
                         routes=routes,
@@ -682,6 +696,11 @@ def main(argv: list[str] | None = None) -> int:
                         **(
                             _fixture_m51(document)
                             if execution_profile == "fixture" and args.m5_1
+                            else {}
+                        ),
+                        **(
+                            _fixture_m52(document)
+                            if execution_profile == "fixture" and args.m5_2
                             else {}
                         ),
                         **(
