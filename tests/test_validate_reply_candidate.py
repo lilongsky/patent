@@ -866,12 +866,12 @@ class CandidateGateTest(unittest.TestCase):
         real_replace = CANDIDATE.UPDATER.os.replace
         replaced = False
 
-        def replace_with_snapshot_attack(source, destination):
+        def replace_with_snapshot_attack(source, destination, **kwargs):
             nonlocal replaced
-            if Path(destination) == state_path and not replaced:
+            if Path(destination).name == state_path.name and not replaced:
                 replaced = True
                 review_snapshot.write_bytes(original_snapshot + b" ")
-            return real_replace(source, destination)
+            return real_replace(source, destination, **kwargs)
 
         with mock.patch.object(CANDIDATE.UPDATER.os, "replace", side_effect=replace_with_snapshot_attack):
             self.assertNotEqual(self._call_candidate_apply("reply-review:oa_03", "attempt_001"), 0)
@@ -902,14 +902,14 @@ class CandidateGateTest(unittest.TestCase):
                 attacked = False
                 real_replace = CANDIDATE.UPDATER.os.replace
 
-                def replace_with_mtime_restore(source, destination):
+                def replace_with_mtime_restore(source, destination, **kwargs):
                     nonlocal attacked
-                    if Path(destination) == state_path and not attacked:
+                    if Path(destination).name == state_path.name and not attacked:
                         attacked = True
                         changed = bytes([original[0] ^ 1]) + original[1:]
                         target.write_bytes(changed)
                         os.utime(target, ns=(stat_result.st_atime_ns, stat_result.st_mtime_ns))
-                    return real_replace(source, destination)
+                    return real_replace(source, destination, **kwargs)
 
                 with mock.patch.object(CANDIDATE.UPDATER.os, "replace", side_effect=replace_with_mtime_restore):
                     self.assertNotEqual(call_candidate_apply(fixture.root), 0)
@@ -942,13 +942,13 @@ class CandidateGateTest(unittest.TestCase):
                 attacked = False
                 real_replace = CANDIDATE.UPDATER.os.replace
 
-                def replace_with_parent_attack(source, destination):
+                def replace_with_parent_attack(source, destination, **kwargs):
                     nonlocal attacked
-                    if Path(destination) == state_path and not attacked:
+                    if Path(destination).name == state_path.name and not attacked:
                         attacked = True
                         parent.rename(moved)
                         parent.symlink_to(moved, target_is_directory=True)
-                    return real_replace(source, destination)
+                    return real_replace(source, destination, **kwargs)
 
                 try:
                     with mock.patch.object(
@@ -1239,9 +1239,11 @@ class CandidateGateTest(unittest.TestCase):
 
                     real_write = CANDIDATE.UPDATER._write_state
 
-                    def mutate_then_write(path, state, *, before_replace=None, after_replace=None):
+                    def mutate_then_write(path, state, *, before_replace=None, after_replace=None, **kwargs):
                         target.write_bytes(original + b" ")
-                        return real_write(path, state, before_replace=before_replace, after_replace=after_replace)
+                        return real_write(
+                            path, state, before_replace=before_replace, after_replace=after_replace, **kwargs
+                        )
 
                     with mock.patch.object(
                         CANDIDATE.UPDATER, "_write_state", side_effect=mutate_then_write
@@ -1298,13 +1300,13 @@ class CandidateGateTest(unittest.TestCase):
                 attacked = False
                 real_write = CANDIDATE.UPDATER._write_state
 
-                def mutate_then_write(path, state, *, before_replace=None, after_replace=None):
+                def mutate_then_write(path, state, *, before_replace=None, after_replace=None, **kwargs):
                     nonlocal attacked
                     if Path(path) == state_path and not attacked:
                         attacked = True
                         target.write_bytes(original + b" ")
                     return real_write(
-                        path, state, before_replace=before_replace, after_replace=after_replace
+                        path, state, before_replace=before_replace, after_replace=after_replace, **kwargs
                     )
 
                 with mock.patch.object(CANDIDATE.UPDATER, "_write_state", side_effect=mutate_then_write):
@@ -1318,6 +1320,51 @@ class CandidateGateTest(unittest.TestCase):
                 target.write_bytes(original)
             finally:
                 fixture.tearDown()
+
+    def test_judge_commit_window_guard_covers_manifest_input_copies(self):
+        fixture, _root_compare = make_judge_only_fixture([
+            {"feature_id": "F1", "match_status": "full"},
+            {"feature_id": "F2", "match_status": "full"},
+        ])
+        try:
+            manifest = json.loads((fixture.root / fixture.manifest_file).read_text(encoding="utf-8"))
+            target = fixture.root / next(
+                entry["copy_path"] for entry in manifest["inputs"] if entry["role"] == "amended_claims"
+            )
+            original = target.read_bytes()
+            original_stat = target.stat()
+            state_path = fixture.root / "workflow_state.json"
+            before = state_path.read_bytes()
+            attacked = False
+            real_replace = CANDIDATE.UPDATER.os.replace
+
+            def replace_with_manifest_attack(source, destination, **kwargs):
+                nonlocal attacked
+                if Path(destination).name == state_path.name and not attacked:
+                    attacked = True
+                    changed = bytes([original[0] ^ 1]) + original[1:]
+                    target.write_bytes(changed)
+                    os.utime(target, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+                return real_replace(source, destination, **kwargs)
+
+            try:
+                with mock.patch.object(
+                    CANDIDATE.UPDATER.os, "replace", side_effect=replace_with_manifest_attack
+                ):
+                    self.assertNotEqual(call_candidate_apply(fixture.root), 0)
+                self.assertTrue(attacked)
+                self.assertEqual(target.stat().st_ino, original_stat.st_ino)
+                self.assertEqual(target.stat().st_size, original_stat.st_size)
+                self.assertEqual(target.stat().st_mtime_ns, original_stat.st_mtime_ns)
+                self.assertEqual(state_path.read_bytes(), before)
+                errors: list[str] = []
+                VALIDATOR.validate_reply_rounds(fixture.root, json.loads(before), errors)
+                self.assertTrue(any("amended_claims" in error and "hash mismatch" in error for error in errors))
+            finally:
+                target.write_bytes(original)
+                os.utime(target, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        finally:
+            fixture.tearDown()
 
     def test_case_document_artifact_commit_window_attack_keeps_state_unchanged(self):
         role = "amended_claims"
@@ -1352,9 +1399,11 @@ class CandidateGateTest(unittest.TestCase):
         original = artifact.read_bytes()
         real_write = CANDIDATE.UPDATER._write_state
 
-        def mutate_then_write(path, state, *, before_replace=None, after_replace=None):
+        def mutate_then_write(path, state, *, before_replace=None, after_replace=None, **kwargs):
             artifact.write_text("1. hacked\n", encoding="utf-8")
-            return real_write(path, state, before_replace=before_replace, after_replace=after_replace)
+            return real_write(
+                path, state, before_replace=before_replace, after_replace=after_replace, **kwargs
+            )
 
         with mock.patch.object(CANDIDATE.UPDATER, "_write_state", side_effect=mutate_then_write):
             with self.assertRaisesRegex(CANDIDATE.CandidateError, "changed after reading"):
@@ -1385,12 +1434,12 @@ class CandidateGateTest(unittest.TestCase):
                 attacked = False
                 real_replace = CANDIDATE.UPDATER.os.replace
 
-                def replace_with_source_attack(source, destination):
+                def replace_with_source_attack(source, destination, **kwargs):
                     nonlocal attacked
-                    if Path(destination) == state_path and not attacked:
+                    if Path(destination).name == state_path.name and not attacked:
                         attacked = True
                         target.write_bytes(original + b" ")
-                    return real_replace(source, destination)
+                    return real_replace(source, destination, **kwargs)
 
                 try:
                     with mock.patch.object(

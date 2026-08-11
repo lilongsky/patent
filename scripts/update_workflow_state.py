@@ -4,13 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import json
 import os
 import re
+import secrets
 import stat
 import sys
-import tempfile
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any
@@ -129,57 +130,210 @@ def apply_operations(state: dict[str, Any], operations: object) -> None:
             raise ValueError(f"path is not a container: {pointer!r}")
 
 
+def _normalize_system_alias(path: Path) -> Path:
+    """Normalize macOS's fixed /var and /tmp aliases without following workspace links."""
+    path = Path(path)
+    if not path.is_absolute() or len(path.parts) < 2 or path.parts[1] not in {"var", "tmp"}:
+        return path
+    alias = Path(os.sep) / path.parts[1]
+    try:
+        target = (alias.parent / os.readlink(alias)).absolute()
+    except OSError:
+        return path
+    if target not in {Path("/private/var"), Path("/private/tmp")}:
+        return path
+    return target.joinpath(*path.parts[2:])
+
+
+def _directory_flags() -> int:
+    return os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def _file_flags() -> int:
+    return os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def _open_state_parent(state_path: Path) -> int:
+    parent = _normalize_system_alias(Path(state_path).parent)
+    if not parent.is_absolute():
+        raise ValueError("workflow state path must be absolute")
+    parts = parent.parts[1:]
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("workflow state parent path is invalid")
+    current = os.open(os.sep, _directory_flags())
+    try:
+        for part in parts:
+            try:
+                child = os.open(part, _directory_flags(), dir_fd=current)
+            except OSError as exc:
+                if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+                    raise ValueError("workflow state parent is not a trusted directory") from exc
+                raise
+            os.close(current)
+            current = child
+        return current
+    except Exception:
+        os.close(current)
+        raise
+
+
+def _verify_parent_path(state_path: Path, parent_fd: int) -> None:
+    current_fd = _open_state_parent(state_path)
+    try:
+        expected = os.fstat(parent_fd)
+        actual = os.fstat(current_fd)
+        if (
+            not stat.S_ISDIR(expected.st_mode)
+            or not stat.S_ISDIR(actual.st_mode)
+            or (expected.st_dev, expected.st_ino) != (actual.st_dev, actual.st_ino)
+        ):
+            raise ValueError("workflow state parent changed during update")
+    except OSError as exc:
+        raise ValueError("workflow state parent changed during update") from exc
+    finally:
+        os.close(current_fd)
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
+
+
+def _read_state_at(parent_fd: int, state_name: str) -> tuple[bytes, int]:
+    descriptor = os.open(state_name, _file_flags(), dir_fd=parent_fd)
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("workflow state must be a regular file")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(descriptor)
+        if _file_identity(before) != _file_identity(after):
+            raise ValueError("workflow state changed while reading")
+        return b"".join(chunks), stat.S_IMODE(before.st_mode)
+    finally:
+        os.close(descriptor)
+
+
+def _new_temp(parent_fd: int, prefix: str, suffix: str) -> tuple[int, str]:
+    for _ in range(32):
+        name = f"{prefix}{secrets.token_hex(12)}{suffix}"
+        try:
+            descriptor = os.open(
+                name,
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+                dir_fd=parent_fd,
+            )
+            return descriptor, name
+        except FileExistsError:
+            continue
+    raise OSError("could not allocate a private workflow-state temporary file")
+
+
+def _write_temp(parent_fd: int, prefix: str, data: bytes, mode: int) -> str:
+    descriptor, name = _new_temp(parent_fd, prefix, ".tmp")
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.fchmod(handle.fileno(), mode)
+    except Exception:
+        try:
+            os.unlink(name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        raise
+    return name
+
+
+def _unlink_at(parent_fd: int, name: str) -> None:
+    try:
+        os.unlink(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        pass
+
+
 def _write_state(
     state_path: Path,
     state: dict[str, Any],
     *,
     before_replace: Callable[[], None] | None = None,
     after_replace: Callable[[], None] | None = None,
+    _parent_fd: int | None = None,
+    _state_name: str | None = None,
+    _previous_payload: bytes | None = None,
+    _mode: int | None = None,
 ) -> None:
     """Atomically replace state after its caller has completed all checks."""
     payload = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode()
-    previous_payload = state_path.read_bytes()
-    mode = stat.S_IMODE(state_path.stat().st_mode)
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=state_path.parent,
-        prefix=f".{state_path.name}.",
-        suffix=".tmp",
-    )
-    temporary = Path(temporary_name)
+    state_name = _state_name or Path(state_path).name
+    if _parent_fd is None:
+        parent_fd = _open_state_parent(state_path)
+        try:
+            previous_payload, mode = _read_state_at(parent_fd, state_name)
+            return _write_state(
+                state_path,
+                state,
+                before_replace=before_replace,
+                after_replace=after_replace,
+                _parent_fd=parent_fd,
+                _state_name=state_name,
+                _previous_payload=previous_payload,
+                _mode=mode,
+            )
+        finally:
+            os.close(parent_fd)
+
+    if _previous_payload is None or _mode is None:
+        _previous_payload, _mode = _read_state_at(_parent_fd, state_name)
+    _verify_parent_path(state_path, _parent_fd)
+    temporary_name = _write_temp(_parent_fd, f".{state_name}.", payload, _mode)
     replaced = False
     try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, mode)
+        _verify_parent_path(state_path, _parent_fd)
         if before_replace is not None:
             before_replace()
-        os.replace(temporary, state_path)
+        _verify_parent_path(state_path, _parent_fd)
+        os.replace(
+            temporary_name,
+            state_name,
+            src_dir_fd=_parent_fd,
+            dst_dir_fd=_parent_fd,
+        )
         replaced = True
-        if after_replace is not None:
-            try:
+        try:
+            _verify_parent_path(state_path, _parent_fd)
+            if after_replace is not None:
                 after_replace()
-            except Exception:
-                rollback_fd, rollback_name = tempfile.mkstemp(
-                    dir=state_path.parent,
-                    prefix=f".{state_path.name}.rollback.",
-                    suffix=".tmp",
+            _verify_parent_path(state_path, _parent_fd)
+        except Exception:
+            rollback_name = _write_temp(
+                _parent_fd,
+                f".{state_name}.rollback.",
+                _previous_payload,
+                _mode,
+            )
+            try:
+                os.replace(
+                    rollback_name,
+                    state_name,
+                    src_dir_fd=_parent_fd,
+                    dst_dir_fd=_parent_fd,
                 )
-                rollback = Path(rollback_name)
-                try:
-                    with os.fdopen(rollback_fd, "wb") as handle:
-                        handle.write(previous_payload)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    os.chmod(rollback, mode)
-                    os.replace(rollback, state_path)
-                finally:
-                    rollback.unlink(missing_ok=True)
-                raise
+            finally:
+                _unlink_at(_parent_fd, rollback_name)
+            raise
     finally:
         if not replaced:
-            temporary.unlink(missing_ok=True)
+            _unlink_at(_parent_fd, temporary_name)
 
 
 def _update_state(
@@ -191,10 +345,11 @@ def _update_state(
     before_replace: Callable[[], None] | None = None,
     after_replace: Callable[[], None] | None = None,
 ) -> int:
-    lock_path = state_path.with_name(f".{state_path.name}.lock")
-    with lock_path.open("a+b") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        original = json.loads(state_path.read_text(encoding="utf-8"))
+    parent_fd = _open_state_parent(state_path)
+    try:
+        fcntl.flock(parent_fd, fcntl.LOCK_EX)
+        previous_payload, mode = _read_state_at(parent_fd, state_path.name)
+        original = json.loads(previous_payload.decode("utf-8"))
         if not isinstance(original, dict):
             raise ValueError("workflow state must be an object")
         revision = original.get("revision")
@@ -215,8 +370,14 @@ def _update_state(
             original,
             before_replace=before_replace,
             after_replace=after_replace,
+            _parent_fd=parent_fd,
+            _state_name=state_path.name,
+            _previous_payload=previous_payload,
+            _mode=mode,
         )
         return original["revision"]
+    finally:
+        os.close(parent_fd)
 
 
 def update_state(

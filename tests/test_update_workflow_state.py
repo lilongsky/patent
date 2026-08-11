@@ -43,9 +43,9 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                 second_waiting.set()
                 return real_flock(descriptor, operation)
 
-            def delayed_replace(source, destination):
+            def delayed_replace(source, destination, **kwargs):
                 self.assertTrue(release_first.wait(2))
-                return real_replace(source, destination)
+                return real_replace(source, destination, **kwargs)
 
             with (
                 mock.patch.object(UPDATER.fcntl, "flock", side_effect=observed_flock),
@@ -106,6 +106,105 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             self.assertEqual(updated["tasks"]["search"]["status"], "completed")
             self.assertEqual(updated["running_tasks"], [])
             self.assertEqual(updated["paper_rounds"]["round_001"]["status"], "completed")
+
+    def test_before_replace_parent_swap_cannot_delete_external_temp_victim(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent = root / "task"
+            parent.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            state_path = parent / "workflow_state.json"
+            state_path.write_text('{"revision": 1, "phase": "old"}', encoding="utf-8")
+            before = state_path.read_bytes()
+            moved = root / "task.moved"
+            victim = None
+
+            def attack():
+                nonlocal victim
+                temporary = next(parent.glob(".workflow_state.json.*.tmp"))
+                victim = outside / temporary.name
+                parent.rename(moved)
+                parent.symlink_to(outside, target_is_directory=True)
+                victim.write_bytes(b"outside victim")
+                raise RuntimeError("abort before replace")
+
+            try:
+                with self.assertRaisesRegex(RuntimeError, "abort before replace"):
+                    UPDATER.update_state_checked(
+                        state_path,
+                        1,
+                        lambda _snapshot: [{"op": "replace", "path": "/phase", "value": "new"}],
+                        before_replace=attack,
+                    )
+                self.assertIsNotNone(victim)
+                self.assertEqual(victim.read_bytes(), b"outside victim")
+                self.assertEqual((moved / state_path.name).read_bytes(), before)
+                self.assertEqual(list(moved.glob(".workflow_state.json.*.tmp")), [])
+            finally:
+                if parent.is_symlink():
+                    parent.unlink()
+                if moved.exists():
+                    moved.rename(parent)
+
+    def test_after_replace_parent_swap_rolls_back_on_pinned_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent = root / "task"
+            parent.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            state_path = parent / "workflow_state.json"
+            state_path.write_text('{"revision": 1, "phase": "old"}', encoding="utf-8")
+            before = state_path.read_bytes()
+            moved = root / "task.moved"
+            victim = outside / state_path.name
+            victim_bytes = b"outside state victim"
+            victim.write_bytes(victim_bytes)
+
+            def attack():
+                parent.rename(moved)
+                parent.symlink_to(outside, target_is_directory=True)
+                raise RuntimeError("abort after replace")
+
+            try:
+                with self.assertRaisesRegex(RuntimeError, "abort after replace"):
+                    UPDATER.update_state_checked(
+                        state_path,
+                        1,
+                        lambda _snapshot: [{"op": "replace", "path": "/phase", "value": "new"}],
+                        after_replace=attack,
+                    )
+                self.assertEqual(victim.read_bytes(), victim_bytes)
+                self.assertEqual((moved / state_path.name).read_bytes(), before)
+                self.assertEqual(json.loads((moved / state_path.name).read_text()), {"revision": 1, "phase": "old"})
+            finally:
+                if parent.is_symlink():
+                    parent.unlink()
+                if moved.exists():
+                    moved.rename(parent)
+
+    def test_fresh_failed_update_leaves_no_sidecar_lock_or_temp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory) / "task"
+            parent.mkdir()
+            state_path = parent / "workflow_state.json"
+            state_path.write_text('{"revision": 1, "phase": "old"}', encoding="utf-8")
+            before = state_path.read_bytes()
+
+            def reject(_snapshot):
+                raise ValueError("candidate rejected")
+
+            with self.assertRaisesRegex(ValueError, "candidate rejected"):
+                UPDATER.update_state_checked(
+                    state_path,
+                    1,
+                    reject,
+                )
+
+            self.assertEqual(state_path.read_bytes(), before)
+            self.assertFalse((parent / ".workflow_state.json.lock").exists())
+            self.assertEqual(list(parent.glob(".workflow_state.json.*")), [])
 
     def test_revision_conflict_preserves_state(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -332,7 +332,6 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
 
     def test_state_commit_failure_removes_only_new_empty_attempt_directory(self):
         lock_path = self.state_path.with_name(".workflow_state.json.lock")
-        lock_path.touch()
         before = self.state_path.read_bytes()
         entries = tree_snapshot(self.root)
         with mock.patch.object(STARTER.UPDATER, "_write_state", side_effect=OSError("state write failed")):
@@ -340,6 +339,7 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
                 self.start("amendment-review")
         self.assertEqual(before, self.state_path.read_bytes())
         self.assertEqual(entries, tree_snapshot(self.root))
+        self.assertFalse(lock_path.exists())
         self.assertFalse((self.root / "attempts").exists())
         self.assertFalse((self.root / "attempts/amendment_review_oa_03/attempt_001").exists())
 

@@ -399,8 +399,26 @@ def _track_selected_round_dependencies(
 ) -> None:
     """Snapshot every selected result/artifact before the final projection."""
     seen = {read.path for read in reads}
+    manifest: dict[str, Any] | None = None
     if round_state.get("input_manifest_file") is not None:
-        _track_round_dependency(task_dir, round_state.get("input_manifest_file"), "input manifest", reads, seen, parse_json=True)
+        manifest = _track_round_dependency(
+            task_dir,
+            round_state.get("input_manifest_file"),
+            "input manifest",
+            reads,
+            seen,
+            parse_json=True,
+        )
+    if isinstance(manifest, dict):
+        for entry in manifest.get("inputs", ()):
+            if isinstance(entry, dict) and entry.get("copy_path") is not None:
+                _track_round_dependency(
+                    task_dir,
+                    entry.get("copy_path"),
+                    "immutable input copy",
+                    reads,
+                    seen,
+                )
     _track_round_dependency(task_dir, round_state.get("oa_task_info_file"), "OA task info", reads, seen, parse_json=True) if round_state.get("oa_task_info_file") is not None else None
 
     pointers: list[dict[str, Any]] = []
@@ -1272,9 +1290,10 @@ def evaluate_candidate(
             _track_recheck_dependencies(task_dir, state, doc_ids, reads)
         if context["kind"] == "case_document":
             manifest_errors: list[str] = []
-            manifest, _hashes = VALIDATOR.validate_manifest(
-                task_dir, context["round_id"], round_state, manifest_errors
-            )
+            with _validator_read_overrides({"file_reads": reads}):
+                manifest, _hashes = VALIDATOR.validate_manifest(
+                    task_dir, context["round_id"], round_state, manifest_errors
+                )
             roles = {
                 entry.get("role")
                 for entry in (manifest.get("inputs", []) if isinstance(manifest, dict) else [])
