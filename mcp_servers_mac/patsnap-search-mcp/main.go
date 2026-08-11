@@ -139,7 +139,7 @@ type providerEnvelope struct {
 
 type searchData struct {
 	Results                []json.RawMessage `json:"results"`
-	ResultCount            int64             `json:"result_count"`
+	ResultCount            *int64            `json:"result_count"`
 	TotalSearchResultCount *int64            `json:"total_search_result_count"`
 }
 
@@ -603,10 +603,10 @@ func parseSearchData(raw json.RawMessage) (searchData, error) {
 	if err := json.Unmarshal(raw, &data); err != nil || bytes.Equal(bytes.TrimSpace(fields["result_count"]), []byte("null")) {
 		return searchData{}, fmt.Errorf("provider response has invalid search data")
 	}
-	if data.Results == nil || data.TotalSearchResultCount == nil {
+	if data.Results == nil || data.ResultCount == nil || data.TotalSearchResultCount == nil {
 		return searchData{}, fmt.Errorf("provider response has invalid search data")
 	}
-	if data.ResultCount < 0 || *data.TotalSearchResultCount < 0 {
+	if *data.ResultCount < 0 || *data.TotalSearchResultCount < 0 {
 		return searchData{}, fmt.Errorf("provider response has invalid search data")
 	}
 	return data, nil
@@ -667,7 +667,7 @@ func handleSearchPatents(ctx context.Context, c *patsnapClient, raw json.RawMess
 				"saved_to":      c.redact(outputFile),
 			}
 			if !args.Probe {
-				result["returned_results"] = data.ResultCount
+				result["returned_results"] = *data.ResultCount
 			}
 			if err := writeClientEvidence(c, outputFile, evidenceItem); err != nil {
 				return "", err

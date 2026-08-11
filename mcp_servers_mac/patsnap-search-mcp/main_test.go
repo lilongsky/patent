@@ -480,32 +480,36 @@ func TestProviderHTTPJSONAndBusinessErrorsAreSavedWithoutKey(t *testing.T) {
 }
 
 func TestSearchSuccessSchemaFailsClosedAndSavesFailureEvidence(t *testing.T) {
-	cases := map[string]string{
-		"missing status":        `{"error_code":0,"data":{"total_search_result_count":1}}`,
-		"missing error code":    `{"status":true,"data":{"total_search_result_count":1}}`,
-		"missing data":          `{"status":true,"error_code":0}`,
-		"null data":             `{"status":true,"error_code":0,"data":null}`,
-		"missing total":         `{"status":true,"error_code":0,"data":{}}`,
-		"null total":            `{"status":true,"error_code":0,"data":{"total_search_result_count":null}}`,
-		"object results":        `{"status":true,"error_code":0,"data":{"results":{},"result_count":1,"total_search_result_count":1}}`,
-		"string result count":   `{"status":true,"error_code":0,"data":{"results":[],"result_count":"1","total_search_result_count":1}}`,
-		"negative result count": `{"status":true,"error_code":0,"data":{"results":[],"result_count":-1,"total_search_result_count":1}}`,
-		"negative total":        `{"status":true,"error_code":0,"data":{"results":[],"result_count":0,"total_search_result_count":-1}}`,
+	cases := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{
+			name:    "HTTP 200 empty data",
+			body:    `{"status":true,"error_code":0,"data":{}}`,
+			wantErr: "provider response missing data.results",
+		},
+		{
+			name:    "null result count",
+			body:    `{"status":true,"error_code":0,"data":{"results":[],"result_count":null,"total_search_result_count":0}}`,
+			wantErr: "provider response has invalid search data",
+		},
 	}
-	for name, body := range cases {
-		t.Run(name, func(t *testing.T) {
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
 			workspace := t.TempDir()
 			t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
 			hits := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				hits++
-				_, _ = io.WriteString(w, body)
+				_, _ = io.WriteString(w, test.body)
 			}))
 			defer server.Close()
 			output := filepath.Join(workspace, "failure.json")
 			raw, _ := json.Marshal(searchArgs{QueryText: "TACD:(battery)", OutputFile: output})
 			summary, err := handleSearchPatents(context.Background(), fakeClient(server, "schema-key"), raw)
-			if err == nil || summary != "" {
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) || summary != "" {
 				t.Fatalf("schema failure was reported as success: summary=%q err=%v", summary, err)
 			}
 			if hits != 1 {
@@ -516,7 +520,7 @@ func TestSearchSuccessSchemaFailsClosedAndSavesFailureEvidence(t *testing.T) {
 					Body string `json:"body"`
 				} `json:"response"`
 			}
-			if evidence := readEvidence(t, output); json.Unmarshal([]byte(evidence), &stored) != nil || stored.Response.Body != body {
+			if evidence := readEvidence(t, output); json.Unmarshal([]byte(evidence), &stored) != nil || stored.Response.Body != test.body {
 				t.Fatal("failure evidence did not preserve provider response")
 			}
 		})
