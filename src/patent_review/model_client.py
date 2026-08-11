@@ -1,4 +1,6 @@
 from collections.abc import Callable
+import math
+import re
 from typing import TypeVar
 
 import httpx
@@ -12,9 +14,15 @@ T = TypeVar("T")
 
 
 class ModelTechnicalError(RuntimeError):
-    def __init__(self, error_class: str):
-        self.error_class = error_class
-        super().__init__(error_class)
+    def __init__(self, error_class: str, *, retry_after: float | None = None):
+        self.error_class = (
+            error_class
+            if isinstance(error_class, str)
+            and re.fullmatch(r"model_[a-z0-9_]{1,127}", error_class)
+            else "model_technical_failed"
+        )
+        self.retry_after = _retry_after_seconds(retry_after)
+        super().__init__(self.error_class)
 
 
 class _RuntimeChatOpenAI(ChatOpenAI):
@@ -67,10 +75,40 @@ def technical_error_class(error: BaseException) -> str | None:
             return "model_rate_limited"
         if status is not None and status >= 500:
             return "model_server_failed"
+        if status == 408:
+            return "model_timeout"
+        if status in {400, 401, 403, 404, 409, 422}:
+            return "model_configuration_failed"
         return "model_provider_rejected_request"
     if isinstance(error, openai.APIError):
         return "model_protocol_failed"
     return None
+
+
+def _retry_after_seconds(value: object) -> float | None:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def retry_after_seconds(error: BaseException) -> float | None:
+    if isinstance(error, ModelTechnicalError):
+        return error.retry_after
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        headers = getattr(error, "headers", None)
+    if headers is None:
+        return None
+    try:
+        value = headers.get("retry-after")
+        if value is None:
+            value = headers.get("Retry-After")
+    except AttributeError:
+        return None
+    return _retry_after_seconds(value)
 
 
 def invoke_model(call: Callable[[], T]) -> T:
@@ -80,4 +118,6 @@ def invoke_model(call: Callable[[], T]) -> T:
         error_class = technical_error_class(error)
         if error_class is None:
             raise
-        raise ModelTechnicalError(error_class) from None
+        raise ModelTechnicalError(
+            error_class, retry_after=retry_after_seconds(error)
+        ) from None

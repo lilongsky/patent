@@ -1202,6 +1202,7 @@ def _record_model_start(
     prompt_sha256: str,
     *,
     candidate_position: int = 1,
+    route_step: str | None = None,
 ) -> float:
     candidates = _route_candidates(route_snapshot)
     if candidate_position < 1 or candidate_position > len(candidates):
@@ -1209,6 +1210,11 @@ def _record_model_start(
     candidate = candidates[candidate_position - 1]
     if candidate["compatibility_error"] is not None or candidate["model"] is None:
         raise M2Error("model candidate is technically incompatible")
+    route_step = route_step or ("primary" if candidate_position == 1 else "fallback")
+    if route_step not in {"primary", "retry", "fallback"}:
+        raise M2Error("model route step is invalid")
+    if route_step == "retry" and candidate_position != 1:
+        raise M2Error("model retry must use the primary candidate")
     with transaction(database) as connection:
         if connection.execute(
             """SELECT count(*) FROM model_calls
@@ -1233,7 +1239,7 @@ def _record_model_start(
                 candidate["provider"],
                 candidate["protocol"],
                 candidate["model"],
-                "primary" if candidate_position == 1 else "fallback",
+                route_step,
                 prompt_sha256,
                 route_snapshot["config_sha256"],
                 _now(),
@@ -1256,18 +1262,20 @@ def _record_model_end(
     started: float,
     *,
     error_class: str | None = None,
+    error_code: str | None = None,
 ) -> None:
     with transaction(database) as connection:
         connection.execute(
             """
             UPDATE model_calls
-            SET status = ?, duration_ms = ?, error_class = ?, finished_at = ?
+            SET status = ?, duration_ms = ?, error_class = ?, error_code = ?, finished_at = ?
             WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND call_seq = ?
             """,
             (
                 "failed" if error_class else "completed",
                 max(0, round((time.monotonic() - started) * 1000)),
                 error_class,
+                error_code if error_code is not None else error_class,
                 _now(),
                 case_id,
                 task_key,
@@ -1311,8 +1319,11 @@ def _record_model_configuration_failure(
     route_snapshot: Mapping[str, object],
     prompt_sha256: str,
     candidate_position: int,
+    route_step: str | None = None,
+    error_class: str = "model_configuration_failed",
 ) -> None:
     candidate = _route_candidates(route_snapshot)[candidate_position - 1]
+    route_step = route_step or ("primary" if candidate_position == 1 else "fallback")
     timestamp = _now()
     with transaction(database) as connection:
         connection.execute(
@@ -1320,10 +1331,10 @@ def _record_model_configuration_failure(
             INSERT INTO model_calls(
                 case_id, task_key, attempt_id, call_seq, provider, protocol, model,
                 route_step, status, prompt_sha256, config_sha256, started_at,
-                duration_ms, error_class, finished_at, transport, candidate_position,
+                duration_ms, error_class, error_code, finished_at, transport, candidate_position,
                 reasoning_effort_requested, reasoning_effort_applied, effort_mode
             ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, 'failed', ?, ?, ?, 0,
-                      'model_configuration_failed', ?, ?, ?, ?, ?, ?)
+                      ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 case_id,
@@ -1332,10 +1343,12 @@ def _record_model_configuration_failure(
                 candidate["provider"],
                 candidate["protocol"],
                 candidate["model"] or candidate["model_alias"],
-                "primary" if candidate_position == 1 else "fallback",
+                route_step,
                 prompt_sha256,
                 route_snapshot["config_sha256"],
                 timestamp,
+                error_class,
+                error_class,
                 timestamp,
                 candidate["transport"],
                 candidate_position,
@@ -1355,16 +1368,17 @@ def _record_model_attempt_failure(
     prompt_sha256: str,
     candidate_position: int,
     error_class: str,
+    route_step: str | None = None,
 ) -> None:
     with transaction(database) as connection:
         connection.execute(
             """
             UPDATE model_calls
             SET status = 'failed', duration_ms = COALESCE(duration_ms, 0),
-                error_class = ?, finished_at = ?
+                error_class = ?, error_code = ?, finished_at = ?
             WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND status = 'running'
             """,
-            (error_class, _now(), case_id, task_key, attempt_id),
+            (error_class, error_class, _now(), case_id, task_key, attempt_id),
         )
         count = connection.execute(
             """
@@ -1374,7 +1388,7 @@ def _record_model_attempt_failure(
             (case_id, task_key, attempt_id),
         ).fetchone()[0]
     if count == 0:
-        if error_class == "model_configuration_failed":
+        if error_class in MODEL_CONFIGURATION_ERRORS:
             _record_model_configuration_failure(
                 database,
                 case_id,
@@ -1383,6 +1397,8 @@ def _record_model_attempt_failure(
                 route_snapshot,
                 prompt_sha256,
                 candidate_position,
+                route_step=route_step,
+                error_class=error_class,
             )
             return
         started = _record_model_start(
@@ -1394,6 +1410,7 @@ def _record_model_attempt_failure(
             route_snapshot,
             prompt_sha256,
             candidate_position=candidate_position,
+            route_step=route_step,
         )
         _record_model_end(
             database,
@@ -1403,7 +1420,56 @@ def _record_model_attempt_failure(
             1,
             started,
             error_class=error_class,
+            error_code=error_class,
         )
+
+
+MODEL_TRANSIENT_ERRORS = {
+    "model_connection_failed",
+    "model_protocol_failed",
+    "model_rate_limited",
+    "model_server_failed",
+    "model_timeout",
+}
+MODEL_CONFIGURATION_ERRORS = {
+    "model_adapter_unavailable",
+    "model_configuration_failed",
+    "model_construction_failed",
+    "model_provider_rejected_request",
+}
+MODEL_RETRY_AFTER_DEFAULT = 2.0
+MODEL_RETRY_AFTER_MAX = 30.0
+
+
+def _validate_model_route(candidates: Sequence[Mapping[str, object]]) -> None:
+    if not candidates:
+        raise M2Error("model route has no candidates")
+    primary = candidates[0]
+    model_alias = primary.get("model_alias")
+    effort = primary.get("reasoning_effort_requested")
+    if not isinstance(model_alias, str) or not isinstance(effort, str):
+        raise M2Error("model route snapshot is incomplete")
+    for candidate in candidates[1:]:
+        if (
+            candidate.get("model_alias") != model_alias
+            or candidate.get("reasoning_effort_requested") != effort
+        ):
+            raise M2Error("model fallback must preserve model alias and reasoning effort")
+
+
+def _model_retry_delay(error: ModelTechnicalError) -> float | None:
+    if error.error_class in MODEL_CONFIGURATION_ERRORS:
+        return None
+    if error.error_class not in MODEL_TRANSIENT_ERRORS:
+        return None
+    retry_after = getattr(error, "retry_after", None)
+    if isinstance(retry_after, (int, float)):
+        return (
+            float(retry_after)
+            if 0 <= retry_after <= MODEL_RETRY_AFTER_MAX
+            else None
+        )
+    return MODEL_RETRY_AFTER_DEFAULT
 
 
 def _invoke_candidate_model(
@@ -1419,18 +1485,35 @@ def _invoke_candidate_model(
     fixed_invoke: Callable[[dict], object] | None,
     runtime_candidates: Sequence[RuntimeCandidate] | None,
     factory: Callable[[object, Path], Callable[[dict], object]],
+    sleeper: Callable[[float], object] | None = None,
 ) -> tuple[object, str, str]:
+    sleeper = time.sleep if sleeper is None else sleeper
     public = _route_candidates(route_snapshot)
+    _validate_model_route(public)
     if fixed_invoke is not None:
         if public[0]["compatibility_error"] is not None:
             raise M2Error("model execution adapter is not configured")
-        candidates = [(1, public[0], None)]
+        candidates = [(1, public[0], None, "primary"), (1, public[0], None, "retry")]
     elif runtime_candidates is not None:
-        candidates = _runtime_candidate_pairs(route_snapshot, runtime_candidates)
+        pairs = _runtime_candidate_pairs(route_snapshot, runtime_candidates)
+        if not pairs:
+            raise M2Error("model route has no candidates")
+        first = pairs[0]
+        candidates = [
+            (*first, "primary"),
+            (*first, "retry"),
+            *((position, candidate, runtime, "fallback") for position, candidate, runtime in pairs[1:]),
+        ]
     else:
         raise M2Error("model execution adapter is not configured")
 
-    for position, candidate, runtime in candidates:
+    retry_delay = None
+    for position, candidate, runtime, route_step in candidates:
+        if route_step == "retry":
+            if retry_delay is None:
+                continue
+            sleeper(retry_delay)
+            retry_delay = None
         execution_mode = (
             context.get("_execution_mode", "run")
             if isinstance(context.get("_execution_mode", "run"), str)
@@ -1491,6 +1574,7 @@ def _invoke_candidate_model(
             "_attempt_id": attempt_id,
             "_attempt_dir": attempt_dir,
             "_route_snapshot": route_snapshot,
+            "_route_step": route_step,
         }
         started = None
         try:
@@ -1512,6 +1596,7 @@ def _invoke_candidate_model(
                     route_snapshot,
                     prompt_sha256,
                     candidate_position=position,
+                    route_step=route_step,
                 )
             value = invoke(attempt_context)
         except ModelTechnicalError as error:
@@ -1524,6 +1609,7 @@ def _invoke_candidate_model(
                     1,
                     started,
                     error_class=error.error_class,
+                    error_code=error.error_class,
                 )
             _record_model_attempt_failure(
                 database,
@@ -1534,6 +1620,7 @@ def _invoke_candidate_model(
                 prompt_sha256,
                 position,
                 error.error_class,
+                route_step=route_step,
             )
             terminate_attempt(
                 database,
@@ -1551,15 +1638,9 @@ def _invoke_candidate_model(
                     else None
                 )
                 if isinstance(fatal_error, str):
-                    terminate_attempt(
-                        database,
-                        case_id,
-                        task_key,
-                        attempt_id,
-                        "failed",
-                        error_class=fatal_error,
-                    )
                     raise M2Error(fatal_error) from None
+            if route_step == "primary":
+                retry_delay = _model_retry_delay(error)
             continue
         except _M3FetchTerminalError as error:
             _record_model_attempt_failure(
@@ -1571,6 +1652,7 @@ def _invoke_candidate_model(
                 prompt_sha256,
                 position,
                 error.error_class,
+                route_step=route_step,
             )
             terminate_attempt(
                 database,
@@ -1591,6 +1673,7 @@ def _invoke_candidate_model(
                 prompt_sha256,
                 position,
                 "task_info_validation_failed",
+                route_step=route_step,
             )
             terminate_attempt(
                 database,
@@ -1611,6 +1694,7 @@ def _invoke_candidate_model(
                 prompt_sha256,
                 position,
                 "m3_tool_input_failed",
+                route_step=route_step,
             )
             terminate_attempt(
                 database,
@@ -1631,6 +1715,7 @@ def _invoke_candidate_model(
                 prompt_sha256,
                 position,
                 "m3_required_artifact_read_failed",
+                route_step=route_step,
             )
             terminate_attempt(
                 database,
@@ -1651,6 +1736,7 @@ def _invoke_candidate_model(
                 prompt_sha256,
                 position,
                 "m3_schema_validation_failed",
+                route_step=route_step,
             )
             terminate_attempt(
                 database,
@@ -1669,7 +1755,7 @@ def _invoke_candidate_model(
             )
             _record_model_attempt_failure(
                 database, case_id, task_key, attempt_id, route_snapshot,
-                prompt_sha256, position, error_class,
+                prompt_sha256, position, error_class, route_step=route_step,
             )
             terminate_attempt(
                 database, case_id, task_key, attempt_id, "failed",
@@ -1679,7 +1765,7 @@ def _invoke_candidate_model(
         except SafetyCircuitBreaker:
             _record_model_attempt_failure(
                 database, case_id, task_key, attempt_id, route_snapshot,
-                prompt_sha256, position, "safety_circuit_breaker",
+                prompt_sha256, position, "safety_circuit_breaker", route_step=route_step,
             )
             terminate_attempt(
                 database, case_id, task_key, attempt_id, "failed",
@@ -1705,9 +1791,10 @@ def _invoke_candidate_model(
                     task_key,
                     attempt_id,
                     1,
-                    started,
-                    error_class=error_class,
-                )
+                started,
+                error_class=error_class,
+                error_code=error_class,
+            )
             _record_model_attempt_failure(
                 database,
                 case_id,
@@ -1717,6 +1804,7 @@ def _invoke_candidate_model(
                 prompt_sha256,
                 position,
                 error_class,
+                route_step=route_step,
             )
             terminate_attempt(
                 database,
@@ -1745,6 +1833,9 @@ def _invoke_candidate_model(
                     raise M2Error("coordinator_model_invocation_failed") from None
                 raise
             raise M2Error(f"{task_key} model returned no valid structured output") from None
+        except (KeyboardInterrupt, SystemExit):
+            _interrupt_running(database, case_id, task_key)
+            raise
         if started is not None:
             _record_model_end(
                 database, case_id, task_key, attempt_id, 1, started
@@ -3143,6 +3234,7 @@ def _model_callbacks(context: Mapping[str, object], task_key: str, prompt_sha256
                     context["_route_snapshot"],
                     prompt_sha256,
                     candidate_position=context["_candidate_position"],
+                    route_step=context.get("_route_step"),
                 ),
             )
 
@@ -4662,6 +4754,8 @@ def _m3_model(
     runtime_candidates: Sequence[RuntimeCandidate] | None,
     prompt: str,
     attempt_context: Mapping[str, object] | None = None,
+    *,
+    sleeper: Callable[[float], object] | None = None,
 ) -> tuple[object, str, str]:
     fixed_invoke = (
         None if fixed_agent is None else lambda context: invoke(context, fixed_agent)
@@ -4687,7 +4781,7 @@ def _m3_model(
                 **(dict(attempt_context) if attempt_context is not None else {}),
             },
             fixed_invoke=fixed_invoke, runtime_candidates=runtime_candidates,
-            factory=factory,
+            factory=factory, sleeper=sleeper,
         )
 
 
@@ -4701,6 +4795,8 @@ def _m4_4_model(
     attempt_context: Mapping[str, object],
     role: str,
     agent_factory: Callable[[object, Path, str], Callable[[dict], object]],
+    *,
+    sleeper: Callable[[float], object] | None = None,
 ) -> tuple[object, str, str]:
     fixed_invoke = (
         None if fixed_agent is None else lambda context: invoke(context, fixed_agent)
@@ -4728,6 +4824,7 @@ def _m4_4_model(
             fixed_invoke=fixed_invoke,
             runtime_candidates=runtime_candidates,
             factory=factory,
+            sleeper=sleeper,
         )
 
 
@@ -8177,19 +8274,25 @@ def _attempt_execution_snapshot(
 ) -> dict:
     with closing(sqlite3.connect(database)) as connection:
         row = connection.execute(
-            "SELECT execution_version, candidate_position FROM attempts "
+            "SELECT execution_version, candidate_position, "
+            "(SELECT route_step FROM model_calls AS m "
+            " WHERE m.case_id = attempts.case_id AND m.task_key = attempts.task_key "
+            "   AND m.attempt_id = attempts.attempt_id "
+            " ORDER BY m.call_seq DESC LIMIT 1) "
+            "FROM attempts "
             "WHERE case_id = ? AND task_key = ? AND attempt_id = ?",
             (case_id, task_key, attempt_id),
         ).fetchone()
     if row is None:
         raise M2Error("attempt execution snapshot is missing")
-    execution_version, candidate_position = row
+    execution_version, candidate_position, route_step = row
     candidates = _route_candidates(route)
     if not 1 <= candidate_position <= len(candidates):
         raise M2Error("attempt route candidate is invalid")
     candidate = candidates[candidate_position - 1]
     return {
         "agent": role,
+        "model_alias": candidate["model_alias"],
         "model": candidate["model"] or candidate["model_alias"],
         "effort_requested": candidate["reasoning_effort_requested"],
         "effort_applied": candidate["reasoning_effort_applied"],
@@ -8198,6 +8301,7 @@ def _attempt_execution_snapshot(
         "config_sha256": route["config_sha256"],
         "execution_version": execution_version,
         "candidate_position": candidate_position,
+        "route_step": route_step or ("primary" if candidate_position == 1 else "fallback"),
     }
 
 
@@ -21485,7 +21589,8 @@ def _interrupt_running(
             connection.execute(
                 """
                 UPDATE model_calls
-                SET status = 'failed', finished_at = ?, error_class = 'runner_interrupted'
+                SET status = 'failed', finished_at = ?, error_class = 'runner_interrupted',
+                    error_code = 'runner_interrupted'
                 WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND status = 'running'
                 """,
                 (_now(), case_id, task_key, attempt_id),

@@ -1178,12 +1178,14 @@ class M2Test(unittest.TestCase):
         self.assertEqual(result["status"], "feature_selected")
         self.assertEqual(invoked, [
             ("task-info", "opencodeGO"),
+            ("task-info", "opencodeGO"),
             ("task-info", "volcengine_coding_plan"),
+            ("feature", "opencodeGO"),
             ("feature", "opencodeGO"),
             ("feature", "volcengine_coding_plan"),
             ("feature", "packyapi"),
         ])
-        self.assertEqual(len({model_id for _, model_id in constructed}), 5)
+        self.assertEqual(len({model_id for _, model_id in constructed}), 7)
         database = case_workspace / "workflow.sqlite"
         with contextlib.closing(sqlite3.connect(database)) as connection:
             attempts = connection.execute(
@@ -1215,21 +1217,25 @@ class M2Test(unittest.TestCase):
             ).fetchall()
         self.assertEqual(attempts, [
             ("task-info", "attempt_001", 1, "failed", "model_timeout"),
-            ("task-info", "attempt_002", 2, "completed", None),
+            ("task-info", "attempt_002", 1, "failed", "model_timeout"),
+            ("task-info", "attempt_003", 2, "completed", None),
             ("feature", "attempt_001", 1, "failed", "model_connection_failed"),
-            ("feature", "attempt_002", 2, "failed", "model_server_failed"),
-            ("feature", "attempt_003", 3, "completed", None),
+            ("feature", "attempt_002", 1, "failed", "model_connection_failed"),
+            ("feature", "attempt_003", 2, "failed", "model_server_failed"),
+            ("feature", "attempt_004", 3, "completed", None),
         ])
         self.assertEqual(calls, [
             ("task-info", "opencodeGO", 1, "primary", "failed", "model_timeout"),
+            ("task-info", "opencodeGO", 1, "retry", "failed", "model_timeout"),
             ("task-info", "volcengine_coding_plan", 2, "fallback", "completed", None),
             ("feature", "opencodeGO", 1, "primary", "failed", "model_connection_failed"),
+            ("feature", "opencodeGO", 1, "retry", "failed", "model_connection_failed"),
             ("feature", "volcengine_coding_plan", 2, "fallback", "failed", "model_server_failed"),
             ("feature", "packyapi", 3, "fallback", "completed", None),
         ])
         self.assertEqual(selected, [
-            ("task-info", "attempt_002", 2, "volcengine_coding_plan"),
-            ("feature", "attempt_003", 3, "packyapi"),
+            ("task-info", "attempt_003", 2, "volcengine_coding_plan"),
+            ("feature", "attempt_004", 3, "packyapi"),
         ])
         persisted = b"".join(
             path.read_bytes() for path in case_workspace.rglob("*") if path.is_file()
@@ -1538,6 +1544,7 @@ class M2Test(unittest.TestCase):
                 )
         self.assertEqual(built, [
             ("opencodeGO", "deepseek_pro"),
+            ("opencodeGO", "deepseek_pro"),
             ("volcengine_coding_plan", "deepseek_pro"),
             ("packyapi", "deepseek_pro"),
         ])
@@ -1552,6 +1559,7 @@ class M2Test(unittest.TestCase):
                     """
                 ).fetchall(),
                 [
+                    (1, "failed", "model_connection_failed"),
                     (1, "failed", "model_connection_failed"),
                     (2, "failed", "model_connection_failed"),
                     (3, "failed", "model_connection_failed"),

@@ -1601,6 +1601,7 @@ class M32FormalTest(unittest.TestCase):
                 ).fetchall()
             self.assertEqual(attempts, [
                 (1, "failed", "model_timeout"),
+                (1, "failed", "model_timeout"),
                 (2, "completed", None),
             ])
             self.assertEqual(candidates, [
@@ -2553,7 +2554,8 @@ class M3SchemaRepairTest(unittest.TestCase):
                 (f"fetch:{DOC_ID}",),
             ).fetchall()
         self.assertEqual(attempts[0][1:], (1, "failed", "run", None))
-        self.assertEqual(attempts[1][1:], (2, "completed", "reuse", attempts[0][0]))
+        self.assertEqual(attempts[1][1:], (1, "failed", "reuse", attempts[0][0]))
+        self.assertEqual(attempts[2][1:], (2, "completed", "reuse", attempts[1][0]))
 
     @staticmethod
     def _m4_3_gap_kwargs():

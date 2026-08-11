@@ -212,7 +212,10 @@ class M46Test(unittest.TestCase):
             def agent(context):
                 context["read_file"](context["pscreen_path"])
                 context["read_file"](context["input_packet_path"])
-                if model.provider == first["provider"]:
+                if (
+                    model.provider == first["provider"]
+                    and context["_route_step"] == "primary"
+                ):
                     context["fetch_source"]("anna", context["doc_id"])
                     context["fetch_source"]("mcp_pdf", context["doc_id"])
                     raise ModelTechnicalError("model_timeout")
@@ -254,7 +257,7 @@ class M46Test(unittest.TestCase):
                 ("fetch_NPL_aminer-paper-1",),
             ).fetchall()
         self.assertEqual(attempts, [
-            (1, "failed", "run", None), (2, "completed", "run", None),
+            (1, "failed", "run", None), (1, "completed", "run", None),
         ])
 
     def test_agent_phase_violation_does_not_dispatch_second_anna(self):

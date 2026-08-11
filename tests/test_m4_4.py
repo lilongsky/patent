@@ -405,7 +405,9 @@ class M44Test(unittest.TestCase):
                 "WHERE task_key = 'paper:technical' ORDER BY attempt_id"
             ).fetchall()
         self.assertEqual(attempts, [
-            (1, "failed", "model_timeout"), (2, "completed", None),
+            (1, "failed", "model_timeout"),
+            (1, "failed", "model_timeout"),
+            (2, "completed", None),
         ])
 
     def test_missing_aminer_adapter_fails_without_coordinator_fallback(self):
