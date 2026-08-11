@@ -6,7 +6,10 @@ from pathlib import Path
 from unittest import mock
 
 from langchain.agents.structured_output import StructuredOutputValidationError
+from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from pydantic import PrivateAttr
 
 from patent_review import runner
 from patent_review.artifacts import sha256_file
@@ -48,6 +51,44 @@ def paper_candidates():
             "abstract_slice": "Object data.",
         },
     ]
+
+
+class PromptSensitivePaperModel(BaseChatModel):
+    _calls: int = PrivateAttr(default=0)
+
+    @property
+    def _llm_type(self):
+        return "prompt-sensitive-paper"
+
+    def bind_tools(self, _tools, **_kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **_kwargs):
+        del stop, run_manager
+        self._calls += 1
+        system_prompt = next(
+            message.content for message in messages if message.type == "system"
+        )
+        if (
+            "PaperAgentResultSchema" not in system_prompt
+            or "structured tool result" not in system_prompt
+        ):
+            message = AIMessage(content="plain model output")
+        else:
+            calls = {
+                1: ("read_file", {"relative_path": "task_info.json"}),
+                2: ("read_file", {"relative_path": "feature.json"}),
+                3: ("search_papers", {"query": "fixture"}),
+                4: (
+                    "PaperAgentResultSchema",
+                    {"schema_version": 1, "status": "completed", "candidates": []},
+                ),
+            }
+            name, args = calls[min(self._calls, 4)]
+            message = AIMessage(content="", tool_calls=[{
+                "name": name, "args": args, "id": f"call-{self._calls}",
+            }])
+        return ChatResult(generations=[ChatGeneration(message=message)])
 
 
 class M44Test(unittest.TestCase):
@@ -323,6 +364,81 @@ class M44Test(unittest.TestCase):
                 "WHERE task_key = 'paper:schema'"
             ).fetchall()
         self.assertEqual(attempts, [("failed", "paper_schema_validation_failed")])
+
+    def test_paper_prompt_ab_requires_structured_tool_result(self):
+        context = {
+            "case_id": CASE_ID, "paper_round_id": "paper_round_001",
+            "paper_search_goal": "novelty_search", "task_info_path": "task_info.json",
+            "task_info_sha256": "0" * 64, "feature_path": "feature.json",
+            "feature_sha256": "1" * 64, "known_paper_ids": [], "known_dois": [],
+            "input_contract": {}, "input_contract_sha256": "2" * 64,
+            "_paper_reads": set(), "_paper_required_paths": ["task_info.json", "feature.json"],
+        }
+
+        def read_file(path):
+            context["_paper_reads"].add(path)
+            return "redacted"
+
+        context["read_file"] = read_file
+        context["paper_tool_functions"] = {
+            "search_papers": lambda *_args: {"status": "success", "results": []},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            plain = runner.create_langchain_paper_agent(
+                PromptSensitivePaperModel(), Path(directory), prompt="Return one object."
+            )
+            with self.assertRaisesRegex(M2Error, "no structured_response"):
+                plain(context)
+            context["_paper_reads"].clear()
+            structured = runner.create_langchain_paper_agent(
+                PromptSensitivePaperModel(), Path(directory), prompt=runner._paper_prompt()
+            )
+            self.assertEqual(
+                structured(context),
+                {"schema_version": 1, "status": "completed", "candidates": []},
+            )
+
+    def test_model_callback_binds_namespaced_paper_attempt(self):
+        route = runner._execution_routes("fixture", None)["paper"]
+        attempt_id, _attempt_dir = runner._start_attempt(
+            self.database, self.workspace, CASE_ID, "paper:callback", "paper", route
+        )
+        context = {
+            "case_id": CASE_ID, "task_key": "paper:callback", "_database": self.database,
+            "_attempt_id": attempt_id, "_route_snapshot": route,
+            "_candidate_position": 1, "_route_step": "primary",
+        }
+        callback = runner._model_callbacks(context, "paper", "0" * 64)[0]
+        callback.on_chat_model_start({}, [], run_id="run-1")
+        callback.on_llm_end(None, run_id="run-1")
+        runner.terminate_attempt(
+            self.database, CASE_ID, "paper:callback", attempt_id, "completed"
+        )
+        with sqlite3.connect(self.database) as connection:
+            rows = connection.execute(
+                "SELECT task_key, status, error_class FROM model_calls "
+                "WHERE task_key = 'paper:callback' AND attempt_id = ?",
+                (attempt_id,),
+            ).fetchall()
+        self.assertEqual(rows, [("paper:callback", "completed", None)])
+
+    def test_wrong_paper_model_output_fails_closed_before_pscreen(self):
+        self.paper_agent = lambda _context: {"schema_version": 1, "status": "completed"}
+        self.pscreen_agent = lambda _context: self.fail("PScreen must not run")
+        self.paper_tools = {
+            "search_papers": lambda _request: {"status": "success", "results": []},
+        }
+        with self.assertRaisesRegex(M2Error, "Paper Agent result schema is invalid"):
+            self.run_slice()
+        with sqlite3.connect(self.database) as connection:
+            attempt = connection.execute(
+                "SELECT status, error_class FROM attempts "
+                "WHERE task_key = 'paper:paper_round_001'"
+            ).fetchone()
+        self.assertEqual(attempt, ("failed", "paper_validation_failed"))
+        self.assertIsNone(
+            current_selection(self.database, CASE_ID, "paper:paper_round_001")
+        )
 
     def test_formal_paper_agent_maps_langchain_schema_error_explicitly(self):
         class Source:

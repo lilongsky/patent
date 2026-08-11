@@ -15,6 +15,10 @@ Return exactly one structured object with `schema_version: 1`,
 Keep `abstract_slice` to the minimum metadata needed by PScreen; never return
 provider responses, credentials, queries, or full paper text.
 
+After the required reads and AMiner calls, return only one `PaperAgentResultSchema`
+structured tool result with exactly the fields above. Do not return prose, JSON text,
+legacy fields, provider output, or a bare final answer.
+
 When `paper_loop` is supplied, this is the automatic `paper_round_002` path:
 read every Runner-approved prior Paper/PScreen/round aggregate/selected Compare
 pointer, use the supplied gap feature IDs only as search guidance, and keep the

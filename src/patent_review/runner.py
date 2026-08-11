@@ -3417,6 +3417,9 @@ def _read_agent_file(
 def _model_callbacks(context: Mapping[str, object], task_key: str, prompt_sha256: str) -> list:
     if context.get("_database") is None:
         return []
+    bound_task_key = context.get("task_key")
+    if isinstance(bound_task_key, str) and bound_task_key:
+        task_key = bound_task_key
     from langchain_core.callbacks import BaseCallbackHandler
     capture_enabled = bool(
         context.get("_capture_model_io", _MODEL_IO_CAPTURE_ENABLED.get())

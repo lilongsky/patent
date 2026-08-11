@@ -14,3 +14,5 @@ DOI is `blocked_fulltext`, never `need_fulltext`.
 
 Return exactly one structured object with `schema_version: 1`,
 `status: "completed"`, and the four arrays. Do not classify a patent as NPL.
+After the required reads, return only one `PScreenAgentResultSchema` structured tool
+result. Do not return prose, JSON text, legacy fields, or a bare final answer.
