@@ -99,6 +99,62 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         semantic_path.write_text(json.dumps(semantic, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return root, attempt_dir, feature_path, query_dir, semantic_path
 
+    def expansion_fixture(self, *, missing_relation=False):
+        root, attempt_dir, feature_path, query_dir, semantic_path = self.fixture()
+        root = Path(root)
+        feature = json.loads(feature_path.read_text(encoding="utf-8"))
+        second = json.loads(json.dumps(feature["atomic_features"][0], ensure_ascii=False))
+        second["id"] = "F2"
+        feature["atomic_features"].append(second)
+        feature_path.write_text(json.dumps(feature, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["gap_source_routes"]["gap_route_001"]["target_feature_ids"] = ["F1", "F2"]
+        semantic = json.loads(semantic_path.read_text(encoding="utf-8"))
+        semantic["target_feature_ids"] = ["F1", "F2"]
+        semantic_path.write_text(json.dumps(semantic, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(
+            VALIDATOR.compile_patsnap_query_suite(
+                feature_path,
+                query_dir,
+                "gap_route_001",
+                ["F1", "F2"],
+                expansion_target="F1",
+            ),
+            [],
+        )
+
+        evidence_dir = attempt_dir / "evidence"
+        for path in evidence_dir.glob("*.json"):
+            evidence = json.loads(path.read_text(encoding="utf-8"))
+            if evidence.get("provider") == "patsnap" and evidence.get("tool") == "search_patents":
+                path.unlink()
+        ordered_names = [
+            "patsnap_zh_feature_cn.json",
+            "patsnap_en_machine.json",
+            "patsnap_en_native.json",
+            "patsnap_expansion_F1_zh_feature_cn.json",
+            "patsnap_expansion_F1_en_machine.json",
+            "patsnap_expansion_F1_en_native.json",
+        ]
+        for index, name in enumerate(ordered_names):
+            if missing_relation and name == "patsnap_en_machine.json":
+                continue
+            query = json.loads((query_dir / name).read_text(encoding="utf-8"))
+            fixtures.write_v3_evidence(
+                evidence_dir / f"expansion_probe_{index:02d}.json",
+                query["query_text"],
+                "20240201",
+                0,
+                recorded_at=f"2026-08-10T00:00:{index + 1:02d}Z",
+            )
+        state["tasks"]["search:round_001"]["attempts"][0]["artifact_files"] = [
+            str(path.relative_to(root)) for path in sorted(evidence_dir.glob("*.json"))
+        ]
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return root, attempt_dir, feature_path, query_dir, semantic_path
+
     def accepted_fixture(self, *, count=3, identity_case=True, split_batches=False):
         root, search_path, screen_path = fixtures.m4_fixture(
             Path(self.tempdir.name) / "accepted-task",
@@ -148,6 +204,8 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         root, attempt_dir, feature_path, query_dir, semantic_path = self.fixture()
         first = self.assemble(root, attempt_dir, feature_path, query_dir, semantic_path, "result.assembled.1.json")
         second = self.assemble(root, attempt_dir, feature_path, query_dir, semantic_path, "result.assembled.2.json")
+        assembled = json.loads(first.read_text(encoding="utf-8"))
+        self.assertEqual(assembled["fallback_reason"], "patsnap_bilingual_no_accepted")
         self.assertEqual(first.read_bytes(), second.read_bytes())
         self.assertEqual(hashlib.sha256(first.read_bytes()).hexdigest(), hashlib.sha256(second.read_bytes()).hexdigest())
 
@@ -187,6 +245,38 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         self.assertNotIn("普通自然语言特征描述包含很多无关词", zh["query_text"])
         self.assertNotIn("ordinary context words", native["query_text"])
         self.assertNotIn("much longer translation phrase", machine["query_text"])
+
+        self.assertEqual(
+            VALIDATOR.compile_patsnap_query_suite(
+                feature_path,
+                query_dir,
+                "gap_route_001",
+                ["F1", "F2"],
+                expansion_target="F1",
+            ),
+            [],
+        )
+        expansion = [
+            json.loads((query_dir / name).read_text(encoding="utf-8"))
+            for name in (
+                "patsnap_expansion_F1_zh_feature_cn.json",
+                "patsnap_expansion_F1_en_machine.json",
+                "patsnap_expansion_F1_en_native.json",
+            )
+        ]
+        self.assertEqual({query["scope"]["purpose"] for query in expansion}, {"gap_feature_proximity"})
+        self.assertEqual({tuple(query["scope"]["target_feature_ids"]) for query in expansion}, {("F1",)})
+        self.assertEqual(len({query["query_id"] for query in expansion}), 3)
+
+    def test_multi_route_zero_relation_allows_one_target_expansion(self):
+        root, attempt_dir, feature_path, query_dir, semantic_path = self.expansion_fixture()
+        output = self.assemble(root, attempt_dir, feature_path, query_dir, semantic_path)
+        self.assertEqual(VALIDATOR.validate_search_attempt_draft(root, output), [])
+
+    def test_expansion_requires_all_relation_tracks(self):
+        root, attempt_dir, feature_path, query_dir, semantic_path = self.expansion_fixture(missing_relation=True)
+        with self.assertRaises(ASSEMBLER.AssemblyError):
+            self.assemble(root, attempt_dir, feature_path, query_dir, semantic_path)
 
     def test_accepted_single_language_dedup_and_chinese_primary(self):
         root, attempt_dir, feature_path, query_dir, semantic_path, _, _ = self.accepted_fixture()

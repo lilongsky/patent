@@ -157,19 +157,23 @@ def load_query_suite(query_dir: Path, feature_path: Path, route_id: str, route_t
         scope = query.get("scope")
         if not isinstance(scope, dict) or scope.get("gap_route_id") != route_id:
             continue
+        query_targets = scope.get("target_feature_ids")
         language = scope.get("language")
         expression_fields = set(str(query.get("expression_source", "")).split("+"))
+        expansion = str(query.get("query_id", "")).startswith("patsnap_expansion_")
+        prefix = f"patsnap_expansion_{VALIDATOR._v3_safe_target_suffix(query_targets[0])}_" if expansion and isinstance(query_targets, list) and len(query_targets) == 1 and isinstance(query_targets[0], str) else "patsnap_"
         expected_name = None
         if language == "zh" and expression_fields <= {"feature_cn", "synonyms_cn", "key_terms_cn"}:
-            expected_name = "patsnap_zh_feature_cn.json"
+            expected_name = f"{prefix}zh_feature_cn.json"
         elif language == "en" and expression_fields == {"translation_variants_en"}:
-            expected_name = "patsnap_en_machine.json"
+            expected_name = f"{prefix}en_machine.json"
         elif language == "en" and expression_fields <= {"feature_native_en", "synonyms_en"}:
-            expected_name = "patsnap_en_native.json"
+            expected_name = f"{prefix}en_native.json"
         if expected_name is None or path.name != expected_name or query.get("query_id") != Path(expected_name).stem:
             raise AssemblyError("canonical query file identity is invalid")
-        query_targets = scope.get("target_feature_ids")
         if not isinstance(query_targets, list) or not set(query_targets) <= set(route_targets):
+            if expansion:
+                raise AssemblyError("canonical expansion target is outside the authoritative route")
             continue
         query_text = query.get("query_text")
         if not isinstance(query_text, str) or query_text in seen_query_text:
@@ -232,15 +236,12 @@ def _patsnap_fact(evidence: dict) -> tuple[str | None, int | None]:
         envelope = json.loads(response.get("body", ""))
     except (TypeError, json.JSONDecodeError):
         return "provider", None
-    data = envelope.get("data") if isinstance(envelope, dict) else None
+    data = VALIDATOR._v3_normalize_patsnap_search_data(envelope.get("data") if isinstance(envelope, dict) else None)
     if not (
         isinstance(envelope, dict)
         and envelope.get("status") is True
         and envelope.get("error_code") == 0
-        and isinstance(data, dict)
-        and isinstance(data.get("results"), list)
-        and type(data.get("result_count")) is int
-        and type(data.get("total_search_result_count")) is int
+        and data is not None
     ):
         return "provider", None
     return None, data["total_search_result_count"]
@@ -311,13 +312,8 @@ def _patsnap_calls(task_root: Path, attempt_dir: Path, queries: dict[str, dict],
     languages = {query_by_id[qid]["scope"]["language"] for qid, _, _ in facts}
     if languages != {"zh", "en"}:
         raise AssemblyError("P002 evidence must attempt both zh and en queries")
-    seen_en = False
-    for qid, _, _ in facts:
-        language = query_by_id[qid]["scope"]["language"]
-        if language == "en":
-            seen_en = True
-        elif seen_en:
-            raise AssemblyError("Chinese P002 calls must precede English calls")
+    if VALIDATOR._v3_validate_patsnap_call_order(query_by_id, calls):
+        raise AssemblyError("P002 calls must be ordered zh, machine, native within each phase")
     if any(not any(qid == item[0] and item[2].get("role") == "probe" for item in facts) for qid in query_by_id):
         raise AssemblyError("every attempted P002 query must have a probe")
     return calls, query_by_id, facts, identities
@@ -397,8 +393,8 @@ def _materialize_occurrences(
         if record.get("error"):
             raise AssemblyError("accepted P002 materialize evidence must be successful")
         envelope = _provider_envelope(evidence, f"P002 materialize {call['evidence_file']!r}")
-        data = envelope.get("data")
-        results = data.get("results") if isinstance(data, dict) else None
+        data = VALIDATOR._v3_normalize_patsnap_search_data(envelope.get("data"))
+        results = data.get("results") if data is not None else None
         if not isinstance(results, list):
             raise AssemblyError("P002 materialize results are invalid")
         language = queries[qid]["scope"]["language"]
@@ -748,6 +744,16 @@ def assemble(task_root: Path, attempt_dir: Path, feature_path: Path, semantic_pa
         probe_record["query_id"] = query_id
         probe_record["total"] = total
         VALIDATOR._v3_probe_state(states[query_id], probe_record)
+
+    expansion_errors = VALIDATOR._v3_validate_expansion_prerequisite(
+        query_by_id,
+        calls,
+        [record for _, _, record in facts],
+        states,
+        set(context["targets"]),
+    )
+    if expansion_errors:
+        raise AssemblyError("P002 expansion prerequisite failed")
 
     accepted_query_ids = {query_id for query_id, state in states.items() if state["last_accepted"] is not None}
     for query_id, query_state in states.items():

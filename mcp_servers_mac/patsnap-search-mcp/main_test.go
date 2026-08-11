@@ -475,7 +475,7 @@ func TestProviderHTTPJSONAndBusinessErrorsAreSavedWithoutKey(t *testing.T) {
 	}
 }
 
-func TestSearchSuccessSchemaFailsClosedAndSavesFailureEvidence(t *testing.T) {
+func TestSearchSuccessSchemaNormalizesEmptyDataAndFailsClosed(t *testing.T) {
 	cases := []struct {
 		name    string
 		body    string
@@ -484,7 +484,12 @@ func TestSearchSuccessSchemaFailsClosedAndSavesFailureEvidence(t *testing.T) {
 		{
 			name:    "HTTP 200 empty data",
 			body:    `{"status":true,"error_code":0,"data":{}}`,
-			wantErr: "provider response missing data.results",
+			wantErr: "",
+		},
+		{
+			name:    "missing total result count",
+			body:    `{"status":true,"error_code":0,"data":{"results":[],"result_count":0}}`,
+			wantErr: "provider response missing data.total_search_result_count",
 		},
 		{
 			name:    "null result count",
@@ -505,7 +510,11 @@ func TestSearchSuccessSchemaFailsClosedAndSavesFailureEvidence(t *testing.T) {
 			output := filepath.Join(workspace, "failure.json")
 			raw, _ := json.Marshal(searchArgs{QueryText: "TACD:(battery)", OutputFile: output})
 			summary, err := handleSearchPatents(context.Background(), fakeClient(server, "schema-key"), raw)
-			if err == nil || !strings.Contains(err.Error(), test.wantErr) || summary != "" {
+			if test.wantErr == "" {
+				if err != nil || !strings.Contains(summary, `"total_results":0`) {
+					t.Fatalf("empty success was not normalized: summary=%q err=%v", summary, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), test.wantErr) || summary != "" {
 				t.Fatalf("schema failure was reported as success: summary=%q err=%v", summary, err)
 			}
 			if hits != 1 {

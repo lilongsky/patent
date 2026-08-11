@@ -575,6 +575,10 @@ func parseSearchData(raw json.RawMessage) (searchData, error) {
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
 		return searchData{}, fmt.Errorf("provider response has invalid search data")
 	}
+	if len(fields) == 0 {
+		zero := int64(0)
+		return searchData{Results: []json.RawMessage{}, ResultCount: &zero, TotalSearchResultCount: &zero}, nil
+	}
 	for _, field := range []string{"results", "result_count", "total_search_result_count"} {
 		if _, ok := fields[field]; !ok {
 			return searchData{}, fmt.Errorf("provider response missing data.%s", field)

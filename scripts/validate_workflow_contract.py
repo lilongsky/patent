@@ -907,6 +907,25 @@ def _v3_canonical_relation_is_grouped(query: dict) -> bool:
 
 def _v3_int64(value: object) -> bool:
     return type(value) is int and 0 <= value < (1 << 63)
+
+
+def _v3_safe_target_suffix(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", value).strip("_") or "target"
+
+
+def _v3_normalize_patsnap_search_data(data: object) -> dict | None:
+    if data == {}:
+        return {"results": [], "result_count": 0, "total_search_result_count": 0}
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("results"), list)
+        or not _v3_int64(data.get("result_count"))
+        or not _v3_int64(data.get("total_search_result_count"))
+    ):
+        return None
+    return data
+
+
 def _v3_recorded_at(value: object) -> bool:
     try:
         return isinstance(value, str) and V3_RECORDED_AT_RE.fullmatch(value) is not None and datetime.fromisoformat(value.replace("Z", "+00:00")) is not None
@@ -1273,9 +1292,9 @@ def _v3_evidence(task_dir: Path, attempt_dir: Path, attempt: dict, call: dict, q
     except (json.JSONDecodeError, _DuplicateJSONKey) as exc:
         errors.append(f"{label}: response body invalid JSON: {exc}")
         envelope = None
-    data = envelope.get("data") if isinstance(envelope, dict) else None
+    data = _v3_normalize_patsnap_search_data(envelope.get("data") if isinstance(envelope, dict) else None)
     valid = isinstance(envelope, dict) and type(envelope.get("status")) is bool and envelope.get("status") is True and type(envelope.get("error_code")) is int and envelope.get("error_code") == 0
-    if not valid or not isinstance(data, dict) or not isinstance(data.get("results"), list) or not _v3_int64(data.get("result_count")) or not _v3_int64(data.get("total_search_result_count")):
+    if not valid or data is None:
         return {"path": call["evidence_file"], "role": call["role"], "error": "provider", "query_id": call["query_id"], "recorded_at": evidence["recorded_at"], "evidence_schema_version": schema}
     return {"path": call["evidence_file"], "role": call["role"], "query_id": call["query_id"], "total": data["total_search_result_count"], "limit": limit, "normalized_query": expected, "query_sha256": evidence["query_sha256"], "pub_date_before": evidence["pub_date_before"], "recorded_at": evidence["recorded_at"], "evidence_schema_version": schema}
 
@@ -1605,8 +1624,8 @@ def _m4_validate_enrichment(
             envelope = None
         response = evidence.get("response") if isinstance(evidence, dict) else None
         require(isinstance(response, dict) and type(response.get("http_status")) is int and 200 <= response["http_status"] < 300 and isinstance(envelope, dict) and envelope.get("status") is True and type(envelope.get("error_code")) is int and envelope.get("error_code") == 0, f"{result_path}: P002 materialize response is not a successful provider response", errors)
-        data = envelope.get("data") if isinstance(envelope, dict) else None
-        raw_results = data.get("results") if isinstance(data, dict) else None
+        data = _v3_normalize_patsnap_search_data(envelope.get("data") if isinstance(envelope, dict) else None)
+        raw_results = data.get("results") if data is not None else None
         if not isinstance(raw_results, list):
             errors.append(f"{result_path}: P002 materialize {relative!r} results are invalid")
             continue
@@ -1876,6 +1895,95 @@ def _v3_probe_state(state: dict, record: dict) -> None:
         state["last_accepted"] = record
     else:
         state["last_accepted"] = None
+
+
+def _v3_patsnap_track(query: dict) -> str | None:
+    scope = query.get("scope") if isinstance(query, dict) else None
+    if not isinstance(scope, dict):
+        return None
+    if scope.get("language") == "zh":
+        return "zh"
+    expression = query.get("expression_source")
+    if expression == "translation_variants_en":
+        return "machine"
+    if expression in {"feature_native_en", "synonyms_en", "feature_native_en+synonyms_en"}:
+        return "native"
+    return None
+
+
+def _v3_validate_expansion_prerequisite(
+    query_by_id: dict[str, dict],
+    calls: list[dict],
+    records: list[dict],
+    states: dict[str, dict],
+    route_targets: set[str],
+) -> list[str]:
+    """Enforce the same-attempt relation-zero gate for compiler expansions."""
+    expansion_ids = [
+        query_id
+        for query_id, query in query_by_id.items()
+        if query.get("query_id", "").startswith("patsnap_expansion_")
+    ]
+    if not expansion_ids:
+        return []
+
+    errors: list[str] = []
+
+    def require_local(condition: bool, message: str) -> None:
+        if not condition:
+            errors.append(message)
+
+    relation_ids = [
+        query_id
+        for query_id, query in query_by_id.items()
+        if query.get("scope", {}).get("purpose") == "gap_technical_relation"
+    ]
+    require_local(len(relation_ids) == 3, "P002 expansion requires all three relation queries")
+    require_local(len(expansion_ids) == 3, "P002 expansion requires all three proximity queries")
+
+    relation_targets = [set(query_by_id[qid].get("scope", {}).get("target_feature_ids", [])) for qid in relation_ids]
+    require_local(bool(relation_targets) and all(targets == route_targets for targets in relation_targets), "P002 relation queries must each cover the route targets")
+
+    expansion_targets = [set(query_by_id[qid].get("scope", {}).get("target_feature_ids", [])) for qid in expansion_ids]
+    expanded_target_union = set().union(*expansion_targets) if expansion_targets else set()
+    require_local(all(len(targets) == 1 for targets in expansion_targets) and len(expanded_target_union) == 1 and expanded_target_union <= route_targets, "P002 expansion must select one route target")
+
+    relation_tracks = {_v3_patsnap_track(query_by_id[qid]) for qid in relation_ids}
+    expansion_tracks = {_v3_patsnap_track(query_by_id[qid]) for qid in expansion_ids}
+    require_local(relation_tracks == {"zh", "machine", "native"}, "P002 relation queries must contain zh, machine, and native tracks")
+    require_local(expansion_tracks == {"zh", "machine", "native"}, "P002 expansion queries must contain zh, machine, and native tracks")
+
+    relation_calls = [(index, call) for index, call in enumerate(calls) if call.get("query_id") in relation_ids]
+    expansion_calls = [(index, call) for index, call in enumerate(calls) if call.get("query_id") in expansion_ids]
+    require_local(len(relation_calls) == 3 and all(call.get("role") == "probe" for _, call in relation_calls), "P002 relation phase must have exactly three probe calls")
+    require_local(bool(expansion_calls) and (not relation_calls or max(index for index, _ in relation_calls) < min(index for index, _ in expansion_calls)), "P002 expansion must follow the relation phase")
+
+    relation_records = [record for record in records if record.get("query_id") in relation_ids]
+    require_local(
+        len(relation_records) == 3
+        and all(record.get("role") == "probe" and not record.get("error") and record.get("total") == 0 for record in relation_records),
+        "P002 expansion requires three typed-zero relation probes",
+    )
+    require_local(all(states.get(query_id, {}).get("last_accepted") is None for query_id in relation_ids), "P002 relation phase must not materialize or accept before expansion")
+    return errors
+
+
+def _v3_validate_patsnap_call_order(query_by_id: dict[str, dict], calls: list[dict]) -> list[str]:
+    errors: list[str] = []
+    last_phase, last_track = 0, -1
+    track_order = {"zh": 0, "machine": 1, "native": 2}
+    for call in calls:
+        query = query_by_id.get(call.get("query_id"))
+        if query is None:
+            continue
+        phase = 1 if query.get("query_id", "").startswith("patsnap_expansion_") else 0
+        track = track_order.get(_v3_patsnap_track(query), 3)
+        if (phase, track) < (last_phase, last_track):
+            errors.append("P002 calls must be ordered zh, machine, native within each phase")
+        last_phase, last_track = phase, track
+    return errors
+
+
 def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: Path, task_key: str, attempt_id: str, task: dict, attempt: dict, state: dict, result: dict, errors: list[str], *, require_enrichment: bool = False) -> tuple[list[tuple[str, str, str, int, str]], dict | None, dict[str, int], dict[str, object]] | None:
     label = str(result_path)
     if not _v3_keys(result, V3_RESULT_REQUIRED_KEYS, V3_RESULT_OPTIONAL_KEYS, label, errors): return None
@@ -1906,18 +2014,13 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
     target_union = set().union(*(set(query["scope"]["target_feature_ids"]) for query in by_query.values()))
     require(target_union == route_targets, f"{label}: query target union must equal route targets", errors)
     states = {qid: {"cap": 100, "over": 0, "last_accepted": None} for qid in by_query}
-    identities, records, seen_en = set(), [], False
+    identities, records = set(), []
     for call in calls:
         if not _v3_keys(call, {"query_id", "role", "evidence_file"}, set(), f"{label}: patsnap_call", errors): continue
         qid, role, evidence_file = call.get("query_id"), call.get("role"), call.get("evidence_file")
         if not (isinstance(qid, str) and qid in by_query and isinstance(role, str) and role in {"probe", "materialize"} and isinstance(evidence_file, str) and evidence_file):
             errors.append(f"{label}: patsnap_call identity/role is invalid")
             continue
-        language = by_query[qid]["scope"]["language"]
-        if language == "en":
-            seen_en = True
-        elif seen_en:
-            errors.append(f"{label}: Chinese calls must precede English calls")
         record = _v3_evidence(task_dir, attempt_dir, attempt, call, by_query[qid], cutoff, result_path, errors, identities)
         if record is None: continue
         records.append(record)
@@ -1931,6 +2034,8 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
                 require(record["path"] != accepted_probe["path"] and record["limit"] <= qstate["cap"] and record["total"] == accepted_probe["total"] and record["normalized_query"] == accepted_probe["normalized_query"] and record["query_sha256"] == accepted_probe["query_sha256"] and record["pub_date_before"] == accepted_probe["pub_date_before"], f"{label}: materialize does not match accepted probe", errors)
         else:
             _v3_probe_state(qstate, record)
+    errors.extend(_v3_validate_patsnap_call_order(by_query, calls))
+    errors.extend(_v3_validate_expansion_prerequisite(by_query, calls, records, states, route_targets))
     for qid, qstate in states.items():
         require(any(record.get("query_id") == qid and record.get("role") == "probe" for record in records), f"{label}: query {qid!r} has no probe call", errors)
     languages = {by_query[record["query_id"]]["scope"]["language"] for record in records if record["query_id"] in by_query}
@@ -2931,7 +3036,7 @@ def validate_patsnap_query_file(feature_path: Path, query_path: Path, route_id: 
     return errors
 
 
-def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: str, route_targets: list[str]) -> list[str]:
+def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: str, route_targets: list[str], expansion_target: str | None = None) -> list[str]:
     errors: list[str] = []
     feature = load_json(feature_path, errors)
     features = feature.get("atomic_features") if isinstance(feature, dict) else None
@@ -2942,18 +3047,29 @@ def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: 
     }
     targets = sorted(route_targets)
     require(is_unique_string_list(targets) and set(targets) <= set(feature_map), f"{feature_path}: compile route targets are invalid", errors)
+    if expansion_target is not None:
+        require(len(targets) > 1 and expansion_target in targets, f"{feature_path}: expansion target must be one route target in a multi-target route", errors)
     if errors:
         return errors
 
-    specs = (
-        ("patsnap_zh_feature_cn", "zh", ("key_terms_cn", "synonyms_cn", "feature_cn")),
-        ("patsnap_en_machine", "en", ("translation_variants_en",)),
-        ("patsnap_en_native", "en", ("synonyms_en", "feature_native_en")),
-    )
+    relation_purpose = "gap_technical_relation" if len(targets) > 1 else "gap_feature_proximity"
+    specs = [
+        ("patsnap_zh_feature_cn", "zh", ("key_terms_cn", "synonyms_cn", "feature_cn"), targets, relation_purpose),
+        ("patsnap_en_machine", "en", ("translation_variants_en",), targets, relation_purpose),
+        ("patsnap_en_native", "en", ("synonyms_en", "feature_native_en"), targets, relation_purpose),
+    ]
+    if expansion_target is not None:
+        expansion_targets = [expansion_target]
+        expansion_prefix = f"patsnap_expansion_{_v3_safe_target_suffix(expansion_target)}"
+        specs.extend([
+            (f"{expansion_prefix}_zh_feature_cn", "zh", ("key_terms_cn", "synonyms_cn", "feature_cn"), expansion_targets, "gap_feature_proximity"),
+            (f"{expansion_prefix}_en_machine", "en", ("translation_variants_en",), expansion_targets, "gap_feature_proximity"),
+            (f"{expansion_prefix}_en_native", "en", ("synonyms_en", "feature_native_en"), expansion_targets, "gap_feature_proximity"),
+        ])
     compiled: list[tuple[Path, dict]] = []
-    for query_id, language, field_choices in specs:
+    for query_id, language, field_choices, query_targets, purpose in specs:
         groups, rendered_groups, used_fields = [], [], set()
-        for target in targets:
+        for target in query_targets:
             selected_field = None
             selected_term = None
             for field in field_choices:
@@ -2984,8 +3100,8 @@ def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: 
             "scope": {
                 "gap_route_id": route_id,
                 "language": language,
-                "purpose": "gap_technical_relation" if len(targets) > 1 else "gap_feature_proximity",
-                "target_feature_ids": targets,
+                "purpose": purpose,
+                "target_feature_ids": query_targets,
             },
             "query_text": f"TACD:({' $SEN '.join(f'({group})' for group in rendered_groups)})" if len(rendered_groups) > 1 else f"TACD:({rendered_groups[0]})",
             "expression_source": "+".join(field for field in allowed if field in used_fields),
@@ -3099,6 +3215,7 @@ def main() -> int:
     parser.add_argument("--route-target", action="append", default=[], help="authoritative target Feature id; repeat as needed")
     parser.add_argument("--search-attempt-draft", type=Path, help="preflight a Search v3 draft before publishing result.json")
     parser.add_argument("--compile-patsnap-suite", type=Path, help="write the canonical Chinese/machine/native PatSnap query suite")
+    parser.add_argument("--expansion-target", help="append one same-attempt proximity track for a route target")
     args = parser.parse_args()
 
     errors = validate_contract()
@@ -3110,7 +3227,7 @@ def main() -> int:
     if args.compile_patsnap_suite:
         if args.feature is None or not args.route_id or not args.route_target:
             parser.error("--compile-patsnap-suite requires --feature, --route-id, and at least one --route-target")
-        compile_errors = compile_patsnap_query_suite(args.feature.resolve(), args.compile_patsnap_suite.resolve(), args.route_id, args.route_target)
+        compile_errors = compile_patsnap_query_suite(args.feature.resolve(), args.compile_patsnap_suite.resolve(), args.route_id, args.route_target, args.expansion_target)
         for error in compile_errors:
             print(f"ERROR: {error}")
         if compile_errors:

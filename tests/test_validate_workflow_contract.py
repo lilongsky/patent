@@ -618,6 +618,8 @@ class RetrievalContractValidationTest(unittest.TestCase):
         self.assertNotIn("gap 的 PatSnap 主路径优先，不调用 AMiner、P011", search)
         self.assertIn("恰好有 N-1 枚 `$SEN`", search)
         self.assertIn("`$W2`", search)
+        self.assertIn("确定性扩池", search)
+        self.assertIn("第四个 query", search)
         self.assertIn("Search v3 result 顶层合同", search)
         self.assertIn("严禁写入 v2/汇报字段", search)
         self.assertIn("`input_feature` 必须精确为", search)
@@ -1195,6 +1197,20 @@ class SearchV3FixtureTest(unittest.TestCase):
 
     def test_canonical_fixture_passes(self):
         root, _ = self.fixture()
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_empty_patsnap_data_is_zero_but_incomplete_data_is_not(self):
+        root, result_path = self.fixture()
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        empty_body = '{"status":true,"error_code":0,"data":{}}'
+        for index in (0, 1):
+            self.update_evidence(root, result, index, lambda evidence: evidence["response"].update(body=empty_body))
+            evidence = json.loads((Path(root) / result["patsnap_calls"][index]["evidence_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(evidence["response"]["body"], empty_body)
+        self.assertEqual(VALIDATOR._v3_normalize_patsnap_search_data({}), {"results": [], "result_count": 0, "total_search_result_count": 0})
+        self.assertIsNone(VALIDATOR._v3_normalize_patsnap_search_data({"results": [], "result_count": 0}))
+        self.add_fallback(result)
+        result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 
     def test_p002_operator_tokens_are_exact(self):
