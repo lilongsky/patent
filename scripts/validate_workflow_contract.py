@@ -1483,6 +1483,27 @@ def _m4_canonical_key_from_kind_key(key: str, pn_to_ids: dict[str, set[str]]) ->
     return key
 
 
+def _m4_p011_response_map(
+    requested: list[str],
+    response_items: list[dict],
+    pn_to_ids: dict[str, set[str]],
+    label: str,
+    errors: list[str],
+) -> dict[str, dict] | None:
+    response_keys = [_m4_canonical_key(item["identity"], pn_to_ids) for item in response_items]
+    valid = True
+    if len(requested) != len(set(requested)):
+        errors.append(f"{label}: P011 request identities are duplicated")
+        valid = False
+    if len(response_keys) != len(set(response_keys)):
+        errors.append(f"{label}: P011 response identities are duplicated")
+        valid = False
+    if len(response_keys) != len(requested) or set(response_keys) != set(requested):
+        errors.append(f"{label}: P011 response identity set does not exactly match the request")
+        valid = False
+    return {key: item for key, item in zip(response_keys, response_items)} if valid else None
+
+
 def _m4_framed_sha256(*parts: str) -> str:
     digest = hashlib.sha256()
     for part in parts:
@@ -1717,11 +1738,12 @@ def _m4_validate_enrichment(
     abstract_unavailable_keys: set[str] = set()
     for record in p011_records:
         requested = [_m4_canonical_key_from_kind_key(key, pn_to_ids) for key in record["requested"]]
-        response_keys = [_m4_canonical_key(item["identity"], pn_to_ids) for item in record["response_items"]]
-        require(len(response_keys) == len(set(response_keys)), f"{result_path}: P011 response identities are duplicated after alias bridging", errors)
-        require(set(response_keys) == set(requested) and len(response_keys) == len(requested), f"{result_path}: P011 response identities do not exactly match request after alias bridging", errors)
+        response_by_key = _m4_p011_response_map(requested, record["response_items"], pn_to_ids, str(result_path), errors)
+        if response_by_key is None:
+            continue
         actual_keys.extend(requested)
-        for item, key in zip(record["response_items"], response_keys):
+        for key in requested:
+            item = response_by_key[key]
             response_refs[key] = (record["path"], item["response_index"])
             if not item.get("has_abstract"):
                 abstract_unavailable_keys.add(key)

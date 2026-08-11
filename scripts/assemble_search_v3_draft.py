@@ -553,11 +553,12 @@ def _build_enrichment(
     actual_keys: list[str] = []
     for record in p011_records:
         requested = [VALIDATOR._m4_canonical_key_from_kind_key(key, pn_to_ids) for key in record["requested"]]
-        response_keys = [VALIDATOR._m4_canonical_key(item["identity"], pn_to_ids) for item in record["response_items"]]
-        if len(response_keys) != len(set(response_keys)) or response_keys != requested:
+        response_by_key = VALIDATOR._m4_p011_response_map(requested, record["response_items"], pn_to_ids, str(result_path), [])
+        if response_by_key is None:
             raise AssemblyError("P011 response identities do not exactly match the requested batch")
         actual_keys.extend(requested)
-        for item, key in zip(record["response_items"], response_keys):
+        for key in requested:
+            item = response_by_key[key]
             response_refs[key] = (record["path"], item["response_index"])
     if actual_keys != first_order:
         raise AssemblyError("P011 batches must cover deduplicated candidates exactly once in order")

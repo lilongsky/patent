@@ -332,6 +332,29 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         self.assertEqual(log["candidates"][0]["primary_provenance"]["language"], "zh")
         self.assertEqual([item["language"] for item in log["candidates"][0]["supplemental_provenance"]], ["en"])
 
+    def test_p011_response_order_is_identity_bound_and_set_closed(self):
+        root, attempt_dir, feature_path, query_dir, semantic_path, _, _ = self.accepted_fixture(identity_case=True)
+        p011_path = attempt_dir / "evidence/p011_batch_002.json"
+        evidence = json.loads(p011_path.read_text(encoding="utf-8"))
+        response = json.loads(evidence["response"]["body"])
+        response["data"].reverse()
+        evidence["response"]["body"] = json.dumps(response, separators=(",", ":"))
+        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence["recorded_at"])
+        p011_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        result_path = self.assemble(root, attempt_dir, feature_path, query_dir, semantic_path)
+        self.assertIn("enrichment_manifest", json.loads(result_path.read_text(encoding="utf-8")))
+
+        root, attempt_dir, feature_path, query_dir, semantic_path, _, _ = self.accepted_fixture(identity_case=True)
+        p011_path = attempt_dir / "evidence/p011_batch_002.json"
+        evidence = json.loads(p011_path.read_text(encoding="utf-8"))
+        response = json.loads(evidence["response"]["body"])
+        response["data"][0]["pn"] = "CN-99-A1"
+        evidence["response"]["body"] = json.dumps(response, separators=(",", ":"))
+        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence["recorded_at"])
+        p011_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(ASSEMBLER.AssemblyError):
+            ASSEMBLER.assemble(root, attempt_dir, feature_path, semantic_path, query_dir, "search:round_001", "attempt_001")
+
     def test_accepted_p011_batches_and_screen_empty_abstract_boundary(self):
         root, attempt_dir, feature_path, query_dir, semantic_path, search_path, screen_path = self.accepted_fixture()
         result_path = self.assemble(root, attempt_dir, feature_path, query_dir, semantic_path)
