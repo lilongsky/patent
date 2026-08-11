@@ -251,6 +251,25 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
     def test_completed_selected_paper_attempt_passes(self):
         self.assertEqual(VALIDATOR.validate_task_workspace(self.make_task()), [])
 
+    def test_state_require_ocr_rejects_pypdf_override_after_dual_failure(self):
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"]["fetch:paper_001"]["attempts"][0]["require_ocr"] = True
+        result_path = root / "attempts/fetch_paper_001/attempt_001/result.json"
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result["require_ocr"] = True
+        result["attempts"] = [
+            {"source": "annas_article_download", "status": "success"},
+            {"source": "paddleocr_vl", "status": "failed"},
+            {"source": "deepseek_ocr_2", "status": "failed", "error": "permission_denied"},
+            {"source": "pypdf", "status": "success"},
+        ]
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("successful OCR source" in error for error in errors))
+
     def test_report_markdown_requires_real_line_breaks(self):
         root = self.make_task()
         (root / "attempts" / "report" / "attempt_001").mkdir(parents=True)
@@ -532,6 +551,103 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         result_path.write_text(json.dumps(result), encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
         self.assertTrue(any("success artifact must stay inside attempt_dir" in error for error in errors))
+
+
+    def test_reply_v1_coordinator_cleanup_exclusivity_marker(self):
+        """Verify the coordinator Reply V1 boundary explicitly forbids coordinator-side unlink of old deliveries."""
+        ref_text = (VALIDATOR.ROOT / ".claude/skills/patent-workflow/references/reply-office-action.md").read_text(encoding="utf-8")
+        self.assertIn("协调者交付边界", ref_text)
+        self.assertIn("协调者绝对不得直接 unlink、删除、清理或覆盖任何旧 attempt-local 输出", ref_text)
+        self.assertIn("删除/清理**仅**由", ref_text)
+        self.assertIn("验证当前 reply candidate 的轮次、outcome、路径和哈希后执行", ref_text)
+        coordinator_text = (VALIDATOR.ROOT / ".claude/agents/coordinator.md").read_text(encoding="utf-8")
+        self.assertIn("协调者交付边界", coordinator_text)
+        self.assertIn("协调者绝对不得直接 unlink", coordinator_text)
+
+    def test_reply_v1_claim_anchor_coordinator_contract(self):
+        """The helper lifecycle is state-bound before an amendment agent may run."""
+        text = (VALIDATOR.ROOT / ".claude/agents/coordinator.md").read_text(encoding="utf-8")
+        for marker in (
+            "scripts/claim_anchor.py",
+            "--task-key",
+            "--attempt-id",
+            "input_files",
+            "artifact_files",
+            "claim_anchor_file",
+            "claim_anchor_sha256",
+            "不得启动 agent 或选择结果",
+        ):
+            self.assertIn(marker, text)
+
+
+    def test_reply_v1_task_completed_requires_selected_attempt(self):
+        """Reply V1 task status=completed without selected_attempt must fail validation."""
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"]["amendment-review:oa_03"] = {
+            "agent": "amendment-review",
+            "reply_round_id": "oa_03_reply",
+            "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": "attempts/amendment_review_oa_03/attempt_001",
+                "output_file": "attempts/amendment_review_oa_03/attempt_001/result.json",
+            }],
+            "status": "completed",
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("status=completed must have selected_attempt" in error for error in errors),
+                        "completed reply V1 task without selected_attempt must fail")
+
+    def test_reply_v1_task_failed_without_selection_is_valid(self):
+        """Reply V1 task status=failed without selected_attempt is valid (failed no-selection)."""
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"]["reply-review:oa_03"] = {
+            "agent": "reply-review",
+            "reply_round_id": "oa_03_reply",
+            "attempts": [{
+                "attempt_id": "attempt_001", "status": "failed",
+                "attempt_dir": "attempts/reply_review_oa_03/attempt_001",
+                "output_file": "attempts/reply_review_oa_03/attempt_001/result.json",
+            }],
+            "status": "failed",
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertFalse(any("status=completed must have selected_attempt" in error for error in errors),
+                         "failed reply V1 task without selected_attempt must pass")
+
+    def test_reply_v1_task_without_status_is_legacy_valid(self):
+        """Reply V1 task without explicit status must not be rejected."""
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"]["reply:oa_03"] = {
+            "agent": "reply",
+            "reply_round_id": "oa_03_reply",
+            "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": "attempts/reply_oa_03/attempt_001",
+                "output_file": "attempts/reply_oa_03/attempt_001/result.md",
+                "delivery_file": "reply_rounds/oa_03_reply/oa_03_office_action_response.md",
+            }],
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertFalse(any("status=completed must have selected_attempt" in error for error in errors),
+                         "legacy task without status must not be rejected")
+
+    def test_amendment_review_paired_enum_rules(self):
+        """Verify the amendment-review agent prompt states all allowed claims_basis/hypothesis pairs."""
+        text = (VALIDATOR.ROOT / ".claude/agents/amendment-review.md").read_text(encoding="utf-8")
+        self.assertIn("`claims_basis.kind` 与 `hypothesis.status` 的允许配对", text)
+        self.assertIn("`claims_basis.kind = authoritative` 仅可与 `hypothesis.status`", text)
+        self.assertIn("`claims_basis.kind = hypothetical` 仅可与 `hypothesis.status = unique` 配对", text)
+        self.assertIn("`hypothesis.status = unique` 仅在 agent 实际采纳", text)
+        self.assertIn("{claim_number, full_text}", text)
 
 
 if __name__ == "__main__":

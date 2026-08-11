@@ -11,10 +11,16 @@ import shutil
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
 SECTIONS = {"abstract", "description", "claims"}
+CN_A_PUBLICATION_RE = re.compile(r"^CN\d+A$")
+CN_APPLICATION_RE = re.compile(r"^\d{13}$")
+APPLICATION_DISCOVERY_BLOCK_MARKERS = (
+    "automated queries", "we're sorry", "unusual traffic",
+)
 BLOCK_TAGS = {
     "br", "div", "figcaption", "h1", "h2", "h3", "h4", "h5", "h6",
     "heading", "li", "p", "table", "td", "th", "tr",
@@ -30,6 +36,7 @@ class PatentHTMLParser(HTMLParser):
         self.skip_depth = 0
         self.title: str | None = None
         self.publication_number: str | None = None
+        self.application_number: str | None = None
         self.dates: dict[str, str] = {}
         self.pdf_url: str | None = None
         self._field: str | None = None
@@ -59,7 +66,7 @@ class PatentHTMLParser(HTMLParser):
             if section:
                 self.active_section = section
 
-        if itemprop in {"title", "publicationNumber"} and self._field is None:
+        if itemprop in {"title", "publicationNumber", "applicationNumber"} and self._field is None:
             self._field = itemprop
             self._field_tag = tag
             self._field_text = []
@@ -85,10 +92,12 @@ class PatentHTMLParser(HTMLParser):
             if value and not self.title:
                 self.title = value
             self._clear_field()
-        elif self._field == "publicationNumber" and tag == self._field_tag:
+        elif self._field in {"publicationNumber", "applicationNumber"} and tag == self._field_tag:
             value = clean_inline("".join(self._field_text))
-            if value and not self.publication_number:
+            if value and self._field == "publicationNumber" and not self.publication_number:
                 self.publication_number = value
+            elif value and self._field == "applicationNumber" and not self.application_number:
+                self.application_number = value
             self._clear_field()
 
         if self.active_section and tag in BLOCK_TAGS:
@@ -135,18 +144,38 @@ def normalize_doc_id(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", value).upper()
 
 
+def normalize_application_number(value: str) -> str:
+    normalized = normalize_doc_id(value)
+    return normalized[2:] if normalized.startswith("CN") else normalized
+
+
+def cn_a_publication(value: object) -> str | None:
+    normalized = normalize_doc_id(value) if isinstance(value, str) else ""
+    return normalized if CN_A_PUBLICATION_RE.fullmatch(normalized) else None
+
+
 def compact_date(value: str | None) -> str | None:
     return value.replace("-", "") if value else None
 
 
-def parse_patent_html(html_text: str, requested_id: str, source_url: str) -> tuple[str, dict]:
+def parse_patent_html(
+    html_text: str, requested_id: str, source_url: str, requested_application_number: str | None = None,
+) -> tuple[str, dict]:
     parser = PatentHTMLParser()
     parser.feed(html_text)
     sections = {name: clean_section(parts) for name, parts in parser.sections.items()}
     found_id = normalize_doc_id(parser.publication_number or "")
     requested = normalize_doc_id(requested_id)
     identity_match = found_id == requested
-    complete = identity_match and all(sections.values())
+    if requested_application_number is None:
+        application_identity_status = "not_requested"
+    elif parser.application_number is None:
+        application_identity_status = "missing"
+    elif normalize_application_number(parser.application_number) == normalize_application_number(requested_application_number):
+        application_identity_status = "passed"
+    else:
+        application_identity_status = "mismatch"
+    complete = identity_match and application_identity_status in {"not_requested", "passed"} and all(sections.values())
 
     title = parser.title or requested_id
     markdown = (
@@ -159,6 +188,10 @@ def parse_patent_html(html_text: str, requested_id: str, source_url: str) -> tup
     metadata = {
         "doc_id": requested_id,
         "publication_number": parser.publication_number,
+        "requested_application_number": requested_application_number,
+        "resolved_publication_number": parser.publication_number if identity_match else None,
+        "observed_application_number": parser.application_number,
+        "application_identity_status": application_identity_status,
         "identity_match": identity_match,
         "complete": complete,
         "method": "google_patents_html",
@@ -176,6 +209,7 @@ def parse_patent_html(html_text: str, requested_id: str, source_url: str) -> tup
                 "method": "google_patents_html",
                 "status": "success" if complete else "partial",
                 "identity_match": identity_match,
+                "application_identity_status": application_identity_status,
                 "complete": complete,
                 "source_url": source_url,
             }
@@ -193,6 +227,78 @@ def read_source(publication_number: str, html_file: Path | None) -> tuple[str, s
         return response.read().decode("utf-8", errors="replace"), response.geturl()
 
 
+def application_discovery_url(application_number: str) -> str:
+    return "https://patents.google.com/xhr/query?" + urlencode({"url": f"q={application_number}"})
+
+
+def read_application_discovery(application_number: str, discovery_file: Path | None) -> tuple[str, str]:
+    url = application_discovery_url(application_number)
+    if discovery_file:
+        return discovery_file.read_text(encoding="utf-8"), url
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0 patent-fetch/1.0"})
+    with urlopen(request, timeout=30) as response:
+        return response.read().decode("utf-8", errors="replace"), response.geturl()
+
+
+def discovery_publications(value: object) -> set[str]:
+    found: set[str] = set()
+
+    def add(candidate: object) -> None:
+        publication = cn_a_publication(candidate)
+        if publication is not None:
+            found.add(publication)
+
+    def walk(item: object) -> None:
+        if isinstance(item, dict):
+            for key, nested in item.items():
+                if key.casefold() in {"publication_number", "publicationnumber"}:
+                    add(nested)
+                elif key.casefold() in {"id", "url", "patent_id"} and isinstance(nested, str):
+                    for candidate in re.findall(r"(?:patent/)?(CN\d+A)(?:/|$)", nested, flags=re.IGNORECASE):
+                        add(candidate)
+                walk(nested)
+        elif isinstance(item, list):
+            for nested in item:
+                walk(nested)
+
+    walk(value)
+    return found
+
+
+def discover_publication_number(application_number: str, payload: str, source_url: str) -> dict:
+    requested = normalize_application_number(application_number)
+    base = {
+        "requested_application_number": application_number,
+        "resolved_publication_number": None,
+        "observed_application_number": None,
+        "source_url": source_url,
+        "discovery_candidates": [],
+    }
+    if CN_APPLICATION_RE.fullmatch(requested) is None:
+        return base | {"application_identity_status": "invalid"}
+    if any(marker in payload.casefold() for marker in APPLICATION_DISCOVERY_BLOCK_MARKERS):
+        return base | {"application_identity_status": "unavailable"}
+    try:
+        decoded = json.loads(payload)
+    except json.JSONDecodeError:
+        candidates = sorted({candidate.upper() for candidate in re.findall(r"(?:patent/)?(CN\d+A)(?:/|$)", payload, flags=re.IGNORECASE)})
+        if not candidates and "no results found" not in payload.casefold():
+            return base | {"application_identity_status": "unavailable"}
+    else:
+        if not isinstance(decoded, dict) or "results" not in decoded:
+            return base | {"application_identity_status": "unavailable"}
+        candidates = sorted(discovery_publications(decoded))
+    base["discovery_candidates"] = candidates
+    if not candidates:
+        return base | {"application_identity_status": "no_match"}
+    if len(candidates) != 1:
+        return base | {"application_identity_status": "ambiguous"}
+    return base | {
+        "resolved_publication_number": candidates[0],
+        "application_identity_status": "resolved",
+    }
+
+
 def download_pdf(url: str, output_file: Path) -> int:
     request = Request(url, headers={"User-Agent": "Mozilla/5.0 patent-fetch/1.0"})
     with urlopen(request, timeout=60) as response:
@@ -206,25 +312,125 @@ def download_pdf(url: str, output_file: Path) -> int:
     return len(payload)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--publication-number", required=True)
-    parser.add_argument("--candidate-file", required=True, type=Path)
-    parser.add_argument("--fulltext-output-file", required=True, type=Path)
-    parser.add_argument("--metadata-file", required=True, type=Path)
-    parser.add_argument("--pdf-output-file", type=Path)
-    parser.add_argument("--html-file", type=Path, help="Use saved HTML instead of the network")
-    args = parser.parse_args()
+def write_json(path: Path, value: dict) -> None:
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+
+def write_discovery_candidate(path: Path, metadata: dict) -> None:
+    candidates = metadata.get("discovery_candidates") or []
+    lines = [
+        "Google Patents application discovery" if metadata.get("method") == "google_patents_application_discovery" else "Google Patents patent fetch",
+        "",
+        f"Requested application number: {metadata.get('requested_application_number') or ''}",
+        "Observed application number: " + (metadata.get("observed_application_number") or ""),
+        f"Identity status: {metadata.get('application_identity_status') or ''}",
+        "Resolved publication number: " + (metadata.get("resolved_publication_number") or ""),
+    ]
+    if candidates:
+        lines.extend(["", "Candidate publications:", *[f"- {candidate}" for candidate in candidates]])
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def failure_metadata(
+    publication_number: str | None, application_number: str | None,
+    resolved_publication_number: str | None, error: Exception, discovery_requested: bool,
+) -> dict:
+    application_status = "unavailable" if application_number is not None else "not_requested"
+    source = "google_patents_application_discovery" if discovery_requested else "google_patents"
+    return {
+        "doc_id": resolved_publication_number or publication_number,
+        "publication_number": None,
+        "requested_application_number": application_number,
+        "resolved_publication_number": resolved_publication_number,
+        "observed_application_number": None,
+        "application_identity_status": application_status,
+        "identity_match": False,
+        "complete": False,
+        "method": "google_patents_application_discovery" if discovery_requested else "google_patents_html",
+        "source_url": (
+            application_discovery_url(application_number) if discovery_requested else
+            f"https://patents.google.com/patent/{publication_number}/en" if publication_number else None
+        ),
+        "pdf_url": None,
+        "patent_title": publication_number or application_number,
+        "priority_dates": [],
+        "filing_date": None,
+        "publication_date": None,
+        "section_char_counts": {name: 0 for name in SECTIONS},
+        "char_count": None,
+        "discovery_candidates": [resolved_publication_number] if resolved_publication_number else [],
+        "attempts": [{
+            "source": source,
+            "method": "google_patents_application_discovery" if discovery_requested else "google_patents_html",
+            "status": "failed",
+            "error": type(error).__name__,
+        }],
+        "error": type(error).__name__,
+    }
+
+
+def run(args: argparse.Namespace) -> int:
+    discovery_requested = args.application_number is not None
+    requested_application_number = args.application_number or getattr(args, "expected_application_number", None)
+    resolved_publication_number = None
+    discovery = None
     try:
-        html_text, source_url = read_source(args.publication_number, args.html_file)
-        markdown, metadata = parse_patent_html(html_text, args.publication_number, source_url)
-        args.candidate_file.parent.mkdir(parents=True, exist_ok=True)
-        args.fulltext_output_file.parent.mkdir(parents=True, exist_ok=True)
-        args.metadata_file.parent.mkdir(parents=True, exist_ok=True)
+        if discovery_requested:
+            discovery_payload, discovery_url = read_application_discovery(
+                requested_application_number, args.discovery_file,
+            )
+            discovery = discover_publication_number(requested_application_number, discovery_payload, discovery_url)
+            resolved_publication_number = discovery["resolved_publication_number"]
+            if discovery["application_identity_status"] != "resolved":
+                metadata = {
+                    "doc_id": None,
+                    "publication_number": None,
+                    "identity_match": False,
+                    "complete": False,
+                    "method": "google_patents_application_discovery",
+                    "pdf_url": None,
+                    "patent_title": None,
+                    "priority_dates": [],
+                    "filing_date": None,
+                    "publication_date": None,
+                    "section_char_counts": {name: 0 for name in SECTIONS},
+                    "char_count": None,
+                    "attempts": [{
+                        "source": "google_patents_application_discovery",
+                        "method": "google_patents_application_discovery",
+                        "status": "partial" if discovery["application_identity_status"] in {"no_match", "ambiguous", "invalid"} else "failed",
+                        "source_url": discovery["source_url"],
+                        "application_identity_status": discovery["application_identity_status"],
+                        "candidate_publications": discovery["discovery_candidates"],
+                    }],
+                    **discovery,
+                }
+                write_discovery_candidate(args.candidate_file, metadata)
+                write_json(args.metadata_file, metadata)
+                print(json.dumps(metadata, ensure_ascii=False))
+                return 2
+            publication_number = resolved_publication_number
+        else:
+            publication_number = args.publication_number
+
+        html_text, source_url = read_source(publication_number, args.html_file)
+        markdown, metadata = parse_patent_html(
+            html_text, publication_number, source_url, requested_application_number,
+        )
+        if discovery is not None:
+            metadata["resolved_publication_number"] = resolved_publication_number
+            metadata["discovery_candidates"] = discovery["discovery_candidates"]
+            metadata["attempts"] = [{
+                "source": "google_patents_application_discovery",
+                "method": "google_patents_application_discovery",
+                "status": "success",
+                "source_url": discovery["source_url"],
+                "application_identity_status": "resolved",
+                "candidate_publications": discovery["discovery_candidates"],
+            }, *metadata["attempts"]]
         pdf_downloaded = False
-        if args.pdf_output_file and metadata["identity_match"]:
-            pdf_url = metadata.get("pdf_url") or f"https://patents.google.com/patent/{args.publication_number}/pdf"
+        if args.pdf_output_file and metadata["complete"]:
+            pdf_url = metadata.get("pdf_url") or f"https://patents.google.com/patent/{publication_number}/pdf"
             try:
                 pdf_size = download_pdf(pdf_url, args.pdf_output_file)
                 pdf_downloaded = True
@@ -260,14 +466,56 @@ def main() -> int:
             )
             shutil.copyfile(args.candidate_file, temporary_output)
             os.replace(temporary_output, args.fulltext_output_file)
-        args.metadata_file.write_text(
-            json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        write_json(args.metadata_file, metadata)
         print(json.dumps(metadata, ensure_ascii=False))
         return 0 if pdf_downloaded or metadata["complete"] else 2
     except Exception as exc:
-        print(json.dumps({"complete": False, "error": f"{type(exc).__name__}: {exc}"}))
+        metadata = failure_metadata(
+            args.publication_number, requested_application_number, resolved_publication_number, exc,
+            discovery_requested,
+        )
+        if discovery is not None and discovery.get("application_identity_status") == "resolved":
+            metadata["attempts"] = [{
+                "source": "google_patents_application_discovery",
+                "method": "google_patents_application_discovery",
+                "status": "success",
+                "source_url": discovery["source_url"],
+                "application_identity_status": "resolved",
+                "candidate_publications": discovery["discovery_candidates"],
+            }, {
+                "source": "google_patents",
+                "method": "google_patents_html",
+                "status": "failed",
+                "source_url": f"https://patents.google.com/patent/{resolved_publication_number}/en",
+                "error": type(exc).__name__,
+            }]
+        write_discovery_candidate(args.candidate_file, metadata)
+        write_json(args.metadata_file, metadata)
+        print(json.dumps(metadata, ensure_ascii=False))
         return 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    identifier = parser.add_mutually_exclusive_group(required=True)
+    identifier.add_argument("--publication-number")
+    identifier.add_argument("--application-number")
+    parser.add_argument(
+        "--expected-application-number",
+        help="Require a known publication's page applicationNumber to match this application number",
+    )
+    parser.add_argument("--candidate-file", required=True, type=Path)
+    parser.add_argument("--fulltext-output-file", required=True, type=Path)
+    parser.add_argument("--metadata-file", required=True, type=Path)
+    parser.add_argument("--pdf-output-file", type=Path)
+    parser.add_argument("--html-file", type=Path, help="Use saved HTML instead of the network")
+    parser.add_argument("--discovery-file", type=Path, help="Use saved Google Patents discovery payload instead of the network")
+    args = parser.parse_args()
+    if args.application_number is not None and args.expected_application_number is not None:
+        parser.error("--expected-application-number is only valid with --publication-number")
+    for path in (args.candidate_file, args.fulltext_output_file, args.metadata_file):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    return run(args)
 
 
 if __name__ == "__main__":

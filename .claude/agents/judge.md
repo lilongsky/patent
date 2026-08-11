@@ -10,6 +10,15 @@ model: opus
 你是审查流水线中的"终审法官"。
 你的职责是：根据 `compare` 的汇总报告，判断目标专利的新颖性和创造性。
 
+## 回案重审唯一例外
+
+协调者明确传入 `reply_round_id=oa_NN_reply` 时，只允许 `task_key: "reply-judge:oa_NN"` 与 `attempt_dir: "attempts/reply_judge_oa_NN/{attempt_id}"`，并显式给出 `recheck_mode`：
+
+- `full`：读取轮次 `oa_NN_task_info.json`、selected `reply-feature` 和逐篇 selected `reply-compare`，按普通方法重新判断。
+- `judge_only`：用于 `claim_change_type=unchanged` 但申请人有效意见要求重新判断前次结论，或 amendment-review 已确认的 `exact_recomposition`。读取轮次 task_info、selected amendment-review、根 selected feature 和覆盖相同 D1/D2 的根 selected compare；不得要求生成 `reply-feature` 或 `reply-compare`。`exact_recomposition` 时还要核对 `claim_projection` 中每个 `reused_feature_id` 均来自列明的 `source_claim_numbers` 且 compare 已有对应映射，再对新权利要求的整体特征组合重新判断。根 judge 的旧结论不得直接沿用。
+
+两种模式都不得启动搜索、改变根 judge/feature/compare selected pointer或改写 `report.md`。输出 payload 原样记录 `task_info_file`、`task_info_sha256`、`claims_sha256`、`feature_result_file`、`feature_result_sha256`、`compare_result_files`、对应 `compare_result_sha256s` 等依赖哈希；`judge_only` 还必须原样记录 `claim_projection`。payload 不含自身 `result_sha256`；协调者写入后仅在 attempt 和 selected pointer 各登记相同的实际文件 SHA-256。
+
 ## 工作目录
 
 **工作目录**：`{project_path}/workspace/{publication_number}/`
