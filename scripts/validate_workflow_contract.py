@@ -159,6 +159,7 @@ V3_EXCEPTIONS = {"single_target_feature_no_sen", "single_word_group_no_w2", "exp
 V3_EVIDENCE_KEYS = {"schema_version", "evidence_schema_version", "provider", "tool", "recorded_at", "query_sha256", "pub_date_before", "call_role", "call_receipt", "query_validation", "request", "response"}
 V3_REQUEST_REQUIRED_KEYS = {"method", "path", "body", "output_file", "call_role"}
 V3_TERM_FIELDS = {"zh": ("feature_cn", "synonyms_cn", "key_terms_cn"), "en_native": ("feature_native_en", "synonyms_en"), "en_machine": ("translation_variants_en",)}
+V3_W2_TERM_FIELDS = {"synonyms_cn", "key_terms_cn", "synonyms_en", "translation_variants_en"}
 V3_FORBIDDEN_FIELDS_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(TTL|ABST|CLMS|ICLMS|DESC|TA|TAC)\s*:")
 V3_RECORDED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$")
 M4_ROUND_ID_RE = re.compile(r"^round_(\d{3})$")
@@ -632,11 +633,28 @@ def _v3_skip_quote(raw: str, index: int) -> int:
     return index
 V3_FIELD_RE = re.compile(r"(?i)[a-z][a-z0-9_]*")
 V3_TERM_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_*\u3400-\u9fff])(?:W/2|SENTENCE)(?![A-Za-z0-9_*\u3400-\u9fff])"
+    r"(?<![A-Za-z0-9_*\u3400-\u9fff])(?:\$W[0-9]+|\$SEN|W/2|SENTENCE)(?![A-Za-z0-9_*\u3400-\u9fff])"
     r"|[A-Za-z][A-Za-z0-9]*(?:\*)?|[\u3400-\u9fff]+"
 )
 V3_W2_TOKEN, V3_SENTENCE_TOKEN = "@op:w2", "@op:sentence"
-V3_LEGACY_PROXIMITY_RE = re.compile(r"\$(?:SEN|W\d+)(?![A-Za-z0-9_*])", re.IGNORECASE)
+V3_CANONICAL_PROXIMITY_RE = re.compile(r"\$(?:SEN|W[0-9]+)(?![A-Za-z0-9_*])")
+V3_DOLLAR_OPERATOR_RE = re.compile(r"\$[A-Za-z][A-Za-z0-9_/*]*")
+
+
+def _v3_operator_marker(value: str) -> str | None:
+    if value in {"$W2", "W/2"}:
+        return V3_W2_TOKEN
+    if value in {"$SEN", "SENTENCE"}:
+        return V3_SENTENCE_TOKEN
+    if value.startswith("$W") and value[2:].isdigit():
+        return f"@op:w{value[2:]}"
+    return None
+
+
+def _v3_is_operator_marker(value: str) -> bool:
+    return value.startswith("@op:")
+
+
 def _v3_balanced_end(raw: str, index: int) -> int:
     depth = 0
     while index < len(raw):
@@ -721,7 +739,7 @@ def _v3_tokens(value: str) -> list[str]:
         token = V3_TERM_TOKEN_RE.match(value, index)
         if token:
             token_value = token.group()
-            if token_value not in {"W/2", "SENTENCE"}:
+            if _v3_operator_marker(token_value) is None:
                 tokens.append(token_value.casefold())
             index = token.end()
         else:
@@ -740,13 +758,13 @@ def _v3_term_in_tacd(term: str, tacd_text: list[str]) -> bool:
 
 def _v3_marked_tokens(text: str) -> list[tuple[str, int]]:
     return [
-        (V3_W2_TOKEN if match.group() == "W/2" else V3_SENTENCE_TOKEN if match.group() == "SENTENCE" else match.group().casefold(), match.start())
+        (_v3_operator_marker(match.group()) or match.group().casefold(), match.start())
         for match in V3_TERM_TOKEN_RE.finditer(text)
     ]
 
 
 def _v3_term_span(tokens: list[str], wanted: list[str], start: int = 0) -> tuple[int, int] | None:
-    words = [(index, token) for index, token in enumerate(tokens) if token not in {V3_W2_TOKEN, V3_SENTENCE_TOKEN}]
+    words = [(index, token) for index, token in enumerate(tokens) if not _v3_is_operator_marker(token)]
     for offset in range(len(words) - len(wanted) + 1):
         if words[offset][0] < start:
             continue
@@ -795,7 +813,7 @@ def _v3_tacd_provenance_closed(tacd_text: list[str], declared_terms: list[str]) 
     syntax = {"and", "or", "not"}
     for text in tacd_text:
         for token, _ in _v3_marked_tokens(text):
-            if token in {V3_W2_TOKEN, V3_SENTENCE_TOKEN} or token in syntax:
+            if _v3_is_operator_marker(token) or token in syntax:
                 continue
             if not any(_v3_token_matches_declared(token, item) for item in declared):
                 return False
@@ -812,17 +830,20 @@ def _v3_groups_have_w2(query: dict) -> bool:
         target = group.get("target_feature_id") if isinstance(group, dict) else None
         if not isinstance(terms, list) or not isinstance(target, str) or target not in spans:
             return False
+        source = group.get("source") if isinstance(group, dict) else None
+        requires_term_w2 = isinstance(source, str) and source.rpartition(".")[2] in V3_W2_TERM_FIELDS
         start, end = spans[target]
-        group_words = [index for index in range(start, end + 1) if tokens[index] not in {V3_W2_TOKEN, V3_SENTENCE_TOKEN}]
+        group_words = [index for index in range(start, end + 1) if not _v3_is_operator_marker(tokens[index])]
         if len(terms) > 1 and any(V3_W2_TOKEN not in tokens[left + 1:right] for left, right in zip(group_words, group_words[1:])):
             return False
-        for term in terms:
-            wanted = _v3_term_tokens(term)
-            if len(wanted) > 1:
-                span = _v3_term_span(tokens, wanted, start)
-                word_positions = [index for index in range(span[0], span[1] + 1) if tokens[index] not in {V3_W2_TOKEN, V3_SENTENCE_TOKEN}] if span else []
-                if span is None or any(V3_W2_TOKEN not in tokens[left + 1:right] for left, right in zip(word_positions, word_positions[1:])):
-                    return False
+        if requires_term_w2:
+            for term in terms:
+                wanted = _v3_term_tokens(term)
+                if len(wanted) > 1:
+                    span = _v3_term_span(tokens, wanted, start)
+                    word_positions = [index for index in range(span[0], span[1] + 1) if not _v3_is_operator_marker(tokens[index])] if span else []
+                    if span is None or any(V3_W2_TOKEN not in tokens[left + 1:right] for left, right in zip(word_positions, word_positions[1:])):
+                        return False
     return True
 
 
@@ -1128,15 +1149,16 @@ def _v3_validate_query(result_path: Path, query: object, feature_map: dict[str, 
     require(exception is None or (isinstance(exception, str) and exception in V3_EXCEPTIONS), f"{label} {query_id!r}: syntax exception is invalid", errors)
     operator_tokens = {token for token, _ in _v3_marked_tokens(" ".join(tacd_text))}
     has_sen, has_w2 = V3_SENTENCE_TOKEN in operator_tokens, V3_W2_TOKEN in operator_tokens
-    require(V3_LEGACY_PROXIMITY_RE.search(raw) is None, f"{label} {query_id!r}: Analytics UI proximity syntax is not accepted by P002 API", errors)
+    invalid_dollar = [match.group() for match in V3_DOLLAR_OPERATOR_RE.finditer(raw) if V3_CANONICAL_PROXIMITY_RE.fullmatch(match.group()) is None]
+    require(not invalid_dollar, f"{label} {query_id!r}: malformed dollar proximity operator", errors)
     relation_explicit = _v3_feature_relation_is_explicit(query)
     multiword = any(isinstance(group, dict) and isinstance(group.get("terms"), list) and (len(group["terms"]) > 1 or any(isinstance(term, str) and any(char.isspace() for char in term) for term in group["terms"])) for group in groups)
-    if language == "en" and multiword:
-        require(_v3_groups_have_w2(query), f"{label} {query_id!r}: every multi-word term/group requires its own W/2", errors)
+    if multiword:
+        require(_v3_groups_have_w2(query), f"{label} {query_id!r}: every declared multi-word term/group requires its own $W2", errors)
     if len(target_ids) == 1:
-        require(not has_sen, f"{label} {query_id!r}: single feature queries must contain zero SENTENCE", errors)
+        require(not has_sen, f"{label} {query_id!r}: single feature queries must contain zero $SEN", errors)
     elif len(target_ids) > 1:
-        require(relation_explicit, f"{label} {query_id!r}: SENTENCE must connect every feature group", errors)
+        require(relation_explicit, f"{label} {query_id!r}: $SEN must connect every feature group", errors)
     if exception == "single_target_feature_no_sen":
         require(len(target_ids) == 1 and not has_sen, f"{label} {query_id!r}: invalid single-target exception", errors)
     if exception == "single_word_group_no_w2":
@@ -2886,9 +2908,9 @@ def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: 
         return errors
 
     specs = (
-        ("patsnap_zh_feature_cn", "zh", ("feature_cn",)),
+        ("patsnap_zh_feature_cn", "zh", ("key_terms_cn", "synonyms_cn", "feature_cn")),
         ("patsnap_en_machine", "en", ("translation_variants_en",)),
-        ("patsnap_en_native", "en", ("feature_native_en", "synonyms_en")),
+        ("patsnap_en_native", "en", ("synonyms_en", "feature_native_en")),
     )
     compiled: list[tuple[Path, dict]] = []
     for query_id, language, field_choices in specs:
@@ -2899,7 +2921,8 @@ def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: 
             for field in field_choices:
                 value = feature_map[target].get(field)
                 values = [value] if isinstance(value, str) else value if isinstance(value, list) else []
-                selected_term = next((item for item in values if isinstance(item, str) and item.strip()), None)
+                usable_values = [item.strip() for item in values if isinstance(item, str) and item.strip()]
+                selected_term = min(usable_values, key=lambda item: (len(item), item)) if field == "translation_variants_en" and usable_values else next(iter(usable_values), None)
                 if selected_term is not None:
                     selected_field = field
                     break
@@ -2910,7 +2933,9 @@ def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: 
             if not tokens:
                 errors.append(f"{feature_path}: {query_id} Feature material for {target} has no searchable token")
                 continue
-            rendered_groups.append(" W/2 ".join(tokens))
+            rendered_groups.append(
+                " $W2 ".join(tokens) if selected_field in V3_W2_TERM_FIELDS and len(tokens) > 1 else selected_term.strip()
+            )
             groups.append({"target_feature_id": target, "terms": [selected_term], "source": f"{target}.{selected_field}"})
             used_fields.add(selected_field)
         allowed = V3_TERM_FIELDS["zh"] if language == "zh" else V3_TERM_FIELDS["en_machine"] if field_choices == ("translation_variants_en",) else V3_TERM_FIELDS["en_native"]
@@ -2922,7 +2947,7 @@ def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: 
                 "purpose": "gap_technical_relation" if len(targets) > 1 else "gap_feature_proximity",
                 "target_feature_ids": targets,
             },
-            "query_text": f"TACD:({' SENTENCE '.join(rendered_groups)})",
+            "query_text": f"TACD:({' $SEN '.join(rendered_groups)})",
             "expression_source": "+".join(field for field in allowed if field in used_fields),
             "term_groups": groups,
         }

@@ -152,7 +152,7 @@ func TestSearchPatentsProbeMaterializeBearerDateAndQueryHash(t *testing.T) {
 	workspace := t.TempDir()
 	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
 	const key = "test-search-secret"
-	const query = "CPC:(H01M*) AND TACD:(battery W/2 sensor)"
+	const query = "CPC:(H01M*) AND TACD:(battery $W2 sensor)"
 	requestCount := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount++
@@ -240,8 +240,6 @@ func TestSearchPatentsRejectsMissingTACDTooLongAndTooManyResults(t *testing.T) {
 		{name: "missing TACD", args: searchArgs{QueryText: "CPC:(H01M*)", OutputFile: filepath.Join(workspace, "a.json")}},
 		{name: "TACD quoted in TTL", args: searchArgs{QueryText: `TTL:("ordinary text says TACD:(battery)")`, OutputFile: filepath.Join(workspace, "quoted-ttl.json")}},
 		{name: "TACD quoted in ABST", args: searchArgs{QueryText: `ABST:(ordinary text TACD: battery)`, OutputFile: filepath.Join(workspace, "quoted-abst.json")}},
-		{name: "Analytics UI W syntax", args: searchArgs{QueryText: "TACD:(battery $W2 sensor)", OutputFile: filepath.Join(workspace, "ui-w.json")}},
-		{name: "Analytics UI sentence syntax", args: searchArgs{QueryText: "TACD:(battery $SEN sensor)", OutputFile: filepath.Join(workspace, "ui-sen.json")}},
 		{name: "too long", args: searchArgs{QueryText: "TACD:" + strings.Repeat("a", maxQueryChars), OutputFile: filepath.Join(workspace, "b.json")}},
 		{name: "max results", args: searchArgs{QueryText: "TACD:(battery)", MaxResults: 151, OutputFile: filepath.Join(workspace, "c.json")}},
 	}
@@ -286,6 +284,8 @@ func TestTACDScannerAcceptsAuxiliaryFieldsAndRejectsPseudoFields(t *testing.T) {
 		{query: "IPC:(H01M*) AND (TACD:(battery))", valid: true},
 		{query: "TACD:(battery) AND PBDT:[* TO 20240101]", valid: true},
 		{query: "TACD:(data W/2 acquisition)", valid: true},
+		{query: "TACD:(data $W2 acquisition)", valid: true},
+		{query: "TACD:(data $SEN acquisition)", valid: true},
 		{query: "TACD:(acquisi*)", valid: true},
 		{query: `TACD:(CPC:(battery))`, valid: true},
 		{query: `TTL:("ordinary text says TACD:(battery)")`, valid: false},
@@ -311,27 +311,23 @@ func TestTACDScannerAcceptsAuxiliaryFieldsAndRejectsPseudoFields(t *testing.T) {
 	}
 }
 
-func TestEffectiveSearchQueryRejectsOnlyLegacyProximityOperators(t *testing.T) {
+func TestEffectiveSearchQueryAcceptsCanonicalProximityOperators(t *testing.T) {
 	tests := []struct {
-		name    string
-		query   string
-		rejects bool
+		name  string
+		query string
 	}{
-		{name: "legacy W2", query: "TACD:(battery $W2 sensor)", rejects: true},
-		{name: "legacy W20", query: "TACD:(battery $W20 sensor)", rejects: true},
-		{name: "legacy sentence", query: "TACD:(battery $SEN sensor)", rejects: true},
-		{name: "W prefix word", query: "TACD:(battery $Wavelength sensor)", rejects: false},
-		{name: "sentence prefix word", query: "TACD:(battery $SENSOR sensor)", rejects: false},
-		{name: "W operator prefix", query: "TACD:(battery $W2foo sensor)", rejects: false},
+		{name: "canonical W2", query: "TACD:(battery $W2 sensor)"},
+		{name: "canonical W20", query: "TACD:(battery $W20 sensor)"},
+		{name: "canonical sentence", query: "TACD:(battery $SEN sensor)"},
+		{name: "W prefix word", query: "TACD:(battery $Wavelength sensor)"},
+		{name: "sentence prefix word", query: "TACD:(battery $SENSOR sensor)"},
+		{name: "W operator prefix", query: "TACD:(battery $W2foo sensor)"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := effectiveSearchQuery(test.query, "")
-			if test.rejects && err == nil {
-				t.Fatal("legacy proximity syntax was accepted")
-			}
-			if !test.rejects && err != nil && strings.Contains(err.Error(), "Analytics UI") {
-				t.Fatalf("ordinary token was classified as legacy syntax: %v", err)
+			if err != nil {
+				t.Fatalf("query was rejected before HTTP: %v", err)
 			}
 		})
 	}

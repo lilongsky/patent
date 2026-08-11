@@ -157,11 +157,15 @@ def load_query_suite(query_dir: Path, feature_path: Path, route_id: str, route_t
         scope = query.get("scope")
         if not isinstance(scope, dict) or scope.get("gap_route_id") != route_id:
             continue
-        expected_name = {
-            ("zh", "feature_cn"): "patsnap_zh_feature_cn.json",
-            ("en", "translation_variants_en"): "patsnap_en_machine.json",
-            ("en", "feature_native_en"): "patsnap_en_native.json",
-        }.get((scope.get("language"), query.get("expression_source")))
+        language = scope.get("language")
+        expression_fields = set(str(query.get("expression_source", "")).split("+"))
+        expected_name = None
+        if language == "zh" and expression_fields <= {"feature_cn", "synonyms_cn", "key_terms_cn"}:
+            expected_name = "patsnap_zh_feature_cn.json"
+        elif language == "en" and expression_fields == {"translation_variants_en"}:
+            expected_name = "patsnap_en_machine.json"
+        elif language == "en" and expression_fields <= {"feature_native_en", "synonyms_en"}:
+            expected_name = "patsnap_en_native.json"
         if expected_name is None or path.name != expected_name or query.get("query_id") != Path(expected_name).stem:
             raise AssemblyError("canonical query file identity is invalid")
         query_targets = scope.get("target_feature_ids")

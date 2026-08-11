@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,8 +29,6 @@ const (
 	maxResults      = 150
 	maxQueryChars   = 12000
 )
-
-var legacyProximityOperatorRE = regexp.MustCompile(`(?i)\$(?:SEN|W[0-9]+)`)
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -422,9 +419,6 @@ func effectiveSearchQuery(queryText, pubDateBefore string) (string, error) {
 	if !hasTACDField(queryText) {
 		return "", fmt.Errorf("query_text must contain a TACD field")
 	}
-	if hasLegacyProximityOperator(queryText) {
-		return "", fmt.Errorf("P002 API requires SENTENCE/W/n proximity syntax; Analytics UI $SEN/$Wn is unsupported")
-	}
 	if pubDateBefore == "" {
 		return queryText, nil
 	}
@@ -433,19 +427,6 @@ func effectiveSearchQuery(queryText, pubDateBefore string) (string, error) {
 		return "", fmt.Errorf("pub_date_before must be a real YYYYMMDD date")
 	}
 	return fmt.Sprintf("%s AND PBDT:[* TO %s]", queryText, pubDateBefore), nil
-}
-
-func hasLegacyProximityOperator(queryText string) bool {
-	for _, match := range legacyProximityOperatorRE.FindAllStringIndex(queryText, -1) {
-		if match[1] == len(queryText) {
-			return true
-		}
-		r, _ := utf8.DecodeRuneInString(queryText[match[1]:])
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '*' {
-			return true
-		}
-	}
-	return false
 }
 
 // ponytail: token-level TACD guard only; full query grammar remains M3 validation.
@@ -820,7 +801,7 @@ func toolsListResult() interface{} {
 		"tools": []map[string]interface{}{
 			{
 				"name":        "search_patents",
-				"description": "调用智慧芽 P002 检索专利；query_text 必须包含 TACD 字段，并使用 SENTENCE/W/n 位置符。probe 只取总数，完整 provider 证据写入 output_file。",
+				"description": "调用智慧芽 P002 检索专利；query_text 必须包含 TACD 字段，并使用 $SEN/$Wn 位置符。probe 只取总数，完整 provider 证据写入 output_file。",
 				"inputSchema": map[string]interface{}{
 					"type":                 "object",
 					"additionalProperties": false,
@@ -828,7 +809,7 @@ func toolsListResult() interface{} {
 					"properties": map[string]interface{}{
 						"query_text": map[string]interface{}{
 							"type": "string", "minLength": 1, "maxLength": maxQueryChars,
-							"description": "PatSnap P002 检索式，必须包含 TACD 字段；位置符使用 SENTENCE/W/n，不接受 Analytics UI 的 $SEN/$Wn。",
+							"description": "PatSnap P002 检索式，必须包含 TACD 字段；位置符使用 $SEN/$Wn。",
 						},
 						"probe": map[string]interface{}{
 							"type": "boolean", "default": false, "description": "仅获取总数，服务端 limit 固定为 1。",

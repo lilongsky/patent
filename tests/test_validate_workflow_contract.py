@@ -616,8 +616,8 @@ class RetrievalContractValidationTest(unittest.TestCase):
         self.assertIn("P002 中文+英文完成 → 去重 → P011 → enriched log → Screen v3", search)
         self.assertNotIn("gap 的 PatSnap 主路径优先且不调用 EPO，也不生成 P011 batch", search)
         self.assertNotIn("gap 的 PatSnap 主路径优先，不调用 AMiner、P011", search)
-        self.assertIn("恰好有 N-1 枚 `SENTENCE`", search)
-        self.assertIn("业务错误 `68300004`", search)
+        self.assertIn("恰好有 N-1 枚 `$SEN`", search)
+        self.assertIn("`$W2`", search)
         self.assertIn("Search v3 result 顶层合同", search)
         self.assertIn("严禁写入 v2/汇报字段", search)
         self.assertIn("`input_feature` 必须精确为", search)
@@ -923,7 +923,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
         )
         errors = []
         VALIDATOR._v3_validate_query(Path("search.json"), ui_dialect, features, "route", {"F1", "F2"}, errors)
-        self.assertTrue(any("not accepted by P002 API" in error for error in errors))
+        self.assertEqual(errors, [])
 
         valid_cases = (
             query("zh", ["F1"], ["数据聚合"], "TACD:(数据聚合)"),
@@ -1190,26 +1190,27 @@ class SearchV3FixtureTest(unittest.TestCase):
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 
     def test_p002_operator_tokens_are_exact(self):
-        tokens = [token for token, _ in VALIDATOR._v3_marked_tokens("sentencepiece W/20 W/2foo sentence W/2 SENTENCE SENTENCE* W/2*")]
-        self.assertEqual(tokens.count(VALIDATOR.V3_W2_TOKEN), 1)
-        self.assertEqual(tokens.count(VALIDATOR.V3_SENTENCE_TOKEN), 1)
+        tokens = [token for token, _ in VALIDATOR._v3_marked_tokens("sentencepiece sentences W/20 W/2foo sentence W/2 $W2 $SEN SENTENCE SENTENCE* W/2* $W2foo")]
+        self.assertEqual(tokens.count(VALIDATOR.V3_W2_TOKEN), 2)
+        self.assertEqual(tokens.count(VALIDATOR.V3_SENTENCE_TOKEN), 2)
         self.assertIn("sentencepiece", tokens)
+        self.assertIn("sentences", tokens)
         self.assertIn("sentence", tokens)
 
-    def test_multiword_term_requires_w2_between_each_adjacent_word(self):
+    def test_declared_multiword_term_requires_w2_between_each_adjacent_word(self):
         features = {"F1": {"translation_variants_en": ["data aggregation proximity"]}}
         query = {
             "query_id": "q",
             "scope": {"gap_route_id": "route", "language": "en", "purpose": "gap_feature_proximity", "target_feature_ids": ["F1"]},
-            "query_text": "TACD:(data W/2 aggregation proximity)",
+            "query_text": "TACD:(data $W2 aggregation proximity)",
             "expression_source": "translation_variants_en",
             "term_groups": [{"target_feature_id": "F1", "terms": ["data aggregation proximity"], "source": "F1.translation_variants_en"}],
         }
         self.assertFalse(VALIDATOR._v3_groups_have_w2(query))
-        query["query_text"] = "TACD:(data W/2 aggregation W/2 proximity)"
+        query["query_text"] = "TACD:(data $W2 aggregation $W2 proximity)"
         self.assertTrue(VALIDATOR._v3_groups_have_w2(query))
 
-    def test_legacy_analytics_operator_tokens_are_exact(self):
+    def test_canonical_dollar_operator_tokens_are_exact(self):
         for value, expected in (
             ("$W2", True),
             ("$W20", True),
@@ -1219,15 +1220,15 @@ class SearchV3FixtureTest(unittest.TestCase):
             ("$SENSOR", False),
         ):
             with self.subTest(value=value):
-                self.assertEqual(bool(VALIDATOR.V3_LEGACY_PROXIMITY_RE.search(value)), expected)
+                self.assertEqual(bool(VALIDATOR.V3_CANONICAL_PROXIMITY_RE.fullmatch(value)), expected)
 
-    def test_old_analytics_ui_dialect_fails_top_level_validation(self):
+    def test_canonical_dollar_dialect_passes_top_level_validation(self):
         root, search_path = self.fixture()
         result = json.loads(search_path.read_text(encoding="utf-8"))
         self.rewrite_query(root, result, "q_en", "TACD:(data $W2 aggregation)")
         search_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("not accepted by P002 API" in error for error in errors))
+        self.assertEqual(errors, [])
 
     def test_screen_remains_v2(self):
         root, _ = self.fixture()

@@ -13,7 +13,7 @@
 - 论文优先的 gap route 仍先走论文；进入 patent source 时才应用智慧芽顺序。
 - Fetch 不接入智慧芽：Google Patents → 其他公共来源 → EPO。
 - 智慧芽技术文本查询必须包含 `TACD:(...)`；允许 CPC、IPC、日期等辅助过滤，但不得用其他文本字段替代 TACD。
-- 中文优先；P002 live API 专有术语内部默认 `W/2`，不同技术特征之间默认 `SENTENCE`。Analytics UI 的 `$W2` / `$SEN` 在当前 P002 API 上返回业务语法错误，不得混用。中文查询不使用通配符；英文词形变化只允许安全的词尾 `*`，不使用 `?`、`#`。
+- 中文优先；P002 live API 对声明的多词术语使用 `$W2`，不同技术特征之间使用 `$SEN`。中文查询不使用通配符；英文词形变化只允许安全的词尾 `*`，不使用 `?`、`#`。
 - 候选上限按每个 `query_id` 独立计算：默认 100；同一查询连续两次有效 probe 超过 100 后放宽至 150。错误既不累计也不重置，`total=0` 重置到 100；查询文本或冻结 scope 改变时使用新的 `query_id` 和状态。
 - P002 负责 M3 检索；M4 才在双语结果去重后使用 P011 分批补齐摘要；P012 不使用。
 - 新 Feature attempt 使用 v3；当前 selected patent-gap Search 在 M3 使用 v3、Screen 仍保持 v2，M4 再迁移 Screen v3。历史 v2 和 `attempt_legacy_001` 不回填。
@@ -40,7 +40,7 @@
 | M0 | completed | 计划落盘与协作基线 | 本文件 | 文档完整、工作树仅含计划文件 |
 | M1 | completed | Retrieval contract v3 与 Feature 中文检索素材 | `.claude/agents/feature.md`, validator, tests | 新 attempt 要求 `synonyms_cn` 非空、`key_terms_cn` 为 2–4 项；v2 历史输入保持有效 |
 | M2 | completed | 最小 PatSnap MCP：P002 + P011 | `mcp_servers_mac/patsnap-search-mcp/`, `.env.example`, README | 假 HTTP 单测覆盖鉴权、业务错误、工作区约束、原子写入、P011 100 条上限；无真实 API 调用 |
-| M3 | completed | Search 路由、中文优先语法、100→150 收敛证据 | `.claude/agents/search.md`, `patent-rounds.md`, validator, tests | PatSnap 只能用于 patent gap；中文先于英文；TACD、P002 `W/2` / `SENTENCE` 和超限证据 fail-closed |
+| M3 | completed | Search 路由、中文优先语法、100→150 收敛证据 | `.claude/agents/search.md`, `patent-rounds.md`, validator, tests | PatSnap 只能用于 patent gap；中文先于英文；TACD、P002 `$W2` / `$SEN` 和超限证据 fail-closed |
 | M4 | completed | 双语去重、P011 enriched log 与 Screen provider 上限 | `.claude/agents/screen.md`, validator, tests | 中文 provenance 优先；P011 按 100 分批；EPO 1–80、PatSnap 1–100/150 分别校验 |
 | M5 | completed | 全量离线回归与文档收口 | README、计划状态、必要契约文档 | 两个 MCP module 的 test/vet/gofmt、全部 unittest、workflow/workspace validator、Fetch 无 PatSnap 静态门禁和 `git diff --check` 全部通过；真实 canary 仅在用户明确授权后执行 |
 

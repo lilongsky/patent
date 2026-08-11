@@ -114,6 +114,23 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         feature_path.write_text(json.dumps(feature, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         query_dir = root / "canonical-query-suite"
         self.assertEqual(VALIDATOR.compile_patsnap_query_suite(feature_path, query_dir, "gap_route_001", ["F1"]), [])
+        queries = {
+            path.name: json.loads(path.read_text(encoding="utf-8"))
+            for path in query_dir.glob("*.json")
+        }
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        for call in search["patsnap_calls"]:
+            evidence_path = root / call["evidence_file"]
+            evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+            query = queries["patsnap_zh_feature_cn.json"] if call["query_id"] == "q_zh" else queries["patsnap_en_machine.json"]
+            normalized = query["query_text"] + " AND PBDT:[* TO 20240201]"
+            body = json.loads(evidence["request"]["body"])
+            body["query_text"] = normalized
+            evidence["request"]["body"] = json.dumps(body, separators=(",", ":"))
+            evidence["query_validation"]["normalized_query"] = normalized
+            evidence["query_sha256"] = hashlib.sha256(normalized.encode()).hexdigest()
+            evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence["recorded_at"])
+            evidence_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         semantic_path = root / "semantic.json"
         semantic_path.write_text(json.dumps({"gap_route_id": "gap_route_001", "target_feature_ids": ["F1"]}) + "\n", encoding="utf-8")
         attempt_dir = root / "attempts/search_round_001/attempt_001"
@@ -134,11 +151,42 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         self.assertEqual(first.read_bytes(), second.read_bytes())
         self.assertEqual(hashlib.sha256(first.read_bytes()).hexdigest(), hashlib.sha256(second.read_bytes()).hexdigest())
 
+    def test_compiler_prefers_short_material_and_emits_canonical_proximity(self):
+        root, attempt_dir, feature_path, query_dir, semantic_path = self.fixture()
+        feature = json.loads(feature_path.read_text(encoding="utf-8"))
+        feature["atomic_features"][0].update({
+            "feature_cn": "普通自然语言特征描述包含很多无关词",
+            "key_terms_cn": ["信号 聚合", "日志 处理"],
+            "synonyms_cn": ["信号 组合", "日志 分析"],
+            "feature_native_en": "adaptive signal processing module with ordinary context words",
+            "synonyms_en": ["signal processing", "adaptive signal processing unit"],
+            "translation_variants_en": ["signal processing", "a much longer translation phrase"],
+        })
+        second = dict(feature["atomic_features"][0])
+        second["id"] = "F2"
+        feature["atomic_features"].append(second)
+        feature_path.write_text(json.dumps(feature, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.compile_patsnap_query_suite(feature_path, query_dir, "gap_route_001", ["F1", "F2"]), [])
+
+        zh = json.loads((query_dir / "patsnap_zh_feature_cn.json").read_text(encoding="utf-8"))
+        native = json.loads((query_dir / "patsnap_en_native.json").read_text(encoding="utf-8"))
+        machine = json.loads((query_dir / "patsnap_en_machine.json").read_text(encoding="utf-8"))
+        for query in (zh, native, machine):
+            self.assertIn("$SEN", query["query_text"])
+            self.assertIn("$W2", query["query_text"])
+        self.assertEqual(zh["term_groups"][0]["source"], "F1.key_terms_cn")
+        self.assertEqual(native["term_groups"][0]["source"], "F1.synonyms_en")
+        self.assertEqual(machine["term_groups"][0]["terms"], ["signal processing"])
+        self.assertNotIn("普通自然语言特征描述包含很多无关词", zh["query_text"])
+        self.assertNotIn("ordinary context words", native["query_text"])
+        self.assertNotIn("much longer translation phrase", machine["query_text"])
+
     def test_accepted_single_language_dedup_and_chinese_primary(self):
         root, attempt_dir, feature_path, query_dir, semantic_path, _, _ = self.accepted_fixture()
         zh_probe = attempt_dir / "evidence/zh_probe.json"
         recorded_at = json.loads(zh_probe.read_text(encoding="utf-8"))["recorded_at"]
-        fixtures.write_v3_evidence(zh_probe, "TACD:(数据聚合)", "20240201", 0, evidence_schema_version=3, recorded_at=recorded_at)
+        zh_query = json.loads((query_dir / "patsnap_zh_feature_cn.json").read_text(encoding="utf-8"))["query_text"]
+        fixtures.write_v3_evidence(zh_probe, zh_query, "20240201", 0, evidence_schema_version=3, recorded_at=recorded_at)
         (attempt_dir / "evidence/zh_materialize.json").unlink()
         (attempt_dir / "evidence/p011_batch_001.json").unlink()
         p011_path = attempt_dir / "evidence/p011_batch_002.json"
