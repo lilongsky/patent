@@ -44,7 +44,7 @@ from .db import (
     _advisory_lock,
     _workspace_root,
 )
-from .graph import TechnicalState, run_m2_graph
+from .graph import TECHNICAL_FIELDS, TechnicalState, read_checkpoint_state, run_m2_graph
 from .model_client import (
     ModelTechnicalError,
     build_model,
@@ -109,6 +109,7 @@ M3_MODELS = {
     "fetch": ("deepseek_flash", "high"),
     "compare": ("deepseek_pro", "max"),
 }
+COORDINATOR_MODELS = {"coordinator": ("deepseek_pro", "high")}
 JUDGE_MODELS = {"judge": ("deepseek_pro", "max")}
 REPORT_MODELS = {"report": ("deepseek_flash", "max")}
 REPORT_TASK_KEY = "report"
@@ -118,8 +119,32 @@ M52_TASK_KEY = "judge:m5-2"
 M52_SCHEMA_VERSION = 1
 M53_TASK_KEY = REPORT_TASK_KEY
 M53_SCHEMA_VERSION = 1
+M54_TASK_KEY = "coordinator"
 M52_MAX_ROUNDS = 2
 M52_MAX_EVIDENCE_PER_REQUEST = 3
+M54_WAITING_TYPES = {
+    "user_pdf",
+    "manual_paper_pdf",
+    "common_knowledge_evidence",
+    "task_info_model",
+    "feature_model",
+    "selected_completed_judge",
+    "selected_m5_1_needs_common_knowledge",
+    "m4_terminal",
+    "manual_exhausted",
+    "m5_2_model_error",
+    "manual_scheduling_deferred_m4_12",
+    "paper_round_003_deferred_m4_12",
+}
+M54_COORDINATOR_PROMPT = (
+    "You are the workflow Coordinator. You only coordinate the technical workflow and ask "
+    "the user for missing input in natural language. Do not do professional patent work, "
+    "call tools, or invent task/document identities. The Runner owns durable state. Return "
+    "exactly status, waiting_input_type, task_id, doc_id, node_position, and message. "
+    "status is waiting or ready; doc_id is null when not applicable; node_position is waiting. "
+    "The message is returned for this turn only and is never persisted. On an unsatisfied "
+    "answer return waiting with the same technical fields. Never complete the case."
+)
 REPORT_REQUIRED_HEADINGS = (
     "## 一、结论速览",
     "## 二、审查依据和判断标准",
@@ -399,6 +424,16 @@ class PScreenAgentResultSchema(TypedDict):
     need_fulltext: list[PScreenItemSchema]
 
 
+@with_config(ConfigDict(extra="forbid", strict=True))
+class CoordinatorInterruptSchema(TypedDict):
+    status: Literal["waiting", "ready", "complete"]
+    waiting_input_type: str
+    task_id: str
+    doc_id: str | None
+    node_position: Literal["waiting"]
+    message: str
+
+
 class M2Error(BusinessRuleError):
     pass
 
@@ -457,7 +492,7 @@ def _execution_routes(profile: str, routes: Mapping[str, dict] | None) -> dict[s
             raise M2Error("fixture execution cannot use formal route snapshots")
         snapshots = {}
         contracts = {
-            "coordinator": ("fake-coordinator", "low"),
+            **COORDINATOR_MODELS,
             "feature": ("fake-feature", "low"),
             "fetch": ("deepseek_flash", "high"),
             **M3_MODELS,
@@ -1704,6 +1739,10 @@ def _invoke_candidate_model(
                     raise M2Error("judge_agent_failed") from None
                 raise M2Error("report_agent_failed") from None
             if fixed_invoke is not None:
+                if role == "coordinator":
+                    if isinstance(error, M2Error):
+                        raise
+                    raise M2Error("coordinator_model_invocation_failed") from None
                 raise
             raise M2Error(f"{task_key} model returned no valid structured output") from None
         if started is not None:
@@ -3133,6 +3172,53 @@ def _model_callbacks(context: Mapping[str, object], task_key: str, prompt_sha256
     return [Telemetry()]
 
 
+def create_langchain_coordinator_agent(
+    model: object, case_workspace: Path, prompt: str | None = None,
+) -> Callable[[dict], object]:
+    del case_workspace
+    from langchain.agents import create_agent
+    import langsmith as ls
+
+    system_prompt = M54_COORDINATOR_PROMPT if prompt is None else prompt
+    graph = create_agent(
+        model=model,
+        tools=[],
+        system_prompt=system_prompt,
+        response_format=ToolStrategy(CoordinatorInterruptSchema, handle_errors=False),
+        checkpointer=False,
+        store=None,
+        name="coordinator",
+    )
+
+    def invoke(context: dict) -> object:
+        technical_state = {
+            field: context[field]
+            for field in TECHNICAL_FIELDS
+            if field in context
+        }
+        payload = {
+            "case_id": context["case_id"],
+            "technical_state": technical_state,
+            "user_input": context.get("user_input"),
+        }
+        callbacks = _model_callbacks(
+            context, M54_TASK_KEY, hashlib.sha256(system_prompt.encode()).hexdigest()
+        )
+        with ls.tracing_context(enabled=False):
+            result = invoke_model(
+                lambda: graph.invoke(
+                    {"messages": [{"role": "user", "content": json.dumps(payload)}]},
+                    {"callbacks": callbacks},
+                )
+            )
+        if not isinstance(result, dict) or "structured_response" not in result:
+            raise M2Error("coordinator_output_invalid")
+        return result["structured_response"]
+
+    invoke._records_model_calls = True
+    return invoke
+
+
 def create_langchain_task_info_builder(
     model: object, case_workspace: Path
 ) -> Callable[[dict], object]:
@@ -4513,6 +4599,18 @@ def _judge_route(routes: Mapping[str, dict]) -> dict:
         for candidate in _route_candidates(route)
     ):
         raise M2Error("M5.1 route contract mismatch: judge")
+    return route
+
+
+def _coordinator_route(routes: Mapping[str, dict]) -> dict:
+    route = routes.get("coordinator")
+    model, effort = COORDINATOR_MODELS["coordinator"]
+    if route is None or any(
+        candidate["model_alias"] != model
+        or candidate["reasoning_effort_requested"] != effort
+        for candidate in _route_candidates(route)
+    ):
+        raise M2Error("M5.4 route contract mismatch: coordinator")
     return route
 
 
@@ -21429,6 +21527,428 @@ def _technical_state(
     }
 
 
+def _m54_waiting_type(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        raise M2Error("coordinator_waiting_type_invalid")
+    if value not in M54_WAITING_TYPES and not value.startswith("fetch_adapter:"):
+        raise M2Error("coordinator_waiting_type_unknown")
+    return value
+
+
+def _m54_case_values(database: Path, case_id: str) -> tuple[str, str]:
+    with closing(sqlite3.connect(database)) as connection:
+        row = connection.execute(
+            "SELECT status, phase FROM cases WHERE case_id = ?", (case_id,)
+        ).fetchone()
+    if row is None:
+        raise M2Error("coordinator_case_missing")
+    return row[0], row[1]
+
+
+def _m54_task_exists(database: Path, case_id: str, task_key: str) -> bool:
+    with closing(sqlite3.connect(database)) as connection:
+        return connection.execute(
+            "SELECT 1 FROM tasks WHERE case_id = ? AND task_key = ?",
+            (case_id, task_key),
+        ).fetchone() is not None
+
+
+def _m54_ensure_task(database: Path, case_id: str, task_key: str) -> None:
+    role = {
+        "target-fetch": "fetch",
+        "task-info": "coordinator",
+        "feature": "feature",
+        M51_TASK_KEY: "judge",
+        M52_TASK_KEY: "judge",
+        "barrier:paper-loop": "coordinator",
+    }.get(task_key, "coordinator")
+    with transaction(database) as connection:
+        row = connection.execute(
+            "SELECT role FROM tasks WHERE case_id = ? AND task_key = ?",
+            (case_id, task_key),
+        ).fetchone()
+        if row is None:
+            connection.execute(
+                "INSERT INTO tasks(case_id, task_key, role, created_at) VALUES (?, ?, ?, ?)",
+                (case_id, task_key, role, _now()),
+            )
+        elif row[0] != role:
+            raise M2Error("coordinator_waiting_task_role_mismatch")
+
+
+def _m54_doc_ids(database: Path, workspace: Path, case_id: str) -> set[str]:
+    with closing(sqlite3.connect(database)) as connection:
+        task_keys = [row[0] for row in connection.execute(
+            "SELECT task_key FROM tasks WHERE case_id = ?", (case_id,)
+        )]
+        selections = [
+            (row[0], row[1], row[2])
+            for row in connection.execute(
+                "SELECT task_key, artifact_path, artifact_sha256 "
+                "FROM task_selections WHERE case_id = ? AND action = 'select' "
+                "ORDER BY selection_seq",
+                (case_id,),
+            )
+        ]
+    ids = set()
+    for task_key in task_keys:
+        for token in task_key.split(":"):
+            if _canonical_doc_id(token) is not None:
+                ids.add(token)
+    for task_key, path, sha256 in selections:
+        try:
+            _registered_artifact(database, workspace, case_id, path, sha256)
+            value = json.loads((workspace / path).read_text(encoding="utf-8"))
+        except (M2Error, OSError, UnicodeError, json.JSONDecodeError):
+            continue
+
+        def collect(item: object, key: str | None = None) -> None:
+            if isinstance(item, Mapping):
+                for child_key, child in item.items():
+                    collect(child, str(child_key))
+            elif isinstance(item, list):
+                for child in item:
+                    collect(child, key)
+            elif key in {"doc_id", "document_id", "external_doc_id", "npl_id"}:
+                if isinstance(item, str) and item:
+                    ids.add(item)
+
+        collect(value)
+    return ids
+
+
+def _m54_task_key(
+    database: Path, workspace: Path, case_id: str, result: Mapping[str, object],
+    waiting_input_type: str,
+) -> str:
+    candidates = [result.get("task_key")]
+    for field in (
+        "barrier_path", "manual_barrier_path", "judge_result_path", "packet_path",
+    ):
+        path = result.get(field)
+        if not isinstance(path, str):
+            continue
+        with closing(sqlite3.connect(database)) as connection:
+            row = connection.execute(
+                "SELECT task_key FROM artifacts WHERE case_id = ? AND relative_path = ?",
+                (case_id, path),
+            ).fetchone()
+        if row is not None:
+            candidates.append(row[0])
+    if waiting_input_type == "user_pdf" or waiting_input_type.startswith("fetch_adapter:"):
+        candidates.append("target-fetch")
+    elif waiting_input_type in {
+        "common_knowledge_evidence", "selected_m5_1_needs_common_knowledge",
+    }:
+        candidates.extend((M52_TASK_KEY, M51_TASK_KEY))
+    elif waiting_input_type == "manual_paper_pdf":
+        with closing(sqlite3.connect(database)) as connection:
+            candidates.extend(row[0] for row in connection.execute(
+                "SELECT task_key FROM tasks WHERE case_id = ? "
+                "AND task_key LIKE 'barrier:manual-paper%' ORDER BY task_key",
+                (case_id,),
+            ))
+    elif waiting_input_type == "task_info_model":
+        candidates.append("task-info")
+    elif waiting_input_type == "feature_model":
+        candidates.append("feature")
+    elif waiting_input_type == "selected_completed_judge":
+        candidates.append(M51_TASK_KEY)
+    elif waiting_input_type in {"m4_terminal", "manual_exhausted"}:
+        candidates.append(M51_TASK_KEY)
+    elif waiting_input_type in {
+        "manual_scheduling_deferred_m4_12", "paper_round_003_deferred_m4_12",
+    }:
+        candidates.append("barrier:paper-loop")
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate and _m54_task_exists(
+            database, case_id, candidate
+        ):
+            return candidate
+    for candidate in candidates:
+        if not isinstance(candidate, str) or not candidate:
+            continue
+        if candidate in {
+            "target-fetch", "task-info", "feature", M51_TASK_KEY, M52_TASK_KEY,
+            "barrier:paper-loop",
+        }:
+            _m54_ensure_task(database, case_id, candidate)
+            return candidate
+    raise M2Error("coordinator_waiting_task_missing")
+
+
+def _m54_state_for_result(
+    database: Path, workspace: Path, case_id: str, result: Mapping[str, object],
+) -> TechnicalState:
+    waiting_input_type = _m54_waiting_type(result.get("waiting_input_type"))
+    task_key = _m54_task_key(database, workspace, case_id, result, waiting_input_type)
+    return _technical_state(
+        database,
+        case_id,
+        "waiting",
+        task_key=task_key,
+        waiting_input_type=waiting_input_type,
+    )
+
+
+def _m54_state_from_case(
+    database: Path, workspace: Path, case_id: str,
+) -> TechnicalState | None:
+    status, phase = _m54_case_values(database, case_id)
+    if status != "waiting_user":
+        return None
+    phase_types = {
+        "awaiting_target_pdf": "user_pdf",
+        "manual_paper_pdf": "manual_paper_pdf",
+        "m5_1_common_knowledge": "common_knowledge_evidence",
+        "m5_2_common_knowledge": "common_knowledge_evidence",
+        "m5_2_model_error": "common_knowledge_evidence",
+    }
+    waiting_input_type = phase_types.get(phase)
+    if waiting_input_type is None:
+        return None
+    return _m54_state_for_result(
+        database, workspace, case_id,
+        {"waiting_input_type": waiting_input_type},
+    )
+
+
+def _m54_read_state(
+    database: Path, workspace: Path, case_id: str,
+) -> TechnicalState | None:
+    try:
+        state = asyncio.run(read_checkpoint_state(database, case_id))
+    except (ValueError, OSError, sqlite3.Error) as error:
+        raise M2Error("coordinator_checkpoint_invalid") from error
+    if state is not None and state["node_position"] == "waiting":
+        return state
+    return _m54_state_from_case(database, workspace, case_id)
+
+
+def _m54_write_state(database: Path, state: TechnicalState) -> None:
+    def same_state(_state: TechnicalState) -> TechnicalState:
+        return state
+
+    try:
+        asyncio.run(run_m2_graph(
+            database,
+            state["case_id"],
+            state,
+            coordinator=same_state,
+            target_fetch=same_state,
+            task_info=same_state,
+            feature=same_state,
+            resume=False,
+        ))
+    except (ValueError, OSError, sqlite3.Error) as error:
+        raise M2Error("coordinator_checkpoint_write_failed") from error
+
+
+def _m54_input_satisfied(
+    database: Path, workspace: Path, case_id: str, state: TechnicalState,
+) -> bool:
+    waiting_input_type = state["waiting_input_type"]
+    if waiting_input_type == "user_pdf":
+        return _selected_target(database, workspace, case_id) is not None
+    if waiting_input_type == "task_info_model":
+        return _selection_json(database, workspace, case_id, "task-info") is not None
+    if waiting_input_type == "feature_model":
+        return _selection_json(database, workspace, case_id, "feature") is not None
+    if waiting_input_type == "selected_completed_judge":
+        return _m53_selected_judge(database, workspace, case_id) is not None
+    if waiting_input_type in {
+        "common_knowledge_evidence", "selected_m5_1_needs_common_knowledge",
+    }:
+        m52 = _selection_json(database, workspace, case_id, M52_TASK_KEY)
+        if m52 is not None and m52[1].get("status") == "judge_selected":
+            return True
+        m51 = _selection_json(database, workspace, case_id, M51_TASK_KEY)
+        return m51 is not None and m51[1].get("status") == "completed" \
+            and m51[1].get("needs_common_knowledge") is None
+    if waiting_input_type == "m4_terminal":
+        return _m51_gate(database, workspace, case_id)[0]
+    if waiting_input_type == "manual_paper_pdf":
+        task_keys = [state["task_id"]]
+        with closing(sqlite3.connect(database)) as connection:
+            task_keys.extend(row[0] for row in connection.execute(
+                "SELECT task_key FROM tasks WHERE case_id = ? "
+                "AND task_key LIKE 'barrier:manual-paper%'",
+                (case_id,),
+            ))
+        for task_key in dict.fromkeys(task_keys):
+            if not isinstance(task_key, str) or not task_key:
+                continue
+            selected = _selection_json(database, workspace, case_id, task_key)
+            if selected is not None and selected[1].get("status") == "closed":
+                return True
+    return False
+
+
+def _m54_validate_output(
+    value: object,
+    database: Path,
+    state: TechnicalState,
+    known_doc_ids: set[str],
+    input_satisfied: bool,
+) -> dict:
+    if isinstance(value, Mapping) and set(value) == {"structured_response"}:
+        value = value["structured_response"]
+    if not isinstance(value, Mapping):
+        raise M2Error("coordinator_output_invalid")
+    required = {
+        "status", "waiting_input_type", "task_id", "doc_id", "node_position", "message",
+    }
+    if set(value) != required:
+        raise M2Error("coordinator_output_fields_invalid")
+    if value["status"] not in {"waiting", "ready", "complete"}:
+        raise M2Error("coordinator_output_status_invalid")
+    if value["waiting_input_type"] != state["waiting_input_type"]:
+        raise M2Error("coordinator_output_waiting_type_mismatch")
+    if not isinstance(value["task_id"], str) or value["task_id"] != state["task_id"]:
+        raise M2Error("coordinator_output_task_invalid")
+    if not _m54_task_exists(database, state["case_id"], state["task_id"]):
+        raise M2Error("coordinator_output_task_missing")
+    if value["doc_id"] is not None and (
+        not isinstance(value["doc_id"], str) or value["doc_id"] not in known_doc_ids
+    ):
+        raise M2Error("coordinator_output_doc_invalid")
+    if value["node_position"] != "waiting":
+        raise M2Error("coordinator_output_node_invalid")
+    if not isinstance(value["message"], str) or not value["message"].strip():
+        raise M2Error("coordinator_output_message_invalid")
+    if value["status"] == "complete":
+        raise M2Error("coordinator_cannot_complete_case")
+    if value["status"] == "ready" and not input_satisfied:
+        raise M2Error("coordinator_ready_before_input")
+    return dict(value)
+
+
+def _m54_call(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    profile: str,
+    route: Mapping[str, object],
+    coordinator_agent: Callable[[dict], object] | None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    state: TechnicalState,
+    user_input: str | None,
+    *,
+    doc_id: str | None = None,
+) -> dict:
+    route = _coordinator_route({"coordinator": dict(route)})
+    if profile == "fixture" and not callable(coordinator_agent):
+        raise M2Error("M5.4 fixture requires a Coordinator agent")
+    if profile == "formal" and coordinator_agent is not None:
+        raise M2Error("formal M5.4 Coordinator is fixed by the runtime")
+    if profile == "formal" and (
+        runtime_candidates is None or "coordinator" not in runtime_candidates
+    ):
+        raise M2Error("M5.4 formal model candidates are not configured")
+    known_doc_ids = _m54_doc_ids(database, workspace, case_id)
+    input_satisfied = _m54_input_satisfied(database, workspace, case_id, state)
+
+    def invoke(context: dict, agent: Callable[[dict], object]) -> object:
+        return _m54_validate_output(
+            agent(context), database, state, known_doc_ids, input_satisfied,
+        )
+
+    context = {
+        **state,
+        "doc_id": doc_id,
+        "user_input": user_input,
+        "execution_profile": profile,
+    }
+    value, attempt_id, _attempt_dir = _m4_4_model(
+        database,
+        workspace,
+        case_id,
+        M54_TASK_KEY,
+        route,
+        profile,
+        threading.BoundedSemaphore(1),
+        invoke,
+        coordinator_agent,
+        None if runtime_candidates is None else runtime_candidates.get("coordinator"),
+        M54_COORDINATOR_PROMPT,
+        context,
+        "coordinator",
+        create_langchain_coordinator_agent,
+    )
+    terminate_attempt(database, case_id, M54_TASK_KEY, attempt_id, "completed")
+    return {
+        "case_id": case_id,
+        "status": value["status"],
+        "waiting_input_type": value["waiting_input_type"],
+        "task_id": value["task_id"],
+        "doc_id": value["doc_id"],
+        "node_position": value["node_position"],
+        "message": value["message"],
+        "coordinator_attempt_id": attempt_id,
+    }
+
+
+def _m54_is_waiting_result(
+    database: Path, case_id: str, result: object,
+) -> bool:
+    if not isinstance(result, Mapping) or not isinstance(result.get("waiting_input_type"), str):
+        return False
+    status, _phase = _m54_case_values(database, case_id)
+    result_status = result.get("status")
+    if status == "waiting_user" and not (
+        isinstance(result_status, str) and result_status.startswith("blocked")
+    ):
+        return True
+    return (
+        isinstance(result_status, str)
+        and (
+            result_status.startswith(("waiting", "deferred"))
+            or result_status.endswith("manual_scheduling_deferred")
+        )
+    )
+
+
+def _m54_prepare_wait(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    result: Mapping[str, object],
+    profile: str,
+    route: Mapping[str, object],
+    coordinator_agent: Callable[[dict], object] | None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    user_input: str | None,
+) -> tuple[dict | None, bool]:
+    state = _m54_state_for_result(database, workspace, case_id, result)
+    _m54_write_state(database, state)
+    current_status, current_phase = _m54_case_values(database, case_id)
+    if current_status != "waiting_user":
+        _update_case(
+            database,
+            case_id,
+            "waiting_user",
+            current_phase or state["waiting_input_type"],
+        )
+    satisfied = _m54_input_satisfied(database, workspace, case_id, state)
+    if satisfied and user_input is None:
+        return None, True
+    response = _m54_call(
+        database,
+        workspace,
+        case_id,
+        profile,
+        route,
+        coordinator_agent,
+        runtime_candidates,
+        state,
+        user_input,
+        doc_id=result.get("doc_id") if isinstance(result.get("doc_id"), str) else None,
+    )
+    if response["status"] == "waiting":
+        return response, False
+    return None, True
+
+
 def _coordinate_m2(
     database: Path,
     case_workspace: Path,
@@ -21495,7 +22015,7 @@ def _coordinate_m2(
     return _technical_state(database, case_id, "feature", task_key="feature")
 
 
-def run_case(
+def _run_case_impl(
     workspace_root: Path,
     identifier: str,
     *,
@@ -21875,13 +22395,114 @@ def run_case(
                 return result
             return {"case_id": case_id, "status": "feature_selected"}
         if waiting == "user_pdf":
-            return {"case_id": case_id, "status": "waiting_user_pdf"}
+            return {
+                "case_id": case_id,
+                "status": "waiting_user_pdf",
+                "waiting_input_type": "user_pdf",
+                "task_key": "target-fetch",
+            }
         if waiting == "task_info_model":
-            return {"case_id": case_id, "status": "blocked_task_info_builder"}
+            return {
+                "case_id": case_id,
+                "status": "blocked_task_info_builder",
+                "waiting_input_type": "task_info_model",
+                "task_key": "task-info",
+            }
         if waiting == "feature_model":
-            return {"case_id": case_id, "status": "blocked_feature_agent"}
+            return {
+                "case_id": case_id,
+                "status": "blocked_feature_agent",
+                "waiting_input_type": "feature_model",
+                "task_key": "feature",
+            }
     return {
         "case_id": case_id,
         "status": "blocked_configuration",
         "barrier": waiting,
+        "waiting_input_type": waiting,
+        "task_key": "target-fetch" if isinstance(waiting, str) and waiting.startswith("fetch_adapter:") else "",
     }
+
+
+def run_case(
+    workspace_root: Path,
+    identifier: str,
+    *args,
+    coordinator_agent: Callable[[dict], object] | None = None,
+    user_input: str | None = None,
+    m5_4: bool = False,
+    **kwargs,
+) -> dict:
+    """Run the legacy stages and add the M5.4 technical waiting boundary."""
+    if user_input is not None and not isinstance(user_input, str):
+        raise M2Error("coordinator user_input must be a string")
+    profile = kwargs.get("execution_profile", "fixture")
+    enabled = (
+        m5_4
+        or coordinator_agent is not None
+        or user_input is not None
+    )
+    if not enabled:
+        return _run_case_impl(workspace_root, identifier, *args, **kwargs)
+
+    route_snapshots = _execution_routes(profile, kwargs.get("routes"))
+    _coordinator_route(route_snapshots)
+    runtime_candidates = kwargs.get("runtime_candidates")
+    case_id, case_workspace, database = _case_paths(workspace_root, identifier)
+    pending_input = user_input
+
+    if kwargs.get("resume"):
+        with case_lock(case_workspace):
+            status, _phase = _m54_case_values(database, case_id)
+            state = None if status == "completed" else _m54_read_state(
+                database, case_workspace, case_id
+            )
+            if state is not None:
+                pending = {
+                    "case_id": case_id,
+                    "status": "waiting",
+                    "waiting_input_type": state["waiting_input_type"],
+                    "task_key": state["task_id"],
+                }
+                response, ready = _m54_prepare_wait(
+                    database,
+                    case_workspace,
+                    case_id,
+                    pending,
+                    profile,
+                    route_snapshots["coordinator"],
+                    coordinator_agent,
+                    runtime_candidates,
+                    user_input,
+                )
+                if response is not None:
+                    return response
+                if not ready:
+                    return pending
+                pending_input = None
+        kwargs = dict(kwargs)
+
+    for round_number in range(2):
+        result = _run_case_impl(workspace_root, identifier, *args, **kwargs)
+        if not _m54_is_waiting_result(database, case_id, result):
+            return result
+        with case_lock(case_workspace):
+            response, ready = _m54_prepare_wait(
+                database,
+                case_workspace,
+                case_id,
+                result,
+                profile,
+                route_snapshots["coordinator"],
+                coordinator_agent,
+                runtime_candidates,
+                pending_input,
+            )
+        if response is not None:
+            return response
+        if not ready or round_number:
+            return result
+        kwargs = dict(kwargs)
+        kwargs["resume"] = True
+        pending_input = None
+    return result

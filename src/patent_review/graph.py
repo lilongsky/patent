@@ -150,3 +150,34 @@ async def run_m2_graph(
             result = await graph.ainvoke(graph_input, config)
     _validate_state(result, thread_id)
     return result
+
+
+async def read_checkpoint_state(
+    database: Path,
+    thread_id: str,
+) -> TechnicalState | None:
+    """Read only the persisted technical channels for one workflow thread."""
+    if not thread_id:
+        raise ValueError("thread_id is required")
+    await asyncio.to_thread(migrate, database)
+    config = {"configurable": {"thread_id": thread_id}}
+    with ls.tracing_context(enabled=False):
+        async with AsyncSqliteSaver.from_conn_string(str(database)) as checkpointer:
+            for pragma in (
+                "PRAGMA journal_mode=WAL",
+                "PRAGMA synchronous=FULL",
+                "PRAGMA foreign_keys=ON",
+                "PRAGMA busy_timeout=30000",
+            ):
+                cursor = await checkpointer.conn.execute(pragma)
+                await cursor.close()
+            await checkpointer.setup()
+            checkpoint = await checkpointer.aget_tuple(config)
+    if checkpoint is None:
+        return None
+    channels = checkpoint.checkpoint.get("channel_values")
+    if not isinstance(channels, dict) or not TECHNICAL_FIELDS <= set(channels):
+        raise ValueError("checkpoint state is missing technical fields")
+    state = {field: channels[field] for field in TECHNICAL_FIELDS}
+    _validate_state(state, thread_id)
+    return state

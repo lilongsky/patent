@@ -409,6 +409,29 @@ def _fixture_m53(document: dict) -> dict:
     return {"report_agent": report}
 
 
+def _fixture_m54(document: dict) -> dict:
+    value = document.get("m5_4", document.get("coordinator"))
+    if not isinstance(value, dict):
+        return {}
+
+    def coordinator(context):
+        response = value.get("response", value.get("output", value))
+        if not isinstance(response, dict):
+            return response
+        return {
+            "status": response.get("status", "waiting"),
+            "waiting_input_type": response.get(
+                "waiting_input_type", context["waiting_input_type"]
+            ),
+            "task_id": response.get("task_id", context["task_id"]),
+            "doc_id": response.get("doc_id"),
+            "node_position": response.get("node_position", "waiting"),
+            "message": response.get("message", "请提供所需输入。"),
+        }
+
+    return {"coordinator_agent": coordinator}
+
+
 def _runtime(args) -> tuple[str, dict | None, dict | None]:
     if args.fixture is not None:
         return "fixture", None, None
@@ -494,6 +517,14 @@ def build_parser() -> argparse.ArgumentParser:
         milestone.add_argument(
             "--m5-3", action="store_true",
             help="generate and select the immutable final Markdown Report",
+        )
+        action.add_argument(
+            "--m5-4", action="store_true",
+            help="route user waits through the natural-language Coordinator",
+        )
+        action.add_argument(
+            "--answer", dest="user_input",
+            help="natural-language answer for the current Coordinator wait",
         )
         _add_runtime_options(action)
         action.add_argument(
@@ -694,6 +725,8 @@ def main(argv: list[str] | None = None) -> int:
                         m5_1=args.m5_1,
                         m5_2=args.m5_2,
                         m5_3=args.m5_3,
+                        m5_4=args.m5_4,
+                        user_input=args.user_input,
                         resume=action == ("case", "resume"),
                         execution_profile=execution_profile,
                         routes=routes,
@@ -731,6 +764,12 @@ def main(argv: list[str] | None = None) -> int:
                         **(
                             _fixture_m53(document)
                             if execution_profile == "fixture" and args.m5_3
+                            else {}
+                        ),
+                        **(
+                            _fixture_m54(document)
+                            if execution_profile == "fixture"
+                            and (args.m5_4 or "m5_4" in document or "coordinator" in document)
                             else {}
                         ),
                         **(
