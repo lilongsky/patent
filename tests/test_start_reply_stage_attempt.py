@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,19 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def tree_snapshot(root):
+    snapshot = {}
+    for path in sorted(root.rglob("*")):
+        relative = str(path.relative_to(root))
+        if path.is_symlink():
+            snapshot[relative] = ("symlink", os.readlink(path))
+        elif path.is_dir():
+            snapshot[relative] = ("directory",)
+        elif path.is_file():
+            snapshot[relative] = ("file", path.read_bytes())
+    return snapshot
 
 
 def load_module(name, relative):
@@ -273,16 +287,60 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
         self.assertEqual(before, self.state_path.read_bytes())
         self.assertFalse((outside / "attempt_001").exists())
 
-    def test_mkdir_failure_marks_registered_stage_interrupted_and_clears_marker(self):
+    def test_mkdir_failure_leaves_state_unchanged(self):
+        before = self.state_path.read_bytes()
         with mock.patch.object(STARTER, "create_attempt_dir", side_effect=OSError("mkdir failed")):
             with self.assertRaisesRegex(OSError, "mkdir failed"):
                 self.start("amendment-review")
         state = self.read_state()
-        task = state["tasks"]["amendment-review:oa_03"]
-        self.assertEqual(state["revision"], 2)
-        self.assertEqual(task["status"], "interrupted")
-        self.assertEqual(task["attempts"][0]["status"], "interrupted")
+        self.assertEqual(before, self.state_path.read_bytes())
+        self.assertEqual(state["revision"], 0)
+        self.assertNotIn("amendment-review:oa_03", state["tasks"])
         self.assertEqual(state["running_tasks"], [])
+        self.assertFalse((self.root / "attempts/amendment_review_oa_03/attempt_001").exists())
+
+    def test_parent_swap_does_not_create_stage_attempt_outside_workspace(self):
+        attempts = self.root / "attempts"
+        attempts.mkdir()
+        moved = self.root / "attempts-moved"
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        before = self.state_path.read_bytes()
+        real_make_directory = STARTER.SECURITY.make_directory
+        swapped = False
+
+        def swap_parent(root, relative, **kwargs):
+            nonlocal swapped
+            if not swapped:
+                swapped = True
+                attempts.rename(moved)
+                attempts.symlink_to(outside, target_is_directory=True)
+            return real_make_directory(root, relative, **kwargs)
+
+        try:
+            with mock.patch.object(STARTER.SECURITY, "make_directory", side_effect=swap_parent):
+                with self.assertRaisesRegex(ValueError, "untrusted symlink|not safely openable"):
+                    self.start("amendment-review")
+        finally:
+            if attempts.is_symlink():
+                attempts.unlink()
+            if moved.exists():
+                moved.rename(attempts)
+        self.assertTrue(swapped)
+        self.assertEqual(before, self.state_path.read_bytes())
+        self.assertFalse((outside / "amendment_review_oa_03").exists())
+
+    def test_state_commit_failure_removes_only_new_empty_attempt_directory(self):
+        lock_path = self.state_path.with_name(".workflow_state.json.lock")
+        lock_path.touch()
+        before = self.state_path.read_bytes()
+        entries = tree_snapshot(self.root)
+        with mock.patch.object(STARTER.UPDATER, "_write_state", side_effect=OSError("state write failed")):
+            with self.assertRaisesRegex(OSError, "state write failed"):
+                self.start("amendment-review")
+        self.assertEqual(before, self.state_path.read_bytes())
+        self.assertEqual(entries, tree_snapshot(self.root))
+        self.assertFalse((self.root / "attempts").exists())
         self.assertFalse((self.root / "attempts/amendment_review_oa_03/attempt_001").exists())
 
     def _subprocess_fixture(self):

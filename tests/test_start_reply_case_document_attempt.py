@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,19 @@ from tests.reply_test_helpers import ensure_selection_snapshots
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def tree_snapshot(root):
+    snapshot = {}
+    for path in sorted(root.rglob("*")):
+        relative = str(path.relative_to(root))
+        if path.is_symlink():
+            snapshot[relative] = ("symlink", os.readlink(path))
+        elif path.is_dir():
+            snapshot[relative] = ("directory",)
+        elif path.is_file():
+            snapshot[relative] = ("file", path.read_bytes())
+    return snapshot
 
 
 def load_module(name, relative):
@@ -133,7 +147,7 @@ class CaseDocumentAttemptStartTest(unittest.TestCase):
     def test_duplicate_attempt_is_rejected_without_mutating_state(self):
         self.start()
         before = self.state_path.read_bytes()
-        with self.assertRaisesRegex(ValueError, "attempt_dir already exists"):
+        with self.assertRaisesRegex(ValueError, "not restartable"):
             self.start()
         self.assertEqual(before, self.state_path.read_bytes())
 
@@ -174,18 +188,62 @@ class CaseDocumentAttemptStartTest(unittest.TestCase):
         self.assertEqual(before, self.state_path.read_bytes())
         self.assertFalse((self.root / self.attempt_rel()).exists())
 
-    def test_mkdir_failure_marks_registered_attempt_interrupted_and_clears_running(self):
+    def test_mkdir_failure_leaves_state_unchanged(self):
+        before = self.state_path.read_bytes()
         with mock.patch.object(STARTER, "create_attempt_dir", side_effect=OSError("mkdir failed")):
             with self.assertRaisesRegex(OSError, "mkdir failed"):
                 self.start()
         state = self.read_state()
-        task = state["tasks"][self.task_key()]
-        self.assertEqual(state["revision"], 2)
-        self.assertEqual(task["status"], "interrupted")
-        self.assertEqual(task["attempts"][0]["status"], "interrupted")
+        self.assertEqual(before, self.state_path.read_bytes())
+        self.assertEqual(state["revision"], 0)
+        self.assertNotIn(self.task_key(), state["tasks"])
         self.assertEqual(state["running_tasks"], [])
         self.assertFalse((self.root / self.attempt_rel()).exists())
         self.assertEqual(WORKFLOW.validate_task_workspace(self.root), [])
+
+    def test_parent_swap_does_not_create_attempt_outside_workspace(self):
+        attempts = self.root / "attempts"
+        attempts.mkdir()
+        moved = self.root / "attempts-moved"
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        before = self.state_path.read_bytes()
+        real_make_directory = STARTER.SECURITY.make_directory
+        swapped = False
+
+        def swap_parent(root, relative, **kwargs):
+            nonlocal swapped
+            if not swapped:
+                swapped = True
+                attempts.rename(moved)
+                attempts.symlink_to(outside, target_is_directory=True)
+            return real_make_directory(root, relative, **kwargs)
+
+        try:
+            with mock.patch.object(STARTER.SECURITY, "make_directory", side_effect=swap_parent):
+                with self.assertRaisesRegex(ValueError, "untrusted symlink|not safely openable"):
+                    self.start()
+        finally:
+            if attempts.is_symlink():
+                attempts.unlink()
+            if moved.exists():
+                moved.rename(attempts)
+        self.assertTrue(swapped)
+        self.assertEqual(before, self.state_path.read_bytes())
+        self.assertFalse((outside / "case_document_oa_03_previous_office_action").exists())
+
+    def test_state_commit_failure_removes_only_new_empty_attempt_directory(self):
+        lock_path = self.state_path.with_name(".workflow_state.json.lock")
+        lock_path.touch()
+        before = self.state_path.read_bytes()
+        entries = tree_snapshot(self.root)
+        with mock.patch.object(STARTER.UPDATER, "_write_state", side_effect=OSError("state write failed")):
+            with self.assertRaisesRegex(OSError, "state write failed"):
+                self.start()
+        self.assertEqual(before, self.state_path.read_bytes())
+        self.assertEqual(entries, tree_snapshot(self.root))
+        self.assertFalse((self.root / "attempts").exists())
+        self.assertFalse((self.root / self.attempt_rel()).exists())
 
     def test_crash_recovery_marks_interrupted_without_deleting_registered_directory(self):
         context = self.start()

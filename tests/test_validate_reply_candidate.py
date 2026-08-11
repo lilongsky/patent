@@ -140,6 +140,92 @@ def make_judge_only_fixture(matrix):
     return fixture, root_compare
 
 
+def make_full_recheck_fixture():
+    fixture = ROUND_FIXTURE.ReplyRoundValidationTest("runTest")
+    fixture.setUp()
+    amendment_path, _task_info, feature_path, compare_path, judge_path = fixture.enable_material_recheck()
+    root = fixture.root
+    feature = json.loads(feature_path.read_text(encoding="utf-8"))
+    feature["atomic_features"] = [
+        {"id": "F1", "translation_variants_en": ["device", "apparatus"]},
+        {"id": "F2", "translation_variants_en": ["sensor", "detector"]},
+    ]
+    feature_path.write_text(json.dumps(feature), encoding="utf-8")
+    compare = json.loads(compare_path.read_text(encoding="utf-8"))
+    compare["feature_result_sha256"] = hashlib.sha256(feature_path.read_bytes()).hexdigest()
+    compare["feature_matrix"] = [
+        {"feature_id": "F1", "match_status": "missing"},
+        {"feature_id": "F2", "match_status": "missing"},
+    ]
+    compare_path.write_text(json.dumps(compare), encoding="utf-8")
+    judge = json.loads(judge_path.read_text(encoding="utf-8"))
+    judge["feature_result_sha256"] = hashlib.sha256(feature_path.read_bytes()).hexdigest()
+    judge["compare_result_sha256s"] = [hashlib.sha256(compare_path.read_bytes()).hexdigest()]
+    judge_path.write_text(json.dumps(judge), encoding="utf-8")
+
+    root_feature = root / "attempts/feature/attempt_001/result.json"
+    root_feature.parent.mkdir(parents=True, exist_ok=True)
+    root_feature.write_text(json.dumps({
+        "task_key": "feature", "attempt_id": "attempt_001",
+        "atomic_features": [{"id": "F1", "source_claim": 1}, {"id": "F2", "source_claim": 2}],
+    }), encoding="utf-8")
+    fixture.state["tasks"]["feature"] = {
+        "agent": "feature", "selected_attempt": "attempt_001", "attempts": [{
+            "attempt_id": "attempt_001", "status": "completed",
+            "attempt_dir": "attempts/feature/attempt_001",
+            "output_file": str(root_feature.relative_to(root)),
+        }],
+    }
+
+    round_state = fixture.state["reply_rounds"][fixture.round_id]
+    round_state.pop("selected_evidence_recheck", None)
+    round_state.pop("selected_reply_review", None)
+    round_state.pop("selected_reply", None)
+    round_state["status"] = "reply_prechecked"
+    precheck_path = root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+    precheck_path.parent.mkdir(parents=True, exist_ok=True)
+    precheck_path.write_text(json.dumps({
+        "phase": "precheck", "task_key": "reply-review-precheck:oa_03", "attempt_id": "attempt_001",
+        "reply_round_id": fixture.round_id, "notice_round": 3, "application_number": "CN2024000001A",
+        "input_manifest_file": fixture.manifest_file, "input_manifest_sha256": fixture.manifest_sha,
+        "input_hashes": fixture.input_hashes,
+        "amendment_review_file": str(amendment_path.relative_to(root)),
+        "amendment_review_sha256": hashlib.sha256(amendment_path.read_bytes()).hexdigest(),
+        "points": [{
+            "point_id": 1, "argument_summary": "point", "claim_basis": "explicit",
+            "argument_merit": "unsupported", "outcome_impact": "none", "chain_coverage": "covered",
+        }],
+        "route": "rerun_feature_compare_judge", "uses_new_prior_art": False, "automatic_search": False,
+    }), encoding="utf-8")
+    fixture.state["tasks"]["reply-review-precheck:oa_03"] = {
+        "agent": "reply-review", "reply_round_id": fixture.round_id,
+        "selected_attempt": "attempt_001", "attempts": [{
+            "attempt_id": "attempt_001", "status": "completed",
+            "attempt_dir": "attempts/reply_review_precheck_oa_03/attempt_001",
+            "output_file": str(precheck_path.relative_to(root)),
+        }],
+    }
+    round_state["selected_reply_precheck"] = {
+        "task_key": "reply-review-precheck:oa_03", "attempt_id": "attempt_001",
+        "result_file": str(precheck_path.relative_to(root)),
+    }
+    fixture.state["revision"] = 7
+    for key in ("reply-feature:oa_03", "reply-compare:oa_03:D1", "reply-judge:oa_03"):
+        task = fixture.state["tasks"][key]
+        task.pop("selected_attempt", None)
+        task["status"] = "running"
+        task["attempts"][0]["status"] = "running"
+    fixture.state["running_tasks"] = []
+    fixture.save_state()
+    return fixture, {
+        "feature": root_feature,
+        "judge": root / "attempts/judge/attempt_001/result.json",
+        "compare": root / "attempts/compare_D1_oa_03/attempt_001/result.json",
+        "fetch_result": root / "attempts/fetch_D1_oa_03/attempt_001/result.json",
+        "fetch_fulltext": root / "attempts/fetch_D1_oa_03/attempt_001/artifacts/fulltext.md",
+    }
+
+
 def call_candidate_apply(root, revision=7):
     original = sys.argv
     sys.argv = [
@@ -465,6 +551,20 @@ class CandidateGateTest(unittest.TestCase):
         (self.root / "workflow_state.json").write_text(
             json.dumps(self.state), encoding="utf-8")
 
+    def _tree_snapshot(self):
+        snapshot = {}
+        for path in sorted(self.root.rglob("*")):
+            relative = str(path.relative_to(self.root))
+            if path.is_symlink():
+                snapshot[relative] = ("symlink", os.readlink(path))
+            elif path.is_dir():
+                snapshot[relative] = ("directory",)
+            elif path.is_file():
+                snapshot[relative] = ("file", path.read_bytes())
+            else:
+                snapshot[relative] = ("other",)
+        return snapshot
+
     def _add_reply_review_task(self, outcome):
         amendment_path = self._json_path("amendment_review")
         review_path = self._json_path("reply_review")
@@ -643,6 +743,15 @@ class CandidateGateTest(unittest.TestCase):
         self.assertEqual(
             self._call_candidate_gate("amendment-review:oa_03", "attempt_001"), 0)
 
+    def test_successful_dry_run_leaves_entire_task_directory_unchanged(self):
+        self._reset_base_state()
+        self._make_pending_selection("amendment-review:oa_03")
+        before = self._tree_snapshot()
+        self.assertEqual(
+            self._call_candidate_gate("amendment-review:oa_03", "attempt_001"), 0
+        )
+        self.assertEqual(before, self._tree_snapshot())
+
     def test_candidate_result_hardlink_is_rejected_without_state_change(self):
         alias = self.amendment_path.with_name("result-alias.json")
         os.link(self.amendment_path, alias)
@@ -706,7 +815,7 @@ class CandidateGateTest(unittest.TestCase):
         state_path = self.root / "workflow_state.json"
         live_state = json.loads(state_path.read_text(encoding="utf-8"))
         selection = CANDIDATE.evaluate_candidate(
-            self.root, live_state, task_key, "attempt_001", cleanup_delivery=False
+            self.root, live_state, task_key, "attempt_001"
         )
         before = state_path.read_bytes()
         original = result_path.read_bytes()
@@ -1086,7 +1195,7 @@ class CandidateGateTest(unittest.TestCase):
 
             def build_operations(locked_state):
                 selection = CANDIDATE.evaluate_candidate(
-                    fixture.root, locked_state, "reply-judge:oa_03", "attempt_001", cleanup_delivery=False
+                    fixture.root, locked_state, "reply-judge:oa_03", "attempt_001"
                 )
                 changed = json.loads(root_compare.read_text(encoding="utf-8"))
                 changed["feature_matrix"] = [{"feature_id": "F1", "match_status": "full"}]
@@ -1121,7 +1230,7 @@ class CandidateGateTest(unittest.TestCase):
 
                     def build_operations(locked_state):
                         selection = CANDIDATE.evaluate_candidate(
-                            fixture.root, locked_state, "reply-judge:oa_03", "attempt_001", cleanup_delivery=False
+                            fixture.root, locked_state, "reply-judge:oa_03", "attempt_001"
                         )
                         selected.update(selection)
                         return CANDIDATE._selection_operations(
@@ -1146,6 +1255,69 @@ class CandidateGateTest(unittest.TestCase):
                     target.write_bytes(original)
         finally:
             fixture.tearDown()
+
+    def test_full_recheck_commit_window_guard_covers_root_and_fetch_dependencies(self):
+        for label in ("feature", "judge", "compare", "fetch_result", "fetch_fulltext"):
+            fixture, targets = make_full_recheck_fixture()
+            try:
+                state_path = fixture.root / "workflow_state.json"
+
+                def prepare_candidate(task_key):
+                    state = json.loads(state_path.read_text(encoding="utf-8"))
+                    task = state["tasks"][task_key]
+                    attempt = task["attempts"][0]
+                    state["running_tasks"] = [{
+                        "task_key": task_key, "agent": task["agent"], "attempt_id": "attempt_001",
+                        "attempt_dir": attempt["attempt_dir"], "output_file": attempt["output_file"],
+                        "input_files": attempt.get("input_files"), "status": "running",
+                    }]
+                    state_path.write_text(json.dumps(state), encoding="utf-8")
+                    return state["revision"]
+
+                def apply_candidate(task_key, *, prepared=False):
+                    revision = prepare_candidate(task_key) if not prepared else json.loads(
+                        state_path.read_text(encoding="utf-8")
+                    )["revision"]
+                    original_argv = sys.argv
+                    sys.argv = [
+                        "validate_reply_candidate.py", "--apply", "--expected-revision", str(revision),
+                        "--task", str(fixture.root), "--candidate-task-key", task_key,
+                        "--candidate-attempt-id", "attempt_001",
+                    ]
+                    try:
+                        return CANDIDATE.main()
+                    finally:
+                        sys.argv = original_argv
+
+                self.assertEqual(apply_candidate("reply-feature:oa_03"), 0)
+                self.assertEqual(apply_candidate("reply-compare:oa_03:D1"), 0)
+                prepare_candidate("reply-judge:oa_03")
+                target = targets[label]
+                original = target.read_bytes()
+                before = state_path.read_bytes()
+                attacked = False
+                real_write = CANDIDATE.UPDATER._write_state
+
+                def mutate_then_write(path, state, *, before_replace=None, after_replace=None):
+                    nonlocal attacked
+                    if Path(path) == state_path and not attacked:
+                        attacked = True
+                        target.write_bytes(original + b" ")
+                    return real_write(
+                        path, state, before_replace=before_replace, after_replace=after_replace
+                    )
+
+                with mock.patch.object(CANDIDATE.UPDATER, "_write_state", side_effect=mutate_then_write):
+                    rejected = apply_candidate("reply-judge:oa_03", prepared=True)
+                self.assertNotEqual(rejected, 0, label)
+                self.assertTrue(attacked, label)
+                self.assertEqual(state_path.read_bytes(), before, label)
+                after = json.loads(before)
+                self.assertEqual(after["revision"], 9, label)
+                self.assertIsNone(after["tasks"]["reply-judge:oa_03"].get("selected_attempt"), label)
+                target.write_bytes(original)
+            finally:
+                fixture.tearDown()
 
     def test_case_document_artifact_commit_window_attack_keeps_state_unchanged(self):
         role = "amended_claims"
@@ -1172,7 +1344,7 @@ class CandidateGateTest(unittest.TestCase):
 
         def build_operations(locked_state):
             selection = CANDIDATE.evaluate_candidate(
-                self.root, locked_state, task_key, "attempt_001", cleanup_delivery=False
+                self.root, locked_state, task_key, "attempt_001"
             )
             selected.update(selection)
             return CANDIDATE._selection_operations(locked_state, selection, task_key, "attempt_001")
@@ -1594,8 +1766,8 @@ class CandidateGateTest(unittest.TestCase):
         self.assertTrue(attempt_local.exists(),
                         "attempt-local file must be preserved")
 
-    def test_delivery_mismatch_canonical_path_is_unlinked(self):
-        """Canonical delivery file that mismatches is unlinked, attempt-local preserved."""
+    def test_delivery_mismatch_canonical_path_is_preserved_without_apply(self):
+        """Dry-run delivery validation is read-only, including canonical mismatch."""
         reply_dir = self.root / "attempts/reply_oa_03/attempt_001"
         reply_dir.mkdir(parents=True)
         attempt_local = reply_dir / "response.md"
@@ -1624,12 +1796,82 @@ class CandidateGateTest(unittest.TestCase):
             }],
         }
         self._save_state()
+        before = self._tree_snapshot()
         code = self._call_candidate_gate("reply:oa_03", "attempt_001")
         self.assertNotEqual(code, 0)
-        self.assertFalse(canonical_file.exists(),
-                         "canonical delivery file with mismatch must be unlinked")
+        self.assertTrue(canonical_file.exists(),
+                        "non-apply gate must not unlink canonical delivery")
         self.assertTrue(attempt_local.exists(),
                         "attempt-local file must be preserved")
+        self.assertEqual(before, self._tree_snapshot())
+
+    def test_delivery_parent_swap_fails_closed_without_outside_delete(self):
+        canonical_rel = VALIDATOR.expected_output(self.round_id, "negative")
+        reply_dir = self.root / "attempts/reply_oa_03/attempt_001"
+        reply_dir.mkdir(parents=True)
+        attempt_local = reply_dir / Path(canonical_rel).name
+        attempt_local.write_text("valid content\n", encoding="utf-8")
+        canonical_file = self.root / canonical_rel
+        canonical_file.parent.mkdir(parents=True, exist_ok=True)
+        canonical_file.write_text("corrupt content\n", encoding="utf-8")
+
+        self._add_reply_review_task("negative")
+        self.state["reply_rounds"][self.round_id]["selected_reply_review"] = {
+            "task_key": "reply-review:oa_03",
+            "attempt_id": "attempt_001",
+            "result_file": str(self._json_path("reply_review").relative_to(self.root)),
+        }
+        self.state["reply_rounds"][self.round_id]["status"] = "reply_reviewed"
+        self.state["tasks"]["reply:oa_03"] = {
+            "agent": "reply", "reply_round_id": self.round_id,
+            "attempts": [{
+                "attempt_id": "attempt_001", "status": "running",
+                "attempt_dir": str(reply_dir.relative_to(self.root)),
+                "output_file": str(attempt_local.relative_to(self.root)),
+                "delivery_file": canonical_rel,
+            }],
+        }
+        self.state["running_tasks"] = [{
+            "task_key": "reply:oa_03", "agent": "reply", "attempt_id": "attempt_001",
+            "attempt_dir": str(reply_dir.relative_to(self.root)),
+            "output_file": str(attempt_local.relative_to(self.root)),
+            "input_files": [], "status": "running",
+        }]
+        rebuild_selection_binding(self.root, self.state, VALIDATOR.SECURITY)
+        self._save_state()
+        live_state = json.loads((self.root / "workflow_state.json").read_text(encoding="utf-8"))
+        state_path = self.root / "workflow_state.json"
+        before = state_path.read_bytes()
+        parent = canonical_file.parent
+        moved = parent.with_name(parent.name + ".moved")
+        outside = self.root.parent / "outside-delivery"
+        outside.mkdir()
+        victim = outside / canonical_file.name
+        victim.write_bytes(b"outside victim")
+        real_read_path = CANDIDATE.SECURITY.read_path
+        swapped = False
+
+        def swap_parent(path, label="file"):
+            nonlocal swapped
+            if Path(path) == canonical_file and not swapped:
+                swapped = True
+                parent.rename(moved)
+                parent.symlink_to(outside, target_is_directory=True)
+            return real_read_path(path, label)
+
+        try:
+            with mock.patch.object(CANDIDATE.SECURITY, "read_path", side_effect=swap_parent):
+                self.assertNotEqual(self._call_candidate_gate("reply:oa_03", "attempt_001"), 0)
+        finally:
+            if parent.is_symlink():
+                parent.unlink()
+            if moved.exists():
+                moved.rename(parent)
+        self.assertTrue(swapped)
+        self.assertEqual(before, state_path.read_bytes())
+        self.assertEqual(victim.read_bytes(), b"outside victim")
+        self.assertTrue(canonical_file.exists())
+        self.assertTrue(attempt_local.exists())
 
     def test_delivery_mismatch_wrong_canonical_outcome_not_unlinked(self):
         """Wrong-outcome canonical delivery is not unlinked; both files preserved."""

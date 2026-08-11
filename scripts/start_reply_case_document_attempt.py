@@ -21,6 +21,11 @@ UPDATER_SPEC = importlib.util.spec_from_file_location("reply_case_document_updat
 assert UPDATER_SPEC and UPDATER_SPEC.loader
 UPDATER = importlib.util.module_from_spec(UPDATER_SPEC)
 UPDATER_SPEC.loader.exec_module(UPDATER)
+SECURITY_PATH = ROOT / "scripts" / "reply_security.py"
+SECURITY_SPEC = importlib.util.spec_from_file_location("reply_case_document_security", SECURITY_PATH)
+assert SECURITY_SPEC and SECURITY_SPEC.loader
+SECURITY = importlib.util.module_from_spec(SECURITY_SPEC)
+SECURITY_SPEC.loader.exec_module(SECURITY)
 WORKFLOW_VALIDATOR_PATH = ROOT / "scripts" / "validate_workflow_contract.py"
 WORKFLOW_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
     "reply_case_document_workflow_validator", WORKFLOW_VALIDATOR_PATH
@@ -112,43 +117,11 @@ def resolve_regular_file(root: Path, relative: object, label: str) -> Path:
     return resolved
 
 
-def reject_untrusted_attempt_dir(root: Path, relative: str) -> Path:
-    candidate = root / relative
-    current = root
-    for part in Path(relative).parts:
-        current /= part
-        if current.is_symlink():
-            raise ValueError("attempt_dir has an untrusted symlink")
-        if current.exists() and current != candidate and not current.is_dir():
-            raise ValueError("attempt_dir parent is not a directory")
-    if candidate.exists() or candidate.is_symlink():
-        raise ValueError("attempt_dir already exists")
-    return candidate
-
-
-def create_attempt_dir(root: Path, relative: str) -> Path:
-    parts = Path(relative).parts
-    current = root
-    for index, part in enumerate(parts):
-        current /= part
-        if current.is_symlink():
-            raise OSError("attempt_dir has an untrusted symlink")
-        if index == len(parts) - 1:
-            try:
-                current.mkdir()
-            except FileExistsError as exc:
-                raise OSError("attempt_dir already exists") from exc
-            if current.is_symlink() or not current.is_dir():
-                raise OSError("attempt_dir is not a trusted directory")
-            return current
-        if current.exists():
-            if not current.is_dir():
-                raise OSError("attempt_dir parent is not a directory")
-        else:
-            current.mkdir()
-            if current.is_symlink() or not current.is_dir():
-                raise OSError("attempt_dir parent is not a trusted directory")
-    raise OSError("attempt_dir is empty")
+def create_attempt_dir(root: Path, relative: str, created: list[Path] | None = None) -> Path:
+    try:
+        return SECURITY.make_directory(root, relative, exist_ok=False, created=created)
+    except FileExistsError as exc:
+        raise OSError("attempt_dir already exists") from exc
 
 
 def attempt_context(
@@ -219,61 +192,77 @@ def start_attempt(state_value: Path, expected_revision: int, notice_round: int, 
     if context["revision"] != expected_revision:
         raise ValueError(f"expected revision {expected_revision}, found {context['revision']}")
     root = state_path.parent
-    attempt_path = reject_untrusted_attempt_dir(root, context["attempt_dir"])
-    tasks = state.get("tasks")
-    running = state.get("running_tasks")
-    if not isinstance(tasks, dict) or not isinstance(running, list):
-        raise ValueError("state tasks/running_tasks are invalid")
-    task = tasks.get(context["task_key"])
-    task_token = json_pointer_token(context["task_key"])
-    attempt = {
-        "attempt_id": attempt_id,
-        "status": "running",
-        "attempt_dir": context["attempt_dir"],
-        "output_file": context["output_file"],
-        "input_files": [context["input_file"]],
-        "artifact_files": [],
-    }
-    running_record = {
-        "task_key": context["task_key"],
-        "agent": "fetch",
-        "attempt_id": attempt_id,
-        "attempt_dir": context["attempt_dir"],
-        "output_file": context["output_file"],
-        "input_files": [context["input_file"]],
-        "status": "running",
-    }
-    if task is None:
-        operations = [{
-            "op": "add", "path": f"/tasks/{task_token}", "value": {
-                "agent": "fetch", "reply_round_id": context["round_id"], "status": "running", "attempts": [attempt],
-            },
-        }]
-    else:
-        if not isinstance(task, dict) or task.get("agent") != "fetch" or task.get("reply_round_id") != context["round_id"]:
-            raise ValueError("existing case-document task is invalid")
-        if task.get("selected_attempt") is not None or task.get("status") not in {"failed", "interrupted"}:
-            raise ValueError("existing case-document task is not restartable")
-        attempts = task.get("attempts")
-        if not isinstance(attempts, list) or any(isinstance(item, dict) and item.get("attempt_id") == attempt_id for item in attempts):
-            raise ValueError("attempt_id is duplicate or attempts are invalid")
-        if any(not isinstance(item, dict) or item.get("status") not in {"failed", "interrupted"} for item in attempts):
-            raise ValueError("existing case-document task has an unreconciled attempt")
-        operations = [
-            {"op": "add", "path": f"/tasks/{task_token}/attempts/-", "value": attempt},
-            {"op": "replace", "path": f"/tasks/{task_token}/status", "value": "running"},
-        ]
-    if any(isinstance(item, dict) and item.get("task_key") == context["task_key"] for item in running):
-        raise ValueError("case-document task already has a running marker")
-    operations.append({"op": "add", "path": "/running_tasks/-", "value": running_record})
-    revision = UPDATER.update_state(state_path, expected_revision, operations)
+    registered: dict[str, object] = {}
+    created_relatives: list[Path] = []
+
+    def build_operations(locked_state: dict) -> list[dict]:
+        fresh = attempt_context(state_path, locked_state, notice_round, role, attempt_id)
+        if fresh["revision"] != expected_revision:
+            raise ValueError(f"expected revision {expected_revision}, found {fresh['revision']}")
+        tasks = locked_state.get("tasks")
+        running = locked_state.get("running_tasks")
+        if not isinstance(tasks, dict) or not isinstance(running, list):
+            raise ValueError("state tasks/running_tasks are invalid")
+        task = tasks.get(fresh["task_key"])
+        task_token = json_pointer_token(fresh["task_key"])
+        attempt = {
+            "attempt_id": attempt_id,
+            "status": "running",
+            "attempt_dir": fresh["attempt_dir"],
+            "output_file": fresh["output_file"],
+            "input_files": [fresh["input_file"]],
+            "artifact_files": [],
+        }
+        running_record = {
+            "task_key": fresh["task_key"],
+            "agent": "fetch",
+            "attempt_id": attempt_id,
+            "attempt_dir": fresh["attempt_dir"],
+            "output_file": fresh["output_file"],
+            "input_files": [fresh["input_file"]],
+            "status": "running",
+        }
+        if task is None:
+            operations = [{
+                "op": "add", "path": f"/tasks/{task_token}", "value": {
+                    "agent": "fetch", "reply_round_id": fresh["round_id"], "status": "running", "attempts": [attempt],
+                },
+            }]
+        else:
+            if not isinstance(task, dict) or task.get("agent") != "fetch" or task.get("reply_round_id") != fresh["round_id"]:
+                raise ValueError("existing case-document task is invalid")
+            if task.get("selected_attempt") is not None or task.get("status") not in {"failed", "interrupted"}:
+                raise ValueError("existing case-document task is not restartable")
+            attempts = task.get("attempts")
+            if not isinstance(attempts, list) or any(isinstance(item, dict) and item.get("attempt_id") == attempt_id for item in attempts):
+                raise ValueError("attempt_id is duplicate or attempts are invalid")
+            if any(not isinstance(item, dict) or item.get("status") not in {"failed", "interrupted"} for item in attempts):
+                raise ValueError("existing case-document task has an unreconciled attempt")
+            operations = [
+                {"op": "add", "path": f"/tasks/{task_token}/attempts/-", "value": attempt},
+                {"op": "replace", "path": f"/tasks/{task_token}/status", "value": "running"},
+            ]
+        if any(isinstance(item, dict) and item.get("task_key") == fresh["task_key"] for item in running):
+            raise ValueError("case-document task already has a running marker")
+        operations.append({"op": "add", "path": "/running_tasks/-", "value": running_record})
+        create_attempt_dir(root, fresh["attempt_dir"], created_relatives)
+        registered.update(fresh)
+        registered["attempt_dir_path"] = str(root / fresh["attempt_dir"])
+        return operations
+
+    committed = False
     try:
-        create_attempt_dir(root, context["attempt_dir"])
-    except OSError:
-        mark_interrupted(state_path, revision, context["task_key"], attempt_id)
-        raise
+        revision = UPDATER.update_state_checked(state_path, expected_revision, build_operations)
+        committed = True
+    finally:
+        if not committed:
+            for relative in reversed(created_relatives):
+                try:
+                    SECURITY.remove_directory(root, relative, "attempt directory")
+                except (OSError, SECURITY.SecurityError):
+                    pass
+    context = dict(registered)
     context["revision"] = revision
-    context["attempt_dir_path"] = str(attempt_path)
     return context
 
 

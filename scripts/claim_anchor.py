@@ -14,6 +14,8 @@ case-document Markdown files and an absolute workspace root.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import importlib.util
 import json
@@ -30,6 +32,27 @@ _SECURITY_SPEC = importlib.util.spec_from_file_location(
 assert _SECURITY_SPEC and _SECURITY_SPEC.loader
 SECURITY = importlib.util.module_from_spec(_SECURITY_SPEC)
 _SECURITY_SPEC.loader.exec_module(SECURITY)
+
+
+_READ_OVERRIDES: ContextVar[dict[Path, object] | None] = ContextVar(
+    "claim_anchor_read_overrides", default=None
+)
+
+
+@contextmanager
+def read_overrides(overrides: dict[Path, object]):
+    token = _READ_OVERRIDES.set(overrides)
+    try:
+        yield
+    finally:
+        _READ_OVERRIDES.reset(token)
+
+
+def _read_path(path: Path, label: str = "file"):
+    overrides = _READ_OVERRIDES.get()
+    if overrides is not None and Path(path) in overrides:
+        return overrides[Path(path)]
+    return SECURITY.read_path(path, label)
 
 
 # ── regex ──────────────────────────────────────────────────────────────
@@ -67,7 +90,7 @@ ANCHOR_SCHEMA_VERSION = 1
 
 def sha256_file(path: Path) -> str:
     """SHA-256 of a file's raw bytes."""
-    return SECURITY.read_path(path, "file").digest
+    return _read_path(path, "file").digest
 
 
 def sha256_text(value: str) -> str:
@@ -278,8 +301,8 @@ def build_anchor_payload(
     Raises ``ValueError`` when a statement claim number is not present in
     the authority claims (containment check).
     """
-    statement_snapshot = statement_snapshot or SECURITY.read_path(statement_path, "applicant_statement")
-    authority_snapshot = authority_snapshot or SECURITY.read_path(authority_path, "authority")
+    statement_snapshot = statement_snapshot or _read_path(statement_path, "applicant_statement")
+    authority_snapshot = authority_snapshot or _read_path(authority_path, "authority")
     statement_text = SECURITY.decode_text(statement_snapshot, "applicant_statement")
     authority_text = SECURITY.decode_text(authority_snapshot, "authority")
 
@@ -419,12 +442,12 @@ def _selected_case_document_source(
     }:
         raise ValueError(f"selected case-document {role} snapshot binding is required and invalid")
     snapshot_path = workspace_root / snapshot_file
-    snapshot = SECURITY.read_path(snapshot_path, f"selected case-document {role}")
+    snapshot = _read_path(snapshot_path, f"selected case-document {role}")
     if snapshot.digest != file_sha256:
         raise ValueError(f"selected case-document {role} file SHA-256 mismatch")
     try:
         original_path = SECURITY.lexical_path(workspace_root, file_path)
-        original = SECURITY.read_path(original_path, f"selected case-document {role} original")
+        original = _read_path(original_path, f"selected case-document {role} original")
     except SECURITY.SecurityError as exc:
         raise ValueError(f"selected case-document {role} original is unreadable: {exc}") from exc
     if original.digest != file_sha256 or original.data != snapshot.data:
@@ -483,7 +506,7 @@ def cli_main() -> int:
 
     state_path = workspace_root / "workflow_state.json"
     try:
-        state = SECURITY.parse_json(SECURITY.read_path(state_path, "workflow_state.json"), "workflow_state.json")
+        state = SECURITY.parse_json(_read_path(state_path, "workflow_state.json"), "workflow_state.json")
     except (OSError, SECURITY.SecurityError) as exc:
         print(f"ERROR: cannot read workflow_state.json: {exc}", file=sys.stderr)
         return 1
@@ -581,7 +604,7 @@ def cli_main() -> int:
 
     # Reject existing output — never overwrite
     try:
-        if SECURITY.read_path(output_path, "claim_anchors.json") is not None:
+        if _read_path(output_path, "claim_anchors.json") is not None:
             print(f"ERROR: claim_anchors.json already exists in attempt directory — refusing to overwrite", file=sys.stderr)
             return 1
     except SECURITY.SecurityError:

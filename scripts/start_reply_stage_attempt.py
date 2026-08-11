@@ -27,6 +27,11 @@ UPDATER_SPEC = importlib.util.spec_from_file_location("reply_stage_updater", UPD
 assert UPDATER_SPEC and UPDATER_SPEC.loader
 UPDATER = importlib.util.module_from_spec(UPDATER_SPEC)
 UPDATER_SPEC.loader.exec_module(UPDATER)
+SECURITY_PATH = ROOT / "scripts" / "reply_security.py"
+SECURITY_SPEC = importlib.util.spec_from_file_location("reply_stage_security", SECURITY_PATH)
+assert SECURITY_SPEC and SECURITY_SPEC.loader
+SECURITY = importlib.util.module_from_spec(SECURITY_SPEC)
+SECURITY_SPEC.loader.exec_module(SECURITY)
 WORKFLOW_VALIDATOR_PATH = ROOT / "scripts" / "validate_workflow_contract.py"
 WORKFLOW_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
     "reply_stage_workflow_validator", WORKFLOW_VALIDATOR_PATH
@@ -136,43 +141,11 @@ def resolve_regular_file(root: Path, relative: object, label: str) -> Path:
     return resolved
 
 
-def reject_untrusted_attempt_dir(root: Path, relative: str) -> Path:
-    candidate = root / relative
-    current = root
-    for part in Path(relative).parts:
-        current /= part
-        if current.is_symlink():
-            raise ValueError("attempt_dir has an untrusted symlink")
-        if current.exists() and current != candidate and not current.is_dir():
-            raise ValueError("attempt_dir parent is not a directory")
-    if candidate.exists() or candidate.is_symlink():
-        raise ValueError("attempt_dir already exists")
-    return candidate
-
-
-def create_attempt_dir(root: Path, relative: str) -> Path:
-    current = root
-    parts = Path(relative).parts
-    for index, part in enumerate(parts):
-        current /= part
-        if current.is_symlink():
-            raise OSError("attempt_dir has an untrusted symlink")
-        if index == len(parts) - 1:
-            try:
-                current.mkdir()
-            except FileExistsError as exc:
-                raise OSError("attempt_dir already exists") from exc
-            if current.is_symlink() or not current.is_dir():
-                raise OSError("attempt_dir is not a trusted directory")
-            return current
-        if current.exists():
-            if not current.is_dir():
-                raise OSError("attempt_dir parent is not a directory")
-        else:
-            current.mkdir()
-            if current.is_symlink() or not current.is_dir():
-                raise OSError("attempt_dir parent is not a trusted directory")
-    raise OSError("attempt_dir is empty")
+def create_attempt_dir(root: Path, relative: str, created: list[Path] | None = None) -> Path:
+    try:
+        return SECURITY.make_directory(root, relative, exist_ok=False, created=created)
+    except FileExistsError as exc:
+        raise OSError("attempt_dir already exists") from exc
 
 
 def _first_error(errors: list[str], label: str) -> None:
@@ -649,12 +622,12 @@ def start_attempt(
         raise ValueError(f"expected revision {expected_revision}, found {context['revision']}")
     root = state_path.parent
     registered: dict[str, object] = {}
+    created_relatives: list[Path] = []
 
     def build_operations(locked_state: dict) -> list[dict]:
         fresh = stage_context(state_path, locked_state, stage, notice_round, attempt_id, doc_id)
         if fresh["revision"] != expected_revision:
             raise ValueError(f"expected revision {expected_revision}, found {fresh['revision']}")
-        attempt_path = reject_untrusted_attempt_dir(root, fresh["attempt_dir"])
         tasks = locked_state.get("tasks")
         running = locked_state.get("running_tasks")
         if not isinstance(tasks, dict) or not isinstance(running, list) or any(not isinstance(item, dict) for item in running):
@@ -699,17 +672,23 @@ def start_attempt(
         if any(item.get("task_key") == fresh["task_key"] for item in running):
             raise ValueError("stage task already has a running marker")
         operations.append({"op": "add", "path": "/running_tasks/-", "value": running_record})
+        create_attempt_dir(root, fresh["attempt_dir"], created_relatives)
         registered.update(fresh)
-        registered["attempt_dir_path"] = str(attempt_path)
+        registered["attempt_dir_path"] = str(root / fresh["attempt_dir"])
         return operations
 
-    revision = UPDATER.update_state_checked(state_path, expected_revision, build_operations)
-    context = dict(registered)
+    committed = False
     try:
-        create_attempt_dir(root, context["attempt_dir"])
-    except OSError:
-        mark_interrupted(state_path, revision, context["task_key"], attempt_id)
-        raise
+        revision = UPDATER.update_state_checked(state_path, expected_revision, build_operations)
+        committed = True
+    finally:
+        if not committed:
+            for relative in reversed(created_relatives):
+                try:
+                    SECURITY.remove_directory(root, relative, "attempt directory")
+                except (OSError, SECURITY.SecurityError):
+                    pass
+    context = dict(registered)
     context["revision"] = revision
     return context
 

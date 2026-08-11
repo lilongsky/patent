@@ -183,18 +183,20 @@ def cleanup_staging(
         raise ValueError("staged input hash mismatch")
     candidate = staging / "candidate.md"
     candidate_sha256 = None
+    has_candidate = False
     if candidate.exists():
         _regular_file(candidate, "staged output")
         candidate_sha256 = sha256_file(candidate)
+        has_candidate = True
         if expected_output_sha256 is not None and candidate_sha256 != expected_output_sha256:
             raise ValueError("staged output hash mismatch during cleanup")
     unexpected = [path.name for path in staging.iterdir() if path.name not in {input_files[0].name, "candidate.md"}]
     if unexpected:
         raise ValueError("refusing to clean unexpected staging files")
-    input_files[0].unlink()
-    if candidate.exists():
-        candidate.unlink()
-    staging.rmdir()
+    SECURITY.unlink_path(input_files[0], "staged input")
+    if has_candidate:
+        SECURITY.unlink_path(candidate, "staged output")
+    SECURITY.remove_directory(ocr_root, staging.relative_to(ocr_root), "OCR staging directory")
     return {"staging_relative": staging_relative, "candidate_sha256": candidate_sha256, "cleaned": True}
 
 

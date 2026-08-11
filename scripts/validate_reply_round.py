@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import importlib.util
 import json
@@ -30,6 +32,27 @@ CLAIM_ANCHOR_SPEC = importlib.util.spec_from_file_location("claim_anchor", CLAIM
 assert CLAIM_ANCHOR_SPEC and CLAIM_ANCHOR_SPEC.loader
 CLAIM_ANCHOR = importlib.util.module_from_spec(CLAIM_ANCHOR_SPEC)
 CLAIM_ANCHOR_SPEC.loader.exec_module(CLAIM_ANCHOR)
+
+
+_READ_OVERRIDES: ContextVar[dict[Path, object] | None] = ContextVar(
+    "reply_round_read_overrides", default=None
+)
+
+
+@contextmanager
+def read_overrides(overrides: dict[Path, object]):
+    token = _READ_OVERRIDES.set(overrides)
+    try:
+        yield
+    finally:
+        _READ_OVERRIDES.reset(token)
+
+
+def _read_path(path: Path, label: str = "file"):
+    overrides = _READ_OVERRIDES.get()
+    if overrides is not None and Path(path) in overrides:
+        return overrides[Path(path)]
+    return SECURITY.read_path(path, label)
 
 
 ROUND_RE = re.compile(r"^oa_(\d{2})_reply$")
@@ -104,7 +127,7 @@ def require(condition: bool, message: str, errors: list[str]) -> None:
 
 
 def sha256_file(path: Path) -> str:
-    return SECURITY.read_path(path, "file").digest
+    return _read_path(path, "file").digest
 
 
 def validate_result_hash(path: Path, expected: object, label: str, errors: list[str]) -> None:
@@ -112,7 +135,7 @@ def validate_result_hash(path: Path, expected: object, label: str, errors: list[
     if not valid_hash(expected):
         return
     try:
-        actual = SECURITY.read_path(path, label).digest
+        actual = _read_path(path, label).digest
     except SECURITY.SecurityError:
         errors.append(f"{label}: result is unreadable")
         return
@@ -147,7 +170,7 @@ def is_case_document_path(value: object) -> bool:
 
 def load_json(path: Path, errors: list[str], label: str) -> dict | None:
     try:
-        value = SECURITY.parse_json(SECURITY.read_path(path, label), label)
+        value = SECURITY.parse_json(_read_path(path, label), label)
     except SECURITY.SecurityError as exc:
         errors.append(f"{label}: unreadable JSON: {exc}")
         return None
@@ -232,13 +255,13 @@ def _selected_snapshot(
     if original_path is None:
         return None
     try:
-        original = SECURITY.read_path(original_path, f"{label} original")
+        original = _read_path(original_path, f"{label} original")
     except SECURITY.SecurityError as exc:
         errors.append(f"{label} original unreadable: {exc}")
         return None
     require(original.digest == expected_sha, f"{label} original SHA-256 mismatch", errors)
     try:
-        snapshot = SECURITY.read_path(path, label)
+        snapshot = _read_path(path, label)
     except SECURITY.SecurityError as exc:
         errors.append(f"{label}: unreadable: {exc}")
         return None
@@ -389,7 +412,7 @@ def validate_manifest(
         copied = resolve_under(task_dir, copy_path, f"{path}: {role!r} copy_path", errors)
         if copied is not None:
             try:
-                copied_snapshot = SECURITY.read_path(copied, f"{path}: {role!r} immutable copy")
+                copied_snapshot = _read_path(copied, f"{path}: {role!r} immutable copy")
             except SECURITY.SecurityError as exc:
                 errors.append(f"{path}: {role!r} immutable copy is missing: {exc}")
             else:
@@ -469,7 +492,7 @@ def selected_named_json(
         snapshot, _snapshot_path = snapshot_result
     else:
         try:
-            snapshot = SECURITY.read_path(path, f"{label}: result")
+            snapshot = _read_path(path, f"{label}: result")
         except SECURITY.SecurityError as exc:
             errors.append(f"{label}: selected result is missing: {exc}")
             return None, path
@@ -563,7 +586,7 @@ def _read_selected_claim_text(
         errors.append(f"selected case document {role}: claim text is missing")
         return None
     try:
-        return SECURITY.decode_text(SECURITY.read_path(path, f"selected case document {role}"), f"selected case document {role}")
+        return SECURITY.decode_text(_read_path(path, f"selected case document {role}"), f"selected case document {role}")
     except SECURITY.SecurityError as exc:
         errors.append(f"{path}: claim text is unreadable: {exc}")
         return None
@@ -1001,7 +1024,7 @@ def selected_root_result(
         errors.append(f"selected root {task_key}: result is missing")
         return None, path, expected_hash if valid_hash(expected_hash) else None
     try:
-        snapshot = SECURITY.read_path(path, f"selected root {task_key}")
+        snapshot = _read_path(path, f"selected root {task_key}")
     except SECURITY.SecurityError as exc:
         errors.append(f"selected root {task_key}: result is missing: {exc}")
         return None, None, expected_hash if valid_hash(expected_hash) else None
@@ -1791,7 +1814,7 @@ def selected_evidence_files(
             continue
         result_label = f"selected evidence {task_key}"
         try:
-            result_snapshot = SECURITY.read_path(result_path, result_label)
+            result_snapshot = _read_path(result_path, result_label)
         except SECURITY.SecurityError as exc:
             errors.append(f"{result_label}: result is unreadable: {exc}")
             continue
@@ -2052,7 +2075,7 @@ def validate_evidence_recheck(
                 base_expected_hash = base_attempt.get("result_sha256") if isinstance(base_attempt, dict) else None
                 require(valid_hash(base_expected_hash), f"{base_label}: result_sha256 must be SHA-256", errors)
                 try:
-                    base_snapshot = SECURITY.read_path(base_path, base_label)
+                    base_snapshot = _read_path(base_path, base_label)
                 except SECURITY.SecurityError as exc:
                     errors.append(f"{base_label}: result is unreadable: {exc}")
                 else:
@@ -2335,7 +2358,7 @@ def validate_markdown(
 ) -> None:
     if text is None:
         try:
-            text = SECURITY.decode_text(SECURITY.read_path(path, "selected Markdown"), "selected Markdown")
+            text = SECURITY.decode_text(_read_path(path, "selected Markdown"), "selected Markdown")
         except SECURITY.SecurityError as exc:
             errors.append(f"{path}: unreadable Markdown: {exc}")
             return

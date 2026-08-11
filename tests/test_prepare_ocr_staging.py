@@ -71,6 +71,55 @@ class PrepareOcrStagingTest(unittest.TestCase):
             Path(staged["staged_input_path"]).write_bytes(source.read_bytes())
             MODULE.cleanup_staging(configured, staged["staging_relative"], staged["source_sha256"])
 
+    def test_cleanup_parent_swap_does_not_delete_outside_victim(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            configured = root / "main"
+            configured.mkdir()
+            staging = configured / ".ocr-staging" / "0123456789abcdef-0123456789abcdef"
+            staging.mkdir(parents=True)
+            staged_input = staging / "input.pdf"
+            staged_input.write_bytes(b"staged input")
+            candidate = staging / "candidate.md"
+            candidate.write_bytes(b"OCR output")
+            outside = root / "outside"
+            outside.mkdir()
+            victim_input = outside / "input.pdf"
+            victim_candidate = outside / "candidate.md"
+            victim_input.write_bytes(b"outside input")
+            victim_candidate.write_bytes(b"outside output")
+            moved = configured / ".ocr-staging-moved"
+            swapped = False
+            real_unlink = MODULE.SECURITY.unlink_path
+
+            def swap_parent(path, label="snapshot"):
+                nonlocal swapped
+                if not swapped:
+                    swapped = True
+                    staging.rename(moved)
+                    staging.symlink_to(outside, target_is_directory=True)
+                return real_unlink(path, label)
+
+            try:
+                with mock.patch.object(MODULE.SECURITY, "unlink_path", side_effect=swap_parent):
+                    with self.assertRaisesRegex(ValueError, "parent path|untrusted symlink"):
+                        MODULE.cleanup_staging(
+                            configured,
+                            str(staging.relative_to(configured)),
+                            hashlib.sha256(staged_input.read_bytes()).hexdigest(),
+                            hashlib.sha256(candidate.read_bytes()).hexdigest(),
+                        )
+            finally:
+                if staging.is_symlink():
+                    staging.unlink()
+                if moved.exists():
+                    moved.rename(staging)
+            self.assertTrue(swapped)
+            self.assertEqual(victim_input.read_bytes(), b"outside input")
+            self.assertEqual(victim_candidate.read_bytes(), b"outside output")
+            self.assertEqual(staged_input.read_bytes(), b"staged input")
+            self.assertEqual(candidate.read_bytes(), b"OCR output")
+
     def test_restore_rejects_target_outside_worktree(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -133,25 +133,40 @@ def open_parent(root: Path, relative: Path | str, *, create: bool = False) -> It
         os.close(current)
 
 
-def make_directory(root: Path, relative: Path | str, *, exist_ok: bool = False, mode: int = 0o700) -> Path:
-    """Create/open a relative directory through descriptor-bound components."""
+def make_directory(
+    root: Path,
+    relative: Path | str,
+    *,
+    exist_ok: bool = False,
+    mode: int = 0o700,
+    created: list[Path] | None = None,
+) -> Path:
+    """Create/open a relative directory, optionally recording new components."""
     _path, parts = _parts(relative, absolute=False)
     root_fd = _open_root(Path(root))
     current = root_fd
     try:
         for index, part in enumerate(parts):
+            made = False
             try:
                 os.mkdir(part, mode, dir_fd=current)
+                made = True
             except FileExistsError:
                 if not exist_ok and index == len(parts) - 1:
                     raise
+            if made and created is not None:
+                created.append(Path(*parts[: index + 1]))
             child = os.open(part, _directory_flags(), dir_fd=current)
             os.close(current)
             current = child
         return lexical_path(Path(root), relative)
+    except FileExistsError:
+        raise
     except SecurityError:
         raise
     except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+            raise SecurityError("directory path contains an untrusted symlink or non-directory") from exc
         raise SecurityError("directory path is not safely openable") from exc
     finally:
         os.close(current)
