@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -12,6 +13,7 @@ import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
+from contextvars import ContextVar, copy_context
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Literal, Mapping, Sequence, TypedDict, get_args
@@ -438,6 +440,13 @@ class M2Error(BusinessRuleError):
     pass
 
 
+class _ModelIOCaptureError(M2Error):
+    error_code = "model_io_capture_write_failed"
+
+    def __init__(self) -> None:
+        super().__init__(self.error_code)
+
+
 class SafetyCircuitBreaker(M2Error):
     pass
 
@@ -482,6 +491,24 @@ class _TaskInfoClaimContinuityError(M2Error):
         super().__init__(
             f"claim {claim_number} is not a continuous match in selected target fulltext"
         )
+
+
+_MODEL_IO_CAPTURE_ENABLED: ContextVar[bool] = ContextVar(
+    "model_io_capture_enabled", default=False
+)
+
+
+@contextmanager
+def _model_io_capture_scope(enabled: bool):
+    token = _MODEL_IO_CAPTURE_ENABLED.set(enabled)
+    try:
+        yield
+    finally:
+        _MODEL_IO_CAPTURE_ENABLED.reset(token)
+
+
+def _submit_with_context(executor, function, *args, **kwargs):
+    return executor.submit(copy_context().run, function, *args, **kwargs)
 
 
 def _execution_routes(profile: str, routes: Mapping[str, dict] | None) -> dict[str, dict]:
@@ -909,6 +936,158 @@ def _registered_artifact(
     if expected_sha256 is not None and row["sha256"] != expected_sha256:
         raise M2Error(f"artifact selection hash mismatch: {relative_path}")
     return dict(row)
+
+
+_CAPTURE_REDACTED = "[REDACTED]"
+_CAPTURE_SENSITIVE_KEY = re.compile(
+    r"(?:authorization|cookie|password|secret|credential|private_key|proxy_auth)"
+    r"|(?:api|access|refresh|id|session|csrf|auth|bearer)[_-]?(?:key|token)"
+    r"|^token$",
+    re.IGNORECASE,
+)
+_CAPTURE_USERINFO = re.compile(r"(?i)(https?://)[^/\s:@]+(?::[^/\s@]*)?@")
+_CAPTURE_QUERY_SECRET = re.compile(
+    r"(?i)([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password)=)"
+    r"[^&#\s]+"
+)
+_CAPTURE_BEARER = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
+_CAPTURE_ASSIGNMENT = re.compile(
+    r"(?i)\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|"
+    r"cookie|password|secret|credential|token)\s*[=:]\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_CAPTURE_PREFIX_SECRET = re.compile(
+    r"(?i)\b(?:sk|rk|pk|ghp|gho|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b"
+)
+
+
+def _capture_string(value: str) -> str:
+    value = _CAPTURE_USERINFO.sub(r"\1[REDACTED]@", value)
+    value = _CAPTURE_QUERY_SECRET.sub(r"\1[REDACTED]", value)
+    value = _CAPTURE_BEARER.sub("Bearer [REDACTED]", value)
+    value = _CAPTURE_ASSIGNMENT.sub(_CAPTURE_REDACTED, value)
+    return _CAPTURE_PREFIX_SECRET.sub(_CAPTURE_REDACTED, value)
+
+
+def _capture_value(value: object, *, _seen: set[int] | None = None, _depth: int = 0):
+    if value is None or isinstance(value, (bool, int, str)):
+        return _capture_string(value) if isinstance(value, str) else value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    # ponytail: depth 20 bounds diagnostic writes; raise only for deeper provider payloads.
+    if _depth > 20:
+        return {"type": "depth_limit"}
+    seen = set() if _seen is None else _seen
+    value_id = id(value)
+    if value_id in seen:
+        return {"type": f"{type(value).__module__}.{type(value).__qualname__}", "cycle": True}
+    seen = seen | {value_id}
+    if isinstance(value, Mapping):
+        result = {}
+        for key, item in value.items():
+            key_text = str(key)
+            result[key_text] = (
+                _CAPTURE_REDACTED
+                if _CAPTURE_SENSITIVE_KEY.search(key_text)
+                else _capture_value(item, _seen=seen, _depth=_depth + 1)
+            )
+        return result
+    if isinstance(value, (list, tuple)):
+        return [
+            _capture_value(item, _seen=seen, _depth=_depth + 1)
+            for item in value
+        ]
+    if isinstance(value, (set, frozenset)):
+        return [
+            _capture_value(item, _seen=seen, _depth=_depth + 1)
+            for item in sorted(value, key=lambda item: str(type(item)) + str(item))
+        ]
+    for method_name in ("model_dump", "dict"):
+        method = getattr(value, method_name, None)
+        if callable(method):
+            try:
+                return _capture_value(
+                    method(), _seen=seen, _depth=_depth + 1
+                )
+            except Exception:
+                break
+    try:
+        attributes = vars(value)
+    except TypeError:
+        attributes = None
+    if isinstance(attributes, dict) and attributes:
+        return _capture_value(attributes, _seen=seen, _depth=_depth + 1)
+    return {"type": f"{type(value).__module__}.{type(value).__qualname__}"}
+
+
+def _capture_model_call(
+    context: Mapping[str, object],
+    task_key: str,
+    prompt_sha256: str,
+    call_seq: int,
+    request: object,
+    response: object,
+    *,
+    status: str,
+    error_code: str | None = None,
+) -> None:
+    if not bool(context.get("_capture_model_io", _MODEL_IO_CAPTURE_ENABLED.get())):
+        return
+    try:
+        database = Path(context["_database"])
+        case_workspace = Path(context.get("_case_workspace", database.parent))
+        route = context["_route_snapshot"]
+        candidate = context.get("_candidate", {})
+        if not isinstance(route, Mapping) or not isinstance(candidate, Mapping):
+            raise ValueError("capture route context is invalid")
+        payload = {
+            "schema_version": 1,
+            "capture_mode": "explicit_local",
+            "case_id": _capture_value(context["case_id"]),
+            "task_key": _capture_value(task_key),
+            "attempt_id": _capture_value(context["_attempt_id"]),
+            "call_seq": call_seq,
+            "provider": _capture_value(candidate.get("provider")),
+            "protocol": _capture_value(candidate.get("protocol")),
+            "model": _capture_value(candidate.get("model")),
+            "route_step": _capture_value(context.get("_route_step")),
+            "config_sha256": _capture_value(route.get("config_sha256")),
+            "prompt_sha256": _capture_value(prompt_sha256),
+            "status": status,
+            "error_code": error_code,
+            "request": _capture_value(request),
+            "response": _capture_value(response) if response is not None else None,
+            "error": {"code": error_code} if error_code is not None else None,
+        }
+        encoded = (
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        ).encode()
+        filename = f"model_io_capture_{call_seq:03d}.json"
+        relative = f"{context['_attempt_dir']}/{filename}"
+        expected_sha256 = hashlib.sha256(encoded).hexdigest()
+        final_path = case_workspace / relative
+        if final_path.exists():
+            artifact = _registered_artifact(
+                database, case_workspace, context["case_id"], relative
+            )
+            if artifact["sha256"] != expected_sha256:
+                raise ValueError("existing model capture differs")
+            return
+        _register_bytes(
+            database,
+            case_workspace,
+            context["case_id"],
+            task_key,
+            context["_attempt_id"],
+            context["_attempt_dir"],
+            filename,
+            "model_io_capture",
+            encoded,
+        )
+    except _ModelIOCaptureError:
+        raise
+    except Exception:
+        raise _ModelIOCaptureError() from None
 
 
 def _selection_json(
@@ -1571,10 +1750,12 @@ def _invoke_candidate_model(
             "_candidate": candidate,
             "_candidate_position": position,
             "_database": database,
+            "_case_workspace": case_workspace,
             "_attempt_id": attempt_id,
             "_attempt_dir": attempt_dir,
             "_route_snapshot": route_snapshot,
             "_route_step": route_step,
+            "_capture_model_io": _MODEL_IO_CAPTURE_ENABLED.get(),
         }
         started = None
         try:
@@ -1642,6 +1823,27 @@ def _invoke_candidate_model(
             if route_step == "primary":
                 retry_delay = _model_retry_delay(error)
             continue
+        except _ModelIOCaptureError as error:
+            _record_model_attempt_failure(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                route_snapshot,
+                prompt_sha256,
+                position,
+                error.error_code,
+                route_step=route_step,
+            )
+            terminate_attempt(
+                database,
+                case_id,
+                task_key,
+                attempt_id,
+                "failed",
+                error_class=error.error_code,
+            )
+            raise
         except _M3FetchTerminalError as error:
             _record_model_attempt_failure(
                 database,
@@ -3213,6 +3415,9 @@ def _model_callbacks(context: Mapping[str, object], task_key: str, prompt_sha256
     if context.get("_database") is None:
         return []
     from langchain_core.callbacks import BaseCallbackHandler
+    capture_enabled = bool(
+        context.get("_capture_model_io", _MODEL_IO_CAPTURE_ENABLED.get())
+    )
 
     class Telemetry(BaseCallbackHandler):
         raise_error = True
@@ -3236,29 +3441,60 @@ def _model_callbacks(context: Mapping[str, object], task_key: str, prompt_sha256
                     candidate_position=context["_candidate_position"],
                     route_step=context.get("_route_step"),
                 ),
+                {
+                    "serialized": _serialized,
+                    "messages": _messages,
+                    "kwargs": _kwargs,
+                },
             )
 
         def on_llm_end(self, _response, *, run_id, **_kwargs):
             call = self.started.pop(run_id, None)
             if call is not None:
+                call_seq, started, request = call
+                if capture_enabled:
+                    _capture_model_call(
+                        context,
+                        task_key,
+                        prompt_sha256,
+                        call_seq,
+                        request,
+                        _response,
+                        status="completed",
+                    )
                 _record_model_end(
                     context["_database"],
                     context["case_id"],
                     task_key,
                     context["_attempt_id"],
-                    *call,
+                    call_seq,
+                    started,
                 )
 
         def on_llm_error(self, error, *, run_id, **_kwargs):
             call = self.started.pop(run_id, None)
             if call is not None:
+                call_seq, started, request = call
+                error_class = technical_error_class(error) or "model_invocation_failed"
+                if capture_enabled:
+                    _capture_model_call(
+                        context,
+                        task_key,
+                        prompt_sha256,
+                        call_seq,
+                        request,
+                        None,
+                        status="failed",
+                        error_code=error_class,
+                    )
                 _record_model_end(
                     context["_database"],
                     context["case_id"],
                     task_key,
                     context["_attempt_id"],
-                    *call,
-                    error_class=technical_error_class(error) or "model_invocation_failed",
+                    call_seq,
+                    started,
+                    error_class=error_class,
                 )
 
     return [Telemetry()]
@@ -8219,7 +8455,8 @@ def _run_m4_3(
                     task_key: _m4_3_latest_attempt(database, case_id, task_key)
                     for task_key in task_keys
                 }
-                future = executor.submit(
+                future = _submit_with_context(
+                    executor,
                     _run_m3,
                     database, workspace, case_id, profile, routes, capacities, agents,
                     epo_search, fetch_source, runtime_candidates, prompts,
@@ -15558,7 +15795,8 @@ def _run_m4_8(
                 if public_doi_tools is not None:
                     kwargs["public_doi_tools"] = public_doi_tools
                 futures.append(
-                    executor.submit(
+                    _submit_with_context(
+                        executor,
                         _m48_run_document,
                         *args,
                         **kwargs,
@@ -22530,6 +22768,30 @@ def _run_case_impl(
 
 
 def run_case(
+    workspace_root: Path,
+    identifier: str,
+    *args,
+    coordinator_agent: Callable[[dict], object] | None = None,
+    user_input: str | None = None,
+    m5_4: bool = False,
+    capture_model_io: bool = False,
+    **kwargs,
+) -> dict:
+    if not isinstance(capture_model_io, bool):
+        raise M2Error("capture_model_io must be a boolean")
+    with _model_io_capture_scope(capture_model_io):
+        return _run_case_entry(
+            workspace_root,
+            identifier,
+            *args,
+            coordinator_agent=coordinator_agent,
+            user_input=user_input,
+            m5_4=m5_4,
+            **kwargs,
+        )
+
+
+def _run_case_entry(
     workspace_root: Path,
     identifier: str,
     *args,

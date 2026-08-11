@@ -526,6 +526,10 @@ def build_parser() -> argparse.ArgumentParser:
             "--answer", dest="user_input",
             help="natural-language answer for the current Coordinator wait",
         )
+        action.add_argument(
+            "--capture-model-io", action="store_true",
+            help="save redacted local request/response captures for new model calls",
+        )
         _add_runtime_options(action)
         action.add_argument(
             "--patent-source-root", type=Path, default=Path.home() / "Desktop" / "patent"
@@ -727,6 +731,7 @@ def main(argv: list[str] | None = None) -> int:
                         m5_3=args.m5_3,
                         m5_4=args.m5_4,
                         user_input=args.user_input,
+                        capture_model_io=args.capture_model_io,
                         resume=action == ("case", "resume"),
                         execution_profile=execution_profile,
                         routes=routes,
