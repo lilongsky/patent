@@ -16,6 +16,12 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+_STATE_UPDATER_SPEC = importlib.util.spec_from_file_location(
+    "reply_round_state_updater", ROOT / "scripts" / "update_workflow_state.py"
+)
+assert _STATE_UPDATER_SPEC and _STATE_UPDATER_SPEC.loader
+STATE_UPDATER = importlib.util.module_from_spec(_STATE_UPDATER_SPEC)
+_STATE_UPDATER_SPEC.loader.exec_module(STATE_UPDATER)
 _SECURITY_SPEC = importlib.util.spec_from_file_location(
     "reply_security_round", Path(__file__).with_name("reply_security.py")
 )
@@ -170,8 +176,14 @@ def is_case_document_path(value: object) -> bool:
 
 def load_json(path: Path, errors: list[str], label: str) -> dict | None:
     try:
-        value = SECURITY.parse_json(_read_path(path, label), label)
-    except SECURITY.SecurityError as exc:
+        if path.name == "workflow_state.json":
+            payload, _mode = STATE_UPDATER.read_state_readonly(path)
+            value = json.loads(payload.decode("utf-8"))
+            if not isinstance(value, dict):
+                raise ValueError(f"{label} is not an object")
+        else:
+            value = SECURITY.parse_json(_read_path(path, label), label)
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
         errors.append(f"{label}: unreadable JSON: {exc}")
         return None
     return value

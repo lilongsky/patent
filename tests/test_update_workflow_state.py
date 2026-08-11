@@ -184,6 +184,209 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                 if moved.exists():
                     moved.rename(parent)
 
+    def test_after_replace_failure_retries_one_failed_rollback_and_keeps_old_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            original = b'{"revision": 7, "selected": "old"}\n'
+            state_path.write_bytes(original)
+            real_replace = UPDATER.os.replace
+            state_replace_calls = 0
+
+            def fail_first_rollback(source, destination, **kwargs):
+                nonlocal state_replace_calls
+                if Path(destination).name == state_path.name:
+                    state_replace_calls += 1
+                    if state_replace_calls == 2:
+                        raise OSError("injected rollback failure")
+                return real_replace(source, destination, **kwargs)
+
+            with mock.patch.object(UPDATER.os, "replace", side_effect=fail_first_rollback):
+                with self.assertRaisesRegex(RuntimeError, "dependency check failed"):
+                    UPDATER.update_state_checked(
+                        state_path,
+                        7,
+                        lambda _snapshot: [{"op": "replace", "path": "/selected", "value": "new"}],
+                        after_replace=lambda: (_ for _ in ()).throw(RuntimeError("dependency check failed")),
+                    )
+
+            self.assertEqual(state_path.read_bytes(), original)
+            self.assertFalse((state_path.parent / ".workflow_state.json.recovery").exists())
+            self.assertEqual(list(state_path.parent.glob(".workflow_state.json.*")), [])
+
+    def test_persistent_rollback_failure_retains_marker_and_is_recoverable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            original = b'{"revision": 7, "selected": "old"}\n'
+            state_path.write_bytes(original)
+            real_replace = UPDATER.os.replace
+            state_replace_calls = 0
+
+            def fail_all_rollback_replaces(source, destination, **kwargs):
+                nonlocal state_replace_calls
+                if Path(destination).name == state_path.name:
+                    state_replace_calls += 1
+                    if state_replace_calls >= 2:
+                        raise OSError("persistent rollback failure")
+                return real_replace(source, destination, **kwargs)
+
+            with mock.patch.object(UPDATER.os, "replace", side_effect=fail_all_rollback_replaces):
+                with self.assertRaisesRegex(
+                    UPDATER.StateRecoveryError,
+                    "workflow state rollback failed; recovery marker retained",
+                ):
+                    UPDATER.update_state_checked(
+                        state_path,
+                        7,
+                        lambda _snapshot: [{"op": "replace", "path": "/selected", "value": "new"}],
+                        after_replace=lambda: (_ for _ in ()).throw(RuntimeError("dependency check failed")),
+                    )
+
+            self.assertNotEqual(state_path.read_bytes(), original)
+            self.assertTrue((state_path.parent / ".workflow_state.json.recovery").exists())
+            self.assertEqual(list(state_path.parent.glob(".workflow_state.json.rollback.*.tmp")), [])
+            with self.assertRaisesRegex(UPDATER.StateRecoveryError, "read-only validation stopped"):
+                UPDATER.read_state_readonly(state_path)
+
+            payload, _mode = UPDATER.read_recovered_state(state_path)
+            self.assertEqual(payload, original)
+            self.assertFalse((state_path.parent / ".workflow_state.json.recovery").exists())
+
+    def test_rollback_refuses_unrecognized_state_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_bytes(b'{"revision": 7, "selected": "old"}\n')
+            unexpected = b'{"revision": 99, "selected": "external"}\n'
+
+            def replace_state_then_external_write():
+                state_path.write_bytes(unexpected)
+                raise RuntimeError("dependency check failed")
+
+            with self.assertRaisesRegex(
+                UPDATER.StateRecoveryError,
+                "workflow state rollback failed; recovery marker retained",
+            ):
+                UPDATER.update_state_checked(
+                    state_path,
+                    7,
+                    lambda _snapshot: [{"op": "replace", "path": "/selected", "value": "new"}],
+                    after_replace=replace_state_then_external_write,
+                )
+
+            self.assertEqual(state_path.read_bytes(), unexpected)
+            self.assertTrue((state_path.parent / ".workflow_state.json.recovery").exists())
+
+    def test_committed_marker_clear_failure_keeps_committed_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text('{"revision": 7, "selected": "old"}\n', encoding="utf-8")
+            marker_name = ".workflow_state.json.recovery"
+            real_unlink = UPDATER.os.unlink
+            clear_failures = 0
+
+            def fail_first_marker_unlink(name, **kwargs):
+                nonlocal clear_failures
+                if Path(name).name == marker_name:
+                    clear_failures += 1
+                    if clear_failures == 1:
+                        raise OSError("injected marker cleanup failure")
+                return real_unlink(name, **kwargs)
+
+            with mock.patch.object(UPDATER.os, "unlink", side_effect=fail_first_marker_unlink):
+                self.assertEqual(
+                    UPDATER.update_state(
+                        state_path,
+                        7,
+                        [{"op": "replace", "path": "/selected", "value": "new"}],
+                    ),
+                    8,
+                )
+
+            self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["selected"], "new")
+            self.assertFalse((state_path.parent / marker_name).exists())
+            self.assertEqual(clear_failures, 2)
+
+    def test_readonly_accepts_verified_committed_marker_without_clearing_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text('{"revision": 7, "selected": "old"}\n', encoding="utf-8")
+            marker_name = ".workflow_state.json.recovery"
+            real_unlink = UPDATER.os.unlink
+
+            def refuse_marker_unlink(name, **kwargs):
+                if Path(name).name == marker_name:
+                    raise OSError("persistent marker cleanup failure")
+                return real_unlink(name, **kwargs)
+
+            with mock.patch.object(UPDATER.os, "unlink", side_effect=refuse_marker_unlink):
+                with self.assertWarns(RuntimeWarning):
+                    self.assertEqual(
+                        UPDATER.update_state(
+                            state_path,
+                            7,
+                            [{"op": "replace", "path": "/selected", "value": "new"}],
+                        ),
+                        8,
+                    )
+                before = state_path.read_bytes()
+                payload, _mode = UPDATER.read_state_readonly(state_path)
+                self.assertEqual(payload, before)
+                self.assertTrue((state_path.parent / marker_name).exists())
+
+            UPDATER.recover_state(state_path)
+            self.assertFalse((state_path.parent / marker_name).exists())
+
+    def test_corrupt_or_mismatched_marker_fails_closed_without_state_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            original = b'{"revision": 7, "selected": "old"}\n'
+            state_path.write_bytes(original)
+            marker = state_path.parent / ".workflow_state.json.recovery"
+
+            marker.write_bytes(b"not a recovery record")
+            with self.assertRaisesRegex(UPDATER.StateRecoveryError, "recovery marker is invalid"):
+                UPDATER.read_state_readonly(state_path)
+            self.assertEqual(state_path.read_bytes(), original)
+
+            marker.write_bytes(
+                UPDATER._recovery_bytes(
+                    state_path.name,
+                    "committed",
+                    original,
+                    b'{"revision": 8, "selected": "new"}\n',
+                    0o600,
+                )
+            )
+            with self.assertRaisesRegex(UPDATER.StateRecoveryError, "does not match state"):
+                UPDATER.read_state_readonly(state_path)
+            self.assertEqual(state_path.read_bytes(), original)
+
+    def test_recovery_marker_reverts_state_after_post_replace_termination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            original = b'{"revision": 7, "selected": "old"}\n'
+            state_path.write_bytes(original)
+
+            def terminate_after_publish():
+                raise KeyboardInterrupt
+
+            with self.assertRaises(KeyboardInterrupt):
+                UPDATER.update_state_checked(
+                    state_path,
+                    7,
+                    lambda _snapshot: [{"op": "replace", "path": "/selected", "value": "new"}],
+                    after_replace=terminate_after_publish,
+                )
+
+            self.assertNotEqual(state_path.read_bytes(), original)
+            self.assertTrue((state_path.parent / ".workflow_state.json.recovery").exists())
+            with self.assertRaisesRegex(UPDATER.StateRecoveryError, "read-only validation stopped"):
+                UPDATER.read_state_readonly(state_path)
+            self.assertNotEqual(state_path.read_bytes(), original)
+
+            payload, _mode = UPDATER.read_recovered_state(state_path)
+            self.assertEqual(payload, original)
+            self.assertFalse((state_path.parent / ".workflow_state.json.recovery").exists())
+
     def test_fresh_failed_update_leaves_no_sidecar_lock_or_temp(self):
         with tempfile.TemporaryDirectory() as directory:
             parent = Path(directory) / "task"

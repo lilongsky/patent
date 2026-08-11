@@ -1228,12 +1228,61 @@ def _sanitize_error(value: str) -> str:
     return re.sub(r'(argument_summary|text|full_text)\s*[:：]\s*.{20,}', r'\1: [REDACTED]', value)
 
 
-def _cleanup_created_snapshots(selection: dict[str, Any]) -> None:
-    for snapshot in selection.get("created_snapshots", ()):
+def _contains_state_value(value: object, target: str) -> bool:
+    if isinstance(value, dict):
+        return any(_contains_state_value(child, target) for child in value.values())
+    if isinstance(value, list):
+        return any(_contains_state_value(child, target) for child in value)
+    return value == target
+
+
+def _cleanup_created_snapshots(
+    selection: dict[str, Any],
+    *,
+    state: dict[str, Any] | None = None,
+    task_dir: Path | None = None,
+) -> list[str]:
+    snapshots = selection.get("created_snapshots", ())
+    if not snapshots:
+        return []
+    task_dir = task_dir or selection.get("task_dir")
+    if not isinstance(task_dir, Path):
+        return ["selection snapshot cleanup could not identify task workspace"]
+
+    def cleanup_with_state(current_state: object) -> list[str]:
+        if not isinstance(current_state, dict):
+            return ["selection snapshot cleanup deferred because workflow state is not an object"]
+        errors: list[str] = []
+        for snapshot in selection.get("created_snapshots", ()):
+            try:
+                relative = str(snapshot.relative_to(task_dir))
+            except ValueError:
+                errors.append("selection snapshot cleanup refused an out-of-workspace path")
+                continue
+            if _contains_state_value(current_state, relative):
+                errors.append("selection snapshot cleanup retained an authoritative reference")
+                continue
+            try:
+                SECURITY.unlink_path(snapshot, "selection snapshot")
+            except (OSError, SECURITY.SecurityError) as exc:
+                errors.append(f"selection snapshot cleanup failed: {exc}")
+        return errors
+
+    if state is None:
         try:
-            SECURITY.unlink_path(snapshot, "selection snapshot")
-        except (OSError, SECURITY.SecurityError):
-            pass
+            def cleanup_payload(payload: bytes, _mode: int) -> list[str]:
+                try:
+                    current_state = json.loads(payload.decode("utf-8"))
+                except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
+                    return [f"selection snapshot cleanup deferred until workflow state recovery: {exc}"]
+                return cleanup_with_state(current_state)
+
+            return UPDATER.with_recovered_state(
+                task_dir / "workflow_state.json", cleanup_payload
+            )
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
+            return [f"selection snapshot cleanup deferred until workflow state recovery: {exc}"]
+    return cleanup_with_state(state)
 
 
 def evaluate_candidate(
@@ -1450,8 +1499,10 @@ def evaluate_candidate(
         _bind_snapshot_fields(task_dir, selection, materialize=materialize_snapshots)
         _bind_round_snapshot_fields(selection)
         _validate_round_candidate(task_dir, selection["synthetic_state"], selection)
-    except Exception:
-        _cleanup_created_snapshots(selection)
+    except Exception as exc:
+        cleanup_errors = _cleanup_created_snapshots(selection, state=state)
+        if cleanup_errors:
+            raise CandidateError(f"{exc}; {'; '.join(cleanup_errors)}") from exc
         raise
     return selection
 
@@ -1522,12 +1573,16 @@ def _selection_operations(
     return operations
 
 
-def _read_state(task_dir: Path) -> tuple[Path, dict[str, Any]]:
+def _read_state(task_dir: Path, *, recover: bool) -> tuple[Path, dict[str, Any]]:
     state_path = task_dir / "workflow_state.json"
     try:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise CandidateError("cannot read workflow_state.json") from exc
+        payload, _mode = (
+            UPDATER.read_recovered_state(state_path)
+            if recover else UPDATER.read_state_readonly(state_path)
+        )
+        state = json.loads(payload.decode("utf-8"))
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
+        raise CandidateError(f"cannot read workflow_state.json: {exc}") from exc
     if not isinstance(state, dict):
         raise CandidateError("workflow_state.json root is not an object")
     return state_path, state
@@ -1544,7 +1599,7 @@ def main() -> int:
     task_dir = args.task.resolve()
     selected: dict[str, Any] = {}
     try:
-        state_path, state = _read_state(task_dir)
+        state_path, state = _read_state(task_dir, recover=args.apply)
         if not args.apply:
             selection = evaluate_candidate(
                 task_dir,
@@ -1557,7 +1612,7 @@ def main() -> int:
                 print("candidate gate: OK")
                 return 0
             finally:
-                _cleanup_created_snapshots(selection)
+                _cleanup_created_snapshots(selection, state=state)
         if args.expected_revision is None:
             raise CandidateError("--apply requires --expected-revision")
 
@@ -1592,8 +1647,11 @@ def main() -> int:
             after_replace=verify_before_replace,
         )
     except (OSError, ValueError, json.JSONDecodeError, CandidateError) as exc:
-        _cleanup_created_snapshots(selected)
-        return _fail(_sanitize_error(str(exc)))
+        cleanup_errors = _cleanup_created_snapshots(selected, task_dir=task_dir)
+        message = _sanitize_error(str(exc))
+        if cleanup_errors:
+            message += "; " + "; ".join(cleanup_errors)
+        return _fail(message)
     context = selected["context"]
     print(
         "candidate selection: OK "

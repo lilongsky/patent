@@ -32,6 +32,12 @@ _SECURITY_SPEC = importlib.util.spec_from_file_location(
 assert _SECURITY_SPEC and _SECURITY_SPEC.loader
 SECURITY = importlib.util.module_from_spec(_SECURITY_SPEC)
 _SECURITY_SPEC.loader.exec_module(SECURITY)
+_STATE_UPDATER_SPEC = importlib.util.spec_from_file_location(
+    "claim_anchor_state_updater", Path(__file__).with_name("update_workflow_state.py")
+)
+assert _STATE_UPDATER_SPEC and _STATE_UPDATER_SPEC.loader
+STATE_UPDATER = importlib.util.module_from_spec(_STATE_UPDATER_SPEC)
+_STATE_UPDATER_SPEC.loader.exec_module(STATE_UPDATER)
 
 
 _READ_OVERRIDES: ContextVar[dict[Path, object] | None] = ContextVar(
@@ -506,12 +512,12 @@ def cli_main() -> int:
 
     state_path = workspace_root / "workflow_state.json"
     try:
-        state = SECURITY.parse_json(_read_path(state_path, "workflow_state.json"), "workflow_state.json")
-    except (OSError, SECURITY.SecurityError) as exc:
+        payload, _mode = STATE_UPDATER.read_state_readonly(state_path)
+        state = json.loads(payload.decode("utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("workflow_state.json root is not an object")
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, SECURITY.SecurityError) as exc:
         print(f"ERROR: cannot read workflow_state.json: {exc}", file=sys.stderr)
-        return 1
-    if not isinstance(state, dict):
-        print(f"ERROR: workflow_state.json root is not an object", file=sys.stderr)
         return 1
 
     # Validate task is registered and running

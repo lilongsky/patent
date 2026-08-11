@@ -87,7 +87,7 @@ def json_pointer_token(value: str) -> str:
     return value.replace("~", "~0").replace("/", "~1")
 
 
-def read_state(value: Path) -> tuple[Path, dict]:
+def read_state(value: Path, *, recover: bool = False) -> tuple[Path, dict]:
     raw = Path(value)
     if not raw.is_absolute() or raw.name != "workflow_state.json" or raw.is_symlink():
         raise ValueError("state must be a non-symlink workflow_state.json")
@@ -106,8 +106,12 @@ def read_state(value: Path) -> tuple[Path, dict]:
     if path.parent.parent != WORKSPACE or not path.is_file():
         raise ValueError("state must belong to this repository workspace/<case>")
     try:
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        payload, _mode = (
+            UPDATER.read_recovered_state(path)
+            if recover else UPDATER.read_state_readonly(path)
+        )
+        state = json.loads(payload.decode("utf-8"))
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
         raise ValueError(f"state is unreadable: {exc}") from exc
     if not isinstance(state, dict):
         raise ValueError("state must be an object")
@@ -615,7 +619,7 @@ def start_attempt(
     state_value: Path, expected_revision: int, stage: str, notice_round: int, attempt_id: str,
     doc_id: str | None = None,
 ) -> dict:
-    state_path, state = read_state(state_value)
+    state_path, state = read_state(state_value, recover=True)
     preflight_state(state_path)
     context = stage_context(state_path, state, stage, notice_round, attempt_id, doc_id)
     if context["revision"] != expected_revision:
@@ -697,7 +701,7 @@ def bind_claim_anchor(
     state_value: Path, expected_revision: int, notice_round: int, attempt_id: str
 ) -> dict:
     """Bind the coordinator-generated claim anchor to one running amendment attempt."""
-    state_path, _state = read_state(state_value)
+    state_path, _state = read_state(state_value, recover=True)
     if type(expected_revision) is not int:
         raise ValueError("expected revision must be an integer")
     if type(notice_round) is not int or not 1 < notice_round < 100:

@@ -1321,6 +1321,48 @@ class CandidateGateTest(unittest.TestCase):
             finally:
                 fixture.tearDown()
 
+    def test_after_replace_dependency_failure_rolls_back_and_cleans_unreferenced_snapshots(self):
+        fixture, root_compare = make_judge_only_fixture([
+            {"feature_id": "F1", "match_status": "full"},
+            {"feature_id": "F2", "match_status": "full"},
+        ])
+        try:
+            state_path = fixture.root / "workflow_state.json"
+            before_state = state_path.read_bytes()
+            snapshot_dir = fixture.root / ".reply-snapshots"
+            before_snapshots = {path.name for path in snapshot_dir.iterdir()}
+            original_compare = root_compare.read_bytes()
+            state_replace_calls = 0
+            real_replace = CANDIDATE.UPDATER.os.replace
+
+            def mutate_after_publish_then_fail_first_rollback(source, destination, **kwargs):
+                nonlocal state_replace_calls
+                if Path(destination).name == state_path.name:
+                    state_replace_calls += 1
+                    if state_replace_calls == 2:
+                        raise OSError("injected rollback failure")
+                    result = real_replace(source, destination, **kwargs)
+                    if state_replace_calls == 1:
+                        root_compare.write_bytes(original_compare + b" ")
+                    return result
+                return real_replace(source, destination, **kwargs)
+
+            with mock.patch.object(
+                CANDIDATE.UPDATER.os, "replace", side_effect=mutate_after_publish_then_fail_first_rollback
+            ):
+                self.assertNotEqual(call_candidate_apply(fixture.root), 0)
+
+            self.assertEqual(state_path.read_bytes(), before_state)
+            root_compare.write_bytes(original_compare)
+            self.assertEqual({path.name for path in snapshot_dir.iterdir()}, before_snapshots)
+            errors: list[str] = []
+            VALIDATOR.validate_reply_rounds(
+                fixture.root, json.loads(before_state.decode("utf-8")), errors
+            )
+            self.assertEqual(errors, [])
+        finally:
+            fixture.tearDown()
+
     def test_judge_commit_window_guard_covers_manifest_input_copies(self):
         fixture, _root_compare = make_judge_only_fixture([
             {"feature_id": "F1", "match_status": "full"},

@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
 import secrets
 import stat
 import sys
+import warnings
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any
@@ -51,6 +54,11 @@ REPLY_ATTEMPT_METADATA_FIELDS = frozenset({
     "result_sha256",
 })
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+RECOVERY_VERSION = 1
+
+
+class StateRecoveryError(OSError):
+    """The state transaction cannot be safely committed or recovered."""
 
 
 def pointer_parts(pointer: str) -> list[str]:
@@ -199,23 +207,7 @@ def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
 
 
 def _read_state_at(parent_fd: int, state_name: str) -> tuple[bytes, int]:
-    descriptor = os.open(state_name, _file_flags(), dir_fd=parent_fd)
-    try:
-        before = os.fstat(descriptor)
-        if not stat.S_ISREG(before.st_mode):
-            raise ValueError("workflow state must be a regular file")
-        chunks: list[bytes] = []
-        while True:
-            chunk = os.read(descriptor, 1024 * 1024)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        after = os.fstat(descriptor)
-        if _file_identity(before) != _file_identity(after):
-            raise ValueError("workflow state changed while reading")
-        return b"".join(chunks), stat.S_IMODE(before.st_mode)
-    finally:
-        os.close(descriptor)
+    return _read_regular_at(parent_fd, state_name, "workflow state")
 
 
 def _new_temp(parent_fd: int, prefix: str, suffix: str) -> tuple[int, str]:
@@ -243,8 +235,8 @@ def _write_temp(parent_fd: int, prefix: str, data: bytes, mode: int) -> str:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(data)
             handle.flush()
-            os.fsync(handle.fileno())
             os.fchmod(handle.fileno(), mode)
+            _fsync(handle.fileno())
     except Exception:
         try:
             os.unlink(name, dir_fd=parent_fd)
@@ -259,6 +251,297 @@ def _unlink_at(parent_fd: int, name: str) -> None:
         os.unlink(name, dir_fd=parent_fd)
     except FileNotFoundError:
         pass
+
+
+def _fsync(descriptor: int) -> None:
+    while True:
+        try:
+            os.fsync(descriptor)
+            return
+        except InterruptedError:
+            continue
+
+
+def _sync_directory(parent_fd: int) -> None:
+    _fsync(parent_fd)
+
+
+def _read_regular_at(parent_fd: int, name: str, label: str) -> tuple[bytes, int]:
+    descriptor = os.open(name, _file_flags(), dir_fd=parent_fd)
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ValueError(f"{label} must be a unique regular file")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(descriptor)
+        if _file_identity(before) != _file_identity(after):
+            raise ValueError(f"{label} changed while reading")
+        return b"".join(chunks), stat.S_IMODE(before.st_mode)
+    finally:
+        os.close(descriptor)
+
+
+def _read_optional_at(parent_fd: int, name: str, label: str) -> tuple[bytes, int] | None:
+    try:
+        return _read_regular_at(parent_fd, name, label)
+    except FileNotFoundError:
+        return None
+
+
+def _recovery_name(state_name: str) -> str:
+    return f".{state_name}.recovery"
+
+
+def _recovery_bytes(
+    state_name: str,
+    phase: str,
+    previous_payload: bytes,
+    published_payload: bytes,
+    mode: int,
+) -> bytes:
+    record = {
+        "version": RECOVERY_VERSION,
+        "state_name": state_name,
+        "phase": phase,
+        "mode": mode,
+        "previous_sha256": hashlib.sha256(previous_payload).hexdigest(),
+        "published_sha256": hashlib.sha256(published_payload).hexdigest(),
+        "previous_payload": base64.b64encode(previous_payload).decode("ascii"),
+        "published_payload": base64.b64encode(published_payload).decode("ascii"),
+    }
+    return (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+
+
+def _decode_recovery(
+    data: bytes,
+    state_name: str,
+) -> tuple[str, bytes, bytes, int]:
+    try:
+        record = json.loads(data.decode("ascii"))
+        phase = record["phase"]
+        previous_payload = base64.b64decode(record["previous_payload"], validate=True)
+        published_payload = base64.b64decode(record["published_payload"], validate=True)
+        mode = record["mode"]
+        if (
+            record.get("version") != RECOVERY_VERSION
+            or record.get("state_name") != state_name
+            or phase not in {"prepared", "committed"}
+            or type(mode) is not int
+            or mode < 0
+            or mode > 0o7777
+            or record.get("previous_sha256") != hashlib.sha256(previous_payload).hexdigest()
+            or record.get("published_sha256") != hashlib.sha256(published_payload).hexdigest()
+        ):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
+        raise StateRecoveryError("workflow state recovery marker is invalid") from exc
+    return phase, previous_payload, published_payload, mode
+
+
+def _read_recovery(
+    parent_fd: int,
+    state_name: str,
+) -> tuple[str, bytes, bytes, int] | None:
+    marker_name = _recovery_name(state_name)
+    try:
+        data, _mode = _read_regular_at(parent_fd, marker_name, "workflow state recovery marker")
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise StateRecoveryError("workflow state recovery marker is invalid") from exc
+    return _decode_recovery(data, state_name)
+
+
+def _replace_with_retry(
+    parent_fd: int,
+    source_name: str,
+    destination_name: str,
+    expected_payload: bytes,
+    label: str,
+) -> None:
+    last_error: OSError | None = None
+    for _attempt in range(2):
+        try:
+            os.replace(
+                source_name,
+                destination_name,
+                src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd,
+            )
+            return
+        except OSError as exc:
+            last_error = exc
+            current = _read_optional_at(parent_fd, destination_name, label)
+            if current is not None and current[0] == expected_payload:
+                return
+    current = _read_optional_at(parent_fd, destination_name, label)
+    if current is not None and current[0] == expected_payload:
+        return
+    raise StateRecoveryError(f"{label} could not be verified after replace") from last_error
+
+
+def _write_recovery(
+    parent_fd: int,
+    state_name: str,
+    phase: str,
+    previous_payload: bytes,
+    published_payload: bytes,
+    mode: int,
+    *,
+    create: bool,
+) -> None:
+    marker_name = _recovery_name(state_name)
+    payload = _recovery_bytes(state_name, phase, previous_payload, published_payload, mode)
+    temporary_name = _write_temp(parent_fd, f".{marker_name}.", payload, 0o600)
+    try:
+        if create:
+            try:
+                os.link(
+                    temporary_name,
+                    marker_name,
+                    src_dir_fd=parent_fd,
+                    dst_dir_fd=parent_fd,
+                    follow_symlinks=False,
+                )
+            except FileExistsError as exc:
+                raise StateRecoveryError("workflow state recovery marker already exists") from exc
+            _unlink_at(parent_fd, temporary_name)
+            temporary_name = None
+        else:
+            _replace_with_retry(
+                parent_fd,
+                temporary_name,
+                marker_name,
+                payload,
+                "workflow state recovery marker",
+            )
+        _sync_directory(parent_fd)
+        marker = _read_recovery(parent_fd, state_name)
+        if marker != (phase, previous_payload, published_payload, mode):
+            raise StateRecoveryError("workflow state recovery marker could not be verified")
+    finally:
+        if temporary_name is not None:
+            _unlink_at(parent_fd, temporary_name)
+
+
+def _clear_recovery(
+    parent_fd: int,
+    state_name: str,
+    expected_payloads: tuple[bytes, ...],
+) -> None:
+    current = _read_optional_at(parent_fd, state_name, "workflow state")
+    if current is None or current[0] not in expected_payloads:
+        raise StateRecoveryError("workflow state differs from its recoverable transaction states")
+    if _read_recovery(parent_fd, state_name) is None:
+        return
+    _unlink_at(parent_fd, _recovery_name(state_name))
+    _sync_directory(parent_fd)
+    if _read_recovery(parent_fd, state_name) is not None:
+        raise StateRecoveryError("workflow state recovery marker could not be removed")
+
+
+def _restore_state_at(
+    parent_fd: int,
+    state_name: str,
+    previous_payload: bytes,
+    mode: int,
+) -> None:
+    temporary_name = _write_temp(parent_fd, f".{state_name}.rollback.", previous_payload, mode)
+    try:
+        _replace_with_retry(
+            parent_fd,
+            temporary_name,
+            state_name,
+            previous_payload,
+            "workflow state rollback",
+        )
+        _sync_directory(parent_fd)
+        current = _read_optional_at(parent_fd, state_name, "workflow state")
+        if current is None or current[0] != previous_payload:
+            raise StateRecoveryError("workflow state rollback could not be verified")
+    finally:
+        _unlink_at(parent_fd, temporary_name)
+
+
+def _recover_state_at(parent_fd: int, state_name: str) -> None:
+    recovery = _read_recovery(parent_fd, state_name)
+    if recovery is None:
+        return
+    phase, previous_payload, published_payload, mode = recovery
+    current = _read_optional_at(parent_fd, state_name, "workflow state")
+    current_payload = current[0] if current is not None else None
+    if phase == "committed":
+        if current_payload != published_payload:
+            raise StateRecoveryError("committed workflow state recovery marker does not match state")
+        _clear_recovery(parent_fd, state_name, (published_payload,))
+        return
+    if current_payload not in {previous_payload, published_payload}:
+        raise StateRecoveryError("workflow state differs from its recoverable transaction states")
+    if current_payload == published_payload:
+        _restore_state_at(parent_fd, state_name, previous_payload, mode)
+    _clear_recovery(parent_fd, state_name, (previous_payload,))
+
+
+def recover_state(state_path: Path) -> None:
+    """Recover an unfinished state transaction before any caller interprets it."""
+    parent_fd = _open_state_parent(state_path)
+    try:
+        fcntl.flock(parent_fd, fcntl.LOCK_EX)
+        _recover_state_at(parent_fd, state_path.name)
+    finally:
+        os.close(parent_fd)
+
+
+def read_recovered_state(state_path: Path) -> tuple[bytes, int]:
+    """Recover and read state while the same directory lock is held."""
+    parent_fd = _open_state_parent(state_path)
+    try:
+        fcntl.flock(parent_fd, fcntl.LOCK_EX)
+        _recover_state_at(parent_fd, state_path.name)
+        return _read_state_at(parent_fd, state_path.name)
+    finally:
+        os.close(parent_fd)
+
+
+def with_recovered_state(
+    state_path: Path,
+    callback: Callable[[bytes, int], Any],
+) -> Any:
+    """Run one writer-side state callback while recovery and the directory lock are held."""
+    parent_fd = _open_state_parent(state_path)
+    try:
+        fcntl.flock(parent_fd, fcntl.LOCK_EX)
+        _recover_state_at(parent_fd, state_path.name)
+        payload, mode = _read_state_at(parent_fd, state_path.name)
+        return callback(payload, mode)
+    finally:
+        os.close(parent_fd)
+
+
+def read_state_readonly(state_path: Path) -> tuple[bytes, int]:
+    """Read state without repairing it; only a verified committed marker is readable."""
+    parent_fd = _open_state_parent(state_path)
+    try:
+        fcntl.flock(parent_fd, fcntl.LOCK_SH)
+        recovery = _read_recovery(parent_fd, state_path.name)
+        current = None
+        if recovery is not None:
+            phase, _previous_payload, published_payload, _mode = recovery
+            current = _read_optional_at(parent_fd, state_path.name, "workflow state")
+            if phase != "committed":
+                raise StateRecoveryError("workflow state recovery is pending; read-only validation stopped")
+            if current is None or current[0] != published_payload:
+                raise StateRecoveryError("committed workflow state recovery marker does not match state")
+        if current is not None:
+            return current
+        return _read_state_at(parent_fd, state_path.name)
+    finally:
+        os.close(parent_fd)
 
 
 def _write_state(
@@ -295,44 +578,144 @@ def _write_state(
     if _previous_payload is None or _mode is None:
         _previous_payload, _mode = _read_state_at(_parent_fd, state_name)
     _verify_parent_path(state_path, _parent_fd)
-    temporary_name = _write_temp(_parent_fd, f".{state_name}.", payload, _mode)
+    journal_created = False
+    temporary_name: str | None = None
     replaced = False
+    committed_recorded = False
+
+    def abort_before_publish() -> None:
+        nonlocal journal_created
+        if not journal_created:
+            return
+        current = _read_optional_at(_parent_fd, state_name, "workflow state")
+        if current is None or current[0] != _previous_payload:
+            raise StateRecoveryError("workflow state publish failed with unrecognized state bytes")
+        _clear_recovery(_parent_fd, state_name, (_previous_payload,))
+        journal_created = False
+
+    def rollback_after_publish() -> None:
+        nonlocal journal_created
+        recovery = _read_recovery(_parent_fd, state_name)
+        if recovery is None:
+            raise StateRecoveryError("workflow state rollback has no recovery marker")
+        phase, previous_payload, _published_payload, mode = recovery
+        if phase != "prepared" or previous_payload != _previous_payload or mode != _mode:
+            raise StateRecoveryError("workflow state rollback marker is not prepared for this update")
+        current = _read_optional_at(_parent_fd, state_name, "workflow state")
+        if current is None or current[0] not in {previous_payload, _published_payload}:
+            raise StateRecoveryError("workflow state differs from its recoverable transaction states")
+        _restore_state_at(_parent_fd, state_name, _previous_payload, _mode)
+        _clear_recovery(_parent_fd, state_name, (_previous_payload,))
+        journal_created = False
+
+    def accept_committed() -> None:
+        nonlocal journal_created
+        recovery = _read_recovery(_parent_fd, state_name)
+        current = _read_optional_at(_parent_fd, state_name, "workflow state")
+        if current is None or current[0] != payload:
+            raise StateRecoveryError("committed workflow state does not match published bytes")
+        if recovery is None:
+            journal_created = False
+            return
+        phase, _previous_payload, published_payload, _mode = recovery
+        if phase != "committed" or published_payload != payload:
+            raise StateRecoveryError("committed workflow state recovery marker is invalid")
+        try:
+            _clear_recovery(_parent_fd, state_name, (payload,))
+        except Exception as cleanup_error:
+            current = _read_optional_at(_parent_fd, state_name, "workflow state")
+            if current is None or current[0] != payload:
+                raise StateRecoveryError("committed workflow state could not be verified") from cleanup_error
+            recovery = _read_recovery(_parent_fd, state_name)
+            if recovery is None:
+                journal_created = False
+                return
+            phase, _previous_payload, published_payload, _mode = recovery
+            if phase != "committed" or published_payload != payload:
+                raise StateRecoveryError("committed workflow state recovery marker is invalid") from cleanup_error
+            warnings.warn(
+                "workflow state committed; recovery marker cleanup remains pending: "
+                f"{cleanup_error}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        else:
+            journal_created = False
+
     try:
-        _verify_parent_path(state_path, _parent_fd)
-        if before_replace is not None:
-            before_replace()
-        _verify_parent_path(state_path, _parent_fd)
-        os.replace(
-            temporary_name,
+        _write_recovery(
+            _parent_fd,
             state_name,
-            src_dir_fd=_parent_fd,
-            dst_dir_fd=_parent_fd,
+            "prepared",
+            _previous_payload,
+            payload,
+            _mode,
+            create=True,
         )
-        replaced = True
+        journal_created = True
+        temporary_name = _write_temp(_parent_fd, f".{state_name}.", payload, _mode)
         try:
             _verify_parent_path(state_path, _parent_fd)
-            if after_replace is not None:
-                after_replace()
+            if before_replace is not None:
+                before_replace()
             _verify_parent_path(state_path, _parent_fd)
-        except Exception:
-            rollback_name = _write_temp(
-                _parent_fd,
-                f".{state_name}.rollback.",
-                _previous_payload,
-                _mode,
-            )
             try:
                 os.replace(
-                    rollback_name,
+                    temporary_name,
                     state_name,
                     src_dir_fd=_parent_fd,
                     dst_dir_fd=_parent_fd,
                 )
-            finally:
-                _unlink_at(_parent_fd, rollback_name)
+                replaced = True
+            except OSError as exc:
+                current = _read_optional_at(_parent_fd, state_name, "workflow state")
+                if current is not None and current[0] == payload:
+                    replaced = True
+                elif current is not None and current[0] == _previous_payload:
+                    abort_before_publish()
+                    raise exc
+                else:
+                    raise StateRecoveryError("workflow state publish failed with unrecognized state bytes") from exc
+        except Exception:
+            if not replaced:
+                abort_before_publish()
+                raise
+            try:
+                rollback_after_publish()
+            except Exception as recovery_error:
+                raise StateRecoveryError("workflow state rollback failed; recovery marker retained") from recovery_error
+            raise
+
+        try:
+            _sync_directory(_parent_fd)
+            _verify_parent_path(state_path, _parent_fd)
+            if after_replace is not None:
+                after_replace()
+            _verify_parent_path(state_path, _parent_fd)
+            _write_recovery(
+                _parent_fd,
+                state_name,
+                "committed",
+                _previous_payload,
+                payload,
+                _mode,
+                create=False,
+            )
+            committed_recorded = True
+            _clear_recovery(_parent_fd, state_name, (payload,))
+            journal_created = False
+        except Exception:
+            recovery = _read_recovery(_parent_fd, state_name)
+            if committed_recorded or (recovery is not None and recovery[0] == "committed"):
+                accept_committed()
+                return
+            try:
+                rollback_after_publish()
+            except Exception as recovery_error:
+                raise StateRecoveryError("workflow state rollback failed; recovery marker retained") from recovery_error
             raise
     finally:
-        if not replaced:
+        if temporary_name is not None and not replaced:
             _unlink_at(_parent_fd, temporary_name)
 
 
@@ -348,6 +731,7 @@ def _update_state(
     parent_fd = _open_state_parent(state_path)
     try:
         fcntl.flock(parent_fd, fcntl.LOCK_EX)
+        _recover_state_at(parent_fd, state_path.name)
         previous_payload, mode = _read_state_at(parent_fd, state_path.name)
         original = json.loads(previous_payload.decode("utf-8"))
         if not isinstance(original, dict):

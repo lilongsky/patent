@@ -12,6 +12,13 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+STATE_UPDATER_PATH = ROOT / "scripts" / "update_workflow_state.py"
+STATE_UPDATER_SPEC = importlib.util.spec_from_file_location(
+    "workflow_contract_state_updater", STATE_UPDATER_PATH
+)
+assert STATE_UPDATER_SPEC and STATE_UPDATER_SPEC.loader
+STATE_UPDATER = importlib.util.module_from_spec(STATE_UPDATER_SPEC)
+STATE_UPDATER_SPEC.loader.exec_module(STATE_UPDATER)
 AGENTS = ROOT / ".claude" / "agents"
 COORDINATOR = AGENTS / "coordinator.md"
 FETCH_VALIDATOR_PATH = ROOT / ".claude/skills/fetch-document/scripts/validate_fetch_result.py"
@@ -289,8 +296,12 @@ def validate_contract() -> list[str]:
 
 def load_json(path: Path, errors: list[str]) -> dict | None:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        if path.name == "workflow_state.json":
+            payload, _mode = STATE_UPDATER.read_state_readonly(path)
+            value = json.loads(payload.decode("utf-8"))
+        else:
+            value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
         errors.append(f"{path}: unreadable JSON: {exc}")
         return None
     if not isinstance(value, dict):
@@ -1313,8 +1324,9 @@ def inspect_workspace(workspace: Path) -> list[str]:
 
     for state_path in workspace.glob("*/workflow_state.json"):
         try:
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            payload, _mode = STATE_UPDATER.read_state_readonly(state_path)
+            state = json.loads(payload.decode("utf-8"))
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
             warnings.append(f"{state_path}: unreadable JSON: {exc}")
             continue
         novelty = state.get("search_loops", {}).get("novelty_search", {})

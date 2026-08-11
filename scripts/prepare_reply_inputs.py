@@ -21,6 +21,12 @@ _SECURITY_SPEC.loader.exec_module(SECURITY)
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = (ROOT / "workspace").resolve()
+_STATE_UPDATER_SPEC = importlib.util.spec_from_file_location(
+    "prepare_reply_state_updater", ROOT / "scripts" / "update_workflow_state.py"
+)
+assert _STATE_UPDATER_SPEC and _STATE_UPDATER_SPEC.loader
+STATE_UPDATER = importlib.util.module_from_spec(_STATE_UPDATER_SPEC)
+_STATE_UPDATER_SPEC.loader.exec_module(STATE_UPDATER)
 REPLY_VALIDATOR_PATH = ROOT / "scripts" / "validate_reply_round.py"
 REPLY_VALIDATOR_SPEC = importlib.util.spec_from_file_location("prepare_reply_validator", REPLY_VALIDATOR_PATH)
 assert REPLY_VALIDATOR_SPEC and REPLY_VALIDATOR_SPEC.loader
@@ -291,11 +297,12 @@ def validate_selected_current_claims(
         raise ValueError("registered_current_claims_sha256 does not match the supplied file")
     state_path = workspace_root / "workflow_state.json"
     try:
+        payload, _mode = STATE_UPDATER.read_state_readonly(state_path)
         state = SECURITY.parse_json(
-            SECURITY.read_path(state_path, "workflow_state.json"),
+            SECURITY.Snapshot(state_path, (), "", payload),
             "workflow_state.json",
         )
-    except SECURITY.SecurityError as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, SECURITY.SecurityError) as exc:
         raise ValueError("registered_current_claims requires workflow_state with a selected current_claims case-document") from exc
     rounds = state.get("reply_rounds") if isinstance(state, dict) else None
     if not isinstance(rounds, dict):
