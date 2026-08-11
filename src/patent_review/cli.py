@@ -6,7 +6,7 @@ from pathlib import Path
 
 import langsmith as ls
 
-from .config import ConfigError, load_runtime_config, validate_config
+from .config import ConfigError, load_mcp_environment, load_runtime_config, validate_config
 from .db import BusinessRuleError, case_status
 from .aminer_mcp import AminerMcpClient, load_aminer_source
 from .anna_mcp import AnnaMcpClient, load_anna_source
@@ -632,6 +632,16 @@ def main(argv: list[str] | None = None) -> int:
             elif action in {("case", "run"), ("case", "resume")}:
                 document = _fixture(args.fixture)
                 execution_profile, routes, runtime_candidates = _runtime(args)
+                requires_aminer = args.m4_4 or args.m4_11 or args.m4_12a or args.m4_12b1
+                requires_anna = args.m4_5 or args.m4_6 or args.m4_8 or args.m4_10 or args.m4_11 or args.m4_12a or args.m4_12b1
+                aminer_environment = (
+                    load_mcp_environment("aminer", args.secrets_file)
+                    if execution_profile == "formal" and requires_aminer else None
+                )
+                anna_environment = (
+                    load_mcp_environment("anna", args.secrets_file)
+                    if execution_profile == "formal" and requires_anna else None
+                )
                 task_value = document.get("task_info")
                 epo = None
                 aminer = None
@@ -646,13 +656,19 @@ def main(argv: list[str] | None = None) -> int:
                 public_doi_tools = None
                 try:
                     if execution_profile == "formal" and (args.m4_4 or args.m4_11 or args.m4_12a or args.m4_12b1):
-                        aminer = AminerMcpClient(load_aminer_source())
+                        aminer = AminerMcpClient(
+                            load_aminer_source(environment=aminer_environment)
+                        )
                         aminer.validate()
                     if execution_profile == "formal" and args.m4_5:
-                        anna = AnnaMcpClient(load_anna_source())
+                        anna = AnnaMcpClient(
+                            load_anna_source(environment=anna_environment)
+                        )
                         anna.validate()
                     if execution_profile == "formal" and (args.m4_6 or args.m4_8 or args.m4_10 or args.m4_11 or args.m4_12a or args.m4_12b1):
-                        anna = AnnaMcpClient(load_anna_source())
+                        anna = AnnaMcpClient(
+                            load_anna_source(environment=anna_environment)
+                        )
                         anna.validate()
                         if args.m4_10 or args.m4_11 or args.m4_12a or args.m4_12b1:
                             public_doi = PublicDoiClient()

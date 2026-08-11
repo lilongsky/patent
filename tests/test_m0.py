@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from patent_review import cli  # noqa: E402
 from patent_review.config import (  # noqa: E402
     ConfigError,
+    load_mcp_environment,
     load_route_snapshots,
     load_runtime_candidates,
     load_runtime_config,
@@ -110,6 +111,111 @@ class ConfigTest(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_mcp_secrets_use_toml_then_optional_environment_overrides(self):
+        secrets = self.root / "mcp-secrets.toml"
+        secrets.write_text(
+            '[mcp.aminer]\napi_key = "toml-aminer"\n\n'
+            '[mcp.anna]\nsecret_key = "toml-anna"\n'
+            'download_path = "/portable/downloads"\n'
+            'base_url = "annas-archive.li"\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            load_mcp_environment("aminer", secrets, environ={}),
+            {"AMINER_API_KEY": "toml-aminer"},
+        )
+        self.assertEqual(
+            load_mcp_environment(
+                "aminer", secrets,
+                environ={
+                    "AMINER_TOKEN": "native-override",
+                    "PATENT_MCP_AMINER_API_KEY": "project-override",
+                },
+            ),
+            {"AMINER_API_KEY": "project-override"},
+        )
+        self.assertEqual(
+            load_mcp_environment(
+                "anna", secrets,
+                environ={"ANNAS_SECRET_KEY": "env-anna"},
+            ),
+            {
+                "ANNAS_SECRET_KEY": "env-anna",
+                "ANNAS_DOWNLOAD_PATH": "/portable/downloads",
+                "ANNAS_BASE_URL": "annas-archive.li",
+            },
+        )
+        self.assertEqual(
+            load_mcp_environment(
+                "anna", secrets,
+                environ={
+                    "ANNAS_SECRET_KEY": "env-anna",
+                    "ANNAS_BASE_URL": "native.example",
+                },
+            )["ANNAS_BASE_URL"],
+            "native.example",
+        )
+        self.assertEqual(
+            load_mcp_environment(
+                "anna", secrets,
+                environ={
+                    "ANNAS_BASE_URL": "native.example",
+                    "PATENT_MCP_ANNAS_BASE_URL": "project.example",
+                },
+            )["ANNAS_BASE_URL"],
+            "project.example",
+        )
+        empty_base_url = self.root / "mcp-secrets-empty-base-url.toml"
+        empty_base_url.write_text(
+            secrets.read_text(encoding="utf-8").replace(
+                'base_url = "annas-archive.li"', 'base_url = ""'
+            ),
+            encoding="utf-8",
+        )
+        self.assertNotIn(
+            "ANNAS_BASE_URL",
+            load_mcp_environment("anna", empty_base_url, environ={}),
+        )
+        malformed = self.root / "mcp-secrets-malformed-base-url.toml"
+        malformed.write_text(
+            secrets.read_text(encoding="utf-8").replace(
+                'base_url = "annas-archive.li"',
+                'base_url = " annas-archive.li"',
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ConfigError, r"mcp\.anna\.base_url"):
+            load_mcp_environment("anna", malformed, environ={})
+
+    def test_unselected_empty_mcp_section_does_not_block_other_mcp(self):
+        secrets = self.root / "mcp-secrets.toml"
+        secrets.write_text(
+            '[mcp.aminer]\napi_key = "toml-aminer"\n\n'
+            '[mcp.anna]\nsecret_key = ""\ndownload_path = ""\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            load_mcp_environment("aminer", secrets, environ={}),
+            {"AMINER_API_KEY": "toml-aminer"},
+        )
+        with self.assertRaisesRegex(ConfigError, r"mcp\.anna\.secret_key"):
+            load_mcp_environment("anna", secrets, environ={})
+
+    def test_mcp_values_do_not_change_model_route_snapshot(self):
+        agents = ROOT / "agents" / "agents.toml"
+        routing = ROOT / "config" / "model-routing.toml"
+        first = load_route_snapshots(agents, routing, self.secrets, environ={})
+        changed = self.root / "changed-mcp.toml"
+        changed.write_text(
+            self.secrets.read_text(encoding="utf-8").replace(
+                '[mcp.aminer]\napi_key = "test-only-key"',
+                '[mcp.aminer]\napi_key = "another-mcp-secret"',
+            ),
+            encoding="utf-8",
+        )
+        second = load_route_snapshots(agents, routing, changed, environ={})
+        self.assertEqual(first, second)
 
     def test_global_priority_agent_bindings_and_optional_env_override(self):
         agents = ROOT / "agents" / "agents.toml"

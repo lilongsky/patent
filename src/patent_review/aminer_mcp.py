@@ -7,9 +7,9 @@ import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
-from .config import ConfigError
+from .config import ConfigError, load_mcp_environment
 
 
 AMINER_TOOL_SCHEMAS = {
@@ -81,7 +81,13 @@ class AminerSource:
         return "AminerSource(command=<source-managed>, environment=<redacted>)"
 
 
-def load_aminer_source(root: Path | None = None) -> AminerSource:
+def load_aminer_source(
+    root: Path | None = None,
+    *,
+    secrets_file: Path = Path("config/secrets.local.toml"),
+    environ: Mapping[str, str] | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> AminerSource:
     root = Path(__file__).resolve().parents[2] if root is None else root
     try:
         root = root.resolve(strict=True)
@@ -95,7 +101,12 @@ def load_aminer_source(root: Path | None = None) -> AminerSource:
         or not script.is_relative_to(root)
     ):
         raise AminerMcpError("paper_mcp_unavailable")
-    return AminerSource((sys.executable, str(script)), {})
+    return AminerSource(
+        (sys.executable, str(script)),
+        dict(environment) if environment is not None else load_mcp_environment(
+            "aminer", secrets_file, environ=environ
+        ),
+    )
 
 
 class AminerMcpClient:

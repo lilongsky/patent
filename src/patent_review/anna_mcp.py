@@ -8,9 +8,9 @@ import subprocess
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
-from .config import ConfigError
+from .config import ConfigError, load_mcp_environment
 
 
 ANNA_TOOL_SCHEMAS = {
@@ -48,7 +48,13 @@ class AnnaSource:
         return "AnnaSource(command=<source-managed>, environment=<redacted>)"
 
 
-def load_anna_source(root: Path | None = None) -> AnnaSource:
+def load_anna_source(
+    root: Path | None = None,
+    *,
+    secrets_file: Path = Path("config/secrets.local.toml"),
+    environ: Mapping[str, str] | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> AnnaSource:
     root = Path(__file__).resolve().parents[2] if root is None else root
     try:
         root = root.resolve(strict=True)
@@ -69,7 +75,12 @@ def load_anna_source(root: Path | None = None) -> AnnaSource:
         raise AnnaMcpError("anna_mcp_unavailable") from None
     if digest != ANNA_BINARY_SHA256:
         raise AnnaMcpError("anna_mcp_unavailable")
-    return AnnaSource((str(binary),), {})
+    return AnnaSource(
+        (str(binary),),
+        dict(environment) if environment is not None else load_mcp_environment(
+            "anna", secrets_file, environ=environ
+        ),
+    )
 
 
 class AnnaMcpClient:

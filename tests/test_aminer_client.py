@@ -1,3 +1,4 @@
+import contextlib
 import inspect
 import io
 import json
@@ -19,6 +20,7 @@ from patent_review.aminer_mcp import (  # noqa: E402
     AminerMcpClient,
     AminerMcpError,
     AminerSource,
+    load_aminer_source,
 )
 
 
@@ -157,6 +159,25 @@ class AminerClientTest(unittest.TestCase):
         self.assertNotIn("prompt", message)
         tracing.assert_called_once_with(enabled=False)
 
+    def test_source_loader_injects_mcp_secret_and_redacts_repr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            secrets = Path(directory) / "secrets.toml"
+            secrets.write_text(
+                '[mcp.aminer]\napi_key = "toml-aminer"\n',
+                encoding="utf-8",
+            )
+            source = load_aminer_source(ROOT, secrets_file=secrets, environ={})
+            self.assertEqual(source.environment, {"AMINER_API_KEY": "toml-aminer"})
+            self.assertNotIn("toml-aminer", repr(source))
+            overridden = load_aminer_source(
+                ROOT,
+                secrets_file=secrets,
+                environ={"AMINER_API_KEY": "env-aminer"},
+            )
+            self.assertEqual(
+                overridden.environment, {"AMINER_API_KEY": "env-aminer"}
+            )
+
     def test_formal_cli_wires_and_closes_aminer_only_for_m44(self):
         fake_client = mock.Mock()
         adapters = {name: mock.Mock() for name in AMINER_TOOLS}
@@ -167,6 +188,9 @@ class AminerClientTest(unittest.TestCase):
             return_value=("formal", {}, {"paper": [], "pscreen": []}),
         ), mock.patch("patent_review.cli.load_aminer_source", return_value=mock.sentinel.source), mock.patch(
             "patent_review.cli.AminerMcpClient", return_value=fake_client
+        ), mock.patch(
+            "patent_review.cli.load_mcp_environment",
+            return_value={"AMINER_API_KEY": "test-aminer"},
         ), mock.patch("patent_review.cli.formal_fetch_sources", return_value={}), mock.patch(
             "patent_review.cli.run_case",
             return_value={"case_id": "CN115600578A", "status": "ok"},
@@ -176,6 +200,23 @@ class AminerClientTest(unittest.TestCase):
         fake_client.close.assert_called_once_with()
         self.assertIs(run.call_args.kwargs["paper_tools"], adapters)
         self.assertNotIn("epo_search", run.call_args.kwargs)
+
+    def test_formal_cli_rejects_missing_aminer_secret_before_runner(self):
+        error = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            secrets = Path(directory) / "secrets.toml"
+            secrets.write_text('[mcp.aminer]\napi_key = ""\n', encoding="utf-8")
+            with mock.patch(
+                "patent_review.cli._runtime",
+                return_value=("formal", {}, {"paper": [], "pscreen": []}),
+            ), mock.patch("patent_review.cli.run_case") as run, contextlib.redirect_stderr(error):
+                with self.assertRaises(SystemExit):
+                    cli.main([
+                        "case", "run", "CN115600578A", "--m4-4",
+                        "--secrets-file", str(secrets),
+                    ])
+        run.assert_not_called()
+        self.assertIn("mcp.aminer.api_key", error.getvalue())
 
 
 if __name__ == "__main__":

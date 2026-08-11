@@ -470,6 +470,12 @@ class M410Test(unittest.TestCase):
         ), mock.patch("patent_review.cli.PdfMcpClient", return_value=pdf), mock.patch(
             "patent_review.cli.OcrMcpClient", side_effect=[paddle, deepseek]
         ), mock.patch("patent_review.cli.PublicDoiClient", return_value=public), mock.patch(
+            "patent_review.cli.load_mcp_environment",
+            return_value={
+                "ANNAS_SECRET_KEY": "test-anna",
+                "ANNAS_DOWNLOAD_PATH": "/portable/downloads",
+            },
+        ), mock.patch(
             "patent_review.cli.formal_fetch_sources", return_value={}
         ), mock.patch(
             "patent_review.cli.run_case",

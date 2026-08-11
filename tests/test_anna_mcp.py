@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import sys
@@ -157,6 +158,19 @@ class AnnaClientTest(unittest.TestCase):
                 {"status": "failed", "error_class": "invalid_tool_args"},
             )
 
+    def test_source_repr_redacts_injected_mcp_values(self):
+        source = AnnaSource(
+            ("annas-mcp",),
+            {
+                "ANNAS_SECRET_KEY": "anna-secret",
+                "ANNAS_DOWNLOAD_PATH": "/portable/downloads",
+                "ANNAS_BASE_URL": "annas-archive.li",
+            },
+        )
+        self.assertNotIn("anna-secret", repr(source))
+        self.assertNotIn("/portable/downloads", repr(source))
+        self.assertNotIn("annas-archive.li", repr(source))
+
     def test_formal_cli_wires_only_atomic_anna_for_m45(self):
         fake_client = mock.Mock()
         adapters = {"fetch_source": mock.Mock()}
@@ -166,8 +180,15 @@ class AnnaClientTest(unittest.TestCase):
             return_value=("formal", {}, {"fetch": [], "compare": []}),
         ), mock.patch(
             "patent_review.cli.load_anna_source", return_value=mock.sentinel.source
-        ), mock.patch(
+        ) as load_source, mock.patch(
             "patent_review.cli.AnnaMcpClient", return_value=fake_client
+        ), mock.patch(
+            "patent_review.cli.load_mcp_environment",
+            return_value={
+                "ANNAS_SECRET_KEY": "test-anna",
+                "ANNAS_DOWNLOAD_PATH": "/portable/downloads",
+                "ANNAS_BASE_URL": "annas-archive.li",
+            },
         ), mock.patch(
             "patent_review.cli.formal_fetch_sources", return_value={}
         ), mock.patch(
@@ -177,9 +198,37 @@ class AnnaClientTest(unittest.TestCase):
             self.assertEqual(cli.main(["case", "run", "CN115600578A", "--m4-5"]), 0)
         fake_client.validate.assert_called_once_with()
         fake_client.close.assert_called_once_with()
+        self.assertEqual(
+            load_source.call_args.kwargs["environment"],
+            {
+                "ANNAS_SECRET_KEY": "test-anna",
+                "ANNAS_DOWNLOAD_PATH": "/portable/downloads",
+                "ANNAS_BASE_URL": "annas-archive.li",
+            },
+        )
         self.assertEqual(run.call_args.kwargs["anna_tools"], adapters)
         self.assertTrue(run.call_args.kwargs["m4_5"])
         self.assertNotIn("paper_tools", run.call_args.kwargs)
+
+    def test_formal_cli_rejects_missing_anna_secret_before_runner(self):
+        error = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            secrets = Path(directory) / "secrets.toml"
+            secrets.write_text(
+                '[mcp.anna]\nsecret_key = ""\ndownload_path = "/portable/downloads"\n',
+                encoding="utf-8",
+            )
+            with mock.patch(
+                "patent_review.cli._runtime",
+                return_value=("formal", {}, {"fetch": [], "compare": []}),
+            ), mock.patch("patent_review.cli.run_case") as run, contextlib.redirect_stderr(error):
+                with self.assertRaises(SystemExit):
+                    cli.main([
+                        "case", "run", "CN115600578A", "--m4-5",
+                        "--secrets-file", str(secrets),
+                    ])
+        run.assert_not_called()
+        self.assertIn("mcp.anna.secret_key", error.getvalue())
 
 
 if __name__ == "__main__":

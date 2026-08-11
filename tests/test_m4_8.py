@@ -430,6 +430,12 @@ class M48CliTest(unittest.TestCase):
         ), mock.patch("patent_review.cli.PdfMcpClient", return_value=pdf), mock.patch(
             "patent_review.cli.OcrMcpClient", side_effect=[paddle, deepseek]
         ), mock.patch("patent_review.cli.formal_fetch_sources", return_value={}), mock.patch(
+            "patent_review.cli.load_mcp_environment",
+            return_value={
+                "ANNAS_SECRET_KEY": "test-anna",
+                "ANNAS_DOWNLOAD_PATH": "/portable/downloads",
+            },
+        ), mock.patch(
             "patent_review.cli.run_case", side_effect=run_case
         )
 
@@ -451,6 +457,12 @@ class M48CliTest(unittest.TestCase):
         ), mock.patch("patent_review.cli.PdfMcpClient", return_value=pdf), mock.patch(
             "patent_review.cli.OcrMcpClient", side_effect=[paddle, deepseek]
         ), mock.patch("patent_review.cli.formal_fetch_sources", return_value={}), mock.patch(
+            "patent_review.cli.load_mcp_environment",
+            return_value={
+                "ANNAS_SECRET_KEY": "test-anna",
+                "ANNAS_DOWNLOAD_PATH": "/portable/downloads",
+            },
+        ), mock.patch(
             "patent_review.cli.run_case",
             return_value={"case_id": "CN115600578A", "status": "ok"},
         ) as run, mock.patch("sys.stdout", new_callable=io.StringIO):
@@ -512,7 +524,7 @@ class M48CliTest(unittest.TestCase):
             return {"case_id": "CN115600578A", "status": "ok"}
 
         patches = self._formal_patches(clients, run_case)
-        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8], mock.patch(
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8], patches[9], mock.patch(
             "sys.stdout", new_callable=io.StringIO
         ):
             self.assertEqual(cli.main(["case", "run", "CN115600578A", "--m4-8"]), 0)
@@ -540,7 +552,7 @@ class M48CliTest(unittest.TestCase):
 
         patches = self._formal_patches(clients, failing_run_case)
         with self.assertRaisesRegex(RuntimeError, "synthetic executor failure"):
-            with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8]:
+            with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8], patches[9]:
                 cli.main(["case", "run", "CN115600578A", "--m4-8"])
         for client in clients:
             client.close.assert_called_once_with()

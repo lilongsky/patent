@@ -21,6 +21,24 @@ REASONING_EFFORTS = {"low", "medium", "high", "max"}
 PROVIDER_FIELDS = {
     "protocol", "base_url", "api_key", "models", "store", "supports_reasoning_effort"
 }
+MCP_ENV_FIELDS = {
+    "aminer": {
+        "api_key": ("PATENT_MCP_AMINER_API_KEY", "AMINER_API_KEY", "AMINER_TOKEN")
+    },
+    "anna": {
+        "secret_key": ("PATENT_MCP_ANNAS_SECRET_KEY", "ANNAS_SECRET_KEY"),
+        "download_path": ("PATENT_MCP_ANNAS_DOWNLOAD_PATH", "ANNAS_DOWNLOAD_PATH"),
+        "base_url": ("PATENT_MCP_ANNAS_BASE_URL", "ANNAS_BASE_URL"),
+    },
+}
+MCP_CHILD_ENV = {
+    "aminer": {"api_key": "AMINER_API_KEY"},
+    "anna": {
+        "secret_key": "ANNAS_SECRET_KEY",
+        "download_path": "ANNAS_DOWNLOAD_PATH",
+        "base_url": "ANNAS_BASE_URL",
+    },
+}
 NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 
 
@@ -64,6 +82,49 @@ def _read(path: Path) -> dict:
     if not isinstance(value, dict):
         raise ConfigError(f"configuration file must contain a TOML document: {path}")
     return value
+
+
+def load_mcp_environment(
+    name: str,
+    secrets_path: Path = Path("config/secrets.local.toml"),
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    fields = MCP_ENV_FIELDS.get(name)
+    if fields is None:
+        raise ConfigError(f"unsupported MCP: {name}")
+    document = _read(secrets_path)
+    mcp = document.get("mcp")
+    section = mcp.get(name) if isinstance(mcp, dict) else None
+    if not isinstance(section, dict):
+        raise ConfigError(f"mcp.{name} section is missing")
+    unknown = sorted(set(section) - set(fields))
+    if unknown:
+        raise ConfigError(
+            f"mcp.{name} has unsupported fields: {', '.join(unknown)}"
+        )
+    environment = os.environ if environ is None else environ
+    values: dict[str, str] = {}
+    errors: list[str] = []
+    for field, override_names in fields.items():
+        value = next(
+            (environment[override] for override in override_names if override in environment),
+            section.get(field),
+        )
+        if field == "base_url" and (value is None or value == ""):
+            continue
+        valid = isinstance(value, str) and bool(value) and value == value.strip()
+        if valid and (field == "api_key" or field == "secret_key"):
+            valid = not any(character.isspace() for character in value)
+        elif valid and field == "download_path":
+            valid = Path(value).is_absolute()
+        if not valid:
+            errors.append(f"mcp.{name}.{field} is missing or malformed")
+            continue
+        values[MCP_CHILD_ENV[name][field]] = value
+    if errors:
+        raise ConfigError("; ".join(errors))
+    return values
 
 
 def _string_list(value: object) -> bool:
@@ -133,7 +194,7 @@ def _load_validated(
     for label, document, allowed in (
         ("agents", agents_document, {"agents"}),
         ("routing", routing_document, {"provider_priority", "models"}),
-        ("secrets", secrets_document, {"providers"}),
+        ("secrets", secrets_document, {"providers", "mcp"}),
     ):
         unknown = sorted(set(document) - allowed)
         if unknown:
