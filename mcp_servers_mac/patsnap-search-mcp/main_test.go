@@ -73,6 +73,9 @@ func TestStdioToolsListContainsOnlyRequiredToolsAndSchemas(t *testing.T) {
 				t.Fatal("search schema missing pub_date_before")
 			}
 		case "get_simple_bibliography":
+			if _, ok := schema["oneOf"]; ok {
+				t.Fatal("bibliography schema must not use top-level oneOf because Claude rejects the tool")
+			}
 			if _, ok := properties["patent_ids"]; !ok {
 				t.Fatal("bibliography schema missing patent_ids")
 			}
@@ -89,11 +92,67 @@ func TestStdioToolsListContainsOnlyRequiredToolsAndSchemas(t *testing.T) {
 	}
 }
 
+func TestP002CallCapStopsBeforeProvider(t *testing.T) {
+	workspace := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		fmt.Fprint(w, `{"status":true,"error_code":0,"data":{"results":[],"result_count":0,"total_search_result_count":0}}`)
+	}))
+	defer server.Close()
+	client := fakeClient(server, "key")
+	client.p002CallCap = 1
+	arguments := func(name string) json.RawMessage {
+		return json.RawMessage(fmt.Sprintf(`{"query_text":"TACD:(sensor)","probe":true,"output_file":%q}`, filepath.Join(workspace, name)))
+	}
+	if _, err := handleSearchPatents(context.Background(), client, arguments("first.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handleSearchPatents(context.Background(), client, arguments("second.json")); err == nil || !strings.Contains(err.Error(), "call cap reached") {
+		t.Fatalf("expected P002 call cap error, got %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("provider received %d requests, want 1", hits)
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "second.json")); !os.IsNotExist(err) {
+		t.Fatalf("capped call created evidence: %v", err)
+	}
+}
+
+func TestP011CallCapStopsBeforeProvider(t *testing.T) {
+	workspace := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		fmt.Fprint(w, `{"status":true,"error_code":0,"data":[{"bibliographic_data":{"abstracts":[{"lang":"en","text":"abstract"}]}}]}`)
+	}))
+	defer server.Close()
+	client := fakeClient(server, "key")
+	client.p011CallCap = 1
+	arguments := func(name, patent string) json.RawMessage {
+		return json.RawMessage(fmt.Sprintf(`{"patent_numbers":[%q],"output_file":%q}`, patent, filepath.Join(workspace, name)))
+	}
+	if _, err := handleSimpleBibliography(context.Background(), client, arguments("first.json", "A")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handleSimpleBibliography(context.Background(), client, arguments("second.json", "B")); err == nil || !strings.Contains(err.Error(), "call cap reached") {
+		t.Fatalf("expected P011 call cap error, got %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("provider received %d requests, want 1", hits)
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "second.json")); !os.IsNotExist(err) {
+		t.Fatalf("capped call created evidence: %v", err)
+	}
+}
+
 func TestSearchPatentsProbeMaterializeBearerDateAndQueryHash(t *testing.T) {
 	workspace := t.TempDir()
 	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
 	const key = "test-search-secret"
-	const query = "CPC:(H01M*) AND TACD:(battery $W2 sensor)"
+	const query = "CPC:(H01M*) AND TACD:(battery W/2 sensor)"
 	requestCount := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount++
@@ -181,6 +240,8 @@ func TestSearchPatentsRejectsMissingTACDTooLongAndTooManyResults(t *testing.T) {
 		{name: "missing TACD", args: searchArgs{QueryText: "CPC:(H01M*)", OutputFile: filepath.Join(workspace, "a.json")}},
 		{name: "TACD quoted in TTL", args: searchArgs{QueryText: `TTL:("ordinary text says TACD:(battery)")`, OutputFile: filepath.Join(workspace, "quoted-ttl.json")}},
 		{name: "TACD quoted in ABST", args: searchArgs{QueryText: `ABST:(ordinary text TACD: battery)`, OutputFile: filepath.Join(workspace, "quoted-abst.json")}},
+		{name: "Analytics UI W syntax", args: searchArgs{QueryText: "TACD:(battery $W2 sensor)", OutputFile: filepath.Join(workspace, "ui-w.json")}},
+		{name: "Analytics UI sentence syntax", args: searchArgs{QueryText: "TACD:(battery $SEN sensor)", OutputFile: filepath.Join(workspace, "ui-sen.json")}},
 		{name: "too long", args: searchArgs{QueryText: "TACD:" + strings.Repeat("a", maxQueryChars), OutputFile: filepath.Join(workspace, "b.json")}},
 		{name: "max results", args: searchArgs{QueryText: "TACD:(battery)", MaxResults: 151, OutputFile: filepath.Join(workspace, "c.json")}},
 	}
@@ -224,7 +285,7 @@ func TestTACDScannerAcceptsAuxiliaryFieldsAndRejectsPseudoFields(t *testing.T) {
 		{query: "CPC:(H01M*) AND TACD:(battery)", valid: true},
 		{query: "IPC:(H01M*) AND (TACD:(battery))", valid: true},
 		{query: "TACD:(battery) AND PBDT:[* TO 20240101]", valid: true},
-		{query: "TACD:($W2 data acquisition)", valid: true},
+		{query: "TACD:(data W/2 acquisition)", valid: true},
 		{query: "TACD:(acquisi*)", valid: true},
 		{query: `TACD:(CPC:(battery))`, valid: true},
 		{query: `TTL:("ordinary text says TACD:(battery)")`, valid: false},
@@ -247,6 +308,32 @@ func TestTACDScannerAcceptsAuxiliaryFieldsAndRejectsPseudoFields(t *testing.T) {
 	withDate, err := effectiveSearchQuery("CPC:(H01M*) AND (TACD:(battery))", "20240101")
 	if err != nil || !strings.HasSuffix(withDate, " AND PBDT:[* TO 20240101]") {
 		t.Fatalf("date-appended auxiliary query rejected or changed incorrectly: %q, %v", withDate, err)
+	}
+}
+
+func TestEffectiveSearchQueryRejectsOnlyLegacyProximityOperators(t *testing.T) {
+	tests := []struct {
+		name    string
+		query   string
+		rejects bool
+	}{
+		{name: "legacy W2", query: "TACD:(battery $W2 sensor)", rejects: true},
+		{name: "legacy W20", query: "TACD:(battery $W20 sensor)", rejects: true},
+		{name: "legacy sentence", query: "TACD:(battery $SEN sensor)", rejects: true},
+		{name: "W prefix word", query: "TACD:(battery $Wavelength sensor)", rejects: false},
+		{name: "sentence prefix word", query: "TACD:(battery $SENSOR sensor)", rejects: false},
+		{name: "W operator prefix", query: "TACD:(battery $W2foo sensor)", rejects: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := effectiveSearchQuery(test.query, "")
+			if test.rejects && err == nil {
+				t.Fatal("legacy proximity syntax was accepted")
+			}
+			if !test.rejects && err != nil && strings.Contains(err.Error(), "Analytics UI") {
+				t.Fatalf("ordinary token was classified as legacy syntax: %v", err)
+			}
+		})
 	}
 }
 
@@ -502,21 +589,24 @@ func TestHTTP500EmptyBodyEvidenceIsRepresentable(t *testing.T) {
 	}
 }
 
-func TestBibliographyDataSchemaFailsClosedButEmptyArraySucceeds(t *testing.T) {
+func TestBibliographyDataSchemaAllowsUnavailableAbstractsButFailsMalformedData(t *testing.T) {
 	cases := map[string]struct {
 		body      string
 		wantError bool
 	}{
-		"missing data":       {body: `{"status":true,"error_code":0}`, wantError: true},
-		"null data":          {body: `{"status":true,"error_code":0,"data":null}`, wantError: true},
-		"object data":        {body: `{"status":true,"error_code":0,"data":{}}`, wantError: true},
-		"string data":        {body: `{"status":true,"error_code":0,"data":"wrong"}`, wantError: true},
-		"missing abstracts":  {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{}}]}`, wantError: true},
-		"empty abstracts":    {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[]}}]}`, wantError: true},
-		"blank abstract":     {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"text":" "}]}}]}`, wantError: true},
-		"non-string lang":    {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"lang":1,"text":"summary"}]}}]}`, wantError: true},
-		"valid bibliography": {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"lang":"en","text":"summary"}]}}]}`, wantError: false},
-		"empty array":        {body: `{"status":true,"error_code":0,"data":[]}`, wantError: false},
+		"missing data":          {body: `{"status":true,"error_code":0}`, wantError: true},
+		"null data":             {body: `{"status":true,"error_code":0,"data":null}`, wantError: true},
+		"object data":           {body: `{"status":true,"error_code":0,"data":{}}`, wantError: true},
+		"string data":           {body: `{"status":true,"error_code":0,"data":"wrong"}`, wantError: true},
+		"missing abstracts":     {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{}}]}`, wantError: false},
+		"null abstracts":        {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":null}}]}`, wantError: false},
+		"empty abstracts":       {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[]}}]}`, wantError: false},
+		"missing abstract text": {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{}]}}]}`, wantError: false},
+		"blank abstract":        {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"text":" "}]}}]}`, wantError: false},
+		"non-string text":       {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"text":1}]}}]}`, wantError: true},
+		"non-string lang":       {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"lang":1,"text":"summary"}]}}]}`, wantError: true},
+		"valid bibliography":    {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"lang":"en","text":"summary"}]}}]}`, wantError: false},
+		"empty array":           {body: `{"status":true,"error_code":0,"data":[]}`, wantError: false},
 	}
 	for name, test := range cases {
 		t.Run(name, func(t *testing.T) {

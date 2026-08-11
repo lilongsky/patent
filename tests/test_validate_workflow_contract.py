@@ -241,7 +241,7 @@ GO_SCANNER_CASES = (
     ("CPC:(H01M*) AND TACD:(battery)", True),
     ("IPC:(H01M*) AND (TACD:(battery))", True),
     ("TACD:(battery) AND PBDT:[* TO 20240101]", True),
-    ("TACD:($W2 data acquisition)", True),
+    ("TACD:(data W/2 acquisition)", True),
     ("TACD:(acquisi*)", True),
     ("TACD:(CPC:(battery))", True),
     ('TTL:("ordinary text says TACD:(battery)")', False),
@@ -280,7 +280,7 @@ def canonical_v3_fixture(root, *, zh_total=10, en_total=10, search_selected="att
     feature_path.write_text(json.dumps(feature, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     feature_sha = hashlib.sha256(feature_path.read_bytes()).hexdigest()
     evidence_dir = root / "attempts/search_round_001/attempt_001/evidence"
-    zh_text, en_text = "TACD:(数据聚合)", "TACD:($W2 data aggregation)"
+    zh_text, en_text = "TACD:(数据聚合)", "TACD:(data W/2 aggregation)"
     evidence_paths = [evidence_dir / "zh_probe.json", evidence_dir / "en_probe.json"]
     write_v3_evidence(evidence_paths[0], zh_text, cutoff, zh_total)
     write_v3_evidence(evidence_paths[1], en_text, cutoff, en_total)
@@ -616,11 +616,33 @@ class RetrievalContractValidationTest(unittest.TestCase):
         self.assertIn("P002 中文+英文完成 → 去重 → P011 → enriched log → Screen v3", search)
         self.assertNotIn("gap 的 PatSnap 主路径优先且不调用 EPO，也不生成 P011 batch", search)
         self.assertNotIn("gap 的 PatSnap 主路径优先，不调用 AMiner、P011", search)
-        self.assertIn("恰好有 N-1 枚 `$SEN`", search)
+        self.assertIn("恰好有 N-1 枚 `SENTENCE`", search)
+        self.assertIn("业务错误 `68300004`", search)
+        self.assertIn("Search v3 result 顶层合同", search)
+        self.assertIn("严禁写入 v2/汇报字段", search)
+        self.assertIn("`input_feature` 必须精确为", search)
         self.assertIn("wildcard 是字面 token", search)
+        self.assertIn("assemble_search_v3_draft.py", search)
+        self.assertIn("agent 不得手填这些字段", search)
         self.assertIn("current_patent_gap_round_id", screen)
         self.assertNotIn("新 attempt 必须输出", screen)
         self.assertNotIn('"coverage_observations": {}', screen)
+
+    def test_live_gap_agents_fail_closed_on_workspace_and_p011_boundaries(self):
+        root = SCRIPT.parents[1]
+        search = (root / ".claude/agents/search.md").read_text(encoding="utf-8")
+        coordinator = (root / ".claude/agents/coordinator.md").read_text(encoding="utf-8")
+        self.assertIn("绝对 `workspace_root`", search)
+        self.assertIn("禁止根据 `publication_number`", search)
+        self.assertIn("不得用 P002 title/abstract 直接生成 enriched log", search)
+        self.assertIn("patsnap_p002_call_cap", search)
+        self.assertIn("patsnap_p011_call_cap", search)
+        self.assertIn("P011_CALL_CAP_REACHED", search)
+        self.assertIn("P002_CALL_CAP_REACHED", search)
+        self.assertIn("current_patent_gap_round_id", coordinator)
+        self.assertIn("patsnap_max_query_ids_per_language", coordinator)
+        self.assertIn("validator 成功前不得启动下游 agent", coordinator)
+        self.assertIn("清空 selected pointer", coordinator)
 
     def test_selected_gap_fallback_version_contract_is_v3_everywhere(self):
         root = SCRIPT.parents[1]
@@ -784,21 +806,21 @@ class RetrievalContractValidationTest(unittest.TestCase):
             ("feature_native_en+synonyms_en", ("feature_native_en", "synonyms_en"), {"native_expression_track", "functional_chain_track"}),
         ):
             with self.subTest(expression=expression):
-                query = relation(expression, sources, "TACD:($W2 data aggregation $SEN $W2 signal filtering)")
+                query = relation(expression, sources, "TACD:(data W/2 aggregation SENTENCE signal W/2 filtering)")
                 errors = []
                 parsed = VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", {"F1", "F2"}, errors)
                 self.assertEqual(errors, [])
                 self.assertEqual(VALIDATOR._m4_patsnap_tracks(parsed), expected)
 
-        single_native = relation("feature_native_en", ("feature_native_en", "feature_native_en"), "TACD:($W2 data aggregation $SEN $W2 signal filtering)")
+        single_native = relation("feature_native_en", ("feature_native_en", "feature_native_en"), "TACD:(data W/2 aggregation SENTENCE signal W/2 filtering)")
         errors = []
         parsed = VALIDATOR._v3_validate_query(Path("search.json"), single_native, features, "route", {"F1", "F2"}, errors)
         self.assertEqual(errors, [])
         self.assertEqual(VALIDATOR._m4_patsnap_tracks(parsed), {"native_expression_track", "functional_chain_track"})
 
         for text in (
-            "TACD:($SEN data aggregation $W2 signal filtering)",
-            "TACD:($W2 data aggregation $SEN signal filtering)",
+            "TACD:(SENTENCE data W/2 aggregation signal W/2 filtering)",
+            "TACD:(data W/2 aggregation SENTENCE signal filtering)",
         ):
             with self.subTest(text=text):
                 query = relation("translation_variants_en", ("translation_variants_en", "translation_variants_en"), text)
@@ -826,18 +848,18 @@ class RetrievalContractValidationTest(unittest.TestCase):
                 ],
             }
 
-        valid_two = relation(["F1", "F2"], "TACD:($W2 data aggregation $SEN $W2 signal filtering)")
-        valid_three = relation(["F1", "F2", "F3"], "TACD:($W2 data aggregation $SEN $W2 signal filtering $SEN $W2 packet routing)")
+        valid_two = relation(["F1", "F2"], "TACD:(data W/2 aggregation SENTENCE signal W/2 filtering)")
+        valid_three = relation(["F1", "F2", "F3"], "TACD:(data W/2 aggregation SENTENCE signal W/2 filtering SENTENCE packet W/2 routing)")
         for query, targets in ((valid_two, {"F1", "F2"}), (valid_three, {"F1", "F2", "F3"})):
             errors = []
             VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", targets, errors)
             self.assertEqual(errors, [])
 
         invalid = (
-            "TACD:($SEN $W2 data aggregation $SEN $W2 signal filtering)",
-            "TACD:($W2 data aggregation $SEN $W2 signal filtering $SEN)",
-            "TACD:($W2 data $SEN aggregation $SEN $W2 signal filtering)",
-            "TACD:($W2 data aggregation $SEN $W2 signal filtering $SEN $W2 packet routing $SEN)",
+            "TACD:(SENTENCE data W/2 aggregation SENTENCE signal W/2 filtering)",
+            "TACD:(data W/2 aggregation SENTENCE signal W/2 filtering SENTENCE)",
+            "TACD:(data SENTENCE aggregation SENTENCE signal W/2 filtering)",
+            "TACD:(data W/2 aggregation SENTENCE signal W/2 filtering SENTENCE packet W/2 routing SENTENCE)",
         )
         for text in invalid:
             with self.subTest(text=text):
@@ -850,7 +872,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
         features = {
             "F1": {
                 "feature_cn": "数据聚合",
-                "translation_variants_en": ["acquisition", "data aggregation proximity"],
+                "translation_variants_en": ["acquisition", "data aggregation proximity", "sentence embedding"],
             },
             "F2": {
                 "feature_cn": "信号过滤",
@@ -882,17 +904,34 @@ class RetrievalContractValidationTest(unittest.TestCase):
         VALIDATOR._v3_validate_query(Path("search.json"), bypass, features, "route", {"F1", "F2"}, errors)
         self.assertTrue(errors)
 
-        single_sen = query("en", ["F1"], ["acquisition"], "TACD:($SEN acquisition)", "explicit_proximity_relation")
+        missing_w2 = query(
+            "en", ["F1", "F2"], ["data aggregation proximity", "signal filtering"],
+            "TACD:(data W/2 aggregation proximity SENTENCE signal W/2 filtering)",
+        )
+        errors = []
+        VALIDATOR._v3_validate_query(Path("search.json"), missing_w2, features, "route", {"F1", "F2"}, errors)
+        self.assertTrue(errors)
+
+        single_sen = query("en", ["F1"], ["acquisition"], "TACD:(SENTENCE acquisition)", "explicit_proximity_relation")
         errors = []
         VALIDATOR._v3_validate_query(Path("search.json"), single_sen, features, "route", {"F1"}, errors)
         self.assertTrue(errors)
+
+        ui_dialect = query(
+            "en", ["F1", "F2"], ["data aggregation proximity", "signal filtering"],
+            "TACD:(data $W2 aggregation $W2 proximity $SEN signal $W2 filtering)",
+        )
+        errors = []
+        VALIDATOR._v3_validate_query(Path("search.json"), ui_dialect, features, "route", {"F1", "F2"}, errors)
+        self.assertTrue(any("not accepted by P002 API" in error for error in errors))
 
         valid_cases = (
             query("zh", ["F1"], ["数据聚合"], "TACD:(数据聚合)"),
             query("en", ["F1"], ["acquisition"], "TACD:(acquisition)"),
             query("en", ["F1"], ["acquisition"], "TACD:(acquisition)", "explicit_proximity_relation"),
-            query("zh", ["F1", "F2"], ["数据聚合", "信号过滤"], "TACD:(数据聚合 $SEN 信号过滤)"),
-            query("en", ["F1", "F2"], ["data aggregation proximity", "signal filtering"], "TACD:($W2 data aggregation proximity $SEN $W2 signal filtering)"),
+            query("en", ["F1"], ["sentence embedding"], "TACD:(sentence W/2 embedding)"),
+            query("zh", ["F1", "F2"], ["数据聚合", "信号过滤"], "TACD:(数据聚合 SENTENCE 信号过滤)"),
+            query("en", ["F1", "F2"], ["data aggregation proximity", "signal filtering"], "TACD:(data W/2 aggregation W/2 proximity SENTENCE signal W/2 filtering)"),
         )
         for valid in valid_cases:
             with self.subTest(text=valid["query_text"]):
@@ -960,12 +999,12 @@ class RetrievalContractValidationTest(unittest.TestCase):
             }
 
         errors = []
-        VALIDATOR._v3_validate_query(Path("search.json"), relation("zh", "TACD:(数据聚合 $SEN 信号过滤)"), features, "route", {"F1", "F2"}, errors)
+        VALIDATOR._v3_validate_query(Path("search.json"), relation("zh", "TACD:(数据聚合 SENTENCE 信号过滤)"), features, "route", {"F1", "F2"}, errors)
         self.assertEqual(errors, [])
 
         for text in (
-            "TACD:($SEN 数据聚合 信号过滤)",
-            "TACD:($W2 data aggregation $SEN $W2 signal filtering 数据聚合)",
+            "TACD:(SENTENCE 数据聚合 信号过滤)",
+            "TACD:(data W/2 aggregation SENTENCE signal W/2 filtering 数据聚合)",
         ):
             with self.subTest(text=text):
                 errors = []
@@ -1150,6 +1189,46 @@ class SearchV3FixtureTest(unittest.TestCase):
         root, _ = self.fixture()
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 
+    def test_p002_operator_tokens_are_exact(self):
+        tokens = [token for token, _ in VALIDATOR._v3_marked_tokens("sentencepiece W/20 W/2foo sentence W/2 SENTENCE SENTENCE* W/2*")]
+        self.assertEqual(tokens.count(VALIDATOR.V3_W2_TOKEN), 1)
+        self.assertEqual(tokens.count(VALIDATOR.V3_SENTENCE_TOKEN), 1)
+        self.assertIn("sentencepiece", tokens)
+        self.assertIn("sentence", tokens)
+
+    def test_multiword_term_requires_w2_between_each_adjacent_word(self):
+        features = {"F1": {"translation_variants_en": ["data aggregation proximity"]}}
+        query = {
+            "query_id": "q",
+            "scope": {"gap_route_id": "route", "language": "en", "purpose": "gap_feature_proximity", "target_feature_ids": ["F1"]},
+            "query_text": "TACD:(data W/2 aggregation proximity)",
+            "expression_source": "translation_variants_en",
+            "term_groups": [{"target_feature_id": "F1", "terms": ["data aggregation proximity"], "source": "F1.translation_variants_en"}],
+        }
+        self.assertFalse(VALIDATOR._v3_groups_have_w2(query))
+        query["query_text"] = "TACD:(data W/2 aggregation W/2 proximity)"
+        self.assertTrue(VALIDATOR._v3_groups_have_w2(query))
+
+    def test_legacy_analytics_operator_tokens_are_exact(self):
+        for value, expected in (
+            ("$W2", True),
+            ("$W20", True),
+            ("$SEN", True),
+            ("$W2foo", False),
+            ("$Wavelength", False),
+            ("$SENSOR", False),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(bool(VALIDATOR.V3_LEGACY_PROXIMITY_RE.search(value)), expected)
+
+    def test_old_analytics_ui_dialect_fails_top_level_validation(self):
+        root, search_path = self.fixture()
+        result = json.loads(search_path.read_text(encoding="utf-8"))
+        self.rewrite_query(root, result, "q_en", "TACD:(data $W2 aggregation)")
+        search_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("not accepted by P002 API" in error for error in errors))
+
     def test_screen_remains_v2(self):
         root, _ = self.fixture()
         state_path = Path(root) / "workflow_state.json"
@@ -1240,7 +1319,7 @@ class SearchV3FixtureTest(unittest.TestCase):
             ("CPC prefix TACD", pseudo_tacd_after_cpc, False),
             ("F2 term only nested CPC", f2_only_nested, False),
             ("safe acquisition wildcard", lambda root, result: self.set_machine_query(root, result, "acquisi*", "TACD:(acquisi*)"), True),
-            ("safe W2 phrase", lambda root, result: self.set_machine_query(root, result, "data acquisition", "TACD:($W2 data acquisition)"), True),
+            ("safe W2 phrase", lambda root, result: self.set_machine_query(root, result, "data acquisition", "TACD:(data W/2 acquisition)"), True),
         ]
         for name, mutate, expected_valid in cases:
             with self.subTest(name=name):
@@ -1706,7 +1785,7 @@ class SearchV3FixtureTest(unittest.TestCase):
             result["patsnap_queries"][0]["query_text"] = "TACD:(数据*)"
 
         def english_internal_wildcard(root, result):
-            result["patsnap_queries"][1]["query_text"] = "TACD:($W2 data*acquisition)"
+            result["patsnap_queries"][1]["query_text"] = "TACD:(data* W/2 acquisition)"
 
         def forbidden_ta(root, result):
             result["patsnap_queries"][0]["query_text"] = "TA:(数据聚合)"
@@ -1842,6 +1921,101 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         state["rounds"] = dict(reversed(list(state["rounds"].items())))
         state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertEqual(VALIDATOR.validate_task_workspace(case_root), [])
+
+    def test_current_gap_allows_search_stage_but_requires_screen_when_closed(self):
+        root, _, _ = self.fixture(identity_case=True)
+        state_path = Path(root) / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["search_loops"]["gap_search"]["status"] = "running"
+        state["gap_source_routes"]["gap_route_001"].update({"status": "running", "completion_reason": None})
+        state["gap_source_routes"]["gap_route_001"]["source_progress"]["patent"] = "running"
+        state["rounds"]["round_001"]["status"] = "c_completed"
+        state["rounds"]["round_001"].pop("screen_task_key")
+        state["tasks"].pop("screen:round_001")
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        state["rounds"]["round_001"]["status"] = "completed"
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("screen_task_key" in error or "current screen task" in error for error in errors), errors)
+
+    def test_p011_empty_abstract_is_provider_complete_but_screen_excludes_candidate(self):
+        root, _, screen_path = self.fixture(identity_case=True)
+        result = self.search_result(root)
+        p011_path = Path(root) / result["enrichment_manifest"]["p011_evidence_files"][0]
+        evidence = json.loads(p011_path.read_text(encoding="utf-8"))
+        body = json.loads(evidence["response"]["body"])
+        body["data"][0]["bibliographic_data"]["abstracts"] = []
+        evidence["response"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence["recorded_at"])
+        p011_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("abstract_unavailable" in error for error in errors), errors)
+
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        missing = "patent_id:id-1"
+        screen["high_relevance"] = [item for item in screen["high_relevance"] if item["doc_id"] != missing]
+        screen["new_candidate_doc_ids"].remove(missing)
+        screen["excluded_results"].append({"doc_id": missing, "reason": "abstract_unavailable"})
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_paid_query_and_result_draft_preflights_reuse_canonical_validator(self):
+        root, search_path, _ = self.fixture(identity_case=True)
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        feature_path = Path(root) / search["input_feature"]["result_file"]
+        query_path = search_path.parent / "query_draft.json"
+        query_path.write_text(json.dumps(search["patsnap_queries"][0], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_patsnap_query_file(feature_path, query_path, "gap_route_001", ["F1"]), [])
+
+        query = json.loads(query_path.read_text(encoding="utf-8"))
+        query["term_groups"][0]["terms"] = ["数据", "聚合"]
+        query_path.write_text(json.dumps(query, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_patsnap_query_file(feature_path, query_path, "gap_route_001", ["F1"]))
+
+        self.assertEqual(VALIDATOR.validate_search_attempt_draft(Path(root), search_path), [])
+        draft_path = search_path.parent / "result.preflight.json"
+        search["enrichment_manifest"]["enriched_candidate_log"] = "enriched_candidates.json"
+        search["enrichment_manifest"]["p011_evidence_files"] = [Path(item).name for item in search["enrichment_manifest"]["p011_evidence_files"]]
+        draft_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_search_attempt_draft(Path(root), draft_path))
+
+    def test_selected_patsnap_allows_unaccepted_chinese_and_accepted_english(self):
+        root, search_path, screen_path = self.fixture(identity_case=True)
+        root = Path(root)
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        zh_query = next(item for item in search["patsnap_queries"] if item["query_id"] == "q_zh")
+        zh_probe = next(item for item in search["patsnap_calls"] if item["query_id"] == "q_zh" and item["role"] == "probe")
+        zh_probe_path = root / zh_probe["evidence_file"]
+        recorded_at = json.loads(zh_probe_path.read_text(encoding="utf-8"))["recorded_at"]
+        write_v3_evidence(zh_probe_path, zh_query["query_text"], "20240201", 0, evidence_schema_version=3, recorded_at=recorded_at)
+        search["patsnap_calls"] = [item for item in search["patsnap_calls"] if not (item["query_id"] == "q_zh" and item["role"] == "materialize")]
+
+        log_path = root / search["enrichment_manifest"]["enriched_candidate_log"]
+        log = json.loads(log_path.read_text(encoding="utf-8"))
+        log["candidates"] = [item for item in log["candidates"] if item["candidate_key"] != "pn:cn2a1"]
+        first = log["candidates"][0]
+        first["identity"].pop("patent_id")
+        first["primary_provenance"] = first["supplemental_provenance"][0]
+        first["supplemental_provenance"] = []
+        log["candidates"][1]["p011"]["response_index"] = 0
+        log_path.write_text(json.dumps(log, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        p011_path = root / search["enrichment_manifest"]["p011_evidence_files"][1]
+        p011_time = json.loads(p011_path.read_text(encoding="utf-8"))["recorded_at"]
+        write_p011_evidence(p011_path, ["CN-3-A1"], "patent_number", [{"pn": "CN-3-A1", "abstract": "summary-3"}], recorded_at=p011_time)
+        search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
+        screen["enriched_candidate_log"]["sha256"] = hashlib.sha256(log_path.read_bytes()).hexdigest()
+        screen["candidate_rankings"] = [item for item in screen["candidate_rankings"] if item["query_id"] == "q_en"]
+        screen["high_relevance"] = [item for item in screen["high_relevance"] if item["doc_id"] != "pn:cn2a1"]
+        screen["new_candidate_doc_ids"].remove("pn:cn2a1")
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 
     def test_gap_completion_cannot_be_reclassified_as_historical_v2(self):
         for name in ("round_000", "strip_task_keys", "contract4"):
@@ -2558,7 +2732,14 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         search = self.search_result(root)
         en_query = next(item for item in search["patsnap_queries"] if item["query_id"] == "q_en")
         evidence_path = Path(root) / "attempts/search_round_001/attempt_001/evidence/late_p002_probe.json"
-        write_v3_evidence(evidence_path, en_query["query_text"], "20240201", 3)
+        write_v3_evidence(
+            evidence_path,
+            en_query["query_text"],
+            "20240201",
+            3,
+            evidence_schema_version=3,
+            recorded_at="2026-08-10T00:00:30Z",
+        )
         evidence_relative = str(evidence_path.relative_to(root))
         search["patsnap_calls"].append({"query_id": "q_en", "role": "probe", "evidence_file": evidence_relative})
         search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -2570,7 +2751,7 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("finish before P011" in error for error in errors))
+        self.assertTrue(any("finish before P011" in error or "follow all bilingual P002" in error for error in errors))
 
     def test_p011_equal_timestamp_after_p002_fails(self):
         root, _, _ = self.fixture(identity_case=True)
@@ -2605,14 +2786,14 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertTrue(VALIDATOR.validate_task_workspace(root))
 
-    def test_p011_without_abstract_is_not_enriched(self):
+    def test_p011_without_abstract_is_provider_complete_but_needs_screen_exclusion(self):
         root, _, _ = self.fixture(identity_case=True)
         def remove_abstract(evidence):
             body = json.loads(evidence["response"]["body"])
             body["data"][0]["bibliographic_data"]["abstracts"] = []
             evidence["response"]["body"] = json.dumps(body, separators=(",", ":"))
         self.rewrite_p011(root, 0, remove_abstract)
-        self.assertTrue(any("abstracts must be a non-empty array" in error for error in VALIDATOR.validate_task_workspace(root)))
+        self.assertTrue(any("abstract_unavailable" in error for error in VALIDATOR.validate_task_workspace(root)))
 
     def test_screen_rankings_must_be_complete_and_exact(self):
         root, _, screen_path = self.fixture(identity_case=True)

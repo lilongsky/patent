@@ -11,6 +11,7 @@ import os
 import re
 import stat
 import sys
+import tempfile
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -630,7 +631,12 @@ def _v3_skip_quote(raw: str, index: int) -> int:
             index += 1
     return index
 V3_FIELD_RE = re.compile(r"(?i)[a-z][a-z0-9_]*")
-V3_TERM_TOKEN_RE = re.compile(r"\$(?:W2|SEN)|[A-Za-z][A-Za-z0-9]*(?:\*)?|[\u3400-\u9fff]+", re.IGNORECASE)
+V3_TERM_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_*\u3400-\u9fff])(?:W/2|SENTENCE)(?![A-Za-z0-9_*\u3400-\u9fff])"
+    r"|[A-Za-z][A-Za-z0-9]*(?:\*)?|[\u3400-\u9fff]+"
+)
+V3_W2_TOKEN, V3_SENTENCE_TOKEN = "@op:w2", "@op:sentence"
+V3_LEGACY_PROXIMITY_RE = re.compile(r"\$(?:SEN|W\d+)(?![A-Za-z0-9_*])", re.IGNORECASE)
 def _v3_balanced_end(raw: str, index: int) -> int:
     depth = 0
     while index < len(raw):
@@ -714,8 +720,9 @@ def _v3_tokens(value: str) -> list[str]:
                 continue
         token = V3_TERM_TOKEN_RE.match(value, index)
         if token:
-            if not token.group().startswith("$"):
-                tokens.append(token.group().casefold())
+            token_value = token.group()
+            if token_value not in {"W/2", "SENTENCE"}:
+                tokens.append(token_value.casefold())
             index = token.end()
         else:
             index += 1
@@ -732,11 +739,14 @@ def _v3_term_in_tacd(term: str, tacd_text: list[str]) -> bool:
 
 
 def _v3_marked_tokens(text: str) -> list[tuple[str, int]]:
-    return [(match.group().casefold(), match.start()) for match in V3_TERM_TOKEN_RE.finditer(text)]
+    return [
+        (V3_W2_TOKEN if match.group() == "W/2" else V3_SENTENCE_TOKEN if match.group() == "SENTENCE" else match.group().casefold(), match.start())
+        for match in V3_TERM_TOKEN_RE.finditer(text)
+    ]
 
 
 def _v3_term_span(tokens: list[str], wanted: list[str], start: int = 0) -> tuple[int, int] | None:
-    words = [(index, token) for index, token in enumerate(tokens) if not token.startswith("$")]
+    words = [(index, token) for index, token in enumerate(tokens) if token not in {V3_W2_TOKEN, V3_SENTENCE_TOKEN}]
     for offset in range(len(words) - len(wanted) + 1):
         if words[offset][0] < start:
             continue
@@ -760,7 +770,7 @@ def _v3_group_spans(query: dict) -> tuple[list[str], dict[str, tuple[int, int]]]
             return None
         group_spans: list[tuple[int, int]] = []
         for term in terms:
-            wanted = [token for token in _v3_term_tokens(term) if not token.startswith("$")] if isinstance(term, str) else []
+            wanted = _v3_term_tokens(term) if isinstance(term, str) else []
             span = _v3_term_span(tokens, wanted, cursor) if wanted else None
             if span is None:
                 return None
@@ -781,11 +791,11 @@ def _v3_token_matches_declared(actual: str, declared: str) -> bool:
 
 
 def _v3_tacd_provenance_closed(tacd_text: list[str], declared_terms: list[str]) -> bool:
-    declared = [token for term in declared_terms for token in _v3_term_tokens(term) if not token.startswith("$")]
+    declared = [token for term in declared_terms for token in _v3_term_tokens(term)]
     syntax = {"and", "or", "not"}
     for text in tacd_text:
         for token, _ in _v3_marked_tokens(text):
-            if token.startswith("$") or token in syntax:
+            if token in {V3_W2_TOKEN, V3_SENTENCE_TOKEN} or token in syntax:
                 continue
             if not any(_v3_token_matches_declared(token, item) for item in declared):
                 return False
@@ -803,13 +813,15 @@ def _v3_groups_have_w2(query: dict) -> bool:
         if not isinstance(terms, list) or not isinstance(target, str) or target not in spans:
             return False
         start, end = spans[target]
-        if len(terms) > 1 and "$w2" not in tokens[max(0, start - 1):end + 1]:
+        group_words = [index for index in range(start, end + 1) if tokens[index] not in {V3_W2_TOKEN, V3_SENTENCE_TOKEN}]
+        if len(terms) > 1 and any(V3_W2_TOKEN not in tokens[left + 1:right] for left, right in zip(group_words, group_words[1:])):
             return False
         for term in terms:
-            wanted = [token for token in _v3_term_tokens(term) if not token.startswith("$")]
+            wanted = _v3_term_tokens(term)
             if len(wanted) > 1:
                 span = _v3_term_span(tokens, wanted, start)
-                if span is None or "$w2" not in tokens[max(0, span[0] - 1):span[1] + 1]:
+                word_positions = [index for index in range(span[0], span[1] + 1) if tokens[index] not in {V3_W2_TOKEN, V3_SENTENCE_TOKEN}] if span else []
+                if span is None or any(V3_W2_TOKEN not in tokens[left + 1:right] for left, right in zip(word_positions, word_positions[1:])):
                     return False
     return True
 
@@ -823,13 +835,13 @@ def _v3_feature_relation_is_explicit(query: dict) -> bool:
     tokens, spans = grouped
     if any(target not in spans for target in targets):
         return False
-    sen_positions = {index for index, token in enumerate(tokens) if token == "$sen"}
+    sen_positions = {index for index, token in enumerate(tokens) if token == V3_SENTENCE_TOKEN}
     expected_positions: set[int] = set()
     for left, right in zip(targets, targets[1:]):
         between = {
             index
             for index in range(spans[left][1] + 1, spans[right][0])
-            if tokens[index] == "$sen"
+            if tokens[index] == V3_SENTENCE_TOKEN
         }
         if len(between) != 1:
             return False
@@ -909,27 +921,40 @@ def _m4_round_task_registered(state: dict, task_key: str, agent: str) -> bool:
 
 
 def _m4_gap_completion_claimed(state: dict) -> bool:
-    loops = state.get("search_loops")
-    gap_loop = loops.get("gap_search") if isinstance(loops, dict) else None
-    if isinstance(gap_loop, dict) and gap_loop.get("status") == "completed":
+    pointer = state.get("current_patent_gap_round_id")
+    rounds = state.get("rounds")
+    current = rounds.get(pointer) if isinstance(rounds, dict) and isinstance(pointer, str) else None
+    if not isinstance(current, dict):
+        loops = state.get("search_loops")
+        gap_loop = loops.get("gap_search") if isinstance(loops, dict) else None
+        if isinstance(gap_loop, dict) and gap_loop.get("status") == "completed":
+            return True
+        routes = state.get("gap_source_routes")
+        return isinstance(routes, dict) and any(
+            isinstance(route, dict) and (
+                route.get("status") == "completed"
+                or route.get("completion_reason") is not None
+                or isinstance(route.get("source_progress"), dict) and route["source_progress"].get("patent") == "completed"
+            )
+            for route in routes.values()
+        )
+    if current.get("status") in {"completed", "abandoned"}:
         return True
     routes = state.get("gap_source_routes")
-    if isinstance(routes, dict):
-        for route in routes.values():
-            if not isinstance(route, dict):
-                continue
-            if route.get("status") == "completed" or route.get("completion_reason") is not None:
-                return True
-            progress = route.get("source_progress")
-            if isinstance(progress, dict) and progress.get("patent") == "completed":
-                return True
-    return state.get("current_patent_gap_round_id") is not None
+    route_id = current.get("gap_route_id")
+    route = routes.get(route_id) if isinstance(routes, dict) and isinstance(route_id, str) else None
+    return isinstance(route, dict) and (
+        route.get("status") == "completed"
+        or route.get("completion_reason") is not None
+        or isinstance(route.get("source_progress"), dict) and route["source_progress"].get("patent") == "completed"
+    )
 
 
 def _m4_current_gap_pointer(
     task_dir: Path,
     state: dict,
     result_path: Path,
+    require_closed: bool,
     errors: list[str],
 ) -> tuple[str, dict] | None:
     pointer = state.get("current_patent_gap_round_id")
@@ -943,14 +968,18 @@ def _m4_current_gap_pointer(
     tasks = state.get("tasks")
     for agent, field in (("search", "search_task_key"), ("screen", "screen_task_key")):
         task_key = current.get(field)
+        if agent == "screen" and not require_closed and task_key is None:
+            continue
         matches = [round_id for round_id, value in rounds.items() if isinstance(value, dict) and value.get(field) == task_key]
         require(isinstance(task_key, str) and len(matches) == 1 and matches[0] == pointer, f"{result_path}: current round {field} must have one authoritative reverse binding", errors)
         task = tasks.get(task_key) if isinstance(tasks, dict) and isinstance(task_key, str) else None
         selected = task.get("selected_attempt") if isinstance(task, dict) else None
         attempt = next((item for item in task.get("attempts", []) if isinstance(item, dict) and item.get("attempt_id") == selected), None) if isinstance(task, dict) and isinstance(selected, str) else None
-        output = resolve_under(task_dir, attempt.get("output_file") if isinstance(attempt, dict) else None, f"{result_path}: current {agent} selected output", errors)
+        output = resolve_under(task_dir, attempt.get("output_file"), f"{result_path}: current {agent} selected output", errors) if isinstance(attempt, dict) else None
         loaded = load_json(output, errors) if output is not None else None
-        require(isinstance(task, dict) and task.get("agent") == agent and isinstance(selected, str) and isinstance(attempt, dict) and attempt.get("status") in {"completed", "late_completed"} and isinstance(loaded, dict) and loaded.get("retrieval_contract_version") == 3 and loaded.get("task_key") == task_key and loaded.get("attempt_id") == selected and loaded.get("round_id") == pointer and loaded.get("search_goal") == "gap_search", f"{result_path}: current {agent} task must be selected and v3-bound to the state pointer", errors)
+        require(isinstance(task, dict) and task.get("agent") == agent, f"{result_path}: current {agent} task must be registered", errors)
+        if require_closed or selected is not None:
+            require(isinstance(selected, str) and isinstance(attempt, dict) and attempt.get("status") in {"completed", "late_completed"} and isinstance(loaded, dict) and loaded.get("retrieval_contract_version") == 3 and loaded.get("task_key") == task_key and loaded.get("attempt_id") == selected and loaded.get("round_id") == pointer and loaded.get("search_goal") == "gap_search", f"{result_path}: current {agent} task must be selected and v3-bound to the state pointer", errors)
     return pointer, current
 
 
@@ -1097,15 +1126,17 @@ def _v3_validate_query(result_path: Path, query: object, feature_map: dict[str, 
         require("?" not in raw and "#" not in raw, f"{label} {query_id!r}: unsupported English wildcard", errors)
     exception = query.get("narrow_syntax_exception_reason")
     require(exception is None or (isinstance(exception, str) and exception in V3_EXCEPTIONS), f"{label} {query_id!r}: syntax exception is invalid", errors)
-    has_sen, has_w2 = "$SEN" in raw.upper(), "$W2" in raw.upper()
+    operator_tokens = {token for token, _ in _v3_marked_tokens(" ".join(tacd_text))}
+    has_sen, has_w2 = V3_SENTENCE_TOKEN in operator_tokens, V3_W2_TOKEN in operator_tokens
+    require(V3_LEGACY_PROXIMITY_RE.search(raw) is None, f"{label} {query_id!r}: Analytics UI proximity syntax is not accepted by P002 API", errors)
     relation_explicit = _v3_feature_relation_is_explicit(query)
     multiword = any(isinstance(group, dict) and isinstance(group.get("terms"), list) and (len(group["terms"]) > 1 or any(isinstance(term, str) and any(char.isspace() for char in term) for term in group["terms"])) for group in groups)
     if language == "en" and multiword:
-        require(_v3_groups_have_w2(query), f"{label} {query_id!r}: every multi-word term/group requires its own $W2", errors)
+        require(_v3_groups_have_w2(query), f"{label} {query_id!r}: every multi-word term/group requires its own W/2", errors)
     if len(target_ids) == 1:
-        require(not has_sen, f"{label} {query_id!r}: single feature queries must contain zero $SEN", errors)
+        require(not has_sen, f"{label} {query_id!r}: single feature queries must contain zero SENTENCE", errors)
     elif len(target_ids) > 1:
-        require(relation_explicit, f"{label} {query_id!r}: $SEN must connect every feature group", errors)
+        require(relation_explicit, f"{label} {query_id!r}: SENTENCE must connect every feature group", errors)
     if exception == "single_target_feature_no_sen":
         require(len(target_ids) == 1 and not has_sen, f"{label} {query_id!r}: invalid single-target exception", errors)
     if exception == "single_word_group_no_w2":
@@ -1284,8 +1315,10 @@ def _m4_provider_results(evidence: dict, label: str, errors: list[str]) -> list[
         item_label = f"{label}: response[{index}]"
         require(isinstance(item, dict), f"{item_label}: bibliography item must be an object", errors)
         bibliography = item.get("bibliographic_data") if isinstance(item, dict) else None
-        abstracts = bibliography.get("abstracts") if isinstance(bibliography, dict) else None
-        require(isinstance(bibliography, dict) and isinstance(abstracts, list) and bool(abstracts), f"{item_label}: bibliographic_data.abstracts must be a non-empty array", errors)
+        abstracts_present = isinstance(bibliography, dict) and "abstracts" in bibliography
+        abstracts = bibliography.get("abstracts") if abstracts_present else []
+        require(isinstance(bibliography, dict), f"{item_label}: bibliographic_data must be an object", errors)
+        require(not abstracts_present or abstracts is None or isinstance(abstracts, list), f"{item_label}: bibliographic_data.abstracts must be an array or unavailable", errors)
         has_text = False
         for abstract_index, abstract in enumerate(abstracts if isinstance(abstracts, list) else []):
             abstract_label = f"{item_label}.abstracts[{abstract_index}]"
@@ -1294,13 +1327,15 @@ def _m4_provider_results(evidence: dict, label: str, errors: list[str]) -> list[
                 continue
             if "lang" in abstract:
                 require(isinstance(abstract.get("lang"), str), f"{abstract_label}: lang must be a string", errors)
-            if isinstance(abstract.get("text"), str) and abstract["text"].strip():
-                has_text = True
-        require(has_text, f"{item_label}: at least one abstract text must be non-empty", errors)
+            if "text" in abstract:
+                require(isinstance(abstract.get("text"), str), f"{abstract_label}: text must be a string", errors)
+                if isinstance(abstract.get("text"), str) and abstract["text"].strip():
+                    has_text = True
         identity = _m4_identity(item, item_label, errors)
         if identity is None:
             valid_identities = False
         else:
+            identity["has_abstract"] = has_text
             identities.append(identity)
     return identities if valid_identities else None
 
@@ -1435,6 +1470,7 @@ def _m4_validate_p011(
         response_items.append({
             "response_index": index,
             "kind_key": key,
+            "has_abstract": identity.get("has_abstract") is True,
             "identity": {
                 "patent_id": _m4_normalize(identity.get("patent_id")),
                 "pn": _m4_normalize(identity.get("pn"), patent_number=True),
@@ -1455,6 +1491,7 @@ def _m4_validate_enrichment(
     result_path: Path,
     result: dict,
     queries: dict[str, dict],
+    accepted_query_ids: set[str],
     calls: list[dict],
     records: list[dict],
     identities: set,
@@ -1476,11 +1513,12 @@ def _m4_validate_enrichment(
     query_languages = {query_id: query.get("scope", {}).get("language") for query_id, query in queries.items()}
     materialize_calls = [call for call in calls if call.get("role") == "materialize" and call.get("query_id") in queries]
     by_query = {query_id: [call for call in materialize_calls if call.get("query_id") == query_id] for query_id in queries}
-    require(all(len(items) == 1 for items in by_query.values()), f"{result_path}: M4 requires exactly one successful materialize per P002 query", errors)
-    if not all(len(items) == 1 for items in by_query.values()):
+    materialize_shape = all(len(items) == (1 if query_id in accepted_query_ids else 0) for query_id, items in by_query.items())
+    require(materialize_shape, f"{result_path}: M4 requires exactly one materialize per accepted P002 query and none for unaccepted queries", errors)
+    if not materialize_shape:
         return None
     last_call = calls[-1] if calls else None
-    require(isinstance(last_call, dict) and last_call.get("role") == "materialize" and query_languages.get(last_call.get("query_id")) == "en", f"{result_path}: all bilingual P002 calls must finish before P011", errors)
+    require(isinstance(last_call, dict) and query_languages.get(last_call.get("query_id")) == "en", f"{result_path}: all Chinese P002 calls must finish before the final English P002 call and P011", errors)
 
     p002_records = [record for record in records if record.get("query_id") in queries and record.get("role") in {"probe", "materialize"}]
     require(p002_records and all(record.get("evidence_schema_version") == 3 and not record.get("error") and _v3_recorded_at(record.get("recorded_at")) for record in p002_records), f"{result_path}: current M4 enrichment requires schema3 successful P002 evidence", errors)
@@ -1488,6 +1526,8 @@ def _m4_validate_enrichment(
 
     raw_occurrences: list[dict] = []
     for query_id, query in queries.items():
+        if query_id not in accepted_query_ids:
+            continue
         call = by_query[query_id][0]
         relative = call.get("evidence_file")
         path = resolve_under(task_dir, relative, f"{result_path}: P002 source {relative!r}", errors)
@@ -1595,6 +1635,7 @@ def _m4_validate_enrichment(
     expected_keys = list(candidate_by_key)
     actual_keys: list[str] = []
     response_refs: dict[str, tuple[str, int]] = {}
+    abstract_unavailable_keys: set[str] = set()
     for record in p011_records:
         requested = [_m4_canonical_key_from_kind_key(key, pn_to_ids) for key in record["requested"]]
         response_keys = [_m4_canonical_key(item["identity"], pn_to_ids) for item in record["response_items"]]
@@ -1603,6 +1644,8 @@ def _m4_validate_enrichment(
         actual_keys.extend(requested)
         for item, key in zip(record["response_items"], response_keys):
             response_refs[key] = (record["path"], item["response_index"])
+            if not item.get("has_abstract"):
+                abstract_unavailable_keys.add(key)
     require(actual_keys == expected_keys, f"{result_path}: P011 batches must cover deduplicated candidates exactly once in order", errors)
     require(all(len(record["requested"]) <= 100 for record in p011_records), f"{result_path}: P011 batch exceeds 100 candidates", errors)
     if expected_keys:
@@ -1616,7 +1659,7 @@ def _m4_validate_enrichment(
         path, index = reference.get("evidence_file"), reference.get("response_index")
         require((path, index) == response_refs.get(key), f"{result_path}: P011 response identity is not bound to candidate {key!r}", errors)
     require(set(p011_files) == {record["path"] for record in p011_records}, f"{result_path}: P011 manifest pointers are not exact", errors)
-    return {"log": log, "candidates": candidate_by_key, "p011": p011_records, "p002_calls": calls}
+    return {"log": log, "candidates": candidate_by_key, "p011": p011_records, "p002_calls": calls, "abstract_unavailable_keys": sorted(abstract_unavailable_keys)}
 
 
 def _m4_validate_epo_fallback(
@@ -1833,7 +1876,7 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
     languages = {by_query[record["query_id"]]["scope"]["language"] for record in records if record["query_id"] in by_query}
     require(languages == {"zh", "en"}, f"{label}: both zh and en tracks are required", errors)
     accepted = [qstate["last_accepted"] for qstate in states.values() if qstate["last_accepted"] is not None]
-    all_accepted = bool(states) and len(accepted) == len(states)
+    accepted_query_ids = {query_id for query_id, qstate in states.items() if qstate["last_accepted"] is not None}
     caps = {query_id: qstate["cap"] for query_id, qstate in states.items()}
     accepted_feature_ids: set[str] = set()
     for query_id, qstate in states.items():
@@ -1851,22 +1894,19 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
         **query_diagnostics,
     }
     fallback_keys = {key for key in ("fallback_reason", "fallback_source_files", "search_queries", "query_diversity") if key in result}
-    if require_enrichment and all_accepted:
+    if require_enrichment and accepted:
         require(not any(record.get("error") for record in records), f"{label}: accepted PatSnap enrichment cannot follow P002 errors", errors)
         require(not fallback_keys and "enrichment_manifest" in result, f"{label}: selected accepted PatSnap requires enrichment_manifest and no EPO fallback fields", errors)
         if "enrichment_manifest" not in result:
             return [], None, caps, diagnostics
-        enrichment = _m4_validate_enrichment(task_dir, attempt_dir, attempt, result_path, result, by_query, calls, records, identities, errors)
+        enrichment = _m4_validate_enrichment(task_dir, attempt_dir, attempt, result_path, result, by_query, accepted_query_ids, calls, records, identities, errors)
         return [], enrichment, caps, diagnostics
-    if require_enrichment and accepted:
-        errors.append(f"{label}: selected Search has an accepted PatSnap track and cannot use EPO fallback")
-        return [], None, caps, diagnostics
     if accepted and not require_enrichment:
         require(not any(record.get("error") and states[record["query_id"]]["last_accepted"] is None for record in records), f"{label}: query with provider error has no accepted probe", errors)
         require(not fallback_keys, f"{label}: accepted PatSnap cannot contain fallback/EPO fields", errors)
         enrichment = None
         if "enrichment_manifest" in result:
-            enrichment = _m4_validate_enrichment(task_dir, attempt_dir, attempt, result_path, result, by_query, calls, records, identities, errors)
+            enrichment = _m4_validate_enrichment(task_dir, attempt_dir, attempt, result_path, result, by_query, accepted_query_ids, calls, records, identities, errors)
         return [], enrichment, caps, diagnostics
     require("enrichment_manifest" not in result, f"{label}: EPO fallback cannot contain enrichment_manifest", errors)
     reason, sources = result.get("fallback_reason"), result.get("fallback_source_files")
@@ -2291,6 +2331,13 @@ def validate_screen_v3_attempt(
             require(cap is not None and rank <= cap and rank == next((item[3] for item in expected if item[1] == query_id and item[2] == candidate_key and item[4] == evidence_file), -1), f"{item_label}: ranking is not bound to exact P002 result_index/cap", errors)
             actual.append(("patsnap", query_id, candidate_key, rank, evidence_file))
         require(actual == expected, f"{label}: PatSnap rankings must exactly cover every enriched P002 provenance in deterministic order", errors)
+        unavailable = set(chain.get("abstract_unavailable_keys", []))
+        unavailable_excluded = {
+            item.get("doc_id")
+            for item in result.get("excluded_results", [])
+            if isinstance(item, dict) and item.get("reason") == "abstract_unavailable"
+        }
+        require(unavailable_excluded == unavailable, f"{label}: candidates without a P011 abstract must be excluded exactly as abstract_unavailable", errors)
         return
 
     require("enriched_candidate_log" not in result, f"{label}: EPO fallback Screen must not contain an enriched candidate log pointer", errors)
@@ -2642,7 +2689,7 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
     search_validation_cache: dict[tuple[str, str, bool], object] = {}
     gap_completion_claimed = _m4_gap_completion_claimed(state)
     pointer_declared = state.get("current_patent_gap_round_id") is not None
-    current_pointer = _m4_current_gap_pointer(task_dir, state, state_path, errors) if gap_completion_claimed or pointer_declared else None
+    current_pointer = _m4_current_gap_pointer(task_dir, state, state_path, gap_completion_claimed, errors) if gap_completion_claimed or pointer_declared else None
     requires_binding = current_pointer is not None
     if isinstance(tasks, dict):
         for task_key, task in tasks.items():
@@ -2807,6 +2854,139 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
     return errors
 
 
+def validate_patsnap_query_file(feature_path: Path, query_path: Path, route_id: str, route_targets: list[str]) -> list[str]:
+    errors: list[str] = []
+    feature = load_json(feature_path, errors)
+    query = load_json(query_path, errors)
+    features = feature.get("atomic_features") if isinstance(feature, dict) else None
+    feature_map = {
+        item["id"]: item
+        for item in (features if isinstance(features, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+    }
+    require(bool(feature_map), f"{feature_path}: Feature atomic_features are required", errors)
+    require(is_unique_string_list(route_targets), f"{query_path}: route targets must be unique strings", errors)
+    if isinstance(query, dict) and feature_map and is_unique_string_list(route_targets):
+        _v3_validate_query(query_path, query, feature_map, route_id, set(route_targets), errors)
+    return errors
+
+
+def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: str, route_targets: list[str]) -> list[str]:
+    errors: list[str] = []
+    feature = load_json(feature_path, errors)
+    features = feature.get("atomic_features") if isinstance(feature, dict) else None
+    feature_map = {
+        item["id"]: item
+        for item in (features if isinstance(features, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+    }
+    targets = sorted(route_targets)
+    require(is_unique_string_list(targets) and set(targets) <= set(feature_map), f"{feature_path}: compile route targets are invalid", errors)
+    if errors:
+        return errors
+
+    specs = (
+        ("patsnap_zh_feature_cn", "zh", ("feature_cn",)),
+        ("patsnap_en_machine", "en", ("translation_variants_en",)),
+        ("patsnap_en_native", "en", ("feature_native_en", "synonyms_en")),
+    )
+    compiled: list[tuple[Path, dict]] = []
+    for query_id, language, field_choices in specs:
+        groups, rendered_groups, used_fields = [], [], set()
+        for target in targets:
+            selected_field = None
+            selected_term = None
+            for field in field_choices:
+                value = feature_map[target].get(field)
+                values = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+                selected_term = next((item for item in values if isinstance(item, str) and item.strip()), None)
+                if selected_term is not None:
+                    selected_field = field
+                    break
+            if selected_field is None or selected_term is None:
+                errors.append(f"{feature_path}: {query_id} has no usable Feature material for {target}")
+                continue
+            tokens = _v3_term_tokens(selected_term)
+            if not tokens:
+                errors.append(f"{feature_path}: {query_id} Feature material for {target} has no searchable token")
+                continue
+            rendered_groups.append(" W/2 ".join(tokens))
+            groups.append({"target_feature_id": target, "terms": [selected_term], "source": f"{target}.{selected_field}"})
+            used_fields.add(selected_field)
+        allowed = V3_TERM_FIELDS["zh"] if language == "zh" else V3_TERM_FIELDS["en_machine"] if field_choices == ("translation_variants_en",) else V3_TERM_FIELDS["en_native"]
+        query = {
+            "query_id": query_id,
+            "scope": {
+                "gap_route_id": route_id,
+                "language": language,
+                "purpose": "gap_technical_relation" if len(targets) > 1 else "gap_feature_proximity",
+                "target_feature_ids": targets,
+            },
+            "query_text": f"TACD:({' SENTENCE '.join(rendered_groups)})",
+            "expression_source": "+".join(field for field in allowed if field in used_fields),
+            "term_groups": groups,
+        }
+        query_errors: list[str] = []
+        _v3_validate_query(output_dir / f"{query_id}.json", query, feature_map, route_id, set(targets), query_errors)
+        errors.extend(query_errors)
+        compiled.append((output_dir / f"{query_id}.json", query))
+    if errors:
+        return errors
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for path, query in compiled:
+        payload = (json.dumps(query, ensure_ascii=False, indent=2) + "\n").encode()
+        descriptor, temporary_name = tempfile.mkstemp(dir=output_dir, prefix=f".{path.name}.", suffix=".tmp")
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return []
+
+
+def validate_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str]:
+    errors: list[str] = []
+    state = load_json(task_dir / "workflow_state.json", errors)
+    result = load_json(result_path, errors)
+    if not isinstance(state, dict) or not isinstance(result, dict):
+        return errors
+    task_key, attempt_id = result.get("task_key"), result.get("attempt_id")
+    tasks = state.get("tasks")
+    task = tasks.get(task_key) if isinstance(tasks, dict) and isinstance(task_key, str) else None
+    attempts = task.get("attempts") if isinstance(task, dict) and task.get("agent") == "search" else None
+    attempt = next((item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id), None) if isinstance(attempts, list) else None
+    require(isinstance(task, dict) and isinstance(attempt, dict), f"{result_path}: Search task/attempt is not registered", errors)
+    attempt_dir = resolve_under(task_dir, attempt.get("attempt_dir") if isinstance(attempt, dict) else None, f"{result_path}: attempt_dir", errors)
+    if not isinstance(task, dict) or not isinstance(attempt, dict) or attempt_dir is None:
+        return errors
+    require(is_under(result_path.resolve(), attempt_dir), f"{result_path}: draft must stay inside the registered attempt_dir", errors)
+    artifact_files = [
+        str(path.relative_to(task_dir))
+        for path in sorted(attempt_dir.rglob("*"))
+        if path.is_file() and path.resolve() != result_path.resolve()
+    ]
+    checked_attempt = dict(attempt, status="completed", artifact_files=artifact_files)
+    checked_task = dict(task, selected_attempt=attempt_id)
+    validate_search_v3_attempt(
+        task_dir,
+        attempt_dir,
+        result_path,
+        task_key,
+        attempt_id,
+        checked_task,
+        checked_attempt,
+        state,
+        result,
+        errors,
+        require_enrichment=True,
+    )
+    return errors
+
+
 def inspect_workspace(workspace: Path) -> list[str]:
     warnings: list[str] = []
     for task_info_path in workspace.glob("*/task_info.json"):
@@ -2848,6 +3028,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--workspace", action="store_true", help="also report legacy workspace records")
     parser.add_argument("--task", type=Path, help="strictly validate one task workspace")
+    parser.add_argument("--patsnap-query", type=Path, help="preflight one Search v3 PatSnap query before P002")
+    parser.add_argument("--feature", type=Path, help="selected Feature result for --patsnap-query")
+    parser.add_argument("--route-id", help="gap route id for --patsnap-query")
+    parser.add_argument("--route-target", action="append", default=[], help="authoritative target Feature id; repeat as needed")
+    parser.add_argument("--search-attempt-draft", type=Path, help="preflight a Search v3 draft before publishing result.json")
+    parser.add_argument("--compile-patsnap-suite", type=Path, help="write the canonical Chinese/machine/native PatSnap query suite")
     args = parser.parse_args()
 
     errors = validate_contract()
@@ -2856,7 +3042,34 @@ def main() -> int:
     if errors:
         return 1
 
-    if args.task:
+    if args.compile_patsnap_suite:
+        if args.feature is None or not args.route_id or not args.route_target:
+            parser.error("--compile-patsnap-suite requires --feature, --route-id, and at least one --route-target")
+        compile_errors = compile_patsnap_query_suite(args.feature.resolve(), args.compile_patsnap_suite.resolve(), args.route_id, args.route_target)
+        for error in compile_errors:
+            print(f"ERROR: {error}")
+        if compile_errors:
+            return 1
+
+    if args.patsnap_query:
+        if args.feature is None or not args.route_id or not args.route_target:
+            parser.error("--patsnap-query requires --feature, --route-id, and at least one --route-target")
+        query_errors = validate_patsnap_query_file(args.feature.resolve(), args.patsnap_query.resolve(), args.route_id, args.route_target)
+        for error in query_errors:
+            print(f"ERROR: {error}")
+        if query_errors:
+            return 1
+
+    if args.search_attempt_draft:
+        if args.task is None:
+            parser.error("--search-attempt-draft requires --task")
+        draft_errors = validate_search_attempt_draft(args.task.resolve(), args.search_attempt_draft.resolve())
+        for error in draft_errors:
+            print(f"ERROR: {error}")
+        if draft_errors:
+            return 1
+
+    if args.task and not args.search_attempt_draft:
         task_errors = validate_task_workspace(args.task)
         for error in task_errors:
             print(f"ERROR: {error}")

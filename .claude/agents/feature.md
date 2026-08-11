@@ -106,7 +106,7 @@ model: fable
 
 ## 输出契约（严格 JSON 格式，无 Markdown 标记）
 
-Feature 只输出检索素材，不生成 `TACD:(...)`、`$W2`、`$SEN` 或 PatSnap 查询。
+Feature 只输出检索素材，不生成 `TACD:(...)`、`W/2`、`SENTENCE`、`$W2`、`$SEN` 或 PatSnap 查询。
 
 ```json
 {

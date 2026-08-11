@@ -22,6 +22,8 @@ skills: [patent-workflow]
 - 已有 `workflow_state.json` 的每次状态转换必须一次调用 `python3 scripts/update_workflow_state.py --state ... --expected-revision ... --ops-json ...`，在同一受限 `add` / `replace` / `remove` patch 数组中包含全部业务字段；helper 自动递增 `revision` 并原子替换。禁止用 Edit 或全量 Write 更新已有 state。
 - 协调者不得生成、修补或覆盖 G/H/F/A/B 结果，不得直接执行 OCR 或 agent 专属 MCP，也不得用 Bash `cat`、重定向或其他脚本绕过 Write；上述受控 state helper 是唯一例外。
 - 启动 agent 前先按 skill 的 attempt 合同登记 `running_tasks`；下游只使用 state 指向的 selected 结果。
+- contract-5 patent gap 在启动 `search` 前，必须先以同一原子 state transaction 写入规范 `round_NNN` entry、`current_patent_gap_round_id`、`search_task_key` 和 running attempt；禁止使用 `patent:gN` 等 legacy round ID，禁止 pointer 为空时启动 v3 Search。
+- 用户为付费 canary 指定 `patsnap_p002_call_cap`、`patsnap_p011_call_cap` 或 `patsnap_max_query_ids_per_language` 时，必须原样传入 Search 任务；不得只留在协调器提示中。
 - 单篇文献的 `task_key`、`task_key_fs` 和 `attempt_dir` 必须严格按 `attempt-recovery.md` 的文献任务命名空间生成；`NPL` 只允许用于非专利文献。发现 `DOCUMENT_NAMESPACE_MISMATCH` 时不得登记或启动该 attempt。
 - 已完成结果不可覆盖；重做必须创建新 attempt。不得扫描目录、按 mtime 或固定 legacy 路径猜测“最新结果”。
 - 不允许协调者替代 subagent 兜底；agent 缺少 MCP 时记录边界失败。
@@ -32,6 +34,7 @@ skills: [patent-workflow]
 - 只有彼此独立的 `fetch` / `compare` 单文献任务可以后台并发；其 attempt 必须保持在 `running_tasks`，直到结果和 artifact 通过校验。
 - 任一单篇 `fetch` 校验成功并选中 F attempt 后，立即启动该篇 `compare`；不得等待同轮其余 `fetch` 完成。其余 `fetch` 与已就绪的 `compare` 可以同时保持 running。
 - 任何下游状态推进、selected pointer 更新或最终回复依赖某个 agent 结果时，必须等待该任务完成或按 `attempt-recovery.md` 明确标记失败/中断；不得在依赖任务仍为 running 时结束本轮。
+- `search`、`screen`、`fetch` 结果和 artifact 到达后，先按合同登记 completed/selected，再立即运行 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}"`，且在 validator 成功前不得启动下游 agent。validator 失败时必须用 state helper 将该 attempt 标记 failed、清空 selected pointer、保留原文件并停止；不得选择无 P011/enriched log 的 PatSnap Search，不得把 permission denied 或缺失 evidence 当作 completed。
 - 恢复时先逐条对账 `running_tasks`。已存在且有效的结果选择它，仍在运行的任务继续等待，不能重复启动同一 `task_key + attempt_id`。
 
 ## Subagent

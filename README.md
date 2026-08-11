@@ -88,7 +88,7 @@ workspace/{publication_number}/
 go build -C /Users/longskyli/Desktop/patent/mcp_servers_mac/patsnap-search-mcp -o /Users/longskyli/Desktop/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp .
 ```
 
-运行环境只读取 `PATSNAP_API_KEY` 和 `PATENT_WORKSPACE_ROOT`；后者必须是用于保存证据的绝对工作区路径。API Key 唯一填写位置是 CC Switch / Claude 用户级 MCP JSON 中的 `patsnap-search-mcp.env.PATSNAP_API_KEY`；仓库 README、`.env` 和项目级 MCP 配置只保留占位符，不写入真实 key。
+运行环境读取 `PATSNAP_API_KEY`、`PATENT_WORKSPACE_ROOT` 以及可选的 `PATSNAP_P002_CALL_CAP` / `PATSNAP_P011_CALL_CAP`；`PATENT_WORKSPACE_ROOT` 必须是用于保存证据的绝对工作区路径。API Key 唯一填写位置是 CC Switch / Claude 用户级 MCP JSON 中的 `patsnap-search-mcp.env.PATSNAP_API_KEY`；仓库 README、`.env` 和项目级 MCP 配置只保留占位符，不写入真实 key。
 
 在 CC Switch 的用户级 MCP 中注册 stdio 服务（当前 checkout 可直接复制）：
 
@@ -156,7 +156,7 @@ PY
 ### 检索边界（M5）
 
 - 首轮、`novelty_search` 和 `common_knowledge_evidence` 固定使用 EPO；只有 `gap_search` 的 patent branch 才按中文 PatSnap → 英文 PatSnap → EPO fallback，论文优先 route 仍先走论文。
-- PatSnap 技术内容只能使用 `TACD`；CPC/IPC 等分类和日期只能作辅助过滤。专有术语默认 `$W2`，特征之间默认 `$SEN`；中文先行，中文查询不使用 wildcard。
+- PatSnap 技术内容只能使用 `TACD`；CPC/IPC 等分类和日期只能作辅助过滤。P002 live API 中专有术语默认 `W/2`，特征之间默认 `SENTENCE`；中文先行，中文查询不使用 wildcard。Analytics UI 的 `$W2` / `$SEN` 在当前 P002 API 上会返回业务语法错误，不得混用。
 - accepted PatSnap 路径才是：P002 的两种语言 calls 全部完成 → 去重 → P011 按批次 ≤100 补齐 → immutable enriched log → Screen v3 → validator；无 accepted 或 error fallback 不调用 P011、不生成 enriched log，改走 EPO v3。P011 不替代为 P012。
 - 每个 `query_id` 默认上限 100；连续两次有效 `total > 100` probe 后才解锁 150。错误不计数也不 reset，`total=0` reset 为 100。
 

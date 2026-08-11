@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +30,8 @@ const (
 	maxResults      = 150
 	maxQueryChars   = 12000
 )
+
+var legacyProximityOperatorRE = regexp.MustCompile(`(?i)\$(?:SEN|W[0-9]+)`)
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -141,9 +144,13 @@ type searchData struct {
 }
 
 type patsnapClient struct {
-	apiKey     string
-	baseURL    string
-	httpClient *http.Client
+	apiKey        string
+	baseURL       string
+	httpClient    *http.Client
+	p002CallCap   int
+	p002CallCount int
+	p011CallCap   int
+	p011CallCount int
 }
 
 func newPatsnapClient(apiKey string, httpClient *http.Client, baseURL string) *patsnapClient {
@@ -204,6 +211,22 @@ func (c *patsnapClient) call(ctx context.Context, method, path string, query url
 		return call, fmt.Errorf("read provider response failed")
 	}
 	return call, nil
+}
+
+func (c *patsnapClient) reserveP002Call() error {
+	if c.p002CallCap > 0 && c.p002CallCount >= c.p002CallCap {
+		return fmt.Errorf("P002 call cap reached (%d)", c.p002CallCap)
+	}
+	c.p002CallCount++
+	return nil
+}
+
+func (c *patsnapClient) reserveP011Call() error {
+	if c.p011CallCap > 0 && c.p011CallCount >= c.p011CallCap {
+		return fmt.Errorf("P011 call cap reached (%d)", c.p011CallCap)
+	}
+	c.p011CallCount++
+	return nil
 }
 
 func validateProviderResponse(c *patsnapClient, call httpCall, callErr error) (providerEnvelope, error) {
@@ -399,6 +422,9 @@ func effectiveSearchQuery(queryText, pubDateBefore string) (string, error) {
 	if !hasTACDField(queryText) {
 		return "", fmt.Errorf("query_text must contain a TACD field")
 	}
+	if hasLegacyProximityOperator(queryText) {
+		return "", fmt.Errorf("P002 API requires SENTENCE/W/n proximity syntax; Analytics UI $SEN/$Wn is unsupported")
+	}
 	if pubDateBefore == "" {
 		return queryText, nil
 	}
@@ -407,6 +433,19 @@ func effectiveSearchQuery(queryText, pubDateBefore string) (string, error) {
 		return "", fmt.Errorf("pub_date_before must be a real YYYYMMDD date")
 	}
 	return fmt.Sprintf("%s AND PBDT:[* TO %s]", queryText, pubDateBefore), nil
+}
+
+func hasLegacyProximityOperator(queryText string) bool {
+	for _, match := range legacyProximityOperatorRE.FindAllStringIndex(queryText, -1) {
+		if match[1] == len(queryText) {
+			return true
+		}
+		r, _ := utf8.DecodeRuneInString(queryText[match[1]:])
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '*' {
+			return true
+		}
+	}
+	return false
 }
 
 // ponytail: token-level TACD guard only; full query grammar remains M3 validation.
@@ -603,6 +642,9 @@ func handleSearchPatents(ctx context.Context, c *patsnapClient, raw json.RawMess
 	if err != nil {
 		return "", fmt.Errorf("encode search request: %w", err)
 	}
+	if err := c.reserveP002Call(); err != nil {
+		return "", err
+	}
 	queryHash := querySHA256(effectiveQuery)
 	call, callErr := c.call(ctx, http.MethodPost, p002Path, nil, body)
 	role := "materialize"
@@ -649,11 +691,14 @@ func validateBibliographyData(data []json.RawMessage) error {
 		if err := json.Unmarshal(item["bibliographic_data"], &bibliographic); err != nil || bibliographic == nil {
 			return fmt.Errorf("provider bibliography item %d missing bibliographic_data", index)
 		}
-		var abstracts []json.RawMessage
-		if err := json.Unmarshal(bibliographic["abstracts"], &abstracts); err != nil || len(abstracts) == 0 {
-			return fmt.Errorf("provider bibliography item %d abstracts must be a non-empty array", index)
+		rawAbstracts, abstractsPresent := bibliographic["abstracts"]
+		if !abstractsPresent || bytes.Equal(bytes.TrimSpace(rawAbstracts), []byte("null")) {
+			continue
 		}
-		foundText := false
+		var abstracts []json.RawMessage
+		if err := json.Unmarshal(rawAbstracts, &abstracts); err != nil {
+			return fmt.Errorf("provider bibliography item %d abstracts must be an array", index)
+		}
 		for abstractIndex, rawAbstract := range abstracts {
 			var abstract map[string]json.RawMessage
 			if err := json.Unmarshal(rawAbstract, &abstract); err != nil || abstract == nil {
@@ -665,13 +710,12 @@ func validateBibliographyData(data []json.RawMessage) error {
 					return fmt.Errorf("provider bibliography item %d abstract %d lang must be a string", index, abstractIndex)
 				}
 			}
-			var text string
-			if err := json.Unmarshal(abstract["text"], &text); err == nil && strings.TrimSpace(text) != "" {
-				foundText = true
+			if rawText, ok := abstract["text"]; ok {
+				var text string
+				if err := json.Unmarshal(rawText, &text); err != nil {
+					return fmt.Errorf("provider bibliography item %d abstract %d text must be a string", index, abstractIndex)
+				}
 			}
-		}
-		if !foundText {
-			return fmt.Errorf("provider bibliography item %d needs non-empty abstract text", index)
 		}
 	}
 	return nil
@@ -723,6 +767,9 @@ func handleSimpleBibliography(ctx context.Context, c *patsnapClient, raw json.Ra
 	} else {
 		query.Set("patent_number", strings.Join(values, ","))
 	}
+	if err := c.reserveP011Call(); err != nil {
+		return "", err
+	}
 	call, callErr := c.call(ctx, http.MethodGet, p011Path, query, nil)
 	evidenceItem := makeEvidenceWithRole("get_simple_bibliography", call, "", "", outputFile, "bibliography", false, "")
 	provider, providerErr := validateProviderResponse(c, call, callErr)
@@ -773,7 +820,7 @@ func toolsListResult() interface{} {
 		"tools": []map[string]interface{}{
 			{
 				"name":        "search_patents",
-				"description": "调用智慧芽 P002 检索专利；query_text 必须包含 TACD 字段。probe 只取总数，完整 provider 证据写入 output_file。",
+				"description": "调用智慧芽 P002 检索专利；query_text 必须包含 TACD 字段，并使用 SENTENCE/W/n 位置符。probe 只取总数，完整 provider 证据写入 output_file。",
 				"inputSchema": map[string]interface{}{
 					"type":                 "object",
 					"additionalProperties": false,
@@ -781,7 +828,7 @@ func toolsListResult() interface{} {
 					"properties": map[string]interface{}{
 						"query_text": map[string]interface{}{
 							"type": "string", "minLength": 1, "maxLength": maxQueryChars,
-							"description": "PatSnap 检索式，必须包含 TACD 字段。",
+							"description": "PatSnap P002 检索式，必须包含 TACD 字段；位置符使用 SENTENCE/W/n，不接受 Analytics UI 的 $SEN/$Wn。",
 						},
 						"probe": map[string]interface{}{
 							"type": "boolean", "default": false, "description": "仅获取总数，服务端 limit 固定为 1。",
@@ -816,10 +863,6 @@ func toolsListResult() interface{} {
 						"output_file": map[string]interface{}{
 							"type": "string", "description": "PATENT_WORKSPACE_ROOT 下、父目录已存在的绝对证据文件路径。",
 						},
-					},
-					"oneOf": []map[string]interface{}{
-						{"required": []string{"patent_ids"}},
-						{"required": []string{"patent_numbers"}},
 					},
 				},
 			},
@@ -894,6 +937,22 @@ func main() {
 		os.Exit(1)
 	}
 	client := newPatsnapClient(apiKey, nil, officialBaseURL)
+	if raw := strings.TrimSpace(os.Getenv("PATSNAP_P002_CALL_CAP")); raw != "" {
+		cap, err := strconv.Atoi(raw)
+		if err != nil || cap < 1 {
+			fmt.Fprintln(os.Stderr, "PATSNAP_P002_CALL_CAP must be a positive integer")
+			os.Exit(1)
+		}
+		client.p002CallCap = cap
+	}
+	if raw := strings.TrimSpace(os.Getenv("PATSNAP_P011_CALL_CAP")); raw != "" {
+		cap, err := strconv.Atoi(raw)
+		if err != nil || cap < 1 {
+			fmt.Fprintln(os.Stderr, "PATSNAP_P011_CALL_CAP must be a positive integer")
+			os.Exit(1)
+		}
+		client.p011CallCap = cap
+	}
 	if err := serve(os.Stdin, os.Stdout, client); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

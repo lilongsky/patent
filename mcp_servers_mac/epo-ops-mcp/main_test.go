@@ -100,6 +100,28 @@ func TestSearchOutputMetadataUsesDeterministicRequestBinding(t *testing.T) {
 	}
 }
 
+func TestToolHandlersRejectUnknownArguments(t *testing.T) {
+	if _, err := handleSearchPatents(nil, nil, json.RawMessage(`{"keywords":"ta=battery","unknown":true}`)); err == nil {
+		t.Fatal("search handler accepted an unknown argument")
+	}
+	if _, err := handleGetPatentFulltext(nil, nil, json.RawMessage(`{"doc_id":"EP1A1","unknown":true}`)); err == nil {
+		t.Fatal("fulltext handler accepted an unknown argument")
+	}
+	if _, err := handleGetUsageStats(nil, nil, json.RawMessage(`{"time_range":"01/01/2026","unknown":true}`)); err == nil {
+		t.Fatal("usage handler accepted an unknown argument")
+	}
+}
+
+func TestToolsListSchemasRejectUnknownArguments(t *testing.T) {
+	result := toolsListResult().(map[string]interface{})
+	for _, raw := range result["tools"].([]map[string]interface{}) {
+		schema := raw["inputSchema"].(map[string]interface{})
+		if schema["additionalProperties"] != false {
+			t.Fatalf("%s schema does not reject unknown arguments", raw["name"])
+		}
+	}
+}
+
 func TestSearchOutputCarriesVersionedToolRequestEvidence(t *testing.T) {
 	args := SearchArgs{Keywords: "ta=battery", MaxResults: 80, PubDateBefore: "20240201"}
 	request, queryHash, requestHash, queryID := buildSearchMetadata(args, "ta=battery", "")

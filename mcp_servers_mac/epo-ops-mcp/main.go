@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
@@ -1028,7 +1029,7 @@ func validateCQL(query string) error {
 
 func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw json.RawMessage) (string, error) {
 	var args SearchArgs
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeToolArgs(raw, &args); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
 	}
 	if args.MaxResults <= 0 {
@@ -1118,7 +1119,7 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 
 func handleGetPatentFulltext(ctx context.Context, client *epo.Client, raw json.RawMessage) (string, error) {
 	var args FulltextArgs
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeToolArgs(raw, &args); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
 	}
 	if args.DocID == "" {
@@ -1173,7 +1174,7 @@ func handleGetPatentFulltext(ctx context.Context, client *epo.Client, raw json.R
 
 func handleGetUsageStats(ctx context.Context, client *epo.Client, raw json.RawMessage) (string, error) {
 	var args UsageArgs
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeToolArgs(raw, &args); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
 	}
 	if args.TimeRange == "" {
@@ -1204,6 +1205,22 @@ func handleGetUsageStats(ctx context.Context, client *epo.Client, raw json.RawMe
 	return string(b), nil
 }
 
+func decodeToolArgs(raw json.RawMessage, target interface{}) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	var extra interface{}
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("multiple JSON values")
+		}
+		return err
+	}
+	return nil
+}
+
 // ─── MCP server ───────────────────────────────────────────────────────────────
 
 func toolsListResult() interface{} {
@@ -1213,8 +1230,9 @@ func toolsListResult() interface{} {
 				"name":        "search_patents",
 				"description": "搜索专利，使用 EPO OPS Published-data CQL。必须包含字段前缀；prox 两侧必须显式重复相同字段，如 ta=green prox/distance<=3 ta=energy。",
 				"inputSchema": map[string]interface{}{
-					"type":     "object",
-					"required": []string{"keywords"},
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"keywords"},
 					"properties": map[string]interface{}{
 						"keywords": map[string]interface{}{
 							"type":        "string",
@@ -1240,8 +1258,9 @@ func toolsListResult() interface{} {
 				"name":        "get_patent_fulltext",
 				"description": "获取专利全文（权利要求书 + 说明书），仅支持 EPO OPS 全文覆盖的非 CN 专利。",
 				"inputSchema": map[string]interface{}{
-					"type":     "object",
-					"required": []string{"doc_id"},
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"doc_id"},
 					"properties": map[string]interface{}{
 						"doc_id": map[string]interface{}{
 							"type":        "string",
@@ -1254,8 +1273,9 @@ func toolsListResult() interface{} {
 				"name":        "get_usage_stats",
 				"description": "查询 EPO OPS API 的用量统计，用于监控每周 4GB 配额消耗情况。",
 				"inputSchema": map[string]interface{}{
-					"type":     "object",
-					"required": []string{"time_range"},
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"time_range"},
 					"properties": map[string]interface{}{
 						"time_range": map[string]interface{}{
 							"type":        "string",
