@@ -917,12 +917,20 @@ class RetrievalContractValidationTest(unittest.TestCase):
         VALIDATOR._v3_validate_query(Path("search.json"), single_sen, features, "route", {"F1"}, errors)
         self.assertTrue(errors)
 
-        ui_dialect = query(
+        flat_ui_dialect = query(
             "en", ["F1", "F2"], ["data aggregation proximity", "signal filtering"],
             "TACD:(data $W2 aggregation $W2 proximity $SEN signal $W2 filtering)",
         )
         errors = []
-        VALIDATOR._v3_validate_query(Path("search.json"), ui_dialect, features, "route", {"F1", "F2"}, errors)
+        VALIDATOR._v3_validate_query(Path("search.json"), flat_ui_dialect, features, "route", {"F1", "F2"}, errors)
+        self.assertTrue(any("must be parenthesized" in error for error in errors))
+
+        grouped_ui_dialect = query(
+            "en", ["F1", "F2"], ["data aggregation proximity", "signal filtering"],
+            "TACD:((data $W2 aggregation $W2 proximity) $SEN (signal $W2 filtering))",
+        )
+        errors = []
+        VALIDATOR._v3_validate_query(Path("search.json"), grouped_ui_dialect, features, "route", {"F1", "F2"}, errors)
         self.assertEqual(errors, [])
 
         valid_cases = (

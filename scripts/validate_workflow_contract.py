@@ -870,6 +870,41 @@ def _v3_feature_relation_is_explicit(query: dict) -> bool:
     return len(sen_positions) == len(targets) - 1 and sen_positions == expected_positions
 
 
+def _v3_canonical_relation_is_grouped(query: dict) -> bool:
+    scope = query.get("scope") if isinstance(query, dict) else None
+    targets = scope.get("target_feature_ids") if isinstance(scope, dict) else None
+    if not isinstance(targets, list) or len(targets) < 2:
+        return True
+    text = " ".join(_v3_tacd_text(str(query.get("query_text", "")))).strip()
+    components: list[tuple[str, str]] = []
+    depth = 0
+    start = 0
+    for index, char in enumerate(text):
+        if char == "(":
+            if depth == 0:
+                outside = text[start:index].strip()
+                if outside:
+                    components.append(("text", outside))
+                start = index
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                return False
+            depth -= 1
+            if depth == 0:
+                components.append(("group", text[start:index + 1].strip()))
+                start = index + 1
+    if depth != 0:
+        return False
+    tail = text[start:].strip()
+    if tail:
+        components.append(("text", tail))
+    return len(components) == 2 * len(targets) - 1 and all(
+        kind == "group" if index % 2 == 0 else kind == "text" and value == "$SEN"
+        for index, (kind, value) in enumerate(components)
+    )
+
+
 def _v3_int64(value: object) -> bool:
     return type(value) is int and 0 <= value < (1 << 63)
 def _v3_recorded_at(value: object) -> bool:
@@ -1151,6 +1186,9 @@ def _v3_validate_query(result_path: Path, query: object, feature_map: dict[str, 
     has_sen, has_w2 = V3_SENTENCE_TOKEN in operator_tokens, V3_W2_TOKEN in operator_tokens
     invalid_dollar = [match.group() for match in V3_DOLLAR_OPERATOR_RE.finditer(raw) if V3_CANONICAL_PROXIMITY_RE.fullmatch(match.group()) is None]
     require(not invalid_dollar, f"{label} {query_id!r}: malformed dollar proximity operator", errors)
+    canonical_sen = "$SEN" in " ".join(tacd_text)
+    if len(target_ids) > 1 and canonical_sen:
+        require(_v3_canonical_relation_is_grouped(query), f"{label} {query_id!r}: each canonical $SEN feature group must be parenthesized", errors)
     relation_explicit = _v3_feature_relation_is_explicit(query)
     multiword = any(isinstance(group, dict) and isinstance(group.get("terms"), list) and (len(group["terms"]) > 1 or any(isinstance(term, str) and any(char.isspace() for char in term) for term in group["terms"])) for group in groups)
     if multiword:
@@ -2938,6 +2976,8 @@ def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: 
             )
             groups.append({"target_feature_id": target, "terms": [selected_term], "source": f"{target}.{selected_field}"})
             used_fields.add(selected_field)
+        if not rendered_groups:
+            continue
         allowed = V3_TERM_FIELDS["zh"] if language == "zh" else V3_TERM_FIELDS["en_machine"] if field_choices == ("translation_variants_en",) else V3_TERM_FIELDS["en_native"]
         query = {
             "query_id": query_id,
@@ -2947,7 +2987,7 @@ def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: 
                 "purpose": "gap_technical_relation" if len(targets) > 1 else "gap_feature_proximity",
                 "target_feature_ids": targets,
             },
-            "query_text": f"TACD:({' $SEN '.join(rendered_groups)})",
+            "query_text": f"TACD:({' $SEN '.join(f'({group})' for group in rendered_groups)})" if len(rendered_groups) > 1 else f"TACD:({rendered_groups[0]})",
             "expression_source": "+".join(field for field in allowed if field in used_fields),
             "term_groups": groups,
         }

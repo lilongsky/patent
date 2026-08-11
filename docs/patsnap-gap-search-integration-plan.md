@@ -13,7 +13,7 @@
 - 论文优先的 gap route 仍先走论文；进入 patent source 时才应用智慧芽顺序。
 - Fetch 不接入智慧芽：Google Patents → 其他公共来源 → EPO。
 - 智慧芽技术文本查询必须包含 `TACD:(...)`；允许 CPC、IPC、日期等辅助过滤，但不得用其他文本字段替代 TACD。
-- 中文优先；P002 live API 对声明的多词术语使用 `$W2`，不同技术特征之间使用 `$SEN`。中文查询不使用通配符；英文词形变化只允许安全的词尾 `*`，不使用 `?`、`#`。
+- 中文优先；P002 live API 对声明的多词术语使用 `$W2`，不同技术特征之间使用 `$SEN`，多 feature query 的每个 group 单独括号化。中文查询不使用通配符；英文词形变化只允许安全的词尾 `*`，不使用 `?`、`#`。
 - 候选上限按每个 `query_id` 独立计算：默认 100；同一查询连续两次有效 probe 超过 100 后放宽至 150。错误既不累计也不重置，`total=0` 重置到 100；查询文本或冻结 scope 改变时使用新的 `query_id` 和状态。
 - P002 负责 M3 检索；M4 才在双语结果去重后使用 P011 分批补齐摘要；P012 不使用。
 - 新 Feature attempt 使用 v3；当前 selected patent-gap Search 在 M3 使用 v3、Screen 仍保持 v2，M4 再迁移 Screen v3。历史 v2 和 `attempt_legacy_001` 不回填。

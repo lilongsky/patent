@@ -153,6 +153,10 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
 
     def test_compiler_prefers_short_material_and_emits_canonical_proximity(self):
         root, attempt_dir, feature_path, query_dir, semantic_path = self.fixture()
+        single_zh = json.loads((query_dir / "patsnap_zh_feature_cn.json").read_text(encoding="utf-8"))
+        self.assertTrue(single_zh["query_text"].startswith("TACD:("))
+        self.assertFalse(single_zh["query_text"].startswith("TACD:(("))
+        self.assertNotIn("$SEN", single_zh["query_text"])
         feature = json.loads(feature_path.read_text(encoding="utf-8"))
         feature["atomic_features"][0].update({
             "feature_cn": "普通自然语言特征描述包含很多无关词",
@@ -174,6 +178,9 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         for query in (zh, native, machine):
             self.assertIn("$SEN", query["query_text"])
             self.assertIn("$W2", query["query_text"])
+            self.assertTrue(query["query_text"].startswith("TACD:(("))
+            self.assertIn(") $SEN (", query["query_text"])
+            self.assertTrue(query["query_text"].endswith("))"))
         self.assertEqual(zh["term_groups"][0]["source"], "F1.key_terms_cn")
         self.assertEqual(native["term_groups"][0]["source"], "F1.synonyms_en")
         self.assertEqual(machine["term_groups"][0]["terms"], ["signal processing"])

@@ -156,7 +156,7 @@ PY
 ### 检索边界（M5）
 
 - 首轮、`novelty_search` 和 `common_knowledge_evidence` 固定使用 EPO；只有 `gap_search` 的 patent branch 才按中文 PatSnap → 英文 PatSnap → EPO fallback，论文优先 route 仍先走论文。
-- PatSnap 技术内容只能使用 `TACD`；CPC/IPC 等分类和日期只能作辅助过滤。P002 live API 使用 `$W2` 连接声明的多词术语、使用 `$SEN` 连接特征组；中文先行，中文查询不使用 wildcard。
+- PatSnap 技术内容只能使用 `TACD`；CPC/IPC 等分类和日期只能作辅助过滤。P002 live API 使用 `$W2` 连接声明的多词术语、使用 `$SEN` 连接特征组；多 feature query 的每组单独括号化，中文先行，中文查询不使用 wildcard。
 - accepted PatSnap 路径才是：P002 的两种语言 calls 全部完成 → 去重 → P011 按批次 ≤100 补齐 → immutable enriched log → Screen v3 → validator；无 accepted 或 error fallback 不调用 P011、不生成 enriched log，改走 EPO v3。P011 不替代为 P012。
 - 每个 `query_id` 默认上限 100；连续两次有效 `total > 100` probe 后才解锁 150。错误不计数也不 reset，`total=0` reset 为 100。
 
