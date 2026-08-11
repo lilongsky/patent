@@ -252,6 +252,44 @@ class M43Test(unittest.TestCase):
             ("closed", {"round_001": "closed"}, set(selected)),
         )
 
+    def test_resume_rejects_legacy_search_before_full_receipt_screen(self):
+        doc_id = "US20220000001A1"
+
+        def legacy_search(context):
+            context["read_file"](context["task_info_path"])
+            context["read_file"](context["feature_path"])
+            selected = None
+            for _ in range(24):
+                receipt = context["epo_search"]("ti=object")
+                if selected is None and receipt.get("candidates"):
+                    selected = receipt["candidates"][0]["doc_id"]
+            return {"selected_doc_id": selected}
+
+        legacy_agents = agents(lambda _doc_id: "selected")
+        legacy_agents["search"] = legacy_search
+        first = run_case(
+            self.workspace_root,
+            CASE_ID,
+            fetch_sources={},
+            m3_agents=legacy_agents,
+            epo_search=lambda _request: {
+                "status": "success", "results": [candidate(doc_id)], "total_results": 1,
+            },
+            compare_fetch_source=lambda context: fetch_success(context["doc_id"]),
+        )
+        self.assertEqual(first["status"], "compare_selected")
+        search = current_selection(self.database, CASE_ID, "search:round_001")
+        search_value = json.loads((self.workspace / search["artifact_path"]).read_text())
+        self.assertEqual((search_value["schema_version"], search_value["status"]), (1, "partial"))
+
+        with self.assertRaisesRegex(M2Error, "selected Search result is invalid"):
+            self.run_m4_3(
+                m3_agents=agents(lambda _doc_id: self.fail("legacy M3 must not be reused")),
+                epo_search=lambda _request: self.fail("Search should not be repeated"),
+                compare_fetch_source=lambda _context: self.fail("Fetch should not be repeated"),
+                resume=True,
+            )
+
     def test_resume_recovers_round_002_from_coverage_confirmation_and_gap_docs(self):
         first_docs = ["US20220000001A1", "US20220000002A1"]
         first_agents = agents(lambda _doc_id: "selected")

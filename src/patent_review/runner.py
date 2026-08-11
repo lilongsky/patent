@@ -293,7 +293,10 @@ searching. Do not report missing legacy aliases, recompute the route, or expand 
 candidate does not stop the Runner from screening the rest of this immutable receipt queue.
 For gap_search, read search_path first: its previous_compare_evidence[*].artifact_path values are
 the exact legacy previous_a_result_files. Do not require a separate legacy alias or recompute or
-expand the frozen target_feature_ids. Do not fetch, compare, select another candidate, or start another round.""",
+expand the frozen target_feature_ids. Do not fetch, compare, select another candidate, or start
+another round. After the required read_file call, return only the ScreenAgentResultSchema
+structured tool result with exactly one field: decision, set to selected or rejected. Do not
+return prose, JSON text, legacy screen fields, or candidate identity fields.""",
     "fetch": """M4.3 ROUND OVERLAY: fetch only the supplied canonical patent doc_id. Its
 validated selection is the only input that may start this document's Compare.""",
     "compare": """M4.3 ROUND OVERLAY: evaluate only this document. The Runner aggregates every

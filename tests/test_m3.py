@@ -45,6 +45,7 @@ from patent_review.runner import (  # noqa: E402
     _record_model_end,
     _record_model_start,
     _m3_prompt,
+    M4_3_RUNTIME_OVERLAY,
     create_case_from_identifier,
     create_langchain_m3_agent,
     run_case,
@@ -750,6 +751,52 @@ class M3Test(unittest.TestCase):
             "ti=object-0", CANDIDATE["title"], CANDIDATE["abstract"], "fixture://epo-fulltext",
         ):
             self.assertNotIn(raw_value, persisted_summary)
+
+    def test_cn_candidate_uses_google_sources_from_formal_compare_map(self):
+        doc_id = "CN113328990A"
+        observed = []
+
+        def fetch_agent(context):
+            context["read_file"](context["screen_path"])
+            observed.append(tuple(context["allowed_sources"]))
+            receipt = context["fetch_source"]("google_patents_html", context["doc_id"])
+            context["submit_fetch"](receipt["receipt_id"])
+            return {"doc_id": context["doc_id"]}
+
+        def fetch_html(context):
+            fulltext = (
+                f"# {context['doc_id']}\n\nAbstract\nObject data.\n\n"
+                "Description\nObject data.\n\nClaims\n1. Object data is obtained."
+            )
+            return {
+                "status": "success", "doc_id": context["doc_id"],
+                "source_format": "html", "complete": True,
+                "sections": {
+                    "abstract": "Object data.", "description": "Object data.",
+                    "claims": "1. Object data is obtained.",
+                },
+                "evidence_ref": "fixture://google-html-cn",
+                "raw_fulltext": fulltext, "fulltext": fulltext,
+            }
+
+        result = self.run_m3(
+            m3_agents={**agents(selected_doc=doc_id), "fetch": fetch_agent},
+            epo_search=lambda _query: {
+                "status": "success", "results": [{**CANDIDATE, "doc_id": doc_id}],
+                "total_results": 1,
+            },
+            compare_fetch_source={
+                "google_patents_pdf": lambda _context: {"status": "failed", "error": "unused"},
+                "google_patents_html": fetch_html,
+                "public_official_pdf": lambda _context: {"status": "failed", "error": "unused"},
+                "epo_fulltext": lambda _context: {"status": "failed", "error": "must_be_skipped"},
+            },
+        )
+        self.assertEqual(result["status"], "compare_selected")
+        self.assertEqual(observed, [(
+            "google_patents_pdf", "google_patents_html", "public_official_pdf",
+        )])
+        self.assertNotIn("epo_fulltext", observed[0])
 
     def test_search_24th_call_is_partial_and_keeps_coverage_open(self):
         source_calls = 0
@@ -1463,6 +1510,10 @@ class M32FormalTest(unittest.TestCase):
             "read_file": lambda _path: "search result",
         }), {"decision": "selected"})
 
+    def test_m43_screen_prompt_ends_with_structured_decision_contract(self):
+        prompt = _m3_prompt("screen", "source contract") + "\n\n" + M4_3_RUNTIME_OVERLAY["screen"]
+        self.assertIn("ScreenAgentResultSchema", prompt)
+
     def test_formal_agent_serializes_parallel_tool_calls(self):
         model = ParallelToolsChatModel()
         agent = create_langchain_m3_agent("search", model, ROOT, "source contract")
@@ -1769,13 +1820,17 @@ class M32FormalTest(unittest.TestCase):
         ), mock.patch(
             "patent_review.cli.run_case", return_value={"case_id": CASE_ID, "status": "compare_selected"}
         ) as run, contextlib.redirect_stdout(output):
-            self.assertEqual(cli.main(["case", "run", CASE_ID]), 0)
+            self.assertEqual(cli.main(["case", "run", CASE_ID, "--m4-3"]), 0)
         self.assertIs(run.call_args.kwargs["epo_search"], fake_epo.search)
+        self.assertTrue(run.call_args.kwargs["m4_3"])
         compare_source = run.call_args.kwargs["compare_fetch_source"]
         self.assertIs(compare_source["epo_fulltext"], fake_epo.fetch)
         self.assertEqual(set(compare_source), {
             "google_patents_pdf", "google_patents_html", "public_official_pdf", "epo_fulltext",
         })
+        self.assertTrue(all(callable(compare_source[name]) for name in (
+            "google_patents_pdf", "google_patents_html",
+        )))
         self.assertIs(run.call_args.kwargs["m3_prompts"], source.prompts)
         fake_epo.validate.assert_called_once_with()
         fake_epo.close.assert_called_once_with()
@@ -2725,6 +2780,30 @@ class M3SchemaRepairTest(unittest.TestCase):
             b"raw-missing-output-screen",
             b"".join(path.read_bytes() for path in self.workspace.rglob("*") if path.is_file()),
         )
+
+    def test_m43_second_missing_structured_response_fails_closed(self):
+        result = self._run_formal_m3(m4_3=True, missing_failures={"screen": 2})
+        self.assertEqual(
+            (result["status"], result["next_state"]),
+            ("m4_3_round_barrier_open", "screen_candidate"),
+        )
+        self.assertIsNone(current_selection(self.database, CASE_ID, "screen:round_001"))
+        with sqlite3.connect(self.database) as connection:
+            attempt = connection.execute(
+                "SELECT status, error_class FROM attempts WHERE task_key = 'screen:round_001'"
+            ).fetchone()
+            fetches = connection.execute(
+                "SELECT count(*) FROM attempts WHERE task_key LIKE 'fetch:%'"
+            ).fetchone()[0]
+        self.assertEqual(attempt, ("failed", "m3_schema_validation_failed"))
+        self.assertEqual(fetches, 0)
+        summaries = self._validation_summaries("screen:round_001")
+        self.assertEqual(len(summaries), 2)
+        self.assertTrue(all(
+            value["error_code"] == "structured_response_missing"
+            and value["field_paths"] == ["structured_response"]
+            for value in summaries
+        ))
 
     def test_compare_artifact_read_failure_repairs_in_one_attempt(self):
         for wrong_path in ("invented-model-artifact", "attempts"):
