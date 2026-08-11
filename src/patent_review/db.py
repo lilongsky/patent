@@ -1,5 +1,6 @@
 import fcntl
 import hashlib
+import os
 import json
 import re
 import sqlite3
@@ -595,6 +596,77 @@ def register_artifact(
     return {"relative_path": relative, "sha256": sha256, "size_bytes": size}
 
 
+def register_root_artifact(
+    database: Path,
+    case_workspace: Path,
+    case_id: str,
+    task_key: str,
+    attempt_id: str,
+    temporary_path: str,
+    final_path: str,
+    kind: str,
+    expected_sha256: str,
+) -> dict:
+    """Commit one explicitly allowed root-level artifact for a running attempt."""
+    _require_case_database(database, case_workspace, case_id)
+    if not kind or len(kind) > 64 or not re.fullmatch(r"[a-z][a-z0-9_]*", kind):
+        raise BusinessRuleError("artifact kind must be a bounded machine code")
+    relative_temporary = relative_path(temporary_path)
+    relative_final = relative_path(final_path)
+    with closing(connect(database)) as connection:
+        attempt = connection.execute(
+            """
+            SELECT attempt_dir, status FROM attempts
+            WHERE case_id = ? AND task_key = ? AND attempt_id = ?
+            """,
+            (case_id, task_key, attempt_id),
+        ).fetchone()
+    if attempt is None or attempt[1] != "running":
+        raise BusinessRuleError("artifacts can only be committed by a running attempt")
+    if not relative_temporary.is_relative_to(relative_path(attempt[0])):
+        raise ArtifactError("temporary root artifact must start inside the attempt directory")
+    if len(relative_final.parts) != 1:
+        raise ArtifactError("root artifact must be a direct child of the case workspace")
+    source = secure_path(case_workspace, relative_temporary, must_exist=True)
+    destination = secure_path(case_workspace, relative_final, must_exist=False)
+    if not source.is_file():
+        raise ArtifactError("temporary root artifact must be a regular file")
+    if destination.exists():
+        raise ArtifactError("root artifact already exists")
+    actual_sha256, _ = sha256_file(source)
+    if actual_sha256 != expected_sha256:
+        raise ArtifactError("artifact SHA-256 mismatch before commit")
+    os.replace(source, destination)
+    committed_sha256, size = sha256_file(secure_path(case_workspace, relative_final, must_exist=True))
+    if committed_sha256 != expected_sha256:
+        raise ArtifactError("artifact SHA-256 mismatch after commit")
+    with transaction(database) as connection:
+        current = connection.execute(
+            """
+            SELECT attempt_dir, status FROM attempts
+            WHERE case_id = ? AND task_key = ? AND attempt_id = ?
+            """,
+            (case_id, task_key, attempt_id),
+        ).fetchone()
+        if current != attempt or current[1] != "running":
+            raise BusinessRuleError("attempt changed before root artifact registration")
+        connection.execute(
+            """
+            INSERT INTO artifacts(
+                case_id, task_key, attempt_id, relative_path, kind,
+                sha256, size_bytes, validation_status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'passed', ?)
+            """,
+            (case_id, task_key, attempt_id, relative_final.as_posix(), kind,
+             committed_sha256, size, _now()),
+        )
+    return {
+        "relative_path": relative_final.as_posix(),
+        "sha256": committed_sha256,
+        "size_bytes": size,
+    }
+
+
 def _validate_selected_artifact(
     connection: sqlite3.Connection,
     case_workspace: Path,
@@ -603,6 +675,8 @@ def _validate_selected_artifact(
     attempt_id: str,
     artifact_path: str,
     artifact_sha256: str,
+    *,
+    allow_report_root: bool = False,
 ) -> None:
     row = connection.execute(
         """
@@ -616,7 +690,11 @@ def _validate_selected_artifact(
     ).fetchone()
     if row is None or row[0] not in {"completed", "partial"} or row[4] != "passed":
         raise BusinessRuleError("selection requires a validated terminal attempt artifact")
-    if not relative_path(artifact_path).is_relative_to(relative_path(row[1])):
+    inside_attempt = relative_path(artifact_path).is_relative_to(relative_path(row[1]))
+    root_report = allow_report_root and re.fullmatch(
+        r"report_attempt_[0-9]{3,}\.md", artifact_path
+    )
+    if not inside_attempt and not root_report:
         raise BusinessRuleError("selected artifact is outside the attempt directory")
     actual_sha256, actual_size = sha256_file(
         secure_path(case_workspace, artifact_path, must_exist=True)
@@ -669,7 +747,7 @@ def select_attempt(
             raise BusinessRuleError("attempt role does not match the task role")
         _validate_selected_artifact(
             connection, case_workspace, case_id, task_key,
-            attempt_id, relative, artifact_sha256,
+            attempt_id, relative, artifact_sha256, allow_report_root=task[0] == "report",
         )
         for required_task_key in dict.fromkeys(required_task_keys):
             current = _current_selection_row(connection, case_id, required_task_key)
@@ -697,6 +775,93 @@ def select_attempt(
                 case_id, task_key, selection_seq, attempt_id,
                 relative, artifact_sha256, actor, _now(),
             ),
+        )
+    return selection_seq
+
+
+def select_and_complete_case(
+    database: Path,
+    case_workspace: Path,
+    case_id: str,
+    task_key: str,
+    attempt_id: str,
+    artifact_path: str,
+    artifact_sha256: str,
+    *,
+    required_task_keys: Sequence[str] = (),
+    expected_selections: Mapping[str, Mapping[str, object]] | None = None,
+    phase: str = "report_selected",
+) -> int:
+    """Select the final Report and complete the case in one validated transaction."""
+    _require_case_database(database, case_workspace, case_id)
+    if task_key != "report":
+        raise BusinessRuleError("only the Report can complete a case")
+    if not SHA256.fullmatch(artifact_sha256):
+        raise BusinessRuleError("artifact_sha256 must be a lowercase SHA-256")
+    relative = relative_path(artifact_path).as_posix()
+    expected_selections = expected_selections or {}
+    with transaction(database) as connection:
+        task = connection.execute(
+            "SELECT role FROM tasks WHERE case_id = ? AND task_key = ?",
+            (case_id, task_key),
+        ).fetchone()
+        if task != ("report",):
+            raise BusinessRuleError("Report task is not registered")
+        _validate_selected_artifact(
+            connection, case_workspace, case_id, task_key,
+            attempt_id, relative, artifact_sha256, allow_report_root=True,
+        )
+        for required_task_key in dict.fromkeys(required_task_keys):
+            current = _current_selection_row(connection, case_id, required_task_key)
+            if current is None or current[0] != "select":
+                raise BusinessRuleError(f"required task is not selected: {required_task_key}")
+            expected = expected_selections.get(required_task_key)
+            if expected is not None and any(
+                current[index] != expected.get(field)
+                for index, field in ((1, "attempt_id"), (2, "artifact_path"), (3, "artifact_sha256"))
+            ):
+                raise BusinessRuleError(f"required task changed: {required_task_key}")
+            _validate_selected_artifact(
+                connection, case_workspace, case_id, required_task_key,
+                current[1], current[2], current[3],
+            )
+        current_report = _current_selection_row(connection, case_id, task_key)
+        same_report = current_report is not None and current_report[0] == "select" and all(
+            current_report[index] == value
+            for index, value in ((1, attempt_id), (2, relative), (3, artifact_sha256))
+        )
+        if not same_report:
+            selection_seq = connection.execute(
+                """
+                SELECT COALESCE(MAX(selection_seq), 0) + 1 FROM task_selections
+                WHERE case_id = ? AND task_key = ?
+                """,
+                (case_id, task_key),
+            ).fetchone()[0]
+            connection.execute(
+                """
+                INSERT INTO task_selections(
+                    case_id, task_key, selection_seq, action,
+                    attempt_id, artifact_path, artifact_sha256, actor, created_at
+                ) VALUES (?, ?, ?, 'select', ?, ?, ?, 'coordinator', ?)
+                """,
+                (
+                    case_id, task_key, selection_seq, attempt_id,
+                    relative, artifact_sha256, _now(),
+                ),
+            )
+        else:
+            selection_seq = connection.execute(
+                """
+                SELECT selection_seq FROM task_selections
+                WHERE case_id = ? AND task_key = ? AND action = 'select'
+                ORDER BY selection_seq DESC LIMIT 1
+                """,
+                (case_id, task_key),
+            ).fetchone()[0]
+        connection.execute(
+            "UPDATE cases SET status = 'completed', phase = ? WHERE case_id = ?",
+            (phase, case_id),
         )
     return selection_seq
 

@@ -20,6 +20,7 @@ from .google_patents import (
     process_local_pdf,
 )
 from .runner import (
+    REPORT_REQUIRED_HEADINGS,
     create_case_from_identifier,
     create_case_from_pdf,
     decline_manual_fulltext,
@@ -389,6 +390,25 @@ def _fixture_m52(document: dict) -> dict:
     return _fixture_m51({"m5_1": value})
 
 
+def _fixture_m53(document: dict) -> dict:
+    value = document.get("m5_3", document.get("report", {}))
+    if not isinstance(value, dict):
+        return {}
+    markdown = value.get("markdown")
+    if "markdown" not in value:
+        markdown = "# Fixture Report\n\n" + "\n\n".join(
+            f"{heading}\n\nFixture report content." for heading in REPORT_REQUIRED_HEADINGS
+        )
+
+    def report(context):
+        packet = json.loads(context["read_file"](context["packet_path"]))
+        for path, _sha256 in packet["inputs"].values():
+            context["read_file"](path)
+        return context["submit_report"](markdown)
+
+    return {"report_agent": report}
+
+
 def _runtime(args) -> tuple[str, dict | None, dict | None]:
     if args.fixture is not None:
         return "fixture", None, None
@@ -470,6 +490,10 @@ def build_parser() -> argparse.ArgumentParser:
         milestone.add_argument(
             "--m5-2", action="store_true",
             help="reinforce a selected Judge common-knowledge request and re-run Judge",
+        )
+        milestone.add_argument(
+            "--m5-3", action="store_true",
+            help="generate and select the immutable final Markdown Report",
         )
         _add_runtime_options(action)
         action.add_argument(
@@ -634,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
                                 public_doi.tool_adapters()
                                 if public_doi is not None else None
                             )
-                    if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and not args.m4_6 and not args.m4_8 and not args.m4_10 and not args.m4_11 and not args.m4_12a and not args.m4_12b1 and not args.m5_1 and not args.m5_2 and (
+                    if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and not args.m4_6 and not args.m4_8 and not args.m4_10 and not args.m4_11 and not args.m4_12a and not args.m4_12b1 and not args.m5_1 and not args.m5_2 and not args.m5_3 and (
                         runtime_candidates is not None
                         and {"search", "screen", "fetch", "compare"}
                         <= set(runtime_candidates)
@@ -669,6 +693,7 @@ def main(argv: list[str] | None = None) -> int:
                         m4_12b1=args.m4_12b1,
                         m5_1=args.m5_1,
                         m5_2=args.m5_2,
+                        m5_3=args.m5_3,
                         resume=action == ("case", "resume"),
                         execution_profile=execution_profile,
                         routes=routes,
@@ -701,6 +726,11 @@ def main(argv: list[str] | None = None) -> int:
                         **(
                             _fixture_m52(document)
                             if execution_profile == "fixture" and args.m5_2
+                            else {}
+                        ),
+                        **(
+                            _fixture_m53(document)
+                            if execution_profile == "fixture" and args.m5_3
                             else {}
                         ),
                         **(

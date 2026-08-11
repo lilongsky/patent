@@ -33,9 +33,11 @@ from .db import (
     create_running_attempt,
     create_task,
     current_selection,
+    register_root_artifact,
     record_route_snapshot,
     register_artifact,
     resolve_case,
+    select_and_complete_case,
     select_attempt,
     terminate_attempt,
     transaction,
@@ -108,12 +110,30 @@ M3_MODELS = {
     "compare": ("deepseek_pro", "max"),
 }
 JUDGE_MODELS = {"judge": ("deepseek_pro", "max")}
+REPORT_MODELS = {"report": ("deepseek_flash", "max")}
+REPORT_TASK_KEY = "report"
 M51_TASK_KEY = "judge:m5-1"
 M51_SCHEMA_VERSION = 1
 M52_TASK_KEY = "judge:m5-2"
 M52_SCHEMA_VERSION = 1
+M53_TASK_KEY = REPORT_TASK_KEY
+M53_SCHEMA_VERSION = 1
 M52_MAX_ROUNDS = 2
 M52_MAX_EVIDENCE_PER_REQUEST = 3
+REPORT_REQUIRED_HEADINGS = (
+    "## 一、结论速览",
+    "## 二、审查依据和判断标准",
+    "## 三、权利要求和技术方案基础",
+    "## 四、检索和筛选过程",
+    "## 五、主要对比文件",
+    "## 六、新颖性分析",
+    "## 七、创造性分析",
+    "## 八、逐项权利要求结论",
+    "## 九、不可引用或相关度不足文献说明",
+    "## 十、风险评估和应对建议",
+    "## 十一、检索穷尽性和局限",
+    "## 十二、最终结论",
+)
 PAPER_MODELS = {
     "paper": ("deepseek_pro", "high"),
     "pscreen": ("deepseek_pro", "max"),
@@ -443,6 +463,7 @@ def _execution_routes(profile: str, routes: Mapping[str, dict] | None) -> dict[s
             **M3_MODELS,
             **PAPER_MODELS,
             **JUDGE_MODELS,
+            **REPORT_MODELS,
         }
         for role, (model, effort) in contracts.items():
             candidate = {
@@ -1631,13 +1652,14 @@ def _invoke_candidate_model(
             )
             raise
         except Exception as error:
-            judge_agent_error = (
-                role == "judge"
+            fixed_agent_error = (
+                role in {"judge", "report"}
                 and fixed_invoke is not None
                 and not isinstance(error, M2Error)
             )
             error_class = (
-                "judge_agent_failed" if judge_agent_error
+                "judge_agent_failed" if fixed_agent_error and role == "judge"
+                else "report_agent_failed" if fixed_agent_error and role == "report"
                 else "model_invocation_failed" if fixed_invoke is not None
                 else "model_output_failed"
             )
@@ -1668,13 +1690,19 @@ def _invoke_candidate_model(
                 attempt_id,
                 "failed",
                 error_class=(
-                    {"feature": "feature_agent_failed", "task-info": "task_info_builder_failed"}
+                    {
+                        "feature": "feature_agent_failed",
+                        "task-info": "task_info_builder_failed",
+                        REPORT_TASK_KEY: "report_agent_failed",
+                    }
                     .get(task_key, error_class)
                     if fixed_invoke is not None else error_class
                 ),
             )
-            if judge_agent_error:
-                raise M2Error("judge_agent_failed") from None
+            if fixed_agent_error:
+                if role == "judge":
+                    raise M2Error("judge_agent_failed") from None
+                raise M2Error("report_agent_failed") from None
             if fixed_invoke is not None:
                 raise
             raise M2Error(f"{task_key} model returned no valid structured output") from None
@@ -3385,6 +3413,10 @@ def _judge_prompt() -> str:
     return _agent_prompt("judge.md", "Judge")
 
 
+def _report_prompt() -> str:
+    return _agent_prompt("report.md", "Report")
+
+
 def create_langchain_feature_agent(model: object, case_workspace: Path) -> Callable[[dict], object]:
     from langchain.agents import create_agent
     import langsmith as ls
@@ -3765,6 +3797,67 @@ def create_langchain_judge_agent(
         if context.get("_judge_submission") is None:
             raise M2Error("Judge Agent returned without submit_judge")
         return context["_judge_submission"]
+
+    invoke._records_model_calls = True
+    return invoke
+
+
+def create_langchain_report_agent(
+    model: object, case_workspace: Path, prompt: str | None = None
+) -> Callable[[dict], object]:
+    from langchain.agents import create_agent
+    import langsmith as ls
+
+    active_context: dict = {}
+    tool_lock = threading.Lock()
+    system_prompt = _report_prompt() if prompt is None else prompt
+
+    def read_file(relative_path: str) -> str:
+        """Read one Runner-approved Report artifact."""
+        with tool_lock:
+            return active_context["read_file"](relative_path)
+
+    def submit_report(markdown: str) -> dict:
+        """Submit the complete Markdown report exactly once."""
+        with tool_lock:
+            result = active_context["submit_report"](markdown)
+            if isinstance(result, dict) and result.get("status") == "submitted":
+                active_context["_report_submission"] = active_context.get(
+                    "_report_submission_value"
+                )
+            return result
+
+    graph = create_agent(
+        model=model,
+        tools=[read_file, submit_report],
+        system_prompt=system_prompt,
+        checkpointer=False,
+        store=None,
+        name="report",
+    )
+
+    def invoke(context: dict) -> object:
+        nonlocal active_context
+        active_context = context
+        message = {
+            "case_id": context["case_id"],
+            "packet_path": context["packet_path"],
+            "packet_sha256": context["packet_sha256"],
+            "packet": context["packet"],
+        }
+        callbacks = _model_callbacks(
+            context, REPORT_TASK_KEY, hashlib.sha256(system_prompt.encode()).hexdigest()
+        )
+        with ls.tracing_context(enabled=False):
+            invoke_model(
+                lambda: graph.invoke(
+                    {"messages": [{"role": "user", "content": json.dumps(message)}]},
+                    {"callbacks": callbacks},
+                )
+            )
+        if context.get("_report_submission") is None:
+            raise M2Error("report_agent_failed")
+        return context["_report_submission"]
 
     invoke._records_model_calls = True
     return invoke
@@ -4423,6 +4516,18 @@ def _judge_route(routes: Mapping[str, dict]) -> dict:
     return route
 
 
+def _report_route(routes: Mapping[str, dict]) -> dict:
+    route = routes.get("report")
+    model, effort = REPORT_MODELS["report"]
+    if route is None or any(
+        candidate["model_alias"] != model
+        or candidate["reasoning_effort_requested"] != effort
+        for candidate in _route_candidates(route)
+    ):
+        raise M2Error("M5.3 route contract mismatch: report")
+    return route
+
+
 def _m3_capacities() -> dict[str, threading.BoundedSemaphore]:
     # ponytail: per-run only; cross-case scheduling belongs to a later milestone.
     search = threading.BoundedSemaphore(3)
@@ -4435,6 +4540,7 @@ def _m3_capacities() -> dict[str, threading.BoundedSemaphore]:
         "fetch": threading.BoundedSemaphore(10),
         "compare": threading.BoundedSemaphore(10),
         "judge": threading.BoundedSemaphore(1),
+        "report": threading.BoundedSemaphore(1),
     }
 
 
@@ -20619,6 +20725,645 @@ def _run_m5_2(
     return _m52_response(case_id, selection, completed)
 
 
+def _m53_validate_markdown(value: object) -> str:
+    if not isinstance(value, str):
+        raise M2Error("report markdown must be a string")
+    if not value.strip():
+        raise M2Error("report markdown must not be blank")
+    stripped = value.lstrip()
+    if stripped.startswith(("```json", "```JSON")):
+        raise M2Error("report output must be Markdown, not JSON")
+    try:
+        parsed = json.loads(stripped)
+    except (TypeError, json.JSONDecodeError):
+        parsed = None
+    if isinstance(parsed, (dict, list)):
+        raise M2Error("report output must be Markdown, not JSON")
+    lines = {line.strip() for line in value.splitlines()}
+    missing = [heading for heading in REPORT_REQUIRED_HEADINGS if heading not in lines]
+    if missing:
+        raise M2Error("report Markdown is missing required sections")
+    if re.search(r"(?m)^#(?!#)\s+\S", value) is None:
+        raise M2Error("report Markdown title is missing")
+    return value
+
+
+def _m53_selected_judge(
+    database: Path, workspace: Path, case_id: str,
+) -> tuple[dict, dict, dict] | None:
+    selected = _selection_json(database, workspace, case_id, M51_TASK_KEY)
+    if selected is None:
+        return None
+    selection, result = selected
+    if (
+        result.get("case_id") != case_id
+        or result.get("task_key") != M51_TASK_KEY
+        or result.get("status") != "completed"
+        or result.get("needs_common_knowledge") is not None
+    ):
+        return None
+    with closing(sqlite3.connect(database)) as connection:
+        attempt = connection.execute(
+            "SELECT status FROM attempts WHERE case_id = ? AND task_key = ? AND attempt_id = ?",
+            (case_id, M51_TASK_KEY, selection["attempt_id"]),
+        ).fetchone()
+    if attempt != ("completed",):
+        return None
+    packet_path = result.get("packet_path")
+    packet_sha256 = result.get("packet_sha256")
+    if not isinstance(packet_path, str) or not isinstance(packet_sha256, str):
+        raise M2Error("selected Judge packet pointer is invalid")
+    packet_artifact = _registered_artifact(
+        database, workspace, case_id, packet_path, packet_sha256,
+    )
+    if (
+        packet_artifact["task_key"] != M51_TASK_KEY
+        or packet_artifact["attempt_id"] != selection["attempt_id"]
+    ):
+        raise M2Error("selected Judge packet belongs to another attempt")
+    try:
+        packet = json.loads(
+            (workspace / packet_artifact["relative_path"]).read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("selected Judge packet is unreadable") from error
+    _m51_validate_submission({
+        "claims": result.get("claims"),
+        "needs_common_knowledge": result.get("needs_common_knowledge"),
+    }, packet)
+    return selection, result, packet
+
+
+def _m53_retrieval_snapshots(
+    database: Path, workspace: Path, case_id: str,
+) -> tuple[list[dict], dict[str, list[str]], dict[str, dict], list[str]]:
+    prefixes = (
+        "round-state:", "candidate-state:", "paper-round:",
+        "paper-candidates:", "barrier:",
+    )
+    with closing(sqlite3.connect(database)) as connection:
+        task_keys = [row[0] for row in connection.execute(
+            "SELECT task_key FROM tasks WHERE case_id = ? ORDER BY task_key",
+            (case_id,),
+        ) if row[0].startswith(prefixes)]
+    rounds = []
+    inputs: dict[str, list[str]] = {}
+    bindings: dict[str, dict] = {}
+    required: list[str] = []
+    for index, task_key in enumerate(task_keys, 1):
+        selected = _selection_json(database, workspace, case_id, task_key)
+        if selected is None:
+            continue
+        selection, value = selected
+        pointer = _m51_pointer({**selection, "task_key": task_key})
+        rounds.append({"task_key": task_key, "selection": pointer, "snapshot": value})
+        inputs[f"retrieval_{index:03d}"] = [
+            selection["artifact_path"], selection["artifact_sha256"],
+        ]
+        bindings[task_key] = pointer
+        required.append(task_key)
+    return rounds, inputs, bindings, required
+
+
+def _m53_failed_fetches(database: Path, case_id: str) -> list[dict]:
+    with closing(sqlite3.connect(database)) as connection:
+        rows = connection.execute(
+            """
+            SELECT a.task_key, a.attempt_id, a.status, a.error_class
+            FROM attempts AS a
+            JOIN tasks AS t USING(case_id, task_key)
+            WHERE a.case_id = ? AND t.role = 'fetch'
+              AND a.status IN ('failed', 'partial', 'cancelled')
+            ORDER BY a.task_key, a.attempt_id
+            """,
+            (case_id,),
+        ).fetchall()
+    return [
+        {
+            "task_key": task_key,
+            "attempt_id": attempt_id,
+            "status": status,
+            "error_class": error_class,
+        }
+        for task_key, attempt_id, status, error_class in rows
+    ]
+
+
+def _m53_build_packet(
+    database: Path, workspace: Path, case_id: str,
+) -> tuple[dict, list[str], dict[str, dict]]:
+    m3 = _m3_inputs(database, workspace, case_id)
+    task = _selection_json(database, workspace, case_id, "task-info")
+    feature = _selection_json(database, workspace, case_id, "feature")
+    judge = _m53_selected_judge(database, workspace, case_id)
+    if task is None or feature is None or judge is None:
+        raise M2Error("M5.3 selected Report inputs are incomplete")
+    task_selection, task_value = task
+    feature_selection, feature_value = feature
+    judge_selection, judge_value, judge_packet = judge
+    compares = _m51_selected_compares(
+        database, workspace, case_id,
+        [item["feature_id"] for item in feature_value["features"]],
+    )
+    retrieval_rounds, retrieval_inputs, retrieval_bindings, retrieval_required = (
+        _m53_retrieval_snapshots(database, workspace, case_id)
+    )
+    inputs: dict[str, list[str]] = {
+        "task_info": [task_selection["artifact_path"], task_selection["artifact_sha256"]],
+        "feature": [feature_selection["artifact_path"], feature_selection["artifact_sha256"]],
+        "judge": [judge_selection["artifact_path"], judge_selection["artifact_sha256"]],
+    }
+    for index, compare in enumerate(compares, 1):
+        inputs[f"compare_{index:03d}"] = [
+            compare["artifact_path"], compare["artifact_sha256"],
+        ]
+        inputs[f"fulltext_{index:03d}"] = [
+            compare["fulltext"]["path"], compare["fulltext"]["sha256"],
+        ]
+    inputs.update(retrieval_inputs)
+    bindings = {
+        "task-info": _m51_pointer({**task_selection, "task_key": "task-info"}),
+        "feature": _m51_pointer({**feature_selection, "task_key": "feature"}),
+        M51_TASK_KEY: _m51_pointer({**judge_selection, "task_key": M51_TASK_KEY}),
+        **{
+            compare["task_key"]: _m51_pointer({
+                "task_key": compare["task_key"],
+                "attempt_id": compare["attempt_id"],
+                "artifact_path": compare["artifact_path"],
+                "artifact_sha256": compare["artifact_sha256"],
+            })
+            for compare in compares
+        },
+        **retrieval_bindings,
+    }
+    required = ["task-info", "feature", M51_TASK_KEY]
+    required.extend(compare["task_key"] for compare in compares)
+    required.extend(retrieval_required)
+    packet = {
+        "schema_version": M53_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": M53_TASK_KEY,
+        "selected_task_info": _m51_pointer({**task_selection, "task_key": "task-info"}),
+        "selected_feature": _m51_pointer({**feature_selection, "task_key": "feature"}),
+        "selected_judge": _m51_pointer({**judge_selection, "task_key": M51_TASK_KEY}),
+        "judge": {
+            "status": judge_value["status"],
+            "claims": judge_value["claims"],
+            "needs_common_knowledge": judge_value["needs_common_knowledge"],
+            "packet_path": judge_value["packet_path"],
+            "packet_sha256": judge_value["packet_sha256"],
+        },
+        "feature_order": [item["feature_id"] for item in feature_value["features"]],
+        "claim_numbers": [item["claim_number"] for item in task_value["claims"]],
+        "compares": compares,
+        "retrieval_rounds": retrieval_rounds,
+        "failed_fetches": _m53_failed_fetches(database, case_id),
+        "inputs": inputs,
+        "selection_bindings": {key: bindings[key] for key in sorted(bindings)},
+        "judge_packet_sha256": judge_value["packet_sha256"],
+        "m3_input_hashes": {
+            "task_info": m3["task_info_sha256"],
+            "feature": m3["feature_sha256"],
+        },
+    }
+    return packet, required, bindings
+
+
+def _m53_next_report_filename(database: Path, workspace: Path) -> str:
+    with closing(sqlite3.connect(database)) as connection:
+        paths = [row[0] for row in connection.execute(
+            "SELECT relative_path FROM artifacts WHERE kind = 'report_markdown'"
+        )]
+    numbers = [
+        int(match.group(1))
+        for path in paths
+        if (match := re.fullmatch(r"report_attempt_(\d+)\.md", path))
+    ]
+    number = max(numbers, default=0) + 1
+    while (workspace / f"report_attempt_{number:03d}.md").exists():
+        number += 1
+    return f"report_attempt_{number:03d}.md"
+
+
+def _m53_register_report(
+    database: Path, workspace: Path, case_id: str, attempt_id: str,
+    attempt_dir: str, markdown: str, filename: str,
+) -> dict:
+    temporary = f"{attempt_dir}/.report_output.md.tmp"
+    temporary_path = workspace / temporary
+    temporary_path.write_bytes(markdown.encode("utf-8"))
+    artifact = register_root_artifact(
+        database, workspace, case_id, REPORT_TASK_KEY, attempt_id,
+        temporary, filename, "report_markdown", hashlib.sha256(markdown.encode("utf-8")).hexdigest(),
+    )
+    os.chmod(workspace / artifact["relative_path"], 0o444)
+    return artifact
+
+
+def _m53_read_report_result(
+    database: Path, workspace: Path, case_id: str,
+    selection: Mapping[str, object],
+) -> tuple[dict, dict]:
+    report_artifact = _registered_artifact(
+        database, workspace, case_id,
+        selection["artifact_path"], selection["artifact_sha256"],
+    )
+    if (
+        report_artifact["kind"] != "report_markdown"
+        or report_artifact["task_key"] != REPORT_TASK_KEY
+        or report_artifact["attempt_id"] != selection["attempt_id"]
+        or re.fullmatch(r"report_attempt_[0-9]{3,}\.md", selection["artifact_path"]) is None
+    ):
+        raise M2Error("selected Report file is invalid")
+    with closing(sqlite3.connect(database)) as connection:
+        result_row = connection.execute(
+            """
+            SELECT relative_path, sha256 FROM artifacts
+            WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND kind = 'report_result'
+            """,
+            (case_id, REPORT_TASK_KEY, selection["attempt_id"]),
+        ).fetchone()
+    if result_row is None:
+        raise M2Error("Report result metadata is missing")
+    result_artifact = _registered_artifact(
+        database, workspace, case_id, result_row[0], result_row[1],
+    )
+    try:
+        result = json.loads(
+            (workspace / result_artifact["relative_path"]).read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("selected Report result is unreadable") from error
+    if (
+        not isinstance(result, dict)
+        or result.get("case_id") != case_id
+        or result.get("task_key") != REPORT_TASK_KEY
+        or result.get("status") != "completed"
+    ):
+        raise M2Error("selected Report result is invalid")
+    packet_path = result.get("packet_path")
+    packet_sha256 = result.get("packet_sha256")
+    report_path = result.get("report_path")
+    report_sha256 = result.get("report_sha256")
+    if not all(isinstance(value, str) and value for value in (
+        packet_path, packet_sha256, report_path, report_sha256,
+    )):
+        raise M2Error("Report result pointers are invalid")
+    packet_artifact = _registered_artifact(
+        database, workspace, case_id, packet_path, packet_sha256,
+    )
+    report_artifact = _registered_artifact(
+        database, workspace, case_id, report_path, report_sha256,
+    )
+    if (
+        result_artifact["kind"] != "report_result"
+        or result_artifact["task_key"] != REPORT_TASK_KEY
+        or result_artifact["attempt_id"] != selection["attempt_id"]
+        or result.get("report_path") != selection["artifact_path"]
+        or result.get("report_sha256") != selection["artifact_sha256"]
+        or packet_artifact["task_key"] != REPORT_TASK_KEY
+        or packet_artifact["attempt_id"] != selection["attempt_id"]
+    ):
+        raise M2Error("Report result artifacts are not bound to its attempt")
+    try:
+        packet = json.loads(
+            (workspace / packet_artifact["relative_path"]).read_text(encoding="utf-8")
+        )
+        _m53_validate_markdown(
+            (workspace / report_artifact["relative_path"]).read_text(encoding="utf-8")
+        )
+    except M2Error:
+        raise
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("Report result artifacts are unreadable") from error
+    if not isinstance(packet, dict):
+        raise M2Error("Report input packet is invalid")
+    return result, packet
+
+
+def _m53_recoverable_report(
+    database: Path, workspace: Path, case_id: str, packet: Mapping[str, object],
+) -> tuple[dict, dict, dict] | None:
+    with closing(sqlite3.connect(database)) as connection:
+        rows = connection.execute(
+            """
+            SELECT a.attempt_id, f.relative_path
+            FROM attempts AS a
+            JOIN artifacts AS f USING(case_id, task_key, attempt_id)
+            WHERE a.case_id = ? AND a.task_key = ? AND a.status = 'completed'
+              AND f.kind = 'report_result'
+            ORDER BY a.attempt_id DESC
+            """,
+            (case_id, REPORT_TASK_KEY),
+        ).fetchall()
+    for attempt_id, result_path in rows:
+        result_artifact = _registered_artifact(
+            database, workspace, case_id, result_path,
+        )
+        try:
+            result = json.loads(
+                (workspace / result_artifact["relative_path"]).read_text(encoding="utf-8")
+            )
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise M2Error("Report recovery metadata is unreadable") from error
+        if not isinstance(result, dict):
+            raise M2Error("Report recovery metadata is invalid")
+        selection = {
+            "task_key": REPORT_TASK_KEY,
+            "attempt_id": attempt_id,
+            "artifact_path": result.get("report_path"),
+            "artifact_sha256": result.get("report_sha256"),
+        }
+        if not all(isinstance(value, str) and value for value in (
+            selection["artifact_path"], selection["artifact_sha256"],
+        )):
+            raise M2Error("Report recovery file pointer is invalid")
+        result, existing_packet = _m53_read_report_result(
+            database, workspace, case_id, selection,
+        )
+        if existing_packet == packet:
+            return selection, result, existing_packet
+    return None
+
+
+def _m53_complete(
+    database: Path, workspace: Path, case_id: str,
+    selection: Mapping[str, object], required: Sequence[str],
+    bindings: Mapping[str, Mapping[str, object]],
+) -> None:
+    try:
+        select_and_complete_case(
+            database, workspace, case_id, REPORT_TASK_KEY,
+            selection["attempt_id"], selection["artifact_path"], selection["artifact_sha256"],
+            required_task_keys=required,
+            expected_selections=bindings,
+            phase="m5_3_report_selected",
+        )
+    except BusinessRuleError as error:
+        raise M2Error("report_selection_failed") from error
+
+
+def _m53_finalize_running_report(
+    database: Path, workspace: Path, case_id: str,
+) -> None:
+    with closing(sqlite3.connect(database)) as connection:
+        running = connection.execute(
+            """
+            SELECT attempt_id, attempt_dir FROM attempts
+            WHERE case_id = ? AND task_key = ? AND status = 'running'
+            ORDER BY attempt_id
+            """,
+            (case_id, REPORT_TASK_KEY),
+        ).fetchall()
+    if not running:
+        return
+    try:
+        ready, _, _ = _m51_gate(database, workspace, case_id)
+        if not ready or _m53_selected_judge(database, workspace, case_id) is None:
+            return
+        packet, required, bindings = _m53_build_packet(database, workspace, case_id)
+    except (M2Error, OSError, sqlite3.Error):
+        return
+    expected_bindings = {key: bindings[key] for key in sorted(bindings)}
+    if set(required) != set(expected_bindings):
+        return
+    for attempt_id, attempt_dir in running:
+        packet_path = f"{attempt_dir}/input_packet.json"
+        result_path = f"{attempt_dir}/result.json"
+        try:
+            input_artifact = _registered_artifact(
+                database, workspace, case_id, packet_path,
+            )
+            result_artifact = _registered_artifact(
+                database, workspace, case_id, result_path,
+            )
+            if (
+                input_artifact["kind"] != "report_input_packet"
+                or input_artifact["task_key"] != REPORT_TASK_KEY
+                or input_artifact["attempt_id"] != attempt_id
+                or result_artifact["kind"] != "report_result"
+                or result_artifact["task_key"] != REPORT_TASK_KEY
+                or result_artifact["attempt_id"] != attempt_id
+            ):
+                continue
+            result = json.loads(
+                (workspace / result_path).read_text(encoding="utf-8")
+            )
+            if (
+                not isinstance(result, dict)
+                or result.get("schema_version") != M53_SCHEMA_VERSION
+                or result.get("packet_path") != packet_path
+                or result.get("packet_sha256") != input_artifact["sha256"]
+            ):
+                continue
+            selection = {
+                "task_key": REPORT_TASK_KEY,
+                "attempt_id": attempt_id,
+                "artifact_path": result.get("report_path"),
+                "artifact_sha256": result.get("report_sha256"),
+            }
+            _, existing_packet = _m53_read_report_result(
+                database, workspace, case_id, selection,
+            )
+            if (
+                existing_packet != packet
+                or existing_packet.get("selection_bindings") != expected_bindings
+            ):
+                continue
+            terminate_attempt(
+                database, case_id, REPORT_TASK_KEY, attempt_id, "completed",
+            )
+        except Exception:
+            continue
+
+
+def _run_m5_3(
+    database: Path, workspace: Path, case_id: str, profile: str,
+    routes: Mapping[str, dict], capacities: Mapping[str, threading.BoundedSemaphore],
+    report_agent: Callable[[dict], object] | None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+) -> dict:
+    ready, reason, coverage_status = _m51_gate(database, workspace, case_id)
+    if not ready:
+        return {
+            "case_id": case_id,
+            "status": "waiting_incomplete" if coverage_status == "incomplete" else "waiting_m4_terminal",
+            "waiting_input_type": reason,
+            "coverage_status": coverage_status or "incomplete",
+            "report_calls": 0,
+        }
+    if _m53_selected_judge(database, workspace, case_id) is None:
+        return {
+            "case_id": case_id,
+            "status": "waiting_selected_judge",
+            "waiting_input_type": "selected_completed_judge",
+            "report_calls": 0,
+        }
+    if profile == "fixture" and not callable(report_agent):
+        raise M2Error("M5.3 fixture requires a Report agent")
+    if profile == "formal" and (
+        runtime_candidates is None or "report" not in runtime_candidates
+    ):
+        raise M2Error("M5.3 formal model candidates are not configured")
+    packet, required, bindings = _m53_build_packet(database, workspace, case_id)
+    selected = current_selection(database, case_id, REPORT_TASK_KEY)
+    if selected is not None:
+        selected_selection = selected
+        result, existing_packet = _m53_read_report_result(
+            database, workspace, case_id, selected_selection,
+        )
+        if existing_packet == packet:
+            _m53_complete(database, workspace, case_id, selected_selection, required, bindings)
+            return {
+                "case_id": case_id,
+                "status": "m5_3_report_reused",
+                "task_key": REPORT_TASK_KEY,
+                "report_path": result["report_path"],
+                "report_sha256": result["report_sha256"],
+                "report_calls": 0,
+            }
+    recovered = _m53_recoverable_report(database, workspace, case_id, packet)
+    if recovered is not None:
+        recovery_selection, result, _ = recovered
+        _m53_complete(database, workspace, case_id, recovery_selection, required, bindings)
+        return {
+            "case_id": case_id,
+            "status": "m5_3_report_recovered",
+            "task_key": REPORT_TASK_KEY,
+            "report_path": result["report_path"],
+            "report_sha256": result["report_sha256"],
+            "report_calls": 0,
+        }
+
+    _update_case(database, case_id, "active", "m5_3_report")
+
+    def invoke(context: dict, agent: Callable[[dict], object]) -> object:
+        packet_artifact = _register_json(
+            database, workspace, case_id, REPORT_TASK_KEY, context["_attempt_id"],
+            context["_attempt_dir"], "input_packet.json", "report_input_packet", packet,
+        )
+        allowed = {
+            packet_artifact["relative_path"]: packet_artifact["sha256"],
+            **{path: sha256 for path, sha256 in packet["inputs"].values()},
+        }
+        calls = {"seq": 0}
+        reads = set()
+        submission: dict[str, str] = {}
+
+        def read_file(relative_path: str) -> str:
+            if relative_path not in allowed:
+                raise _AgentReadPathError("Report read_file path is not Runner-approved")
+            _registered_artifact(
+                database, workspace, case_id, relative_path, allowed[relative_path],
+            )
+            calls["seq"] += 1
+            value = _read_agent_file(
+                workspace, context, REPORT_TASK_KEY, calls["seq"], relative_path,
+            )
+            reads.add(relative_path)
+            return value
+
+        def submit_report(value: object) -> dict:
+            if "value" in submission:
+                raise M2Error("Report submit_report may be called only once")
+            calls["seq"] += 1
+            try:
+                value_sha256 = hashlib.sha256(
+                    json.dumps(value, ensure_ascii=False, sort_keys=True, default=repr).encode()
+                ).hexdigest()
+            except Exception:
+                value_sha256 = hashlib.sha256(repr(value).encode()).hexdigest()
+            _record_tool_start(
+                database, case_id, REPORT_TASK_KEY, context["_attempt_id"], calls["seq"],
+                "submit_report", execution_profile=profile,
+                args={"result_sha256": value_sha256},
+            )
+            try:
+                normalized = _m53_validate_markdown(value)
+            except Exception as error:
+                _record_tool_end(
+                    database, case_id, REPORT_TASK_KEY, context["_attempt_id"], calls["seq"],
+                    {"status": "failed", "error": "report_markdown_invalid"},
+                    error_class="report_markdown_invalid",
+                )
+                raise error
+            _record_tool_end(
+                database, case_id, REPORT_TASK_KEY, context["_attempt_id"], calls["seq"],
+                {"status": "success"}, result_summary={"status": "submitted"},
+            )
+            submission["value"] = normalized
+            context["_report_submission_value"] = normalized
+            context["_report_submission"] = normalized
+            return {"status": "submitted"}
+
+        value_context = {
+            **context,
+            "packet": packet,
+            "packet_path": packet_artifact["relative_path"],
+            "packet_sha256": packet_artifact["sha256"],
+            "read_file": read_file,
+            "submit_report": submit_report,
+        }
+        agent(value_context)
+        if reads != set(allowed):
+            raise _M3RequiredArtifactReadError("Report required artifact reads were incomplete")
+        if "value" not in submission:
+            raise M2Error("report_agent_failed")
+        return submission["value"]
+
+    value, attempt_id, attempt_dir = _m4_4_model(
+        database, workspace, case_id, REPORT_TASK_KEY,
+        _report_route(routes), profile, capacities["report"], invoke, report_agent,
+        None if runtime_candidates is None else runtime_candidates.get("report"),
+        _report_prompt(), {"packet": packet}, role="report",
+        agent_factory=create_langchain_report_agent,
+    )
+    try:
+        markdown = _m53_validate_markdown(value)
+        filename = _m53_next_report_filename(database, workspace)
+        report_artifact = _m53_register_report(
+            database, workspace, case_id, attempt_id, attempt_dir, markdown, filename,
+        )
+        result = {
+            "schema_version": M53_SCHEMA_VERSION,
+            "case_id": case_id,
+            "task_key": REPORT_TASK_KEY,
+            "status": "completed",
+            "packet_path": f"{attempt_dir}/input_packet.json",
+            "packet_sha256": sha256_file(workspace / f"{attempt_dir}/input_packet.json")[0],
+            "report_path": report_artifact["relative_path"],
+            "report_sha256": report_artifact["sha256"],
+        }
+        result_artifact = _register_json(
+            database, workspace, case_id, REPORT_TASK_KEY, attempt_id, attempt_dir,
+            "result.json", "report_result", result,
+        )
+        terminate_attempt(database, case_id, REPORT_TASK_KEY, attempt_id, "completed")
+    except Exception as error:
+        terminate_attempt(
+            database, case_id, REPORT_TASK_KEY, attempt_id, "failed",
+            error_class="report_persist_failed",
+        )
+        if isinstance(error, M2Error):
+            raise
+        raise M2Error("report_persist_failed") from error
+    selection = {
+        "task_key": REPORT_TASK_KEY,
+        "attempt_id": attempt_id,
+        "artifact_path": report_artifact["relative_path"],
+        "artifact_sha256": report_artifact["sha256"],
+    }
+    _m53_complete(database, workspace, case_id, selection, required, bindings)
+    return {
+        "case_id": case_id,
+        "status": "m5_3_report_selected",
+        "task_key": REPORT_TASK_KEY,
+        "report_path": result["report_path"],
+        "report_sha256": result["report_sha256"],
+        "report_calls": 1,
+    }
+
+
 def _interrupt_running(
     database: Path, case_id: str, task_key: str | None = None,
 ) -> None:
@@ -20766,6 +21511,7 @@ def run_case(
     m46_fetch_agent: Callable[[dict], object] | None = None,
     m46_compare_agent: Callable[[dict], object] | None = None,
     judge_agent: Callable[[dict], object] | None = None,
+    report_agent: Callable[[dict], object] | None = None,
     pdf_tools: Mapping[str, Callable[[dict], object]] | None = None,
     public_doi_tools: Mapping[str, Callable[[dict], object]] | None = None,
     m3_agents: Mapping[str, Callable[[dict], object]] | None = None,
@@ -20786,6 +21532,7 @@ def run_case(
     m4_12b1: bool = False,
     m5_1: bool = False,
     m5_2: bool = False,
+    m5_3: bool = False,
     paper_round_id: str = "paper_round_001",
     paper_search_goal: str = "novelty_search",
     known_paper_ids: Sequence[str] = (),
@@ -20808,6 +21555,15 @@ def run_case(
             raise M2Error("M5.1/M5.2 fixture requires a Judge agent")
         if execution_profile == "formal" and judge_agent is not None:
             raise M2Error("formal M5.1/M5.2 Judge is fixed by the runtime")
+    if m5_3:
+        if execution_profile == "fixture" and not callable(report_agent):
+            raise M2Error("M5.3 fixture requires a Report agent")
+        if execution_profile == "formal" and report_agent is not None:
+            raise M2Error("formal M5.3 Report is fixed by the runtime")
+        if execution_profile == "formal" and (
+            runtime_candidates is None or "report" not in runtime_candidates
+        ):
+            raise M2Error("M5.3 formal model candidates are not configured")
     task_info_runtime = (
         runtime_candidates.get("coordinator") if runtime_candidates is not None else None
     ) or None
@@ -20841,7 +21597,7 @@ def run_case(
             )
         ):
             raise M2Error("formal M3 source contracts are not configured")
-    if sum((m4_1, m4_2, m4_3, m4_4, m4_5, m4_6, m4_8, m4_10, m4_11, m4_12a, m4_12b1, m5_1, m5_2)) > 1:
+    if sum((m4_1, m4_2, m4_3, m4_4, m4_5, m4_6, m4_8, m4_10, m4_11, m4_12a, m4_12b1, m5_1, m5_2, m5_3)) > 1:
         raise M2Error("M4/M5 milestones are mutually exclusive")
     if (m4_1 or m4_2 or m4_3) and not m3_requested:
         raise M2Error("M4 requires the M3 Search, Screen, Fetch, Compare runtime")
@@ -20902,11 +21658,13 @@ def run_case(
         for role in M3_MODELS
     }
     capacities = _m3_capacities() if (
-        m3_requested or m4_4 or m4_5 or m4_6 or m4_8 or m4_10 or m4_11 or m4_12a or m4_12b1 or m5_1 or m5_2
+        m3_requested or m4_4 or m4_5 or m4_6 or m4_8 or m4_10 or m4_11 or m4_12a or m4_12b1 or m5_1 or m5_2 or m5_3
     ) else None
     case_id, case_workspace, database = _case_paths(workspace_root, identifier)
     with case_lock(case_workspace):
         if resume:
+            if m5_3:
+                _m53_finalize_running_report(database, case_workspace, case_id)
             _interrupt_running(database, case_id)
         if feature_only:
             result = _run_feature(
@@ -20997,6 +21755,11 @@ def run_case(
         )
         waiting = final["waiting_input_type"]
         if final["node_position"] == "complete":
+            if m5_3:
+                return _run_m5_3(
+                    database, case_workspace, case_id, execution_profile,
+                    route_snapshots, capacities, report_agent, runtime_candidates,
+                )
             if m5_2:
                 if not m3_requested:
                     raise M2Error("M5.2 requires the M3 Search, Screen, Fetch, Compare runtime")
