@@ -13,7 +13,7 @@ import stat
 import sys
 import tempfile
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -618,6 +618,13 @@ def _v3_date(value: object) -> bool:
         return isinstance(value, str) and DATE_RE.fullmatch(value) is not None and datetime.strptime(value, "%Y%m%d") is not None
     except ValueError:
         return False
+
+
+def _v3_pbdt_upper_bound(cutoff: object) -> str | None:
+    if not _v3_date(cutoff):
+        return None
+    upper_bound = (datetime.strptime(cutoff, "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
+    return upper_bound if upper_bound >= "19000101" else None
 def _v3_read_json(path: Path, label: str, errors: list[str]) -> tuple[bytes, object] | None:
     fd = -1
     try:
@@ -1304,7 +1311,11 @@ def _v3_evidence(task_dir: Path, attempt_dir: Path, attempt: dict, call: dict, q
         errors.append(f"{label}: request.body invalid JSON: {exc}")
         body_value = None
     if not _v3_keys(body_value, {"query_text", "limit", "offset"}, set(), f"{label}: request.body", errors): return None
-    expected = query["query_text"].strip() + f" AND PBDT:[* TO {cutoff}]"
+    pbdt_upper_bound = _v3_pbdt_upper_bound(cutoff)
+    require(pbdt_upper_bound is not None, f"{label}: prior_art_cutoff_date cannot produce a valid PBDT upper bound", errors)
+    if pbdt_upper_bound is None:
+        return None
+    expected = query["query_text"].strip() + f" AND PBDT:[* TO {pbdt_upper_bound}]"
     limit = body_value.get("limit")
     require(body_value.get("query_text") == expected and type(limit) is int and type(body_value.get("offset")) is int and body_value.get("offset") == 0, f"{label}: normalized request is invalid", errors)
     if type(limit) is not int: return None
@@ -1675,6 +1686,14 @@ def _m4_xml_canonical_text(element: ET.Element | None) -> str:
     return " ".join(_m4_xml_text(element).split()) if element is not None else ""
 
 
+def _m4_v2_publication_date(value: object, cutoff: str | None = None) -> str:
+    if not _v3_date(value):
+        raise ValueError("EPO publication date must be a real YYYYMMDD date")
+    if cutoff is not None and (not _v3_date(cutoff) or value >= cutoff):
+        raise ValueError("EPO publication date must be strictly before the cutoff")
+    return value
+
+
 def _m4_v2_docdb(publication_number: str) -> str:
     match = M4_V2_PUBLICATION_RE.fullmatch(publication_number)
     if match is None:
@@ -1682,7 +1701,7 @@ def _m4_v2_docdb(publication_number: str) -> str:
     return f"{match.group(1)}.{match.group(2)}.{match.group(3)}"
 
 
-def _m4_v2_parse_epo_abstract_xml(body: str) -> list[dict]:
+def _m4_v2_parse_epo_abstract_xml(body: str, cutoff: str | None = None) -> list[dict]:
     try:
         root = ET.fromstring(body)
     except (ET.ParseError, TypeError) as exc:
@@ -1738,7 +1757,10 @@ def _m4_v2_parse_epo_abstract_xml(body: str) -> list[dict]:
             (_m4_xml_text(item) for item in document.iter() if _m4_xml_local_name(item.tag) == "invention-title" and _m4_xml_text(item)),
             "",
         )
-        date = _m4_xml_text(next((item for item in docdb_ids[0] if _m4_xml_local_name(item.tag) == "date"), None))
+        date = _m4_v2_publication_date(
+            _m4_xml_text(next((item for item in docdb_ids[0] if _m4_xml_local_name(item.tag) == "date"), None)),
+            cutoff,
+        )
         parsed.append({
             "publication_number": publication_number,
             "abstract": abstract,
@@ -1767,14 +1789,19 @@ def _m4_v2_merge_epo_abstract(existing: dict, duplicate: dict) -> dict:
     else:
         merged["abstract"] = current_abstract
         merged["abstract_language"] = current_language
-    for field in ("title", "publication_date"):
+    current_title = str(existing.get("title", "")).strip()
+    incoming_title = str(duplicate.get("title", "")).strip()
+    merged["title"] = current_title or incoming_title
+    for field in ("publication_date",):
         current = str(existing.get(field, "")).strip()
         incoming = str(duplicate.get(field, "")).strip()
+        if current and incoming and current != incoming:
+            raise ValueError("EPO duplicate publications have conflicting metadata")
         merged[field] = current or incoming
     return merged
 
 
-def _m4_v2_project_epo_batches(batches: object, expected_numbers: list[str]) -> list[dict]:
+def _m4_v2_project_epo_batches(batches: object, expected_numbers: list[str], cutoff: str | None = None) -> list[dict]:
     if not isinstance(batches, list):
         raise ValueError("EPO batches must be an array")
     flattened: list[str] = []
@@ -1805,7 +1832,7 @@ def _m4_v2_project_epo_batches(batches: object, expected_numbers: list[str]) -> 
             raise ValueError(f"EPO batch[{batch_index}] contains an invalid publication number")
         if normalized_numbers != numbers:
             raise ValueError(f"EPO batch[{batch_index}] publication numbers are not normalized")
-        parsed = _m4_v2_parse_epo_abstract_xml(response["body"])
+        parsed = _m4_v2_parse_epo_abstract_xml(response["body"], cutoff)
         batch_set = set(numbers)
         batch_by_publication: dict[str, dict] = {}
         for item in parsed:
@@ -2267,6 +2294,8 @@ def _m4_validate_enrichment_v2(
     request = epo.get("request")
     if not _v3_keys(request, M4_V2_EPO_REQUEST_KEYS, set(), f"{label}: EPO abstract request", errors):
         return None
+    cutoff = result.get("prior_art_cutoff_date")
+    require(_v3_date(cutoff), f"{label}: prior_art_cutoff_date is invalid", errors)
     require(request.get("method") == "POST" and request.get("path") == "/published-data/publication/docdb/biblio" and request.get("content_type") == "text/plain" and request.get("accept") == "application/exchange+xml" and request.get("output_file") == str(epo_path) and request.get("publication_numbers") == [candidate["publication_number"] for candidate in expected_candidates], f"{label}: EPO abstract request is not bound to handoff order", errors)
     batches = epo.get("batches")
     require(isinstance(batches, list), f"{label}: EPO batches must be an array", errors)
@@ -2285,7 +2314,7 @@ def _m4_validate_enrichment_v2(
     require(batch_numbers == request.get("publication_numbers"), f"{label}: EPO batches do not cover handoff order exactly", errors)
     raw_projection = None
     try:
-        raw_projection = _m4_v2_project_epo_batches(batches, request.get("publication_numbers", []))
+        raw_projection = _m4_v2_project_epo_batches(batches, request.get("publication_numbers", []), cutoff)
     except (TypeError, ValueError, ET.ParseError) as exc:
         errors.append(f"{label}: EPO batch evidence cannot be projected deterministically: {exc}")
 
@@ -2320,6 +2349,7 @@ def _m4_validate_enrichment_v2(
         if status in {"found", "abstract_unavailable"}:
             actual = _m4_v2_publication(item.get("publication_number"))
             require(actual == requested, f"{item_label}: EPO actual publication is not the requested publication", errors)
+            require(isinstance(cutoff, str) and _v3_date(item.get("publication_date")) and item["publication_date"] < cutoff, f"{item_label}: EPO publication_date must be real and strictly before the cutoff", errors)
             if status == "found":
                 require(isinstance(item.get("abstract"), str) and item["abstract"].strip(), f"{item_label}: found result must have a non-empty abstract", errors)
             else:
@@ -3597,21 +3627,25 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                         validate_feature_result(result_path, result, errors)
                                 elif task.get("agent") in {"search", "screen"}:
                                     version = result.get("retrieval_contract_version")
-                                    binding_required = requires_binding and _m4_round_task_registered(state, task_key, task["agent"])
+                                    binding_required = _m4_round_task_registered(state, task_key, task["agent"])
                                     binding = _m4_authoritative_round(state, task_key, task["agent"], result_path, result, errors) if binding_required else None
                                     if binding_required and binding is None:
                                         continue
                                     authoritative_round_id, current_round = binding if binding is not None else (result.get("round_id"), {})
                                     round_is_current_gap = current_pointer is not None and authoritative_round_id == current_pointer[0]
                                     marker = current_round.get("retrieval_contract_version") if isinstance(current_round, dict) else None
-                                    selected_current_attempt = task.get("selected_attempt") == attempt_id
-                                    if round_is_current_gap:
-                                        require(marker == 3, f"{result_path}: current contract-5 patent gap round requires migration marker 3", errors)
-                                        required_versions = {3} if selected_current_attempt else ({2, 3} if task.get("agent") == "search" else {2, 3})
+                                    if binding_required and marker is None and not round_is_current_gap:
+                                        marker = 2
+                                    selected_attempt = task.get("selected_attempt") == attempt_id
+                                    if binding_required:
+                                        require(marker in {2, 3}, f"{result_path}: authoritative round marker must be 2 or 3", errors)
+                                        if round_is_current_gap:
+                                            require(marker == 3, f"{result_path}: current contract-5 patent gap round requires migration marker 3", errors)
+                                        required_versions = {marker} if selected_attempt and marker in {2, 3} else {2, 3}
                                     else:
                                         required_versions = {2} if task.get("agent") == "screen" else {2, 3}
-                                    selected_gap = round_is_current_gap and selected_current_attempt and marker == 3 and task.get("agent") == "search" and isinstance(current_round, dict)
-                                    require(version in required_versions, f"{result_path}: retrieval_contract_version 2 required for historical/non-current artifacts; current contract-5 gap Search/Screen requires v3", errors)
+                                    selected_gap = round_is_current_gap and selected_attempt and marker == 3 and task.get("agent") == "search" and isinstance(current_round, dict)
+                                    require(version in required_versions, f"{result_path}: selected Search/Screen retrieval_contract_version must match the authoritative round marker", errors)
                                     if task.get("agent") == "search" and version == 3 and attempt_dir is not None:
                                         cache_key = (task_key, attempt_id, selected_gap)
                                         if cache_key not in search_validation_cache:

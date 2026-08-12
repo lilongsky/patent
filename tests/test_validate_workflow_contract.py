@@ -2,6 +2,7 @@ import importlib.util
 import json
 import hashlib
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -97,7 +98,7 @@ def valid_feature_result(version=3):
 
 
 def write_v3_evidence(path, query_text, cutoff, total, *, probe=True, role="probe", body_override=None, results=None, limit=None, evidence_schema_version=2, recorded_at="2026-08-10T00:00:00Z"):
-    normalized = f"{query_text} AND PBDT:[* TO {cutoff}]"
+    normalized = f"{query_text} AND PBDT:[* TO {VALIDATOR._v3_pbdt_upper_bound(cutoff)}]"
     limit = 1 if probe else (20 if limit is None else limit)
     request_body = body_override or json.dumps({"query_text": normalized, "limit": limit, "offset": 0}, ensure_ascii=False, separators=(",", ":"))
     response_body = json.dumps({
@@ -1221,7 +1222,7 @@ class SearchV3FixtureTest(unittest.TestCase):
                 continue
             path = Path(root) / call["evidence_file"]
             evidence = json.loads(path.read_text(encoding="utf-8"))
-            normalized = f"{query_text} AND PBDT:[* TO 20240201]"
+            normalized = f"{query_text} AND PBDT:[* TO {VALIDATOR._v3_pbdt_upper_bound('20240201')}]"
             body = json.loads(evidence["request"]["body"])
             body["query_text"] = normalized
             evidence["request"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
@@ -1413,7 +1414,7 @@ class SearchV3FixtureTest(unittest.TestCase):
             ("short unsafe wildcard", lambda root, result: term_missing(root, result, "q_en", "TACD:(data aggregation d*)"), False),
             ("materialize limit exceeds cap", lambda root, result: self.add_materialize(root, result, "q_zh", 10, "limit_materialize", limit=150), False),
             ("materialize total differs from accepted probe", lambda root, result: self.add_materialize(root, result, "q_zh", 0, "total_materialize"), False),
-            ("historical selected gap v2", lambda root, result: (self.update_state(root, lambda state: state["tasks"]["search:round_001"].update(selected_attempt="attempt_001")), self.make_v2_result(result, "gap_search")), True),
+            ("historical selected gap v2", lambda root, result: (self.update_state(root, lambda state: (state["rounds"]["round_001"].update(retrieval_contract_version=2), state["tasks"]["search:round_001"].update(selected_attempt="attempt_001"))), self.make_v2_result(result, "gap_search")), True),
             ("historic unselected gap v2", lambda root, result: (self.update_state(root, lambda state: state["tasks"]["search:round_001"].update(selected_attempt=None)), self.make_v2_result(result, "gap_search")), True),
             ("int64 overflow", lambda root, result: self.update_evidence(root, result, 0, lambda evidence: (lambda body: body["data"].update(total_search_result_count=2 ** 63) or evidence["response"].update(body=json.dumps(body, separators=(",", ":"))))(json.loads(evidence["response"]["body"]))), False),
             ("recorded_at object", lambda root, result: self.update_evidence(root, result, 0, lambda evidence: evidence.update(recorded_at={})), False),
@@ -2148,6 +2149,7 @@ class M4EnrichmentValidationTest(unittest.TestCase):
                 state.pop("current_patent_gap_round_id", None)
                 if name == "round_000":
                     state["rounds"]["round_000"] = state["rounds"].pop("round_001")
+                    state["rounds"]["round_000"]["retrieval_contract_version"] = 2
                     for path in (search_path, screen_path):
                         result = json.loads(path.read_text(encoding="utf-8"))
                         result["round_id"] = "round_000"
@@ -2166,6 +2168,7 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         historical = valid_search_result()
         historical.update({"task_key": "search:round_001", "attempt_id": "attempt_001", "round_id": "round_000", "search_goal": "gap_search"})
         state["rounds"]["round_000"] = state["rounds"].pop("round_001")
+        state["rounds"]["round_000"]["retrieval_contract_version"] = 2
         state["tasks"]["search:round_001"]["selected_attempt"] = "attempt_001"
         search_path.write_text(json.dumps(historical, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         state["search_gap_exists"] = True
@@ -2464,6 +2467,7 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         state_path = root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         state["rounds"]["round_000"] = {
+            "retrieval_contract_version": 2,
             "search_goal": "gap_search",
             "gap_route_id": "gap_route_001",
             "search_task_key": "search:round_000",
@@ -2491,6 +2495,62 @@ class M4EnrichmentValidationTest(unittest.TestCase):
             }
         state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_selected_historical_v3_stays_bound_after_pointer_moves_and_v2_downgrade_fails(self):
+        root, search_path, screen_path = self.fixture(identity_case=True)
+        root = Path(root)
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        old_prefix = "attempts/search_round_001/attempt_001"
+        new_prefix = "attempts/search_round_002/attempt_001"
+        old_screen_prefix = "attempts/screen_round_001/attempt_001"
+        new_screen_prefix = "attempts/screen_round_002/attempt_001"
+        shutil.copytree(root / old_prefix, root / new_prefix)
+        shutil.copytree(root / old_screen_prefix, root / new_screen_prefix)
+
+        def replace_paths(value):
+            if isinstance(value, str):
+                return value.replace(str(root / old_prefix), str(root / new_prefix)).replace(old_prefix, new_prefix).replace(old_screen_prefix, new_screen_prefix)
+            if isinstance(value, list):
+                return [replace_paths(item) for item in value]
+            if isinstance(value, dict):
+                return {key: replace_paths(item) for key, item in value.items()}
+            return value
+
+        new_search_path = root / new_prefix / "result.json"
+        new_search = replace_paths(json.loads(new_search_path.read_text(encoding="utf-8")))
+        new_search.update(task_key="search:round_002", round_id="round_002")
+        for path in (root / new_prefix).rglob("*.json"):
+            if path == new_search_path:
+                continue
+            value = replace_paths(json.loads(path.read_text(encoding="utf-8")))
+            if value.get("provider") == "patsnap":
+                value["call_receipt"] = VALIDATOR._v3_receipt(value["request"], value["response"], value.get("recorded_at"))
+            elif value.get("provider") == "epo":
+                value["call_receipt"] = VALIDATOR._m4_v2_receipt(value)
+            path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        new_search_path.write_text(json.dumps(new_search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        new_screen_path = root / new_screen_prefix / "result.json"
+        new_screen = replace_paths(json.loads(new_screen_path.read_text(encoding="utf-8")))
+        new_screen.update(task_key="screen:round_002", round_id="round_002")
+        new_screen["input_search"].update(task_key="search:round_002", result_file=str(new_search_path.relative_to(root)), sha256=hashlib.sha256(new_search_path.read_bytes()).hexdigest())
+        log_path = root / new_search["enrichment_manifest"]["enriched_candidate_log"]
+        new_screen["enriched_candidate_log"]["sha256"] = hashlib.sha256(log_path.read_bytes()).hexdigest()
+        new_screen_path.write_text(json.dumps(new_screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        state["rounds"]["round_002"] = replace_paths(state["rounds"]["round_001"])
+        state["rounds"]["round_002"].update(retrieval_contract_version=3, search_task_key="search:round_002", screen_task_key="screen:round_002")
+        state["tasks"]["search:round_002"] = replace_paths(state["tasks"]["search:round_001"])
+        state["tasks"]["screen:round_002"] = replace_paths(state["tasks"]["screen:round_001"])
+        state["current_patent_gap_round_id"] = "round_002"
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        historical_search = json.loads(search_path.read_text(encoding="utf-8"))
+        historical_search["retrieval_contract_version"] = 2
+        search_path.write_text(json.dumps(historical_search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(any("authoritative round marker" in error or "retrieval_contract_version" in error for error in VALIDATOR.validate_task_workspace(root)))
 
     def test_current_selected_v3_requires_round_migration_marker(self):
         root, _, _ = self.fixture(identity_case=True)
@@ -2803,10 +2863,10 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         number = "CN1A1"
         body = _abstract_xml_variants(number, [
             ("fr", "", "Title first", "20240101"),
-            ("fr", "French abstract", "Title later", "20240202"),
-            ("en", "", "Title empty english", "20240203"),
-            ("en", "English abstract", "Title english", "20240303"),
-            ("de", "German abstract", "Title last", "20240404"),
+            ("fr", "French abstract", "Title later", "20240101"),
+            ("en", "", "Title empty english", "20240101"),
+            ("en", "English abstract", "Title english", "20240101"),
+            ("de", "German abstract", "Title last", "20240101"),
         ])
         docdb = _docdb_number(number)
         batches = [{
@@ -2824,6 +2884,30 @@ class M4EnrichmentValidationTest(unittest.TestCase):
             "title": "Title first",
             "publication_date": "20240101",
         }])
+
+    def test_epo_raw_publication_dates_are_real_and_strictly_before_cutoff(self):
+        for date in ("20240201", "20240202", "20240230", ""):
+            with self.subTest(date=date):
+                root, _, _ = self.fixture(identity_case=True)
+
+                def mutate(evidence, date=date):
+                    replacement = f"<date>{date}</date>"
+                    evidence["batches"][0]["response"]["body"] = evidence["batches"][0]["response"]["body"].replace("<date>20240101</date>", replacement, 1)
+
+                self.rewrite_epo(root, mutate)
+                self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+    def test_epo_duplicate_publication_conflicting_dates_fail_closed(self):
+        number = "CN1A1"
+        body = _abstract_xml_variants(number, [("en", "first", "Title", "20240101"), ("en", "second", "Title", "20240102")])
+        batches = [{
+            "publication_numbers": [number],
+            "docdb_numbers": [_docdb_number(number)],
+            "request_body": _docdb_number(number),
+            "response": {"http_status": 200, "body": body},
+        }]
+        with self.assertRaises(ValueError):
+            VALIDATOR._m4_v2_project_epo_batches(batches, [number], "20240201")
 
     def test_a_a_echo_for_a_c_keeps_exact_requested_statuses(self):
         requested = ["CN1547358A", "CN1282339C"]

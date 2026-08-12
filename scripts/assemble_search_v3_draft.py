@@ -12,9 +12,8 @@ import hashlib
 import importlib.util
 import json
 import os
-import stat
 import sys
-import tempfile
+import uuid
 from pathlib import Path
 
 
@@ -52,8 +51,8 @@ def read_json(path: Path) -> dict:
 
 
 def relative_to(root: Path, path: Path) -> str:
-    root = root.resolve()
-    path = path.absolute()
+    root = CONVERTER._absolute_path(root)
+    path = CONVERTER._absolute_path(path)
     try:
         return str(path.relative_to(root))
     except ValueError as exc:
@@ -70,11 +69,12 @@ def attempt_artifact_files(task_root: Path, attempt_dir: Path) -> list[str]:
 
 
 def local_path(task_root: Path, path: Path, label: str, *, directory: bool = False) -> Path:
-    absolute = path.absolute()
+    absolute = CONVERTER._absolute_path(path)
     relative = relative_to(task_root, absolute)
     errors: list[str] = []
-    checked = VALIDATOR.resolve_under(task_root, relative, label, errors)
-    if errors or checked != absolute or absolute.is_symlink():
+    canonical_root = CONVERTER._canonical_root_path(task_root)
+    checked = VALIDATOR.resolve_under(canonical_root, relative, label, errors)
+    if errors or checked != canonical_root / relative or absolute.is_symlink():
         raise AssemblyError(f"{label} is not a safe task-local path")
     if directory and not absolute.is_dir() or not directory and not absolute.is_file():
         raise AssemblyError(f"{label} has the wrong filesystem type")
@@ -112,7 +112,7 @@ def authoritative_context(task_root: Path, state: dict, task_key: str, attempt_i
     attempt = next((item for item in task.get("attempts", []) if isinstance(item, dict) and item.get("attempt_id") == attempt_id), None)
     if not isinstance(attempt, dict):
         raise AssemblyError("search attempt is not registered")
-    registered_attempt_dir = (task_root / attempt.get("attempt_dir", "")).resolve()
+    registered_attempt_dir = CONVERTER._absolute_path(task_root / attempt.get("attempt_dir", ""))
     if not attempt.get("attempt_dir") or not registered_attempt_dir.is_dir():
         raise AssemblyError("registered search attempt directory is missing")
     rounds = state.get("rounds")
@@ -256,6 +256,9 @@ def _patsnap_fact(evidence: dict) -> tuple[str | None, int | None]:
 def _patsnap_calls(task_root: Path, attempt_dir: Path, queries: dict[str, dict], cutoff: str) -> tuple[list[dict], dict[str, dict], list[tuple[str, dict, dict]], set[tuple[str, str]]]:
     evidence_items = []
     evidence_dir = attempt_dir / "evidence"
+    pbdt_upper_bound = VALIDATOR._v3_pbdt_upper_bound(cutoff)
+    if pbdt_upper_bound is None:
+        raise AssemblyError("prior_art_cutoff_date cannot produce a valid PBDT upper bound")
     artifact_files = attempt_artifact_files(task_root, attempt_dir)
     checked_attempt = {"artifact_files": artifact_files}
     identities: set[tuple[str, str]] = set()
@@ -274,7 +277,7 @@ def _patsnap_calls(task_root: Path, attempt_dir: Path, queries: dict[str, dict],
         query = next(
             (
                 value for value in queries.values()
-                if normalized == value.get("query_text", "").strip() + f" AND PBDT:[* TO {cutoff}]"
+                if normalized == value.get("query_text", "").strip() + f" AND PBDT:[* TO {pbdt_upper_bound}]"
             ),
             None,
         )
@@ -388,45 +391,62 @@ def _materialize_occurrences(
     return occurrences
 
 
-def _file_identity(path: Path) -> tuple[int, int]:
+def _open_attempt_handles(task_root: Path, attempt_dir: Path) -> tuple[int, int]:
+    task_root = CONVERTER._absolute_path(task_root)
+    canonical_root = CONVERTER._canonical_root_path(task_root)
+    attempt_dir = CONVERTER._absolute_path(attempt_dir)
     try:
-        info = os.stat(path, follow_symlinks=False)
+        relative_attempt = attempt_dir.relative_to(task_root)
+        workspace_fd = CONVERTER._open_directory(canonical_root)
+        try:
+            attempt_fd = CONVERTER._open_relative_directory(workspace_fd, relative_attempt)
+        except BaseException:
+            os.close(workspace_fd)
+            raise
+        try:
+            CONVERTER._verify_directory(canonical_root, workspace_fd)
+            CONVERTER._verify_directory(attempt_dir, attempt_fd)
+        except BaseException:
+            os.close(attempt_fd)
+            os.close(workspace_fd)
+            raise
+        return workspace_fd, attempt_fd
+    except (OSError, ValueError) as exc:
+        raise AssemblyError("registered attempt path is not safely openable") from exc
+
+
+def _verify_write_guards(parent: Path, parent_fd: int, guards: tuple[tuple[Path, int], ...]) -> None:
+    try:
+        CONVERTER._verify_directory(parent, parent_fd)
+        for path, fd in guards:
+            CONVERTER._verify_directory(path, fd)
     except OSError as exc:
-        raise AssemblyError(f"artifact is not readable: {path}") from exc
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise AssemblyError(f"artifact is not a private regular file: {path}")
-    return info.st_dev, info.st_ino
+        raise AssemblyError("published directory identity changed during assembly") from exc
 
 
-def _remove_owned_file(path: Path, identity: tuple[int, int]) -> None:
-    try:
-        info = os.stat(path, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    except OSError:
-        return
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_nlink != 1
-        or (info.st_dev, info.st_ino) != identity
-    ):
-        return
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
-    except OSError:
-        pass
-
-
-def _write_immutable(path: Path, payload: bytes) -> tuple[int, int]:
-    if path.is_symlink() or path.exists():
-        raise AssemblyError("enriched candidate log must be new for this assembly")
+def _write_immutable(
+    path: Path,
+    payload: bytes,
+    *,
+    parent_fd: int | None = None,
+    guard_paths: tuple[tuple[Path, int], ...] = (),
+) -> tuple[int, int]:
+    path = CONVERTER._absolute_path(path)
+    owned_parent_fd = parent_fd is None
+    if owned_parent_fd:
+        try:
+            parent_fd = CONVERTER._open_directory(path.parent)
+        except OSError as exc:
+            raise AssemblyError("cannot safely open enriched-log parent") from exc
+    assert parent_fd is not None
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = -1
     identity: tuple[int, int] | None = None
     try:
-        fd = os.open(path, flags, 0o600)
+        _verify_write_guards(path.parent, parent_fd, guard_paths)
+        if CONVERTER._entry_identity(parent_fd, path.name) is not None:
+            raise AssemblyError("enriched candidate log must be new for this assembly")
+        fd = os.open(path.name, flags, 0o600, dir_fd=parent_fd)
         info = os.fstat(fd)
         identity = (info.st_dev, info.st_ino)
         with os.fdopen(fd, "wb") as handle:
@@ -434,50 +454,98 @@ def _write_immutable(path: Path, payload: bytes) -> tuple[int, int]:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        if _file_identity(path) != identity:
+        _verify_write_guards(path.parent, parent_fd, guard_paths)
+        if CONVERTER._entry_identity(parent_fd, path.name) != identity:
             raise AssemblyError("enriched candidate log was replaced during assembly")
         return identity
     except AssemblyError:
         if fd >= 0:
             os.close(fd)
         if identity is not None:
-            _remove_owned_file(path, identity)
+            CONVERTER._remove_owned_file_fd(parent_fd, path.name, identity)
         raise
     except OSError as exc:
         if fd >= 0:
             os.close(fd)
         if identity is not None:
-            _remove_owned_file(path, identity)
+            CONVERTER._remove_owned_file_fd(parent_fd, path.name, identity)
         raise AssemblyError("cannot create enriched candidate log immutably") from exc
+    finally:
+        if owned_parent_fd:
+            os.close(parent_fd)
 
 
-def _write_atomic(path: Path, payload: bytes) -> None:
-    if path.is_symlink() or path.exists():
-        raise AssemblyError("output must be new for this assembly")
+def _write_atomic(
+    path: Path,
+    payload: bytes,
+    *,
+    parent_fd: int | None = None,
+    guard_paths: tuple[tuple[Path, int], ...] = (),
+) -> None:
+    path = CONVERTER._absolute_path(path)
+    owned_parent_fd = parent_fd is None
+    if owned_parent_fd:
+        try:
+            parent_fd = CONVERTER._open_directory(path.parent)
+        except OSError as exc:
+            raise AssemblyError("cannot safely open output parent") from exc
+    assert parent_fd is not None
     fd = -1
-    temporary: Path | None = None
+    temporary_name: str | None = None
+    temporary_identity: tuple[int, int] | None = None
+    published_identity: tuple[int, int] | None = None
     try:
-        fd, name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-        temporary = Path(name)
+        _verify_write_guards(path.parent, parent_fd, guard_paths)
+        temporary_name = f".{path.name}.{uuid.uuid4().hex}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(temporary_name, flags, 0o600, dir_fd=parent_fd)
+        info = os.fstat(fd)
+        temporary_identity = info.st_dev, info.st_ino
         with os.fdopen(fd, "wb") as handle:
             fd = -1
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        temporary = None
+        _verify_write_guards(path.parent, parent_fd, guard_paths)
+        try:
+            os.link(temporary_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+        except FileExistsError as exc:
+            raise AssemblyError("output_collision: output already exists") from exc
+        final_identity = CONVERTER._entry_identity(parent_fd, path.name)
+        if final_identity != temporary_identity:
+            raise AssemblyError("published output identity changed during link")
+        published_identity = final_identity
+        _verify_write_guards(path.parent, parent_fd, guard_paths)
+        os.unlink(temporary_name, dir_fd=parent_fd)
+        temporary_name = None
+        os.fsync(parent_fd)
+        if CONVERTER._entry_identity(parent_fd, path.name) != temporary_identity:
+            raise AssemblyError("published output identity changed before completion")
     except AssemblyError:
         if fd >= 0:
             os.close(fd)
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+        if published_identity is not None and temporary_name is not None and temporary_identity is not None:
+            CONVERTER._remove_owned_entry_fd(parent_fd, temporary_name, temporary_identity)
+            temporary_name = None
+        if published_identity is not None:
+            CONVERTER._remove_owned_file_fd(parent_fd, path.name, published_identity)
         raise
     except OSError as exc:
         if fd >= 0:
             os.close(fd)
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+        if published_identity is not None and temporary_name is not None and temporary_identity is not None:
+            CONVERTER._remove_owned_entry_fd(parent_fd, temporary_name, temporary_identity)
+            temporary_name = None
+        if published_identity is not None:
+            CONVERTER._remove_owned_file_fd(parent_fd, path.name, published_identity)
         raise AssemblyError("cannot publish output atomically") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if temporary_name is not None and temporary_identity is not None:
+            CONVERTER._remove_owned_entry_fd(parent_fd, temporary_name, temporary_identity)
+        if owned_parent_fd:
+            os.close(parent_fd)
 
 
 def _current_artifact(task_root: Path, attempt_dir: Path, provider: str, tool: str) -> tuple[Path, dict]:
@@ -505,6 +573,7 @@ def _build_enrichment(
     attempt_dir: Path,
     attempt: dict,
     result_path: Path,
+    cutoff: str,
     queries: dict[str, dict],
     accepted_query_ids: set[str],
     calls: list[dict],
@@ -593,7 +662,7 @@ def _build_enrichment(
     if not isinstance(results, list) or len(results) != len(expected_numbers):
         raise AssemblyError("EPO abstract evidence does not cover the handoff")
     try:
-        raw_projection = VALIDATOR._m4_v2_project_epo_batches(batches, expected_numbers)
+        raw_projection = VALIDATOR._m4_v2_project_epo_batches(batches, expected_numbers, cutoff)
     except (TypeError, ValueError) as exc:
         raise AssemblyError(f"EPO abstract raw batch evidence is not bound: {exc}") from exc
     if results != raw_projection:
@@ -620,6 +689,8 @@ def _build_enrichment(
                 raise AssemblyError(f"EPO abstract result publication is invalid: {exc}") from exc
             if actual != number:
                 raise AssemblyError("EPO abstract result publication does not match the request")
+            if not VALIDATOR._v3_date(item.get("publication_date")) or item["publication_date"] >= cutoff:
+                raise AssemblyError("EPO abstract publication_date must be real and strictly before the cutoff")
         if status == "found" and (not isinstance(item.get("abstract"), str) or not item["abstract"].strip()):
             raise AssemblyError("EPO found result must contain a non-empty abstract")
         if status != "found" and isinstance(item.get("abstract"), str) and item["abstract"].strip():
@@ -756,9 +827,25 @@ def _epo_queries(task_root: Path, attempt_dir: Path, semantic: dict) -> list[dic
     return output
 
 
-def assemble(task_root: Path, attempt_dir: Path, feature_path: Path, semantic_path: Path, query_dir: Path, task_key: str, attempt_id: str) -> dict:
-    task_root = task_root.resolve()
-    attempt_dir = local_path(task_root, attempt_dir, "--attempt-dir", directory=True)
+def _assemble_with_handles(
+    task_root: Path,
+    attempt_dir: Path,
+    feature_path: Path,
+    semantic_path: Path,
+    query_dir: Path,
+    task_key: str,
+    attempt_id: str,
+    workspace_fd: int,
+    attempt_fd: int,
+) -> dict:
+    task_root = CONVERTER._absolute_path(task_root)
+    canonical_root = CONVERTER._canonical_root_path(task_root)
+    attempt_dir = local_path(task_root, CONVERTER._absolute_path(attempt_dir), "--attempt-dir", directory=True)
+    try:
+        CONVERTER._verify_directory(canonical_root, workspace_fd)
+        CONVERTER._verify_directory(attempt_dir, attempt_fd)
+    except OSError as exc:
+        raise AssemblyError("registered attempt path changed during assembly") from exc
     canonical_log = attempt_dir / "enriched_candidates.json"
     if canonical_log.is_symlink() or canonical_log.exists():
         raise AssemblyError("enriched candidate log must be new for this assembly")
@@ -833,7 +920,8 @@ def assemble(task_root: Path, attempt_dir: Path, feature_path: Path, semantic_pa
             raise AssemblyError("accepted P002 queries require exactly one materialize and unaccepted queries require none")
 
     accepted = bool(accepted_query_ids)
-    created_log: tuple[Path, tuple[int, int]] | None = None
+    guards = ((canonical_root, workspace_fd), (attempt_dir, attempt_fd))
+    created_log: tuple[str, tuple[int, int]] | None = None
     if accepted:
         if errors:
             raise AssemblyError("accepted PatSnap evidence cannot contain P002 errors")
@@ -844,13 +932,17 @@ def assemble(task_root: Path, attempt_dir: Path, feature_path: Path, semantic_pa
             attempt_dir,
             context["attempt"],
             attempt_dir / "result.preflight.json",
+            cutoff,
             query_by_id,
             accepted_query_ids,
             calls,
             facts,
             identities,
         )
-        created_log = (log_path, _write_immutable(log_path, log_payload))
+        created_log = (
+            log_path.name,
+            _write_immutable(log_path, log_payload, parent_fd=attempt_fd, guard_paths=guards),
+        )
         epo_queries = []
     else:
         epo_queries = _epo_queries(task_root, attempt_dir, semantic)
@@ -937,7 +1029,43 @@ def assemble(task_root: Path, attempt_dir: Path, feature_path: Path, semantic_pa
         return result
     finally:
         if created_log is not None:
-            _remove_owned_file(*created_log)
+            CONVERTER._remove_owned_file_fd(attempt_fd, *created_log)
+
+
+def assemble(
+    task_root: Path,
+    attempt_dir: Path,
+    feature_path: Path,
+    semantic_path: Path,
+    query_dir: Path,
+    task_key: str,
+    attempt_id: str,
+    *,
+    workspace_fd: int | None = None,
+    attempt_fd: int | None = None,
+) -> dict:
+    if (workspace_fd is None) != (attempt_fd is None):
+        raise AssemblyError("workspace and attempt handles must be supplied together")
+    owned_handles = workspace_fd is None
+    if owned_handles:
+        workspace_fd, attempt_fd = _open_attempt_handles(task_root, attempt_dir)
+    assert workspace_fd is not None and attempt_fd is not None
+    try:
+        return _assemble_with_handles(
+            task_root,
+            attempt_dir,
+            feature_path,
+            semantic_path,
+            query_dir,
+            task_key,
+            attempt_id,
+            workspace_fd,
+            attempt_fd,
+        )
+    finally:
+        if owned_handles:
+            os.close(attempt_fd)
+            os.close(workspace_fd)
 
 
 def main() -> int:
@@ -951,33 +1079,51 @@ def main() -> int:
     parser.add_argument("--attempt-id", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    workspace_fd = attempt_fd = -1
+    result = None
+    log_was_absent = False
+    log_identity: tuple[int, int] | None = None
     try:
-        output = args.output.absolute()
-        expected_attempt_dir = args.attempt_dir.absolute()
+        task_root = CONVERTER._absolute_path(args.task)
+        output = CONVERTER._absolute_path(args.output)
+        expected_attempt_dir = CONVERTER._absolute_path(args.attempt_dir)
         log_path = expected_attempt_dir / "enriched_candidates.json"
-        log_was_absent = not log_path.exists() and not log_path.is_symlink()
-        result = None
-        log_identity: tuple[int, int] | None = None
         if output.parent != expected_attempt_dir or output.name != "result.preflight.json":
             raise AssemblyError("--output must be the registered attempt result.preflight.json")
+        workspace_fd, attempt_fd = _open_attempt_handles(task_root, expected_attempt_dir)
+        log_was_absent = CONVERTER._entry_identity(attempt_fd, log_path.name) is None
         result = assemble(
-            args.task,
-            args.attempt_dir,
+            task_root,
+            expected_attempt_dir,
             args.feature,
             args.semantic,
             args.query_dir,
             args.task_key,
             args.attempt_id,
+            workspace_fd=workspace_fd,
+            attempt_fd=attempt_fd,
         )
-        if log_was_absent and log_path.exists():
-            log_identity = _file_identity(log_path)
+        if log_was_absent:
+            log_identity = CONVERTER._entry_identity(attempt_fd, log_path.name)
+            if log_identity is None:
+                raise AssemblyError("enriched candidate log was not published")
         payload = (json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        _write_atomic(output, payload)
+        _write_atomic(
+            output,
+            payload,
+            parent_fd=attempt_fd,
+            guard_paths=((CONVERTER._canonical_root_path(task_root), workspace_fd), (expected_attempt_dir, attempt_fd)),
+        )
     except Exception as exc:
-        if result is not None and log_was_absent and log_identity is not None:
-            _remove_owned_file(log_path, log_identity)
+        if result is not None and log_was_absent and log_identity is not None and attempt_fd >= 0:
+            CONVERTER._remove_owned_file_fd(attempt_fd, "enriched_candidates.json", log_identity)
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if attempt_fd >= 0:
+            os.close(attempt_fd)
+        if workspace_fd >= 0:
+            os.close(workspace_fd)
     print("search v3 draft assembled")
     return 0
 

@@ -199,6 +199,43 @@ func TestWriteSearchOutputDoesNotReplaceSealedTarget(t *testing.T) {
 	}
 }
 
+func TestTemporaryNameReplacementFailsClosedAndPreservesCompetitor(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	handle, err := openWorkspaceOutput(filepath.Join(root, "epo-search.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handle.Close()
+	temporary, temporaryName, temporaryInfo, err := handle.createTemporary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := temporary.WriteString("ours\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := temporary.Close(); err != nil {
+		t.Fatal(err)
+	}
+	temporaryPath := filepath.Join(root, temporaryName)
+	if err := os.Remove(temporaryPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(temporaryPath, []byte("competitor\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := handle.publishTemporary(temporaryName, temporaryInfo); err == nil {
+		t.Fatal("temporary name replacement was accepted")
+	}
+	got, err := os.ReadFile(temporaryPath)
+	if err != nil || string(got) != "competitor\n" {
+		t.Fatalf("temporary competitor was not preserved: %q %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "epo-search.json")); !os.IsNotExist(err) {
+		t.Fatalf("competitor was published as final output: %v", err)
+	}
+}
+
 func TestWriteSearchOutputRejectsHardlinkAndSymlinkTargets(t *testing.T) {
 	t.Run("hardlink", func(t *testing.T) {
 		root := t.TempDir()
@@ -557,6 +594,33 @@ func callPatentAbstracts(t *testing.T, client *publishedSearchClient, root strin
 	return handleGetPatentAbstracts(context.Background(), client, raw)
 }
 
+func TestPatentAbstractPublicationDatesAreRealAndBeforeCutoff(t *testing.T) {
+	valid := abstractTestXML([]string{"CN1A1"}, false)
+	if _, err := parsePatentAbstractsXML(valid, "20240201"); err != nil {
+		t.Fatalf("valid publication date rejected: %v", err)
+	}
+	for _, date := range []string{"20240201", "20240202", "20240230", ""} {
+		body := strings.Replace(valid, "<date>20240101</date>", "<date>"+date+"</date>", 1)
+		if _, err := parsePatentAbstractsXML(body, "20240201"); err == nil {
+			t.Fatalf("publication date %q was accepted", date)
+		}
+	}
+}
+
+func TestPatentAbstractDuplicateConflictingDatesFailClosed(t *testing.T) {
+	body := abstractTestXMLVariants("CN1A1", []abstractTestVariant{
+		{abstract: "first", date: "20240101"},
+		{abstract: "second", date: "20240102"},
+	})
+	parsed, err := parsePatentAbstractsXML(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mergeParsedAbstract(parsed[0], parsed[1]); err == nil {
+		t.Fatal("conflicting publication dates were accepted")
+	}
+}
+
 func TestPatentAbstractsBatchesAtMost100AndRestoresInputOrder(t *testing.T) {
 	for _, count := range []int{1, 100, 101, 201} {
 		t.Run(fmt.Sprintf("count_%d", count), func(t *testing.T) {
@@ -751,10 +815,10 @@ func TestPatentAbstractsCoalescesDuplicateWithDeterministicFieldSelection(t *tes
 	}
 	responseBody := abstractTestXMLVariants("CN1A1", []abstractTestVariant{
 		{abstract: "", language: "fr", title: "Title first", date: "20240101"},
-		{abstract: "French abstract", language: "fr", title: "Title later", date: "20240202"},
-		{abstract: "", language: "en", title: "Title empty english", date: "20240203"},
-		{abstract: "English abstract", language: "en", title: "Title english", date: "20240303"},
-		{abstract: "German abstract", language: "de", title: "Title last", date: "20240404"},
+		{abstract: "French abstract", language: "fr", title: "Title later", date: "20240101"},
+		{abstract: "", language: "en", title: "Title empty english", date: "20240101"},
+		{abstract: "English abstract", language: "en", title: "Title english", date: "20240101"},
+		{abstract: "German abstract", language: "de", title: "Title last", date: "20240101"},
 	})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, responseBody)

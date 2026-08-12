@@ -304,11 +304,11 @@ func (h *workspaceOutputHandle) verifyDirectories() error {
 	return nil
 }
 
-func (h *workspaceOutputHandle) createTemporary() (*os.File, string, error) {
+func (h *workspaceOutputHandle) createTemporary() (*os.File, string, os.FileInfo, error) {
 	for attempt := 0; attempt < 16; attempt++ {
 		var random [16]byte
 		if _, err := cryptorand.Read(random[:]); err != nil {
-			return nil, "", fmt.Errorf("generate temporary output name: %w", err)
+			return nil, "", nil, fmt.Errorf("generate temporary output name: %w", err)
 		}
 		name := ".epo-search-" + hex.EncodeToString(random[:]) + ".json"
 		file, err := h.parentRoot.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -316,52 +316,48 @@ func (h *workspaceOutputHandle) createTemporary() (*os.File, string, error) {
 			continue
 		}
 		if err != nil {
-			return nil, "", fmt.Errorf("create output file: %w", err)
+			return nil, "", nil, fmt.Errorf("create output file: %w", err)
 		}
-		return file, name, nil
+		info, err := file.Stat()
+		if err != nil {
+			_ = file.Close()
+			return nil, "", nil, fmt.Errorf("stat temporary output: %w", err)
+		}
+		return file, name, info, nil
 	}
-	return nil, "", fmt.Errorf("create output file: temporary name collision")
+	return nil, "", nil, fmt.Errorf("create output file: temporary name collision")
 }
 
-func (h *workspaceOutputHandle) publishJSON(output interface{}) error {
-	if err := h.verifyDirectories(); err != nil {
-		return err
+func (h *workspaceOutputHandle) removeOwned(name string, owned os.FileInfo) (bool, error) {
+	current, err := h.parentRoot.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	temporary, temporaryName, err := h.createTemporary()
 	if err != nil {
-		return err
+		return false, err
 	}
-	temporaryRemoved := false
-	defer func() {
-		if !temporaryRemoved {
-			_ = h.parentRoot.Remove(temporaryName)
-		}
-	}()
-	encoder := json.NewEncoder(temporary)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(output); err != nil {
-		_ = temporary.Close()
-		return fmt.Errorf("encode output: %w", err)
+	if !os.SameFile(owned, current) {
+		return false, nil
 	}
-	if err := temporary.Sync(); err != nil {
-		_ = temporary.Close()
-		return fmt.Errorf("sync output: %w", err)
+	if err := h.parentRoot.Remove(name); err != nil {
+		return false, err
 	}
-	if err := temporary.Close(); err != nil {
-		return fmt.Errorf("close output: %w", err)
-	}
-	temporaryInfo, err := h.parentRoot.Stat(temporaryName)
-	if err != nil {
-		return fmt.Errorf("stat temporary output: %w", err)
-	}
+	return true, nil
+}
+
+func (h *workspaceOutputHandle) publishTemporary(temporaryName string, temporaryInfo os.FileInfo) error {
 	removePublished := func() {
-		finalInfo, statErr := h.parentRoot.Lstat(h.outputName)
-		if statErr == nil && os.SameFile(temporaryInfo, finalInfo) {
-			_ = h.parentRoot.Remove(h.outputName)
-		}
+		_, _ = h.removeOwned(h.outputName, temporaryInfo)
 	}
 	if err := h.verifyDirectories(); err != nil {
 		return err
+	}
+	currentTemporary, err := h.parentRoot.Lstat(temporaryName)
+	if err != nil {
+		return fmt.Errorf("commit output: inspect temporary file: %w", err)
+	}
+	if !os.SameFile(temporaryInfo, currentTemporary) {
+		return fmt.Errorf("commit output: temporary file identity mismatch")
 	}
 	if err := h.parentRoot.Link(temporaryName, h.outputName); err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -378,8 +374,52 @@ func (h *workspaceOutputHandle) publishJSON(output interface{}) error {
 		removePublished()
 		return err
 	}
-	if err := h.parentRoot.Remove(temporaryName); err != nil {
+	removed, err := h.removeOwned(temporaryName, temporaryInfo)
+	if err != nil {
+		removePublished()
 		return fmt.Errorf("remove temporary output: %w", err)
+	}
+	if !removed {
+		removePublished()
+		return fmt.Errorf("commit output: temporary file identity changed")
+	}
+	finalInfo, err = h.parentRoot.Lstat(h.outputName)
+	if err != nil || !os.SameFile(temporaryInfo, finalInfo) {
+		removePublished()
+		return fmt.Errorf("commit output: published file identity changed")
+	}
+	return nil
+}
+
+func (h *workspaceOutputHandle) publishJSON(output interface{}) error {
+	if err := h.verifyDirectories(); err != nil {
+		return err
+	}
+	temporary, temporaryName, temporaryInfo, err := h.createTemporary()
+	if err != nil {
+		return err
+	}
+	temporaryRemoved := false
+	defer func() {
+		if !temporaryRemoved {
+			_, _ = h.removeOwned(temporaryName, temporaryInfo)
+		}
+	}()
+	encoder := json.NewEncoder(temporary)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(output); err != nil {
+		_ = temporary.Close()
+		return fmt.Errorf("encode output: %w", err)
+	}
+	if err := temporary.Sync(); err != nil {
+		_ = temporary.Close()
+		return fmt.Errorf("sync output: %w", err)
+	}
+	if err := temporary.Close(); err != nil {
+		return fmt.Errorf("close output: %w", err)
+	}
+	if err := h.publishTemporary(temporaryName, temporaryInfo); err != nil {
+		return err
 	}
 	temporaryRemoved = true
 	return nil
@@ -1036,6 +1076,20 @@ type abstractXMLDocument struct {
 
 var abstractPublicationRe = regexp.MustCompile(`^([A-Z]{2})([0-9]{1,15})([A-Z][0-9]?)$`)
 
+func validateAbstractPublicationDate(value, cutoff string) error {
+	date, err := time.Parse("20060102", value)
+	if err != nil || date.Format("20060102") != value {
+		return fmt.Errorf("EPO publication date must be a real YYYYMMDD date")
+	}
+	if cutoff != "" {
+		cutoffDate, err := time.Parse("20060102", cutoff)
+		if err != nil || cutoffDate.Format("20060102") != cutoff || !date.Before(cutoffDate) {
+			return fmt.Errorf("EPO publication date must be strictly before the cutoff")
+		}
+	}
+	return nil
+}
+
 func normalizeAbstractPublication(value string) (string, error) {
 	normalized := strings.ToUpper(strings.TrimSpace(value))
 	normalized = strings.NewReplacer(" ", "", "-", "", ".", "").Replace(normalized)
@@ -1055,7 +1109,14 @@ func abstractDocDB(publicationNumber string) (string, error) {
 	return match[1] + "." + match[2] + "." + match[3], nil
 }
 
-func parsePatentAbstractsXML(xmlData string) ([]parsedAbstract, error) {
+func parsePatentAbstractsXML(xmlData string, cutoff ...string) ([]parsedAbstract, error) {
+	dateCutoff := ""
+	if len(cutoff) > 1 {
+		return nil, fmt.Errorf("EPO publication date cutoff is ambiguous")
+	}
+	if len(cutoff) == 1 {
+		dateCutoff = cutoff[0]
+	}
 	decoder := xml.NewDecoder(strings.NewReader(xmlData))
 	var results []parsedAbstract
 	for {
@@ -1121,6 +1182,9 @@ func parsePatentAbstractsXML(xmlData string) ([]parsedAbstract, error) {
 			Title:             title,
 			Date:              strings.TrimSpace(docdbID.Date),
 		})
+		if err := validateAbstractPublicationDate(results[len(results)-1].Date, dateCutoff); err != nil {
+			return nil, err
+		}
 	}
 	return results, nil
 }
@@ -1148,10 +1212,14 @@ func mergeParsedAbstract(existing, duplicate parsedAbstract) (parsedAbstract, er
 	} else {
 		merged.Title = strings.TrimSpace(merged.Title)
 	}
-	if strings.TrimSpace(merged.Date) == "" {
-		merged.Date = strings.TrimSpace(duplicate.Date)
-	} else {
-		merged.Date = strings.TrimSpace(merged.Date)
+	currentDate := strings.TrimSpace(existing.Date)
+	incomingDate := strings.TrimSpace(duplicate.Date)
+	if currentDate != "" && incomingDate != "" && currentDate != incomingDate {
+		return parsedAbstract{}, fmt.Errorf("publication dates conflict")
+	}
+	merged.Date = currentDate
+	if merged.Date == "" {
+		merged.Date = incomingDate
 	}
 	return merged, nil
 }

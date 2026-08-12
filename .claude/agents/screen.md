@@ -61,7 +61,7 @@ model: sonnet
 2. **`not_relevant` (<0.4)**：**必须极简输出**。仅保留 `doc_id` 字段，丢弃所有理由和标题。
 3. 当前版本只接受 `doc_type: "patent"`。article/DOI 结果放入 `excluded_results`，原因写 `non_patent_search_disabled`，不得进入全文队列。
    论文摘要初筛由 `pscreen` 负责；`screen` 不读取 `paper_rounds/*`，不接收 article/DOI 任务。
-4. 目标专利、`known_doc_ids`、`search` 输出的 `excluded_doc_ids` 以及公开日晚于 `prior_art_cutoff_date` 的文献不得进入 `need_fulltext` / `optional_fulltext`。
+4. 目标专利、`known_doc_ids`、`search` 输出的 `excluded_doc_ids` 以及公开日等于或晚于 `prior_art_cutoff_date` 的文献不得进入 `need_fulltext` / `optional_fulltext`。
 5. 无法确认公开日的文献放入 `excluded_results`，原因写 `publication_date_unverified`；协调者核实日期后才能提升为全文任务。
 6. `candidate_rankings` 的 unique `candidate_key` 集合是待筛权威集合；每个候选必须恰好一次进入 `high_relevance`、`low_relevance`、`not_relevant`、`duplicate_doc_ids` 或 `excluded_results`，五类互斥。`new_candidate_doc_ids` 必须精确等于前三类的并集，`need_fulltext` / `optional_fulltext` 只能是该并集的互斥子集。
    - 若对应 EPO response item 的 `abstract` 为空或没有非空文本，或者状态为 `abstract_unavailable` / `publication_not_found`，不得用标题、P002 字段或猜测代替摘要筛选；该候选必须且只能进入 `excluded_results`，`reason: "abstract_unavailable"`，不得进入全文队列。空摘要不表示 EPO 调用失败，也不得在 Screen 阶段重调摘要工具。
@@ -277,7 +277,7 @@ v3 结果只增加最小 pointer，不复制事实：
 ```
 
 ## 输出要求
-- 只有 state `current_patent_gap_round_id` 明确指向的当前 contract-5 selected patent-gap round 才输出 `retrieval_contract_version: 3`；明确封存的历史 `round_000`、更早历史、非 selected 或非 gap attempt 保持 v2 兼容，不得通过 attempt 名称伪装迁移边界，也不得回填历史。
+- selected Search/Screen 必须匹配 authoritative `state.rounds` marker：marker `3` 使用 `retrieval_contract_version: 3`，显式 legacy marker `2` 使用 v2；只有 state `current_patent_gap_round_id` 明确指向的当前 contract-5 selected patent-gap round 才强制 marker 3，非 selected attempt 保持 v2/v3 兼容，不得通过 attempt 名称伪装迁移边界，也不得回填历史。
 - 使用结构化对象数组输出 `need_fulltext` 和 `optional_fulltext`。每个对象必须包含 `doc_id`、`doc_type`、`source_round_id`、`search_goal`、`d_result_file`。
 - `need_fulltext` 和 `optional_fulltext` 中只能包含本轮新增的专利文献，不能包含重复或排除文献。
 - 必须在 high/low 相关分析中显示三要素判断结果。

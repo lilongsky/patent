@@ -128,7 +128,7 @@ func TestSearchPatentsProbeMaterializeBearerDateAndQueryHash(t *testing.T) {
 			if body.Limit != 1 {
 				t.Errorf("probe limit = %d, want 1", body.Limit)
 			}
-			if !strings.Contains(body.QueryText, "PBDT:[* TO 20240201]") {
+			if !strings.Contains(body.QueryText, "PBDT:[* TO 20240131]") {
 				t.Errorf("date cutoff missing from actual query: %s", body.QueryText)
 			}
 		} else if body.Limit != 150 {
@@ -261,7 +261,7 @@ func TestTACDScannerAcceptsAuxiliaryFieldsAndRejectsPseudoFields(t *testing.T) {
 		}
 	}
 	withDate, err := effectiveSearchQuery("CPC:(H01M*) AND (TACD:(battery))", "20240101")
-	if err != nil || !strings.HasSuffix(withDate, " AND PBDT:[* TO 20240101]") {
+	if err != nil || !strings.HasSuffix(withDate, " AND PBDT:[* TO 20231231]") {
 		t.Fatalf("date-appended auxiliary query rejected or changed incorrectly: %q, %v", withDate, err)
 	}
 }
@@ -285,6 +285,16 @@ func TestEffectiveSearchQueryAcceptsCanonicalProximityOperators(t *testing.T) {
 				t.Fatalf("query was rejected before HTTP: %v", err)
 			}
 		})
+	}
+}
+
+func TestEffectiveSearchQueryUsesDayBeforeCutoff(t *testing.T) {
+	query, err := effectiveSearchQuery("TACD:(battery)", "20240101")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(query, " AND PBDT:[* TO 20231231]") {
+		t.Fatalf("query must end at the day before the cutoff: %q", query)
 	}
 }
 
@@ -407,13 +417,13 @@ func TestSearchEvidenceBindsRoleOutputAndReceipt(t *testing.T) {
 	if err := json.Unmarshal(contents, &stored); err != nil {
 		t.Fatal(err)
 	}
-	if stored.EvidenceSchema != 3 || stored.CallRole != "probe" {
+	if stored.EvidenceSchema != 3 || stored.CallRole != "probe" || stored.PubDateBefore != "20240201" {
 		t.Fatalf("unexpected evidence identity: %#v", stored)
 	}
 	if stored.Request.OutputFile != resolvedOutput || !stored.Request.Probe || stored.Request.CallRole != "probe" {
 		t.Fatalf("request is not bound to call role/output: %#v", stored.Request)
 	}
-	if stored.QueryValidation == nil || stored.QueryValidation.NormalizedQuery != "TACD:(battery) AND PBDT:[* TO 20240201]" || !stored.QueryValidation.HasTACD {
+	if stored.QueryValidation == nil || stored.QueryValidation.NormalizedQuery != "TACD:(battery) AND PBDT:[* TO 20240131]" || !stored.QueryValidation.HasTACD {
 		t.Fatalf("missing query validation facts: %#v", stored.QueryValidation)
 	}
 	if stored.CallReceipt == "" || stored.CallReceipt != callReceipt(stored.Request, stored.Response, stored.RecordedAt) {
@@ -537,6 +547,91 @@ func TestWorkspacePathValidationAndAtomicEvidenceWrite(t *testing.T) {
 	}
 	if _, err := workspaceOutputPath(filepath.Join(link, "outside.json")); err == nil {
 		t.Fatal("expected symlink escape to fail")
+	}
+}
+
+func TestTemporaryNameReplacementFailsClosedAndPreservesCompetitor(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	handle, err := openWorkspaceOutput(filepath.Join(root, "evidence.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handle.Close()
+	temporary, temporaryName, temporaryInfo, err := handle.createTemporary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := temporary.WriteString("ours\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := temporary.Close(); err != nil {
+		t.Fatal(err)
+	}
+	temporaryPath := filepath.Join(root, temporaryName)
+	if err := os.Remove(temporaryPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(temporaryPath, []byte("competitor\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := handle.publishTemporary(temporaryName, temporaryInfo); err == nil {
+		t.Fatal("temporary name replacement was accepted")
+	}
+	got, err := os.ReadFile(temporaryPath)
+	if err != nil || string(got) != "competitor\n" {
+		t.Fatalf("temporary competitor was not preserved: %q %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "evidence.json")); !os.IsNotExist(err) {
+		t.Fatalf("competitor was published as final output: %v", err)
+	}
+}
+
+func TestParentSwapDuringProviderCallbackIsRejectedWithoutOutsideWrite(t *testing.T) {
+	workspace := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
+	parent := filepath.Join(workspace, "evidence")
+	moved := filepath.Join(workspace, "evidence-moved")
+	outside := t.TempDir()
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	swapped := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := os.Rename(parent, moved); err != nil {
+			t.Errorf("rename parent: %v", err)
+			return
+		}
+		if err := os.Symlink(outside, parent); err != nil {
+			t.Errorf("replace parent with symlink: %v", err)
+			return
+		}
+		swapped = true
+		_, _ = io.WriteString(w, `{"status":true,"error_code":0,"data":{"results":[],"result_count":0,"total_search_result_count":0}}`)
+	}))
+	defer server.Close()
+	defer func() {
+		if swapped {
+			if err := os.Remove(parent); err != nil {
+				t.Errorf("remove swapped parent: %v", err)
+			}
+			if err := os.Rename(moved, parent); err != nil {
+				t.Errorf("restore parent: %v", err)
+			}
+		}
+	}()
+	client := fakeClient(server, "swap-key")
+	output := filepath.Join(parent, "evidence.json")
+	raw, _ := json.Marshal(searchArgs{QueryText: "TACD:(battery)", Probe: true, OutputFile: output})
+	if _, err := handleSearchPatents(context.Background(), client, raw); err == nil || !strings.Contains(err.Error(), "output parent changed") {
+		t.Fatalf("parent swap was not rejected: %v", err)
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("outside directory received evidence: %v", entries)
 	}
 }
 

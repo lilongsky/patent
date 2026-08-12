@@ -58,7 +58,7 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
                 query = queries["patsnap_en_machine.json"]
                 if evidence_path.name == "en_probe.json":
                     query = queries["patsnap_en_native.json"]
-            normalized = query["query_text"] + " AND PBDT:[* TO 20240201]"
+            normalized = query["query_text"] + f" AND PBDT:[* TO {VALIDATOR._v3_pbdt_upper_bound('20240201')}]"
             body = json.loads(evidence["request"]["body"])
             body["query_text"] = normalized
             evidence["request"]["body"] = json.dumps(body, separators=(",", ":"))
@@ -179,7 +179,7 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
             evidence_path = root / call["evidence_file"]
             evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
             query = queries["patsnap_zh_feature_cn.json"] if call["query_id"] == "q_zh" else queries["patsnap_en_machine.json"]
-            normalized = query["query_text"] + " AND PBDT:[* TO 20240201]"
+            normalized = query["query_text"] + f" AND PBDT:[* TO {VALIDATOR._v3_pbdt_upper_bound('20240201')}]"
             body = json.loads(evidence["request"]["body"])
             body["query_text"] = normalized
             evidence["request"]["body"] = json.dumps(body, separators=(",", ":"))
@@ -546,7 +546,7 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
             "--attempt-id", "attempt_001",
             "--output", str(output),
         ]
-        with patch.object(sys, "argv", argv), patch.object(ASSEMBLER.os, "replace", side_effect=OSError("synthetic output write failure")):
+        with patch.object(sys, "argv", argv), patch.object(ASSEMBLER.os, "link", side_effect=OSError("synthetic output write failure")):
             self.assertEqual(ASSEMBLER.main(), 1)
         self.assertFalse((attempt_dir / "enriched_candidates.json").exists())
         self.assertFalse(output.exists())
@@ -600,7 +600,7 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
                     evidence["call_receipt"] = "broken"
                 elif mutation == "request":
                     body = json.loads(evidence["request"]["body"])
-                    body["query_text"] = "TACD:(tampered) AND PBDT:[* TO 20240201]"
+                    body["query_text"] = f"TACD:(tampered) AND PBDT:[* TO {VALIDATOR._v3_pbdt_upper_bound('20240201')}]"
                     evidence["request"]["body"] = json.dumps(body, separators=(",", ":"))
                 elif mutation == "response":
                     evidence["response"]["body"] = "{}"
@@ -609,6 +609,94 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
                 path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 with self.assertRaises(ASSEMBLER.AssemblyError):
                     ASSEMBLER.assemble(root, attempt_dir, feature_path, query_dir, semantic_path, "search:round_001", "attempt_001")
+
+    def test_final_publish_is_no_replace_and_preserves_competitor(self):
+        parent = Path(self.tempdir.name) / "attempt"
+        parent.mkdir()
+        output = parent / "result.preflight.json"
+        real_link = ASSEMBLER.os.link
+
+        def competitor_race(source, destination, **kwargs):
+            output.write_text("competitor\n", encoding="utf-8")
+            return real_link(source, destination, **kwargs)
+
+        with patch.object(ASSEMBLER.os, "link", side_effect=competitor_race):
+            with self.assertRaises(ASSEMBLER.AssemblyError):
+                ASSEMBLER._write_atomic(output, b"new\n")
+        self.assertEqual(output.read_text(encoding="utf-8"), "competitor\n")
+        self.assertEqual(list(parent.glob(".result.preflight.json.*.tmp")), [])
+
+    def test_final_identity_mismatch_after_link_fails_and_preserves_competitor(self):
+        parent = Path(self.tempdir.name) / "attempt"
+        parent.mkdir()
+        output = parent / "result.preflight.json"
+        real_link = ASSEMBLER.os.link
+
+        def competitor_after_link(source, destination, **kwargs):
+            result = real_link(source, destination, **kwargs)
+            output.unlink()
+            output.write_text("competitor\n", encoding="utf-8")
+            return result
+
+        with patch.object(ASSEMBLER.os, "link", side_effect=competitor_after_link):
+            with self.assertRaises(ASSEMBLER.AssemblyError):
+                ASSEMBLER._write_atomic(output, b"ours\n")
+        self.assertEqual(output.read_text(encoding="utf-8"), "competitor\n")
+        self.assertEqual(list(parent.glob(".result.preflight.json.*.tmp")), [])
+
+    def test_post_publish_failure_does_not_delete_replaced_competitor(self):
+        parent = Path(self.tempdir.name) / "attempt"
+        parent.mkdir()
+        output = parent / "result.preflight.json"
+        real_verify = ASSEMBLER._verify_write_guards
+        verify_calls = [0]
+
+        def replace_and_fail(path, parent_fd, guards):
+            verify_calls[0] += 1
+            if verify_calls[0] == 3:
+                output.unlink()
+                output.write_text("competitor\n", encoding="utf-8")
+                raise ASSEMBLER.AssemblyError("synthetic post-publish failure")
+            return real_verify(path, parent_fd, guards)
+
+        with patch.object(ASSEMBLER, "_verify_write_guards", side_effect=replace_and_fail):
+            with self.assertRaises(ASSEMBLER.AssemblyError):
+                ASSEMBLER._write_atomic(output, b"ours\n")
+        self.assertEqual(output.read_text(encoding="utf-8"), "competitor\n")
+        self.assertEqual(list(parent.glob(".result.preflight.json.*.tmp")), [])
+
+    def test_ancestor_swap_rejects_final_and_enriched_publications(self):
+        workspace_parent = Path(self.tempdir.name) / "workspace-parent"
+        workspace = workspace_parent / "task"
+        parent = workspace / "attempt"
+        workspace.mkdir(parents=True)
+        parent.mkdir()
+        outside = Path(self.tempdir.name) / "outside"
+        (outside / "task" / "attempt").mkdir(parents=True)
+        moved = Path(self.tempdir.name) / "workspace-parent-moved"
+        real_open_directory = ASSEMBLER.CONVERTER._open_directory
+
+        for writer, name in (
+            (ASSEMBLER._write_atomic, "result.preflight.json"),
+            (ASSEMBLER._write_immutable, "enriched_candidates.json"),
+        ):
+            with self.subTest(name=name):
+                def swap_ancestor(path):
+                    if Path(path) == parent:
+                        workspace_parent.rename(moved)
+                        workspace_parent.symlink_to(outside, target_is_directory=True)
+                    return real_open_directory(path)
+
+                try:
+                    with patch.object(ASSEMBLER.CONVERTER, "_open_directory", side_effect=swap_ancestor):
+                        with self.assertRaises(ASSEMBLER.AssemblyError):
+                            writer(parent / name, b"new\n")
+                    self.assertFalse((outside / "task" / "attempt" / name).exists())
+                finally:
+                    if workspace_parent.is_symlink():
+                        workspace_parent.unlink()
+                    if moved.exists():
+                        moved.rename(workspace_parent)
 
 
 if __name__ == "__main__":

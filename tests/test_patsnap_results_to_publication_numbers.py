@@ -110,6 +110,82 @@ class PublicationNumberHandoffTest(unittest.TestCase):
         with self.assertRaises(HANDOFF.ConversionError):
             HANDOFF.convert(self.root, self.attempt, calls, link / "handoff.json")
 
+    def test_parent_swap_between_safe_check_and_write_fails_closed(self):
+        calls = [self.call("zh.json", "zh", "q_zh", [{"pn": "CN1A1"}])]
+        moved = self.root / "attempt-moved"
+        outside = self.root / "outside"
+        outside.mkdir()
+        output = self.attempt / "handoff.json"
+        real_write = HANDOFF._write_new
+
+        def swap_parent(path, payload, **kwargs):
+            self.attempt.rename(moved)
+            self.attempt.symlink_to(outside, target_is_directory=True)
+            return real_write(path, payload, **kwargs)
+
+        try:
+            with patch.object(HANDOFF, "_write_new", side_effect=swap_parent):
+                with self.assertRaises(HANDOFF.ConversionError):
+                    HANDOFF.convert(self.root, self.attempt, calls, output)
+            self.assertFalse((outside / output.name).exists())
+        finally:
+            if self.attempt.is_symlink():
+                self.attempt.unlink()
+            if moved.exists():
+                moved.rename(self.attempt)
+
+    def test_final_identity_mismatch_after_write_fails_and_preserves_competitor(self):
+        output = self.attempt / "handoff.json"
+        real_verify = HANDOFF._verify_directory
+        verify_calls = [0]
+
+        def replace_after_write(path, parent_fd):
+            verify_calls[0] += 1
+            result = real_verify(path, parent_fd)
+            if verify_calls[0] == 2:
+                output.unlink()
+                output.write_text("competitor\n", encoding="utf-8")
+            return result
+
+        with patch.object(HANDOFF, "_verify_directory", side_effect=replace_after_write):
+            with self.assertRaises(HANDOFF.ConversionError):
+                HANDOFF._write_new(output, b"ours\n")
+        self.assertEqual(output.read_text(encoding="utf-8"), "competitor\n")
+
+    def test_ancestor_swap_with_prebuilt_outside_child_fails_closed(self):
+        workspace_parent = self.root / "workspace-parent"
+        workspace = workspace_parent / "task"
+        workspace_parent.mkdir()
+        workspace.mkdir()
+        attempt = workspace / "attempt"
+        attempt.mkdir()
+        evidence = attempt / "evidence" / "zh.json"
+        write_evidence(evidence, [{"pn": "CN1A1"}])
+        outside = self.root / "outside"
+        (outside / "task" / "attempt").mkdir(parents=True)
+        moved = self.root / "workspace-parent-moved"
+        output = attempt / "handoff.json"
+        calls = [{"language": "zh", "query_id": "q_zh", "evidence_file": str(evidence.relative_to(workspace))}]
+        real_open_directory = HANDOFF._open_directory
+        canonical_workspace = HANDOFF._canonical_root_path(workspace)
+
+        def swap_ancestor(path):
+            if Path(path) == canonical_workspace:
+                workspace_parent.rename(moved)
+                workspace_parent.symlink_to(outside, target_is_directory=True)
+            return real_open_directory(path)
+
+        try:
+            with patch.object(HANDOFF, "_open_directory", side_effect=swap_ancestor):
+                with self.assertRaises(HANDOFF.ConversionError):
+                    HANDOFF.convert(workspace, attempt, calls, output)
+            self.assertFalse((outside / "task" / "attempt" / output.name).exists())
+        finally:
+            if workspace_parent.is_symlink():
+                workspace_parent.unlink()
+            if moved.exists():
+                moved.rename(workspace_parent)
+
     def test_exact_publication_number_dedup_uses_primary_identity(self):
         occurrence_pn_only = {
             "item": {"pn": "CN 1 A1"},
@@ -176,7 +252,7 @@ class PublicationNumberHandoffTest(unittest.TestCase):
         handoff = HANDOFF.expected_candidates([occurrence])
         self.assertEqual([item["publication_number"] for item in handoff], ["CN101605048B"])
 
-    def test_same_a_with_different_patent_ids_merges_provenance_once(self):
+    def test_same_publication_with_different_patent_ids_is_rejected(self):
         def occurrence(patent_id, language, index):
             return {
                 "item": {"patent_id": patent_id, "pn": "CN101605048A"},
@@ -186,10 +262,8 @@ class PublicationNumberHandoffTest(unittest.TestCase):
                 "result_index": 0,
             }
 
-        handoff = HANDOFF.expected_candidates([occurrence("a-id-1", "zh", 0), occurrence("a-id-2", "en", 1)])
-        self.assertEqual(len(handoff), 1)
-        self.assertEqual(handoff[0]["candidate_key"], "pn:cn101605048a")
-        self.assertEqual([ref["query_id"] for ref in handoff[0]["supplemental_provenance"]], ["q_1"])
+        with self.assertRaises(HANDOFF.ConversionError):
+            HANDOFF.expected_candidates([occurrence("a-id-1", "zh", 0), occurrence("a-id-2", "en", 1)])
 
     def test_same_patent_id_a_kinds_collapse_to_first_a_and_keep_all_provenance(self):
         def occurrence(pn, index):

@@ -277,7 +277,7 @@ mcp__epo__search_patents({
 
 **严禁在回复中打印 JSON 内容或具体的专利摘要信息！**
 
-novelty/common、明确封存的历史 `round_000` 或非 selected gap attempt 保持 `retrieval_contract_version: 2`；只有 state `current_patent_gap_round_id` 指向的当前 contract-5 selected gap（PatSnap accepted 或 EPO fallback）输出 v3，accepted PatSnap 必须完成 enrichment 后增加最小 `enrichment_manifest` pointer，fallback 不得伪造 manifest。历史 artifact 保持 immutable，不得回填。
+当前 contract-5 selected gap（PatSnap accepted 或 EPO fallback）输出 v3；同时 selected Search/Screen 的 `retrieval_contract_version` 必须匹配其 authoritative `state.rounds` marker：marker `3` 绑定 v3，显式 legacy marker `2` 绑定 v2；只有 state `current_patent_gap_round_id` 指向的当前 contract-5 gap 才要求 marker 3，非 selected attempt 保持 v2/v3 兼容。accepted PatSnap v3 必须完成 enrichment 后增加最小 `enrichment_manifest` pointer，fallback 不得伪造 manifest。历史 artifact 保持 immutable，不得回填。
 
 ## 检索式构建规则
 

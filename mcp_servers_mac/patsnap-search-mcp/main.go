@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -314,37 +316,16 @@ func callReceipt(request requestEvidence, response responseEvidence, recordedAt 
 }
 
 func writeEvidence(outputFile string, item evidence) error {
-	temporary, err := os.CreateTemp(filepath.Dir(outputFile), ".patsnap-evidence-*.json")
+	handle, err := openWorkspaceOutput(outputFile)
 	if err != nil {
-		return fmt.Errorf("create output file: %w", err)
+		return err
 	}
-	temporaryName := temporary.Name()
-	defer os.Remove(temporaryName)
-
-	encoder := json.NewEncoder(temporary)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(item); err != nil {
-		temporary.Close()
-		return fmt.Errorf("encode output: %w", err)
-	}
-	if err := temporary.Sync(); err != nil {
-		temporary.Close()
-		return fmt.Errorf("sync output: %w", err)
-	}
-	if err := temporary.Close(); err != nil {
-		return fmt.Errorf("close output: %w", err)
-	}
-	if err := os.Link(temporaryName, outputFile); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("output_collision: output_file already exists")
-		}
-		return fmt.Errorf("commit output: %w", err)
-	}
-	return nil
+	defer handle.Close()
+	return handle.publishEvidence(item)
 }
 
-func writeClientEvidence(c *patsnapClient, outputFile string, item evidence) error {
-	if err := writeEvidence(outputFile, item); err != nil {
+func writeClientEvidence(c *patsnapClient, handle *workspaceOutputHandle, item evidence) error {
+	if err := handle.publishEvidence(item); err != nil {
 		return fmt.Errorf("%s", c.redact(err.Error()))
 	}
 	return nil
@@ -391,6 +372,267 @@ func workspaceOutputPath(outputFile string) (string, error) {
 	return outputPath, nil
 }
 
+type workspaceOutputHandle struct {
+	workspaceRoot       *os.Root
+	parentRoot          *os.Root
+	configuredRootPath  string
+	rootPath            string
+	requestedParentPath string
+	parentPath          string
+	outputPath          string
+	outputName          string
+	rootInfo            os.FileInfo
+	parentInfo          os.FileInfo
+}
+
+func (h *workspaceOutputHandle) Close() error {
+	var firstErr error
+	if h.parentRoot != nil {
+		if err := h.parentRoot.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	if h.workspaceRoot != nil {
+		if err := h.workspaceRoot.Close(); firstErr == nil && err != nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func openWorkspaceOutput(outputFile string) (*workspaceOutputHandle, error) {
+	if !filepath.IsAbs(outputFile) {
+		return nil, fmt.Errorf("output_file must be an absolute path under PATENT_WORKSPACE_ROOT")
+	}
+	root := strings.TrimSpace(os.Getenv("PATENT_WORKSPACE_ROOT"))
+	if root == "" {
+		return nil, fmt.Errorf("PATENT_WORKSPACE_ROOT must be set before writing output_file")
+	}
+	configuredRootPath, err := filepath.Abs(root)
+	if err != nil {
+		return nil, fmt.Errorf("invalid PATENT_WORKSPACE_ROOT: %w", err)
+	}
+	rootPath, err := filepath.EvalSymlinks(configuredRootPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve PATENT_WORKSPACE_ROOT: %w", err)
+	}
+	outputPath, err := filepath.Abs(outputFile)
+	if err != nil {
+		return nil, fmt.Errorf("invalid output_file: %w", err)
+	}
+	requestedParentPath := filepath.Dir(outputPath)
+	parentPath, err := filepath.EvalSymlinks(requestedParentPath)
+	if err != nil {
+		return nil, fmt.Errorf("output_file parent must already exist: %w", err)
+	}
+	parentInfo, err := os.Stat(parentPath)
+	if err != nil || !parentInfo.IsDir() {
+		return nil, fmt.Errorf("output_file parent must be a directory: %w", err)
+	}
+	outputPath = filepath.Join(parentPath, filepath.Base(outputPath))
+	relative, err := filepath.Rel(rootPath, parentPath)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("output_file must stay under PATENT_WORKSPACE_ROOT")
+	}
+	workspaceRoot, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace root: %w", err)
+	}
+	closeRoot := true
+	defer func() {
+		if closeRoot {
+			_ = workspaceRoot.Close()
+		}
+	}()
+	rootInfo, err := workspaceRoot.Stat(".")
+	if err != nil {
+		return nil, fmt.Errorf("snapshot workspace root: %w", err)
+	}
+	parentRelative, err := filepath.Rel(rootPath, parentPath)
+	if err != nil || parentRelative == ".." || strings.HasPrefix(parentRelative, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("output_file parent must stay under PATENT_WORKSPACE_ROOT")
+	}
+	parentRoot, err := workspaceRoot.OpenRoot(parentRelative)
+	if err != nil {
+		return nil, fmt.Errorf("open output parent: %w", err)
+	}
+	handle := &workspaceOutputHandle{
+		workspaceRoot:       workspaceRoot,
+		parentRoot:          parentRoot,
+		configuredRootPath:  configuredRootPath,
+		rootPath:            rootPath,
+		requestedParentPath: requestedParentPath,
+		parentPath:          parentPath,
+		outputPath:          outputPath,
+		outputName:          filepath.Base(outputPath),
+		rootInfo:            rootInfo,
+		parentInfo:          parentInfo,
+	}
+	handle.parentInfo, err = parentRoot.Stat(".")
+	if err != nil {
+		_ = parentRoot.Close()
+		return nil, fmt.Errorf("snapshot output parent: %w", err)
+	}
+	if err := handle.verifyDirectories(); err != nil {
+		_ = parentRoot.Close()
+		return nil, err
+	}
+	if _, err := parentRoot.Lstat(handle.outputName); err == nil {
+		_ = parentRoot.Close()
+		return nil, fmt.Errorf("output_collision: output_file already exists")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		_ = parentRoot.Close()
+		return nil, fmt.Errorf("inspect output_file target: %w", err)
+	}
+	closeRoot = false
+	return handle, nil
+}
+
+func (h *workspaceOutputHandle) verifyDirectories() error {
+	currentRoot, err := os.Stat(h.configuredRootPath)
+	if err != nil || !os.SameFile(currentRoot, h.rootInfo) {
+		return fmt.Errorf("workspace root changed during output publication")
+	}
+	currentParentPath, err := filepath.EvalSymlinks(h.requestedParentPath)
+	if err != nil || filepath.Clean(currentParentPath) != filepath.Clean(h.parentPath) {
+		return fmt.Errorf("output parent changed during output publication")
+	}
+	currentParent, err := os.Stat(h.requestedParentPath)
+	if err != nil || !os.SameFile(currentParent, h.parentInfo) {
+		return fmt.Errorf("output parent changed during output publication")
+	}
+	heldRoot, err := h.workspaceRoot.Stat(".")
+	if err != nil || !os.SameFile(heldRoot, h.rootInfo) {
+		return fmt.Errorf("held workspace root identity changed")
+	}
+	heldParent, err := h.parentRoot.Stat(".")
+	if err != nil || !os.SameFile(heldParent, h.parentInfo) {
+		return fmt.Errorf("held output parent identity changed")
+	}
+	return nil
+}
+
+func (h *workspaceOutputHandle) createTemporary() (*os.File, string, os.FileInfo, error) {
+	for attempt := 0; attempt < 16; attempt++ {
+		var random [16]byte
+		if _, err := cryptorand.Read(random[:]); err != nil {
+			return nil, "", nil, fmt.Errorf("generate temporary output name: %w", err)
+		}
+		name := ".patsnap-evidence-" + hex.EncodeToString(random[:]) + ".json"
+		file, err := h.parentRoot.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("create output file: %w", err)
+		}
+		info, err := file.Stat()
+		if err != nil {
+			_ = file.Close()
+			return nil, "", nil, fmt.Errorf("stat temporary output: %w", err)
+		}
+		return file, name, info, nil
+	}
+	return nil, "", nil, fmt.Errorf("create output file: temporary name collision")
+}
+
+func (h *workspaceOutputHandle) removeOwned(name string, owned os.FileInfo) (bool, error) {
+	current, err := h.parentRoot.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !os.SameFile(owned, current) {
+		return false, nil
+	}
+	if err := h.parentRoot.Remove(name); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (h *workspaceOutputHandle) publishTemporary(temporaryName string, temporaryInfo os.FileInfo) error {
+	removePublished := func() {
+		_, _ = h.removeOwned(h.outputName, temporaryInfo)
+	}
+	if err := h.verifyDirectories(); err != nil {
+		return err
+	}
+	currentTemporary, err := h.parentRoot.Lstat(temporaryName)
+	if err != nil {
+		return fmt.Errorf("commit output: inspect temporary file: %w", err)
+	}
+	if !os.SameFile(temporaryInfo, currentTemporary) {
+		return fmt.Errorf("commit output: temporary file identity mismatch")
+	}
+	if err := h.parentRoot.Link(temporaryName, h.outputName); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("output_collision: output_file already exists")
+		}
+		return fmt.Errorf("commit output without replacement: %w", err)
+	}
+	finalInfo, err := h.parentRoot.Lstat(h.outputName)
+	if err != nil || !os.SameFile(temporaryInfo, finalInfo) {
+		removePublished()
+		return fmt.Errorf("commit output: published file identity mismatch")
+	}
+	if err := h.verifyDirectories(); err != nil {
+		removePublished()
+		return err
+	}
+	removed, err := h.removeOwned(temporaryName, temporaryInfo)
+	if err != nil {
+		removePublished()
+		return fmt.Errorf("remove temporary output: %w", err)
+	}
+	if !removed {
+		removePublished()
+		return fmt.Errorf("commit output: temporary file identity changed")
+	}
+	finalInfo, err = h.parentRoot.Lstat(h.outputName)
+	if err != nil || !os.SameFile(temporaryInfo, finalInfo) {
+		removePublished()
+		return fmt.Errorf("commit output: published file identity changed")
+	}
+	return nil
+}
+
+func (h *workspaceOutputHandle) publishEvidence(item evidence) error {
+	if err := h.verifyDirectories(); err != nil {
+		return err
+	}
+	temporary, temporaryName, temporaryInfo, err := h.createTemporary()
+	if err != nil {
+		return err
+	}
+	temporaryRemoved := false
+	defer func() {
+		if !temporaryRemoved {
+			_, _ = h.removeOwned(temporaryName, temporaryInfo)
+		}
+	}()
+	encoder := json.NewEncoder(temporary)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(item); err != nil {
+		_ = temporary.Close()
+		return fmt.Errorf("encode output: %w", err)
+	}
+	if err := temporary.Sync(); err != nil {
+		_ = temporary.Close()
+		return fmt.Errorf("sync output: %w", err)
+	}
+	if err := temporary.Close(); err != nil {
+		return fmt.Errorf("close output: %w", err)
+	}
+	if err := h.publishTemporary(temporaryName, temporaryInfo); err != nil {
+		return err
+	}
+	temporaryRemoved = true
+	return nil
+}
+
 func effectiveSearchQuery(queryText, pubDateBefore string) (string, error) {
 	queryText = strings.TrimSpace(queryText)
 	if queryText == "" {
@@ -405,11 +647,23 @@ func effectiveSearchQuery(queryText, pubDateBefore string) (string, error) {
 	if pubDateBefore == "" {
 		return queryText, nil
 	}
+	upperBound, err := pbdtUpperBound(pubDateBefore)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s AND PBDT:[* TO %s]", queryText, upperBound), nil
+}
+
+func pbdtUpperBound(pubDateBefore string) (string, error) {
 	date, err := time.Parse("20060102", pubDateBefore)
 	if err != nil || date.Format("20060102") != pubDateBefore {
 		return "", fmt.Errorf("pub_date_before must be a real YYYYMMDD date")
 	}
-	return fmt.Sprintf("%s AND PBDT:[* TO %s]", queryText, pubDateBefore), nil
+	upperBound := date.AddDate(0, 0, -1).Format("20060102")
+	if upperBound < "19000101" {
+		return "", fmt.Errorf("pub_date_before must be after 19000101")
+	}
+	return upperBound, nil
 }
 
 // ponytail: token-level TACD guard only; full query grammar remains M3 validation.
@@ -561,13 +815,12 @@ func handleSearchPatents(ctx context.Context, c *patsnapClient, raw json.RawMess
 	if err := decodeToolArgs(raw, &args); err != nil {
 		return "", fmt.Errorf("invalid search_patents arguments")
 	}
-	outputFile, err := workspaceOutputPath(args.OutputFile)
+	outputHandle, err := openWorkspaceOutput(args.OutputFile)
 	if err != nil {
 		return "", err
 	}
-	if err := ensureOutputAvailable(outputFile); err != nil {
-		return "", err
-	}
+	defer outputHandle.Close()
+	outputFile := outputHandle.outputPath
 	effectiveQuery, err := effectiveSearchQuery(args.QueryText, args.PubDateBefore)
 	if err != nil {
 		return "", err
@@ -613,13 +866,13 @@ func handleSearchPatents(ctx context.Context, c *patsnapClient, raw json.RawMess
 			if !args.Probe {
 				result["returned_results"] = *data.ResultCount
 			}
-			if err := writeClientEvidence(c, outputFile, evidenceItem); err != nil {
+			if err := writeClientEvidence(c, outputHandle, evidenceItem); err != nil {
 				return "", err
 			}
 			return marshalSummary(result)
 		}
 	}
-	if err := writeClientEvidence(c, outputFile, evidenceItem); err != nil {
+	if err := writeClientEvidence(c, outputHandle, evidenceItem); err != nil {
 		return "", err
 	}
 	return "", providerErr

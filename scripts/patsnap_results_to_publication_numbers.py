@@ -28,6 +28,156 @@ class ConversionError(ValueError):
     pass
 
 
+_DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+
+
+def _absolute_path(path: Path | str) -> Path:
+    return Path(os.path.abspath(os.fspath(path)))
+
+
+def _canonical_root_path(path: Path | str) -> Path:
+    """Canonicalize only a caller-declared workspace/task root."""
+    return Path(os.path.realpath(_absolute_path(path)))
+
+
+def _system_alias_path(path: Path | str) -> Path:
+    """Keep direct internal-writer calls usable under macOS /var and /tmp."""
+    absolute = _absolute_path(path)
+    if len(absolute.parts) < 2:
+        return absolute
+    prefix = Path(os.sep) / absolute.parts[1]
+    if prefix.name not in {"var", "tmp"} or not prefix.is_symlink():
+        return absolute
+    target = Path(os.path.realpath(prefix))
+    if target.parent != Path("/private") or target.name != prefix.name:
+        raise OSError("unsafe system path alias")
+    return target.joinpath(*absolute.parts[2:])
+
+
+def _open_directory(path: Path | str) -> int:
+    """Open every path component without following any symlink."""
+    absolute = _system_alias_path(path)
+    fd = os.open(os.sep, _DIRECTORY_FLAGS)
+    try:
+        for component in absolute.parts[1:]:
+            child_fd = os.open(component, _DIRECTORY_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_relative_directory(parent_fd: int, relative: Path | str) -> int:
+    relative_path = Path(relative)
+    if relative_path.is_absolute() or ".." in relative_path.parts:
+        raise OSError("relative directory contains traversal")
+    fd = os.dup(parent_fd)
+    try:
+        for component in relative_path.parts:
+            child_fd = os.open(component, _DIRECTORY_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_relative_file(parent_fd: int, relative: Path | str) -> int:
+    relative_path = Path(relative)
+    if relative_path.is_absolute() or not relative_path.parts or ".." in relative_path.parts:
+        raise OSError("relative file contains traversal")
+    directory_fd = os.dup(parent_fd)
+    try:
+        for component in relative_path.parts[:-1]:
+            child_fd = os.open(component, _DIRECTORY_FLAGS, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = child_fd
+        return os.open(relative_path.parts[-1], _READ_FLAGS, dir_fd=directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def _verify_directory(path: Path | str, fd: int) -> tuple[int, int]:
+    held = os.fstat(fd)
+    current = os.stat(_absolute_path(path), follow_symlinks=False)
+    if (
+        not stat.S_ISDIR(held.st_mode)
+        or not stat.S_ISDIR(current.st_mode)
+        or (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino)
+    ):
+        raise OSError("held directory no longer names the configured directory")
+    return held.st_dev, held.st_ino
+
+
+def _entry_identity(parent_fd: int, name: str) -> tuple[int, int] | None:
+    try:
+        info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("entry is not a regular file")
+    return info.st_dev, info.st_ino
+
+
+def _remove_owned_entry_fd(parent_fd: int, name: str, identity: tuple[int, int]) -> None:
+    try:
+        info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except (FileNotFoundError, OSError):
+        return
+    if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != identity:
+        return
+    try:
+        os.unlink(name, dir_fd=parent_fd)
+    except OSError:
+        pass
+
+
+def _remove_owned_file_fd(parent_fd: int, name: str, identity: tuple[int, int]) -> None:
+    try:
+        info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except (FileNotFoundError, OSError):
+        return
+    if info.st_nlink != 1:
+        return
+    _remove_owned_entry_fd(parent_fd, name, identity)
+
+
+def _read_json_fd(fd: int, label: str) -> object:
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ConversionError(f"{label}: evidence must be a single-link regular file")
+        chunks = []
+        while True:
+            chunk = os.read(fd, max(1, before.st_size - sum(map(len, chunks))))
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(fd)
+    except ConversionError:
+        raise
+    except OSError as exc:
+        raise ConversionError(f"{label}: single-fd read failed: {exc}") from exc
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    if (
+        (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+        or after.st_nlink != 1
+        or len(raw) != before.st_size
+        or after.st_size != before.st_size
+    ):
+        raise ConversionError(f"{label}: file identity changed during read")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ConversionError(f"cannot read JSON evidence {label}: {exc}") from exc
+
+
 def normalize_publication_number(value: object) -> str:
     if not isinstance(value, str):
         raise ConversionError("publication number must be a string")
@@ -179,6 +329,14 @@ def expected_candidates(occurrences: Iterable[dict]) -> list[dict]:
             "order": len(records),
         })
 
+    patent_ids_by_publication: dict[str, set[str]] = {}
+    for record in records:
+        if record["patent_id"] is not None:
+            patent_ids_by_publication.setdefault(record["publication_number"], set()).add(record["patent_id"])
+    for publication_number, patent_ids in patent_ids_by_publication.items():
+        if len(patent_ids) > 1:
+            raise ConversionError(f"normalized publication number {publication_number!r} maps to multiple patent_id values")
+
     components: list[list[dict]] = []
     component_by_identity: dict[str, int] = {}
     for record in records:
@@ -260,9 +418,9 @@ def expected_candidates(occurrences: Iterable[dict]) -> list[dict]:
 
 
 def _safe_attempt_path(workspace_root: Path, attempt_dir: Path, output_file: Path) -> Path:
-    root = workspace_root.absolute()
-    attempt = attempt_dir.absolute()
-    output = output_file.absolute()
+    root = _absolute_path(workspace_root)
+    attempt = _absolute_path(attempt_dir)
+    output = _absolute_path(output_file)
     if not attempt.is_dir() or attempt.is_symlink():
         raise ConversionError("attempt directory is not a real directory")
     try:
@@ -293,29 +451,57 @@ def _safe_attempt_path(workspace_root: Path, attempt_dir: Path, output_file: Pat
     return output
 
 
-def _write_new(path: Path, payload: bytes) -> None:
+def _write_new(
+    path: Path,
+    payload: bytes,
+    *,
+    parent_fd: int | None = None,
+    guard_paths: tuple[tuple[Path, int], ...] = (),
+) -> None:
+    path = _absolute_path(path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    owned_parent_fd = parent_fd is None
+    if owned_parent_fd:
+        try:
+            parent_fd = _open_directory(path.parent)
+        except OSError as exc:
+            raise ConversionError(f"cannot safely open handoff parent: {exc}") from exc
+    assert parent_fd is not None
     fd = -1
+    identity: tuple[int, int] | None = None
     try:
-        fd = os.open(path, flags, 0o600)
+        _verify_directory(path.parent, parent_fd)
+        for guard_path, guard_fd in guard_paths:
+            _verify_directory(guard_path, guard_fd)
+        fd = os.open(path.name, flags, 0o600, dir_fd=parent_fd)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ConversionError("handoff output is not a private regular file")
+        identity = info.st_dev, info.st_ino
         with os.fdopen(fd, "wb") as handle:
             fd = -1
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        _verify_directory(path.parent, parent_fd)
+        for guard_path, guard_fd in guard_paths:
+            _verify_directory(guard_path, guard_fd)
+        os.fsync(parent_fd)
+        if _entry_identity(parent_fd, path.name) != identity:
+            raise ConversionError("handoff output identity changed before completion")
+    except ConversionError:
+        if identity is not None:
+            _remove_owned_file_fd(parent_fd, path.name, identity)
+        raise
     except OSError as exc:
+        if identity is not None:
+            _remove_owned_file_fd(parent_fd, path.name, identity)
         raise ConversionError(f"cannot publish handoff: {exc}") from exc
     finally:
         if fd >= 0:
             os.close(fd)
+        if owned_parent_fd:
+            os.close(parent_fd)
 
 
 def validate_handoff(handoff: object, expected: list[dict]) -> None:
@@ -326,62 +512,86 @@ def validate_handoff(handoff: object, expected: list[dict]) -> None:
 
 
 def convert(workspace_root: Path | str, attempt_dir: Path | str, calls: Iterable[dict], output_file: Path | str) -> dict:
-    workspace = Path(workspace_root)
-    attempt = Path(attempt_dir)
+    workspace = _absolute_path(workspace_root)
+    canonical_workspace = _canonical_root_path(workspace)
+    attempt = _absolute_path(attempt_dir)
     output = _safe_attempt_path(workspace, attempt, Path(output_file))
-    occurrences = []
-    validated_calls = list(calls)
-    for call_index, call in enumerate(validated_calls):
-        if not isinstance(call, dict):
-            raise ConversionError(f"call {call_index} must be an object")
-    seen_evidence_files: set[str] = set()
-    saw_english = False
-    for call_index, call in enumerate(validated_calls):
-        evidence_file = call.get("evidence_file")
-        if not isinstance(evidence_file, str) or not evidence_file:
-            raise ConversionError(f"call {call_index}: evidence_file is required")
-        if evidence_file in seen_evidence_files:
-            raise ConversionError(f"call {call_index}: evidence_file is duplicated")
-        seen_evidence_files.add(evidence_file)
-        language = call.get("language")
-        if language not in {"zh", "en"}:
-            raise ConversionError(f"call {call_index}: language must be zh or en")
-        if language == "en":
-            saw_english = True
-        elif saw_english:
-            raise ConversionError("canonical P002 calls must place all zh calls before en calls")
-        evidence_path = (workspace / evidence_file).absolute()
-        try:
-            evidence_path.relative_to(attempt.absolute())
-        except ValueError as exc:
-            raise ConversionError(f"call {call_index}: evidence is outside current attempt") from exc
-        if evidence_path.is_symlink() or not evidence_path.is_file():
-            raise ConversionError(f"call {call_index}: evidence path is unsafe")
-        current = evidence_path.parent
-        while current != attempt.absolute():
-            if current.is_symlink() or not current.is_dir():
-                raise ConversionError(f"call {call_index}: evidence path contains an unsafe directory")
-            current = current.parent
-        evidence = _read_json(evidence_path)
-        results = _evidence_results(evidence, evidence_file)
-        language = call.get("language")
-        query_id = call.get("query_id")
-        if language not in {"zh", "en"} or not isinstance(query_id, str) or not query_id:
-            raise ConversionError(f"call {call_index}: language and query_id are required")
-        for result_index, item in enumerate(results):
-            occurrences.append({
-                "item": item,
-                "language": language,
-                "query_id": query_id,
-                "evidence_file": evidence_file,
-                "result_index": result_index,
-                "label": f"{evidence_file} results[{result_index}]",
-            })
-    candidates = expected_candidates(occurrences)
-    handoff = {"schema_version": SCHEMA_VERSION, "candidates": candidates}
-    payload = (json.dumps(handoff, ensure_ascii=False, indent=2, sort_keys=False) + "\n").encode("utf-8")
-    _write_new(output, payload)
-    return handoff
+    workspace_fd = attempt_fd = output_parent_fd = -1
+    try:
+        workspace_fd = _open_directory(canonical_workspace)
+        attempt_fd = _open_relative_directory(workspace_fd, attempt.relative_to(workspace))
+        _verify_directory(canonical_workspace, workspace_fd)
+        _verify_directory(attempt, attempt_fd)
+        output_parent_fd = _open_relative_directory(attempt_fd, output.parent.relative_to(attempt))
+        _verify_directory(output.parent, output_parent_fd)
+
+        occurrences = []
+        validated_calls = list(calls)
+        for call_index, call in enumerate(validated_calls):
+            if not isinstance(call, dict):
+                raise ConversionError(f"call {call_index} must be an object")
+        seen_evidence_files: set[str] = set()
+        saw_english = False
+        for call_index, call in enumerate(validated_calls):
+            evidence_file = call.get("evidence_file")
+            if not isinstance(evidence_file, str) or not evidence_file:
+                raise ConversionError(f"call {call_index}: evidence_file is required")
+            if evidence_file in seen_evidence_files:
+                raise ConversionError(f"call {call_index}: evidence_file is duplicated")
+            seen_evidence_files.add(evidence_file)
+            language = call.get("language")
+            if language not in {"zh", "en"}:
+                raise ConversionError(f"call {call_index}: language must be zh or en")
+            if language == "en":
+                saw_english = True
+            elif saw_english:
+                raise ConversionError("canonical P002 calls must place all zh calls before en calls")
+            evidence_relative = Path(evidence_file)
+            if evidence_relative.is_absolute() or ".." in evidence_relative.parts:
+                raise ConversionError(f"call {call_index}: evidence path is unsafe")
+            evidence_path = _absolute_path(workspace / evidence_relative)
+            try:
+                relative_to_attempt = evidence_path.relative_to(attempt)
+            except ValueError as exc:
+                raise ConversionError(f"call {call_index}: evidence is outside current attempt") from exc
+            try:
+                evidence_fd = _open_relative_file(attempt_fd, relative_to_attempt)
+                evidence = _read_json_fd(evidence_fd, evidence_file)
+            except ConversionError:
+                raise
+            except OSError as exc:
+                raise ConversionError(f"call {call_index}: evidence path is unsafe: {exc}") from exc
+            results = _evidence_results(evidence, evidence_file)
+            query_id = call.get("query_id")
+            if not isinstance(query_id, str) or not query_id:
+                raise ConversionError(f"call {call_index}: language and query_id are required")
+            for result_index, item in enumerate(results):
+                occurrences.append({
+                    "item": item,
+                    "language": language,
+                    "query_id": query_id,
+                    "evidence_file": evidence_file,
+                    "result_index": result_index,
+                    "label": f"{evidence_file} results[{result_index}]",
+                })
+        candidates = expected_candidates(occurrences)
+        handoff = {"schema_version": SCHEMA_VERSION, "candidates": candidates}
+        payload = (json.dumps(handoff, ensure_ascii=False, indent=2, sort_keys=False) + "\n").encode("utf-8")
+        _write_new(
+            output,
+            payload,
+            parent_fd=output_parent_fd,
+            guard_paths=((canonical_workspace, workspace_fd), (attempt, attempt_fd), (output.parent, output_parent_fd)),
+        )
+        return handoff
+    except ConversionError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise ConversionError(f"cannot safely bind workspace: {exc}") from exc
+    finally:
+        for fd in (output_parent_fd, attempt_fd, workspace_fd):
+            if fd >= 0:
+                os.close(fd)
 
 
 def _parse_call(raw: str) -> dict:
