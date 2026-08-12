@@ -13,7 +13,7 @@
 - **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
 - **明确初始化合同**：`fetch` 生成目标正文和著录结果，协调者据此创建含 claims、`YYYYMMDD` 日期边界和申请人类型的 `task_info.json`；cutoff 未确认时停止检索。
 - **严格 CDFA 轮次**：专利检索按 `search -> screen -> fetch -> compare` 完成；单篇 `fetch` 校验成功后立即启动该篇 `compare`，同轮任务可交错并发，全部汇合后再决定是否补检。
-- **受约束的全文获取**：`fetch` 每个 attempt 只处理一篇文献；用户提供的本地 PDF 只走 PaddleOCR-VL 和一次 DeepSeek-OCR-2 备用，在线文献按 Google Patents、其他公开来源、EPO 的顺序获取，CN 公开号不调用 EPO 全文。结果由机器生成模板并在选中前校验，所有路径都必须定位于绝对 `workspace_root` 内。
+- **受约束的全文获取**：`fetch` 每个 attempt 只处理一篇文献；用户提供的本地 PDF 只走 PaddleOCR-VL 和一次 DeepSeek-OCR-2 备用，在线文献按 Google Patents、其他公开来源、EPO fallback 的顺序获取，永不调用 PatSnap，CN 公开号不调用 EPO 全文。结果由机器生成模板并在选中前校验，所有路径都必须定位于绝对 `workspace_root` 内。
 - **按缺口动态选择来源**：Feature 的整体建议控制 novelty/default 顺序；gap search 根据当时实际缺失特征判断更可能出现于论文还是专利，首选来源仍有缺口时自动切换后备来源。
 - **论文证据命名空间**：论文逻辑 ID 使用 `NPL:{external_doc_id}`，文件名使用 `NPL_{external_doc_id}`，避免与专利文献冲突。
 - **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
@@ -22,20 +22,20 @@
 
 ## Subagent 分工
 
-| 名称 | 模型 | 职责 |
-| --- | --- | --- |
-| `feature` | `fable` | 拆解权利要求、必要技术特征、英文检索素材和技术问题 |
-| `search` | `fable` | 设计并执行 EPO CQL，输出检索结果 |
-| `screen` | `sonnet` | 摘要初筛，判断 `need_fulltext` / `optional_fulltext` / `not_relevant` |
-| `fetch` | `haiku` | 获取目标专利、候选专利、论文 DOI 或外部文献全文 |
-| `compare` | `opus` | 基于全文做逐特征比对和 A 确认 |
-| `judge` | `opus` | 终审新颖性/创造性，必要时请求公知常识证据 |
-| `report` | `haiku` | 汇集 selected feature、compare 和 judge，直接生成最终中文 Markdown |
-| `paper` | `sonnet` | AMiner 论文检索并补 DOI / `abstract_slice` |
-| `pscreen` | `sonnet` | 只读论文 enriched log 做摘要初筛 |
-| `amendment-review` | `opus` | 回案权利要求权威性、第 33 条、清楚性/支持性和实质修改门 |
-| `reply-review` | `opus` | 判断申请人主张及证据复用路线，给出 final outcome |
-| `reply` | `haiku` | 将 selected 结论写为正式回案 Markdown |
+| 当前名称 | 旧代号 | 模型 | 职责 |
+| --- | --- | --- | --- |
+| `feature` | Agent E | `fable` | 拆解权利要求、必要技术特征、英文检索素材和技术问题 |
+| `search` | Agent C | `fable` | 设计并执行 EPO CQL 或 selected patent-gap 的 PatSnap 检索，输出检索结果 |
+| `screen` | Agent D | `sonnet` | 摘要初筛，判断 `need_fulltext` / `optional_fulltext` / `not_relevant` |
+| `fetch` | Agent F | `haiku` | 获取目标专利、候选专利、论文 DOI 或外部文献全文 |
+| `compare` | Agent A | `opus` | 基于全文做逐特征比对和 A 确认 |
+| `judge` | Agent B | `opus` | 终审新颖性/创造性，必要时请求公知常识证据 |
+| `report` | — | `haiku` | 汇集 selected feature、compare 和 judge，直接生成最终中文 Markdown |
+| `paper` | Agent G | `sonnet` | AMiner 论文检索并补 DOI / `abstract_slice` |
+| `pscreen` | Agent H | `sonnet` | 只读论文 enriched log 做摘要初筛 |
+| `amendment-review` | — | `opus` | 回案权利要求权威性、第 33 条、清楚性/支持性和实质修改门 |
+| `reply-review` | — | `opus` | 判断申请人主张及证据复用路线，给出 final outcome |
+| `reply` | — | `haiku` | 将 selected 结论写为正式回案 Markdown |
 
 ## 规则文件
 
@@ -79,7 +79,85 @@ workspace/{publication_number}/
 | AMiner MCP | 论文标题检索、DOI/摘要补齐 | Python 服务在 `mcp_servers_mac/aminer_mcp/`，论文分支条件触发 | `AMINER_API_KEY` 或 `AMINER_TOKEN` |
 | Anna's Archive MCP | 按 DOI 下载 `pscreen` 放行论文全文 | 本仓库不提交平台二进制；从上游 releases 下载或自行构建到 settings 指定路径 | `ANNAS_SECRET_KEY`, `ANNAS_DOWNLOAD_PATH`, `ANNAS_BASE_URL` |
 
+### PatSnap Gap Search MCP（M2）
+
+构建独立 Go stdio MCP：
+
+```bash
+go build -C /Users/longskyli/Desktop/patent/mcp_servers_mac/patsnap-search-mcp -o /Users/longskyli/Desktop/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp .
+```
+
+运行环境读取 `PATSNAP_API_KEY`、`PATENT_WORKSPACE_ROOT` 以及可选的 `PATSNAP_P002_CALL_CAP`；`PATENT_WORKSPACE_ROOT` 必须是用于保存证据的绝对工作区路径。API Key 唯一填写位置是 CC Switch / Claude 用户级 MCP JSON 中的 `patsnap-search-mcp.env.PATSNAP_API_KEY`；仓库 README、`.env` 和项目级 MCP 配置只保留占位符，不写入真实 key。
+
+在 CC Switch 的用户级 MCP 中注册 stdio 服务（当前 checkout 可直接复制）：
+
+```json
+{
+  "patsnap-search-mcp": {
+    "type": "stdio",
+    "command": "/Users/longskyli/Desktop/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp",
+    "env": {
+      "PATSNAP_API_KEY": "<user-managed-api-key>",
+      "PATENT_WORKSPACE_ROOT": "/Users/longskyli/Desktop/patent/workspace"
+    }
+  }
+}
+```
+
+修改用户级 MCP JSON 后，必须在 CC Switch 对 `patsnap-search-mcp` 执行 Reload；没有 Reload 选项时重启 Claude Code/CC Switch。安全自检只启动本地二进制并请求 `initialize` / `tools/list`，不调用 provider：
+
+```bash
+test -x /Users/longskyli/Desktop/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp
+test -d /Users/longskyli/Desktop/patent/workspace
+python3 - <<'PY'
+import json
+import os
+import subprocess
+
+binary = "/Users/longskyli/Desktop/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp"
+env = {**os.environ, "PATSNAP_API_KEY": "offline-placeholder", "PATENT_WORKSPACE_ROOT": "/Users/longskyli/Desktop/patent/workspace"}
+proc = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+
+def request(message):
+    proc.stdin.write(json.dumps(message) + "\n")
+    proc.stdin.flush()
+    return json.loads(proc.stdout.readline())
+
+try:
+    initialize = request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2024-11-05",
+        "capabilities": {},
+        "clientInfo": {"name": "offline-mcp-check", "version": "1.0"},
+    }})
+    assert initialize["result"]["protocolVersion"] == "2024-11-05"
+    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}) + "\n")
+    proc.stdin.flush()
+    tools = request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    names = [tool["name"] for tool in tools["result"]["tools"]]
+    assert names == ["search_patents"], names
+    print(json.dumps(initialize["result"], ensure_ascii=False, sort_keys=True))
+    print(*names, sep="\n")
+finally:
+    proc.stdin.close()
+    proc.wait(timeout=5)
+PY
+```
+
+PatSnap MCP 只提供一个工具：
+
+- `search_patents`：P002 POST 检索；`query_text` 必须包含 `TACD`，支持 `probe`、1–150 的物化上限、`pub_date_before` 和工作区内的 `output_file`。返回总数/条数、最终查询哈希和证据路径。
+- publication-number handoff 和 EPO 摘要不通过 PatSnap MCP；EPO 的 `get_patent_abstracts` 由独立服务提供，并在内部按 ≤100 条分批。
+
+PatSnap 调用只返回精简摘要；完整成功或失败 provider 响应和不含密钥的请求元数据写入原子证据文件。M2 测试只使用 fake HTTP，不执行真实智慧芽请求。
+
 本机 MCP 由 CC Switch 统一管理并同步到用户级 `~/.claude.json`。仓库不得提交 `.mcp.json`：同名的项目级 MCP 会覆盖 CC Switch 配置，并可能把未展开的凭据占位符传给服务。本地二进制和私密 settings 仍被 `.gitignore` 忽略。公开示例请使用 `{publication_number}`、`{doc_id}` 等语义占位符。
+
+### 检索边界（M5）
+
+- 首轮、`novelty_search` 和 `common_knowledge_evidence` 固定使用 EPO；只有 `gap_search` 的 patent branch 才按中文 PatSnap → 英文 PatSnap → EPO fallback，论文优先 route 仍先走论文。
+- PatSnap 技术内容只能使用 `TACD`；CPC/IPC 等分类和日期只能作辅助过滤。P002 live API 使用 `$W2` 连接声明的多词术语、使用 `$SEN` 连接特征组；多 feature query 的每组单独括号化，中文先行，中文查询不使用 wildcard。
+- accepted PatSnap 路径才是：P002 的两种语言 calls 全部完成 → 独立 stdlib publication-number handoff → EPO `get_patent_abstracts` 内部分批 ≤100 → immutable v2 enriched log → Screen v3 → validator；无 accepted 或 error fallback 不生成 enriched log，改走 EPO v3。PatSnap 只保留 `search_patents`。
+- 每个 `query_id` 默认上限 100；连续两次有效 `total > 100` probe 后才解锁 150。错误不计数也不 reset，`total=0` reset 为 100。
 
 ## 安装
 
@@ -87,7 +165,7 @@ workspace/{publication_number}/
 
 - Claude Code CLI
 - Python 3.10+ 和 `uv`
-- Go 1.20+
+- Go 1.25+
 - Git
 
 初始化：
