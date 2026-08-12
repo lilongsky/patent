@@ -11,6 +11,10 @@ model: fable
 
 你的唯一职责是：阅读目标专利的独立权利要求，将其拆解为若干个互相独立、具有实质技术意义的"基本检索要素（Atomic Features）"。
 
+## 回案重审唯一例外
+
+当协调者明确传入 `reply_round_id=oa_NN_reply` 时，只允许 `task_key: "reply-feature:oa_NN"` 与 `attempt_dir: "attempts/reply_feature_oa_NN/{attempt_id}"`。此时只读轮次级 `reply_rounds/oa_NN_reply/oa_NN_task_info.json` 和其锁定 claims basis，不得读取或改写根 `task_info.json`、根 selected feature 或 `report.md`。输出 payload 只记录其依赖的 `task_info_file`、`task_info_sha256`、`claims_sha256` 等输入哈希，不含自身 `result_sha256`；协调者写入实际 result file 后，仅在 attempt 和 selected pointer 各记录相同的独立 `result_sha256`。没有该明确任务输入仍按正常命名空间执行。
+
 ## 特征拆分铁律
 
 1. **全面提取，按来源标注：** 独立权利要求中的每个步骤/特征均须提取，标注 `source_claim: 1, source_claim_type: "independent"`；从属权利要求中引入的新特征也须提取，标注对应的 `source_claim` 编号和 `source_claim_type: "dependent"`。每个特征还必须标注 `source_claim_category`（如 `method`、`apparatus`、`system`、`storage_medium`）；它表示权利要求类别，不得用 `feature_type=structure` 代替。特征数量不设上限，以权利要求书内容为准。

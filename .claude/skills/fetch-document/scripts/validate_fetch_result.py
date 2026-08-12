@@ -4,24 +4,58 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
 
 CONTRACT_PATH = Path(__file__).parents[1] / "references/result-contract.json"
 LOCAL_PDF_OCR_SOURCES = {"local_pdf", "paddleocr_vl", "deepseek_ocr_2"}
+LOCAL_TARGET_PUBLIC_PDF_SOURCES = {"local_public_pdf", "pypdf", "paddleocr_vl", "deepseek_ocr_2"}
+CASE_DOCUMENT_ROLES = {
+    "previous_office_action",
+    "applicant_statement",
+    "amended_claims",
+    "unchanged_declaration",
+    "current_claims",
+    "original_publication",
+    "original_claims",
+    "original_description",
+    "original_drawings",
+    "original_abstract",
+    "original_abstract_drawings",
+}
+CASE_COPY_RE = re.compile(
+    r"^reply_rounds/(oa_(\d{2})_reply)/inputs/([a-z0-9_]+)/([0-9a-f]{64})(\.[^/]+)$"
+)
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+CASE_TASK_RE = re.compile(r"^case-document:(oa_(\d{2})):([a-z0-9_]+)$")
+CN_A_PUBLICATION_RE = re.compile(r"^CN\d+A$")
+CN_APPLICATION_RE = re.compile(r"^\d{13}$")
+TARGET_APPLICATION_STATUSES = {
+    "not_requested", "passed", "no_match", "ambiguous", "mismatch", "missing", "unavailable", "invalid",
+}
 
 
 def load_contract() -> dict:
     return json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 
 
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def template_for_mode(mode: str, contract: dict) -> dict:
     mode_contract = contract["modes"].get(mode)
     if mode_contract is None:
         raise ValueError(f"unknown mode: {mode}")
-    fields = contract["common_required"] + mode_contract["required"]
+    fields = contract["common_required"] + mode_contract["required"] + mode_contract.get("identity_fields", [])
     template = {field: None for field in fields}
     template["mode"] = mode
     template["attempts"] = []
@@ -32,6 +66,116 @@ def template_for_mode(mode: str, contract: dict) -> dict:
             field: None for field in mode_contract.get("identity_required", [])
         }
     return template
+
+
+def normalize_application_number(value: object) -> str:
+    normalized = re.sub(r"[^A-Za-z0-9]", "", value).upper() if isinstance(value, str) else ""
+    return normalized[2:] if normalized.startswith("CN") else normalized
+
+
+def normalize_doc_id(value: object) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", value).upper() if isinstance(value, str) else ""
+
+
+def validate_target_application_identity(result: dict, errors: list[str], workspace_root: Path) -> None:
+    fields = (
+        "requested_application_number", "resolved_publication_number",
+        "observed_application_number", "application_identity_status",
+    )
+    present = [field in result for field in fields]
+    if not any(present):
+        return  # Legacy publication-number target results remain readable.
+    missing = [field for field in fields if field not in result]
+    if missing:
+        errors.append("target application identity fields must be complete: " + ", ".join(missing))
+        return
+    requested = result["requested_application_number"]
+    resolved = result["resolved_publication_number"]
+    observed = result["observed_application_number"]
+    identity_status = result["application_identity_status"]
+    if identity_status not in TARGET_APPLICATION_STATUSES:
+        errors.append("target application_identity_status is invalid")
+        return
+    if requested is None:
+        if identity_status != "not_requested":
+            errors.append("publication-number target must use application_identity_status=not_requested")
+        if resolved is not None and normalize_doc_id(resolved) != normalize_doc_id(result.get("doc_id")):
+            errors.append("publication-number target resolved_publication_number must match doc_id")
+        return
+    if not isinstance(requested, str) or CN_APPLICATION_RE.fullmatch(normalize_application_number(requested)) is None:
+        errors.append("target requested_application_number is invalid")
+    attempts = [attempt for attempt in result.get("attempts", []) if isinstance(attempt, dict)]
+    discovery_attempts = [
+        attempt for attempt in attempts
+        if attempt.get("source") == "google_patents_application_discovery"
+    ]
+    direct_known_publication = not discovery_attempts
+    local_attempts = [
+        attempt for attempt in attempts
+        if attempt.get("source") == "local_public_pdf"
+        and attempt.get("application_identity_status") == identity_status
+    ]
+    local_public_pdf = result.get("method") == "public_pdf" and bool(local_attempts)
+    if local_public_pdf:
+        if len(local_attempts) != 1 or local_attempts[0].get("status") != "success":
+            errors.append("local public PDF identity attempt must be exactly one successful attempt")
+        else:
+            local_attempt = local_attempts[0]
+            copy_path = local_attempt.get("source_copy_path")
+            copy_sha256 = local_attempt.get("source_copy_sha256")
+            if not isinstance(copy_path, str) or Path(copy_path).is_absolute():
+                errors.append("local public PDF source_copy_path must be task-relative")
+            elif not isinstance(copy_sha256, str) or SHA256_RE.fullmatch(copy_sha256) is None:
+                errors.append("local public PDF source_copy_sha256 is invalid")
+            else:
+                source_copy = (workspace_root / copy_path).resolve()
+                try:
+                    source_copy.relative_to(workspace_root)
+                except ValueError:
+                    errors.append("local public PDF source_copy_path escapes workspace_root")
+                else:
+                    if not source_copy.is_file():
+                        errors.append("local public PDF source copy is missing")
+                    else:
+                        with source_copy.open("rb") as handle:
+                            if handle.read(5) != b"%PDF-":
+                                errors.append("local public PDF source copy is not a PDF")
+                            elif sha256_file(source_copy) != copy_sha256:
+                                errors.append("local public PDF source hash mismatch")
+            if normalize_doc_id(local_attempt.get("observed_publication_number")) != normalize_doc_id(result.get("doc_id")):
+                errors.append("local public PDF observed_publication_number mismatch")
+            if not isinstance(local_attempt.get("expected_title"), str) or not local_attempt["expected_title"].strip() or local_attempt.get("observed_title") != local_attempt["expected_title"]:
+                errors.append("local public PDF title identity mismatch")
+            sources = {str(attempt.get("source", "")).strip().casefold() for attempt in attempts}
+            invalid_sources = sorted(sources - LOCAL_TARGET_PUBLIC_PDF_SOURCES)
+            if invalid_sources:
+                errors.append("local public PDF attempts must use only local PDF or OCR sources: " + ", ".join(invalid_sources))
+    if direct_known_publication and identity_status in {"no_match", "ambiguous", "invalid"}:
+        errors.append("known-publication target cannot use discovery-only application identity status")
+    if identity_status in {"passed", "mismatch", "missing"}:
+        page_attempts = [
+            attempt for attempt in attempts
+            if attempt.get("source") == "google_patents"
+            and attempt.get("application_identity_status") == identity_status
+        ]
+        if not page_attempts and not local_public_pdf:
+            errors.append("application-number target requires a Google Patents page identity attempt or a verified local public-PDF identity attempt")
+    elif direct_known_publication and identity_status == "unavailable" and not any(
+        isinstance(attempt, dict)
+        and attempt.get("source") == "google_patents"
+        and attempt.get("status") == "failed"
+        for attempt in result.get("attempts", [])
+    ):
+        errors.append("known-publication target requires a failed Google Patents page attempt")
+    if identity_status == "passed":
+        if not isinstance(resolved, str) or CN_A_PUBLICATION_RE.fullmatch(normalize_doc_id(resolved)) is None:
+            errors.append("application-number target must resolve one CN A publication")
+        if normalize_doc_id(resolved) != normalize_doc_id(result.get("doc_id")):
+            errors.append("application-number target doc_id must equal resolved_publication_number")
+        if normalize_application_number(observed) != normalize_application_number(requested):
+            errors.append("application-number target observed_application_number mismatch")
+    elif result.get("status") == "success":
+        errors.append("unresolved application-number target must not be successful")
 
 
 def validate_result(
@@ -87,12 +231,24 @@ def validate_result(
             attempt_missing = sorted(attempt_required - attempt.keys())
             if attempt_missing:
                 errors.append(f"attempts[{index}] missing: {', '.join(attempt_missing)}")
+    if result.get("require_ocr") is True:
+        ocr_success = {
+            str(attempt.get("source", "")).strip().casefold()
+            for attempt in (attempts if isinstance(attempts, list) else [])
+            if isinstance(attempt, dict) and attempt.get("status") == "success"
+        } & {"paddleocr_vl", "deepseek_ocr_2"}
+        if not ocr_success:
+            errors.append("require_ocr requires a successful OCR source")
 
     if result.get("status") not in contract["statuses"]:
         errors.append("invalid status")
     method = result.get("method")
     if method is not None and method not in mode_contract.get("methods", []):
         errors.append(f"invalid method for {mode}: {method}")
+    if mode == "target_patent":
+        validate_target_application_identity(result, errors, workspace_root)
+        if method == "google_patents_application_discovery" and result.get("status") == "success":
+            errors.append("application discovery alone cannot be a successful target fetch")
     if mode == "comparative_docs" and method == "local_pdf_ocr":
         sources = {
             str(attempt.get("source", "")).strip().casefold()
@@ -105,6 +261,110 @@ def validate_result(
                 "local_pdf_ocr attempts must use only local PDF or OCR sources: "
                 + ", ".join(invalid_sources)
             )
+    if mode == "case_document":
+        role = result.get("case_document_role")
+        copy_path = result.get("source_copy_path")
+        copy_sha256 = result.get("source_copy_sha256")
+        notice_round = result.get("notice_round")
+        match = CASE_COPY_RE.fullmatch(copy_path) if isinstance(copy_path, str) else None
+        task_match = CASE_TASK_RE.fullmatch(task_key) if isinstance(task_key, str) else None
+        if role not in CASE_DOCUMENT_ROLES:
+            errors.append("case_document_role is invalid")
+        if not isinstance(result.get("application_number"), str) or not result["application_number"].strip():
+            errors.append("case_document requires application_number")
+        if type(notice_round) is not int or not 1 < notice_round < 100:
+            errors.append("case_document notice_round must be 02-99")
+        expected_round_id = f"oa_{notice_round:02d}_reply" if type(notice_round) is int else None
+        if result.get("reply_round_id") != expected_round_id:
+            errors.append("case_document reply_round_id must match notice_round")
+        if not isinstance(copy_sha256, str) or SHA256_RE.fullmatch(copy_sha256) is None:
+            errors.append("case_document source_copy_sha256 is invalid")
+        if (
+            match is None
+            or match.group(3) != role
+            or match.group(4) != copy_sha256
+            or (type(notice_round) is int and int(match.group(2)) != notice_round)
+        ):
+            errors.append("case_document source_copy_path must be an immutable reply input path")
+        if (
+            task_match is None
+            or task_match.group(3) != role
+            or (type(notice_round) is int and int(task_match.group(2)) != notice_round)
+        ):
+            errors.append("case_document task_key must bind role and oa_NN")
+        expected_attempt_dir = (
+            f"attempts/case_document_oa_{notice_round:02d}_{role}/{attempt_id}"
+            if type(notice_round) is int and isinstance(role, str) else None
+        )
+        if result.get("attempt_dir") != expected_attempt_dir:
+            errors.append("case_document attempt_dir must bind role and oa_NN")
+        source_copy = None
+        if isinstance(copy_path, str):
+            candidate = Path(copy_path)
+            if candidate.is_absolute():
+                errors.append("case_document source_copy_path must be task-relative")
+            else:
+                source_copy = (workspace_root / candidate).resolve()
+                try:
+                    source_copy.relative_to(workspace_root)
+                except ValueError:
+                    errors.append("case_document source_copy_path escapes workspace_root")
+                    source_copy = None
+        if source_copy is None or not source_copy.is_file():
+            errors.append("case_document source copy is missing")
+        elif isinstance(copy_sha256, str) and SHA256_RE.fullmatch(copy_sha256):
+            if sha256_file(source_copy) != copy_sha256:
+                errors.append("case_document source copy hash mismatch")
+            if source_copy.suffix.casefold() == ".pdf":
+                with source_copy.open("rb") as handle:
+                    if handle.read(5) != b"%PDF-":
+                        errors.append("case_document source copy PDF magic mismatch")
+        identity = result.get("identity_check")
+        if result.get("status") == "success":
+            if not isinstance(identity, dict) or identity.get("status") != "passed":
+                errors.append("case_document success requires identity_check.status=passed")
+            elif missing_identity := sorted(
+                set(mode_contract.get("identity_required", [])) - identity.keys()
+            ):
+                errors.append("case_document identity_check missing: " + ", ".join(missing_identity))
+            else:
+                expected_app = normalize_application_number(identity.get("expected_application_number"))
+                observed_app = normalize_application_number(identity.get("observed_application_number"))
+                result_app = normalize_application_number(result.get("application_number"))
+                if not all((expected_app, observed_app, result_app)) or expected_app != result_app or observed_app != result_app:
+                    errors.append("case_document identity_check does not match application_number")
+                applicability = identity.get("notice_round_applicability")
+                allowed = {"required"} if role == "previous_office_action" else (
+                    {"required", "not_applicable"} if role == "applicant_statement" else {"not_applicable"}
+                )
+                if applicability not in allowed:
+                    errors.append("case_document identity_check notice_round applicability is invalid for role")
+                elif applicability == "required" and (
+                    identity.get("expected_notice_round") != notice_round
+                    or identity.get("observed_notice_round") != notice_round
+                ):
+                    errors.append("case_document identity_check does not match notice_round")
+                elif applicability == "not_applicable" and (
+                    identity.get("expected_notice_round") is not None
+                    or identity.get("observed_notice_round") is not None
+                ):
+                    errors.append("case_document non-round role must use null notice-round identity fields")
+        if result.get("ocr_source") not in {"native_text", "pypdf", "paddleocr_vl", "deepseek_ocr_2"}:
+            errors.append("case_document ocr_source is invalid")
+        if result.get("status") == "success" and not str(result.get("file_path", "")).endswith(".md"):
+            errors.append("case_document success requires normalized Markdown")
+        sources = [
+            str(attempt.get("source", "")).strip().casefold()
+            for attempt in (attempts if isinstance(attempts, list) else [])
+            if isinstance(attempt, dict)
+        ]
+        invalid_sources = sorted(set(sources) - LOCAL_PDF_OCR_SOURCES - {"local_text", "pypdf", "existing_file"})
+        if invalid_sources:
+            errors.append("case_document attempts must stay local: " + ", ".join(invalid_sources))
+        if sources.count("deepseek_ocr_2") > 1:
+            errors.append("case_document allows at most one deepseek_ocr_2 fallback")
+        if task_match is None:
+            errors.append("case_document task_key must stay outside prior-art document namespaces")
 
     if result.get("status") == "success":
         if fulltext_output_file is None:

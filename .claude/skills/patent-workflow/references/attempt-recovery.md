@@ -11,30 +11,40 @@
 
 ## 文献任务命名空间
 
-对单篇对比文献的 `fetch` / `compare`，协调者必须按下表生成逻辑任务 ID 和物理目录名；这些文献任务的 `task_key` 已是文件系统安全格式，因此 `task_key_fs` 与其完全相同：
+对单篇对比文献的 `fetch` / `compare`，协调者必须区分逻辑任务 ID 和物理目录名。逻辑 `doc_id` 保留 `NPL:{external_doc_id}`；物理 `doc_id_fs` 使用确定性安全映射：普通字母数字/连字符 ID 原样保留，标准 `NPL:arXiv:YYYY.NNNNN` 把 `:` 和 `.` 映射为 `_`，其他含分隔符或下划线的 ID 使用 `~` 加原字符串 ASCII 大写十六进制编码。该分支避免冒号、点号和下划线导致的碰撞；例如 `NPL:arXiv:2211.04337` 映射为 `NPL_arXiv_2211_04337`。`attempt_dir` 使用 `task_key_fs`，不得把逻辑 ID 直接拼入路径：
 
-| 文献类型 | `doc_id` | `task_key` | `task_key_fs` |
+| 文献类型 | `doc_id` | 逻辑 `task_key` | 物理 `task_key_fs` |
 | --- | --- | --- | --- |
-| 专利 fetch | `{doc_id}` | `fetch_{doc_id}` | `fetch_{doc_id}` |
-| 专利 compare | `{doc_id}` | `compare_{doc_id}` | `compare_{doc_id}` |
-| 非专利文献 fetch | `NPL:{external_doc_id}` | `fetch_NPL_{external_doc_id}` | `fetch_NPL_{external_doc_id}` |
-| 非专利文献 compare | `NPL:{external_doc_id}` | `compare_NPL_{external_doc_id}` | `compare_NPL_{external_doc_id}` |
+| 专利 fetch | `{doc_id}` | `fetch_{doc_id}` | `fetch_{doc_id_fs}` |
+| 专利 compare | `{doc_id}` | `compare_{doc_id}` | `compare_{doc_id_fs}` |
+| 非专利文献 fetch | `NPL:{external_doc_id}` | `fetch_NPL_{external_doc_id}` | `fetch_{doc_id_fs}` |
+| 非专利文献 compare | `NPL:{external_doc_id}` | `compare_NPL_{external_doc_id}` | `compare_{doc_id_fs}` |
 
 `NPL` 只表示非专利文献。只要 `doc_type: "patent"` 或 `doc_id` 是专利公开号，`task_key`、`task_key_fs`、`attempt_dir`、`output_file` 和 artifact 路径都不得含 `NPL`。反之，非专利文献必须同时具有 `external_doc_id` 和 `NPL:{external_doc_id}` 逻辑 `doc_id`。
 
-协调者必须在登记 `running_tasks` 前核对这组映射；任一字段不一致时报告 `DOCUMENT_NAMESPACE_MISMATCH` 并停止启动该 attempt。尚未启动的错误登记应直接改正；已经启动或完成的既往 attempt 保持不可变，不重命名、不迁移。
+## 回案 V1 受限例外
+
+`amendment-review:oa_NN`、`reply-review-precheck:oa_NN`、`reply-review:oa_NN`、`reply:oa_NN` 以及回案重审的 `reply-feature:oa_NN`、`reply-compare:oa_NN:<doc_id>`、`reply-judge:oa_NN` 也必须使用 `scripts/start_reply_stage_attempt.py`。重审 compare 启动、验证和中断时必须传 `--doc-id`。precheck 与 final 的 task agent 都是 `reply-review`，而重审 task 使用各自的 feature/compare/judge agent。该 helper 在调用 agent 前原子写入完整 `running_tasks` marker 与 state attempt、再独占创建精确 attempt 目录。agent 只可对 helper `--verify` 成功的精确目录写结果；失败恢复也只可用 helper `--interrupt`。不得手写 running marker、mkdir、删除 history 或把孤立目录追认为 attempt。
+
+`claim_anchor.py` 成功生成 `attempts/amendment_review_oa_NN/attempt_NNN/claim_anchors.json` 后，必须用同一 `start_reply_stage_attempt.py` 的 `--bind-claim-anchor --expected-revision` 受检命令，在锁内一次同步 attempt 与 running marker；不得用通用 state patch 追加 anchor metadata。
+
+`reply-judge:oa_NN` 启动还必须由同一 helper 将 selected `reply-review-precheck:oa_NN` 的精确 result path 登记为 judge attempt input；judge 输出和后续候选/最终校验必须再次核对该文件实际 SHA-256、`schema_version=2` 与完整 basis 集合。缺少或不一致时不得启动、选择或继续下游。
+
+仅在已加载 `reply-office-action.md` 且 state 有对应 `reply_rounds.oa_NN_reply` 时，允许 `case-document:oa_NN:<role>` / `attempts/case_document_oa_NN_<role>/...`，以及实质修改后的 `reply-feature:oa_NN`、`reply-compare:oa_NN:<doc_id>`、`reply-judge:oa_NN` / 对应 `attempts/reply_<agent>_oa_NN.../`。这些 key 必须带 `reply_round_id`，只能消费轮次 task_info 和既有 selected D1/D2，绝不替代根任务或通用调度。`reply` attempt 的 `output_file` 必须位于 `attempts/reply_oa_NN/<attempt_id>/`；本轮固定 `reply_rounds/oa_NN_reply/` 文件名只是当前 selected 的 `delivery_file` 副本。旧 attempt/result 永远只指向自己的 attempt-local Markdown，不得指向会被后续 attempt 更新的根文件。
+
+协调者必须在登记 `running_tasks` 前核对这组映射；任一字段不一致时报告 `DOCUMENT_NAMESPACE_MISMATCH` 并停止启动该 attempt。尚未启动的错误登记应直接改正；已经启动或完成的既往 attempt 保持不可变，不重命名、不迁移。`case-document:oa_NN:<role>` 是唯一例外：必须由 `scripts/start_reply_case_document_attempt.py` 先完整校验，再以一次 state transaction 登记 task、attempt 和 `running_tasks`，随后独占创建精确目录；协调者和 `fetch` 都不得替代该 helper 的登记或 mkdir。
 
 ## 启动协议
 
-1. 协调者先在 `workflow_state.json.running_tasks` 登记 `task_key`、`agent`、`attempt_id`、输入文件、`output_file`、`attempt_dir`、`status: running`，再启动 agent。后续推进依赖该结果时必须等待其完成或按本合同标记失败/中断；不得以后台启动代替结果确认。
+1. 协调者先在 `workflow_state.json.running_tasks` 登记 `task_key`、`agent`、`attempt_id`、输入文件、`output_file`、`attempt_dir`、`status: running`，再启动 agent。`case-document:oa_NN:<role>` 必须调用 `start_reply_case_document_attempt.py --expected-revision` 完成这一步；agent 只可在 `--verify` 成功后执行。后续推进依赖该结果时必须等待其完成或按本合同标记失败/中断；不得以后台启动代替结果确认。
 2. 每次调用只包含一个 agent 合同允许的最小任务：一个 round、一个文献或一次 judge。`fetch` / `compare` 禁止接收文献列表。
 3. 协调者必须传入绝对 `workspace_root`；agent 必须使用任务消息传入的精确输入和输出指针，并把每个相对指针解析为 `workspace_root/{relative_path}`，不得扫描目录猜测“最新”文件、相对进程 cwd 解析或回退到固定旧路径。
-4. agent 开始时用 Bash `mkdir -p "{workspace_root}/{attempt_dir}"`；需要子目录时一并创建。Bash 只用于目录创建和合同明确允许的原子移动，不得用 `cat`、重定向或脚本写 JSON。
+4. 除 `case-document` 与回案 `amendment-review` / `reply-review-precheck` / `reply-review` / `reply` 外，agent 开始时用 Bash `mkdir -p "{workspace_root}/{attempt_dir}"`；需要子目录时一并创建。这些受限回案任务的根 attempt 目录仅能由相应 start helper 创建，agent 在 `--verify` 后只能创建任务指定的 attempt 内子文件。Bash 只用于目录创建和合同明确允许的原子移动，不得用 `cat`、重定向或脚本写 JSON。
 5. 非 `report` 的 `output_file` 已存在时先 Read：JSON 完整且 `task_key` / `attempt_id` 匹配则直接复用；无效或身份不匹配则报告 `output_collision`，不得覆盖。`report.md` 已存在时不得启动 `report` agent，先按下述中断恢复规则处理。
 
 ## 结果选择
 
-attempt 结果不可覆盖。协调者必须在显式 `workspace_root` 下校验结果最小字段和 artifact，确认结果与 artifact 均未逃逸该根目录后，才能将 attempt 写入对应 task/document 的 `attempts` 并设置 `selected_attempt`。下游只接收 state 指向的 selected 结果文件；不得通过固定文件名、目录顺序或修改时间选择结果。
+attempt 结果不可覆盖。结果 payload 不含自身 `result_sha256`；协调者必须在显式 `workspace_root` 下校验结果最小字段和 artifact，确认结果与 artifact 均未逃逸该根目录后，才能将 attempt 写入对应 task/document 的 `attempts` 并设置 `selected_attempt`。需要选择的 JSON/Markdown 结果由协调者对实际文件计算 SHA-256；generic CLI 仅可在当前唯一 running、未 selected attempt 上首次登记该 hash，`input_files`、`artifact_files` 和 claim-anchor metadata 只能由 checked helper 同步，历史或已有 hash 不可改写。候选门随后在锁内登记 selected pointer 的相同 `result_sha256`，并核对三方一致。下游只接收 state 指向的 selected 结果文件；不得通过固定文件名、目录顺序或修改时间选择结果。
 
 第一个通过校验并被协调者选中的 attempt 保持有效。较早的中断 attempt 延迟完成时只登记为 `late_completed`；较晚的重复结果登记为 `superseded`，二者均不得自动替换 `selected_attempt`。
 

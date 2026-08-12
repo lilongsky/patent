@@ -1,5 +1,7 @@
 import importlib.util
+import hashlib
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -43,9 +45,9 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                 second_waiting.set()
                 return real_flock(descriptor, operation)
 
-            def delayed_replace(source, destination):
+            def delayed_replace(source, destination, **kwargs):
                 self.assertTrue(release_first.wait(2))
-                return real_replace(source, destination)
+                return real_replace(source, destination, **kwargs)
 
             with (
                 mock.patch.object(UPDATER.fcntl, "flock", side_effect=observed_flock),
@@ -107,6 +109,308 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             self.assertEqual(updated["running_tasks"], [])
             self.assertEqual(updated["paper_rounds"]["round_001"]["status"], "completed")
 
+    def test_before_replace_parent_swap_cannot_delete_external_temp_victim(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent = root / "task"
+            parent.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            state_path = parent / "workflow_state.json"
+            state_path.write_text('{"revision": 1, "phase": "old"}', encoding="utf-8")
+            before = state_path.read_bytes()
+            moved = root / "task.moved"
+            victim = None
+
+            def attack():
+                nonlocal victim
+                temporary = next(parent.glob(".workflow_state.json.*.tmp"))
+                victim = outside / temporary.name
+                parent.rename(moved)
+                parent.symlink_to(outside, target_is_directory=True)
+                victim.write_bytes(b"outside victim")
+                raise RuntimeError("abort before replace")
+
+            try:
+                with self.assertRaisesRegex(RuntimeError, "abort before replace"):
+                    UPDATER.update_state_checked(
+                        state_path,
+                        1,
+                        lambda _snapshot: [{"op": "replace", "path": "/phase", "value": "new"}],
+                        before_replace=attack,
+                    )
+                self.assertIsNotNone(victim)
+                self.assertEqual(victim.read_bytes(), b"outside victim")
+                self.assertEqual((moved / state_path.name).read_bytes(), before)
+                self.assertEqual(list(moved.glob(".workflow_state.json.*.tmp")), [])
+            finally:
+                if parent.is_symlink():
+                    parent.unlink()
+                if moved.exists():
+                    moved.rename(parent)
+
+    def test_after_replace_parent_swap_rolls_back_on_pinned_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent = root / "task"
+            parent.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            state_path = parent / "workflow_state.json"
+            state_path.write_text('{"revision": 1, "phase": "old"}', encoding="utf-8")
+            before = state_path.read_bytes()
+            moved = root / "task.moved"
+            victim = outside / state_path.name
+            victim_bytes = b"outside state victim"
+            victim.write_bytes(victim_bytes)
+
+            def attack():
+                parent.rename(moved)
+                parent.symlink_to(outside, target_is_directory=True)
+                raise RuntimeError("abort after replace")
+
+            try:
+                with self.assertRaisesRegex(RuntimeError, "abort after replace"):
+                    UPDATER.update_state_checked(
+                        state_path,
+                        1,
+                        lambda _snapshot: [{"op": "replace", "path": "/phase", "value": "new"}],
+                        after_replace=attack,
+                    )
+                self.assertEqual(victim.read_bytes(), victim_bytes)
+                self.assertEqual((moved / state_path.name).read_bytes(), before)
+                self.assertEqual(json.loads((moved / state_path.name).read_text()), {"revision": 1, "phase": "old"})
+            finally:
+                if parent.is_symlink():
+                    parent.unlink()
+                if moved.exists():
+                    moved.rename(parent)
+
+    def test_after_replace_failure_retries_one_failed_rollback_and_keeps_old_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            original = b'{"revision": 7, "selected": "old"}\n'
+            state_path.write_bytes(original)
+            real_replace = UPDATER.os.replace
+            state_replace_calls = 0
+
+            def fail_first_rollback(source, destination, **kwargs):
+                nonlocal state_replace_calls
+                if Path(destination).name == state_path.name:
+                    state_replace_calls += 1
+                    if state_replace_calls == 2:
+                        raise OSError("injected rollback failure")
+                return real_replace(source, destination, **kwargs)
+
+            with mock.patch.object(UPDATER.os, "replace", side_effect=fail_first_rollback):
+                with self.assertRaisesRegex(RuntimeError, "dependency check failed"):
+                    UPDATER.update_state_checked(
+                        state_path,
+                        7,
+                        lambda _snapshot: [{"op": "replace", "path": "/selected", "value": "new"}],
+                        after_replace=lambda: (_ for _ in ()).throw(RuntimeError("dependency check failed")),
+                    )
+
+            self.assertEqual(state_path.read_bytes(), original)
+            self.assertFalse((state_path.parent / ".workflow_state.json.recovery").exists())
+            self.assertEqual(list(state_path.parent.glob(".workflow_state.json.*")), [])
+
+    def test_persistent_rollback_failure_retains_marker_and_is_recoverable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            original = b'{"revision": 7, "selected": "old"}\n'
+            state_path.write_bytes(original)
+            real_replace = UPDATER.os.replace
+            state_replace_calls = 0
+
+            def fail_all_rollback_replaces(source, destination, **kwargs):
+                nonlocal state_replace_calls
+                if Path(destination).name == state_path.name:
+                    state_replace_calls += 1
+                    if state_replace_calls >= 2:
+                        raise OSError("persistent rollback failure")
+                return real_replace(source, destination, **kwargs)
+
+            with mock.patch.object(UPDATER.os, "replace", side_effect=fail_all_rollback_replaces):
+                with self.assertRaisesRegex(
+                    UPDATER.StateRecoveryError,
+                    "workflow state rollback failed; recovery marker retained",
+                ):
+                    UPDATER.update_state_checked(
+                        state_path,
+                        7,
+                        lambda _snapshot: [{"op": "replace", "path": "/selected", "value": "new"}],
+                        after_replace=lambda: (_ for _ in ()).throw(RuntimeError("dependency check failed")),
+                    )
+
+            self.assertNotEqual(state_path.read_bytes(), original)
+            self.assertTrue((state_path.parent / ".workflow_state.json.recovery").exists())
+            self.assertEqual(list(state_path.parent.glob(".workflow_state.json.rollback.*.tmp")), [])
+            with self.assertRaisesRegex(UPDATER.StateRecoveryError, "read-only validation stopped"):
+                UPDATER.read_state_readonly(state_path)
+
+            payload, _mode = UPDATER.read_recovered_state(state_path)
+            self.assertEqual(payload, original)
+            self.assertFalse((state_path.parent / ".workflow_state.json.recovery").exists())
+
+    def test_rollback_refuses_unrecognized_state_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_bytes(b'{"revision": 7, "selected": "old"}\n')
+            unexpected = b'{"revision": 99, "selected": "external"}\n'
+
+            def replace_state_then_external_write():
+                state_path.write_bytes(unexpected)
+                raise RuntimeError("dependency check failed")
+
+            with self.assertRaisesRegex(
+                UPDATER.StateRecoveryError,
+                "workflow state rollback failed; recovery marker retained",
+            ):
+                UPDATER.update_state_checked(
+                    state_path,
+                    7,
+                    lambda _snapshot: [{"op": "replace", "path": "/selected", "value": "new"}],
+                    after_replace=replace_state_then_external_write,
+                )
+
+            self.assertEqual(state_path.read_bytes(), unexpected)
+            self.assertTrue((state_path.parent / ".workflow_state.json.recovery").exists())
+
+    def test_committed_marker_clear_failure_keeps_committed_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text('{"revision": 7, "selected": "old"}\n', encoding="utf-8")
+            marker_name = ".workflow_state.json.recovery"
+            real_unlink = UPDATER.os.unlink
+            clear_failures = 0
+
+            def fail_first_marker_unlink(name, **kwargs):
+                nonlocal clear_failures
+                if Path(name).name == marker_name:
+                    clear_failures += 1
+                    if clear_failures == 1:
+                        raise OSError("injected marker cleanup failure")
+                return real_unlink(name, **kwargs)
+
+            with mock.patch.object(UPDATER.os, "unlink", side_effect=fail_first_marker_unlink):
+                self.assertEqual(
+                    UPDATER.update_state(
+                        state_path,
+                        7,
+                        [{"op": "replace", "path": "/selected", "value": "new"}],
+                    ),
+                    8,
+                )
+
+            self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["selected"], "new")
+            self.assertFalse((state_path.parent / marker_name).exists())
+            self.assertEqual(clear_failures, 2)
+
+    def test_readonly_accepts_verified_committed_marker_without_clearing_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text('{"revision": 7, "selected": "old"}\n', encoding="utf-8")
+            marker_name = ".workflow_state.json.recovery"
+            real_unlink = UPDATER.os.unlink
+
+            def refuse_marker_unlink(name, **kwargs):
+                if Path(name).name == marker_name:
+                    raise OSError("persistent marker cleanup failure")
+                return real_unlink(name, **kwargs)
+
+            with mock.patch.object(UPDATER.os, "unlink", side_effect=refuse_marker_unlink):
+                with self.assertWarns(RuntimeWarning):
+                    self.assertEqual(
+                        UPDATER.update_state(
+                            state_path,
+                            7,
+                            [{"op": "replace", "path": "/selected", "value": "new"}],
+                        ),
+                        8,
+                    )
+                before = state_path.read_bytes()
+                payload, _mode = UPDATER.read_state_readonly(state_path)
+                self.assertEqual(payload, before)
+                self.assertTrue((state_path.parent / marker_name).exists())
+
+            UPDATER.recover_state(state_path)
+            self.assertFalse((state_path.parent / marker_name).exists())
+
+    def test_corrupt_or_mismatched_marker_fails_closed_without_state_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            original = b'{"revision": 7, "selected": "old"}\n'
+            state_path.write_bytes(original)
+            marker = state_path.parent / ".workflow_state.json.recovery"
+
+            marker.write_bytes(b"not a recovery record")
+            with self.assertRaisesRegex(UPDATER.StateRecoveryError, "recovery marker is invalid"):
+                UPDATER.read_state_readonly(state_path)
+            self.assertEqual(state_path.read_bytes(), original)
+
+            marker.write_bytes(
+                UPDATER._recovery_bytes(
+                    state_path.name,
+                    "committed",
+                    original,
+                    b'{"revision": 8, "selected": "new"}\n',
+                    0o600,
+                )
+            )
+            with self.assertRaisesRegex(UPDATER.StateRecoveryError, "does not match state"):
+                UPDATER.read_state_readonly(state_path)
+            self.assertEqual(state_path.read_bytes(), original)
+
+    def test_recovery_marker_reverts_state_after_post_replace_termination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            original = b'{"revision": 7, "selected": "old"}\n'
+            state_path.write_bytes(original)
+
+            def terminate_after_publish():
+                raise KeyboardInterrupt
+
+            with self.assertRaises(KeyboardInterrupt):
+                UPDATER.update_state_checked(
+                    state_path,
+                    7,
+                    lambda _snapshot: [{"op": "replace", "path": "/selected", "value": "new"}],
+                    after_replace=terminate_after_publish,
+                )
+
+            self.assertNotEqual(state_path.read_bytes(), original)
+            self.assertTrue((state_path.parent / ".workflow_state.json.recovery").exists())
+            with self.assertRaisesRegex(UPDATER.StateRecoveryError, "read-only validation stopped"):
+                UPDATER.read_state_readonly(state_path)
+            self.assertNotEqual(state_path.read_bytes(), original)
+
+            payload, _mode = UPDATER.read_recovered_state(state_path)
+            self.assertEqual(payload, original)
+            self.assertFalse((state_path.parent / ".workflow_state.json.recovery").exists())
+
+    def test_fresh_failed_update_leaves_no_sidecar_lock_or_temp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory) / "task"
+            parent.mkdir()
+            state_path = parent / "workflow_state.json"
+            state_path.write_text('{"revision": 1, "phase": "old"}', encoding="utf-8")
+            before = state_path.read_bytes()
+
+            def reject(_snapshot):
+                raise ValueError("candidate rejected")
+
+            with self.assertRaisesRegex(ValueError, "candidate rejected"):
+                UPDATER.update_state_checked(
+                    state_path,
+                    1,
+                    reject,
+                )
+
+            self.assertEqual(state_path.read_bytes(), before)
+            self.assertFalse((parent / ".workflow_state.json.lock").exists())
+            self.assertEqual(list(parent.glob(".workflow_state.json.*")), [])
+
     def test_revision_conflict_preserves_state(self):
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "workflow_state.json"
@@ -136,6 +440,632 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                 )
 
             self.assertEqual(state_path.read_bytes(), original_bytes)
+
+    def test_checked_callback_cannot_mutate_or_partially_write_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text('{"revision": 3, "phase": "search"}', encoding="utf-8")
+            before = state_path.read_bytes()
+
+            def invalid_builder(snapshot):
+                snapshot["phase"] = "judge"
+                raise ValueError("candidate rejected")
+
+            with self.assertRaisesRegex(ValueError, "candidate rejected"):
+                UPDATER.update_state_checked(state_path, 3, invalid_builder)
+            self.assertEqual(before, state_path.read_bytes())
+
+    def test_generic_cli_guard_reserves_reply_selection_transitions(self):
+        forbidden = [
+            {"op": "replace", "path": "/tasks", "value": {}},
+            {"op": "replace", "path": "/tasks/reply~1oa_03/status", "value": "completed"},
+            {"op": "add", "path": "/tasks/reply-review~1oa_03/selected_attempt", "value": "attempt_001"},
+            {"op": "add", "path": "/tasks/reply-review-precheck~1oa_03/selected_attempt", "value": "attempt_001"},
+            {"op": "replace", "path": "/tasks/amendment-review~1oa_03/attempts/0/status", "value": "completed"},
+            {"op": "add", "path": "/reply_rounds/oa_03_reply/selected_reply", "value": {}},
+            {"op": "add", "path": "/reply_rounds/oa_03_reply/selected_reply_precheck", "value": {}},
+            {"op": "add", "path": "/reply_rounds/oa_03_reply/selected_case_documents", "value": {}},
+            {"op": "add", "path": "/reply_rounds/oa_03_reply/selected_evidence_recheck", "value": {}},
+            {"op": "replace", "path": "/reply_rounds/oa_03_reply/status", "value": "reply_prechecked"},
+            {"op": "replace", "path": "/reply_rounds/oa_03_reply/status", "value": "drafted"},
+            {"op": "add", "path": "/reply_rounds/oa_03_reply", "value": {"status": "completed"}},
+            {"op": "replace", "path": "/reply_rounds", "value": {}},
+        ]
+        for operation in forbidden:
+            with self.subTest(path=operation["path"]):
+                with self.assertRaisesRegex(ValueError, "reserved for validate_reply_candidate --apply"):
+                    UPDATER.reject_cli_reply_selection_operations([operation])
+
+        for operation in [
+            {"op": "add", "path": "/tasks/amendment-review~1oa_03/attempts/0/input_files/-", "value": "anchor.json"},
+            {"op": "replace", "path": "/tasks/amendment-review~1oa_03/attempts/0/claim_anchor_sha256", "value": "0" * 64},
+        ]:
+            with self.assertRaisesRegex(ValueError, "metadata"):
+                UPDATER.reject_cli_reply_selection_operations([operation])
+        UPDATER.reject_cli_reply_selection_operations([
+            {"op": "replace", "path": "/reply_rounds/oa_03_reply/status", "value": "input_ready"},
+            {"op": "add", "path": "/reply_rounds/oa_03_reply", "value": {"status": "input_ready"}},
+        ])
+
+    def test_generic_cli_guard_rejects_existing_reply_round_identity(self):
+        original = {
+            "revision": 1,
+            "reply_rounds": {"oa_03_reply": {
+                "notice_round": 3,
+                "application_number": "CN2024000001A",
+                "status": "completed",
+                "input_manifest_file": "reply_rounds/oa_03_reply/input_manifests/manifest.json",
+                "input_manifest_sha256": "0" * 64,
+                "input_manifest_snapshot_file": ".reply-snapshots/" + "0" * 64 + ".json",
+                "oa_task_info_file": "reply_rounds/oa_03_reply/oa_03_task_info.json",
+                "oa_task_info_sha256": "1" * 64,
+                "oa_task_info_snapshot_file": ".reply-snapshots/" + "1" * 64 + ".json",
+                "selected_reply": {"task_key": "reply:oa_03", "attempt_id": "attempt_001"},
+            }},
+        }
+        for field in (
+            "notice_round", "application_number", "input_manifest_file", "input_manifest_sha256",
+            "input_manifest_snapshot_file", "oa_task_info_file", "oa_task_info_sha256",
+            "oa_task_info_snapshot_file",
+        ):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                state_path = Path(directory) / "workflow_state.json"
+                state_path.write_text(json.dumps(original), encoding="utf-8")
+                before = state_path.read_bytes()
+                with self.assertRaisesRegex(ValueError, "round identity is immutable"):
+                    UPDATER.update_state(
+                        state_path, 1,
+                        [{"op": "replace", "path": f"/reply_rounds/oa_03_reply/{field}", "value": "changed"}],
+                        protect_reply_selection=True,
+                    )
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_generic_cli_rejects_move_copy_from_reply_round_identity(self):
+        original = {
+            "revision": 1,
+            "misc": "unchanged",
+            "reply_rounds": {"oa_03_reply": {
+                "application_number": "CN2024000001A",
+            }},
+        }
+        for operation in (
+            {
+                "op": "move",
+                "from": "/reply_rounds/oa_03_reply/application_number",
+                "path": "/misc",
+            },
+            {
+                "op": "copy",
+                "from": "/reply_rounds/oa_03_reply/application_number",
+                "path": "/misc",
+            },
+        ):
+            with self.subTest(operation=operation["op"]), tempfile.TemporaryDirectory() as directory:
+                state_path = Path(directory) / "workflow_state.json"
+                state_path.write_text(json.dumps(original), encoding="utf-8")
+                before = state_path.read_bytes()
+                with self.assertRaisesRegex(ValueError, "operations require op=add\\|replace\\|remove"):
+                    UPDATER.update_state(state_path, 1, [operation], protect_reply_selection=True)
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_generic_cli_guard_rejects_overlapping_paths_and_terminal_round_rewrites(self):
+        state = {
+            "tasks": {"reply-review:oa_03": {"status": "completed", "attempts": [{"status": "completed"}]}},
+            "reply_rounds": {"oa_03_reply": {
+                "status": "completed",
+                "selected_case_documents": {"current_claims": {"result_file": "old"}},
+                "selected_evidence_recheck": {"judge": {"result_file": "old"}},
+                "selected_reply": {"result_file": "old"},
+            }},
+        }
+        forbidden = [
+            {"op": "replace", "path": "/tasks/reply-review:oa_03/status/child", "value": "running"},
+            {"op": "replace", "path": "/tasks/reply-review:oa_03/selected_attempt/child", "value": "attempt_002"},
+            {"op": "replace", "path": "/tasks/reply-review:oa_03/attempts/0/status/child", "value": "running"},
+            {"op": "replace", "path": "/reply_rounds/oa_03_reply/selected_reply/result_file", "value": "new"},
+            {"op": "replace", "path": "/reply_rounds/oa_03_reply/selected_case_documents", "value": {}},
+            {"op": "replace", "path": "/reply_rounds/oa_03_reply/selected_case_documents/current_claims/result_file", "value": "new"},
+            {"op": "replace", "path": "/reply_rounds/oa_03_reply/selected_evidence_recheck/judge/result_file", "value": "new"},
+            {"op": "remove", "path": "/reply_rounds/oa_03_reply/status"},
+            {"op": "replace", "path": "/reply_rounds/oa_03_reply/status", "value": "input_ready"},
+            {"op": "replace", "path": "/reply_rounds/oa_03_reply", "value": {"status": "input_ready"}},
+        ]
+        for operation in forbidden:
+            with self.subTest(path=operation["path"]):
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path = Path(directory) / "workflow_state.json"
+                    state_path.write_text(json.dumps({"revision": 1, **state}), encoding="utf-8")
+                    before = state_path.read_bytes()
+                    with self.assertRaisesRegex(ValueError, "reserved for validate_reply_candidate --apply"):
+                        UPDATER.update_state(state_path, 1, [operation], protect_reply_selection=True)
+                    self.assertEqual(state_path.read_bytes(), before)
+                    self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["revision"], 1)
+
+    def test_generic_cli_guard_reserves_all_reply_v1_task_namespaces(self):
+        roots = [
+            "/tasks/case-document:oa_03:current_claims",
+            "/tasks/case-document~1oa_03~1current_claims",
+            "/tasks/reply-feature:oa_03",
+            "/tasks/reply-feature~1oa_03",
+            "/tasks/reply-compare:oa_03:D1",
+            "/tasks/reply-compare~1oa_03~1D1",
+            "/tasks/reply-judge:oa_03",
+            "/tasks/reply-judge~1oa_03",
+        ]
+        suffixes = ("", "/selected_attempt", "/status", "/attempts", "/attempts/0", "/attempts/0/status")
+        for root in roots:
+            for suffix in suffixes:
+                operation = {"op": "replace", "path": root + suffix, "value": {}}
+                with self.subTest(path=operation["path"]):
+                    with self.assertRaisesRegex(ValueError, "reserved for validate_reply_candidate --apply"):
+                        UPDATER.reject_cli_reply_selection_operations([operation])
+
+    def test_generic_cli_guard_reserves_reply_v1_running_markers_and_preserves_state(self):
+        original = {
+            "revision": 1,
+            "tasks": {"reply-feature:oa_03": {"status": "running"}},
+            "running_tasks": [{"task_key": "reply-feature:oa_03", "status": "running"}],
+        }
+        forbidden = [
+            {"op": "remove", "path": "/running_tasks/0"},
+            {"op": "replace", "path": "/running_tasks/0", "value": {"task_key": "search"}},
+            {"op": "replace", "path": "/running_tasks/0/status", "value": "done"},
+            {"op": "replace", "path": "/running_tasks", "value": []},
+            {"op": "add", "path": "/running_tasks/-", "value": {"task_key": "reply-judge:oa_03"}},
+        ]
+        for operation in forbidden:
+            with self.subTest(path=operation["path"]):
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path = Path(directory) / "workflow_state.json"
+                    state_path.write_text(json.dumps(original), encoding="utf-8")
+                    before = state_path.read_bytes()
+                    with self.assertRaisesRegex(ValueError, "running marker is reserved"):
+                        UPDATER.update_state(state_path, 1, [operation], protect_reply_selection=True)
+                    self.assertEqual(state_path.read_bytes(), before)
+                    self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["revision"], 1)
+
+    def test_generic_cli_guard_rejects_running_marker_index_shift_transaction(self):
+        original = {
+            "revision": 1,
+            "tasks": {},
+            "running_tasks": [{"task_key": "search"}, {"task_key": "reply-feature:oa_03"}],
+        }
+        operations = [
+            {"op": "remove", "path": "/running_tasks/0"},
+            {"op": "remove", "path": "/running_tasks/0"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps(original), encoding="utf-8")
+            before = state_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "running marker is reserved"):
+                UPDATER.update_state(state_path, 1, operations, protect_reply_selection=True)
+            self.assertEqual(state_path.read_bytes(), before)
+            self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["revision"], 1)
+
+    def test_generic_cli_guard_rejects_reply_v1_identity_and_attempt_parents(self):
+        original = {
+            "revision": 1,
+            "tasks": {
+                "reply-feature:oa_03": {
+                    "agent": "feature",
+                    "reply_round_id": "oa_03_reply",
+                    "status": "running",
+                    "attempts": [{
+                        "attempt_id": "attempt_001",
+                        "attempt_dir": "attempts/reply_feature_oa_03/attempt_001",
+                        "output_file": "attempts/reply_feature_oa_03/attempt_001/result.json",
+                        "status": "running",
+                        "input_files": [],
+                        "artifact_files": [],
+                    }],
+                }
+            },
+            "running_tasks": [],
+        }
+        forbidden_paths = [
+            "/tasks/reply-feature:oa_03",
+            "/tasks/reply-feature~1oa_03",
+            "/tasks/reply-feature:oa_03/agent",
+            "/tasks/reply-feature~1oa_03/reply_round_id",
+            "/tasks/reply-feature:oa_03/attempts",
+            "/tasks/reply-feature~1oa_03/attempts/0",
+            "/tasks/reply-feature:oa_03/attempts/-",
+            "/tasks/reply-feature:oa_03/attempts/0/attempt_id",
+            "/tasks/reply-feature~1oa_03/attempts/0/attempt_dir",
+            "/tasks/reply-feature:oa_03/attempts/0/output_file",
+            "/tasks/reply-feature:oa_03/attempts/0/delivery_file",
+            "/tasks/reply-feature:oa_03/attempts/0/task_key",
+            "/tasks/reply-feature:oa_03/attempts/00/attempt_id",
+            "/tasks/case-document~1oa_03~1current_claims/agent",
+            "/tasks/reply-compare~1oa_03~1D1/attempts/0/output_file",
+            "/tasks/reply-judge:oa_03/attempts/0/status/child",
+            "/tasks/reply-feature:oa_03/attempts/0/input_files/0/extra",
+        ]
+        for path in forbidden_paths:
+            with self.subTest(path=path):
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path = Path(directory) / "workflow_state.json"
+                    state_path.write_text(json.dumps(original), encoding="utf-8")
+                    before = state_path.read_bytes()
+                    with self.assertRaisesRegex(ValueError, "Reply V1 task identity/selection"):
+                        UPDATER.update_state(
+                            state_path, 1,
+                            [{"op": "replace", "path": path, "value": {}}],
+                            protect_reply_selection=True,
+                        )
+                    self.assertEqual(state_path.read_bytes(), before)
+                    self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["revision"], 1)
+
+    def test_running_marker_index_shift_is_rejected_by_guard_function(self):
+        state = {
+            "running_tasks": [{"task_key": "search"}, {"task_key": "reply-feature:oa_03"}],
+        }
+        operations = [
+            {"op": "remove", "path": "/running_tasks/0"},
+            {"op": "remove", "path": "/running_tasks/0"},
+        ]
+        with self.assertRaisesRegex(ValueError, "running marker is reserved"):
+            UPDATER.reject_cli_reply_selection_operations(operations, state)
+
+    def test_checked_candidate_path_can_update_lifecycle_and_marker(self):
+        original = {
+            "revision": 1,
+            "tasks": {
+                "reply-feature:oa_03": {
+                    "status": "running",
+                    "selected_attempt": None,
+                    "attempts": [{"status": "running"}],
+                }
+            },
+            "running_tasks": [{"task_key": "reply-feature:oa_03", "status": "running"}],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps(original), encoding="utf-8")
+
+            revision = UPDATER.update_state_checked(
+                state_path,
+                1,
+                lambda _snapshot: [
+                    {"op": "replace", "path": "/tasks/reply-feature:oa_03/status", "value": "completed"},
+                    {"op": "replace", "path": "/tasks/reply-feature:oa_03/selected_attempt", "value": "attempt_001"},
+                    {"op": "replace", "path": "/tasks/reply-feature:oa_03/attempts/0/status", "value": "completed"},
+                    {"op": "remove", "path": "/running_tasks/0"},
+                ],
+            )
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(revision, 2)
+            self.assertEqual(updated["revision"], 2)
+            self.assertEqual(updated["tasks"]["reply-feature:oa_03"]["status"], "completed")
+            self.assertEqual(updated["tasks"]["reply-feature:oa_03"]["selected_attempt"], "attempt_001")
+            self.assertEqual(updated["running_tasks"], [])
+
+    def test_generic_cli_allows_first_running_result_hash_registration(self):
+        original = {
+            "revision": 1,
+            "tasks": {
+                "reply-feature:oa_03": {
+                    "agent": "feature",
+                    "reply_round_id": "oa_03_reply",
+                    "status": "running",
+                    "attempts": [{
+                        "attempt_id": "attempt_001",
+                        "status": "running",
+                        "input_files": [],
+                        "artifact_files": [],
+                        "attempt_dir": "attempts/reply_feature_oa_03/attempt_001",
+                        "output_file": "attempts/reply_feature_oa_03/attempt_001/result.json",
+                    }],
+                }
+            },
+            "running_tasks": [{
+                "task_key": "reply-feature:oa_03",
+                "agent": "feature",
+                "attempt_id": "attempt_001",
+                "attempt_dir": "attempts/reply_feature_oa_03/attempt_001",
+                "output_file": "attempts/reply_feature_oa_03/attempt_001/result.json",
+                "input_files": [],
+                "status": "running",
+            }],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps(original), encoding="utf-8")
+            revision = UPDATER.update_state(
+                state_path,
+                1,
+                [
+                    {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/result_sha256", "value": "0" * 64},
+                ],
+                protect_reply_selection=True,
+            )
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(revision, 2)
+            self.assertEqual(updated["tasks"]["reply-feature:oa_03"]["attempts"][0]["result_sha256"], "0" * 64)
+            before_retry = state_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "metadata"):
+                UPDATER.update_state(
+                    state_path,
+                    2,
+                    [{"op": "replace", "path": "/tasks/reply-feature:oa_03/attempts/0/result_sha256", "value": "1" * 64}],
+                    protect_reply_selection=True,
+                )
+            self.assertEqual(state_path.read_bytes(), before_retry)
+            state_path.write_text(json.dumps(original), encoding="utf-8")
+            before_duplicate = state_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "only once per transaction"):
+                UPDATER.update_state(
+                    state_path,
+                    1,
+                    [
+                        {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/result_sha256", "value": "0" * 64},
+                        {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/result_sha256", "value": "1" * 64},
+                    ],
+                    protect_reply_selection=True,
+                )
+            self.assertEqual(state_path.read_bytes(), before_duplicate)
+
+    def test_generic_root_selection_binds_feature_compare_judge_snapshots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = {}
+            for task_key, agent in (("feature", "feature"), ("compare_D1", "compare"), ("judge", "judge")):
+                output = root / f"attempts/{task_key}/attempt_001/result.json"
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_text(
+                    json.dumps({"task_key": task_key, "attempt_id": "attempt_001"}),
+                    encoding="utf-8",
+                )
+                tasks[task_key] = {
+                    "agent": agent,
+                    "status": "completed",
+                    "attempts": [{
+                        "attempt_id": "attempt_001",
+                        "status": "completed",
+                        "attempt_dir": str(output.parent.relative_to(root)),
+                        "output_file": str(output.relative_to(root)),
+                        "result_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+                    }],
+                }
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps({"revision": 1, "tasks": tasks}), encoding="utf-8")
+            operations = [{
+                "op": "add",
+                "path": f"/tasks/{task_key}/selected_attempt",
+                "value": "attempt_001",
+            } for task_key in tasks]
+
+            self.assertEqual(
+                UPDATER.update_state(state_path, 1, operations, protect_reply_selection=True),
+                2,
+            )
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            for task_key in tasks:
+                attempt = updated["tasks"][task_key]["attempts"][0]
+                snapshot = attempt["result_snapshot_file"]
+                self.assertEqual(snapshot, f".reply-snapshots/{attempt['result_sha256']}.json")
+                self.assertEqual((root / snapshot).read_bytes(), (root / attempt["output_file"]).read_bytes())
+
+    def test_generic_root_selection_snapshot_validation_is_atomic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "attempts/feature/attempt_001/result.json"
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(
+                json.dumps({"task_key": "feature", "attempt_id": "attempt_001"}),
+                encoding="utf-8",
+            )
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps({
+                "revision": 1,
+                "tasks": {"feature": {
+                    "agent": "feature", "status": "completed",
+                    "attempts": [{
+                        "attempt_id": "attempt_001", "status": "completed",
+                        "attempt_dir": "attempts/feature/attempt_001",
+                        "output_file": "attempts/feature/attempt_001/result.json",
+                        "result_sha256": "0" * 64,
+                    }],
+                }},
+            }), encoding="utf-8")
+            before_state = state_path.read_bytes()
+            before_snapshots = set((root / ".reply-snapshots").glob("*") if (root / ".reply-snapshots").is_dir() else ())
+            with self.assertRaisesRegex(ValueError, "result SHA-256 mismatch"):
+                UPDATER.update_state(
+                    state_path,
+                    1,
+                    [{"op": "add", "path": "/tasks/feature/selected_attempt", "value": "attempt_001"}],
+                    protect_reply_selection=True,
+                )
+            self.assertEqual(state_path.read_bytes(), before_state)
+            after_snapshots = set((root / ".reply-snapshots").glob("*") if (root / ".reply-snapshots").is_dir() else ())
+            self.assertEqual(after_snapshots, before_snapshots)
+
+    def test_generic_root_selection_requires_output_inside_attempt_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempt_dir = root / "attempts/feature/attempt_001"
+            attempt_dir.mkdir(parents=True)
+            output = attempt_dir / "result.json"
+            payload = {"task_key": "feature", "attempt_id": "attempt_001"}
+            output.write_text(json.dumps(payload), encoding="utf-8")
+            other = root / "attempts/feature/other/result.json"
+            other.parent.mkdir(parents=True)
+            other.write_bytes(output.read_bytes())
+            another_attempt = root / "attempts/feature/attempt_002/result.json"
+            another_attempt.parent.mkdir(parents=True)
+            another_attempt.write_bytes(output.read_bytes())
+            symlink = attempt_dir / "symlink.json"
+            symlink.symlink_to(output)
+            hardlink = attempt_dir / "hardlink.json"
+            os.link(output, hardlink)
+            output_hash = hashlib.sha256(output.read_bytes()).hexdigest()
+            base = {
+                "revision": 1,
+                "tasks": {"feature": {
+                    "agent": "feature", "status": "completed",
+                    "attempts": [{
+                        "attempt_id": "attempt_001", "status": "completed",
+                        "attempt_dir": "attempts/feature/attempt_001",
+                        "output_file": "attempts/feature/attempt_001/result.json",
+                        "result_sha256": output_hash,
+                    }],
+                }},
+            }
+            cases = {
+                "sibling": "attempts/feature/other/result.json",
+                "another_attempt": "attempts/feature/attempt_002/result.json",
+                "attempt_dir": "attempts/feature/attempt_001",
+                "parent_traversal": "attempts/feature/attempt_001/../attempt_002/result.json",
+                "absolute": str(other.resolve()),
+                "symlink": str(symlink.relative_to(root)),
+                "hardlink": str(hardlink.relative_to(root)),
+                "dot_prefix": "./attempts/feature/attempt_001/result.json",
+                "dot_component": "attempts/feature/attempt_001/./result.json",
+                "double_slash": "attempts//feature/attempt_001/result.json",
+                "trailing_slash": "attempts/feature/attempt_001/result.json/",
+                "backslash": "attempts\\feature\\attempt_001\\result.json",
+                "windows_drive": "C:/attempts/feature/attempt_001/result.json",
+            }
+            for label, output_file in cases.items():
+                with self.subTest(path=label):
+                    state_path = root / "workflow_state.json"
+                    state_path.write_text(json.dumps(base), encoding="utf-8")
+                    before_state = state_path.read_bytes()
+                    before_snapshots = set(
+                        (root / ".reply-snapshots").glob("*")
+                        if (root / ".reply-snapshots").is_dir() else ()
+                    )
+                    current = json.loads(before_state)
+                    current["tasks"]["feature"]["attempts"][0]["output_file"] = output_file
+                    state_path.write_text(json.dumps(current), encoding="utf-8")
+                    before_state = state_path.read_bytes()
+                    with self.assertRaises(ValueError):
+                        UPDATER.update_state(
+                            state_path,
+                            1,
+                            [{
+                                "op": "add",
+                                "path": "/tasks/feature/selected_attempt",
+                                "value": "attempt_001",
+                            }],
+                            protect_reply_selection=True,
+                        )
+                    self.assertEqual(state_path.read_bytes(), before_state)
+                    after_snapshots = set(
+                        (root / ".reply-snapshots").glob("*")
+                        if (root / ".reply-snapshots").is_dir() else ()
+                    )
+                    self.assertEqual(after_snapshots, before_snapshots)
+
+    def test_generic_root_selection_publish_failure_removes_unreferenced_snapshots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "attempts/feature/attempt_001/result.json"
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(
+                json.dumps({"task_key": "feature", "attempt_id": "attempt_001"}),
+                encoding="utf-8",
+            )
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps({
+                "revision": 1,
+                "tasks": {"feature": {
+                    "agent": "feature", "status": "completed",
+                    "attempts": [{
+                        "attempt_id": "attempt_001", "status": "completed",
+                        "attempt_dir": "attempts/feature/attempt_001",
+                        "output_file": "attempts/feature/attempt_001/result.json",
+                        "result_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+                    }],
+                }},
+            }), encoding="utf-8")
+            before_state = state_path.read_bytes()
+            before_snapshots = set((root / ".reply-snapshots").glob("*") if (root / ".reply-snapshots").is_dir() else ())
+
+            def fail_before_publish():
+                raise OSError("injected publish failure")
+
+            with self.assertRaisesRegex(OSError, "injected publish failure"):
+                UPDATER.update_state_checked(
+                    state_path,
+                    1,
+                    lambda _snapshot: [{
+                        "op": "add",
+                        "path": "/tasks/feature/selected_attempt",
+                        "value": "attempt_001",
+                    }],
+                    before_replace=fail_before_publish,
+                )
+
+            self.assertEqual(state_path.read_bytes(), before_state)
+            after_snapshots = set((root / ".reply-snapshots").glob("*") if (root / ".reply-snapshots").is_dir() else ())
+            self.assertEqual(after_snapshots, before_snapshots)
+
+    def test_generic_cli_rejects_reply_metadata_without_state_change(self):
+        base = {
+            "revision": 1,
+            "tasks": {"reply-feature:oa_03": {
+                "agent": "feature", "reply_round_id": "oa_03_reply", "status": "running",
+                "attempts": [{
+                    "attempt_id": "attempt_001", "status": "running",
+                    "attempt_dir": "attempts/reply_feature_oa_03/attempt_001",
+                    "output_file": "attempts/reply_feature_oa_03/attempt_001/result.json",
+                    "input_files": [], "artifact_files": [],
+                }],
+            }},
+            "running_tasks": [{
+                "task_key": "reply-feature:oa_03", "agent": "feature", "attempt_id": "attempt_001",
+                "attempt_dir": "attempts/reply_feature_oa_03/attempt_001",
+                "output_file": "attempts/reply_feature_oa_03/attempt_001/result.json",
+                "input_files": [], "status": "running",
+            }],
+        }
+        forbidden = [
+            {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/input_files/-", "value": "x"},
+            {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/artifact_files/-", "value": "x"},
+            {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/claim_anchor_sha256", "value": "0" * 64},
+        ]
+        for operation in forbidden:
+            with self.subTest(path=operation["path"]):
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path = Path(directory) / "workflow_state.json"
+                    state_path.write_text(json.dumps(base), encoding="utf-8")
+                    before = state_path.read_bytes()
+                    with self.assertRaisesRegex(ValueError, "metadata"):
+                        UPDATER.update_state(state_path, 1, [operation], protect_reply_selection=True)
+                    self.assertEqual(state_path.read_bytes(), before)
+
+        operation = {"op": "add", "path": "/tasks/reply-feature:oa_03/attempts/0/result_sha256", "value": "0" * 64}
+        for task_status, attempt_status, selected_attempt in [
+            ("completed", "completed", "attempt_001"),
+            ("interrupted", "interrupted", None),
+            ("failed", "failed", None),
+        ]:
+            with self.subTest(task_status=task_status):
+                historical = json.loads(json.dumps(base))
+                historical["tasks"]["reply-feature:oa_03"].update(
+                    {"status": task_status, "selected_attempt": selected_attempt}
+                )
+                historical["tasks"]["reply-feature:oa_03"]["attempts"][0]["status"] = attempt_status
+                with tempfile.TemporaryDirectory() as directory:
+                    state_path = Path(directory) / "workflow_state.json"
+                    state_path.write_text(json.dumps(historical), encoding="utf-8")
+                    before = state_path.read_bytes()
+                    with self.assertRaisesRegex(ValueError, "metadata"):
+                        UPDATER.update_state(state_path, 1, [operation], protect_reply_selection=True)
+                    self.assertEqual(state_path.read_bytes(), before)
+
+        mismatched = json.loads(json.dumps(base))
+        mismatched["running_tasks"][0]["input_files"] = ["desync"]
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps(mismatched), encoding="utf-8")
+            before = state_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "metadata"):
+                UPDATER.update_state(state_path, 1, [operation], protect_reply_selection=True)
+            self.assertEqual(state_path.read_bytes(), before)
 
 
 if __name__ == "__main__":

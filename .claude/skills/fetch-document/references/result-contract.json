@@ -27,7 +27,14 @@
         "has_formula",
         "formula_count"
       ],
+      "identity_fields": [
+        "requested_application_number",
+        "resolved_publication_number",
+        "observed_application_number",
+        "application_identity_status"
+      ],
       "methods": [
+        "google_patents_application_discovery",
         "google_patents_html",
         "google_patents_pdf",
         "public_pdf",
@@ -93,6 +100,34 @@
         "local_text",
         "exact_url_pdf_ocr",
         "existing_file"
+      ]
+    },
+    "case_document": {
+      "required": [
+        "case_document_role",
+        "attempt_dir",
+        "source_copy_path",
+        "source_copy_sha256",
+        "application_number",
+        "reply_round_id",
+        "notice_round",
+        "identity_check",
+        "ocr_source"
+      ],
+      "methods": [
+        "local_text",
+        "local_pdf_text",
+        "local_pdf_ocr",
+        "existing_file"
+      ],
+      "identity_required": [
+        "status",
+        "expected_application_number",
+        "observed_application_number",
+        "notice_round_applicability",
+        "expected_notice_round",
+        "observed_notice_round",
+        "evidence"
       ]
     }
   }

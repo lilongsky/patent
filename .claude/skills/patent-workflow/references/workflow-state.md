@@ -9,7 +9,7 @@
 1. 启动 agent 前，协调者按 `attempt-recovery.md` 分配 `task_key` / `attempt_id` / `attempt_dir` / `output_file`，先登记任务并写为 `running`。需要该结果才能推进时，等待完成或显式记录失败/中断，不能仅因后台任务已启动就结束当前流程。
 2. agent 结果文件和 artifact 生成且通过该 agent 的最小字段校验后，再写为 `completed` 并设置 `selected_attempt`。
 3. 结果缺失、非 `report` JSON 无效或必填字段缺失、或 `report.md` 不是有效纯 Markdown 时写为 `failed`，按重试上限重试或 `abandoned`；报告恢复细节遵守 `attempt-recovery.md`。
-4. 首次创建用 Write 写同目录临时文件后原子替换。已有 state 的每次状态转换必须一次调用 `python3 scripts/update_workflow_state.py --state ... --expected-revision ... --ops-json ...`，在同一受限 `add` / `replace` / `remove` patch 数组中包含全部业务字段；helper 在稳定的同目录 `.workflow_state.json.lock` 上持有 `fcntl.flock`，覆盖读取、旧 `revision` 校验、patch、临时写入和原子替换全过程，并自动递增 `revision`。禁止用 Edit 或全量 Write 更新已有 state。
+4. 首次创建用 Write 写同目录临时文件后原子替换。已有 state 的每次状态转换必须一次调用 `python3 scripts/update_workflow_state.py --state ... --expected-revision ... --ops-json ...`，在同一受限 `add` / `replace` / `remove` patch 数组中包含全部业务字段；helper 在逐级安全打开并固定的 state 父目录 fd 上持有 `fcntl.flock`，覆盖读取、旧 `revision` 校验、patch、临时写入和原子替换全过程，并自动递增 `revision`。禁止用 Edit 或全量 Write 更新已有 state。**回案 Reply V1 的 stage task status、selected pointer 和终局 round status 是例外：generic CLI 明确拒绝它们，必须由 `validate_reply_candidate.py --apply --expected-revision ...` 在锁内重验并一次选择。**
 5. 恢复时，state 与不可变 attempt 结果冲突时，以已存在且校验通过的结果文件为事实来源，并修复 state；不得原地修改 agent 结果。
 
 `--ops-json` 使用 JSON Pointer，例如 `[{"op":"replace","path":"/tasks/search/status","value":"completed"},{"op":"remove","path":"/running_tasks/0"}]`；数组追加使用 `/-`。
@@ -68,6 +68,7 @@
       "status": "running",
       "attempt_dir": "attempts/fetch_{doc_id}/attempt_001",
       "output_file": "attempts/fetch_{doc_id}/attempt_001/result.json",
+      "result_sha256": "<sha256>",
       "input_files": ["attempts/screen_1/attempt_001/result.json"],
       "artifact_files": []
     }
@@ -80,7 +81,7 @@
 
 `documents[doc_id]` 对全文和比对分别保存 `f_attempts` / `selected_f_attempt`、`a_attempts` / `selected_a_attempt` 及其结果文件指针。下游不得根据固定文件名或 mtime 推断当前结果。
 
-`report` 是 judge selected 后唯一的案件级 attempt。协调者先写根目录 `report.json`，再以 `task_key: "report"` 登记 report attempt；report agent 返回完整 Markdown，协调者原样写入根目录 `report.md`。该 attempt 的 `output_file` 直接是 `report.md`，是 attempt 输出必须位于 `attempt_dir` 的唯一例外。协调者必须传入精确 selected 指针和 compact 检索/失败论文摘要；成功后选择该 attempt，其 `output_file` 即最终 Markdown 指针。不得创建 report/judge packet、哈希快照或 materialize 阶段。
+`report` 是 judge selected 后唯一的案件级 attempt。协调者先写根目录 `report.json`，再以 `task_key: "report"` 登记 report attempt；report agent 返回完整 Markdown，协调者原样写入根目录 `report.md`。该 attempt 的 `output_file` 直接是 `report.md`，是 attempt 输出必须位于 `attempt_dir` 的唯一例外；已加载 `reply-office-action.md` 时，受其校验的 `reply` 固定输出是唯一轮次级 Markdown 例外。协调者必须传入精确 selected 指针和 compact 检索/失败论文摘要；成功后选择该 attempt，其 `output_file` 即最终 Markdown 指针。不得为 report 创建 packet 或快照；generic state writer 仅在真实选择 root `feature`/`compare`/`judge` attempt 时，在锁内完成身份、SHA 和安全读取校验后绑定 `.reply-snapshots/<sha256>.json`，非 apply 或校验失败不得物化。
 
 ## 旧合同迁移
 

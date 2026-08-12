@@ -1,19 +1,13 @@
 # Autonomous Patent Review System (基于 Claude Code 的自动化专利审查系统)
 
-当前版本：v2.3.0（2026-07-29）
+当前版本：v2.4.0（2026-08-12）
 
-本项目是一个基于 **Claude Code** 的多 subagent 专利审查流水线，使用 EPO OPS 检索、Google Patents 优先的在线全文获取和本地 PDF OCR/文本提取。v2 将原来的长 `CLAUDE.md` 合同拆成薄协调者合同和路径触发的 `.claude/rules/*.md` 规则文件，并把旧 `agent-a` 到 `agent-h` 改为语义化 subagent 名称。
-
-v2.1 在保持 v2 主流程的基础上，按职责分配模型别名，将协调合同与全文获取合同分别收敛到专用 Skill，并对 fetch 结果和工作区路径实施机器校验。
-
-v2.2 增加轻量 `report` agent：`feature` 标注权利要求类别和紧凑的跨类别关系，`compare` 对每个 selected F 恰好输出一行并区分逐字原文与忠实概括，`report` 直接生成中文 Markdown，协调者只负责将其原样写入 `report.md`。新流程不再通过 `report.json` 或转换脚本机械生成 Markdown。
-
-v2.3 按实际缺失特征分别选择论文或专利来源，严格区分专利与 NPL attempt 命名空间；用户提供的本地专利 PDF 只走 OCR，不访问 Google Patents、Web 或 EPO，并将 selected F 直接交给 `compare`。每篇 `fetch` 校验成功后立即流水启动对应 `compare`；最终报告须先通过纯 Markdown 校验，JSON/JSONL 包装或转义文本按不可变 attempt 恢复。
+本项目是一个基于 **Claude Code** 的多 subagent 专利审查流水线，支持专利与论文检索、全文获取、特征比对、新颖性/创造性判断、正式报告，以及对既有审查意见的回案答复。流程以不可变 attempt、selected pointer 和机器校验支持断点恢复，案卷材料可限定为仅本地处理。
 
 ## 核心能力
 
-- **语义化 subagent**：协调者调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`report`、`paper`、`pscreen`，不再以 `agent-a` 等文件名作为主入口。
-- **按职责路由模型别名**：特征拆解与检索使用 `fable`，全文获取和报告成文使用 `haiku`，协调、初筛与论文检索使用 `sonnet`，全文比对和终审使用 `opus`。当前 CC Switch 的 DeepSeek provider 映射为 `haiku` → `deepseek-v4-flash`，其他别名 → `deepseek-v4-pro`；项目默认思考档位为 `high`。运行结果只有在 provider 明确确认版本时才可计入特定日期版本（如 Flash-0731）验收。
+- **语义化 subagent**：协调者按职责调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`report`、`paper` 和 `pscreen`。
+- **按职责路由模型别名**：特征拆解与检索使用 `fable`，全文获取和成文使用 `haiku`，协调、初筛与论文检索使用 `sonnet`，全文比对和终审使用 `opus`；具体 provider 由 CC Switch 映射，项目默认思考档位为 `high`。
 - **可执行协调者配置**：主会话使用 `.claude/agents/coordinator.md`，以 `claude --agent coordinator --effort high` 启动；根 `CLAUDE.md` 只保留所有 agent 共享的不变量。
 - **专用 Skill 隔离**：协调者按阶段加载 `patent-workflow`；`fetch` 只加载单文献 `fetch-document`，不把协调器状态机注入普通 subagent 上下文。
 - **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
@@ -24,6 +18,7 @@ v2.3 按实际缺失特征分别选择论文或专利来源，严格区分专利
 - **论文证据命名空间**：论文逻辑 ID 使用 `NPL:{external_doc_id}`，文件名使用 `NPL_{external_doc_id}`，避免与专利文献冲突。
 - **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
 - **轻量可读报告输出**：协调者保留机器可读 `report.json`；`report` agent 按权利要求类别和 F 直接生成中文 Markdown，逐字原文、忠实概括和无可定位原文明确分开。协调者原样写入 `report.md`，通过纯 Markdown 校验后才选择该 report attempt。
+- **回案答复**：可选分支在本地不可变导入前次通知书、申请人意见和权利要求，按需复用或重审既有 D1/D2，不改变普通审查结果，也不自动启动完整审查。
 
 ## Subagent 分工
 
@@ -38,6 +33,9 @@ v2.3 按实际缺失特征分别选择论文或专利来源，严格区分专利
 | `report` | — | `haiku` | 汇集 selected feature、compare 和 judge，直接生成最终中文 Markdown |
 | `paper` | Agent G | `sonnet` | AMiner 论文检索并补 DOI / `abstract_slice` |
 | `pscreen` | Agent H | `sonnet` | 只读论文 enriched log 做摘要初筛 |
+| `amendment-review` | — | `opus` | 回案权利要求权威性、第 33 条、清楚性/支持性和实质修改门 |
+| `reply-review` | — | `opus` | 判断申请人主张及证据复用路线，给出 final outcome |
+| `reply` | — | `haiku` | 将 selected 结论写为正式回案 Markdown |
 
 ## 规则文件
 
@@ -64,6 +62,7 @@ workspace/{publication_number}/
   prior_art_literature.json
   report.json
   report.md
+  reply_rounds/oa_NN_reply/input_manifests/<sha256>.json  # 可选，回案分支的不可变版本
 ```
 
 每次 subagent 调用都是不可变 attempt；`workflow_state.json` 记录 selected attempt，重做或中断恢复必须创建新 attempt，不能覆盖旧结果。历史固定路径仅作为 legacy input。
@@ -166,7 +165,7 @@ PatSnap 调用只返回精简摘要；完整成功或失败 provider 响应和�
 
 - Claude Code CLI
 - Python 3.10+ 和 `uv`
-- Go 1.20+
+- Go 1.25+
 - Git
 
 初始化：
@@ -220,6 +219,27 @@ workspace/{publication_number}/prior_art_literature.json
 ```
 
 协调者会在恢复、启动 `judge` 前和生成报告前重新计算该文件 SHA-256；内容变化会归档旧 `judge` 结果并重跑受影响的外部 `fetch`、`judge` 和报告步骤。
+
+回案答复必须由用户明确指出所答复的通知书轮次（N > 1）和申请号。先用本地导入器校验及复制输入；下面仅为格式示例，实际路径必须是用户提供的原文件：
+
+```bash
+python3 scripts/prepare_reply_inputs.py \
+  --workspace-root workspace/{publication_number} \
+  --application-number {application_number} --notice-round 3 \
+  --input previous_office_action=/absolute/path/to/previous-oa.pdf \
+  --input applicant_statement=/absolute/path/to/statement.pdf \
+  --input amended_claims=/absolute/path/to/amended-claims.pdf \
+  --input original_publication=/absolute/path/to/original-publication.pdf
+```
+
+“本次未修改”改为传入 `unchanged_declaration`，并以 `--registered-current-claims` 和 `--registered-current-claims-sha256` 指定已 completed+selected 的 `case_document/current_claims` 正规化 Markdown；不得把任意案卷内文件标为 case_verified，也不得从通知书或原始申请回退重构。导入后由 coordinator 按 `reply-office-action.md` 路由。生成正文前必须运行：
+
+```bash
+python3 scripts/validate_reply_round.py --task workspace/{publication_number}
+python3 scripts/validate_workflow_contract.py --task workspace/{publication_number}
+```
+
+`negative` 正式答复和 `overcome` 分析必须脱离内部 JSON、特征表和任务状态独立阅读：用完整技术语言说明申请人争点、权利要求或对比文件依据、组合或公知常识理由及实体结论。`mixed` 输出固定为待人工处理的 `.draft.md`，其中的 `【复核注：……】` 是草稿标记，不属于正式正文。
 
 ## 流程约束
 
