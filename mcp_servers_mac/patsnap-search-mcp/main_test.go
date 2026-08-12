@@ -45,50 +45,33 @@ func TestStdioToolsListContainsOnlyRequiredToolsAndSchemas(t *testing.T) {
 	}
 	result := response["result"].(map[string]interface{})
 	tools := result["tools"].([]interface{})
-	if len(tools) != 2 {
-		t.Fatalf("expected exactly two tools, got %d", len(tools))
+	if len(tools) != 1 {
+		t.Fatalf("expected exactly one tool, got %d", len(tools))
 	}
-	names := map[string]bool{}
-	for _, raw := range tools {
-		tool := raw.(map[string]interface{})
-		name := tool["name"].(string)
-		names[name] = true
-		schema := tool["inputSchema"].(map[string]interface{})
-		if schema["additionalProperties"] != false {
-			t.Fatalf("%s schema must reject unknown arguments", name)
-		}
-		properties := schema["properties"].(map[string]interface{})
-		switch name {
-		case "search_patents":
-			if _, ok := properties["query_text"]; !ok {
-				t.Fatal("search schema missing query_text")
-			}
-			if _, ok := properties["probe"]; !ok {
-				t.Fatal("search schema missing probe")
-			}
-			if _, ok := properties["max_results"]; !ok {
-				t.Fatal("search schema missing max_results")
-			}
-			if _, ok := properties["pub_date_before"]; !ok {
-				t.Fatal("search schema missing pub_date_before")
-			}
-		case "get_simple_bibliography":
-			if _, ok := schema["oneOf"]; ok {
-				t.Fatal("bibliography schema must not use top-level oneOf because Claude rejects the tool")
-			}
-			if _, ok := properties["patent_ids"]; !ok {
-				t.Fatal("bibliography schema missing patent_ids")
-			}
-			if _, ok := properties["patent_numbers"]; !ok {
-				t.Fatal("bibliography schema missing patent_numbers")
-			}
-		}
-		if strings.Contains(string(output.Bytes()), "base_url") {
-			t.Fatal("tools/list must not expose base_url injection")
+	tool := tools[0].(map[string]interface{})
+	if tool["name"] != "search_patents" {
+		t.Fatalf("unexpected tool: %#v", tool["name"])
+	}
+	schema := tool["inputSchema"].(map[string]interface{})
+	if schema["additionalProperties"] != false {
+		t.Fatal("search schema must reject unknown arguments")
+	}
+	properties := schema["properties"].(map[string]interface{})
+	for _, property := range []string{"query_text", "probe", "max_results", "pub_date_before"} {
+		if _, ok := properties[property]; !ok {
+			t.Fatalf("search schema missing %s", property)
 		}
 	}
-	if !names["search_patents"] || !names["get_simple_bibliography"] {
-		t.Fatalf("unexpected tools: %#v", names)
+	if strings.Contains(string(output.Bytes()), "get_simple_bibliography") || strings.Contains(string(output.Bytes()), "base_url") {
+		t.Fatal("tools/list exposes removed or unsafe capability")
+	}
+	var unknown bytes.Buffer
+	input = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_simple_bibliography","arguments":{}}}` + "\n"
+	if err := serve(strings.NewReader(input), &unknown, client); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(unknown.String(), `"isError":true`) || !strings.Contains(unknown.String(), "unknown tool") {
+		t.Fatalf("removed tool call was not rejected: %s", unknown.String())
 	}
 }
 
@@ -111,34 +94,6 @@ func TestP002CallCapStopsBeforeProvider(t *testing.T) {
 	}
 	if _, err := handleSearchPatents(context.Background(), client, arguments("second.json")); err == nil || !strings.Contains(err.Error(), "call cap reached") {
 		t.Fatalf("expected P002 call cap error, got %v", err)
-	}
-	if hits != 1 {
-		t.Fatalf("provider received %d requests, want 1", hits)
-	}
-	if _, err := os.Stat(filepath.Join(workspace, "second.json")); !os.IsNotExist(err) {
-		t.Fatalf("capped call created evidence: %v", err)
-	}
-}
-
-func TestP011CallCapStopsBeforeProvider(t *testing.T) {
-	workspace := t.TempDir()
-	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
-	hits := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		hits++
-		fmt.Fprint(w, `{"status":true,"error_code":0,"data":[{"bibliographic_data":{"abstracts":[{"lang":"en","text":"abstract"}]}}]}`)
-	}))
-	defer server.Close()
-	client := fakeClient(server, "key")
-	client.p011CallCap = 1
-	arguments := func(name, patent string) json.RawMessage {
-		return json.RawMessage(fmt.Sprintf(`{"patent_numbers":[%q],"output_file":%q}`, patent, filepath.Join(workspace, name)))
-	}
-	if _, err := handleSimpleBibliography(context.Background(), client, arguments("first.json", "A")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := handleSimpleBibliography(context.Background(), client, arguments("second.json", "B")); err == nil || !strings.Contains(err.Error(), "call cap reached") {
-		t.Fatalf("expected P011 call cap error, got %v", err)
 	}
 	if hits != 1 {
 		t.Fatalf("provider received %d requests, want 1", hits)
@@ -333,110 +288,6 @@ func TestEffectiveSearchQueryAcceptsCanonicalProximityOperators(t *testing.T) {
 	}
 }
 
-func TestSimpleBibliographyUsesExclusiveInputAndCorrectQueryParameters(t *testing.T) {
-	workspace := t.TempDir()
-	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
-	const key = "bibliography-secret"
-	requestCount := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount++
-		if r.Method != http.MethodGet || r.URL.Path != p011Path {
-			t.Errorf("unexpected P011 request: %s %s", r.Method, r.URL.Path)
-		}
-		if r.Header.Get("Authorization") != "Bearer "+key {
-			t.Errorf("missing P011 bearer header")
-		}
-		if requestCount == 1 {
-			if r.URL.Query().Get("patent_id") != "id-1,id-2" || r.URL.Query().Get("patent_number") != "" {
-				t.Errorf("unexpected patent_id query: %v", r.URL.Query())
-			}
-		} else if r.URL.Query().Get("patent_number") != "US1A1,US2A1" || r.URL.Query().Get("patent_id") != "" {
-			t.Errorf("unexpected patent_number query: %v", r.URL.Query())
-		}
-		_, _ = io.WriteString(w, `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"text":"summary"}]}}],"debug":"bibliography-secret"}`)
-	}))
-	defer server.Close()
-	client := fakeClient(server, key)
-
-	idsOutput := filepath.Join(workspace, "ids.json")
-	idsRaw := []byte(fmt.Sprintf(`{"patent_ids":["id-1","id-2"],"output_file":%q}`, idsOutput))
-	idsSummary, err := handleSimpleBibliography(context.Background(), client, idsRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(idsSummary, key) {
-		t.Fatal("API key leaked into P011 summary")
-	}
-	numbersOutput := filepath.Join(workspace, "numbers.json")
-	numbersRaw := []byte(fmt.Sprintf(`{"patent_numbers":["US1A1","US2A1"],"output_file":%q}`, numbersOutput))
-	if _, err := handleSimpleBibliography(context.Background(), client, numbersRaw); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(readEvidence(t, idsOutput), key) || strings.Contains(readEvidence(t, numbersOutput), key) {
-		t.Fatal("API key leaked into P011 evidence")
-	}
-	if requestCount != 2 {
-		t.Fatalf("got %d P011 requests, want 2", requestCount)
-	}
-}
-
-func TestSimpleBibliographyRejectsBothEmptyAndOverBatch(t *testing.T) {
-	workspace := t.TempDir()
-	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
-	hits := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-	}))
-	defer server.Close()
-	client := fakeClient(server, "key")
-	out := filepath.Join(workspace, "out.json")
-	tests := [][]byte{
-		[]byte(fmt.Sprintf(`{"output_file":%q}`, out)),
-		[]byte(fmt.Sprintf(`{"patent_ids":[],"output_file":%q}`, out)),
-		[]byte(fmt.Sprintf(`{"patent_ids":["id"],"patent_numbers":["US1A1"],"output_file":%q}`, out)),
-		[]byte(fmt.Sprintf(`{"patent_ids":["id,2"],"output_file":%q}`, out)),
-		[]byte(fmt.Sprintf(`{"patent_numbers":["US1,A1"],"output_file":%q}`, out)),
-	}
-	for _, value := range []string{"id-1\n", "\tid-1", "id-1\r", "id-1\t"} {
-		raw, err := json.Marshal(map[string]interface{}{"patent_ids": []string{value}, "output_file": out})
-		if err != nil {
-			t.Fatal(err)
-		}
-		tests = append(tests, raw)
-	}
-	over := make([]string, 101)
-	for i := range over {
-		over[i] = fmt.Sprintf("id-%d", i)
-	}
-	overJSON, _ := json.Marshal(map[string]interface{}{"patent_ids": over, "output_file": out})
-	tests = append(tests, overJSON)
-	commaInHundred := make([]string, 100)
-	for i := range commaInHundred {
-		commaInHundred[i] = fmt.Sprintf("id-%d", i)
-	}
-	commaInHundred[42] = "id-42,extra"
-	commaJSON, _ := json.Marshal(map[string]interface{}{"patent_ids": commaInHundred, "output_file": out})
-	tests = append(tests, commaJSON)
-	controlInHundred := make([]string, 100)
-	for i := range controlInHundred {
-		controlInHundred[i] = fmt.Sprintf("id-%d", i)
-	}
-	controlInHundred[99] = "id-99\t"
-	controlJSON, _ := json.Marshal(map[string]interface{}{"patent_ids": controlInHundred, "output_file": out})
-	tests = append(tests, controlJSON)
-	for _, raw := range tests {
-		if _, err := handleSimpleBibliography(context.Background(), client, raw); err == nil {
-			t.Errorf("expected P011 validation error for %s", raw)
-		}
-	}
-	if hits != 0 {
-		t.Fatalf("invalid P011 input made %d provider requests", hits)
-	}
-	if _, err := os.Stat(out); !os.IsNotExist(err) {
-		t.Fatalf("invalid P011 input created output file: %v", err)
-	}
-}
-
 func TestProviderHTTPJSONAndBusinessErrorsAreSavedWithoutKey(t *testing.T) {
 	workspace := t.TempDir()
 	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
@@ -598,55 +449,6 @@ func TestHTTP500EmptyBodyEvidenceIsRepresentable(t *testing.T) {
 	}
 }
 
-func TestBibliographyDataSchemaAllowsUnavailableAbstractsButFailsMalformedData(t *testing.T) {
-	cases := map[string]struct {
-		body      string
-		wantError bool
-	}{
-		"missing data":          {body: `{"status":true,"error_code":0}`, wantError: true},
-		"null data":             {body: `{"status":true,"error_code":0,"data":null}`, wantError: true},
-		"object data":           {body: `{"status":true,"error_code":0,"data":{}}`, wantError: true},
-		"string data":           {body: `{"status":true,"error_code":0,"data":"wrong"}`, wantError: true},
-		"missing abstracts":     {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{}}]}`, wantError: false},
-		"null abstracts":        {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":null}}]}`, wantError: false},
-		"empty abstracts":       {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[]}}]}`, wantError: false},
-		"missing abstract text": {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{}]}}]}`, wantError: false},
-		"blank abstract":        {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"text":" "}]}}]}`, wantError: false},
-		"non-string text":       {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"text":1}]}}]}`, wantError: true},
-		"non-string lang":       {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"lang":1,"text":"summary"}]}}]}`, wantError: true},
-		"valid bibliography":    {body: `{"status":true,"error_code":0,"data":[{"pn":"US1A1","bibliographic_data":{"abstracts":[{"lang":"en","text":"summary"}]}}]}`, wantError: false},
-		"empty array":           {body: `{"status":true,"error_code":0,"data":[]}`, wantError: false},
-	}
-	for name, test := range cases {
-		t.Run(name, func(t *testing.T) {
-			workspace := t.TempDir()
-			t.Setenv("PATENT_WORKSPACE_ROOT", workspace)
-			hits := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				hits++
-				_, _ = io.WriteString(w, test.body)
-			}))
-			defer server.Close()
-			output := filepath.Join(workspace, "bibliography.json")
-			raw := []byte(fmt.Sprintf(`{"patent_ids":["id"],"output_file":%q}`, output))
-			summary, err := handleSimpleBibliography(context.Background(), fakeClient(server, "schema-key"), raw)
-			if test.wantError {
-				if err == nil || summary != "" {
-					t.Fatalf("schema failure was reported as success: summary=%q err=%v", summary, err)
-				}
-			} else if err != nil || !strings.Contains(summary, `"returned_count":`) {
-				t.Fatalf("valid bibliography should succeed: summary=%q err=%v", summary, err)
-			}
-			if hits != 1 {
-				t.Fatalf("got %d provider requests, want 1", hits)
-			}
-			if _, err := os.Stat(output); err != nil {
-				t.Fatalf("expected evidence file: %v", err)
-			}
-		})
-	}
-}
-
 func TestWorkspacePathValidationAndAtomicEvidenceWrite(t *testing.T) {
 	workspace := t.TempDir()
 	output := filepath.Join(workspace, "nested", "evidence.json")
@@ -682,7 +484,7 @@ func TestWorkspacePathValidationAndAtomicEvidenceWrite(t *testing.T) {
 		Provider:      "patsnap",
 		Tool:          "test",
 		RecordedAt:    "now",
-		Request:       requestEvidence{Method: http.MethodGet, Path: p011Path},
+		Request:       requestEvidence{Method: http.MethodGet, Path: "/test"},
 		Response:      responseEvidence{HTTPStatus: http.StatusOK, Body: `{"status":true}`},
 	}); err == nil || !strings.Contains(err.Error(), "output_collision") {
 		t.Fatalf("expected output_collision, got %v", err)
@@ -711,7 +513,7 @@ func TestWorkspacePathValidationAndAtomicEvidenceWrite(t *testing.T) {
 		Provider:      "patsnap",
 		Tool:          "test",
 		RecordedAt:    "now",
-		Request:       requestEvidence{Method: http.MethodGet, Path: p011Path},
+		Request:       requestEvidence{Method: http.MethodGet, Path: "/test"},
 		Response:      responseEvidence{HTTPStatus: http.StatusOK, Body: `{"status":true}`},
 	}); err != nil {
 		t.Fatal(err)

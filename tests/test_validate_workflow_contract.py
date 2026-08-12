@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "validate_workflow_contract.py"
@@ -132,41 +133,125 @@ def write_v3_evidence(path, query_text, cutoff, total, *, probe=True, role="prob
     path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def write_p011_evidence(path, values, field, response_items, *, recorded_at="2026-08-10T00:00:00Z", evidence_schema_version=3):
-    normalized_items = []
-    for item in response_items:
-        if isinstance(item, dict) and "bibliographic_data" not in item:
-            item = dict(item)
-            abstract = item.pop("abstract", "summary")
-            item["bibliographic_data"] = {"abstracts": [{"text": abstract}]}
-        normalized_items.append(item)
-    query = {field: ",".join(values)}
-    response_body = json.dumps({
-        "status": True,
-        "error_code": 0,
-        "data": normalized_items,
-    }, ensure_ascii=False, separators=(",", ":"))
-    request = {
-        "method": "GET",
-        "path": "/basic-patent-data/simple-bibliography",
-        "query": query,
-        "output_file": str(path.resolve()),
-        "call_role": "bibliography",
+
+def _docdb_number(publication_number):
+    normalized = VALIDATOR._m4_v2_publication(publication_number)
+    assert normalized is not None
+    match = VALIDATOR.M4_V2_PUBLICATION_RE.fullmatch(normalized)
+    return f"{match.group(1)}.{match.group(2)}.{match.group(3)}"
+
+
+def _abstract_xml(items, *, abstracts=None, empty=None):
+    abstracts = abstracts or {}
+    empty = empty or set()
+    documents = []
+    for item in items:
+        number = VALIDATOR._m4_v2_publication(item)
+        match = VALIDATOR.M4_V2_PUBLICATION_RE.fullmatch(number)
+        abstract_text = abstracts.get(number, f"Abstract {number}")
+        abstract = "<abstract lang=\"en\"></abstract>" if number in empty or not abstract_text else f'<abstract lang="en"><p>{escape(abstract_text)}</p></abstract>'
+        documents.append(
+            f'<exchange-document xmlns="http://www.epo.org/exchange">'
+            f"<bibliographic-data><publication-reference><document-id document-id-type=\"docdb\">"
+            f"<country>{match.group(1)}</country><doc-number>{match.group(2)}</doc-number><kind>{match.group(3)}</kind><date>20240101</date>"
+            f"</document-id></publication-reference><invention-title>Title {number}</invention-title></bibliographic-data>"
+            f"{abstract}</exchange-document>"
+        )
+    return '<world-patent-data xmlns="http://www.epo.org/exchange"><exchange-documents>' + "".join(documents) + "</exchange-documents></world-patent-data>"
+
+
+def _abstract_xml_variants(publication, variants):
+    number = VALIDATOR._m4_v2_publication(publication)
+    match = VALIDATOR.M4_V2_PUBLICATION_RE.fullmatch(number)
+    documents = []
+    for language, abstract_text, title, date in variants:
+        abstract = (
+            f'<abstract lang="{language}"><p>{escape(abstract_text)}</p></abstract>'
+            if abstract_text
+            else f'<abstract lang="{language}"></abstract>'
+        )
+        documents.append(
+            f'<exchange-document xmlns="http://www.epo.org/exchange">'
+            f"<bibliographic-data><publication-reference><document-id document-id-type=\"docdb\">"
+            f"<country>{match.group(1)}</country><doc-number>{match.group(2)}</doc-number><kind>{match.group(3)}</kind><date>{date}</date>"
+            f"</document-id></publication-reference><invention-title>{escape(title)}</invention-title></bibliographic-data>"
+            f"{abstract}</exchange-document>"
+        )
+    return '<world-patent-data xmlns="http://www.epo.org/exchange"><exchange-documents>' + "".join(documents) + "</exchange-documents></world-patent-data>"
+
+
+def _nested_whitespace_abstract_xml(publication="CN1A1"):
+    number = VALIDATOR._m4_v2_publication(publication)
+    canonical = "alpha beta gamma delta epsilon leftmiddleright"
+    body = _abstract_xml([number], abstracts={number: canonical})
+    needle = f'<abstract lang="en"><p>{canonical}</p></abstract>'
+    replacement = '<abstract lang="en"><p>\n alpha   <b>beta</b>\n gamma </p><p> delta\n epsilon </p><p>left<b>middle</b>right</p></abstract>'
+    assert needle in body
+    return body.replace(needle, replacement, 1)
+
+
+def write_epo_abstract_evidence(path, publication_numbers, *, abstracts=None, statuses=None, recorded_at="2026-08-10T00:00:10Z"):
+    normalized = [VALIDATOR._m4_v2_publication(value) for value in publication_numbers]
+    assert all(normalized)
+    abstracts = abstracts or {}
+    statuses = statuses or {}
+    empty_abstracts = {
+        value for value in normalized
+        if statuses.get(value) == "abstract_unavailable" or (value in abstracts and not abstracts[value])
     }
-    response = {"http_status": 200, "body": response_body}
+    batches = []
+    for start in range(0, len(normalized), 100):
+        batch_numbers = normalized[start:start + 100]
+        docdb = [_docdb_number(value) for value in batch_numbers]
+        response_numbers = [
+            value for value in batch_numbers
+            if statuses.get(value, "found") != "publication_not_found"
+        ]
+        batches.append({
+            "publication_numbers": batch_numbers,
+            "docdb_numbers": docdb,
+            "request_body": "\n".join(docdb),
+            "response": {"http_status": 200, "body": _abstract_xml(response_numbers, abstracts=abstracts, empty=empty_abstracts)},
+        })
+    results = []
+    for value in normalized:
+        status = statuses.get(value)
+        if status is None:
+            status = "abstract_unavailable" if value in abstracts and not abstracts[value] else "found"
+        result = {"requested_publication_number": value, "status": status}
+        if status in {"found", "abstract_unavailable"}:
+            result.update({
+                "publication_number": value,
+                "abstract": abstracts.get(value, f"Abstract {value}") if status == "found" else abstracts.get(value, ""),
+                "abstract_language": "en",
+                "title": f"Title {value}",
+                "publication_date": "20240101",
+            })
+            if status == "abstract_unavailable":
+                result.pop("abstract", None)
+        results.append(result)
     evidence = {
-        "schema_version": "patsnap-mcp-evidence-v1",
-        "evidence_schema_version": evidence_schema_version,
-        "provider": "patsnap",
-        "tool": "get_simple_bibliography",
+        "schema_version": "epo-patent-abstracts-evidence-v1",
+        "evidence_schema_version": 1,
+        "provider": "epo",
+        "tool": "get_patent_abstracts",
         "recorded_at": recorded_at,
-        "call_role": "bibliography",
-        "request": request,
-        "response": response,
+        "call_receipt": "",
+        "request": {
+            "method": "POST",
+            "path": "/published-data/publication/docdb/biblio",
+            "content_type": "text/plain",
+            "accept": "application/exchange+xml",
+            "output_file": str(path.resolve()),
+            "publication_numbers": normalized,
+        },
+        "batches": batches,
+        "results": results,
     }
-    evidence["call_receipt"] = VALIDATOR._v3_receipt(request, response, recorded_at if evidence_schema_version == 3 else None)
+    evidence["call_receipt"] = VALIDATOR._m4_v2_receipt(evidence)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return evidence
 
 
 def epo_framed_sha256(*parts):
@@ -338,7 +423,12 @@ def canonical_v3_fixture(root, *, zh_total=10, en_total=10, search_selected="att
 
 
 def m4_fixture(root, *, count=3, identity_case=False, split_batches=False):
-    root, search_path = canonical_v3_fixture(root, zh_total=count if count <= 100 else 101, en_total=count if count <= 100 else 101, search_selected="attempt_001")
+    root, search_path = canonical_v3_fixture(
+        root,
+        zh_total=count if count <= 100 else 101,
+        en_total=count if count <= 100 else 101,
+        search_selected="attempt_001",
+    )
     root = Path(root).resolve()
     result = json.loads(search_path.read_text(encoding="utf-8"))
     cutoff = "20240201"
@@ -346,17 +436,18 @@ def m4_fixture(root, *, count=3, identity_case=False, split_batches=False):
     zh_query = next(item for item in result["patsnap_queries"] if item["query_id"] == "q_zh")
     en_query = next(item for item in result["patsnap_queries"] if item["query_id"] == "q_en")
     if identity_case:
-        zh_results = [{"patent_id": "ID-1", "pn": "CN-1-A1"}, {"pn": "CN-2-A1"}]
-        en_results = [{"pn": "CN1 A1"}, {"pn": "CN-3-A1"}]
+        publication_numbers = ["CN100000001A1", "CN100000002A1", "CN100000003A1"]
+        zh_results = [{"patent_id": "ID-1", "pn": publication_numbers[0]}, {"pn": publication_numbers[1]}]
+        en_results = [{"pn": publication_numbers[0]}, {"pn": publication_numbers[2]}]
     else:
-        zh_results = [{"pn": f"PN-{index}"} for index in range(count)]
-        en_results = [{"pn": "PN-0"}]
+        publication_numbers = [f"CN{100000000 + index}A1" for index in range(count)]
+        zh_results = [{"pn": value} for value in publication_numbers]
+        en_results = [{"pn": publication_numbers[0]}]
     total = count if count <= 100 else 101
     unlocked_total = 150 if 140 < count <= 150 else 140
     calls = []
     evidence_files = []
-
-    timeline = iter(f"2026-08-10T00:00:{index:02d}Z" for index in range(30))
+    timeline = iter(f"2026-08-10T00:00:{index:02d}Z" for index in range(40))
 
     def add_probe(query, name, total_value, recorded_at):
         path = evidence_dir / name
@@ -390,75 +481,81 @@ def m4_fixture(root, *, count=3, identity_case=False, split_batches=False):
         en_total = total
     en_materialize = add_materialize(en_query, "en_materialize.json", en_results, en_total, next(timeline))
 
-    candidates = []
     if identity_case:
         candidates = [
             {
-                "candidate_key": "patent_id:id-1",
-                "identity": {"patent_id": "ID-1", "pn": "CN-1-A1"},
+                "candidate_key": "pn:cn100000001a1",
+                "identity": {"pn": publication_numbers[0]},
+                "publication_number": publication_numbers[0],
                 "primary_provenance": {"language": "zh", "query_id": "q_zh", "evidence_file": zh_materialize, "result_index": 0},
                 "supplemental_provenance": [{"language": "en", "query_id": "q_en", "evidence_file": en_materialize, "result_index": 0}],
             },
             {
-                "candidate_key": "pn:cn2a1",
-                "identity": {"pn": "CN-2-A1"},
+                "candidate_key": "pn:cn100000002a1",
+                "identity": {"pn": publication_numbers[1]},
+                "publication_number": publication_numbers[1],
                 "primary_provenance": {"language": "zh", "query_id": "q_zh", "evidence_file": zh_materialize, "result_index": 1},
                 "supplemental_provenance": [],
             },
             {
-                "candidate_key": "pn:cn3a1",
-                "identity": {"pn": "CN-3-A1"},
+                "candidate_key": "pn:cn100000003a1",
+                "identity": {"pn": publication_numbers[2]},
+                "publication_number": publication_numbers[2],
                 "primary_provenance": {"language": "en", "query_id": "q_en", "evidence_file": en_materialize, "result_index": 1},
                 "supplemental_provenance": [],
             },
         ]
-        p011_batches = [
-            ("patent_id", ["ID-1"], [{"patent_id": "ID-1", "pn": "CN-1-A1", "abstract": "summary-1"}]),
-            ("patent_number", ["CN-2-A1", "CN-3-A1"], [{"pn": "CN-2-A1", "abstract": "summary-2"}, {"pn": "CN-3-A1", "abstract": "summary-3"}]),
-        ]
     else:
         candidates = [
             {
-                "candidate_key": f"pn:pn{index}",
-                "identity": {"pn": f"PN-{index}"},
+                "candidate_key": f"pn:{value.casefold()}",
+                "identity": {"pn": value},
+                "publication_number": value,
                 "primary_provenance": {"language": "zh", "query_id": "q_zh", "evidence_file": zh_materialize, "result_index": index},
                 "supplemental_provenance": [{"language": "en", "query_id": "q_en", "evidence_file": en_materialize, "result_index": 0}] if index == 0 else [],
             }
-            for index in range(count)
+            for index, value in enumerate(publication_numbers)
         ]
-        values = [f"PN-{index}" for index in range(count)]
-        items = [{"pn": value, "abstract": f"summary-{index}"} for index, value in enumerate(values)]
-        p011_batches = [("patent_number", values, items)]
-        if split_batches and count > 100:
-            p011_batches = [("patent_number", values[:100], items[:100]), ("patent_number", values[100:], items[100:])]
+    handoff_relative = "attempts/search_round_001/attempt_001/publication_number_handoff.json"
+    handoff_path = root / handoff_relative
+    handoff_path.write_text(json.dumps({
+        "schema_version": "patsnap-publication-number-handoff-v1",
+        "candidates": [
+            {
+                "candidate_key": candidate["candidate_key"],
+                "publication_number": candidate["publication_number"],
+                "primary_provenance": candidate["primary_provenance"],
+                "supplemental_provenance": candidate["supplemental_provenance"],
+            }
+            for candidate in candidates
+        ],
+    }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    p011_files = []
-    response_refs = {}
-    for batch_index, (field, values, response_items) in enumerate(p011_batches, start=1):
-        path = evidence_dir / f"p011_batch_{batch_index:03d}.json"
-        write_p011_evidence(path, values, field, response_items, recorded_at=next(timeline))
-        relative = str(path.relative_to(root))
-        p011_files.append(relative)
-        if identity_case and batch_index == 1:
-            response_refs["patent_id:id-1"] = {"evidence_file": relative, "response_index": 0}
-        if identity_case and batch_index == 2:
-            response_refs["pn:cn2a1"] = {"evidence_file": relative, "response_index": 0}
-            response_refs["pn:cn3a1"] = {"evidence_file": relative, "response_index": 1}
-        if not identity_case:
-            for response_index, value in enumerate(values):
-                response_refs[f"pn:{str(value).casefold().replace('-', '')}"] = {"evidence_file": relative, "response_index": response_index}
+    epo_relative = "attempts/search_round_001/attempt_001/evidence/epo_abstracts.json"
+    abstract_values = {value: f"summary-{index}" for index, value in enumerate(publication_numbers)}
+    epo_path = root / epo_relative
+    write_epo_abstract_evidence(epo_path, publication_numbers, abstracts=abstract_values, recorded_at=next(timeline))
+    epo = json.loads(epo_path.read_text(encoding="utf-8"))
     for candidate in candidates:
-        candidate["p011"] = response_refs[candidate["candidate_key"]]
+        candidate["epo_abstract"] = {
+            "evidence_file": epo_relative,
+            "response_index": next(index for index, item in enumerate(epo["results"]) if item["requested_publication_number"] == candidate["publication_number"]),
+            "status": next(item["status"] for item in epo["results"] if item["requested_publication_number"] == candidate["publication_number"]),
+        }
     log_relative = "attempts/search_round_001/attempt_001/enriched_candidates.json"
     log_path = root / log_relative
-    log_path.write_text(json.dumps({"schema_version": "patsnap-enriched-candidate-log-v1", "candidates": candidates}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    log_path.write_text(json.dumps({"schema_version": "patsnap-enriched-candidate-log-v2", "candidates": candidates}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     result["patsnap_calls"] = calls
-    result["enrichment_manifest"] = {"enriched_candidate_log": log_relative, "p011_evidence_files": p011_files}
+    result["enrichment_manifest"] = {
+        "enriched_candidate_log": log_relative,
+        "publication_number_handoff": handoff_relative,
+        "epo_abstract_evidence_file": epo_relative,
+    }
     search_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     state_path = root / "workflow_state.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
-    state["tasks"]["search:round_001"]["attempts"][0]["artifact_files"] = evidence_files + p011_files + [log_relative]
+    state["tasks"]["search:round_001"]["attempts"][0]["artifact_files"] = evidence_files + [epo_relative, handoff_relative, log_relative]
     state["rounds"]["round_001"]["screen_task_key"] = "screen:round_001"
     state["current_patent_gap_round_id"] = "round_001"
     screen_rel = "attempts/screen_round_001/attempt_001/result.json"
@@ -613,9 +710,9 @@ class RetrievalContractValidationTest(unittest.TestCase):
     def test_m4_prompt_has_one_ordered_contract_and_no_stale_conflicts(self):
         search = (SCRIPT.parents[1] / ".claude/agents/search.md").read_text(encoding="utf-8")
         screen = (SCRIPT.parents[1] / ".claude/agents/screen.md").read_text(encoding="utf-8")
-        self.assertIn("P002 中文+英文完成 → 去重 → P011 → enriched log → Screen v3", search)
-        self.assertNotIn("gap 的 PatSnap 主路径优先且不调用 EPO，也不生成 P011 batch", search)
-        self.assertNotIn("gap 的 PatSnap 主路径优先，不调用 AMiner、P011", search)
+        self.assertIn("P002 中文+英文完成 → publication-number handoff → EPO 摘要 → enriched log → Screen v3", search)
+        self.assertNotIn("gap 的 PatSnap 主路径优先且不调用 EPO", search)
+        self.assertNotIn("gap 的 PatSnap 主路径优先，不调用 AMiner", search)
         self.assertIn("恰好有 N-1 枚 `$SEN`", search)
         self.assertIn("`$W2`", search)
         self.assertIn("确定性扩池", search)
@@ -626,11 +723,26 @@ class RetrievalContractValidationTest(unittest.TestCase):
         self.assertIn("wildcard 是字面 token", search)
         self.assertIn("assemble_search_v3_draft.py", search)
         self.assertIn("agent 不得手填这些字段", search)
+        self.assertIn("同一 batch 同一规范 PN", search)
+        self.assertIn("跨 batch duplicate", search)
+        self.assertIn("规范化 country+document-number root", search)
+        self.assertIn("规范化 `patent_id`", search)
+        self.assertIn("任一 A-kind", search)
+        self.assertIn("不合成任何 kind", search)
+        self.assertIn("B/C provenance", search)
+        self.assertIn("合法 2xx 响应缺少某个请求公开号时不是 provider failure", search)
+        self.assertIn("每个输入恰有一条结果状态", search)
+        self.assertIn("合法 2xx 缺少文献只产生 `publication_not_found`，不把 attempt 判失败", search)
+        self.assertNotIn("duplicate/extra/missing 必须 fail closed", search)
         self.assertIn("current_patent_gap_round_id", screen)
+        self.assertIn("handoff 只做初步过滤", screen)
+        self.assertIn("`apno`/application number", screen)
+        self.assertIn("不得仅凭标题相似猜 family", screen)
+        self.assertIn("不得分类为 duplicate", screen)
         self.assertNotIn("新 attempt 必须输出", screen)
         self.assertNotIn('"coverage_observations": {}', screen)
 
-    def test_live_gap_agents_fail_closed_on_workspace_and_p011_boundaries(self):
+    def test_live_gap_agents_fail_closed_on_workspace_and_epo_boundaries(self):
         root = SCRIPT.parents[1]
         search = (root / ".claude/agents/search.md").read_text(encoding="utf-8")
         coordinator = (root / ".claude/agents/coordinator.md").read_text(encoding="utf-8")
@@ -638,8 +750,8 @@ class RetrievalContractValidationTest(unittest.TestCase):
         self.assertIn("禁止根据 `publication_number`", search)
         self.assertIn("不得用 P002 title/abstract 直接生成 enriched log", search)
         self.assertIn("patsnap_p002_call_cap", search)
-        self.assertIn("patsnap_p011_call_cap", search)
-        self.assertIn("P011_CALL_CAP_REACHED", search)
+        self.assertIn("publication_number_handoff", search)
+        self.assertIn("get_patent_abstracts", search)
         self.assertIn("P002_CALL_CAP_REACHED", search)
         self.assertIn("current_patent_gap_round_id", coordinator)
         self.assertIn("patsnap_max_query_ids_per_language", coordinator)
@@ -691,8 +803,8 @@ class RetrievalContractValidationTest(unittest.TestCase):
         files = [root / "CLAUDE.md", *(root / ".claude").rglob("*.md")]
         text = "\n".join(path.read_text(encoding="utf-8") for path in files if path.is_file())
         for stale in (
-            "gap 的 PatSnap 主路径优先且不调用 EPO，也不生成 P011 batch",
-            "gap 的 PatSnap 主路径优先，不调用 AMiner、P011",
+            "gap 的 PatSnap 主路径优先且不调用 EPO",
+            "gap 的 PatSnap 主路径优先，不调用 AMiner",
             "真实 PatSnap fallback 或历史未 selected gap 的新 attempt 输出 `retrieval_contract_version: 2`",
             "Screen 保持 v2",
         ):
@@ -1903,22 +2015,26 @@ class M4EnrichmentValidationTest(unittest.TestCase):
     def search_result(self, root):
         return json.loads((Path(root) / "attempts/search_round_001/attempt_001/result.json").read_text(encoding="utf-8"))
 
-    def rewrite_p011(self, root, batch_index, mutate):
+    def rewrite_epo(self, root, mutate):
         result = self.search_result(root)
-        relative = result["enrichment_manifest"]["p011_evidence_files"][batch_index]
+        relative = result["enrichment_manifest"]["epo_abstract_evidence_file"]
         path = Path(root) / relative
         evidence = json.loads(path.read_text(encoding="utf-8"))
         mutate(evidence)
-        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence.get("recorded_at") if evidence.get("evidence_schema_version") == 3 else None)
+        evidence["call_receipt"] = VALIDATOR._m4_v2_receipt(evidence)
         path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    def set_p011_recorded_at(self, root, batch_index, recorded_at):
+    def set_epo_recorded_at(self, root, recorded_at):
         result = self.search_result(root)
-        path = Path(root) / result["enrichment_manifest"]["p011_evidence_files"][batch_index]
+        path = Path(root) / result["enrichment_manifest"]["epo_abstract_evidence_file"]
         evidence = json.loads(path.read_text(encoding="utf-8"))
         evidence["recorded_at"] = recorded_at
-        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], recorded_at)
+        evidence["call_receipt"] = VALIDATOR._m4_v2_receipt(evidence)
         path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def test_epo_xml_projection_normalizes_nested_whitespace(self):
+        parsed = VALIDATOR._m4_v2_parse_epo_abstract_xml(_nested_whitespace_abstract_xml())
+        self.assertEqual(parsed[0]["abstract"], "alpha beta gamma delta epsilon leftmiddleright")
 
     def test_state_owned_current_pointer_rejects_forgery_and_ignores_unselected_rounds(self):
         root, _, _ = self.fixture(identity_case=True)
@@ -1965,25 +2081,29 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         errors = VALIDATOR.validate_task_workspace(root)
         self.assertTrue(any("screen_task_key" in error or "current screen task" in error for error in errors), errors)
 
-    def test_p011_empty_abstract_is_provider_complete_but_screen_excludes_candidate(self):
+    def test_epo_empty_abstract_is_provider_complete_but_screen_excludes_candidate(self):
         root, _, screen_path = self.fixture(identity_case=True)
-        result = self.search_result(root)
-        p011_path = Path(root) / result["enrichment_manifest"]["p011_evidence_files"][0]
-        evidence = json.loads(p011_path.read_text(encoding="utf-8"))
-        body = json.loads(evidence["response"]["body"])
-        body["data"][0]["bibliographic_data"]["abstracts"] = []
-        evidence["response"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
-        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence["recorded_at"])
-        p011_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        def empty_abstract(evidence):
+            numbers = evidence["batches"][0]["publication_numbers"]
+            number = numbers[0]
+            abstracts = {item["requested_publication_number"]: item["abstract"] for item in evidence["results"] if item.get("abstract")}
+            evidence["batches"][0]["response"]["body"] = _abstract_xml(numbers, abstracts=abstracts, empty={number})
+            evidence["results"][0]["status"] = "abstract_unavailable"
+            evidence["results"][0].pop("abstract", None)
+        self.rewrite_epo(root, empty_abstract)
 
-        errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("abstract_unavailable" in error for error in errors), errors)
+        result = self.search_result(root)
+        log_path = Path(root) / result["enrichment_manifest"]["enriched_candidate_log"]
+        log = json.loads(log_path.read_text(encoding="utf-8"))
+        log["candidates"][0]["epo_abstract"]["status"] = "abstract_unavailable"
+        log_path.write_text(json.dumps(log, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
         screen = json.loads(screen_path.read_text(encoding="utf-8"))
-        missing = "patent_id:id-1"
+        missing = "pn:cn100000001a1"
         screen["high_relevance"] = [item for item in screen["high_relevance"] if item["doc_id"] != missing]
         screen["new_candidate_doc_ids"].remove(missing)
         screen["excluded_results"].append({"doc_id": missing, "reason": "abstract_unavailable"})
+        screen["enriched_candidate_log"]["sha256"] = hashlib.sha256(log_path.read_bytes()).hexdigest()
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 
@@ -2002,45 +2122,22 @@ class M4EnrichmentValidationTest(unittest.TestCase):
 
         self.assertEqual(VALIDATOR.validate_search_attempt_draft(Path(root), search_path), [])
         draft_path = search_path.parent / "result.preflight.json"
-        search["enrichment_manifest"]["enriched_candidate_log"] = "enriched_candidates.json"
-        search["enrichment_manifest"]["p011_evidence_files"] = [Path(item).name for item in search["enrichment_manifest"]["p011_evidence_files"]]
+        for key in ("enriched_candidate_log", "publication_number_handoff", "epo_abstract_evidence_file"):
+            search["enrichment_manifest"][key] = Path(search["enrichment_manifest"][key]).name
         draft_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertTrue(VALIDATOR.validate_search_attempt_draft(Path(root), draft_path))
 
-    def test_selected_patsnap_allows_unaccepted_chinese_and_accepted_english(self):
+    def test_selected_patsnap_requires_a_complete_v2_handoff(self):
         root, search_path, screen_path = self.fixture(identity_case=True)
-        root = Path(root)
         search = json.loads(search_path.read_text(encoding="utf-8"))
-        zh_query = next(item for item in search["patsnap_queries"] if item["query_id"] == "q_zh")
-        zh_probe = next(item for item in search["patsnap_calls"] if item["query_id"] == "q_zh" and item["role"] == "probe")
-        zh_probe_path = root / zh_probe["evidence_file"]
-        recorded_at = json.loads(zh_probe_path.read_text(encoding="utf-8"))["recorded_at"]
-        write_v3_evidence(zh_probe_path, zh_query["query_text"], "20240201", 0, evidence_schema_version=3, recorded_at=recorded_at)
-        search["patsnap_calls"] = [item for item in search["patsnap_calls"] if not (item["query_id"] == "q_zh" and item["role"] == "materialize")]
-
-        log_path = root / search["enrichment_manifest"]["enriched_candidate_log"]
-        log = json.loads(log_path.read_text(encoding="utf-8"))
-        log["candidates"] = [item for item in log["candidates"] if item["candidate_key"] != "pn:cn2a1"]
-        first = log["candidates"][0]
-        first["identity"].pop("patent_id")
-        first["primary_provenance"] = first["supplemental_provenance"][0]
-        first["supplemental_provenance"] = []
-        log["candidates"][1]["p011"]["response_index"] = 0
-        log_path.write_text(json.dumps(log, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-        p011_path = root / search["enrichment_manifest"]["p011_evidence_files"][1]
-        p011_time = json.loads(p011_path.read_text(encoding="utf-8"))["recorded_at"]
-        write_p011_evidence(p011_path, ["CN-3-A1"], "patent_number", [{"pn": "CN-3-A1", "abstract": "summary-3"}], recorded_at=p011_time)
-        search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
+        handoff_path = Path(root) / search["enrichment_manifest"]["publication_number_handoff"]
+        handoff = json.loads(handoff_path.read_text(encoding="utf-8"))
+        handoff["candidates"][0]["publication_number"] = "CN999999999A1"
+        handoff_path.write_text(json.dumps(handoff, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         screen = json.loads(screen_path.read_text(encoding="utf-8"))
         screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
-        screen["enriched_candidate_log"]["sha256"] = hashlib.sha256(log_path.read_bytes()).hexdigest()
-        screen["candidate_rankings"] = [item for item in screen["candidate_rankings"] if item["query_id"] == "q_en"]
-        screen["high_relevance"] = [item for item in screen["high_relevance"] if item["doc_id"] != "pn:cn2a1"]
-        screen["new_candidate_doc_ids"].remove("pn:cn2a1")
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
 
     def test_gap_completion_cannot_be_reclassified_as_historical_v2(self):
         for name in ("round_000", "strip_task_keys", "contract4"):
@@ -2270,7 +2367,7 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertTrue(VALIDATOR.validate_task_workspace(root))
 
-    def test_single_p002_and_p011_alias_conflicts_fail_closed(self):
+    def test_p002_and_epo_identity_conflicts_fail_closed(self):
         root, search_path, _ = self.fixture(identity_case=True)
         search = json.loads(search_path.read_text(encoding="utf-8"))
         p002_path = Path(root) / next(call["evidence_file"] for call in search["patsnap_calls"] if call["query_id"] == "q_zh" and call["role"] == "materialize")
@@ -2284,46 +2381,38 @@ class M4EnrichmentValidationTest(unittest.TestCase):
 
         root, search_path, _ = self.fixture(identity_case=True)
         search = json.loads(search_path.read_text(encoding="utf-8"))
-        p011_path = Path(root) / search["enrichment_manifest"]["p011_evidence_files"][0]
-        evidence = json.loads(p011_path.read_text(encoding="utf-8"))
-        body = json.loads(evidence["response"]["body"])
-        body["data"][0]["patent_number"] = "DIFFERENT-ALIAS"
-        evidence["response"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
-        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence["recorded_at"])
-        p011_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        epo_path = Path(root) / search["enrichment_manifest"]["epo_abstract_evidence_file"]
+        evidence = json.loads(epo_path.read_text(encoding="utf-8"))
+        evidence["results"][0]["publication_number"] = "CN999999999A1"
+        evidence["call_receipt"] = VALIDATOR._m4_v2_receipt(evidence)
+        epo_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertTrue(VALIDATOR.validate_task_workspace(root))
 
-    def test_sol_round_three_p011_identity_graph_covers_response_aliases(self):
+    def test_epo_identity_graph_rejects_wrong_publications(self):
         root, _, _ = self.fixture(identity_case=True)
 
         def wrong_pn(evidence):
-            body = json.loads(evidence["response"]["body"])
-            body["data"][0]["pn"] = "CN-999-A1"
-            evidence["response"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+            evidence["results"][0]["publication_number"] = "CN999999999A1"
 
-        self.rewrite_p011(root, 0, wrong_pn)
+        self.rewrite_epo(root, wrong_pn)
         self.assertTrue(VALIDATOR.validate_task_workspace(root))
 
         root, _, _ = self.fixture(identity_case=True)
 
-        def wrong_id(evidence):
-            body = json.loads(evidence["response"]["body"])
-            body["data"][0]["patent_id"] = "ID-1"
-            evidence["response"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        def wrong_requested(evidence):
+            evidence["results"][0]["requested_publication_number"] = "CN999999999A1"
 
-        self.rewrite_p011(root, 1, wrong_id)
+        self.rewrite_epo(root, wrong_requested)
         self.assertTrue(VALIDATOR.validate_task_workspace(root))
 
-    def test_p011_missing_alias_can_bridge_from_p002_identity(self):
+    def test_epo_result_requires_actual_publication_identity(self):
         root, _, _ = self.fixture(identity_case=True)
 
-        def omit_pn(evidence):
-            body = json.loads(evidence["response"]["body"])
-            body["data"][0].pop("pn", None)
-            evidence["response"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        def omit_publication(evidence):
+            evidence["results"][0].pop("publication_number", None)
 
-        self.rewrite_p011(root, 0, omit_pn)
-        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+        self.rewrite_epo(root, omit_publication)
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
 
     def test_sol_round_three_epo_accepted_query_binds_raw_total_and_cql(self):
         root, search_path, screen_path, _ = epo_fallback_fixture(
@@ -2632,54 +2721,165 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence["recorded_at"])
         p002_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("ambiguous" in error or "maps" in error for error in errors))
+        self.assertTrue(any("P002-derived" in error or "immutable P002 handoff" in error for error in errors))
 
-        root, search_path, _ = self.fixture(identity_case=True)
-        search = json.loads(search_path.read_text(encoding="utf-8"))
-        p002_path = Path(root) / next(call["evidence_file"] for call in search["patsnap_calls"] if call["query_id"] == "q_zh" and call["role"] == "materialize")
-        evidence = json.loads(p002_path.read_text(encoding="utf-8"))
-        body = json.loads(evidence["response"]["body"])
-        body["data"]["results"][1] = {"patent_id": "ID-1", "pn": "CN-9-A1"}
-        evidence["response"]["body"] = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
-        evidence["call_receipt"] = VALIDATOR._v3_receipt(evidence["request"], evidence["response"], evidence["recorded_at"])
-        p002_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("patent_id" in error and "multiple" in error for error in errors))
-
-    def test_p002_dedup_then_p011_then_enriched_log_then_screen(self):
+    def test_p002_dedup_then_handoff_then_epo_log_then_screen(self):
         root, search_path, screen_path = self.fixture(identity_case=True)
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
         search = json.loads(search_path.read_text(encoding="utf-8"))
         log = json.loads((Path(root) / search["enrichment_manifest"]["enriched_candidate_log"]).read_text(encoding="utf-8"))
-        self.assertEqual([item["candidate_key"] for item in log["candidates"]], ["patent_id:id-1", "pn:cn2a1", "pn:cn3a1"])
+        self.assertEqual([item["candidate_key"] for item in log["candidates"]], ["pn:cn100000001a1", "pn:cn100000002a1", "pn:cn100000003a1"])
         self.assertEqual(log["candidates"][0]["primary_provenance"]["language"], "zh")
         self.assertEqual([item["language"] for item in log["candidates"][0]["supplemental_provenance"]], ["en"])
-        self.assertEqual([item["p011"]["evidence_file"] for item in log["candidates"][0:]], [
-            search["enrichment_manifest"]["p011_evidence_files"][0],
-            search["enrichment_manifest"]["p011_evidence_files"][1],
-            search["enrichment_manifest"]["p011_evidence_files"][1],
-        ])
+        epo_file = search["enrichment_manifest"]["epo_abstract_evidence_file"]
+        self.assertEqual([item["epo_abstract"]["evidence_file"] for item in log["candidates"]], [epo_file] * 3)
         self.assertEqual(json.loads(screen_path.read_text(encoding="utf-8"))["retrieval_contract_version"], 3)
 
-    def test_p011_response_missing_extra_duplicate_and_mismatched_identity_fail_closed(self):
+    def test_epo_response_missing_extra_duplicate_and_mismatched_identity_fail_closed(self):
         mutations = {
-            "missing": lambda evidence: (lambda body: (body["data"].pop(), evidence["response"].update(body=json.dumps(body, separators=(",", ":")))))(json.loads(evidence["response"]["body"])),
-            "extra": lambda evidence: (lambda body: (body["data"].append({"pn": "CN-99-A1", "bibliographic_data": {"abstracts": [{"text": "summary-extra"}]}}), evidence["request"]["query"].update(patent_number="CN-2-A1,CN-3-A1,CN-99-A1"), evidence["response"].update(body=json.dumps(body, separators=(",", ":")))))(json.loads(evidence["response"]["body"])),
-            "duplicate": lambda evidence: (evidence["request"]["query"].update(patent_number="CN-2-A1,CN-2-A1"), evidence["response"].update(body=json.dumps({"status": True, "error_code": 0, "data": [{"pn": "CN-2-A1", "bibliographic_data": {"abstracts": [{"text": "summary-2"}]}}, {"pn": "CN-2-A1", "bibliographic_data": {"abstracts": [{"text": "summary-2"}]}}]}, separators=(",", ":")))),
-            "mismatched": lambda evidence: (lambda body: (body["data"][0].update(pn="CN-99-A1"), evidence["response"].update(body=json.dumps(body, separators=(",", ":")))))(json.loads(evidence["response"]["body"])),
+            "missing": lambda evidence: evidence["results"].pop(),
+            "extra": lambda evidence: evidence["results"].append({"requested_publication_number": "CN999999999A1", "status": "publication_not_found"}),
+            "duplicate": lambda evidence: evidence["results"][1].update(requested_publication_number=evidence["results"][0]["requested_publication_number"]),
+            "mismatched": lambda evidence: evidence["results"][0].update(publication_number="CN999999999A1"),
+            "reordered": lambda evidence: evidence["results"].reverse(),
         }
         for name, mutate in mutations.items():
             with self.subTest(name=name):
                 root, _, _ = self.fixture(identity_case=True)
-                self.rewrite_p011(root, 1, mutate)
+                self.rewrite_epo(root, mutate)
                 self.assertTrue(VALIDATOR.validate_task_workspace(root), name)
 
-    def test_p011_batch_limit_100_passes_101_fails(self):
+    def test_raw_epo_batch_projection_accepts_same_batch_duplicates_but_rejects_identity_errors(self):
+        root, _, _ = self.fixture(count=101, identity_case=False)
+        search = self.search_result(root)
+        epo_path = Path(root) / search["enrichment_manifest"]["epo_abstract_evidence_file"]
+        evidence = json.loads(epo_path.read_text(encoding="utf-8"))
+        first = evidence["batches"][0]["publication_numbers"]
+        second = evidence["batches"][1]["publication_numbers"]
+        evidence["batches"][0]["response"]["body"] = _abstract_xml([first[0], second[0]])
+        evidence["call_receipt"] = VALIDATOR._m4_v2_receipt(evidence)
+        epo_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+
+        root, _, _ = self.fixture(count=101, identity_case=False)
+        search = self.search_result(root)
+        epo_path = Path(root) / search["enrichment_manifest"]["epo_abstract_evidence_file"]
+        evidence = json.loads(epo_path.read_text(encoding="utf-8"))
+        first = evidence["batches"][0]["publication_numbers"]
+        body = _abstract_xml(first + [first[0]], abstracts={number: f"summary-{index}" for index, number in enumerate(first)})
+        marker = "<p>summary-0</p>"
+        replacement = f"<p>Different duplicate text for {first[0]}</p>"
+        position = body.rfind(marker)
+        self.assertGreaterEqual(position, 0)
+        body = body[:position] + body[position:].replace(marker, replacement, 1)
+        evidence["batches"][0]["response"]["body"] = body
+        evidence["call_receipt"] = VALIDATOR._m4_v2_receipt(evidence)
+        epo_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        def ambiguous(value):
+            number = value["batches"][0]["publication_numbers"][0]
+            body = _abstract_xml([number])
+            value["batches"][0]["response"]["body"] = body.replace(
+                "</document-id>",
+                "</document-id><document-id document-id-type=\"docdb\"><country>CN</country><doc-number>100000000</doc-number><kind>A1</kind></document-id>",
+                1,
+            )
+
+        for mutation in (
+            lambda value: value["batches"][0]["response"].update(body=_abstract_xml([value["batches"][0]["publication_numbers"][0], "CN999999999A1"])),
+            ambiguous,
+        ):
+            case_root, _, _ = self.fixture(count=101, identity_case=False)
+            case_search = self.search_result(case_root)
+            case_path = Path(case_root) / case_search["enrichment_manifest"]["epo_abstract_evidence_file"]
+            case_evidence = json.loads(case_path.read_text(encoding="utf-8"))
+            mutation(case_evidence)
+            case_evidence["call_receipt"] = VALIDATOR._m4_v2_receipt(case_evidence)
+            case_path.write_text(json.dumps(case_evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            self.assertTrue(VALIDATOR.validate_task_workspace(case_root))
+
+    def test_same_batch_duplicate_projection_selects_abstract_pair_and_first_metadata(self):
+        number = "CN1A1"
+        body = _abstract_xml_variants(number, [
+            ("fr", "", "Title first", "20240101"),
+            ("fr", "French abstract", "Title later", "20240202"),
+            ("en", "", "Title empty english", "20240203"),
+            ("en", "English abstract", "Title english", "20240303"),
+            ("de", "German abstract", "Title last", "20240404"),
+        ])
+        docdb = _docdb_number(number)
+        batches = [{
+            "publication_numbers": [number],
+            "docdb_numbers": [docdb],
+            "request_body": docdb,
+            "response": {"http_status": 200, "body": body},
+        }]
+        self.assertEqual(VALIDATOR._m4_v2_project_epo_batches(batches, [number]), [{
+            "requested_publication_number": number,
+            "status": "found",
+            "publication_number": number,
+            "abstract": "English abstract",
+            "abstract_language": "en",
+            "title": "Title first",
+            "publication_date": "20240101",
+        }])
+
+    def test_a_a_echo_for_a_c_keeps_exact_requested_statuses(self):
+        requested = ["CN1547358A", "CN1282339C"]
+        body = _abstract_xml([requested[0], requested[0]])
+        docdb = [_docdb_number(value) for value in requested]
+        batches = [{
+            "publication_numbers": requested,
+            "docdb_numbers": docdb,
+            "request_body": "\n".join(docdb),
+            "response": {"http_status": 200, "body": body},
+        }]
+        projected = VALIDATOR._m4_v2_project_epo_batches(batches, requested)
+        self.assertEqual([item["requested_publication_number"] for item in projected], requested)
+        self.assertEqual(projected[0]["status"], "found")
+        self.assertEqual(projected[0]["publication_number"], requested[0])
+        self.assertEqual(projected[1], {
+            "requested_publication_number": requested[1],
+            "status": "publication_not_found",
+        })
+
+    def test_cross_batch_duplicate_remains_fail_closed(self):
+        first, second = "CN1A1", "CN2A1"
+        first_docdb, second_docdb = _docdb_number(first), _docdb_number(second)
+        batches = [
+            {
+                "publication_numbers": [first],
+                "docdb_numbers": [first_docdb],
+                "request_body": first_docdb,
+                "response": {"http_status": 200, "body": _abstract_xml([first])},
+            },
+            {
+                "publication_numbers": [second],
+                "docdb_numbers": [second_docdb],
+                "request_body": second_docdb,
+                "response": {"http_status": 200, "body": _abstract_xml([first])},
+            },
+        ]
+        with self.assertRaises(ValueError):
+            VALIDATOR._m4_v2_project_epo_batches(batches, [first, second])
+
+    def test_epo_abstract_batches_are_at_most_100(self):
         root, _, _ = self.fixture(count=100)
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
         root, _, _ = self.fixture(count=101)
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+        search = self.search_result(root)
+        epo_path = Path(root) / search["enrichment_manifest"]["epo_abstract_evidence_file"]
+        evidence = json.loads(epo_path.read_text(encoding="utf-8"))
+        first = evidence["batches"][0]
+        first["publication_numbers"].append(first["publication_numbers"][0])
+        first["docdb_numbers"].append(first["docdb_numbers"][0])
+        first["request_body"] = "\n".join(first["docdb_numbers"])
+        evidence["call_receipt"] = VALIDATOR._m4_v2_receipt(evidence)
+        epo_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("P011 batch" in error or "100" in error for error in errors))
+        self.assertTrue(any("EPO batch" in error or "100" in error for error in errors))
 
     def test_screen_provider_caps_are_per_query_and_provider(self):
         root, _, screen_path = self.fixture(count=3)
@@ -2741,7 +2941,7 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertTrue(VALIDATOR.validate_task_workspace(root))
 
-    def test_screen_cannot_skip_enrichment_or_move_p011_after_screen(self):
+    def test_screen_cannot_skip_v2_enrichment_or_append_p002_after_screen(self):
         root, search_path, _ = self.fixture(identity_case=True)
         search = json.loads(search_path.read_text(encoding="utf-8"))
         search.pop("enrichment_manifest")
@@ -2776,23 +2976,16 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("finish before P011" in error or "follow all bilingual P002" in error for error in errors))
+        self.assertTrue(any("materialize" in error or "P002" in error for error in errors))
 
-    def test_p011_equal_timestamp_after_p002_fails(self):
+    def test_epo_receipt_binds_recorded_at(self):
         root, _, _ = self.fixture(identity_case=True)
         search = self.search_result(root)
-        latest = max(
-            json.loads((Path(root) / call["evidence_file"]).read_text(encoding="utf-8"))["recorded_at"]
-            for call in search["patsnap_calls"]
-        )
-        self.set_p011_recorded_at(root, 0, latest)
-        self.assertTrue(any("follow all bilingual P002" in error for error in VALIDATOR.validate_task_workspace(root)))
-
-    def test_p011_batches_must_be_strictly_ordered(self):
-        root, _, _ = self.fixture(identity_case=True)
-        self.set_p011_recorded_at(root, 0, "2026-08-10T00:00:10Z")
-        self.set_p011_recorded_at(root, 1, "2026-08-10T00:00:09Z")
-        self.assertTrue(any("strictly increasing" in error for error in VALIDATOR.validate_task_workspace(root)))
+        path = Path(root) / search["enrichment_manifest"]["epo_abstract_evidence_file"]
+        evidence = json.loads(path.read_text(encoding="utf-8"))
+        evidence["recorded_at"] = "2026-08-10T00:00:30Z"
+        path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(any("call_receipt mismatch" in error for error in VALIDATOR.validate_task_workspace(root)))
 
     def test_schema3_receipt_binds_recorded_at(self):
         root, _, _ = self.fixture(identity_case=True)
@@ -2811,13 +3004,21 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertTrue(VALIDATOR.validate_task_workspace(root))
 
-    def test_p011_without_abstract_is_provider_complete_but_needs_screen_exclusion(self):
+    def test_epo_without_abstract_is_provider_complete_but_needs_screen_exclusion(self):
         root, _, _ = self.fixture(identity_case=True)
         def remove_abstract(evidence):
-            body = json.loads(evidence["response"]["body"])
-            body["data"][0]["bibliographic_data"]["abstracts"] = []
-            evidence["response"]["body"] = json.dumps(body, separators=(",", ":"))
-        self.rewrite_p011(root, 0, remove_abstract)
+            numbers = evidence["batches"][0]["publication_numbers"]
+            number = numbers[0]
+            abstracts = {item["requested_publication_number"]: item["abstract"] for item in evidence["results"] if item.get("abstract")}
+            evidence["batches"][0]["response"]["body"] = _abstract_xml(numbers, abstracts=abstracts, empty={number})
+            evidence["results"][0]["status"] = "abstract_unavailable"
+            evidence["results"][0].pop("abstract", None)
+        self.rewrite_epo(root, remove_abstract)
+        result = self.search_result(root)
+        log_path = Path(root) / result["enrichment_manifest"]["enriched_candidate_log"]
+        log = json.loads(log_path.read_text(encoding="utf-8"))
+        log["candidates"][0]["epo_abstract"]["status"] = "abstract_unavailable"
+        log_path.write_text(json.dumps(log, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertTrue(any("abstract_unavailable" in error for error in VALIDATOR.validate_task_workspace(root)))
 
     def test_screen_rankings_must_be_complete_and_exact(self):
@@ -2832,6 +3033,31 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         screen["candidate_rankings"][0]["candidate_key"] = "patent_id:fake"
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertTrue(any("exact P002" in error or "exactly cover" in error for error in VALIDATOR.validate_task_workspace(root)))
+
+    def test_screen_accepts_canonical_aliases_optional_gap_signal_and_relative_pointer(self):
+        root, _, screen_path = self.fixture(identity_case=True)
+        root = Path(root)
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        log = json.loads((root / "attempts/search_round_001/attempt_001/enriched_candidates.json").read_text(encoding="utf-8"))
+        aliases = [candidate["identity"]["pn"] for candidate in log["candidates"]]
+        retained = screen["high_relevance"]
+        retained[0]["doc_id"] = aliases[0]
+        retained[1]["doc_id"] = aliases[1]
+        moved = retained.pop()
+        moved["doc_id"] = aliases[2]
+        moved["relevance_score"] = 0.6
+        moved["target_feature_signal"] = "structured proxy signal"
+        screen["low_relevance"] = [moved]
+        screen["new_candidate_doc_ids"] = aliases
+        screen["need_fulltext"] = [{
+            "doc_id": aliases[0],
+            "doc_type": "patent",
+            "source_round_id": "round_001",
+            "search_goal": "gap_search",
+            "d_result_file": str(screen_path.relative_to(root)),
+        }]
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 
     def test_screen_round_ownership_is_required(self):
         root, _, screen_path = self.fixture(identity_case=True)
@@ -2887,7 +3113,7 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertTrue(any("is_valid_round" in error for error in VALIDATOR.validate_task_workspace(root)))
 
-    def test_m4_raw_enriched_alias_and_replay_fail_closed(self):
+    def test_v2_raw_enriched_alias_and_replay_fail_closed(self):
         root, search_path, screen_path = self.fixture(identity_case=True)
         search = self.search_result(root)
         log_path = Path(root) / search["enrichment_manifest"]["enriched_candidate_log"]
@@ -2906,12 +3132,12 @@ class M4EnrichmentValidationTest(unittest.TestCase):
 
         root, search_path, screen_path = self.fixture(identity_case=True)
         search = self.search_result(root)
-        p011_relative = search["enrichment_manifest"]["p011_evidence_files"][0]
-        p011_path = Path(root) / p011_relative
-        copied = p011_path.with_name("p011_copy.json")
-        copied.write_bytes(p011_path.read_bytes())
+        epo_relative = search["enrichment_manifest"]["epo_abstract_evidence_file"]
+        epo_path = Path(root) / epo_relative
+        copied = epo_path.with_name("epo_abstract_copy.json")
+        copied.write_bytes(epo_path.read_bytes())
         copied_relative = str(copied.relative_to(root))
-        search["enrichment_manifest"]["p011_evidence_files"].append(copied_relative)
+        search["enrichment_manifest"]["epo_abstract_evidence_file"] = copied_relative
         search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         state_path = Path(root) / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -2921,18 +3147,19 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("replayed" in error or "P011" in error for error in errors))
+        self.assertTrue(any("output_file" in error or "EPO" in error for error in errors))
 
         root, search_path, screen_path = self.fixture(identity_case=True)
         search = self.search_result(root)
-        source_relative = search["enrichment_manifest"]["p011_evidence_files"][0]
+        source_relative = search["enrichment_manifest"]["epo_abstract_evidence_file"]
         source_path = Path(root) / source_relative
-        replay_path = source_path.with_name("p011_receipt_replay.json")
+        replay_path = source_path.with_name("epo_receipt_replay.json")
         replay = json.loads(source_path.read_text(encoding="utf-8"))
         replay["request"]["output_file"] = str(replay_path.resolve())
+        replay["call_receipt"] = VALIDATOR._m4_v2_receipt(replay)
         replay_relative = str(replay_path.relative_to(root))
         replay_path.write_text(json.dumps(replay, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        search["enrichment_manifest"]["p011_evidence_files"].append(replay_relative)
+        search["enrichment_manifest"]["epo_abstract_evidence_file"] = replay_relative
         search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         state_path = Path(root) / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -2942,7 +3169,7 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("call_receipt mismatch" in error for error in errors))
+        self.assertTrue(any("output_file" in error or "EPO" in error for error in errors))
 
 
 class TaskWorkspaceValidationTest(unittest.TestCase):

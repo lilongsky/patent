@@ -269,6 +269,13 @@ func openWorkspaceOutput(outputFile string) (*workspaceOutputHandle, error) {
 		_ = parentRoot.Close()
 		return nil, err
 	}
+	if _, err := parentRoot.Lstat(handle.outputName); err == nil {
+		_ = parentRoot.Close()
+		return nil, fmt.Errorf("output_file target already exists")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		_ = parentRoot.Close()
+		return nil, fmt.Errorf("inspect output_file target: %w", err)
+	}
 	closeRoot = false
 	return handle, nil
 }
@@ -316,7 +323,7 @@ func (h *workspaceOutputHandle) createTemporary() (*os.File, string, error) {
 	return nil, "", fmt.Errorf("create output file: temporary name collision")
 }
 
-func (h *workspaceOutputHandle) publish(output SearchOutput) error {
+func (h *workspaceOutputHandle) publishJSON(output interface{}) error {
 	if err := h.verifyDirectories(); err != nil {
 		return err
 	}
@@ -378,6 +385,10 @@ func (h *workspaceOutputHandle) publish(output SearchOutput) error {
 	return nil
 }
 
+func (h *workspaceOutputHandle) publish(output SearchOutput) error {
+	return h.publishJSON(output)
+}
+
 func writeSearchOutput(outputFile string, output SearchOutput) error {
 	handle, err := openWorkspaceOutput(outputFile)
 	if err != nil {
@@ -390,7 +401,10 @@ func writeSearchOutput(outputFile string, output SearchOutput) error {
 type publishedSearchClient struct {
 	baseURL       string
 	httpClient    *http.Client
-	authenticator *epo.Authenticator
+	authenticator interface {
+		GetToken(context.Context) (string, error)
+		ClearToken()
+	}
 }
 
 func newPublishedSearchClient(key, secret string) *publishedSearchClient {
@@ -403,11 +417,6 @@ func newPublishedSearchClient(key, secret string) *publishedSearchClient {
 }
 
 func (c *publishedSearchClient) search(ctx context.Context, constituent, query, rangeStr string) (string, error) {
-	token, err := c.authenticator.GetToken(ctx)
-	if err != nil {
-		return "", fmt.Errorf("failed to authenticate EPO search: %w", err)
-	}
-
 	endpoint, err := url.Parse(c.baseURL + "/published-data/search/" + url.PathEscape(constituent))
 	if err != nil {
 		return "", fmt.Errorf("failed to construct EPO search URL: %w", err)
@@ -416,15 +425,38 @@ func (c *publishedSearchClient) search(ctx context.Context, constituent, query, 
 	params.Set("q", query)
 	params.Set("Range", rangeStr)
 	endpoint.RawQuery = params.Encode()
+	body, err := c.request(ctx, http.MethodGet, endpoint.String(), "application/ops+xml", "", nil)
+	if err != nil {
+		return "", fmt.Errorf("EPO search request failed: %w", err)
+	}
+	return body, nil
+}
+
+func (c *publishedSearchClient) request(ctx context.Context, method, endpoint, accept, contentType string, body []byte) (string, error) {
+	_, responseBody, err := c.requestWithStatus(ctx, method, endpoint, accept, contentType, body)
+	return responseBody, err
+}
+
+func (c *publishedSearchClient) requestWithStatus(ctx context.Context, method, endpoint, accept, contentType string, body []byte) (int, string, error) {
+	token, err := c.authenticator.GetToken(ctx)
+	if err != nil {
+		return 0, "", fmt.Errorf("failed to authenticate EPO request: %w", err)
+	}
 
 	var lastErr error
+	refreshed := false
 	for attempt := 1; attempt <= 3; attempt++ {
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+		req, reqErr := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
 		if reqErr != nil {
-			return "", fmt.Errorf("failed to create EPO search request: %w", reqErr)
+			return 0, "", fmt.Errorf("failed to create EPO request: %w", reqErr)
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Accept", "application/ops+xml")
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
 
 		resp, doErr := c.httpClient.Do(req)
 		if doErr != nil {
@@ -433,34 +465,35 @@ func (c *publishedSearchClient) search(ctx context.Context, constituent, query, 
 			body, readErr := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
 			if readErr != nil {
-				return "", fmt.Errorf("failed to read EPO search response: %w", readErr)
+				return 0, "", fmt.Errorf("failed to read EPO response: %w", readErr)
 			}
-			if resp.StatusCode == http.StatusOK {
-				return string(body), nil
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return resp.StatusCode, string(body), nil
 			}
-			if resp.StatusCode == http.StatusUnauthorized && attempt == 1 {
+			if resp.StatusCode == http.StatusUnauthorized && !refreshed {
 				c.authenticator.ClearToken()
 				token, err = c.authenticator.GetToken(ctx)
 				if err != nil {
-					return "", fmt.Errorf("failed to refresh EPO search token: %w", err)
+					return 0, "", fmt.Errorf("failed to refresh EPO token: %w", err)
 				}
+				refreshed = true
 				continue
 			}
-			lastErr = fmt.Errorf("EPO search HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			lastErr = fmt.Errorf("EPO HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
-				return "", lastErr
+				return 0, "", lastErr
 			}
 		}
 
 		if attempt < 3 {
 			select {
 			case <-ctx.Done():
-				return "", ctx.Err()
+				return 0, "", ctx.Err()
 			case <-time.After(time.Duration(attempt) * time.Second):
 			}
 		}
 	}
-	return "", lastErr
+	return 0, "", lastErr
 }
 
 // ─── Usage stats tool types ──────────────────────────────────────────────────
@@ -474,6 +507,62 @@ type UsageArgs struct {
 type FulltextArgs struct {
 	DocID string `json:"doc_id"`
 }
+
+type AbstractArgs struct {
+	PublicationNumbers []string `json:"publication_numbers"`
+	OutputFile         string   `json:"output_file"`
+}
+
+type abstractRequestEvidence struct {
+	Method             string   `json:"method"`
+	Path               string   `json:"path"`
+	ContentType        string   `json:"content_type"`
+	Accept             string   `json:"accept"`
+	OutputFile         string   `json:"output_file"`
+	PublicationNumbers []string `json:"publication_numbers"`
+}
+
+type abstractBatchEvidence struct {
+	PublicationNumbers []string `json:"publication_numbers"`
+	DocDBNumbers       []string `json:"docdb_numbers"`
+	RequestBody        string   `json:"request_body"`
+	Response           struct {
+		HTTPStatus int    `json:"http_status"`
+		Body       string `json:"body"`
+	} `json:"response"`
+}
+
+type abstractResult struct {
+	RequestedPublicationNumber string `json:"requested_publication_number"`
+	Status                     string `json:"status"`
+	PublicationNumber          string `json:"publication_number,omitempty"`
+	Abstract                   string `json:"abstract,omitempty"`
+	AbstractLanguage           string `json:"abstract_language,omitempty"`
+	Title                      string `json:"title,omitempty"`
+	PublicationDate            string `json:"publication_date,omitempty"`
+}
+
+type abstractEvidence struct {
+	SchemaVersion         string                  `json:"schema_version"`
+	EvidenceSchemaVersion int                     `json:"evidence_schema_version"`
+	Provider              string                  `json:"provider"`
+	Tool                  string                  `json:"tool"`
+	RecordedAt            string                  `json:"recorded_at"`
+	CallReceipt           string                  `json:"call_receipt"`
+	Request               abstractRequestEvidence `json:"request"`
+	Batches               []abstractBatchEvidence `json:"batches"`
+	Results               []abstractResult        `json:"results"`
+}
+
+type parsedAbstract struct {
+	PublicationNumber string
+	Abstract          string
+	Language          string
+	Title             string
+	Date              string
+}
+
+const abstractEvidenceSchemaVersion = 1
 
 // ─── Search XML parsing ───────────────────────────────────────────────────────
 // Parse the /search/biblio response which contains publication numbers,
@@ -885,6 +974,188 @@ func parseSearchBiblioXMLFull(xmlData string) ([]parsedSearchResult, int) {
 	return results, totalCount
 }
 
+type abstractDocumentID struct {
+	IDType  string `xml:"document-id-type,attr"`
+	Country string `xml:"country"`
+	Number  string `xml:"doc-number"`
+	Kind    string `xml:"kind"`
+	Date    string `xml:"date"`
+}
+
+type abstractParagraph string
+
+func canonicalAbstractXMLText(value string) string {
+	return strings.Join(strings.Fields(value), " ")
+}
+
+func decodeAbstractXMLText(decoder *xml.Decoder, start xml.StartElement) (string, error) {
+	var text strings.Builder
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return "", err
+		}
+		switch token := token.(type) {
+		case xml.CharData:
+			text.Write(token)
+		case xml.StartElement:
+			nested, err := decodeAbstractXMLText(decoder, token)
+			if err != nil {
+				return "", err
+			}
+			text.WriteString(nested)
+		case xml.EndElement:
+			if token.Name == start.Name {
+				return canonicalAbstractXMLText(text.String()), nil
+			}
+		}
+	}
+}
+
+func (paragraph *abstractParagraph) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement) error {
+	text, err := decodeAbstractXMLText(decoder, start)
+	if err != nil {
+		return err
+	}
+	*paragraph = abstractParagraph(text)
+	return nil
+}
+
+type abstractXMLDocument struct {
+	BibliographicData struct {
+		PublicationReference struct {
+			DocumentIDs []abstractDocumentID `xml:"document-id"`
+		} `xml:"publication-reference"`
+		Titles []string `xml:"invention-title"`
+	} `xml:"bibliographic-data"`
+	Abstracts []struct {
+		Language   string              `xml:"lang,attr"`
+		Paragraphs []abstractParagraph `xml:"p"`
+	} `xml:"abstract"`
+}
+
+var abstractPublicationRe = regexp.MustCompile(`^([A-Z]{2})([0-9]{1,15})([A-Z][0-9]?)$`)
+
+func normalizeAbstractPublication(value string) (string, error) {
+	normalized := strings.ToUpper(strings.TrimSpace(value))
+	normalized = strings.NewReplacer(" ", "", "-", "", ".", "").Replace(normalized)
+	match := abstractPublicationRe.FindStringSubmatch(normalized)
+	if match == nil {
+		return "", fmt.Errorf("invalid EPO publication number: %s", value)
+	}
+	return match[1] + match[2] + match[3], nil
+}
+
+func abstractDocDB(publicationNumber string) (string, error) {
+	normalized, err := normalizeAbstractPublication(publicationNumber)
+	if err != nil {
+		return "", err
+	}
+	match := abstractPublicationRe.FindStringSubmatch(normalized)
+	return match[1] + "." + match[2] + "." + match[3], nil
+}
+
+func parsePatentAbstractsXML(xmlData string) ([]parsedAbstract, error) {
+	decoder := xml.NewDecoder(strings.NewReader(xmlData))
+	var results []parsedAbstract
+	for {
+		token, err := decoder.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("invalid EPO exchange XML: %w", err)
+		}
+		start, ok := token.(xml.StartElement)
+		if !ok || start.Name.Local != "exchange-document" {
+			continue
+		}
+		if start.Name.Space != epoExchangeNS {
+			return nil, fmt.Errorf("EPO exchange-document has an unexpected namespace")
+		}
+		var document abstractXMLDocument
+		if err := decoder.DecodeElement(&document, &start); err != nil {
+			return nil, fmt.Errorf("invalid EPO exchange-document: %w", err)
+		}
+		var docdbID *abstractDocumentID
+		for index := range document.BibliographicData.PublicationReference.DocumentIDs {
+			item := &document.BibliographicData.PublicationReference.DocumentIDs[index]
+			if item.IDType == "docdb" {
+				if docdbID != nil {
+					return nil, fmt.Errorf("EPO response has ambiguous docdb publication identifiers")
+				}
+				docdbID = item
+			}
+		}
+		if docdbID == nil || docdbID.Country == "" || docdbID.Number == "" || docdbID.Kind == "" {
+			return nil, fmt.Errorf("EPO response document has no unambiguous docdb publication identifier")
+		}
+		publicationNumber, err := normalizeAbstractPublication(docdbID.Country + docdbID.Number + docdbID.Kind)
+		if err != nil {
+			return nil, err
+		}
+		language, abstractText := "", ""
+		for _, item := range document.Abstracts {
+			paragraphs := make([]string, 0, len(item.Paragraphs))
+			for _, paragraph := range item.Paragraphs {
+				if value := string(paragraph); value != "" {
+					paragraphs = append(paragraphs, value)
+				}
+			}
+			text := canonicalAbstractXMLText(strings.Join(paragraphs, " "))
+			if language == "" || strings.EqualFold(item.Language, "en") {
+				language, abstractText = strings.TrimSpace(item.Language), text
+			}
+			if strings.EqualFold(item.Language, "en") {
+				break
+			}
+		}
+		title := ""
+		if len(document.BibliographicData.Titles) > 0 {
+			title = strings.TrimSpace(document.BibliographicData.Titles[0])
+		}
+		results = append(results, parsedAbstract{
+			PublicationNumber: publicationNumber,
+			Abstract:          abstractText,
+			Language:          language,
+			Title:             title,
+			Date:              strings.TrimSpace(docdbID.Date),
+		})
+	}
+	return results, nil
+}
+
+func mergeParsedAbstract(existing, duplicate parsedAbstract) (parsedAbstract, error) {
+	if existing.PublicationNumber != duplicate.PublicationNumber {
+		return parsedAbstract{}, fmt.Errorf("publications do not match")
+	}
+	merged := existing
+	currentAbstract := strings.TrimSpace(existing.Abstract)
+	currentLanguage := strings.TrimSpace(existing.Language)
+	incomingAbstract := strings.TrimSpace(duplicate.Abstract)
+	incomingLanguage := strings.TrimSpace(duplicate.Language)
+	if (currentAbstract == "" && incomingAbstract != "") ||
+		(incomingAbstract != "" &&
+			strings.EqualFold(incomingLanguage, "en") && !strings.EqualFold(currentLanguage, "en")) {
+		merged.Abstract = incomingAbstract
+		merged.Language = incomingLanguage
+	} else {
+		merged.Abstract = currentAbstract
+		merged.Language = currentLanguage
+	}
+	if strings.TrimSpace(merged.Title) == "" {
+		merged.Title = strings.TrimSpace(duplicate.Title)
+	} else {
+		merged.Title = strings.TrimSpace(merged.Title)
+	}
+	if strings.TrimSpace(merged.Date) == "" {
+		merged.Date = strings.TrimSpace(duplicate.Date)
+	} else {
+		merged.Date = strings.TrimSpace(merged.Date)
+	}
+	return merged, nil
+}
+
 // ─── Patent number helpers ────────────────────────────────────────────────────
 
 var usNormRe = regexp.MustCompile(`(?i)^(US)(\d{10})(A\d|B\d)$`)
@@ -1117,6 +1388,155 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 	return string(b), nil
 }
 
+func handleGetPatentAbstracts(ctx context.Context, client *publishedSearchClient, raw json.RawMessage) (string, error) {
+	var args AbstractArgs
+	if err := decodeToolArgs(raw, &args); err != nil {
+		return "", fmt.Errorf("invalid arguments: %w", err)
+	}
+	if len(args.PublicationNumbers) == 0 {
+		return "", fmt.Errorf("publication_numbers must be a non-empty array")
+	}
+	normalized := make([]string, 0, len(args.PublicationNumbers))
+	seen := make(map[string]struct{}, len(args.PublicationNumbers))
+	for index, value := range args.PublicationNumbers {
+		publicationNumber, err := normalizeAbstractPublication(value)
+		if err != nil {
+			return "", fmt.Errorf("publication_numbers[%d]: %w", index, err)
+		}
+		if _, exists := seen[publicationNumber]; exists {
+			return "", fmt.Errorf("publication_numbers contains a duplicate: %s", publicationNumber)
+		}
+		seen[publicationNumber] = struct{}{}
+		normalized = append(normalized, publicationNumber)
+	}
+	outputHandle, err := openWorkspaceOutput(args.OutputFile)
+	if err != nil {
+		return "", err
+	}
+	defer outputHandle.Close()
+
+	evidence := abstractEvidence{
+		SchemaVersion:         "epo-patent-abstracts-evidence-v1",
+		EvidenceSchemaVersion: abstractEvidenceSchemaVersion,
+		Provider:              "epo",
+		Tool:                  "get_patent_abstracts",
+		RecordedAt:            time.Now().UTC().Format(time.RFC3339Nano),
+		Request: abstractRequestEvidence{
+			Method:             http.MethodPost,
+			Path:               "/published-data/publication/docdb/biblio",
+			ContentType:        "text/plain",
+			Accept:             "application/exchange+xml",
+			OutputFile:         outputHandle.outputPath,
+			PublicationNumbers: append([]string(nil), normalized...),
+		},
+	}
+	byPublicationNumber := make(map[string]parsedAbstract, len(normalized))
+	for start := 0; start < len(normalized); start += 100 {
+		end := start + 100
+		if end > len(normalized) {
+			end = len(normalized)
+		}
+		batchNumbers := append([]string(nil), normalized[start:end]...)
+		batchRequested := make(map[string]struct{}, len(batchNumbers))
+		docdbNumbers := make([]string, 0, len(batchNumbers))
+		for _, publicationNumber := range batchNumbers {
+			batchRequested[publicationNumber] = struct{}{}
+			docdbNumber, err := abstractDocDB(publicationNumber)
+			if err != nil {
+				return "", err
+			}
+			docdbNumbers = append(docdbNumbers, docdbNumber)
+		}
+		requestBody := strings.Join(docdbNumbers, "\n")
+		endpoint := strings.TrimRight(client.baseURL, "/") + "/published-data/publication/docdb/biblio"
+		status, body, err := client.requestWithStatus(ctx, http.MethodPost, endpoint, "application/exchange+xml", "text/plain", []byte(requestBody))
+		if err != nil {
+			return "", fmt.Errorf("get_patent_abstracts batch %d failed: %w", len(evidence.Batches)+1, err)
+		}
+		parsed, err := parsePatentAbstractsXML(body)
+		if err != nil {
+			return "", fmt.Errorf("get_patent_abstracts batch %d: %w", len(evidence.Batches)+1, err)
+		}
+		batchByPublicationNumber := make(map[string]parsedAbstract, len(parsed))
+		for _, item := range parsed {
+			if _, requested := batchRequested[item.PublicationNumber]; !requested {
+				return "", fmt.Errorf("EPO response contains an unbound publication for batch %d: %s", len(evidence.Batches)+1, item.PublicationNumber)
+			}
+			if _, duplicate := byPublicationNumber[item.PublicationNumber]; duplicate {
+				return "", fmt.Errorf("EPO response contains a duplicate publication: %s", item.PublicationNumber)
+			}
+			if existing, duplicate := batchByPublicationNumber[item.PublicationNumber]; duplicate {
+				merged, err := mergeParsedAbstract(existing, item)
+				if err != nil {
+					return "", fmt.Errorf("EPO response duplicate publication identity mismatch for %s: %w", item.PublicationNumber, err)
+				}
+				batchByPublicationNumber[item.PublicationNumber] = merged
+				continue
+			}
+			batchByPublicationNumber[item.PublicationNumber] = item
+		}
+		for publicationNumber, item := range batchByPublicationNumber {
+			byPublicationNumber[publicationNumber] = item
+		}
+		batch := abstractBatchEvidence{
+			PublicationNumbers: batchNumbers,
+			DocDBNumbers:       docdbNumbers,
+			RequestBody:        requestBody,
+		}
+		batch.Response.HTTPStatus = status
+		batch.Response.Body = body
+		evidence.Batches = append(evidence.Batches, batch)
+	}
+
+	evidence.Results = make([]abstractResult, 0, len(normalized))
+	for _, requested := range normalized {
+		item, found := byPublicationNumber[requested]
+		if !found {
+			evidence.Results = append(evidence.Results, abstractResult{
+				RequestedPublicationNumber: requested,
+				Status:                     "publication_not_found",
+			})
+			continue
+		}
+		result := abstractResult{
+			RequestedPublicationNumber: requested,
+			PublicationNumber:          item.PublicationNumber,
+			Abstract:                   item.Abstract,
+			AbstractLanguage:           item.Language,
+			Title:                      item.Title,
+			PublicationDate:            item.Date,
+			Status:                     "found",
+		}
+		if strings.TrimSpace(result.Abstract) == "" {
+			result.Status = "abstract_unavailable"
+		}
+		evidence.Results = append(evidence.Results, result)
+	}
+	evidence.CallReceipt = framedSHA256("epo-patent-abstracts-evidence-v1", mustJSON(evidence))
+	if err := outputHandle.publishJSON(evidence); err != nil {
+		return "", err
+	}
+	summary, err := json.Marshal(map[string]interface{}{
+		"provider":    "epo",
+		"tool":        "get_patent_abstracts",
+		"input_count": len(normalized),
+		"batch_count": len(evidence.Batches),
+		"saved_to":    outputHandle.outputPath,
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(summary), nil
+}
+
+func mustJSON(value interface{}) string {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	return string(encoded)
+}
+
 func handleGetPatentFulltext(ctx context.Context, client *epo.Client, raw json.RawMessage) (string, error) {
 	var args FulltextArgs
 	if err := decodeToolArgs(raw, &args); err != nil {
@@ -1270,6 +1690,27 @@ func toolsListResult() interface{} {
 				},
 			},
 			{
+				"name":        "get_patent_abstracts",
+				"description": "按公开号获取 EPO OPS bibliography 和摘要；服务端内部按每批最多100件处理，结果按输入顺序返回。",
+				"inputSchema": map[string]interface{}{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"publication_numbers", "output_file"},
+					"properties": map[string]interface{}{
+						"publication_numbers": map[string]interface{}{
+							"type":        "array",
+							"minItems":    1,
+							"items":       map[string]string{"type": "string"},
+							"description": "规范公开号数组；工具不在 schema 层限制总数，内部每100件分批。",
+						},
+						"output_file": map[string]interface{}{
+							"type":        "string",
+							"description": "PATENT_WORKSPACE_ROOT 下、父目录已存在的绝对证据文件路径。",
+						},
+					},
+				},
+			},
+			{
 				"name":        "get_usage_stats",
 				"description": "查询 EPO OPS API 的用量统计，用于监控每周 4GB 配额消耗情况。",
 				"inputSchema": map[string]interface{}{
@@ -1360,6 +1801,8 @@ func main() {
 				text, callErr = handleSearchPatents(ctx, searchClient, params.Arguments)
 			case "get_patent_fulltext":
 				text, callErr = handleGetPatentFulltext(ctx, client, params.Arguments)
+			case "get_patent_abstracts":
+				text, callErr = handleGetPatentAbstracts(ctx, searchClient, params.Arguments)
 			case "get_usage_stats":
 				text, callErr = handleGetUsageStats(ctx, client, params.Arguments)
 			default:

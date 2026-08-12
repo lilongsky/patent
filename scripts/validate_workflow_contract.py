@@ -15,6 +15,7 @@ import tempfile
 import unicodedata
 from datetime import datetime
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +28,11 @@ FETCH_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
 assert FETCH_VALIDATOR_SPEC and FETCH_VALIDATOR_SPEC.loader
 FETCH_VALIDATOR = importlib.util.module_from_spec(FETCH_VALIDATOR_SPEC)
 FETCH_VALIDATOR_SPEC.loader.exec_module(FETCH_VALIDATOR)
+CONVERTER_PATH = ROOT / "scripts" / "patsnap_results_to_publication_numbers.py"
+CONVERTER_SPEC = importlib.util.spec_from_file_location("patsnap_results_to_publication_numbers", CONVERTER_PATH)
+assert CONVERTER_SPEC and CONVERTER_SPEC.loader
+CONVERTER = importlib.util.module_from_spec(CONVERTER_SPEC)
+CONVERTER_SPEC.loader.exec_module(CONVERTER)
 
 
 class _DuplicateJSONKey(ValueError):
@@ -61,7 +67,7 @@ EXPECTED_MODELS = {
     "search": "fable",
 }
 REQUIRED_MCP_TOOLS = {
-    "search": {"mcp__epo__search_patents", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents", "mcp__patsnap-search-mcp__get_simple_bibliography"},
+    "search": {"mcp__epo__search_patents", "mcp__epo__get_patent_abstracts", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents"},
     "paper": {
         "mcp__aminer_mcp__search_papers",
         "mcp__aminer_mcp__search_papers_pro",
@@ -168,7 +174,7 @@ M4_TRACK_PURPOSES = {
     "native_expression_track": "native_expression_proximity",
     "functional_chain_track": "functional_chain",
 }
-SEARCH_FRONTMATTER_TOOLS = ["Read", "Write", "Bash", "WebFetch", "WebSearch", "mcp__epo__search_patents", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents", "mcp__patsnap-search-mcp__get_simple_bibliography"]
+SEARCH_FRONTMATTER_TOOLS = ["Read", "Write", "Bash", "WebFetch", "WebSearch", "mcp__epo__search_patents", "mcp__epo__get_patent_abstracts", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents"]
 SEARCH_FRONTMATTER_SERVERS = ["epo", "patsnap-search-mcp"]
 M4_MANIFEST_KEYS = {"enriched_candidate_log", "p011_evidence_files"}
 M4_LOG_KEYS = {"schema_version", "candidates"}
@@ -178,6 +184,17 @@ M4_P011_REF_KEYS = {"evidence_file", "response_index"}
 M4_P011_EVIDENCE_KEYS = {"schema_version", "evidence_schema_version", "provider", "tool", "recorded_at", "call_role", "call_receipt", "request", "response"}
 M4_P011_EVIDENCE_OPTIONAL_KEYS = {"query_sha256", "pub_date_before", "query_validation"}
 M4_P011_REQUEST_KEYS = {"method", "path", "query", "output_file", "call_role"}
+M4_V2_MANIFEST_KEYS = {"enriched_candidate_log", "publication_number_handoff", "epo_abstract_evidence_file"}
+M4_V2_LOG_KEYS = {"schema_version", "candidates"}
+M4_V2_CANDIDATE_KEYS = {"candidate_key", "identity", "publication_number", "primary_provenance", "supplemental_provenance", "epo_abstract"}
+M4_V2_EPO_REF_KEYS = {"evidence_file", "response_index", "status"}
+M4_V2_HANDOFF_KEYS = {"schema_version", "candidates"}
+M4_V2_EPO_KEYS = {"schema_version", "evidence_schema_version", "provider", "tool", "recorded_at", "call_receipt", "request", "batches", "results"}
+M4_V2_EPO_REQUEST_KEYS = {"method", "path", "content_type", "accept", "output_file", "publication_numbers"}
+M4_V2_EPO_BATCH_KEYS = {"publication_numbers", "docdb_numbers", "request_body", "response"}
+M4_V2_EPO_RESULT_KEYS = {"requested_publication_number", "status", "publication_number", "abstract", "abstract_language", "title", "publication_date"}
+M4_V2_PUBLICATION_RE = re.compile(r"^([A-Z]{2})([0-9]{1,15})([A-Z][0-9]?)$")
+M4_V2_EPO_EXCHANGE_NS = "http://www.epo.org/exchange"
 M4_SCREEN_REQUIRED_KEYS = {"retrieval_contract_version", "task_key", "attempt_id", "round_id", "search_goal", "input_search", "candidate_rankings"}
 M4_SCREEN_OPTIONAL_KEYS = {
     "task_id", "target_features", "is_valid_round", "re_search_needed", "novelty_stop_blocker",
@@ -373,11 +390,11 @@ def validate_contract() -> list[str]:
             "$SEN",
             "PatSnap 查询",
         ],
-        ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败", "get_simple_bibliography", "enrichment_manifest", "不得把 P011 混入 canonical `patsnap_calls`", "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql", "raw_sha256"],
-        ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted", "enriched candidate log", "candidate_rankings", "P011 不得在 Screen 之后调用", "selected Feature v3", "accepted 查询"],
+        ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败", "publication_number_handoff", "get_patent_abstracts", "patsnap-enriched-candidate-log-v2", "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql", "raw_sha256", "规范化 `patent_id`", "规范化 country+document-number root", "任一 A-kind", "不合成任何 kind", "B/C provenance", "同一 batch 同一规范 PN", "跨 batch duplicate", "publication_not_found", "每个输入恰有一条结果状态"],
+        ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted", "enriched candidate log", "candidate_rankings", "摘要工具不得在 Screen 之后调用", "selected Feature v3", "accepted 查询", "规范化 country+document-number root", "A-kind 优先", "handoff 只做初步过滤", "normalized `patent_id`", "`apno`/application number", "不得仅凭标题相似猜 family", "canonical first A", "不得分类为 duplicate"],
         ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists", "scripts/update_workflow_state.py", "同一受限", "禁止用 Edit 或全量 Write", "不构成整批屏障", "不等待其余 fetch", "有效纯 Markdown"],
         ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}", "scripts/update_workflow_state.py", "JSON/JSONL", "report.invalid.md"],
-        ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id", "user_provided_local_pdf", "local_pdf_path", "source_result_file: null", "不得等待同轮其余 `fetch`", "不得在委派消息中重排来源", "current_patent_gap_round_id", "validator 只用这个 state pointer 选择当前轮", "历史/非 selected M3 gap 不使用 P011，历史 Screen 版本为 v2", "evidence_schema_version: 3", "request.original_keywords"],
+        ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id", "user_provided_local_pdf", "local_pdf_path", "source_result_file: null", "不得等待同轮其余 `fetch`", "不得在委派消息中重排来源", "current_patent_gap_round_id", "validator 只用这个 state pointer 选择当前轮", "publication-number handoff", "get_patent_abstracts", "evidence_schema_version: 3", "request.original_keywords"],
         ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "gap_source_routes", "paper_a_confirmation", "不得等待同轮其余 `fetch`"],
         ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成"],
         ".claude/rules/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
@@ -388,6 +405,23 @@ def validate_contract() -> list[str]:
         text = read(relative)
         for marker in expected:
             require(marker in text, f"{relative}: missing contract marker {marker!r}", errors)
+
+    search_contract = read(".claude/agents/search.md")
+    require(
+        "duplicate/extra/missing 必须 fail closed" not in search_contract,
+        ".claude/agents/search.md: missing publication_not_found exception must not be restored",
+        errors,
+    )
+    require(
+        "合法 2xx 响应缺少某个请求公开号时不是 provider failure" in search_contract,
+        ".claude/agents/search.md: missing publication must remain a valid publication_not_found status",
+        errors,
+    )
+    require(
+        "合法 2xx 缺少文献只产生 `publication_not_found`，不把 attempt 判失败" in search_contract,
+        ".claude/agents/search.md: Screen boundary for publication_not_found is missing",
+        errors,
+    )
 
     require("patsnap" not in read(".claude/agents/fetch.md").casefold(), ".claude/agents/fetch.md: Fetch must remain free of PatSnap", errors)
 
@@ -1483,6 +1517,66 @@ def _m4_canonical_key_from_kind_key(key: str, pn_to_ids: dict[str, set[str]]) ->
     return key
 
 
+def _m4_screen_candidate_aliases(candidates: dict[str, dict], label: str, errors: list[str]) -> dict[str, str] | None:
+    aliases: dict[str, str] = {}
+    valid = True
+
+    def add(alias: object, key: str) -> None:
+        nonlocal valid
+        if not isinstance(alias, str) or not alias:
+            return
+        existing = aliases.get(alias)
+        if existing is not None and existing != key:
+            errors.append(f"{label}: Screen candidate identity alias is ambiguous")
+            valid = False
+            return
+        aliases[alias] = key
+
+    for key, candidate in candidates.items():
+        add(key, key)
+        identity = candidate.get("identity") if isinstance(candidate, dict) else None
+        if not isinstance(identity, dict):
+            continue
+        for field, prefix, patent_number in (("patent_id", "patent_id:", False), ("pn", "pn:", True)):
+            raw = identity.get(field)
+            normalized = _m4_normalize(raw, patent_number=patent_number)
+            if normalized is None:
+                continue
+            add(raw, key)
+            add(normalized, key)
+            add(f"{prefix}{normalized}", key)
+    return aliases if valid else None
+
+
+def _m4_screen_canonical_doc_id(value: object, aliases: dict[str, str] | None, label: str, errors: list[str]) -> str | None:
+    if not isinstance(value, str) or not value:
+        errors.append(f"{label}: doc_id must be a non-empty string")
+        return None
+    if aliases is None:
+        return value
+
+    matches: set[str] = set()
+    for alias in (value, _m4_normalize(value), _m4_normalize(value, patent_number=True)):
+        if alias is not None and alias in aliases:
+            matches.add(aliases[alias])
+    if ":" in value:
+        prefix, suffix = value.split(":", 1)
+        prefix = prefix.casefold()
+        if prefix in {"patent_id", "pn"}:
+            normalized = _m4_normalize(suffix, patent_number=prefix == "pn")
+            if normalized is not None:
+                alias = f"{prefix}:{normalized}"
+                if alias in aliases:
+                    matches.add(aliases[alias])
+    if len(matches) == 1:
+        return next(iter(matches))
+    if not matches:
+        errors.append(f"{label}: doc_id is not bound to a ranked candidate identity")
+    else:
+        errors.append(f"{label}: doc_id is bound to multiple ranked candidate identities")
+    return None
+
+
 def _m4_p011_response_map(
     requested: list[str],
     response_items: list[dict],
@@ -1512,6 +1606,241 @@ def _m4_framed_sha256(*parts: str) -> str:
         digest.update(b":")
         digest.update(encoded)
     return digest.hexdigest()
+
+
+def _m4_reject_current_retired_bibliography(attempt_dir: Path, result_path: Path, errors: list[str]) -> None:
+    """Reject retired PatSnap bibliography artifacts in the selected current attempt."""
+    for path in sorted(attempt_dir.rglob("*.json")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            value = _strict_json_loads(path.read_bytes())
+        except (OSError, json.JSONDecodeError, _DuplicateJSONKey):
+            continue
+        if not isinstance(value, dict):
+            continue
+        request = value.get("request")
+        if value.get("tool") == "get_simple_bibliography" or isinstance(request, dict) and request.get("path") == "/basic-patent-data/simple-bibliography":
+            errors.append(f"{result_path}: current attempt contains retired bibliography evidence {path}")
+
+
+def _m4_v2_publication(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip() or any(ord(char) < 32 for char in value):
+        return None
+    normalized = unicodedata.normalize("NFKC", value).strip().upper()
+    normalized = re.sub(r"[\s.\-]+", "", normalized)
+    match = M4_V2_PUBLICATION_RE.fullmatch(normalized)
+    return "".join(match.groups()) if match else None
+
+
+def _m4_v2_result_publication(item: object, label: str, errors: list[str]) -> str | None:
+    if not isinstance(item, dict):
+        errors.append(f"{label}: P002 result must be an object")
+        return None
+    values = []
+    for field in M4_PN_FIELDS:
+        if field not in item:
+            continue
+        normalized = _m4_v2_publication(item.get(field))
+        if normalized is None:
+            errors.append(f"{label}: {field} is not a determinate publication number")
+            continue
+        values.append(normalized)
+    if not values:
+        errors.append(f"{label}: publication number is required")
+        return None
+    if len(set(values)) != 1:
+        errors.append(f"{label}: publication number aliases disagree")
+        return None
+    return values[0]
+
+
+def _m4_v2_receipt(evidence: dict) -> str:
+    copy = json.loads(json.dumps(evidence, ensure_ascii=False))
+    copy["call_receipt"] = ""
+    encoded = json.dumps(copy, ensure_ascii=False, separators=(",", ":"))
+    encoded = encoded.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+    return _m4_framed_sha256("epo-patent-abstracts-evidence-v1", encoded)
+
+
+def _m4_xml_local_name(tag: object) -> str:
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def _m4_xml_text(element: ET.Element | None) -> str:
+    return "".join(element.itertext()).strip() if element is not None else ""
+
+
+def _m4_xml_canonical_text(element: ET.Element | None) -> str:
+    return " ".join(_m4_xml_text(element).split()) if element is not None else ""
+
+
+def _m4_v2_docdb(publication_number: str) -> str:
+    match = M4_V2_PUBLICATION_RE.fullmatch(publication_number)
+    if match is None:
+        raise ValueError(f"invalid publication number for DOCDB conversion: {publication_number!r}")
+    return f"{match.group(1)}.{match.group(2)}.{match.group(3)}"
+
+
+def _m4_v2_parse_epo_abstract_xml(body: str) -> list[dict]:
+    try:
+        root = ET.fromstring(body)
+    except (ET.ParseError, TypeError) as exc:
+        raise ValueError("EPO response body is not valid XML") from exc
+
+    expected_document_tag = f"{{{M4_V2_EPO_EXCHANGE_NS}}}exchange-document"
+    documents = []
+    for element in root.iter():
+        if _m4_xml_local_name(element.tag) != "exchange-document":
+            continue
+        if element.tag != expected_document_tag:
+            raise ValueError("EPO exchange-document has an unexpected namespace")
+        documents.append(element)
+
+    parsed = []
+    for document in documents:
+        publication_references = [item for item in document.iter() if _m4_xml_local_name(item.tag) == "publication-reference"]
+        if len(publication_references) != 1:
+            raise ValueError("EPO response document has an ambiguous publication-reference")
+        docdb_ids = [
+            item
+            for item in publication_references[0]
+            if _m4_xml_local_name(item.tag) == "document-id" and item.attrib.get("document-id-type") == "docdb"
+        ]
+        if len(docdb_ids) != 1:
+            raise ValueError("EPO response document has no unambiguous docdb publication identifier")
+        values = {
+            _m4_xml_local_name(item.tag): _m4_xml_text(item)
+            for item in docdb_ids[0]
+            if _m4_xml_local_name(item.tag) in {"country", "doc-number", "kind", "date"}
+        }
+        publication_number = _m4_v2_publication(
+            f"{values.get('country', '')}{values.get('doc-number', '')}{values.get('kind', '')}"
+        )
+        if publication_number is None:
+            raise ValueError("EPO response document has an invalid docdb publication identifier")
+
+        language = ""
+        abstract = ""
+        for abstract_element in (item for item in document.iter() if _m4_xml_local_name(item.tag) == "abstract"):
+            paragraphs = [
+                _m4_xml_canonical_text(item)
+                for item in abstract_element.iter()
+                if _m4_xml_local_name(item.tag) == "p" and _m4_xml_canonical_text(item)
+            ]
+            text = " ".join(paragraphs)
+            candidate_language = abstract_element.attrib.get("lang", "").strip()
+            if not language or candidate_language.casefold() == "en":
+                language, abstract = candidate_language, text
+            if candidate_language.casefold() == "en":
+                break
+        title = next(
+            (_m4_xml_text(item) for item in document.iter() if _m4_xml_local_name(item.tag) == "invention-title" and _m4_xml_text(item)),
+            "",
+        )
+        date = _m4_xml_text(next((item for item in docdb_ids[0] if _m4_xml_local_name(item.tag) == "date"), None))
+        parsed.append({
+            "publication_number": publication_number,
+            "abstract": abstract,
+            "abstract_language": language,
+            "title": title,
+            "publication_date": date,
+        })
+    return parsed
+
+
+def _m4_v2_merge_epo_abstract(existing: dict, duplicate: dict) -> dict:
+    if existing.get("publication_number") != duplicate.get("publication_number"):
+        raise ValueError("EPO duplicate publications do not match")
+    merged = dict(existing)
+    current_abstract = str(existing.get("abstract", "")).strip()
+    current_language = str(existing.get("abstract_language", "")).strip()
+    incoming_abstract = str(duplicate.get("abstract", "")).strip()
+    incoming_language = str(duplicate.get("abstract_language", "")).strip()
+    if (not current_abstract and incoming_abstract) or (
+        incoming_abstract
+        and incoming_language.casefold() == "en"
+        and current_language.casefold() != "en"
+    ):
+        merged["abstract"] = incoming_abstract
+        merged["abstract_language"] = incoming_language
+    else:
+        merged["abstract"] = current_abstract
+        merged["abstract_language"] = current_language
+    for field in ("title", "publication_date"):
+        current = str(existing.get(field, "")).strip()
+        incoming = str(duplicate.get(field, "")).strip()
+        merged[field] = current or incoming
+    return merged
+
+
+def _m4_v2_project_epo_batches(batches: object, expected_numbers: list[str]) -> list[dict]:
+    if not isinstance(batches, list):
+        raise ValueError("EPO batches must be an array")
+    flattened: list[str] = []
+    by_publication: dict[str, dict] = {}
+    for batch_index, batch in enumerate(batches):
+        if not isinstance(batch, dict):
+            raise ValueError(f"EPO batch[{batch_index}] is not an object")
+        numbers = batch.get("publication_numbers")
+        docdb_numbers = batch.get("docdb_numbers")
+        request_body = batch.get("request_body")
+        response = batch.get("response")
+        if (
+            not isinstance(numbers, list)
+            or not 1 <= len(numbers) <= 100
+            or any(not isinstance(value, str) for value in numbers)
+            or not isinstance(docdb_numbers, list)
+            or docdb_numbers != [_m4_v2_docdb(value) for value in numbers]
+            or not isinstance(request_body, str)
+            or request_body != "\n".join(docdb_numbers)
+            or not isinstance(response, dict)
+            or type(response.get("http_status")) is not int
+            or not 200 <= response["http_status"] < 300
+            or not isinstance(response.get("body"), str)
+        ):
+            raise ValueError(f"EPO batch[{batch_index}] request/body binding is invalid")
+        normalized_numbers = [_m4_v2_publication(value) for value in numbers]
+        if any(value is None for value in normalized_numbers):
+            raise ValueError(f"EPO batch[{batch_index}] contains an invalid publication number")
+        if normalized_numbers != numbers:
+            raise ValueError(f"EPO batch[{batch_index}] publication numbers are not normalized")
+        parsed = _m4_v2_parse_epo_abstract_xml(response["body"])
+        batch_set = set(numbers)
+        batch_by_publication: dict[str, dict] = {}
+        for item in parsed:
+            publication_number = item["publication_number"]
+            if publication_number not in batch_set:
+                raise ValueError(f"EPO batch[{batch_index}] contains an unbound publication")
+            if publication_number in by_publication:
+                raise ValueError(f"EPO abstract response contains a duplicate publication")
+            if publication_number in batch_by_publication:
+                batch_by_publication[publication_number] = _m4_v2_merge_epo_abstract(
+                    batch_by_publication[publication_number], item
+                )
+            else:
+                batch_by_publication[publication_number] = item
+        by_publication.update(batch_by_publication)
+        flattened.extend(numbers)
+    if flattened != expected_numbers:
+        raise ValueError("EPO batches do not cover the requested input order")
+
+    projected = []
+    for requested in expected_numbers:
+        item = by_publication.get(requested)
+        if item is None:
+            projected.append({"requested_publication_number": requested, "status": "publication_not_found"})
+            continue
+        result = {
+            "requested_publication_number": requested,
+            "status": "found" if item["abstract"].strip() else "abstract_unavailable",
+            "publication_number": item["publication_number"],
+        }
+        for field in ("abstract", "abstract_language", "title", "publication_date"):
+            if item[field].strip():
+                result[field] = item[field]
+        projected.append(result)
+    return projected
 
 
 def _m4_validate_p011(
@@ -1761,6 +2090,273 @@ def _m4_validate_enrichment(
         require((path, index) == response_refs.get(key), f"{result_path}: P011 response identity is not bound to candidate {key!r}", errors)
     require(set(p011_files) == {record["path"] for record in p011_records}, f"{result_path}: P011 manifest pointers are not exact", errors)
     return {"log": log, "candidates": candidate_by_key, "p011": p011_records, "p002_calls": calls, "abstract_unavailable_keys": sorted(abstract_unavailable_keys)}
+
+
+def _m4_validate_enrichment_v2(
+    task_dir: Path,
+    attempt_dir: Path,
+    attempt: dict,
+    result_path: Path,
+    result: dict,
+    queries: dict[str, dict],
+    accepted_query_ids: set[str],
+    calls: list[dict],
+    records: list[dict],
+    identities: set,
+    errors: list[str],
+) -> dict | None:
+    label = str(result_path)
+    manifest = result.get("enrichment_manifest")
+    if not _v3_keys(manifest, M4_V2_MANIFEST_KEYS, set(), f"{label}: enrichment_manifest", errors):
+        return None
+    log_relative = manifest.get("enriched_candidate_log")
+    handoff_relative = manifest.get("publication_number_handoff")
+    epo_relative = manifest.get("epo_abstract_evidence_file")
+    require(all(isinstance(value, str) and value for value in (log_relative, handoff_relative, epo_relative)), f"{label}: v2 enrichment pointers are invalid", errors)
+    registered = set(attempt.get("artifact_files", [])) if isinstance(attempt.get("artifact_files"), list) else set()
+    if not all(isinstance(value, str) and value in registered for value in (log_relative, handoff_relative, epo_relative)):
+        errors.append(f"{label}: v2 enrichment pointers must be registered current-attempt artifacts")
+        return None
+    log_path = resolve_under(task_dir, log_relative, f"{label}: enriched_candidate_log", errors) if isinstance(log_relative, str) else None
+    handoff_path = resolve_under(task_dir, handoff_relative, f"{label}: publication_number_handoff", errors) if isinstance(handoff_relative, str) else None
+    epo_path = resolve_under(task_dir, epo_relative, f"{label}: epo_abstract_evidence_file", errors) if isinstance(epo_relative, str) else None
+    if log_path is None or handoff_path is None or epo_path is None:
+        return None
+    require(is_under(log_path, attempt_dir) and not is_under(log_path, attempt_dir / "evidence"), f"{label}: v2 enriched log must be outside evidence", errors)
+    require(is_under(handoff_path, attempt_dir) and not is_under(handoff_path, attempt_dir / "evidence"), f"{label}: publication handoff must be inside attempt and outside evidence", errors)
+    require(is_under(epo_path, attempt_dir / "evidence"), f"{label}: EPO abstract evidence must stay under current attempt/evidence", errors)
+
+    materialize_calls = [call for call in calls if call.get("role") == "materialize" and call.get("query_id") in accepted_query_ids]
+    require(len(materialize_calls) == len(accepted_query_ids), f"{label}: v2 enrichment requires one materialize per accepted P002 query", errors)
+    query_languages = {query_id: query.get("scope", {}).get("language") for query_id, query in queries.items()}
+    raw_occurrences: list[dict] = []
+    for call in materialize_calls:
+        relative = call.get("evidence_file")
+        path = resolve_under(task_dir, relative, f"{label}: P002 materialize source", errors) if isinstance(relative, str) else None
+        if path is None or not is_under(path, attempt_dir / "evidence"):
+            errors.append(f"{label}: P002 materialize evidence must stay under current attempt/evidence")
+            continue
+        loaded = _v3_read_json(path, f"{label}: P002 source {relative!r}", errors)
+        if loaded is None:
+            continue
+        _, evidence = loaded
+        response = evidence.get("response") if isinstance(evidence, dict) else None
+        body = response.get("body") if isinstance(response, dict) else None
+        try:
+            envelope = _strict_json_loads(body) if isinstance(body, str) else None
+        except (json.JSONDecodeError, _DuplicateJSONKey):
+            envelope = None
+        data = _v3_normalize_patsnap_search_data(envelope.get("data") if isinstance(envelope, dict) else None)
+        require(isinstance(response, dict) and type(response.get("http_status")) is int and 200 <= response["http_status"] < 300 and isinstance(envelope, dict) and envelope.get("status") is True and envelope.get("error_code") == 0 and data is not None, f"{label}: P002 materialize response is invalid", errors)
+        raw_results = data.get("results") if data is not None else None
+        if not isinstance(raw_results, list):
+            errors.append(f"{label}: P002 materialize {relative!r} results are invalid")
+            continue
+        for index, item in enumerate(raw_results):
+            identity_errors: list[str] = []
+            identity = _m4_identity(item, f"{label}: P002 {relative!r} results[{index}]", identity_errors)
+            publication_number = _m4_v2_result_publication(item, f"{label}: P002 {relative!r} results[{index}]", identity_errors)
+            errors.extend(identity_errors)
+            if identity is not None and publication_number is not None:
+                raw_occurrences.append({
+                    "language": query_languages.get(call.get("query_id")),
+                    "query_id": call.get("query_id"),
+                    "evidence_file": relative,
+                    "result_index": index,
+                    "identity": identity,
+                    "publication_number": publication_number,
+                    "item": item,
+                })
+
+    try:
+        projected_candidates = CONVERTER.expected_candidates(raw_occurrences)
+    except CONVERTER.ConversionError as exc:
+        errors.append(f"{label}: P002 handoff projection is invalid: {exc}")
+        projected_candidates = []
+
+    def provenance_key(value: dict) -> tuple[str, str, str, int]:
+        return tuple(value[field] for field in ("language", "query_id", "evidence_file", "result_index"))
+
+    occurrence_by_provenance = {
+        provenance_key({field: occurrence[field] for field in M4_PROVENANCE_KEYS}): occurrence
+        for occurrence in raw_occurrences
+    }
+    expected_candidates = []
+    expected_by_key: dict[str, dict] = {}
+    first_order: list[str] = []
+    for projected in projected_candidates:
+        references = [projected["primary_provenance"], *projected["supplemental_provenance"]]
+        retained = [occurrence_by_provenance.get(provenance_key(reference)) for reference in references]
+        require(all(occurrence is not None for occurrence in retained), f"{label}: P002 handoff projection references unknown provenance", errors)
+        retained = [occurrence for occurrence in retained if occurrence is not None]
+        if not retained:
+            continue
+        try:
+            identity = CONVERTER.identity_for_candidate(projected, retained)
+        except CONVERTER.ConversionError as exc:
+            errors.append(f"{label}: P002 handoff candidate identity is invalid: {exc}")
+            continue
+        candidate = {**projected, "identity": identity}
+        expected_candidates.append(candidate)
+        expected_by_key[candidate["candidate_key"]] = candidate
+        first_order.append(candidate["candidate_key"])
+
+    loaded_handoff = _m4_load_artifact(handoff_path, f"{label}: publication_number_handoff", identities, errors)
+    if loaded_handoff is None:
+        return None
+    _, handoff = loaded_handoff
+    if not isinstance(handoff, dict) or not _v3_keys(handoff, M4_V2_HANDOFF_KEYS, set(), f"{label}: publication_number_handoff", errors) or handoff.get("schema_version") != "patsnap-publication-number-handoff-v1" or not isinstance(handoff.get("candidates"), list):
+        errors.append(f"{label}: publication_number_handoff schema is invalid")
+        return None
+    handoff_projection = []
+    for index, candidate in enumerate(handoff["candidates"]):
+        item_label = f"{label}: publication_number_handoff.candidates[{index}]"
+        if not _v3_keys(candidate, {"candidate_key", "publication_number", "primary_provenance", "supplemental_provenance"}, set(), item_label, errors):
+            continue
+        publication_number = _m4_v2_publication(candidate.get("publication_number"))
+        require(publication_number is not None, f"{item_label}: publication_number is invalid", errors)
+        primary = _m4_provenance(candidate.get("primary_provenance"), f"{item_label}.primary_provenance", errors)
+        supplemental = candidate.get("supplemental_provenance")
+        require(isinstance(supplemental, list), f"{item_label}: supplemental_provenance must be an array", errors)
+        supplemental_refs = []
+        for ref_index, ref in enumerate(supplemental if isinstance(supplemental, list) else []):
+            parsed = _m4_provenance(ref, f"{item_label}.supplemental_provenance[{ref_index}]", errors)
+            if parsed is not None:
+                supplemental_refs.append(parsed)
+        handoff_projection.append({
+            "candidate_key": candidate.get("candidate_key"),
+            "publication_number": publication_number,
+            "primary_provenance": primary,
+            "supplemental_provenance": supplemental_refs,
+        })
+    expected_projection = [{
+        "candidate_key": candidate["candidate_key"],
+        "publication_number": candidate["publication_number"],
+        "primary_provenance": (candidate["primary_provenance"]["language"], candidate["primary_provenance"]["query_id"], candidate["primary_provenance"]["evidence_file"], candidate["primary_provenance"]["result_index"]),
+        "supplemental_provenance": [(ref["language"], ref["query_id"], ref["evidence_file"], ref["result_index"]) for ref in candidate["supplemental_provenance"]],
+    } for candidate in expected_candidates]
+    actual_projection = [{
+        "candidate_key": candidate["candidate_key"],
+        "publication_number": candidate["publication_number"],
+        "primary_provenance": candidate["primary_provenance"],
+        "supplemental_provenance": candidate["supplemental_provenance"],
+    } for candidate in handoff_projection]
+    require(len(actual_projection) == len(expected_projection), f"{label}: handoff candidate count is not P002-derived", errors)
+    for index, (actual, expected) in enumerate(zip(actual_projection, expected_projection)):
+        require(actual["candidate_key"] == expected["candidate_key"] and actual["publication_number"] == expected["publication_number"] and actual["primary_provenance"] == expected["primary_provenance"] and actual["supplemental_provenance"] == expected["supplemental_provenance"], f"{label}: handoff candidate[{index}] is not an exact immutable P002 handoff", errors)
+
+    loaded_epo = _m4_load_artifact(epo_path, f"{label}: EPO abstract evidence", identities, errors)
+    if loaded_epo is None:
+        return None
+    _, epo = loaded_epo
+    if not isinstance(epo, dict) or not _v3_keys(epo, M4_V2_EPO_KEYS, set(), f"{label}: EPO abstract evidence", errors):
+        return None
+    require(epo.get("schema_version") == "epo-patent-abstracts-evidence-v1" and epo.get("evidence_schema_version") == 1 and epo.get("provider") == "epo" and epo.get("tool") == "get_patent_abstracts" and _v3_recorded_at(epo.get("recorded_at")) and isinstance(epo.get("call_receipt"), str) and re.fullmatch(r"[0-9a-f]{64}", epo.get("call_receipt", "")) is not None, f"{label}: EPO abstract evidence identity/schema is invalid", errors)
+    p002_times = [
+        datetime.fromisoformat(record["recorded_at"].replace("Z", "+00:00"))
+        for record in records
+        if _v3_recorded_at(record.get("recorded_at"))
+    ]
+    if p002_times and _v3_recorded_at(epo.get("recorded_at")):
+        require(
+            datetime.fromisoformat(epo["recorded_at"].replace("Z", "+00:00")) > max(p002_times),
+            f"{label}: EPO abstract evidence must follow all bilingual P002 evidence",
+            errors,
+        )
+    require(_m4_v2_receipt(epo) == epo.get("call_receipt"), f"{label}: EPO abstract evidence call_receipt mismatch", errors)
+    request = epo.get("request")
+    if not _v3_keys(request, M4_V2_EPO_REQUEST_KEYS, set(), f"{label}: EPO abstract request", errors):
+        return None
+    require(request.get("method") == "POST" and request.get("path") == "/published-data/publication/docdb/biblio" and request.get("content_type") == "text/plain" and request.get("accept") == "application/exchange+xml" and request.get("output_file") == str(epo_path) and request.get("publication_numbers") == [candidate["publication_number"] for candidate in expected_candidates], f"{label}: EPO abstract request is not bound to handoff order", errors)
+    batches = epo.get("batches")
+    require(isinstance(batches, list), f"{label}: EPO batches must be an array", errors)
+    batch_numbers: list[str] = []
+    for index, batch in enumerate(batches if isinstance(batches, list) else []):
+        item_label = f"{label}: EPO batch[{index}]"
+        if not _v3_keys(batch, M4_V2_EPO_BATCH_KEYS, set(), item_label, errors):
+            continue
+        numbers, docdb, body, response = batch.get("publication_numbers"), batch.get("docdb_numbers"), batch.get("request_body"), batch.get("response")
+        require(isinstance(numbers, list) and 1 <= len(numbers) <= 100 and all(isinstance(value, str) for value in numbers) and isinstance(docdb, list) and len(docdb) == len(numbers) and all(isinstance(value, str) for value in docdb) and isinstance(body, str) and body == "\n".join(docdb), f"{item_label}: EPO batch size/body is invalid", errors)
+        if isinstance(numbers, list):
+            batch_numbers.extend(numbers)
+        if not _v3_keys(response, {"http_status", "body"}, set(), f"{item_label}.response", errors):
+            continue
+        require(type(response.get("http_status")) is int and 200 <= response["http_status"] < 300 and isinstance(response.get("body"), str), f"{item_label}.response is invalid", errors)
+    require(batch_numbers == request.get("publication_numbers"), f"{label}: EPO batches do not cover handoff order exactly", errors)
+    raw_projection = None
+    try:
+        raw_projection = _m4_v2_project_epo_batches(batches, request.get("publication_numbers", []))
+    except (TypeError, ValueError, ET.ParseError) as exc:
+        errors.append(f"{label}: EPO batch evidence cannot be projected deterministically: {exc}")
+
+    results = epo.get("results")
+    require(isinstance(results, list) and len(results) == len(expected_candidates), f"{label}: EPO result count must equal handoff count", errors)
+    if isinstance(results, list):
+        require(
+            [item.get("requested_publication_number") if isinstance(item, dict) else None for item in results] == request.get("publication_numbers"),
+            f"{label}: EPO results must follow caller input order",
+            errors,
+        )
+        if raw_projection is not None:
+            require(results == raw_projection, f"{label}: EPO results are not the exact raw XML input-order projection", errors)
+    result_by_publication: dict[str, tuple[int, dict]] = {}
+    unavailable_keys: set[str] = set()
+    for index, item in enumerate(results if isinstance(results, list) else []):
+        item_label = f"{label}: EPO results[{index}]"
+        if not _v3_keys(item, {"requested_publication_number", "status"}, M4_V2_EPO_RESULT_KEYS - {"requested_publication_number", "status"}, item_label, errors):
+            continue
+        requested = _m4_v2_publication(item.get("requested_publication_number"))
+        status = item.get("status")
+        require(requested is not None and status in {"found", "abstract_unavailable", "publication_not_found"}, f"{item_label}: EPO result identity/status is invalid", errors)
+        if requested is None:
+            continue
+        require(requested not in result_by_publication, f"{item_label}: duplicate EPO requested publication", errors)
+        if requested not in {candidate["publication_number"] for candidate in expected_candidates}:
+            errors.append(f"{item_label}: EPO result is extra to the handoff")
+            continue
+        result_by_publication[requested] = (index, item)
+        if status in {"abstract_unavailable", "publication_not_found"}:
+            unavailable_keys.add(next(candidate["candidate_key"] for candidate in expected_candidates if candidate["publication_number"] == requested))
+        if status in {"found", "abstract_unavailable"}:
+            actual = _m4_v2_publication(item.get("publication_number"))
+            require(actual == requested, f"{item_label}: EPO actual publication is not the requested publication", errors)
+            if status == "found":
+                require(isinstance(item.get("abstract"), str) and item["abstract"].strip(), f"{item_label}: found result must have a non-empty abstract", errors)
+            else:
+                require(not item.get("abstract") or not str(item.get("abstract")).strip(), f"{item_label}: unavailable result must not carry a non-empty abstract", errors)
+
+    loaded_log = _m4_load_artifact(log_path, f"{label}: enriched_candidate_log", identities, errors)
+    if loaded_log is None:
+        return None
+    _, log = loaded_log
+    if not isinstance(log, dict) or not _v3_keys(log, M4_V2_LOG_KEYS, set(), f"{label}: enriched_candidate_log", errors) or log.get("schema_version") != "patsnap-enriched-candidate-log-v2" or not isinstance(log.get("candidates"), list):
+        errors.append(f"{label}: v2 enriched candidate log schema is invalid")
+        return None
+    candidate_by_key: dict[str, dict] = {}
+    for index, candidate in enumerate(log["candidates"]):
+        item_label = f"{label}: enriched v2 candidate[{index}]"
+        if not _v3_keys(candidate, M4_V2_CANDIDATE_KEYS, set(), item_label, errors):
+            continue
+        key = candidate.get("candidate_key")
+        require(isinstance(key, str) and key in expected_by_key and key not in candidate_by_key, f"{item_label}: candidate_key is not P002-derived or duplicated", errors)
+        if isinstance(key, str) and key in expected_by_key and key not in candidate_by_key:
+            candidate_by_key[key] = candidate
+    require([candidate.get("candidate_key") for candidate in log["candidates"] if isinstance(candidate, dict)] == first_order, f"{label}: v2 candidate order is not P002 order", errors)
+    require(set(candidate_by_key) == set(expected_by_key), f"{label}: v2 candidates omit or add P002 identities", errors)
+    for key, candidate in candidate_by_key.items():
+        expected = expected_by_key[key]
+        item_label = f"{label}: enriched v2 candidate {key!r}"
+        identity = candidate.get("identity")
+        require(isinstance(identity, dict) and set(identity) <= M4_LOG_IDENTITY_KEYS and identity == expected["identity"], f"{item_label}: identity is not bound to P002", errors)
+        require(_m4_v2_publication(candidate.get("publication_number")) == expected["publication_number"], f"{item_label}: publication_number is not bound to handoff", errors)
+        require(candidate.get("primary_provenance") == expected["primary_provenance"] and candidate.get("supplemental_provenance") == expected["supplemental_provenance"], f"{item_label}: PatSnap provenance changed", errors)
+        reference = candidate.get("epo_abstract")
+        if not _v3_keys(reference, M4_V2_EPO_REF_KEYS, set(), f"{item_label}.epo_abstract", errors):
+            continue
+        result_ref = result_by_publication.get(expected["publication_number"])
+        require(result_ref is not None and reference.get("evidence_file") == epo_relative and reference.get("response_index") == result_ref[0] and reference.get("status") == result_ref[1].get("status"), f"{item_label}: EPO abstract pointer is not exact", errors)
+    require(len(result_by_publication) == len(expected_candidates), f"{label}: EPO results must include one status for every handoff publication", errors)
+    return {"log": log, "candidates": candidate_by_key, "epo": epo, "p002_calls": calls, "abstract_unavailable_keys": sorted(unavailable_keys)}
 
 
 def _m4_validate_epo_fallback(
@@ -2014,6 +2610,8 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
     if state.get("contract_version") == 5 and binding is None:
         return None
     round_id, round_state = binding if binding is not None else (result.get("round_id"), {})
+    if state.get("contract_version") == 5 and round_id == state.get("current_patent_gap_round_id"):
+        _m4_reject_current_retired_bibliography(attempt_dir, result_path, errors)
     require(isinstance(round_state, dict) and type(round_state.get("retrieval_contract_version")) is int and round_state.get("retrieval_contract_version") == 3, f"{label}: Search v3 requires the explicit round migration marker 3", errors)
     if not isinstance(round_state, dict) or round_state.get("retrieval_contract_version") != 3:
         return None
@@ -2077,6 +2675,7 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
         _m4_validate_query_diagnostics(result_path, result, query_diagnostics, errors)
     diagnostics = {
         "features": features,
+        "route_targets": route_targets,
         "accepted_feature_ids": accepted_feature_ids,
         **query_diagnostics,
     }
@@ -2086,14 +2685,14 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
         require(not fallback_keys and "enrichment_manifest" in result, f"{label}: selected accepted PatSnap requires enrichment_manifest and no EPO fallback fields", errors)
         if "enrichment_manifest" not in result:
             return [], None, caps, diagnostics
-        enrichment = _m4_validate_enrichment(task_dir, attempt_dir, attempt, result_path, result, by_query, accepted_query_ids, calls, records, identities, errors)
+        enrichment = _m4_validate_enrichment_v2(task_dir, attempt_dir, attempt, result_path, result, by_query, accepted_query_ids, calls, records, identities, errors) if isinstance(result.get("enrichment_manifest"), dict) and "publication_number_handoff" in result["enrichment_manifest"] else _m4_validate_enrichment(task_dir, attempt_dir, attempt, result_path, result, by_query, accepted_query_ids, calls, records, identities, errors)
         return [], enrichment, caps, diagnostics
     if accepted and not require_enrichment:
         require(not any(record.get("error") and states[record["query_id"]]["last_accepted"] is None for record in records), f"{label}: query with provider error has no accepted probe", errors)
         require(not fallback_keys, f"{label}: accepted PatSnap cannot contain fallback/EPO fields", errors)
         enrichment = None
         if "enrichment_manifest" in result:
-            enrichment = _m4_validate_enrichment(task_dir, attempt_dir, attempt, result_path, result, by_query, accepted_query_ids, calls, records, identities, errors)
+            enrichment = _m4_validate_enrichment_v2(task_dir, attempt_dir, attempt, result_path, result, by_query, accepted_query_ids, calls, records, identities, errors) if isinstance(result.get("enrichment_manifest"), dict) and "publication_number_handoff" in result["enrichment_manifest"] else _m4_validate_enrichment(task_dir, attempt_dir, attempt, result_path, result, by_query, accepted_query_ids, calls, records, identities, errors)
         return [], enrichment, caps, diagnostics
     require("enrichment_manifest" not in result, f"{label}: EPO fallback cannot contain enrichment_manifest", errors)
     reason, sources = result.get("fallback_reason"), result.get("fallback_source_files")
@@ -2234,10 +2833,12 @@ def validate_screen_result(result_path: Path, result: dict, errors: list[str]) -
 
 
 def _m4_validate_screen_business(
+    task_dir: Path,
     result_path: Path,
     result: dict,
     errors: list[str],
     *,
+    candidate_aliases: dict[str, str] | None = None,
     selected_feature_ids: set[str] | None = None,
     accepted_feature_ids: set[str] | None = None,
     attempted_tracks: set[str] | None = None,
@@ -2291,7 +2892,14 @@ def _m4_validate_screen_business(
         require(isinstance(value, list), f"{label}: {field} must be an array", errors)
         values = list(value) if isinstance(value, list) else []
         require(is_unique_string_list(values, nonempty=False), f"{label}: {field} doc_ids must be unique strings", errors)
-        return values
+        canonical = [
+            item
+            for index, value in enumerate(values)
+            if (item := _m4_screen_canonical_doc_id(value, candidate_aliases, f"{label}: {field}[{index}]", errors)) is not None
+        ]
+        require(len(canonical) == len(values), f"{label}: {field} doc_ids must be bound to ranked candidates", errors)
+        require(is_unique_string_list(canonical, nonempty=False), f"{label}: {field} doc_ids must identify unique candidates", errors)
+        return canonical
 
     high = result.get("high_relevance")
     low = result.get("low_relevance")
@@ -2305,8 +2913,10 @@ def _m4_validate_screen_business(
         for index, item in enumerate(value if isinstance(value, list) else []):
             item_label = f"{label}: {field}[{index}]"
             required = {"doc_id", "doc_type", "title", "relevance_score", "matched_features", "unmatched_features", "technical_field_match", "reason"}
-            if not _v3_keys(item, required, set(), item_label, errors):
+            if not _v3_keys(item, required, {"target_feature_signal"}, item_label, errors):
                 continue
+            if "target_feature_signal" in item:
+                require(isinstance(item.get("target_feature_signal"), str), f"{item_label}: target_feature_signal must be a string", errors)
             score = item.get("relevance_score")
             valid_score = isinstance(score, (int, float)) and not isinstance(score, bool) and minimum <= score <= maximum and (field != "low_relevance" or score < maximum)
             require(isinstance(item.get("doc_id"), str) and bool(item["doc_id"]) and item.get("doc_type") == "patent" and isinstance(item.get("title"), str) and isinstance(item.get("matched_features"), list) and isinstance(item.get("unmatched_features"), list) and isinstance(item.get("technical_field_match"), bool) and isinstance(item.get("reason"), str) and bool(item["reason"].strip()) and valid_score, f"{item_label}: relevance classification is invalid", errors)
@@ -2321,12 +2931,14 @@ def _m4_validate_screen_business(
                 if field == "high_relevance":
                     high_matched_features.update(matched)
             if isinstance(item.get("doc_id"), str):
-                target.append(item["doc_id"])
+                canonical = _m4_screen_canonical_doc_id(item["doc_id"], candidate_aliases, item_label, errors)
+                target.append(canonical if canonical is not None else item["doc_id"])
     not_ids: list[str] = []
     for index, item in enumerate(not_relevant if isinstance(not_relevant, list) else []):
         item_label = f"{label}: not_relevant[{index}]"
         if _v3_keys(item, {"doc_id"}, set(), item_label, errors) and isinstance(item.get("doc_id"), str) and item["doc_id"]:
-            not_ids.append(item["doc_id"])
+            canonical = _m4_screen_canonical_doc_id(item["doc_id"], candidate_aliases, item_label, errors)
+            not_ids.append(canonical if canonical is not None else item["doc_id"])
     classified = set(high_ids) | set(low_ids) | set(not_ids)
     require(len(classified) == len(high_ids) + len(low_ids) + len(not_ids), f"{label}: classification arrays must be mutually exclusive", errors)
     require(result.get("is_valid_round") is bool(high_ids or low_ids), f"{label}: is_valid_round must equal bool(high_relevance or low_relevance)", errors)
@@ -2340,7 +2952,8 @@ def _m4_validate_screen_business(
     for index, item in enumerate(excluded if isinstance(excluded, list) else []):
         item_label = f"{label}: excluded_results[{index}]"
         if _v3_keys(item, {"doc_id", "reason"}, set(), item_label, errors) and isinstance(item.get("doc_id"), str) and isinstance(item.get("reason"), str) and item["doc_id"] and item["reason"]:
-            excluded_ids.append(item["doc_id"])
+            canonical = _m4_screen_canonical_doc_id(item["doc_id"], candidate_aliases, item_label, errors)
+            excluded_ids.append(canonical if canonical is not None else item["doc_id"])
     require(is_unique_string_list(excluded_ids, nonempty=False), f"{label}: excluded_results doc_ids must be unique strings", errors)
     new_ids = ids("new_candidate_doc_ids")
     new_set = set(new_ids)
@@ -2362,6 +2975,7 @@ def _m4_validate_screen_business(
         require(result.get("re_search_needed") is (bool(expected_gap)), f"{label}: re_search_needed is inconsistent with uncovered features", errors)
 
     fulltext_ids: list[str] = []
+    queue_ids = {"need_fulltext": [], "optional_fulltext": []}
     for field in ("need_fulltext", "optional_fulltext"):
         value = result.get(field)
         require(isinstance(value, list), f"{label}: {field} must be an array", errors)
@@ -2370,13 +2984,16 @@ def _m4_validate_screen_business(
             required = {"doc_id", "doc_type", "source_round_id", "search_goal", "d_result_file"}
             if not _v3_keys(item, required, set(), item_label, errors):
                 continue
-            valid = isinstance(item.get("doc_id"), str) and item["doc_id"] and item.get("doc_type") == "patent" and item.get("source_round_id") == result.get("round_id") and item.get("search_goal") == result.get("search_goal") and item.get("d_result_file") == str(result_path)
+            canonical = _m4_screen_canonical_doc_id(item.get("doc_id"), candidate_aliases, item_label, errors)
+            pointer = resolve_under(task_dir, item.get("d_result_file"), f"{item_label}: d_result_file", errors)
+            valid = isinstance(item.get("doc_id"), str) and item["doc_id"] and canonical is not None and item.get("doc_type") == "patent" and item.get("source_round_id") == result.get("round_id") and item.get("search_goal") == result.get("search_goal") and pointer == result_path.resolve()
             require(valid, f"{item_label}: fulltext pointer is not bound to this Screen result", errors)
-            if isinstance(item.get("doc_id"), str):
-                fulltext_ids.append(item["doc_id"])
+            if canonical is not None:
+                fulltext_ids.append(canonical)
+                queue_ids[field].append(canonical)
     require(is_unique_string_list(fulltext_ids, nonempty=False) and set(fulltext_ids) <= set(new_ids) and not set(fulltext_ids) & (set(duplicate_ids) | set(excluded_ids)), f"{label}: fulltext queues are incomplete, duplicated, or out of scope", errors)
-    need_ids = [item.get("doc_id") for item in result.get("need_fulltext", []) if isinstance(item, dict)]
-    optional_ids = [item.get("doc_id") for item in result.get("optional_fulltext", []) if isinstance(item, dict)]
+    need_ids = queue_ids["need_fulltext"]
+    optional_ids = queue_ids["optional_fulltext"]
     require(not set(need_ids) & set(optional_ids), f"{label}: need_fulltext and optional_fulltext must be mutually exclusive", errors)
     require(isinstance(result.get("summary"), str) and bool(result["summary"].strip()), f"{label}: summary is required", errors)
     if selected_feature_ids is not None and isinstance(result.get("re_search_needed"), bool):
@@ -2466,11 +3083,16 @@ def validate_screen_v3_attempt(
     if search_validation is None:
         return
     epo_expected, chain, caps, diagnostics = search_validation
+    candidate_aliases = _m4_screen_candidate_aliases(chain["candidates"], label, errors) if isinstance(chain, dict) else None
+    if isinstance(chain, dict) and candidate_aliases is None:
+        return
     _m4_validate_screen_business(
+        task_dir,
         result_path,
         result,
         errors,
-        selected_feature_ids=set(diagnostics["features"]),
+        candidate_aliases=candidate_aliases,
+        selected_feature_ids=set(diagnostics["route_targets"]),
         accepted_feature_ids=set(diagnostics["accepted_feature_ids"]),
         attempted_tracks=set(diagnostics["attempted_tracks"]),
         accepted_tracks=set(diagnostics["accepted_tracks"]),
@@ -2520,11 +3142,12 @@ def validate_screen_v3_attempt(
         require(actual == expected, f"{label}: PatSnap rankings must exactly cover every enriched P002 provenance in deterministic order", errors)
         unavailable = set(chain.get("abstract_unavailable_keys", []))
         unavailable_excluded = {
-            item.get("doc_id")
-            for item in result.get("excluded_results", [])
+            canonical
+            for index, item in enumerate(result.get("excluded_results", []))
             if isinstance(item, dict) and item.get("reason") == "abstract_unavailable"
+            and (canonical := _m4_screen_canonical_doc_id(item.get("doc_id"), candidate_aliases, f"{label}: excluded_results[{index}]", errors)) is not None
         }
-        require(unavailable_excluded == unavailable, f"{label}: candidates without a P011 abstract must be excluded exactly as abstract_unavailable", errors)
+        require(unavailable_excluded == unavailable, f"{label}: candidates without an EPO abstract must be excluded exactly as abstract_unavailable", errors)
         return
 
     require("enriched_candidate_log" not in result, f"{label}: EPO fallback Screen must not contain an enriched candidate log pointer", errors)

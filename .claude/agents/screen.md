@@ -18,7 +18,7 @@ model: sonnet
 
 ### 输入文件
 - 任务消息指定的 `c_result_file` - selected `search` attempt（包含 `log_file` 或 `log_files` 引用）
-- 当前 selected patent-gap 的 accepted PatSnap Search v3 必须包含 `enrichment_manifest`；先读取其 `enriched_candidate_log`，再按 log 中的 P011 raw evidence pointers 读取补齐摘要所需事实。真实无 accepted/error fallback 为 EPO-only，不包含该 manifest。Screen 不调用 P011，也不得在筛选后补调 P011。
+- 当前 selected patent-gap 的 accepted PatSnap Search v3 必须包含 `enrichment_manifest`；先读取其 publication-number handoff、`enriched_candidate_log`，再按 log 中的 EPO raw evidence pointers 读取补齐摘要所需事实。真实无 accepted/error fallback 为 EPO-only，不包含该 manifest。Screen 不调用 EPO 摘要工具，也不得在筛选后补调摘要。
 - `c_result_file` 指向的 attempt 日志 - **核心输入**（含摘要；一轮可有多条不同目的的 CQL）
 - 任务消息指定的 `feature_result_file` - 原子特征
 - 任务消息指定的 `task_info_file` - 任务信息
@@ -44,7 +44,7 @@ model: sonnet
 
 ### 步骤 1：读取环境
 1. 读取 `c_result_file` 获取本轮 `log_file` / `log_files`；当前 selected patent-gap accepted PatSnap v3 还要读取 `enrichment_manifest.enriched_candidate_log`，EPO fallback 读取既有 EPO query/candidate evidence。
-2. **通过 Read 工具读取 enriched candidate log 及其 raw evidence pointers**，获取全量已去重候选和 P011 补齐的摘要事实。P002 双语 raw evidence、P011 batch evidence、enriched log 均不可变；不得把 Search/Screen 的 accepted、total、cap、query hash 或 provider success 重新写成竞争真相。
+2. **通过 Read 工具读取 publication-number handoff、enriched candidate log 及其 EPO raw evidence pointers**，获取全量已去重候选和 EPO 补齐的摘要事实。P002 双语 raw evidence、handoff、EPO batch evidence、enriched log 均不可变；不得把 Search/Screen 的 accepted、total、cap、query hash 或 provider success 重新写成竞争真相。
 3. 读取任务指定的 `feature_result_file` 和 `task_info_file`。
 4. 从本轮 `c_result_file` 的 `search_goal` 判断筛选目标：`novelty_search` / `gap_search` / `common_knowledge_evidence`。`screen` 只做摘要层面的候选过滤，不作新颖性/创造性法律判断。
 
@@ -64,7 +64,7 @@ model: sonnet
 4. 目标专利、`known_doc_ids`、`search` 输出的 `excluded_doc_ids` 以及公开日晚于 `prior_art_cutoff_date` 的文献不得进入 `need_fulltext` / `optional_fulltext`。
 5. 无法确认公开日的文献放入 `excluded_results`，原因写 `publication_date_unverified`；协调者核实日期后才能提升为全文任务。
 6. `candidate_rankings` 的 unique `candidate_key` 集合是待筛权威集合；每个候选必须恰好一次进入 `high_relevance`、`low_relevance`、`not_relevant`、`duplicate_doc_ids` 或 `excluded_results`，五类互斥。`new_candidate_doc_ids` 必须精确等于前三类的并集，`need_fulltext` / `optional_fulltext` 只能是该并集的互斥子集。
-   - 若对应 P011 response item 的 `bibliographic_data.abstracts` 为空或没有非空 `text`，不得用标题、P002 字段或猜测代替摘要筛选；该候选必须且只能进入 `excluded_results`，`reason: "abstract_unavailable"`，不得进入全文队列。空摘要不表示 P011 调用失败，也不得在 Screen 阶段重调 P011。
+   - 若对应 EPO response item 的 `abstract` 为空或没有非空文本，或者状态为 `abstract_unavailable` / `publication_not_found`，不得用标题、P002 字段或猜测代替摘要筛选；该候选必须且只能进入 `excluded_results`，`reason: "abstract_unavailable"`，不得进入全文队列。空摘要不表示 EPO 调用失败，也不得在 Screen 阶段重调摘要工具。
 7. v3 的 `coverage_observations.covered_feature_ids` 只能精确等于 `high_relevance[].matched_features` 与 selected Search accepted target feature IDs 的交集；只能使用本轮 selected Feature v3 的真实 `feature_id`，不得填入 fabricated ID。每条 high/low 候选的 `matched_features`、`unmatched_features` 必须唯一、互斥且为 selected Feature ID 子集。`unsearched_essential_feature_ids` 是 selected Feature ID 减 accepted target IDs，`gap_features_for_search` 是 selected Feature ID 减 covered IDs，`re_search_needed` 必须与 gap 非空一致。
 8. Search v3 diagnostics 提供 authoritative `attempted_tracks` / `accepted_tracks`、`claim_scope_recall_query_present`、`narrowing_terms_required_by_all_accepted_queries`：EPO 按 `query.purpose` 推导；PatSnap 按英文 `language` 与 `expression_source` / `term_groups.source` 推导（`translation_variants_en` 才是 machine，`feature_native_en`/`synonyms_en` 才是 native）。claim-scope 与 narrowing 只由 accepted query provenance 产生，unaccepted query 不计。一条 query 可同时贡献 machine/native 与 functional；`functional_chain` 只有合同 purpose 为 `gap_technical_relation` 且真实多 feature `$SEN` 连接、每个英文多词 term 各有 `$W2` 时成立。Screen 的每个 `*_attempted` / `*_accepted`、claim-scope 和 narrowing 字段必须分别与 Search diagnostics 完全相等；不得把 `gap_feature_*` purpose 当作三轨。
 
@@ -92,7 +92,9 @@ model: sonnet
 
 ## 当前 selected patent-gap Screen v3（M4）
 
-accepted PatSnap v3 只有以下顺序完整成立时才可输出：`Search/P002` 已完成中文与英文 calls → 按 `patent_id` 优先、规范化 `pn` fallback 合并去重 → P011 按去重候选每批不超过 100 补齐 → 新的 `patsnap-enriched-candidate-log-v1` 已写入并绑定 raw evidence → Screen 读取该 log。真实无 accepted/error fallback 的 v3 不调用 P011、无 enriched log，严格读取 EPO evidence。P011 不得在 Screen 之后调用，P012 永不使用。
+accepted PatSnap v3 只有以下顺序完整成立时才可输出：`Search/P002` 已完成中文与英文 calls → 先按规范化 `patent_id` 折叠，再按规范化 country+document-number root 做 A-kind 优先的 publication-number handoff（相同 PN 合并，root 无 A 才保留非 A）→ EPO `get_patent_abstracts` 按每批不超过 100 补齐 → 新的 `patsnap-enriched-candidate-log-v2` 已写入并绑定 raw evidence → Screen 读取该 log。真实无 accepted/error fallback 的 v3 不生成 enriched log，严格读取 EPO evidence。摘要工具不得在 Screen 之后调用，P012 永不使用。
+
+- handoff 只做初步过滤；Screen 在候选进入 high/low/not_relevant 或全文队列前，必须用已读取 P002 raw/enriched evidence 中明确的 normalized `patent_id`、`apno`/application number、exact PN 信号识别本轮业务重复（不得仅凭标题相似猜 family）：同一申请有实际 A-kind 时只保留 canonical first A 作为可比较代表，否则保留 canonical first actual；其他候选进入 `duplicate_doc_ids` 且不得进入全文队列，不得合成未观察的 A。EPO status 为 `publication_not_found`/`abstract_unavailable` 的候选仍只能进入 `excluded_results`，reason 为 `abstract_unavailable`，不得分类为 duplicate。
 
 Screen v3 必须为每条候选排名输出 `provider`、`query_id`、`candidate_key`、`rank`、`evidence_file`。EPO 每个 query 只允许 rank 1–80；PatSnap 每个 query 默认只允许 1–100，只有同一 `query_id` 的 M3 P002 evidence 已按有序 probe 记录两次连续 `total > 100`、再有一次 `1..150` probe 成功后才允许 101–150；`total > 150` 本身不能 accepted。不得把另一个 query 的 cap 借给当前 query。`evidence_file` 必须能回指 selected Search artifact；PatSnap 还必须与 enriched log 的同 query provenance 一致。
 

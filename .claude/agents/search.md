@@ -1,7 +1,7 @@
 ---
 name: search
 description: 专利检索策略专家 - 设计检索式、执行检索、输出分轮检索结果
-tools: [Read, Write, Bash, WebFetch, WebSearch, mcp__epo__search_patents, mcp__epo__get_usage_stats, mcp__patsnap-search-mcp__search_patents, mcp__patsnap-search-mcp__get_simple_bibliography]
+tools: [Read, Write, Bash, WebFetch, WebSearch, mcp__epo__search_patents, mcp__epo__get_patent_abstracts, mcp__epo__get_usage_stats, mcp__patsnap-search-mcp__search_patents]
 mcpServers:
   - epo
   - patsnap-search-mcp
@@ -43,7 +43,7 @@ model: fable
 - `search_goal`：`novelty_search` / `gap_search` / `common_knowledge_evidence`
 - `prior_art_cutoff_date`：现有技术公开日上限，格式 `YYYYMMDD`，必填
 - `known_doc_ids`：此前轮次已登记的文献 ID，用于减少重复候选
-- `patsnap_p002_call_cap`、`patsnap_p011_call_cap`、`patsnap_max_query_ids_per_language`（可选，仅付费 canary）：分别是当前 attempt 的 P002 总调用、P011 总调用和每种语言 query ID 硬上限；每次 provider 调用前先计数，达到任一上限必须写 `partial` / `failed` 并以 `P002_CALL_CAP_REACHED` 或 `P011_CALL_CAP_REACHED` 停止，不得自行扩大、递归拆批或换 attempt 规避。
+- `patsnap_p002_call_cap`、`patsnap_max_query_ids_per_language`（可选，仅付费 canary）：分别是当前 attempt 的 P002 总调用和每种语言 query ID 硬上限；每次 provider 调用前先计数，达到任一上限必须写 `partial` / `failed` 并以 `P002_CALL_CAP_REACHED` 停止，不得自行扩大、递归拆批或换 attempt 规避。EPO 摘要的内部请求批次固定不超过 100，由工具负责分批。
 - `previous_round_id`（除首轮外必填）
 - `previous_d_result_file`（可选）：上一轮 `screen` 结果文件，用于读取 `re_search_suggestion`
 - `previous_a_result_files`（除首轮外必填，可为空数组）：上一轮实际完成的 `compare` 结果文件
@@ -100,8 +100,8 @@ model: fable
 - 严禁写入 v2/汇报字段：`status`、`api_calls`、`base_docs`、`target_features`、`excluded_doc_ids`、`feedback_basis`、`preview`、`non_patent_search`。这些信息只能出现在给协调者的极简文本汇报，不得进入 v3 `result.json`。
 - `input_feature` 必须精确为 `{task_key, attempt_id, result_file, sha256}`，绑定本 attempt 实际读取的 selected Feature bytes。`sha256` 必须对磁盘文件的原始 bytes 计算（例如 `shasum -a 256` 的首列），不得对解析/重排/重新序列化后的 JSON 或 Read 展示文本计算；写结果前再次核对文件未变化。
 - `patsnap_queries[]` 必须精确为 `{query_id, scope, query_text, expression_source, term_groups}`，仅在合法例外时增加 `narrow_syntax_exception_reason`；`scope` 精确为 `{gap_route_id, language, purpose, target_feature_ids}`，`term_groups[]` 精确为 `{target_feature_id, terms, source}`。
-- `patsnap_calls[]` 必须精确为 `{query_id, role, evidence_file}`，按真实 P002 调用顺序排列；P011 不得进入此数组。`enrichment_manifest` 精确为 `{enriched_candidate_log, p011_evidence_files}`。
-- result、`patsnap_calls[].evidence_file` 和 manifest 中的所有路径都必须是相对 `workspace_root` 的完整 task-relative pointer（必须以本 attempt 的 `attempts/.../attempt_NNN/` 开头），绝不写 basename。P002/P011 raw evidence 位于 `{attempt_dir}/evidence/`；enriched candidate log 必须固定写在 evidence 目录外的 `{attempt_dir}/enriched_candidates.json`。
+- `patsnap_calls[]` 必须精确为 `{query_id, role, evidence_file}`，按真实 P002 调用顺序排列；EPO 摘要不进入此数组。`enrichment_manifest` 精确为 `{enriched_candidate_log, publication_number_handoff, epo_abstract_evidence_file}`。
+- result、`patsnap_calls[].evidence_file` 和 manifest 中的所有路径都必须是相对 `workspace_root` 的完整 task-relative pointer（必须以本 attempt 的 `attempts/.../attempt_NNN/` 开头），绝不写 basename。P002 raw evidence 和 EPO 摘要 evidence 位于 `{attempt_dir}/evidence/`；publication-number handoff 与 enriched candidate log 位于 evidence 目录外。
 - 写 `result.json` 前必须先在内存中按上述 allowlist 自检；不要从下方“历史 Search v2”样例复制任何 key。
 - 正式 `output_file` 不得直接首写。先把完整结果写为 `{attempt_dir}/result.preflight.json`，从项目根目录运行 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}" --search-attempt-draft "{absolute_result_preflight_path}"`；只有输出 `workflow contract: OK` 才用一次同目录原子 `mv` 将该草稿发布为任务指定的 `output_file`。preflight 失败时只修草稿或新建正确的非 evidence artifact，不得重做已经成功的 provider 调用，也不得发布无效 result。
 - Search 结果的机械字段必须由 `python3 scripts/assemble_search_v3_draft.py` 生成：先把 route、accepted/semantic 选择写成独立 semantic handoff，再传入 canonical compiler 生成的 `query_dir`、当前 attempt evidence、selected Feature 和注册的 task/attempt。assembler 从 typed P002/EPO evidence 绑定 query 顺序、相对路径、provider hash、fallback reason、accepted 状态和唯一 `query_diagnostics`；agent 不得手填这些字段，也不得把旧 `result.preflight.json` 当模板复制。调用形状为 `python3 scripts/assemble_search_v3_draft.py --task "{workspace_root}" --attempt-dir "{absolute_attempt_dir}" --feature "{absolute_feature_result_file}" --semantic "{absolute_semantic_handoff}" --query-dir "{absolute_query_dir}" --task-key "{task_key}" --attempt-id "{attempt_id}" --output "{absolute_attempt_dir}/result.preflight.json"`，随后仍须运行上面的 result-draft preflight。
@@ -109,10 +109,11 @@ model: fable
 #### M4 enrichment handoff（当前 selected patent-gap Search）
 
 - 只有中文、英文 P002 calls 全部完成、且每个 accepted query 有且仅有一次成功 materialize（unaccepted query 不 materialize）后，才按 accepted materialize 的原始 P002 `results` 固定顺序合并候选：优先 `patent_id`，缺失时使用规范化 `pn`；中文命中保留为 primary provenance，英文重复只追加 supplemental provenance。不得把 probe 的总数或 cap 写进 enriched log。双语都必须尝试，但不要求两种语言都 accepted；任一语言 accepted 即走 PatSnap enrichment，只有双语均无 accepted 或真实错误才 fallback。
-- 去重完成后才调用 `mcp__patsnap-search-mcp__get_simple_bibliography`（P011）；每个 batch 最多 100 个去重后的身份，批次按 enriched candidate 顺序完整覆盖一次。不得调用 P012。每个 P011 raw evidence 必须独立、不可变，并保留请求身份与完整响应。
-- P011 raw evidence 写完后生成新的不可变 `patsnap-enriched-candidate-log-v1` artifact；log 只保存候选身份、P002 provenance、P011 batch/response pointer，不复制 accepted、total、cap、query hash、provider success 或摘要事实。`enrichment_manifest` 只保存 log 与 P011 evidence pointers，且不得把 P011 混入 canonical `patsnap_calls`。P011 对某个已返回著录项给出空 `abstracts` 是“摘要不可用”，不是调用失败：保留该 response pointer，禁止仅因空摘要重复付费调用；Screen 必须将该候选明确排除为 `abstract_unavailable`。
-- Screen v3 只能读取该 enriched log（及其 raw evidence pointers）并输出 provider/query/rank provenance；P011 不得在 Screen 之后调用，Screen 不得自行补调 P011。
-- P011 工具缺失、permission denied、HTTP/transport/provider error、未返回请求身份对应的著录项，或任一去重候选未被 P011 batch 完整覆盖时，当前 attempt 必须 `partial` / `failed` 并停止；著录项存在但 `abstracts` 为空不触发重试。不得用 P002 title/abstract 直接生成 enriched log，不得声称“P002 direct metadata”可替代 P011。
+- 去重完成后由独立 stdlib converter 生成 `patsnap-publication-number-handoff-v1`：先按规范化 `patent_id` 将全部 occurrence 折叠为一个实际公开号（组内有 A-kind 取 canonical 顺序首个 A，否则取首个实际公开号），组内 provenance 全部合并去重；再对这些代表项与无 `patent_id` occurrence 按规范化 country+document-number root 分组，完全相同的规范公开号只保留一份并合并去重 provenance。root 观察到任一 A-kind 时只保留所有实际 A 公开号，未观察到 A-kind 时保留所有实际非 A 公开号，不合成任何 kind。root 按首次出现、root 内公开号按首次出现排序；每个保留公开号的 primary 只能来自该公开号 occurrence（优先首个中文），其余 provenance 作 supplemental，root 选择淘汰的 B/C provenance 不得猜配到 A。不得把 handoff 当作 PatSnap provider 调用，也不得根据公开号重新查询 PatSnap。
+- 只有 handoff 发布成功后，才调用独立 EPO `mcp__epo__get_patent_abstracts`；工具按 handoff 请求顺序分批，每批最多 100 个 DOCDB 公开号。保留完整请求、响应和结果状态（`found`、`abstract_unavailable`、`publication_not_found`），响应乱序必须恢复 handoff 顺序；同一 batch 同一规范 PN 的 transport 重复回显由工具确定性归并并保留完整 raw body，跨 batch duplicate、extra、unbound、ambiguous、XML 错误或其他 batch 绑定错误必须 fail closed。合法 2xx 响应缺少某个请求公开号时不是 provider failure，而是为该输入生成 `publication_not_found`，仍以每个输入恰有一条结果状态完成 batch 覆盖。
+- EPO evidence 写完后生成新的不可变 `patsnap-enriched-candidate-log-v2` artifact；log 只保存候选身份、公开号、P002 provenance 和 EPO response pointer，不复制 accepted、total、cap 或 query hash。`enrichment_manifest` 精确绑定 handoff、EPO evidence 与 log。空摘要是 `abstract_unavailable`，不得用 P002 title/abstract 猜补；Screen 必须将该候选明确排除。
+- Screen v3 只能读取该 v2 enriched log 及 EPO raw evidence，不能在筛选后补调 EPO；EPO evidence、handoff 和 log 必须在 Screen 前完成并通过 validator。
+- handoff、EPO 工具缺失、permission denied、HTTP/transport/provider error、跨 batch duplicate/extra/unbound/ambiguous/XML 错误，或任一候选未被 EPO batch 完整覆盖（没有对应结果状态）时，当前 attempt 必须 `partial` / `failed` 并停止。合法 2xx 缺少文献只产生 `publication_not_found`，不把 attempt 判失败；Screen 随后必须将其作为 `abstract_unavailable` 的 `excluded_result`。不得用 P002 title/abstract 直接生成 enriched log，也不得把旧 PatSnap bibliography artifact 当作当前合同。
 
 #### 专利检索（EPO；novelty/common 或 PatSnap fallback）
 - **必须执行**
@@ -166,7 +167,7 @@ accepted query 的最小引用形状为：
 ```
 
 #### 非专利文献检索（由 `paper` / `pscreen` 负责）
-- `search` 在 novelty/common 以及真实无 accepted 或错误的 PatSnap fallback 中执行 EPO；fallback 严格为 EPO-only，不调用 P011、无 enrichment manifest。当前 selected contract-5 patent-gap 若 PatSnap accepted，严格走 `P002 中文+英文完成 → 去重 → P011 → enriched log → Screen v3`，不调用 EPO。
+- `search` 在 novelty/common 以及真实无 accepted 或错误的 PatSnap fallback 中执行 EPO；fallback 严格为 EPO-only，无 enrichment manifest。当前 selected contract-5 patent-gap 若 PatSnap accepted，严格走 `P002 中文+英文完成 → publication-number handoff → EPO 摘要 → enriched log → Screen v3`。
 - 即使 `feature` 保留历史兼容字段，也不得调用 AMiner，不得产生 article/DOI 候选。
 - 仅 Search v2 的 EPO/历史兼容输出写入 `non_patent_search: {"status": "disabled"}`；Search v3 canonical 不得输出该字段。
 
@@ -377,4 +378,4 @@ keywords="ta=机器学习 AND ta=分类"
 
 ## 论文分支边界
 
-AMiner/论文检索已由独立的 `paper` / `pscreen` 论文分支承担。`search` 仅在 novelty/common 或真实 PatSnap fallback 执行 EPO 专利检索；当前 selected gap 的 accepted PatSnap 主路径不混入 EPO，并在 Screen 前完成 P011 enrichment；不调用 AMiner 或产生 article/DOI 候选。
+AMiner/论文检索已由独立的 `paper` / `pscreen` 论文分支承担。`search` 仅在 novelty/common、真实 PatSnap fallback，或当前 selected gap 的 accepted PatSnap enrichment 中执行 EPO 专利检索；accepted gap 路径在 Screen 前完成 publication-number handoff、EPO 摘要 evidence 和 v2 enrichment；不调用 AMiner 或产生 article/DOI 候选。

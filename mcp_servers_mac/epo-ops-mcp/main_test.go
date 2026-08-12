@@ -1,7 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -419,4 +424,554 @@ func TestWorkspaceOutputPathRequiresConfiguredWorkspaceContainment(t *testing.T)
 	if _, err := workspaceOutputPath(filepath.Join(link, "outside.json")); err == nil {
 		t.Fatal("expected symlinked path outside workspace to fail")
 	}
+}
+
+type abstractTestAuthenticator struct {
+	token  string
+	gets   int
+	clears int
+}
+
+func (a *abstractTestAuthenticator) GetToken(context.Context) (string, error) {
+	a.gets++
+	return a.token, nil
+}
+
+func (a *abstractTestAuthenticator) ClearToken() {
+	a.clears++
+}
+
+func abstractTestClient(server *httptest.Server, authenticator *abstractTestAuthenticator) *publishedSearchClient {
+	return &publishedSearchClient{
+		baseURL:       server.URL,
+		httpClient:    server.Client(),
+		authenticator: authenticator,
+	}
+}
+
+func abstractTestXML(publications []string, reverse bool) string {
+	return abstractTestXMLWithEmpty(publications, reverse, nil)
+}
+
+func abstractTestXMLWithEmpty(publications []string, reverse bool, empty map[string]bool) string {
+	ordered := append([]string(nil), publications...)
+	if reverse {
+		for left, right := 0, len(ordered)-1; left < right; left, right = left+1, right-1 {
+			ordered[left], ordered[right] = ordered[right], ordered[left]
+		}
+	}
+	var documents strings.Builder
+	for _, publication := range ordered {
+		docdb, err := abstractDocDB(publication)
+		if err != nil {
+			panic(err)
+		}
+		parts := strings.Split(docdb, ".")
+		abstract := fmt.Sprintf(`<abstract lang="en"><p>Abstract %s</p></abstract>`, publication)
+		if empty[publication] {
+			abstract = `<abstract lang="en"></abstract>`
+		}
+		documents.WriteString(fmt.Sprintf(
+			`<exchange-document xmlns="http://www.epo.org/exchange"><bibliographic-data><publication-reference><document-id document-id-type="docdb"><country>%s</country><doc-number>%s</doc-number><kind>%s</kind><date>20240101</date></document-id></publication-reference><invention-title>Title %s</invention-title></bibliographic-data>%s</exchange-document>`,
+			parts[0], parts[1], parts[2], publication, abstract,
+		))
+	}
+	return `<world-patent-data xmlns="http://www.epo.org/exchange"><exchange-documents>` + documents.String() + `</exchange-documents></world-patent-data>`
+}
+
+type abstractTestVariant struct {
+	abstract string
+	language string
+	title    string
+	date     string
+}
+
+func abstractTestXMLVariants(publication string, variants []abstractTestVariant) string {
+	docdb, err := abstractDocDB(publication)
+	if err != nil {
+		panic(err)
+	}
+	parts := strings.Split(docdb, ".")
+	var documents strings.Builder
+	for _, variant := range variants {
+		language := variant.language
+		if language == "" {
+			language = "en"
+		}
+		abstract := `<abstract lang="en"></abstract>`
+		if variant.abstract != "" {
+			abstract = fmt.Sprintf(`<abstract lang="%s"><p>%s</p></abstract>`, language, variant.abstract)
+		} else {
+			abstract = fmt.Sprintf(`<abstract lang="%s"></abstract>`, language)
+		}
+		documents.WriteString(fmt.Sprintf(
+			`<exchange-document xmlns="http://www.epo.org/exchange"><bibliographic-data><publication-reference><document-id document-id-type="docdb"><country>%s</country><doc-number>%s</doc-number><kind>%s</kind><date>%s</date></document-id></publication-reference><invention-title>%s</invention-title></bibliographic-data>%s</exchange-document>`,
+			parts[0], parts[1], parts[2], variant.date, variant.title, abstract,
+		))
+	}
+	return `<world-patent-data xmlns="http://www.epo.org/exchange"><exchange-documents>` + documents.String() + `</exchange-documents></world-patent-data>`
+}
+
+func abstractTestNestedWhitespaceXML(publication string) string {
+	docdb, err := abstractDocDB(publication)
+	if err != nil {
+		panic(err)
+	}
+	parts := strings.Split(docdb, ".")
+	return fmt.Sprintf(
+		`<world-patent-data xmlns="http://www.epo.org/exchange"><exchange-documents><exchange-document xmlns="http://www.epo.org/exchange"><bibliographic-data><publication-reference><document-id document-id-type="docdb"><country>%s</country><doc-number>%s</doc-number><kind>%s</kind><date>20240101</date></document-id></publication-reference><invention-title>Title %s</invention-title></bibliographic-data><abstract lang="en"><p>
+ alpha   <b>beta</b>
+ gamma </p><p> delta
+ epsilon </p><p>left<b>middle</b>right</p></abstract></exchange-document></exchange-documents></world-patent-data>`,
+		parts[0], parts[1], parts[2], publication,
+	)
+}
+
+func abstractTestAmbiguousXML(publication string) string {
+	docdb, err := abstractDocDB(publication)
+	if err != nil {
+		panic(err)
+	}
+	parts := strings.Split(docdb, ".")
+	return fmt.Sprintf(
+		`<world-patent-data xmlns="http://www.epo.org/exchange"><exchange-documents><exchange-document xmlns="http://www.epo.org/exchange"><bibliographic-data><publication-reference><document-id document-id-type="docdb"><country>%s</country><doc-number>%s</doc-number><kind>%s</kind></document-id><document-id document-id-type="docdb"><country>%s</country><doc-number>%s</doc-number><kind>%s</kind></document-id></publication-reference></bibliographic-data></exchange-document></exchange-documents></world-patent-data>`,
+		parts[0], parts[1], parts[2], parts[0], parts[1], parts[2],
+	)
+}
+
+func abstractTestPublications(count int) []string {
+	publications := make([]string, count)
+	for index := range publications {
+		publications[index] = fmt.Sprintf("CN%dA1", index+1)
+	}
+	return publications
+}
+
+func callPatentAbstracts(t *testing.T, client *publishedSearchClient, root string, publications []string) (string, error) {
+	t.Helper()
+	output := filepath.Join(root, "evidence", "epo_abstracts.json")
+	raw, err := json.Marshal(AbstractArgs{PublicationNumbers: publications, OutputFile: output})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return handleGetPatentAbstracts(context.Background(), client, raw)
+}
+
+func TestPatentAbstractsBatchesAtMost100AndRestoresInputOrder(t *testing.T) {
+	for _, count := range []int{1, 100, 101, 201} {
+		t.Run(fmt.Sprintf("count_%d", count), func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("PATENT_WORKSPACE_ROOT", root)
+			if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			publications := abstractTestPublications(count)
+			requestSizes := []int{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/published-data/publication/docdb/biblio" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read request: %v", err)
+				}
+				lines := strings.Split(strings.TrimSpace(string(body)), "\n")
+				requestSizes = append(requestSizes, len(lines))
+				requested := make([]string, 0, len(lines))
+				for _, line := range lines {
+					requested = append(requested, strings.ReplaceAll(line, ".", ""))
+				}
+				w.Header().Set("Content-Type", "application/exchange+xml")
+				fmt.Fprint(w, abstractTestXML(requested, true))
+			}))
+			defer server.Close()
+
+			authenticator := &abstractTestAuthenticator{token: "test-token"}
+			client := abstractTestClient(server, authenticator)
+			if _, err := callPatentAbstracts(t, client, root, publications); err != nil {
+				t.Fatal(err)
+			}
+			if len(requestSizes) != (count+99)/100 {
+				t.Fatalf("got %d requests, want %d", len(requestSizes), (count+99)/100)
+			}
+			for _, size := range requestSizes {
+				if size < 1 || size > 100 {
+					t.Fatalf("request batch size %d is outside 1..100", size)
+				}
+			}
+			data, err := os.ReadFile(filepath.Join(root, "evidence", "epo_abstracts.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var evidence abstractEvidence
+			if err := json.Unmarshal(data, &evidence); err != nil {
+				t.Fatal(err)
+			}
+			if len(evidence.Batches) != (count+99)/100 || len(evidence.Results) != count {
+				t.Fatalf("unexpected evidence sizes: batches=%d results=%d", len(evidence.Batches), len(evidence.Results))
+			}
+			for index, result := range evidence.Results {
+				if result.RequestedPublicationNumber != publications[index] || result.PublicationNumber != publications[index] || result.Status != "found" {
+					t.Fatalf("result %d is not input-ordered: %#v", index, result)
+				}
+			}
+		})
+	}
+}
+
+func TestPatentAbstractsRejectsCrossBatchUnboundPublication(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	publications := abstractTestPublications(101)
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		body, _ := io.ReadAll(r.Body)
+		requested := []string{}
+		for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+			requested = append(requested, strings.ReplaceAll(line, ".", ""))
+		}
+		if hits == 1 {
+			requested = []string{requested[0], publications[100]}
+		}
+		fmt.Fprint(w, abstractTestXML(requested, false))
+	}))
+	defer server.Close()
+	client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+	if _, err := callPatentAbstracts(t, client, root, publications); err == nil {
+		t.Fatal("cross-batch response binding was accepted")
+	}
+	if _, err := os.Stat(filepath.Join(root, "evidence", "epo_abstracts.json")); !os.IsNotExist(err) {
+		t.Fatalf("cross-batch response published output: %v", err)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(root, "evidence", ".epo-search-*.json"))
+	if err != nil || len(leftovers) != 0 {
+		t.Fatalf("temporary outputs leaked: %v %v", leftovers, err)
+	}
+}
+
+func TestPatentAbstractsRejectsCrossBatchDuplicateWithoutPublishing(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	publications := abstractTestPublications(101)
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		body, _ := io.ReadAll(r.Body)
+		requested := []string{}
+		for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+			requested = append(requested, strings.ReplaceAll(line, ".", ""))
+		}
+		if hits == 2 {
+			requested = []string{publications[0], requested[0]}
+		}
+		fmt.Fprint(w, abstractTestXML(requested, false))
+	}))
+	defer server.Close()
+	client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+	if _, err := callPatentAbstracts(t, client, root, publications); err == nil {
+		t.Fatal("cross-batch duplicate was accepted")
+	}
+	if _, err := os.Stat(filepath.Join(root, "evidence", "epo_abstracts.json")); !os.IsNotExist(err) {
+		t.Fatalf("cross-batch duplicate published output: %v", err)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(root, "evidence", ".epo-search-*.json"))
+	if err != nil || len(leftovers) != 0 {
+		t.Fatalf("temporary outputs leaked: %v %v", leftovers, err)
+	}
+}
+
+func TestPatentAbstractsRejectsExtraResponseWithoutPublishing(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	publications := []string{"CN1A1", "CN2A1"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requested := []string{}
+		for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+			requested = append(requested, strings.ReplaceAll(line, ".", ""))
+		}
+		fmt.Fprint(w, abstractTestXML(append(requested, "CN999A1"), false))
+	}))
+	defer server.Close()
+	client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+	if _, err := callPatentAbstracts(t, client, root, publications); err == nil {
+		t.Fatal("extra response was accepted")
+	}
+	if _, err := os.Stat(filepath.Join(root, "evidence", "epo_abstracts.json")); !os.IsNotExist(err) {
+		t.Fatalf("extra response published output: %v", err)
+	}
+}
+
+func TestPatentAbstractsCoalescesIdenticalDuplicateAndPreservesRequestedStatuses(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	responseBody := abstractTestXML([]string{"CN1547358A", "CN1547358A"}, false)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, responseBody)
+	}))
+	defer server.Close()
+	client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+	if _, err := callPatentAbstracts(t, client, root, []string{"CN1547358A", "CN1282339C"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "evidence", "epo_abstracts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evidence abstractEvidence
+	if err := json.Unmarshal(data, &evidence); err != nil {
+		t.Fatal(err)
+	}
+	if len(evidence.Results) != 2 || evidence.Results[0].Status != "found" || evidence.Results[0].PublicationNumber != "CN1547358A" || evidence.Results[1].Status != "publication_not_found" {
+		t.Fatalf("unexpected A/C duplicate projection: %#v", evidence.Results)
+	}
+	if len(evidence.Batches) != 1 || evidence.Batches[0].Response.Body != responseBody {
+		t.Fatal("raw duplicate response body was not retained")
+	}
+}
+
+func TestPatentAbstractsCoalescesDuplicateWithDeterministicFieldSelection(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	responseBody := abstractTestXMLVariants("CN1A1", []abstractTestVariant{
+		{abstract: "", language: "fr", title: "Title first", date: "20240101"},
+		{abstract: "French abstract", language: "fr", title: "Title later", date: "20240202"},
+		{abstract: "", language: "en", title: "Title empty english", date: "20240203"},
+		{abstract: "English abstract", language: "en", title: "Title english", date: "20240303"},
+		{abstract: "German abstract", language: "de", title: "Title last", date: "20240404"},
+	})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, responseBody)
+	}))
+	defer server.Close()
+	client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+	if _, err := callPatentAbstracts(t, client, root, []string{"CN1A1"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "evidence", "epo_abstracts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evidence abstractEvidence
+	if err := json.Unmarshal(data, &evidence); err != nil {
+		t.Fatal(err)
+	}
+	if len(evidence.Results) != 1 || evidence.Results[0].Status != "found" || evidence.Results[0].Abstract != "English abstract" || evidence.Results[0].AbstractLanguage != "en" || evidence.Results[0].Title != "Title first" || evidence.Results[0].PublicationDate != "20240101" {
+		t.Fatalf("unexpected compatible duplicate projection: %#v", evidence.Results)
+	}
+}
+
+func TestPatentAbstractsLaterBatchFailureDoesNotPublish(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	count := 101
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits == 1 {
+			body, _ := io.ReadAll(r.Body)
+			requested := []string{}
+			for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+				requested = append(requested, strings.ReplaceAll(line, ".", ""))
+			}
+			fmt.Fprint(w, abstractTestXML(requested, false))
+			return
+		}
+		http.Error(w, "provider failure", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+	if _, err := callPatentAbstracts(t, client, root, abstractTestPublications(count)); err == nil {
+		t.Fatal("later batch failure was accepted")
+	}
+	if _, err := os.Stat(filepath.Join(root, "evidence", "epo_abstracts.json")); !os.IsNotExist(err) {
+		t.Fatalf("later batch failure published output: %v", err)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(root, "evidence", ".epo-search-*.json"))
+	if err != nil || len(leftovers) != 0 {
+		t.Fatalf("temporary outputs leaked: %v %v", leftovers, err)
+	}
+}
+
+func TestPatentAbstractsMissingAndEmptyAbstractStatuses(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requested := []string{}
+		for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+			requested = append(requested, strings.ReplaceAll(line, ".", ""))
+		}
+		fmt.Fprint(w, abstractTestXMLWithEmpty(requested[:1], false, map[string]bool{requested[0]: true}))
+	}))
+	defer server.Close()
+	client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+	if _, err := callPatentAbstracts(t, client, root, []string{"CN1A1", "CN2A1"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "evidence", "epo_abstracts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evidence abstractEvidence
+	if err := json.Unmarshal(data, &evidence); err != nil {
+		t.Fatal(err)
+	}
+	if evidence.Results[0].Status != "abstract_unavailable" || evidence.Results[1].Status != "publication_not_found" {
+		t.Fatalf("unexpected missing/empty statuses: %#v", evidence.Results)
+	}
+}
+
+func TestPatentAbstractsCanonicalizesNestedWhitespace(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, abstractTestNestedWhitespaceXML("CN1A1"))
+	}))
+	defer server.Close()
+	client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+	if _, err := callPatentAbstracts(t, client, root, []string{"CN1A1"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "evidence", "epo_abstracts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evidence abstractEvidence
+	if err := json.Unmarshal(data, &evidence); err != nil {
+		t.Fatal(err)
+	}
+	if len(evidence.Results) != 1 || evidence.Results[0].Abstract != "alpha beta gamma delta epsilon leftmiddleright" {
+		t.Fatalf("unexpected canonical abstract: %#v", evidence.Results)
+	}
+}
+
+func TestPatentAbstractsRejectsAmbiguousDocDBXMLWithoutPublishing(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, abstractTestAmbiguousXML("CN1A1"))
+	}))
+	defer server.Close()
+	client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+	if _, err := callPatentAbstracts(t, client, root, []string{"CN1A1"}); err == nil {
+		t.Fatal("ambiguous DOCDB XML was accepted")
+	}
+	if _, err := os.Stat(filepath.Join(root, "evidence", "epo_abstracts.json")); !os.IsNotExist(err) {
+		t.Fatalf("ambiguous DOCDB XML published output: %v", err)
+	}
+}
+
+func TestPatentAbstractsRefreshesBearerAfterUnauthorized(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits == 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		requested := []string{}
+		for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+			requested = append(requested, strings.ReplaceAll(line, ".", ""))
+		}
+		fmt.Fprint(w, abstractTestXML(requested, false))
+	}))
+	defer server.Close()
+	authenticator := &abstractTestAuthenticator{token: "test-token"}
+	if _, err := callPatentAbstracts(t, abstractTestClient(server, authenticator), root, []string{"CN1A1"}); err != nil {
+		t.Fatal(err)
+	}
+	if hits != 2 || authenticator.clears != 1 || authenticator.gets != 2 {
+		t.Fatalf("unexpected auth lifecycle: hits=%d clears=%d gets=%d", hits, authenticator.clears, authenticator.gets)
+	}
+}
+
+func TestPatentAbstractsRetries429And503(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("PATENT_WORKSPACE_ROOT", root)
+			if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			hits := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits++
+				if hits == 1 {
+					w.WriteHeader(status)
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				requested := []string{}
+				for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+					requested = append(requested, strings.ReplaceAll(line, ".", ""))
+				}
+				fmt.Fprint(w, abstractTestXML(requested, false))
+			}))
+			defer server.Close()
+			if _, err := callPatentAbstracts(t, abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"}), root, []string{"CN1A1"}); err != nil {
+				t.Fatal(err)
+			}
+			if hits != 2 {
+				t.Fatalf("status %d was not retried exactly once: hits=%d", status, hits)
+			}
+		})
+	}
+}
+
+func TestPatentAbstractsRejectsUnknownArgumentsAndToolsListExposesContract(t *testing.T) {
+	if _, err := handleGetPatentAbstracts(context.Background(), nil, json.RawMessage(`{"publication_numbers":["CN1A1"],"output_file":"/tmp/x","unknown":true}`)); err == nil {
+		t.Fatal("abstract handler accepted an unknown argument")
+	}
+	result := toolsListResult().(map[string]interface{})
+	names := []string{}
+	for _, raw := range result["tools"].([]map[string]interface{}) {
+		names = append(names, raw["name"].(string))
+	}
+	if !containsString(names, "get_patent_abstracts") || containsString(names, "get_simple_bibliography") {
+		t.Fatalf("unexpected tools list: %v", names)
+	}
+}
+
+func containsString(values []string, wanted string) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
 }

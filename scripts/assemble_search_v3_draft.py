@@ -24,6 +24,12 @@ if SPEC is None or SPEC.loader is None:  # pragma: no cover - import failure is 
     raise RuntimeError("cannot load workflow validator")
 VALIDATOR = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VALIDATOR)
+CONVERTER_PATH = Path(__file__).with_name("patsnap_results_to_publication_numbers.py")
+CONVERTER_SPEC = importlib.util.spec_from_file_location("patsnap_results_to_publication_numbers", CONVERTER_PATH)
+if CONVERTER_SPEC is None or CONVERTER_SPEC.loader is None:  # pragma: no cover - import failure is fatal
+    raise RuntimeError("cannot load publication-number converter")
+CONVERTER = importlib.util.module_from_spec(CONVERTER_SPEC)
+CONVERTER_SPEC.loader.exec_module(CONVERTER)
 
 
 class AssemblyError(ValueError):
@@ -319,40 +325,6 @@ def _patsnap_calls(task_root: Path, attempt_dir: Path, queries: dict[str, dict],
     return calls, query_by_id, facts, identities
 
 
-def _p011_evidence(
-    task_root: Path,
-    attempt_dir: Path,
-    attempt: dict,
-    result_path: Path,
-    identities: set[tuple[str, str]],
-) -> tuple[list[str], list[dict]]:
-    evidence_dir = attempt_dir / "evidence"
-    entries = []
-    for path in sorted(evidence_dir.rglob("*.json")):
-        evidence = read_json(path)
-        if evidence.get("provider") != "patsnap" or evidence.get("tool") != "get_simple_bibliography":
-            continue
-        relative = relative_to(task_root, path)
-        entries.append((evidence.get("recorded_at", ""), relative))
-    entries.sort(key=lambda item: (item[0] if isinstance(item[0], str) else "", item[1]))
-    checked_attempt = dict(attempt, artifact_files=attempt_artifact_files(task_root, attempt_dir))
-    records = []
-    errors: list[str] = []
-    for _, relative in entries:
-        record = VALIDATOR._m4_validate_p011(
-            task_root,
-            attempt_dir,
-            checked_attempt,
-            relative,
-            identities,
-            result_path,
-            errors,
-        )
-        if record is not None:
-            records.append(record)
-    if errors or len(records) != len(entries):
-        raise AssemblyError("typed P011 evidence validation failed")
-    return [relative for _, relative in entries], records
 
 
 def _provider_envelope(evidence: dict, label: str) -> dict:
@@ -401,6 +373,7 @@ def _materialize_occurrences(
         for index, item in enumerate(results):
             identity_errors: list[str] = []
             identity = VALIDATOR._m4_identity(item, f"{result_path}: P002 {call['evidence_file']!r} results[{index}]", identity_errors)
+            publication_number = CONVERTER.publication_number_from_result(item, f"{result_path}: P002 {call['evidence_file']!r} results[{index}]")
             if identity_errors or identity is None:
                 raise AssemblyError("P002 materialize result identity is invalid")
             occurrences.append({
@@ -409,6 +382,8 @@ def _materialize_occurrences(
                 "evidence_file": call["evidence_file"],
                 "result_index": index,
                 "identity": identity,
+                "publication_number": publication_number,
+                "item": item,
             })
     return occurrences
 
@@ -505,6 +480,26 @@ def _write_atomic(path: Path, payload: bytes) -> None:
         raise AssemblyError("cannot publish output atomically") from exc
 
 
+def _current_artifact(task_root: Path, attempt_dir: Path, provider: str, tool: str) -> tuple[Path, dict]:
+    matches = []
+    for path in sorted(attempt_dir.rglob("*.json")):
+        if path.is_symlink():
+            continue
+        try:
+            value = read_json(path)
+        except AssemblyError:
+            continue
+        if value.get("provider") == provider and value.get("tool") == tool:
+            matches.append((path, value))
+    if len(matches) != 1:
+        raise AssemblyError(f"expected exactly one {provider}/{tool} artifact in current attempt")
+    path, value = matches[0]
+    relative = relative_to(task_root, path)
+    if not VALIDATOR.is_under(path, attempt_dir / "evidence"):
+        raise AssemblyError("current provider artifact escaped the attempt")
+    return path, value
+
+
 def _build_enrichment(
     task_root: Path,
     attempt_dir: Path,
@@ -525,93 +520,166 @@ def _build_enrichment(
         accepted_query_ids,
         result_path,
     )
-    p011_files, p011_records = _p011_evidence(
-        task_root,
-        attempt_dir,
-        attempt,
-        result_path,
-        set(p002_identities),
-    )
-    p011_occurrences = [{"identity": item["identity"]} for record in p011_records for item in record["response_items"]]
-    errors: list[str] = []
-    aliases = VALIDATOR._m4_alias_maps(raw_occurrences + p011_occurrences, str(result_path), errors)
-    if errors or aliases is None:
-        raise AssemblyError("candidate identity aliases are ambiguous")
-    pn_to_ids, _ = aliases
+    try:
+        expected = CONVERTER.expected_candidates(raw_occurrences)
+    except CONVERTER.ConversionError as exc:
+        raise AssemblyError(f"publication-number handoff derivation failed: {exc}") from exc
 
-    occurrences: dict[str, list[dict]] = {}
-    first_order: list[str] = []
-    for occurrence in raw_occurrences:
-        key = VALIDATOR._m4_canonical_key(occurrence["identity"], pn_to_ids)
-        occurrence["canonical_key"] = key
-        if key not in occurrences:
-            occurrences[key] = []
-            first_order.append(key)
-        occurrences[key].append(occurrence)
+    handoff_matches = []
+    for path in sorted(attempt_dir.rglob("*.json")):
+        if path.is_symlink():
+            continue
+        try:
+            value = read_json(path)
+        except AssemblyError:
+            continue
+        if value.get("schema_version") == CONVERTER.SCHEMA_VERSION:
+            handoff_matches.append((path, value))
+    if len(handoff_matches) != 1:
+        raise AssemblyError("expected exactly one publication-number handoff in current attempt")
+    handoff_path, handoff = handoff_matches[0]
+    if VALIDATOR.is_under(handoff_path, attempt_dir / "evidence"):
+        raise AssemblyError("publication-number handoff must be outside evidence")
+    try:
+        CONVERTER.validate_handoff(handoff, expected)
+    except CONVERTER.ConversionError as exc:
+        raise AssemblyError(f"publication-number handoff is not P002-derived: {exc}") from exc
 
-    response_refs: dict[str, tuple[str, int]] = {}
-    actual_keys: list[str] = []
-    for record in p011_records:
-        requested = [VALIDATOR._m4_canonical_key_from_kind_key(key, pn_to_ids) for key in record["requested"]]
-        response_by_key = VALIDATOR._m4_p011_response_map(requested, record["response_items"], pn_to_ids, str(result_path), [])
-        if response_by_key is None:
-            raise AssemblyError("P011 response identities do not exactly match the requested batch")
-        actual_keys.extend(requested)
-        for key in requested:
-            item = response_by_key[key]
-            response_refs[key] = (record["path"], item["response_index"])
-    if actual_keys != first_order:
-        raise AssemblyError("P011 batches must cover deduplicated candidates exactly once in order")
-    if first_order and len(response_refs) != len(first_order):
-        raise AssemblyError("P011 enrichment is incomplete")
-    if not first_order and p011_files:
-        raise AssemblyError("empty deduplicated input must not have P011 evidence")
-    if any(len(record["requested"]) > 100 for record in p011_records):
-        raise AssemblyError("P011 batch exceeds 100 candidates")
+    epo_path, epo = _current_artifact(task_root, attempt_dir, "epo", "get_patent_abstracts")
+    epo_relative = relative_to(task_root, epo_path)
+    if set(epo) != VALIDATOR.M4_V2_EPO_KEYS:
+        raise AssemblyError("EPO abstract evidence schema is invalid")
+    if (
+        epo.get("schema_version") != "epo-patent-abstracts-evidence-v1"
+        or epo.get("evidence_schema_version") != 1
+        or not isinstance(epo.get("recorded_at"), str)
+        or not isinstance(epo.get("call_receipt"), str)
+        or VALIDATOR._m4_v2_receipt(epo) != epo.get("call_receipt")
+    ):
+        raise AssemblyError("EPO abstract evidence receipt or schema is invalid")
+    expected_numbers = [candidate["publication_number"] for candidate in expected]
+    request = epo.get("request") if isinstance(epo, dict) else None
+    if (
+        not isinstance(request, dict)
+        or set(request) != VALIDATOR.M4_V2_EPO_REQUEST_KEYS
+        or request.get("method") != "POST"
+        or request.get("path") != "/published-data/publication/docdb/biblio"
+        or request.get("content_type") != "text/plain"
+        or request.get("accept") != "application/exchange+xml"
+        or request.get("output_file") != str(epo_path)
+        or request.get("publication_numbers") != expected_numbers
+    ):
+        raise AssemblyError("EPO abstract evidence is not bound to the handoff order")
+    batches = epo.get("batches")
+    if not isinstance(batches, list) or any(
+        not isinstance(batch, dict)
+        or set(batch) != VALIDATOR.M4_V2_EPO_BATCH_KEYS
+        or not isinstance(batch.get("publication_numbers"), list)
+        or not 1 <= len(batch["publication_numbers"]) <= 100
+        or not isinstance(batch.get("docdb_numbers"), list)
+        or len(batch["docdb_numbers"]) != len(batch["publication_numbers"])
+        or batch.get("request_body") != "\n".join(batch["docdb_numbers"])
+        or not isinstance(batch.get("response"), dict)
+        or set(batch["response"]) != {"http_status", "body"}
+        or not isinstance(batch["response"].get("http_status"), int)
+        or not 200 <= batch["response"]["http_status"] < 300
+        or not isinstance(batch["response"].get("body"), str)
+        for batch in batches
+    ):
+        raise AssemblyError("EPO abstract batches are invalid or exceed 100")
+    if [number for batch in batches for number in batch["publication_numbers"]] != expected_numbers:
+        raise AssemblyError("EPO abstract batches do not cover the handoff order")
+    results = epo.get("results") if isinstance(epo, dict) else None
+    if not isinstance(results, list) or len(results) != len(expected_numbers):
+        raise AssemblyError("EPO abstract evidence does not cover the handoff")
+    try:
+        raw_projection = VALIDATOR._m4_v2_project_epo_batches(batches, expected_numbers)
+    except (TypeError, ValueError) as exc:
+        raise AssemblyError(f"EPO abstract raw batch evidence is not bound: {exc}") from exc
+    if results != raw_projection:
+        raise AssemblyError("EPO abstract results are not the exact raw XML input-order projection")
+    if [item.get("requested_publication_number") if isinstance(item, dict) else None for item in results] != expected_numbers:
+        raise AssemblyError("EPO abstract results must follow the caller input order")
+    by_number: dict[str, tuple[int, dict]] = {}
+    for index, item in enumerate(results):
+        if not isinstance(item, dict):
+            raise AssemblyError("EPO abstract result is not an object")
+        try:
+            number = CONVERTER.normalize_publication_number(item.get("requested_publication_number"))
+        except CONVERTER.ConversionError as exc:
+            raise AssemblyError(f"EPO abstract result identity is invalid: {exc}") from exc
+        if number not in expected_numbers or number in by_number:
+            raise AssemblyError("EPO abstract results contain duplicate or extra identities")
+        if item.get("status") not in {"found", "abstract_unavailable", "publication_not_found"}:
+            raise AssemblyError("EPO abstract result status is invalid")
+        status = item["status"]
+        if status in {"found", "abstract_unavailable"}:
+            try:
+                actual = CONVERTER.normalize_publication_number(item.get("publication_number"))
+            except CONVERTER.ConversionError as exc:
+                raise AssemblyError(f"EPO abstract result publication is invalid: {exc}") from exc
+            if actual != number:
+                raise AssemblyError("EPO abstract result publication does not match the request")
+        if status == "found" and (not isinstance(item.get("abstract"), str) or not item["abstract"].strip()):
+            raise AssemblyError("EPO found result must contain a non-empty abstract")
+        if status != "found" and isinstance(item.get("abstract"), str) and item["abstract"].strip():
+            raise AssemblyError("EPO unavailable result must not contain an abstract")
+        by_number[number] = (index, item)
+    if set(by_number) != set(expected_numbers):
+        raise AssemblyError("EPO abstract results omit a handoff publication")
+
+    occurrence_by_provenance = {
+        (occurrence["language"], occurrence["query_id"], occurrence["evidence_file"], occurrence["result_index"]): occurrence
+        for occurrence in raw_occurrences
+    }
+    occurrences_by_key: dict[str, list[dict]] = {}
+    for candidate in expected:
+        references = [candidate["primary_provenance"], *candidate["supplemental_provenance"]]
+        grouped = []
+        for reference in references:
+            key = (reference["language"], reference["query_id"], reference["evidence_file"], reference["result_index"])
+            occurrence = occurrence_by_provenance.get(key)
+            if occurrence is None:
+                raise AssemblyError("handoff candidate provenance is not bound to P002 evidence")
+            grouped.append(occurrence)
+        occurrences_by_key[candidate["candidate_key"]] = grouped
 
     candidates = []
-    for key in first_order:
-        grouped = occurrences[key]
-        primary = next((item for item in grouped if item["language"] == "zh"), grouped[0])
-        identity = {}
-        for field in ("patent_id", "pn"):
-            value = next((item["identity"].get(field) for item in grouped if item["identity"].get(field) is not None), None)
-            if value is not None:
-                identity[field] = value
-        primary_ref = {
-            "language": primary["language"],
-            "query_id": primary["query_id"],
-            "evidence_file": primary["evidence_file"],
-            "result_index": primary["result_index"],
-        }
-        supplemental = [
-            {
-                "language": item["language"],
-                "query_id": item["query_id"],
-                "evidence_file": item["evidence_file"],
-                "result_index": item["result_index"],
-            }
-            for item in grouped
-            if item is not primary
-        ]
-        p011_path, response_index = response_refs.get(key, (None, None))
-        if p011_path is None:
-            raise AssemblyError("every deduplicated candidate needs one P011 response")
+    unavailable_keys = set()
+    for candidate in expected:
+        key = candidate["candidate_key"]
+        grouped = occurrences_by_key.get(key, [])
+        if not grouped:
+            raise AssemblyError("handoff candidate has no P002 provenance")
+        try:
+            identity = CONVERTER.identity_for_candidate(candidate, grouped)
+        except CONVERTER.ConversionError as exc:
+            raise AssemblyError(f"handoff candidate identity is not bound to P002: {exc}") from exc
+        result_index, epo_result = by_number[candidate["publication_number"]]
+        status = epo_result["status"]
+        if status in {"abstract_unavailable", "publication_not_found"}:
+            unavailable_keys.add(key)
         candidates.append({
             "candidate_key": key,
             "identity": identity,
-            "primary_provenance": primary_ref,
-            "supplemental_provenance": supplemental,
-            "p011": {"evidence_file": p011_path, "response_index": response_index},
+            "publication_number": candidate["publication_number"],
+            "primary_provenance": candidate["primary_provenance"],
+            "supplemental_provenance": candidate["supplemental_provenance"],
+            "epo_abstract": {
+                "evidence_file": epo_relative,
+                "response_index": result_index,
+                "status": status,
+            },
         })
 
     log_relative = relative_to(task_root, attempt_dir / "enriched_candidates.json")
-    log = {"schema_version": "patsnap-enriched-candidate-log-v1", "candidates": candidates}
+    log = {"schema_version": "patsnap-enriched-candidate-log-v2", "candidates": candidates}
     payload = (json.dumps(log, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     return (
         {
             "enriched_candidate_log": log_relative,
-            "p011_evidence_files": p011_files,
+            "publication_number_handoff": relative_to(task_root, handoff_path),
+            "epo_abstract_evidence_file": epo_relative,
         },
         attempt_dir / "enriched_candidates.json",
         payload,
@@ -654,8 +722,7 @@ def _epo_queries(task_root: Path, attempt_dir: Path, semantic: dict) -> list[dic
         ]
         if len(matches) != 1:
             raise AssemblyError("accepted EPO semantic query must bind exactly one typed raw SearchOutput by CQL")
-        raw_entry = matches[0]
-        raw_path, raw = raw_entry
+        raw_path, raw = matches[0]
         request = raw["request"]
         groups = semantic_query.get("term_groups")
         if not isinstance(groups, list) or not groups:
@@ -667,7 +734,7 @@ def _epo_queries(task_root: Path, attempt_dir: Path, semantic: dict) -> list[dic
             expression_source = "feature_native_en+synonyms_en"
         else:
             raise AssemblyError("EPO semantic term sources are not a supported English track")
-        item = {
+        output.append({
             "purpose": semantic_query.get("purpose"),
             "expression_source": expression_source,
             "basis_feature_ids": semantic_query.get("basis_feature_ids"),
@@ -682,8 +749,7 @@ def _epo_queries(task_root: Path, attempt_dir: Path, semantic: dict) -> list[dic
             "total_results": raw.get("total_results"),
             "evidence_file": relative_to(task_root, raw_path),
             "raw_sha256": hashlib.sha256(raw_path.read_bytes()).hexdigest(),
-        }
-        output.append(item)
+        })
     output.sort(key=lambda item: (str(item.get("purpose")), str(item.get("query_id"))))
     if not output:
         raise AssemblyError("no accepted EPO semantic query")
@@ -708,6 +774,10 @@ def assemble(task_root: Path, attempt_dir: Path, feature_path: Path, semantic_pa
         raise AssemblyError("--attempt-dir does not match the registered Search attempt")
     feature = feature_reference(task_root, state, feature_path)
     queries = load_query_suite(query_dir, feature_path, route_id, context["targets"])
+    retired_errors: list[str] = []
+    VALIDATOR._m4_reject_current_retired_bibliography(attempt_dir, attempt_dir / "result.preflight.json", retired_errors)
+    if retired_errors:
+        raise AssemblyError("current attempt contains retired bibliography evidence")
     calls, query_by_id, facts, identities = _patsnap_calls(task_root, attempt_dir, queries, cutoff)
 
     states = {query_id: {"cap": 100, "over": 0, "last_accepted": None} for query_id in query_by_id}
@@ -783,15 +853,6 @@ def assemble(task_root: Path, attempt_dir: Path, feature_path: Path, semantic_pa
         created_log = (log_path, _write_immutable(log_path, log_payload))
         epo_queries = []
     else:
-        p011_files, _ = _p011_evidence(
-            task_root,
-            attempt_dir,
-            context["attempt"],
-            attempt_dir / "result.preflight.json",
-            set(identities),
-        )
-        if p011_files:
-            raise AssemblyError("P011 evidence is forbidden without an accepted P002 query")
         epo_queries = _epo_queries(task_root, attempt_dir, semantic)
     error_kinds = {kind for _, kind in errors}
     if not accepted and errors:
@@ -857,7 +918,7 @@ def assemble(task_root: Path, attempt_dir: Path, feature_path: Path, semantic_pa
                 require_enrichment=True,
             )
             if validation_errors or validation is None:
-                raise AssemblyError("assembled accepted Search/P011 provenance failed validation")
+                raise AssemblyError("assembled accepted P002→handoff→EPO provenance failed validation")
         else:
             epo_expected = VALIDATOR._m4_validate_epo_fallback(
                 task_root,

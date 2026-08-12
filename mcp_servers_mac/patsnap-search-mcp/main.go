@@ -24,7 +24,6 @@ import (
 const (
 	officialBaseURL = "https://connect.zhihuiya.com"
 	p002Path        = "/search/patent/query-search-patent/v2"
-	p011Path        = "/basic-patent-data/simple-bibliography"
 	defaultMax      = 100
 	maxResults      = 150
 	maxQueryChars   = 12000
@@ -70,12 +69,6 @@ type searchArgs struct {
 	MaxResults    int    `json:"max_results"`
 	PubDateBefore string `json:"pub_date_before"`
 	OutputFile    string `json:"output_file"`
-}
-
-type bibliographyArgs struct {
-	PatentIDs     []string `json:"patent_ids"`
-	PatentNumbers []string `json:"patent_numbers"`
-	OutputFile    string   `json:"output_file"`
 }
 
 type searchRequestBody struct {
@@ -146,8 +139,6 @@ type patsnapClient struct {
 	httpClient    *http.Client
 	p002CallCap   int
 	p002CallCount int
-	p011CallCap   int
-	p011CallCount int
 }
 
 func newPatsnapClient(apiKey string, httpClient *http.Client, baseURL string) *patsnapClient {
@@ -215,14 +206,6 @@ func (c *patsnapClient) reserveP002Call() error {
 		return fmt.Errorf("P002 call cap reached (%d)", c.p002CallCap)
 	}
 	c.p002CallCount++
-	return nil
-}
-
-func (c *patsnapClient) reserveP011Call() error {
-	if c.p011CallCap > 0 && c.p011CallCount >= c.p011CallCap {
-		return fmt.Errorf("P011 call cap reached (%d)", c.p011CallCap)
-	}
-	c.p011CallCount++
 	return nil
 }
 
@@ -546,30 +529,6 @@ func querySHA256(query string) string {
 	return fmt.Sprintf("%x", hash[:])
 }
 
-func normalizeBatch(values []string, field string) ([]string, error) {
-	if len(values) == 0 {
-		return nil, fmt.Errorf("%s must contain at least one value", field)
-	}
-	if len(values) > 100 {
-		return nil, fmt.Errorf("%s must contain at most 100 values", field)
-	}
-	result := make([]string, len(values))
-	for i, value := range values {
-		if strings.IndexFunc(value, unicode.IsControl) >= 0 {
-			return nil, fmt.Errorf("%s values must not contain control characters", field)
-		}
-		value = strings.TrimSpace(value)
-		if value == "" {
-			return nil, fmt.Errorf("%s must not contain empty values", field)
-		}
-		if strings.Contains(value, ",") {
-			return nil, fmt.Errorf("%s values must not contain commas or control characters", field)
-		}
-		result[i] = value
-	}
-	return result, nil
-}
-
 func parseSearchData(raw json.RawMessage) (searchData, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
@@ -666,126 +625,6 @@ func handleSearchPatents(ctx context.Context, c *patsnapClient, raw json.RawMess
 	return "", providerErr
 }
 
-func validateBibliographyData(data []json.RawMessage) error {
-	for index, raw := range data {
-		var item map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &item); err != nil || item == nil {
-			return fmt.Errorf("provider bibliography item %d must be an object", index)
-		}
-		var bibliographic map[string]json.RawMessage
-		if err := json.Unmarshal(item["bibliographic_data"], &bibliographic); err != nil || bibliographic == nil {
-			return fmt.Errorf("provider bibliography item %d missing bibliographic_data", index)
-		}
-		rawAbstracts, abstractsPresent := bibliographic["abstracts"]
-		if !abstractsPresent || bytes.Equal(bytes.TrimSpace(rawAbstracts), []byte("null")) {
-			continue
-		}
-		var abstracts []json.RawMessage
-		if err := json.Unmarshal(rawAbstracts, &abstracts); err != nil {
-			return fmt.Errorf("provider bibliography item %d abstracts must be an array", index)
-		}
-		for abstractIndex, rawAbstract := range abstracts {
-			var abstract map[string]json.RawMessage
-			if err := json.Unmarshal(rawAbstract, &abstract); err != nil || abstract == nil {
-				return fmt.Errorf("provider bibliography item %d abstract %d must be an object", index, abstractIndex)
-			}
-			if rawLang, ok := abstract["lang"]; ok {
-				var lang string
-				if err := json.Unmarshal(rawLang, &lang); err != nil {
-					return fmt.Errorf("provider bibliography item %d abstract %d lang must be a string", index, abstractIndex)
-				}
-			}
-			if rawText, ok := abstract["text"]; ok {
-				var text string
-				if err := json.Unmarshal(rawText, &text); err != nil {
-					return fmt.Errorf("provider bibliography item %d abstract %d text must be a string", index, abstractIndex)
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func handleSimpleBibliography(ctx context.Context, c *patsnapClient, raw json.RawMessage) (string, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return "", fmt.Errorf("invalid get_simple_bibliography arguments")
-	}
-	var args bibliographyArgs
-	if err := decodeToolArgs(raw, &args); err != nil {
-		return "", fmt.Errorf("invalid get_simple_bibliography arguments")
-	}
-	if _, idsProvided := fields["patent_ids"]; idsProvided {
-		if _, numbersProvided := fields["patent_numbers"]; numbersProvided {
-			return "", fmt.Errorf("provide exactly one of patent_ids or patent_numbers")
-		}
-	}
-	if _, numbersProvided := fields["patent_numbers"]; numbersProvided {
-		if _, idsProvided := fields["patent_ids"]; idsProvided {
-			return "", fmt.Errorf("provide exactly one of patent_ids or patent_numbers")
-		}
-	}
-
-	var values []string
-	var field string
-	if _, ok := fields["patent_ids"]; ok {
-		field, values = "patent_ids", args.PatentIDs
-	} else if _, ok := fields["patent_numbers"]; ok {
-		field, values = "patent_numbers", args.PatentNumbers
-	} else {
-		return "", fmt.Errorf("provide exactly one of patent_ids or patent_numbers")
-	}
-	values, err := normalizeBatch(values, field)
-	if err != nil {
-		return "", err
-	}
-	outputFile, err := workspaceOutputPath(args.OutputFile)
-	if err != nil {
-		return "", err
-	}
-	if err := ensureOutputAvailable(outputFile); err != nil {
-		return "", err
-	}
-	query := url.Values{}
-	if field == "patent_ids" {
-		query.Set("patent_id", strings.Join(values, ","))
-	} else {
-		query.Set("patent_number", strings.Join(values, ","))
-	}
-	if err := c.reserveP011Call(); err != nil {
-		return "", err
-	}
-	call, callErr := c.call(ctx, http.MethodGet, p011Path, query, nil)
-	evidenceItem := makeEvidenceWithRole("get_simple_bibliography", call, "", "", outputFile, "bibliography", false, "")
-	provider, providerErr := validateProviderResponse(c, call, callErr)
-	if providerErr == nil {
-		var data []json.RawMessage
-		if err := json.Unmarshal(provider.Data, &data); err != nil {
-			providerErr = fmt.Errorf("provider response has invalid bibliography data")
-		} else if bytes.Equal(bytes.TrimSpace(provider.Data), []byte("null")) || provider.Data == nil {
-			providerErr = fmt.Errorf("provider response data must be a non-null array")
-		} else if err := validateBibliographyData(data); err != nil {
-			providerErr = err
-		}
-		if providerErr == nil {
-			if err := writeClientEvidence(c, outputFile, evidenceItem); err != nil {
-				return "", err
-			}
-			return marshalSummary(map[string]interface{}{
-				"provider":       "patsnap",
-				"tool":           "get_simple_bibliography",
-				"input_count":    len(values),
-				"returned_count": len(data),
-				"saved_to":       c.redact(outputFile),
-			})
-		}
-	}
-	if err := writeClientEvidence(c, outputFile, evidenceItem); err != nil {
-		return "", err
-	}
-	return "", providerErr
-}
-
 func decodeToolArgs(raw json.RawMessage, target interface{}) error {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -824,26 +663,6 @@ func toolsListResult() interface{} {
 						},
 						"pub_date_before": map[string]interface{}{
 							"type": "string", "pattern": "^[0-9]{8}$", "description": "可选，公开日截止条件，格式 YYYYMMDD。",
-						},
-						"output_file": map[string]interface{}{
-							"type": "string", "description": "PATENT_WORKSPACE_ROOT 下、父目录已存在的绝对证据文件路径。",
-						},
-					},
-				},
-			},
-			{
-				"name":        "get_simple_bibliography",
-				"description": "调用智慧芽 P011 获取一批专利简单著录项；每批使用 patent_ids 或 patent_numbers，最多 100 条。",
-				"inputSchema": map[string]interface{}{
-					"type":                 "object",
-					"additionalProperties": false,
-					"required":             []string{"output_file"},
-					"properties": map[string]interface{}{
-						"patent_ids": map[string]interface{}{
-							"type": "array", "minItems": 1, "maxItems": 100, "items": map[string]string{"type": "string"},
-						},
-						"patent_numbers": map[string]interface{}{
-							"type": "array", "minItems": 1, "maxItems": 100, "items": map[string]string{"type": "string"},
 						},
 						"output_file": map[string]interface{}{
 							"type": "string", "description": "PATENT_WORKSPACE_ROOT 下、父目录已存在的绝对证据文件路径。",
@@ -895,8 +714,6 @@ func serve(in io.Reader, out io.Writer, client *patsnapClient) error {
 			switch params.Name {
 			case "search_patents":
 				text, callErr = handleSearchPatents(context.Background(), client, params.Arguments)
-			case "get_simple_bibliography":
-				text, callErr = handleSimpleBibliography(context.Background(), client, params.Arguments)
 			default:
 				callErr = fmt.Errorf("unknown tool: %s", params.Name)
 			}
@@ -929,14 +746,6 @@ func main() {
 			os.Exit(1)
 		}
 		client.p002CallCap = cap
-	}
-	if raw := strings.TrimSpace(os.Getenv("PATSNAP_P011_CALL_CAP")); raw != "" {
-		cap, err := strconv.Atoi(raw)
-		if err != nil || cap < 1 {
-			fmt.Fprintln(os.Stderr, "PATSNAP_P011_CALL_CAP must be a positive integer")
-			os.Exit(1)
-		}
-		client.p011CallCap = cap
 	}
 	if err := serve(os.Stdin, os.Stdout, client); err != nil {
 		fmt.Fprintln(os.Stderr, err)

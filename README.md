@@ -88,7 +88,7 @@ workspace/{publication_number}/
 go build -C /Users/longskyli/Desktop/patent/mcp_servers_mac/patsnap-search-mcp -o /Users/longskyli/Desktop/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp .
 ```
 
-运行环境读取 `PATSNAP_API_KEY`、`PATENT_WORKSPACE_ROOT` 以及可选的 `PATSNAP_P002_CALL_CAP` / `PATSNAP_P011_CALL_CAP`；`PATENT_WORKSPACE_ROOT` 必须是用于保存证据的绝对工作区路径。API Key 唯一填写位置是 CC Switch / Claude 用户级 MCP JSON 中的 `patsnap-search-mcp.env.PATSNAP_API_KEY`；仓库 README、`.env` 和项目级 MCP 配置只保留占位符，不写入真实 key。
+运行环境读取 `PATSNAP_API_KEY`、`PATENT_WORKSPACE_ROOT` 以及可选的 `PATSNAP_P002_CALL_CAP`；`PATENT_WORKSPACE_ROOT` 必须是用于保存证据的绝对工作区路径。API Key 唯一填写位置是 CC Switch / Claude 用户级 MCP JSON 中的 `patsnap-search-mcp.env.PATSNAP_API_KEY`；仓库 README、`.env` 和项目级 MCP 配置只保留占位符，不写入真实 key。
 
 在 CC Switch 的用户级 MCP 中注册 stdio 服务（当前 checkout 可直接复制）：
 
@@ -135,7 +135,7 @@ try:
     proc.stdin.flush()
     tools = request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
     names = [tool["name"] for tool in tools["result"]["tools"]]
-    assert names == ["search_patents", "get_simple_bibliography"], names
+    assert names == ["search_patents"], names
     print(json.dumps(initialize["result"], ensure_ascii=False, sort_keys=True))
     print(*names, sep="\n")
 finally:
@@ -144,12 +144,12 @@ finally:
 PY
 ```
 
-仅提供两个工具：
+PatSnap MCP 只提供一个工具：
 
 - `search_patents`：P002 POST 检索；`query_text` 必须包含 `TACD`，支持 `probe`、1–150 的物化上限、`pub_date_before` 和工作区内的 `output_file`。返回总数/条数、最终查询哈希和证据路径。
-- `get_simple_bibliography`：P011 GET 著录项；每批使用 `patent_ids` 或 `patent_numbers` 之一，最多 100 条，完整响应写入 `output_file`。
+- publication-number handoff 和 EPO 摘要不通过 PatSnap MCP；EPO 的 `get_patent_abstracts` 由独立服务提供，并在内部按 ≤100 条分批。
 
-两项调用都只返回精简摘要；完整成功或失败 provider 响应和不含密钥的请求元数据写入原子证据文件。M2 测试只使用 fake HTTP，不执行真实智慧芽请求。
+PatSnap 调用只返回精简摘要；完整成功或失败 provider 响应和不含密钥的请求元数据写入原子证据文件。M2 测试只使用 fake HTTP，不执行真实智慧芽请求。
 
 本机 MCP 由 CC Switch 统一管理并同步到用户级 `~/.claude.json`。仓库不得提交 `.mcp.json`：同名的项目级 MCP 会覆盖 CC Switch 配置，并可能把未展开的凭据占位符传给服务。本地二进制和私密 settings 仍被 `.gitignore` 忽略。公开示例请使用 `{publication_number}`、`{doc_id}` 等语义占位符。
 
@@ -157,7 +157,7 @@ PY
 
 - 首轮、`novelty_search` 和 `common_knowledge_evidence` 固定使用 EPO；只有 `gap_search` 的 patent branch 才按中文 PatSnap → 英文 PatSnap → EPO fallback，论文优先 route 仍先走论文。
 - PatSnap 技术内容只能使用 `TACD`；CPC/IPC 等分类和日期只能作辅助过滤。P002 live API 使用 `$W2` 连接声明的多词术语、使用 `$SEN` 连接特征组；多 feature query 的每组单独括号化，中文先行，中文查询不使用 wildcard。
-- accepted PatSnap 路径才是：P002 的两种语言 calls 全部完成 → 去重 → P011 按批次 ≤100 补齐 → immutable enriched log → Screen v3 → validator；无 accepted 或 error fallback 不调用 P011、不生成 enriched log，改走 EPO v3。P011 不替代为 P012。
+- accepted PatSnap 路径才是：P002 的两种语言 calls 全部完成 → 独立 stdlib publication-number handoff → EPO `get_patent_abstracts` 内部分批 ≤100 → immutable v2 enriched log → Screen v3 → validator；无 accepted 或 error fallback 不生成 enriched log，改走 EPO v3。PatSnap 只保留 `search_patents`。
 - 每个 `query_id` 默认上限 100；连续两次有效 `total > 100` probe 后才解锁 150。错误不计数也不 reset，`total=0` reset 为 100。
 
 ## 安装
