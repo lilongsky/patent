@@ -65,13 +65,15 @@ RECHECK_COMPARE_FIELDS = RECHECK_COMMON_FIELDS | {
     "matched_features", "unmatched_features", "equivalent_features", "partially_matched_features",
     "feature_matrix", "matched_claim_elements", "technical_problem_match", "d1_candidate_strength",
     "distinguishing_features_if_d1", "novelty_destroyed", "inventive_step_concern", "inventive_step_reason",
+    "basis_id", "basis_ids", "evidence_by_basis", "evidence_files_by_basis",
 }
 RECHECK_JUDGE_FIELDS = RECHECK_COMMON_FIELDS | {
     "task_id", "external_prior_art_sources", "claims_allowable", "rejection_type", "closest_prior_art_id",
     "secondary_prior_art_ids", "missing_features", "missing_features_evidence", "common_knowledge_evidence",
     "evidence_search_request", "not_citable_documents", "inventive_step_analysis", "technical_problem_solved",
     "office_action_reasoning", "feature_result_file", "feature_result_sha256", "compare_result_files",
-    "compare_result_sha256s", "claim_projection",
+    "compare_result_sha256s", "claim_projection", "precheck_file", "precheck_sha256", "basis_ids",
+    "common_knowledge_basis_results",
 }
 
 
@@ -737,12 +739,14 @@ def _require_pending_round(round_state: dict[str, Any], context: dict[str, str])
             raise CandidateError("evidence recheck is not pending selection")
         return
     pointer = context["pointer_field"]
+    if pointer == "selected_reply_review" and not isinstance(
+        round_state.get("selected_reply_precheck"), dict
+    ):
+        raise CandidateError("final reply-review requires selected precheck")
     expected_status = {
         "selected_amendment_review": "input_ready",
         "selected_reply_precheck": "amendment_reviewed",
-        "selected_reply_review": (
-            "reply_prechecked" if round_state.get("selected_reply_precheck") is not None else "amendment_reviewed"
-        ),
+        "selected_reply_review": "reply_prechecked",
         "selected_reply": "reply_reviewed",
     }[pointer]
     if round_state.get("status") != expected_status or round_state.get(pointer) is not None:
@@ -793,7 +797,7 @@ def _recheck_doc_ids(
 ) -> list[str]:
     if reads is not None:
         result, _path, _result_sha256 = _track_selected_root_result(
-            task_dir, state, "judge", "judge", reads
+            task_dir, state, "judge", "judge", reads, require_snapshot=True
         )
         return _root_judge_doc_ids(result)
     errors: list[str] = []
@@ -807,12 +811,104 @@ def _recheck_doc_ids(
     return doc_ids
 
 
+def _expected_reply_judge_input_files(
+    task_dir: Path,
+    state: dict[str, Any],
+    round_state: dict[str, Any],
+    reads: list[_FileRead],
+) -> list[str]:
+    """Recompute the exact input registration required by the start helper."""
+    route = _recheck_route(task_dir, round_state, reads=reads)
+    precheck_pointer = round_state.get("selected_reply_precheck")
+    if not isinstance(precheck_pointer, dict):
+        raise CandidateError("reply-judge requires selected precheck input")
+    precheck_file = precheck_pointer.get("result_file")
+    precheck_path = _resolve(task_dir, precheck_file, "selected precheck result_file")
+    precheck_read, _ = _read_file(precheck_path, "selected precheck result", reads=reads)
+    if not VALIDATOR.valid_hash(precheck_pointer.get("result_sha256")):
+        raise CandidateError("selected precheck result_sha256 is invalid")
+    if precheck_read.digest != precheck_pointer.get("result_sha256"):
+        raise CandidateError("selected precheck result hash changed")
+
+    _amendment, task_info_path, _task_info_hash, _claims_hash = _recheck_metadata_inputs(
+        task_dir, state, round_state, reads=reads
+    )
+    doc_ids = _recheck_doc_ids(task_dir, state, reads=reads)
+    feature_path: Path
+    compare_paths: list[Path]
+    inputs: list[str] = [str(task_info_path.relative_to(task_dir))]
+    if route == "reuse_feature_compare_rerun_judge":
+        amendment_pointer = round_state.get("selected_amendment_review")
+        amendment_path = _resolve(
+            task_dir,
+            amendment_pointer.get("result_file") if isinstance(amendment_pointer, dict) else None,
+            "selected amendment review result_file",
+        )
+        inputs.append(str(amendment_path.relative_to(task_dir)))
+        _feature, feature_path, _feature_hash = _track_selected_root_result(
+            task_dir, state, "feature", "feature", reads, require_snapshot=True
+        )
+        root_compares = _track_selected_root_compares(
+            task_dir, state, doc_ids, reads, require_snapshot=True
+        )
+        compare_paths = [path for _compare, path, _result_hash in root_compares]
+    else:
+        feature_pointer = _selected_recheck_pointer(
+            task_dir, state, f"reply-feature:oa_{round_state['notice_round']:02d}", reads=reads
+        )
+        feature_path = _resolve(task_dir, feature_pointer.get("result_file"), "selected reply-feature result_file")
+        compare_paths = [
+            _resolve(
+                task_dir,
+                _selected_recheck_pointer(
+                    task_dir,
+                    state,
+                    f"reply-compare:oa_{round_state['notice_round']:02d}:{doc_id}",
+                    reads=reads,
+                ).get("result_file"),
+                "selected reply-compare result_file",
+            )
+            for doc_id in doc_ids
+        ]
+    inputs.extend([
+        str(precheck_path.relative_to(task_dir)),
+        str(feature_path.relative_to(task_dir)),
+        *(str(path.relative_to(task_dir)) for path in compare_paths),
+    ])
+    return list(dict.fromkeys(inputs))
+
+
+def _validate_reply_judge_registration(
+    task_dir: Path,
+    state: dict[str, Any],
+    round_state: dict[str, Any],
+    task: dict[str, Any],
+    attempt: dict[str, Any],
+    candidate_key: str,
+    attempt_id: str,
+    context: dict[str, str],
+    reads: list[_FileRead],
+) -> None:
+    expected = _expected_reply_judge_input_files(task_dir, state, round_state, reads)
+    if attempt.get("input_files") != expected:
+        raise CandidateError("reply-judge attempt input_files are not the selected precheck registration")
+    running = state.get("running_tasks")
+    markers = [
+        item for item in running if isinstance(item, dict)
+        and item.get("task_key") == candidate_key and item.get("attempt_id") == attempt_id
+    ] if isinstance(running, list) else []
+    if len(markers) != 1 or markers[0].get("input_files") != expected:
+        raise CandidateError("reply-judge running marker input_files are not the selected precheck registration")
+
+
 def _track_selected_root_result(
     task_dir: Path,
     state: dict[str, Any],
     task_key: str,
     agent: str,
     reads: list[_FileRead],
+    *,
+    require_snapshot: bool = False,
 ) -> tuple[dict[str, Any], Path, str]:
     tasks = state.get("tasks")
     task = tasks.get(task_key) if isinstance(tasks, dict) else None
@@ -828,18 +924,60 @@ def _track_selected_root_result(
     )
     if attempt.get("status") not in {"completed", "late_completed"}:
         raise CandidateError(f"selected root {task_key} is incomplete")
-    path = _resolve(task_dir, attempt.get("output_file"), f"selected root {task_key}")
+    try:
+        _attempt_dir, path = SECURITY.validate_root_selected_attempt(
+            task_dir,
+            task_key,
+            attempt_id,
+            attempt.get("attempt_dir"),
+            attempt.get("output_file"),
+            label=f"selected root {task_key}",
+        )
+    except SECURITY.SecurityError as exc:
+        raise CandidateError(str(exc)) from exc
     read, result = _read_file(
         path, f"selected root {task_key}", parse_json=True, reads=reads
     )
     result_sha256 = _require_stored_hash(attempt, read.digest)
-    if result.get("task_key") != task_key or result.get("attempt_id") != attempt_id:
-        raise CandidateError(f"selected root {task_key} identity mismatch")
+    try:
+        SECURITY.validate_root_selected_attempt(
+            task_dir,
+            task_key,
+            attempt_id,
+            attempt.get("attempt_dir"),
+            attempt.get("output_file"),
+            payload=result,
+            label=f"selected root {task_key}",
+        )
+    except SECURITY.SecurityError as exc:
+        raise CandidateError(str(exc)) from exc
+    if require_snapshot:
+        snapshot_relative = attempt.get("result_snapshot_file")
+        if not isinstance(snapshot_relative, str):
+            raise CandidateError(f"selected root {task_key} result_snapshot_file is required")
+        parts = Path(snapshot_relative).parts
+        if len(parts) != 2 or parts[0] != ".reply-snapshots" or parts[1] != f"{result_sha256}.json":
+            raise CandidateError(f"selected root {task_key} result snapshot is not content-addressed")
+        snapshot_path = _resolve(task_dir, snapshot_relative, f"selected root {task_key} snapshot")
+        snapshot_read, snapshot_result = _read_file(
+            snapshot_path,
+            f"selected root {task_key} snapshot",
+            parse_json=True,
+            reads=reads,
+        )
+        if snapshot_read.digest != result_sha256 or snapshot_read.data != read.data:
+            raise CandidateError(f"selected root {task_key} existing snapshot binding changed")
+        result = snapshot_result
     return result, path, result_sha256
 
 
 def _track_selected_root_compares(
-    task_dir: Path, state: dict[str, Any], doc_ids: list[str], reads: list[_FileRead]
+    task_dir: Path,
+    state: dict[str, Any],
+    doc_ids: list[str],
+    reads: list[_FileRead],
+    *,
+    require_snapshot: bool = False,
 ) -> list[tuple[dict[str, Any], Path, str]]:
     tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
     by_doc: dict[str, tuple[dict[str, Any], Path, str]] = {}
@@ -853,7 +991,12 @@ def _track_selected_root_compares(
         ):
             continue
         result, path, result_sha256 = _track_selected_root_result(
-            task_dir, state, task_key, "compare", reads
+            task_dir,
+            state,
+            task_key,
+            "compare",
+            reads,
+            require_snapshot=require_snapshot,
         )
         doc_id = result.get("doc_id")
         if isinstance(doc_id, str) and doc_id:
@@ -930,9 +1073,15 @@ def _track_recheck_dependencies(
     task_dir: Path, state: dict[str, Any], doc_ids: list[str], reads: list[_FileRead]
 ) -> None:
     if isinstance(state.get("tasks"), dict) and "feature" in state["tasks"]:
-        _track_selected_root_result(task_dir, state, "feature", "feature", reads)
-    _track_selected_root_result(task_dir, state, "judge", "judge", reads)
-    _track_selected_root_compares(task_dir, state, doc_ids, reads)
+        _track_selected_root_result(
+            task_dir, state, "feature", "feature", reads, require_snapshot=True
+        )
+    _track_selected_root_result(
+        task_dir, state, "judge", "judge", reads, require_snapshot=True
+    )
+    _track_selected_root_compares(
+        task_dir, state, doc_ids, reads, require_snapshot=True
+    )
     _track_selected_fetch_fulltexts(task_dir, state, doc_ids, reads)
 
 
@@ -1001,6 +1150,152 @@ def _validate_reply_feature_payload(result_path: Path, result: dict[str, Any]) -
     WORKFLOW.validate_feature_result(result_path, result, errors)
     if errors:
         raise CandidateError(_sanitize_error(errors[0]))
+
+
+def _validate_reply_judge_contract(
+    task_dir: Path,
+    state: dict[str, Any],
+    round_state: dict[str, Any],
+    result: dict[str, Any],
+    result_path: Path,
+    *,
+    reads: list[_FileRead] | None = None,
+    guard_reads: list[_FileRead] | None = None,
+) -> None:
+    """Open the exception only after the selected precheck is fully validated."""
+    overrides = {
+        "file_reads": [*reads, *(guard_reads or ())]
+    } if reads is not None else None
+
+    def validate() -> None:
+        errors: list[str] = []
+        notice_round = round_state.get("notice_round")
+        if type(notice_round) is not int:
+            raise CandidateError("reply-judge notice round is invalid")
+        amendment, amendment_path = VALIDATOR.selected_json(
+            task_dir,
+            state,
+            round_state,
+            "selected_amendment_review",
+            "amendment-review",
+            notice_round,
+            errors,
+        )
+        precheck, precheck_path = VALIDATOR.selected_named_json(
+            task_dir,
+            state,
+            round_state,
+            "selected_reply_precheck",
+            "reply-review",
+            f"reply-review-precheck:oa_{notice_round:02d}",
+            f"oa_{notice_round:02d}_reply",
+            errors,
+        )
+        _manifest, hashes = VALIDATOR.validate_manifest(
+            task_dir, f"oa_{notice_round:02d}_reply", round_state, errors
+        )
+        if (
+            isinstance(amendment, dict)
+            and amendment_path is not None
+            and isinstance(precheck, dict)
+            and precheck_path is not None
+        ):
+            route = VALIDATOR.validate_reply_precheck(
+                task_dir,
+                precheck,
+                precheck_path,
+                amendment_path,
+                amendment,
+                f"oa_{notice_round:02d}_reply",
+                round_state,
+                hashes,
+                errors,
+            )
+            expected_route = _recheck_route(task_dir, round_state, reads=reads)
+            VALIDATOR.require(
+                route == expected_route,
+                f"{result_path}: reply-judge route does not match selected precheck",
+                errors,
+            )
+            if route is not None:
+                evidence_entries: dict[str, str] = {}
+                evidence_payloads: dict[str, dict[str, Any]] = {}
+                trusted_owner_paths: set[str] = set()
+                read_list = reads or []
+                if route == "reuse_feature_compare_rerun_judge":
+                    doc_ids = _recheck_doc_ids(task_dir, state, reads=reads)
+                    root_compares = _track_selected_root_compares(
+                        task_dir,
+                        state,
+                        doc_ids,
+                        read_list,
+                        require_snapshot=True,
+                    )
+                    for compare, compare_path, compare_hash in root_compares:
+                        relative = str(compare_path.relative_to(task_dir))
+                        evidence_entries[relative] = compare_hash
+                        evidence_payloads[relative] = compare
+                        trusted_owner_paths.add(relative)
+                    _root_judge, root_judge_path, root_judge_hash = _track_selected_root_result(
+                        task_dir,
+                        state,
+                        "judge",
+                        "judge",
+                        reads or [],
+                        require_snapshot=True,
+                    )
+                    evidence_entries[str(root_judge_path.relative_to(task_dir))] = root_judge_hash
+                else:
+                    recheck = round_state.get("selected_evidence_recheck")
+                    compare_pointers = recheck.get("compares") if isinstance(recheck, dict) else None
+                    for pointer in compare_pointers if isinstance(compare_pointers, list) else []:
+                        relative = pointer.get("result_file") if isinstance(pointer, dict) else None
+                        expected = pointer.get("result_sha256") if isinstance(pointer, dict) else None
+                        if not isinstance(relative, str) or not VALIDATOR.valid_hash(expected):
+                            continue
+                        compare_path = _resolve(task_dir, relative, "selected reply-compare result_file")
+                        compare_read, compare = _read_file(
+                            compare_path,
+                            "selected reply-compare result",
+                            parse_json=True,
+                            reads=read_list,
+                        )
+                        if compare_read.digest != expected:
+                            errors.append("selected reply-compare result hash changed")
+                            continue
+                        evidence_entries[relative] = expected
+                        evidence_payloads[relative] = compare
+                        trusted_owner_paths.add(relative)
+                evidence_registry = VALIDATOR.build_evidence_registry(
+                    task_dir,
+                    evidence_entries,
+                    [
+                        item.get("basis_id")
+                        for item in precheck.get("points", [])
+                        if isinstance(item, dict) and VALIDATOR.valid_basis_id(item.get("basis_id"))
+                    ],
+                    errors,
+                    payloads=evidence_payloads,
+                    trusted_owner_paths=trusted_owner_paths,
+                )
+                VALIDATOR.validate_reply_judge_result(
+                    task_dir,
+                    result,
+                    result_path,
+                    round_state,
+                    precheck,
+                    precheck_path,
+                    errors,
+                    allowed_evidence=evidence_registry,
+                )
+        if errors:
+            raise CandidateError(_sanitize_error(errors[0]))
+
+    if overrides is None:
+        validate()
+    else:
+        with _validator_read_overrides(overrides):
+            validate()
 
 
 def _validate_reply_recheck_payload(
@@ -1074,6 +1369,7 @@ def _validate_reply_recheck_payload(
     }
     if route == "reuse_feature_compare_rerun_judge":
         required.add("claim_projection")
+    required |= {"precheck_file", "precheck_sha256", "basis_ids", "common_knowledge_basis_results"}
     _validate_payload_shape(result_path, result, required, RECHECK_JUDGE_FIELDS)
     errors: list[str] = []
     VALIDATOR.require(isinstance(result.get("compare_result_files"), list) and bool(result["compare_result_files"]), f"{result_path}: compare_result_files must be a non-empty array", errors)
@@ -1098,14 +1394,34 @@ def _validate_reply_recheck_payload(
         doc_ids = _recheck_doc_ids(task_dir, state, reads=reads)
         if reads is None:
             root_errors: list[str] = []
-            _feature_result, feature_path, feature_hash = VALIDATOR.selected_root_result(task_dir, state, "feature", "feature", root_errors)
-            root_compares = VALIDATOR.selected_root_compares(task_dir, state, doc_ids, root_errors)
+            _feature_result, feature_path, feature_hash = VALIDATOR.selected_root_result(
+                task_dir,
+                state,
+                "feature",
+                "feature",
+                root_errors,
+                require_snapshot=True,
+            )
+            root_compares = VALIDATOR.selected_root_compares(
+                task_dir,
+                state,
+                doc_ids,
+                root_errors,
+                require_snapshot=True,
+            )
             errors.extend(root_errors)
         else:
             _feature_result, feature_path, feature_hash = _track_selected_root_result(
-                task_dir, state, "feature", "feature", reads
+                task_dir,
+                state,
+                "feature",
+                "feature",
+                reads,
+                require_snapshot=True,
             )
-            root_compares = _track_selected_root_compares(task_dir, state, doc_ids, reads)
+            root_compares = _track_selected_root_compares(
+                task_dir, state, doc_ids, reads, require_snapshot=True
+            )
         feature = {
             "result_file": str(feature_path.relative_to(task_dir)) if feature_path is not None else None,
             "result_sha256": feature_hash,
@@ -1122,6 +1438,15 @@ def _validate_reply_recheck_payload(
     VALIDATOR.require(result.get("compare_result_sha256s") == expected_hashes, f"{result_path}: compare_result_sha256s mismatch", errors)
     if route == "reuse_feature_compare_rerun_judge":
         VALIDATOR.require(result.get("claim_projection") == amendment.get("claim_projection"), f"{result_path}: claim_projection mismatch", errors)
+    _validate_reply_judge_contract(
+        task_dir,
+        state,
+        round_state,
+        result,
+        result_path,
+        reads=reads,
+        guard_reads=guard_reads,
+    )
     if errors:
         raise CandidateError(_sanitize_error(errors[0]))
 def _selected_recheck_pointer(
@@ -1162,6 +1487,7 @@ def _selected_recheck_pointer(
         "attempt_id": attempt_id,
         "result_file": attempt["output_file"],
         "result_sha256": result_sha256,
+        "result_snapshot_file": attempt.get("result_snapshot_file"),
     }
 
 
@@ -1221,6 +1547,18 @@ def _judge_recheck_pointer(
             "judge": judge_pointer,
         }
     return _full_recheck_pointer(task_dir, state, candidate_key, judge_pointer, reads=reads)
+
+
+def _copy_precheck_binding(pointer: dict[str, Any], result: dict[str, Any], *, include_path: bool) -> None:
+    fields = ("basis_ids", "precheck_file", "precheck_sha256") if include_path else ("basis_ids",)
+    for field in fields:
+        value = result.get(field)
+        if field == "basis_ids":
+            if not isinstance(value, list):
+                raise CandidateError("candidate basis_ids are missing")
+        elif not isinstance(value, str) or not value:
+            raise CandidateError(f"candidate {field} is missing")
+        pointer[field] = value
 
 
 def _sanitize_error(value: str) -> str:
@@ -1302,6 +1640,18 @@ def evaluate_candidate(
 
     reads: list[_FileRead] = []
     _track_selected_round_dependencies(task_dir, state, round_state, reads)
+    if context["kind"] == "recheck" and context["recheck_kind"] == "judge":
+        _validate_reply_judge_registration(
+            task_dir,
+            state,
+            round_state,
+            task,
+            attempt,
+            candidate_key,
+            attempt_id,
+            context,
+            reads,
+        )
     snapshot_guard_reads = _guard_existing_round_snapshots(task_dir, round_state, reads)
     reply_outcome = (
         _reply_outcome(task_dir, round_state, reads=reads)
@@ -1400,6 +1750,8 @@ def evaluate_candidate(
         pointer["file_sha256"] = artifact_read.digest
 
     if context["kind"] == "recheck" and context["recheck_kind"] == "judge":
+        assert candidate_result is not None
+        _copy_precheck_binding(pointer, candidate_result, include_path=True)
         pointer = _judge_recheck_pointer(
             task_dir, state, round_state, candidate_key, pointer, reads=reads
         )
@@ -1430,12 +1782,15 @@ def evaluate_candidate(
         route = candidate_result.get("route")
         if route not in VALIDATOR.PRECHECK_ROUTES:
             raise CandidateError("reply-review precheck route is invalid")
+        _copy_precheck_binding(pointer, candidate_result, include_path=False)
         round_status = "awaiting_full_review" if route == "full_review_required" else "reply_prechecked"
     elif context["agent"] == "reply-review":
         assert candidate_result is not None
         review_outcome = candidate_result.get("outcome")
         if review_outcome not in VALIDATOR.OUTCOMES:
             raise CandidateError("reply-review outcome is invalid")
+        if round_state.get("selected_reply_precheck") is not None:
+            _copy_precheck_binding(pointer, candidate_result, include_path=True)
         round_status = "awaiting_full_review" if review_outcome == "unassessable" else "reply_reviewed"
     elif context["kind"] == "recheck":
         round_status = round_state.get("status")
@@ -1530,6 +1885,18 @@ def _selection_operations(
     context = selection["context"]
     task, attempt, attempt_index = _registered_attempt(state, candidate_key, attempt_id, context)
     round_state = _round_state(state, context["round_id"])
+    if context["kind"] == "recheck" and context["recheck_kind"] == "judge":
+        _validate_reply_judge_registration(
+            task_dir,
+            state,
+            round_state,
+            task,
+            attempt,
+            candidate_key,
+            attempt_id,
+            context,
+            selection.get("file_reads", []),
+        )
     marker_index = _pending_marker_index(state, task, attempt, candidate_key, attempt_id, context)
     _require_pending_round(round_state, context)
     token = _json_pointer_token(candidate_key)
@@ -1541,6 +1908,23 @@ def _selection_operations(
         {"op": "replace", "path": f"/tasks/{token}/status", "value": "completed"},
         {"op": "remove", "path": f"/running_tasks/{marker_index}"},
     ]
+    if context["kind"] == "recheck" and context["recheck_kind"] in {"feature", "compare"}:
+        bindings = selection.get("snapshot_bindings")
+        output_file = attempt.get("output_file")
+        snapshot = bindings.get(task_dir / output_file) if isinstance(bindings, dict) and isinstance(output_file, str) else None
+        if not isinstance(snapshot, Path):
+            raise CandidateError("selected reply recheck result snapshot is missing")
+        synthetic = selection.get("synthetic_state")
+        if isinstance(synthetic, dict):
+            synthetic_task = synthetic.get("tasks", {}).get(candidate_key)
+            synthetic_attempts = synthetic_task.get("attempts") if isinstance(synthetic_task, dict) else None
+            if isinstance(synthetic_attempts, list) and 0 <= attempt_index < len(synthetic_attempts):
+                synthetic_attempts[attempt_index]["result_snapshot_file"] = str(snapshot.relative_to(task_dir))
+        operations.append({
+            "op": "add",
+            "path": f"/tasks/{token}/attempts/{attempt_index}/result_snapshot_file",
+            "value": str(snapshot.relative_to(task_dir)),
+        })
     operations.extend(selection.get("snapshot_operations", ()))
     if context["kind"] == "case_document":
         if round_state.get("selected_case_documents") is None:

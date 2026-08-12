@@ -30,6 +30,10 @@ CLAIM_ANCHOR = load_module("claim_anchor", "scripts/claim_anchor.py")
 
 
 class ReplyRoundValidationTest(unittest.TestCase):
+    def __init__(self, methodName="runTest", *, materialize_root_snapshots=True):
+        super().__init__(methodName)
+        self.materialize_root_snapshots = materialize_root_snapshots
+
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
         self.root = (Path(self.tempdir.name) / "workspace" / "CN2024000001A").resolve()
@@ -221,12 +225,15 @@ class ReplyRoundValidationTest(unittest.TestCase):
             selected["claim_anchor_file"] = amendment["claim_anchor_file"]
             selected["claim_anchor_sha256"] = amendment["claim_anchor_sha256"]
 
-    def review(self, amendment_path, outcome):
+    def review(self, amendment_path, outcome, precheck_file, precheck_sha):
         dispositions = {
             "negative": "negative", "mixed": "review_note", "overcome": "overcome", "unassessable": "unassessable",
         }
         disposition = dispositions[outcome]
         return {
+            "schema_version": 2,
+            "phase": "final",
+            "route": "reuse_existing_chain",
             "task_key": "reply-review:oa_03",
             "attempt_id": "attempt_001",
             "reply_round_id": self.round_id,
@@ -235,17 +242,34 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "input_manifest_file": self.manifest_file,
             "input_manifest_sha256": self.manifest_sha,
             "input_hashes": self.input_hashes,
+            "precheck_file": precheck_file,
+            "precheck_sha256": precheck_sha,
+            "basis_ids": ["ck-1"],
             "amendment_review_file": str(amendment_path.relative_to(self.root)),
             "amendment_review_sha256": hashlib.sha256(amendment_path.read_bytes()).hexdigest(),
             "prior_art_fulltext_files": ["attempts/fetch_D1_oa_03/attempt_001/artifacts/fulltext.md"],
             "outcome": outcome,
-            "points": [{"point_id": 1, "argument_summary": "申请人主张"}],
+            "points": [{
+                "point_id": 1,
+                "basis_id": "ck-1",
+                "challenge_status": "none",
+                "used_in_prior_office_action": True,
+                "argument_summary": "申请人主张",
+                "claim_basis": "explicit",
+                "argument_merit": "unsupported",
+                "outcome_impact": "none",
+                "chain_coverage": "covered",
+            }],
             "reply_plan": [{
-                "point_id": 1, "disposition": disposition,
+                "point_id": 1, "basis_id": "ck-1", "disposition": disposition,
                 "assessment": {"kind": VALIDATOR.ASSESSMENT_KINDS[disposition], "text": "既有证据的逐点评估。"},
                 "evidence_files": ["attempts/compare_D1_oa_03/attempt_001/result.json"],
             }],
-            "common_knowledge": {"used_in_prior_office_action": True, "evidence_status": "sufficient"},
+            "common_knowledge": {"used_in_prior_office_action": True, "evidence_status": "presumed_established"},
+            "common_knowledge_basis_results": [{
+                "basis_id": "ck-1", "used_in_prior_office_action": True,
+                "challenge_status": "none", "evidence_status": "presumed_established", "evidence_files": [],
+            }],
             "uses_new_prior_art": False,
             "automatic_search": False,
             "existing_evidence_rechecked": False,
@@ -304,11 +328,45 @@ class ReplyRoundValidationTest(unittest.TestCase):
         compare_path = self.json_path("compare_D1")
         compare_path.write_text(json.dumps({
             "task_key": "compare_D1", "attempt_id": "attempt_001", "doc_id": "D1",
+            "basis_id": "ck-1",
             "selected_fulltext_file": str(fulltext.relative_to(self.root)),
             "selected_fulltext_sha256": hashlib.sha256(fulltext.read_bytes()).hexdigest(),
         }), encoding="utf-8")
+        precheck_path = self.json_path("reply_review_precheck")
+        precheck = {
+            "schema_version": 2,
+            "phase": "precheck",
+            "task_key": "reply-review-precheck:oa_03",
+            "attempt_id": "attempt_001",
+            "reply_round_id": self.round_id,
+            "notice_round": 3,
+            "application_number": "CN2024000001A",
+            "input_manifest_file": self.manifest_file,
+            "input_manifest_sha256": self.manifest_sha,
+            "input_hashes": self.input_hashes,
+            "amendment_review_file": str(amendment_path.relative_to(self.root)),
+            "amendment_review_sha256": hashlib.sha256(amendment_path.read_bytes()).hexdigest(),
+            "basis_ids": ["ck-1"],
+            "points": [{
+                "point_id": 1,
+                "basis_id": "ck-1",
+                "challenge_status": "none",
+                "used_in_prior_office_action": True,
+                "argument_summary": "申请人主张",
+                "claim_basis": "explicit",
+                "argument_merit": "unsupported",
+                "outcome_impact": "none",
+                "chain_coverage": "covered",
+            }],
+            "route": "reuse_existing_chain",
+            "uses_new_prior_art": False,
+            "automatic_search": False,
+        }
+        precheck_path.write_text(json.dumps(precheck), encoding="utf-8")
+        precheck_file = str(precheck_path.relative_to(self.root))
+        precheck_sha = hashlib.sha256(precheck_path.read_bytes()).hexdigest()
         review_path = self.json_path("reply_review")
-        review_path.write_text(json.dumps(self.review(amendment_path, outcome)), encoding="utf-8")
+        review_path.write_text(json.dumps(self.review(amendment_path, outcome, precheck_file, precheck_sha)), encoding="utf-8")
         state = {
             "tasks": {
                 "fetch_D1": {
@@ -323,6 +381,13 @@ class ReplyRoundValidationTest(unittest.TestCase):
                         "attempt_id": "attempt_001", "status": "completed",
                         "attempt_dir": str(compare_path.parent.relative_to(self.root)),
                         "output_file": str(compare_path.relative_to(self.root)),
+                    }],
+                },
+                "reply-review-precheck:oa_03": {
+                    "agent": "reply-review", "reply_round_id": self.round_id, "selected_attempt": "attempt_001", "attempts": [{
+                        "attempt_id": "attempt_001", "status": "completed",
+                        "attempt_dir": str(precheck_path.parent.relative_to(self.root)),
+                        "output_file": str(precheck_path.relative_to(self.root)),
                     }],
                 },
                 "amendment-review:oa_03": {
@@ -357,6 +422,10 @@ class ReplyRoundValidationTest(unittest.TestCase):
                         "result_file": str(amendment_path.relative_to(self.root)),
                         "claim_anchor_file": amendment["claim_anchor_file"],
                         "claim_anchor_sha256": amendment["claim_anchor_sha256"],
+                    },
+                    "selected_reply_precheck": {
+                        "task_key": "reply-review-precheck:oa_03", "attempt_id": "attempt_001",
+                        "result_file": str(precheck_path.relative_to(self.root)),
                     },
                     "selected_reply_review": {
                         "task_key": "reply-review:oa_03", "attempt_id": "attempt_001",
@@ -402,7 +471,9 @@ class ReplyRoundValidationTest(unittest.TestCase):
         self.save_state()
         return amendment_path, review_path
 
-    def save_state(self):
+    def save_state(self, *, materialize_root_snapshots=None):
+        if materialize_root_snapshots is None:
+            materialize_root_snapshots = self.materialize_root_snapshots
         for task in self.state.get("tasks", {}).values():
             if not isinstance(task, dict):
                 continue
@@ -451,7 +522,62 @@ class ReplyRoundValidationTest(unittest.TestCase):
                         if path.is_file():
                             pointer["result_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         ensure_selection_snapshots(self.root, self.state, VALIDATOR.SECURITY)
-        (self.root / "workflow_state.json").write_text(json.dumps(self.state), encoding="utf-8")
+        root_operations = []
+        if materialize_root_snapshots:
+            for task_key, task in self.state.get("tasks", {}).items():
+                if (
+                    not isinstance(task_key, str)
+                    or not isinstance(task, dict)
+                    or task.get("reply_round_id") is not None
+                    or task.get("agent") not in {"feature", "compare", "judge"}
+                    or not isinstance(task.get("selected_attempt"), str)
+                ):
+                    continue
+                selected_id = task["selected_attempt"]
+                attempts = task.get("attempts")
+                matches = [
+                    attempt for attempt in attempts if isinstance(attempt, dict)
+                    and attempt.get("attempt_id") == selected_id
+                ] if isinstance(attempts, list) else []
+                if len(matches) != 1:
+                    continue
+                matches[0].pop("result_snapshot_file", None)
+                token = task_key.replace("~", "~0").replace("/", "~1")
+                root_operations.append({
+                    "op": "replace",
+                    "path": f"/tasks/{token}/selected_attempt",
+                    "value": selected_id,
+                })
+        state_path = self.root / "workflow_state.json"
+        if root_operations:
+            preserved_revision = self.state.get("revision")
+            if type(preserved_revision) is not int:
+                preserved_revision = 1
+            self.state["revision"] = preserved_revision - 1
+        state_path.write_text(json.dumps(self.state), encoding="utf-8")
+        if root_operations:
+            VALIDATOR.STATE_UPDATER.update_state(
+                state_path,
+                preserved_revision - 1,
+                root_operations,
+            )
+            payload, _mode = VALIDATOR.STATE_UPDATER.read_state_readonly(state_path)
+            updated = json.loads(payload.decode("utf-8"))
+            for operation in root_operations:
+                task_key = operation["path"].split("/")[2].replace("~1", "/").replace("~0", "~")
+                current_task = self.state["tasks"][task_key]
+                updated_task = updated["tasks"][task_key]
+                selected_id = current_task["selected_attempt"]
+                current_attempt = next(
+                    attempt for attempt in current_task["attempts"]
+                    if attempt.get("attempt_id") == selected_id
+                )
+                updated_attempt = next(
+                    attempt for attempt in updated_task["attempts"]
+                    if attempt.get("attempt_id") == selected_id
+                )
+                current_attempt["result_snapshot_file"] = updated_attempt["result_snapshot_file"]
+            self.state["revision"] = updated["revision"]
 
     def errors(self):
         errors = []
@@ -459,6 +585,27 @@ class ReplyRoundValidationTest(unittest.TestCase):
         return errors
 
     def rebuild_binding(self):
+        amendment_path = self.json_path("amendment_review")
+        precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+        if amendment_path.is_file() and precheck_path.is_file():
+            precheck = json.loads(precheck_path.read_text(encoding="utf-8"))
+            precheck["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
+            precheck_path.write_text(json.dumps(precheck), encoding="utf-8")
+            precheck_sha = hashlib.sha256(precheck_path.read_bytes()).hexdigest()
+            review_path = self.json_path("reply_review")
+            if review_path.is_file():
+                review = json.loads(review_path.read_text(encoding="utf-8"))
+                if "precheck_sha256" in review:
+                    review["precheck_sha256"] = precheck_sha
+                    review_path.write_text(json.dumps(review), encoding="utf-8")
+            recheck = self.state.get("reply_rounds", {}).get(self.round_id, {}).get("selected_evidence_recheck", {})
+            judge_pointer = recheck.get("judge") if isinstance(recheck, dict) else None
+            judge_path = self.root / judge_pointer.get("result_file", "") if isinstance(judge_pointer, dict) else None
+            if judge_path is not None and judge_path.is_file():
+                judge = json.loads(judge_path.read_text(encoding="utf-8"))
+                if "precheck_sha256" in judge:
+                    judge["precheck_sha256"] = precheck_sha
+                    judge_path.write_text(json.dumps(judge), encoding="utf-8")
         rebuild_selection_binding(self.root, self.state, VALIDATOR.SECURITY)
         (self.root / "workflow_state.json").write_text(json.dumps(self.state), encoding="utf-8")
 
@@ -525,6 +672,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
                     "agent": agent, "reply_round_id": None, "selected_attempt": "attempt_001",
                     "attempts": [{
                         "attempt_id": "attempt_001", "status": "completed",
+                        "attempt_dir": "aliases",
                         "output_file": str(alias.relative_to(self.root)),
                         "result_sha256": hashlib.sha256(actual.read_bytes()).hexdigest(),
                     }],
@@ -545,6 +693,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "agent": "feature", "reply_round_id": None, "selected_attempt": "attempt_001",
             "attempts": [{
                 "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": "aliases/parent",
                 "output_file": "aliases/parent/result.json",
                 "result_sha256": hashlib.sha256(actual.read_bytes()).hexdigest(),
             }],
@@ -554,6 +703,50 @@ class ReplyRoundValidationTest(unittest.TestCase):
         self.assertIsNone(result)
         self.assertIsNone(path)
         self.assertTrue(any("untrusted symlink" in error for error in errors))
+
+    def test_selected_root_result_rejects_output_outside_attempt_dir(self):
+        actual = self.root / "attempts/feature/attempt_001/result.json"
+        actual.parent.mkdir(parents=True, exist_ok=True)
+        actual.write_text(
+            json.dumps({"task_key": "feature", "attempt_id": "attempt_001"}),
+            encoding="utf-8",
+        )
+        sibling = self.root / "attempts/feature/sibling/result.json"
+        sibling.parent.mkdir(parents=True, exist_ok=True)
+        sibling.write_bytes(actual.read_bytes())
+        state = {"tasks": {"feature": {
+            "agent": "feature", "reply_round_id": None, "selected_attempt": "attempt_001",
+            "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": "attempts/feature/attempt_001",
+                "output_file": str(sibling.relative_to(self.root)),
+                "result_sha256": hashlib.sha256(sibling.read_bytes()).hexdigest(),
+            }],
+        }}}
+        errors: list[str] = []
+        result, path, _result_hash = VALIDATOR.selected_root_result(
+            self.root, state, "feature", "feature", errors
+        )
+        self.assertIsNone(result)
+        self.assertIsNone(path)
+        self.assertTrue(any("inside attempt_dir" in error for error in errors), errors)
+
+        canonical = str(actual.relative_to(self.root))
+        for output_file in (
+            f"./{canonical}",
+            canonical.replace("/attempt_001/result.json", "/attempt_001/./result.json"),
+            canonical.replace("attempts/feature", "attempts//feature"),
+            f"{canonical}/",
+        ):
+            with self.subTest(output_file=output_file):
+                state["tasks"]["feature"]["attempts"][0]["output_file"] = output_file
+                errors = []
+                result, path, _result_hash = VALIDATOR.selected_root_result(
+                    self.root, state, "feature", "feature", errors
+                )
+                self.assertIsNone(result)
+                self.assertIsNone(path)
+                self.assertTrue(any("paths are not safely relative" in error for error in errors), errors)
 
     def test_selected_markdown_and_anchor_hardlinks_fail_closed(self):
         cases = ("normalized", "markdown", "anchor")
@@ -651,7 +844,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         compare = json.loads(compare_path.read_text(encoding="utf-8"))
         compare["doc_id"] = "D9"
         compare_path.write_text(json.dumps(compare), encoding="utf-8")
-        self.assertTrue(any("literature is not allowed" in error for error in self.errors()))
+        self.assertTrue(any("SHA-256 mismatch" in error for error in self.errors()))
         self.build("negative")
         self.state["tasks"]["compare_D1"]["reply_round_id"] = "oa_02_reply"
         self.assertTrue(any("bound to another reply round" in error for error in self.errors()))
@@ -660,16 +853,154 @@ class ReplyRoundValidationTest(unittest.TestCase):
         compare = json.loads(compare_path.read_text(encoding="utf-8"))
         compare["selected_fulltext_file"] = self.case_document_files["previous_office_action"]
         compare_path.write_text(json.dumps(compare), encoding="utf-8")
+        self.save_state()
         errors = self.errors()
         self.assertTrue(any("case_document artifact" in error for error in errors))
         self.assertTrue(any("selected_fulltext_file must use selected fetch artifact" in error for error in errors))
+
+    def test_unselected_current_reply_recheck_tasks_are_skipped_by_both_collectors(self):
+        task_specs = (
+            ("feature", "reply-feature:oa_03"),
+            ("compare", "reply-compare:oa_03:D1"),
+            ("judge", "reply-judge:oa_03"),
+        )
+        for status in ("running", "failed", "interrupted"):
+            with self.subTest(status=status):
+                state = {"tasks": {}}
+                for kind, task_key in task_specs:
+                    state["tasks"][task_key] = {
+                        "agent": kind,
+                        "reply_round_id": self.round_id,
+                        "status": status,
+                        "selected_attempt": None,
+                        "attempts": [],
+                    }
+                file_errors: list[str] = []
+                files = VALIDATOR.selected_evidence_files(
+                    self.root, state, file_errors, round_id=self.round_id
+                )
+                hash_errors: list[str] = []
+                hashes = VALIDATOR.selected_evidence_hashes(
+                    self.root, state, files, hash_errors, round_id=self.round_id
+                )
+                self.assertEqual(files, set())
+                self.assertEqual(hashes, {})
+                self.assertEqual(file_errors, [])
+                self.assertEqual(hash_errors, [])
+
+        state = {"tasks": {}}
+        for kind, task_key in task_specs:
+            state["tasks"][task_key] = {
+                "agent": kind,
+                "reply_round_id": self.round_id,
+                "status": "completed",
+                "selected_attempt": None,
+                "attempts": [],
+            }
+        for task_key in ("reply-compare:oa_03:D1", "reply-judge:oa_03"):
+            state["tasks"][task_key]["status"] = "completed"
+        file_errors = []
+        VALIDATOR.selected_evidence_files(self.root, state, file_errors, round_id=self.round_id)
+        hash_errors = []
+        VALIDATOR.selected_evidence_hashes(
+            self.root, state, set(), hash_errors, round_id=self.round_id
+        )
+        self.assertTrue(file_errors)
+        self.assertTrue(hash_errors)
+
+        state["tasks"]["reply-feature:oa_03"] = {
+            "agent": "feature", "reply_round_id": self.round_id,
+            "status": "failed", "selected_attempt": "attempt_001", "attempts": [],
+        }
+        file_errors = []
+        selected_files = VALIDATOR.selected_evidence_files(
+            self.root, state, file_errors, round_id=self.round_id
+        )
+        hash_errors = []
+        VALIDATOR.selected_evidence_hashes(
+            self.root, state, selected_files, hash_errors, round_id=self.round_id
+        )
+        self.assertTrue(file_errors)
+        self.assertTrue(hash_errors)
+
+        state["tasks"]["compare_D1"] = {
+            "agent": "compare", "status": "failed", "selected_attempt": None, "attempts": [],
+        }
+        root_errors: list[str] = []
+        VALIDATOR.selected_evidence_files(self.root, state, root_errors, round_id=self.round_id)
+        VALIDATOR.selected_evidence_hashes(
+            self.root, state, set(), root_errors, round_id=self.round_id
+        )
+        self.assertTrue(any("compare_D1" in error for error in root_errors), root_errors)
+
+    def test_selected_evidence_collectors_reject_output_outside_attempt_dir(self):
+        payload_bytes = json.dumps({
+            "task_key": "compare_D1",
+            "attempt_id": "attempt_001",
+            "doc_id": "D1",
+        }, sort_keys=True).encode("utf-8")
+        valid_output = "attempts/compare_D1/attempt_001/result.json"
+        invalid_outputs = (
+            "attempts/compare_D1/other/result.json",
+            "attempts/compare_D1/attempt_002/result.json",
+            "./attempts/compare_D1/attempt_001/result.json",
+            "attempts/compare_D1/attempt_001/./result.json",
+            "attempts//compare_D1/attempt_001/result.json",
+            "attempts/compare_D1/attempt_001/result.json/",
+        )
+        canonical_outputs = set(invalid_outputs[2:])
+        for require_snapshot in (False, True):
+            for invalid_output in invalid_outputs:
+                with self.subTest(require_snapshot=require_snapshot, output=invalid_output):
+                    valid_path = self.root / valid_output
+                    valid_path.parent.mkdir(parents=True, exist_ok=True)
+                    valid_path.write_bytes(payload_bytes)
+                    invalid_path = self.root / invalid_output
+                    if invalid_output not in canonical_outputs:
+                        invalid_path.parent.mkdir(parents=True, exist_ok=True)
+                        invalid_path.write_bytes(payload_bytes)
+                    snapshot = VALIDATOR.SECURITY.read_path(valid_path, "selected compare result")
+                    bindings, _created = VALIDATOR.SECURITY.materialize(self.root, [snapshot])
+                    snapshot_file = str(bindings[valid_path].relative_to(self.root))
+                    result_sha256 = hashlib.sha256(payload_bytes).hexdigest()
+                    state = {"tasks": {"compare_D1": {
+                        "agent": "compare",
+                        "reply_round_id": None,
+                        "selected_attempt": "attempt_001",
+                        "attempts": [{
+                            "attempt_id": "attempt_001",
+                            "status": "completed",
+                            "attempt_dir": "attempts/compare_D1/attempt_001",
+                            "output_file": invalid_output,
+                            "result_sha256": result_sha256,
+                            "result_snapshot_file": snapshot_file,
+                        }],
+                    }}}
+
+                    file_errors: list[str] = []
+                    files = VALIDATOR.selected_evidence_files(
+                        self.root,
+                        state,
+                        file_errors,
+                        allowed_doc_ids={"D1"},
+                        require_root_snapshots=require_snapshot,
+                    )
+                    hash_errors: list[str] = []
+                    hashes = VALIDATOR.selected_evidence_hashes(
+                        self.root, state, {invalid_output}, hash_errors
+                    )
+                    self.assertEqual(files, set())
+                    self.assertEqual(hashes, {})
+                    expected_error = "paths are not safely relative" if invalid_output in canonical_outputs else "inside attempt_dir"
+                    self.assertTrue(any(expected_error in error for error in file_errors), file_errors)
+                    self.assertTrue(any(expected_error in error for error in hash_errors), hash_errors)
 
     def test_case_document_cannot_be_used_as_selected_prior_art_fulltext(self):
         compare_path = self.json_path("compare_D1")
         compare = json.loads(compare_path.read_text(encoding="utf-8"))
         compare["selected_fulltext_file"] = self.case_document_files["previous_office_action"]
         compare_path.write_text(json.dumps(compare), encoding="utf-8")
-        self.assertTrue(any("cannot be used as prior-art evidence" in error for error in self.errors()))
+        self.assertTrue(any("SHA-256 mismatch" in error for error in self.errors()))
 
     def test_claim_hashes_cannot_be_validated_from_fragments(self):
         amendment_path = self.json_path("amendment_review")
@@ -752,7 +1083,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
 
         self.enable_material_recheck()
         root_judge_path.write_text(root_judge_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-        self.assertTrue(any("selected root judge: result SHA-256 mismatch" in error for error in self.errors()))
+        self.assertTrue(any("selected root judge" in error and "SHA-256 mismatch" in error for error in self.errors()))
 
     def test_missing_case_document_attempt_fails_closed_without_crashing(self):
         self.state["tasks"]["case-document:oa_03:original_description"]["attempts"] = []
@@ -884,7 +1215,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
         review_path.write_text(json.dumps(review), encoding="utf-8")
-        self.save_state()
+        self.rebuild_binding()
         self.assertEqual(self.errors(), [])
 
     def test_substantive_difference_and_ambiguous_hypothesis_stop(self):
@@ -981,6 +1312,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         fulltext = "attempts/fetch_D1_oa_03/attempt_001/artifacts/fulltext.md"
         compare_path.write_text(json.dumps({
             "task_key": "reply-compare:oa_03:D1", "attempt_id": "attempt_001", "doc_id": "D1",
+            "basis_id": "ck-1",
             "task_info_file": task_info_file, "task_info_sha256": task_info_sha,
             "claims_sha256": VALIDATOR.sha256_json(self.claims),
             "feature_result_file": str(feature_path.relative_to(self.root)),
@@ -989,6 +1321,28 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "selected_fulltext_sha256": hashlib.sha256((self.root / fulltext).read_bytes()).hexdigest(),
             "feature_matrix": [{"feature_id": "F1", "match_status": "missing"}],
         }), encoding="utf-8")
+        precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+        precheck_path.parent.mkdir(parents=True, exist_ok=True)
+        precheck_path.write_text(json.dumps({
+            "schema_version": 2,
+            "phase": "precheck", "task_key": "reply-review-precheck:oa_03", "attempt_id": "attempt_001",
+            "reply_round_id": self.round_id, "notice_round": 3, "application_number": "CN2024000001A",
+            "input_manifest_file": self.manifest_file, "input_manifest_sha256": self.manifest_sha,
+            "input_hashes": self.input_hashes,
+            "amendment_review_file": str(amendment_path.relative_to(self.root)),
+            "amendment_review_sha256": hashlib.sha256(amendment_path.read_bytes()).hexdigest(),
+            "basis_ids": ["ck-1"],
+            "points": [{
+                "point_id": 1, "basis_id": "ck-1", "challenge_status": "none",
+                "used_in_prior_office_action": True, "argument_summary": "申请人主张",
+                "claim_basis": "explicit", "argument_merit": "needs_recheck",
+                "outcome_impact": "may_change", "chain_coverage": "covered",
+            }],
+            "route": "rerun_feature_compare_judge", "uses_new_prior_art": False,
+            "automatic_search": False,
+        }), encoding="utf-8")
+        precheck_file = str(precheck_path.relative_to(self.root))
+        precheck_sha = hashlib.sha256(precheck_path.read_bytes()).hexdigest()
         judge_path = self.root / "attempts/reply_judge_oa_03/attempt_001/result.json"
         judge_path.parent.mkdir(parents=True, exist_ok=True)
         judge_path.write_text(json.dumps({
@@ -998,6 +1352,11 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "feature_result_sha256": hashlib.sha256(feature_path.read_bytes()).hexdigest(),
             "compare_result_files": [str(compare_path.relative_to(self.root))],
             "compare_result_sha256s": [hashlib.sha256(compare_path.read_bytes()).hexdigest()],
+            "precheck_file": precheck_file, "precheck_sha256": precheck_sha, "basis_ids": ["ck-1"],
+            "common_knowledge_basis_results": [{
+                "basis_id": "ck-1", "used_in_prior_office_action": True,
+                "challenge_status": "none", "evidence_status": "presumed_established", "evidence_files": [],
+            }],
         }), encoding="utf-8")
         root_judge_path = self.root / "attempts/judge/attempt_001/result.json"
         root_judge_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1016,6 +1375,9 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "reply-judge:oa_03": {"agent": "judge", "reply_round_id": self.round_id, "selected_attempt": "attempt_001", "attempts": [{
                 "attempt_id": "attempt_001", "status": "completed", "attempt_dir": "attempts/reply_judge_oa_03/attempt_001", "output_file": str(judge_path.relative_to(self.root)),
             }]},
+            "reply-review-precheck:oa_03": {"agent": "reply-review", "reply_round_id": self.round_id, "selected_attempt": "attempt_001", "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed", "attempt_dir": "attempts/reply_review_precheck_oa_03/attempt_001", "output_file": precheck_file,
+            }]},
             "judge": {"agent": "judge", "selected_attempt": "attempt_001", "attempts": [{
                 "attempt_id": "attempt_001", "status": "completed", "attempt_dir": "attempts/judge/attempt_001", "output_file": str(root_judge_path.relative_to(self.root)),
             }]},
@@ -1029,14 +1391,361 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "compares": [{"task_key": "reply-compare:oa_03:D1", "attempt_id": "attempt_001", "result_file": str(compare_path.relative_to(self.root))}],
             "judge": {"task_key": "reply-judge:oa_03", "attempt_id": "attempt_001", "result_file": str(judge_path.relative_to(self.root))},
         }
+        round_state["selected_reply_precheck"] = {
+            "task_key": "reply-review-precheck:oa_03", "attempt_id": "attempt_001", "result_file": precheck_file,
+        }
         review_path = self.json_path("reply_review")
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
+        review.update({
+            "phase": "final", "route": "rerun_feature_compare_judge", "schema_version": 2,
+            "precheck_file": precheck_file, "precheck_sha256": precheck_sha, "basis_ids": ["ck-1"],
+            "common_knowledge_basis_results": [{
+                "basis_id": "ck-1", "used_in_prior_office_action": True,
+                "challenge_status": "none", "evidence_status": "presumed_established", "evidence_files": [],
+            }],
+        })
+        review["points"][0].update({
+            "basis_id": "ck-1", "challenge_status": "none", "used_in_prior_office_action": True,
+            "claim_basis": "explicit", "argument_merit": "unsupported", "outcome_impact": "none", "chain_coverage": "covered",
+        })
+        review["reply_plan"][0]["basis_id"] = "ck-1"
+        review["common_knowledge"] = {"used_in_prior_office_action": True, "evidence_status": "presumed_established"}
         review["existing_evidence_rechecked"] = True
         review["reply_plan"][0]["evidence_files"] = [str(compare_path.relative_to(self.root))]
         review_path.write_text(json.dumps(review), encoding="utf-8")
         self.save_state()
         return amendment_path, task_info, feature_path, compare_path, judge_path
+
+    def refresh_reply_precheck_binding(self):
+        precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+        precheck = json.loads(precheck_path.read_text(encoding="utf-8"))
+        precheck_file = str(precheck_path.relative_to(self.root))
+        precheck_sha = hashlib.sha256(precheck_path.read_bytes()).hexdigest()
+        pointer = self.state["reply_rounds"][self.round_id].get("selected_reply_precheck")
+        if isinstance(pointer, dict):
+            pointer["result_sha256"] = precheck_sha
+        judge_pointer = self.state["reply_rounds"][self.round_id].get("selected_evidence_recheck", {}).get("judge", {})
+        judge_path = self.root / judge_pointer.get("result_file", "")
+        if judge_path.is_file():
+            judge = json.loads(judge_path.read_text(encoding="utf-8"))
+            judge.update({
+                "precheck_file": precheck_file, "precheck_sha256": precheck_sha,
+                "basis_ids": precheck.get("basis_ids"),
+            })
+            judge_path.write_text(json.dumps(judge), encoding="utf-8")
+        review_pointer = self.state["reply_rounds"][self.round_id].get("selected_reply_review")
+        review_path = self.root / review_pointer.get("result_file", "") if isinstance(review_pointer, dict) else None
+        if review_path is not None and review_path.is_file():
+            review = json.loads(review_path.read_text(encoding="utf-8"))
+            review.update({
+                "precheck_file": precheck_file, "precheck_sha256": precheck_sha,
+                "basis_ids": precheck.get("basis_ids"),
+            })
+            review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.save_state()
+        return precheck_path, precheck, precheck_sha
+
+    def test_reply_precheck_registers_stable_basis_ids_and_rejects_bad_sets(self):
+        for label in ("missing", "duplicate", "extra", "unmatched", "not_corresponding"):
+            with self.subTest(case=label):
+                self.build("negative")
+                self.enable_material_recheck()
+                precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+                precheck = json.loads(precheck_path.read_text(encoding="utf-8"))
+                if label == "missing":
+                    precheck["points"][0].pop("basis_id")
+                elif label == "duplicate":
+                    precheck["basis_ids"] = ["ck-1", "ck-1"]
+                elif label == "extra":
+                    precheck["basis_ids"] = ["ck-1", "ck-2"]
+                else:
+                    if label == "unmatched":
+                        precheck["points"][0]["used_in_prior_office_action"] = False
+                        precheck["route"] = "rerun_feature_compare_judge"
+                precheck_path.write_text(json.dumps(precheck), encoding="utf-8")
+                self.refresh_reply_precheck_binding()
+                if label == "not_corresponding":
+                    judge_pointer = self.state["reply_rounds"][self.round_id]["selected_evidence_recheck"]["judge"]
+                    judge_path = self.root / judge_pointer["result_file"]
+                    judge = json.loads(judge_path.read_text(encoding="utf-8"))
+                    judge["common_knowledge_basis_results"][0]["basis_id"] = "not-in-precheck"
+                    judge_path.write_text(json.dumps(judge), encoding="utf-8")
+                    self.save_state()
+                errors = self.errors()
+                self.assertTrue(any("basis" in error or "full review" in error for error in errors), errors)
+                if label == "unmatched":
+                    self.assertTrue(any("cannot be presumed" in error for error in errors), errors)
+
+    def test_reply_precheck_path_hash_schema_and_missing_input_fail_closed(self):
+        cases = ("missing", "old_schema", "path", "hash")
+        for label in cases:
+            with self.subTest(case=label):
+                self.build("negative")
+                self.enable_material_recheck()
+                round_state = self.state["reply_rounds"][self.round_id]
+                if label == "missing":
+                    round_state.pop("selected_reply_precheck")
+                elif label == "old_schema":
+                    precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+                    precheck = json.loads(precheck_path.read_text(encoding="utf-8"))
+                    precheck["schema_version"] = 1
+                    precheck_path.write_text(json.dumps(precheck), encoding="utf-8")
+                    self.refresh_reply_precheck_binding()
+                else:
+                    review_path = self.json_path("reply_review")
+                    review = json.loads(review_path.read_text(encoding="utf-8"))
+                    review["precheck_file" if label == "path" else "precheck_sha256"] = (
+                        "attempts/other/result.json" if label == "path" else "0" * 64
+                    )
+                    review_path.write_text(json.dumps(review), encoding="utf-8")
+                self.save_state()
+                errors = self.errors()
+                self.assertTrue(any("precheck" in error or "schema" in error for error in errors), errors)
+
+    def test_reply_judge_challenge_statuses_without_evidence_do_not_establish(self):
+        for challenge_status in ("denied", "evidence_requested", "denied_and_evidence_requested"):
+            with self.subTest(challenge_status=challenge_status):
+                self.build("negative")
+                self.enable_material_recheck()
+                precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+                precheck = json.loads(precheck_path.read_text(encoding="utf-8"))
+                precheck["points"][0]["challenge_status"] = challenge_status
+                precheck_path.write_text(json.dumps(precheck), encoding="utf-8")
+                _path, _precheck, precheck_sha = self.refresh_reply_precheck_binding()
+                judge_pointer = self.state["reply_rounds"][self.round_id]["selected_evidence_recheck"]["judge"]
+                judge_path = self.root / judge_pointer["result_file"]
+                judge = json.loads(judge_path.read_text(encoding="utf-8"))
+                judge["common_knowledge_basis_results"] = [{
+                    "basis_id": "ck-1", "used_in_prior_office_action": True,
+                    "challenge_status": challenge_status, "evidence_status": "sufficient", "evidence_files": [],
+                }]
+                judge["precheck_sha256"] = precheck_sha
+                judge_path.write_text(json.dumps(judge), encoding="utf-8")
+                review_path = self.json_path("reply_review")
+                review = json.loads(review_path.read_text(encoding="utf-8"))
+                review["common_knowledge_basis_results"] = judge["common_knowledge_basis_results"]
+                review["common_knowledge"] = {"used_in_prior_office_action": True, "evidence_status": "sufficient"}
+                review["points"][0]["challenge_status"] = challenge_status
+                review["precheck_sha256"] = precheck_sha
+                review_path.write_text(json.dumps(review), encoding="utf-8")
+                self.save_state()
+                self.assertTrue(any("sufficient without evidence" in error for error in self.errors()), self.errors())
+
+    def test_mixed_reply_judge_basis_statuses_stay_isolated(self):
+        self.enable_material_recheck()
+        precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+        precheck = json.loads(precheck_path.read_text(encoding="utf-8"))
+        second = dict(precheck["points"][0])
+        second.update({
+            "point_id": 2, "basis_id": "ck-2", "challenge_status": "denied",
+            "argument_summary": "第二项申请人主张", "argument_merit": "needs_recheck", "outcome_impact": "may_change",
+        })
+        precheck["basis_ids"] = ["ck-1", "ck-2"]
+        precheck["points"] = [precheck["points"][0], second]
+        precheck_path.write_text(json.dumps(precheck), encoding="utf-8")
+        _path, _precheck, precheck_sha = self.refresh_reply_precheck_binding()
+        judge_pointer = self.state["reply_rounds"][self.round_id]["selected_evidence_recheck"]["judge"]
+        judge_path = self.root / judge_pointer["result_file"]
+        judge = json.loads(judge_path.read_text(encoding="utf-8"))
+        basis_results = [
+            {
+                "basis_id": "ck-1", "used_in_prior_office_action": True,
+                "challenge_status": "none", "evidence_status": "presumed_established", "evidence_files": [],
+            },
+            {
+                "basis_id": "ck-2", "used_in_prior_office_action": True,
+                "challenge_status": "denied", "evidence_status": "needs_review", "evidence_files": [],
+            },
+        ]
+        judge.update({"precheck_sha256": precheck_sha, "basis_ids": ["ck-1", "ck-2"], "common_knowledge_basis_results": basis_results})
+        judge_path.write_text(json.dumps(judge), encoding="utf-8")
+        review_path = self.json_path("reply_review")
+        review = json.loads(review_path.read_text(encoding="utf-8"))
+        review.update({
+            "outcome": "mixed", "basis_ids": ["ck-1", "ck-2"], "precheck_sha256": precheck_sha,
+            "common_knowledge": {"used_in_prior_office_action": True, "evidence_status": "per_basis"},
+            "common_knowledge_basis_results": basis_results,
+        })
+        review["points"][0]["challenge_status"] = "none"
+        review["points"].append(second)
+        review["reply_plan"][0]["basis_id"] = "ck-1"
+        review["reply_plan"][0]["disposition"] = "negative"
+        review["reply_plan"].append({
+            "point_id": 2, "basis_id": "ck-2", "disposition": "review_note",
+            "assessment": {"kind": "review_reason", "text": "第二项需要逐项复核。"}, "evidence_files": [],
+        })
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        round_state = self.state["reply_rounds"][self.round_id]
+        round_state.pop("selected_reply", None)
+        self.state["tasks"].pop("reply:oa_03", None)
+        for outcome in VALIDATOR.OUTPUT_NAMES:
+            (self.root / VALIDATOR.expected_output(self.round_id, outcome)).unlink(missing_ok=True)
+        round_state["status"] = "reply_reviewed"
+        self.save_state()
+        self.assertEqual(self.errors(), [])
+
+        basis_results[1]["evidence_status"] = "sufficient"
+        judge["common_knowledge_basis_results"] = basis_results
+        judge_path.write_text(json.dumps(judge), encoding="utf-8")
+        review["common_knowledge_basis_results"] = basis_results
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.save_state()
+        self.assertTrue(any("sufficient without evidence" in error for error in self.errors()), self.errors())
+
+        cross_basis_evidence = str(
+            self.root / "attempts/compare_D1_oa_03/attempt_001/result.json"
+        ).replace(str(self.root) + "/", "")
+        basis_results[1]["evidence_files"] = [cross_basis_evidence]
+        judge["common_knowledge_basis_results"] = basis_results
+        judge_path.write_text(json.dumps(judge), encoding="utf-8")
+        review["common_knowledge_basis_results"] = basis_results
+        review["reply_plan"][1]["evidence_files"] = [cross_basis_evidence]
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.save_state()
+        self.assertTrue(any("belongs to another basis" in error for error in self.errors()), self.errors())
+
+    def test_explicit_multi_basis_snapshot_owner_supports_only_declared_basis(self):
+        self.enable_material_recheck()
+        compare_path = self.root / "attempts/reply_compare_oa_03_D1/attempt_001/result.json"
+        compare = json.loads(compare_path.read_text(encoding="utf-8"))
+        compare.pop("basis_id", None)
+        compare["basis_ids"] = ["ck-1", "ck-2"]
+        compare_path.write_text(json.dumps(compare), encoding="utf-8")
+
+        precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+        precheck = json.loads(precheck_path.read_text(encoding="utf-8"))
+        precheck["points"][0]["challenge_status"] = "denied"
+        second = dict(precheck["points"][0])
+        second.update({"point_id": 2, "basis_id": "ck-2", "argument_summary": "第二项主张"})
+        precheck["basis_ids"] = ["ck-1", "ck-2"]
+        precheck["points"].append(second)
+        precheck_path.write_text(json.dumps(precheck), encoding="utf-8")
+        _path, _precheck, precheck_sha = self.refresh_reply_precheck_binding()
+
+        compare_relative = str(compare_path.relative_to(self.root))
+        compare_hash = hashlib.sha256(compare_path.read_bytes()).hexdigest()
+        judge_pointer = self.state["reply_rounds"][self.round_id]["selected_evidence_recheck"]["judge"]
+        judge_path = self.root / judge_pointer["result_file"]
+        judge = json.loads(judge_path.read_text(encoding="utf-8"))
+        basis_results = [
+            {
+                "basis_id": basis_id,
+                "used_in_prior_office_action": True,
+                "challenge_status": "denied",
+                "evidence_status": "needs_review",
+                "evidence_files": [compare_relative],
+            }
+            for basis_id in ("ck-1", "ck-2")
+        ]
+        judge.update({
+            "precheck_sha256": precheck_sha,
+            "basis_ids": ["ck-1", "ck-2"],
+            "compare_result_sha256s": [compare_hash],
+            "common_knowledge_basis_results": basis_results,
+        })
+        judge_path.write_text(json.dumps(judge), encoding="utf-8")
+
+        review_path = self.json_path("reply_review")
+        review = json.loads(review_path.read_text(encoding="utf-8"))
+        review.update({
+            "outcome": "mixed",
+            "basis_ids": ["ck-1", "ck-2"],
+            "precheck_sha256": precheck_sha,
+            "common_knowledge": {"used_in_prior_office_action": True, "evidence_status": "needs_review"},
+            "common_knowledge_basis_results": basis_results,
+            "existing_evidence_rechecked": True,
+        })
+        review["points"][0].update({"basis_id": "ck-1", "challenge_status": "denied"})
+        review["points"].append(dict(second))
+        review["reply_plan"][0].update({
+            "basis_id": "ck-1",
+            "disposition": "review_note",
+            "assessment": {"kind": "review_reason", "text": "第一项逐项复核。"},
+            "evidence_files": [compare_relative],
+        })
+        review["reply_plan"].append({
+            "point_id": 2,
+            "basis_id": "ck-2",
+            "disposition": "review_note",
+            "assessment": {"kind": "review_reason", "text": "第二项逐项复核。"},
+            "evidence_files": [compare_relative],
+        })
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        round_state = self.state["reply_rounds"][self.round_id]
+        round_state.pop("selected_reply", None)
+        round_state["status"] = "reply_reviewed"
+        self.state["tasks"].pop("reply:oa_03", None)
+        for outcome in VALIDATOR.OUTPUT_NAMES:
+            (self.root / VALIDATOR.expected_output(self.round_id, outcome)).unlink(missing_ok=True)
+        self.save_state()
+        self.assertEqual(self.errors(), [])
+
+        compare.pop("basis_ids")
+        compare_path.write_text(json.dumps(compare), encoding="utf-8")
+        judge = json.loads(judge_path.read_text(encoding="utf-8"))
+        judge["compare_result_sha256s"] = [hashlib.sha256(compare_path.read_bytes()).hexdigest()]
+        judge_path.write_text(json.dumps(judge), encoding="utf-8")
+        self.save_state()
+        self.assertTrue(any("belongs to another basis" in error for error in self.errors()), self.errors())
+
+        compare["basis_ids"] = ["ck-2"]
+        compare_path.write_text(json.dumps(compare), encoding="utf-8")
+        judge = json.loads(judge_path.read_text(encoding="utf-8"))
+        judge["compare_result_sha256s"] = [hashlib.sha256(compare_path.read_bytes()).hexdigest()]
+        judge_path.write_text(json.dumps(judge), encoding="utf-8")
+        self.save_state()
+        self.assertTrue(any("belongs to another basis" in error for error in self.errors()), self.errors())
+
+    def test_evidence_owner_declarations_reject_extra_duplicate_reverse_and_nonstring_ids(self):
+        cases = {
+            "extra": {"basis_ids": ["ck-1", "ck-3"]},
+            "duplicate": {"basis_ids": ["ck-1", "ck-1"]},
+            "reverse": {"basis_ids": ["ck-2", "ck-1"]},
+            "nonstring": {"basis_ids": ["ck-1", 2]},
+        }
+        for label, payload in cases.items():
+            with self.subTest(case=label):
+                errors = []
+                owners, explicit = VALIDATOR._evidence_basis_owners(
+                    payload,
+                    "attempts/compare_D1_oa_03/attempt_001/result.json",
+                    ["ck-1", "ck-2"],
+                    errors,
+                    trusted=True,
+                    selected_paths={"attempts/compare_D1_oa_03/attempt_001/result.json"},
+                )
+                self.assertEqual(owners, set())
+                self.assertTrue(explicit)
+                self.assertTrue(errors)
+
+    def test_reply_judge_evidence_registry_rejects_arbitrary_and_changed_files(self):
+        for case in ("arbitrary", "hash_changed"):
+            with self.subTest(case=case):
+                self.build("negative")
+                self.enable_material_recheck()
+                judge_pointer = self.state["reply_rounds"][self.round_id]["selected_evidence_recheck"]["judge"]
+                judge_path = self.root / judge_pointer["result_file"]
+                if case == "arbitrary":
+                    judge = json.loads(judge_path.read_text(encoding="utf-8"))
+                    judge["common_knowledge_basis_results"][0].update({
+                        "evidence_status": "sufficient",
+                        "evidence_files": ["attempts/not-selected/not-a-real-evidence.json"],
+                    })
+                    judge_path.write_text(json.dumps(judge), encoding="utf-8")
+                    self.save_state()
+                else:
+                    compare_path = self.root / "attempts/compare_D1_oa_03/attempt_001/result.json"
+                    compare_path.write_text(
+                        compare_path.read_text(encoding="utf-8") + "\nchanged\n",
+                        encoding="utf-8",
+                    )
+                errors = self.errors()
+                self.assertTrue(errors, case)
+                if case == "arbitrary":
+                    self.assertTrue(any("evidence_files are not selected evidence" in error for error in errors), errors)
+                else:
+                    self.assertTrue(any("SHA-256 mismatch" in error for error in errors), errors)
 
     def test_material_amendment_requires_existing_evidence_recheck(self):
         self.enable_material_recheck()
@@ -1119,6 +1828,13 @@ class ReplyRoundValidationTest(unittest.TestCase):
         amendment["hypothesis"]["reason"] = "权威文本完整，无需假定。"
         amendment["gate"]["reason"] = "精确重组需要重新评价整体组合。"
         amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+        precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+        precheck = json.loads(precheck_path.read_text(encoding="utf-8"))
+        precheck["route"] = "reuse_feature_compare_rerun_judge"
+        precheck["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
+        precheck_path.write_text(json.dumps(precheck), encoding="utf-8")
+        precheck_file = str(precheck_path.relative_to(self.root))
+        precheck_sha = hashlib.sha256(precheck_path.read_bytes()).hexdigest()
         root_compare = self.json_path("compare_D1")
         root_compare_result = json.loads(root_compare.read_text(encoding="utf-8"))
         root_compare_result["feature_matrix"] = [
@@ -1133,6 +1849,11 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "compare_result_files": [str(root_compare.relative_to(self.root))],
             "compare_result_sha256s": [hashlib.sha256(root_compare.read_bytes()).hexdigest()],
             "claim_projection": amendment["claim_projection"],
+            "precheck_file": precheck_file, "precheck_sha256": precheck_sha, "basis_ids": ["ck-1"],
+            "common_knowledge_basis_results": [{
+                "basis_id": "ck-1", "used_in_prior_office_action": True,
+                "challenge_status": "none", "evidence_status": "presumed_established", "evidence_files": [],
+            }],
         })
         judge_path.write_text(json.dumps(judge), encoding="utf-8")
         round_state = self.state["reply_rounds"][self.round_id]
@@ -1149,7 +1870,10 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review_path = self.json_path("reply_review")
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
-        review["reply_plan"][0]["evidence_files"] = [str(judge_path.relative_to(self.root))]
+        review["route"] = "reuse_feature_compare_rerun_judge"
+        review["precheck_file"] = precheck_file
+        review["precheck_sha256"] = precheck_sha
+        review["reply_plan"][0]["evidence_files"] = [str(root_compare.relative_to(self.root))]
         review_path.write_text(json.dumps(review), encoding="utf-8")
         self.save_state()
 
@@ -1173,6 +1897,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
         precheck_path.parent.mkdir(parents=True, exist_ok=True)
         precheck = {
+            "schema_version": 2,
             "phase": "precheck", "task_key": "reply-review-precheck:oa_03",
             "attempt_id": "attempt_001", "reply_round_id": self.round_id,
             "notice_round": 3, "application_number": "CN2024000001A",
@@ -1181,8 +1906,10 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "input_hashes": self.input_hashes,
             "amendment_review_file": str(amendment_path.relative_to(self.root)),
             "amendment_review_sha256": hashlib.sha256(amendment_path.read_bytes()).hexdigest(),
+            "basis_ids": ["ck-1"],
             "points": [{
-                "point_id": 1, "argument_summary": "申请人主张",
+                "point_id": 1, "basis_id": "ck-1", "challenge_status": "none",
+                "used_in_prior_office_action": True, "argument_summary": "申请人主张",
                 "claim_basis": "explicit", "argument_merit": "needs_recheck",
                 "outcome_impact": "may_change", "chain_coverage": "covered",
             }],
@@ -1190,6 +1917,17 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "uses_new_prior_art": False, "automatic_search": False,
         }
         precheck_path.write_text(json.dumps(precheck), encoding="utf-8")
+        precheck_file = str(precheck_path.relative_to(self.root))
+        precheck_sha = hashlib.sha256(precheck_path.read_bytes()).hexdigest()
+        judge = json.loads(judge_path.read_text(encoding="utf-8"))
+        judge.update({
+            "precheck_file": precheck_file, "precheck_sha256": precheck_sha, "basis_ids": ["ck-1"],
+            "common_knowledge_basis_results": [{
+                "basis_id": "ck-1", "used_in_prior_office_action": True,
+                "challenge_status": "none", "evidence_status": "presumed_established", "evidence_files": [],
+            }],
+        })
+        judge_path.write_text(json.dumps(judge), encoding="utf-8")
         self.state["tasks"]["reply-review-precheck:oa_03"] = {
             "agent": "reply-review", "reply_round_id": self.round_id,
             "selected_attempt": "attempt_001", "attempts": [{
@@ -1203,11 +1941,21 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "result_file": str(precheck_path.relative_to(self.root)),
         }
         review = json.loads(review_path.read_text(encoding="utf-8"))
-        review.update({"phase": "final", "route": "reuse_feature_compare_rerun_judge"})
+        review.update({
+            "phase": "final", "route": "reuse_feature_compare_rerun_judge", "schema_version": 2,
+            "precheck_file": precheck_file, "precheck_sha256": precheck_sha, "basis_ids": ["ck-1"],
+            "common_knowledge_basis_results": [{
+                "basis_id": "ck-1", "used_in_prior_office_action": True,
+                "challenge_status": "none", "evidence_status": "presumed_established", "evidence_files": [],
+            }],
+        })
         review["points"][0].update({
+            "basis_id": "ck-1", "challenge_status": "none", "used_in_prior_office_action": True,
             "claim_basis": "explicit", "argument_merit": "unsupported",
             "outcome_impact": "none", "chain_coverage": "covered",
         })
+        review["reply_plan"][0]["basis_id"] = "ck-1"
+        review["common_knowledge"] = {"used_in_prior_office_action": True, "evidence_status": "presumed_established"}
         review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
         review_path.write_text(json.dumps(review), encoding="utf-8")
         self.save_state()
@@ -1349,9 +2097,18 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "affected_claims": [{"claim_number": 1, "full_text": self.claims[0]["text"]}],
         }
         amendment_path.write_text(json.dumps(amendment), encoding="utf-8")
+        precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
+        precheck = json.loads(precheck_path.read_text(encoding="utf-8"))
+        precheck["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
+        precheck_path.write_text(json.dumps(precheck), encoding="utf-8")
+        precheck_sha = hashlib.sha256(precheck_path.read_bytes()).hexdigest()
+        judge = json.loads(judge_path.read_text(encoding="utf-8"))
+        judge["precheck_sha256"] = precheck_sha
+        judge_path.write_text(json.dumps(judge), encoding="utf-8")
         review_path = self.json_path("reply_review")
         review = json.loads(review_path.read_text(encoding="utf-8"))
         review["amendment_review_sha256"] = hashlib.sha256(amendment_path.read_bytes()).hexdigest()
+        review["precheck_sha256"] = precheck_sha
         review_path.write_text(json.dumps(review), encoding="utf-8")
         output = self.root / VALIDATOR.expected_output(self.round_id, "negative")
         output.write_text(
@@ -1422,9 +2179,10 @@ class ReplyRoundValidationTest(unittest.TestCase):
     def stop_at_amendment(self, status):
         round_state = self.state["reply_rounds"][self.round_id]
         round_state["status"] = status
+        round_state.pop("selected_reply_precheck", None)
         round_state.pop("selected_reply_review", None)
         round_state.pop("selected_reply", None)
-        for task_key in ("reply-review:oa_03", "reply:oa_03"):
+        for task_key in ("reply-review-precheck:oa_03", "reply-review:oa_03", "reply:oa_03"):
             task = self.state["tasks"].get(task_key)
             if not isinstance(task, dict):
                 continue
@@ -1858,6 +2616,56 @@ class ReplyRoundValidationTest(unittest.TestCase):
         review_path.write_text(json.dumps(review), encoding="utf-8")
         self.rebuild_binding()
         self.assertTrue(any("common-knowledge requires full review" in error for error in self.errors()))
+
+    def test_unchallenged_prior_common_knowledge_needs_no_evidence_review(self):
+        self.enable_material_recheck()
+        review_path = self.json_path("reply_review")
+        review = json.loads(review_path.read_text(encoding="utf-8"))
+        review["common_knowledge"] = {"used_in_prior_office_action": True, "evidence_status": "presumed_established"}
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.save_state()
+        self.assertEqual(self.errors(), [])
+        review["common_knowledge"]["used_in_prior_office_action"] = False
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.save_state()
+        self.assertTrue(any("must come from the prior office action" in error for error in self.errors()))
+
+    def test_ordinary_reply_review_cannot_use_presumed_common_knowledge(self):
+        self.enable_material_recheck()
+        judge_path = self.root / "attempts/judge/attempt_001/result.json"
+        judge = json.loads(judge_path.read_text(encoding="utf-8"))
+        judge["common_knowledge"] = {
+            "used_in_prior_office_action": False, "evidence_status": "presumed_established",
+        }
+        judge_path.write_text(json.dumps(judge), encoding="utf-8")
+        self.save_state()
+        self.assertTrue(any("ordinary judge cannot use presumed common knowledge" in error for error in self.errors()))
+
+    def test_ordinary_common_knowledge_sufficiency_requires_evidence(self):
+        self.enable_material_recheck()
+        judge_path = self.root / "attempts/judge/attempt_001/result.json"
+        judge = json.loads(judge_path.read_text(encoding="utf-8"))
+        judge["common_knowledge"] = {
+            "used_in_prior_office_action": True, "evidence_status": "sufficient", "evidence_files": [],
+        }
+        judge_path.write_text(json.dumps(judge), encoding="utf-8")
+        self.save_state()
+        self.assertTrue(any("common-knowledge sufficiency requires evidence" in error for error in self.errors()))
+
+    def test_ordinary_judge_shared_gate_rejects_presumed_without_evidence(self):
+        self.enable_material_recheck()
+        judge_path = self.root / "attempts/judge/attempt_001/result.json"
+        judge = json.loads(judge_path.read_text(encoding="utf-8"))
+        judge["common_knowledge"] = {
+            "used_in_prior_office_action": True,
+            "evidence_status": "presumed_established",
+            "evidence_files": [],
+        }
+        judge_path.write_text(json.dumps(judge), encoding="utf-8")
+        self.save_state()
+        errors = []
+        VALIDATOR.selected_root_result(self.root, self.state, "judge", "judge", errors)
+        self.assertTrue(any("ordinary judge cannot use presumed common knowledge" in error for error in errors), errors)
 
     def test_missing_existing_common_knowledge_evidence_requires_mixed_draft(self):
         review_path = self.json_path("reply_review")

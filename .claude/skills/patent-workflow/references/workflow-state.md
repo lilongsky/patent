@@ -81,7 +81,7 @@
 
 `documents[doc_id]` 对全文和比对分别保存 `f_attempts` / `selected_f_attempt`、`a_attempts` / `selected_a_attempt` 及其结果文件指针。下游不得根据固定文件名或 mtime 推断当前结果。
 
-`report` 是 judge selected 后唯一的案件级 attempt。协调者先写根目录 `report.json`，再以 `task_key: "report"` 登记 report attempt；report agent 返回完整 Markdown，协调者原样写入根目录 `report.md`。该 attempt 的 `output_file` 直接是 `report.md`，是 attempt 输出必须位于 `attempt_dir` 的唯一例外；已加载 `reply-office-action.md` 时，受其校验的 `reply` 固定输出是唯一轮次级 Markdown 例外。协调者必须传入精确 selected 指针和 compact 检索/失败论文摘要；成功后选择该 attempt，其 `output_file` 即最终 Markdown 指针。不得创建 report/judge packet、哈希快照或 materialize 阶段。
+`report` 是 judge selected 后唯一的案件级 attempt。协调者先写根目录 `report.json`，再以 `task_key: "report"` 登记 report attempt；report agent 返回完整 Markdown，协调者原样写入根目录 `report.md`。该 attempt 的 `output_file` 直接是 `report.md`，是 attempt 输出必须位于 `attempt_dir` 的唯一例外；已加载 `reply-office-action.md` 时，受其校验的 `reply` 固定输出是唯一轮次级 Markdown 例外。协调者必须传入精确 selected 指针和 compact 检索/失败论文摘要；成功后选择该 attempt，其 `output_file` 即最终 Markdown 指针。不得为 report 创建 packet 或快照；generic state writer 仅在真实选择 root `feature`/`compare`/`judge` attempt 时，在锁内完成身份、SHA 和安全读取校验后绑定 `.reply-snapshots/<sha256>.json`，非 apply 或校验失败不得物化。
 
 ## 旧合同迁移
 

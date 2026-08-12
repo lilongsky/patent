@@ -33,6 +33,24 @@ def _file_flags() -> int:
 
 
 def _parts(value: Path | str, *, absolute: bool) -> tuple[Path, tuple[str, ...]]:
+    # Check the caller's representation before Path() erases '.', empty, and
+    # repeated components.  Reply paths are canonical POSIX strings.
+    raw = value if isinstance(value, str) else str(value) if isinstance(value, Path) else None
+    if raw is not None:
+        raw_absolute = raw.startswith("/")
+        if absolute and not raw_absolute:
+            raise SecurityError("path must be absolute")
+        if not absolute and raw_absolute:
+            raise SecurityError("path must be relative")
+        if "\\" in raw or (len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":"):
+            raise SecurityError("path must use canonical POSIX separators")
+        raw_parts = raw.split("/")
+        if raw_absolute:
+            if raw.startswith("//"):
+                raise SecurityError("path must use canonical POSIX separators")
+            raw_parts = raw_parts[1:]
+        if not raw_parts or any(part in {"", ".", ".."} for part in raw_parts):
+            raise SecurityError("path must not contain empty, '.', or '..' components")
     path = Path(value)
     if absolute and not path.is_absolute():
         raise SecurityError("path must be absolute")
@@ -53,6 +71,44 @@ def lexical_path(root: Path, relative: Path | str) -> Path:
     root = Path(root)
     _parts(relative, absolute=False)
     return root / Path(relative)
+
+
+def validate_root_selected_attempt(
+    root: Path,
+    task_key: object,
+    attempt_id: object,
+    attempt_dir: object,
+    output_file: object,
+    *,
+    payload: dict | None = None,
+    label: str = "root selected attempt",
+) -> tuple[Path, Path]:
+    """Validate root selection identity and bind its output to its attempt dir."""
+    if not isinstance(task_key, str) or not task_key:
+        raise SecurityError(f"{label} task_key is invalid")
+    if not isinstance(attempt_id, str) or not attempt_id:
+        raise SecurityError(f"{label} attempt_id is invalid")
+    if not isinstance(attempt_dir, str) or not attempt_dir:
+        raise SecurityError(f"{label} attempt_dir is invalid")
+    if not isinstance(output_file, str) or not output_file:
+        raise SecurityError(f"{label} output_file is invalid")
+    try:
+        attempt_dir_path = lexical_path(root, attempt_dir)
+        output_path = lexical_path(root, output_file)
+    except SecurityError as exc:
+        raise SecurityError(f"{label} paths are not safely relative") from exc
+    if output_path == attempt_dir_path:
+        raise SecurityError(f"{label} output_file must be inside attempt_dir")
+    try:
+        output_path.relative_to(attempt_dir_path)
+    except ValueError as exc:
+        raise SecurityError(f"{label} output_file must be inside attempt_dir") from exc
+    if payload is not None:
+        if not isinstance(payload, dict):
+            raise SecurityError(f"{label} payload is not an object")
+        if payload.get("task_key") != task_key or payload.get("attempt_id") != attempt_id:
+            raise SecurityError(f"{label} identity mismatch")
+    return attempt_dir_path, output_path
 
 
 def _normalize_system_alias(path: Path) -> Path:

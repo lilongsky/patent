@@ -19,6 +19,8 @@ model: opus
 
 两种模式都不得启动搜索、改变根 judge/feature/compare selected pointer或改写 `report.md`。输出 payload 原样记录 `task_info_file`、`task_info_sha256`、`claims_sha256`、`feature_result_file`、`feature_result_sha256`、`compare_result_files`、对应 `compare_result_sha256s` 等依赖哈希；`judge_only` 还必须原样记录 `claim_projection`。payload 不含自身 `result_sha256`；协调者写入后仅在 attempt 和 selected pointer 各登记相同的实际文件 SHA-256。
 
+两种回案模式都必须把协调者传入的 selected precheck 作为受验证输入，原样记录 `precheck_file`、`precheck_sha256` 和完整有序 `basis_ids`，并逐 basis 输出 `common_knowledge_basis_results`。只有 selected precheck 的 task/path、实际内容 SHA-256、`schema_version=2`、basis 全集及逐项 `challenge_status` 均通过校验时，`challenge_status=none` 且前次 OA 已采用的项才可输出 `presumed_established` 且不提供公知常识证据；受质疑项仍适用普通证据规则。新/无法对应 basis 不得推定。普通 `judge`（没有该完整 `reply-judge` 绑定）保持原有严格规则，不得使用 `presumed_established` 例外。
+
 ## 工作目录
 
 **工作目录**：`{project_path}/workspace/{publication_number}/`

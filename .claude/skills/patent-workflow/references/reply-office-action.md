@@ -66,15 +66,18 @@ case document 绝不进入 `documents`、D1/D2、prior-art 或普通检索轮次
 1. `amendment-review` 只读取 selected case-document 正规化文本和启动 helper 返回的 `prior_review_files`，审查当前文本权威性、完整单项 claim 对照、第 33 条、清楚性、支持性、唯一假定和实质影响，并在 result 的 `case_document_files` 精确回写所消费的角色到文件 mapping。第 33 条按申请日原说明书、权利要求和附图“直接、毫无疑义”测试；清楚性按权利要求自身能否唯一确定保护范围测试；支持性按完整方案是否可从说明书充分公开中得到或合理概括测试，三者不得合并。意见书完整载有某项 claim 时，逐项比对同编号权威 claim；`statement_claim_checks` 必须携带对应完整 `statement_text`/`authority_text` 及其规范化 SHA-256，且两段文本必须命中 selected 案卷；片段和修改说明只能用于理解申请人陈述的意见，不能冒充完整 claim。实质不一致、原始分件冲突或原始申请依据不足为 `blocked_input` 且轮次 `blocked`；假定歧义/不可靠、materiality unknown、或严重问题不能形成唯一可靠假定为 `blocked_full_review` 且轮次 `awaiting_full_review`。两者均禁止 reply-review/reply/Markdown。非实质书写差异只能 `draft_only`、mixed draft，全文开头逐项列出差异和复核提示。
 2. “实质影响”只决定是否需要证据重审；`claim_change_type` 再标明最小重跑边界。`exact_recomposition` 仅指把根 feature 已完整拆分、根 compare 已完整映射的既有从属限定原样组合到新权利要求，且不新增/改变特征关系；复用根 feature/compare，但必须以新组合重跑 judge。`semantic_change` 必须重跑轮次级 `feature -> compare existing D1/D2 -> judge`。`uncertain` 停止请求完整审查。均不覆盖根 `task_info.json`，不搜索新 D1/D2。
 3. 第 33 条、严重清楚性或支持性问题先走独立正文路线。“唯一假定”不是法定推定；只有输入锁定的申请人意图和原始依据共同导向唯一一个最小文本时才可采用，并在 amendment result 按编号完整列出所有受影响的 `{claim_number, full_text}` 后重新评述；轮次 task_info 的同编号 claim 文本必须精确一致。negative/mixed 的 reply 在"对申请人意见的答复"前用普通文本"关于修改文本的审查"分别使用 amendment result 的第 33 条、清楚性、支持性理由并完整列出这些 claims；overcome 则以该独立段开头、随后写克服分析，不要求答复标题。不得简单退回上一版权利要求。多种同等合理假定、无法可靠理解、缺 D1/D2 完整文本或有效材料证据不足时不生成 Markdown，询问用户是否确认完整审查。
-4. `reply-review` 先以 `reply-review-precheck:oa_NN` 逐点判断申请人主张的 `claim_basis`、`argument_merit`、`outcome_impact` 和 `chain_coverage`。被评估的主体是申请人主张；现有权利要求、前次 OA 和证据链只是裁判依据。权利要求未体现的限定对当前新颖性/创造性判断无直接影响，但须明确指出，并可作“即使写入”反事实覆盖检查。precheck 选择 `reuse_existing_chain`、`reuse_feature_compare_rerun_judge`、`rerun_feature_compare_judge` 或 `full_review_required`；完成所需重审后，同一 agent 再以 `reply-review:oa_NN` 输出 final outcome/reply_plan。不检索、不成文。前次 OA 已用公知常识时可以评估有关既有证据，证据不足只能 mixed draft 并逐点复核；前次 OA 未使用时不得静默引入新常识基础，须请求完整审查。V1 不自动搜索常识。
+4. `reply-review` 先以 `reply-review-precheck:oa_NN` 逐点判断申请人主张的 `claim_basis`、`argument_merit`、`outcome_impact` 和 `chain_coverage`。被评估的主体是申请人主张；现有权利要求、前次 OA 和证据链只是裁判依据。权利要求未体现的限定对当前新颖性/创造性判断无直接影响，但须明确指出，并可作“即使写入”反事实覆盖检查。precheck 必须使用 `schema_version=2`，逐项产出唯一稳定 `basis_id`、`challenge_status` 和 `used_in_prior_office_action`，另以有序 `basis_ids` 固定完整集合；旧 schema 不迁移。precheck 选择 `reuse_existing_chain`、`reuse_feature_compare_rerun_judge`、`rerun_feature_compare_judge` 或 `full_review_required`；完成所需重审后，同一 agent 再以 `reply-review:oa_NN` 输出 final outcome/reply_plan。不检索、不成文。前次 OA 已用公知常识时，只有申请人明确否认其属于公知常识或要求审查员举证，才评估**该 basis** 的既有证据是否充分；申请人未提出这两类质疑时，该 basis 默认前次 OA 的公知常识成立，不得因缺少举证触发重审、补证或 mixed draft。前次 OA 未使用或无法对应的 basis 只能请求完整审查。V1 不自动搜索常识。
 
    ### common_knowledge 合同
 
-   `evidence_status` 只能取 `not_used` / `sufficient` / `needs_review` / `requires_full_review`：
+   `evidence_status` 只能取 `not_used` / `presumed_established` / `sufficient` / `needs_review` / `requires_full_review`：
    - `not_used`：本轮无需公知常识证据。
-   - `sufficient`：既有 OA 使用且本轮证据充分。
-   - `needs_review`：既有 OA 已使用公知常识但本轮证据不足，只能用于 `mixed` outcome 且至少有一个 `review_note` disposition。
+   - `presumed_established`：既有 OA 已使用，且申请人既未否认其公知常识属性、也未要求举证；本轮直接沿用成立，无需举证。
+   - `sufficient`：申请人提出上述质疑，但既有证据充分。
+   - `needs_review`：申请人提出上述质疑，且既有证据不足，只能用于 `mixed` outcome 且至少有一个 `review_note` disposition。
    - `requires_full_review`：非既有 OA 使用的新公知常识基础，只能用于 `unassessable` outcome，等待完整审查。
+
+   final 和经验证的 `reply-judge` 还必须逐项输出 `common_knowledge_basis_results`，每项完整记录 `{basis_id, used_in_prior_office_action, challenge_status, evidence_status, evidence_files}`。`basis_id` 必须完整、按序对应 selected precheck；`challenge_status=none` 且前次已采用时只能为 `presumed_established` 且无证据文件；`denied`、`evidence_requested`、`denied_and_evidence_requested` 仅能在对应项使用 `sufficient`/`needs_review`，其中 `sufficient` 必须有该项证据。一个 basis 的挑战不得改变其他 basis 的状态。缺少 selected precheck、路径/hash/schema/basis 集合或逐项对应不通过时 fail closed。
 
 5. 只有用户确认，才运行完整现有工作流；该工作流照常产生 `report.md`，再把 selected evidence/judge pointer 交回本分支。协调者绝不自动触发它。
 

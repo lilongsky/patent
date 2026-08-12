@@ -88,6 +88,22 @@ PRECHECK_ROUTES = {
     "rerun_feature_compare_judge",
     "full_review_required",
 }
+PRECHECK_SCHEMA_VERSION = 2
+BASIS_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+CHALLENGE_STATUSES = {
+    "none",
+    "denied",
+    "evidence_requested",
+    "denied_and_evidence_requested",
+}
+COMMON_KNOWLEDGE_STATUSES = {
+    "not_used",
+    "presumed_established",
+    "sufficient",
+    "needs_review",
+    "requires_full_review",
+}
+ORDINARY_COMMON_KNOWLEDGE_STATUSES = COMMON_KNOWLEDGE_STATUSES - {"presumed_established"}
 ROUND_FIELDS = {
     "notice_round", "application_number", "status", "input_manifest_file", "input_manifest_sha256",
     "input_manifest_snapshot_file",
@@ -284,6 +300,40 @@ def _selected_snapshot(
         errors,
     )
     return snapshot, path
+
+
+def _selected_attempt_snapshot(
+    task_dir: Path,
+    task_key: str,
+    attempt: dict,
+    expected_sha: object,
+    label: str,
+    errors: list[str],
+) -> tuple[object, Path] | None:
+    """Read a selected attempt only through its immutable result snapshot."""
+    try:
+        SECURITY.validate_root_selected_attempt(
+            task_dir,
+            task_key,
+            attempt.get("attempt_id"),
+            attempt.get("attempt_dir"),
+            attempt.get("output_file"),
+            label=label,
+        )
+    except SECURITY.SecurityError as exc:
+        errors.append(str(exc))
+        return None
+    return _selected_snapshot(
+        task_dir,
+        {
+            "result_file": attempt.get("output_file"),
+            "result_snapshot_file": attempt.get("result_snapshot_file"),
+        },
+        "result_file",
+        expected_sha,
+        label,
+        errors,
+    )
 
 
 def valid_numbers(value: object, *, allow_empty: bool = True) -> bool:
@@ -1001,7 +1051,13 @@ def validate_claim_anchor_file(
 
 
 def selected_root_result(
-    task_dir: Path, state: dict, task_key: str, agent: str, errors: list[str]
+    task_dir: Path,
+    state: dict,
+    task_key: str,
+    agent: str,
+    errors: list[str],
+    *,
+    require_snapshot: bool = False,
 ) -> tuple[dict | None, Path | None, str | None]:
     """Resolve one immutable selected result from the ordinary (non-reply) chain."""
     task = state.get("tasks", {}).get(task_key) if isinstance(state.get("tasks"), dict) else None
@@ -1031,29 +1087,67 @@ def selected_root_result(
         return None, None, None
     expected_hash = attempt.get("result_sha256")
     require(valid_hash(expected_hash), f"selected root {task_key}: result_sha256 must be SHA-256", errors)
-    path = resolve_under(task_dir, attempt.get("output_file"), f"selected root {task_key}", errors)
-    if path is None:
-        errors.append(f"selected root {task_key}: result is missing")
-        return None, path, expected_hash if valid_hash(expected_hash) else None
     try:
-        snapshot = _read_path(path, f"selected root {task_key}")
+        _attempt_dir, path = SECURITY.validate_root_selected_attempt(
+            task_dir,
+            task_key,
+            attempt_id,
+            attempt.get("attempt_dir"),
+            attempt.get("output_file"),
+            label=f"selected root {task_key}",
+        )
     except SECURITY.SecurityError as exc:
-        errors.append(f"selected root {task_key}: result is missing: {exc}")
+        errors.append(str(exc))
         return None, None, expected_hash if valid_hash(expected_hash) else None
-    require(snapshot.digest == expected_hash, f"selected root {task_key}: result SHA-256 mismatch", errors)
+    if require_snapshot:
+        selected = _selected_attempt_snapshot(
+            task_dir,
+            task_key,
+            attempt,
+            expected_hash,
+            f"selected root {task_key}",
+            errors,
+        )
+        if selected is None:
+            return None, path, expected_hash if valid_hash(expected_hash) else None
+        snapshot, _snapshot_path = selected
+    else:
+        try:
+            snapshot = _read_path(path, f"selected root {task_key}")
+        except SECURITY.SecurityError as exc:
+            errors.append(f"selected root {task_key}: result is missing: {exc}")
+            return None, None, expected_hash if valid_hash(expected_hash) else None
+        require(snapshot.digest == expected_hash, f"selected root {task_key}: result SHA-256 mismatch", errors)
     try:
         result = SECURITY.parse_json(snapshot, str(path))
     except SECURITY.SecurityError as exc:
         errors.append(f"{path}: unreadable JSON: {exc}")
         return None, None, expected_hash if valid_hash(expected_hash) else None
     if isinstance(result, dict):
-        require(result.get("task_key") == task_key, f"{path}: task_key mismatch", errors)
-        require(result.get("attempt_id") == attempt_id, f"{path}: attempt_id mismatch", errors)
+        try:
+            SECURITY.validate_root_selected_attempt(
+                task_dir,
+                task_key,
+                attempt_id,
+                attempt.get("attempt_dir"),
+                attempt.get("output_file"),
+                payload=result,
+                label=f"selected root {task_key}",
+            )
+        except SECURITY.SecurityError as exc:
+            errors.append(str(exc))
+        if task_key == "judge":
+            validate_ordinary_judge_result(result, path, errors)
     return result, path, expected_hash if valid_hash(expected_hash) else None
 
 
 def selected_root_compares(
-    task_dir: Path, state: dict, doc_ids: list[str], errors: list[str]
+    task_dir: Path,
+    state: dict,
+    doc_ids: list[str],
+    errors: list[str],
+    *,
+    require_snapshot: bool = False,
 ) -> list[tuple[dict, Path, str]]:
     """Resolve root selected compares in the requested document order."""
     tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
@@ -1067,7 +1161,14 @@ def selected_root_compares(
             or not isinstance(task.get("selected_attempt"), str)
         ):
             continue
-        result, path, result_hash = selected_root_result(task_dir, state, task_key, "compare", errors)
+        result, path, result_hash = selected_root_result(
+            task_dir,
+            state,
+            task_key,
+            "compare",
+            errors,
+            require_snapshot=require_snapshot,
+        )
         if isinstance(result, dict) and path is not None and isinstance(result_hash, str) and isinstance(result.get("doc_id"), str):
             by_doc[result["doc_id"]] = (result, path, result_hash)
     require(set(doc_ids) <= set(by_doc), "selected root compares do not cover every requested D1/D2", errors)
@@ -1778,6 +1879,41 @@ def selected_prior_art_doc_ids(state: dict, errors: list[str]) -> set[str]:
     return selected
 
 
+def _skip_unselected_reply_recheck_task(
+    task_key: object, task: dict, round_id: str | None
+) -> bool:
+    match = RECHECK_TASK_RE.fullmatch(task_key) if isinstance(task_key, str) else None
+    return bool(
+        match is not None
+        and round_id == f"oa_{match.group(2)}_reply"
+        and task.get("reply_round_id") == round_id
+        and task.get("selected_attempt") is None
+        and task.get("status") in {"running", "failed", "interrupted"}
+    )
+
+
+def _selected_reply_evidence_pointer(
+    state: dict, round_id: str | None, task_key: object, attempt_id: object
+) -> dict | None:
+    if not isinstance(round_id, str) or not isinstance(task_key, str):
+        return None
+    rounds = state.get("reply_rounds")
+    round_state = rounds.get(round_id) if isinstance(rounds, dict) else None
+    recheck = round_state.get("selected_evidence_recheck") if isinstance(round_state, dict) else None
+    if not isinstance(recheck, dict):
+        return None
+    pointers = [recheck.get("feature"), recheck.get("judge"), *(recheck.get("compares") or [])]
+    return next(
+        (
+            pointer for pointer in pointers
+            if isinstance(pointer, dict)
+            and pointer.get("task_key") == task_key
+            and pointer.get("attempt_id") == attempt_id
+        ),
+        None,
+    )
+
+
 def selected_evidence_files(
     task_dir: Path,
     state: dict,
@@ -1786,12 +1922,15 @@ def selected_evidence_files(
     round_id: str | None = None,
     allowed_doc_ids: set[str] | None = None,
     selected_fulltexts: dict[str, dict[str, str]] | None = None,
+    payloads: dict[str, dict] | None = None,
+    owner_paths: set[str] | None = None,
+    require_root_snapshots: bool = False,
 ) -> set[str]:
     """Return only selected, hashed compare/judge results bound to allowed literature."""
     tasks = state.get("tasks")
     if not isinstance(tasks, dict):
         return set()
-    selected: list[tuple[str, dict, dict, Path]] = []
+    selected: list[tuple[str, dict, dict, Path, bool]] = []
 
     def strings(value: object):
         if isinstance(value, str):
@@ -1815,24 +1954,81 @@ def selected_evidence_files(
                 errors.append(f"selected evidence {task_key}: task is bound to another reply round")
                 continue
         attempt_id = task.get("selected_attempt")
-        if attempt_id is None and task.get("status") == "running":
+        if _skip_unselected_reply_recheck_task(task_key, task, round_id):
             continue
         attempts = task.get("attempts")
         attempt = unique_attempt(attempts, attempt_id, f"selected evidence {task_key}", errors)
         if not isinstance(attempt, dict) or attempt.get("status") not in {"completed", "late_completed"}:
             continue
-        result_path = resolve_under(task_dir, attempt.get("output_file"), f"selected evidence {task_key}", errors)
-        if result_path is None or not result_path.is_file():
-            continue
         result_label = f"selected evidence {task_key}"
         try:
-            result_snapshot = _read_path(result_path, result_label)
+            _attempt_dir, result_path = SECURITY.validate_root_selected_attempt(
+                task_dir,
+                task_key,
+                attempt_id,
+                attempt.get("attempt_dir"),
+                attempt.get("output_file"),
+                label=result_label,
+            )
         except SECURITY.SecurityError as exc:
-            errors.append(f"{result_label}: result is unreadable: {exc}")
+            errors.append(str(exc))
+            continue
+        if result_path is None or not result_path.is_file():
             continue
         result_sha256 = attempt.get("result_sha256")
         require(valid_hash(result_sha256), f"{result_label}: result_sha256 must be SHA-256", errors)
-        if valid_hash(result_sha256):
+        if not valid_hash(result_sha256):
+            continue
+
+        selected_pointer = _selected_reply_evidence_pointer(
+            state, round_id, task_key, attempt_id
+        )
+        immutable = False
+        if isinstance(selected_pointer, dict):
+            require(
+                selected_pointer.get("result_file") == attempt.get("output_file"),
+                f"{result_label}: selected pointer output_file mismatch",
+                errors,
+            )
+            if selected_pointer.get("result_file") != attempt.get("output_file"):
+                continue
+            pointer_hash = selected_pointer.get("result_sha256")
+            require(
+                pointer_hash == result_sha256,
+                f"{result_label}: selected pointer hash mismatch",
+                errors,
+            )
+            selected_binding = _selected_snapshot(
+                task_dir,
+                selected_pointer,
+                "result_file",
+                pointer_hash,
+                result_label,
+                errors,
+            ) if pointer_hash == result_sha256 else None
+            if selected_binding is None:
+                continue
+            result_snapshot, _snapshot_path = selected_binding
+            immutable = True
+        elif task_round is None and require_root_snapshots:
+            selected_binding = _selected_attempt_snapshot(
+                task_dir,
+                task_key,
+                attempt,
+                result_sha256,
+                result_label,
+                errors,
+            )
+            if selected_binding is None:
+                continue
+            result_snapshot, _snapshot_path = selected_binding
+            immutable = True
+        else:
+            try:
+                result_snapshot = _read_path(result_path, result_label)
+            except SECURITY.SecurityError as exc:
+                errors.append(f"{result_label}: result is unreadable: {exc}")
+                continue
             require(result_snapshot.digest == result_sha256, f"{result_label}: result SHA-256 mismatch", errors)
         try:
             payload = SECURITY.parse_json(result_snapshot, str(result_path))
@@ -1841,23 +2037,35 @@ def selected_evidence_files(
             payload = None
         if not isinstance(payload, dict):
             continue
-        require(
-            payload.get("task_key") == task_key and payload.get("attempt_id") == attempt_id,
-            f"{result_path}: selected evidence identity mismatch",
-            errors,
-        )
+        try:
+            SECURITY.validate_root_selected_attempt(
+                task_dir,
+                task_key,
+                attempt_id,
+                attempt.get("attempt_dir"),
+                attempt.get("output_file"),
+                payload=payload,
+                label=result_label,
+            )
+        except SECURITY.SecurityError as exc:
+            errors.append(str(exc))
+            continue
         for value in strings(payload):
             if is_reply_input_path(value):
                 errors.append(f"{result_path}: reply input cannot be used as prior-art evidence")
             if is_case_document_path(value):
                 errors.append(f"{result_path}: case_document artifact cannot be used as prior-art evidence")
-        selected.append((task_key, task, payload, result_path))
+        if task_round is None and task.get("agent") == "judge":
+            validate_ordinary_judge_result(payload, result_path, errors)
+        selected.append((task_key, task, payload, result_path, immutable))
+        if payloads is not None:
+            payloads[str(result_path.relative_to(task_dir))] = payload
 
     fetches = selected_fulltexts or {}
     permitted = allowed_doc_ids if allowed_doc_ids is not None else set(fetches)
     compare_files_by_scope: dict[object, dict[str, str]] = {}
     compare_paths: set[str] = set()
-    for task_key, _task, payload, result_path in selected:
+    for task_key, _task, payload, result_path, immutable in selected:
         if _task.get("agent") != "compare":
             continue
         doc_id = payload.get("doc_id")
@@ -1888,6 +2096,8 @@ def selected_evidence_files(
                 errors,
             )
         relative = str(result_path.relative_to(task_dir))
+        if owner_paths is not None and immutable:
+            owner_paths.add(relative)
         scope = _task.get("reply_round_id")
         if not isinstance(scope, (str, type(None))):
             scope = "<invalid-reply-round>"
@@ -1895,7 +2105,7 @@ def selected_evidence_files(
         compare_paths.add(relative)
 
     files = set(compare_paths)
-    for task_key, task, payload, result_path in selected:
+    for task_key, task, payload, result_path, _immutable in selected:
         if task.get("agent") != "judge":
             continue
         scope = task.get("reply_round_id")
@@ -1935,10 +2145,194 @@ def selected_evidence_files(
     return files
 
 
+def selected_evidence_hashes(
+    task_dir: Path,
+    state: dict,
+    relative_files: set[str],
+    errors: list[str],
+    *,
+    round_id: str | None = None,
+) -> dict[str, str]:
+    """Resolve hashes only from selected compare/judge attempts."""
+    hashes: dict[str, str] = {}
+    tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    for task_key, task in tasks.items():
+        if not isinstance(task_key, str) or not isinstance(task, dict):
+            continue
+        if task.get("agent") not in {"compare", "judge"}:
+            continue
+        attempt_id = task.get("selected_attempt")
+        if _skip_unselected_reply_recheck_task(task_key, task, round_id):
+            continue
+        attempts = task.get("attempts")
+        attempt = unique_attempt(attempts, attempt_id, f"selected evidence {task_key}", errors)
+        if not isinstance(attempt, dict) or attempt.get("status") not in {"completed", "late_completed"}:
+            continue
+        relative = attempt.get("output_file")
+        if relative not in relative_files:
+            continue
+        try:
+            SECURITY.validate_root_selected_attempt(
+                task_dir,
+                task_key,
+                attempt_id,
+                attempt.get("attempt_dir"),
+                relative,
+                label=f"selected evidence {task_key}",
+            )
+        except SECURITY.SecurityError as exc:
+            errors.append(str(exc))
+            continue
+        result_hash = attempt.get("result_sha256")
+        require(valid_hash(result_hash), f"selected evidence {task_key}: result_sha256 must be SHA-256", errors)
+        if not valid_hash(result_hash):
+            continue
+        if relative in hashes:
+            require(
+                hashes[relative] == result_hash,
+                f"selected evidence {relative}: selected hashes disagree",
+                errors,
+            )
+        else:
+            hashes[relative] = result_hash
+    for relative in relative_files:
+        require(
+            relative in hashes,
+            f"selected evidence {relative}: file is not a selected compare/judge attempt",
+            errors,
+        )
+    return hashes
+
+
+def _evidence_basis_owners(
+    payload: dict,
+    relative: str,
+    basis_ids: list[str],
+    errors: list[str],
+    *,
+    trusted: bool,
+    selected_paths: set[str],
+) -> tuple[set[str], bool]:
+    """Return owners and whether the artifact made an explicit owner claim."""
+    fields = ("basis_id", "basis_ids", "evidence_by_basis", "evidence_files_by_basis")
+    explicit = any(field in payload for field in fields)
+    if not trusted:
+        # A judge result may contain its own per-basis output, but it cannot
+        # make that output an owner of evidence.
+        return set(), explicit
+    if not explicit:
+        # A legacy owner-less artifact is safe only for one selected basis and
+        # only after its immutable selected path was verified by the caller.
+        return ({basis_ids[0]} if len(basis_ids) == 1 else set()), False
+
+    selected = set(basis_ids)
+    declarations: list[set[str]] = []
+    invalid = False
+
+    if "basis_id" in payload:
+        value = payload.get("basis_id")
+        if not valid_basis_id(value) or value not in selected:
+            errors.append(f"selected evidence {relative}: basis_id is outside selected precheck")
+            invalid = True
+        else:
+            declarations.append({value})
+
+    if "basis_ids" in payload:
+        values = payload.get("basis_ids")
+        if not isinstance(values, list) or not values:
+            errors.append(f"selected evidence {relative}: basis_ids must be a non-empty array")
+            invalid = True
+        elif any(not valid_basis_id(value) for value in values):
+            errors.append(f"selected evidence {relative}: basis_ids must contain basis-id strings")
+            invalid = True
+        elif len(values) != len(set(values)):
+            errors.append(f"selected evidence {relative}: basis_ids must be unique")
+            invalid = True
+        elif any(value not in selected for value in values):
+            errors.append(f"selected evidence {relative}: basis_ids are outside selected precheck")
+            invalid = True
+        elif values != [basis_id for basis_id in basis_ids if basis_id in values]:
+            errors.append(f"selected evidence {relative}: basis_ids must follow selected precheck order")
+            invalid = True
+        else:
+            declarations.append(set(values))
+
+    for field in ("evidence_by_basis", "evidence_files_by_basis"):
+        if field not in payload:
+            continue
+        mapping = payload.get(field)
+        if not isinstance(mapping, dict):
+            errors.append(f"selected evidence {relative}: {field} must be an object")
+            invalid = True
+            continue
+        owners: set[str] = set()
+        for owner, values in mapping.items():
+            if not valid_basis_id(owner) or owner not in selected:
+                errors.append(f"selected evidence {relative}: {field} has an outside basis owner")
+                invalid = True
+                continue
+            if not isinstance(values, list) or any(not isinstance(value, str) or not value for value in values):
+                errors.append(f"selected evidence {relative}: {field} values must be string arrays")
+                invalid = True
+                continue
+            if len(values) != len(set(values)):
+                errors.append(f"selected evidence {relative}: {field} values must be unique")
+                invalid = True
+            if any(value not in selected_paths for value in values):
+                errors.append(f"selected evidence {relative}: {field} references unselected evidence")
+                invalid = True
+            if relative in values:
+                owners.add(owner)
+        declarations.append(owners)
+
+    if invalid or not declarations:
+        return set(), True
+    owners = declarations[0]
+    if any(value != owners for value in declarations[1:]):
+        errors.append(f"selected evidence {relative}: owner fields disagree")
+        return set(), True
+    return owners, True
+
+
+def build_evidence_registry(
+    task_dir: Path,
+    entries: dict[str, str],
+    basis_ids: list[str],
+    errors: list[str],
+    *,
+    payloads: dict[str, dict] | None = None,
+    trusted_owner_paths: set[str] | None = None,
+) -> dict[str, tuple[Path, str, set[str]]]:
+    """Bind evidence paths to selected bytes and an explicit per-basis owner."""
+    registry: dict[str, tuple[Path, str, set[str]]] = {}
+    for relative, expected_hash in entries.items():
+        path = resolve_under(task_dir, relative, f"selected evidence {relative}", errors)
+        if path is None:
+            continue
+        payload = payloads.get(relative) if isinstance(payloads, dict) else None
+        if payload is None:
+            validate_result_hash(path, expected_hash, f"selected evidence {relative}", errors)
+            payload = load_json(path, errors, f"selected evidence {relative}")
+        if not isinstance(payload, dict):
+            continue
+        owners, _explicit = _evidence_basis_owners(
+            payload,
+            relative,
+            basis_ids,
+            errors,
+            trusted=isinstance(trusted_owner_paths, set) and relative in trusted_owner_paths,
+            selected_paths=set(entries),
+        )
+        registry[relative] = (path, expected_hash, owners)
+    return registry
+
+
 def selected_root_judge_doc_ids(task_dir: Path, state: dict, errors: list[str]) -> list[str] | None:
     """Return literature from the selected root judge without any prior-art fallback."""
     before = len(errors)
-    result, _path, _result_hash = selected_root_result(task_dir, state, "judge", "judge", errors)
+    result, _path, _result_hash = selected_root_result(
+        task_dir, state, "judge", "judge", errors, require_snapshot=True
+    )
     if len(errors) != before or not isinstance(result, dict):
         if len(errors) == before:
             errors.append("selected root judge: result is invalid")
@@ -1985,6 +2379,55 @@ def validate_recheck_metadata(
     require(result.get("claims_sha256") == claims_sha256, f"{path}: claims_sha256 mismatch", errors)
 
 
+def validate_ordinary_judge_result(result: dict, path: Path, errors: list[str]) -> None:
+    """Keep the ordinary root judge on its strict evidence contract."""
+    common = result.get("common_knowledge")
+    if isinstance(common, dict):
+        status = common.get("evidence_status")
+        require(
+            status != "presumed_established",
+            f"{path}: ordinary judge cannot use presumed common knowledge",
+            errors,
+        )
+        if status in {"sufficient", "established"}:
+            evidence = common.get("evidence_files", common.get("evidence"))
+            require(
+                isinstance(evidence, list) and bool(evidence)
+                or isinstance(evidence, str) and bool(evidence),
+                f"{path}: ordinary judge common-knowledge sufficiency requires evidence",
+                errors,
+            )
+    basis_results = result.get("common_knowledge_basis_results")
+    if isinstance(basis_results, list):
+        for item in basis_results:
+            if not isinstance(item, dict):
+                continue
+            status = item.get("evidence_status")
+            require(
+                status != "presumed_established",
+                f"{path}: ordinary judge cannot use presumed common-knowledge basis results",
+                errors,
+            )
+            if status in {"sufficient", "established"}:
+                evidence_files = item.get("evidence_files")
+                require(
+                    isinstance(evidence_files, list) and bool(evidence_files),
+                    f"{path}: ordinary judge common-knowledge basis requires evidence",
+                    errors,
+                )
+    evidence = result.get("common_knowledge_evidence")
+    if isinstance(evidence, list):
+        for item in evidence:
+            if isinstance(item, dict) and item.get("ck_type") in {"obvious", "documented"}:
+                value = item.get("evidence")
+                require(
+                    isinstance(value, str) and bool(value.strip())
+                    or isinstance(value, list) and bool(value),
+                    f"{path}: ordinary judge common-knowledge evidence is required",
+                    errors,
+                )
+
+
 def validate_evidence_recheck(
     task_dir: Path,
     state: dict,
@@ -2016,6 +2459,50 @@ def validate_evidence_recheck(
     notice_round = round_state.get("notice_round")
     if type(notice_round) is not int:
         return False, set()
+    precheck: dict | None = None
+    precheck_path: Path | None = None
+    _manifest, manifest_hashes = validate_manifest(task_dir, round_id, round_state, errors)
+    amendment_pointer = round_state.get("selected_amendment_review")
+    amendment_path = resolve_under(
+        task_dir,
+        amendment_pointer.get("result_file") if isinstance(amendment_pointer, dict) else None,
+        f"reply_rounds[{round_id!r}]: selected amendment review",
+        errors,
+    )
+    if amendment_path is not None:
+        precheck, precheck_path = selected_named_json(
+            task_dir,
+            state,
+            round_state,
+            "selected_reply_precheck",
+            "reply-review",
+            f"reply-review-precheck:oa_{notice_round:02d}",
+            round_id,
+            errors,
+        )
+        if precheck is not None and precheck_path is not None:
+            precheck_route = validate_reply_precheck(
+                task_dir,
+                precheck,
+                precheck_path,
+                amendment_path,
+                amendment,
+                round_id,
+                round_state,
+                manifest_hashes,
+                errors,
+            )
+        else:
+            precheck_route = None
+    else:
+        precheck_route = None
+    if precheck_route is not None:
+        expected_mode = "judge_only" if precheck_route == "reuse_feature_compare_rerun_judge" else "full"
+        require(
+            mode == expected_mode,
+            f"reply_rounds[{round_id!r}]: recheck mode must match selected precheck route",
+            errors,
+        )
     root_judge_doc_ids = selected_root_judge_doc_ids(task_dir, state, errors)
     if root_judge_doc_ids is not None:
         require(doc_ids == root_judge_doc_ids, f"reply_rounds[{round_id!r}]: recheck must cover every selected root-judge D1/D2", errors)
@@ -2026,8 +2513,21 @@ def validate_evidence_recheck(
             f"reply_rounds[{round_id!r}]: judge-only recheck requires reusable unchanged or recomposed claims",
             errors,
         )
-        feature, feature_path, feature_hash = selected_root_result(task_dir, state, "feature", "feature", errors)
-        compares = selected_root_compares(task_dir, state, doc_ids if isinstance(doc_ids, list) else [], errors)
+        feature, feature_path, feature_hash = selected_root_result(
+            task_dir,
+            state,
+            "feature",
+            "feature",
+            errors,
+            require_snapshot=True,
+        )
+        compares = selected_root_compares(
+            task_dir,
+            state,
+            doc_ids if isinstance(doc_ids, list) else [],
+            errors,
+            require_snapshot=True,
+        )
         compare_files = [str(path.relative_to(task_dir)) for _result, path, _result_hash in compares]
         compare_hashes = [result_hash for _result, _path, result_hash in compares]
         for compare, compare_path, _compare_hash in compares:
@@ -2039,6 +2539,34 @@ def validate_evidence_recheck(
         )
         if judge is not None and judge_path is not None:
             validate_recheck_metadata(task_dir, judge, judge_path, task_info_path, task_info_sha256, claims_sha256, errors)
+            if precheck is not None and precheck_path is not None:
+                judge_pointer = pointer.get("judge") if isinstance(pointer.get("judge"), dict) else {}
+                evidence_entries = {
+                    relative: result_hash
+                    for relative, result_hash in zip(compare_files, compare_hashes)
+                    if isinstance(relative, str) and valid_hash(result_hash)
+                }
+                evidence_payloads = {
+                    str(compare_path.relative_to(task_dir)): compare
+                    for compare, compare_path, _compare_hash in compares
+                }
+                judge_relative = str(judge_path.relative_to(task_dir))
+                judge_hash = judge_pointer.get("result_sha256")
+                if valid_hash(judge_hash):
+                    evidence_entries[judge_relative] = judge_hash
+                    evidence_payloads[judge_relative] = judge
+                evidence_registry = build_evidence_registry(
+                    task_dir,
+                    evidence_entries,
+                    [item.get("basis_id") for item in precheck.get("points", []) if isinstance(item, dict)],
+                    errors,
+                    payloads=evidence_payloads,
+                    trusted_owner_paths=set(compare_files),
+                )
+                validate_reply_judge_result(
+                    task_dir, judge, judge_path, round_state, precheck, precheck_path, errors,
+                    allowed_evidence=evidence_registry,
+                )
             require(feature_path is not None and judge.get("feature_result_file") == str(feature_path.relative_to(task_dir)), f"{judge_path}: feature_result_file must reuse selected root feature", errors)
             require(valid_hash(feature_hash) and judge.get("feature_result_sha256") == feature_hash, f"{judge_path}: feature_result_sha256 mismatch", errors)
             require(judge.get("compare_result_files") == compare_files, f"{judge_path}: compare_result_files must reuse selected root compares", errors)
@@ -2061,6 +2589,7 @@ def validate_evidence_recheck(
     require(isinstance(compare_pointers, list) and len(compare_pointers) == len(doc_ids or []), f"reply_rounds[{round_id!r}]: recheck needs one compare per existing D1/D2", errors)
     compare_files: list[str] = []
     compare_hashes: list[object] = []
+    compare_payloads: dict[str, dict] = {}
     for doc_id, compare_pointer in zip(doc_ids if isinstance(doc_ids, list) else [], compare_pointers if isinstance(compare_pointers, list) else []):
         nested = {"compare": compare_pointer}
         compare_hash = compare_pointer.get("result_sha256") if isinstance(compare_pointer, dict) else None
@@ -2070,34 +2599,25 @@ def validate_evidence_recheck(
         base_task = state.get("tasks", {}).get(f"compare_{doc_id}") if isinstance(state.get("tasks"), dict) else None
         require(isinstance(base_task, dict) and base_task.get("agent") == "compare" and base_task.get("selected_attempt"), f"reply_rounds[{round_id!r}]: {doc_id} is not an existing selected compare", errors)
         if isinstance(base_task, dict):
-            base_attempt = unique_attempt(
-                base_task.get("attempts", []),
-                base_task.get("selected_attempt"),
-                f"reply_rounds[{round_id!r}]: {doc_id} selected compare",
+            base_result, base_path, _base_hash = selected_root_result(
+                task_dir,
+                state,
+                f"compare_{doc_id}",
+                "compare",
                 errors,
             )
-            base_path = resolve_under(task_dir, base_attempt.get("output_file") if isinstance(base_attempt, dict) else None, f"reply_rounds[{round_id!r}]: {doc_id} selected compare", errors)
             require(
-                isinstance(base_attempt, dict) and base_attempt.get("status") in {"completed", "late_completed"} and base_path is not None and base_path.is_file(),
+                isinstance(base_result, dict) and base_path is not None and base_path.is_file(),
                 f"reply_rounds[{round_id!r}]: {doc_id} selected compare attempt is invalid",
                 errors,
             )
             if base_path is not None:
                 base_label = f"reply_rounds[{round_id!r}]: {doc_id} selected compare"
-                base_expected_hash = base_attempt.get("result_sha256") if isinstance(base_attempt, dict) else None
-                require(valid_hash(base_expected_hash), f"{base_label}: result_sha256 must be SHA-256", errors)
-                try:
-                    base_snapshot = _read_path(base_path, base_label)
-                except SECURITY.SecurityError as exc:
-                    errors.append(f"{base_label}: result is unreadable: {exc}")
-                else:
-                    require(base_snapshot.digest == base_expected_hash, f"{base_label}: result SHA-256 mismatch", errors)
-                    try:
-                        base_result = SECURITY.parse_json(base_snapshot, str(base_path))
-                    except SECURITY.SecurityError as exc:
-                        errors.append(f"{base_path}: unreadable JSON: {exc}")
-                        base_result = None
-                    require(isinstance(base_result, dict) and base_result.get("task_key") == f"compare_{doc_id}" and base_result.get("attempt_id") == base_task.get("selected_attempt") and base_result.get("doc_id") == doc_id, f"{base_path}: selected compare output mismatch", errors)
+                require(
+                    base_result.get("doc_id") == doc_id,
+                    f"{base_path}: selected compare output mismatch",
+                    errors,
+                )
         fetched = fetches.get(doc_id)
         require(fetched is not None, f"reply_rounds[{round_id!r}]: {doc_id} has no selected fetch fulltext", errors)
         if result is None or path is None or fetched is None:
@@ -2111,12 +2631,38 @@ def validate_evidence_recheck(
         validate_feature_matrix(feature, result.get("feature_matrix"), path, errors)
         compare_files.append(str(path.relative_to(task_dir)))
         compare_hashes.append(compare_hash)
+        compare_payloads[str(path.relative_to(task_dir))] = result
     nested = {"judge": pointer.get("judge")}
     judge, judge_path = selected_named_json(
         task_dir, state, nested, "judge", "judge", f"reply-judge:oa_{notice_round:02d}", round_id, errors
     )
     if judge is not None and judge_path is not None:
         validate_recheck_metadata(task_dir, judge, judge_path, task_info_path, task_info_sha256, claims_sha256, errors)
+        if precheck is not None and precheck_path is not None:
+            judge_pointer = pointer.get("judge") if isinstance(pointer.get("judge"), dict) else {}
+            evidence_entries = {
+                relative: result_hash
+                for relative, result_hash in zip(compare_files, compare_hashes)
+                if isinstance(relative, str) and valid_hash(result_hash)
+            }
+            evidence_payloads = dict(compare_payloads)
+            judge_relative = str(judge_path.relative_to(task_dir))
+            judge_hash = judge_pointer.get("result_sha256")
+            if valid_hash(judge_hash):
+                evidence_entries[judge_relative] = judge_hash
+                evidence_payloads[judge_relative] = judge
+            evidence_registry = build_evidence_registry(
+                task_dir,
+                evidence_entries,
+                [item.get("basis_id") for item in precheck.get("points", []) if isinstance(item, dict)],
+                errors,
+                payloads=evidence_payloads,
+                trusted_owner_paths=set(compare_files),
+            )
+            validate_reply_judge_result(
+                task_dir, judge, judge_path, round_state, precheck, precheck_path, errors,
+                allowed_evidence=evidence_registry,
+            )
         require(judge.get("feature_result_file") == str(feature_path.relative_to(task_dir)) if feature_path else False, f"{judge_path}: feature_result_file mismatch", errors)
         require(valid_hash(feature_hash) and judge.get("feature_result_sha256") == feature_hash, f"{judge_path}: feature_result_sha256 mismatch", errors)
         require(judge.get("compare_result_files") == compare_files, f"{judge_path}: compare_result_files mismatch", errors)
@@ -2127,7 +2673,77 @@ def validate_evidence_recheck(
     return len(errors) == start, files
 
 
-def validate_argument_points(result: dict, path: Path, errors: list[str]) -> list[int]:
+def valid_basis_id(value: object) -> bool:
+    return isinstance(value, str) and BASIS_ID_RE.fullmatch(value) is not None
+
+
+def validate_basis_points(
+    result: dict,
+    path: Path,
+    errors: list[str],
+    *,
+    require_schema: bool,
+) -> tuple[list[str], list[dict]]:
+    """Validate the immutable per-point identity used by precheck/recheck/final."""
+    if require_schema:
+        require(
+            result.get("schema_version") == PRECHECK_SCHEMA_VERSION,
+            f"{path}: precheck schema_version {PRECHECK_SCHEMA_VERSION} is required",
+            errors,
+        )
+    points = result.get("points")
+    basis_ids: list[str] = []
+    basis_points: list[dict] = []
+    for item in points if isinstance(points, list) else []:
+        if not isinstance(item, dict):
+            continue
+        basis_id = item.get("basis_id")
+        challenge_status = item.get("challenge_status")
+        used_in_prior = item.get("used_in_prior_office_action")
+        require(
+            valid_basis_id(basis_id),
+            f"{path}: point basis_id is invalid",
+            errors,
+        )
+        require(
+            challenge_status in CHALLENGE_STATUSES,
+            f"{path}: point challenge_status is invalid",
+            errors,
+        )
+        require(
+            type(used_in_prior) is bool,
+            f"{path}: point used_in_prior_office_action must be boolean",
+            errors,
+        )
+        if valid_basis_id(basis_id):
+            basis_ids.append(basis_id)
+            basis_points.append(item)
+    require(
+        len(basis_ids) == len(set(basis_ids)),
+        f"{path}: point basis_id must be unique",
+        errors,
+    )
+    if require_schema:
+        declared = result.get("basis_ids")
+        require(
+            isinstance(declared, list)
+            and declared == basis_ids
+            and len(declared) == len(set(declared))
+            and all(valid_basis_id(item) for item in declared),
+            f"{path}: basis_ids must exactly match the ordered point basis_id set",
+            errors,
+        )
+    return basis_ids, basis_points
+
+
+def validate_argument_points(
+    result: dict,
+    path: Path,
+    errors: list[str],
+    *,
+    require_basis: bool = False,
+    require_basis_schema: bool = True,
+) -> list[int]:
     points = result.get("points")
     require(isinstance(points, list) and points, f"{path}: points must be a non-empty array", errors)
     point_ids = [item.get("point_id") for item in points if isinstance(item, dict)] if isinstance(points, list) else []
@@ -2155,7 +2771,216 @@ def validate_argument_points(result: dict, path: Path, errors: list[str]) -> lis
                     f"{path}: counterfactual_issue is invalid",
                     errors,
                 )
+    if require_basis:
+        validate_basis_points(result, path, errors, require_schema=require_basis_schema)
     return point_ids
+
+
+def validate_precheck_binding(
+    task_dir: Path,
+    result: dict,
+    path: Path,
+    round_state: dict,
+    precheck: dict,
+    precheck_path: Path,
+    errors: list[str],
+) -> list[str]:
+    """Bind a downstream result to the exact selected precheck bytes and IDs."""
+    pointer = round_state.get("selected_reply_precheck")
+    expected_file = str(precheck_path.relative_to(task_dir))
+    expected_hash = pointer.get("result_sha256") if isinstance(pointer, dict) else None
+    expected_ids = precheck.get("basis_ids")
+    require(
+        isinstance(pointer, dict) and valid_hash(expected_hash),
+        f"{path}: selected precheck pointer must contain a SHA-256",
+        errors,
+    )
+    if valid_hash(expected_hash):
+        validate_result_hash(precheck_path, expected_hash, f"{path}: selected precheck", errors)
+    require(
+        result.get("precheck_file") == expected_file,
+        f"{path}: precheck_file must match selected precheck path",
+        errors,
+    )
+    require(
+        result.get("precheck_sha256") == expected_hash,
+        f"{path}: precheck_sha256 must match selected precheck hash",
+        errors,
+    )
+    require(
+        isinstance(expected_ids, list)
+        and result.get("basis_ids") == expected_ids,
+        f"{path}: basis_ids must match selected precheck",
+        errors,
+    )
+    return expected_ids if isinstance(expected_ids, list) else []
+
+
+def validate_common_knowledge_basis_results(
+    result: dict,
+    path: Path,
+    precheck_points: list[dict],
+    errors: list[str],
+    *,
+    allowed_evidence: dict[str, tuple[Path, str, set[str]]] | None = None,
+) -> dict[str, str]:
+    """Apply common-knowledge rules independently to every precheck basis."""
+    expected_ids = [item.get("basis_id") for item in precheck_points]
+    expected = {
+        item.get("basis_id"): item
+        for item in precheck_points
+        if valid_basis_id(item.get("basis_id"))
+    }
+    values = result.get("common_knowledge_basis_results")
+    require(
+        isinstance(values, list) and values,
+        f"{path}: common_knowledge_basis_results must be a non-empty array",
+        errors,
+    )
+    actual_ids: list[str] = []
+    statuses: dict[str, str] = {}
+    required_fields = {
+        "basis_id",
+        "used_in_prior_office_action",
+        "challenge_status",
+        "evidence_status",
+        "evidence_files",
+    }
+    for item in values if isinstance(values, list) else []:
+        if not isinstance(item, dict):
+            errors.append(f"{path}: common-knowledge basis result must be an object")
+            continue
+        require(
+            set(item) == required_fields,
+            f"{path}: common-knowledge basis result fields are invalid",
+            errors,
+        )
+        basis_id = item.get("basis_id")
+        actual_ids.append(basis_id if isinstance(basis_id, str) else "")
+        prior = expected.get(basis_id)
+        require(
+            isinstance(prior, dict),
+            f"{path}: common-knowledge basis_id does not correspond to precheck",
+            errors,
+        )
+        if not isinstance(prior, dict):
+            continue
+        challenge_status = prior.get("challenge_status")
+        used_in_prior = prior.get("used_in_prior_office_action")
+        evidence_status = item.get("evidence_status")
+        evidence_files = item.get("evidence_files")
+        require(
+            item.get("challenge_status") == challenge_status,
+            f"{path}: common-knowledge challenge_status does not match precheck",
+            errors,
+        )
+        require(
+            item.get("used_in_prior_office_action") is used_in_prior,
+            f"{path}: common-knowledge prior-use flag does not match precheck",
+            errors,
+        )
+        require(
+            evidence_status in COMMON_KNOWLEDGE_STATUSES,
+            f"{path}: common-knowledge evidence_status is invalid",
+            errors,
+        )
+        require(
+            isinstance(evidence_files, list)
+            and all(isinstance(value, str) and value for value in evidence_files)
+            and len(evidence_files) == len(set(evidence_files))
+            if isinstance(evidence_files, list)
+            else False,
+            f"{path}: common-knowledge evidence_files is invalid",
+            errors,
+        )
+        if isinstance(evidence_files, list) and allowed_evidence is not None:
+            for value in evidence_files:
+                binding = allowed_evidence.get(value)
+                require(
+                    binding is not None,
+                    f"{path}: common-knowledge evidence_files are not selected evidence",
+                    errors,
+                )
+                if binding is None:
+                    continue
+                evidence_path, evidence_hash, owners = binding
+                validate_result_hash(
+                    evidence_path,
+                    evidence_hash,
+                    f"{path}: common-knowledge evidence {value}",
+                    errors,
+                )
+                require(
+                    basis_id in owners,
+                    f"{path}: common-knowledge evidence {value} belongs to another basis",
+                    errors,
+                )
+        if used_in_prior is False:
+            require(
+                evidence_status == "requires_full_review" and evidence_files == [],
+                f"{path}: an unmatched/new common-knowledge basis cannot be presumed",
+                errors,
+            )
+        elif challenge_status == "none":
+            require(
+                evidence_status == "presumed_established" and evidence_files == [],
+                f"{path}: unchallenged prior common knowledge must be presumed without evidence",
+                errors,
+            )
+        else:
+            require(
+                evidence_status in {"sufficient", "needs_review"},
+                f"{path}: challenged common knowledge must use ordinary evidence statuses",
+                errors,
+            )
+            if evidence_status == "sufficient":
+                require(
+                    bool(evidence_files),
+                    f"{path}: challenged common knowledge cannot be sufficient without evidence",
+                    errors,
+                )
+        if valid_basis_id(basis_id):
+            statuses[basis_id] = evidence_status
+    require(
+        actual_ids == expected_ids,
+        f"{path}: common-knowledge basis results must exactly cover precheck basis_ids in order",
+        errors,
+    )
+    return statuses
+
+
+def validate_reply_judge_result(
+    task_dir: Path,
+    result: dict,
+    path: Path,
+    round_state: dict,
+    precheck: dict,
+    precheck_path: Path,
+    errors: list[str],
+    *,
+    allowed_evidence: dict[str, tuple[Path, str, set[str]]] | None,
+) -> dict[str, str]:
+    """Validate the only judge path allowed to use the Reply V1 exception."""
+    basis_ids = validate_precheck_binding(
+        task_dir, result, path, round_state, precheck, precheck_path, errors
+    )
+    _declared_ids, precheck_points = validate_basis_points(
+        precheck, precheck_path, errors, require_schema=True
+    )
+    require(
+        basis_ids == _declared_ids,
+        f"{path}: reply-judge basis_ids do not match selected precheck",
+        errors,
+    )
+    require(
+        isinstance(allowed_evidence, dict),
+        f"{path}: reply-judge selected evidence registry is required",
+        errors,
+    )
+    return validate_common_knowledge_basis_results(
+        result, path, precheck_points, errors,
+        allowed_evidence=allowed_evidence,
+    )
 
 
 def validate_reply_precheck(
@@ -2170,6 +2995,11 @@ def validate_reply_precheck(
     errors: list[str],
 ) -> str | None:
     validate_identity(result, path, round_id, round_state, hashes, errors)
+    require(
+        result.get("schema_version") == PRECHECK_SCHEMA_VERSION,
+        f"{path}: unsupported precheck schema_version",
+        errors,
+    )
     require(result.get("phase") == "precheck", f"{path}: phase must be precheck", errors)
     require(result.get("amendment_review_file") == str(amendment_path.relative_to(task_dir)), f"{path}: amendment_review_file mismatch", errors)
     amendment_pointer = round_state.get("selected_amendment_review")
@@ -2178,11 +3008,30 @@ def validate_reply_precheck(
     route = result.get("route")
     require(route in PRECHECK_ROUTES, f"{path}: precheck route is invalid", errors)
     validate_argument_points(result, path, errors)
+    _basis_ids, basis_points = validate_basis_points(result, path, errors, require_schema=True)
     require(result.get("uses_new_prior_art") is False, f"{path}: precheck must not introduce new prior art", errors)
     require(result.get("automatic_search") is False, f"{path}: precheck must not auto-search", errors)
     change_type = amendment.get("claim_change_type")
     points = result.get("points")
     if isinstance(points, list):
+        if any(
+            item.get("used_in_prior_office_action") is False
+            for item in basis_points
+        ):
+            require(
+                route == "full_review_required",
+                f"{path}: a new or unmatched basis requires full review",
+                errors,
+            )
+        if any(
+            item.get("challenge_status") != "none"
+            for item in basis_points
+        ):
+            require(
+                route != "reuse_existing_chain",
+                f"{path}: a challenged basis cannot reuse the existing chain unchanged",
+                errors,
+            )
         require(
             route == "full_review_required"
             or all(item.get("claim_basis") != "ambiguous" and item.get("chain_coverage") != "not_covered" for item in points if isinstance(item, dict)),
@@ -2236,13 +3085,18 @@ def validate_reply_review(
     *,
     precheck_route: str | None = None,
     precheck: dict | None = None,
+    evidence_registry: dict[str, tuple[Path, str, set[str]]] | None = None,
 ) -> str | None:
     validate_identity(result, path, round_id, round_state, hashes, errors)
+    require(
+        isinstance(precheck, dict) and precheck_route in PRECHECK_ROUTES,
+        f"{path}: final reply-review requires a selected supported precheck",
+        errors,
+    )
+    require(result.get("phase") == "final", f"{path}: phase must be final", errors)
     if precheck is not None:
-        require(result.get("phase") == "final", f"{path}: phase must be final", errors)
         require(result.get("route") == precheck_route, f"{path}: final route must match selected precheck", errors)
     elif "phase" in result:
-        require(result.get("phase") == "final", f"{path}: selected reply-review must be final", errors)
         require(result.get("route") == precheck_route, f"{path}: final route must match selected precheck", errors)
     require(result.get("amendment_review_file") == str(amendment_path.relative_to(task_dir)), f"{path}: amendment_review_file mismatch", errors)
     amendment_pointer = round_state.get("selected_amendment_review")
@@ -2250,6 +3104,55 @@ def validate_reply_review(
     require(valid_hash(amendment_hash) and result.get("amendment_review_sha256") == amendment_hash, f"{path}: amendment_review_sha256 mismatch", errors)
     outcome = result.get("outcome")
     require(outcome in OUTCOMES, f"{path}: outcome is invalid", errors)
+    precheck_binding_required = (
+        precheck is not None
+        or result.get("phase") == "final"
+        or any(field in result for field in ("precheck_file", "precheck_sha256", "basis_ids"))
+    )
+    precheck_points: list[dict] = []
+    precheck_basis_ids: list[str] = []
+    if precheck_binding_required:
+        require(
+            isinstance(evidence_registry, dict)
+            or precheck_route == "reuse_existing_chain",
+            f"{path}: final selected evidence registry is required",
+            errors,
+        )
+        require(
+            result.get("schema_version") == PRECHECK_SCHEMA_VERSION,
+            f"{path}: final schema_version {PRECHECK_SCHEMA_VERSION} is required",
+            errors,
+        )
+        precheck_pointer = round_state.get("selected_reply_precheck")
+        precheck_result_file = (
+            precheck_pointer.get("result_file")
+            if isinstance(precheck_pointer, dict)
+            else None
+        )
+        selected_precheck_path = resolve_under(
+            task_dir,
+            precheck_result_file,
+            f"{path}: selected precheck result_file",
+            errors,
+        )
+        require(
+            isinstance(precheck, dict) and selected_precheck_path is not None,
+            f"{path}: a valid selected precheck is required",
+            errors,
+        )
+        if isinstance(precheck, dict) and selected_precheck_path is not None:
+            precheck_basis_ids, precheck_points = validate_basis_points(
+                precheck, selected_precheck_path, errors, require_schema=True
+            )
+            validate_precheck_binding(
+                task_dir,
+                result,
+                path,
+                round_state,
+                precheck,
+                selected_precheck_path,
+                errors,
+            )
     fulltexts = result.get("prior_art_fulltext_files")
     require(isinstance(fulltexts, list), f"{path}: prior_art_fulltext_files must be an array", errors)
     allowed_files = {
@@ -2267,11 +3170,17 @@ def validate_reply_review(
     points = result.get("points")
     plan = result.get("reply_plan")
     if result.get("phase") == "final":
-        point_ids = validate_argument_points(result, path, errors)
-        precheck_points = precheck.get("points") if isinstance(precheck, dict) else None
-        if isinstance(precheck_points, list) and isinstance(points, list):
-            require(len(points) == len(precheck_points), f"{path}: final points must match selected precheck", errors)
-            for current, prior in zip(points, precheck_points):
+        point_ids = validate_argument_points(
+            result,
+            path,
+            errors,
+            require_basis=precheck_binding_required and precheck is not None,
+            require_basis_schema=False,
+        )
+        selected_precheck_points = precheck.get("points") if isinstance(precheck, dict) else None
+        if isinstance(selected_precheck_points, list) and isinstance(points, list):
+            require(len(points) == len(selected_precheck_points), f"{path}: final points must match selected precheck", errors)
+            for current, prior in zip(points, selected_precheck_points):
                 if isinstance(current, dict) and isinstance(prior, dict):
                     require(
                         current.get("point_id") == prior.get("point_id")
@@ -2280,6 +3189,20 @@ def validate_reply_review(
                         f"{path}: final point identity and claim basis must match selected precheck",
                         errors,
                     )
+                    if precheck_binding_required:
+                        require(
+                            current.get("basis_id") == prior.get("basis_id")
+                            and current.get("challenge_status") == prior.get("challenge_status")
+                            and current.get("used_in_prior_office_action") == prior.get("used_in_prior_office_action"),
+                            f"{path}: final point basis identity/challenge must match selected precheck",
+                            errors,
+                        )
+            if precheck_binding_required:
+                require(
+                    result.get("basis_ids") == precheck_basis_ids,
+                    f"{path}: final basis_ids must match selected precheck",
+                    errors,
+                )
     else:
         require(isinstance(points, list) and points, f"{path}: points must be a non-empty array", errors)
         point_ids = [item.get("point_id") for item in points if isinstance(item, dict)] if isinstance(points, list) else []
@@ -2293,6 +3216,7 @@ def validate_reply_review(
     plan_ids = [item.get("point_id") for item in plan if isinstance(item, dict)] if isinstance(plan, list) else []
     require(plan_ids == point_ids, f"{path}: every point must have one ordered reply plan", errors)
     dispositions = []
+    plan_basis_ids: list[str] = []
     uses_recheck = (
         precheck_route in {"reuse_feature_compare_rerun_judge", "rerun_feature_compare_judge"}
         if precheck_route is not None
@@ -2304,6 +3228,14 @@ def validate_reply_review(
             continue
         disposition = item.get("disposition")
         dispositions.append(disposition)
+        basis_id = item.get("basis_id")
+        if precheck_binding_required:
+            plan_basis_ids.append(basis_id if isinstance(basis_id, str) else "")
+            require(
+                valid_basis_id(basis_id),
+                f"{path}: reply plan basis_id is invalid",
+                errors,
+            )
         require(disposition in {"negative", "review_note", "overcome", "unassessable"}, f"{path}: reply disposition is invalid", errors)
         assessment = item.get("assessment")
         require(isinstance(assessment, dict), f"{path}: reply assessment must be an object", errors)
@@ -2319,15 +3251,91 @@ def validate_reply_review(
                 f"{path}: reply evidence_files must be selected compare/judge outputs",
                 errors,
             )
+            if precheck_binding_required and isinstance(evidence_registry, dict):
+                for evidence_file in evidence_files:
+                    binding = evidence_registry.get(evidence_file)
+                    require(
+                        binding is not None,
+                        f"{path}: reply evidence {evidence_file} is not registered for this route",
+                        errors,
+                    )
+                    if binding is not None:
+                        evidence_path, evidence_hash, owners = binding
+                        validate_result_hash(
+                            evidence_path,
+                            evidence_hash,
+                            f"{path}: reply evidence {evidence_file}",
+                            errors,
+                        )
+                        require(
+                            basis_id in owners,
+                            f"{path}: reply evidence {evidence_file} belongs to another basis",
+                            errors,
+                        )
         if disposition in {"negative", "overcome"}:
             require(bool(evidence_files), f"{path}: {disposition} reply point requires evidence", errors)
+    if precheck_binding_required:
+        require(
+            plan_basis_ids == precheck_basis_ids,
+            f"{path}: reply plan basis_ids must exactly match selected precheck",
+            errors,
+        )
+        basis_statuses = validate_common_knowledge_basis_results(
+            result,
+            path,
+            precheck_points,
+            errors,
+            allowed_evidence=evidence_registry,
+        )
+        plan_by_basis = {
+            item.get("basis_id"): item
+            for item in plan
+            if isinstance(item, dict)
+        }
+        for basis_id, evidence_status in basis_statuses.items():
+            if evidence_status == "needs_review":
+                require(
+                    plan_by_basis.get(basis_id, {}).get("disposition") == "review_note",
+                    f"{path}: challenged basis {basis_id!r} requires a review_note only for that item",
+                    errors,
+                )
     common = result.get("common_knowledge")
     require(isinstance(common, dict), f"{path}: common_knowledge must be an object", errors)
     if isinstance(common, dict):
         evidence_status = common.get("evidence_status")
         used_in_prior = common.get("used_in_prior_office_action")
-        require(evidence_status in {"not_used", "sufficient", "needs_review", "requires_full_review"}, f"{path}: common_knowledge evidence_status is invalid", errors)
+        allowed_common_statuses = (
+            COMMON_KNOWLEDGE_STATUSES | {"per_basis"}
+            if precheck_binding_required
+            else ORDINARY_COMMON_KNOWLEDGE_STATUSES
+        )
+        require(evidence_status in allowed_common_statuses, f"{path}: common_knowledge evidence_status is invalid", errors)
         require(type(used_in_prior) is bool, f"{path}: common_knowledge used_in_prior_office_action must be boolean", errors)
+        if not precheck_binding_required and evidence_status == "sufficient":
+            require(
+                any(
+                    isinstance(item, dict)
+                    and isinstance(item.get("evidence_files"), list)
+                    and bool(item["evidence_files"])
+                    for item in (plan if isinstance(plan, list) else [])
+                ),
+                f"{path}: ordinary common-knowledge sufficiency requires evidence",
+                errors,
+            )
+        if precheck_binding_required:
+            statuses = list(basis_statuses.values())
+            expected_status = statuses[0] if statuses and len(set(statuses)) == 1 else "per_basis"
+            require(evidence_status == expected_status, f"{path}: common_knowledge aggregate status is inconsistent with basis results", errors)
+            require(
+                used_in_prior is all(
+                    item.get("used_in_prior_office_action") is True
+                    for item in precheck_points
+                ),
+                f"{path}: common_knowledge prior-use aggregate is inconsistent with basis results",
+                errors,
+            )
+        if evidence_status == "presumed_established":
+            require(used_in_prior is True, f"{path}: presumed common knowledge must come from the prior office action", errors)
         if type(used_in_prior) is bool and used_in_prior is False and evidence_status != "not_used":
             require(outcome == "unassessable", f"{path}: new common-knowledge basis requires full review", errors)
         if evidence_status == "requires_full_review":
@@ -2795,6 +3803,11 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
             precheck_checkpoint = True
     else:
         require(status != "reply_prechecked", f"{label}: reply_prechecked status requires selected_reply_precheck", errors)
+        require(
+            not round_state.get("selected_reply_review"),
+            f"{label}: final reply-review requires selected_reply_precheck",
+            errors,
+        )
     needs_recheck = (
         precheck_route in {"reuse_feature_compare_rerun_judge", "rerun_feature_compare_judge"}
         if precheck_route is not None else material == "material"
@@ -2839,11 +3852,41 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
         allowed_doc_ids = recheck_doc_ids & selected_prior_art
     else:
         allowed_doc_ids = selected_prior_art_doc_ids(state, errors)
+    evidence_payloads: dict[str, dict] = {}
+    evidence_owner_paths: set[str] = set()
     selected_evidence = selected_evidence_files(
-        task_dir, state, errors, round_id=round_id, allowed_doc_ids=allowed_doc_ids, selected_fulltexts=selected_fulltexts
+        task_dir,
+        state,
+        errors,
+        round_id=round_id,
+        allowed_doc_ids=allowed_doc_ids,
+        selected_fulltexts=selected_fulltexts,
+        payloads=evidence_payloads,
+        owner_paths=evidence_owner_paths,
+        require_root_snapshots=has_recheck,
     )
     if precheck_checkpoint:
         return
+    evidence_paths = selected_evidence | recheck_evidence
+    evidence_hashes = selected_evidence_hashes(
+        task_dir, state, evidence_paths, errors, round_id=round_id
+    )
+    evidence_registry = (
+        build_evidence_registry(
+            task_dir,
+            evidence_hashes,
+            [
+                item.get("basis_id")
+                for item in (precheck_result.get("points", []) if isinstance(precheck_result, dict) else [])
+                if isinstance(item, dict) and valid_basis_id(item.get("basis_id"))
+            ],
+            errors,
+            payloads=evidence_payloads,
+            trusted_owner_paths=evidence_owner_paths,
+        )
+        if precheck_result is not None and precheck_route != "reuse_existing_chain"
+        else None
+    )
     review, review_path = selected_json(task_dir, state, round_state, "selected_reply_review", "reply-review", notice_round, errors)
     if review is None or review_path is None:
         return
@@ -2851,6 +3894,7 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
         task_dir, review, review_path, amendment_path, amendment, round_id, round_state, hashes,
         selected_fulltexts, allowed_doc_ids, selected_evidence, recheck_valid, recheck_evidence, errors,
         precheck_route=precheck_route, precheck=precheck_result,
+        evidence_registry=evidence_registry,
     )
     if outcome is None:
         return

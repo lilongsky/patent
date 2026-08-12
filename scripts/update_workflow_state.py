@@ -8,6 +8,7 @@ import base64
 import errno
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -22,6 +23,12 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = (ROOT / "workspace").resolve()
+_SECURITY_SPEC = importlib.util.spec_from_file_location(
+    "workflow_state_reply_security", ROOT / "scripts" / "reply_security.py"
+)
+assert _SECURITY_SPEC and _SECURITY_SPEC.loader
+REPLY_SECURITY = importlib.util.module_from_spec(_SECURITY_SPEC)
+_SECURITY_SPEC.loader.exec_module(REPLY_SECURITY)
 REPLY_STAGE_TASK_ROOT_RE = re.compile(
     r"^/tasks/(?:(?:amendment-review|reply-review-precheck|reply-review|reply)(?:~1|:)oa_\d{2}"
     r"|case-document(?:~1|:)oa_\d{2}(?:~1|:)[a-z][a-z0-9_]*"
@@ -729,6 +736,9 @@ def _update_state(
     after_replace: Callable[[], None] | None = None,
 ) -> int:
     parent_fd = _open_state_parent(state_path)
+    created_root_snapshots: list[Path] = []
+    previous_payload: bytes | None = None
+    next_payload: bytes | None = None
     try:
         fcntl.flock(parent_fd, fcntl.LOCK_EX)
         _recover_state_at(parent_fd, state_path.name)
@@ -747,8 +757,16 @@ def _update_state(
         operations = build_operations(snapshot)
         if protect_reply_selection:
             reject_cli_reply_selection_operations(operations, original)
+        if isinstance(operations, list):
+            operations = [
+                *operations,
+                *_root_selection_snapshot_operations(
+                    state_path, original, operations, created=created_root_snapshots
+                ),
+            ]
         apply_operations(original, operations)
         original["revision"] = revision + 1
+        next_payload = (json.dumps(original, ensure_ascii=False, indent=2) + "\n").encode()
         _write_state(
             state_path,
             original,
@@ -760,6 +778,25 @@ def _update_state(
             _mode=mode,
         )
         return original["revision"]
+    except Exception as exc:
+        if created_root_snapshots:
+            current_payload: bytes | None = None
+            try:
+                current_payload, _ = _read_state_at(parent_fd, state_path.name)
+            except OSError:
+                pass
+            if current_payload in {None, previous_payload} and current_payload != next_payload:
+                cleanup_errors: list[str] = []
+                for snapshot in reversed(created_root_snapshots):
+                    try:
+                        REPLY_SECURITY.unlink_path(snapshot, "root selected result snapshot")
+                    except (OSError, REPLY_SECURITY.SecurityError) as cleanup_error:
+                        cleanup_errors.append(str(cleanup_error))
+                if cleanup_errors:
+                    raise StateRecoveryError(
+                        "root selection snapshot cleanup failed: " + "; ".join(cleanup_errors)
+                    ) from exc
+        raise
     finally:
         os.close(parent_fd)
 
@@ -815,6 +852,124 @@ def _is_reply_v1_task_key(value: object) -> bool:
 
 def _is_reply_v1_marker(value: object) -> bool:
     return isinstance(value, dict) and _is_reply_v1_task_key(value.get("task_key"))
+
+
+def _root_selection_snapshot_operations(
+    state_path: Path,
+    state: dict[str, Any],
+    operations: object,
+    *,
+    created: list[Path] | None = None,
+) -> list[dict[str, Any]]:
+    """Bind selected root feature/compare/judge bytes in the generic writer."""
+    if not isinstance(operations, list):
+        return []
+    projected = json.loads(json.dumps(state))
+    apply_operations(projected, operations)
+    tasks = projected.get("tasks") if isinstance(projected.get("tasks"), dict) else {}
+    root = state_path.parent
+    pending: dict[Path, object] = {}
+    extra: list[dict[str, Any]] = []
+    bound_paths: set[str] = set()
+    for operation in operations:
+        if not isinstance(operation, dict) or operation.get("op") not in {"add", "replace"}:
+            continue
+        pointer = operation.get("path")
+        if not isinstance(pointer, str):
+            continue
+        try:
+            parts = pointer_parts(pointer)
+        except ValueError:
+            continue
+        if len(parts) != 3 or parts[0] != "tasks" or parts[2] != "selected_attempt":
+            continue
+        task_key = parts[1]
+        if _is_reply_v1_task_key(task_key):
+            continue
+        task = tasks.get(task_key)
+        if (
+            not isinstance(task, dict)
+            or task.get("reply_round_id") is not None
+            or task.get("agent") not in {"feature", "compare", "judge"}
+        ):
+            continue
+        attempt_id = operation.get("value")
+        if not isinstance(attempt_id, str) or not attempt_id:
+            continue
+        attempts = task.get("attempts")
+        matches = [
+            (index, attempt)
+            for index, attempt in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(attempt, dict) and attempt.get("attempt_id") == attempt_id
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"root selection {task_key!r}: selected attempt is not unique")
+        index, attempt = matches[0]
+        if attempt.get("status") not in {"completed", "late_completed"}:
+            raise ValueError(f"root selection {task_key!r}: selected attempt is incomplete")
+        output_file = attempt.get("output_file")
+        expected_hash = attempt.get("result_sha256")
+        if not isinstance(output_file, str) or not output_file:
+            raise ValueError(f"root selection {task_key!r}: output_file is required")
+        if not isinstance(expected_hash, str) or SHA256_RE.fullmatch(expected_hash) is None:
+            raise ValueError(f"root selection {task_key!r}: result_sha256 is required")
+        try:
+            REPLY_SECURITY.validate_root_selected_attempt(
+                root,
+                task_key,
+                attempt_id,
+                attempt.get("attempt_dir"),
+                output_file,
+                label=f"root selection {task_key}",
+            )
+            snapshot = REPLY_SECURITY.read_relative(root, output_file, f"root selection {task_key}")
+        except REPLY_SECURITY.SecurityError as exc:
+            raise ValueError(f"root selection {task_key!r}: result is not safely readable") from exc
+        if snapshot.digest != expected_hash:
+            raise ValueError(f"root selection {task_key!r}: result SHA-256 mismatch")
+        try:
+            payload = REPLY_SECURITY.parse_json(snapshot, f"root selection {task_key}")
+        except REPLY_SECURITY.SecurityError as exc:
+            raise ValueError(f"root selection {task_key!r}: result is not valid JSON") from exc
+        try:
+            REPLY_SECURITY.validate_root_selected_attempt(
+                root,
+                task_key,
+                attempt_id,
+                attempt.get("attempt_dir"),
+                output_file,
+                payload=payload,
+                label=f"root selection {task_key}",
+            )
+        except REPLY_SECURITY.SecurityError as exc:
+            raise ValueError(f"root selection {task_key!r}: result identity/path mismatch") from exc
+        destination = REPLY_SECURITY.snapshot_path(root, snapshot)
+        relative_snapshot = str(destination.relative_to(root))
+        existing = attempt.get("result_snapshot_file")
+        if existing is not None:
+            if existing != relative_snapshot:
+                raise ValueError(f"root selection {task_key!r}: result_snapshot_file is not content-addressed")
+            try:
+                bound = REPLY_SECURITY.read_relative(root, existing, f"root selection {task_key} snapshot")
+            except REPLY_SECURITY.SecurityError as exc:
+                raise ValueError(f"root selection {task_key!r}: result snapshot is unreadable") from exc
+            if bound.digest != expected_hash or bound.data != snapshot.data:
+                raise ValueError(f"root selection {task_key!r}: result snapshot binding changed")
+            continue
+        raw_task_token = pointer[1:].split("/", 2)[1]
+        attempt_pointer = f"/tasks/{raw_task_token}/attempts/{index}/result_snapshot_file"
+        if attempt_pointer in bound_paths:
+            continue
+        bound_paths.add(attempt_pointer)
+        pending.setdefault(snapshot.path, snapshot)
+        extra.append({"op": "add", "path": attempt_pointer, "value": relative_snapshot})
+    if pending:
+        _bindings, created_paths = REPLY_SECURITY.materialize(
+            root, tuple(pending.values()), "root selected result snapshot"
+        )
+        if created is not None:
+            created.extend(created_paths)
+    return extra
 
 
 def _running_marker_is_protected(

@@ -28,6 +28,8 @@
 
 `claim_anchor.py` 成功生成 `attempts/amendment_review_oa_NN/attempt_NNN/claim_anchors.json` 后，必须用同一 `start_reply_stage_attempt.py` 的 `--bind-claim-anchor --expected-revision` 受检命令，在锁内一次同步 attempt 与 running marker；不得用通用 state patch 追加 anchor metadata。
 
+`reply-judge:oa_NN` 启动还必须由同一 helper 将 selected `reply-review-precheck:oa_NN` 的精确 result path 登记为 judge attempt input；judge 输出和后续候选/最终校验必须再次核对该文件实际 SHA-256、`schema_version=2` 与完整 basis 集合。缺少或不一致时不得启动、选择或继续下游。
+
 仅在已加载 `reply-office-action.md` 且 state 有对应 `reply_rounds.oa_NN_reply` 时，允许 `case-document:oa_NN:<role>` / `attempts/case_document_oa_NN_<role>/...`，以及实质修改后的 `reply-feature:oa_NN`、`reply-compare:oa_NN:<doc_id>`、`reply-judge:oa_NN` / 对应 `attempts/reply_<agent>_oa_NN.../`。这些 key 必须带 `reply_round_id`，只能消费轮次 task_info 和既有 selected D1/D2，绝不替代根任务或通用调度。`reply` attempt 的 `output_file` 必须位于 `attempts/reply_oa_NN/<attempt_id>/`；本轮固定 `reply_rounds/oa_NN_reply/` 文件名只是当前 selected 的 `delivery_file` 副本。旧 attempt/result 永远只指向自己的 attempt-local Markdown，不得指向会被后续 attempt 更新的根文件。
 
 协调者必须在登记 `running_tasks` 前核对这组映射；任一字段不一致时报告 `DOCUMENT_NAMESPACE_MISMATCH` 并停止启动该 attempt。尚未启动的错误登记应直接改正；已经启动或完成的既往 attempt 保持不可变，不重命名、不迁移。`case-document:oa_NN:<role>` 是唯一例外：必须由 `scripts/start_reply_case_document_attempt.py` 先完整校验，再以一次 state transaction 登记 task、attempt 和 `running_tasks`，随后独占创建精确目录；协调者和 `fetch` 都不得替代该 helper 的登记或 mkdir。

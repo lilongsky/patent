@@ -1,5 +1,7 @@
 import importlib.util
+import hashlib
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -803,6 +805,203 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                     protect_reply_selection=True,
                 )
             self.assertEqual(state_path.read_bytes(), before_duplicate)
+
+    def test_generic_root_selection_binds_feature_compare_judge_snapshots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tasks = {}
+            for task_key, agent in (("feature", "feature"), ("compare_D1", "compare"), ("judge", "judge")):
+                output = root / f"attempts/{task_key}/attempt_001/result.json"
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_text(
+                    json.dumps({"task_key": task_key, "attempt_id": "attempt_001"}),
+                    encoding="utf-8",
+                )
+                tasks[task_key] = {
+                    "agent": agent,
+                    "status": "completed",
+                    "attempts": [{
+                        "attempt_id": "attempt_001",
+                        "status": "completed",
+                        "attempt_dir": str(output.parent.relative_to(root)),
+                        "output_file": str(output.relative_to(root)),
+                        "result_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+                    }],
+                }
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps({"revision": 1, "tasks": tasks}), encoding="utf-8")
+            operations = [{
+                "op": "add",
+                "path": f"/tasks/{task_key}/selected_attempt",
+                "value": "attempt_001",
+            } for task_key in tasks]
+
+            self.assertEqual(
+                UPDATER.update_state(state_path, 1, operations, protect_reply_selection=True),
+                2,
+            )
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            for task_key in tasks:
+                attempt = updated["tasks"][task_key]["attempts"][0]
+                snapshot = attempt["result_snapshot_file"]
+                self.assertEqual(snapshot, f".reply-snapshots/{attempt['result_sha256']}.json")
+                self.assertEqual((root / snapshot).read_bytes(), (root / attempt["output_file"]).read_bytes())
+
+    def test_generic_root_selection_snapshot_validation_is_atomic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "attempts/feature/attempt_001/result.json"
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(
+                json.dumps({"task_key": "feature", "attempt_id": "attempt_001"}),
+                encoding="utf-8",
+            )
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps({
+                "revision": 1,
+                "tasks": {"feature": {
+                    "agent": "feature", "status": "completed",
+                    "attempts": [{
+                        "attempt_id": "attempt_001", "status": "completed",
+                        "attempt_dir": "attempts/feature/attempt_001",
+                        "output_file": "attempts/feature/attempt_001/result.json",
+                        "result_sha256": "0" * 64,
+                    }],
+                }},
+            }), encoding="utf-8")
+            before_state = state_path.read_bytes()
+            before_snapshots = set((root / ".reply-snapshots").glob("*") if (root / ".reply-snapshots").is_dir() else ())
+            with self.assertRaisesRegex(ValueError, "result SHA-256 mismatch"):
+                UPDATER.update_state(
+                    state_path,
+                    1,
+                    [{"op": "add", "path": "/tasks/feature/selected_attempt", "value": "attempt_001"}],
+                    protect_reply_selection=True,
+                )
+            self.assertEqual(state_path.read_bytes(), before_state)
+            after_snapshots = set((root / ".reply-snapshots").glob("*") if (root / ".reply-snapshots").is_dir() else ())
+            self.assertEqual(after_snapshots, before_snapshots)
+
+    def test_generic_root_selection_requires_output_inside_attempt_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempt_dir = root / "attempts/feature/attempt_001"
+            attempt_dir.mkdir(parents=True)
+            output = attempt_dir / "result.json"
+            payload = {"task_key": "feature", "attempt_id": "attempt_001"}
+            output.write_text(json.dumps(payload), encoding="utf-8")
+            other = root / "attempts/feature/other/result.json"
+            other.parent.mkdir(parents=True)
+            other.write_bytes(output.read_bytes())
+            another_attempt = root / "attempts/feature/attempt_002/result.json"
+            another_attempt.parent.mkdir(parents=True)
+            another_attempt.write_bytes(output.read_bytes())
+            symlink = attempt_dir / "symlink.json"
+            symlink.symlink_to(output)
+            hardlink = attempt_dir / "hardlink.json"
+            os.link(output, hardlink)
+            output_hash = hashlib.sha256(output.read_bytes()).hexdigest()
+            base = {
+                "revision": 1,
+                "tasks": {"feature": {
+                    "agent": "feature", "status": "completed",
+                    "attempts": [{
+                        "attempt_id": "attempt_001", "status": "completed",
+                        "attempt_dir": "attempts/feature/attempt_001",
+                        "output_file": "attempts/feature/attempt_001/result.json",
+                        "result_sha256": output_hash,
+                    }],
+                }},
+            }
+            cases = {
+                "sibling": "attempts/feature/other/result.json",
+                "another_attempt": "attempts/feature/attempt_002/result.json",
+                "attempt_dir": "attempts/feature/attempt_001",
+                "parent_traversal": "attempts/feature/attempt_001/../attempt_002/result.json",
+                "absolute": str(other.resolve()),
+                "symlink": str(symlink.relative_to(root)),
+                "hardlink": str(hardlink.relative_to(root)),
+                "dot_prefix": "./attempts/feature/attempt_001/result.json",
+                "dot_component": "attempts/feature/attempt_001/./result.json",
+                "double_slash": "attempts//feature/attempt_001/result.json",
+                "trailing_slash": "attempts/feature/attempt_001/result.json/",
+                "backslash": "attempts\\feature\\attempt_001\\result.json",
+                "windows_drive": "C:/attempts/feature/attempt_001/result.json",
+            }
+            for label, output_file in cases.items():
+                with self.subTest(path=label):
+                    state_path = root / "workflow_state.json"
+                    state_path.write_text(json.dumps(base), encoding="utf-8")
+                    before_state = state_path.read_bytes()
+                    before_snapshots = set(
+                        (root / ".reply-snapshots").glob("*")
+                        if (root / ".reply-snapshots").is_dir() else ()
+                    )
+                    current = json.loads(before_state)
+                    current["tasks"]["feature"]["attempts"][0]["output_file"] = output_file
+                    state_path.write_text(json.dumps(current), encoding="utf-8")
+                    before_state = state_path.read_bytes()
+                    with self.assertRaises(ValueError):
+                        UPDATER.update_state(
+                            state_path,
+                            1,
+                            [{
+                                "op": "add",
+                                "path": "/tasks/feature/selected_attempt",
+                                "value": "attempt_001",
+                            }],
+                            protect_reply_selection=True,
+                        )
+                    self.assertEqual(state_path.read_bytes(), before_state)
+                    after_snapshots = set(
+                        (root / ".reply-snapshots").glob("*")
+                        if (root / ".reply-snapshots").is_dir() else ()
+                    )
+                    self.assertEqual(after_snapshots, before_snapshots)
+
+    def test_generic_root_selection_publish_failure_removes_unreferenced_snapshots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "attempts/feature/attempt_001/result.json"
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(
+                json.dumps({"task_key": "feature", "attempt_id": "attempt_001"}),
+                encoding="utf-8",
+            )
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps({
+                "revision": 1,
+                "tasks": {"feature": {
+                    "agent": "feature", "status": "completed",
+                    "attempts": [{
+                        "attempt_id": "attempt_001", "status": "completed",
+                        "attempt_dir": "attempts/feature/attempt_001",
+                        "output_file": "attempts/feature/attempt_001/result.json",
+                        "result_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+                    }],
+                }},
+            }), encoding="utf-8")
+            before_state = state_path.read_bytes()
+            before_snapshots = set((root / ".reply-snapshots").glob("*") if (root / ".reply-snapshots").is_dir() else ())
+
+            def fail_before_publish():
+                raise OSError("injected publish failure")
+
+            with self.assertRaisesRegex(OSError, "injected publish failure"):
+                UPDATER.update_state_checked(
+                    state_path,
+                    1,
+                    lambda _snapshot: [{
+                        "op": "add",
+                        "path": "/tasks/feature/selected_attempt",
+                        "value": "attempt_001",
+                    }],
+                    before_replace=fail_before_publish,
+                )
+
+            self.assertEqual(state_path.read_bytes(), before_state)
+            after_snapshots = set((root / ".reply-snapshots").glob("*") if (root / ".reply-snapshots").is_dir() else ())
+            self.assertEqual(after_snapshots, before_snapshots)
 
     def test_generic_cli_rejects_reply_metadata_without_state_change(self):
         base = {

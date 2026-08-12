@@ -224,6 +224,17 @@ def _selected_task_output(root: Path, state: dict, task_key: str) -> str | None:
     if not isinstance(attempt, dict) or attempt.get("status") not in {"completed", "late_completed"}:
         raise ValueError(f"selected prior review {task_key} is incomplete")
     relative = attempt.get("output_file")
+    try:
+        SECURITY.validate_root_selected_attempt(
+            root,
+            task_key,
+            attempt_id,
+            attempt.get("attempt_dir"),
+            relative,
+            label=f"selected prior review {task_key}",
+        )
+    except SECURITY.SecurityError as exc:
+        raise ValueError(str(exc)) from exc
     resolve_regular_file(root, relative, f"selected prior review {task_key}")
     return relative
 
@@ -371,6 +382,7 @@ def _selected_recheck_result(
         "attempt_id": attempt_id,
         "result_file": attempt.get("output_file") if isinstance(attempt, dict) else None,
         "result_sha256": attempt.get("result_sha256") if isinstance(attempt, dict) else None,
+        "result_snapshot_file": attempt.get("result_snapshot_file") if isinstance(attempt, dict) else None,
     }
     errors: list[str] = []
     result, path = REPLY_VALIDATOR.selected_named_json(
@@ -390,6 +402,9 @@ def _recheck_context(
     )
     route, task_info_file = _selected_recheck_route(
         root, state, round_id, round_state, amendment, amendment_file
+    )
+    _precheck, precheck_file = _selected_precheck_input(
+        root, state, round_id, round_state, round_state["notice_round"]
     )
     errors: list[str] = []
     root_doc_ids = REPLY_VALIDATOR.selected_root_judge_doc_ids(root, state, errors)
@@ -421,8 +436,21 @@ def _recheck_context(
     compare_files: list[str] = []
     if route == "reuse_feature_compare_rerun_judge":
         root_errors: list[str] = []
-        _feature, feature_path, _feature_hash = REPLY_VALIDATOR.selected_root_result(root, state, "feature", "feature", root_errors)
-        compares = REPLY_VALIDATOR.selected_root_compares(root, state, root_doc_ids, root_errors)
+        _feature, feature_path, _feature_hash = REPLY_VALIDATOR.selected_root_result(
+            root,
+            state,
+            "feature",
+            "feature",
+            root_errors,
+            require_snapshot=True,
+        )
+        compares = REPLY_VALIDATOR.selected_root_compares(
+            root,
+            state,
+            root_doc_ids,
+            root_errors,
+            require_snapshot=True,
+        )
         _first_error(root_errors, "selected root recheck prerequisite")
         if feature_path is not None:
             feature_file = str(feature_path.relative_to(root))
@@ -442,6 +470,9 @@ def _recheck_context(
     input_files = [task_info_file, feature_file, *compare_files]
     if route == "reuse_feature_compare_rerun_judge":
         input_files.insert(1, amendment_file)
+    if stage == "reply-judge":
+        insert_at = 2 if route == "reuse_feature_compare_rerun_judge" else 1
+        input_files.insert(insert_at, precheck_file)
     return list(dict.fromkeys(input_files)), root_doc_ids, route
 
 

@@ -178,6 +178,37 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
             [self.files["case"], *prior],
         )
 
+    def test_selected_task_output_rejects_noncanonical_paths(self):
+        output = "attempts/feature/attempt_001/result.json"
+        path = self.root / output
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}\n", encoding="utf-8")
+        state = {"tasks": {"feature": {
+            "agent": "feature",
+            "reply_round_id": None,
+            "selected_attempt": "attempt_001",
+            "attempts": [{
+                "attempt_id": "attempt_001",
+                "status": "completed",
+                "attempt_dir": "attempts/feature/attempt_001",
+                "output_file": output,
+            }],
+        }}}
+        for candidate in (
+            output,
+            f"./{output}",
+            "attempts/feature/attempt_001/./result.json",
+            "attempts//feature/attempt_001/result.json",
+            f"{output}/",
+        ):
+            with self.subTest(output_file=candidate):
+                state["tasks"]["feature"]["attempts"][0]["output_file"] = candidate
+                if candidate == output:
+                    self.assertEqual(STARTER._selected_task_output(self.root, state, "feature"), output)
+                else:
+                    with self.assertRaisesRegex(ValueError, "canonical|components|paths are not safely relative"):
+                        STARTER._selected_task_output(self.root, state, "feature")
+
     def test_amendment_verify_accepts_exact_registered_claim_anchor(self):
         context = self.start("amendment-review")
         anchor = f"{context['attempt_dir']}/claim_anchors.json"
@@ -365,14 +396,17 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
         precheck = root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
         precheck.parent.mkdir(parents=True, exist_ok=True)
         precheck.write_text(json.dumps({
+            "schema_version": 2,
             "phase": "precheck", "task_key": "reply-review-precheck:oa_03", "attempt_id": "attempt_001",
             "reply_round_id": fixture.round_id, "notice_round": 3, "application_number": "CN2024000001A",
             "input_manifest_file": fixture.manifest_file, "input_manifest_sha256": fixture.manifest_sha,
             "input_hashes": fixture.input_hashes,
             "amendment_review_file": str(amendment_path.relative_to(root)),
             "amendment_review_sha256": hashlib.sha256(amendment_path.read_bytes()).hexdigest(),
+            "basis_ids": ["ck-1"],
             "points": [{
-                "point_id": 1, "argument_summary": "point", "claim_basis": "explicit",
+                "point_id": 1, "basis_id": "ck-1", "challenge_status": "none",
+                "used_in_prior_office_action": True, "argument_summary": "point", "claim_basis": "explicit",
                 "argument_merit": "unsupported", "outcome_impact": "none", "chain_coverage": "covered",
             }],
             "route": "rerun_feature_compare_judge", "uses_new_prior_art": False, "automatic_search": False,
@@ -496,10 +530,11 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
     def test_recheck_task_key_shapes(self):
         state = self.state_for("reply-review")
         state["reply_rounds"]["oa_03_reply"]["status"] = "reply_prechecked"
+        precheck = self.files["review"]
         with mock.patch.object(
             STARTER,
             "_recheck_context",
-            return_value=([self.files["case"]], ["D1"], "rerun_feature_compare_judge"),
+            return_value=([self.files["case"], precheck], ["D1"], "rerun_feature_compare_judge"),
         ):
             compare = STARTER.stage_context(
                 self.state_path, state, "reply-compare", 3, "attempt_001", "D1"
@@ -511,6 +546,7 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
         self.assertEqual(compare["attempt_dir"], "attempts/reply_compare_oa_03_D1/attempt_001")
         self.assertEqual(judge["task_key"], "reply-judge:oa_03")
         self.assertEqual(judge["attempt_dir"], "attempts/reply_judge_oa_03/attempt_001")
+        self.assertIn(precheck, judge["input_files"])
 
     def test_claim_anchor_subprocess_bind_and_verify_is_single_transaction(self):
         case, statement, authority = self._anchor_subprocess_fixture()
