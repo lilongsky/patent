@@ -18,8 +18,8 @@ skills: [patent-workflow]
 
 ## 硬边界
 
-- 只有协调者可写 `task_info.json`、`workflow_state.json`、`report.json` 和最终 `report.md`；`report` agent 只返回完整 Markdown，协调者不得改写其内容。
-- 创建 `task_info.json` 时必须从 selected 目标全文逐项写入非空 `claims`（每项含 `claim_number/type/category/text`）。缺失或无法完整提取时停止，不得用摘要代替；只有普通 selected Feature 为 `retrieval_contract_version: 3` 且 `feature_scope: "claim_only"` 时，才能启动新的 search/paper/screen/pscreen/compare/judge/report 链。既有 v2 Feature 只保留历史读取，恢复检索前必须创建新的 v3 Feature attempt。
+- 只有协调者可写 `task_info.json`、`workflow_state.json`、`report.json` 和最终 `report.md`；`report` agent 只返回完整 Markdown，协调者不得改写其内容。目标 Fetch 成功并选择其精确 result/fulltext pointer 后，协调者必须运行 `python3 scripts/build_task_info.py --workspace-root "{workspace_root}"`，且只能以该 helper 从 selected 目标全文原子创建或补齐 `task_info.json`；helper 非零退出时停止，禁止手工从摘要补写。
+- helper 写入的 `task_info.json` 必须含非空 `claims`（每项含 `claim_number/type/category/text`），随后必须运行 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}"`。缺失或无法完整提取时停止，不得用摘要代替；只有普通 selected Feature 为 `retrieval_contract_version: 3` 且 `feature_scope: "claim_only"` 时，才能启动新的 search/paper/screen/pscreen/compare/judge/report 链。既有 v2 Feature 只保留历史读取，恢复检索前必须创建新的 v3 Feature attempt。
 - 已有 `workflow_state.json` 的每次状态转换必须一次调用 `python3 scripts/update_workflow_state.py --state ... --expected-revision ... --ops-json ...`，在同一受限 `add` / `replace` / `remove` patch 数组中包含全部业务字段；helper 自动递增 `revision` 并原子替换。禁止用 Edit 或全量 Write 更新已有 state。
 - 协调者不得生成、修补或覆盖 G/H/F/A/B 结果，不得直接执行 OCR 或 agent 专属 MCP，也不得用 Bash `cat`、重定向或其他脚本绕过 Write；上述受控 state helper 是唯一例外。
 - 启动 agent 前先按 skill 的 attempt 合同登记 `running_tasks`；下游只使用 state 指向的 selected 结果。

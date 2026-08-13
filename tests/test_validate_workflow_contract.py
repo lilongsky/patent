@@ -3423,6 +3423,17 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
     def test_completed_selected_paper_attempt_passes(self):
         self.assertEqual(VALIDATOR.validate_task_workspace(self.make_task()), [])
 
+    def test_selected_target_requires_canonical_task_info(self):
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["target_patent"] = {"selected_f_attempt": "attempt_001"}
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+
+        errors = VALIDATOR.validate_task_workspace(root)
+
+        self.assertTrue(any("run scripts/build_task_info.py" in error for error in errors))
+
     def test_state_require_ocr_rejects_pypdf_override_after_dual_failure(self):
         root = self.make_task()
         state_path = root / "workflow_state.json"

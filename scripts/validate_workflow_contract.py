@@ -66,6 +66,13 @@ REPLY_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
 assert REPLY_VALIDATOR_SPEC and REPLY_VALIDATOR_SPEC.loader
 REPLY_VALIDATOR = importlib.util.module_from_spec(REPLY_VALIDATOR_SPEC)
 REPLY_VALIDATOR_SPEC.loader.exec_module(REPLY_VALIDATOR)
+TASK_INFO_BUILDER_PATH = ROOT / "scripts" / "build_task_info.py"
+TASK_INFO_BUILDER_SPEC = importlib.util.spec_from_file_location(
+    "build_task_info", TASK_INFO_BUILDER_PATH
+)
+assert TASK_INFO_BUILDER_SPEC and TASK_INFO_BUILDER_SPEC.loader
+TASK_INFO_BUILDER = importlib.util.module_from_spec(TASK_INFO_BUILDER_SPEC)
+TASK_INFO_BUILDER_SPEC.loader.exec_module(TASK_INFO_BUILDER)
 FETCH_RESULT_CONTRACT = _strict_json_loads(
     (ROOT / ".claude/skills/fetch-document/references/result-contract.json").read_text(encoding="utf-8")
 )
@@ -390,7 +397,7 @@ def validate_contract() -> list[str]:
 
     markers = {
         "CLAUDE.md": ["claude --agent coordinator", "workspace_root", "selected pointers"],
-        ".claude/agents/coordinator.md": ["patent-workflow", "reply-office-action.md", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\""],
+        ".claude/agents/coordinator.md": ["patent-workflow", "reply-office-action.md", "scripts/build_task_info.py", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\""],
         ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "references/reply-office-action.md", "never ask a subagent"],
         ".claude/agents/fetch.md": ["mode\": \"target_patent", "case_document", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "mcp__annas__article_download", "机器生成模板", "start_reply_case_document_attempt.py", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify"],
         ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "references/case-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
@@ -430,6 +437,7 @@ def validate_contract() -> list[str]:
         ".claude/rules/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
         ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts", "claim_quote"],
         "scripts/update_workflow_state.py": ["--expected-revision", "--ops-json", "fcntl.flock", "os.replace", "revision is managed by the helper", "update_state_checked", "Reply V1 selection/status is reserved", "selected_reply_precheck", "reply_prechecked"],
+        "scripts/build_task_info.py": ["selected target", "extract_claims", "validate_task_info", "os.replace", "TASK_INFO_BUILD_FAILED"],
         "scripts/prepare_reply_inputs.py": ["immutable", "notice_round", "PDF magic", "registered_current_claims"],
         "scripts/claim_anchor.py": ["claim_anchors.json", "--task-key", "--attempt-id", "workflow_state.json", "refusing to overwrite"],
         "scripts/start_reply_case_document_attempt.py": ["update_workflow_state.py", "validate_workflow_contract.py", "input_ready", "--verify", "--interrupt", "untrusted symlink"],
@@ -3810,6 +3818,22 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
     state = load_json(state_path, errors)
     if state is None:
         return errors
+
+    task_info_path = task_dir / "task_info.json"
+    target = state.get("target_patent")
+    target_selected = isinstance(target, dict) and isinstance(target.get("selected_f_attempt"), str)
+    require(
+        not target_selected or task_info_path.is_file(),
+        f"{task_info_path}: required after selecting target Fetch; run scripts/build_task_info.py",
+        errors,
+    )
+    if task_info_path.is_file():
+        task_info = load_json(task_info_path, errors)
+        if task_info is not None:
+            errors.extend(
+                f"{task_info_path}: {error}"
+                for error in TASK_INFO_BUILDER.validate_task_info(task_info)
+            )
 
     require(state.get("contract_version", 0) >= 4, f"{state_path}: contract_version 4 migration required", errors)
     tasks = state.get("tasks")
