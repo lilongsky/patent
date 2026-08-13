@@ -366,6 +366,7 @@ class M44Test(unittest.TestCase):
         self.assertEqual(attempts, [("failed", "paper_schema_validation_failed")])
 
     def test_paper_prompt_ab_requires_structured_tool_result(self):
+        self.assertIn("at most six discovery", runner._paper_prompt())
         context = {
             "case_id": CASE_ID, "paper_round_id": "paper_round_001",
             "paper_search_goal": "novelty_search", "task_info_path": "task_info.json",
