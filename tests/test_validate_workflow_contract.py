@@ -699,6 +699,30 @@ def epo_fallback_fixture(root, result_ids):
     screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return root, search_path, screen_path, raw_relative
 
+def claim_only_feature(feature_cn="步骤4、编码优化", claim_quote="步骤4、编码优化"):
+    return {
+        "retrieval_contract_version": 3,
+        "feature_scope": "claim_only",
+        "atomic_features": [{
+            "id": "F4",
+            "source_claim": 1,
+            "source_claim_type": "independent",
+            "source_claim_category": "method",
+            "claim_quote": claim_quote,
+            "feature_cn": feature_cn,
+            "translation_variants_en": ["coding optimization", "encoding optimisation"],
+        }],
+    }
+
+
+def claim_task_info():
+    return {"claims": [{
+        "claim_number": 1,
+        "type": "independent",
+        "category": "method",
+        "text": "步骤3、隐写编码分析：确定任意的待嵌入秘密信息是否均能成功嵌入；步骤4、编码优化",
+    }]}
+
 
 class RetrievalContractValidationTest(unittest.TestCase):
     def test_search_frontmatter_matches_registered_server_and_tools(self):
@@ -892,6 +916,28 @@ class RetrievalContractValidationTest(unittest.TestCase):
         errors = []
         VALIDATOR.validate_feature_result(Path("feature.json"), valid_feature_result(version=2), errors)
         self.assertEqual(errors, [])
+
+    def test_claim_only_feature_accepts_exact_claim_quote(self):
+        errors = []
+        VALIDATOR.validate_feature_result(
+            Path("feature.json"), claim_only_feature(), errors, claim_task_info()
+        )
+        self.assertEqual(errors, [])
+
+    def test_claim_only_feature_rejects_specification_expansion(self):
+        errors = []
+        VALIDATOR.validate_feature_result(
+            Path("feature.json"),
+            claim_only_feature("通过同义词替换填补缺失的编码状态"),
+            errors,
+            claim_task_info(),
+        )
+        self.assertTrue(any("feature_cn must equal claim_quote" in error for error in errors))
+
+    def test_claim_only_feature_requires_task_info_claims(self):
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), claim_only_feature(), errors)
+        self.assertTrue(any("task_info.claims must be a non-empty array" in error for error in errors))
 
     def test_search_accepts_distinct_machine_native_and_functional_tracks(self):
         errors = []

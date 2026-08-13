@@ -41,6 +41,8 @@ model: sonnet
 
 读取 `g_result_file`，再读取其指向的 `logs/enriched_candidates.json`。每篇论文的筛选依据仅限 title、abstract_slice、venue、year、authors、DOI 等元数据。
 
+同时核验 selected Feature 为 `retrieval_contract_version: 3`、`feature_scope: "claim_only"` 且逐项包含 `claim_quote`；不满足时输出 `CLAIM_ONLY_FEATURE_REQUIRED` 并停止。摘要匹配、覆盖和缺口只能针对这些 CF；不得使用 `task_info.abstract`、目标说明书、实施例或技术效果扩张目标特征。
+
 ### 步骤 2：摘要初筛
 
 对每篇候选按三要素评分。若 `g_result.paper_search_goal="gap_search"`，核心特征只看任务传入或 `g_result` 记录的 `target_features`，不要按全部 `feature` 特征稀释评分。

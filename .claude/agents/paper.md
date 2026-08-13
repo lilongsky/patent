@@ -47,6 +47,8 @@ Bash 仅用于创建本轮输出目录，不得用 shell 重定向、`cat` 或�
 - `paper_search_goal="gap_search"` 时还必须包含 `target_features`、`base_docs` 和 `previous_a_result_files`
 - 第二轮起必须传入 `previous_h_result_file`；若上一轮发生全文比对，还必须传入 `previous_a_confirmation`
 
+读取 selected Feature 后必须核验 `retrieval_contract_version: 3`、`feature_scope: "claim_only"` 和逐项 `claim_quote`；不满足时输出 `CLAIM_ONLY_FEATURE_REQUIRED` 并停止。查询只能来自 CF 的 `claim_quote` 及其忠实翻译/同义词；`task_info.abstract`、目标说明书、实施例和技术效果不得进入查询或目标特征。gap search 仍只能使用这些 CF ID。
+
 同一轮的本 attempt 所有输出必须写入任务指定的 `attempt_dir`。一次调用只执行一个论文 round 的一个 attempt，不得覆盖历史轮次或其他 attempt。
 
 写入前先 Read 检查 `output_file` 和 `log_dir/enriched_candidates.json`：
@@ -76,7 +78,7 @@ Bash 仅用于创建本轮输出目录，不得用 shell 重定向、`cat` 或�
    - 使用免费 `/api/paper/search`
    - 只用于已知标题定位或补 DOI，不用于宽泛主题搜索
 
-`gap_search` 轮必须围绕 `target_features` 检索：优先使用缺口特征本身、同义词、上位/下位表达，以及 `compare` 确认的技术问题；不得因 `feature.paper_search_recommended=false` 跳过。
+`gap_search` 轮必须围绕 `target_features` 检索：优先使用对应 CF 的 `claim_quote`、忠实同义词和上位/下位表达，以及不超出权利要求文字的技术问题；不得因 `feature.paper_search_recommended=false` 跳过，也不得引入目标说明书限定。
 
 ## 元数据补齐
 

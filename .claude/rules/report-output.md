@@ -15,7 +15,7 @@ description: 最终 report.json 和 report.md 的输出契约
 
 ## report.md 必须体现
 
-- 按权利要求类别和 F 展示本申请特征、对比文件、证据文本、位置、compare 对应解释和完全/部分/未公开结论。
+- 按权利要求类别和 F 逐字展示 selected claim-only Feature 的 `claim_quote`、对比文件、证据文本、位置、compare 对应解释和完全/部分/未公开结论。目标摘要、说明书、实施例或技术效果中未写入 `claim_quote` 的内容不得成为当前权利要求特征、区别特征或授权理由。
 - 只有 `evidence_type=direct_quote` 的内容可标为“对比文件逐字原文”；`faithful_summary` 必须标为“忠实概括”；`none` 明确写“compare 未提供可定位原文”，不得补写或编造。
 - 方法—装置、方法—系统、方法—介质等平行权利要求分组展示 `claim_relations.feature_pairs`，同时单列相关类别的差异和新增限定；功能对应不自动等于装置或系统限定完全公开。
 - 新颖性依据《专利法》第二十二条第二款。

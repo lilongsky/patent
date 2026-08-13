@@ -20,7 +20,7 @@ model: fable
 **工作目录**：任务消息传入的绝对 `workspace_root`。所有相对输入、输出、`attempt_dir`、`log_dir` 和 MCP `output_file` 都只能解析为 `workspace_root/{relative_path}`；禁止根据 `publication_number`、`project_path` 或进程 cwd 重新拼接 `workspace/{publication_number}`。
 
 ### 输入文件
-- 任务消息指定的 `feature_result_file` - selected `feature` 结果
+- 任务消息指定的 `feature_result_file` - selected claim-only `feature` v3 结果
 - 任务消息指定的 `task_info_file` - 任务信息
 - 任务消息指定的 `previous_d_result_file`（如有）- 上一轮 selected `screen` 结果，用于 `re_search_suggestion`
 - 任务消息指定的 `previous_a_result_files`（如有）- 上一轮 selected `compare` 全文确认结果
@@ -72,6 +72,8 @@ model: fable
 
 若 `compare` 与 `screen` 冲突，以 `compare` 为准。
 
+读取 selected Feature 后必须核验 `retrieval_contract_version: 3`、`feature_scope: "claim_only"`，且每个目标 F 均有 `claim_quote`。不满足时写出 `status: "failed"`、`error: "CLAIM_ONLY_FEATURE_REQUIRED"` 并停止。检索式及覆盖判断只能使用这些 CF 的 `claim_quote` 及其忠实翻译/同义词；`task_info.abstract`、目标说明书、实施例和不在 `claim_quote` 中的技术效果不得成为检索词、必要条件或覆盖依据。`technical_problem` 只可辅助组织表达，不得引入权利要求原文之外的限制。
+
 先判定本轮 `search_goal`：
 - `novelty_search`（默认）：寻找单篇公开尽可能多必要技术特征的现有技术。
 - `gap_search`：selected `screen` / `pscreen` / `compare` 已形成实际缺口后，围绕 route 冻结的目标特征补充检索。
@@ -122,7 +124,7 @@ model: fable
 - `novelty_search` 还必须构建 `functional_chain`：从至少两个必要特征提取“动作—对象—结果”关系，不依赖单一领域术语。`gap_search` / `common_knowledge_evidence` 则继续构建 `target_feature_proximity`，并按下文的代理词与桥接词规则执行。
 - `gap_search` 检索式不得只搜目标缺口特征的直译词；还必须考虑摘要中可能只出现代理线索、但全文中可能公开目标缺口特征的情况，构建代理检索词和桥接关系词。
 - CPC/IPC 只可用于压缩某条过宽查询；每轮至少一条 accepted 召回查询不得以分类号为必要条件，避免分类索引缺失造成漏检。
-- 权利要求概念的下位实现、实施例或推定代理词可以用于精确查询，但不得成为所有 accepted 查询的共同必要条件。至少一条 accepted 查询必须保持权利要求概念的原始抽象层级；不得无依据收窄保护范围。
+- 权利要求概念的通用下位实现或推定代理词可以用于精确查询，但不得来自目标说明书，也不得成为所有 accepted 查询的共同必要条件。至少一条 accepted 查询必须直接保持 `claim_quote` 的原始抽象层级；不得无依据收窄保护范围。
 - 可以在本轮内多次调用 EPO 试探数量；只把 `1 <= total_results <= 80` 且技术目的明确的查询标记为 accepted。0 结果查询可记录为 rejected，但不能用于证明检索覆盖充分。
 
 #### EPO v3 SearchOutput / accepted query contract
@@ -328,7 +330,7 @@ S3: S1 AND S2
 
 轮次级必须输出 `query_diversity`。若所有 accepted 查询共同强制使用某个下位实现/代理词，将其列入 `narrowing_terms_required_by_all_accepted_queries`，并把 `claim_scope_recall_query_present` 写为 false；该结果不能支持覆盖充分或 novelty 终止。
 
-本轮如为 `gap_search`，任务消息中的 route `target_features` 是不可扩大的权威集合；目标特征文本和检索词以 selected `feature.atomic_features` 中对应 ID 为准。若 selected compare 含同一 ID 的 `feature_matrix`、`unmatched_features`、`partially_matched_features`、`technical_problem_match` 或 `confidence`，只将其作为补充上下文；没有 compare 或 compare 中没有该 ID 的记录不得导致失败。不得加入 compare 中的其他缺口特征。本轮如为 `common_knowledge_evidence`，必须根据 `judge` 输出的 `evidence_search_request.features` 和 `search_focus` 自行确定检索重点。上游只冻结目标范围，不提供完整检索式；CQL 字段、prox、截断、同义词扩展和结果压缩仍由 `search` 独立完成。
+本轮如为 `gap_search`，任务消息中的 route `target_features` 是不可扩大的权威集合；目标特征文本和检索词以 selected claim-only `feature.atomic_features` 中对应 ID 的 `claim_quote` 为准。若 selected compare 含同一 ID 的 `feature_matrix`、`unmatched_features`、`partially_matched_features`、`technical_problem_match` 或 `confidence`，只将其作为补充上下文；没有 compare 或 compare 中没有该 ID 的记录不得导致失败。不得加入 compare 中的其他缺口特征，也不得把目标说明书内容变成缺口特征。本轮如为 `common_knowledge_evidence`，必须根据 `judge` 输出的 `evidence_search_request.features` 和 `search_focus` 自行确定检索重点。上游只冻结目标范围，不提供完整检索式；CQL 字段、prox、截断、同义词扩展和结果压缩仍由 `search` 独立完成。
 
 ### CQL 截断符（通配符）规则（必须遵守）
 

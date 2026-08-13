@@ -45,7 +45,7 @@ model: opus
    - 专利输出中的 `source_round_id`、`search_goal`、`d_result_file` 必须逐字继承 selected F；因此 `local_pdf_ocr` 输出 `d_result_file: null`。任一来源指针不一致时停止，不得猜测或扫描目录。
 3. 读取待评审文档的全文（如存在）：
    - `read(file_path="{project_path}/workspace/{publication_number}/{fulltext_file}")`
-4. 进行特征比对分析（基于本申请权利要求 + `feature` 特征）
+4. 进行特征比对分析（只基于本申请权利要求 + selected claim-only `feature`）
 5. 使用 Write 工具写入：
    - `write(file_path="{project_path}/workspace/{publication_number}/{output_file}", content="{json}")`
 
@@ -57,14 +57,16 @@ model: opus
 
 ### 比对基准
 
-**重要**：必须同时基于两个基准进行比对：
+**重要**：必须同时基于两个相互校验的 claim-only 基准进行比对：
 
 1. **本申请的完整权利要求**
-   - 从 `task_info.json` 或专利正文中获取
+   - 只能从 `task_info.json.claims` 获取；缺失或不完整时停止，不得从摘要或目标说明书补齐
 
 2. **`feature` 的原子特征**
-   - 包含特征的同义词扩展
-   - 包含技术问题描述
+   - 必须为 `retrieval_contract_version: 3`、`feature_scope: "claim_only"`，逐项以 `claim_quote` 为匹配边界
+   - 翻译和同义词只用于定位等价表达，不得形成 `claim_quote` 之外的新限制；技术问题只作背景，不是必要特征
+
+任一前置条件不满足时输出 `CLAIM_ONLY_FEATURE_REQUIRED` 并停止。目标专利的摘要、说明书、实施例和技术效果不得进入当前权利要求的特征矩阵；候选对比文件仍可从其全文任何部分取得公开证据。
 
 ### 新颖性判断原则
 
@@ -103,6 +105,8 @@ model: opus
 - **等价替换**：以实质相同的技术手段替换
 - **部分公开**：公开了组成部件或上位概念，但未公开完整逻辑关系、参数约束、时序关系或技术效果
 - **未公开**：不存在该特征或相关描述
+
+上述判断以 `claim_quote` 为准。不得因为候选文件没有公开目标说明书中的实现细节而把一个已覆盖宽泛 CF 的特征判为 `partial` 或 `unmatched`；也不得把说明书细节写入 `distinguishing_features_if_d1`、`novelty_destroyed` 或 `inventive_step_concern` 的理由。
 
 必须形成逐特征矩阵。selected `atomic_features` 中每个 F 必须在 `feature_matrix` **恰好出现一次**，包括方法、装置、系统、介质等平行权利要求的 F；不能只输出主方法权利要求或 `matched_features` / `unmatched_features` 汇总。
 

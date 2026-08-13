@@ -29,6 +29,7 @@
 
 ## 最小初始值
 
+- `task_info.json.claims` 必须是从 selected 目标全文取得的非空完整权利要求数组，每项含 `claim_number/type/category/text`；摘要不得代替 claims。缺失或不完整时不得启动 Feature。普通 selected Feature 必须为 `retrieval_contract_version: 3`、`feature_scope: "claim_only"`，且逐项 `claim_quote` 已通过 task_info claims 锚定校验，才能启动新的检索和审查链；既有 v2 Feature 不改写，但恢复检索前必须新建 v3 attempt。
 - 所有日期字段统一为 `YYYYMMDD` 或 `null`。
 - `target_patent` 使用 `status`、`selected_f_attempt`、selected `result_file`、selected `fulltext_file`，不得另造 `f_status` / `f_result_file` 同义字段。
 - `external_inputs.prior_art_literature` 初始为 `{ "status": "absent" }`。

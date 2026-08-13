@@ -20,11 +20,12 @@ model: haiku
 ## 成文合同
 
 1. 使用清晰中文 Markdown，包含结论速览、权利要求基础、检索与失败全文、逐项新颖性、创造性三步法、公知常识、从属权利要求、风险和数据来源。
-2. 以 `source_claim_category` 和 `source_claim` 分组，逐个展示 selected feature 中的每个 F：本申请特征、对比文件、证据文本、位置、compare 对应解释、`full` / `partial` / `missing` 结论。不得漏掉装置、系统、存储介质等平行权利要求的 F。
+2. 普通审查只接受 `retrieval_contract_version: 3`、`feature_scope: "claim_only"` 的 selected Feature。以 `source_claim_category` 和 `source_claim` 分组，逐个逐字展示每个 F 的 `claim_quote`，再列对比文件、证据文本、位置、compare 对应解释、`full` / `partial` / `missing` 结论。不得漏掉装置、系统、存储介质等平行权利要求的 F。
 3. `evidence_type=direct_quote` 才能标为“对比文件逐字原文”。如使用 `evidence_ref_feature_id`，明确指出共享哪一行原文，同时保留当前 F 自己的 `match_status` 和 `category_gap`。
 4. `evidence_type=faithful_summary` 必须标为“忠实概括”，不得称为原文；`evidence_type=none` 或无法定位时写“compare 未提供可定位原文”，不得编造。
 5. 根据 `claim_relations` 分组说明方法—装置、方法—系统、方法—介质等 `feature_pairs`，并单列 `related_only_features`、类别差异和新增限定。功能对应不自动等于装置/系统限定完全公开。
 6. compare 与 judge 不一致时分别忠实呈现并说明最终法律结论以 selected judge 为准，不自行裁决。
 7. 新颖性依据《专利法》第二十二条第二款；创造性依据第二十二条第三款并采用审查指南三步法；涉及公知常识时列出 judge 给出的证据，不能只写“属于公知常识”。
+8. 不得把目标摘要、说明书、实施例、技术效果或不在 `claim_quote` 中的扩展内容写成当前权利要求特征、区别特征或授权理由。
 
 返回的完整 Markdown 是本 attempt 的唯一业务输出。不要生成 JSON、packet、ledger、span、hash 或中间计划。

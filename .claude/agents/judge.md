@@ -44,6 +44,7 @@ model: opus
    - 逐一读取任务指定的 `a_result_files`
    - 如存在，读取 `b_evidence.json`，仅用于补充公知常识证据
    - 如存在，必须读取任务指定的 `prior_art_literature_file`；逐一读取 `h_result_files`；对拟采用的重要文献，只读取 `external_text_files` 中的 selected attempt artifact
+   - 普通审查的 selected Feature 必须为 `retrieval_contract_version: 3`、`feature_scope: "claim_only"`，每个 F 均有经 `task_info.json.claims` 锚定的 `claim_quote`；不满足时返回 `CLAIM_ONLY_FEATURE_REQUIRED`。回案重审仍按其锁定 claims basis 和独立校验合同执行。
 3. **外部现有技术准入审查：**
    - `prior_art_literature.json` 是外部工具写入的候选结果，不是已核验法律结论。其 `matched_features`、`core_judgment`、`distinction_from_patent` 只能作为检索线索。
    - 以 `task_info.json.prior_art_cutoff_date` 为唯一流水线日期边界重新核验。外部文件使用申请日、年份过滤或其他边界时，不得直接沿用。
@@ -51,7 +52,7 @@ model: opus
    - WebFetch/WebSearch 只允许用于核验外部文件已经列出的 URL、公开日期、版本和公众可得性；不得由 `judge` 自行发起新的普通现有技术检索。
    - 优先依据 `fetch` 正规化后的 selected 全文 artifact 交叉复核；任务未提供对应 selected artifact 时只能使用外部 JSON 中的摘要，并标记 `evidence_level: "abstract_only"`。不得自行下载、解析、OCR 或转换任何文件，也不得假装已读取原始 PDF/HTML。
    - 外部文献和论文分支文献统一使用逻辑证据 ID `NPL:{external_doc_id}`，例如 `NPL:D1`、`NPL:paper_001`。论文 A 文件使用 `a_results/NPL_{external_doc_id}.json`，以文件内的 `doc_id` / `external_doc_id` 为准，不得从文件名反推证据 ID。
-4. **交叉质证（Cross-Examination）：** 不能直接采信 `compare` 或外部文件的 matched 结论。必须将 evidence 与原始权利要求原文进行文字与逻辑对撞。若 evidence 不足以证明权利要求的‘逻辑约束’或‘参数控制’，`judge` 有权且必须推翻其结论，判定为缺失特征（Missing Feature）。
+4. **交叉质证（Cross-Examination）：** 不能直接采信 `compare` 或外部文件的 matched 结论。必须将 evidence 与 `task_info.json.claims` 原文及各 F 的 `claim_quote` 进行文字与逻辑对撞。若 evidence 不足以证明权利要求的‘逻辑约束’或‘参数控制’，`judge` 有权且必须推翻其结论，判定为缺失特征（Missing Feature）。反过来，目标摘要、说明书、实施例、技术效果或 Feature 扩展词中不在 `claim_quote` 内的内容，不能成为区别特征、未公开理由或授权依据。
 5. 进行新颖性/创造性最终判断。`judge` 是最终判断节点，不发起普通补充检索，不设计检索式；但若要以“公知常识”补足区别特征且现有独立证据不足，必须输出 `evidence_search_request` 请求公知常识证据检索。
    - `paper_search_recommended` 只表示 Feature 建议的整体/novelty 来源优先级。禁止把 false 写成“论文未检索”的原因，也不得用它覆盖实际 gap route。
    - `confirmed_partial` 只评价单篇文献能否作为 D1/组合基础。禁止把 false 写成“无检索缺口”或跳过 gap search 的理由。

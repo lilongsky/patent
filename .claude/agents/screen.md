@@ -20,7 +20,7 @@ model: sonnet
 - 任务消息指定的 `c_result_file` - selected `search` attempt（包含 `log_file` 或 `log_files` 引用）
 - 当前 selected patent-gap 的 accepted PatSnap Search v3 必须包含 `enrichment_manifest`；先读取其 publication-number handoff、`enriched_candidate_log`，再按 log 中的 EPO raw evidence pointers 读取补齐摘要所需事实。真实无 accepted/error fallback 为 EPO-only，不包含该 manifest。Screen 不调用 EPO 摘要工具，也不得在筛选后补调摘要。
 - `c_result_file` 指向的 attempt 日志 - **核心输入**（含摘要；一轮可有多条不同目的的 CQL）
-- 任务消息指定的 `feature_result_file` - 原子特征
+- 任务消息指定的 `feature_result_file` - selected claim-only 原子特征 v3
 - 任务消息指定的 `task_info_file` - 任务信息
 - 任务消息指定的 `previous_a_result_files`（仅 gap_search 如有）- selected `compare` 全文盲审结果，用于理解 `base_docs` 和 `target_features`
 
@@ -47,6 +47,8 @@ model: sonnet
 2. **通过 Read 工具读取 publication-number handoff、enriched candidate log 及其 EPO raw evidence pointers**，获取全量已去重候选和 EPO 补齐的摘要事实。P002 双语 raw evidence、handoff、EPO batch evidence、enriched log 均不可变；不得把 Search/Screen 的 accepted、total、cap、query hash 或 provider success 重新写成竞争真相。
 3. 读取任务指定的 `feature_result_file` 和 `task_info_file`。
 4. 从本轮 `c_result_file` 的 `search_goal` 判断筛选目标：`novelty_search` / `gap_search` / `common_knowledge_evidence`。`screen` 只做摘要层面的候选过滤，不作新颖性/创造性法律判断。
+
+读取 selected Feature 后必须核验 `retrieval_contract_version: 3`、`feature_scope: "claim_only"` 和逐项 `claim_quote`；不满足时输出 `CLAIM_ONLY_FEATURE_REQUIRED` 并停止。匹配、评分、覆盖和重搜建议只能针对这些 CF。`task_info.abstract`、目标说明书、实施例、技术效果以及 Feature 翻译中超出 `claim_quote` 的内容均不得作为目标特征或未公开理由。
 
 ### 步骤 2：质量裁决 (KPI 把关)
 你必须判断本轮检索是否为“有效轮次”：
@@ -173,7 +175,7 @@ v3 结果只增加最小 pointer，不复制事实：
 #### 2. 技术问题是否相同
 - 现有技术与本专利针对相同的技术缺陷 | 达到的技术效果是否相同
 #### 3. 技术方案是否相同
-- 结构特征、方法步骤是否相同或等价替换 | 功能实现方式是否实质相同
+- 只判断候选摘要是否出现 CF 的权利要求文字所要求的结构、步骤或关系；实现方式或技术效果未写入 `claim_quote` 时不得提高或降低匹配结论
 
 ### 相关性评分规则
 #### 默认新颖性检索（`novelty_search`）

@@ -390,7 +390,7 @@ def validate_contract() -> list[str]:
 
     markers = {
         "CLAUDE.md": ["claude --agent coordinator", "workspace_root", "selected pointers"],
-        ".claude/agents/coordinator.md": ["patent-workflow", "reply-office-action.md", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker"],
+        ".claude/agents/coordinator.md": ["patent-workflow", "reply-office-action.md", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\""],
         ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "references/reply-office-action.md", "never ask a subagent"],
         ".claude/agents/fetch.md": ["mode\": \"target_patent", "case_document", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "mcp__annas__article_download", "机器生成模板", "start_reply_case_document_attempt.py", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify"],
         ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "references/case-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
@@ -401,8 +401,9 @@ def validate_contract() -> list[str]:
         ".claude/skills/fetch-document/references/case-document.md": ["start_reply_case_document_attempt.py", "--verify", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED"],
         ".claude/skills/fetch-document/scripts/validate_fetch_result.py": ["load_contract", "template_for_mode", "char_count mismatch", "local_pdf_ocr attempts must use only local PDF or OCR sources", "case_document source_copy_path must be an immutable reply input path"],
         "mcp_servers_mac/epo-ops-mcp/main.go": ["EPO OPS fulltext does not support CN publications", "get_patent_fulltext"],
-        ".claude/agents/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径"],
-        ".claude/agents/compare.md": ["selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null", "每次调用只处理**一个** `doc_id`", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}", "compare_NPL_{external_doc_id}"],
+        ".claude/agents/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径", "CLAIM_ONLY_FEATURE_REQUIRED"],
+        ".claude/agents/paper.md": ["CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        ".claude/agents/compare.md": ["selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null", "每次调用只处理**一个** `doc_id`", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}", "compare_NPL_{external_doc_id}", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
         ".claude/agents/feature.md": [
             "retrieval_contract_version",
             '"retrieval_contract_version": 3',
@@ -414,16 +415,20 @@ def validate_contract() -> list[str]:
             "$W2",
             "$SEN",
             "PatSnap 查询",
+            "feature_scope",
+            "claim_quote",
+            "INSUFFICIENT_CLAIMS",
         ],
-        ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败", "publication_number_handoff", "get_patent_abstracts", "patsnap-enriched-candidate-log-v2", "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql", "raw_sha256", "规范化 `patent_id`", "规范化 country+document-number root", "任一 A-kind", "不合成任何 kind", "B/C provenance", "同一 batch 同一规范 PN", "跨 batch duplicate", "publication_not_found", "每个输入恰有一条结果状态"],
-        ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted", "enriched candidate log", "candidate_rankings", "摘要工具不得在 Screen 之后调用", "selected Feature v3", "accepted 查询", "规范化 country+document-number root", "A-kind 优先", "handoff 只做初步过滤", "normalized `patent_id`", "`apno`/application number", "不得仅凭标题相似猜 family", "canonical first A", "不得分类为 duplicate"],
-        ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists", "scripts/update_workflow_state.py", "同一受限", "禁止用 Edit 或全量 Write", "不构成整批屏障", "不等待其余 fetch", "有效纯 Markdown"],
+        ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败", "publication_number_handoff", "get_patent_abstracts", "patsnap-enriched-candidate-log-v2", "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql", "raw_sha256", "规范化 `patent_id`", "规范化 country+document-number root", "任一 A-kind", "不合成任何 kind", "B/C provenance", "同一 batch 同一规范 PN", "跨 batch duplicate", "publication_not_found", "每个输入恰有一条结果状态", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted", "enriched candidate log", "candidate_rankings", "摘要工具不得在 Screen 之后调用", "selected Feature v3", "accepted 查询", "规范化 country+document-number root", "A-kind 优先", "handoff 只做初步过滤", "normalized `patent_id`", "`apno`/application number", "不得仅凭标题相似猜 family", "canonical first A", "不得分类为 duplicate", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists", "scripts/update_workflow_state.py", "同一受限", "禁止用 Edit 或全量 Write", "不构成整批屏障", "不等待其余 fetch", "有效纯 Markdown", "task_info.json.claims", "feature_scope: \"claim_only\""],
         ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}", "scripts/update_workflow_state.py", "JSON/JSONL", "report.invalid.md", "start_reply_stage_attempt.py", "不得手写 running marker"],
-        ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id", "user_provided_local_pdf", "local_pdf_path", "source_result_file: null", "不得等待同轮其余 `fetch`", "不得在委派消息中重排来源", "current_patent_gap_round_id", "validator 只用这个 state pointer 选择当前轮", "publication-number handoff", "get_patent_abstracts", "evidence_schema_version: 3", "request.original_keywords"],
+        ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id", "user_provided_local_pdf", "local_pdf_path", "source_result_file: null", "不得等待同轮其余 `fetch`", "不得在委派消息中重排来源", "current_patent_gap_round_id", "validator 只用这个 state pointer 选择当前轮", "publication-number handoff", "get_patent_abstracts", "evidence_schema_version: 3", "request.original_keywords", "feature_scope: \"claim_only\"", "claim_quote"],
         ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "gap_source_routes", "paper_a_confirmation", "不得等待同轮其余 `fetch`"],
-        ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成", "selected precheck", "presumed_established", "普通 `judge`", "basis_ids"],
+        ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成", "selected precheck", "presumed_established", "普通 `judge`", "basis_ids", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        ".claude/agents/report.md": ["feature_scope: \"claim_only\"", "claim_quote"],
         ".claude/rules/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
-        ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts"],
+        ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts", "claim_quote"],
         "scripts/update_workflow_state.py": ["--expected-revision", "--ops-json", "fcntl.flock", "os.replace", "revision is managed by the helper", "update_state_checked", "Reply V1 selection/status is reserved", "selected_reply_precheck", "reply_prechecked"],
         "scripts/prepare_reply_inputs.py": ["immutable", "notice_round", "PDF magic", "registered_current_claims"],
         "scripts/claim_anchor.py": ["claim_anchors.json", "--task-key", "--attempt-id", "workflow_state.json", "refusing to overwrite"],
@@ -612,7 +617,16 @@ def validate_fetch_attempt(
         )
 
 
-def validate_feature_result(result_path: Path, result: dict, errors: list[str]) -> None:
+def normalize_claim_fragment(value: object) -> str:
+    return re.sub(r"\s+", "", value) if isinstance(value, str) else ""
+
+
+def validate_feature_result(
+    result_path: Path,
+    result: dict,
+    errors: list[str],
+    task_info: dict | None = None,
+) -> None:
     version = result.get("retrieval_contract_version")
     require(
         version in {2, 3},
@@ -621,6 +635,24 @@ def validate_feature_result(result_path: Path, result: dict, errors: list[str]) 
     )
     features = result.get("atomic_features")
     require(isinstance(features, list) and features, f"{result_path}: atomic_features must be a non-empty array", errors)
+    claim_only = result.get("retrieval_contract_version") == 3
+    claims_by_number: dict[int, dict] = {}
+    if claim_only:
+        require(result.get("feature_scope") == "claim_only", f"{result_path}: feature_scope must be claim_only", errors)
+        claims = task_info.get("claims") if isinstance(task_info, dict) else None
+        require(isinstance(claims, list) and claims, f"{result_path}: task_info.claims must be a non-empty array", errors)
+        for claim in claims if isinstance(claims, list) else []:
+            if not isinstance(claim, dict):
+                errors.append(f"{result_path}: task_info claim must be an object")
+                continue
+            number = claim.get("claim_number")
+            require(type(number) is int and number > 0, f"{result_path}: task_info claim_number must be a positive integer", errors)
+            require(claim.get("type") in {"independent", "dependent"}, f"{result_path}: task_info claim {number!r} has invalid type", errors)
+            require(isinstance(claim.get("category"), str) and bool(claim.get("category")), f"{result_path}: task_info claim {number!r} needs category", errors)
+            require(isinstance(claim.get("text"), str) and bool(normalize_claim_fragment(claim.get("text"))), f"{result_path}: task_info claim {number!r} needs text", errors)
+            if type(number) is int and number > 0:
+                require(number not in claims_by_number, f"{result_path}: duplicate task_info claim {number}", errors)
+                claims_by_number[number] = claim
     for feature in features if isinstance(features, list) else []:
         if not isinstance(feature, dict):
             errors.append(f"{result_path}: atomic feature must be an object")
@@ -649,6 +681,19 @@ def validate_feature_result(result_path: Path, result: dict, errors: list[str]) 
             f"{result_path}: feature {feature.get('id')!r} v3 requires 2-4 non-empty Chinese key_terms_cn with clean term syntax",
             errors,
         )
+        source_claim = feature.get("source_claim")
+        claim = claims_by_number.get(source_claim)
+        quote = normalize_claim_fragment(feature.get("claim_quote"))
+        feature_cn = normalize_claim_fragment(feature.get("feature_cn"))
+        require(claim is not None, f"{result_path}: feature {feature.get('id')!r} references unknown source_claim {source_claim!r}", errors)
+        require(bool(quote), f"{result_path}: feature {feature.get('id')!r} needs claim_quote", errors)
+        require(feature_cn == quote, f"{result_path}: feature {feature.get('id')!r} feature_cn must equal claim_quote", errors)
+        if claim is not None:
+            require(quote in normalize_claim_fragment(claim.get("text")), f"{result_path}: feature {feature.get('id')!r} claim_quote is not in source claim", errors)
+            require(feature.get("source_claim_type") == claim.get("type"), f"{result_path}: feature {feature.get('id')!r} source_claim_type mismatch", errors)
+            require(feature.get("source_claim_category") == claim.get("category"), f"{result_path}: feature {feature.get('id')!r} source_claim_category mismatch", errors)
+
+
 def _v3_keys(value: object, required: set[str], optional: set[str], label: str, errors: list[str]) -> bool:
     if not isinstance(value, dict):
         errors.append(f"{label}: must be an object")
@@ -658,6 +703,8 @@ def _v3_keys(value: object, required: set[str], optional: set[str], label: str, 
     require(not missing, f"{label}: missing {', '.join(missing)}", errors)
     require(not unknown, f"{label}: unknown fields {', '.join(unknown)}", errors)
     return not missing and not unknown
+
+
 def _v3_date(value: object) -> bool:
     try:
         return isinstance(value, str) and DATE_RE.fullmatch(value) is not None and datetime.strptime(value, "%Y%m%d") is not None
@@ -3947,8 +3994,9 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                         f"{result_path}: Feature retrieval_contract_version 2 or 3 required",
                                         errors,
                                     )
-                                    if version in {2, 3}:
-                                        validate_feature_result(result_path, result, errors)
+                                    if not is_legacy and version in {2, 3}:
+                                        task_info = load_json(task_dir / "task_info.json", errors) if version == 3 else None
+                                        validate_feature_result(result_path, result, errors, task_info)
                                 elif task.get("agent") in {"search", "screen"}:
                                     version = result.get("retrieval_contract_version")
                                     binding_required = _m4_round_task_registered(state, task_key, task["agent"])
