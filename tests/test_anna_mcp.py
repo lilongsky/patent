@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import sys
@@ -129,6 +130,49 @@ class AnnaClientTest(unittest.TestCase):
             self.assertEqual(value, {"status": "failed", "error_class": "anna_tool_failed"})
             self.assertNotIn("10.1000/p1", json.dumps(value))
             client.close()
+
+    def test_source_loader_starts_mcp_subcommand(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "mcp_servers_mac/annas-mcp/annas-mcp"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"fake anna binary")
+            binary.chmod(0o700)
+            digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+            with mock.patch("patent_review.anna_mcp.ANNA_BINARY_SHA256", digest):
+                source = load_anna_source(Path(directory), environment={})
+            self.assertEqual(source.command, (str(binary.resolve()), "mcp"))
+
+    def test_validation_ignores_unexposed_upstream_tools(self):
+        schemas = json.loads(json.dumps(ANNA_TOOL_SCHEMAS))
+        schemas["book_search"] = {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            client = self._client(Path(directory), schemas)
+            client.validate()
+            client.close()
+
+    def test_attempt_root_overrides_configured_download_path(self):
+        client = AnnaMcpClient(AnnaSource(
+            ("annas-mcp", "mcp"),
+            {"ANNAS_DOWNLOAD_PATH": "/configured/downloads"},
+        ))
+        tools = [
+            {"name": name, "inputSchema": schema}
+            for name, schema in ANNA_TOOL_SCHEMAS.items()
+        ]
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "patent_review.anna_mcp.subprocess.Popen"
+        ) as popen, mock.patch.object(
+            client, "_exchange", side_effect=[{}, {"tools": tools}]
+        ):
+            client._start(Path(directory))
+        self.assertEqual(
+            popen.call_args.kwargs["env"]["ANNAS_DOWNLOAD_PATH"],
+            str(Path(directory).resolve()),
+        )
 
     def test_download_root_and_path_escape_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:

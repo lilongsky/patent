@@ -76,7 +76,7 @@ def load_anna_source(
     if digest != ANNA_BINARY_SHA256:
         raise AnnaMcpError("anna_mcp_unavailable")
     return AnnaSource(
-        (str(binary),),
+        (str(binary), "mcp"),
         dict(environment) if environment is not None else load_mcp_environment(
             "anna", secrets_file, environ=environ
         ),
@@ -191,6 +191,8 @@ class AnnaMcpClient:
             self.close()
         environment = os.environ.copy()
         environment.update(self.source.environment)
+        if cwd is not None:
+            environment["ANNAS_DOWNLOAD_PATH"] = str(cwd)
         try:
             self.process = subprocess.Popen(
                 self.source.command,
@@ -225,7 +227,7 @@ class AnnaMcpClient:
                     sort_keys=True, separators=(",", ":"),
                 ).encode()
             ).hexdigest()
-            if set(tools) != ANNA_TOOLS or schema != ANNA_TOOL_SCHEMA_SHA256:
+            if not ANNA_TOOLS.issubset(tools) or schema != ANNA_TOOL_SCHEMA_SHA256:
                 raise AnnaMcpError("mcp_tool_contract_mismatch")
         except Exception:
             self.close()
