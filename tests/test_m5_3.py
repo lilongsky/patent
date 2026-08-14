@@ -244,6 +244,71 @@ class M53Test(unittest.TestCase):
         self.assertNotIn("response_format", request)
         self.assertEqual(runner._m3_capacities()["report"]._value, 1)
 
+    def test_formal_report_accepts_repaired_submit_marker(self):
+        class Graph:
+            def __init__(self, tools):
+                self.submit = tools[1]
+
+            def invoke(self, _payload, _config=None):
+                self.submit("invalid")
+                self.submit(REPORT)
+                return {"messages": []}
+
+        with mock.patch(
+            "langchain.agents.create_agent",
+            side_effect=lambda **kwargs: Graph(kwargs["tools"]),
+        ):
+            agent = runner.create_langchain_report_agent(
+                NoopChatModel(), Path("/tmp"), "report prompt",
+            )
+        submitted = []
+
+        def submit(value):
+            submitted.append(value)
+            return (
+                {"status": "rejected", "error": "missing required sections"}
+                if len(submitted) == 1 else {"status": "submitted"}
+            )
+
+        result = agent({
+            "case_id": test_m3.CASE_ID,
+            "packet_path": "input_packet.json",
+            "packet_sha256": "0" * 64,
+            "packet": {},
+            "read_file": lambda _path: "",
+            "submit_report": submit,
+        })
+        self.assertTrue(result)
+        self.assertEqual(submitted, ["invalid", REPORT])
+
+    def test_formal_report_accepts_valid_final_markdown(self):
+        class Message:
+            content = [{"type": "text", "text": REPORT}]
+
+        class Graph:
+            def invoke(self, _payload, _config=None):
+                return {"messages": [Message()]}
+
+        with mock.patch(
+            "langchain.agents.create_agent", return_value=Graph(),
+        ):
+            agent = runner.create_langchain_report_agent(
+                NoopChatModel(), Path("/tmp"), "report prompt",
+            )
+        submitted = []
+        result = agent({
+            "case_id": test_m3.CASE_ID,
+            "packet_path": "input_packet.json",
+            "packet_sha256": "0" * 64,
+            "packet": {},
+            "read_file": lambda _path: "",
+            "submit_report": lambda value: submitted.append(value) or {
+                "status": "submitted",
+            },
+        })
+        self.assertTrue(result)
+        self.assertEqual(submitted, [REPORT])
+
 
 if __name__ == "__main__":
     unittest.main()

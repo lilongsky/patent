@@ -4257,9 +4257,7 @@ def create_langchain_report_agent(
         with tool_lock:
             result = active_context["submit_report"](markdown)
             if isinstance(result, dict) and result.get("status") == "submitted":
-                active_context["_report_submission"] = active_context.get(
-                    "_report_submission_value"
-                )
+                active_context["_report_submitted"] = True
             return result
 
     graph = create_agent(
@@ -4284,15 +4282,27 @@ def create_langchain_report_agent(
             context, REPORT_TASK_KEY, hashlib.sha256(system_prompt.encode()).hexdigest()
         )
         with ls.tracing_context(enabled=False):
-            invoke_model(
+            result = invoke_model(
                 lambda: graph.invoke(
                     {"messages": [{"role": "user", "content": json.dumps(message)}]},
                     {"callbacks": callbacks},
                 )
             )
-        if context.get("_report_submission") is None:
+        if context.get("_report_submitted") is not True:
+            messages = result.get("messages") if isinstance(result, Mapping) else None
+            content = getattr(messages[-1], "content", None) if messages else None
+            if isinstance(content, list):
+                content = "\n".join(
+                    item["text"] for item in content
+                    if isinstance(item, Mapping)
+                    and item.get("type") == "text"
+                    and isinstance(item.get("text"), str)
+                )
+            if isinstance(content, str) and content.strip():
+                submit_report(content)
+        if context.get("_report_submitted") is not True:
             raise M2Error("report_agent_failed")
-        return context["_report_submission"]
+        return True
 
     invoke._records_model_calls = True
     return invoke
@@ -21764,7 +21774,7 @@ def _run_m5_3(
         }
         calls = {"seq": 0}
         reads = set()
-        submission: dict[str, str] = {}
+        submission: dict[str, object] = {}
 
         def read_file(relative_path: str) -> str:
             if relative_path not in allowed:
@@ -21794,6 +21804,30 @@ def _run_m5_3(
                 "submit_report", execution_profile=profile,
                 args={"result_sha256": value_sha256},
             )
+            missing = set(allowed) - reads
+            if missing:
+                _record_tool_end(
+                    database, case_id, REPORT_TASK_KEY, context["_attempt_id"], calls["seq"],
+                    {"status": "failed", "error": "report_required_read_incomplete"},
+                    error_class="report_required_read_incomplete",
+                )
+                rejections = int(submission.get("rejections", 0)) + 1
+                submission["rejections"] = rejections
+                if profile == "formal" and rejections <= 2:
+                    missing_keys = [
+                        key for key, pointer in packet["inputs"].items()
+                        if pointer[0] in missing
+                    ]
+                    if packet_artifact["relative_path"] in missing:
+                        missing_keys.insert(0, "packet_path")
+                    return {
+                        "status": "rejected",
+                        "error": "Report must read these inputs before submitting: "
+                        + ", ".join(missing_keys),
+                    }
+                raise _M3RequiredArtifactReadError(
+                    "Report required artifact reads were incomplete"
+                )
             try:
                 normalized = _m53_validate_markdown(value)
             except Exception as error:
@@ -21802,6 +21836,14 @@ def _run_m5_3(
                     {"status": "failed", "error": "report_markdown_invalid"},
                     error_class="report_markdown_invalid",
                 )
+                rejections = int(submission.get("rejections", 0)) + 1
+                submission["rejections"] = rejections
+                if profile == "formal" and rejections <= 2:
+                    return {
+                        "status": "rejected",
+                        "error": str(error) if isinstance(error, M2Error)
+                        else "Report Markdown is invalid",
+                    }
                 raise error
             _record_tool_end(
                 database, case_id, REPORT_TASK_KEY, context["_attempt_id"], calls["seq"],
