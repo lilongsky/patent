@@ -4095,21 +4095,49 @@ def create_langchain_pscreen_agent(
             context, "pscreen", hashlib.sha256(system_prompt.encode()).hexdigest()
         )
         with ls.tracing_context(enabled=False):
-            payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
-            try:
-                result = invoke_model(
-                    lambda: graph.invoke(payload, {"callbacks": callbacks})
-                    if callbacks else graph.invoke(payload)
-                )
-            except StructuredOutputValidationError as error:
-                raise _PScreenStructuredOutputValidationError(
-                    "PScreen structured output validation failed"
-                ) from error
-        if not isinstance(result, dict) or "structured_response" not in result:
-            raise M2Error("PScreen Agent returned no structured_response")
+            for repair in range(2):
+                payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
+                try:
+                    result = invoke_model(
+                        lambda: graph.invoke(payload, {"callbacks": callbacks})
+                        if callbacks else graph.invoke(payload)
+                    )
+                except StructuredOutputValidationError:
+                    value = None
+                else:
+                    value = (
+                        result.get("structured_response")
+                        if isinstance(result, Mapping) else None
+                    )
+                try:
+                    if value is None:
+                        raise M2Error("PScreen structured response is missing")
+                    candidates = context.get("_pscreen_candidates")
+                    feature_ids = context.get("_pscreen_feature_ids")
+                    if isinstance(candidates, Sequence) and isinstance(feature_ids, Sequence):
+                        value = {
+                            "schema_version": 1,
+                            "status": "completed",
+                            **_pscreen_validate_agent_result(value, candidates, feature_ids),
+                        }
+                except M2Error:
+                    if repair:
+                        raise _PScreenStructuredOutputValidationError(
+                            "PScreen structured output repair remained invalid"
+                        ) from None
+                    message["validation_feedback"] = {
+                        "error_code": "pscreen_validation_failed",
+                        "instruction": (
+                            "Return one corrected PScreenAgentResultSchema. Cover every candidate "
+                            "exactly once; reason_code must match [a-z][a-z0-9_]{0,63}; "
+                            "need_fulltext must mirror a high_relevance item with DOI and features."
+                        ),
+                    }
+                    continue
+                break
         if set(context.get("_paper_reads", ())) != set(context["_paper_required_paths"]):
             raise _M3RequiredArtifactReadError("PScreen required artifact reads were incomplete")
-        return result["structured_response"]
+        return value
 
     invoke._records_model_calls = True
     return invoke
@@ -9089,6 +9117,8 @@ def _pscreen_stage(
         "execution_profile": profile,
         "workspace": str(workspace),
         "_paper_required_paths": read_paths,
+        "_pscreen_candidates": list(candidates),
+        "_pscreen_feature_ids": list(feature_ids),
     }
     value, attempt_id, attempt_dir = _m4_4_model(
         database, workspace, case_id, task_key,

@@ -512,6 +512,45 @@ class M44Test(unittest.TestCase):
             with self.assertRaises(runner._PaperStructuredOutputValidationError):
                 agent(context)
 
+    def test_formal_pscreen_repairs_invalid_business_output_once(self):
+        candidate = runner._paper_candidate_from_value(paper_candidates()[0])
+
+        def response(reason_code):
+            item = {
+                "external_doc_id": candidate["external_doc_id"],
+                "npl_id": candidate["npl_id"],
+                "doi": candidate["doi"],
+                "matched_feature_ids": ["F1"],
+                "reason_code": reason_code,
+            }
+            return {"structured_response": {
+                "schema_version": 1, "status": "completed",
+                "high_relevance": [item], "not_relevant": [],
+                "blocked_fulltext": [], "need_fulltext": [item],
+            }}
+
+        graph = mock.Mock()
+        graph.invoke.side_effect = [response("not valid!"), response("feature_match")]
+        context = {
+            "case_id": CASE_ID, "paper_round_id": "paper_round_001",
+            "task_info_path": "task_info.json", "task_info_sha256": "0" * 64,
+            "feature_path": "feature.json", "feature_sha256": "1" * 64,
+            "paper_result_path": "paper.json", "paper_result_sha256": "2" * 64,
+            "enriched_candidates_path": "candidates.json",
+            "enriched_candidates_sha256": "3" * 64,
+            "input_contract": {}, "input_contract_sha256": "4" * 64,
+            "_paper_reads": set(), "_paper_required_paths": [],
+            "_pscreen_candidates": [candidate], "_pscreen_feature_ids": ["F1"],
+        }
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "langchain.agents.create_agent", return_value=graph
+        ):
+            result = runner.create_langchain_pscreen_agent(
+                object(), Path(directory), prompt="test"
+            )(context)
+        self.assertEqual(result["high_relevance"][0]["reason_code"], "feature_match")
+        self.assertEqual(graph.invoke.call_count, 2)
+
     def test_technical_paper_candidate_uses_same_model_fallback(self):
         base = runner._execution_routes("fixture", None)["paper"]
         first = dict(base["candidates"][0])
