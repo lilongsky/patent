@@ -213,6 +213,16 @@ OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true opencode
 检查 workspace/{publication_number}/ 下的文件并继续断点恢复。
 ```
 
+已有目录默认恢复，不会重新初始化。若明确要完整重跑，先确认没有 running attempt，再归档整个旧 run；helper 会保留全部历史文件并重建同名空 workspace：
+
+```bash
+python3 scripts/restart_task.py \
+  --workspace-root "$PWD/workspace/{publication_number}" \
+  --confirm-publication-number "{publication_number}"
+```
+
+旧 run 位于 `workspace/.history/{publication_number}/run_NNN/`。不得在原 state 中新增 `restart_epoch`，也不得手工覆盖 `task_info.json` 或删除历史 attempt。
+
 若用户提供本地专利 PDF，将文件放在对应 `workspace/{publication_number}/` 下，并在单文献任务中传入相对该目录的 `local_pdf_path`。该 attempt 只做本地文件校验和 OCR；若需改为在线获取，必须创建不含 `local_pdf_path` 的新 attempt。
 
 若要加入外部非专利或网络检索结果，把文件写入：

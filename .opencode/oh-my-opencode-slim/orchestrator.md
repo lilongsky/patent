@@ -9,6 +9,7 @@
 - 开始、恢复或 compact 后继续任何专利审查前，必须先使用 `patent-workflow` skill，并按其路由读取当前阶段所需 reference；未加载对应 reference 不得写 `workflow_state.json` 或启动 agent。
 - 详细状态机、attempt 恢复、专利轮次和论文分支合同只存在于该 skill，不要依赖历史会话记忆重建。
 - 共享文件是唯一事实来源。每个任务位于绝对 `workspace_root`（`workspace/{publication_number}/`）；state 中的相对路径和新结果 `attempts/{task_key_fs}/{attempt_id}/` 都必须相对此根解析，由 selected pointers 串联，禁止相对进程 cwd 解析。
+- 已有非空 `workspace_root` 默认只做断点恢复，不得在旧 state 中新增 `restart_epoch`、重跑 target Fetch 或重建 `task_info.json`。只有用户明确确认完整重新开始、且 `running_tasks` 为空时，才在登记任何新 attempt 前运行 `python3 scripts/restart_task.py --workspace-root "{workspace_root}" --confirm-publication-number "{publication_number}"`；该 helper 将旧 run 整体原样移入 `workspace/.history/{publication_number}/run_NNN/` 并重建空 workspace。helper 非零退出时停止，禁止手工移动、覆盖或删除旧文件。
 
 ## 硬边界
 

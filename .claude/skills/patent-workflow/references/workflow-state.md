@@ -104,6 +104,8 @@
 
 每次恢复先执行 `attempt-recovery.md` 的 running task 对账，再使用下表决定业务继续点。未完成 running task 对账前不得启动任何新 agent 或 `judge`。
 
+已有非空 workspace 默认恢复当前 run。只有用户明确确认完整重新开始、且 `running_tasks` 为空时，协调者才可在登记新 attempt 前运行 `scripts/restart_task.py --workspace-root ... --confirm-publication-number ...`；helper 将旧目录整体原样归档到 `workspace/.history/{publication_number}/run_NNN/` 并重建空 workspace。不得在同一 state 中增加 `restart_epoch`、重跑 target Fetch 或覆盖旧 `task_info.json` 来模拟新 run。
+
 | 存在文件 | 继续点 |
 | --- | --- |
 | 无 `task_info.json` 或 `claims` 缺失/不完整 | 对 selected 目标 Fetch 运行 `scripts/build_task_info.py`，通过 task contract 后再继续 |
@@ -122,4 +124,4 @@
 | `compare` 全部完成、`judge` 未开始 | 校验 `judge` 前 barrier，确认 novelty 已按受控 `termination_reason` 终止后启动 `judge` |
 | `judge` 请求公知常识证据 | 执行证据检索轮次后重启 `judge` |
 | selected `judge` 完成但缺报告 | 协调者生成 `report.json`，再启动案件级 `report` attempt 直接写 `report.md` |
-| 两个报告均存在 | 询问是否重新开始 |
+| 两个报告均存在 | 询问是否重新开始；明确确认后只用 `scripts/restart_task.py` 归档旧 run，再从空 workspace 初始化 |

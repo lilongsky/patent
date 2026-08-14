@@ -323,7 +323,10 @@ def build_task_info(root: Path) -> dict:
         raise ValueError("task_info validation failed: " + "; ".join(validation_errors))
     if existing_path.exists() and _downstream_started(state):
         if existing_path.read_bytes() != serialize_task_info(payload):
-            raise ValueError("refusing to overwrite task_info after downstream started")
+            raise ValueError(
+                "refusing to overwrite task_info after downstream started; "
+                "archive the old run with scripts/restart_task.py before a fresh restart"
+            )
     _sync_cutoff_mirror(root, state, cutoff)
     return payload
 
