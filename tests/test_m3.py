@@ -1511,7 +1511,9 @@ class M32FormalTest(unittest.TestCase):
         }), {"decision": "selected"})
 
     def test_m43_screen_prompt_ends_with_structured_decision_contract(self):
-        prompt = _m3_prompt("screen", "source contract") + "\n\n" + M4_3_RUNTIME_OVERLAY["screen"]
+        base = _m3_prompt("screen", "source contract")
+        self.assertIn("ScreenAgentResultSchema", base)
+        prompt = base + "\n\n" + M4_3_RUNTIME_OVERLAY["screen"]
         self.assertIn("ScreenAgentResultSchema", prompt)
 
     def test_formal_agent_serializes_parallel_tool_calls(self):

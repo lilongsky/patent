@@ -239,8 +239,10 @@ invent legacy fixed names. Missing paths must not be guessed, derived, or read."
     "screen": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
 This role may call read_file only with the exact supplied search_path value. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names.
 The Runner exclusively owns candidate identity, candidate position, and persisted doc_id.
-Return exactly one decision field with selected or rejected; never return doc_id, candidate_doc_id,
-candidate_position, receipt fields, or any other field. Missing paths must not be guessed, derived, or read.""",
+After the required read_file call, return only the ScreenAgentResultSchema structured tool
+result with exactly one field: decision, set to selected or rejected. Never return prose,
+JSON text, doc_id, candidate_doc_id, candidate_position, receipt fields, or any other field.
+Missing paths must not be guessed, derived, or read.""",
     "fetch": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
 Read only the exact supplied screen_path with read_file. Never prepend project_path, workspace,
 or case_id; never use absolute paths or invent legacy fixed names. Use only the Runner-provided
