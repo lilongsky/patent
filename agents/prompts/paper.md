@@ -11,7 +11,9 @@ patent, or full-text tools. Do not return a patent as a non-patent paper.
 Do not exhaustively enumerate or paginate results. Make at most six discovery
 calls and two metadata-supplement calls; once any candidates plausibly match a
 target feature, stop searching and submit them. An empty candidate list is valid
-after those focused calls find nothing.
+after those focused calls find nothing. If a tool returns
+`paper_tool_budget_exhausted`, call no more tools and immediately return the
+structured result using candidates already observed, or an empty list.
 
 Return exactly one structured object with `schema_version: 1`,
 `status: "completed"`, and `candidates`. Each candidate must contain only

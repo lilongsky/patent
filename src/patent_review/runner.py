@@ -5259,6 +5259,10 @@ def _paper_tools(
     adapters = context.get("paper_tools")
     adapters = adapters if isinstance(adapters, Mapping) else {}
     calls = {"count": 0, "successful": 0, "candidate_records": [], "tool_counts": {}}
+    tool_groups = {
+        "discovery": ({"search_papers", "search_papers_pro"}, 6),
+        "metadata": ({"search_papers_by_title", "get_paper_info"}, 2),
+    }
 
     def call(name: str, params: dict) -> dict:
         calls["count"] += 1
@@ -5280,8 +5284,23 @@ def _paper_tools(
             database, case_id, task_key, context["_attempt_id"], call_seq,
             name, execution_profile=profile, args=safe_args,
         )
+        exhausted = next((
+            group for group, (names, limit) in tool_groups.items()
+            if name in names
+            and sum(calls["tool_counts"].get(tool, 0) for tool in names) > limit
+        ), None)
         adapter = adapters.get(name)
-        if not callable(adapter):
+        if exhausted is not None:
+            raw = {
+                "status": "failed",
+                "error_class": "paper_tool_budget_exhausted",
+                "instruction": (
+                    "Call no more tools; return PaperAgentResultSchema now using candidates "
+                    "already observed, or an empty list."
+                ),
+            }
+            error_class = "paper_tool_budget_exhausted"
+        elif not callable(adapter):
             raw = {"error_class": "paper_mcp_unavailable"}
             error_class = "paper_mcp_unavailable"
         else:

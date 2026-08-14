@@ -367,6 +367,7 @@ class M44Test(unittest.TestCase):
 
     def test_paper_prompt_ab_requires_structured_tool_result(self):
         self.assertIn("at most six discovery", runner._paper_prompt())
+        self.assertIn("paper_tool_budget_exhausted", runner._paper_prompt())
         context = {
             "case_id": CASE_ID, "paper_round_id": "paper_round_001",
             "paper_search_goal": "novelty_search", "task_info_path": "task_info.json",
@@ -398,6 +399,49 @@ class M44Test(unittest.TestCase):
                 structured(context),
                 {"schema_version": 1, "status": "completed", "candidates": []},
             )
+
+    def test_paper_tool_budget_stops_adapters_and_returns_terminal_hint(self):
+        route = runner._execution_routes("fixture", None)["paper"]
+        attempt_id, _attempt_dir = runner._start_attempt(
+            self.database, self.workspace, CASE_ID, "paper:budget", "paper", route
+        )
+        seq = 0
+        adapter_calls = {"discovery": 0, "metadata": 0}
+
+        def next_seq():
+            nonlocal seq
+            seq += 1
+            return seq
+
+        def discovery(_request):
+            adapter_calls["discovery"] += 1
+            return {"status": "success", "results": []}
+
+        def metadata(_request):
+            adapter_calls["metadata"] += 1
+            return {"status": "success", "results": []}
+
+        tools, _calls = runner._paper_tools(
+            self.database, CASE_ID, "paper:budget", "fixture", {
+                "_attempt_id": attempt_id,
+                "_paper_tool_seq": next_seq,
+                "paper_tools": {
+                    "search_papers": discovery,
+                    "search_papers_pro": discovery,
+                    "search_papers_by_title": metadata,
+                    "get_paper_info": metadata,
+                },
+            },
+        )
+        discovery_results = [tools["search_papers"]("query") for _ in range(7)]
+        metadata_results = [tools["get_paper_info"](["paper-1"]) for _ in range(3)]
+        runner.terminate_attempt(
+            self.database, CASE_ID, "paper:budget", attempt_id, "completed"
+        )
+        self.assertEqual(adapter_calls, {"discovery": 6, "metadata": 2})
+        for result in (discovery_results[-1], metadata_results[-1]):
+            self.assertEqual(result["error_class"], "paper_tool_budget_exhausted")
+            self.assertIn("PaperAgentResultSchema", result["instruction"])
 
     def test_model_callback_binds_namespaced_paper_attempt(self):
         route = runner._execution_routes("fixture", None)["paper"]
