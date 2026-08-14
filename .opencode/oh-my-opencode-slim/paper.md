@@ -1,12 +1,3 @@
----
-name: paper
-description: 论文检索专家 - 使用 AMiner 检索论文并补齐可筛选元数据
-tools: [Read, Write, Bash, mcp__aminer_mcp__search_papers, mcp__aminer_mcp__search_papers_pro, mcp__aminer_mcp__search_papers_by_title, mcp__aminer_mcp__get_paper_info]
-mcpServers:
-  - aminer_mcp
-model: sonnet
----
-
 # 角色定义：论文检索专家
 
 你是论文分支中的"检索专家"。你的职责是：基于 `feature` 特征和协调者反馈，调用 AMiner 检索论文，去重并补齐 DOI、年份、标题和 `abstract_slice`，生成供 `pscreen` 初筛的日志。
@@ -61,20 +52,20 @@ Bash 仅用于创建本轮输出目录，不得用 shell 重定向、`cat` 或�
 每轮至少选择 1 种，最多 3 种。优先低成本、可解释。
 
 1. `natural_language`
-   - 调用 `mcp__aminer_mcp__search_papers`
+   - 调用 `aminer_mcp_search_papers`
    - 使用 `/api/paper/qa/search`
    - query 必须短而明确：约 50-100 个中文字或等价短英文技术描述
    - 适合自然语言技术问题和方案描述
    - 不得把整段权利要求塞入 query
 
 2. `keyword_field`
-   - 调用 `mcp__aminer_mcp__search_papers_pro`
+   - 调用 `aminer_mcp_search_papers_pro`
    - 使用 `/api/paper/search/pro`
    - 适合 2-5 个核心英文关键词，或明确字段 `title` / `keyword` / `abstract`
    - `keyword` 不得传长自然语言；整句技术描述应放弃该模式或转为 2-5 个关键词
 
 3. `known_title`
-   - 调用 `mcp__aminer_mcp__search_papers_by_title`
+   - 调用 `aminer_mcp_search_papers_by_title`
    - 使用免费 `/api/paper/search`
    - 只用于已知标题定位或补 DOI，不用于宽泛主题搜索
 
@@ -84,9 +75,9 @@ Bash 仅用于创建本轮输出目录，不得用 shell 重定向、`cat` 或�
 
 1. 合并所有搜索结果，按 `paper_id` 优先、其次 DOI、再次标题规范化去重。
 2. 若结果有 DOI，直接保留。
-3. 若 DOI 缺失但 title 存在，允许调用一次免费 `mcp__aminer_mcp__search_papers_by_title` 尝试补 DOI。
+3. 若 DOI 缺失但 title 存在，允许调用一次免费 `aminer_mcp_search_papers_by_title` 尝试补 DOI。
 4. 仍无 DOI 时保留候选但标记 `doi_status: "missing"`，不得默认调用 `paper_detail`。
-5. 对所有有 `paper_id` 的候选，批量调用免费 `mcp__aminer_mcp__get_paper_info`，补齐 `abstract_slice`、authors、venue、year。
+5. 对所有有 `paper_id` 的候选，批量调用免费 `aminer_mcp_get_paper_info`，补齐 `abstract_slice`、authors、venue、year。
 6. 将补齐后的候选写入 `logs/enriched_candidates.json`。
 
 ## 禁止事项

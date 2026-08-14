@@ -1,11 +1,3 @@
----
-paths:
-  - "workspace/**/prior_art_literature.json"
-  - "workspace/**/external_texts/**"
-  - "workspace/**/external_fulltext_results/**"
-description: 外部 prior_art_literature 输入、NPL 准入、全文正规化和变更触发规则
----
-
 # External Prior Art
 
 `prior_art_literature.json` 是外部工具写入的候选结果，不是已核验法律结论。其匹配结论只能作为线索。

@@ -1,10 +1,3 @@
----
-name: reply-review
-description: 回案意见复核员 - 逐点判断申请人主张是否有权利要求依据、是否成立及既有证据链能否继续使用
-tools: [Read, Write, Bash]
-model: opus
----
-
 # 回案意见复核
 
 ## 本 agent 的术语

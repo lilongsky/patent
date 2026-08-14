@@ -1,14 +1,14 @@
-# Autonomous Patent Review System (基于 Claude Code 的自动化专利审查系统)
+# Autonomous Patent Review System（基于 OpenCode + OMO Slim 的自动化专利审查系统）
 
 当前版本：v2.4.0（2026-08-12）
 
-本项目是一个基于 **Claude Code** 的多 subagent 专利审查流水线，支持专利与论文检索、全文获取、特征比对、新颖性/创造性判断、正式报告，以及对既有审查意见的回案答复。流程以不可变 attempt、selected pointer 和机器校验支持断点恢复，案卷材料可限定为仅本地处理。
+本项目是一个基于 **OpenCode + OMO Slim** 的多 subagent 专利审查流水线，支持专利与论文检索、全文获取、特征比对、新颖性/创造性判断、正式报告，以及对既有审查意见的回案答复。流程以不可变 attempt、selected pointer 和机器校验支持断点恢复，案卷材料可限定为仅本地处理。
 
 ## 核心能力
 
 - **语义化 subagent**：协调者按职责调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`report`、`paper` 和 `pscreen`。
-- **按职责路由模型别名**：特征拆解、全文比对和终审使用 `opus`，协调、检索、初筛与论文检索使用 `sonnet`，全文获取和成文使用 `haiku`；`fable` 暂无默认 agent。具体 provider 由 CC Switch 映射，项目默认思考档位为 `high`。
-- **可执行协调者配置**：主会话使用 `.claude/agents/coordinator.md`，以 `claude --agent coordinator --effort high` 启动；根 `CLAUDE.md` 只保留所有 agent 共享的不变量。
+- **按职责路由模型**：模型链、provider 和推理档位由 CC Switch 管理的用户级 OMO Slim 档案控制；仓库不提交项目级模型/provider 配置。
+- **可执行协调者配置**：主会话使用 `.opencode/oh-my-opencode-slim/orchestrator.md`，界面显示为 `coordinator`、内部名称为 `orchestrator`；根 `AGENTS.md` 只保留所有 agent 共享的不变量。
 - **专用 Skill 隔离**：协调者按阶段加载 `patent-workflow`；`fetch` 只加载单文献 `fetch-document`，不把协调器状态机注入普通 subagent 上下文。
 - **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
 - **明确初始化合同**：`fetch` 生成并选中目标正文和著录结果后，协调者运行 `python3 scripts/build_task_info.py --workspace-root "{workspace_root}"`，从 selected 全文原子创建含完整 claims、来源 SHA-256、`YYYYMMDD` 日期边界和 target Fetch 绑定的 `task_info.json`；helper/合同校验失败或 cutoff 未确认时停止检索。
@@ -43,13 +43,14 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| `CLAUDE.md` | 所有 agent 共享的 workspace、attempt 与 selected-pointer 不变量 |
-| `.claude/agents/coordinator.md` | 主协调者的模型、工具、Skill 与调度/等待合同 |
+| `AGENTS.md` | 所有 agent 共享的 workspace、attempt 与 selected-pointer 不变量 |
+| `.opencode/oh-my-opencode-slim/` | OMO Slim 的 `orchestrator` 和 12 个专业 Agent 项目提示词 |
 | `.claude/skills/patent-workflow/` | 协调者按需加载的 state、attempt、专利轮次和论文分支合同；普通 subagent 不继承 |
 | `.claude/skills/fetch-document/` | `fetch` 按文献类型加载的单文献获取合同、结果模板和校验器 |
-| `.claude/rules/external-prior-art.md` | 外部 `prior_art_literature.json` 接入和过期处理 |
-| `.claude/rules/common-knowledge.md` | 公知常识证据补强循环 |
-| `.claude/rules/report-output.md` | `report.json`、report agent 直接成文和证据展示要求 |
+| `.claude/skills/patent-evidence-output/` | 外部现有技术、公知常识与最终报告的显式 reference 路由 |
+| `.claude/skills/patent-evidence-output/references/external-prior-art.md` | 外部 `prior_art_literature.json` 接入和过期处理 |
+| `.claude/skills/patent-evidence-output/references/common-knowledge.md` | 公知常识证据补强循环 |
+| `.claude/skills/patent-evidence-output/references/report-output.md` | `report.json`、report agent 直接成文和证据展示要求 |
 
 ## 工作目录
 
@@ -106,7 +107,7 @@ go build -C /Users/longskyli/Desktop/patent/mcp_servers_mac/patsnap-search-mcp -
 }
 ```
 
-修改用户级 MCP JSON 后，必须在 CC Switch 对 `patsnap-search-mcp` 执行 Reload；没有 Reload 选项时重启 Claude Code/CC Switch。安全自检只启动本地二进制并请求 `initialize` / `tools/list`，不调用 provider：
+修改用户级 MCP JSON 后，必须在 CC Switch 对 `patsnap-search-mcp` 执行 Reload；没有 Reload 选项时重启 OpenCode/CC Switch。安全自检只启动本地二进制并请求 `initialize` / `tools/list`，不调用 provider：
 
 ```bash
 test -x /Users/longskyli/Desktop/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp
@@ -152,7 +153,7 @@ PatSnap MCP 只提供一个工具：
 
 PatSnap 调用只返回精简摘要；完整成功或失败 provider 响应和不含密钥的请求元数据写入原子证据文件。M2 测试只使用 fake HTTP，不执行真实智慧芽请求。
 
-本机 MCP 由 CC Switch 统一管理并同步到用户级 `~/.claude.json`。仓库不得提交 `.mcp.json`：同名的项目级 MCP 会覆盖 CC Switch 配置，并可能把未展开的凭据占位符传给服务。本地二进制和私密 settings 仍被 `.gitignore` 忽略。公开示例请使用 `{publication_number}`、`{doc_id}` 等语义占位符。
+本机 MCP 由 CC Switch 统一管理并同步到用户级 OpenCode 配置。仓库不得提交项目级 MCP 配置：同名配置会覆盖 CC Switch 设置，并可能把未展开的凭据占位符传给服务。本地二进制和私密 settings 仍被 `.gitignore` 忽略。公开示例请使用 `{publication_number}`、`{doc_id}` 等语义占位符。
 
 ### 检索边界（M5）
 
@@ -165,7 +166,7 @@ PatSnap 调用只返回精简摘要；完整成功或失败 provider 响应和�
 
 依赖：
 
-- Claude Code CLI
+- OpenCode CLI 和 OMO Slim
 - Python 3.10+ 和 `uv`
 - Go 1.25+
 - Git
@@ -179,7 +180,7 @@ cd patent
 
 在 CC Switch 的 MCP 管理中配置并启用 EPO、AMiner、Anna、PaddleOCR-VL 和 DeepSeek-OCR-2。EPO、PaddleOCR-VL、DeepSeek-OCR-2 的 `PATENT_WORKSPACE_ROOT` 必须是本仓库 `workspace/` 的绝对路径；使用 `uv` 的服务应把 `UV_CACHE_DIR` 和 `UV_TOOL_DIR` 指向本仓库 `.tmp/`。凭据只保存在 CC Switch 管理的用户级配置中。
 
-首次使用或切换配置后运行 `claude mcp list`。诊断结果不得出现 `Missing environment variables` 或 `Conflicting scopes`；不得再以 project/local 作用域注册同名 MCP。
+首次使用或切换配置后运行 `opencode mcp list`。诊断结果不得出现缺失环境变量或冲突作用域；不得再以 project/local 作用域注册同名 MCP。
 
 DeepSeek-OCR-2 MCP 与 PaddleOCR-VL 暴露相同的 `paddleocr_vl` 工具输入和输出契约。其输出优先保留 LaTeX 公式和 HTML 表格，不保障普通图片解析。LM Studio 本地 API 服务只需启动一次；备用 MCP 不调用可能唤醒 GUI 的 `lms` daemon，只通过本地 REST 接口按需加载固定的 8bit 模型。MCP 不在每次 OCR 后停止服务或卸载模型；空闲模型回收由 LM Studio 的 Auto Unload 设置管理，以免连续页面反复加载或中断其他会话。
 
@@ -194,10 +195,10 @@ go build -o epo-ops-mcp .
 
 ## 使用
 
-在仓库根目录以 coordinator 启动 Claude Code：
+在仓库根目录启动 OpenCode，并在界面选择 `coordinator`：
 
 ```bash
-claude --agent coordinator --effort high
+OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true opencode
 ```
 
 示例指令：
@@ -255,11 +256,11 @@ python3 scripts/validate_workflow_contract.py --task workspace/{publication_numb
 8. 最终必须同时输出 `report.json` 和有效的纯 Markdown `report.md`；每个 selected F 在 compare 中恰好出现一次，Compare 还必须按权利要求输出由必要 F 机械派生的 `claim_results`，全局匹配列表只能由其稳定去重派生；只有 `direct_quote` 可称为逐字原文，`faithful_summary` 必须标为忠实概括，报告不得改变 compare 状态或 judge 结论。
 9. 论文 `novelty_search` 最多 3 轮、论文 `gap_search` 最多 2 轮；连续 2 轮无新增价值时受控终止。
 
-提交前可运行静态合同校验（用于检查 agent 声明、关键合同标记和旧 workspace 记录，不代替真实 Claude Code dry run）：
+提交前可运行静态合同校验（用于检查 agent 声明、关键合同标记和旧 workspace 记录，不代替真实 OpenCode 入口验收）：
 
 ```bash
 python3 scripts/validate_workflow_contract.py
 python3 scripts/validate_workflow_contract.py --workspace
 ```
 
-完整调度契约以 `CLAUDE.md`、`.claude/agents/coordinator.md`、`.claude/skills/` 和 `.claude/rules/` 为准；迁移对应关系见 `docs/migration-map.md`。
+完整调度契约以 `AGENTS.md`、`.opencode/oh-my-opencode-slim/orchestrator.md`、`.claude/skills/` 和 `.claude/skills/patent-evidence-output/references/` 为准；迁移对应关系见 `docs/migration-map.md`。

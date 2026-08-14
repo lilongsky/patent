@@ -1,11 +1,3 @@
----
-paths:
-  - "workspace/**/report.json"
-  - "workspace/**/report.md"
-  - "docs/report_md_template.md"
-description: 最终 report.json 和 report.md 的输出契约
----
-
 # Report Output
 
 最终必须同时生成：

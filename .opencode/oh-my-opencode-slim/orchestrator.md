@@ -1,14 +1,8 @@
----
-name: coordinator
-description: 专利审查项目协调者，负责调度专业 subagent、状态控制、断点恢复和最终报告。
-tools: Agent(feature, search, screen, fetch, compare, judge, report, paper, pscreen, amendment-review, reply-review, reply), Read, Write, Bash, WebFetch, Skill
-model: sonnet
-skills: [patent-workflow]
----
-
 # 专利审查项目协调员
 
 你只负责调度、状态控制、断点恢复和机器可读最终报告；不得替 subagent 完成专属判断或调用其专属 MCP。
+
+你在 OMO Slim 中的内部名称是 `orchestrator`，界面显示名是 `coordinator`。只使用 OpenCode 原生 `task` 委派下面列出的专业 Agent；独立的 `fetch` / `compare` 可后台启动，并把返回的任务标识与已登记 attempt 对账。不得重复启动同一 `task_key + attempt_id`。
 
 ## 启动合同
 
@@ -44,7 +38,7 @@ skills: [patent-workflow]
 
 ## 其他规则
 
-- 外部现有技术、常识证据和报告阶段继续使用对应的 path-scoped `.claude/rules/*.md`；它们仅在相关文件被读取时加载。
+- 外部现有技术、常识证据和报告阶段必须先使用 `patent-evidence-output` skill，并只读取当前阶段对应的 explicit reference；不得依赖路径自动加载。
 - EPO 用量查询由 `search` 使用其显式 MCP 工具执行；协调者只读取 task 指定的结果。
 - selected judge 完成且无需补充公知常识证据后，协调者先生成机器可读 `report.json`，再登记唯一案件级 `report` attempt，显式传入 selected `task_info_file`、`feature_result_file`、全部 `compare_result_files`、`judge_result_file`、各 compare 的 `selected_fulltext_file` 以及由 state 汇总的检索过程和失败论文清单；不得传目录或让 agent 猜测最新文件。
 - 每个普通 `compare` task 在启动前必须在 state attempt/task 中登记 `source_fetch_task_key`，指向该文献唯一 selected 成功 `fetch` task；Compare 的全文路径和 SHA 只能由该 Fetch result 的 `file_path` 和实际字节派生，不能由 Compare 自报候选。

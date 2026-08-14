@@ -38,10 +38,10 @@
 | 里程碑 | 状态 | 内容 | 主要文件 | 验收门槛 |
 |---|---|---|---|---|
 | M0 | completed | 计划落盘与协作基线 | 本文件 | 文档完整、工作树仅含计划文件 |
-| M1 | completed | Retrieval contract v3 与 Feature 中文检索素材 | `.claude/agents/feature.md`, validator, tests | 新 attempt 要求 `synonyms_cn` 非空、`key_terms_cn` 为 2–4 项；v2 历史输入保持有效 |
+| M1 | completed | Retrieval contract v3 与 Feature 中文检索素材 | `.opencode/oh-my-opencode-slim/feature.md`, validator, tests | 新 attempt 要求 `synonyms_cn` 非空、`key_terms_cn` 为 2–4 项；v2 历史输入保持有效 |
 | M2 | completed | 最小 PatSnap MCP：P002 | `mcp_servers_mac/patsnap-search-mcp/`, `.env.example`, README | 假 HTTP 单测覆盖鉴权、业务错误、工作区约束和原子写入；无真实 API 调用 |
-| M3 | completed | Search 路由、中文优先语法、100→150 收敛证据 | `.claude/agents/search.md`, `patent-rounds.md`, validator, tests | PatSnap 只能用于 patent gap；中文先于英文；TACD、P002 `$W2` / `$SEN` 和超限证据 fail-closed |
-| M4 | completed | 双语去重、公开号 handoff、EPO enriched log 与 Screen provider 上限 | `.claude/agents/screen.md`, validator, tests | 中文 provenance 优先；EPO 摘要按 ≤100 分批；EPO search 1–80、PatSnap 1–100/150 分别校验 |
+| M3 | completed | Search 路由、中文优先语法、100→150 收敛证据 | `.opencode/oh-my-opencode-slim/search.md`, `patent-rounds.md`, validator, tests | PatSnap 只能用于 patent gap；中文先于英文；TACD、P002 `$W2` / `$SEN` 和超限证据 fail-closed |
+| M4 | completed | 双语去重、公开号 handoff、EPO enriched log 与 Screen provider 上限 | `.opencode/oh-my-opencode-slim/screen.md`, validator, tests | 中文 provenance 优先；EPO 摘要按 ≤100 分批；EPO search 1–80、PatSnap 1–100/150 分别校验 |
 | M5 | completed | 全量离线回归与文档收口 | README、计划状态、必要契约文档 | 两个 MCP module 的 test/vet/gofmt、全部 unittest、workflow/workspace validator、Fetch 无 PatSnap 静态门禁和 `git diff --check` 全部通过；真实 canary 仅在用户明确授权后执行 |
 
 ## 设计明细

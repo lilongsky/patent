@@ -12,7 +12,7 @@ Do not search for substitutes or related documents.
 
 1. Resolve relative `fulltext_path` from the task directory. Resolve `./workspace/...` from `{project_path}`.
 2. Prefer the registered local file:
-   - PDF/image: extract with PaddleOCR-VL into `candidate_file`; if it is unavailable or returns an error, call `mcp__DeepSeek-OCR-2__paddleocr_vl` once with identical arguments.
+   - PDF/image: extract with PaddleOCR-VL into `candidate_file`; if it is unavailable or returns an error, call `DeepSeek-OCR-2_paddleocr_vl` once with identical arguments.
    - When the configured OCR workspace root differs from `workspace_root`, use `scripts/prepare_ocr_staging.py` to stage a hash-verified copy under that root; pass only the staged absolute paths to OCR, restore the candidate into the attempt, then clean the isolated staging directory.
    - Record the source, staged, candidate, and cleanup hashes/status in the fetch attempt. Never pass the worktree path to the OCR MCP or change user-level MCP configuration.
    - HTML: extract the document body and normalize to Markdown in `candidate_file`.

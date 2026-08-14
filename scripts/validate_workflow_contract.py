@@ -26,8 +26,8 @@ STATE_UPDATER_SPEC = importlib.util.spec_from_file_location(
 assert STATE_UPDATER_SPEC and STATE_UPDATER_SPEC.loader
 STATE_UPDATER = importlib.util.module_from_spec(STATE_UPDATER_SPEC)
 STATE_UPDATER_SPEC.loader.exec_module(STATE_UPDATER)
-AGENTS = ROOT / ".claude" / "agents"
-COORDINATOR = AGENTS / "coordinator.md"
+PROMPTS = ROOT / ".opencode" / "oh-my-opencode-slim"
+ORCHESTRATOR = PROMPTS / "orchestrator.md"
 FETCH_VALIDATOR_PATH = ROOT / ".claude/skills/fetch-document/scripts/validate_fetch_result.py"
 FETCH_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
     "validate_fetch_result", FETCH_VALIDATOR_PATH
@@ -76,34 +76,25 @@ TASK_INFO_BUILDER_SPEC.loader.exec_module(TASK_INFO_BUILDER)
 FETCH_RESULT_CONTRACT = _strict_json_loads(
     (ROOT / ".claude/skills/fetch-document/references/result-contract.json").read_text(encoding="utf-8")
 )
-EXPECTED_MODELS = {
-    "amendment-review": "opus",
-    "compare": "opus",
-    "feature": "opus",
-    "fetch": "haiku",
-    "judge": "opus",
-    "paper": "sonnet",
-    "pscreen": "sonnet",
-    "report": "haiku",
-    "reply": "haiku",
-    "reply-review": "opus",
-    "screen": "sonnet",
-    "search": "sonnet",
+WORKER_AGENTS = {
+    "amendment-review", "compare", "feature", "fetch", "judge", "paper",
+    "pscreen", "report", "reply", "reply-review", "screen", "search",
 }
+EXPECTED_PROMPTS = WORKER_AGENTS | {"orchestrator"}
 REQUIRED_MCP_TOOLS = {
-    "search": {"mcp__epo__search_patents", "mcp__epo__get_patent_abstracts", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents"},
+    "search": {"epo_search_patents", "epo_get_patent_abstracts", "epo_get_usage_stats", "patsnap-search-mcp_search_patents"},
     "paper": {
-        "mcp__aminer_mcp__search_papers",
-        "mcp__aminer_mcp__search_papers_pro",
-        "mcp__aminer_mcp__search_papers_by_title",
-        "mcp__aminer_mcp__get_paper_info",
+        "aminer_mcp_search_papers",
+        "aminer_mcp_search_papers_pro",
+        "aminer_mcp_search_papers_by_title",
+        "aminer_mcp_get_paper_info",
     },
     "fetch": {
-        "mcp__epo__get_patent_fulltext",
-        "mcp__annas__article_search",
-        "mcp__annas__article_download",
-        "mcp__PaddleOCR-VL__paddleocr_vl",
-        "mcp__DeepSeek-OCR-2__paddleocr_vl",
+        "epo_get_patent_fulltext",
+        "annas_article_search",
+        "annas_article_download",
+        "PaddleOCR-VL_paddleocr_vl",
+        "DeepSeek-OCR-2_paddleocr_vl",
     },
 }
 OUTPUT_IDENTITY_AGENTS = {
@@ -207,8 +198,6 @@ M4_TRACK_PURPOSES = {
     "native_expression_track": "native_expression_proximity",
     "functional_chain_track": "functional_chain",
 }
-SEARCH_FRONTMATTER_TOOLS = ["Read", "Write", "Bash", "WebFetch", "WebSearch", "mcp__epo__search_patents", "mcp__epo__get_patent_abstracts", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents"]
-SEARCH_FRONTMATTER_SERVERS = ["epo", "patsnap-search-mcp"]
 M4_MANIFEST_KEYS = {"enriched_candidate_log", "p011_evidence_files"}
 M4_LOG_KEYS = {"schema_version", "candidates"}
 M4_CANDIDATE_KEYS = {"candidate_key", "identity", "primary_provenance", "supplemental_provenance", "p011"}
@@ -266,65 +255,6 @@ def read(relative: str) -> str:
     return (ROOT / relative).read_text(encoding="utf-8")
 
 
-def _frontmatter_scalar(value: str) -> str | None:
-    if not value:
-        return ""
-    if value[0] in "'\"":
-        return value[1:-1] if len(value) > 1 and value[-1] == value[0] else None
-    if value[-1] in "'\"" or value[0] in "{}[],&*!|>@`#?":
-        return None
-    return value
-
-
-def parse_frontmatter(text: str) -> dict[str, object] | None:
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
-        return None
-    if "---" not in lines[1:]: return None
-    end = lines.index("---", 1)
-    fields: dict[str, object] = {}
-    index = 1
-    while index < end:
-        line = lines[index].strip()
-        index += 1
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("-"): return None
-        key, separator, value = line.partition(":")
-        if not separator: return None
-        key, value = key.strip(), value.strip()
-        if not key or key in fields or any(char.isspace() for char in key): return None
-        if value.startswith("[") or value.endswith("]"):
-            if not (value.startswith("[") and value.endswith("]")):
-                return None
-            raw_items = [item.strip() for item in value[1:-1].split(",")]
-            if any(not item for item in raw_items):
-                return None
-            items = [_frontmatter_scalar(item) for item in raw_items]
-            if any(item is None or not item for item in items):
-                return None
-            fields[key] = items
-        elif value:
-            parsed = _frontmatter_scalar(value)
-            if parsed is None:
-                return None
-            fields[key] = parsed
-        else:
-            items: list[str] = []
-            while index < end:
-                item = lines[index].strip()
-                if not item or item.startswith("#"):
-                    index += 1
-                    continue
-                if not item.startswith("-") or ":" in item[1:]:
-                    break
-                parsed = _frontmatter_scalar(item[1:].strip())
-                if parsed is None or not parsed:
-                    return None
-                items.append(parsed)
-                index += 1
-            fields[key] = items
-    return fields
 def require(condition: bool, message: str, errors: list[str]) -> None:
     if not condition:
         errors.append(message)
@@ -361,89 +291,39 @@ def sha256_json(value: object) -> str:
 
 def validate_contract() -> list[str]:
     errors: list[str] = []
-    require(COORDINATOR.is_file(), ".claude/agents/coordinator.md: missing executable coordinator", errors)
-    coordinator = COORDINATOR.read_text(encoding="utf-8") if COORDINATOR.is_file() else ""
-    match = re.search(r"Agent\(([^)]+)\)", coordinator)
-    require(match is not None, "coordinator: missing scoped Agent(...) list", errors)
+    require(ORCHESTRATOR.is_file(), ".opencode/oh-my-opencode-slim/orchestrator.md: missing orchestrator prompt", errors)
+    declared = {p.stem for p in PROMPTS.glob("*.md")}
+    require(declared == EXPECTED_PROMPTS, f"OMO prompt mismatch: expected={sorted(EXPECTED_PROMPTS)} files={sorted(declared)}", errors)
 
-    declared = {p.stem for p in AGENTS.glob("*.md")}
-    workers = declared - {"coordinator"}
-    callable_names = {x.strip() for x in match.group(1).split(",")} if match else set()
-    require(callable_names == workers, f"agent mismatch: coordinator={sorted(callable_names)} files={sorted(workers)}", errors)
-    require(set(EXPECTED_MODELS) == workers, "model tier map must cover every worker agent", errors)
-    coordinator_model = re.search(r"^model:\s*(\S+)$", coordinator, re.MULTILINE)
-    require(
-        coordinator_model is not None and coordinator_model.group(1) == "sonnet",
-        "coordinator: model must be sonnet",
-        errors,
-    )
-    coordinator_tools = re.search(r"^tools:\s*(.+)$", coordinator, re.MULTILINE)
-    require(
-        coordinator_tools is not None and "Edit" not in coordinator_tools.group(1),
-        "coordinator: Edit cannot atomically update a multi-field state transition",
-        errors,
-    )
-
-    for path in AGENTS.glob("*.md"):
-        if path == COORDINATOR:
-            continue
+    for path in PROMPTS.glob("*.md"):
         text = path.read_text(encoding="utf-8")
-        frontmatter = parse_frontmatter(text)
-        name = frontmatter.get("name") if isinstance(frontmatter, dict) else None
-        require(name == path.stem, f"{path}: frontmatter name must match filename", errors)
-        model = frontmatter.get("model") if isinstance(frontmatter, dict) else None
-        expected_model = EXPECTED_MODELS.get(path.stem)
-        require(
-            expected_model is not None and model == expected_model,
-            f"{path}: model must be {expected_model}",
-            errors,
-        )
+        require(not text.startswith("---\n"), f"{path}: stale Claude agent frontmatter is forbidden", errors)
         for tool in REQUIRED_MCP_TOOLS.get(path.stem, set()):
-            require(isinstance(frontmatter, dict) and tool in frontmatter.get("tools", []), f"{path}: required MCP tool {tool!r} is absent from tools allowlist", errors)
-        if path.stem == "search":
-            require(
-                isinstance(frontmatter, dict)
-                and set(frontmatter) == {"name", "description", "tools", "mcpServers", "model"}
-                and isinstance(frontmatter.get("description"), str)
-                and bool(frontmatter["description"].strip())
-                and frontmatter.get("tools") == SEARCH_FRONTMATTER_TOOLS
-                and frontmatter.get("mcpServers") == SEARCH_FRONTMATTER_SERVERS,
-                f"{path}: search frontmatter keys/description/tools/server allowlist is invalid",
-                errors,
-            )
+            require(tool in text, f"{path}: required OpenCode MCP tool {tool!r} is absent", errors)
         for marker in LEGACY_INPUT_MARKERS.get(path.stem, ()):
             require(marker not in text, f"{path}: stale fixed input path {marker!r}", errors)
 
-    coordinator_rules = (
-        "workflow-state.md",
-        "attempt-recovery.md",
-        "cdfa-rounds.md",
-        "paper-branch.md",
-    )
-    for filename in coordinator_rules:
-        require(
-            not (ROOT / ".claude" / "rules" / filename).exists(),
-            f".claude/rules/{filename}: coordinator-only contract must live in patent-workflow skill",
-            errors,
-        )
+    require(not any((ROOT / ".claude" / "agents").glob("*.md")), ".claude/agents must be migrated to OMO prompt overrides", errors)
+    require(not any((ROOT / ".claude" / "rules").glob("*.md")), ".claude/rules must be replaced by explicit skill references", errors)
 
     markers = {
-        "CLAUDE.md": ["claude --agent coordinator", "workspace_root", "selected pointers"],
-        ".claude/agents/coordinator.md": ["patent-workflow", "reply-office-action.md", "scripts/build_task_info.py", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\""],
+        "AGENTS.md": ["OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true opencode", "orchestrator", "workspace_root", "selected pointers"],
+        ".opencode/oh-my-opencode-slim/orchestrator.md": ["内部名称是 `orchestrator`", "OpenCode 原生 `task`", "task_key + attempt_id", "patent-workflow", "patent-evidence-output", "reply-office-action.md", "scripts/build_task_info.py", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\""],
         ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "references/reply-office-action.md", "never ask a subagent"],
-        ".claude/agents/fetch.md": ["mode\": \"target_patent", "case_document", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "mcp__annas__article_download", "机器生成模板", "start_reply_case_document_attempt.py", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify"],
+        ".claude/skills/patent-evidence-output/SKILL.md": ["references/external-prior-art.md", "references/common-knowledge.md", "references/report-output.md", "Do not infer or auto-load"],
+        ".opencode/oh-my-opencode-slim/fetch.md": ["mode\": \"target_patent", "case_document", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "PaddleOCR-VL_paddleocr_vl", "DeepSeek-OCR-2_paddleocr_vl", "annas_article_download", "机器生成模板", "start_reply_case_document_attempt.py", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify"],
         ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "references/case-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
-        ".claude/skills/fetch-document/references/patent-fulltext.md": ["local_pdf_path", "local_pdf_ocr", "`local_pdf`", "`paddleocr_vl`", "`deepseek_ocr_2`", "Never call EPO fulltext for a CN", "fetch_google_patent.py", "never the HTML candidate or formal full text", "Copy its `attempts`", "mcp__DeepSeek-OCR-2__paddleocr_vl", "if both OCR MCPs fail", "generated result template"],
-        ".claude/skills/fetch-document/references/paper-doi.md": ["mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "Never replace failed/unavailable OCR MCP calls", "public_open_access_pdf_ocr", "exact DOI only"],
+        ".claude/skills/fetch-document/references/patent-fulltext.md": ["local_pdf_path", "local_pdf_ocr", "`local_pdf`", "`paddleocr_vl`", "`deepseek_ocr_2`", "Never call EPO fulltext for a CN", "fetch_google_patent.py", "never the HTML candidate or formal full text", "Copy its `attempts`", "DeepSeek-OCR-2_paddleocr_vl", "if both OCR MCPs fail", "generated result template"],
+        ".claude/skills/fetch-document/references/paper-doi.md": ["PaddleOCR-VL_paddleocr_vl", "DeepSeek-OCR-2_paddleocr_vl", "Never replace failed/unavailable OCR MCP calls", "public_open_access_pdf_ocr", "exact DOI only"],
         ".claude/skills/fetch-document/scripts/fetch_google_patent.py": ["--fulltext-output-file", "os.replace", '"attempts"'],
         ".claude/skills/fetch-document/references/result-contract.json": ["common_required", "attempt_required", "identity_required", "local_pdf_ocr", "case_document"],
         ".claude/skills/fetch-document/references/case-document.md": ["start_reply_case_document_attempt.py", "--verify", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED"],
         ".claude/skills/fetch-document/scripts/validate_fetch_result.py": ["load_contract", "template_for_mode", "char_count mismatch", "local_pdf_ocr attempts must use only local PDF or OCR sources", "case_document source_copy_path must be an immutable reply input path"],
         "mcp_servers_mac/epo-ops-mcp/main.go": ["EPO OPS fulltext does not support CN publications", "get_patent_fulltext"],
-        ".claude/agents/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径", "CLAIM_ONLY_FEATURE_REQUIRED"],
-        ".claude/agents/paper.md": ["CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
-        ".claude/agents/compare.md": ["selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null", "每次调用只处理**一个** `doc_id`", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}", "compare_NPL_{external_doc_id}", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
-        ".claude/agents/feature.md": [
+        ".opencode/oh-my-opencode-slim/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径", "CLAIM_ONLY_FEATURE_REQUIRED"],
+        ".opencode/oh-my-opencode-slim/paper.md": ["CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        ".opencode/oh-my-opencode-slim/compare.md": ["selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null", "每次调用只处理**一个** `doc_id`", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}", "compare_NPL_{external_doc_id}", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        ".opencode/oh-my-opencode-slim/feature.md": [
             "retrieval_contract_version",
             '"retrieval_contract_version": 3',
             "translation_variants_en",
@@ -458,16 +338,17 @@ def validate_contract() -> list[str]:
             "claim_quote",
             "INSUFFICIENT_CLAIMS",
         ],
-        ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败", "publication_number_handoff", "get_patent_abstracts", "patsnap-enriched-candidate-log-v2", "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql", "raw_sha256", "规范化 `patent_id`", "规范化 country+document-number root", "任一 A-kind", "不合成任何 kind", "B/C provenance", "同一 batch 同一规范 PN", "跨 batch duplicate", "publication_not_found", "每个输入恰有一条结果状态", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
-        ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted", "enriched candidate log", "candidate_rankings", "摘要工具不得在 Screen 之后调用", "selected Feature v3", "accepted 查询", "规范化 country+document-number root", "A-kind 优先", "handoff 只做初步过滤", "normalized `patent_id`", "`apno`/application number", "不得仅凭标题相似猜 family", "canonical first A", "不得分类为 duplicate", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        ".opencode/oh-my-opencode-slim/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败", "publication_number_handoff", "get_patent_abstracts", "patsnap-enriched-candidate-log-v2", "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql", "raw_sha256", "规范化 `patent_id`", "规范化 country+document-number root", "任一 A-kind", "不合成任何 kind", "B/C provenance", "同一 batch 同一规范 PN", "跨 batch duplicate", "publication_not_found", "每个输入恰有一条结果状态", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        ".opencode/oh-my-opencode-slim/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted", "enriched candidate log", "candidate_rankings", "摘要工具不得在 Screen 之后调用", "selected Feature v3", "accepted 查询", "规范化 country+document-number root", "A-kind 优先", "handoff 只做初步过滤", "normalized `patent_id`", "`apno`/application number", "不得仅凭标题相似猜 family", "canonical first A", "不得分类为 duplicate", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
         ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists", "scripts/update_workflow_state.py", "同一受限", "禁止用 Edit 或全量 Write", "不构成整批屏障", "不等待其余 fetch", "有效纯 Markdown", "task_info.json.claims", "feature_scope: \"claim_only\""],
         ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}", "scripts/update_workflow_state.py", "JSON/JSONL", "report.invalid.md", "start_reply_stage_attempt.py", "不得手写 running marker"],
         ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id", "user_provided_local_pdf", "local_pdf_path", "source_result_file: null", "不得等待同轮其余 `fetch`", "不得在委派消息中重排来源", "current_patent_gap_round_id", "validator 只用这个 state pointer 选择当前轮", "publication-number handoff", "get_patent_abstracts", "evidence_schema_version: 3", "request.original_keywords", "feature_scope: \"claim_only\"", "claim_quote"],
         ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "gap_source_routes", "paper_a_confirmation", "不得等待同轮其余 `fetch`"],
-        ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成", "selected precheck", "presumed_established", "普通 `judge`", "basis_ids", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
-        ".claude/agents/report.md": ["feature_scope: \"claim_only\"", "claim_quote"],
-        ".claude/rules/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
-        ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts", "claim_quote"],
+        ".opencode/oh-my-opencode-slim/judge.md": ["patent-evidence-output", "external-prior-art.md", "blocked_search_source_barrier", "禁止把 false 写成", "selected precheck", "presumed_established", "普通 `judge`", "basis_ids", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        ".opencode/oh-my-opencode-slim/report.md": ["patent-evidence-output", "report-output.md", "feature_scope: \"claim_only\"", "claim_quote"],
+        ".claude/skills/patent-evidence-output/references/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
+        ".claude/skills/patent-evidence-output/references/common-knowledge.md": ["最多 2 次证据循环", "common_knowledge_evidence", "不得继续启动"],
+        ".claude/skills/patent-evidence-output/references/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts", "claim_quote"],
         "scripts/update_workflow_state.py": ["--expected-revision", "--ops-json", "fcntl.flock", "os.replace", "revision is managed by the helper", "update_state_checked", "Reply V1 selection/status is reserved", "selected_reply_precheck", "reply_prechecked"],
         "scripts/build_task_info.py": ["selected target", "extract_claims", "validate_task_info", "os.replace", "TASK_INFO_BUILD_FAILED"],
         "scripts/prepare_reply_inputs.py": ["immutable", "notice_round", "PDF magic", "registered_current_claims"],
@@ -476,9 +357,9 @@ def validate_contract() -> list[str]:
         "scripts/start_reply_stage_attempt.py": ["update_workflow_state.py", "validate_workflow_contract.py", "amendment-review", "reply-review-precheck", "reply-review", "reply-feature", "reply-compare", "reply-judge", "delivery_file", "selected precheck", "--verify", "--interrupt", "--bind-claim-anchor", "untrusted symlink"],
         "scripts/validate_reply_round.py": ["statement_complete_claim_numbers", "points and replies", "final response cannot", "mixed response", "unassessable", "pending reply", "selected_reply_precheck", "PRECHECK_SCHEMA_VERSION", "basis_id", "challenge_status", "common_knowledge_basis_results", "judge_only", "claim_projection"],
         "scripts/validate_reply_candidate.py": ["CANDIDATE GATE", "--candidate-task-key", "--candidate-attempt-id", "--apply", "update_state_checked", "candidate gate: OK", "reply-review-precheck", "precheck_sha256", "basis_ids"],
-        ".claude/agents/amendment-review.md": ["第 33 条", "直接地、毫无疑义", "清楚性", "支持性", "prior_review_files", "amendment_changes", "clarity_support.clarity", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir", "`claims_basis.kind` 与 `hypothesis.status` 的允许配对", "`claims_basis.kind = authoritative` 仅可与 `hypothesis.status`", "`claims_basis.kind = hypothetical` 仅可与 `hypothesis.status = unique` 配对", "`hypothesis.status = unique` 仅在 agent 实际采纳"],
-        ".claude/agents/reply-review.md": ["申请人主张", "裁判依据", "有效意见", "反事实检查", "claim_basis", "argument_merit", "chain_coverage", "reuse_feature_compare_rerun_judge", "schema_version", "basis_id", "challenge_status", "presumed_established", "不得检索", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir"],
-        ".claude/agents/reply.md": ["原样写入", "task_key", "attempt_id", "output_file", "Markdown", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir", "可独立阅读", "正式审查文书", "最终读者视角", "完整说理链", "相对工作轮次", "不是正式正文"],
+        ".opencode/oh-my-opencode-slim/amendment-review.md": ["第 33 条", "直接地、毫无疑义", "清楚性", "支持性", "prior_review_files", "amendment_changes", "clarity_support.clarity", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir", "`claims_basis.kind` 与 `hypothesis.status` 的允许配对", "`claims_basis.kind = authoritative` 仅可与 `hypothesis.status`", "`claims_basis.kind = hypothetical` 仅可与 `hypothesis.status = unique` 配对", "`hypothesis.status = unique` 仅在 agent 实际采纳"],
+        ".opencode/oh-my-opencode-slim/reply-review.md": ["申请人主张", "裁判依据", "有效意见", "反事实检查", "claim_basis", "argument_merit", "chain_coverage", "reuse_feature_compare_rerun_judge", "schema_version", "basis_id", "challenge_status", "presumed_established", "不得检索", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir"],
+        ".opencode/oh-my-opencode-slim/reply.md": ["原样写入", "task_key", "attempt_id", "output_file", "Markdown", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir", "可独立阅读", "正式审查文书", "最终读者视角", "完整说理链", "相对工作轮次", "不是正式正文"],
         ".claude/skills/patent-workflow/references/reply-office-action.md": ["协调者交付边界", "basis_id", "challenge_status", "presumed_established", "协调者绝对不得直接 unlink、删除、清理或覆盖任何旧 attempt-local 输出", "删除/清理**仅**由", "验证当前 reply candidate 的轮次、outcome、路径和哈希后执行"],
     }
     for relative, expected in markers.items():
@@ -486,38 +367,38 @@ def validate_contract() -> list[str]:
         for marker in expected:
             require(marker in text, f"{relative}: missing contract marker {marker!r}", errors)
 
-    search_contract = read(".claude/agents/search.md")
+    search_contract = read(".opencode/oh-my-opencode-slim/search.md")
     require(
         "duplicate/extra/missing 必须 fail closed" not in search_contract,
-        ".claude/agents/search.md: missing publication_not_found exception must not be restored",
+        ".opencode/oh-my-opencode-slim/search.md: missing publication_not_found exception must not be restored",
         errors,
     )
     require(
         "合法 2xx 响应缺少某个请求公开号时不是 provider failure" in search_contract,
-        ".claude/agents/search.md: missing publication must remain a valid publication_not_found status",
+        ".opencode/oh-my-opencode-slim/search.md: missing publication must remain a valid publication_not_found status",
         errors,
     )
     require(
         "合法 2xx 缺少文献只产生 `publication_not_found`，不把 attempt 判失败" in search_contract,
-        ".claude/agents/search.md: Screen boundary for publication_not_found is missing",
+        ".opencode/oh-my-opencode-slim/search.md: Screen boundary for publication_not_found is missing",
         errors,
     )
 
-    require("patsnap" not in read(".claude/agents/fetch.md").casefold(), ".claude/agents/fetch.md: Fetch must remain free of PatSnap", errors)
+    require("patsnap" not in read(".opencode/oh-my-opencode-slim/fetch.md").casefold(), ".opencode/oh-my-opencode-slim/fetch.md: Fetch must remain free of PatSnap", errors)
 
     for name in declared:
-        if name == "coordinator":
+        if name == "orchestrator":
             continue
-        text = read(f".claude/agents/{name}.md")
+        text = read(f".opencode/oh-my-opencode-slim/{name}.md")
         for marker in ("task_key", "attempt_id", "output_file"):
-            require(marker in text, f".claude/agents/{name}.md: missing attempt marker {marker!r}", errors)
+            require(marker in text, f".opencode/oh-my-opencode-slim/{name}.md: missing attempt marker {marker!r}", errors)
 
     for name in OUTPUT_IDENTITY_AGENTS:
-        text = read(f".claude/agents/{name}.md")
+        text = read(f".opencode/oh-my-opencode-slim/{name}.md")
         for field in ("task_key", "attempt_id"):
             require(
                 f'"{field}": "{{{field}}}"' in text,
-                f".claude/agents/{name}.md: JSON examples must include {field}",
+                f".opencode/oh-my-opencode-slim/{name}.md: JSON examples must include {field}",
                 errors,
             )
 
@@ -526,8 +407,11 @@ def validate_contract() -> list[str]:
         ".mcp.json must remain absent; project-scoped MCPs override the user-managed configuration",
         errors,
     )
+    for relative in ("opencode.json", "opencode.jsonc", ".opencode/oh-my-opencode-slim.json", ".opencode/oh-my-opencode-slim.jsonc"):
+        require(not (ROOT / relative).exists(), f"{relative}: project-level runtime/model configuration is forbidden", errors)
     require(not (ROOT / ".claude/settings.example.json").exists(), "remove stale .claude/settings.example.json MCP template", errors)
-    require("claude --agent coordinator" in read("README.md"), "README.md: must document coordinator startup", errors)
+    require("/回案文件/" in read(".gitignore"), ".gitignore: missing exact root-scoped 回案文件 ignore rule", errors)
+    require("OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true opencode" in read("README.md"), "README.md: must document OpenCode startup", errors)
     return errors
 
 

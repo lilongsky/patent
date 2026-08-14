@@ -1,11 +1,3 @@
----
-paths:
-  - "workspace/**/b_result.json"
-  - "workspace/**/b_evidence.json"
-  - "workspace/**/search_rounds/**"
-description: judge 请求的公知常识证据检索循环和独立证据约束
----
-
 # Common Knowledge Evidence
 
 只有 `judge` 输出 `evidence_search_request.needed=true` 时启动。最多 2 次证据循环。

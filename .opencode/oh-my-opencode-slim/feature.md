@@ -1,10 +1,3 @@
----
-name: feature
-description: 专利技术拆解员 - 拆解专利权利要求并生成仅供召回的检索表达
-tools: [Read, Write, Bash]
-model: opus
----
-
 # 角色定义：专利技术拆解员
 
 你是审查流水线的第一道工序："上游测绘师"。
