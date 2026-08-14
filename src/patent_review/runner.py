@@ -4130,7 +4130,8 @@ def create_langchain_pscreen_agent(
                         "instruction": (
                             "Return one corrected PScreenAgentResultSchema. Cover every candidate "
                             "exactly once; reason_code must match [a-z][a-z0-9_]{0,63}; "
-                            "need_fulltext must mirror a high_relevance item with DOI and features."
+                            "need_fulltext must contain exactly every high_relevance item, with "
+                            "the same DOI and matched features."
                         ),
                     }
                     continue
@@ -8977,6 +8978,8 @@ def _pscreen_validate_agent_result(
             raise M2Error("need_fulltext feature mapping does not match high_relevance")
     if len(need_ids) != len(set(need_ids)):
         raise M2Error("need_fulltext contains duplicate candidates")
+    if set(need_ids) != set(high):
+        raise M2Error("need_fulltext must contain every high_relevance candidate")
     blocked_ids = {item["external_doc_id"] for item in normalized["blocked_fulltext"]}
     for candidate in candidates:
         if candidate["doi"] is None and candidate["external_doc_id"] not in blocked_ids:

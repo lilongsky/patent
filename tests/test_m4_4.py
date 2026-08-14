@@ -515,22 +515,26 @@ class M44Test(unittest.TestCase):
     def test_formal_pscreen_repairs_invalid_business_output_once(self):
         candidate = runner._paper_candidate_from_value(paper_candidates()[0])
 
-        def response(reason_code):
+        def response(*, include_need_fulltext):
             item = {
                 "external_doc_id": candidate["external_doc_id"],
                 "npl_id": candidate["npl_id"],
                 "doi": candidate["doi"],
                 "matched_feature_ids": ["F1"],
-                "reason_code": reason_code,
+                "reason_code": "feature_match",
             }
             return {"structured_response": {
                 "schema_version": 1, "status": "completed",
                 "high_relevance": [item], "not_relevant": [],
-                "blocked_fulltext": [], "need_fulltext": [item],
+                "blocked_fulltext": [],
+                "need_fulltext": [item] if include_need_fulltext else [],
             }}
 
         graph = mock.Mock()
-        graph.invoke.side_effect = [response("not valid!"), response("feature_match")]
+        graph.invoke.side_effect = [
+            response(include_need_fulltext=False),
+            response(include_need_fulltext=True),
+        ]
         context = {
             "case_id": CASE_ID, "paper_round_id": "paper_round_001",
             "task_info_path": "task_info.json", "task_info_sha256": "0" * 64,

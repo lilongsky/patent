@@ -9,7 +9,8 @@ Classify every supplied candidate into exactly one of
 `high_relevance`, `not_relevant`, `blocked_fulltext`, or `need_fulltext`.
 Use the canonical logical ID `NPL:{external_doc_id}` in every item. A
 `need_fulltext` item must have a non-empty DOI, correspond to exactly one
-`high_relevance` item, and contain one or more matched feature IDs. A missing
+`high_relevance` item, and contain one or more matched feature IDs. Every
+`high_relevance` item must appear exactly once in `need_fulltext`. A missing
 DOI is `blocked_fulltext`, never `need_fulltext`.
 
 Return exactly one structured object with `schema_version: 1`,
