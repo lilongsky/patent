@@ -7,7 +7,7 @@
 ## 核心能力
 
 - **语义化 subagent**：协调者按职责调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`report`、`paper` 和 `pscreen`。
-- **按职责路由模型别名**：特征拆解与检索使用 `fable`，全文获取和成文使用 `haiku`，协调、初筛与论文检索使用 `sonnet`，全文比对和终审使用 `opus`；具体 provider 由 CC Switch 映射，项目默认思考档位为 `high`。
+- **按职责路由模型别名**：特征拆解、全文比对和终审使用 `opus`，协调、检索、初筛与论文检索使用 `sonnet`，全文获取和成文使用 `haiku`；`fable` 暂无默认 agent。具体 provider 由 CC Switch 映射，项目默认思考档位为 `high`。
 - **可执行协调者配置**：主会话使用 `.claude/agents/coordinator.md`，以 `claude --agent coordinator --effort high` 启动；根 `CLAUDE.md` 只保留所有 agent 共享的不变量。
 - **专用 Skill 隔离**：协调者按阶段加载 `patent-workflow`；`fetch` 只加载单文献 `fetch-document`，不把协调器状态机注入普通 subagent 上下文。
 - **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
@@ -26,8 +26,8 @@
 
 | 当前名称 | 旧代号 | 模型 | 职责 |
 | --- | --- | --- | --- |
-| `feature` | Agent E | `fable` | 按原文锚点拆解权利要求并生成 retrieval-only 检索素材 |
-| `search` | Agent C | `fable` | 设计并执行 EPO CQL 或 selected patent-gap 的 PatSnap 检索，输出检索结果 |
+| `feature` | Agent E | `opus` | 按原文锚点拆解权利要求并生成 retrieval-only 检索素材 |
+| `search` | Agent C | `sonnet` | 设计并执行 EPO CQL 或 selected patent-gap 的 PatSnap 检索，输出检索结果 |
 | `screen` | Agent D | `sonnet` | 摘要初筛，判断 `need_fulltext` / `optional_fulltext` / `not_relevant` |
 | `fetch` | Agent F | `haiku` | 获取目标专利、候选专利、论文 DOI 或外部文献全文 |
 | `compare` | Agent A | `opus` | 基于全文做逐特征比对和 A 确认 |

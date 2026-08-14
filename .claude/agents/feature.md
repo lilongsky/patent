@@ -2,7 +2,7 @@
 name: feature
 description: 专利技术拆解员 - 拆解专利权利要求并生成仅供召回的检索表达
 tools: [Read, Write, Bash]
-model: fable
+model: opus
 ---
 
 # 角色定义：专利技术拆解员

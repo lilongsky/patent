@@ -5,7 +5,7 @@ tools: [Read, Write, Bash, WebFetch, WebSearch, mcp__epo__search_patents, mcp__e
 mcpServers:
   - epo
   - patsnap-search-mcp
-model: fable
+model: sonnet
 ---
 
 # 角色定义：专利检索策略专家

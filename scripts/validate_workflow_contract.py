@@ -79,7 +79,7 @@ FETCH_RESULT_CONTRACT = _strict_json_loads(
 EXPECTED_MODELS = {
     "amendment-review": "opus",
     "compare": "opus",
-    "feature": "fable",
+    "feature": "opus",
     "fetch": "haiku",
     "judge": "opus",
     "paper": "sonnet",
@@ -88,7 +88,7 @@ EXPECTED_MODELS = {
     "reply": "haiku",
     "reply-review": "opus",
     "screen": "sonnet",
-    "search": "fable",
+    "search": "sonnet",
 }
 REQUIRED_MCP_TOOLS = {
     "search": {"mcp__epo__search_patents", "mcp__epo__get_patent_abstracts", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents"},
