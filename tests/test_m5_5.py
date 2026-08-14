@@ -57,7 +57,7 @@ class M55Test(unittest.TestCase):
                 sleeper=sleeper,
             )
 
-    def test_transient_failure_is_one_attempt_then_fallback(self):
+    def test_transient_failure_is_primary_retry_then_fallback(self):
         route, runtime = self._two_candidate_route()
         events = []
         waits = []
@@ -82,10 +82,11 @@ class M55Test(unittest.TestCase):
             events,
             [
                 ("primary", runtime[0].provider),
+                ("retry", runtime[0].provider),
                 ("fallback", runtime[1].provider),
             ],
         )
-        self.assertEqual(waits, [])
+        self.assertEqual(waits, [2.0])
         with sqlite3.connect(self.database) as connection:
             attempts = connection.execute(
                 "SELECT attempt_id, candidate_position, status, error_class "
@@ -100,22 +101,25 @@ class M55Test(unittest.TestCase):
             attempts,
             [
                 ("attempt_001", 1, "failed", "model_timeout"),
-                ("attempt_002", 2, "completed", None),
+                ("attempt_002", 1, "failed", "model_timeout"),
+                ("attempt_003", 2, "completed", None),
             ],
         )
         self.assertEqual(
             [(row[0], row[3], row[4], row[5], row[6], row[7]) for row in calls],
             [
                 (runtime[0].provider, 1, "primary", "failed", "model_timeout", "model_timeout"),
+                (runtime[0].provider, 1, "retry", "failed", "model_timeout", "model_timeout"),
                 (runtime[1].provider, 2, "fallback", "completed", None, None),
             ],
         )
         self.assertEqual(
             [(row[1], row[2]) for row in calls],
-            [(runtime[0].protocol, runtime[0].model), (runtime[1].protocol, runtime[1].model)],
+            [(runtime[0].protocol, runtime[0].model), (runtime[0].protocol, runtime[0].model),
+             (runtime[1].protocol, runtime[1].model)],
         )
 
-    def test_configuration_failure_does_not_fallback(self):
+    def test_configuration_failure_skips_primary_retry(self):
         route, runtime = self._two_candidate_route()
         events = []
         waits = []
@@ -129,12 +133,20 @@ class M55Test(unittest.TestCase):
 
             return invoke
 
-        with self.assertRaisesRegex(runner.M2Error, "model_configuration_failed"):
-            self._invoke(route, runtime, factory, sleeper=waits.append)
-        self.assertEqual(events, [("primary", runtime[0].provider)])
+        value, attempt_id, _attempt_dir = self._invoke(
+            route, runtime, factory, sleeper=waits.append
+        )
+        runner.terminate_attempt(
+            self.database, self.case_id, "m5-5-model", attempt_id, "completed"
+        )
+        self.assertEqual(value, {"status": "ok"})
+        self.assertEqual(
+            events,
+            [("primary", runtime[0].provider), ("fallback", runtime[1].provider)],
+        )
         self.assertEqual(waits, [])
 
-    def test_retry_after_metadata_does_not_add_an_attempt(self):
+    def test_retry_after_over_limit_skips_retry(self):
         route, runtime = self._two_candidate_route()
         events = []
         waits = []
@@ -158,7 +170,7 @@ class M55Test(unittest.TestCase):
         self.assertEqual(events, [("primary", runtime[0].provider), ("fallback", runtime[1].provider)])
         self.assertEqual(waits, [])
 
-    def test_retry_after_under_limit_does_not_sleep(self):
+    def test_retry_after_under_limit_waits_exact_seconds(self):
         route, runtime = self._two_candidate_route()
         waits = []
 
@@ -177,7 +189,7 @@ class M55Test(unittest.TestCase):
             self.database, self.case_id, "m5-5-model", attempt_id, "completed"
         )
         self.assertEqual(value, {"status": "ok"})
-        self.assertEqual(waits, [])
+        self.assertEqual(waits, [7.0])
 
     def test_model_error_header_is_redacted_and_preserved_as_retry_metadata(self):
         request = httpx.Request("POST", "https://private.invalid/v1")

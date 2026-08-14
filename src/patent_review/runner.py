@@ -1405,8 +1405,10 @@ def _record_model_start(
     if candidate["compatibility_error"] is not None or candidate["model"] is None:
         raise M2Error("model candidate is technically incompatible")
     route_step = route_step or ("primary" if candidate_position == 1 else "fallback")
-    if route_step not in {"primary", "fallback"}:
+    if route_step not in {"primary", "retry", "fallback"}:
         raise M2Error("model route step is invalid")
+    if route_step == "retry" and candidate_position != 1:
+        raise M2Error("model retry must use the primary candidate")
     with transaction(database) as connection:
         if connection.execute(
             """SELECT count(*) FROM model_calls
@@ -1626,7 +1628,6 @@ def _record_model_attempt_failure(
 
 
 MODEL_TRANSIENT_ERRORS = {
-    "model_auth_failed",
     "model_connection_failed",
     "model_protocol_failed",
     "model_rate_limited",
@@ -1635,10 +1636,13 @@ MODEL_TRANSIENT_ERRORS = {
 }
 MODEL_CONFIGURATION_ERRORS = {
     "model_adapter_unavailable",
+    "model_auth_failed",
     "model_configuration_failed",
     "model_construction_failed",
     "model_provider_rejected_request",
 }
+MODEL_RETRY_AFTER_DEFAULT = 2.0
+MODEL_RETRY_AFTER_MAX = 30.0
 
 
 def _validate_model_route(candidates: Sequence[Mapping[str, object]]) -> None:
@@ -1650,6 +1654,21 @@ def _validate_model_route(candidates: Sequence[Mapping[str, object]]) -> None:
             for field in ("provider", "protocol", "model_alias", "reasoning_effort_requested")
         ):
             raise M2Error("model route snapshot is incomplete")
+
+
+def _model_retry_delay(error: ModelTechnicalError) -> float | None:
+    if error.error_class in MODEL_CONFIGURATION_ERRORS:
+        return None
+    if error.error_class not in MODEL_TRANSIENT_ERRORS:
+        return None
+    retry_after = getattr(error, "retry_after", None)
+    if isinstance(retry_after, (int, float)):
+        return (
+            float(retry_after)
+            if 0 <= retry_after <= MODEL_RETRY_AFTER_MAX
+            else None
+        )
+    return MODEL_RETRY_AFTER_DEFAULT
 
 
 def _invoke_candidate_model(
@@ -1667,13 +1686,13 @@ def _invoke_candidate_model(
     factory: Callable[[object, Path], Callable[[dict], object]],
     sleeper: Callable[[float], object] | None = None,
 ) -> tuple[object, str, str]:
-    del sleeper
+    sleeper = time.sleep if sleeper is None else sleeper
     public = _route_candidates(route_snapshot)
     _validate_model_route(public)
     if fixed_invoke is not None:
         if public[0]["compatibility_error"] is not None:
             raise M2Error("model execution adapter is not configured")
-        candidates = [(1, public[0], None, "primary")]
+        candidates = [(1, public[0], None, "primary"), (1, public[0], None, "retry")]
     elif runtime_candidates is not None:
         pairs = _runtime_candidate_pairs(route_snapshot, runtime_candidates)
         if not pairs:
@@ -1681,12 +1700,19 @@ def _invoke_candidate_model(
         first = pairs[0]
         candidates = [
             (*first, "primary"),
+            (*first, "retry"),
             *((position, candidate, runtime, "fallback") for position, candidate, runtime in pairs[1:]),
         ]
     else:
         raise M2Error("model execution adapter is not configured")
 
+    retry_delay = None
     for position, candidate, runtime, route_step in candidates:
+        if route_step == "retry":
+            if retry_delay is None:
+                continue
+            sleeper(retry_delay)
+            retry_delay = None
         execution_mode = (
             context.get("_execution_mode", "run")
             if isinstance(context.get("_execution_mode", "run"), str)
@@ -1814,8 +1840,8 @@ def _invoke_candidate_model(
                 )
                 if isinstance(fatal_error, str):
                     raise M2Error(fatal_error) from None
-            if error.error_class not in MODEL_TRANSIENT_ERRORS:
-                raise M2Error(error.error_class) from None
+            if route_step == "primary":
+                retry_delay = _model_retry_delay(error)
             continue
         except _ModelIOCaptureError as error:
             _record_model_attempt_failure(

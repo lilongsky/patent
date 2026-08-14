@@ -281,14 +281,14 @@ class ExplicitRoutingTest(unittest.TestCase):
             )
         return result, built, starts, attempts
 
-    def test_technical_failures_try_each_route_once_then_reach_packy(self):
+    def test_auth_failures_try_each_route_once_then_reach_packy(self):
         route, runtime = self.runtime_route()
         result, built, starts, attempts = self.invoke_with_patches(
             route,
             runtime,
             {
-                "opencodeGO": ModelTechnicalError("model_connection_failed"),
-                "volcengine_coding_plan": ModelTechnicalError("model_server_failed"),
+                "opencodeGO": ModelTechnicalError("model_auth_failed"),
+                "volcengine_coding_plan": ModelTechnicalError("model_auth_failed"),
             },
         )
         self.assertEqual(result[0], {"status": "ok"})
@@ -296,9 +296,17 @@ class ExplicitRoutingTest(unittest.TestCase):
         self.assertEqual(starts, ["primary", "fallback", "fallback"])
         self.assertEqual(attempts, ["attempt_1", "attempt_2", "attempt_3"])
 
-    def test_configuration_schema_and_tool_errors_never_switch_provider(self):
+    def test_configuration_failure_skips_retry_and_uses_next_route(self):
+        route, runtime = self.runtime_route()
+        result, built, starts, _attempts = self.invoke_with_patches(
+            route, runtime, {"opencodeGO": ModelTechnicalError("model_configuration_failed")}
+        )
+        self.assertEqual(result[0], {"status": "ok"})
+        self.assertEqual(built, ["opencodeGO", "volcengine_coding_plan"])
+        self.assertEqual(starts, ["primary", "fallback"])
+
+    def test_schema_and_tool_errors_never_switch_provider(self):
         for error in (
-            ModelTechnicalError("model_configuration_failed"),
             _M3StructuredOutputValidationError("schema invalid"),
             _M3ToolInputValidationError("tool input invalid"),
         ):
