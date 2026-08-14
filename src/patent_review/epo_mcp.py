@@ -20,7 +20,7 @@ CONTRACT_PATHS = (
     ".claude/agents/screen.md",
     ".claude/agents/compare.md",
 )
-PATENT_CONTRACT_SHA256 = "cca9c412ecbdd303f3a4ad69bd307732be636d457346d9fd400b3ea656945a21"
+PATENT_CONTRACT_SHA256 = "15c7f6dd29b4bc0ee5fa0a34ce040271dee5790484ece9bcc38747fd42ef5a8e"
 EPO_TOOL_SCHEMA_SHA256 = "bdb2e1aa304e1d6ac4b82a316d731982cb9587ee27fcf7d7558aef189191faff"
 EPO_TOOLS = {"search_patents", "get_patent_fulltext"}
 EPO_ENV_KEYS = {"EPO_CLIENT_KEY", "EPO_CLIENT_SECRET", "PATENT_WORKSPACE_ROOT"}
