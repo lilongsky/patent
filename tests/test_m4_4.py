@@ -389,7 +389,7 @@ class M44Test(unittest.TestCase):
             plain = runner.create_langchain_paper_agent(
                 PromptSensitivePaperModel(), Path(directory), prompt="Return one object."
             )
-            with self.assertRaisesRegex(M2Error, "no structured_response"):
+            with self.assertRaises(runner._PaperStructuredOutputValidationError):
                 plain(context)
             context["_paper_reads"].clear()
             structured = runner.create_langchain_paper_agent(

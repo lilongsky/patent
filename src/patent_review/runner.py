@@ -93,7 +93,7 @@ M410_ANNA_FATAL_ERROR_CLASSES = {
 }
 M410_PUBLIC_RECOVERABLE_ERROR_CLASSES = {
     "public_doi_unavailable", "public_doi_timeout", "public_doi_http_error",
-    "public_doi_http_429", "public_doi_http_5xx",
+    "public_doi_http_429", "public_doi_http_5xx", "public_doi_unsafe_url",
 }
 M410_PUBLIC_FATAL_ERROR_CLASSES = set(PUBLIC_DOI_ERROR_CLASSES) - (
     M410_PUBLIC_RECOVERABLE_ERROR_CLASSES
@@ -211,8 +211,9 @@ you may choose public_doi exactly once; after a public PDF, call mcp_pdf. Only a
 no_text or technical MCP result permits you to choose exactly one configured OCR source.
 The Runner never chooses fallback or OCR for you. Do not repeat a source, invent paths, scan
 latest files, or expose source bodies. Submit only a Runner-issued receipt after normalized
-UTF-8 fulltext is verified. Otherwise finish with a bounded reason code. Do not call tools
-after a terminal result."""
+UTF-8 fulltext is verified. Pass the literal doc_id from the packet, including its NPL:
+prefix; if a tool rejects your arguments, correct them instead of finishing. Otherwise call
+finish_fetch("needs_input", reason_code). Do not call tools after a terminal result."""
 M47_MANUAL_FETCH_PROMPT = M46_FETCH_PROMPT + """
 
 This is manual-PDF recovery. The supplied PDF is already the only input artifact.
@@ -3233,14 +3234,74 @@ def provide_paper_pdf(
                     paper_round_id=paper_round_id,
                     public_doi_tools=aggregate_public_doi_tools,
                 )
-            chain = _m45_selected_chain(database, case_workspace, case_id, paper_round_id)
-            input_snapshot = _m45_input_snapshot(chain, case_id)
+            pscreen_selected = _selection_json(
+                database, case_workspace, case_id, f"pscreen:{paper_round_id}"
+            )
+            need = [] if pscreen_selected is None else pscreen_selected[1].get("need_fulltext")
+            normalized_doc_id = None if doc_id is None else _m48_external_doc_id(doc_id)
+            order = next(
+                (
+                    index for index, item in enumerate(need)
+                    if isinstance(item, Mapping)
+                    and (
+                        normalized_doc_id is None
+                        or item.get("external_doc_id") == normalized_doc_id
+                    )
+                ),
+                None,
+            ) if isinstance(need, list) and (
+                normalized_doc_id is not None or len(need) == 1
+            ) else None
+            chain = _m45_selected_chain(
+                database, case_workspace, case_id, paper_round_id,
+                external_doc_id=normalized_doc_id,
+                fanout_order=order,
+            ) if order is not None else _m45_selected_chain(
+                database, case_workspace, case_id, paper_round_id,
+            )
+            input_snapshot = (
+                _m48_input_snapshot(chain, case_id)
+                if order is not None else _m45_input_snapshot(chain, case_id)
+            )
             input_selected = _selection_json(
                 database, case_workspace, case_id, input_snapshot["task_key"]
             )
+            if input_selected is None and order is not None:
+                chain = _m45_selected_chain(
+                    database, case_workspace, case_id, paper_round_id,
+                    external_doc_id=normalized_doc_id,
+                )
+                input_snapshot = _m45_input_snapshot(chain, case_id)
+                input_selected = _selection_json(
+                    database, case_workspace, case_id, input_snapshot["task_key"]
+                )
             if input_selected is None:
                 raise M2Error("manual paper PDF input snapshot is missing")
             input_selection = {**input_selected[0], "task_key": input_snapshot["task_key"]}
+            manual_selected = _selection_json(
+                database, case_workspace, case_id,
+                _m47_manual_barrier_task_key(chain),
+            )
+            if manual_selected is None:
+                history = _m46_fetch_history(
+                    database, case_workspace, case_id, chain, input_selection,
+                )
+                if not any(
+                    item.get("receipt", {}).get("source") == "public_doi"
+                    and item.get("receipt", {}).get("status") == "failed"
+                    and item.get("receipt", {}).get("reason_code")
+                    in M410_PUBLIC_RECOVERABLE_ERROR_CLASSES
+                    for item in history["receipts"]
+                ):
+                    raise M2Error("manual paper PDF barrier is missing")
+                return _run_m4_6(
+                    database, case_workspace, case_id, execution_profile,
+                    route_snapshots, _m3_capacities(), m46_fetch_agent,
+                    m46_compare_agent, None, pdf_tools, runtime_candidates,
+                    paper_round_id=paper_round_id, manual_pdf_path=snapshot,
+                    chain=chain, input_snapshot=input_snapshot,
+                    input_selection=input_selection, public_doi_tools={},
+                )
             barrier_selection, barrier_value = _m47_manual_barrier(
                 database, case_workspace, case_id, chain, input_snapshot,
                 input_selection,
@@ -3942,6 +4003,7 @@ def create_langchain_paper_agent(
     ) -> dict:
         """Run the free AMiner paper QA search tool."""
         with tool_lock:
+            active_context["_paper_discovery_calls"] += 1
             return active_context["paper_tool_functions"]["search_papers"](
                 query, topic_high, topic_middle, topic_low, title, year, sci_flag,
                 size, offset, author_terms, org_terms,
@@ -3961,6 +4023,7 @@ def create_langchain_paper_agent(
     ) -> dict:
         """Run the AMiner Pro metadata search tool."""
         with tool_lock:
+            active_context["_paper_discovery_calls"] += 1
             return active_context["paper_tool_functions"]["search_papers_pro"](
                 title, keyword, abstract, author, org, venue, order, page, size
             )
@@ -3994,6 +4057,7 @@ def create_langchain_paper_agent(
     def invoke(context: dict) -> object:
         nonlocal active_context
         active_context = context
+        active_context["_paper_discovery_calls"] = 0
         loop_context = context.get("paper_loop")
         message_fields = (
             "case_id", "paper_round_id", "paper_search_goal", "task_info_path",
@@ -4036,22 +4100,63 @@ def create_langchain_paper_agent(
         callbacks = _model_callbacks(
             context, "paper", hashlib.sha256(system_prompt.encode()).hexdigest()
         )
+        conversation: list[object] = [
+            {"role": "user", "content": json.dumps(message)}
+        ]
         with ls.tracing_context(enabled=False):
-            payload = {"messages": [{"role": "user", "content": json.dumps(message)}]}
-            try:
-                result = invoke_model(
-                    lambda: graph.invoke(payload, {"callbacks": callbacks})
-                    if callbacks else graph.invoke(payload)
-                )
-            except StructuredOutputValidationError as error:
-                raise _PaperStructuredOutputValidationError(
-                    "Paper structured output validation failed"
-                ) from error
-        if not isinstance(result, dict) or "structured_response" not in result:
-            raise M2Error("Paper Agent returned no structured_response")
+            for repair in range(2):
+                payload = {"messages": conversation}
+                result = None
+                try:
+                    result = invoke_model(
+                        lambda: graph.invoke(payload, {"callbacks": callbacks})
+                        if callbacks else graph.invoke(payload)
+                    )
+                except StructuredOutputValidationError:
+                    value = None
+                else:
+                    value = (
+                        result.get("structured_response")
+                        if isinstance(result, Mapping) else None
+                    )
+                try:
+                    if value is None:
+                        raise M2Error("Paper structured response is missing")
+                    _paper_validate_agent_result(value)
+                    if active_context["_paper_discovery_calls"] < 1:
+                        raise M2Error("Paper discovery tool was not called")
+                    validator = context.get("_paper_result_validator")
+                    if callable(validator):
+                        validator(value)
+                except M2Error:
+                    if repair:
+                        raise _PaperStructuredOutputValidationError(
+                            "Paper structured output repair remained invalid"
+                        ) from None
+                    feedback = {
+                        "error_code": "paper_validation_failed",
+                        "instruction": (
+                            "Call search_papers or search_papers_pro at least once using the "
+                            "current search goal, then return one corrected "
+                            "PaperAgentResultSchema. If that search succeeds with no candidates, "
+                            "return candidates=[]; do not invent candidates."
+                        ),
+                    }
+                    history = (
+                        result.get("messages")
+                        if isinstance(result, Mapping) else None
+                    )
+                    if isinstance(history, list):
+                        conversation = [*history]
+                    conversation.append({
+                        "role": "user",
+                        "content": json.dumps({"validation_feedback": feedback}),
+                    })
+                    continue
+                break
         if set(context.get("_paper_reads", ())) != set(context["_paper_required_paths"]):
             raise _M3RequiredArtifactReadError("Paper required artifact reads were incomplete")
-        return result["structured_response"]
+        return value
 
     invoke._records_model_calls = True
     return invoke
@@ -4485,10 +4590,20 @@ def create_langchain_m3_agent(
                     "Use only the exact relative paths supplied in the Runner input. "
                     "For Compare, copy them from packet.inputs."
                     if tool_error
+                    else "Return feature_comparisons with every packet feature_id exactly "
+                    "once and in packet order; correct the prior structured result."
+                    if error_code == "compare_validation_failed"
                     else f"Return exactly one valid structured object for the {role} role, "
                     "with no prose or extra fields."
                 ),
             }
+            if error_code == "compare_validation_failed":
+                feature_ids = context.get("_compare_required_feature_ids")
+                if isinstance(feature_ids, Sequence) and not isinstance(
+                    feature_ids, (str, bytes)
+                ):
+                    feedback["required_feature_ids"] = list(feature_ids)
+                    feedback["required_feature_count"] = len(feature_ids)
             validation_seq += 1
             if context.get("_database") is not None:
                 _register_json(
@@ -4684,12 +4799,25 @@ def create_langchain_m3_agent(
                     )
                 else:
                     if isinstance(result, dict) and "structured_response" in result:
-                        if not any(
-                            relative_path not in successful_reads
-                            for _field_path, relative_path, _sha256 in required_entries
-                        ):
-                            break
-                        feedback = reject_required_reads(result["structured_response"])
+                        value = result["structured_response"]
+                        validator = context.get("_compare_result_validator")
+                        try:
+                            if role == "compare" and callable(validator):
+                                value = validator(value)
+                                result["structured_response"] = value
+                        except M2Error:
+                            feedback = reject_output(
+                                "compare_validation_failed",
+                                ["feature_comparisons"],
+                                value,
+                            )
+                        else:
+                            if not any(
+                                relative_path not in successful_reads
+                                for _field_path, relative_path, _sha256 in required_entries
+                            ):
+                                break
+                            feedback = reject_required_reads(value)
                     else:
                         feedback = reject_output(
                             "structured_response_missing",
@@ -5287,7 +5415,10 @@ def _paper_tools(
 ) -> tuple[dict[str, Callable], dict]:
     adapters = context.get("paper_tools")
     adapters = adapters if isinstance(adapters, Mapping) else {}
-    calls = {"count": 0, "successful": 0, "candidate_records": [], "tool_counts": {}}
+    calls = {
+        "count": 0, "successful": 0, "successful_discovery": 0,
+        "candidate_records": [], "tool_counts": {},
+    }
     tool_groups = {
         "discovery": ({"search_papers", "search_papers_pro"}, 6),
         "metadata": ({"search_papers_by_title", "get_paper_info"}, 2),
@@ -5341,6 +5472,8 @@ def _paper_tools(
             ok, error_class = _paper_tool_summary(raw, extracted)
             if ok:
                 calls["successful"] += 1
+                if name in tool_groups["discovery"][0]:
+                    calls["successful_discovery"] += 1
                 calls["candidate_records"].extend(extracted)
         extracted = _paper_candidate_records(raw)
         _record_tool_end(
@@ -8816,6 +8949,9 @@ def _paper_stage(
         )
         call_state["calls"] = calls
         context["paper_tool_functions"] = tool_functions
+        context["_paper_result_validator"] = lambda value: _paper_bind_candidates(
+            _paper_validate_agent_result(value), calls["candidate_records"]
+        )
         context.update(tool_functions)
         return agent(context)
 
@@ -8835,7 +8971,7 @@ def _paper_stage(
     try:
         candidates = _paper_validate_agent_result(value)
         calls = call_state["calls"]
-        if not isinstance(calls, Mapping) or int(calls["successful"]) < 1:
+        if not isinstance(calls, Mapping) or int(calls["successful_discovery"]) < 1:
             raise M2Error("paper_mcp_unavailable")
         _paper_bind_candidates(candidates, calls["candidate_records"])
         prior = _paper_prior_candidates(database, workspace, case_id, task_key)
@@ -11994,12 +12130,21 @@ def _m45_compare_stage(
                 raise
 
     packet = _m45_compare_packet(chain, input_snapshot, fetch_selection, fetch_result)
+    fulltext_value = secure_path(
+        workspace, fetch_result["fulltext_path"], must_exist=True
+    ).read_text(encoding="utf-8")
     context = {
         "case_id": case_id,
         "task_key": task_key,
         "execution_profile": profile,
         "packet": packet,
         "_m45_packet_state": {},
+        "_compare_result_validator": lambda value: _m45_compare_value(
+            value, chain["matched_feature_ids"],
+            restricted_identity_text=_m45_restricted_identity_text(chain),
+            forbidden_fulltext=fulltext_value,
+        ),
+        "_compare_required_feature_ids": list(chain["matched_feature_ids"]),
     }
 
     def invoke(attempt_context: dict, agent: Callable[[dict], object]) -> object:
@@ -12015,9 +12160,6 @@ def _m45_compare_stage(
         ),
     )
     try:
-        fulltext_value = secure_path(
-            workspace, fetch_result["fulltext_path"], must_exist=True
-        ).read_text(encoding="utf-8")
         comparisons = _m45_compare_value(
             value, chain["matched_feature_ids"],
             restricted_identity_text=_m45_restricted_identity_text(chain),
@@ -12442,12 +12584,15 @@ def _m46_normalized_text(
     candidate: Mapping[str, object],
     doi: str,
 ) -> str:
+    if isinstance(value, str):
+        value = "".join(
+            char if ord(char) >= 32 or char in "\r\n\t" else " "
+            for char in value
+        )
     text = _m45_normalized_text(value, candidate, doi)
     if text.casefold().startswith(("error:", "traceback", "access denied", "not found:")):
         raise M2Error("fulltext_error_page")
-    if "\ufffd" in text or any(
-        ord(char) < 32 and char not in "\r\n\t" for char in text
-    ):
+    if "\ufffd" in text:
         raise M2Error("fulltext_encoding_invalid")
     return text
 
@@ -13355,8 +13500,7 @@ def _m46_fetch_invoke(
             state["fatal_error"] = "fetch_source_budget_exhausted"
             return failed_without_receipt(call_seq, source, state["fatal_error"])
         if requested_doc_id != context["doc_id"]:
-            state["fatal_error"] = "fetch_doc_id_mismatch"
-            return failed_without_receipt(call_seq, source, state["fatal_error"])
+            return failed_without_receipt(call_seq, source, "fetch_doc_id_mismatch")
         if source not in M46_SOURCES or source not in state["allowed_sources"]:
             state["fatal_error"] = "source_phase_not_allowed"
             return failed_without_receipt(call_seq, source, state["fatal_error"])
@@ -13666,7 +13810,7 @@ def _m46_fetch_invoke(
         context["_fetch_terminal"] = terminal
         return record_terminal("submit_fetch", {"receipt_id": receipt_id}, terminal)
 
-    def finish_fetch(status: str, reason_code: str) -> dict:
+    def finish_fetch(status: Literal["needs_input"], reason_code: str) -> dict:
         pending = state.get("pending")
         if state["terminal"] is not None:
             return record_terminal("finish_fetch", {
@@ -14050,11 +14194,27 @@ def _m46_fetch_history(
                 set(args) != {"case_id", "execution_profile", "source", "doc_id"}
                 or args.get("case_id") != case_id
                 or args.get("execution_profile") not in EXECUTION_PROFILES
-                or args.get("doc_id") != chain["doc_id"]
                 or args.get("source") not in M46_SOURCES
                 or summary.get("remaining_budget") != max(0, FETCH_SOURCE_LIMIT - index)
             ):
                 raise M2Error("fetch_receipt_integrity_failed")
+            if args.get("doc_id") != chain["doc_id"]:
+                if (
+                    call["status"] != "failed"
+                    or call["error_class"] != "fetch_doc_id_mismatch"
+                    or summary != {
+                        "status": "failed", "source": args["source"],
+                        "doc_id": chain["doc_id"],
+                        "doi_sha256": _m45_doi_sha256(chain),
+                        "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+                        "remaining_budget": max(0, FETCH_SOURCE_LIMIT - index),
+                        "error_class": "fetch_doc_id_mismatch",
+                    }
+                    or call["artifact_path"] is not None
+                    or call["artifact_sha256"] is not None
+                ):
+                    raise M2Error("fetch_receipt_integrity_failed")
+                continue
             source = args["source"]
             if source in seen_sources:
                 raise M2Error("fetch_receipt_integrity_failed")
@@ -14079,10 +14239,43 @@ def _m46_fetch_history(
                 or call["artifact_path"] is not None
             ):
                 raise M2Error("fetch_receipt_integrity_failed")
-        terminals = [
+        terminal_calls = [
             item for item in attempt_calls
             if item["tool_name"] in {"submit_fetch", "finish_fetch"}
         ]
+        rejected_terminals = [item for item in terminal_calls if item["status"] == "failed"]
+        for terminal in rejected_terminals:
+            args = terminal["args"]
+            preceding_sources = sum(
+                item["call_seq"] < terminal["call_seq"] for item in source_calls
+            )
+            common = {
+                "case_id": case_id,
+                "execution_profile": args.get("execution_profile"),
+                "source": args.get("source"),
+            }
+            expected_keys = (
+                set(common) | {"status", "reason_code"}
+                if terminal["tool_name"] == "finish_fetch"
+                else set(common) | {"receipt_id"}
+            )
+            if (
+                set(args) != expected_keys
+                or common["execution_profile"] not in EXECUTION_PROFILES
+                or common["source"] not in M46_SOURCES
+                or not isinstance(terminal["error_class"], str)
+                or terminal["artifact_path"] is not None
+                or terminal["artifact_sha256"] is not None
+                or terminal["summary"] != {
+                    "status": "failed", "source": common["source"],
+                    "doc_id": chain["doc_id"],
+                    "doi_sha256": _m45_doi_sha256(chain),
+                    "candidate_identity_sha256": _m45_candidate_identity_sha256(chain),
+                    "remaining_budget": max(0, FETCH_SOURCE_LIMIT - preceding_sources),
+                }
+            ):
+                raise M2Error("fetch_receipt_integrity_failed")
+        terminals = [item for item in terminal_calls if item["status"] == "completed"]
         if len(terminals) > 1:
             raise M2Error("fetch_receipt_integrity_failed")
         result_record = result_by_attempt.get(attempt_id)
@@ -14373,10 +14566,21 @@ def _m46_fetch_stage(
     history = _m46_fetch_history(database, workspace, case_id, chain, input_snapshot)
     if isinstance(history.get("fatal_error"), str):
         raise M2Error(history["fatal_error"])
-    if manual_pdf_path is None and manual_markdown_path is None:
-        existing = _m46_selected_fetch(database, workspace, case_id, chain, input_snapshot)
-        if existing is not None:
+    existing = _m46_selected_fetch(database, workspace, case_id, chain, input_snapshot)
+    if existing is not None:
+        if manual_pdf_path is not None:
+            manual = _m47_manual_pdf_pointer(
+                database, workspace, case_id, existing[0], existing[1]
+            )
+            manual_sha256, _size = _validate_pdf(manual_pdf_path)
+            if (
+                manual is not None
+                and manual["candidate"]["artifact_sha256"] == manual_sha256
+            ):
+                return existing
+        elif manual_markdown_path is None:
             return existing
+    if manual_pdf_path is None and manual_markdown_path is None:
         if isinstance(history.get("terminal"), Mapping):
             return {
                 "result": history["terminal"]["result"],
@@ -16387,6 +16591,8 @@ def _loop_selection_records(
     case_id: str,
     task_key: str,
     error_message: str,
+    *,
+    allow_clear: bool = False,
 ) -> dict | None:
     with closing(sqlite3.connect(database)) as connection:
         connection.row_factory = sqlite3.Row
@@ -16403,8 +16609,24 @@ def _loop_selection_records(
     if not rows:
         return None
     selections, values = [], []
+    cleared_values = []
     for expected_seq, row in enumerate(rows, 1):
         selection = dict(row)
+        if selection["action"] == "clear":
+            if (
+                not allow_clear
+                or cleared_values
+                or not values
+                or selection["selection_seq"] != expected_seq
+                or selection["actor"] != "coordinator"
+                or any(selection[key] is not None for key in (
+                    "attempt_id", "artifact_path", "artifact_sha256",
+                ))
+            ):
+                raise M2Error(error_message)
+            cleared_values = values
+            selections, values = [], []
+            continue
         if (
             selection["selection_seq"] != expected_seq
             or selection["action"] != "select"
@@ -16439,7 +16661,11 @@ def _loop_selection_records(
             raise M2Error(error_message)
         selections.append(selection)
         values.append(dict(value))
-    return {"selections": selections, "values": values}
+    return {
+        "selections": selections,
+        "values": values,
+        "cleared_values": cleared_values,
+    }
 
 
 def _m411_loop_selection_history(
@@ -16450,9 +16676,27 @@ def _m411_loop_selection_history(
     records = _loop_selection_records(
         database, workspace, case_id, "barrier:paper-loop",
         "M4.11 paper-loop selection history integrity failure",
+        allow_clear=True,
     )
     if records is None:
         return None
+    if records["cleared_values"] and records["values"]:
+        old_rounds = records["cleared_values"][-1].get("rounds")
+        new_rounds = records["values"][0].get("rounds")
+        if (
+            not isinstance(old_rounds, list) or not old_rounds
+            or not isinstance(new_rounds, list) or not new_rounds
+            or not isinstance(old_rounds[0], Mapping)
+            or not isinstance(new_rounds[0], Mapping)
+            or old_rounds[0].get("round_aggregate")
+            == new_rounds[0].get("round_aggregate")
+        ):
+            raise M2Error("M4.11 paper-loop selection history integrity failure")
+    if not records["values"]:
+        return {
+            "states": (), "selection": None, "value": None,
+            "cleared_values": records["cleared_values"],
+        }
     states = []
     for value in records["values"]:
         status = value.get("status")
@@ -16499,6 +16743,7 @@ def _m411_loop_selection_history(
         "states": tuple(states),
         "selection": records["selections"][-1],
         "value": records["values"][-1],
+        "cleared_values": records["cleared_values"],
     }
 
 
@@ -16511,7 +16756,23 @@ def _m411_persist_loop(
     required_task_keys: Sequence[str],
 ) -> dict:
     history = _m411_loop_selection_history(database, workspace, case_id)
-    current = None if history is None else (history["selection"], history["value"])
+    current = (
+        None
+        if history is None or history["selection"] is None
+        else (history["selection"], history["value"])
+    )
+    if history is not None and history["selection"] is None:
+        old_rounds = history["cleared_values"][-1].get("rounds")
+        new_rounds = snapshot.get("rounds")
+        if (
+            not isinstance(old_rounds, list) or not old_rounds
+            or not isinstance(new_rounds, list) or not new_rounds
+            or not isinstance(old_rounds[0], Mapping)
+            or not isinstance(new_rounds[0], Mapping)
+            or old_rounds[0].get("round_aggregate")
+            == new_rounds[0].get("round_aggregate")
+        ):
+            raise M2Error("M4.11 paper-loop selection history integrity failure")
     if current is not None:
         previous = current[1]
         if previous == snapshot:
@@ -19960,6 +20221,12 @@ def _m51_gate(
         if selected is None:
             continue
         value = selected[1]
+        if (
+            task_key == "barrier:paper-loop"
+            and value.get("status") == "closed"
+            and value.get("termination_reason") == "no_relevant_candidates"
+        ):
+            return True, None, "complete"
         if (
             task_key == M412B1_TASK_KEY
             and value.get("phase") == "terminal"

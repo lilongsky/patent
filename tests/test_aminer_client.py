@@ -133,11 +133,12 @@ class AminerClientTest(unittest.TestCase):
 
     def test_formal_paper_request_is_minimal_and_langsmith_disabled(self):
         graph = mock.Mock()
-        graph.invoke.return_value = {
+        response = {
             "structured_response": {
                 "schema_version": 1, "status": "completed", "candidates": [],
             }
         }
+        retrieval_calls = 0
         context = {
             "case_id": "CN115600578A", "paper_round_id": "paper_round_001",
             "paper_search_goal": "novelty_search", "task_info_path": "task_info.json",
@@ -145,18 +146,33 @@ class AminerClientTest(unittest.TestCase):
             "feature_sha256": "1" * 64, "known_paper_ids": [], "known_dois": [],
             "input_contract": {"schema_version": 1}, "input_contract_sha256": "2" * 64,
             "_paper_reads": set(), "_paper_required_paths": [],
+            "paper_tool_functions": {
+                "search_papers": lambda *_args: {"status": "success", "results": []},
+            },
         }
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "langchain.agents.create_agent", return_value=graph
-        ), mock.patch("langsmith.tracing_context") as tracing:
+        ) as create, mock.patch("langsmith.tracing_context") as tracing:
             agent = runner.create_langchain_paper_agent(
                 object(), Path(directory), prompt="test prompt"
             )
+
+            def invoke(*_args, **_kwargs):
+                nonlocal retrieval_calls
+                if graph.invoke.call_count == 2:
+                    create.call_args.kwargs["tools"][1](query="fixture")
+                    retrieval_calls += 1
+                return response
+
+            graph.invoke.side_effect = invoke
             agent(context)
-        payload = graph.invoke.call_args.args[0]
+        payload = graph.invoke.call_args_list[0].args[0]
         message = json.loads(payload["messages"][0]["content"])
         self.assertEqual(message["input_contract_sha256"], "2" * 64)
         self.assertNotIn("prompt", message)
+        repaired = json.loads(graph.invoke.call_args.args[0]["messages"][-1]["content"])
+        self.assertEqual(repaired["validation_feedback"]["error_code"], "paper_validation_failed")
+        self.assertEqual(retrieval_calls, 1)
         tracing.assert_called_once_with(enabled=False)
 
     def test_source_loader_injects_mcp_secret_and_redacts_repr(self):

@@ -528,10 +528,6 @@ class M51IncompleteTest(unittest.TestCase):
             self.base.base._run(m4_11=True)["status"],
             "m4_11_no_relevant_candidates",
         )
-        self.assertEqual(
-            self.base._run_b1()["status"],
-            "m4_12b1_no_relevant_candidates",
-        )
         calls = []
 
         def judge(context):

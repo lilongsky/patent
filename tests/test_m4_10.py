@@ -27,9 +27,13 @@ class M410Test(unittest.TestCase):
     def tearDown(self):
         self.base.tearDown()
 
-    def _tools(self, *, anna_no_exact=(), public_unavailable=(), public_fatal=()):
+    def _tools(
+        self, *, anna_no_exact=(), public_unavailable=(), public_unsafe=(),
+        public_fatal=(),
+    ):
         fulltext = {
             doc: f"Object classification {doc}\n10.1000/{doc}\nNPL:{doc}\ntext"
+            + ("\x02formula" if doc == "aminer-paper-c" else "")
             for doc in self.docs
         }
         calls = {doc: {"anna": 0, "public": 0, "pdf": 0} for doc in self.docs}
@@ -58,6 +62,8 @@ class M410Test(unittest.TestCase):
             calls[doc]["public"] += 1
             if doc in public_unavailable:
                 return {"status": "failed", "error_class": "public_doi_unavailable"}
+            if doc in public_unsafe:
+                return {"status": "failed", "error_class": "public_doi_unsafe_url"}
             candidate = next(item for item in self._candidates if item["paper_id"] == doc)
             if doc in public_fatal:
                 observed_doi = "10.1000/different"
@@ -133,7 +139,7 @@ class M410Test(unittest.TestCase):
     def test_public_fallback_mixes_selected_and_manual_in_order(self):
         anna, public, pdf, fetch, compare, calls, compare_calls = self._tools(
             anna_no_exact={"aminer-paper-b", "aminer-paper-c"},
-            public_unavailable={"aminer-paper-c"},
+            public_unsafe={"aminer-paper-c"},
         )
         opened = self._run(anna, public, pdf, fetch, compare)
         self.assertEqual(opened["status"], "m4_10_npl_round_barrier_open")

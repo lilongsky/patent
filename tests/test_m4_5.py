@@ -84,6 +84,46 @@ class M45Test(unittest.TestCase):
 
         return {"fetch_source": fetch_source}
 
+    def test_formal_compare_repairs_incomplete_feature_coverage_once(self):
+        class Graph:
+            calls = 0
+            messages = []
+
+            def invoke(inner_self, payload, _config=None):
+                inner_self.calls += 1
+                message = json.loads(payload["messages"][0]["content"])
+                inner_self.messages.append(message)
+                return {"structured_response": {"feature_comparisons": (
+                    [] if inner_self.calls == 1 else [{
+                        "feature_id": "F1", "conclusion": "uncertain",
+                        "evidence": "The required concept appears in the document.",
+                    }]
+                )}}
+
+        graph = Graph()
+        with mock.patch("langchain.agents.create_agent", return_value=graph):
+            agent = runner.create_langchain_m3_agent(
+                "compare", object(), self.workspace, "compare prompt"
+            )
+            value = agent({
+                "case_id": self.case_id,
+                "task_key": "compare_NPL:paper_round_001:paper-1",
+                "packet": {"inputs": {}},
+                "_compare_result_validator": lambda result: runner._m45_compare_value(
+                    result, ["F1"], forbidden_fulltext="unrelated fulltext"
+                ),
+                "_compare_required_feature_ids": ["F1"],
+            })
+        self.assertEqual(graph.calls, 2)
+        self.assertEqual(
+            graph.messages[1]["validation_feedback"]["error_code"],
+            "compare_validation_failed",
+        )
+        self.assertEqual(
+            graph.messages[1]["validation_feedback"]["required_feature_ids"], ["F1"]
+        )
+        self.assertEqual([item["feature_id"] for item in value["feature_comparisons"]], ["F1"])
+
     def _fetch_result(self, result):
         return json.loads(
             (self.workspace / result["fetch_result_path"]).read_text(encoding="utf-8")
