@@ -22,6 +22,16 @@ class M51Test(unittest.TestCase):
     def tearDown(self):
         self.base.tearDown()
 
+    def test_judge_prompt_states_exact_submit_shape(self):
+        prompt = runner._judge_prompt()
+        for required in (
+            '"claims"', '"needs_common_knowledge"', '"feature_conclusions"',
+            '"document_ids"', '"evidence_refs"', "with no extra keys",
+            "use its validation error to correct the object",
+            "otherwise `not_novel` only if every Feature is `not_novel`",
+        ):
+            self.assertIn(required, prompt)
+
     def _complete_m4(self):
         self.base.compare_mode = "full"
         self.base._baseline()
@@ -449,6 +459,42 @@ class M51Test(unittest.TestCase):
         )
         self.assertNotIn("response_format", request)
         self.assertEqual(runner._m3_capacities()["judge"]._value, 1)
+
+    def test_formal_judge_accepts_successful_submit_marker(self):
+        class Graph:
+            def __init__(self, tools):
+                self.submit = tools[1]
+
+            def invoke(self, _payload, _config=None):
+                self.submit({"invalid": True})
+                self.submit({})
+                return {"messages": []}
+
+        with mock.patch(
+            "langchain.agents.create_agent",
+            side_effect=lambda **kwargs: Graph(kwargs["tools"]),
+        ):
+            agent = runner.create_langchain_judge_agent(
+                NoopChatModel(), Path("/tmp"), "judge prompt",
+            )
+        submitted = []
+        def submit(value):
+            submitted.append(value)
+            return (
+                {"status": "rejected", "error": "Judge result schema is invalid"}
+                if len(submitted) == 1 else {"status": "submitted"}
+            )
+
+        result = agent({
+            "case_id": test_m3.CASE_ID,
+            "packet_path": "input_packet.json",
+            "packet_sha256": "0" * 64,
+            "packet": {},
+            "read_file": lambda _path: "",
+            "submit_judge": submit,
+        })
+        self.assertTrue(result)
+        self.assertEqual(submitted, [{"invalid": True}, {}])
 
 
 class M51IncompleteTest(unittest.TestCase):

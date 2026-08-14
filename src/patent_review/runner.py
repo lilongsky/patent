@@ -4198,9 +4198,7 @@ def create_langchain_judge_agent(
         with tool_lock:
             result = active_context["submit_judge"](value)
             if isinstance(result, dict) and result.get("status") == "submitted":
-                active_context["_judge_submission"] = active_context.get(
-                    "_judge_submission_value"
-                )
+                active_context["_judge_submitted"] = True
             return result
 
     graph = create_agent(
@@ -4231,9 +4229,9 @@ def create_langchain_judge_agent(
                     {"callbacks": callbacks},
                 )
             )
-        if context.get("_judge_submission") is None:
+        if context.get("_judge_submitted") is not True:
             raise M2Error("Judge Agent returned without submit_judge")
-        return context["_judge_submission"]
+        return True
 
     invoke._records_model_calls = True
     return invoke
@@ -20335,6 +20333,14 @@ def _run_m5_1(
                     {"status": "failed", "error": "judge_result_invalid"},
                     error_class="judge_result_invalid",
                 )
+                rejections = int(submission.get("rejections", 0)) + 1
+                submission["rejections"] = rejections
+                if profile == "formal" and rejections <= 2:
+                    return {
+                        "status": "rejected",
+                        "error": str(error) if isinstance(error, M2Error)
+                        else "Judge result is invalid",
+                    }
                 raise error
             _record_tool_end(
                 database, case_id, M51_TASK_KEY, context["_attempt_id"], calls["seq"],
