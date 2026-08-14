@@ -155,6 +155,8 @@ TASK_INFO_FIELDS = {
     "publication_date",
     "prior_art_cutoff_date",
     "date_boundary_status",
+    "target_fetch",
+    "claims_source",
 }
 RUNNING_TASK_FIELDS = {
     "task_key", "agent", "attempt_id", "attempt_dir", "output_file",
@@ -241,6 +243,23 @@ M4_EPO_SCHEMA_VERSION = 3
 M4_EPO_OUTPUT_KEYS = {"evidence_schema_version", "query_id", "request", "query_sha256", "request_sha256", "results", "total_results", "range"}
 M4_EPO_REQUEST_KEYS = {"original_keywords", "normalized_cql", "cutoff", "max_results", "output_path"}
 M4_EPO_RESULT_KEYS = {"id", "title", "abstract", "rank"}
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+TARGET_TASK_KEYS = {"target_patent", "fetch:target"}
+RETRIEVAL_ONLY_FEATURE_KEYS = {
+    "feature_en", "feature_native_en", "synonyms_cn", "synonyms_en",
+    "translation_variants_en", "key_terms_cn", "key_terms_en",
+}
+CLAIM_ONLY_FEATURE_KEYS = {
+    "id", "source_claim", "source_claim_type", "source_claim_category",
+    "claim_quote", "claim_anchor", "feature_cn", "is_essential",
+} | RETRIEVAL_ONLY_FEATURE_KEYS
+CLAIM_ONLY_RESULT_KEYS = {
+    "retrieval_contract_version", "feature_scope", "task_id", "task_key",
+    "attempt_id", "publication_number", "task_info_file", "task_info_sha256",
+    "claims_sha256", "atomic_features", "claim_feature_sets",
+}
+COMPARE_MATCH_STATUSES = {"full", "equivalent", "partial", "missing"}
+JUDGE_REJECTION_TYPES = {"novelty", "inventive_step", "no_prior_art", "none"}
 
 
 def read(relative: str) -> str:
@@ -326,6 +345,19 @@ def is_unique_string_list(value: object, *, nonempty: bool = True) -> bool:
         and all(isinstance(item, str) and item for item in value)
         and len(value) == len(set(value))
     )
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sha256_json(value: object) -> str:
+    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
 
 def validate_contract() -> list[str]:
     errors: list[str] = []
@@ -626,7 +658,23 @@ def validate_fetch_attempt(
 
 
 def normalize_claim_fragment(value: object) -> str:
-    return re.sub(r"\s+", "", value) if isinstance(value, str) else ""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value)) if isinstance(value, str) else ""
+
+
+_CLAIM_REFERENCE_RE = re.compile(
+    r"^\s*(?:根据|如)权利要求[0-9、,，或和至到\-–\s]+所述(?:的)?"
+)
+_CLAIM_COVERAGE_PUNCT_RE = re.compile(r"[，,；;。.!！:：、()（）\[\]【】{}<>《》\"'“”‘’/\\]")
+
+
+def claim_coverage_signature(value: object) -> str:
+    """Normalize only mechanically ignorable claim syntax for anchor coverage."""
+    if not isinstance(value, str):
+        return ""
+    text = unicodedata.normalize("NFKC", value)
+    text = _CLAIM_REFERENCE_RE.sub("", text)
+    text = _CLAIM_COVERAGE_PUNCT_RE.sub("", text)
+    return re.sub(r"\s+", "", text)
 
 
 def validate_feature_result(
@@ -634,6 +682,7 @@ def validate_feature_result(
     result: dict,
     errors: list[str],
     task_info: dict | None = None,
+    task_info_path: Path | None = None,
 ) -> None:
     version = result.get("retrieval_contract_version")
     require(
@@ -645,10 +694,22 @@ def validate_feature_result(
     require(isinstance(features, list) and features, f"{result_path}: atomic_features must be a non-empty array", errors)
     claim_only = result.get("retrieval_contract_version") == 3
     claims_by_number: dict[int, dict] = {}
+    claims = task_info.get("claims") if isinstance(task_info, dict) else None
     if claim_only:
         require(result.get("feature_scope") == "claim_only", f"{result_path}: feature_scope must be claim_only", errors)
-        claims = task_info.get("claims") if isinstance(task_info, dict) else None
+        require(set(result) <= CLAIM_ONLY_RESULT_KEYS, f"{result_path}: v3 feature contains non-claim-only fields", errors)
+        require(result.get("task_info_file") == "task_info.json", f"{result_path}: v3 feature must bind root task_info.json", errors)
+        routing_key = result.get("task_key")
+        require(isinstance(routing_key, str) and (routing_key == "feature" or routing_key.startswith("feature:")), f"{result_path}: v3 feature task_key must be a feature routing key", errors)
+        require(isinstance(result.get("task_info_sha256"), str) and SHA256_RE.fullmatch(result.get("task_info_sha256", "")) is not None, f"{result_path}: task_info_sha256 must be SHA-256", errors)
+        require(isinstance(result.get("claims_sha256"), str) and SHA256_RE.fullmatch(result.get("claims_sha256", "")) is not None, f"{result_path}: claims_sha256 must be SHA-256", errors)
         require(isinstance(claims, list) and claims, f"{result_path}: task_info.claims must be a non-empty array", errors)
+        if isinstance(task_info, dict):
+            require(result.get("publication_number") == task_info.get("publication_number"), f"{result_path}: publication_number does not bind task_info", errors)
+            require(result.get("task_id") == task_info.get("publication_number"), f"{result_path}: task_id must use canonical publication identity", errors)
+            require(result.get("claims_sha256") == sha256_json(task_info.get("claims")), f"{result_path}: claims_sha256 does not bind task_info.claims", errors)
+        if task_info_path is not None and task_info_path.is_file():
+            require(result.get("task_info_sha256") == sha256_file(task_info_path), f"{result_path}: task_info_sha256 does not bind task_info.json bytes", errors)
         for claim in claims if isinstance(claims, list) else []:
             if not isinstance(claim, dict):
                 errors.append(f"{result_path}: task_info claim must be an object")
@@ -665,14 +726,25 @@ def validate_feature_result(
         if not isinstance(feature, dict):
             errors.append(f"{result_path}: atomic feature must be an object")
             continue
-        variants = feature.get("translation_variants_en")
-        require(
-            isinstance(variants, list) and 2 <= len(variants) <= 5 and all(isinstance(item, str) and item.strip() for item in variants),
-            f"{result_path}: feature {feature.get('id')!r} requires 2-5 translation_variants_en",
-            errors,
-        )
-        if version != 3:
+        if not claim_only:
+            variants = feature.get("translation_variants_en")
+            require(
+                isinstance(variants, list) and 2 <= len(variants) <= 5 and all(isinstance(item, str) and item.strip() for item in variants),
+                f"{result_path}: feature {feature.get('id')!r} requires 2-5 translation_variants_en",
+                errors,
+            )
             continue
+        unknown = set(feature) - CLAIM_ONLY_FEATURE_KEYS
+        require(not unknown, f"{result_path}: feature {feature.get('id')!r} contains unsupported fields: {sorted(unknown)}", errors)
+        for field in ("feature_en", "feature_native_en", "synonyms_cn", "key_terms_cn", "synonyms_en", "translation_variants_en", "key_terms_en"):
+            require(field in feature, f"{result_path}: retrieval-only {field} is required for Search", errors)
+        for field in ("feature_en", "feature_native_en"):
+            if field in feature:
+                require(isinstance(feature.get(field), str) and bool(feature[field].strip()), f"{result_path}: retrieval-only {field} must be a non-empty string", errors)
+        for field in ("synonyms_cn", "key_terms_cn", "synonyms_en", "translation_variants_en", "key_terms_en"):
+            if field in feature:
+                values = feature.get(field)
+                require(isinstance(values, list) and all(isinstance(item, str) and item.strip() for item in values), f"{result_path}: retrieval-only {field} must be a string array", errors)
         synonyms_cn = feature.get("synonyms_cn")
         require(
             isinstance(synonyms_cn, list)
@@ -689,17 +761,862 @@ def validate_feature_result(
             f"{result_path}: feature {feature.get('id')!r} v3 requires 2-4 non-empty Chinese key_terms_cn with clean term syntax",
             errors,
         )
+        variants = feature.get("translation_variants_en")
+        require(isinstance(variants, list) and 2 <= len(variants) <= 5, f"{result_path}: retrieval-only translation_variants_en must contain 2-5 terms", errors)
+        require(bool(feature.get("synonyms_en")), f"{result_path}: retrieval-only synonyms_en must be non-empty", errors)
+        require(bool(feature.get("key_terms_en")), f"{result_path}: retrieval-only key_terms_en must be non-empty", errors)
         source_claim = feature.get("source_claim")
         claim = claims_by_number.get(source_claim)
         quote = normalize_claim_fragment(feature.get("claim_quote"))
         feature_cn = normalize_claim_fragment(feature.get("feature_cn"))
+        require(isinstance(feature.get("id"), str) and feature.get("id"), f"{result_path}: feature id is required", errors)
+        require(type(source_claim) is int, f"{result_path}: feature {feature.get('id')!r} source_claim must be an integer", errors)
         require(claim is not None, f"{result_path}: feature {feature.get('id')!r} references unknown source_claim {source_claim!r}", errors)
         require(bool(quote), f"{result_path}: feature {feature.get('id')!r} needs claim_quote", errors)
         require(feature_cn == quote, f"{result_path}: feature {feature.get('id')!r} feature_cn must equal claim_quote", errors)
+        require(type(feature.get("is_essential")) is bool and feature.get("is_essential") is True, f"{result_path}: feature {feature.get('id')!r} must be essential", errors)
         if claim is not None:
-            require(quote in normalize_claim_fragment(claim.get("text")), f"{result_path}: feature {feature.get('id')!r} claim_quote is not in source claim", errors)
             require(feature.get("source_claim_type") == claim.get("type"), f"{result_path}: feature {feature.get('id')!r} source_claim_type mismatch", errors)
             require(feature.get("source_claim_category") == claim.get("category"), f"{result_path}: feature {feature.get('id')!r} source_claim_category mismatch", errors)
+            anchor = feature.get("claim_anchor")
+            require(isinstance(anchor, dict), f"{result_path}: feature {feature.get('id')!r} claim_anchor must be an object", errors)
+            if isinstance(anchor, dict):
+                start = anchor.get("start")
+                end = anchor.get("end")
+                claim_text = claim.get("text") if isinstance(claim.get("text"), str) else ""
+                require(type(start) is int and type(end) is int and 0 <= start < end <= len(claim_text), f"{result_path}: feature {feature.get('id')!r} claim_anchor range is invalid", errors)
+                if type(start) is int and type(end) is int and 0 <= start < end <= len(claim_text):
+                    require(
+                        normalize_claim_fragment(claim_text[start:end]) == quote,
+                        f"{result_path}: feature {feature.get('id')!r} claim_quote does not equal its claim_anchor",
+                        errors,
+                    )
+
+    if not claim_only:
+        return
+    ids = [feature.get("id") for feature in features if isinstance(feature, dict)]
+    string_ids = [item for item in ids if isinstance(item, str)]
+    require(len(string_ids) == len(ids) and len(string_ids) == len(set(string_ids)), f"{result_path}: feature ids must be unique strings", errors)
+    by_claim: dict[int, list[dict]] = {}
+    for feature in features if isinstance(features, list) else []:
+        if isinstance(feature, dict) and type(feature.get("source_claim")) is int:
+            by_claim.setdefault(feature["source_claim"], []).append(feature)
+
+    necessary_by_claim: dict[int, list[str]] = {}
+    expected_sets: list[dict] = []
+    for number, claim in sorted(claims_by_number.items()):
+        own = by_claim.get(number, [])
+        claim_text = claim.get("text") if isinstance(claim.get("text"), str) else ""
+        previous_end = -1
+        parts: list[str] = []
+        for feature in own:
+            anchor = feature.get("claim_anchor", {})
+            start = anchor.get("start") if isinstance(anchor, dict) else None
+            end = anchor.get("end") if isinstance(anchor, dict) else None
+            if type(start) is not int or type(end) is not int:
+                continue
+            require(start >= previous_end, f"{result_path}: claim {number} feature anchors overlap or are out of order", errors)
+            previous_end = end
+            parts.append(claim_text[start:end])
+        require(
+            claim_coverage_signature("".join(parts)) == claim_coverage_signature(claim_text),
+            f"{result_path}: claim {number} feature anchors do not cover the complete claim text",
+            errors,
+        )
+        inherited: list[str] = []
+        for parent in claim.get("depends_on", []) if isinstance(claim.get("depends_on"), list) else []:
+            inherited.extend(necessary_by_claim.get(parent, []))
+        necessary = list(dict.fromkeys([feature.get("id") for feature in own] + inherited))
+        necessary_by_claim[number] = necessary
+        expected_sets.append({
+            "claim_number": number,
+            "own_feature_ids": [feature.get("id") for feature in own],
+            "inherited_feature_ids": list(dict.fromkeys(inherited)),
+            "necessary_feature_ids": necessary,
+        })
+    require(result.get("claim_feature_sets") == expected_sets, f"{result_path}: claim_feature_sets must equal mechanically derived own/inherited feature sets", errors)
+
+
+def validate_target_task_info_binding(
+    task_dir: Path,
+    state: dict,
+    task_info: dict,
+    errors: list[str],
+) -> None:
+    """Bind root task_info to the selected target Fetch bytes and claims."""
+    state_path = task_dir / "workflow_state.json"
+    target = state.get("target_patent")
+    if not isinstance(target, dict):
+        return
+    result_rel = target.get("selected_result_file") or target.get("result_file")
+    fulltext_rel = target.get("selected_fulltext_file") or target.get("fulltext_file")
+    result_path = resolve_under(task_dir, result_rel, f"{state_path}: selected target result", errors)
+    fulltext_path = resolve_under(task_dir, fulltext_rel, f"{state_path}: selected target fulltext", errors)
+    if result_path is None or fulltext_path is None:
+        return
+    result = load_json(result_path, errors)
+    if result is None:
+        return
+    declared_key = target.get("task_key")
+    require(declared_key is None or declared_key in TARGET_TASK_KEYS, f"{state_path}: target_patent.task_key is invalid", errors)
+    accepted_keys = {declared_key} if declared_key in TARGET_TASK_KEYS else TARGET_TASK_KEYS
+    require(
+        result.get("task_key") in accepted_keys,
+        f"{result_path}: selected target task_key must be target_patent (fetch:target is legacy-only)",
+        errors,
+    )
+    require(result.get("mode") == "target_patent", f"{result_path}: selected target mode must be target_patent", errors)
+    require(result.get("status") == "success", f"{result_path}: selected target Fetch must be successful", errors)
+    require(result.get("attempt_id") == target.get("selected_f_attempt"), f"{result_path}: selected target attempt mismatch", errors)
+    require(result.get("file_path") == fulltext_rel, f"{result_path}: selected target fulltext pointer mismatch", errors)
+    fetch_errors = FETCH_VALIDATOR.validate_result(
+        result,
+        "target_patent",
+        result.get("task_key"),
+        result.get("attempt_id"),
+        result.get("file_path"),
+        task_dir.resolve(),
+        result_path,
+    )
+    errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
+    try:
+        raw = fulltext_path.read_bytes()
+        text_value = raw.decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        errors.append(f"{fulltext_path}: selected target fulltext unreadable: {exc}")
+        return
+    require(result.get("char_count") == len(text_value), f"{result_path}: selected target fulltext char_count mismatch", errors)
+    try:
+        expected_claims = TASK_INFO_BUILDER.extract_claims(text_value)
+    except (TypeError, ValueError) as exc:
+        errors.append(f"{fulltext_path}: complete claims section cannot be extracted: {exc}")
+        return
+    require(task_info.get("claims") == expected_claims, f"{task_dir / 'task_info.json'}: claims are not mechanically identical to selected target fulltext", errors)
+    source_claim_count = result.get("claims_count")
+    require(type(source_claim_count) is int and source_claim_count > 0, f"{result_path}: target claims_count is required", errors)
+    claims_section = result.get("claims_section")
+    require(isinstance(claims_section, dict), f"{result_path}: target claims_section is required", errors)
+    if isinstance(claims_section, dict) and type(source_claim_count) is int and source_claim_count > 0:
+        require(
+            claims_section.get("status") == "complete"
+            and claims_section.get("source") == "selected_fulltext"
+            and claims_section.get("claim_count") == source_claim_count
+            and claims_section.get("claim_numbers") == list(range(1, source_claim_count + 1))
+            and claims_section.get("section_boundary") in {"heading", "eof"},
+            f"{result_path}: target claims_section is incomplete",
+            errors,
+        )
+    expected_source = TASK_INFO_BUILDER.claims_source_metadata(
+        text_value,
+        expected_claims,
+        str(fulltext_rel),
+        hashlib.sha256(raw).hexdigest(),
+        expected_claim_count=source_claim_count if type(source_claim_count) is int else None,
+    )
+    require(task_info.get("claims_source") == expected_source, f"{task_dir / 'task_info.json'}: claims_source evidence does not match selected target fulltext", errors)
+    expected_target_fetch = {
+        "task_key": result.get("task_key"),
+        "attempt_id": result.get("attempt_id"),
+        "result_file": str(result_rel),
+        "fulltext_file": str(fulltext_rel),
+        "doc_id": result.get("doc_id"),
+    }
+    require(task_info.get("target_fetch") == expected_target_fetch, f"{task_dir / 'task_info.json'}: target_fetch binding does not match selected Fetch", errors)
+    require(task_info.get("task_id") == result.get("doc_id"), f"{task_dir / 'task_info.json'}: task_id must be canonical publication identity", errors)
+    require(task_info.get("publication_number") == result.get("doc_id"), f"{task_dir / 'task_info.json'}: publication_number mismatch", errors)
+    require(
+        "prior_art_cutoff_date" in state and state.get("prior_art_cutoff_date") == task_info.get("prior_art_cutoff_date"),
+        f"{state_path}: prior_art_cutoff_date must exactly mirror task_info authoritative cutoff",
+        errors,
+    )
+
+
+def _valid_id_list(value: object, valid_ids: set[str], label: str, errors: list[str]) -> list[str]:
+    require(isinstance(value, list), f"{label} must be an array", errors)
+    if not isinstance(value, list):
+        return []
+    strings = [item for item in value if isinstance(item, str)]
+    require(len(strings) == len(value), f"{label} contains an invalid feature ID", errors)
+    require(len(strings) == len(set(strings)), f"{label} must not contain duplicate IDs", errors)
+    require(all(item in valid_ids for item in strings), f"{label} contains an invalid feature ID", errors)
+    return strings
+
+
+def validate_compare_result(
+    result_path: Path,
+    result: dict,
+    errors: list[str],
+    task_info: dict | None = None,
+    feature: dict | None = None,
+    *,
+    expected_task_key: str | None = None,
+    selected_task_info_sha256: str | None = None,
+    selected_feature_path: str | None = None,
+    selected_feature_sha256: str | None = None,
+    selected_fulltext_file: str | None = None,
+    selected_fulltext_sha256: str | None = None,
+    selected_doc_id: str | None = None,
+    selected_fulltext_path: Path | None = None,
+) -> None:
+    """Validate one Compare result against the selected claim-only Feature."""
+    require(isinstance(task_info, dict), f"{result_path}: Compare requires selected task_info", errors)
+    require(isinstance(feature, dict), f"{result_path}: Compare requires selected Feature", errors)
+    if expected_task_key is not None:
+        require(result.get("task_key") == expected_task_key, f"{result_path}: Compare task_key mismatch", errors)
+    if isinstance(task_info, dict):
+        require(result.get("task_id") == task_info.get("publication_number"), f"{result_path}: Compare task_id must use canonical publication identity", errors)
+        require(result.get("task_info_file") == "task_info.json", f"{result_path}: Compare must bind task_info.json", errors)
+        require(result.get("claims_sha256") == sha256_json(task_info.get("claims")), f"{result_path}: Compare claims_sha256 mismatch", errors)
+    require(isinstance(result.get("task_info_sha256"), str) and SHA256_RE.fullmatch(result.get("task_info_sha256", "")) is not None, f"{result_path}: Compare task_info_sha256 must be SHA-256", errors)
+    if selected_task_info_sha256 is not None:
+        require(result.get("task_info_sha256") == selected_task_info_sha256, f"{result_path}: Compare task_info_sha256 does not bind task_info.json bytes", errors)
+    require(isinstance(result.get("feature_result_file"), str), f"{result_path}: Compare feature_result_file is required", errors)
+    require(isinstance(result.get("feature_result_sha256"), str) and SHA256_RE.fullmatch(result.get("feature_result_sha256", "")) is not None, f"{result_path}: Compare feature_result_sha256 must be SHA-256", errors)
+    if selected_feature_path is not None:
+        require(result.get("feature_result_file") == selected_feature_path, f"{result_path}: Compare must bind selected Feature path", errors)
+    if selected_feature_sha256 is not None:
+        require(result.get("feature_result_sha256") == selected_feature_sha256, f"{result_path}: Compare Feature hash mismatch", errors)
+    require(isinstance(result.get("selected_fulltext_file"), str), f"{result_path}: Compare selected_fulltext_file is required", errors)
+    require(isinstance(result.get("selected_fulltext_sha256"), str) and SHA256_RE.fullmatch(result.get("selected_fulltext_sha256", "")) is not None, f"{result_path}: Compare selected_fulltext_sha256 must be SHA-256", errors)
+    if selected_fulltext_file is not None:
+        require(result.get("selected_fulltext_file") == selected_fulltext_file, f"{result_path}: Compare fulltext pointer mismatch", errors)
+    if selected_fulltext_sha256 is not None:
+        require(result.get("selected_fulltext_sha256") == selected_fulltext_sha256, f"{result_path}: Compare fulltext hash mismatch", errors)
+    fulltext_text: str | None = None
+    require(
+        isinstance(selected_fulltext_path, Path) and selected_fulltext_path.is_file(),
+        f"{result_path}: Compare selected Fetch fulltext bytes are required for evidence validation",
+        errors,
+    )
+    if isinstance(selected_fulltext_path, Path) and selected_fulltext_path.is_file():
+        try:
+            fulltext_text = selected_fulltext_path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeError) as exc:
+            errors.append(f"{result_path}: selected Fetch fulltext is unreadable for evidence validation: {exc}")
+    require(isinstance(result.get("doc_id"), str) and result.get("doc_id"), f"{result_path}: Compare doc_id is required", errors)
+    if selected_doc_id is not None:
+        require(result.get("doc_id") == selected_doc_id, f"{result_path}: Compare doc_id must bind selected Fetch", errors)
+
+    feature_items = feature.get("atomic_features") if isinstance(feature, dict) else None
+    feature_ids = [item.get("id") for item in feature_items if isinstance(item, dict)] if isinstance(feature_items, list) else []
+    valid_ids = {item for item in feature_ids if isinstance(item, str)}
+    require(len(feature_ids) == len(valid_ids), f"{result_path}: selected Feature IDs must be unique", errors)
+    matrix = result.get("feature_matrix")
+    require(isinstance(matrix, list) and len(matrix) == len(valid_ids), f"{result_path}: feature_matrix must have exactly one row per selected F", errors)
+    matrix_ids = [row.get("feature_id") for row in matrix if isinstance(row, dict)] if isinstance(matrix, list) else []
+    require(matrix_ids == feature_ids, f"{result_path}: feature_matrix must cover selected F in order exactly once", errors)
+    rows_by_id = {
+        row.get("feature_id"): row
+        for row in matrix
+        if isinstance(row, dict) and isinstance(row.get("feature_id"), str)
+    } if isinstance(matrix, list) else {}
+    by_feature = {
+        item.get("id"): item
+        for item in feature_items
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    } if isinstance(feature_items, list) else {}
+    statuses: dict[str, str] = {}
+    for row in matrix if isinstance(matrix, list) else []:
+        if not isinstance(row, dict):
+            errors.append(f"{result_path}: feature_matrix row must be an object")
+            continue
+        feature_id = row.get("feature_id")
+        if not isinstance(feature_id, str) or feature_id not in valid_ids:
+            errors.append(f"{result_path}: feature_matrix contains invalid feature ID {feature_id!r}")
+            continue
+        source = by_feature.get(feature_id, {})
+        require(row.get("feature_text") == source.get("claim_quote"), f"{result_path}: feature_matrix {feature_id!r} feature_text must equal claim_quote byte-for-byte", errors)
+        status = row.get("match_status")
+        require(status in COMPARE_MATCH_STATUSES, f"{result_path}: feature_matrix {feature_id!r} match_status is invalid", errors)
+        if status in COMPARE_MATCH_STATUSES:
+            statuses[feature_id] = status
+        reference = row.get("evidence_ref_feature_id")
+        if reference is not None:
+            require(isinstance(reference, str) and reference in valid_ids, f"{result_path}: feature_matrix {feature_id!r} evidence_ref_feature_id is invalid", errors)
+            require(reference != feature_id, f"{result_path}: feature_matrix {feature_id!r} cannot self-reference evidence", errors)
+            referenced = rows_by_id.get(reference) if isinstance(reference, str) else None
+            require(
+                isinstance(referenced, dict)
+                and referenced.get("evidence_type") == "direct_quote"
+                and isinstance(referenced.get("evidence_quote"), str)
+                and bool(referenced.get("evidence_quote"))
+                and referenced.get("evidence_ref_feature_id") is None,
+                f"{result_path}: feature_matrix {feature_id!r} evidence_ref_feature_id must name an independent direct_quote row",
+                errors,
+            )
+        evidence_type = row.get("evidence_type")
+        evidence_quote = row.get("evidence_quote")
+        location = row.get("disclosure_location")
+        reason = row.get("reason")
+        require(evidence_type in {"direct_quote", "faithful_summary", "none"}, f"{result_path}: feature_matrix {feature_id!r} evidence_type is invalid", errors)
+        require(isinstance(evidence_quote, str), f"{result_path}: feature_matrix {feature_id!r} evidence_quote must be a string", errors)
+        require(isinstance(location, str), f"{result_path}: feature_matrix {feature_id!r} disclosure_location must be a string", errors)
+        require(isinstance(reason, str) and bool(reason.strip()), f"{result_path}: feature_matrix {feature_id!r} reason must be non-empty", errors)
+        if status in {"full", "equivalent"}:
+            require(evidence_type == "direct_quote", f"{result_path}: feature_matrix {feature_id!r} full/equivalent requires direct_quote evidence", errors)
+            require(bool(location.strip()) if isinstance(location, str) else False, f"{result_path}: feature_matrix {feature_id!r} disclosure_location is required", errors)
+            require(bool(evidence_quote.strip()) if isinstance(evidence_quote, str) else False, f"{result_path}: feature_matrix {feature_id!r} evidence_quote is required", errors)
+            if isinstance(evidence_quote, str) and fulltext_text is not None:
+                require(evidence_quote in fulltext_text, f"{result_path}: feature_matrix {feature_id!r} evidence_quote is not present in selected Fetch fulltext", errors)
+        elif status == "partial":
+            require(evidence_type in {"direct_quote", "faithful_summary"}, f"{result_path}: feature_matrix {feature_id!r} partial requires direct_quote or faithful_summary evidence", errors)
+            require(bool(location.strip()) if isinstance(location, str) else False, f"{result_path}: feature_matrix {feature_id!r} disclosure_location is required", errors)
+            require(bool(evidence_quote.strip()) if isinstance(evidence_quote, str) else False, f"{result_path}: feature_matrix {feature_id!r} evidence_quote is required", errors)
+            if evidence_type == "direct_quote" and isinstance(evidence_quote, str) and fulltext_text is not None:
+                require(evidence_quote in fulltext_text, f"{result_path}: feature_matrix {feature_id!r} direct_quote is not present in selected Fetch fulltext", errors)
+        elif status == "missing":
+            require(evidence_type == "none", f"{result_path}: feature_matrix {feature_id!r} missing requires evidence_type=none", errors)
+            require(evidence_quote == "", f"{result_path}: feature_matrix {feature_id!r} missing evidence_quote must be empty", errors)
+            require(reference is None, f"{result_path}: feature_matrix {feature_id!r} missing cannot reference evidence", errors)
+
+    claim_list = task_info.get("claims") if isinstance(task_info, dict) else None
+    require(isinstance(claim_list, list) and claim_list, f"{result_path}: Compare requires task_info claims", errors)
+    claim_sets = feature.get("claim_feature_sets") if isinstance(feature, dict) else None
+    require(isinstance(claim_sets, list), f"{result_path}: Compare requires Feature claim_feature_sets", errors)
+    sets_by_claim: dict[object, dict] = {}
+    for item in claim_sets if isinstance(claim_sets, list) else []:
+        if isinstance(item, dict):
+            number = item.get("claim_number")
+            if not isinstance(number, int):
+                errors.append(f"{result_path}: Compare claim_feature_set claim_number is invalid")
+                continue
+            require(number not in sets_by_claim, f"{result_path}: duplicate Compare claim_feature_set {number!r}", errors)
+            sets_by_claim[number] = item
+    claim_results = result.get("claim_results")
+    expected_claim_numbers = [
+        claim.get("claim_number") for claim in claim_list
+        if isinstance(claim, dict)
+    ] if isinstance(claim_list, list) else []
+    require(
+        isinstance(claim_results, list) and [
+            item.get("claim_number") for item in claim_results if isinstance(item, dict)
+        ] == expected_claim_numbers,
+        f"{result_path}: Compare claim_results must cover claims in order",
+        errors,
+    )
+    derived_claim_results: list[dict] = []
+    for claim_number in expected_claim_numbers:
+        claim_set = sets_by_claim.get(claim_number)
+        necessary_value = claim_set.get("necessary_feature_ids") if isinstance(claim_set, dict) else None
+        require(
+            isinstance(necessary_value, list)
+            and all(isinstance(item, str) and item in valid_ids for item in necessary_value),
+            f"{result_path}: Compare claim {claim_number} necessary_feature_ids are invalid",
+            errors,
+        )
+        necessary = [item for item in necessary_value if isinstance(item, str) and item in valid_ids] if isinstance(necessary_value, list) else []
+        derived_claim_results.append({
+            "claim_number": claim_number,
+            "necessary_feature_ids": necessary,
+            "matched_feature_ids": [item for item in necessary if statuses.get(item) == "full"],
+            "equivalent_feature_ids": [item for item in necessary if statuses.get(item) == "equivalent"],
+            "partially_matched_feature_ids": [item for item in necessary if statuses.get(item) == "partial"],
+            "unmatched_feature_ids": [item for item in necessary if statuses.get(item) == "missing"],
+        })
+    require(claim_results == derived_claim_results, f"{result_path}: Compare claim_results must derive from feature_matrix and inherited F sets", errors)
+    global_lists = {
+        "matched_features": [],
+        "equivalent_features": [],
+        "partially_matched_features": [],
+        "unmatched_features": [],
+    }
+    field_map = {
+        "matched_features": "matched_feature_ids",
+        "equivalent_features": "equivalent_feature_ids",
+        "partially_matched_features": "partially_matched_feature_ids",
+        "unmatched_features": "unmatched_feature_ids",
+    }
+    for claim_result in derived_claim_results:
+        for global_field, claim_field in field_map.items():
+            for feature_id in claim_result[claim_field]:
+                if feature_id not in global_lists[global_field]:
+                    global_lists[global_field].append(feature_id)
+    for field, expected in (
+        ("matched_features", global_lists["matched_features"]),
+        ("equivalent_features", global_lists["equivalent_features"]),
+        ("partially_matched_features", global_lists["partially_matched_features"]),
+        ("unmatched_features", global_lists["unmatched_features"]),
+    ):
+        require(result.get(field) == expected, f"{result_path}: {field} must be derived from claim_results", errors)
+    for field in ("missing_features", "difference_features", "distinguishing_features_if_d1", "gap_features_for_search"):
+        if field in result:
+            values = _valid_id_list(result.get(field), valid_ids, f"{result_path}: {field}", errors)
+            require(
+                set(values) <= set(global_lists["unmatched_features"] + global_lists["partially_matched_features"]),
+                f"{result_path}: {field} contains a feature that Compare did not mark missing/partial",
+                errors,
+            )
+
+
+def validate_judge_result(
+    result_path: Path,
+    result: dict,
+    errors: list[str],
+    task_info: dict | None,
+    feature: dict | None,
+    compares: list[tuple[dict, str, str]],
+    *,
+    expected_task_key: str | None = None,
+    selected_task_info_sha256: str | None = None,
+    selected_feature_path: str | None = None,
+    selected_feature_sha256: str | None = None,
+) -> None:
+    """Validate Judge references and per-claim conclusions without inventing them."""
+    require(isinstance(task_info, dict), f"{result_path}: Judge requires selected task_info", errors)
+    require(isinstance(feature, dict), f"{result_path}: Judge requires selected Feature", errors)
+    if expected_task_key is not None:
+        require(result.get("task_key") == expected_task_key, f"{result_path}: Judge task_key mismatch", errors)
+    if isinstance(task_info, dict):
+        require(result.get("task_id") == task_info.get("publication_number"), f"{result_path}: Judge task_id must use canonical publication identity", errors)
+        require(result.get("task_info_file") == "task_info.json", f"{result_path}: Judge must bind task_info.json", errors)
+        require(result.get("claims_sha256") == sha256_json(task_info.get("claims")), f"{result_path}: Judge claims_sha256 mismatch", errors)
+    require(isinstance(result.get("task_info_sha256"), str) and SHA256_RE.fullmatch(result.get("task_info_sha256", "")) is not None, f"{result_path}: Judge task_info_sha256 must be SHA-256", errors)
+    if selected_task_info_sha256 is not None:
+        require(result.get("task_info_sha256") == selected_task_info_sha256, f"{result_path}: Judge task_info_sha256 does not bind task_info.json bytes", errors)
+    require(result.get("feature_result_file") == selected_feature_path, f"{result_path}: Judge must bind selected Feature path", errors)
+    require(result.get("feature_result_sha256") == selected_feature_sha256, f"{result_path}: Judge Feature hash mismatch", errors)
+    compare_ids = [compare.get("doc_id") for compare, _path, _sha256 in compares]
+    compare_paths = [path for _compare, path, _sha256 in compares]
+    require(result.get("compare_result_files") == compare_paths, f"{result_path}: Judge compare_result_files must equal selected validated Compare paths", errors)
+    require(result.get("compare_result_sha256s") == [sha256 for _compare, _path, sha256 in compares], f"{result_path}: Judge compare_result_sha256s must bind Compare file bytes", errors)
+
+    feature_items = feature.get("atomic_features") if isinstance(feature, dict) else []
+    feature_ids = [item.get("id") for item in feature_items if isinstance(item, dict)] if isinstance(feature_items, list) else []
+    valid_feature_ids = {item for item in feature_ids if isinstance(item, str)}
+    require(len(feature_ids) == len(valid_feature_ids), f"{result_path}: selected Feature IDs must be unique", errors)
+    claim_sets = feature.get("claim_feature_sets") if isinstance(feature, dict) else []
+    necessary_by_claim = {
+        item.get("claim_number"): item.get("necessary_feature_ids")
+        for item in claim_sets if isinstance(item, dict)
+    } if isinstance(claim_sets, list) else {}
+    compare_coverage: dict[str, set[str]] = {}
+    for compare, _path, _sha256 in compares:
+        covered = {
+            row.get("feature_id")
+            for row in compare.get("feature_matrix", [])
+            if isinstance(row, dict)
+            and row.get("match_status") in {"full", "equivalent"}
+            and isinstance(row.get("feature_id"), str)
+        }
+        compare_coverage[str(compare.get("doc_id"))] = {item for item in covered if isinstance(item, str)}
+    all_compare_ids = [item for item in compare_ids if isinstance(item, str)]
+    require(len(all_compare_ids) == len(set(all_compare_ids)), f"{result_path}: selected Compare doc_id values must be unique", errors)
+    common_knowledge_id = "COMMON_KNOWLEDGE"
+    common_evidence = result.get("common_knowledge_evidence", [])
+    common_evidence_ids: set[str] = set()
+    common_entries: list[dict] = []
+    require(isinstance(common_evidence, list), f"{result_path}: common_knowledge_evidence must be an array", errors)
+    seen_common_features: set[str] = set()
+    for item in common_evidence if isinstance(common_evidence, list) else []:
+        if not isinstance(item, dict):
+            errors.append(f"{result_path}: common_knowledge_evidence entry must be an object")
+            continue
+        feature_id = item.get("feature_id")
+        ck_type = item.get("ck_type")
+        evidence = item.get("evidence")
+        basic_valid = (
+            isinstance(feature_id, str)
+            and feature_id in valid_feature_ids
+            and feature_id not in seen_common_features
+            and ck_type in {"obvious", "documented"}
+            and isinstance(item.get("reasoning"), str)
+            and bool(item["reasoning"].strip())
+        )
+        require(isinstance(feature_id, str) and feature_id in valid_feature_ids, f"{result_path}: common_knowledge_evidence has invalid feature ID", errors)
+        if isinstance(feature_id, str):
+            require(feature_id not in seen_common_features, f"{result_path}: common_knowledge_evidence must contain one entry per feature", errors)
+            seen_common_features.add(feature_id)
+        require(ck_type in {"obvious", "documented"}, f"{result_path}: common_knowledge_evidence ck_type is invalid", errors)
+        require(isinstance(item.get("reasoning"), str) and bool(item["reasoning"].strip()), f"{result_path}: common_knowledge_evidence reasoning is required", errors)
+        if ck_type == "documented":
+            documented_valid = (
+                isinstance(evidence, list)
+                and 1 <= len(evidence) <= 3
+                and all(isinstance(doc_id, str) and bool(doc_id.strip()) for doc_id in evidence)
+                and len(evidence) == len(set(evidence))
+                and all(doc_id in set(all_compare_ids) for doc_id in evidence)
+            )
+            require(
+                documented_valid,
+                f"{result_path}: documented COMMON_KNOWLEDGE evidence must be 1-3 unique selected Compare doc_ids",
+                errors,
+            )
+            basic_valid = basic_valid and documented_valid
+        elif ck_type == "obvious":
+            obvious_valid = isinstance(evidence, str) and bool(evidence.strip())
+            require(obvious_valid, f"{result_path}: obvious COMMON_KNOWLEDGE evidence must name a non-empty textbook or standard source", errors)
+            basic_valid = basic_valid and obvious_valid
+        else:
+            basic_valid = False
+        if basic_valid and isinstance(feature_id, str):
+            common_evidence_ids.add(feature_id)
+            common_entries.append(item)
+    claim_results = result.get("claim_results")
+    require(isinstance(claim_results, list) and isinstance(task_info, dict) and len(claim_results) == len(task_info.get("claims", [])), f"{result_path}: claim_results must cover every claim exactly once", errors)
+    actual_claim_numbers = [item.get("claim_number") for item in claim_results if isinstance(item, dict)] if isinstance(claim_results, list) else []
+    expected_claim_numbers = [claim.get("claim_number") for claim in task_info.get("claims", []) if isinstance(claim, dict)] if isinstance(task_info, dict) else []
+    require(actual_claim_numbers == expected_claim_numbers, f"{result_path}: claim_results claim numbers must be ordered and complete", errors)
+    derived_results: list[dict] = []
+    for claim_result, claim_number in zip(claim_results if isinstance(claim_results, list) else [], expected_claim_numbers):
+        if not isinstance(claim_result, dict):
+            errors.append(f"{result_path}: claim_result must be an object")
+            continue
+        require(set(claim_result) <= {"claim_number", "claims_allowable", "rejection_type", "missing_features", "compare_doc_ids", "combination_analysis"}, f"{result_path}: claim_result contains unsupported fields", errors)
+        necessary = necessary_by_claim.get(claim_number)
+        require(isinstance(necessary, list), f"{result_path}: missing necessary_feature_ids for claim {claim_number}", errors)
+        if not isinstance(necessary, list):
+            necessary = []
+        else:
+            require(all(isinstance(item, str) for item in necessary), f"{result_path}: claim {claim_number} necessary_feature_ids must contain strings", errors)
+            necessary = [item for item in necessary if isinstance(item, str)]
+        refs = _valid_id_list(claim_result.get("compare_doc_ids"), set(all_compare_ids), f"{result_path}: claim {claim_number} compare_doc_ids", errors)
+        rejection_type = claim_result.get("rejection_type")
+        require(rejection_type in JUDGE_REJECTION_TYPES, f"{result_path}: claim {claim_number} rejection_type is invalid", errors)
+        covered = set().union(*(compare_coverage.get(doc_id, set()) for doc_id in refs)) if refs else set()
+        missing: list[str]
+        if rejection_type == "no_prior_art":
+            require(not refs, f"{result_path}: no_prior_art claim {claim_number} cannot adopt Compare documents", errors)
+            missing = list(necessary)
+        elif rejection_type == "novelty":
+            require(len(refs) == 1, f"{result_path}: novelty claim {claim_number} must adopt exactly one Compare", errors)
+            require(bool(refs) and set(necessary) <= compare_coverage.get(refs[0], set()), f"{result_path}: novelty claim {claim_number} needs one Compare covering all necessary F", errors)
+            missing = []
+        elif rejection_type == "inventive_step":
+            analysis = claim_result.get("combination_analysis")
+            require(isinstance(analysis, dict), f"{result_path}: inventive_step claim {claim_number} needs combination_analysis", errors)
+            if not isinstance(analysis, dict):
+                analysis = {}
+            d1 = analysis.get("d1_doc_id")
+            d1_coverage = compare_coverage.get(d1, set()) if isinstance(d1, str) else set()
+            secondary_ids = analysis.get("secondary_doc_ids")
+            d1_missing = analysis.get("d1_missing_features")
+            coverage_rows = analysis.get("secondary_feature_coverage")
+            hint = analysis.get("motivation_hint")
+            require(d1 in refs, f"{result_path}: claim {claim_number} D1 must be an adopted Compare", errors)
+            require(isinstance(secondary_ids, list) and secondary_ids, f"{result_path}: claim {claim_number} needs a secondary document or COMMON_KNOWLEDGE", errors)
+            require(isinstance(d1_missing, list), f"{result_path}: claim {claim_number} d1_missing_features must be an array", errors)
+            require(isinstance(coverage_rows, list), f"{result_path}: claim {claim_number} secondary_feature_coverage must be an array", errors)
+            require(isinstance(hint, dict), f"{result_path}: claim {claim_number} needs motivation_hint evidence", errors)
+            if not isinstance(secondary_ids, list):
+                secondary_ids = []
+            if not isinstance(coverage_rows, list):
+                coverage_rows = []
+            if not isinstance(d1_missing, list):
+                d1_missing = []
+            secondary_strings = [item for item in secondary_ids if isinstance(item, str)]
+            require(
+                len(secondary_strings) == len(secondary_ids)
+                and len(secondary_strings) == len(set(secondary_strings))
+                and all(item in set(all_compare_ids) | {common_knowledge_id} for item in secondary_strings),
+                f"{result_path}: claim {claim_number} secondary_doc_ids are invalid or duplicated",
+                errors,
+            )
+            require(
+                d1_missing == [item for item in necessary if item not in d1_coverage],
+                f"{result_path}: claim {claim_number} d1_missing_features must derive from D1 matrix",
+                errors,
+            )
+            secondary_compare_ids = [item for item in secondary_ids if item != common_knowledge_id]
+            require(
+                all(isinstance(item, str) and item in refs and item != d1 for item in secondary_compare_ids),
+                f"{result_path}: claim {claim_number} secondary Compare IDs are invalid",
+                errors,
+            )
+            require(common_knowledge_id not in secondary_ids or bool(common_evidence_ids), f"{result_path}: COMMON_KNOWLEDGE requires validated evidence entries", errors)
+            expected_rows = []
+            row_ids: list[str] = []
+            for row in coverage_rows if isinstance(coverage_rows, list) else []:
+                if not isinstance(row, dict):
+                    errors.append(f"{result_path}: claim {claim_number} secondary_feature_coverage row must be an object")
+                    continue
+                doc_id = row.get("doc_id")
+                feature_list = row.get("feature_ids")
+                require(doc_id in secondary_ids, f"{result_path}: claim {claim_number} secondary coverage doc_id is not adopted", errors)
+                if doc_id == common_knowledge_id:
+                    expected_features = [item for item in necessary if item in common_evidence_ids]
+                elif not isinstance(doc_id, str):
+                    expected_features = []
+                else:
+                    expected_features = [item for item in necessary if item in compare_coverage.get(doc_id, set())]
+                necessary_ids = {item for item in necessary if isinstance(item, str)}
+                values = _valid_id_list(feature_list, necessary_ids, f"{result_path}: claim {claim_number} secondary coverage {doc_id!r}.feature_ids", errors)
+                require(values == expected_features, f"{result_path}: claim {claim_number} secondary coverage is not bound to evidence", errors)
+                expected_rows.append({"doc_id": doc_id, "feature_ids": expected_features})
+                if isinstance(doc_id, str):
+                    row_ids.append(doc_id)
+            require(row_ids == secondary_ids, f"{result_path}: claim {claim_number} secondary coverage must list each adopted secondary source once", errors)
+            combined = set(d1_coverage)
+            combined.update(feature_id for row in expected_rows for feature_id in row["feature_ids"])
+            missing = [feature_id for feature_id in necessary if feature_id not in combined]
+            require(not missing, f"{result_path}: inventive_step claim {claim_number} has an uncovered necessary F", errors)
+            if isinstance(hint, dict):
+                evidence = hint.get("evidence")
+                require(isinstance(evidence, list) and evidence, f"{result_path}: claim {claim_number} motivation_hint.evidence is required", errors)
+                for item in evidence if isinstance(evidence, list) else []:
+                    require(isinstance(item, dict), f"{result_path}: claim {claim_number} motivation evidence must be an object", errors)
+                    if isinstance(item, dict):
+                        require(item.get("source_id") in set(refs) | {common_knowledge_id}, f"{result_path}: claim {claim_number} motivation evidence source is not adopted", errors)
+                        require(isinstance(item.get("location"), str) and bool(item["location"].strip()), f"{result_path}: claim {claim_number} motivation evidence location is required", errors)
+                        if item.get("source_id") == common_knowledge_id:
+                            require(item.get("feature_id") in common_evidence_ids, f"{result_path}: claim {claim_number} COMMON_KNOWLEDGE motivation must name a validated common feature", errors)
+                require(isinstance(hint.get("conclusion"), str) and bool(hint["conclusion"].strip()), f"{result_path}: claim {claim_number} motivation_hint.conclusion is required", errors)
+        else:
+            missing = [feature_id for feature_id in necessary if feature_id not in covered]
+            require(bool(missing), f"{result_path}: none claim {claim_number} must retain an uncovered necessary F", errors)
+        derived = {
+            "claim_number": claim_number,
+            "claims_allowable": rejection_type in {"no_prior_art", "none"},
+            "rejection_type": rejection_type,
+            "missing_features": missing,
+        }
+        derived["compare_doc_ids"] = refs
+        if rejection_type == "inventive_step":
+            derived["combination_analysis"] = claim_result.get("combination_analysis")
+        require(claim_result == derived, f"{result_path}: claim {claim_number} conclusion is not derived from validated Compare coverage", errors)
+        derived_results.append(derived)
+
+    adopted_compare_ids = {
+        doc_id
+        for claim_result in derived_results
+        for doc_id in claim_result["compare_doc_ids"]
+    }
+    valid_common_evidence_ids: set[str] = set()
+    for item in common_entries:
+        feature_id = item["feature_id"]
+        if item["ck_type"] == "documented":
+            independent = all(doc_id not in adopted_compare_ids for doc_id in item["evidence"])
+            require(
+                independent,
+                f"{result_path}: documented COMMON_KNOWLEDGE evidence cannot reuse a Compare adopted by this Judge",
+                errors,
+            )
+            if independent:
+                valid_common_evidence_ids.add(feature_id)
+        else:
+            valid_common_evidence_ids.add(feature_id)
+    for claim_result in derived_results:
+        analysis = claim_result.get("combination_analysis")
+        if not isinstance(analysis, dict):
+            continue
+        for row in analysis.get("secondary_feature_coverage", []):
+            if isinstance(row, dict) and row.get("doc_id") == common_knowledge_id:
+                values = row.get("feature_ids")
+                require(
+                    isinstance(values, list) and all(item in valid_common_evidence_ids for item in values),
+                    f"{result_path}: COMMON_KNOWLEDGE coverage must use independently validated feature evidence",
+                    errors,
+                )
+        hint = analysis.get("motivation_hint")
+        if isinstance(hint, dict):
+            for item in hint.get("evidence", []) if isinstance(hint.get("evidence"), list) else []:
+                if isinstance(item, dict) and item.get("source_id") == common_knowledge_id:
+                    require(
+                        item.get("feature_id") in valid_common_evidence_ids,
+                        f"{result_path}: COMMON_KNOWLEDGE motivation must bind independently validated feature evidence",
+                        errors,
+                    )
+
+    global_missing: list[str] = []
+    for claim_result in derived_results:
+        for feature_id in claim_result["missing_features"]:
+            if feature_id not in global_missing:
+                global_missing.append(feature_id)
+    types = [item["rejection_type"] for item in derived_results]
+    if not types or all(item == "no_prior_art" for item in types):
+        global_type = "no_prior_art"
+    elif "novelty" in types:
+        global_type = "novelty"
+    elif "inventive_step" in types:
+        global_type = "inventive_step"
+    else:
+        global_type = "none"
+    expected_global = {
+        "claims_allowable": all(item["claims_allowable"] for item in derived_results),
+        "rejection_type": global_type,
+        "missing_features": global_missing,
+    }
+    require(result.get("claims_allowable") == expected_global["claims_allowable"], f"{result_path}: global claims_allowable must derive from claim_results", errors)
+    require(result.get("rejection_type") == expected_global["rejection_type"], f"{result_path}: global rejection_type must derive from claim_results", errors)
+    require(result.get("missing_features") == expected_global["missing_features"], f"{result_path}: global missing_features must derive from claim_results", errors)
+    closest = result.get("closest_prior_art_id")
+    if global_type == "no_prior_art":
+        require(closest is None, f"{result_path}: no_prior_art cannot name a closest prior art", errors)
+    elif global_type in {"novelty", "inventive_step"}:
+        require(closest in all_compare_ids, f"{result_path}: closest_prior_art_id must reference a selected validated Compare", errors)
+    secondary = _valid_id_list(result.get("secondary_prior_art_ids"), set(all_compare_ids) | {common_knowledge_id}, f"{result_path}: secondary_prior_art_ids", errors)
+    require(closest not in secondary, f"{result_path}: closest_prior_art_id cannot also be secondary", errors)
+    if global_type == "no_prior_art":
+        require(not secondary, f"{result_path}: no_prior_art cannot name secondary prior art", errors)
+    else:
+        require(
+            set(secondary) <= adopted_compare_ids | {common_knowledge_id},
+            f"{result_path}: secondary_prior_art_ids must be adopted by claim_results",
+            errors,
+        )
+        if global_type in {"novelty", "inventive_step"}:
+            require(closest in adopted_compare_ids, f"{result_path}: closest_prior_art_id must be adopted by a claim_result", errors)
+
+
+def _selected_attempt_result(
+    task_dir: Path,
+    state: dict,
+    agent: str,
+    errors: list[str],
+    *,
+    multiple: bool = False,
+) -> list[tuple[str, dict, Path]]:
+    results: list[tuple[str, dict, Path]] = []
+    tasks = state.get("tasks")
+    for task_key, task in tasks.items() if isinstance(tasks, dict) else []:
+        if not isinstance(task_key, str) or not isinstance(task, dict) or task.get("agent") != agent:
+            continue
+        if task.get("reply_round_id") is not None or task_key.startswith("reply-"):
+            continue
+        selected = task.get("selected_attempt")
+        attempts = task.get("attempts")
+        if not isinstance(selected, str) or not isinstance(attempts, list):
+            continue
+        matches = [item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == selected]
+        require(len(matches) == 1, f"{task_dir / 'workflow_state.json'}: {task_key!r} selected attempt must be unique", errors)
+        if len(matches) != 1:
+            continue
+        output = resolve_under(task_dir, matches[0].get("output_file"), f"{task_dir / 'workflow_state.json'}: {task_key!r} selected output", errors)
+        if output is None:
+            continue
+        result = load_json(output, errors)
+        if result is not None:
+            results.append((task_key, result, output))
+    if not multiple and len(results) > 1:
+        errors.append(f"{task_dir / 'workflow_state.json'}: multiple selected root {agent} results")
+    return results
+
+
+def _selected_fetch_fulltext(
+    task_dir: Path,
+    state: dict,
+    fetch_task_key: object,
+    errors: list[str],
+) -> tuple[str, str, str, Path] | None:
+    state_path = task_dir / "workflow_state.json"
+    tasks = state.get("tasks")
+    task = tasks.get(fetch_task_key) if isinstance(tasks, dict) and isinstance(fetch_task_key, str) else None
+    require(isinstance(fetch_task_key, str), f"{state_path}: Compare source_fetch_task_key is required", errors)
+    require(isinstance(task, dict) and task.get("agent") == "fetch", f"{state_path}: Compare source_fetch_task_key must select a Fetch task", errors)
+    if not isinstance(task, dict):
+        return None
+    selected = task.get("selected_attempt")
+    attempts = task.get("attempts")
+    matches = [item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == selected] if isinstance(attempts, list) else []
+    require(isinstance(selected, str) and len(matches) == 1, f"{state_path}: selected Fetch attempt for {fetch_task_key!r} is invalid", errors)
+    if len(matches) != 1:
+        return None
+    attempt = matches[0]
+    result_path = resolve_under(task_dir, attempt.get("output_file"), f"{state_path}: selected Fetch result", errors)
+    if result_path is None:
+        return None
+    fetched = load_json(result_path, errors)
+    if fetched is None:
+        return None
+    require(fetched.get("status") == "success", f"{result_path}: Compare source Fetch must be successful", errors)
+    fulltext_file = fetched.get("file_path")
+    fulltext = resolve_under(task_dir, fulltext_file, f"{result_path}: selected Fetch fulltext", errors)
+    require(isinstance(fulltext_file, str) and fulltext is not None and fulltext.is_file(), f"{result_path}: selected Fetch fulltext is missing", errors)
+    if not isinstance(fulltext_file, str) or fulltext is None or not fulltext.is_file():
+        return None
+    doc_id = fetched.get("doc_id")
+    require(isinstance(doc_id, str) and doc_id, f"{result_path}: selected Fetch doc_id is required", errors)
+    if not isinstance(doc_id, str) or not doc_id:
+        return None
+    return fulltext_file, sha256_file(fulltext), doc_id, fulltext
+
+
+def validate_selected_compare_chain(
+    task_dir: Path,
+    state: dict,
+    task_info: dict,
+    errors: list[str],
+) -> tuple[dict, Path, str, list[tuple[dict, str, str]]] | None:
+    feature_results = _selected_attempt_result(task_dir, state, "feature", errors)
+    if len(feature_results) != 1:
+        return None
+    _feature_key, feature, feature_path = feature_results[0]
+    require(
+        feature.get("retrieval_contract_version") == 3 and feature.get("feature_scope") == "claim_only",
+        f"{feature_path}: selected Feature for Compare/Judge must be v3 claim_only",
+        errors,
+    )
+    if feature.get("retrieval_contract_version") != 3 or feature.get("feature_scope") != "claim_only":
+        return None
+    feature_hash = sha256_file(feature_path)
+    task_info_hash = sha256_file(task_dir / "task_info.json")
+    compare_results = _selected_attempt_result(task_dir, state, "compare", errors, multiple=True)
+    compare_records: list[tuple[dict, str, str]] = []
+    for compare_key, compare, compare_path in compare_results:
+        compare_task = state.get("tasks", {}).get(compare_key) if isinstance(state.get("tasks"), dict) else None
+        fetch_binding = _selected_fetch_fulltext(
+            task_dir,
+            state,
+            compare_task.get("source_fetch_task_key") if isinstance(compare_task, dict) else None,
+            errors,
+        )
+        expected_fulltext_file, expected_fulltext_hash, expected_doc_id, expected_fulltext_path = (
+            fetch_binding if fetch_binding is not None else (None, None, None, None)
+        )
+        before = len(errors)
+        validate_compare_result(
+            compare_path,
+            compare,
+            errors,
+            task_info,
+            feature,
+            expected_task_key=compare_key,
+            selected_task_info_sha256=task_info_hash,
+            selected_feature_path=str(feature_path.relative_to(task_dir)),
+            selected_feature_sha256=feature_hash,
+            selected_fulltext_file=expected_fulltext_file,
+            selected_fulltext_sha256=expected_fulltext_hash,
+            selected_doc_id=expected_doc_id,
+            selected_fulltext_path=expected_fulltext_path,
+        )
+        if len(errors) == before:
+            compare_records.append((compare, str(compare_path.relative_to(task_dir)), sha256_file(compare_path)))
+    return feature, feature_path, feature_hash, compare_records
+
+
+def validate_selected_judge_chain(
+    task_dir: Path,
+    state: dict,
+    task_info: dict,
+    errors: list[str],
+) -> None:
+    judge_results = _selected_attempt_result(task_dir, state, "judge", errors)
+    compare_results = _selected_attempt_result(task_dir, state, "compare", errors, multiple=True)
+    feature_results = _selected_attempt_result(task_dir, state, "feature", errors)
+    if (judge_results or compare_results) and not (
+        len(feature_results) == 1
+        and feature_results[0][1].get("retrieval_contract_version") == 3
+        and feature_results[0][1].get("feature_scope") == "claim_only"
+    ):
+        errors.append(
+            f"{task_dir / 'workflow_state.json'}: selected root Compare/Judge requires exactly one selected v3 claim_only root Feature"
+        )
+    chain = validate_selected_compare_chain(task_dir, state, task_info, errors)
+    if chain is None or len(judge_results) != 1:
+        return
+    feature, feature_path, feature_hash, compare_records = chain
+    _judge_key, judge, judge_path = judge_results[0]
+    validate_judge_result(
+        judge_path,
+        judge,
+        errors,
+        task_info,
+        feature,
+        compare_records,
+        expected_task_key=_judge_key,
+        selected_task_info_sha256=sha256_file(task_dir / "task_info.json"),
+        selected_feature_path=str(feature_path.relative_to(task_dir)),
+        selected_feature_sha256=feature_hash,
+    )
 
 
 def _v3_keys(value: object, required: set[str], optional: set[str], label: str, errors: list[str]) -> bool:
@@ -2906,6 +3823,12 @@ def validate_search_result(result_path: Path, result: dict, errors: list[str]) -
                     f"{result_path}: native track term_groups must come from feature_native_en or synonyms_en",
                     errors,
                 )
+    for query in by_purpose.get("functional_chain", []):
+        require(
+            query.get("expression_source") == "atomic_features",
+            f"{result_path}: functional_chain must use claim-bound atomic_features, not technical_problem",
+            errors,
+        )
 
     if result.get("search_goal") == "novelty_search":
         require("functional_chain" in by_purpose, f"{result_path}: novelty_search missing functional_chain query", errors)
@@ -3813,6 +4736,7 @@ def validate_reply_stage_attempt_directories(task_dir: Path, state: dict, errors
 
 
 def validate_task_workspace(task_dir: Path) -> list[str]:
+    task_dir = task_dir.resolve()
     errors: list[str] = []
     state_path = task_dir / "workflow_state.json"
     state = load_json(state_path, errors)
@@ -3820,6 +4744,7 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
         return errors
 
     task_info_path = task_dir / "task_info.json"
+    root_task_info: dict | None = None
     target = state.get("target_patent")
     target_selected = isinstance(target, dict) and isinstance(target.get("selected_f_attempt"), str)
     require(
@@ -3830,10 +4755,13 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
     if task_info_path.is_file():
         task_info = load_json(task_info_path, errors)
         if task_info is not None:
+            root_task_info = task_info
             errors.extend(
                 f"{task_info_path}: {error}"
                 for error in TASK_INFO_BUILDER.validate_task_info(task_info)
             )
+            if target_selected:
+                validate_target_task_info_binding(task_dir, state, task_info, errors)
 
     require(state.get("contract_version", 0) >= 4, f"{state_path}: contract_version 4 migration required", errors)
     tasks = state.get("tasks")
@@ -4020,7 +4948,7 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                     )
                                     if not is_legacy and version in {2, 3}:
                                         task_info = load_json(task_dir / "task_info.json", errors) if version == 3 else None
-                                        validate_feature_result(result_path, result, errors, task_info)
+                                        validate_feature_result(result_path, result, errors, task_info, task_dir / "task_info.json")
                                 elif task.get("agent") in {"search", "screen"}:
                                     version = result.get("retrieval_contract_version")
                                     binding_required = _m4_round_task_registered(state, task_key, task["agent"])
@@ -4072,6 +5000,21 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                     f"{state_path}: task {task_key!r} status=completed must have selected_attempt",
                     errors,
                 )
+
+    cf_root_context = not isinstance(state.get("reply_rounds"), dict)
+    selected_cf_root = cf_root_context and any(
+        isinstance(task_key, str)
+        and isinstance(task, dict)
+        and task.get("agent") in {"compare", "judge"}
+        and isinstance(task.get("selected_attempt"), str)
+        and task.get("reply_round_id") is None
+        and not task_key.startswith("reply-")
+        for task_key, task in tasks.items()
+    ) if isinstance(tasks, dict) else False
+    if selected_cf_root and root_task_info is None:
+        errors.append(f"{state_path}: selected root Compare/Judge requires task_info.json")
+    if root_task_info is not None and (target_selected or selected_cf_root):
+        validate_selected_judge_chain(task_dir, state, root_task_info, errors)
 
     validate_case_document_attempt_directories(task_dir, state, errors)
     validate_reply_stage_attempt_directories(task_dir, state, errors)

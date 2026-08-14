@@ -36,7 +36,7 @@ def valid_search_result():
         "search_queries": {"epo": [
             search_query("machine_translation_proximity", "translation_variants_en", ["blood relationship", "grammar"], "F1.translation_variants_en"),
             search_query("native_expression_proximity", "feature_native_en+synonyms_en", ["data lineage", "syntax analysis"], "F1.synonyms_en"),
-            search_query("functional_chain", "atomic_features+technical_problem", ["keyword type", "table relationship"], "F1.feature_native_en"),
+            search_query("functional_chain", "atomic_features", ["keyword type", "table relationship"], "F1.feature_native_en"),
         ]},
         "query_diversity": {
             "machine_translation_track_attempted": True,
@@ -81,20 +81,91 @@ def valid_screen_result():
     }
 
 
-def valid_feature_result(version=3):
-    result = {
-        "retrieval_contract_version": version,
+def valid_task_info(cutoff="20240201"):
+    claims = [{
+        "claim_number": 1,
+        "type": "independent",
+        "category": "method",
+        "text": "数据聚合",
+    }]
+    return {
+        "task_id": "CN123A",
+        "publication_number": "CN123A",
+        "patent_title": "Synthetic patent",
+        "claims": claims,
+        "abstract": "",
+        "ipc_classifications": [],
+        "applicant_type": "unknown",
+        "priority_dates": [cutoff],
+        "filing_date": cutoff,
+        "publication_date": cutoff,
+        "prior_art_cutoff_date": cutoff,
+        "date_boundary_status": "confirmed",
+        "target_fetch": {
+            "task_key": "target_patent",
+            "attempt_id": "attempt_001",
+            "result_file": "attempts/target/attempt_001/result.json",
+            "fulltext_file": "attempts/target/attempt_001/fulltext.md",
+            "doc_id": "CN123A",
+        },
+        "claims_source": {
+            "fulltext_file": "attempts/target/attempt_001/fulltext.md",
+            "fulltext_sha256": "0" * 64,
+            "fulltext_char_count": 4,
+            "section_start_line": 1,
+            "section_end_line": 1,
+            "section_boundary": "eof",
+            "claim_count": 1,
+            "claim_numbers": [1],
+            "extraction": "numbered_claim_markers_v1",
+        },
+    }
+
+
+def valid_feature_result(version=3, task_info=None):
+    if version == 2:
+        return {
+            "retrieval_contract_version": 2,
+            "atomic_features": [{
+                "id": "F1",
+                "translation_variants_en": ["data gathering", "data summation"],
+            }],
+        }
+    task_info = task_info or valid_task_info()
+    return {
+        "retrieval_contract_version": 3,
+        "feature_scope": "claim_only",
+        "task_id": task_info["task_id"],
+        "task_key": "feature:round_001",
+        "attempt_id": "attempt_001",
+        "publication_number": task_info["publication_number"],
+        "task_info_file": "task_info.json",
+        "task_info_sha256": "0" * 64,
+        "claims_sha256": VALIDATOR.sha256_json(task_info["claims"]),
         "atomic_features": [{
             "id": "F1",
-            "translation_variants_en": ["data gathering", "data summation"],
+            "source_claim": 1,
+            "source_claim_type": "independent",
+            "source_claim_category": "method",
+            "claim_quote": "数据聚合",
+            "claim_anchor": {"start": 0, "end": 4},
+            "feature_cn": "数据聚合",
+            "feature_en": "data aggregation",
+            "feature_native_en": "data aggregation",
+            "synonyms_cn": ["数据汇总"],
+            "key_terms_cn": ["数据统计", "日志聚合"],
+            "synonyms_en": ["data summarization"],
+            "translation_variants_en": ["data aggregation", "data collection"],
+            "key_terms_en": ["data", "aggregat*"],
+            "is_essential": True,
+        }],
+        "claim_feature_sets": [{
+            "claim_number": 1,
+            "own_feature_ids": ["F1"],
+            "inherited_feature_ids": [],
+            "necessary_feature_ids": ["F1"],
         }],
     }
-    if version == 3:
-        result["atomic_features"][0].update({
-            "synonyms_cn": ["数据聚合"],
-            "key_terms_cn": ["数据统计", "日志聚合"],
-        })
-    return result
 
 
 def write_v3_evidence(path, query_text, cutoff, total, *, probe=True, role="probe", body_override=None, results=None, limit=None, evidence_schema_version=2, recorded_at="2026-08-10T00:00:00Z"):
@@ -342,25 +413,18 @@ GO_SCANNER_CASES = (
 
 def canonical_v3_fixture(root, *, zh_total=10, en_total=10, search_selected="attempt_001", feature_selected="attempt_001"):
     root = Path(root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
     cutoff = "20240201"
     feature_task_key = "feature:round_001"
     search_task_key = "search:round_001"
     feature_rel = "attempts/feature_round_001/attempt_001/result.json"
     search_rel = "attempts/search_round_001/attempt_001/result.json"
-    feature = {
-        "task_key": feature_task_key,
-        "attempt_id": "attempt_001",
-        "retrieval_contract_version": 3,
-        "atomic_features": [{
-            "id": "F1",
-            "feature_cn": "数据聚合",
-            "feature_native_en": "data aggregation",
-            "synonyms_cn": ["数据汇总"],
-            "key_terms_cn": ["数据统计", "日志聚合"],
-            "synonyms_en": ["data summarization"],
-            "translation_variants_en": ["data aggregation", "data collection"],
-        }],
-    }
+    task_info = valid_task_info(cutoff)
+    task_info_path = root / "task_info.json"
+    task_info_path.write_text(json.dumps(task_info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    feature = valid_feature_result(task_info=task_info)
+    feature["task_key"] = feature_task_key
+    feature["task_info_sha256"] = hashlib.sha256(task_info_path.read_bytes()).hexdigest()
     feature_path = root / feature_rel
     feature_path.parent.mkdir(parents=True, exist_ok=True)
     feature_path.write_text(json.dumps(feature, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -418,7 +482,6 @@ def canonical_v3_fixture(root, *, zh_total=10, en_total=10, search_selected="att
         state["search_gap_exists"] = False
         state["gap_source_routes"]["gap_route_001"]["source_progress"]["patent"] = "running"
         state["search_loops"]["gap_search"]["status"] = "running"
-    (root / "task_info.json").write_text(json.dumps({"prior_art_cutoff_date": cutoff}, indent=2) + "\n", encoding="utf-8")
     (root / "workflow_state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return root, search_path
 
@@ -699,28 +762,76 @@ def epo_fallback_fixture(root, result_ids):
     screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return root, search_path, screen_path, raw_relative
 
-def claim_only_feature(feature_cn="步骤4、编码优化", claim_quote="步骤4、编码优化"):
-    return {
-        "retrieval_contract_version": 3,
-        "feature_scope": "claim_only",
-        "atomic_features": [{
+def claim_only_feature(feature_cn=None, claim_quote=None):
+    text = claim_task_info()["claims"][0]["text"]
+    first = text.split("；", 1)[0]
+    second = text.split("；", 1)[1]
+    features = [
+        {
+            "id": "F3",
+            "source_claim": 1,
+            "source_claim_type": "independent",
+            "source_claim_category": "method",
+            "claim_quote": first,
+            "feature_cn": first,
+            "claim_anchor": {"start": 0, "end": len(first)},
+            "feature_en": "steganographic encoding analysis",
+            "feature_native_en": "steganographic encoding analysis",
+            "synonyms_cn": ["隐写分析"],
+            "key_terms_cn": ["隐写编码", "编码分析"],
+            "synonyms_en": ["steganography analysis"],
+            "translation_variants_en": ["secret embedding analysis", "encoding hiding analysis"],
+            "key_terms_en": ["steganograph*", "encod*"],
+            "is_essential": True,
+        },
+        {
             "id": "F4",
             "source_claim": 1,
             "source_claim_type": "independent",
             "source_claim_category": "method",
-            "claim_quote": claim_quote,
-            "feature_cn": feature_cn,
-            "translation_variants_en": ["coding optimization", "encoding optimisation"],
+            "claim_quote": second,
+            "feature_cn": second,
+            "claim_anchor": {"start": len(first) + 1, "end": len(text)},
+            "feature_en": "encoding optimization",
+            "feature_native_en": "encoding optimization",
+            "synonyms_cn": ["编码优化"],
+            "key_terms_cn": ["编码优化", "优化编码"],
+            "synonyms_en": ["coding optimization"],
+            "translation_variants_en": ["code optimization", "encoding improvement"],
+            "key_terms_en": ["encod*", "optim*"],
+            "is_essential": True,
+        },
+    ]
+    if feature_cn is not None:
+        features[0]["feature_cn"] = feature_cn
+    if claim_quote is not None:
+        features[0]["claim_quote"] = claim_quote
+    return {
+        "retrieval_contract_version": 3,
+        "feature_scope": "claim_only",
+        "task_id": "CN123A",
+        "task_key": "feature",
+        "attempt_id": "attempt_001",
+        "publication_number": "CN123A",
+        "task_info_file": "task_info.json",
+        "task_info_sha256": "0" * 64,
+        "claims_sha256": VALIDATOR.sha256_json(claim_task_info()["claims"]),
+        "atomic_features": features,
+        "claim_feature_sets": [{
+            "claim_number": 1,
+            "own_feature_ids": ["F3", "F4"],
+            "inherited_feature_ids": [],
+            "necessary_feature_ids": ["F3", "F4"],
         }],
     }
 
 
 def claim_task_info():
-    return {"claims": [{
+    return {"task_id": "CN123A", "publication_number": "CN123A", "claims": [{
         "claim_number": 1,
         "type": "independent",
         "category": "method",
-        "text": "步骤3、隐写编码分析：确定任意的待嵌入秘密信息是否均能成功嵌入；步骤4、编码优化",
+        "text": "步骤3、隐写编码分析包括：确定任意的待嵌入秘密信息是否均能成功嵌入；步骤4、编码优化",
     }]}
 
 
@@ -885,7 +996,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
                 else:
                     result["atomic_features"][0]["synonyms_cn"] = synonyms
                 errors = []
-                VALIDATOR.validate_feature_result(Path("feature.json"), result, errors)
+                VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
                 self.assertTrue(any("synonyms_cn" in error for error in errors))
 
     def test_v3_feature_requires_two_to_four_chinese_key_terms(self):
@@ -894,12 +1005,12 @@ class RetrievalContractValidationTest(unittest.TestCase):
                 result = valid_feature_result()
                 result["atomic_features"][0]["key_terms_cn"] = key_terms
                 errors = []
-                VALIDATOR.validate_feature_result(Path("feature.json"), result, errors)
+                VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
                 self.assertTrue(any("2-4 non-empty Chinese key_terms_cn" in error for error in errors))
 
     def test_v3_feature_accepts_valid_chinese_material(self):
         errors = []
-        VALIDATOR.validate_feature_result(Path("feature.json"), valid_feature_result(), errors)
+        VALIDATOR.validate_feature_result(Path("feature.json"), valid_feature_result(), errors, valid_task_info())
         self.assertEqual(errors, [])
 
     def test_v3_feature_accepts_clean_technical_forms(self):
@@ -909,7 +1020,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
             "key_terms_cn": ["温度/压力传感器", "锂离子电池-热管理"],
         })
         errors = []
-        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors)
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
         self.assertEqual(errors, [])
 
     def test_v2_feature_keeps_old_rules(self):
@@ -938,6 +1049,76 @@ class RetrievalContractValidationTest(unittest.TestCase):
         errors = []
         VALIDATOR.validate_feature_result(Path("feature.json"), claim_only_feature(), errors)
         self.assertTrue(any("task_info.claims must be a non-empty array" in error for error in errors))
+
+    def test_claim_only_feature_rejects_retrieval_field_as_legal_injection(self):
+        result = claim_only_feature()
+        result["atomic_features"][0]["technical_problem"] = "同义词替换填补缺失状态"
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, claim_task_info())
+        self.assertTrue(any("unsupported fields" in error for error in errors))
+
+    def test_claim_only_feature_requires_complete_multi_feature_coverage(self):
+        result = claim_only_feature()
+        result["atomic_features"].pop()
+        result["claim_feature_sets"][0]["own_feature_ids"] = ["F3"]
+        result["claim_feature_sets"][0]["necessary_feature_ids"] = ["F3"]
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, claim_task_info())
+        self.assertTrue(any("complete claim text" in error for error in errors))
+
+    def test_claim_only_feature_allows_single_atomic_feature(self):
+        task_info = {"task_id": "CN123A", "publication_number": "CN123A", "claims": [{
+            "claim_number": 1, "type": "independent", "category": "method", "text": "执行编码优化"
+        }]}
+        result = claim_only_feature()
+        result["claims_sha256"] = VALIDATOR.sha256_json(task_info["claims"])
+        result["atomic_features"] = [dict(result["atomic_features"][1], claim_quote="执行编码优化", feature_cn="执行编码优化", claim_anchor={"start": 0, "end": 6})]
+        result["claim_feature_sets"] = [{
+            "claim_number": 1, "own_feature_ids": ["F4"], "inherited_feature_ids": [], "necessary_feature_ids": ["F4"]
+        }]
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, task_info)
+        self.assertEqual(errors, [])
+
+    def test_dependent_own_feature_cannot_be_marked_nonessential(self):
+        task_info = claim_task_info()
+        task_info["claims"].append({
+            "claim_number": 2,
+            "type": "dependent",
+            "category": "method",
+            "depends_on": [1],
+            "text": "根据权利要求1所述的方法，其特征在于：附加步骤",
+        })
+        result = claim_only_feature()
+        dependent = {
+            "id": "F5",
+            "source_claim": 2,
+            "source_claim_type": "dependent",
+            "source_claim_category": "method",
+            "claim_quote": task_info["claims"][1]["text"],
+            "feature_cn": task_info["claims"][1]["text"],
+            "claim_anchor": {"start": 0, "end": len(task_info["claims"][1]["text"])},
+            "feature_en": "additional step",
+            "feature_native_en": "additional step",
+            "synonyms_en": ["extra operation"],
+            "translation_variants_en": ["additional procedure", "added step"],
+            "key_terms_en": ["addit*", "step*"],
+            "is_essential": False,
+        }
+        result["atomic_features"].append(dependent)
+        result["claims_sha256"] = VALIDATOR.sha256_json(task_info["claims"])
+        result["claim_feature_sets"] = [
+            result["claim_feature_sets"][0],
+            {
+                "claim_number": 2,
+                "own_feature_ids": ["F5"],
+                "inherited_feature_ids": ["F3", "F4"],
+                "necessary_feature_ids": ["F5", "F3", "F4"],
+            },
+        ]
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, task_info)
+        self.assertTrue(any("must be essential" in error for error in errors))
 
     def test_search_accepts_distinct_machine_native_and_functional_tracks(self):
         errors = []
@@ -3717,7 +3898,11 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
 
     def test_feature_v3_dispatch_passes_through_task_workspace(self):
         root = self.make_task()
-        result = valid_feature_result()
+        task_info = valid_task_info()
+        task_info_path = root / "task_info.json"
+        task_info_path.write_text(json.dumps(task_info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        result = valid_feature_result(task_info=task_info)
+        result["task_info_sha256"] = hashlib.sha256(task_info_path.read_bytes()).hexdigest()
         result["atomic_features"][0].update({
             "synonyms_cn": ["5G通信"],
             "key_terms_cn": ["温度/压力传感器", "锂离子电池-热管理"],

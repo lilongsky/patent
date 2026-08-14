@@ -209,6 +209,8 @@ v3 结果只增加最小 pointer，不复制事实：
 > 注意：`screen` 在 `common_knowledge_evidence` 中只判断“是否可能作为独立证据”，最终是否足以认定公知常识由 `judge` 判断。
 
 ## 输出契约（严格 JSON 格式；历史/非 selected 或 novelty/common v2）
+
+`technical_field_match`、`technical_problem_match`、`technical_solution_match` 仅为检索结果排序备注；它们不构成 F 覆盖、缺失或 Judge 法律结论，且不得替代 selected Feature 的 `claim_quote`/Compare 矩阵。
 ```json
 {
   "retrieval_contract_version": 2,

@@ -70,6 +70,8 @@ model: sonnet
 
 `output_file` 必须是严格 JSON，并包含 `task_key` / `attempt_id`：
 
+`technical_field_match`、`technical_problem_match` 仅为论文召回排序备注，不是法律特征或覆盖依据；法律边界仍由 selected claim-only Feature/Compare 决定。
+
 ```json
 {
   "task_id": "xxx",

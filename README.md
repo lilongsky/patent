@@ -11,20 +11,22 @@
 - **可执行协调者配置**：主会话使用 `.claude/agents/coordinator.md`，以 `claude --agent coordinator --effort high` 启动；根 `CLAUDE.md` 只保留所有 agent 共享的不变量。
 - **专用 Skill 隔离**：协调者按阶段加载 `patent-workflow`；`fetch` 只加载单文献 `fetch-document`，不把协调器状态机注入普通 subagent 上下文。
 - **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
-- **明确初始化合同**：`fetch` 生成并选中目标正文和著录结果后，协调者运行 `python3 scripts/build_task_info.py --workspace-root "{workspace_root}"`，从 selected 全文原子创建含 claims、`YYYYMMDD` 日期边界和申请人类型的 `task_info.json`；helper/合同校验失败或 cutoff 未确认时停止检索。
+- **明确初始化合同**：`fetch` 生成并选中目标正文和著录结果后，协调者运行 `python3 scripts/build_task_info.py --workspace-root "{workspace_root}"`，从 selected 全文原子创建含完整 claims、来源 SHA-256、`YYYYMMDD` 日期边界和 target Fetch 绑定的 `task_info.json`；helper/合同校验失败或 cutoff 未确认时停止检索。
 - **严格 CDFA 轮次**：专利检索按 `search -> screen -> fetch -> compare` 完成；单篇 `fetch` 校验成功后立即启动该篇 `compare`，同轮任务可交错并发，全部汇合后再决定是否补检。
 - **受约束的全文获取**：`fetch` 每个 attempt 只处理一篇文献；用户提供的本地 PDF 只走 PaddleOCR-VL 和一次 DeepSeek-OCR-2 备用，在线文献按 Google Patents、其他公开来源、EPO fallback 的顺序获取，永不调用 PatSnap，CN 公开号不调用 EPO 全文。结果由机器生成模板并在选中前校验，所有路径都必须定位于绝对 `workspace_root` 内。
 - **按缺口动态选择来源**：Feature 的整体建议控制 novelty/default 顺序；gap search 根据当时实际缺失特征判断更可能出现于论文还是专利，首选来源仍有缺口时自动切换后备来源。
+- **claim-only 检索输入**：Search 只把 Feature 的英文翻译、同义词和机器翻译变体作为 retrieval-only 召回素材；Compare/Judge 不把这些扩展当法律特征。
 - **论文证据命名空间**：论文逻辑 ID 使用 `NPL:{external_doc_id}`，文件名使用 `NPL_{external_doc_id}`，避免与专利文献冲突。
 - **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
-- **轻量可读报告输出**：协调者保留机器可读 `report.json`；`report` agent 按权利要求类别和 F 直接生成中文 Markdown，逐字原文、忠实概括和无可定位原文明确分开。协调者原样写入 `report.md`，通过纯 Markdown 校验后才选择该 report attempt。
+- **CF 法律边界**：Feature 的英文翻译/同义词仅供 Search 召回；Compare 的 `feature_text` 必须逐字等于 `claim_quote`，Judge 只读取已验证 Compare 和逐项 `claim_results`，不把多文献特征并集自动等同创造性结论。
+- **轻量可读报告输出**：协调者保留机器可读 `report.json`；`report` agent 按权利要求和 necessary F 直接生成中文 Markdown，逐项展示结论、逐字原文、忠实概括和无可定位原文。协调者原样写入 `report.md`，通过纯 Markdown 校验后才选择该 report attempt。
 - **回案答复**：可选分支在本地不可变导入前次通知书、申请人意见和权利要求，按需复用或重审既有 D1/D2，不改变普通审查结果，也不自动启动完整审查。
 
 ## Subagent 分工
 
 | 当前名称 | 旧代号 | 模型 | 职责 |
 | --- | --- | --- | --- |
-| `feature` | Agent E | `fable` | 拆解权利要求、必要技术特征、英文检索素材和技术问题 |
+| `feature` | Agent E | `fable` | 按原文锚点拆解权利要求并生成 retrieval-only 检索素材 |
 | `search` | Agent C | `fable` | 设计并执行 EPO CQL 或 selected patent-gap 的 PatSnap 检索，输出检索结果 |
 | `screen` | Agent D | `sonnet` | 摘要初筛，判断 `need_fulltext` / `optional_fulltext` / `not_relevant` |
 | `fetch` | Agent F | `haiku` | 获取目标专利、候选专利、论文 DOI 或外部文献全文 |
@@ -244,15 +246,14 @@ python3 scripts/validate_workflow_contract.py --task workspace/{publication_numb
 ## 流程约束
 
 1. 协调者只调度、维护 `workflow_state.json` 和生成机器可读 `report.json`，不替 subagent 完成专属判断或工具调用；`report` agent 返回完整 Markdown 后由协调者原样写入 `report.md`。
-2. `search` 只能在 `prior_art_cutoff_date` 已核验后启动，不能用当前日期或目标专利公开日兜底。
+2. `task_info.json.prior_art_cutoff_date` 是日期边界唯一权威值；builder 通过受控 state helper 写入/校验 `workflow_state.json` 的同值镜像。`search` 只能在该值已核验后启动，不能用当前日期或目标专利公开日兜底。
 3. EPO CQL 必须使用英文和 OPS 支持的语法；prox 写作 `ta=foo prox/distance<=3 ta=bar`。
 4. `screen.need_fulltext` 非空时，每篇 selected F 校验成功后立即启动对应 `compare`，不等待同轮其余 `fetch`；必须等待本轮全部 `fetch` / `compare` 汇合后才能创建下一轮。
 5. `search_gap_exists` 由 selected screen/pscreen/compare 的未检索、缺失或部分确认特征驱动，不依赖单篇文献的 `confirmed_partial`；每组实际 gap 必须先登记 `gap_source_routes`，按特征来源倾向选择论文或专利，仍有缺口时切换后备来源。
 6. 若 `paper` 无法调用 AMiner MCP，协调者不得自行 AMiner 兜底；应将论文轮标记为 `failed_mcp_unavailable`。
-7. `judge` 不自行 OCR 或转换全文，只读取 state 明确选择的 `fetch` 全文 artifacts 和结果指针。
-8. 最终必须同时输出 `report.json` 和有效的纯 Markdown `report.md`；每个 selected F 在 compare 中恰好出现一次，只有 `direct_quote` 可称为逐字原文，`faithful_summary` 必须标为忠实概括，报告不得改变 compare 状态或 judge 结论。
+7. `judge` 不自行 OCR 或转换全文，只读取 state 明确选择且已通过 validator 的 `fetch` 全文 artifacts 和结果指针；每个 Compare task 必须通过 `source_fetch_task_key` 绑定候选 Fetch。
+8. 最终必须同时输出 `report.json` 和有效的纯 Markdown `report.md`；每个 selected F 在 compare 中恰好出现一次，Compare 还必须按权利要求输出由必要 F 机械派生的 `claim_results`，全局匹配列表只能由其稳定去重派生；只有 `direct_quote` 可称为逐字原文，`faithful_summary` 必须标为忠实概括，报告不得改变 compare 状态或 judge 结论。
 9. 论文 `novelty_search` 最多 3 轮、论文 `gap_search` 最多 2 轮；连续 2 轮无新增价值时受控终止。
-10. `paper_search_recommended` 只建议整体/novelty 来源顺序：true=论文优先，false=专利优先；false 不会禁用论文检索，也不直接决定 gap 来源顺序。
 
 提交前可运行静态合同校验（用于检查 agent 声明、关键合同标记和旧 workspace 记录，不代替真实 Claude Code dry run）：
 

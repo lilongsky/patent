@@ -4,12 +4,22 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
 import json
 import os
 import re
 import tempfile
 import unicodedata
 from pathlib import Path
+
+
+_STATE_UPDATER_SPEC = importlib.util.spec_from_file_location(
+    "task_info_state_updater", Path(__file__).with_name("update_workflow_state.py")
+)
+assert _STATE_UPDATER_SPEC and _STATE_UPDATER_SPEC.loader
+STATE_UPDATER = importlib.util.module_from_spec(_STATE_UPDATER_SPEC)
+_STATE_UPDATER_SPEC.loader.exec_module(STATE_UPDATER)
 
 
 CLAIM_RE = re.compile(
@@ -25,8 +35,11 @@ CLAIM_LIKE_RE = re.compile(
     re.IGNORECASE,
 )
 DATE_RE = re.compile(r"^\d{8}$")
-IPC_RE = re.compile(r"\b[A-HY]\d{2}[A-Z]\s*\d+(?:/\d+)?\b")
 APPLICANT_TYPES = {"university", "research_institute", "enterprise", "individual", "unknown"}
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+CANONICAL_TARGET_TASK_KEY = "target_patent"
+LEGACY_TARGET_TASK_KEY = "fetch:target"
+DOWNSTREAM_AGENTS = {"feature", "search", "screen", "paper", "pscreen", "compare", "judge", "report"}
 
 
 def normalize_text(value: str) -> str:
@@ -107,6 +120,33 @@ def extract_claims(text: str) -> list[dict]:
     ]
 
 
+def claims_source_metadata(
+    text: str,
+    claims: list[dict],
+    fulltext_file: str,
+    fulltext_sha256: str,
+    *,
+    expected_claim_count: int | None = None,
+) -> dict:
+    """Return deterministic evidence for the exact claims section parsed."""
+    lines = text.splitlines()
+    start, end = _claims_bounds(lines)
+    metadata = {
+        "fulltext_file": fulltext_file,
+        "fulltext_sha256": fulltext_sha256,
+        "fulltext_char_count": len(text),
+        "section_start_line": start + 1,
+        "section_end_line": end,
+        "section_boundary": "heading" if end < len(lines) else "eof",
+        "claim_count": len(claims),
+        "claim_numbers": [claim.get("claim_number") for claim in claims],
+        "extraction": "numbered_claim_markers_v1",
+    }
+    if expected_claim_count is not None:
+        metadata["source_claim_count"] = expected_claim_count
+    return metadata
+
+
 def dependencies(claim: str, claim_number: int) -> list[int]:
     prefix = claim[:160]
     match = re.search(r"权利要求\s*([0-9、,，或和至到\-–\s]+)", prefix)
@@ -135,25 +175,6 @@ def claim_category(claim: str) -> str:
     return "other"
 
 
-def _section(text: str, name: str, stop_at: int | None = None) -> str:
-    lines = text.splitlines()
-    heading = re.compile(rf"^#{{1,6}}\s*(?:[（(][^）)]*[）)]\s*)?{name}\s*$", re.IGNORECASE)
-    for index, line in enumerate(lines):
-        if heading.fullmatch(line.strip()):
-            end = next(
-                (cursor for cursor in range(index + 1, len(lines)) if HEADING_RE.match(lines[cursor].strip())),
-                len(lines),
-            )
-            if stop_at is not None:
-                end = min(end, stop_at)
-            content = [
-                item for item in lines[index + 1:end]
-                if not item.strip().startswith(("<div", "!["))
-            ]
-            return normalize_text(" ".join(content))
-    return ""
-
-
 def _safe_file(root: Path, relative: object, label: str) -> Path:
     if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
         raise ValueError(f"{label} must be a task-relative path")
@@ -177,7 +198,7 @@ def _load_json(path: Path, label: str) -> dict:
     return value
 
 
-def _target_files(root: Path) -> tuple[dict, Path, str]:
+def _target_files(root: Path) -> tuple[dict, Path, str, str, dict]:
     state = _load_json(root / "workflow_state.json", "workflow_state.json")
     target = state.get("target_patent")
     if not isinstance(target, dict):
@@ -187,73 +208,123 @@ def _target_files(root: Path) -> tuple[dict, Path, str]:
     result_path = _safe_file(root, result_rel, "selected target result")
     fulltext_path = _safe_file(root, fulltext_rel, "selected target fulltext")
     result = _load_json(result_path, "selected target result")
-    if result.get("task_key") != "fetch:target" or result.get("mode") != "target_patent" or result.get("status") != "success":
+    declared_key = target.get("task_key")
+    if declared_key is not None and declared_key not in {CANONICAL_TARGET_TASK_KEY, LEGACY_TARGET_TASK_KEY}:
+        raise ValueError("workflow_state.target_patent.task_key is invalid")
+    accepted_keys = {declared_key} if declared_key else {CANONICAL_TARGET_TASK_KEY, LEGACY_TARGET_TASK_KEY}
+    if result.get("task_key") not in accepted_keys or result.get("mode") != "target_patent" or result.get("status") != "success":
         raise ValueError("selected target result is not a successful target Fetch")
     if result.get("attempt_id") != target.get("selected_f_attempt"):
         raise ValueError("selected target attempt mismatch")
     if result.get("file_path") != fulltext_rel:
         raise ValueError("selected target fulltext pointer mismatch")
-    return result, fulltext_path, str(fulltext_rel)
+    return result, fulltext_path, str(result_rel), str(fulltext_rel), state
 
 
 def _valid_date(value: object) -> str | None:
     return value if isinstance(value, str) and DATE_RE.fullmatch(value) else None
 
 
-def _applicant_type(existing: dict, text: str) -> str:
-    value = existing.get("applicant_type")
-    if value == "company":
-        return "enterprise"
-    if value in APPLICANT_TYPES:
-        return value
-    front = text[:4000]
-    if re.search(r"大学|学院", front):
-        return "university"
-    if re.search(r"研究院|研究所", front):
-        return "research_institute"
-    if re.search(r"公司|corporation|company|limited", front, re.IGNORECASE):
-        return "enterprise"
-    return "unknown"
+def _downstream_started(state: dict) -> bool:
+    tasks = state.get("tasks")
+    return isinstance(tasks, dict) and any(
+        isinstance(task, dict)
+        and (
+            task.get("agent") in DOWNSTREAM_AGENTS
+            or (task.get("agent") == "fetch" and task_key not in {CANONICAL_TARGET_TASK_KEY, LEGACY_TARGET_TASK_KEY})
+        )
+        and isinstance(task.get("attempts"), list)
+        and bool(task["attempts"])
+        for task_key, task in tasks.items()
+    )
+
+
+def _sync_cutoff_mirror(root: Path, state: dict, cutoff: str | None) -> None:
+    state_path = root / "workflow_state.json"
+    if "prior_art_cutoff_date" in state:
+        if state.get("prior_art_cutoff_date") != cutoff:
+            raise ValueError("workflow_state.prior_art_cutoff_date conflicts with derived cutoff")
+        return
+    revision = state.get("revision")
+    if type(revision) is not int or revision < 0:
+        raise ValueError("workflow_state.revision is required to add prior_art_cutoff_date safely")
+    STATE_UPDATER.update_state(
+        state_path,
+        revision,
+        [{"op": "add", "path": "/prior_art_cutoff_date", "value": cutoff}],
+    )
 
 
 def build_task_info(root: Path) -> dict:
     root = root.resolve()
-    result, fulltext_path, _fulltext_rel = _target_files(root)
-    text = fulltext_path.read_text(encoding="utf-8")
+    result, fulltext_path, result_rel, fulltext_rel, state = _target_files(root)
+    raw = fulltext_path.read_bytes()
+    text = raw.decode("utf-8")
     if result.get("char_count") != len(text):
         raise ValueError("selected target fulltext char_count mismatch")
+    publication_number = result.get("doc_id")
+    if not isinstance(publication_number, str) or not re.fullmatch(r"CN\d+A", publication_number):
+        raise ValueError("selected target doc_id must be a CN publication number")
     existing_path = root / "task_info.json"
-    existing = _load_json(existing_path, "task_info.json") if existing_path.exists() else {}
+    if existing_path.exists():
+        _load_json(existing_path, "task_info.json")
     claims = extract_claims(text)
     priority_dates = [date for value in result.get("priority_dates", []) if (date := _valid_date(value))]
     filing_date = _valid_date(result.get("filing_date"))
     publication_date = _valid_date(result.get("publication_date"))
     cutoff = min(priority_dates) if priority_dates else filing_date
-    first_claim_line, _ = _claims_bounds(text.splitlines())
-    abstract = existing.get("abstract") or existing.get("abstract_cn") or _section(text, "(?:abstract|摘要)", first_claim_line)
-    ipc = existing.get("ipc_classifications") or existing.get("ipc") or IPC_RE.findall(text[:12000])
-    if isinstance(ipc, str):
-        ipc = [ipc]
-    ipc = list(dict.fromkeys(re.sub(r"\s+", "", item) for item in ipc if isinstance(item, str) and item.strip()))
-
-    payload = dict(existing)
-    payload.update({
-        "task_id": result.get("task_id") or result.get("doc_id"),
-        "publication_number": result.get("doc_id"),
-        "patent_title": existing.get("patent_title") or existing.get("title") or result.get("patent_title"),
+    source_claim_count = result.get("claims_count")
+    claims_section = result.get("claims_section")
+    if type(source_claim_count) is not int or source_claim_count <= 0:
+        raise ValueError("selected target claims_count is required")
+    if not isinstance(claims_section, dict):
+        raise ValueError("selected target claims_section is required")
+    if (
+        claims_section.get("status") != "complete"
+        or claims_section.get("source") != "selected_fulltext"
+        or claims_section.get("claim_count") != source_claim_count
+        or claims_section.get("claim_numbers") != list(range(1, source_claim_count + 1))
+        or claims_section.get("section_boundary") not in {"heading", "eof"}
+    ):
+        raise ValueError("selected target claims_section is incomplete")
+    if source_claim_count != len(claims):
+        raise ValueError("selected target claims count does not match source metadata")
+    claims_source = claims_source_metadata(
+        text,
+        claims,
+        fulltext_rel,
+        hashlib.sha256(raw).hexdigest(),
+        expected_claim_count=source_claim_count,
+    )
+    payload = {
+        "task_id": publication_number,
+        "publication_number": publication_number,
+        "patent_title": result.get("patent_title"),
         "claims": claims,
-        "abstract": abstract or "",
-        "ipc_classifications": ipc,
-        "applicant_type": _applicant_type(existing, text),
+        "abstract": "",
+        "ipc_classifications": [],
+        "applicant_type": "unknown",
         "priority_dates": priority_dates,
         "filing_date": filing_date,
         "publication_date": publication_date,
         "prior_art_cutoff_date": cutoff,
         "date_boundary_status": "confirmed" if cutoff else "blocked",
-    })
+        "target_fetch": {
+            "task_key": result.get("task_key"),
+            "attempt_id": result.get("attempt_id"),
+            "result_file": result_rel,
+            "fulltext_file": fulltext_rel,
+            "doc_id": publication_number,
+        },
+        "claims_source": claims_source,
+    }
     validation_errors = validate_task_info(payload)
     if validation_errors:
         raise ValueError("task_info validation failed: " + "; ".join(validation_errors))
+    if existing_path.exists() and _downstream_started(state):
+        if existing_path.read_bytes() != serialize_task_info(payload):
+            raise ValueError("refusing to overwrite task_info after downstream started")
+    _sync_cutoff_mirror(root, state, cutoff)
     return payload
 
 
@@ -262,6 +333,7 @@ def validate_task_info(payload: object) -> list[str]:
         "task_id", "publication_number", "patent_title", "claims", "abstract",
         "ipc_classifications", "applicant_type", "priority_dates", "filing_date",
         "publication_date", "prior_art_cutoff_date", "date_boundary_status",
+        "target_fetch", "claims_source",
     }
     if not isinstance(payload, dict):
         return ["root must be a JSON object"]
@@ -272,6 +344,8 @@ def validate_task_info(payload: object) -> list[str]:
     for field in ("task_id", "publication_number", "patent_title"):
         if not isinstance(payload.get(field), str) or not payload[field].strip():
             errors.append(f"{field} must be a non-empty string")
+    if payload.get("task_id") != payload.get("publication_number"):
+        errors.append("task_id must equal publication_number")
     if not isinstance(payload.get("abstract"), str):
         errors.append("abstract must be a string")
     if not isinstance(payload.get("ipc_classifications"), list):
@@ -287,6 +361,50 @@ def validate_task_info(payload: object) -> list[str]:
             errors.append(f"{field} must be YYYYMMDD or null")
     if payload.get("date_boundary_status") not in {"confirmed", "blocked"}:
         errors.append("date_boundary_status must be confirmed or blocked")
+
+    target_fetch = payload.get("target_fetch")
+    if not isinstance(target_fetch, dict):
+        errors.append("target_fetch must be an object")
+    else:
+        for field in ("task_key", "attempt_id", "result_file", "fulltext_file", "doc_id"):
+            if not isinstance(target_fetch.get(field), str) or not target_fetch[field].strip():
+                errors.append(f"target_fetch.{field} is required")
+        if target_fetch.get("task_key") not in {CANONICAL_TARGET_TASK_KEY, LEGACY_TARGET_TASK_KEY}:
+            errors.append("target_fetch.task_key is invalid")
+        if target_fetch.get("doc_id") != payload.get("publication_number"):
+            errors.append("target_fetch.doc_id must equal publication_number")
+
+    claims_source = payload.get("claims_source")
+    if not isinstance(claims_source, dict):
+        errors.append("claims_source must be an object")
+    else:
+        source_fields = (
+            "fulltext_file", "fulltext_sha256", "fulltext_char_count",
+            "section_start_line", "section_end_line", "section_boundary",
+            "claim_count", "claim_numbers", "extraction",
+        )
+        for field in source_fields:
+            if field not in claims_source:
+                errors.append(f"claims_source.{field} is required")
+        if not isinstance(claims_source.get("fulltext_file"), str) or not claims_source.get("fulltext_file"):
+            errors.append("claims_source.fulltext_file must be a non-empty string")
+        if not isinstance(claims_source.get("fulltext_sha256"), str) or SHA256_RE.fullmatch(claims_source.get("fulltext_sha256", "")) is None:
+            errors.append("claims_source.fulltext_sha256 must be SHA-256")
+        if type(claims_source.get("fulltext_char_count")) is not int or claims_source.get("fulltext_char_count") < 0:
+            errors.append("claims_source.fulltext_char_count must be a non-negative integer")
+        for field in ("section_start_line", "section_end_line", "claim_count"):
+            if type(claims_source.get(field)) is not int or claims_source.get(field) <= 0:
+                errors.append(f"claims_source.{field} must be a positive integer")
+        if (
+            type(claims_source.get("section_start_line")) is int
+            and type(claims_source.get("section_end_line")) is int
+            and claims_source["section_end_line"] < claims_source["section_start_line"]
+        ):
+            errors.append("claims_source section bounds are invalid")
+        if claims_source.get("section_boundary") not in {"heading", "eof"}:
+            errors.append("claims_source.section_boundary is invalid")
+        if claims_source.get("extraction") != "numbered_claim_markers_v1":
+            errors.append("claims_source.extraction is invalid")
 
     claims = payload.get("claims")
     if not isinstance(claims, list) or not claims:
@@ -310,14 +428,24 @@ def validate_task_info(payload: object) -> list[str]:
                 errors.append(f"claim {expected} depends_on is invalid")
             elif claim.get("type") != ("dependent" if depends_on else "independent"):
                 errors.append(f"claim {expected} type does not match depends_on")
+    if isinstance(claims_source, dict):
+        numbers = [claim.get("claim_number") for claim in claims if isinstance(claim, dict)]
+        if claims_source.get("claim_count") != len(claims):
+            errors.append("claims_source.claim_count must equal claims length")
+        if claims_source.get("claim_numbers") != numbers:
+            errors.append("claims_source.claim_numbers must equal claims order")
     return errors
+
+
+def serialize_task_info(payload: dict) -> bytes:
+    return (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
 def write_task_info(root: Path, payload: dict) -> Path:
     output = root.resolve() / "task_info.json"
     if output.is_symlink():
         raise ValueError("refusing to replace symlink task_info.json")
-    data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    data = serialize_task_info(payload)
     if output.exists() and output.read_bytes() == data:
         return output
     fd, temp_name = tempfile.mkstemp(prefix=".task_info.", suffix=".tmp", dir=output.parent)

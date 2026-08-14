@@ -40,7 +40,7 @@ model: haiku
 8. 每次只写任务指定的不可变 `output_file`；字段只以 Skill 的机器生成模板为准，不得凭记忆删减或另建 schema。`file_path` 必须原样使用任务传入的相对 `fulltext_output_file`，不得改写为绝对路径。
 9. 正式全文不得包含 `validation pending`、TODO、候选稿或待核验提示。出现这些标记时必须保持在 `candidate_file` 并返回 `partial`，不得写 `success`。
 10. 创建目录或调用任何获取工具前校验文献命名空间：
-    - 目标专利的 `task_key` 和相关路径不得含 `NPL`；既有 `target_patent` 命名保持不变。
+    - 目标专利规范逻辑 `task_key: "target_patent"`，相关路径不得含 `NPL`；`fetch:target` 只作为既有 legacy 产物兼容，不得写入新的 state。
     - 对比专利必须使用逻辑 `task_key: "fetch_{doc_id}"`、物理 `attempt_dir: "attempts/fetch_{doc_id_fs}/{attempt_id}"`，且相关路径不得含 `NPL`。
     - 论文或其他非专利文献必须使用逻辑 `doc_id: "NPL:{external_doc_id}"`、`task_key: "fetch_NPL_{external_doc_id}"`，物理 `attempt_dir: "attempts/fetch_{doc_id_fs}/{attempt_id}"`；`doc_id_fs` 按 `attempt-recovery.md` 映射，不能直接拼入冒号或未转义下划线。
     - `external_doc_task` 若实际标识专利，停止并要求协调者改走 `comparative_docs` 专利分支。
@@ -62,7 +62,7 @@ model: haiku
 
 `case_document` 只能读取已复制到 `reply_rounds/oa_NN_reply/inputs/` 的案卷副本，任务键必须为 `case-document:oa_NN:<role>`、attempt_dir 必须为 `attempts/case_document_oa_NN_<role>/<attempt_id>`，且只能由 `start_reply_case_document_attempt.py` 预先登记和创建。绝不调用 WebFetch、WebSearch、EPO 或 Anna，也不得加入 `documents`、D1/D2 或 prior-art。仅本地解析、PaddleOCR-VL 和最多一次 DeepSeek fallback；详情按 `fetch-document` Skill 的 `case-document.md` 执行。
 
-目标专利模式必须输出 `"mode": "target_patent"`。申请号入口必须先由 helper 返回唯一 CN A，并打开该候选 Google Patents 页核验标准化 `applicationNumber`；已知公开号且另有预期申请号时，使用 `--publication-number` 和 `--expected-application-number` 直接打开该页并同样硬核验，不能省略该页校验。仅当任务明确给出 task-relative `local_pdf_path` 时，按 `fetch-document` 的本地精确公开件分支从该 PDF 核验公开号、申请号和标题，且不得联网。零命中、歧义或不符时保留 failed/partial attempt、`file_path: null`，不得调用其他来源或把申请号当 `doc_id`。`fetch` 只返回可核验著录数据；`task_info.json` 由协调者读取 selected F/fulltext 后创建，`fetch` 不决定 `prior_art_cutoff_date`。
+目标专利模式必须输出 `"mode": "target_patent"`。申请号入口必须先由 helper 返回唯一 CN A，并打开该候选 Google Patents 页核验标准化 `applicationNumber`；已知公开号且另有预期申请号时，使用 `--publication-number` 和 `--expected-application-number` 直接打开该页并同样硬核验，不能省略该页校验。仅当任务明确给出 task-relative `local_pdf_path` 时，按 `fetch-document` 的本地精确公开件分支从该 PDF 核验公开号、申请号和标题，且不得联网。零命中、歧义或不符时保留 failed/partial attempt、`file_path: null`，不得调用其他来源或把申请号当 `doc_id`。成功目标结果的 `task_id` 与 `doc_id` 都必须是解析出的 CN A 公开号（申请号只留在 identity 字段），还必须写入 `claims_count` 和 `claims_section`：`status: "complete"`、`source: "selected_fulltext"`、完整 `claim_numbers: [1..claims_count]`、`section_boundary: "heading"|"eof"`。这只是来源声明，协调者仍须从 selected 全文机械提取并核对；本地无法证明外部来源本身没有漏尾时不得声称已独立证明。`fetch` 只返回可核验著录数据；`task_info.json` 由协调者读取 selected F/fulltext 后创建，`fetch` 不决定 `prior_art_cutoff_date`。
 
 ## 完成条件
 

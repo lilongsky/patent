@@ -22,6 +22,7 @@ model: opus
 - 任务消息指定的 `task_info_file`、selected `feature_result_file`
 - 任务消息指定的 selected `source_result_file`（专利 screen 或论文 pscreen）；selected F 为 `local_pdf_ocr` 时必须显式传 `source_result_file: null`
 - 任务消息指定的 selected `f_result_file` 和其中一致的 `fulltext_file`
+- coordinator 必须在 `workflow_state.tasks[compare_key].source_fetch_task_key` 登记本 Compare 所采用的 selected Fetch task；该 state 绑定比 Compare 自报的全文路径更权威。
 
 ### 输出文件
 - 任务消息指定的 `{project_path}/workspace/{publication_number}/{output_file}`
@@ -30,7 +31,7 @@ model: opus
 
 **【重要】每次调用必须重新载入所有文件，不使用任何历史 session 中的记忆！**
 
-1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`source_result_file`（可为 `null`）、`f_result_file`、`fulltext_file` 和**单个** `doc_id`（**不是列表**）。论文/NPL 还必须传入 `external_doc_id`、`doc_type: "scholar_paper"`，其 `doc_id` 固定为 `NPL:{external_doc_id}`。输出中的 `selected_fulltext_file` 必须原样记录该 `fulltext_file` 指针。读取任何输入前先校验命名空间：
+1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`source_result_file`（可为 `null`）、`f_result_file`、`fulltext_file` 和**单个** `doc_id`（**不是列表**）。论文/NPL 还必须传入 `external_doc_id`、`doc_type: "scholar_paper"`，其 `doc_id` 固定为 `NPL:{external_doc_id}`。输出中的 `selected_fulltext_file` 必须原样记录该 `fulltext_file` 指针，并且该路径/SHA 必须等于 state 的 `source_fetch_task_key` 所选 Fetch result.file_path/实际字节 SHA；Compare 不得自己选择候选全文。读取任何输入前先校验命名空间：
    - 专利必须使用逻辑 `task_key: "compare_{doc_id}"`、物理 `attempt_dir: "attempts/compare_{doc_id_fs}/{attempt_id}"`，且相关路径不得含 `NPL`。
    - 非专利文献必须使用逻辑 `task_key: "compare_NPL_{external_doc_id}"`、物理 `attempt_dir: "attempts/compare_{doc_id_fs}/{attempt_id}"`；`doc_id_fs` 按 `attempt-recovery.md` 映射。
    - 任一字段不一致时立即报告 `DOCUMENT_NAMESPACE_MISMATCH` 并停止，不得创建目录或写结果。
@@ -45,7 +46,7 @@ model: opus
    - 专利输出中的 `source_round_id`、`search_goal`、`d_result_file` 必须逐字继承 selected F；因此 `local_pdf_ocr` 输出 `d_result_file: null`。任一来源指针不一致时停止，不得猜测或扫描目录。
 3. 读取待评审文档的全文（如存在）：
    - `read(file_path="{project_path}/workspace/{publication_number}/{fulltext_file}")`
-4. 进行特征比对分析（只基于本申请权利要求 + selected claim-only `feature`）
+4. 进行特征比对分析（只基于本申请权利要求 + selected claim-only `feature`）；法律匹配只使用 F.id 与 `claim_quote`，不得读取或使用 `feature_en`、`feature_native_en`、`synonyms_en`、`translation_variants_en`、`key_terms_en` 作公开判断。
 5. 使用 Write 工具写入：
    - `write(file_path="{project_path}/workspace/{publication_number}/{output_file}", content="{json}")`
 
@@ -64,7 +65,7 @@ model: opus
 
 2. **`feature` 的原子特征**
    - 必须为 `retrieval_contract_version: 3`、`feature_scope: "claim_only"`，逐项以 `claim_quote` 为匹配边界
-   - 翻译和同义词只用于定位等价表达，不得形成 `claim_quote` 之外的新限制；技术问题只作背景，不是必要特征
+   - 翻译和同义词只用于候选文献召回/定位，不得形成 `claim_quote` 之外的新限制；Compare 不输出或依赖技术问题字段
 
 任一前置条件不满足时输出 `CLAIM_ONLY_FEATURE_REQUIRED` 并停止。目标专利的摘要、说明书、实施例和技术效果不得进入当前权利要求的特征矩阵；候选对比文件仍可从其全文任何部分取得公开证据。
 
@@ -74,11 +75,8 @@ model: opus
 - 将本专利的每一项权利要求与每一篇对比文件进行单独对比
 - 不得将多项对比文件组合在一起与本专利权利要求对比
 
-#### 相同技术方案的判断
-以下三个条件同时满足时，构成相同技术方案：
-1. 技术领域相同
-2. 解决的技术问题相同
-3. 技术方案实质相同（相同技术特征达到相同技术效果）
+#### 法律矩阵边界
+法律矩阵只记录每个 F 的公开状态和可定位证据。候选文献的领域、效果或解释可以作为非法律备注，但不能改变 F 的 `claim_quote`、必要集合或缺失状态。
 
 #### 关系匹配原则
 若特征包含逻辑限定（如‘在...控制下’），必须核实候选文献是否公开了相同的逻辑拓扑关系，而不仅仅是包含了两个部件。若部件存在但连接逻辑不同，应判定为 `partial` 或 `unmatched`。
@@ -87,8 +85,8 @@ model: opus
 
 #### 步骤一：明确本专利的必要技术特征
 从任务指定的 selected `feature_result_file` 中：
-1. 识别所有 `is_essential: true` 的必要特征
-2. 获取每个特征的中英文描述和同义词
+1. 读取 `claim_feature_sets[*].necessary_feature_ids`，其中包含该项自身新增 F 和由 `depends_on` 机械继承的父项 F；不得用 `is_essential=false` 丢弃从属项新增限定
+2. 对每个 F 只取 `claim_quote` 作为法律匹配文本；检索表达只可作定位辅助
 
 #### 步骤二：读取本申请权利要求
 从 `task_info.json` 获取本申请的完整权利要求文本
@@ -108,7 +106,9 @@ model: opus
 
 上述判断以 `claim_quote` 为准。不得因为候选文件没有公开目标说明书中的实现细节而把一个已覆盖宽泛 CF 的特征判为 `partial` 或 `unmatched`；也不得把说明书细节写入 `distinguishing_features_if_d1`、`novelty_destroyed` 或 `inventive_step_concern` 的理由。
 
-必须形成逐特征矩阵。selected `atomic_features` 中每个 F 必须在 `feature_matrix` **恰好出现一次**，包括方法、装置、系统、介质等平行权利要求的 F；不能只输出主方法权利要求或 `matched_features` / `unmatched_features` 汇总。
+必须形成逐特征矩阵。selected `atomic_features` 中每个 F 必须在 `feature_matrix` **恰好出现一次**，包括方法、装置、系统、介质等平行权利要求的 F；不能只输出主方法权利要求或 `matched_features` / `unmatched_features` 汇总。每行 `feature_text` 必须逐字等于该 F 的 `claim_quote`；扩展表达不得进入矩阵文本或结论。
+
+矩阵之后必须按 `task_info.claims` 顺序输出 `claim_results`：每项列出由 selected Feature 的 `necessary_feature_ids` 机械得到的必要 F，以及其中的 `matched_feature_ids`、`equivalent_feature_ids`、`partially_matched_feature_ids`、`unmatched_feature_ids`。不得把从属项自身新增 F 丢掉或用全局汇总代替逐项结果；`matched_features` 等全局列表只能由这些逐项结果稳定去重派生。
 
 方法—装置等配对 F 可以用 `evidence_ref_feature_id` 指向同一矩阵中已有证据的 F，避免复制长引文；被引用行自身仍须有独立 `match_status`。若类别转换存在限定差异，用一句很短的 `category_gap` 说明。文献公开对应方法步骤，不自动等于其已完整公开装置模块、系统结构或介质限定。
 
@@ -118,10 +118,9 @@ model: opus
 - `evidence_type: "faithful_summary"`：`evidence_quote` 是忠实概括，不得称为“原文”。
 - `evidence_type: "none"`：没有可定位证据，`evidence_quote` 为空。
 
-#### 步骤五：技术问题一致性分析
-判断候选文献解决的技术问题是否与本专利相同或相近
+`full` / `equivalent` 行必须使用非空 `direct_quote`、`disclosure_location`、`reason` 和 `evidence_quote`；`evidence_quote` 必须逐字存在于 state 绑定的 selected Fetch 全文。`partial` 行必须使用 `direct_quote` 或 `faithful_summary`，并提供非空位置、理由和证据文本；其中 `direct_quote` 同样必须逐字存在全文。`missing` 行必须是 `evidence_type: "none"` 且 `evidence_quote: ""`，不得填写证据引用。若填写 `evidence_ref_feature_id`，只能指向另一条独立的、已验证 `direct_quote` 行，不得自引或形成引用链。
 
-#### 步骤六：新颖性/创造性影响评估
+#### 步骤五：新颖性/创造性影响备注
 - `novelty_destroyed`：对比文件是否破坏了新颖性
 - `inventive_step_concern`：是否存在创造性问题的担忧
 - `d1_candidate_strength`：该文献作为最接近现有技术 D1 的强度（high/medium/low）
@@ -140,6 +139,11 @@ model: opus
   "task_id": "xxx",
   "task_key": "{task_key}",
   "attempt_id": "{attempt_id}",
+  "task_info_file": "task_info.json",
+  "task_info_sha256": "{actual_task_info_file_sha256}",
+  "claims_sha256": "{sha256_of_task_info_claims}",
+  "feature_result_file": "{feature_result_file}",
+  "feature_result_sha256": "{actual_feature_result_file_sha256}",
   "doc_id": "{doc_id}",
   "a_result_file": "{output_file}",
   "source_round_id": "round_001",
@@ -149,6 +153,7 @@ model: opus
   "doc_type": "patent",
   "external_doc_id": null,
   "selected_fulltext_file": "{fulltext_file}",
+  "selected_fulltext_sha256": "{actual_selected_fetch_fulltext_sha256}",
   "feature_found": true,
   "confidence": 0.85,
   "quote_from_text": "文本中相关的原文摘录（最多200字）",
@@ -167,8 +172,6 @@ model: opus
       "evidence_quote": "相关原文摘录（最多80字）",
       "evidence_ref_feature_id": null,
       "category_gap": null,
-      "logic_relation_match": true,
-      "technical_effect_match": true,
       "reason": "该文献以相同模块实现日志聚合"
     },
     {
@@ -180,16 +183,19 @@ model: opus
       "evidence_quote": "",
       "evidence_ref_feature_id": null,
       "category_gap": null,
-      "logic_relation_match": false,
-      "technical_effect_match": false,
       "reason": "仅公开分类层，未公开阈值控制下的动态权重调整逻辑"
     }
   ],
-  "matched_claim_elements": [
-    {"claim_text": "数据统计模块", "found_in_doc": true, "location": "权利要求1"},
-    {"claim_text": "报表生成引擎", "found_in_doc": true, "location": "权利要求2"}
+  "claim_results": [
+    {
+      "claim_number": 1,
+      "necessary_feature_ids": ["F1", "F3"],
+      "matched_feature_ids": ["F1"],
+      "equivalent_feature_ids": [],
+      "partially_matched_feature_ids": [],
+      "unmatched_feature_ids": ["F3"]
+    }
   ],
-  "technical_problem_match": true,
   "d1_candidate_strength": "high",
   "distinguishing_features_if_d1": ["F3"],
   "novelty_destroyed": false,
@@ -260,8 +266,6 @@ model: opus
   "equivalent_features": [],
   "partially_matched_features": [],
   "feature_matrix": [],
-  "matched_claim_elements": [],
-  "technical_problem_match": false,
   "d1_candidate_strength": "low",
   "distinguishing_features_if_d1": [],
   "novelty_destroyed": false,

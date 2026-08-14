@@ -38,9 +38,18 @@ class BuildTaskInfoTest(unittest.TestCase):
             "filing_date": "20220102",
             "publication_date": "20230102",
             "priority_dates": ["20220101"],
+            "claims_count": 3 if "技术领域" in text else 2,
+            "claims_section": {
+                "status": "complete",
+                "source": "selected_fulltext",
+                "claim_count": 3 if "技术领域" in text else 2,
+                "claim_numbers": list(range(1, 4 if "技术领域" in text else 3)),
+                "section_boundary": "heading" if "技术领域" in text else "eof",
+            },
         }
         (attempt / "result.json").write_text(json.dumps(result), encoding="utf-8")
         (self.root / "workflow_state.json").write_text(json.dumps({
+            "revision": 0,
             "target_patent": {
                 "selected_f_attempt": "attempt_001",
                 "selected_result_file": "attempts/fetch_target/attempt_001/result.json",
@@ -68,6 +77,10 @@ class BuildTaskInfoTest(unittest.TestCase):
         self.assertEqual([claim["depends_on"] for claim in saved["claims"]], [[], [1], [2]])
         self.assertEqual(saved["claims"][0]["text"], "一种信息隐藏方法，其特征在于包括：步骤3、隐写编码分析；步骤4、编码优化。")
         self.assertNotIn("同义词替换", json.dumps(saved["claims"], ensure_ascii=False))
+        self.assertEqual(saved["target_fetch"]["task_key"], "fetch:target")
+        self.assertEqual(saved["claims_source"]["claim_count"], 3)
+        state = json.loads((self.root / "workflow_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["prior_art_cutoff_date"], "20220101")
         self.assertEqual(BUILDER.validate_task_info(saved), [])
 
     def test_accepts_canonical_bold_english_claims(self):
@@ -89,6 +102,18 @@ Description text.
         self.assertEqual(len(claims), 2)
         self.assertEqual(claims[1]["depends_on"], [1])
         self.assertEqual(claims[1]["type"], "dependent")
+
+    def test_refuses_even_formatting_only_overwrite_after_downstream_started(self):
+        self.make_target("## Claims\n1. 一种方法包括：步骤一。\n2. 根据权利要求1所述的方法。\n")
+        payload = BUILDER.build_task_info(self.root)
+        BUILDER.write_task_info(self.root, payload)
+        state_path = self.root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"] = {"feature": {"agent": "feature", "attempts": [{"attempt_id": "attempt_001"}]}}
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        (self.root / "task_info.json").write_text(json.dumps(payload), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "refusing to overwrite"):
+            BUILDER.build_task_info(self.root)
 
 
 if __name__ == "__main__":

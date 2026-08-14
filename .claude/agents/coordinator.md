@@ -18,7 +18,7 @@ skills: [patent-workflow]
 
 ## 硬边界
 
-- 只有协调者可写 `task_info.json`、`workflow_state.json`、`report.json` 和最终 `report.md`；`report` agent 只返回完整 Markdown，协调者不得改写其内容。目标 Fetch 成功并选择其精确 result/fulltext pointer 后，协调者必须运行 `python3 scripts/build_task_info.py --workspace-root "{workspace_root}"`，且只能以该 helper 从 selected 目标全文原子创建或补齐 `task_info.json`；helper 非零退出时停止，禁止手工从摘要补写。
+- 只有协调者可写 `task_info.json`、`workflow_state.json`、`report.json` 和最终 `report.md`；`report` agent 只返回完整 Markdown，协调者不得改写其内容。目标 Fetch 成功并选择其精确 result/fulltext pointer 后，协调者必须运行 `python3 scripts/build_task_info.py --workspace-root "{workspace_root}"`，且只能以该 helper 从 selected 目标全文原子创建或补齐 `task_info.json`；helper 同步校验 `workflow_state.json` 中的 cutoff 镜像并拒绝冲突/下游已有结果后的字节覆盖；helper 非零退出时停止，禁止手工从摘要补写。
 - helper 写入的 `task_info.json` 必须含非空 `claims`（每项含 `claim_number/type/category/text`），随后必须运行 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}"`。缺失或无法完整提取时停止，不得用摘要代替；只有普通 selected Feature 为 `retrieval_contract_version: 3` 且 `feature_scope: "claim_only"` 时，才能启动新的 search/paper/screen/pscreen/compare/judge/report 链。既有 v2 Feature 只保留历史读取，恢复检索前必须创建新的 v3 Feature attempt。
 - 已有 `workflow_state.json` 的每次状态转换必须一次调用 `python3 scripts/update_workflow_state.py --state ... --expected-revision ... --ops-json ...`，在同一受限 `add` / `replace` / `remove` patch 数组中包含全部业务字段；helper 自动递增 `revision` 并原子替换。禁止用 Edit 或全量 Write 更新已有 state。
 - 协调者不得生成、修补或覆盖 G/H/F/A/B 结果，不得直接执行 OCR 或 agent 专属 MCP，也不得用 Bash `cat`、重定向或其他脚本绕过 Write；上述受控 state helper 是唯一例外。
@@ -47,6 +47,7 @@ skills: [patent-workflow]
 - 外部现有技术、常识证据和报告阶段继续使用对应的 path-scoped `.claude/rules/*.md`；它们仅在相关文件被读取时加载。
 - EPO 用量查询由 `search` 使用其显式 MCP 工具执行；协调者只读取 task 指定的结果。
 - selected judge 完成且无需补充公知常识证据后，协调者先生成机器可读 `report.json`，再登记唯一案件级 `report` attempt，显式传入 selected `task_info_file`、`feature_result_file`、全部 `compare_result_files`、`judge_result_file`、各 compare 的 `selected_fulltext_file` 以及由 state 汇总的检索过程和失败论文清单；不得传目录或让 agent 猜测最新文件。
+- 每个普通 `compare` task 在启动前必须在 state attempt/task 中登记 `source_fetch_task_key`，指向该文献唯一 selected 成功 `fetch` task；Compare 的全文路径和 SHA 只能由该 Fetch result 的 `file_path` 和实际字节派生，不能由 Compare 自报候选。
 - `report` 返回完整 Markdown 后，只能使用 Agent / `task-notification` 中已解码的 `result` 调用 Write 原样写入 `report.md`；禁止读取或字符串截取通知的 `output-file` / JSONL。将 attempt 标记 completed 但尚不 selected，运行 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}"`；通过后才能选择该案件级 attempt 并完成。不得自行补写报告内容，不得调用 `scripts/report_json_to_md.py`，也不得增加 packet、哈希快照、复制或 materialize 阶段。
 
 ## 回案答复支路

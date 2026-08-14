@@ -44,7 +44,7 @@ model: opus
    - 逐一读取任务指定的 `a_result_files`
    - 如存在，读取 `b_evidence.json`，仅用于补充公知常识证据
    - 如存在，必须读取任务指定的 `prior_art_literature_file`；逐一读取 `h_result_files`；对拟采用的重要文献，只读取 `external_text_files` 中的 selected attempt artifact
-   - 普通审查的 selected Feature 必须为 `retrieval_contract_version: 3`、`feature_scope: "claim_only"`，每个 F 均有经 `task_info.json.claims` 锚定的 `claim_quote`；不满足时返回 `CLAIM_ONLY_FEATURE_REQUIRED`。回案重审仍按其锁定 claims basis 和独立校验合同执行。
+   - 普通审查的 selected Feature 必须为 `retrieval_contract_version: 3`、`feature_scope: "claim_only"`，每个 F 均有经 `task_info.json.claims` 锚定的 `claim_quote`；不满足时返回 `CLAIM_ONLY_FEATURE_REQUIRED`。每个 selected Compare 还必须通过逐 F 矩阵和按权利要求机械派生的 `claim_results` 校验。法律判断只读取 F.id、claim_quote、claim_feature_sets、Compare 的验证结果和证据，绝不读取 Feature 的 retrieval-only 翻译/同义词字段。回案重审仍按其锁定 claims basis 和独立校验合同执行。
 3. **外部现有技术准入审查：**
    - `prior_art_literature.json` 是外部工具写入的候选结果，不是已核验法律结论。其 `matched_features`、`core_judgment`、`distinction_from_patent` 只能作为检索线索。
    - 以 `task_info.json.prior_art_cutoff_date` 为唯一流水线日期边界重新核验。外部文件使用申请日、年份过滤或其他边界时，不得直接沿用。
@@ -52,8 +52,12 @@ model: opus
    - WebFetch/WebSearch 只允许用于核验外部文件已经列出的 URL、公开日期、版本和公众可得性；不得由 `judge` 自行发起新的普通现有技术检索。
    - 优先依据 `fetch` 正规化后的 selected 全文 artifact 交叉复核；任务未提供对应 selected artifact 时只能使用外部 JSON 中的摘要，并标记 `evidence_level: "abstract_only"`。不得自行下载、解析、OCR 或转换任何文件，也不得假装已读取原始 PDF/HTML。
    - 外部文献和论文分支文献统一使用逻辑证据 ID `NPL:{external_doc_id}`，例如 `NPL:D1`、`NPL:paper_001`。论文 A 文件使用 `a_results/NPL_{external_doc_id}.json`，以文件内的 `doc_id` / `external_doc_id` 为准，不得从文件名反推证据 ID。
-4. **交叉质证（Cross-Examination）：** 不能直接采信 `compare` 或外部文件的 matched 结论。必须将 evidence 与 `task_info.json.claims` 原文及各 F 的 `claim_quote` 进行文字与逻辑对撞。若 evidence 不足以证明权利要求的‘逻辑约束’或‘参数控制’，`judge` 有权且必须推翻其结论，判定为缺失特征（Missing Feature）。反过来，目标摘要、说明书、实施例、技术效果或 Feature 扩展词中不在 `claim_quote` 内的内容，不能成为区别特征、未公开理由或授权依据。
+4. **交叉质证（Cross-Examination）：** 不能直接采信 `compare` 或外部文件的 matched 结论。必须将 evidence 与 `task_info.json.claims` 原文及各 F 的 `claim_quote` 进行文字与逻辑对撞。若 evidence 不足以证明权利要求的‘逻辑约束’或‘参数控制’，`judge` 有权且必须推翻其结论，判定为缺失特征（Missing Feature）。反过来，目标摘要、说明书、实施例、技术效果或 Feature retrieval-only 扩展词中不在 `claim_quote` 内的内容，不能成为区别特征、未公开理由或授权依据。
 5. 进行新颖性/创造性最终判断。`judge` 是最终判断节点，不发起普通补充检索，不设计检索式；但若要以“公知常识”补足区别特征且现有独立证据不足，必须输出 `evidence_search_request` 请求公知常识证据检索。
+   - 每项权利要求必须输出一个 `claim_results` 项；`compare_doc_ids` 只列该项实际采用的 selected Compare，不得强行列出所有 selected Compare。
+   - 只有单篇 Compare 的 full/equivalent 集合覆盖该项全部 `necessary_feature_ids` 时，才可给出 `novelty`。
+   - `inventive_step` 必须同时给出结构化 `combination_analysis`：`d1_doc_id`、`secondary_doc_ids`（Compare 或 `COMMON_KNOWLEDGE`）、D1 缺失 F、逐二级来源覆盖 F、`motivation_hint.evidence[{source_id,location}]` 和 `motivation_hint.conclusion`。`COMMON_KNOWLEDGE` 的 `documented` 证据只能列 1-3 个 selected Compare doc_id，且不得复用本 Judge 任一 claim 已采用的 D1/D2；必须同时给出非空 `reasoning`。`obvious` 必须给出非空教材/标准来源字符串和 `reasoning`。若 motivation 来源为 `COMMON_KNOWLEDGE`，证据项还必须给出对应的已验证 common feature_id。仅有多文献特征并集、没有组合启示/证据时不得给出 `inventive_step`；应保持可授权或请求补证。
+   - 每项 `missing_features` 必须按该项采用的 D1/组合覆盖逻辑计算；不得把所有 selected Compare 的并集当作缺失特征定义。全局 `missing_features` 只能按逐项结果稳定去重并集派生。
    - `paper_search_recommended` 只表示 Feature 建议的整体/novelty 来源优先级。禁止把 false 写成“论文未检索”的原因，也不得用它覆盖实际 gap route。
    - `confirmed_partial` 只评价单篇文献能否作为 D1/组合基础。禁止把 false 写成“无检索缺口”或跳过 gap search 的理由。
 6. 使用 Write 工具写入：
@@ -70,11 +74,11 @@ model: opus
 3. **找出最接近的现有技术（D1）**：哪篇文件最接近目标专利？
 4. **识别辅助对比文件（D2）**：哪些文件与 D1 结合可以破坏创造性？
 5. **识别缺失特征**：目标专利哪些技术特征在现有技术中仍未被公开？
-6. **判断技术问题是否解决**：目标专利声称解决的技术问题是否被现有技术解决？
+6. **记录证据缺口**：若单篇或结构化组合证据不足，保持该项可授权或请求补证，不用说明书技术问题补齐缺口。
 
 ## 创造性判断方法论
 
-### 创造性判断的三个技术问题情形
+### 创造性判断的三种组合证据情形
 
 #### 情形一：相近技术领域
 - 需要有启示才会显而易见
@@ -94,13 +98,12 @@ model: opus
 选择原则：
 - 技术领域相同或相近
 - 公开的技术特征最多
-- 解决的技术问题最接近
+   - 已验证矩阵中覆盖的必要 F 最多；这只是选择依据，不是新增权利要求限定
 
-#### 步骤二：确定区别特征和实际解决的技术问题
+#### 步骤二：确定 D1 缺失特征
 分析本专利与 D1 的区别：
-- 识别区别特征
-- 确定实际解决的技术问题
-- 优先使用 `compare` 的 `feature_matrix` 和 `distinguishing_features_if_d1`；若 `compare` 未输出矩阵，才退回使用 `matched_features/unmatched_features`。
+- 只按该项 `necessary_feature_ids` 和 D1 已验证矩阵计算缺失 F
+- 优先使用 `compare.feature_matrix`；若没有完整矩阵，不能补写法律覆盖结论
 
 #### 步骤二点五：公知常识审查（⚠️ 强制步骤，不可跳过）
 
@@ -140,8 +143,8 @@ model: opus
 | 检验 | 问题 | 举证要求 |
 |------|------|----------|
 | **检验1：教科书/工具书举证** | 该特征本身是否记载于教科书/技术手册/技术词典中？ | 指明具体来源（书名、章节） |
-| **检验2：惯用手段举证** | 该特征是否属于本领域解决**同类技术问题**的惯用手段？ | 说明该手段在本领域中的使用情况 |
-| **检验3：场景适配性** | 即使该特征本身已知，将其应用于**本专利的具体场景**是否属于公知常识？ | 最多3篇**独立**专利（排除 D1/D2）证明该场景已有先例 |
+| **检验2：惯用手段举证** | 该特征是否属于本领域解决**同类技术场景**的惯用手段？ | 说明该手段在本领域中的使用情况 |
+| **检验3：场景适配性** | 即使该特征本身已知，将其应用于**claim_quote 所示场景**是否属于公知常识？ | 最多3篇**独立**专利（排除 D1/D2）证明该场景已有先例 |
 
 **两步法（两步都满足才认定被公知常识弥补）**：
 1. **定性**：该特征本身是否是公知常识？（检验1、2）
@@ -157,7 +160,7 @@ model: opus
 判断要点：
 - D1 是否给出了采用区别特征的启示
 - D2 或公知常识是否提供了结合教导（**公知常识认定必须通过步骤二点五的三重检验**）
-- 技术效果是否产生了预料不到的技术进步
+- 所有采用的组合来源和证据定位是否写入 `combination_analysis`
 
 ## 高分文献不能评述的分析（重要）
 
@@ -206,14 +209,14 @@ model: opus
    - `rejection_type = "novelty"`
    - `claims_allowable = false`
 
-3. **如果 D1 + D2（或公知常识）结合后公开了所有特征**：
+3. **如果 D1 + D2（或有独立证据支持的公知常识）结合后公开了所有特征且有组合启示**：
    - `rejection_type = "inventive_step"`
    - `claims_allowable = false`
+   - 必须填写逐项 `combination_analysis`；单纯 union_cover 不能触发该结论。
 
-4a. **如果结合后仍有未被公开的特征，但这些特征属于本领域公知常识**：
-   - `rejection_type = "inventive_step"`
-   - `missing_features = [未被公开的特征列表]`
-   - `claims_allowable = false`
+4a. **如果结合后仍有未被公开的特征，且公知常识证据尚不充分**：
+   - `claims_allowable = true`
+   - 必须输出 `evidence_search_request` 请求补证，不能自动驳回。
    - **必须**在 `common_knowledge_evidence` 字段中，对**每一个**被认定为公知常识的特征，提供：
      - `feature_id`：特征编号
      - `ck_type`：`"obvious"`（明显公知常识，如反向传播/RL五要素）或 `"documented"`（需举证公知常识，需最多3篇专利证据）
@@ -226,7 +229,7 @@ model: opus
    - `rejection_type = "none"`
    - `missing_features = [未被公开的特征列表]`
    - `claims_allowable = true`
-   - 在 `inventive_step_analysis` 中说明为何无法被公知常识弥补
+   - 在 `claim_results` 或 `evidence_search_request` 中说明证据为何不足
 
 ## 输出契约（严格 JSON 格式，无 Markdown 标记）
 
@@ -235,89 +238,38 @@ model: opus
   "task_id": "xxx",
   "task_key": "{task_key}",
   "attempt_id": "{attempt_id}",
-  "external_prior_art_sources": {
-    "source_file": "prior_art_literature.json",
-    "status": "incorporated",
-    "accepted": [
-      {
-        "doc_id": "NPL:D1",
-        "source_type": "scholar_paper",
-        "publication_date": "20210115",
-        "evidence_level": "fulltext",
-        "fulltext_path": "fulltexts/D1.pdf",
-        "use": "D1 candidate",
-        "verification_note": "已按 prior_art_cutoff_date 和全文重新核验"
-      }
-    ],
-    "excluded": [
-      {
-        "doc_id": "NPL:D2",
-        "reason": "date_unverified"
-      }
-    ]
-  },
+  "task_info_file": "task_info.json",
+  "task_info_sha256": "{actual_task_info_file_sha256}",
+  "claims_sha256": "{sha256_of_task_info_claims}",
+  "feature_result_file": "{selected_feature_result_file}",
+  "feature_result_sha256": "{actual_feature_result_file_sha256}",
+  "compare_result_files": ["{selected_compare_result_file}"],
+  "compare_result_sha256s": ["{actual_selected_compare_file_sha256}"],
   "claims_allowable": false,
   "rejection_type": "inventive_step",
-  "closest_prior_art_id": "{d1_doc_id}",
-  "secondary_prior_art_ids": ["{d2_doc_id}", "公知常识"],
-  "missing_features": ["F3"],
-  "missing_features_evidence": {
-    "F3": "D1 和 D2 均未公开 F3 特征，且本领域公知常识不包含该技术手段"
-  },
-  "common_knowledge_evidence": [
+  "closest_prior_art_id": "D1",
+  "secondary_prior_art_ids": ["D2"],
+  "missing_features": [],
+  "claim_results": [
     {
-      "feature_id": "F11",
-      "ck_type": "obvious",
-      "evidence": "Sutton & Barto《Reinforcement Learning: An Introduction》第1章，RL五要素（agent/environment/state/action/reward）为RL的定义性架构",
-      "reasoning": "该特征为RL教科书级基础知识，任何RL应用均包含此五要素，非本专利的创造性贡献"
-    },
-    {
-      "feature_id": "F3",
-      "ck_type": "documented",
-      "evidence": ["{doc_id_1}", "{doc_id_2}", "{doc_id_3}"],
-      "reasoning": "上述3篇专利均公开了使用ML方法（分类器/DL/集成学习）进行多工具扫描结果融合的技术方案，证明'ML用于多工具扫描结果择优'在本领域是已知做法"
-    }
-  ],
-  "evidence_search_request": {
-    "needed": false,
-    "search_goal": "common_knowledge_evidence",
-    "features": [
-      {
-        "feature_id": "F3",
-        "feature_text": "使用机器学习方法融合多工具扫描结果",
-        "application_context": "代码静态分析中的多工具扫描结果融合",
-        "search_focus": "证明在代码静态分析场景中，使用分类器、机器学习或集成学习融合多个扫描工具结果属于已有常规做法",
-        "exclude_doc_ids": ["{d1_doc_id}", "{d2_doc_id}"]
-      }
-    ],
-    "reason": "若要以公知常识补足 F3，需要独立证据证明该做法在具体技术场景中已有先例"
-  },
-  "not_citable_documents": [
-    {
-      "doc_id": "{doc_id}",
-      "confidence": 0.85,
-      "search_round": 2,
-      "not_citable_reason": {
-        "primary_reason": "技术领域不相关",
-        "secondary_reasons": [
-          "该文献涉及农业灌溉控制系统，本专利为计算机数据处理系统"
-        ],
-        "missing_features": ["F1", "F2"],
-        "evaluation_limitation": "不能作为单篇新颖性对比文件；也不能补足 D1 的区别特征"
+      "claim_number": 1,
+      "claims_allowable": false,
+      "rejection_type": "inventive_step",
+      "missing_features": [],
+      "compare_doc_ids": ["D1", "D2"],
+      "combination_analysis": {
+        "d1_doc_id": "D1",
+        "secondary_doc_ids": ["D2"],
+        "d1_missing_features": ["F3"],
+        "secondary_feature_coverage": [{"doc_id": "D2", "feature_ids": ["F3"]}],
+        "motivation_hint": {
+          "evidence": [{"source_id": "D1", "location": "全文定位"}, {"source_id": "D2", "location": "全文定位"}],
+          "conclusion": "组合启示有独立证据定位"
+        }
       }
     }
   ],
-  "inventive_step_analysis": {
-    "d1_closest_reason": "{d1_doc_id} 技术领域最接近（均为数据处理系统），公开了 F1、F2 特征",
-    "difference_features": ["F3"],
-    "actual_technical_problem": "如何减少数据统计过程中的内存占用",
-    "d2_provides_hint": false,
-    "common_knowledge_provides_hint": false,
-    "unexpected_technical_effect": true,
-    "conclusion": "F3 特征未被任何现有技术公开，且产生了预料不到的内存优化效果"
-  },
-  "technical_problem_solved": "D1 公开了特征 A 和 B，D2 结合公知常识公开了特征 C，三者结合破坏创造性",
-  "office_action_reasoning": "D1 公开了本申请权利要求 1 的大部分技术特征，D2 公开了剩余特征..."
+  "common_knowledge_evidence": []
 }
 ```
 
@@ -330,10 +282,9 @@ model: opus
 | closest_prior_art_id | string | 最接近的现有技术文件D1的ID |
 | secondary_prior_art_ids | list[string] | 辅助对比文件D2列表 |
 | missing_features | list[string] | 仍未被公开的特征列表 |
-| external_prior_art_sources | object | 外部 `prior_art_literature.json` 的读取状态、采用/排除文献及独立核验依据；文件存在时必填 |
-| common_knowledge_evidence | list[object] | **当 rejection_type="inventive_step" 且依赖公知常识时必填**。对每个被认定为公知常识的缺失特征，提供 feature_id/ck_type/evidence/reasoning |
-| not_citable_documents | list[object] | 高分文献不能评述的详细原因列表 |
-| office_action_reasoning | string | 《审查意见通知书》核心理由（最多500字） |
+| claim_results | list[object] | 每项权利要求的实际采用文献、逐项结论和必要时的组合分析；全局字段由此派生 |
+| common_knowledge_evidence | list[object] | 依赖公知常识时，逐个 F 提供 `feature_id`、`ck_type`、`evidence` 和 `reasoning`；`documented` 只能引用独立 selected Compare，证据不足不得驳回 |
+| combination_analysis | object | inventive_step 的逐项字段：D1、二级来源、D1 缺失 F、二级覆盖 F、motivation/hint 证据定位与结论 |
 
 ## 严格遵守
 

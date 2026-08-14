@@ -247,8 +247,36 @@ def validate_result(
         errors.append(f"invalid method for {mode}: {method}")
     if mode == "target_patent":
         validate_target_application_identity(result, errors, workspace_root)
-        if method == "google_patents_application_discovery" and result.get("status") == "success":
-            errors.append("application discovery alone cannot be a successful target fetch")
+        if result.get("status") == "success":
+            if not isinstance(result.get("doc_id"), str) or CN_A_PUBLICATION_RE.fullmatch(result["doc_id"]) is None:
+                errors.append("successful target doc_id must be a CN A publication number")
+            elif result.get("task_id") != result.get("doc_id"):
+                errors.append("successful target task_id must equal resolved publication doc_id")
+            claims_count = result.get("claims_count")
+            if type(claims_count) is not int or claims_count <= 0:
+                errors.append("target claims_count must be a positive integer")
+            claims_section = result.get("claims_section")
+            if not isinstance(claims_section, dict):
+                errors.append("target claims_section must be an object")
+            else:
+                required_section = {"status", "source", "claim_count", "claim_numbers", "section_boundary"}
+                missing_section = sorted(required_section - claims_section.keys())
+                if missing_section:
+                    errors.append("target claims_section missing: " + ", ".join(missing_section))
+                if claims_section.get("status") != "complete":
+                    errors.append("target claims_section.status must be complete")
+                if claims_section.get("source") != "selected_fulltext":
+                    errors.append("target claims_section.source must be selected_fulltext")
+                if claims_section.get("claim_count") != claims_count:
+                    errors.append("target claims_section.claim_count must equal claims_count")
+                numbers = claims_section.get("claim_numbers")
+                expected_numbers = list(range(1, claims_count + 1)) if type(claims_count) is int and claims_count > 0 else None
+                if not isinstance(numbers, list) or numbers != expected_numbers:
+                    errors.append("target claims_section.claim_numbers must be the complete 1..claims_count sequence")
+                if claims_section.get("section_boundary") not in {"heading", "eof"}:
+                    errors.append("target claims_section.section_boundary is invalid")
+            if method == "google_patents_application_discovery":
+                errors.append("application discovery alone cannot be a successful target fetch")
     if mode == "comparative_docs" and method == "local_pdf_ocr":
         sources = {
             str(attempt.get("source", "")).strip().casefold()

@@ -24,6 +24,8 @@
         "publication_date",
         "filing_date",
         "priority_dates",
+        "claims_count",
+        "claims_section",
         "has_formula",
         "formula_count"
       ],

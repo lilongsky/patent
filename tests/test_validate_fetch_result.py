@@ -88,10 +88,12 @@ class ValidateFetchResultTest(unittest.TestCase):
             artifact.write_text("complete text", encoding="utf-8")
             result = MODULE.template_for_mode("target_patent", MODULE.load_contract())
             result.update({
-                "task_key": "target_patent", "attempt_id": "attempt_001", "task_id": "202310293663.6",
+                "task_key": "target_patent", "attempt_id": "attempt_001", "task_id": "CN117000001A",
                 "doc_id": "CN117000001A", "batch_id": None, "patent_title": "Example",
                 "publication_date": "20240101", "filing_date": "20230322", "priority_dates": ["20230322"],
-                "has_formula": False, "formula_count": 0, "status": "success", "method": "google_patents_html",
+                "has_formula": False, "formula_count": 0, "claims_count": 1,
+                "claims_section": {"status": "complete", "source": "selected_fulltext", "claim_count": 1, "claim_numbers": [1], "section_boundary": "eof"},
+                "status": "success", "method": "google_patents_html",
                 "file_path": "fulltext.md", "char_count": len("complete text"), "error_code": None, "error": None,
                 "attempts": [
                     {"source": "google_patents_application_discovery", "status": "success"},
@@ -104,6 +106,11 @@ class ValidateFetchResultTest(unittest.TestCase):
             })
             errors = MODULE.validate_result(result, "target_patent", "target_patent", "attempt_001", "fulltext.md", root)
             self.assertTrue(any("page identity attempt" in error for error in errors))
+            wrong_task_id = dict(result)
+            wrong_task_id["task_id"] = "202310293663.6"
+            self.assertTrue(any("task_id must equal resolved publication" in error for error in MODULE.validate_result(
+                wrong_task_id, "target_patent", "target_patent", "attempt_001", "fulltext.md", root
+            )))
             result["attempts"][1]["application_identity_status"] = "passed"
             result["observed_application_number"] = "202300000000.0"
             self.assertTrue(any("observed_application_number mismatch" in error for error in MODULE.validate_result(result, "target_patent", "target_patent", "attempt_001", "fulltext.md", root)))
@@ -119,10 +126,12 @@ class ValidateFetchResultTest(unittest.TestCase):
             artifact.write_text("complete text", encoding="utf-8")
             result = MODULE.template_for_mode("target_patent", MODULE.load_contract())
             result.update({
-                "task_key": "target_patent", "attempt_id": "attempt_001", "task_id": "202310293663.6",
+                "task_key": "target_patent", "attempt_id": "attempt_001", "task_id": "CN117000001A",
                 "doc_id": "CN117000001A", "batch_id": None, "patent_title": "Example",
                 "publication_date": "20240101", "filing_date": "20230322", "priority_dates": ["20230322"],
-                "has_formula": False, "formula_count": 0, "status": "success", "method": "google_patents_html",
+                "has_formula": False, "formula_count": 0, "claims_count": 1,
+                "claims_section": {"status": "complete", "source": "selected_fulltext", "claim_count": 1, "claim_numbers": [1], "section_boundary": "eof"},
+                "status": "success", "method": "google_patents_html",
                 "file_path": "fulltext.md", "char_count": len("complete text"), "error_code": None, "error": None,
                 "attempts": [
                     {"source": "google_patents_application_discovery", "status": "success"},
@@ -164,10 +173,12 @@ class ValidateFetchResultTest(unittest.TestCase):
             artifact.write_text("complete text", encoding="utf-8")
             result = MODULE.template_for_mode("target_patent", MODULE.load_contract())
             result.update({
-                "task_key": "target_patent", "attempt_id": "attempt_001", "task_id": "202310293663.6",
+                "task_key": "target_patent", "attempt_id": "attempt_001", "task_id": "CN117000001A",
                 "doc_id": "CN117000001A", "batch_id": None, "patent_title": "Example",
                 "publication_date": None, "filing_date": None, "priority_dates": [],
-                "has_formula": False, "formula_count": 0, "status": "success", "method": "public_pdf",
+                "has_formula": False, "formula_count": 0, "claims_count": 1,
+                "claims_section": {"status": "complete", "source": "selected_fulltext", "claim_count": 1, "claim_numbers": [1], "section_boundary": "eof"},
+                "status": "success", "method": "public_pdf",
                 "file_path": "fulltext.md", "char_count": len("complete text"), "error_code": None, "error": None,
                 "attempts": [{
                     "source": "local_public_pdf", "status": "success", "application_identity_status": "passed",

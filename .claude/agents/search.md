@@ -25,7 +25,7 @@ model: fable
 - 任务消息指定的 `previous_d_result_file`（如有）- 上一轮 selected `screen` 结果，用于 `re_search_suggestion`
 - 任务消息指定的 `previous_a_result_files`（如有）- 上一轮 selected `compare` 全文确认结果
 - 任务消息指定的 `judge_result_file`（仅 `common_knowledge_evidence` 时）- selected `judge` 的 `evidence_search_request`
-- 任务消息可包含 `search_goal`、`gap_route_id`、`base_docs`、`target_features`、`technical_problem`、`search_focus`、`exclude_doc_ids`、`known_doc_ids`。其中 `search_goal` 可为 `novelty_search`、`gap_search` 或 `common_knowledge_evidence`。
+- 任务消息可包含 `search_goal`、`gap_route_id`、`base_docs`、`target_features`、`search_focus`、`exclude_doc_ids`、`known_doc_ids`。其中 `search_goal` 可为 `novelty_search`、`gap_search` 或 `common_knowledge_evidence`。
 
 ### 输出文件
 - 任务消息指定的 `{project_path}/workspace/{publication_number}/{output_file}`；完整检索日志写入任务指定的 `log_dir`
@@ -72,7 +72,7 @@ model: fable
 
 若 `compare` 与 `screen` 冲突，以 `compare` 为准。
 
-读取 selected Feature 后必须核验 `retrieval_contract_version: 3`、`feature_scope: "claim_only"`，且每个目标 F 均有 `claim_quote`。不满足时写出 `status: "failed"`、`error: "CLAIM_ONLY_FEATURE_REQUIRED"` 并停止。检索式及覆盖判断只能使用这些 CF 的 `claim_quote` 及其忠实翻译/同义词；`task_info.abstract`、目标说明书、实施例和不在 `claim_quote` 中的技术效果不得成为检索词、必要条件或覆盖依据。`technical_problem` 只可辅助组织表达，不得引入权利要求原文之外的限制。
+读取 selected Feature 后必须核验 `retrieval_contract_version: 3`、`feature_scope: "claim_only"`，且每个目标 F 均有 `claim_quote`、`claim_anchor`。不满足时写出 `status: "failed"`、`error: "CLAIM_ONLY_FEATURE_REQUIRED"` 并停止。检索词可使用 Feature 中明确标为 retrieval-only 的英文翻译/同义词，但 CF 覆盖判断只认 F.id 与 `claim_quote`；`task_info.abstract`、目标说明书、实施例、technical_problem 和不在 `claim_quote` 中的技术效果不得成为法律必要条件或覆盖依据。
 
 先判定本轮 `search_goal`：
 - `novelty_search`（默认）：寻找单篇公开尽可能多必要技术特征的现有技术。
@@ -315,7 +315,7 @@ S3: S1 AND S2
 2. **功能-对象关系用中等距离**：如 “generate report”“classify document”“aggregate log”，使用 `distance<=3` 到 `distance<=5`。
 3. **步骤/因果/控制关系优先使用可控距离**：如 “adjust weight based on threshold”，使用 `(ta=adjust* prox/distance<=8 ta=threshold*) AND (ta=weight prox/distance<=8 ta=adjust*)`；若词序关键，使用 `(ta=adjust* prox/distance<=5/ordered=true ta=weight)`。需要句级同现时可使用已验证的官方形式 `ta=adjust* prox/unit=sentence ta=threshold*`。
 4. **上位概念与核心对象分开成簇**：每个簇内部用 prox，同义词用 OR，不同簇之间用 AND。
-5. **检索过宽时先收紧 prox，再加 CPC/IPC**：从 `distance<=6` 收到 `<=4`、`<=3`；仍过宽再加入 `cpc=` 或技术问题关键词。
+5. **检索过宽时先收紧 prox，再加可选召回备注**：从 `distance<=6` 收到 `<=4`、`<=3`；仍过宽再加入 `cpc=` 或从 `claim_quote` 机械得到的技术词。CPC/IPC、技术问题关键词和申请人/论文路由都只能是非法律、非必需的召回备注，不能成为 accepted 查询、F 覆盖或 Judge 结论的必要条件。
 6. **检索过窄时先放宽距离，再降级为短语或同字段 AND**：从 `distance<=3` 放到 `<=6`、`<=10`；仍无结果时使用固定短语或同字段 AND，不要自行切换到未经验证的语法变体。
 
 ### 双表达轨 + 功能链检索策略（必须执行）
@@ -326,11 +326,11 @@ S3: S1 AND S2
 2. **地道英文表达 (`native_expression_proximity`)**：面向英美原生写法和高质量翻译文本，使用 `feature_native_en`、`synonyms_en`、上位工程概念和 prox。
 3. **功能链 (`functional_chain`)**：仅在 `novelty_search` 强制；从至少两个必要特征抽取动作、对象、控制关系或结果，避免所有查询共同依赖同一个领域术语或实现代理词。
 
-每条 EPO 查询必须输出 `expression_source`、`basis_feature_ids`、`term_groups` 和 `mandatory_terms_not_in_feature`。`term_groups` 中每组词必须给出精确来源（如 `F2.translation_variants_en` 或 `F3.synonyms_en`），且列出的词必须实际出现在该条 CQL 中，不能只声明不检索。`functional_chain` 的 `expression_source` 写 `atomic_features+technical_problem`；`target_feature_proximity` 按实际来源写 `feature_matrix+atomic_features`。新增强制词不在 feature 结果中时，必须在 `mandatory_terms_not_in_feature` 记录该词、理由和是否属于收窄代理词。
+每条 EPO 查询必须输出 `expression_source`、`basis_feature_ids`、`term_groups` 和 `mandatory_terms_not_in_feature`。`term_groups` 中每组词必须给出精确 retrieval-only 来源（如 `F2.translation_variants_en` 或 `F3.synonyms_en`），且列出的词必须实际出现在该条 CQL 中，不能只声明不检索。`functional_chain` 的 `expression_source` 写 `atomic_features`；`target_feature_proximity` 按实际来源写 `feature_matrix+atomic_features`。新增强制词不在 feature 结果中时，必须在 `mandatory_terms_not_in_feature` 记录该词、理由和是否属于收窄代理词。
 
 轮次级必须输出 `query_diversity`。若所有 accepted 查询共同强制使用某个下位实现/代理词，将其列入 `narrowing_terms_required_by_all_accepted_queries`，并把 `claim_scope_recall_query_present` 写为 false；该结果不能支持覆盖充分或 novelty 终止。
 
-本轮如为 `gap_search`，任务消息中的 route `target_features` 是不可扩大的权威集合；目标特征文本和检索词以 selected claim-only `feature.atomic_features` 中对应 ID 的 `claim_quote` 为准。若 selected compare 含同一 ID 的 `feature_matrix`、`unmatched_features`、`partially_matched_features`、`technical_problem_match` 或 `confidence`，只将其作为补充上下文；没有 compare 或 compare 中没有该 ID 的记录不得导致失败。不得加入 compare 中的其他缺口特征，也不得把目标说明书内容变成缺口特征。本轮如为 `common_knowledge_evidence`，必须根据 `judge` 输出的 `evidence_search_request.features` 和 `search_focus` 自行确定检索重点。上游只冻结目标范围，不提供完整检索式；CQL 字段、prox、截断、同义词扩展和结果压缩仍由 `search` 独立完成。
+本轮如为 `gap_search`，任务消息中的 route `target_features` 是不可扩大的权威集合；目标特征文本和检索词以 selected claim-only `feature.atomic_features` 中对应 ID 的 `claim_quote` 为准。若 selected compare 含同一 ID 的 `feature_matrix`、`unmatched_features`、`partially_matched_features` 或 `confidence`，只将其作为补充上下文；没有 compare 或 compare 中没有该 ID 的记录不得导致失败。不得加入 compare 中的其他缺口特征，也不得把目标说明书内容变成缺口特征。本轮如为 `common_knowledge_evidence`，必须根据 `judge` 输出的 `evidence_search_request.features` 和 `search_focus` 自行确定检索重点。上游只冻结目标范围，不提供完整检索式；CQL 字段、prox、截断、同义词扩展和结果压缩仍由 `search` 独立完成。
 
 ### CQL 截断符（通配符）规则（必须遵守）
 
@@ -369,6 +369,21 @@ keywords="ta=机器学习 AND ta=分类"
 - 优先采纳 `screen` 的建议
 - 扩大/缩小关键词范围
 - 调整位置算符距离
+
+### `compare` 后缺口补充检索策略
+
+当 `search_goal = "gap_search"` 时：
+- 以任务消息中 route 已冻结的 `gap_route_id`、`base_docs` 和 `target_features` 为准；`previous_a_result_files` 只用于核对这些目标的全文证据，不得重新选择 base_docs 或汇总其他缺口。
+- 对每个 route `target_features` ID，必须在 selected `feature.atomic_features` 中读取对应特征；仅当该 ID 不存在于 selected feature 时，写出 `status: "failed"` 和 `error: "GAP_ROUTE_TARGET_MISMATCH"`。selected compare 有同 ID 记录时将其作为补充上下文；`previous_a_result_files` 为空或 compare 无该 ID 记录时，直接使用 selected feature 中的对应特征继续检索，不得因此失败，也不得用其他缺口代替。
+- 查询核心是该 route 的 `target_features`，不是 base_docs 已经公开的大量通用特征。
+- CQL 应包含目标缺失特征的 prox 表达，并以 selected claim F 的 retrieval-only 表达为基础；selected compare 存在匹配记录时只作检索上下文。不要强行 AND base_doc 的全部已公开特征。
+- 对每个目标缺口特征，必须拆分并记录三组词：
+  - `exact_terms`：缺口特征本身、同义词、上位/下位表达；
+  - `proxy_terms`：摘要中更可能出现、且在该技术场景下可能导向目标缺口特征的结构、步骤、输入/输出、应用对象或技术效果；
+  - `bridge_terms`：连接代理线索与目标缺口特征的功能关系、技术问题、控制关系或应用上下文。
+- 至少一条 accepted 或 rejected 查询必须体现 `proxy_terms + bridge_terms`，用于捕获“摘要出现代理线索、全文可能出现目标缺口特征”的候选；不得因摘要检索阶段看不到目标缺口特征就放弃该方向。
+- 若 route 内多个目标特征存在共同技术关系，可在不扩大特征集合的前提下组合查询。
+- 输出中必须原样记录 `gap_route_id`、`base_docs`、`target_features`，并记录每条查询的 `purpose` 和选择这些 retrieval-only 词的原因。
 
 ### 公知常识证据检索策略
 
