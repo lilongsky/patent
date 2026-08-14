@@ -257,7 +257,7 @@ class M46Test(unittest.TestCase):
                 ("fetch_NPL_aminer-paper-1",),
             ).fetchall()
         self.assertEqual(attempts, [
-            (1, "failed", "run", None), (1, "completed", "run", None),
+            (1, "failed", "run", None), (2, "completed", "run", None),
         ])
 
     def test_agent_phase_violation_does_not_dispatch_second_anna(self):

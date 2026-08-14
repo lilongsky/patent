@@ -4,12 +4,15 @@ provider_priority = [
   "packyapi",
 ]
 
+# 仅用于校验和 explain；Agent candidates 自己保存最终候选顺序。
+api_profile_priority = ["responses", "anthropic", "chat"]
+
 [models.deepseek_pro]
 kind = "chat"
-tier = "reasoning"
+tier = "pro"
 capabilities = ["text", "tool_calling", "structured_output"]
 
 [models.deepseek_flash]
 kind = "chat"
-tier = "fast"
+tier = "flash"
 capabilities = ["text", "tool_calling", "structured_output"]

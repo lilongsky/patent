@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Iterator, Mapping, Sequence
 
 from .artifacts import ArtifactError, SHA256, commit_file, relative_path, secure_path, sha256_file
+from .config import _is_sensitive_request_option_key
 
 
 MIGRATION_NAME = re.compile(r"^(\d+)_([a-z0-9_]+)\.sql$")
@@ -38,6 +39,30 @@ class CaseNotFoundError(BusinessRuleError):
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _safe_request_options(value: object) -> dict:
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise BusinessRuleError("route request_options must be a TOML/JSON object")
+    try:
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        raise BusinessRuleError("route request_options must be JSON-compatible") from None
+
+    def contains_secret(item: object) -> bool:
+        if isinstance(item, dict):
+            for key, nested in item.items():
+                if _is_sensitive_request_option_key(key):
+                    return True
+                if contains_secret(nested):
+                    return True
+        if isinstance(item, list):
+            return any(contains_secret(nested) for nested in item)
+        return False
+
+    if contains_secret(value):
+        raise BusinessRuleError("route request_options contain credentials or endpoints")
+    return dict(value)
 
 
 def _migration_directory() -> Path:
@@ -369,7 +394,7 @@ def record_route_snapshot(
     }
     normalized = []
     for position, candidate in enumerate(candidates, 1):
-        if set(candidate) != required:
+        if not required <= set(candidate):
             raise BusinessRuleError("route candidate fields are invalid")
         values = tuple(
             candidate[field]
@@ -382,9 +407,12 @@ def record_route_snapshot(
         model = candidate["model"]
         compatibility_error = candidate["compatibility_error"]
         applied = candidate["reasoning_effort_applied"]
+        api_profile = candidate.get("api_profile", "")
+        request_options = _safe_request_options(candidate.get("request_options", {}))
         if (
             not all(isinstance(value, str) and value for value in values)
             or (model is not None and (not isinstance(model, str) or not model))
+            or (not isinstance(api_profile, str))
             or candidate["protocol"] not in PROTOCOLS
             or candidate["reasoning_effort_requested"] not in {"low", "medium", "high", "max"}
             or applied not in {None, "low", "medium", "high", "max"}
@@ -404,7 +432,8 @@ def record_route_snapshot(
             candidate["tier"], candidate["reasoning_effort_requested"],
             applied, candidate["effort_mode"],
             json.dumps(capabilities, ensure_ascii=False, separators=(",", ":")),
-            candidate["transport"], compatibility_error,
+            candidate["transport"], compatibility_error, api_profile,
+            json.dumps(request_options, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
         ))
     if not normalized:
         raise BusinessRuleError("route candidates must be non-empty")
@@ -442,8 +471,8 @@ def record_route_snapshot(
                 case_id, task_key, execution_version, position, provider, protocol,
                 model_alias, model, kind, tier, reasoning_effort_requested,
                 reasoning_effort_applied, effort_mode, capabilities_json,
-                transport, compatibility_error
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                transport, compatibility_error, api_profile, request_options_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (case_id, task_key, execution_version, *candidate)

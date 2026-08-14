@@ -1,49 +1,354 @@
+# 每个 Agent 的 candidates 是唯一的运行时路由来源，顺序就是尝试顺序。
+# provider / api_profile / model 都必须逐候选写明；model 是供应商实际模型名，
+# 旧快照里的 model_alias 字段仍会输出；它可能保留 agent.model 的历史摘要标签，
+# 但不会参与解析。运行时真正发送的是每个候选的 concrete model。
+
 [agents.coordinator]
-model = "deepseek_pro"
+model = "deepseek_pro" # 兼容旧 explain 的摘要；不参与路由选择。
 reasoning_effort = "high"
 required_capabilities = ["text", "tool_calling", "structured_output"]
 
-[agents.judge]
-model = "deepseek_pro"
-reasoning_effort = "max"
-required_capabilities = ["text", "tool_calling", "structured_output"]
+[[agents.coordinator.candidates]]
+provider = "opencodeGO"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
 
-[agents.feature]
-model = "deepseek_pro"
-reasoning_effort = "max"
-required_capabilities = ["text", "tool_calling", "structured_output"]
+[[agents.coordinator.candidates]]
+provider = "volcengine_coding_plan"
+api_profile = "responses"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = { store = false }
 
-[agents.compare]
-model = "deepseek_pro"
-reasoning_effort = "max"
-required_capabilities = ["text", "tool_calling", "structured_output"]
-
-[agents.screen]
-model = "deepseek_pro"
-reasoning_effort = "max"
-required_capabilities = ["text", "tool_calling", "structured_output"]
+[[agents.coordinator.candidates]]
+provider = "packyapi"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
 
 [agents.search]
 model = "deepseek_pro"
 reasoning_effort = "high"
 required_capabilities = ["text", "tool_calling", "structured_output"]
 
+[[agents.search.candidates]]
+provider = "opencodeGO"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[[agents.search.candidates]]
+provider = "volcengine_coding_plan"
+api_profile = "responses"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = { store = false }
+
+[[agents.search.candidates]]
+provider = "packyapi"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
 [agents.paper]
 model = "deepseek_pro"
 reasoning_effort = "high"
 required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[[agents.paper.candidates]]
+provider = "opencodeGO"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[[agents.paper.candidates]]
+provider = "volcengine_coding_plan"
+api_profile = "responses"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = { store = false }
+
+[[agents.paper.candidates]]
+provider = "packyapi"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[agents.judge]
+model = "deepseek_pro"
+reasoning_effort = "max"
+required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[[agents.judge.candidates]]
+provider = "opencodeGO"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[[agents.judge.candidates]]
+provider = "volcengine_coding_plan"
+api_profile = "responses"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = { store = false }
+
+[[agents.judge.candidates]]
+provider = "packyapi"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[agents.feature]
+model = "deepseek_pro"
+reasoning_effort = "max"
+required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[[agents.feature.candidates]]
+provider = "opencodeGO"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[[agents.feature.candidates]]
+provider = "volcengine_coding_plan"
+api_profile = "responses"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = { store = false }
+
+[[agents.feature.candidates]]
+provider = "packyapi"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[agents.compare]
+model = "deepseek_pro"
+reasoning_effort = "max"
+required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[[agents.compare.candidates]]
+provider = "opencodeGO"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[[agents.compare.candidates]]
+provider = "volcengine_coding_plan"
+api_profile = "responses"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = { store = false }
+
+[[agents.compare.candidates]]
+provider = "packyapi"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[agents.screen]
+model = "deepseek_pro"
+reasoning_effort = "max"
+required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[[agents.screen.candidates]]
+provider = "opencodeGO"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[[agents.screen.candidates]]
+provider = "volcengine_coding_plan"
+api_profile = "responses"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = { store = false }
+
+[[agents.screen.candidates]]
+provider = "packyapi"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
 
 [agents.pscreen]
 model = "deepseek_pro"
 reasoning_effort = "max"
 required_capabilities = ["text", "tool_calling", "structured_output"]
 
-[agents.report]
-model = "deepseek_flash"
+[[agents.pscreen.candidates]]
+provider = "opencodeGO"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
 reasoning_effort = "max"
-required_capabilities = ["text", "tool_calling", "structured_output"]
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[[agents.pscreen.candidates]]
+provider = "volcengine_coding_plan"
+api_profile = "responses"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = { store = false }
+
+[[agents.pscreen.candidates]]
+provider = "packyapi"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
 
 [agents.fetch]
 model = "deepseek_flash"
 reasoning_effort = "high"
 required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[[agents.fetch.candidates]]
+provider = "opencodeGO"
+api_profile = "chat"
+model = "deepseek-v4-flash"
+kind = "chat"
+tier = "flash"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[[agents.fetch.candidates]]
+provider = "volcengine_coding_plan"
+api_profile = "responses"
+model = "deepseek-v4-flash"
+kind = "chat"
+tier = "flash"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = { store = false }
+
+[[agents.fetch.candidates]]
+provider = "packyapi"
+api_profile = "chat"
+model = "deepseek-v4-flash"
+kind = "chat"
+tier = "flash"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[agents.report]
+model = "deepseek_flash"
+reasoning_effort = "max"
+required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[[agents.report.candidates]]
+provider = "opencodeGO"
+api_profile = "chat"
+model = "deepseek-v4-flash"
+kind = "chat"
+tier = "flash"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[[agents.report.candidates]]
+provider = "volcengine_coding_plan"
+api_profile = "responses"
+model = "deepseek-v4-flash"
+kind = "chat"
+tier = "flash"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = { store = false }
+
+[[agents.report.candidates]]
+provider = "packyapi"
+api_profile = "chat"
+model = "deepseek-v4-flash"
+kind = "chat"
+tier = "flash"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}

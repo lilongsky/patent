@@ -144,7 +144,7 @@ class MigrationAndCaseTest(M1TestCase):
         with contextlib.closing(connect(database)) as connection:
             self.assertEqual(
                 connection.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall(),
-                [(1,), (2,), (3,), (4,)],
+                [(1,), (2,), (3,), (4,), (5,)],
             )
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
@@ -167,6 +167,9 @@ class MigrationAndCaseTest(M1TestCase):
             migration_004_sha256 = connection.execute(
                 "SELECT sha256 FROM schema_migrations WHERE version = 4"
             ).fetchone()[0]
+            route_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(route_candidates)")
+            }
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
         self.assertTrue(
@@ -180,7 +183,9 @@ class MigrationAndCaseTest(M1TestCase):
         self.assertEqual(versions, [
             (1, "001_core.sql"), (2, "002_business_core.sql"),
             (3, "003_ordered_routes.sql"), (4, "004_tool_calls_immutable.sql"),
+            (5, "005_explicit_route_fields.sql"),
         ])
+        self.assertTrue({"api_profile", "request_options_json"} <= route_columns)
         self.assertEqual(
             migration_004_sha256,
             hashlib.sha256((ROOT / "migrations" / "004_tool_calls_immutable.sql").read_bytes()).hexdigest(),
@@ -215,6 +220,7 @@ class MigrationAndCaseTest(M1TestCase):
                     (1, "001_core.sql"), (2, "002_business_core.sql"),
                     (3, "003_ordered_routes.sql"),
                     (4, "004_tool_calls_immutable.sql"),
+                    (5, "005_explicit_route_fields.sql"),
                 ],
             )
             self.assertEqual(

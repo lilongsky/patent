@@ -441,7 +441,7 @@ class ConfigTest(unittest.TestCase):
             self.assertIsNone(feature.reasoning_effort_applied)
             self.assertEqual(feature.effort_mode, "model_tier_only")
 
-    def test_missing_provider_model_alias_is_audited(self):
+    def test_concrete_candidate_model_does_not_depend_on_provider_alias_table(self):
         agents = ROOT / "agents" / "agents.toml"
         routing = ROOT / "config" / "model-routing.toml"
         source = self.secrets.read_text(encoding="utf-8")
@@ -454,15 +454,13 @@ class ConfigTest(unittest.TestCase):
             snapshot = load_route_snapshots(
                 agents, routing, secrets, environ={}
             )["feature"]
-            self.assertEqual(
-                snapshot["candidates"][0]["compatibility_error"],
-                "model_alias_unavailable",
-            )
-            self.assertIsNone(snapshot["candidates"][0]["model"])
+            self.assertIsNone(snapshot["candidates"][0]["compatibility_error"])
+            self.assertEqual(snapshot["candidates"][0]["model"], "deepseek-v4-pro")
             candidate = load_runtime_candidates(
                 "feature", agents, routing, secrets, environ={}
             )[0]
-            self.assertEqual(candidate.compatibility_error, "model_alias_unavailable")
+            self.assertIsNone(candidate.compatibility_error)
+            self.assertEqual(candidate.model, "deepseek-v4-pro")
             self.assertEqual(candidate.config_sha256, snapshot["config_sha256"])
 
     def test_example_and_missing_required_capabilities_fail_closed(self):

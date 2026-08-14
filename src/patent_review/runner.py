@@ -571,30 +571,36 @@ def _route_candidates(route_snapshot: Mapping[str, object]) -> list[dict]:
         return [dict(candidate) for candidate in candidates]
     legacy = [{
         "provider": route_snapshot["primary_provider"],
+        "api_profile": route_snapshot.get("primary_api_profile", ""),
         "protocol": route_snapshot["primary_protocol"],
         "model_alias": route_snapshot["primary_model"],
         "model": route_snapshot["primary_model"],
+        "configured_model": route_snapshot["primary_model"],
         "kind": "chat",
         "tier": "legacy",
         "reasoning_effort_requested": "low",
         "reasoning_effort_applied": None,
         "effort_mode": "model_tier_only",
         "capabilities": [],
+        "request_options": {},
         "transport": "legacy",
         "compatibility_error": None,
     }]
     if route_snapshot.get("fallback_provider") is not None:
         legacy.append({
             "provider": route_snapshot["fallback_provider"],
+            "api_profile": route_snapshot.get("fallback_api_profile", ""),
             "protocol": route_snapshot["fallback_protocol"],
             "model_alias": route_snapshot["fallback_model"],
             "model": route_snapshot["fallback_model"],
+            "configured_model": route_snapshot["fallback_model"],
             "kind": "chat",
             "tier": "legacy",
             "reasoning_effort_requested": "low",
             "reasoning_effort_applied": None,
             "effort_mode": "model_tier_only",
             "capabilities": [],
+            "request_options": {},
             "transport": "legacy",
             "compatibility_error": None,
         })
@@ -770,6 +776,11 @@ def _ensure_task(
             candidate["reasoning_effort_applied"], candidate["effort_mode"],
             json.dumps(candidate["capabilities"], ensure_ascii=False, separators=(",", ":")),
             candidate["transport"], candidate["compatibility_error"],
+            candidate.get("api_profile", ""),
+            json.dumps(
+                candidate.get("request_options", {}),
+                ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            ),
         )
         for position, candidate in enumerate(candidates, 1)
     ]
@@ -781,7 +792,8 @@ def _ensure_task(
                 """
                 SELECT position, provider, protocol, model_alias, model, kind, tier,
                        reasoning_effort_requested, reasoning_effort_applied, effort_mode,
-                       capabilities_json, transport, compatibility_error
+                       capabilities_json, transport, compatibility_error,
+                       api_profile, request_options_json
                 FROM route_candidates
                 WHERE case_id = ? AND task_key = ? AND execution_version = ?
                 ORDER BY position
@@ -1393,10 +1405,8 @@ def _record_model_start(
     if candidate["compatibility_error"] is not None or candidate["model"] is None:
         raise M2Error("model candidate is technically incompatible")
     route_step = route_step or ("primary" if candidate_position == 1 else "fallback")
-    if route_step not in {"primary", "retry", "fallback"}:
+    if route_step not in {"primary", "fallback"}:
         raise M2Error("model route step is invalid")
-    if route_step == "retry" and candidate_position != 1:
-        raise M2Error("model retry must use the primary candidate")
     with transaction(database) as connection:
         if connection.execute(
             """SELECT count(*) FROM model_calls
@@ -1478,6 +1488,8 @@ def _runtime_candidate_pairs(
     for position, (snapshot, runtime) in enumerate(
         zip(public, runtime_candidates, strict=True), 1
     ):
+        snapshot_options = snapshot.get("request_options", {})
+        runtime_options = dict(runtime.request_options or {})
         if runtime.config_sha256 != route_snapshot["config_sha256"] or (
             snapshot["provider"], snapshot["protocol"], snapshot["model_alias"],
             snapshot["model"], snapshot["reasoning_effort_requested"],
@@ -1487,6 +1499,13 @@ def _runtime_candidate_pairs(
             runtime.provider, runtime.protocol, runtime.model_alias, runtime.model,
             runtime.reasoning_effort_requested, runtime.reasoning_effort_applied,
             runtime.effort_mode, runtime.transport, runtime.compatibility_error,
+        ) or (
+            runtime.api_profile and runtime.api_profile != snapshot.get("api_profile", "")
+        ) or (
+            runtime_options and runtime_options != snapshot_options
+        ) or (
+            runtime.configured_model
+            and runtime.configured_model != snapshot.get("configured_model", snapshot["model"])
         ):
             raise M2Error("private model candidates do not match the frozen route")
         pairs.append((position, snapshot, runtime))
@@ -1607,6 +1626,7 @@ def _record_model_attempt_failure(
 
 
 MODEL_TRANSIENT_ERRORS = {
+    "model_auth_failed",
     "model_connection_failed",
     "model_protocol_failed",
     "model_rate_limited",
@@ -1619,39 +1639,17 @@ MODEL_CONFIGURATION_ERRORS = {
     "model_construction_failed",
     "model_provider_rejected_request",
 }
-MODEL_RETRY_AFTER_DEFAULT = 2.0
-MODEL_RETRY_AFTER_MAX = 30.0
 
 
 def _validate_model_route(candidates: Sequence[Mapping[str, object]]) -> None:
     if not candidates:
         raise M2Error("model route has no candidates")
-    primary = candidates[0]
-    model_alias = primary.get("model_alias")
-    effort = primary.get("reasoning_effort_requested")
-    if not isinstance(model_alias, str) or not isinstance(effort, str):
-        raise M2Error("model route snapshot is incomplete")
-    for candidate in candidates[1:]:
-        if (
-            candidate.get("model_alias") != model_alias
-            or candidate.get("reasoning_effort_requested") != effort
+    for candidate in candidates:
+        if not all(
+            isinstance(candidate.get(field), str) and candidate.get(field)
+            for field in ("provider", "protocol", "model_alias", "reasoning_effort_requested")
         ):
-            raise M2Error("model fallback must preserve model alias and reasoning effort")
-
-
-def _model_retry_delay(error: ModelTechnicalError) -> float | None:
-    if error.error_class in MODEL_CONFIGURATION_ERRORS:
-        return None
-    if error.error_class not in MODEL_TRANSIENT_ERRORS:
-        return None
-    retry_after = getattr(error, "retry_after", None)
-    if isinstance(retry_after, (int, float)):
-        return (
-            float(retry_after)
-            if 0 <= retry_after <= MODEL_RETRY_AFTER_MAX
-            else None
-        )
-    return MODEL_RETRY_AFTER_DEFAULT
+            raise M2Error("model route snapshot is incomplete")
 
 
 def _invoke_candidate_model(
@@ -1669,13 +1667,13 @@ def _invoke_candidate_model(
     factory: Callable[[object, Path], Callable[[dict], object]],
     sleeper: Callable[[float], object] | None = None,
 ) -> tuple[object, str, str]:
-    sleeper = time.sleep if sleeper is None else sleeper
+    del sleeper
     public = _route_candidates(route_snapshot)
     _validate_model_route(public)
     if fixed_invoke is not None:
         if public[0]["compatibility_error"] is not None:
             raise M2Error("model execution adapter is not configured")
-        candidates = [(1, public[0], None, "primary"), (1, public[0], None, "retry")]
+        candidates = [(1, public[0], None, "primary")]
     elif runtime_candidates is not None:
         pairs = _runtime_candidate_pairs(route_snapshot, runtime_candidates)
         if not pairs:
@@ -1683,19 +1681,12 @@ def _invoke_candidate_model(
         first = pairs[0]
         candidates = [
             (*first, "primary"),
-            (*first, "retry"),
             *((position, candidate, runtime, "fallback") for position, candidate, runtime in pairs[1:]),
         ]
     else:
         raise M2Error("model execution adapter is not configured")
 
-    retry_delay = None
     for position, candidate, runtime, route_step in candidates:
-        if route_step == "retry":
-            if retry_delay is None:
-                continue
-            sleeper(retry_delay)
-            retry_delay = None
         execution_mode = (
             context.get("_execution_mode", "run")
             if isinstance(context.get("_execution_mode", "run"), str)
@@ -1782,7 +1773,7 @@ def _invoke_candidate_model(
                     candidate_position=position,
                     route_step=route_step,
                 )
-            value = invoke(attempt_context)
+            value = invoke_model(lambda: invoke(attempt_context))
         except ModelTechnicalError as error:
             if started is not None:
                 _record_model_end(
@@ -1823,8 +1814,8 @@ def _invoke_candidate_model(
                 )
                 if isinstance(fatal_error, str):
                     raise M2Error(fatal_error) from None
-            if route_step == "primary":
-                retry_delay = _model_retry_delay(error)
+            if error.error_class not in MODEL_TRANSIENT_ERRORS:
+                raise M2Error(error.error_class) from None
             continue
         except _ModelIOCaptureError as error:
             _record_model_attempt_failure(
@@ -4902,10 +4893,9 @@ def _compare_input_hashes(inputs: Mapping[str, object]) -> dict:
 
 def _m3_route(routes: Mapping[str, dict], role: str) -> dict:
     route = routes.get(role)
-    model, effort = M3_MODELS[role]
+    _model, effort = M3_MODELS[role]
     if route is None or any(
-        candidate["model_alias"] != model
-        or candidate["reasoning_effort_requested"] != effort
+        candidate["reasoning_effort_requested"] != effort
         for candidate in _route_candidates(route)
     ):
         raise M2Error(f"M3 route contract mismatch: {role}")
@@ -4914,10 +4904,9 @@ def _m3_route(routes: Mapping[str, dict], role: str) -> dict:
 
 def _paper_route(routes: Mapping[str, dict], role: str) -> dict:
     route = routes.get(role)
-    model, effort = PAPER_MODELS[role]
+    _model, effort = PAPER_MODELS[role]
     if route is None or any(
-        candidate["model_alias"] != model
-        or candidate["reasoning_effort_requested"] != effort
+        candidate["reasoning_effort_requested"] != effort
         for candidate in _route_candidates(route)
     ):
         raise M2Error(f"M4.4 route contract mismatch: {role}")
@@ -4926,10 +4915,9 @@ def _paper_route(routes: Mapping[str, dict], role: str) -> dict:
 
 def _judge_route(routes: Mapping[str, dict]) -> dict:
     route = routes.get("judge")
-    model, effort = JUDGE_MODELS["judge"]
+    _model, effort = JUDGE_MODELS["judge"]
     if route is None or any(
-        candidate["model_alias"] != model
-        or candidate["reasoning_effort_requested"] != effort
+        candidate["reasoning_effort_requested"] != effort
         for candidate in _route_candidates(route)
     ):
         raise M2Error("M5.1 route contract mismatch: judge")
@@ -4938,10 +4926,9 @@ def _judge_route(routes: Mapping[str, dict]) -> dict:
 
 def _coordinator_route(routes: Mapping[str, dict]) -> dict:
     route = routes.get("coordinator")
-    model, effort = COORDINATOR_MODELS["coordinator"]
+    _model, effort = COORDINATOR_MODELS["coordinator"]
     if route is None or any(
-        candidate["model_alias"] != model
-        or candidate["reasoning_effort_requested"] != effort
+        candidate["reasoning_effort_requested"] != effort
         for candidate in _route_candidates(route)
     ):
         raise M2Error("M5.4 route contract mismatch: coordinator")
@@ -4950,10 +4937,9 @@ def _coordinator_route(routes: Mapping[str, dict]) -> dict:
 
 def _report_route(routes: Mapping[str, dict]) -> dict:
     route = routes.get("report")
-    model, effort = REPORT_MODELS["report"]
+    _model, effort = REPORT_MODELS["report"]
     if route is None or any(
-        candidate["model_alias"] != model
-        or candidate["reasoning_effort_requested"] != effort
+        candidate["reasoning_effort_requested"] != effort
         for candidate in _route_candidates(route)
     ):
         raise M2Error("M5.3 route contract mismatch: report")

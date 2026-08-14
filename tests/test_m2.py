@@ -1178,14 +1178,12 @@ class M2Test(unittest.TestCase):
         self.assertEqual(result["status"], "feature_selected")
         self.assertEqual(invoked, [
             ("task-info", "opencodeGO"),
-            ("task-info", "opencodeGO"),
             ("task-info", "volcengine_coding_plan"),
-            ("feature", "opencodeGO"),
             ("feature", "opencodeGO"),
             ("feature", "volcengine_coding_plan"),
             ("feature", "packyapi"),
         ])
-        self.assertEqual(len({model_id for _, model_id in constructed}), 7)
+        self.assertEqual(len({model_id for _, model_id in constructed}), 5)
         database = case_workspace / "workflow.sqlite"
         with contextlib.closing(sqlite3.connect(database)) as connection:
             attempts = connection.execute(
@@ -1217,25 +1215,21 @@ class M2Test(unittest.TestCase):
             ).fetchall()
         self.assertEqual(attempts, [
             ("task-info", "attempt_001", 1, "failed", "model_timeout"),
-            ("task-info", "attempt_002", 1, "failed", "model_timeout"),
-            ("task-info", "attempt_003", 2, "completed", None),
+            ("task-info", "attempt_002", 2, "completed", None),
             ("feature", "attempt_001", 1, "failed", "model_connection_failed"),
-            ("feature", "attempt_002", 1, "failed", "model_connection_failed"),
-            ("feature", "attempt_003", 2, "failed", "model_server_failed"),
-            ("feature", "attempt_004", 3, "completed", None),
+            ("feature", "attempt_002", 2, "failed", "model_server_failed"),
+            ("feature", "attempt_003", 3, "completed", None),
         ])
         self.assertEqual(calls, [
             ("task-info", "opencodeGO", 1, "primary", "failed", "model_timeout"),
-            ("task-info", "opencodeGO", 1, "retry", "failed", "model_timeout"),
             ("task-info", "volcengine_coding_plan", 2, "fallback", "completed", None),
             ("feature", "opencodeGO", 1, "primary", "failed", "model_connection_failed"),
-            ("feature", "opencodeGO", 1, "retry", "failed", "model_connection_failed"),
             ("feature", "volcengine_coding_plan", 2, "fallback", "failed", "model_server_failed"),
             ("feature", "packyapi", 3, "fallback", "completed", None),
         ])
         self.assertEqual(selected, [
-            ("task-info", "attempt_003", 2, "volcengine_coding_plan"),
-            ("feature", "attempt_004", 3, "packyapi"),
+            ("task-info", "attempt_002", 2, "volcengine_coding_plan"),
+            ("feature", "attempt_003", 3, "packyapi"),
         ])
         persisted = b"".join(
             path.read_bytes() for path in case_workspace.rglob("*") if path.is_file()
@@ -1247,40 +1241,25 @@ class M2Test(unittest.TestCase):
                 self.assertNotIn(private.api_key, json.dumps(routes))
                 self.assertNotIn(private.base_url, json.dumps(routes))
 
-    def test_unavailable_model_alias_is_failed_then_falls_back_without_running_rows(self):
-        def configured(*, all_unavailable: bool):
-            routes, runtime = candidate_routes()
-            route = routes["coordinator"]
-            unavailable = range(3) if all_unavailable else (0,)
-            for position in unavailable:
-                route["candidates"][position]["model"] = None
-                route["candidates"][position]["compatibility_error"] = (
+    def test_configuration_failure_does_not_switch_provider(self):
+        routes, runtime = candidate_routes()
+        route = routes["coordinator"]
+        route["candidates"][0]["model"] = None
+        route["candidates"][0]["compatibility_error"] = "model_alias_unavailable"
+        route["primary_model"] = route["candidates"][0]["model_alias"]
+        route["config_sha256"] = hashlib.sha256(b"unavailable-primary").hexdigest()
+        runtime["coordinator"] = [
+            replace(
+                candidate,
+                model=None if position == 0 else candidate.model,
+                compatibility_error=(
                     "model_alias_unavailable"
-                )
-            route["primary_model"] = route["candidates"][0]["model_alias"]
-            route["fallback_model"] = (
-                route["candidates"][1]["model"]
-                or route["candidates"][1]["model_alias"]
+                    if position == 0 else candidate.compatibility_error
+                ),
+                config_sha256=route["config_sha256"],
             )
-            route["config_sha256"] = hashlib.sha256(
-                f"unavailable-{all_unavailable}".encode()
-            ).hexdigest()
-            runtime["coordinator"] = [
-                replace(
-                    candidate,
-                    model=None if position in unavailable else candidate.model,
-                    compatibility_error=(
-                        "model_alias_unavailable"
-                        if position in unavailable
-                        else candidate.compatibility_error
-                    ),
-                    config_sha256=route["config_sha256"],
-                )
-                for position, candidate in enumerate(runtime["coordinator"])
-            ]
-            return routes, runtime
-
-        routes, runtime = configured(all_unavailable=False)
+            for position, candidate in enumerate(runtime["coordinator"])
+        ]
         case_workspace = self.create_formal_target(self.workspace_root, routes)
         built = []
 
@@ -1294,16 +1273,16 @@ class M2Test(unittest.TestCase):
             "patent_review.runner.create_langchain_task_info_builder",
             return_value=lambda _context: task_info(),
         ):
-            result = run_case(
-                self.workspace_root,
-                CASE_ID,
-                fetch_sources={},
-                execution_profile="formal",
-                routes=routes,
-                runtime_candidates={"coordinator": runtime["coordinator"]},
-            )
-        self.assertEqual(result["status"], "blocked_feature_agent")
-        self.assertEqual(built, ["opencodeGO", "volcengine_coding_plan"])
+            with self.assertRaisesRegex(M2Error, "model_configuration_failed"):
+                run_case(
+                    self.workspace_root,
+                    CASE_ID,
+                    fetch_sources={},
+                    execution_profile="formal",
+                    routes=routes,
+                    runtime_candidates={"coordinator": runtime["coordinator"]},
+                )
+        self.assertEqual(built, ["opencodeGO"])
         with contextlib.closing(
             sqlite3.connect(case_workspace / "workflow.sqlite")
         ) as connection:
@@ -1333,58 +1312,12 @@ class M2Test(unittest.TestCase):
             ).fetchone()
         self.assertEqual(attempts, [
             ("attempt_001", 1, "failed", "model_configuration_failed"),
-            ("attempt_002", 2, "completed", None),
         ])
         self.assertEqual(calls, [
             ("opencodeGO", "deepseek_pro", 1, "failed", "model_configuration_failed"),
-            ("volcengine_coding_plan", "coordinator-volcengine_coding_plan-model", 2, "completed", None),
         ])
-        self.assertEqual(selected, ("attempt_002",))
+        self.assertIsNone(selected)
         self.assertEqual(compatibility, ("model_alias_unavailable",))
-
-        all_root = Path(self.temporary.name) / "all-unavailable"
-        routes, runtime = configured(all_unavailable=True)
-        case_workspace = self.create_formal_target(all_root, routes)
-        with mock.patch(
-            "patent_review.runner.build_model", side_effect=fake_build
-        ), mock.patch(
-            "patent_review.runner.create_langchain_task_info_builder"
-        ) as factory:
-            with self.assertRaisesRegex(M2Error, "all task-info model candidates"):
-                run_case(
-                    all_root,
-                    CASE_ID,
-                    fetch_sources={},
-                    execution_profile="formal",
-                    routes=routes,
-                    runtime_candidates={"coordinator": runtime["coordinator"]},
-                )
-        factory.assert_not_called()
-        with contextlib.closing(
-            sqlite3.connect(case_workspace / "workflow.sqlite")
-        ) as connection:
-            self.assertEqual(
-                connection.execute(
-                    """
-                    SELECT count(*) FROM attempts
-                    WHERE task_key = 'task-info' AND status = 'running'
-                    """
-                ).fetchone()[0],
-                0,
-            )
-            self.assertEqual(
-                connection.execute(
-                    """
-                    SELECT model, candidate_position, status, error_class
-                    FROM model_calls WHERE task_key = 'task-info' ORDER BY attempt_id
-                    """
-                ).fetchall(),
-                [
-                    ("deepseek_pro", 1, "failed", "model_configuration_failed"),
-                    ("deepseek_pro", 2, "failed", "model_configuration_failed"),
-                    ("deepseek_pro", 3, "failed", "model_configuration_failed"),
-                ],
-            )
 
     def test_private_candidates_are_bound_to_frozen_config_before_attempt(self):
         routes, runtime = candidate_routes()
@@ -1513,7 +1446,7 @@ class M2Test(unittest.TestCase):
                 self.assertEqual(attempts, [(1, "failed", expected_attempt_error)])
                 self.assertEqual(calls, [expected_call])
 
-    def test_all_technical_candidates_fail_without_switching_model_alias(self):
+    def test_all_technical_candidates_fail_after_one_attempt_each(self):
         routes, runtime = candidate_routes()
         case_workspace = self.create_formal_target(self.workspace_root, routes)
         built = []
@@ -1544,7 +1477,6 @@ class M2Test(unittest.TestCase):
                 )
         self.assertEqual(built, [
             ("opencodeGO", "deepseek_pro"),
-            ("opencodeGO", "deepseek_pro"),
             ("volcengine_coding_plan", "deepseek_pro"),
             ("packyapi", "deepseek_pro"),
         ])
@@ -1559,7 +1491,6 @@ class M2Test(unittest.TestCase):
                     """
                 ).fetchall(),
                 [
-                    (1, "failed", "model_connection_failed"),
                     (1, "failed", "model_connection_failed"),
                     (2, "failed", "model_connection_failed"),
                     (3, "failed", "model_connection_failed"),
@@ -1802,6 +1733,7 @@ class M2Test(unittest.TestCase):
 
     def test_cli_formal_default_fails_closed_on_missing_secret(self):
         error = io.StringIO()
+        missing = Path(self.temporary.name) / "missing-secrets.toml"
         with mock.patch.dict("os.environ", {}, clear=True), contextlib.redirect_stderr(error):
             with self.assertRaises(SystemExit) as status:
                 cli.main(
@@ -1811,10 +1743,12 @@ class M2Test(unittest.TestCase):
                         APPLICATION_ID,
                         "--workspace-root",
                         str(self.workspace_root),
+                        "--secrets-file",
+                        str(missing),
                     ]
                 )
         self.assertEqual(status.exception.code, 2)
-        self.assertIn("cannot load configuration file: config/secrets.local.toml", error.getvalue())
+        self.assertIn(f"cannot load configuration file: {missing}", error.getvalue())
 
 
 if __name__ == "__main__":

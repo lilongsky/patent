@@ -1652,7 +1652,6 @@ class M32FormalTest(unittest.TestCase):
                 ).fetchall()
             self.assertEqual(attempts, [
                 (1, "failed", "model_timeout"),
-                (1, "failed", "model_timeout"),
                 (2, "completed", None),
             ])
             self.assertEqual(candidates, [
@@ -2609,8 +2608,7 @@ class M3SchemaRepairTest(unittest.TestCase):
                 (f"fetch:{DOC_ID}",),
             ).fetchall()
         self.assertEqual(attempts[0][1:], (1, "failed", "run", None))
-        self.assertEqual(attempts[1][1:], (1, "failed", "reuse", attempts[0][0]))
-        self.assertEqual(attempts[2][1:], (2, "completed", "reuse", attempts[1][0]))
+        self.assertEqual(attempts[1][1:], (2, "completed", "reuse", attempts[0][0]))
 
     @staticmethod
     def _m4_3_gap_kwargs():
@@ -2998,14 +2996,12 @@ class M3SchemaRepairTest(unittest.TestCase):
             ).fetchone()[0]
         self.assertEqual(failed_tools, 5)
 
-    def test_technical_failure_still_advances_only_to_the_fallback_candidate(self):
-        self.assertEqual(
+    def test_provider_rejection_does_not_switch_candidate(self):
+        with self.assertRaisesRegex(M2Error, "model_provider_rejected_request"):
             self._run_formal_m3(technical_failures={
                 ("search", "primary"): "model_provider_rejected_request",
-            })["status"],
-            "compare_selected",
-        )
-        self.assertEqual([graph.calls for graph in self.graphs["search"]], [1, 1])
+            })
+        self.assertEqual([graph.calls for graph in self.graphs["search"]], [1])
         self.assertEqual(self._validation_summaries("search:round_001"), [])
         with sqlite3.connect(self.database) as connection:
             attempts = connection.execute(
@@ -3016,7 +3012,6 @@ class M3SchemaRepairTest(unittest.TestCase):
             ).fetchall()
         self.assertEqual(attempts, [
             (1, "failed", "model_provider_rejected_request"),
-            (2, "completed", None),
         ])
 
     def test_second_schema_failure_fails_closed_without_fallback_or_downstream_work(self):

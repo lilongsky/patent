@@ -523,7 +523,6 @@ class M44Test(unittest.TestCase):
             ).fetchall()
         self.assertEqual(attempts, [
             (1, "failed", "model_timeout"),
-            (1, "failed", "model_timeout"),
             (2, "completed", None),
         ])
 

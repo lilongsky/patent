@@ -1,4 +1,8 @@
+from dataclasses import replace
+from unittest import mock
+
 import httpx
+import openai
 import sys
 import traceback
 import unittest
@@ -13,6 +17,7 @@ from patent_review.model_client import (  # noqa: E402
     ModelTechnicalError,
     build_model,
     invoke_model,
+    technical_error_class,
 )
 
 
@@ -98,6 +103,81 @@ class ModelClientTest(unittest.TestCase):
         self.assertEqual(invocation.exception.error_class, "model_connection_failed")
         self.assertNotIn(private.base_url, rendered)
         self.assertNotIn("patent body", rendered)
+
+    def test_http_400_422_only_fallback_for_structured_protocol_incompatibility(self):
+        request = httpx.Request("POST", "https://private-endpoint.invalid/v1")
+        unsupported = httpx.Response(
+            400,
+            json={
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Unsupported parameter: temperature",
+                    "param": "temperature",
+                }
+            },
+            request=request,
+        )
+        business = httpx.Response(
+            422,
+            json={"error": {"type": "invalid_request_error", "message": "schema validation failed"}},
+            request=request,
+        )
+        opaque = httpx.Response(400, content=b"upstream rejected request", request=request)
+        self.assertEqual(
+            technical_error_class(
+                httpx.HTTPStatusError("unsupported", request=request, response=unsupported)
+            ),
+            "model_protocol_failed",
+        )
+        self.assertEqual(
+            technical_error_class(
+                httpx.HTTPStatusError("business", request=request, response=business)
+            ),
+            "model_configuration_failed",
+        )
+        self.assertEqual(
+            technical_error_class(
+                httpx.HTTPStatusError("opaque", request=request, response=opaque)
+            ),
+            "model_configuration_failed",
+        )
+
+    def test_anthropic_local_options_are_not_sent_in_request_json(self):
+        private = replace(
+            candidate("anthropic"),
+            request_options={
+                "timeout": 3,
+                "max_retries": 0,
+                "store": False,
+                "temperature": 0.2,
+                "max_tokens": 123,
+            },
+        )
+        response = httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "model": "provider-model",
+                "content": [{"type": "text", "text": "ok"}],
+            },
+            request=httpx.Request("POST", private.base_url + "/messages"),
+        )
+        with mock.patch("patent_review.model_client.httpx.post", return_value=response) as post:
+            build_model(private).invoke("hello")
+        payload = post.call_args.kwargs["json"]
+        self.assertNotIn("timeout", payload)
+        self.assertNotIn("max_retries", payload)
+        self.assertNotIn("store", payload)
+        self.assertEqual(payload["max_tokens"], 123)
+        self.assertEqual(post.call_args.kwargs["timeout"], 3)
+
+    def test_opaque_sdk_error_is_not_a_switchable_protocol_failure(self):
+        error = openai.APIError(
+            "opaque provider error",
+            httpx.Request("POST", "https://private-endpoint.invalid/v1"),
+            body=None,
+        )
+        self.assertEqual(technical_error_class(error), "model_configuration_failed")
 
 
 if __name__ == "__main__":
