@@ -459,6 +459,49 @@ class M51IncompleteTest(unittest.TestCase):
     def tearDown(self):
         self.base.tearDown()
 
+    def test_completed_paper_search_without_candidates_runs_judge(self):
+        runner.run_case(
+            self.base.base.workspace_root,
+            self.base.base.case_id,
+            fetch_sources={},
+            m3_agents=test_m3.agents(comparisons=[
+                {
+                    "feature_id": feature_id,
+                    "conclusion": "disclosed",
+                    "evidence": f"Evidence for {feature_id}.",
+                }
+                for feature_id in ("F1", "F2")
+            ]),
+            epo_search=test_m3.M3Test.search_success,
+            compare_fetch_source=test_m3.M3Test.fetch_success,
+        )
+        self.base.base.candidates = []
+        self.base.base.round2_candidates = []
+        self.base.base._baseline()
+        self.assertEqual(
+            self.base.base._run(m4_11=True)["status"],
+            "m4_11_no_relevant_candidates",
+        )
+        self.assertEqual(
+            self.base._run_b1()["status"],
+            "m4_12b1_no_relevant_candidates",
+        )
+        calls = []
+
+        def judge(context):
+            calls.append(1)
+            return M51Test._judge(context)
+
+        result = runner.run_case(
+            self.base.base.workspace_root,
+            self.base.base.case_id,
+            fetch_sources={},
+            m5_1=True,
+            judge_agent=judge,
+        )
+        self.assertEqual(result["status"], "m5_1_judge_selected")
+        self.assertEqual(calls, [1])
+
     def test_manual_barrier_returns_waiting_without_judge_call(self):
         self.base.base.manual_docs = {"paper-b"}
         self.base.base.compare_mode = "round2_gap"

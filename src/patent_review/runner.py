@@ -19834,6 +19834,48 @@ def _m51_pointer(selection: Mapping[str, object]) -> dict:
     }
 
 
+def _m51_paper_search_completed_without_candidates(
+    database: Path, workspace: Path, case_id: str, terminal: Mapping[str, object],
+) -> bool:
+    rounds = terminal.get("rounds")
+    if not isinstance(rounds, list) or not rounds or not isinstance(rounds[-1], Mapping):
+        raise M2Error("M5.1 Paper terminal rounds are invalid")
+    last = rounds[-1]
+    round_id = last.get("round_id")
+    if not isinstance(round_id, str) or last.get("round_barrier") != "closed":
+        raise M2Error("M5.1 Paper terminal round is invalid")
+    pointer = _m411_pointer(
+        database, workspace, case_id, last.get("selected_paper"),
+        "M5.1 terminal Paper",
+    )
+    if pointer["task_key"] != f"paper:{round_id}":
+        raise M2Error("M5.1 terminal Paper task is invalid")
+    selected = _selection_json(database, workspace, case_id, pointer["task_key"])
+    if selected is None or pointer != {
+        "task_key": pointer["task_key"],
+        **{key: selected[0][key] for key in (
+            "attempt_id", "artifact_path", "artifact_sha256",
+        )},
+    }:
+        raise M2Error("M5.1 terminal Paper selection changed")
+    result = selected[1]
+    chain = _paper_selected(database, workspace, case_id, round_id, {
+        key: result.get(key)
+        for key in ("paper_search_goal", "input_contract", "input_contract_sha256")
+    })
+    if chain is None:
+        raise M2Error("M5.1 terminal Paper selection is missing")
+    _selection, result, candidates = chain
+    return (
+        not candidates
+        and result["candidate_count"] == 0
+        and result["excluded_duplicate_count"] == 0
+        and isinstance(result["successful_tool_call_count"], int)
+        and not isinstance(result["successful_tool_call_count"], bool)
+        and result["successful_tool_call_count"] > 0
+    )
+
+
 def _m51_gate(
     database: Path, workspace: Path, case_id: str,
 ) -> tuple[bool, str | None, str | None]:
@@ -19856,6 +19898,16 @@ def _m51_gate(
         if selected is None:
             continue
         value = selected[1]
+        if (
+            task_key == M412B1_TASK_KEY
+            and value.get("phase") == "terminal"
+            and value.get("status") == "closed"
+            and value.get("termination_reason") == "no_relevant_candidates"
+            and _m51_paper_search_completed_without_candidates(
+                database, workspace, case_id, value,
+            )
+        ):
+            return True, None, "complete"
         if task_key == "barrier:paper-loop":
             complete = value.get("status") == "closed" and not value.get("gap_feature_ids")
         elif task_key == "barrier:patent-coverage":
