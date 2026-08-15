@@ -6,6 +6,8 @@
 
 可用的 OpenCode MCP 工具固定为 `epo_get_patent_fulltext`、`annas_article_search`、`annas_article_download`、`PaddleOCR-VL_paddleocr_vl` 和 `DeepSeek-OCR-2_paddleocr_vl`；具体调用边界以 `fetch-document` skill 的当前 mode reference 为准。
 
+文件工具和 OCR 必须显式传任务消息中的绝对 `workspace_root`；不得从进程 cwd、全局 MCP 配置或 `./workspace` 猜测案件。launcher 只绑定调用者根，服务端再校验该案件根位于调用者根下的 `workspace/<case>/` 且含 `workflow_state.json`。
+
 ## 共同硬约束
 
 1. 任务必须包含绝对 `workspace_root`、`task_id`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`fulltext_output_file` 和 `candidate_file`；目标专利另传已知 `publication_number`，或仅传 `application_number` 由 fetch 内部发现唯一 A 公开号，二者不得混用或把申请号写成 `doc_id`。

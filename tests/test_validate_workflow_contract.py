@@ -1016,6 +1016,18 @@ class RetrievalContractValidationTest(unittest.TestCase):
         )
         self.assertEqual(errors, [])
 
+    def test_claim_coverage_ignores_english_dependency_prefix(self):
+        for claim, own_text in (
+            ("The method according to claim 1, wherein an added step", "an added step"),
+            ("The method of claim 4, wherein an added step", "an added step"),
+            ("The method according to claim 4 or 5, characterized in that an added step", "an added step"),
+        ):
+            with self.subTest(claim=claim):
+                self.assertEqual(
+                    VALIDATOR.claim_coverage_signature(claim),
+                    VALIDATOR.claim_coverage_signature(own_text),
+                )
+
     def test_claim_only_feature_rejects_specification_expansion(self):
         errors = []
         VALIDATOR.validate_feature_result(

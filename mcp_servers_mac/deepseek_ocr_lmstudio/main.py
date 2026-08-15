@@ -9,11 +9,13 @@ import os
 import pathlib
 import re
 import sys
-import tempfile
 import urllib.error
 import urllib.request
 import urllib.parse
 from typing import Optional
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from mcp_workspace import atomic_write_text, workspace_file
 
 BASE_URL = os.environ.get("LMSTUDIO_OCR_BASE_URL", "http://127.0.0.1:1234/v1").rstrip("/")
 MODEL_KEY = os.environ.get("LMSTUDIO_OCR_MODEL_KEY", "deepseek-ocr-2")
@@ -28,7 +30,11 @@ PROMPT = os.environ.get(
 )
 
 
-def _workspace_path(value: str, parameter: str) -> pathlib.Path:
+def _workspace_path(
+    value: str, parameter: str, workspace_root: Optional[str] = None
+) -> pathlib.Path:
+    if workspace_root is not None:
+        return workspace_file(value, workspace_root, parameter, must_exist=parameter == "input_data")
     root_value = os.environ.get("PATENT_WORKSPACE_ROOT")
     if not root_value:
         raise RuntimeError("PATENT_WORKSPACE_ROOT must be set for OCR file access")
@@ -195,23 +201,23 @@ def _chat_completion(image, prompt: Optional[str] = None) -> str:
 
 
 def _atomic_write(path: pathlib.Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, delete=False
-    ) as handle:
-        handle.write(text)
-        temporary = pathlib.Path(handle.name)
-    os.replace(temporary, path)
+    atomic_write_text(path, text, prefix=".deepseek-ocr-")
 
 
 def _lmstudio_ocr(
     input_data: str,
     output_file: Optional[str] = None,
     file_type: Optional[str] = None,
+    workspace_root: Optional[str] = None,
 ) -> str:
-    path = _workspace_path(input_data, "input_data")
+    path = _workspace_path(input_data, "input_data", workspace_root)
     if not path.is_file():
         raise FileNotFoundError(f"File not found: {input_data}")
+    output_path = (
+        _workspace_path(output_file, "output_file", workspace_root)
+        if output_file
+        else None
+    )
     instance_id = _ensure_backend()
     try:
         parts = []
@@ -220,8 +226,8 @@ def _lmstudio_ocr(
         markdown = "\n\n".join(part for part in parts if part.strip())
         if not markdown:
             raise RuntimeError("DeepSeek OCR produced no text")
-        if output_file:
-            _atomic_write(_workspace_path(output_file, "output_file"), markdown)
+        if output_path is not None:
+            _atomic_write(output_path, markdown)
             return json.dumps(
                 {
                     "status": "success",
@@ -249,12 +255,12 @@ TOOLS = [
             "properties": {
                 "input_data": {
                     "type": "string",
-                    "description": "Absolute path to a local PDF or image under PATENT_WORKSPACE_ROOT.",
+                    "description": "Absolute path to a local PDF or image under workspace_root.",
                 },
                 "output_file": {
                     "type": "string",
                     "description": (
-                        "Absolute path under PATENT_WORKSPACE_ROOT where extracted markdown should be written. "
+                        "Absolute path under workspace_root where extracted markdown should be written. "
                         "When provided, returns {status, output_file, char_count} instead of full text. "
                         "Recommended for all patent full-text extraction to avoid context overflow."
                     ),
@@ -264,8 +270,12 @@ TOOLS = [
                     "enum": ["pdf", "image"],
                     "description": "File type override. Auto-detected from file extension when omitted.",
                 },
+                "workspace_root": {
+                    "type": "string",
+                    "description": "Absolute existing case directory under the caller's workspace/ directory; it must contain workflow_state.json.",
+                },
             },
-            "required": ["input_data"],
+            "required": ["input_data", "workspace_root"],
         },
     }
 ]
@@ -296,6 +306,7 @@ async def _handle(request: dict) -> Optional[dict]:
                 arguments["input_data"],
                 arguments.get("output_file"),
                 arguments.get("file_type"),
+                arguments["workspace_root"],
             )
             return {
                 "jsonrpc": "2.0",

@@ -666,3 +666,87 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
+
+func strictCaseRoot(t *testing.T, caller, name string) string {
+	t.Helper()
+	root := filepath.Join(caller, "patent", "workspace", name)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "workflow_state.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func TestExplicitWorkspaceRootBoundaryMatrix(t *testing.T) {
+	caller := t.TempDir()
+	caseRoot := strictCaseRoot(t, caller, "CN1A1")
+	sibling := strictCaseRoot(t, caller, "CN2A1")
+	outsideCaller := t.TempDir()
+	outsideCase := strictCaseRoot(t, outsideCaller, "CN3A1")
+	t.Setenv("MCP_CALLER_WORKSPACE_ROOT", caller)
+
+	insideParent := filepath.Join(caseRoot, "attempts")
+	if err := os.Mkdir(insideParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if handle, err := openWorkspaceOutputForRoot(caseRoot, filepath.Join(insideParent, "evidence.json")); err != nil {
+		t.Fatal(err)
+	} else if err := handle.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	outside := t.TempDir()
+	link := filepath.Join(caseRoot, "escape")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	checks := []struct {
+		name string
+		root string
+		path string
+		want string
+	}{
+		{"sibling", caseRoot, filepath.Join(sibling, "evidence.json"), "output_file"},
+		{"caller escape", caseRoot, filepath.Join(outsideCase, "evidence.json"), "output_file"},
+		{"relative root", "relative", filepath.Join(caseRoot, "evidence.json"), "absolute"},
+		{"relative output", caseRoot, "relative.json", "absolute"},
+		{"symlink escape", caseRoot, filepath.Join(link, "evidence.json"), "output_file"},
+	}
+	for _, check := range checks {
+		t.Run(check.name, func(t *testing.T) {
+			if _, err := openWorkspaceOutputForRoot(check.root, check.path); err == nil || !strings.Contains(err.Error(), check.want) {
+				t.Fatalf("got %v, want error containing %q", err, check.want)
+			}
+		})
+	}
+	missingState := filepath.Join(caller, "patent", "workspace", "missing")
+	if err := os.MkdirAll(missingState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openWorkspaceOutputForRoot(missingState, filepath.Join(missingState, "evidence.json")); err == nil || !strings.Contains(err.Error(), "workflow_state.json") {
+		t.Fatalf("missing state was accepted: %v", err)
+	}
+}
+
+func TestExplicitWorkspaceRootRejectsBeforePatSnapRequest(t *testing.T) {
+	caller := t.TempDir()
+	valid := strictCaseRoot(t, caller, "CN1A1")
+	t.Setenv("MCP_CALLER_WORKSPACE_ROOT", caller)
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) { hits++ }))
+	defer server.Close()
+	client := fakeClient(server, "test-key")
+	missing := filepath.Join(caller, "patent", "workspace", "missing")
+	args, err := json.Marshal(searchArgs{QueryText: "TACD:(battery)", OutputFile: filepath.Join(valid, "evidence.json"), WorkspaceRoot: missing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handleSearchPatents(context.Background(), client, args); err == nil {
+		t.Fatal("invalid workspace_root reached PatSnap")
+	}
+	if hits != 0 {
+		t.Fatalf("PatSnap received %d requests before workspace validation", hits)
+	}
+}

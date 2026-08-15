@@ -1,6 +1,9 @@
+import asyncio
 import importlib.util
 import json
 import os
+import tempfile
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -112,3 +115,73 @@ def test_ocr_paths_must_stay_within_workspace(tmp_path):
             assert "PATENT_WORKSPACE_ROOT" in str(exc)
         else:
             raise AssertionError("expected path outside workspace to fail")
+
+
+def test_strict_workspace_root_rejects_output_before_ocr_network(tmp_path):
+    caller = tmp_path / "container"
+    case = caller / "patent" / "workspace" / "CN1A1"
+    case.mkdir(parents=True)
+    (case / "workflow_state.json").write_text("{}", encoding="utf-8")
+    source = case / "input.pdf"
+    source.write_bytes(b"pdf")
+    outside = tmp_path / "outside.md"
+
+    with mock.patch.dict(os.environ, {"MCP_CALLER_WORKSPACE_ROOT": str(caller)}):
+        with mock.patch.object(deepseek, "_ensure_backend") as ensure:
+            try:
+                deepseek._lmstudio_ocr(str(source), str(outside), "pdf", str(case))
+            except ValueError as exc:
+                assert "workspace_root" in str(exc)
+            else:
+                raise AssertionError("workspace escape was accepted")
+        ensure.assert_not_called()
+
+    with mock.patch.dict(os.environ, {"MCP_CALLER_WORKSPACE_ROOT": str(caller)}):
+        called = False
+
+        async def fake_ocr(_path):
+            nonlocal called
+            called = True
+            return "unused"
+
+        with mock.patch.object(paddle, "_call_aistudio", side_effect=fake_ocr):
+            try:
+                asyncio.run(paddle._paddleocr_vl(str(source), str(outside), "pdf", str(case)))
+            except ValueError as exc:
+                assert "workspace_root" in str(exc)
+            else:
+                raise AssertionError("PaddleOCR workspace escape was accepted")
+        assert not called
+
+
+class OcrWorkspaceContractTest(unittest.TestCase):
+    def test_both_ocr_tools_require_workspace_root(self):
+        for module in (deepseek, paddle):
+            self.assertIn("workspace_root", module.TOOLS[0]["inputSchema"]["required"])
+
+    def test_both_ocr_tools_reject_escape_before_network(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            caller = base / "container"
+            case = caller / "patent" / "workspace" / "CN1A1"
+            case.mkdir(parents=True)
+            (case / "workflow_state.json").write_text("{}", encoding="utf-8")
+            source = case / "input.pdf"
+            source.write_bytes(b"pdf")
+            outside = base / "outside.md"
+            with mock.patch.dict(os.environ, {"MCP_CALLER_WORKSPACE_ROOT": str(caller)}):
+                with mock.patch.object(deepseek, "_ensure_backend") as ensure:
+                    with self.assertRaises(ValueError):
+                        deepseek._lmstudio_ocr(str(source), str(outside), "pdf", str(case))
+                    ensure.assert_not_called()
+                called = False
+
+                async def fake_ocr(_path):
+                    nonlocal called
+                    called = True
+                    return "unused"
+
+                with mock.patch.object(paddle, "_call_aistudio", side_effect=fake_ocr):
+                    with self.assertRaises(ValueError):
+                        asyncio.run(paddle._paddleocr_vl(str(source), str(outside), "pdf", str(case)))
+                self.assertFalse(called)

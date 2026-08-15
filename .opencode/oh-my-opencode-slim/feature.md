@@ -19,7 +19,7 @@
 ## 特征拆分铁律
 
 1. **全面提取，逐字锚定：** 独立权利要求中的每个步骤/特征均须提取，写入逐字 `claim_quote`，并标注 `source_claim: 1, source_claim_type: "independent"`；从属权利要求中引入的新特征也须提取，标注对应的 `source_claim` 编号和 `source_claim_type: "dependent"`。每个特征还必须标注 `source_claim_category`（如 `method`、`apparatus`、`system`、`storage_medium`）；它表示权利要求类别，不得用 `feature_type=structure` 代替。特征数量不设上限，以权利要求书内容为准。
-2. **完整逐字覆盖：** 不删除“包括”“包含”“其特征在于”等影响范围的正文词；只把依赖引用前缀、编号、纯标点和空白交给 validator 的机械规范化。每个 claim 可拆成一个或多个 F，但 anchor 必须按序、不重叠并覆盖完整技术正文。
+2. **完整逐字覆盖：** 不删除“包括”“包含”“其特征在于”等影响范围的正文词；只把中英文依赖引用前缀（如“根据权利要求1所述”或 `The method according to claim 1, wherein`）、编号、纯标点和空白交给 validator 的机械规范化。每个 claim 可拆成一个或多个 F，但 anchor 必须按序、不重叠并覆盖完整技术正文。
 3. **从属项闭环：** 从属项自身新增正文必须拆成 `is_essential: true` 的 F；继承关系不靠 F 上的 false，而由 task_info 的 `depends_on` 机械生成 `claim_feature_sets.necessary_feature_ids`。
 4. **召回表达：** 在各自 `claim_quote` 边界内生成中文同义词、2-4 个中文检索短语、英文直译、地道表达、英文同义词和 2-5 个机器翻译变体。它们全部标记为 `retrieval_only` 语义，供 Search 双轨使用，不能进入 Compare/Judge 的法律匹配。
 
@@ -69,7 +69,7 @@
 - 上位概念（如"容器"→"vessel", "container", "receptacle"）
 - **机器翻译变体**：根据中文技术词生成 2-5 个 EPO 中日韩专利可能出现的生硬直译，写入 `translation_variants_en`。它不得与 `feature_native_en` / `synonyms_en` 混为一组；例如“数据血缘”可同时保留地道表达 `data lineage` 与机器翻译变体 `blood relationship` / `data blood relationship` / `consanguinity`。
 - **EPO 检索核心词**：提取 2-4 个最具检索价值的英文核心术语，用于构建精确检索式
-- **中文检索素材**：`synonyms_cn` 必须为非空字符串数组；`key_terms_cn` 必须为 2-4 个非空、完整的中文术语或短语。它们只作为后续检索素材，不展开为查询语法。
+- **中文检索素材**：`synonyms_cn` 必须为非空字符串数组；`key_terms_cn` 必须为 2-4 个非空、完整的中文术语或短语。每个条目只允许中英文、数字、空格、`/`、`-`，不得含逗号、括号等其他标点。它们只作为后续检索素材，不展开为查询语法。
 - **CQL 截断形式（必须）**：`key_terms_en` 中的每个词必须使用 CQL 右截断符 `*` 处理词形变化，取词干后加 `*`。例如：
   - `classification` → `classif*`（匹配 classification/classify/classified/classifier）
   - `generating` → `generat*`（匹配 generate/generating/generation/generative）
@@ -144,7 +144,7 @@ Feature 只输出检索素材，不生成 `TACD:(...)`、`W/2`、`SENTENCE`、`$
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | task_info_sha256 / claims_sha256 | string | 实际 task_info.json 字节及 claims 数组的 SHA-256 |
-| claim_feature_sets | array | 每项 claim 的自身 F、继承 F 和 necessary_feature_ids；由 depends_on 机械闭环 |
+| claim_feature_sets | array | 每项 claim 的自身 F、继承 F 和 necessary_feature_ids；按 `own_feature_ids`、逐个父项的 `necessary_feature_ids` 去重继承、`own + inherited` 的固定顺序由 depends_on 机械闭环 |
 
 ### atomic_features 字段说明
 

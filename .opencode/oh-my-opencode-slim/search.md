@@ -5,6 +5,8 @@
 
 可用的 OpenCode MCP 工具固定为 `epo_search_patents`、`epo_get_patent_abstracts`、`epo_get_usage_stats` 和 `patsnap-search-mcp_search_patents`。
 
+`patsnap-search-mcp_search_patents` 和 `epo_get_patent_abstracts` 必须传绝对 `workspace_root`；带 `output_file` 的 `epo_search_patents` 也必须传它。纯内联 EPO 搜索可省略 `workspace_root`。所有 MCP 路径必须在该案件根内，不能从 cwd、全局配置或目录扫描猜测。
+
 **你无权进行任何法理审查。**
 
 ## 工作目录
@@ -174,7 +176,8 @@ epo_search_patents({
   keywords: "(ta=sentence prox/distance<=3 ta=segment*) AND (ta=word prox/distance<=3 ta=embed*)",
   max_results: 80,
   pub_date_before: "{prior_art_cutoff_date}",
-  output_file: "{project_path}/workspace/{publication_number}/{log_dir}/{purpose}.json"
+  output_file: "{workspace_root}/{log_dir}/{purpose}.json",
+  workspace_root: "{workspace_root}"
 })
 ```
 

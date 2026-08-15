@@ -307,17 +307,17 @@ def validate_contract() -> list[str]:
     require(not any((ROOT / ".claude" / "rules").glob("*.md")), ".claude/rules must be replaced by explicit skill references", errors)
 
     markers = {
-        "AGENTS.md": ["OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true opencode", "orchestrator", "workspace_root", "selected pointers"],
+        "AGENTS.md": ["OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true opencode", "orchestrator", "workspace_root", "selected pointers", "MCP launchers bind only the caller root"],
         ".opencode/oh-my-opencode-slim/orchestrator.md": ["内部名称是 `orchestrator`", "OpenCode 原生 `task`", "task_key + attempt_id", "patent-workflow", "patent-evidence-output", "reply-office-action.md", "scripts/restart_task.py", "scripts/build_task_info.py", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\""],
         ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "references/reply-office-action.md", "never ask a subagent"],
         ".claude/skills/patent-evidence-output/SKILL.md": ["references/external-prior-art.md", "references/common-knowledge.md", "references/report-output.md", "Do not infer or auto-load"],
-        ".opencode/oh-my-opencode-slim/fetch.md": ["mode\": \"target_patent", "case_document", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "PaddleOCR-VL_paddleocr_vl", "DeepSeek-OCR-2_paddleocr_vl", "annas_article_download", "机器生成模板", "start_reply_case_document_attempt.py", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify"],
+        ".opencode/oh-my-opencode-slim/fetch.md": ["mode\": \"target_patent", "case_document", "workspace_root", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "PaddleOCR-VL_paddleocr_vl", "DeepSeek-OCR-2_paddleocr_vl", "annas_article_download", "机器生成模板", "start_reply_case_document_attempt.py", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify"],
         ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "references/case-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
-        ".claude/skills/fetch-document/references/patent-fulltext.md": ["local_pdf_path", "local_pdf_ocr", "`local_pdf`", "`paddleocr_vl`", "`deepseek_ocr_2`", "Never call EPO fulltext for a CN", "fetch_google_patent.py", "never the HTML candidate or formal full text", "Copy its `attempts`", "DeepSeek-OCR-2_paddleocr_vl", "if both OCR MCPs fail", "generated result template"],
-        ".claude/skills/fetch-document/references/paper-doi.md": ["PaddleOCR-VL_paddleocr_vl", "DeepSeek-OCR-2_paddleocr_vl", "Never replace failed/unavailable OCR MCP calls", "public_open_access_pdf_ocr", "exact DOI only"],
+        ".claude/skills/fetch-document/references/patent-fulltext.md": ["local_pdf_path", "local_pdf_ocr", "workspace_root", "`local_pdf`", "`paddleocr_vl`", "`deepseek_ocr_2`", "Never call EPO fulltext for a CN", "fetch_google_patent.py", "never the HTML candidate or formal full text", "Copy its `attempts`", "DeepSeek-OCR-2_paddleocr_vl", "if both OCR MCPs fail", "generated result template"],
+        ".claude/skills/fetch-document/references/paper-doi.md": ["PaddleOCR-VL_paddleocr_vl", "DeepSeek-OCR-2_paddleocr_vl", "workspace_root", "Never replace failed/unavailable OCR MCP calls", "public_open_access_pdf_ocr", "exact DOI only"],
         ".claude/skills/fetch-document/scripts/fetch_google_patent.py": ["--fulltext-output-file", "os.replace", '"attempts"'],
         ".claude/skills/fetch-document/references/result-contract.json": ["common_required", "attempt_required", "identity_required", "local_pdf_ocr", "case_document"],
-        ".claude/skills/fetch-document/references/case-document.md": ["start_reply_case_document_attempt.py", "--verify", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED"],
+        ".claude/skills/fetch-document/references/case-document.md": ["start_reply_case_document_attempt.py", "--verify", "workspace_root", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED"],
         ".claude/skills/fetch-document/scripts/validate_fetch_result.py": ["load_contract", "template_for_mode", "char_count mismatch", "local_pdf_ocr attempts must use only local PDF or OCR sources", "case_document source_copy_path must be an immutable reply input path"],
         "mcp_servers_mac/epo-ops-mcp/main.go": ["EPO OPS fulltext does not support CN publications", "get_patent_fulltext"],
         ".opencode/oh-my-opencode-slim/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径", "CLAIM_ONLY_FEATURE_REQUIRED"],
@@ -547,7 +547,17 @@ def normalize_claim_fragment(value: object) -> str:
 
 
 _CLAIM_REFERENCE_RE = re.compile(
-    r"^\s*(?:根据|如)权利要求[0-9、,，或和至到\-–\s]+所述(?:的)?"
+    r"^\s*(?:"
+    r"(?:根据|如)权利要求[0-9、,，或和至到\-–\s]+所述(?:的)?"
+    r"|(?:The|A|An)\s+[^,;:.]{1,160}?\s+(?:according\s+to|of)\s+"
+    r"(?:any\s+(?:one\s+)?of\s+)?claims?\s+\d+"
+    r"(?:\s*(?:,|or|and|to|-|–)\s*\d+)*"
+    r")",
+    re.IGNORECASE,
+)
+_ENGLISH_CLAIM_LINK_RE = re.compile(
+    r"^[\s,;:.]*(?:wherein|characterized\s+(?:in\s+that|by))\b[\s,;:.]*",
+    re.IGNORECASE,
 )
 _CLAIM_COVERAGE_PUNCT_RE = re.compile(r"[，,；;。.!！:：、()（）\[\]【】{}<>《》\"'“”‘’/\\]")
 
@@ -558,6 +568,7 @@ def claim_coverage_signature(value: object) -> str:
         return ""
     text = unicodedata.normalize("NFKC", value)
     text = _CLAIM_REFERENCE_RE.sub("", text)
+    text = _ENGLISH_CLAIM_LINK_RE.sub("", text)
     text = _CLAIM_COVERAGE_PUNCT_RE.sub("", text)
     return re.sub(r"\s+", "", text)
 

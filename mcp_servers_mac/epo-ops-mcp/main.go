@@ -68,6 +68,7 @@ type SearchArgs struct {
 	MaxResults    int    `json:"max_results"`
 	PubDateBefore string `json:"pub_date_before"`
 	OutputFile    string `json:"output_file"`
+	WorkspaceRoot string `json:"workspace_root"`
 }
 
 type SearchResultItem struct {
@@ -179,6 +180,70 @@ func (h *workspaceOutputHandle) Close() error {
 	return firstErr
 }
 
+func validateCaseWorkspaceRoot(workspaceRoot string) (string, string, error) {
+	if !filepath.IsAbs(workspaceRoot) {
+		return "", "", fmt.Errorf("workspace_root must be an absolute path")
+	}
+	caller := strings.TrimSpace(os.Getenv("MCP_CALLER_WORKSPACE_ROOT"))
+	if caller == "" || !filepath.IsAbs(caller) {
+		return "", "", fmt.Errorf("MCP_CALLER_WORKSPACE_ROOT must be set to an absolute directory")
+	}
+	configuredCaller, err := filepath.Abs(caller)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid MCP_CALLER_WORKSPACE_ROOT: %w", err)
+	}
+	callerPath, err := filepath.EvalSymlinks(configuredCaller)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve MCP_CALLER_WORKSPACE_ROOT: %w", err)
+	}
+	callerInfo, err := os.Stat(callerPath)
+	if err != nil || !callerInfo.IsDir() {
+		return "", "", fmt.Errorf("MCP_CALLER_WORKSPACE_ROOT must be a directory")
+	}
+	home, _ := os.UserHomeDir()
+	if callerPath == filepath.Dir(callerPath) || (home != "" && callerPath == home) {
+		return "", "", fmt.Errorf("MCP_CALLER_WORKSPACE_ROOT must not be / or the user home")
+	}
+	configuredRoot, err := filepath.Abs(workspaceRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid workspace_root: %w", err)
+	}
+	rootPath, err := filepath.EvalSymlinks(configuredRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve workspace_root: %w", err)
+	}
+	rootInfo, err := os.Stat(rootPath)
+	if err != nil || !rootInfo.IsDir() {
+		return "", "", fmt.Errorf("workspace_root must be an existing directory")
+	}
+	if rootPath == filepath.Dir(rootPath) || (home != "" && rootPath == home) {
+		return "", "", fmt.Errorf("workspace_root must not be / or the user home")
+	}
+	if filepath.Base(filepath.Dir(rootPath)) != "workspace" {
+		return "", "", fmt.Errorf("workspace_root must be a case directory directly under workspace")
+	}
+	relative, err := filepath.Rel(callerPath, rootPath)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", "", fmt.Errorf("workspace_root must stay under MCP_CALLER_WORKSPACE_ROOT")
+	}
+	stateInfo, err := os.Lstat(filepath.Join(rootPath, "workflow_state.json"))
+	if err != nil {
+		return "", "", fmt.Errorf("workspace_root must contain workflow_state.json")
+	}
+	if stateInfo.Mode()&os.ModeSymlink != 0 || !stateInfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("workflow_state.json must be a regular file")
+	}
+	return configuredRoot, rootPath, nil
+}
+
+func resolveWorkspaceOutputForRoot(workspaceRoot, outputFile string) (string, string, string, string, error) {
+	configuredRootPath, rootPath, err := validateCaseWorkspaceRoot(workspaceRoot)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	return resolveWorkspaceOutputFromRoot(configuredRootPath, rootPath, outputFile)
+}
+
 func resolveWorkspaceOutput(outputFile string) (string, string, string, string, error) {
 	if !filepath.IsAbs(outputFile) {
 		return "", "", "", "", fmt.Errorf("output_file must be an absolute path under PATENT_WORKSPACE_ROOT")
@@ -216,6 +281,31 @@ func resolveWorkspaceOutput(outputFile string) (string, string, string, string, 
 	return outputPath, configuredRootPath, rootPath, requestedParentPath, nil
 }
 
+func resolveWorkspaceOutputFromRoot(configuredRootPath, rootPath, outputFile string) (string, string, string, string, error) {
+	if !filepath.IsAbs(outputFile) {
+		return "", "", "", "", fmt.Errorf("output_file must be an absolute path under workspace_root")
+	}
+	outputPath, err := filepath.Abs(outputFile)
+	if err != nil {
+		return "", "", "", "", fmt.Errorf("invalid output_file: %w", err)
+	}
+	requestedParentPath := filepath.Dir(outputPath)
+	parentPath, err := filepath.EvalSymlinks(requestedParentPath)
+	if err != nil {
+		return "", "", "", "", fmt.Errorf("output_file parent must already exist: %w", err)
+	}
+	parentInfo, err := os.Stat(parentPath)
+	if err != nil || !parentInfo.IsDir() {
+		return "", "", "", "", fmt.Errorf("output_file parent must be a directory: %w", err)
+	}
+	outputPath = filepath.Join(parentPath, filepath.Base(outputPath))
+	relative, err := filepath.Rel(rootPath, parentPath)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", "", "", "", fmt.Errorf("output_file must stay under workspace_root")
+	}
+	return outputPath, configuredRootPath, rootPath, requestedParentPath, nil
+}
+
 func workspaceOutputPath(outputFile string) (string, error) {
 	outputPath, _, _, _, err := resolveWorkspaceOutput(outputFile)
 	return outputPath, err
@@ -223,6 +313,15 @@ func workspaceOutputPath(outputFile string) (string, error) {
 
 func openWorkspaceOutput(outputFile string) (*workspaceOutputHandle, error) {
 	outputPath, configuredRootPath, rootPath, requestedParentPath, err := resolveWorkspaceOutput(outputFile)
+	return openWorkspaceOutputResolved(outputPath, configuredRootPath, rootPath, requestedParentPath, err)
+}
+
+func openWorkspaceOutputForRoot(workspaceRoot, outputFile string) (*workspaceOutputHandle, error) {
+	outputPath, configuredRootPath, rootPath, requestedParentPath, err := resolveWorkspaceOutputForRoot(workspaceRoot, outputFile)
+	return openWorkspaceOutputResolved(outputPath, configuredRootPath, rootPath, requestedParentPath, err)
+}
+
+func openWorkspaceOutputResolved(outputPath, configuredRootPath, rootPath, requestedParentPath string, err error) (*workspaceOutputHandle, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -551,6 +650,7 @@ type FulltextArgs struct {
 type AbstractArgs struct {
 	PublicationNumbers []string `json:"publication_numbers"`
 	OutputFile         string   `json:"output_file"`
+	WorkspaceRoot      string   `json:"workspace_root"`
 }
 
 type abstractRequestEvidence struct {
@@ -1380,7 +1480,13 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 	outputFile := ""
 	var outputHandle *workspaceOutputHandle
 	if args.OutputFile != "" {
+		if strings.TrimSpace(args.WorkspaceRoot) == "" && strings.TrimSpace(os.Getenv("MCP_CALLER_WORKSPACE_ROOT")) != "" {
+			return "", fmt.Errorf("workspace_root is required when output_file is provided")
+		}
 		handle, err := openWorkspaceOutput(args.OutputFile)
+		if strings.TrimSpace(args.WorkspaceRoot) != "" {
+			handle, err = openWorkspaceOutputForRoot(args.WorkspaceRoot, args.OutputFile)
+		}
 		if err != nil {
 			return "", err
 		}
@@ -1477,7 +1583,13 @@ func handleGetPatentAbstracts(ctx context.Context, client *publishedSearchClient
 		seen[publicationNumber] = struct{}{}
 		normalized = append(normalized, publicationNumber)
 	}
+	if strings.TrimSpace(args.WorkspaceRoot) == "" && strings.TrimSpace(os.Getenv("MCP_CALLER_WORKSPACE_ROOT")) != "" {
+		return "", fmt.Errorf("workspace_root is required")
+	}
 	outputHandle, err := openWorkspaceOutput(args.OutputFile)
+	if strings.TrimSpace(args.WorkspaceRoot) != "" {
+		outputHandle, err = openWorkspaceOutputForRoot(args.WorkspaceRoot, args.OutputFile)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -1737,7 +1849,11 @@ func toolsListResult() interface{} {
 						},
 						"output_file": map[string]interface{}{
 							"type":        "string",
-							"description": "可选，将完整结果保存到 PATENT_WORKSPACE_ROOT 下、父目录已存在的绝对路径，仅返回总数和路径",
+							"description": "可选，将完整结果保存到 workspace_root 下、父目录已存在的绝对路径，仅返回总数和路径；提供时必须同时传 workspace_root",
+						},
+						"workspace_root": map[string]interface{}{
+							"type":        "string",
+							"description": "output_file 的绝对案件根；必须位于 MCP_CALLER_WORKSPACE_ROOT/workspace/<case> 并含 workflow_state.json",
 						},
 					},
 				},
@@ -1763,7 +1879,7 @@ func toolsListResult() interface{} {
 				"inputSchema": map[string]interface{}{
 					"type":                 "object",
 					"additionalProperties": false,
-					"required":             []string{"publication_numbers", "output_file"},
+					"required":             []string{"publication_numbers", "output_file", "workspace_root"},
 					"properties": map[string]interface{}{
 						"publication_numbers": map[string]interface{}{
 							"type":        "array",
@@ -1773,7 +1889,11 @@ func toolsListResult() interface{} {
 						},
 						"output_file": map[string]interface{}{
 							"type":        "string",
-							"description": "PATENT_WORKSPACE_ROOT 下、父目录已存在的绝对证据文件路径。",
+							"description": "workspace_root 下、父目录已存在的绝对证据文件路径。",
+						},
+						"workspace_root": map[string]interface{}{
+							"type":        "string",
+							"description": "绝对案件根；必须位于 MCP_CALLER_WORKSPACE_ROOT/workspace/<case> 并含 workflow_state.json。",
 						},
 					},
 				},
