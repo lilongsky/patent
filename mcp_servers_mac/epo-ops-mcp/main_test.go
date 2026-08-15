@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -1133,4 +1134,77 @@ func TestExplicitWorkspaceRootRejectsBeforeEPORequest(t *testing.T) {
 	if hits != 0 {
 		t.Fatalf("EPO received %d requests before workspace validation", hits)
 	}
+}
+
+func TestExplicitWorkspaceRootDoesNotLeakLegacyOutputHandle(t *testing.T) {
+	fdDir := "/dev/fd"
+	if runtime.GOOS == "linux" {
+		fdDir = "/proc/self/fd"
+	}
+	countFDs := func() int {
+		directory, err := os.Open(fdDir)
+		if err != nil {
+			t.Skipf("fd directory unavailable: %v", err)
+		}
+		entries, err := directory.Readdirnames(-1)
+		_ = directory.Close()
+		if err != nil {
+			t.Skipf("fd directory unavailable: %v", err)
+		}
+		return len(entries)
+	}
+
+	t.Run("search", func(t *testing.T) {
+		caller := t.TempDir()
+		caseRoot := strictCaseRoot(t, caller, "CN1A1")
+		t.Setenv("MCP_CALLER_WORKSPACE_ROOT", caller)
+		t.Setenv("PATENT_WORKSPACE_ROOT", caller)
+		raw, err := json.Marshal(SearchArgs{
+			Keywords:      "(",
+			OutputFile:    filepath.Join(caseRoot, "evidence.json"),
+			WorkspaceRoot: caseRoot,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := countFDs()
+		for range 4 {
+			if _, err := handleSearchPatents(context.Background(), nil, raw); err == nil {
+				t.Fatal("invalid CQL unexpectedly passed")
+			}
+		}
+		if leaked := countFDs() - before; leaked > 1 {
+			t.Fatalf("explicit workspace search leaked %d file descriptors", leaked)
+		}
+	})
+
+	t.Run("abstracts", func(t *testing.T) {
+		caller := t.TempDir()
+		caseRoot := strictCaseRoot(t, caller, "CN1A1")
+		t.Setenv("MCP_CALLER_WORKSPACE_ROOT", caller)
+		t.Setenv("PATENT_WORKSPACE_ROOT", caller)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, abstractTestXML([]string{"CN1A1"}, false))
+		}))
+		defer server.Close()
+		client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+		before := countFDs()
+		for index := range 4 {
+			raw, err := json.Marshal(AbstractArgs{
+				PublicationNumbers: []string{"CN1A1"},
+				OutputFile:         filepath.Join(caseRoot, fmt.Sprintf("abstract-%d.json", index)),
+				WorkspaceRoot:      caseRoot,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := handleGetPatentAbstracts(context.Background(), client, raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+		server.CloseClientConnections()
+		if leaked := countFDs() - before; leaked > 1 {
+			t.Fatalf("explicit workspace abstracts leaked %d file descriptors", leaked)
+		}
+	})
 }

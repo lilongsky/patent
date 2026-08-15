@@ -1483,9 +1483,12 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		if strings.TrimSpace(args.WorkspaceRoot) == "" && strings.TrimSpace(os.Getenv("MCP_CALLER_WORKSPACE_ROOT")) != "" {
 			return "", fmt.Errorf("workspace_root is required when output_file is provided")
 		}
-		handle, err := openWorkspaceOutput(args.OutputFile)
+		var handle *workspaceOutputHandle
+		var err error
 		if strings.TrimSpace(args.WorkspaceRoot) != "" {
 			handle, err = openWorkspaceOutputForRoot(args.WorkspaceRoot, args.OutputFile)
+		} else {
+			handle, err = openWorkspaceOutput(args.OutputFile)
 		}
 		if err != nil {
 			return "", err
@@ -1586,9 +1589,12 @@ func handleGetPatentAbstracts(ctx context.Context, client *publishedSearchClient
 	if strings.TrimSpace(args.WorkspaceRoot) == "" && strings.TrimSpace(os.Getenv("MCP_CALLER_WORKSPACE_ROOT")) != "" {
 		return "", fmt.Errorf("workspace_root is required")
 	}
-	outputHandle, err := openWorkspaceOutput(args.OutputFile)
+	var outputHandle *workspaceOutputHandle
+	var err error
 	if strings.TrimSpace(args.WorkspaceRoot) != "" {
 		outputHandle, err = openWorkspaceOutputForRoot(args.WorkspaceRoot, args.OutputFile)
+	} else {
+		outputHandle, err = openWorkspaceOutput(args.OutputFile)
 	}
 	if err != nil {
 		return "", err
