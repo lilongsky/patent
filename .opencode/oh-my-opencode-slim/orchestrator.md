@@ -11,6 +11,13 @@
 - 共享文件是唯一事实来源。每个任务位于绝对 `workspace_root`（`workspace/{publication_number}/`）；state 中的相对路径和新结果 `attempts/{task_key_fs}/{attempt_id}/` 都必须相对此根解析，由 selected pointers 串联，禁止相对进程 cwd 解析。
 - 已有非空 `workspace_root` 默认只做断点恢复，不得在旧 state 中新增 `restart_epoch`、重跑 target Fetch 或重建 `task_info.json`。只有用户明确确认完整重新开始、且 `running_tasks` 为空时，才在登记任何新 attempt 前运行 `python3 scripts/restart_task.py --workspace-root "{workspace_root}" --confirm-publication-number "{publication_number}"`；该 helper 将旧 run 整体原样移入 `workspace/.history/{publication_number}/run_NNN/` 并重建空 workspace。helper 非零退出时停止，禁止手工移动、覆盖或删除旧文件。
 
+## 用户授权例外
+
+- 用户可对当前案件明确授权突破其点名的任意**流程策略**限制，包括重试次数、已 abandoned 状态、阶段路由和 agent 职责边界；授权可以是单次，也可以明确持续到该任务成功或用户撤销。本节优先于本项目其他流程策略限制，不能再以“已达两次 attempt”要求整案归档。
+- 继续使用原 `workspace_root`、原 `task_key` 和递增的新 `attempt_id`，保留并显式引用全部既有 attempt 与 selected 上游结果；用户没有要求完整重开时不得调用 `scripts/restart_task.py`。
+- 每个受影响 attempt 都登记 `user_authorized_override: {"authorized_by":"user","scope":[...],"reason":"...","executor":"..."}`；`scope` 只覆盖用户点名的规则，`executor` 记录实际执行者。职责例外允许协调者执行或重新分配专业 agent 的工作，但结果仍必须满足该逻辑 task 的 schema、来源和校验合同。
+- 用户授权不能覆盖旧 attempt、逃逸 `workspace_root`、伪造或降低证据/结果校验、泄露凭据，或绕过受检 helper、锁和原子 state 写入；这些是数据完整性边界，不是流程策略。
+
 ## 硬边界
 
 - 只有协调者可写 `task_info.json`、`workflow_state.json`、`report.json` 和最终 `report.md`；`report` agent 只返回完整 Markdown，协调者不得改写其内容。目标 Fetch 成功并选择其精确 result/fulltext pointer 后，协调者必须运行 `python3 scripts/build_task_info.py --workspace-root "{workspace_root}"`，且只能以该 helper 从 selected 目标全文原子创建或补齐 `task_info.json`；helper 同步校验 `workflow_state.json` 中的 cutoff 镜像并拒绝冲突/下游已有结果后的字节覆盖；helper 非零退出时停止，禁止手工从摘要补写。

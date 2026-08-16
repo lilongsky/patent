@@ -3597,6 +3597,25 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
     def test_completed_selected_paper_attempt_passes(self):
         self.assertEqual(VALIDATOR.validate_task_workspace(self.make_task()), [])
 
+    def test_user_authorized_override_is_audited(self):
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        attempt = state["tasks"]["fetch:paper_001"]["attempts"][0]
+        attempt["user_authorized_override"] = {
+            "authorized_by": "user",
+            "scope": ["retry_limit", "agent_role"],
+            "reason": "continue from the current checkpoint",
+            "executor": "coordinator",
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        attempt["user_authorized_override"]["scope"] = []
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("override scope" in error for error in errors))
+
     def test_selected_target_requires_canonical_task_info(self):
         root = self.make_task()
         state_path = root / "workflow_state.json"

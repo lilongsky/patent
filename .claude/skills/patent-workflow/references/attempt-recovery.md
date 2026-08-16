@@ -34,6 +34,25 @@
 
 协调者必须在登记 `running_tasks` 前核对这组映射；任一字段不一致时报告 `DOCUMENT_NAMESPACE_MISMATCH` 并停止启动该 attempt。尚未启动的错误登记应直接改正；已经启动或完成的既往 attempt 保持不可变，不重命名、不迁移。`case-document:oa_NN:<role>` 是唯一例外：必须由 `scripts/start_reply_case_document_attempt.py` 先完整校验，再以一次 state transaction 登记 task、attempt 和 `running_tasks`，随后独占创建精确目录；协调者和 `fetch` 都不得替代该 helper 的登记或 mkdir。
 
+## 用户授权的流程策略例外
+
+用户对当前案件明确授权后，可以突破其点名的任意流程策略限制，包括自动重试次数、`abandoned` 后继续、阶段路由和 agent 职责边界；可以单次授权，也可以明确授权在指定 scope 内持续重试。本节优先于其他 reference 中的重试和职责策略。它不是完整重开：继续使用原 `workspace_root` 和 `task_key`，分配下一个递增 `attempt_id`，保留失败 attempt 和 selected 上游结果，不调用 `scripts/restart_task.py`。
+
+每个例外 attempt 必须登记：
+
+```json
+{
+  "user_authorized_override": {
+    "authorized_by": "user",
+    "scope": ["retry_limit", "agent_role"],
+    "reason": "模型或执行环境已更换，继续当前 checkpoint",
+    "executor": "coordinator"
+  }
+}
+```
+
+`scope` 只覆盖用户点名的策略，`reason` 使用短摘要，`executor` 记录实际执行者。职责例外不改变逻辑 task 的 agent/schema：实际执行者仍须生成该 task 合同要求的结果并通过相同 validator。授权不能覆盖或修改旧 attempt，不能逃逸 `workspace_root`、伪造或降低输入/结果/证据校验，也不能绕过受检 helper、锁、hash 绑定或原子 state 写入。
+
 ## 启动协议
 
 1. 协调者先在 `workflow_state.json.running_tasks` 登记 `task_key`、`agent`、`attempt_id`、输入文件、`output_file`、`attempt_dir`、`status: running`，再启动 agent。`case-document:oa_NN:<role>` 必须调用 `start_reply_case_document_attempt.py --expected-revision` 完成这一步；agent 只可在 `--verify` 成功后执行。后续推进依赖该结果时必须等待其完成或按本合同标记失败/中断；不得以后台启动代替结果确认。
