@@ -1,7 +1,8 @@
 provider_priority = [
-  "opencodeGO",
-  "volcengine_coding_plan",
-  "packyapi",
+  "llmhost",
+  "openrouter",
+  "packycode",
+  "nubecloud",
 ]
 
 # 仅用于校验和 explain；Agent candidates 自己保存最终候选顺序。
@@ -15,4 +16,14 @@ capabilities = ["text", "tool_calling", "structured_output"]
 [models.deepseek_flash]
 kind = "chat"
 tier = "flash"
+capabilities = ["text", "tool_calling", "structured_output"]
+
+[models.gpt_5_6_luna]
+kind = "chat"
+tier = "pro"
+capabilities = ["text", "tool_calling", "structured_output"]
+
+[models.kimi_k3]
+kind = "chat"
+tier = "pro"
 capabilities = ["text", "tool_calling", "structured_output"]

@@ -238,18 +238,18 @@ class ConfigTest(unittest.TestCase):
         })
         self.assertEqual(
             {name: (value["model_alias"], value["reasoning_effort_requested"])
-             for name, value in snapshots.items()},
+            for name, value in snapshots.items()},
             {
-                "coordinator": ("deepseek_pro", "high"),
-                "judge": ("deepseek_pro", "max"),
-                "feature": ("deepseek_pro", "max"),
-                "compare": ("deepseek_pro", "max"),
-                "screen": ("deepseek_pro", "max"),
-                "search": ("deepseek_pro", "high"),
-                "paper": ("deepseek_pro", "high"),
-                "pscreen": ("deepseek_pro", "max"),
+                "coordinator": ("gpt_5_6_luna", "max"),
+                "judge": ("kimi_k3", "max"),
+                "feature": ("kimi_k3", "max"),
+                "compare": ("kimi_k3", "max"),
+                "screen": ("gpt_5_6_luna", "max"),
+                "search": ("gpt_5_6_luna", "max"),
+                "paper": ("gpt_5_6_luna", "max"),
+                "pscreen": ("gpt_5_6_luna", "max"),
                 "report": ("deepseek_flash", "max"),
-                "fetch": ("deepseek_flash", "high"),
+                "fetch": ("deepseek_flash", "max"),
             },
         )
         required = ["text", "tool_calling", "structured_output"]
@@ -257,16 +257,32 @@ class ConfigTest(unittest.TestCase):
             agent["required_capabilities"] == required
             for agent in agents_document["agents"].values()
         ))
-        priority = ["opencodeGO", "volcengine_coding_plan", "packyapi"]
+        priority = ["llmhost", "openrouter", "packycode", "nubecloud"]
         self.assertTrue(all(value["configured_provider_priority"] == priority for value in snapshots.values()))
-        self.assertTrue(all([candidate["provider"] for candidate in value["candidates"]] == priority for value in snapshots.values()))
+        expected_candidates = {
+            "coordinator": [("openrouter", "openai/gpt-5.6-luna-pro"), ("packycode", "gpt-5.6-luna"), ("nubecloud", "DeepSeek-V4-Flash")],
+            "screen": [("openrouter", "openai/gpt-5.6-luna-pro"), ("packycode", "gpt-5.6-luna"), ("nubecloud", "DeepSeek-V4-Flash")],
+            "pscreen": [("openrouter", "openai/gpt-5.6-luna-pro"), ("packycode", "gpt-5.6-luna"), ("nubecloud", "DeepSeek-V4-Flash")],
+            "search": [("packycode", "gpt-5.6-luna"), ("nubecloud", "DeepSeek-V4-Flash")],
+            "paper": [("packycode", "gpt-5.6-luna"), ("nubecloud", "DeepSeek-V4-Flash")],
+            "judge": [("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],
+            "feature": [("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],
+            "compare": [("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],
+            "fetch": [("llmhost", "deepseek-v4-flash"), ("nubecloud", "DeepSeek-V4-Flash"), ("packycode", "deepseek-v4-flash")],
+            "report": [("llmhost", "deepseek-v4-flash"), ("nubecloud", "DeepSeek-V4-Flash"), ("packycode", "deepseek-v4-flash")],
+        }
+        self.assertEqual(
+            {name: [(candidate["provider"], candidate["model"]) for candidate in value["candidates"]]
+             for name, value in snapshots.items()},
+            expected_candidates,
+        )
         self.assertRegex(snapshots["feature"]["config_sha256"], r"^[0-9a-f]{64}$")
         with tempfile.TemporaryDirectory() as directory:
             changed_agents = Path(directory) / "agents.toml"
             changed_agents.write_text(
                 agents.read_text(encoding="utf-8").replace(
-                    '[agents.feature]\nmodel = "deepseek_pro"\nreasoning_effort = "max"',
-                    '[agents.feature]\nmodel = "deepseek_pro"\nreasoning_effort = "high"',
+                    '[agents.feature]\nmodel = "kimi_k3"\nreasoning_effort = "max"',
+                    '[agents.feature]\nmodel = "kimi_k3"\nreasoning_effort = "high"',
                 ),
                 encoding="utf-8",
             )
@@ -278,7 +294,7 @@ class ConfigTest(unittest.TestCase):
             )
         key_overridden, key_runtime = load_runtime_config(
             agents, routing, secrets,
-            environ={"PATENT_OPENCODEGO_API_KEY": "override-secret"},
+            environ={"PATENT_NUBECLOUD_API_KEY": "override-secret"},
         )
         self.assertEqual(
             key_overridden["feature"]["config_sha256"],
@@ -292,7 +308,7 @@ class ConfigTest(unittest.TestCase):
         endpoint = "https://override.example.invalid/v1"
         endpoint_overridden, endpoint_runtime = load_runtime_config(
             agents, routing, secrets,
-            environ={"PATENT_OPENCODEGO_BASE_URL": endpoint},
+            environ={"PATENT_NUBECLOUD_BASE_URL": endpoint},
         )
         self.assertNotEqual(
             endpoint_overridden["feature"]["config_sha256"],
@@ -304,7 +320,7 @@ class ConfigTest(unittest.TestCase):
         )
         trailing_slash = load_route_snapshots(
             agents, routing, secrets,
-            environ={"PATENT_OPENCODEGO_BASE_URL": "https://example.invalid/v1/"},
+            environ={"PATENT_NUBECLOUD_BASE_URL": "https://example.invalid/v1/"},
         )
         self.assertEqual(
             trailing_slash["feature"]["config_sha256"],
@@ -312,7 +328,7 @@ class ConfigTest(unittest.TestCase):
         )
         runtime = load_runtime_candidates(
             "feature", agents, routing, secrets,
-            environ={"PATENT_OPENCODEGO_API_KEY": "override-secret"},
+            environ={"PATENT_NUBECLOUD_API_KEY": "override-secret"},
         )
         self.assertEqual(runtime[0].api_key, "override-secret")
         self.assertNotIn("override-secret", repr(runtime[0]))
@@ -379,7 +395,7 @@ class ConfigTest(unittest.TestCase):
             )
             validate_config(
                 agents, routing, env_override,
-                environ={"PATENT_OPENCODEGO_API_KEY": "env-only-secret"},
+                environ={"PATENT_LLMHOST_API_KEY": "env-only-secret"},
             )
             sentinel = "secret-sentinel-value"
             invalid.write_text(source.replace('api_key = "test-only-key"', f'api_key = "{sentinel}', 1), encoding="utf-8")
@@ -406,7 +422,7 @@ class ConfigTest(unittest.TestCase):
             duplicate_priority = root / "duplicate-priority.toml"
             duplicate_priority.write_text(
                 routing.read_text(encoding="utf-8").replace(
-                    '  "packyapi",', '  "opencodeGO",', 1
+                    '  "nubecloud",', '  "llmhost",', 1
                 ),
                 encoding="utf-8",
             )
@@ -427,13 +443,15 @@ class ConfigTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             enabled = write_test_secrets(Path(directory), effort=True)
-            chat, response = load_runtime_candidates(
+            first, second = load_runtime_candidates(
                 "coordinator", agents, routing, enabled, environ={}
             )[:2]
-            self.assertEqual(chat.reasoning_effort_applied, "high")
-            self.assertEqual(chat.effort_mode, "api_parameter")
-            self.assertEqual(response.reasoning_effort_applied, "high")
-            self.assertEqual(response.effort_mode, "api_parameter")
+            self.assertEqual(first.reasoning_effort_requested, "max")
+            self.assertIsNone(first.reasoning_effort_applied)
+            self.assertEqual(first.effort_mode, "model_tier_only")
+            self.assertEqual(second.reasoning_effort_requested, "max")
+            self.assertIsNone(second.reasoning_effort_applied)
+            self.assertEqual(second.effort_mode, "model_tier_only")
             feature = load_runtime_candidates(
                 "feature", agents, routing, enabled, environ={}
             )[0]
@@ -455,12 +473,12 @@ class ConfigTest(unittest.TestCase):
                 agents, routing, secrets, environ={}
             )["feature"]
             self.assertIsNone(snapshot["candidates"][0]["compatibility_error"])
-            self.assertEqual(snapshot["candidates"][0]["model"], "deepseek-v4-pro")
+            self.assertEqual(snapshot["candidates"][0]["model"], "Kimi-K3")
             candidate = load_runtime_candidates(
                 "feature", agents, routing, secrets, environ={}
             )[0]
             self.assertIsNone(candidate.compatibility_error)
-            self.assertEqual(candidate.model, "deepseek-v4-pro")
+            self.assertEqual(candidate.model, "Kimi-K3")
             self.assertEqual(candidate.config_sha256, snapshot["config_sha256"])
 
     def test_example_and_missing_required_capabilities_fail_closed(self):
