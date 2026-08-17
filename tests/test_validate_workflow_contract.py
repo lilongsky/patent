@@ -1028,6 +1028,79 @@ class RetrievalContractValidationTest(unittest.TestCase):
                     VALIDATOR.claim_coverage_signature(own_text),
                 )
 
+    def test_claim_coverage_ignores_chinese_dependent_preamble_only(self):
+        claim = "根据权利要求1所述的方法，其特征在于，新增技术正文"
+        self.assertEqual(
+            VALIDATOR.claim_coverage_signature(claim),
+            VALIDATOR.claim_coverage_signature("新增技术正文"),
+        )
+        self.assertEqual(
+            VALIDATOR.claim_coverage_signature("根据权利要求1所述的一种方法，其特征在于，新增技术正文"),
+            VALIDATOR.claim_coverage_signature("新增技术正文"),
+        )
+        for word in ("包括", "包含", "至少", "用于", "响应于"):
+            with self.subTest(word=word):
+                self.assertNotEqual(
+                    VALIDATOR.claim_coverage_signature(f"根据权利要求1所述的方法，其特征在于，{word}新增技术正文"),
+                    VALIDATOR.claim_coverage_signature("新增技术正文"),
+                )
+
+    def test_claim_only_feature_accepts_dependent_anchor_without_preamble(self):
+        prefix = "根据权利要求1所述的方法，其特征在于，"
+        task_info = {
+            "task_id": "CN123A",
+            "publication_number": "CN123A",
+            "claims": [
+                {
+                    "claim_number": 1,
+                    "type": "independent",
+                    "category": "method",
+                    "text": "基础步骤",
+                },
+                {
+                    "claim_number": 2,
+                    "type": "dependent",
+                    "category": "method",
+                    "depends_on": [1],
+                    "text": prefix + "新增技术正文",
+                },
+            ],
+        }
+        result = valid_feature_result(task_info=task_info)
+        result["atomic_features"][0].update({
+            "claim_quote": "基础步骤",
+            "feature_cn": "基础步骤",
+            "claim_anchor": {"start": 0, "end": len("基础步骤")},
+        })
+        dependent = dict(result["atomic_features"][0])
+        dependent.update({
+            "id": "F2",
+            "source_claim": 2,
+            "source_claim_type": "dependent",
+            "claim_quote": "新增技术正文",
+            "feature_cn": "新增技术正文",
+            "claim_anchor": {"start": len(prefix), "end": len(prefix) + len("新增技术正文")},
+        })
+        result["atomic_features"].append(dependent)
+        result["claims_sha256"] = VALIDATOR.sha256_json(task_info["claims"])
+        result["claim_feature_sets"] = [
+            {
+                "claim_number": 1,
+                "own_feature_ids": ["F1"],
+                "inherited_feature_ids": [],
+                "necessary_feature_ids": ["F1"],
+            },
+            {
+                "claim_number": 2,
+                "own_feature_ids": ["F2"],
+                "inherited_feature_ids": ["F1"],
+                "necessary_feature_ids": ["F2", "F1"],
+            },
+        ]
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, task_info)
+        self.assertEqual(errors, [])
+
     def test_claim_only_feature_rejects_specification_expansion(self):
         errors = []
         VALIDATOR.validate_feature_result(
@@ -3615,6 +3688,60 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         state_path.write_text(json.dumps(state), encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
         self.assertTrue(any("override scope" in error for error in errors))
+
+    def test_user_accepted_copy_skips_feature_semantics_but_keeps_copy_audit(self):
+        root = self.make_task()
+        source = root / "attempts/feature/attempt_001/result.json"
+        copied = root / "attempts/feature/attempt_002/result.json"
+        source.parent.mkdir(parents=True)
+        copied.parent.mkdir(parents=True)
+        payload = {
+            "task_key": "feature",
+            "attempt_id": "attempt_001",
+            "retrieval_contract_version": 2,
+            "atomic_features": [{"id": "F1", "translation_variants_en": ["one"]}],
+        }
+        source.write_text(json.dumps(payload), encoding="utf-8")
+        payload["attempt_id"] = "attempt_002"
+        copied.write_text(json.dumps(payload), encoding="utf-8")
+        source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+        copied_hash = hashlib.sha256(copied.read_bytes()).hexdigest()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"]["feature"] = {
+            "agent": "feature", "status": "completed", "selected_attempt": "attempt_002",
+            "attempts": [
+                {
+                    "attempt_id": "attempt_001", "status": "failed",
+                    "attempt_dir": "attempts/feature/attempt_001",
+                    "output_file": "attempts/feature/attempt_001/result.json",
+                    "input_files": [], "artifact_files": [], "result_sha256": source_hash,
+                },
+                {
+                    "attempt_id": "attempt_002", "status": "completed",
+                    "attempt_dir": "attempts/feature/attempt_002",
+                    "output_file": "attempts/feature/attempt_002/result.json",
+                    "input_files": [], "artifact_files": [], "result_sha256": copied_hash,
+                    "copied_from_attempt_id": "attempt_001",
+                    "copied_from_result_sha256": source_hash,
+                    "user_authorized_override": {
+                        "authorized_by": "user",
+                        "scope": ["retry_limit", "attempt_copy", "manual_accept"],
+                        "reason": "manual acceptance",
+                        "executor": "coordinator",
+                    },
+                },
+            ],
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+        state["tasks"]["feature"]["attempts"][1]["user_authorized_override"]["scope"].remove("retry_limit")
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertTrue(any(
+            "retry_limit/attempt_copy/manual_accept" in error
+            for error in VALIDATOR.validate_task_workspace(root)
+        ))
 
     def test_selected_target_requires_canonical_task_info(self):
         root = self.make_task()

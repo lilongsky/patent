@@ -61,6 +61,8 @@ REPLY_ATTEMPT_METADATA_FIELDS = frozenset({
     "result_sha256",
 })
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+ATTEMPT_ID_RE = re.compile(r"^attempt_(\d{3})$")
+MANUAL_ACCEPT_COPY_SCOPES = frozenset({"retry_limit", "attempt_copy", "manual_accept"})
 RECOVERY_VERSION = 1
 
 
@@ -757,6 +759,8 @@ def _update_state(
         operations = build_operations(snapshot)
         if protect_reply_selection:
             reject_cli_reply_selection_operations(operations, original)
+        reject_immutable_attempt_status_operations(operations, original)
+        validate_user_accepted_attempt_copy_operations(state_path, original, operations)
         if isinstance(operations, list):
             operations = [
                 *operations,
@@ -799,6 +803,189 @@ def _update_state(
         raise
     finally:
         os.close(parent_fd)
+
+
+def reject_immutable_attempt_status_operations(
+    operations: object, state: dict[str, Any] | None = None
+) -> None:
+    """Keep generic patches from reviving historical attempts."""
+    if not isinstance(operations, list) or not isinstance(state, dict):
+        return
+    original_tasks = state.get("tasks")
+    if not isinstance(original_tasks, dict):
+        return
+    projected = json.loads(json.dumps(state))
+    apply_operations(projected, operations)
+    projected_tasks = projected.get("tasks")
+    for task_key, original_task in original_tasks.items():
+        if not isinstance(original_task, dict) or not isinstance(original_task.get("attempts"), list):
+            continue
+        projected_task = projected_tasks.get(task_key) if isinstance(projected_tasks, dict) else None
+        projected_attempts = projected_task.get("attempts") if isinstance(projected_task, dict) else None
+        for original_attempt in original_task["attempts"]:
+            if not isinstance(original_attempt, dict):
+                continue
+            status = original_attempt.get("status")
+            if status not in {"failed", "interrupted"}:
+                continue
+            attempt_id = original_attempt.get("attempt_id")
+            matches = [
+                attempt for attempt in projected_attempts or []
+                if isinstance(attempt, dict) and attempt.get("attempt_id") == attempt_id
+            ] if isinstance(projected_attempts, list) else []
+            allowed = {"failed"} if status == "failed" else {"interrupted", "late_completed"}
+            if len(matches) == 1 and matches[0].get("status") in allowed:
+                continue
+            raise ValueError(
+                "failed attempts are immutable; create a new attempt"
+                if status == "failed"
+                else "interrupted attempts may only remain interrupted or become late_completed"
+            )
+
+
+def user_accepted_attempt_copy_requested(attempt: object) -> bool:
+    if not isinstance(attempt, dict):
+        return False
+    override = attempt.get("user_authorized_override")
+    scope = override.get("scope") if isinstance(override, dict) else None
+    return (
+        "copied_from_attempt_id" in attempt
+        or "copied_from_result_sha256" in attempt
+        or isinstance(scope, list)
+        and any(item in {"attempt_copy", "manual_accept"} for item in scope if isinstance(item, str))
+    )
+
+
+def validate_user_accepted_attempt_copy(
+    root: Path,
+    task_key: str,
+    attempt: dict[str, Any],
+    prior_attempts: list[object],
+) -> None:
+    """Audit an identity-only copy accepted directly by the user."""
+    override = attempt.get("user_authorized_override")
+    scope = override.get("scope") if isinstance(override, dict) else None
+    if (
+        not isinstance(override, dict)
+        or override.get("authorized_by") != "user"
+        or not isinstance(scope, list)
+        or not all(isinstance(item, str) and item for item in scope)
+        or len(scope) != len(set(scope))
+        or not MANUAL_ACCEPT_COPY_SCOPES.issubset(set(scope))
+        or not isinstance(override.get("reason"), str)
+        or not override["reason"].strip()
+        or not isinstance(override.get("executor"), str)
+        or not override["executor"].strip()
+    ):
+        raise ValueError("manual attempt copy requires explicit user retry_limit/attempt_copy/manual_accept authorization")
+    attempt_id = attempt.get("attempt_id")
+    match = ATTEMPT_ID_RE.fullmatch(attempt_id) if isinstance(attempt_id, str) else None
+    source_id = attempt.get("copied_from_attempt_id")
+    source_matches = [
+        item for item in prior_attempts
+        if isinstance(item, dict) and item.get("attempt_id") == source_id
+    ]
+    prior_numbers = [
+        int(found.group(1))
+        for item in prior_attempts
+        if isinstance(item, dict)
+        and isinstance(item.get("attempt_id"), str)
+        and (found := ATTEMPT_ID_RE.fullmatch(item["attempt_id"]))
+    ]
+    if match is None or not prior_numbers or int(match.group(1)) != max(prior_numbers) + 1:
+        raise ValueError("manual attempt copy must use the next sequential attempt_id")
+    if len(source_matches) != 1 or source_id == attempt_id:
+        raise ValueError("manual attempt copy source must be one prior attempt")
+    source = source_matches[0]
+    if source.get("status") not in {"failed", "interrupted", "completed", "late_completed", "superseded"}:
+        raise ValueError("manual attempt copy source must be terminal")
+    if attempt.get("status") not in {"completed", "superseded"}:
+        raise ValueError("manual attempt copy must be completed or superseded")
+    if source.get("artifact_files", []) != [] or attempt.get("artifact_files", []) != []:
+        raise ValueError("manual attempt copy supports artifact-free results only")
+    if attempt.get("input_files", []) != source.get("input_files", []):
+        raise ValueError("manual attempt copy must preserve input_files")
+
+    source_hash = source.get("result_sha256")
+    copied_from_hash = attempt.get("copied_from_result_sha256")
+    result_hash = attempt.get("result_sha256")
+    if not all(isinstance(value, str) and SHA256_RE.fullmatch(value) for value in (source_hash, copied_from_hash, result_hash)):
+        raise ValueError("manual attempt copy requires source and result SHA-256 bindings")
+    if copied_from_hash != source_hash:
+        raise ValueError("manual attempt copy source SHA-256 mismatch")
+    try:
+        source_dir, source_output = REPLY_SECURITY.validate_root_selected_attempt(
+            root, task_key, source_id, source.get("attempt_dir"), source.get("output_file"),
+            label=f"manual attempt copy source {task_key}",
+        )
+        copy_dir, copy_output = REPLY_SECURITY.validate_root_selected_attempt(
+            root, task_key, attempt_id, attempt.get("attempt_dir"), attempt.get("output_file"),
+            label=f"manual attempt copy {task_key}",
+        )
+        if copy_dir != source_dir.parent / attempt_id or copy_output.relative_to(copy_dir) != source_output.relative_to(source_dir):
+            raise ValueError("manual attempt copy must preserve the source-relative output path")
+        source_snapshot = REPLY_SECURITY.read_relative(root, source["output_file"], f"manual attempt copy source {task_key}")
+        copy_snapshot = REPLY_SECURITY.read_relative(root, attempt["output_file"], f"manual attempt copy {task_key}")
+        source_payload = REPLY_SECURITY.parse_json(source_snapshot, f"manual attempt copy source {task_key}")
+        copy_payload = REPLY_SECURITY.parse_json(copy_snapshot, f"manual attempt copy {task_key}")
+        REPLY_SECURITY.validate_root_selected_attempt(
+            root, task_key, source_id, source["attempt_dir"], source["output_file"],
+            payload=source_payload, label=f"manual attempt copy source {task_key}",
+        )
+        REPLY_SECURITY.validate_root_selected_attempt(
+            root, task_key, attempt_id, attempt["attempt_dir"], attempt["output_file"],
+            payload=copy_payload, label=f"manual attempt copy {task_key}",
+        )
+    except REPLY_SECURITY.SecurityError as exc:
+        raise ValueError("manual attempt copy identity/path is invalid") from exc
+    if source_snapshot.digest != source_hash or copy_snapshot.digest != result_hash:
+        raise ValueError("manual attempt copy file SHA-256 mismatch")
+    expected = json.loads(json.dumps(source_payload))
+    expected["attempt_id"] = attempt_id
+    if copy_payload != expected:
+        raise ValueError("manual attempt copy may change only the top-level attempt_id")
+
+
+def validate_user_accepted_attempt_copy_operations(
+    state_path: Path, state: dict[str, Any], operations: object
+) -> None:
+    if not isinstance(operations, list):
+        return
+    projected = json.loads(json.dumps(state))
+    apply_operations(projected, operations)
+    original_tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    projected_tasks = projected.get("tasks") if isinstance(projected.get("tasks"), dict) else {}
+    for task_key, task in projected_tasks.items():
+        if not isinstance(task_key, str) or not isinstance(task, dict):
+            continue
+        attempts = task.get("attempts")
+        if not isinstance(attempts, list):
+            continue
+        original_task = original_tasks.get(task_key)
+        original_attempts = original_task.get("attempts") if isinstance(original_task, dict) else []
+        original_by_id = {
+            item.get("attempt_id"): item
+            for item in original_attempts
+            if isinstance(item, dict) and isinstance(item.get("attempt_id"), str)
+        } if isinstance(original_attempts, list) else {}
+        for index, attempt in enumerate(attempts):
+            if not user_accepted_attempt_copy_requested(attempt):
+                continue
+            attempt_id = attempt.get("attempt_id")
+            original_attempt = original_by_id.get(attempt_id)
+            if original_attempt is not None and not user_accepted_attempt_copy_requested(original_attempt):
+                raise ValueError("manual acceptance must create a new copied attempt")
+            validate_user_accepted_attempt_copy(state_path.parent, task_key, attempt, attempts[:index])
+            if original_attempt is None:
+                if (
+                    index != len(attempts) - 1
+                    or task.get("selected_attempt") != attempt_id
+                    or task.get("status") != "completed"
+                    or attempt.get("status") != "completed"
+                ):
+                    raise ValueError("new manual attempt copy must be latest, completed, and selected atomically")
+            elif isinstance(original_task, dict) and original_task.get("selected_attempt") != task.get("selected_attempt") == attempt_id:
+                raise ValueError("manual rollback must create a new copied attempt")
 
 
 def update_state(
@@ -907,6 +1094,16 @@ def _root_selection_snapshot_operations(
         index, attempt = matches[0]
         if attempt.get("status") not in {"completed", "late_completed"}:
             raise ValueError(f"root selection {task_key!r}: selected attempt is incomplete")
+        original_task = state.get("tasks", {}).get(task_key) if isinstance(state.get("tasks"), dict) else None
+        original_attempts = original_task.get("attempts") if isinstance(original_task, dict) else None
+        original_matches = [
+            candidate for candidate in original_attempts
+            if isinstance(candidate, dict) and candidate.get("attempt_id") == attempt_id
+        ] if isinstance(original_attempts, list) else []
+        if len(original_matches) == 1 and original_matches[0].get("status") in {"failed", "interrupted"}:
+            raise ValueError(
+                f"root selection {task_key!r}: failed/interrupted attempts are immutable; create a new attempt"
+            )
         output_file = attempt.get("output_file")
         expected_hash = attempt.get("result_sha256")
         if not isinstance(output_file, str) or not output_file:
@@ -943,6 +1140,32 @@ def _root_selection_snapshot_operations(
             )
         except REPLY_SECURITY.SecurityError as exc:
             raise ValueError(f"root selection {task_key!r}: result identity/path mismatch") from exc
+        manual_accept = user_accepted_attempt_copy_requested(attempt)
+        if task.get("agent") == "feature" and task.get("reply_round_id") is None and not manual_accept:
+            validator_spec = importlib.util.spec_from_file_location(
+                "workflow_feature_candidate_validator", ROOT / "scripts" / "validate_workflow_contract.py"
+            )
+            assert validator_spec and validator_spec.loader
+            validator = importlib.util.module_from_spec(validator_spec)
+            validator_spec.loader.exec_module(validator)
+            feature_errors: list[str] = []
+            task_info_path = root / "task_info.json"
+            claim_task_info = (
+                validator.load_json(task_info_path, feature_errors)
+                if payload.get("retrieval_contract_version") == 3
+                else None
+            )
+            validator.validate_feature_result(
+                snapshot.path,
+                payload,
+                feature_errors,
+                claim_task_info,
+                task_info_path if payload.get("retrieval_contract_version") == 3 else None,
+            )
+            if feature_errors:
+                raise ValueError(
+                    f"root selection {task_key!r}: Feature candidate failed validation: {feature_errors[0]}"
+                )
         destination = REPLY_SECURITY.snapshot_path(root, snapshot)
         relative_snapshot = str(destination.relative_to(root))
         existing = attempt.get("result_snapshot_file")

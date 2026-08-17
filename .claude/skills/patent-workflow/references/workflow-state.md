@@ -50,7 +50,7 @@
 - 异常状态：`failed` / `abandoned`
 - document `f_status`: `not_started` / `running` / `success` / `partial` / `failed` / `awaiting_manual` / `abandoned`
 - document `a_status`: `not_started` / `running` / `completed` / `failed` / `abandoned`
-- `search`、`screen`、`fetch`、`compare` 各最多 2 次自动尝试；仍失败则 abandoned。
+- `search`、`screen`、`fetch`、`compare` 各最多 2 次自动尝试；仍失败则 abandoned。用户明确授权 `retry_limit + attempt_copy + manual_accept` 时，复制出的下一个人工验收 attempt 不计入且不受该自动上限阻挡。
 - `abandoned` 必须有 `reason`，不得无限恢复重试。
 
 自动尝试和用户授权恢复分开计数：`automatic_attempts_used` 受重试上限约束；用户按 `attempt-recovery.md` 明确授权的 `user_authorized_override` attempt 不受该次数限制，可在原 checkpoint 继续且不要求归档旧 run。人工文件仍以 SHA-256 为键，每个新 SHA-256 只允许一个 manual attempt，不增加自动尝试计数。没有用户授权时不得把普通自动重试伪装成 override。

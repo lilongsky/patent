@@ -1177,8 +1177,12 @@ class CandidateGateTest(unittest.TestCase):
             root_feature = fixture.root / "attempts/feature/attempt_001/result.json"
             root_feature.parent.mkdir(parents=True, exist_ok=True)
             root_feature.write_text(json.dumps({
+                "retrieval_contract_version": 2,
                 "task_key": "feature", "attempt_id": "attempt_001",
-                "atomic_features": [{"id": "F1", "source_claim": 1}, {"id": "F2", "source_claim": 2}],
+                "atomic_features": [
+                    {"id": "F1", "source_claim": 1, "translation_variants_en": ["one", "two"]},
+                    {"id": "F2", "source_claim": 2, "translation_variants_en": ["three", "four"]},
+                ],
             }), encoding="utf-8")
             fixture.state["tasks"]["feature"] = {
                 "agent": "feature", "selected_attempt": "attempt_001", "attempts": [{
@@ -2771,8 +2775,12 @@ class CandidateGateTest(unittest.TestCase):
         feature_path = self.root / "attempts/feature/attempt_001/result.json"
         feature_path.parent.mkdir(parents=True)
         feature_path.write_text(json.dumps({
+            "retrieval_contract_version": 2,
             "task_key": "feature", "attempt_id": "attempt_001",
-            "atomic_features": [{"id": "F1", "source_claim": 1}, {"id": "F2", "source_claim": 2}],
+            "atomic_features": [
+                {"id": "F1", "source_claim": 1, "translation_variants_en": ["one", "two"]},
+                {"id": "F2", "source_claim": 2, "translation_variants_en": ["three", "four"]},
+            ],
         }), encoding="utf-8")
         self.state["tasks"]["feature"] = {
             "agent": "feature", "selected_attempt": "attempt_001", "attempts": [{

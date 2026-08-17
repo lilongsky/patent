@@ -51,7 +51,11 @@
 }
 ```
 
-`scope` 只覆盖用户点名的策略，`reason` 使用短摘要，`executor` 记录实际执行者。职责例外不改变逻辑 task 的 agent/schema：实际执行者仍须生成该 task 合同要求的结果并通过相同 validator。授权不能覆盖或修改旧 attempt，不能逃逸 `workspace_root`、伪造或降低输入/结果/证据校验，也不能绕过受检 helper、锁、hash 绑定或原子 state 写入。
+`scope` 只覆盖用户点名的策略，`reason` 使用短摘要，`executor` 记录实际执行者。普通职责例外不改变逻辑 task 的 agent/schema：实际执行者仍须生成该 task 合同要求的结果并通过相同 validator。
+
+用户明确点名已有 attempt 并要求人工直接通过时，允许不启动 agent，直接把该 attempt 的无 artifact JSON 结果复制到下一个递增 attempt，只把顶层 `attempt_id` 改为新 ID。新 attempt 必须登记 `scope: ["retry_limit", "attempt_copy", "manual_accept"]`、`copied_from_attempt_id`、`copied_from_result_sha256` 和新结果的 `result_sha256`；`input_files` 必须与来源一致。该人工验收 attempt 跳过同一 task 的语义 validator，可直接标记 `completed` 并 selected，且不受普通 attempt 上限限制。
+
+人工复制仍不能覆盖或修改旧 attempt、复制 artifact、逃逸 `workspace_root`、改动除顶层 `attempt_id` 外的结果字段，或绕过路径/身份/hash/来源核对、锁和原子 state 写入。其他用户授权也不能降低输入、结果或证据校验。
 
 ## 启动协议
 
@@ -77,7 +81,7 @@ attempt 结果不可覆盖。结果 payload 不含自身 `result_sha256`；协�
 4. `output_file` 不存在且无法确认子 agent 存活：标记 interrupted，创建下一 attempt；新 attempt 必须使用新目录和新输出文件。
 5. 同一 `task_key + attempt_id` 永远不得启动两次。
 
-协调者不得替 agent 生成、修补或覆盖 G/H/F/A/B 结果，也不得用 Bash 绕过 Write 的并发保护；`scripts/update_workflow_state.py` 是更新已有 state 的唯一例外。
+除上述用户授权的 identity-only attempt copy 外，协调者不得替 agent 生成、修补或覆盖 G/H/F/A/B 结果，也不得用 Bash 绕过 Write 的并发保护；`scripts/update_workflow_state.py` 是更新已有 state 的唯一例外。
 
 ## 兼容旧文件
 

@@ -813,10 +813,13 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             for task_key, agent in (("feature", "feature"), ("compare_D1", "compare"), ("judge", "judge")):
                 output = root / f"attempts/{task_key}/attempt_001/result.json"
                 output.parent.mkdir(parents=True, exist_ok=True)
-                output.write_text(
-                    json.dumps({"task_key": task_key, "attempt_id": "attempt_001"}),
-                    encoding="utf-8",
-                )
+                payload = {"task_key": task_key, "attempt_id": "attempt_001"}
+                if agent == "feature":
+                    payload.update({
+                        "retrieval_contract_version": 2,
+                        "atomic_features": [{"id": "F1", "translation_variants_en": ["one", "two"]}],
+                    })
+                output.write_text(json.dumps(payload), encoding="utf-8")
                 tasks[task_key] = {
                     "agent": agent,
                     "status": "completed",
@@ -853,7 +856,12 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             output = root / "attempts/feature/attempt_001/result.json"
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(
-                json.dumps({"task_key": "feature", "attempt_id": "attempt_001"}),
+                json.dumps({
+                    "task_key": "feature",
+                    "attempt_id": "attempt_001",
+                    "retrieval_contract_version": 2,
+                    "atomic_features": [{"id": "F1", "translation_variants_en": ["one", "two"]}],
+                }),
                 encoding="utf-8",
             )
             state_path = root / "workflow_state.json"
@@ -881,6 +889,250 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             self.assertEqual(state_path.read_bytes(), before_state)
             after_snapshots = set((root / ".reply-snapshots").glob("*") if (root / ".reply-snapshots").is_dir() else ())
             self.assertEqual(after_snapshots, before_snapshots)
+
+    def test_generic_root_selection_preflights_feature_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "attempts/feature/attempt_001/result.json"
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(
+                json.dumps({
+                    "task_key": "feature",
+                    "attempt_id": "attempt_001",
+                    "retrieval_contract_version": 2,
+                    "atomic_features": [{"id": "F1", "translation_variants_en": ["one"]}],
+                }),
+                encoding="utf-8",
+            )
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps({
+                "revision": 1,
+                "tasks": {"feature": {
+                    "agent": "feature", "status": "running", "selected_attempt": None,
+                    "attempts": [{
+                        "attempt_id": "attempt_001", "status": "running",
+                        "attempt_dir": "attempts/feature/attempt_001",
+                        "output_file": "attempts/feature/attempt_001/result.json",
+                        "result_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+                    }],
+                }},
+            }), encoding="utf-8")
+            before = state_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "Feature candidate failed validation"):
+                UPDATER.update_state(
+                    state_path,
+                    1,
+                    [
+                        {"op": "replace", "path": "/tasks/feature/attempts/0/status", "value": "completed"},
+                        {"op": "replace", "path": "/tasks/feature/status", "value": "completed"},
+                        {"op": "add", "path": "/tasks/feature/selected_attempt", "value": "attempt_001"},
+                    ],
+                    protect_reply_selection=True,
+                )
+            self.assertEqual(state_path.read_bytes(), before)
+
+    def test_user_can_copy_and_accept_feature_past_automatic_attempt_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "attempts/feature/attempt_001/result.json"
+            copied = root / "attempts/feature/attempt_003/result.json"
+            source.parent.mkdir(parents=True, exist_ok=True)
+            copied.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "task_key": "feature",
+                "attempt_id": "attempt_001",
+                "retrieval_contract_version": 2,
+                "atomic_features": [{"id": "F1", "translation_variants_en": ["one"]}],
+            }
+            source.write_text(json.dumps(payload), encoding="utf-8")
+            payload["attempt_id"] = "attempt_003"
+            copied.write_text(json.dumps(payload), encoding="utf-8")
+            source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+            copied_hash = hashlib.sha256(copied.read_bytes()).hexdigest()
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps({
+                "revision": 1,
+                "tasks": {"feature": {
+                    "agent": "feature", "status": "failed", "selected_attempt": None,
+                    "attempts": [
+                        {
+                            "attempt_id": "attempt_001", "status": "failed",
+                            "attempt_dir": "attempts/feature/attempt_001",
+                            "output_file": "attempts/feature/attempt_001/result.json",
+                            "input_files": ["task_info.json"], "artifact_files": [],
+                            "result_sha256": source_hash,
+                        },
+                        {
+                            "attempt_id": "attempt_002", "status": "interrupted",
+                            "attempt_dir": "attempts/feature/attempt_002",
+                            "output_file": "attempts/feature/attempt_002/result.json",
+                            "input_files": ["task_info.json"], "artifact_files": [],
+                        },
+                    ],
+                }},
+            }), encoding="utf-8")
+            accepted = {
+                "attempt_id": "attempt_003", "status": "completed",
+                "attempt_dir": "attempts/feature/attempt_003",
+                "output_file": "attempts/feature/attempt_003/result.json",
+                "input_files": ["task_info.json"], "artifact_files": [],
+                "result_sha256": copied_hash,
+                "copied_from_attempt_id": "attempt_001",
+                "copied_from_result_sha256": source_hash,
+                "user_authorized_override": {
+                    "authorized_by": "user",
+                    "scope": ["retry_limit", "attempt_copy", "manual_accept"],
+                    "reason": "accept attempt_001 directly",
+                    "executor": "coordinator",
+                },
+            }
+
+            self.assertEqual(UPDATER.update_state(
+                state_path,
+                1,
+                [
+                    {"op": "add", "path": "/tasks/feature/attempts/-", "value": accepted},
+                    {"op": "replace", "path": "/tasks/feature/status", "value": "completed"},
+                    {"op": "replace", "path": "/tasks/feature/selected_attempt", "value": "attempt_003"},
+                ],
+                protect_reply_selection=True,
+            ), 2)
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["tasks"]["feature"]["selected_attempt"], "attempt_003")
+            self.assertIn("result_snapshot_file", updated["tasks"]["feature"]["attempts"][2])
+
+    def test_generic_root_selection_rejects_failed_or_interrupted_attempt_revival(self):
+        for status in ("failed", "interrupted"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                output = root / "attempts/feature/attempt_001/result.json"
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_text(json.dumps({
+                    "task_key": "feature",
+                    "attempt_id": "attempt_001",
+                    "retrieval_contract_version": 2,
+                    "atomic_features": [{"id": "F1", "translation_variants_en": ["one", "two"]}],
+                }), encoding="utf-8")
+                state_path = root / "workflow_state.json"
+                state_path.write_text(json.dumps({
+                    "revision": 1,
+                    "tasks": {"feature": {
+                        "agent": "feature", "status": "failed", "selected_attempt": None,
+                        "attempts": [{
+                            "attempt_id": "attempt_001", "status": status,
+                            "attempt_dir": "attempts/feature/attempt_001",
+                            "output_file": "attempts/feature/attempt_001/result.json",
+                            "result_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+                        }],
+                    }},
+                }), encoding="utf-8")
+                before = state_path.read_bytes()
+                operations = [
+                    {"op": "replace", "path": "/tasks/feature/attempts/0/status", "value": "completed"},
+                    {"op": "replace", "path": "/tasks/feature/status", "value": "completed"},
+                    {"op": "add", "path": "/tasks/feature/selected_attempt", "value": "attempt_001"},
+                ]
+                message = (
+                    "failed attempts are immutable"
+                    if status == "failed"
+                    else "interrupted attempts may only remain interrupted"
+                )
+                with self.assertRaisesRegex(ValueError, message):
+                    UPDATER.update_state(state_path, 1, operations, protect_reply_selection=True)
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_generic_patch_cannot_revive_failed_attempt_in_two_transactions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "attempts/feature/attempt_001/result.json"
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(json.dumps({"task_key": "feature", "attempt_id": "attempt_001"}), encoding="utf-8")
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps({
+                "revision": 1,
+                "tasks": {"feature": {
+                    "agent": "feature", "status": "failed", "selected_attempt": None,
+                    "attempts": [{
+                        "attempt_id": "attempt_001", "status": "failed",
+                        "attempt_dir": "attempts/feature/attempt_001",
+                        "output_file": "attempts/feature/attempt_001/result.json",
+                    }],
+                }},
+            }), encoding="utf-8")
+            before = state_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "failed attempts are immutable"):
+                UPDATER.update_state(
+                    state_path,
+                    1,
+                    [{"op": "replace", "path": "/tasks/feature/attempts/0/status", "value": "completed"}],
+                )
+            self.assertEqual(state_path.read_bytes(), before)
+
+            with self.assertRaisesRegex(ValueError, "selected attempt is incomplete"):
+                UPDATER.update_state(
+                    state_path,
+                    1,
+                    [
+                        {"op": "replace", "path": "/tasks/feature/status", "value": "completed"},
+                        {"op": "add", "path": "/tasks/feature/selected_attempt", "value": "attempt_001"},
+                    ],
+                )
+            self.assertEqual(state_path.read_bytes(), before)
+
+    def test_generic_patch_allows_interrupted_attempt_to_become_late_completed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps({
+                "revision": 1,
+                "tasks": {"feature": {
+                    "attempts": [{"attempt_id": "attempt_001", "status": "interrupted"}],
+                }},
+            }), encoding="utf-8")
+
+            self.assertEqual(
+                UPDATER.update_state(
+                    state_path,
+                    1,
+                    [{"op": "replace", "path": "/tasks/feature/attempts/0/status", "value": "late_completed"}],
+                ),
+                2,
+            )
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["tasks"]["feature"]["attempts"][0]["status"], "late_completed")
+
+    def test_generic_patch_cannot_revive_failed_attempt_through_parent_paths(self):
+        for path, value in (
+            (
+                "/tasks/feature/attempts/0",
+                {"attempt_id": "attempt_001", "status": "completed"},
+            ),
+            (
+                "/tasks/feature/attempts",
+                [{"attempt_id": "attempt_001", "status": "completed"}],
+            ),
+            (
+                "/tasks/feature",
+                {
+                    "agent": "feature",
+                    "status": "completed",
+                    "selected_attempt": "attempt_001",
+                    "attempts": [{"attempt_id": "attempt_001", "status": "completed"}],
+                },
+            ),
+        ):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as directory:
+                state_path = Path(directory) / "workflow_state.json"
+                state_path.write_text(json.dumps({
+                    "revision": 1,
+                    "tasks": {"feature": {
+                        "agent": "feature", "status": "failed", "selected_attempt": None,
+                        "attempts": [{"attempt_id": "attempt_001", "status": "failed"}],
+                    }},
+                }), encoding="utf-8")
+                before = state_path.read_bytes()
+                with self.assertRaisesRegex(ValueError, "failed attempts are immutable"):
+                    UPDATER.update_state(state_path, 1, [{"op": "replace", "path": path, "value": value}])
+                self.assertEqual(state_path.read_bytes(), before)
 
     def test_generic_root_selection_requires_output_inside_attempt_dir(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -965,7 +1217,12 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             output = root / "attempts/feature/attempt_001/result.json"
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(
-                json.dumps({"task_key": "feature", "attempt_id": "attempt_001"}),
+                json.dumps({
+                    "task_key": "feature",
+                    "attempt_id": "attempt_001",
+                    "retrieval_contract_version": 2,
+                    "atomic_features": [{"id": "F1", "translation_variants_en": ["one", "two"]}],
+                }),
                 encoding="utf-8",
             )
             state_path = root / "workflow_state.json"

@@ -15,15 +15,16 @@
 
 - 用户可对当前案件明确授权突破其点名的任意**流程策略**限制，包括重试次数、已 abandoned 状态、阶段路由和 agent 职责边界；授权可以是单次，也可以明确持续到该任务成功或用户撤销。本节优先于本项目其他流程策略限制，不能再以“已达两次 attempt”要求整案归档。
 - 继续使用原 `workspace_root`、原 `task_key` 和递增的新 `attempt_id`，保留并显式引用全部既有 attempt 与 selected 上游结果；用户没有要求完整重开时不得调用 `scripts/restart_task.py`。
-- 每个受影响 attempt 都登记 `user_authorized_override: {"authorized_by":"user","scope":[...],"reason":"...","executor":"..."}`；`scope` 只覆盖用户点名的规则，`executor` 记录实际执行者。职责例外允许协调者执行或重新分配专业 agent 的工作，但结果仍必须满足该逻辑 task 的 schema、来源和校验合同。
-- 用户授权不能覆盖旧 attempt、逃逸 `workspace_root`、伪造或降低证据/结果校验、泄露凭据，或绕过受检 helper、锁和原子 state 写入；这些是数据完整性边界，不是流程策略。
+- 每个受影响 attempt 都登记 `user_authorized_override: {"authorized_by":"user","scope":[...],"reason":"...","executor":"..."}`；`scope` 只覆盖用户点名的规则，`executor` 记录实际执行者。普通职责例外仍须满足该逻辑 task 的 schema、来源和校验合同。
+- 用户明确点名已有 attempt 并要求人工直接通过时，允许协调者将该无 artifact JSON 结果复制到下一个递增 attempt、只改顶层 `attempt_id`，并登记 `scope: ["retry_limit","attempt_copy","manual_accept"]`、`copied_from_attempt_id` 与 `copied_from_result_sha256`。该新 attempt 可跳过同一 task 的语义 validator 后直接置为 `completed` 并 selected；attempt 上限不得阻止这次用户授权复制。
+- 人工复制通道仍须核对新旧路径、身份、SHA-256、逐字段等价、来源 attempt 和原子 state 写入；不能覆盖旧 attempt、复制 artifact、逃逸 `workspace_root`、泄露凭据或绕过锁。除明确跳过同一语义 validator 外，其余数据完整性边界不变。
 
 ## 硬边界
 
 - 只有协调者可写 `task_info.json`、`workflow_state.json`、`report.json` 和最终 `report.md`；`report` agent 只返回完整 Markdown，协调者不得改写其内容。目标 Fetch 成功并选择其精确 result/fulltext pointer 后，协调者必须运行 `python3 scripts/build_task_info.py --workspace-root "{workspace_root}"`，且只能以该 helper 从 selected 目标全文原子创建或补齐 `task_info.json`；helper 同步校验 `workflow_state.json` 中的 cutoff 镜像并拒绝冲突/下游已有结果后的字节覆盖；helper 非零退出时停止，禁止手工从摘要补写。
 - helper 写入的 `task_info.json` 必须含非空 `claims`（每项含 `claim_number/type/category/text`），随后必须运行 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}"`。缺失或无法完整提取时停止，不得用摘要代替；只有普通 selected Feature 为 `retrieval_contract_version: 3` 且 `feature_scope: "claim_only"` 时，才能启动新的 search/paper/screen/pscreen/compare/judge/report 链。既有 v2 Feature 只保留历史读取，恢复检索前必须创建新的 v3 Feature attempt。
 - 已有 `workflow_state.json` 的每次状态转换必须一次调用 `python3 scripts/update_workflow_state.py --state ... --expected-revision ... --ops-json ...`，在同一受限 `add` / `replace` / `remove` patch 数组中包含全部业务字段；helper 自动递增 `revision` 并原子替换。禁止用 Edit 或全量 Write 更新已有 state。
-- 协调者不得生成、修补或覆盖 G/H/F/A/B 结果，不得直接执行 OCR 或 agent 专属 MCP，也不得用 Bash `cat`、重定向或其他脚本绕过 Write；上述受控 state helper 是唯一例外。
+- 除上述用户授权的无 artifact JSON identity-only attempt copy 外，协调者不得生成、修补或覆盖 G/H/F/A/B 结果，不得直接执行 OCR 或 agent 专属 MCP，也不得用 Bash `cat`、重定向或其他脚本绕过 Write；上述受控 state helper 是唯一例外。
 - 启动 agent 前先按 skill 的 attempt 合同登记 `running_tasks`；下游只使用 state 指向的 selected 结果。
 - contract-5 patent gap 在启动 `search` 前，必须先以同一原子 state transaction 写入规范 `round_NNN` entry、`current_patent_gap_round_id`、`search_task_key` 和 running attempt；禁止使用 `patent:gN` 等 legacy round ID，禁止 pointer 为空时启动 v3 Search。
 - 用户为付费 canary 指定 `patsnap_p002_call_cap` 或 `patsnap_max_query_ids_per_language` 时，必须原样传入 Search 任务；不得只留在协调器提示中。EPO 摘要工具的 ≤100 内部分批不通过协调器参数改写。
