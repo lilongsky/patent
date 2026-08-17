@@ -35,7 +35,7 @@ class AssemblyError(ValueError):
     pass
 
 
-SEMANTIC_KEYS = {"gap_route_id", "target_feature_ids", "search_queries"}
+SEMANTIC_KEYS = {"gap_route_id", "target_feature_ids", "retrieval_target_feature_ids", "search_queries"}
 EPO_SEMANTIC_KEYS = {"purpose", "basis_feature_ids", "term_groups", "mandatory_terms_not_in_feature", "cql", "accepted"}
 
 
@@ -138,6 +138,10 @@ def authoritative_context(task_root: Path, state: dict, task_key: str, attempt_i
         raise AssemblyError("semantic gap targets do not match the authoritative route")
     if not isinstance(targets, list) or not targets or len(set(targets)) != len(targets):
         raise AssemblyError("gap route targets are required")
+    retrieval_targets = semantic.get("retrieval_target_feature_ids", targets)
+    if not isinstance(retrieval_targets, list) or not retrieval_targets or len(set(retrieval_targets)) != len(retrieval_targets) or not set(retrieval_targets) <= set(targets):
+        raise AssemblyError("semantic retrieval targets must be a non-empty route subset")
+    retrieval_targets = sorted(retrieval_targets)
     cutoff = state.get("prior_art_cutoff_date")
     task_info = read_json(task_root / "task_info.json")
     if not isinstance(cutoff, str) or task_info.get("prior_art_cutoff_date") != cutoff:
@@ -148,12 +152,14 @@ def authoritative_context(task_root: Path, state: dict, task_key: str, attempt_i
         "attempt_dir": registered_attempt_dir,
         "round": round_state,
         "targets": sorted(targets),
+        "retrieval_targets": retrieval_targets,
     }
 
 
-def load_query_suite(query_dir: Path, feature_path: Path, route_id: str, route_targets: list[str]) -> dict[str, dict]:
+def load_query_suite(query_dir: Path, feature_path: Path, route_id: str, route_targets: list[str], retrieval_targets: list[str] | None = None) -> dict[str, dict]:
     queries: dict[str, dict] = {}
     seen_query_text: set[str] = set()
+    selected_targets = sorted(retrieval_targets if retrieval_targets is not None else route_targets)
     for path in sorted(query_dir.rglob("*.json")):
         query_errors: list[str] = []
         loaded = VALIDATOR._v3_read_json(path, str(path), query_errors)
@@ -175,12 +181,22 @@ def load_query_suite(query_dir: Path, feature_path: Path, route_id: str, route_t
             expected_name = f"{prefix}en_machine.json"
         elif language == "en" and expression_fields <= {"feature_native_en", "synonyms_en"}:
             expected_name = f"{prefix}en_native.json"
+        if expected_name is not None and not expansion and scope.get("purpose") == "gap_technical_relation" and len(selected_targets) > VALIDATOR.V3_RELATION_BATCH_SIZE:
+            relation_batches = VALIDATOR._v3_relation_target_batches(selected_targets)
+            batch = tuple(query_targets) if isinstance(query_targets, list) else ()
+            try:
+                batch_index = [tuple(item) for item in relation_batches].index(batch) + 1
+            except ValueError as exc:
+                raise AssemblyError("canonical relation query target batch is not deterministic") from exc
+            expected_name = expected_name.replace(".json", f"_{batch_index:03d}.json")
         if expected_name is None or path.name != expected_name or query.get("query_id") != Path(expected_name).stem:
             raise AssemblyError("canonical query file identity is invalid")
         if not isinstance(query_targets, list) or not set(query_targets) <= set(route_targets):
             if expansion:
                 raise AssemblyError("canonical expansion target is outside the authoritative route")
             continue
+        if not set(query_targets) <= set(selected_targets):
+            raise AssemblyError("canonical query target is outside the selected retrieval subset")
         query_text = query.get("query_text")
         if not isinstance(query_text, str) or query_text in seen_query_text:
             raise AssemblyError("canonical query text is duplicated")
@@ -773,7 +789,7 @@ def _epo_raws(attempt_dir: Path) -> list[tuple[Path, dict]]:
     return raws
 
 
-def _epo_queries(task_root: Path, attempt_dir: Path, semantic: dict) -> list[dict]:
+def _epo_queries(task_root: Path, attempt_dir: Path, semantic: dict, retrieval_targets: set[str]) -> list[dict]:
     semantic_queries = semantic.get("search_queries", {}).get("epo") if isinstance(semantic.get("search_queries"), dict) else None
     if not isinstance(semantic_queries, list) or not semantic_queries:
         raise AssemblyError("semantic handoff must provide EPO query choices for fallback")
@@ -798,6 +814,9 @@ def _epo_queries(task_root: Path, attempt_dir: Path, semantic: dict) -> list[dic
         groups = semantic_query.get("term_groups")
         if not isinstance(groups, list) or not groups:
             raise AssemblyError("EPO semantic query must retain term groups")
+        basis_ids = semantic_query.get("basis_feature_ids")
+        if not isinstance(basis_ids, list) or not basis_ids or not set(basis_ids) <= retrieval_targets:
+            raise AssemblyError("EPO semantic query basis must stay inside the selected retrieval subset")
         sources = {group.get("source", "") for group in groups if isinstance(group, dict)}
         if all(source.endswith(".translation_variants_en") for source in sources):
             expression_source = "translation_variants_en"
@@ -808,7 +827,7 @@ def _epo_queries(task_root: Path, attempt_dir: Path, semantic: dict) -> list[dic
         output.append({
             "purpose": semantic_query.get("purpose"),
             "expression_source": expression_source,
-            "basis_feature_ids": semantic_query.get("basis_feature_ids"),
+            "basis_feature_ids": basis_ids,
             "term_groups": groups,
             "mandatory_terms_not_in_feature": semantic_query.get("mandatory_terms_not_in_feature", []),
             "cql": request.get("normalized_cql"),
@@ -860,7 +879,13 @@ def _assemble_with_handles(
     if attempt_dir != context["attempt_dir"]:
         raise AssemblyError("--attempt-dir does not match the registered Search attempt")
     feature = feature_reference(task_root, state, feature_path)
-    queries = load_query_suite(query_dir, feature_path, route_id, context["targets"])
+    queries = load_query_suite(query_dir, feature_path, route_id, context["targets"], context["retrieval_targets"])
+    relation_errors = VALIDATOR._v3_validate_relation_suite(
+        {query["query_id"]: query for query in queries.values()},
+        set(context["retrieval_targets"]),
+    )
+    if relation_errors:
+        raise AssemblyError("; ".join(relation_errors))
     retired_errors: list[str] = []
     VALIDATOR._m4_reject_current_retired_bibliography(attempt_dir, attempt_dir / "result.preflight.json", retired_errors)
     if retired_errors:
@@ -908,7 +933,7 @@ def _assemble_with_handles(
         calls,
         [record for _, _, record in facts],
         states,
-        set(context["targets"]),
+        set().union(*(set(query["scope"]["target_feature_ids"]) for query in query_by_id.values())),
     )
     if expansion_errors:
         raise AssemblyError("P002 expansion prerequisite failed")
@@ -945,7 +970,7 @@ def _assemble_with_handles(
         )
         epo_queries = []
     else:
-        epo_queries = _epo_queries(task_root, attempt_dir, semantic)
+        epo_queries = _epo_queries(task_root, attempt_dir, semantic, set(context["retrieval_targets"]))
     error_kinds = {kind for _, kind in errors}
     if not accepted and errors:
         if len(error_kinds) != 1:

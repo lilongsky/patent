@@ -103,8 +103,12 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         root, attempt_dir, feature_path, query_dir, semantic_path = self.fixture()
         root = Path(root)
         feature = json.loads(feature_path.read_text(encoding="utf-8"))
+        feature["atomic_features"][0]["retrieval_priority"] = 1
+        feature["atomic_features"][0]["retrieval_reason"] = "claims-internal route-distinguishing action"
         second = json.loads(json.dumps(feature["atomic_features"][0], ensure_ascii=False))
         second["id"] = "F2"
+        second["retrieval_priority"] = 2
+        second["retrieval_reason"] = "claims-internal lower-priority step with low retrieval distinction"
         feature["atomic_features"].append(second)
         feature_path.write_text(json.dumps(feature, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -290,6 +294,83 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         root, attempt_dir, feature_path, query_dir, semantic_path = self.expansion_fixture()
         output = self.assemble(root, attempt_dir, feature_path, query_dir, semantic_path)
         self.assertEqual(VALIDATOR.validate_search_attempt_draft(root, output), [])
+
+    def test_semantic_retrieval_subset_is_not_a_priority_gate(self):
+        root, attempt_dir, feature_path, query_dir, semantic_path = self.fixture()
+        root = Path(root)
+        feature = json.loads(feature_path.read_text(encoding="utf-8"))
+        feature["atomic_features"][0]["retrieval_priority"] = 1
+        feature["atomic_features"][0]["retrieval_reason"] = "claims-internal route-distinguishing action"
+        second = json.loads(json.dumps(feature["atomic_features"][0], ensure_ascii=False))
+        second["id"] = "F2"
+        second["retrieval_priority"] = 2
+        second["retrieval_reason"] = "claims-internal lower-priority step with low retrieval distinction"
+        feature["atomic_features"].append(second)
+        feature_path.write_text(json.dumps(feature, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["gap_source_routes"]["gap_route_001"]["target_feature_ids"] = ["F1", "F2"]
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        semantic = json.loads(semantic_path.read_text(encoding="utf-8"))
+        semantic.update({
+            "target_feature_ids": ["F1", "F2"],
+            "retrieval_target_feature_ids": ["F1"],
+        })
+        semantic_path.write_text(json.dumps(semantic, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.compile_patsnap_query_suite(feature_path, query_dir, "gap_route_001", ["F1", "F2"], retrieval_targets=["F1"]), [])
+        output = self.assemble(root, attempt_dir, feature_path, query_dir, semantic_path)
+        result = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(result["query_diagnostics"]),
+            {"attempted_tracks", "accepted_tracks", "claim_scope_recall_query_present", "narrowing_terms_required_by_all_accepted_queries"},
+        )
+        self.assertEqual({target for query in result["patsnap_queries"] for target in query["scope"]["target_feature_ids"]}, {"F1"})
+
+    def test_retrieval_subset_accepts_priority_or_legacy_features(self):
+        root, _, feature_path, query_dir, _ = self.fixture()
+        feature = json.loads(feature_path.read_text(encoding="utf-8"))
+        second = json.loads(json.dumps(feature["atomic_features"][0], ensure_ascii=False))
+        second["id"] = "F2"
+        feature["atomic_features"][0].update({
+            "retrieval_priority": 1,
+            "retrieval_reason": "claims-internal route-distinguishing action",
+        })
+        second.update({
+            "retrieval_priority": 2,
+            "retrieval_reason": "claims-internal lower-priority supporting step",
+        })
+        feature["atomic_features"].append(second)
+        feature_path.write_text(json.dumps(feature, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.compile_patsnap_query_suite(feature_path, query_dir, "gap_route_001", ["F1", "F2"], retrieval_targets=["F2"]), [])
+        legacy_feature = json.loads(feature_path.read_text(encoding="utf-8"))
+        for item in legacy_feature["atomic_features"]:
+            item.pop("retrieval_priority", None)
+            item.pop("retrieval_reason", None)
+        legacy_path = Path(root) / "legacy-feature.json"
+        legacy_path.write_text(json.dumps(legacy_feature, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.compile_patsnap_query_suite(legacy_path, query_dir, "gap_route_001", ["F1", "F2"], retrieval_targets=["F2"]), [])
+
+    def test_canonical_relation_partition_is_deterministic_and_non_singleton(self):
+        root, _, feature_path, _, _ = self.fixture()
+        feature = json.loads(feature_path.read_text(encoding="utf-8"))
+        for count, expected_batches in ((4, [["F1", "F2"], ["F3", "F4"]]), (7, [["F1", "F2", "F3"], ["F4", "F5"], ["F6", "F7"]])):
+            expanded = []
+            for index in range(count):
+                item = json.loads(json.dumps(feature["atomic_features"][0], ensure_ascii=False))
+                item["id"] = f"F{index + 1}"
+                expanded.append(item)
+            feature["atomic_features"] = expanded
+            feature_path.write_text(json.dumps(feature, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            output_dir = Path(root) / f"queries-{count}"
+            route = [item["id"] for item in expanded]
+            self.assertEqual(VALIDATOR.compile_patsnap_query_suite(feature_path, output_dir, "gap_route_001", route), [])
+            queries = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(output_dir.glob("*.json"))]
+            actual_batches = []
+            for query in queries:
+                batch = query["scope"]["target_feature_ids"]
+                if batch not in actual_batches:
+                    actual_batches.append(batch)
+            self.assertEqual(actual_batches, expected_batches)
 
     def test_expansion_requires_all_relation_tracks(self):
         root, attempt_dir, feature_path, query_dir, semantic_path = self.expansion_fixture(missing_relation=True)

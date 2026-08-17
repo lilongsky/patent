@@ -190,6 +190,12 @@ V3_EVIDENCE_KEYS = {"schema_version", "evidence_schema_version", "provider", "to
 V3_REQUEST_REQUIRED_KEYS = {"method", "path", "body", "output_file", "call_role"}
 V3_TERM_FIELDS = {"zh": ("feature_cn", "synonyms_cn", "key_terms_cn"), "en_native": ("feature_native_en", "synonyms_en"), "en_machine": ("translation_variants_en",)}
 V3_W2_TERM_FIELDS = {"synonyms_cn", "key_terms_cn", "synonyms_en", "translation_variants_en"}
+V3_PATSNAP_MAX_QUERY_CHARS = 3000
+V3_PATSNAP_CUTOFF_SUFFIX = " AND PBDT:[* TO 00000000]"
+V3_PATSNAP_QUERY_MAX_CHARS = V3_PATSNAP_MAX_QUERY_CHARS - len(V3_PATSNAP_CUTOFF_SUFFIX)
+V3_RELATION_BATCH_SIZE = 3
+V3_PATSNAP_MAX_TARGETS = 5
+V3_RETRIEVAL_PRIORITIES = {1, 2, 3}
 V3_FORBIDDEN_FIELDS_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(TTL|ABST|CLMS|ICLMS|DESC|TA|TAC)\s*:")
 V3_RECORDED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$")
 M4_ROUND_ID_RE = re.compile(r"^round_(\d{3})$")
@@ -237,6 +243,7 @@ TARGET_TASK_KEYS = {"target_patent", "fetch:target"}
 RETRIEVAL_ONLY_FEATURE_KEYS = {
     "feature_en", "feature_native_en", "synonyms_cn", "synonyms_en",
     "translation_variants_en", "key_terms_cn", "key_terms_en",
+    "retrieval_priority", "retrieval_reason",
 }
 CLAIM_ONLY_FEATURE_KEYS = {
     "id", "source_claim", "source_claim_type", "source_claim_category",
@@ -653,6 +660,11 @@ def validate_feature_result(
             if type(number) is int and number > 0:
                 require(number not in claims_by_number, f"{result_path}: duplicate task_info claim {number}", errors)
                 claims_by_number[number] = claim
+    retrieval_fields_all = {"retrieval_priority", "retrieval_reason"}
+    retrieval_annotations_present = any(
+        isinstance(feature, dict) and bool(retrieval_fields_all & set(feature))
+        for feature in (features if isinstance(features, list) else [])
+    )
     for feature in features if isinstance(features, list) else []:
         if not isinstance(feature, dict):
             errors.append(f"{result_path}: atomic feature must be an object")
@@ -667,6 +679,24 @@ def validate_feature_result(
             continue
         unknown = set(feature) - CLAIM_ONLY_FEATURE_KEYS
         require(not unknown, f"{result_path}: feature {feature.get('id')!r} contains unsupported fields: {sorted(unknown)}", errors)
+        retrieval_fields = retrieval_fields_all & set(feature)
+        if retrieval_annotations_present:
+            require(
+                retrieval_fields == retrieval_fields_all,
+                f"{result_path}: all v3 atomic features must provide retrieval_priority and retrieval_reason together",
+                errors,
+            )
+            if retrieval_fields == retrieval_fields_all:
+                require(
+                    type(feature.get("retrieval_priority")) is int and feature.get("retrieval_priority") in V3_RETRIEVAL_PRIORITIES,
+                    f"{result_path}: feature {feature.get('id')!r} retrieval_priority must be integer 1, 2, or 3",
+                    errors,
+                )
+                require(
+                    isinstance(feature.get("retrieval_reason"), str) and bool(feature["retrieval_reason"].strip()),
+                    f"{result_path}: feature {feature.get('id')!r} retrieval_reason must be a non-empty string",
+                    errors,
+                )
         for field in ("feature_en", "feature_native_en", "synonyms_cn", "key_terms_cn", "synonyms_en", "translation_variants_en", "key_terms_en"):
             require(field in feature, f"{result_path}: retrieval-only {field} is required for Search", errors)
         for field in ("feature_en", "feature_native_en"):
@@ -2075,7 +2105,11 @@ def _m4_epo_track(purpose: object) -> str | None:
     return next((track for track, expected in M4_TRACK_PURPOSES.items() if purpose == expected), None)
 
 
-def _m4_query_diagnostics(by_query: dict[str, dict], states: dict[str, dict], result: dict) -> dict[str, object]:
+def _m4_query_diagnostics(
+    by_query: dict[str, dict],
+    states: dict[str, dict],
+    result: dict,
+) -> dict[str, object]:
     attempted: set[str] = set()
     accepted: set[str] = set()
     claim_scope = False
@@ -2175,6 +2209,7 @@ def _v3_validate_query(result_path: Path, query: object, feature_map: dict[str, 
         used.add(field)
     require(seen == set(target_ids) and expression == "+".join(field for field in allowed if field in used), f"{label} {query_id!r}: term groups/expression_source mismatch", errors)
     raw = text.strip()
+    require(len(raw) <= V3_PATSNAP_QUERY_MAX_CHARS, f"{label} {query_id!r}: query plus PBDT cutoff must be at most {V3_PATSNAP_MAX_QUERY_CHARS} characters", errors)
     tacd_text = _v3_tacd_text(raw)
     declared_terms = [term for group in groups if isinstance(group, dict) and isinstance(group.get("terms"), list) for term in group["terms"] if isinstance(term, str)]
     require(tacd_text and all(_v3_term_in_tacd(term, tacd_text) for term in declared_terms), f"{label} {query_id!r}: terms must occur in real TACD", errors)
@@ -2204,6 +2239,7 @@ def _v3_validate_query(result_path: Path, query: object, feature_map: dict[str, 
     if len(target_ids) == 1:
         require(not has_sen, f"{label} {query_id!r}: single feature queries must contain zero $SEN", errors)
     elif len(target_ids) > 1:
+        require(len(target_ids) <= V3_PATSNAP_MAX_TARGETS, f"{label} {query_id!r}: a P002 query may contain at most {V3_PATSNAP_MAX_TARGETS} target features", errors)
         require(relation_explicit, f"{label} {query_id!r}: $SEN must connect every feature group", errors)
     if exception == "single_target_feature_no_sen":
         require(len(target_ids) == 1 and not has_sen, f"{label} {query_id!r}: invalid single-target exception", errors)
@@ -2264,6 +2300,7 @@ def _v3_evidence(task_dir: Path, attempt_dir: Path, attempt: dict, call: dict, q
     if pbdt_upper_bound is None:
         return None
     expected = query["query_text"].strip() + f" AND PBDT:[* TO {pbdt_upper_bound}]"
+    require(len(expected) <= V3_PATSNAP_MAX_QUERY_CHARS, f"{label}: normalized query plus cutoff exceeds the PatSnap {V3_PATSNAP_MAX_QUERY_CHARS}-character limit", errors)
     limit = body_value.get("limit")
     require(body_value.get("query_text") == expected and type(limit) is int and type(body_value.get("offset")) is int and body_value.get("offset") == 0, f"{label}: normalized request is invalid", errors)
     if type(limit) is not int: return None
@@ -3507,6 +3544,52 @@ def _v3_patsnap_track(query: dict) -> str | None:
     return None
 
 
+def _v3_relation_target_batches(route_targets: set[str] | list[str]) -> list[list[str]]:
+    """Partition authoritative targets into deterministic, executable relation batches."""
+    remaining = sorted(route_targets)
+    if len(remaining) <= V3_RELATION_BATCH_SIZE:
+        return [remaining] if remaining else []
+    batches: list[list[str]] = []
+    while len(remaining) > V3_RELATION_BATCH_SIZE:
+        size = 2 if len(remaining) == V3_RELATION_BATCH_SIZE + 1 else V3_RELATION_BATCH_SIZE
+        batches.append(remaining[:size])
+        remaining = remaining[size:]
+    if remaining:
+        batches.append(remaining)
+    return batches
+
+
+def _v3_validate_relation_suite(query_by_id: dict[str, dict], route_targets: set[str]) -> list[str]:
+    """Require one zh/machine/native relation triplet per deterministic target batch."""
+    if len(route_targets) <= 1:
+        return []
+    relation_queries = [
+        query
+        for query in query_by_id.values()
+        if query.get("scope", {}).get("purpose") == "gap_technical_relation"
+    ]
+    expected_batches = [tuple(batch) for batch in _v3_relation_target_batches(route_targets)]
+    by_batch: dict[tuple[str, ...], list[dict]] = {batch: [] for batch in expected_batches}
+    errors: list[str] = []
+    for query in relation_queries:
+        targets = query.get("scope", {}).get("target_feature_ids")
+        key = tuple(targets) if isinstance(targets, list) else ()
+        if key in by_batch:
+            by_batch[key].append(query)
+        else:
+            errors.append("P002 relation query target batch is not the deterministic route partition")
+    if len(relation_queries) != len(expected_batches) * 3:
+        errors.append("P002 relation suite must contain exactly three tracks per target batch")
+    for batch, queries in by_batch.items():
+        if len(queries) != 3:
+            errors.append(f"P002 relation batch {list(batch)!r} must contain zh, machine, and native tracks")
+            continue
+        tracks = {_v3_patsnap_track(query) for query in queries}
+        if tracks != {"zh", "machine", "native"}:
+            errors.append(f"P002 relation batch {list(batch)!r} must contain zh, machine, and native tracks")
+    return errors
+
+
 def _v3_validate_expansion_prerequisite(
     query_by_id: dict[str, dict],
     calls: list[dict],
@@ -3534,11 +3617,11 @@ def _v3_validate_expansion_prerequisite(
         for query_id, query in query_by_id.items()
         if query.get("scope", {}).get("purpose") == "gap_technical_relation"
     ]
-    require_local(len(relation_ids) == 3, "P002 expansion requires all three relation queries")
+    relation_batches = _v3_relation_target_batches(route_targets)
+    expected_relation_count = len(relation_batches) * 3
+    require_local(len(relation_ids) == expected_relation_count, "P002 expansion requires all three tracks for every relation target batch")
     require_local(len(expansion_ids) == 3, "P002 expansion requires all three proximity queries")
-
-    relation_targets = [set(query_by_id[qid].get("scope", {}).get("target_feature_ids", [])) for qid in relation_ids]
-    require_local(bool(relation_targets) and all(targets == route_targets for targets in relation_targets), "P002 relation queries must each cover the route targets")
+    errors.extend(_v3_validate_relation_suite(query_by_id, route_targets))
 
     expansion_targets = [set(query_by_id[qid].get("scope", {}).get("target_feature_ids", [])) for qid in expansion_ids]
     expanded_target_union = set().union(*expansion_targets) if expansion_targets else set()
@@ -3551,14 +3634,14 @@ def _v3_validate_expansion_prerequisite(
 
     relation_calls = [(index, call) for index, call in enumerate(calls) if call.get("query_id") in relation_ids]
     expansion_calls = [(index, call) for index, call in enumerate(calls) if call.get("query_id") in expansion_ids]
-    require_local(len(relation_calls) == 3 and all(call.get("role") == "probe" for _, call in relation_calls), "P002 relation phase must have exactly three probe calls")
+    require_local(len(relation_calls) == expected_relation_count and all(call.get("role") == "probe" for _, call in relation_calls), "P002 relation phase must probe every relation track")
     require_local(bool(expansion_calls) and (not relation_calls or max(index for index, _ in relation_calls) < min(index for index, _ in expansion_calls)), "P002 expansion must follow the relation phase")
 
     relation_records = [record for record in records if record.get("query_id") in relation_ids]
     require_local(
-        len(relation_records) == 3
+        len(relation_records) == expected_relation_count
         and all(record.get("role") == "probe" and not record.get("error") and record.get("total") == 0 for record in relation_records),
-        "P002 expansion requires three typed-zero relation probes",
+        "P002 expansion requires every relation track to be a typed-zero probe",
     )
     require_local(all(states.get(query_id, {}).get("last_accepted") is None for query_id in relation_ids), "P002 relation phase must not materialize or accept before expansion")
     return errors
@@ -3610,7 +3693,8 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
             require(valid["query_id"] not in by_query, f"{label}: query_id is duplicated", errors)
             by_query[valid["query_id"]] = valid
     target_union = set().union(*(set(query["scope"]["target_feature_ids"]) for query in by_query.values()))
-    require(target_union == route_targets, f"{label}: query target union must equal route targets", errors)
+    require(bool(target_union) and target_union <= route_targets, f"{label}: query target union must be a non-empty subset of route targets", errors)
+    errors.extend(_v3_validate_relation_suite(by_query, target_union))
     states = {qid: {"cap": 100, "over": 0, "last_accepted": None} for qid in by_query}
     identities, records = set(), []
     for call in calls:
@@ -3633,7 +3717,7 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
         else:
             _v3_probe_state(qstate, record)
     errors.extend(_v3_validate_patsnap_call_order(by_query, calls))
-    errors.extend(_v3_validate_expansion_prerequisite(by_query, calls, records, states, route_targets))
+    errors.extend(_v3_validate_expansion_prerequisite(by_query, calls, records, states, target_union))
     for qid, qstate in states.items():
         require(any(record.get("query_id") == qid and record.get("role") == "probe" for record in records), f"{label}: query {qid!r} has no probe call", errors)
     languages = {by_query[record["query_id"]]["scope"]["language"] for record in records if record["query_id"] in by_query}
@@ -3647,7 +3731,9 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
             accepted_feature_ids.update(by_query[query_id]["scope"]["target_feature_ids"])
     for query in result.get("search_queries", {}).get("epo", []) if isinstance(result.get("search_queries"), dict) else []:
         if isinstance(query, dict) and query.get("accepted") is True:
-            accepted_feature_ids.update(feature_id for feature_id in query.get("basis_feature_ids", []) if isinstance(feature_id, str))
+            basis_ids = query.get("basis_feature_ids")
+            require(is_unique_string_list(basis_ids), f"{label}: accepted EPO query basis must be a unique string array", errors)
+            accepted_feature_ids.update(feature_id for feature_id in basis_ids if isinstance(feature_id, str) and feature_id in target_union)
     query_diagnostics = _m4_query_diagnostics(by_query, states, result)
     if require_enrichment or "query_diagnostics" in result:
         _m4_validate_query_diagnostics(result_path, result, query_diagnostics, errors)
@@ -3848,8 +3934,6 @@ def _m4_validate_screen_business(
     covered_feature_ids = set(coverage.get("covered_feature_ids", [])) if isinstance(coverage.get("covered_feature_ids"), list) else set()
     if selected_feature_ids is not None:
         require(covered_feature_ids <= selected_feature_ids, f"{label}: covered_feature_ids must be selected Feature v3 IDs", errors)
-    if accepted_feature_ids is not None:
-        require(covered_feature_ids <= accepted_feature_ids, f"{label}: covered_feature_ids must be covered by accepted Search query targets", errors)
     if attempted_tracks is not None and accepted_tracks is not None:
         require(accepted_tracks <= attempted_tracks, f"{label}: accepted Search tracks must be a subset of attempted tracks", errors)
         for track in M4_TRACK_PURPOSES:
@@ -3950,11 +4034,11 @@ def _m4_validate_screen_business(
     require(new_set <= ranked_set and duplicate_set <= ranked_set and excluded_set <= ranked_set, f"{label}: business candidates must come from candidate_rankings", errors)
 
     if selected_feature_ids is not None and accepted_feature_ids is not None:
-        expected_covered = high_matched_features & selected_feature_ids & accepted_feature_ids
-        expected_unsearched = selected_feature_ids - accepted_feature_ids
+        expected_covered = high_matched_features & selected_feature_ids
+        expected_unsearched = selected_feature_ids - (accepted_feature_ids | expected_covered)
         expected_gap = selected_feature_ids - expected_covered
-        require(covered_feature_ids == expected_covered, f"{label}: covered_feature_ids must equal high-relevance matched features intersected with accepted targets", errors)
-        require(coverage.get("unsearched_essential_feature_ids") == sorted(expected_unsearched), f"{label}: unsearched_essential_feature_ids is not derived from selected/accepted targets", errors)
+        require(covered_feature_ids == expected_covered, f"{label}: covered_feature_ids must equal high-relevance matched route features, including evidence-backed incidental matches", errors)
+        require(coverage.get("unsearched_essential_feature_ids") == sorted(expected_unsearched), f"{label}: unsearched_essential_feature_ids is not derived from accepted targets plus evidence-backed coverage", errors)
         require(coverage.get("gap_features_for_search") == sorted(expected_gap), f"{label}: gap_features_for_search is not derived from selected/covered features", errors)
         require(result.get("re_search_needed") is (bool(expected_gap)), f"{label}: re_search_needed is inconsistent with uncovered features", errors)
 
@@ -5002,7 +5086,13 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
     return errors
 
 
-def validate_patsnap_query_file(feature_path: Path, query_path: Path, route_id: str, route_targets: list[str]) -> list[str]:
+def validate_patsnap_query_file(
+    feature_path: Path,
+    query_path: Path,
+    route_id: str,
+    route_targets: list[str],
+    retrieval_targets: list[str] | None = None,
+) -> list[str]:
     errors: list[str] = []
     feature = load_json(feature_path, errors)
     query = load_json(query_path, errors)
@@ -5014,12 +5104,21 @@ def validate_patsnap_query_file(feature_path: Path, query_path: Path, route_id: 
     }
     require(bool(feature_map), f"{feature_path}: Feature atomic_features are required", errors)
     require(is_unique_string_list(route_targets), f"{query_path}: route targets must be unique strings", errors)
-    if isinstance(query, dict) and feature_map and is_unique_string_list(route_targets):
-        _v3_validate_query(query_path, query, feature_map, route_id, set(route_targets), errors)
+    targets = retrieval_targets if retrieval_targets is not None else route_targets
+    require(is_unique_string_list(targets) and bool(targets) and set(targets) <= set(route_targets), f"{query_path}: retrieval targets must be a non-empty route subset", errors)
+    if isinstance(query, dict) and feature_map and is_unique_string_list(route_targets) and is_unique_string_list(targets):
+        _v3_validate_query(query_path, query, feature_map, route_id, set(targets), errors)
     return errors
 
 
-def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: str, route_targets: list[str], expansion_target: str | None = None) -> list[str]:
+def compile_patsnap_query_suite(
+    feature_path: Path,
+    output_dir: Path,
+    route_id: str,
+    route_targets: list[str],
+    expansion_target: str | None = None,
+    retrieval_targets: list[str] | None = None,
+) -> list[str]:
     errors: list[str] = []
     feature = load_json(feature_path, errors)
     features = feature.get("atomic_features") if isinstance(feature, dict) else None
@@ -5028,19 +5127,26 @@ def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: 
         for item in (features if isinstance(features, list) else [])
         if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
     }
-    targets = sorted(route_targets)
-    require(is_unique_string_list(targets) and set(targets) <= set(feature_map), f"{feature_path}: compile route targets are invalid", errors)
+    route_targets = sorted(route_targets)
+    targets = sorted(retrieval_targets if retrieval_targets is not None else route_targets)
+    require(is_unique_string_list(route_targets) and set(route_targets) <= set(feature_map), f"{feature_path}: compile route targets are invalid", errors)
+    require(is_unique_string_list(targets) and bool(targets) and set(targets) <= set(route_targets), f"{feature_path}: compile retrieval targets must be a non-empty route subset", errors)
     if expansion_target is not None:
-        require(len(targets) > 1 and expansion_target in targets, f"{feature_path}: expansion target must be one route target in a multi-target route", errors)
+        require(len(targets) > 1 and expansion_target in targets, f"{feature_path}: expansion target must be one retrieval target in a multi-target subset", errors)
     if errors:
         return errors
 
+    relation_batches = _v3_relation_target_batches(targets)
     relation_purpose = "gap_technical_relation" if len(targets) > 1 else "gap_feature_proximity"
-    specs = [
-        ("patsnap_zh_feature_cn", "zh", ("key_terms_cn", "synonyms_cn", "feature_cn"), targets, relation_purpose),
-        ("patsnap_en_machine", "en", ("translation_variants_en",), targets, relation_purpose),
-        ("patsnap_en_native", "en", ("synonyms_en", "feature_native_en"), targets, relation_purpose),
-    ]
+    specs = []
+    for batch_index, batch in enumerate(relation_batches, start=1):
+        suffix = f"_{batch_index:03d}" if len(relation_batches) > 1 else ""
+        batch_targets = list(batch)
+        specs.extend([
+            (f"patsnap_zh_feature_cn{suffix}", "zh", ("key_terms_cn", "synonyms_cn", "feature_cn"), batch_targets, relation_purpose),
+            (f"patsnap_en_machine{suffix}", "en", ("translation_variants_en",), batch_targets, relation_purpose),
+            (f"patsnap_en_native{suffix}", "en", ("synonyms_en", "feature_native_en"), batch_targets, relation_purpose),
+        ])
     if expansion_target is not None:
         expansion_targets = [expansion_target]
         expansion_prefix = f"patsnap_expansion_{_v3_safe_target_suffix(expansion_target)}"
@@ -5197,6 +5303,7 @@ def main() -> int:
     parser.add_argument("--feature", type=Path, help="selected Feature result for --patsnap-query")
     parser.add_argument("--route-id", help="gap route id for --patsnap-query")
     parser.add_argument("--route-target", action="append", default=[], help="authoritative target Feature id; repeat as needed")
+    parser.add_argument("--retrieval-target", action="append", default=[], help="selected discriminative retrieval target Feature id; repeat as needed")
     parser.add_argument("--search-attempt-draft", type=Path, help="preflight a Search v3 draft before publishing result.json")
     parser.add_argument("--compile-patsnap-suite", type=Path, help="write the canonical Chinese/machine/native PatSnap query suite")
     parser.add_argument("--expansion-target", help="append one same-attempt proximity track for a route target")
@@ -5211,7 +5318,14 @@ def main() -> int:
     if args.compile_patsnap_suite:
         if args.feature is None or not args.route_id or not args.route_target:
             parser.error("--compile-patsnap-suite requires --feature, --route-id, and at least one --route-target")
-        compile_errors = compile_patsnap_query_suite(args.feature.resolve(), args.compile_patsnap_suite.resolve(), args.route_id, args.route_target, args.expansion_target)
+        compile_errors = compile_patsnap_query_suite(
+            args.feature.resolve(),
+            args.compile_patsnap_suite.resolve(),
+            args.route_id,
+            args.route_target,
+            args.expansion_target,
+            args.retrieval_target or None,
+        )
         for error in compile_errors:
             print(f"ERROR: {error}")
         if compile_errors:
@@ -5220,7 +5334,13 @@ def main() -> int:
     if args.patsnap_query:
         if args.feature is None or not args.route_id or not args.route_target:
             parser.error("--patsnap-query requires --feature, --route-id, and at least one --route-target")
-        query_errors = validate_patsnap_query_file(args.feature.resolve(), args.patsnap_query.resolve(), args.route_id, args.route_target)
+        query_errors = validate_patsnap_query_file(
+            args.feature.resolve(),
+            args.patsnap_query.resolve(),
+            args.route_id,
+            args.route_target,
+            args.retrieval_target or None,
+        )
         for error in query_errors:
             print(f"ERROR: {error}")
         if query_errors:

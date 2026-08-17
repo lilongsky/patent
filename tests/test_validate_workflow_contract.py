@@ -1004,6 +1004,41 @@ class RetrievalContractValidationTest(unittest.TestCase):
         VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
         self.assertEqual(errors, [])
 
+    def test_v3_feature_retrieval_priority_is_optional_for_legacy_but_pairwise_when_present(self):
+        result = valid_feature_result()
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
+        self.assertEqual(errors, [])
+
+        result["atomic_features"][0].update({
+            "retrieval_priority": 1,
+            "retrieval_reason": "claims-internal route-distinguishing action",
+        })
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
+        self.assertEqual(errors, [])
+
+        result["atomic_features"][0].pop("retrieval_reason")
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
+        self.assertTrue(any("retrieval_priority and retrieval_reason" in error for error in errors))
+
+        result["atomic_features"][0]["retrieval_reason"] = "claims-internal route-distinguishing action"
+        result["atomic_features"][0]["retrieval_priority"] = 4
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
+        self.assertTrue(any("retrieval_priority must be integer 1, 2, or 3" in error for error in errors))
+
+    def test_v3_feature_retrieval_priority_rejects_partial_annotation(self):
+        result = claim_only_feature()
+        result["atomic_features"][0].update({
+            "retrieval_priority": 1,
+            "retrieval_reason": "claims-internal route-distinguishing action",
+        })
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, claim_task_info())
+        self.assertTrue(any("all v3 atomic features" in error for error in errors))
+
     def test_v2_feature_keeps_old_rules(self):
         errors = []
         VALIDATOR.validate_feature_result(Path("feature.json"), valid_feature_result(version=2), errors)
@@ -1275,6 +1310,42 @@ class RetrievalContractValidationTest(unittest.TestCase):
                 errors = []
                 VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", set(query["scope"]["target_feature_ids"]), errors)
                 self.assertTrue(errors)
+
+    def test_relation_query_allows_five_targets_but_rejects_six(self):
+        features = {
+            f"F{index}": {"translation_variants_en": [f"term{index}"]}
+            for index in range(1, 7)
+        }
+
+        def relation(targets, purpose="gap_technical_relation"):
+            groups = [
+                {"target_feature_id": target, "terms": [features[target]["translation_variants_en"][0]], "source": f"{target}.translation_variants_en"}
+                for target in targets
+            ]
+            text = "TACD:(" + " $SEN ".join(f"({group['terms'][0]})" for group in groups) + ")"
+            return {
+                "query_id": "bounded-relation",
+                "scope": {"gap_route_id": "route", "language": "en", "purpose": purpose, "target_feature_ids": targets},
+                "query_text": text,
+                "expression_source": "translation_variants_en",
+                "term_groups": groups,
+            }
+
+        for count in (4, 5):
+            errors = []
+            query = relation([f"F{index}" for index in range(1, count + 1)])
+            VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", set(query["scope"]["target_feature_ids"]), errors)
+            self.assertEqual(errors, [])
+
+        errors = []
+        query = relation([f"F{index}" for index in range(1, 7)])
+        VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", set(query["scope"]["target_feature_ids"]), errors)
+        self.assertTrue(any("at most 5 target features" in error for error in errors))
+
+        errors = []
+        query = relation([f"F{index}" for index in range(1, 7)], purpose="gap_feature_proxy")
+        VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", set(query["scope"]["target_feature_ids"]), errors)
+        self.assertTrue(any("at most 5 target features" in error for error in errors))
 
     def test_explicit_proximity_metadata_cannot_bypass_sen_or_w2(self):
         features = {
@@ -2414,6 +2485,26 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         query_path.write_text(json.dumps(query, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertTrue(VALIDATOR.validate_patsnap_query_file(feature_path, query_path, "gap_route_001", ["F1"]))
 
+        feature = json.loads(feature_path.read_text(encoding="utf-8"))
+        second = json.loads(json.dumps(feature["atomic_features"][0], ensure_ascii=False))
+        second["id"] = "F2"
+        feature["atomic_features"][0].update({"retrieval_priority": 1, "retrieval_reason": "route-distinguishing claim action"})
+        second.update({"retrieval_priority": 2, "retrieval_reason": "lower-priority claim step"})
+        feature["atomic_features"].append(second)
+        priority_feature_path = search_path.parent / "priority-feature.json"
+        priority_feature_path.write_text(json.dumps(feature, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        priority_query_path = search_path.parent / "priority-query.json"
+        priority_query_path.write_text(json.dumps(search["patsnap_queries"][0], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(
+            VALIDATOR.validate_patsnap_query_file(
+                priority_feature_path,
+                priority_query_path,
+                "gap_route_001",
+                ["F1", "F2"],
+                retrieval_targets=["F2"],
+            )
+        )
+
         self.assertEqual(VALIDATOR.validate_search_attempt_draft(Path(root), search_path), [])
         draft_path = search_path.parent / "result.preflight.json"
         for key in ("enriched_candidate_log", "publication_number_handoff", "epo_abstract_evidence_file"):
@@ -2508,7 +2599,6 @@ class M4EnrichmentValidationTest(unittest.TestCase):
     def test_search_diagnostics_and_screen_completion_are_single_truth(self):
         root, search_path, screen_path = self.fixture(identity_case=True)
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
-
         search = json.loads(search_path.read_text(encoding="utf-8"))
         search["query_diagnostics"]["claim_scope_recall_query_present"] = True
         search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -3062,6 +3152,54 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
         self.assertTrue(any("covered_feature_ids" in error or "re_search_needed" in error for error in errors))
+
+    def test_screen_counts_only_evidence_backed_incidental_match(self):
+        result = valid_screen_result()
+        result.update({
+            "retrieval_contract_version": 3,
+            "task_key": "screen:round_001",
+            "attempt_id": "attempt_001",
+            "round_id": "round_001",
+            "search_goal": "gap_search",
+            "candidate_rankings": [{"candidate_key": "D1"}],
+        })
+        candidate = {
+            "doc_id": "D1",
+            "doc_type": "patent",
+            "title": "Candidate",
+            "relevance_score": 0.9,
+            "matched_features": ["F2"],
+            "unmatched_features": [],
+            "technical_field_match": True,
+            "reason": "high relevance with direct evidence",
+        }
+        result["high_relevance"] = [candidate]
+        result["new_candidate_doc_ids"] = ["D1"]
+        result["coverage_observations"].update({
+            "covered_feature_ids": ["F2"],
+            "unsearched_essential_feature_ids": [],
+            "gap_features_for_search": ["F1"],
+        })
+        result["re_search_needed"] = True
+        result["summary"] = "Coverage incomplete; re-search is required."
+        result["re_search_suggestion"] = {"reason": "search F1", "keyword_adjustment": "add F1"}
+        errors = []
+        VALIDATOR._m4_validate_screen_business(
+            Path("."), Path("screen.json"), result, errors,
+            selected_feature_ids={"F1", "F2"},
+            accepted_feature_ids={"F1"},
+        )
+        self.assertEqual(errors, [])
+
+        result["coverage_observations"]["covered_feature_ids"] = ["F2"]
+        result["high_relevance"][0]["matched_features"] = []
+        errors = []
+        VALIDATOR._m4_validate_screen_business(
+            Path("."), Path("screen.json"), result, errors,
+            selected_feature_ids={"F1", "F2"},
+            accepted_feature_ids={"F1"},
+        )
+        self.assertTrue(any("covered_feature_ids" in error for error in errors))
 
     def test_bidirectional_pn_patent_id_alias_map_rejects_ambiguity(self):
         root, search_path, _ = self.fixture(identity_case=True)

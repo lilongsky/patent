@@ -298,6 +298,17 @@ func TestEffectiveSearchQueryUsesDayBeforeCutoff(t *testing.T) {
 	}
 }
 
+func TestEffectiveSearchQueryCountsDateCutoffInLimit(t *testing.T) {
+	prefix, suffix := "TACD:(", ")"
+	query := prefix + strings.Repeat("a", maxQueryChars-len(prefix)-len(suffix)) + suffix
+	if len(query) != maxQueryChars {
+		t.Fatalf("test query length = %d, want %d", len(query), maxQueryChars)
+	}
+	if _, err := effectiveSearchQuery(query, "20240101"); err == nil {
+		t.Fatal("expected date-appended query to fail the provider length limit")
+	}
+}
+
 func TestProviderHTTPJSONAndBusinessErrorsAreSavedWithoutKey(t *testing.T) {
 	workspace := t.TempDir()
 	t.Setenv("PATENT_WORKSPACE_ROOT", workspace)

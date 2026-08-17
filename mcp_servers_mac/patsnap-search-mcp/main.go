@@ -28,7 +28,7 @@ const (
 	p002Path        = "/search/patent/query-search-patent/v2"
 	defaultMax      = 100
 	maxResults      = 150
-	maxQueryChars   = 12000
+	maxQueryChars   = 3000
 )
 
 type rpcRequest struct {
@@ -747,7 +747,11 @@ func effectiveSearchQuery(queryText, pubDateBefore string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%s AND PBDT:[* TO %s]", queryText, upperBound), nil
+	effective := fmt.Sprintf("%s AND PBDT:[* TO %s]", queryText, upperBound)
+	if utf8.RuneCountInString(effective) > maxQueryChars {
+		return "", fmt.Errorf("query_text with date cutoff must be at most %d characters", maxQueryChars)
+	}
+	return effective, nil
 }
 
 func pbdtUpperBound(pubDateBefore string) (string, error) {
