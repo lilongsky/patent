@@ -13739,6 +13739,7 @@ def _m46_fetch_invoke(
                         "input_data": str(secure_path(workspace, pdf_candidate["relative_path"], must_exist=True)),
                         "output_file": str(output_path),
                         "file_type": "pdf",
+                        "workspace_root": str(workspace),
                     })
                     if not isinstance(raw, Mapping) or raw.get("status") != "success":
                         reason_code = _m46_safe_reason(

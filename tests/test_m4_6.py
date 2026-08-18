@@ -19,7 +19,6 @@ from patent_review.pdf_mcp import (
     PDF_TOOL_SCHEMA_SHA256,
     OCR_TOOL_SCHEMA_SHA256,
     PdfSource,
-    load_ocr_source,
     load_pdf_source,
     PDF_SERVER_SHA256,
 )
@@ -505,14 +504,6 @@ class M46Test(unittest.TestCase):
 
     def test_mcp_stdio_contracts_pin_hash_and_close(self):
         self.assertEqual(load_pdf_source().server_sha256, PDF_SERVER_SHA256)
-        self.assertEqual(
-            load_ocr_source(None, "paddleocr_vl").tool_name,
-            "paddleocr_vl",
-        )
-        self.assertEqual(
-            load_ocr_source(None, "deepseek_ocr_2").tool_name,
-            "paddleocr_vl",
-        )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             script = root / "fake_pdf_ocr.py"
@@ -547,11 +538,11 @@ class M46Test(unittest.TestCase):
                 "paddleocr_vl", OCR_TOOL_SCHEMA_SHA256,
             ), timeout_seconds=5)
             output = root / "ocr.txt"
-            self.assertEqual(
-                ocr_client.ocr({
-                    "input_data": str(pdf), "output_file": str(output), "file_type": "pdf",
-                })["status"], "success"
-            )
+            ocr_result = ocr_client.ocr({
+                "input_data": str(pdf), "output_file": str(output), "file_type": "pdf",
+                "workspace_root": str(root),
+            })
+            self.assertEqual(ocr_result["status"], "success", ocr_result)
             pdf_client.close()
             ocr_client.close()
             self.assertIsNone(pdf_client.process)

@@ -27,8 +27,9 @@ OCR_TOOL_SCHEMAS = {
             "input_data": {"type": "string"},
             "output_file": {"type": "string"},
             "file_type": {"type": "string", "enum": ["pdf", "image"]},
+            "workspace_root": {"type": "string"},
         },
-        "required": ["input_data"],
+        "required": ["input_data", "workspace_root"],
     },
 }
 PDF_TOOLS = frozenset(PDF_TOOL_SCHEMAS)
@@ -40,8 +41,8 @@ OCR_TOOL_SCHEMA_SHA256 = hashlib.sha256(
     json.dumps(OCR_TOOL_SCHEMAS, sort_keys=True, separators=(",", ":")).encode()
 ).hexdigest()
 PDF_SERVER_SHA256 = "e9ec582c7d2fb70a41a6c0fd56d8a71724594b87b2e3bb8f0e2895be82f07536"
-PADDLE_SERVER_SHA256 = "95d56b7466ad24d6fe89635d0aa095827ddd898ac19646074b7eb84d3dd79f64"
-DEEPSEEK_SERVER_SHA256 = "faf2174ffcecedd0bc55a4ede204fa72ca84ee3e271c27a1923565e8a4bfefc7"
+PADDLE_SERVER_SHA256 = "23b1f96d8293cd72ee7123ea04aed6c38ea2b24b7487b673c6058a02190ec59c"
+DEEPSEEK_SERVER_SHA256 = "62d64a40603bf22bd3d232e76725cf714f5d9de51da3bb942ceb75ef19724339"
 
 
 class PdfMcpError(ConfigError):
@@ -320,16 +321,24 @@ class OcrMcpClient(_StdioMcp):
         self.workspace_root = Path(source.environment["PATENT_WORKSPACE_ROOT"]).resolve()
 
     def ocr(self, request: dict) -> dict:
-        required = {"input_data", "output_file", "file_type"}
+        required = {"input_data", "output_file", "file_type", "workspace_root"}
         if not isinstance(request, dict) or set(request) != required:
             return {"status": "failed", "error_class": "invalid_tool_args"}
         try:
-            input_data = _safe_path(request["input_data"], root=self.workspace_root)
+            if not isinstance(request["workspace_root"], str):
+                raise PdfMcpError("pdf_mcp_path_invalid")
+            try:
+                case_root = Path(request["workspace_root"]).resolve(strict=True)
+            except OSError:
+                raise PdfMcpError("pdf_mcp_path_invalid") from None
+            if not case_root.is_dir() or not case_root.is_relative_to(self.workspace_root):
+                raise PdfMcpError("pdf_mcp_path_invalid")
+            input_data = _safe_path(request["input_data"], root=case_root)
             output_file = Path(request["output_file"])
             if not output_file.is_absolute() or ".." in output_file.parts:
                 raise PdfMcpError("pdf_mcp_path_invalid")
             output_file = output_file.resolve()
-            if not output_file.parent.is_relative_to(self.workspace_root):
+            if not output_file.parent.is_relative_to(case_root):
                 raise PdfMcpError("pdf_mcp_path_invalid")
             if request["file_type"] != "pdf":
                 raise PdfMcpError("pdf_mcp_file_type_invalid")
@@ -337,6 +346,7 @@ class OcrMcpClient(_StdioMcp):
                 "input_data": str(input_data),
                 "output_file": str(output_file),
                 "file_type": "pdf",
+                "workspace_root": str(case_root),
             })
             try:
                 value = json.loads(raw)

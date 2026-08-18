@@ -684,6 +684,8 @@ def main(argv: list[str] | None = None) -> int:
                         ocr_root = args.workspace_root.resolve()
                         paddle_ocr.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
                         deepseek_ocr.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
+                        paddle_ocr.source.environment["MCP_CALLER_WORKSPACE_ROOT"] = str(ocr_root)
+                        deepseek_ocr.source.environment["MCP_CALLER_WORKSPACE_ROOT"] = str(ocr_root)
                         paddle_ocr.workspace_root = ocr_root
                         deepseek_ocr.workspace_root = ocr_root
                         if args.m4_8 or args.m4_10 or args.m4_11 or args.m4_12a or args.m4_12b1:
