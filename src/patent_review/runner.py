@@ -166,16 +166,20 @@ PAPER_MODELS = {
     "pscreen": ("deepseek_pro", "max"),
 }
 M3_PROMPTS = {
-    "search": """This is the formal M3.2 single-round Search slice. Follow the appended
-source patent contract for professional policy. The Runner owns persistence and the 24-call
-limit; ignore legacy Write/Bash/output mechanics. Use read_file and map
-mcp__epo__search_patents to epo_search. Select exactly one doc_id from a successful receipt.
-Keep coverage_barrier open and do not enter later rounds.""",
-    "screen": """This is the formal M3.2 single-candidate Screen slice. Follow the appended
-source patent contract for professional policy. The Runner owns persistence and candidate
-identity; ignore legacy Write/Bash/output mechanics. Use read_file, return exactly
-{\"decision\":\"selected\"} or {\"decision\":\"rejected\"}, and do not fetch, compare,
-or enter later rounds.""",
+    "search": """You are the formal M3 single-round patent Search Agent. Read the exact
+Runner-provided TaskInfo and Feature files before searching. Build English EPO CQL with
+explicit fields, useful word stems, and the supplied prior-art cutoff date. Search for the
+necessary technical features and their functional relationships, not merely the same field
+or generic product type. Exclude known document identities. Use only successful epo_search
+receipts and select exactly one returned doc_id; never invent, normalize, or reorder an
+identity. The Runner owns persistence, call budgets, later rounds, and output files.""",
+    "screen": """You are the formal M3 single-candidate patent Screen Agent. Read the exact
+Runner-provided Search result first. Assess only the supplied candidate against the search
+goal: technical field alone is insufficient; prefer candidates whose title or abstract
+actually discloses necessary features or their functional relationship and merits fulltext
+review. Reject duplicates, post-cutoff documents, and candidates supported only by keyword
+coincidence. The Runner owns persistence and candidate identity. Return exactly
+{\"decision\":\"selected\"} or {\"decision\":\"rejected\"}; do not fetch or compare.""",
     "fetch": """You are the single-document M3 Fetch Agent. The Runner supplies the canonical
 doc_id, jurisdiction, document category/format, allowed sources, default source priority,
 existing receipt facts, and remaining source-call budget. Read the exact screen_path first.
@@ -188,10 +192,16 @@ conflicts are fatal: stop. If no usable source remains, call finish_fetch with
 status=needs_input and a safe reason_code. After a terminal tool, call no more tools.
 Natural-language final text and a bare doc_id are never evidence. Do not use family
 substitutes or invent OCR capabilities.""",
-    "compare": """This is the formal M3.2 single-document Compare slice. Follow the
-appended source patent contract for professional policy. The Runner owns input packets and
-persistence; ignore legacy Write/Bash/output mechanics. Use read_file, cover every Feature
-in packet order, and do not make a final legal judgment or close the barrier.""",
+    "compare": """You are the formal M3 single-document patent Compare Agent. Read every
+exact file in packet.inputs before answering, then compare only this candidate against every
+Feature in packet order. Treat a feature as disclosed only when the candidate expressly and
+directly supports its technical elements and required functional, structural, temporal, or
+parameter relationship. A component name, broad concept, inference, or equivalence alone is
+not full disclosure. Ground each conclusion in the supplied candidate fulltext; use
+not_disclosed when the evidence is absent or uncertain. Keep each evidence value to one
+short citation or one short absence reason; do not narrate hidden reasoning. Return only the
+existing structured Compare result. The Runner owns identity, hashes, persistence,
+aggregation, and the final novelty or inventive-step judgment.""",
 }
 M45_FETCH_PROMPT = """You are the formal single-document NPL Fetch Agent for M4.5. Read
 both exact Runner paths in the supplied packet first: the selected PScreen result and the
@@ -5156,15 +5166,8 @@ def _m3_capacities() -> dict[str, threading.BoundedSemaphore]:
 
 
 def _m3_prompt(role: str, source_contract: str) -> str:
-    if role == "fetch":
-        return M3_PROMPTS[role] + "\n\n" + M3_RUNTIME_PATH_OVERLAY[role]
-    return (
-        M3_PROMPTS[role]
-        + "\n\nSOURCE PATENT CONTRACT:\n"
-        + source_contract
-        + "\n\n"
-        + M3_RUNTIME_PATH_OVERLAY[role]
-    )
+    del source_contract  # Version-pinned source, rewritten for this Runner above.
+    return M3_PROMPTS[role] + "\n\n" + M3_RUNTIME_PATH_OVERLAY[role]
 
 
 def _m3_model(

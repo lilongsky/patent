@@ -16,13 +16,14 @@ CONTRACT_PATHS = (
     ".claude/skills/patent-workflow/SKILL.md",
     ".claude/skills/patent-workflow/references/attempt-recovery.md",
     ".claude/skills/patent-workflow/references/patent-rounds.md",
-    ".claude/agents/search.md",
-    ".claude/agents/screen.md",
-    ".claude/agents/compare.md",
+    ".opencode/oh-my-opencode-slim/search.md",
+    ".opencode/oh-my-opencode-slim/screen.md",
+    ".opencode/oh-my-opencode-slim/compare.md",
 )
-PATENT_CONTRACT_SHA256 = "15c7f6dd29b4bc0ee5fa0a34ce040271dee5790484ece9bcc38747fd42ef5a8e"
-EPO_TOOL_SCHEMA_SHA256 = "a0598c0cf5b0ce945885103ad9ebfff3d6e1df9c7e1866dc90c523c61fe2e4f6"
+PATENT_CONTRACT_SHA256 = "60bd7c8f47c0d588b978bd0230ebd54956c8554a4f9f3aba0590dae801f6b6de"
+EPO_TOOL_SCHEMA_SHA256 = "0a10108ef74795dc9f892ac991ce4fd693462a47b4fbcec8f1bd13fd2d4ff6aa"
 EPO_TOOLS = {"search_patents", "get_patent_fulltext"}
+EPO_CREDENTIAL_KEYS = {"EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"}
 EPO_ENV_KEYS = {"EPO_CLIENT_KEY", "EPO_CLIENT_SECRET", "PATENT_WORKSPACE_ROOT"}
 ROLE_CONTRACTS = {
     "search": (CONTRACT_PATHS[3], CONTRACT_PATHS[2]),
@@ -112,6 +113,10 @@ def load_patent_source(
         if isinstance(servers, dict) and isinstance(servers.get("epo"), dict):
             epo_configs.append(servers["epo"])
     binary = _source_file(root, "mcp_servers_mac/epo-ops-mcp/epo-ops-mcp")
+    try:
+        launcher = _source_file(root, "scripts/mcp_launcher.py")
+    except PatentSourceError:
+        launcher = None
     epo = None
     for candidate in epo_configs:
         command, arguments, environment = (
@@ -123,22 +128,36 @@ def load_patent_source(
             or not isinstance(arguments, list)
             or any(not isinstance(value, str) for value in arguments)
             or not isinstance(environment, dict)
-            or not EPO_ENV_KEYS <= set(environment)
+            or not EPO_CREDENTIAL_KEYS <= set(environment)
             or any(
                 not isinstance(environment[key], str) or not environment[key]
-                for key in EPO_ENV_KEYS
+                for key in EPO_CREDENTIAL_KEYS
             )
         ):
             continue
         try:
-            if Path(command).resolve(strict=True) == binary:
-                epo = (arguments, environment)
+            command_path = Path(command).resolve(strict=True)
+            direct = command_path == binary and EPO_ENV_KEYS <= set(environment)
+            launched = (
+                launcher is not None
+                and len(arguments) == 4
+                and Path(arguments[0]).resolve(strict=True) == launcher
+                and arguments[1:3] == ["epo", "--"]
+                and Path(arguments[3]).resolve(strict=True) == binary
+                and command_path.is_file()
+                and os.access(command_path, os.X_OK)
+            )
+            if direct or launched:
+                keys = EPO_ENV_KEYS if direct else EPO_CREDENTIAL_KEYS
+                epo = ((str(command_path), *arguments), {
+                    key: environment[key] for key in keys
+                })
                 break
         except OSError:
             continue
     if epo is None or not stat.S_ISREG(binary.stat().st_mode) or not os.access(binary, os.X_OK):
         raise PatentSourceError("patent_source_mcp_unavailable")
-    arguments, environment = epo
+    command, environment = epo
     try:
         texts = {
             relative: _source_file(root, relative).read_text(encoding="utf-8")
@@ -151,8 +170,8 @@ def load_patent_source(
         for role, paths in ROLE_CONTRACTS.items()
     }
     return PatentSource(
-        (str(binary), *arguments),
-        {key: environment[key] for key in EPO_ENV_KEYS},
+        command,
+        environment,
         prompts,
         actual,
     )

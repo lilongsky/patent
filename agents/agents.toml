@@ -1,31 +1,12 @@
-# 每个 Agent 的 candidates 直接复用本机 OMO patent-default 模型顺序。
+# 每个 Agent 的 candidates 复用本机 OMO patent-default 模型顺序；Compare
+# 首位是本案 canary 已验证的结构化输出例外，后接 OMO 的两条 Kimi fallback。
 # OpenCode 内建的 opencode/deepseek-v4-flash-free 无可直连 API profile，
 # 因此不写入 LangGraph candidates；其余候选保持 OMO 顺序。
 
 [agents.coordinator]
-model = "gpt_5_6_luna"
-reasoning_effort = "max"
+model = "deepseek_pro"
+reasoning_effort = "high"
 required_capabilities = ["text", "tool_calling", "structured_output"]
-
-[[agents.coordinator.candidates]]
-provider = "openrouter"
-api_profile = "responses"
-model = "openai/gpt-5.6-luna-pro"
-kind = "chat"
-tier = "pro"
-reasoning_effort = "max"
-capabilities = ["text", "tool_calling", "structured_output"]
-request_options = { store = false }
-
-[[agents.coordinator.candidates]]
-provider = "packycode"
-api_profile = "responses"
-model = "gpt-5.6-luna"
-kind = "chat"
-tier = "pro"
-reasoning_effort = "max"
-capabilities = ["text", "tool_calling", "structured_output"]
-request_options = { store = false }
 
 [[agents.coordinator.candidates]]
 provider = "nubecloud"
@@ -33,24 +14,24 @@ api_profile = "chat"
 model = "DeepSeek-V4-Flash"
 kind = "chat"
 tier = "flash"
-reasoning_effort = "max"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[[agents.coordinator.candidates]]
+provider = "llmhost"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "high"
 capabilities = ["text", "tool_calling", "structured_output"]
 request_options = {}
 
 [agents.search]
-model = "gpt_5_6_luna"
-reasoning_effort = "max"
+model = "deepseek_pro"
+reasoning_effort = "high"
 required_capabilities = ["text", "tool_calling", "structured_output"]
-
-[[agents.search.candidates]]
-provider = "packycode"
-api_profile = "responses"
-model = "gpt-5.6-luna"
-kind = "chat"
-tier = "pro"
-reasoning_effort = "max"
-capabilities = ["text", "tool_calling", "structured_output"]
-request_options = { store = false }
 
 [[agents.search.candidates]]
 provider = "nubecloud"
@@ -58,24 +39,24 @@ api_profile = "chat"
 model = "DeepSeek-V4-Flash"
 kind = "chat"
 tier = "flash"
-reasoning_effort = "max"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[[agents.search.candidates]]
+provider = "llmhost"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "high"
 capabilities = ["text", "tool_calling", "structured_output"]
 request_options = {}
 
 [agents.paper]
-model = "gpt_5_6_luna"
-reasoning_effort = "max"
+model = "deepseek_pro"
+reasoning_effort = "high"
 required_capabilities = ["text", "tool_calling", "structured_output"]
-
-[[agents.paper.candidates]]
-provider = "packycode"
-api_profile = "responses"
-model = "gpt-5.6-luna"
-kind = "chat"
-tier = "pro"
-reasoning_effort = "max"
-capabilities = ["text", "tool_calling", "structured_output"]
-request_options = { store = false }
 
 [[agents.paper.candidates]]
 provider = "nubecloud"
@@ -83,7 +64,17 @@ api_profile = "chat"
 model = "DeepSeek-V4-Flash"
 kind = "chat"
 tier = "flash"
-reasoning_effort = "max"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
+[[agents.paper.candidates]]
+provider = "llmhost"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "high"
 capabilities = ["text", "tool_calling", "structured_output"]
 request_options = {}
 
@@ -138,9 +129,19 @@ capabilities = ["text", "tool_calling", "structured_output"]
 request_options = {}
 
 [agents.compare]
-model = "kimi_k3"
+model = "gpt_5_6_luna"
 reasoning_effort = "max"
 required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[[agents.compare.candidates]]
+provider = "openrouter"
+api_profile = "chat"
+model = "openai/gpt-5.6-luna-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
 
 [[agents.compare.candidates]]
 provider = "nubecloud"
@@ -150,7 +151,7 @@ kind = "chat"
 tier = "pro"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = {}
+request_options = { max_tokens = 2048 }
 
 [[agents.compare.candidates]]
 provider = "packycode"
@@ -160,17 +161,17 @@ kind = "chat"
 tier = "pro"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = {}
+request_options = { max_tokens = 2048 }
 
 [agents.screen]
-model = "gpt_5_6_luna"
+model = "deepseek_pro"
 reasoning_effort = "max"
 required_capabilities = ["text", "tool_calling", "structured_output"]
 
 [[agents.screen.candidates]]
-provider = "openrouter"
+provider = "packycode"
 api_profile = "responses"
-model = "openai/gpt-5.6-luna-pro"
+model = "grok-4.6"
 kind = "chat"
 tier = "pro"
 reasoning_effort = "max"
@@ -178,14 +179,14 @@ capabilities = ["text", "tool_calling", "structured_output"]
 request_options = { store = false }
 
 [[agents.screen.candidates]]
-provider = "packycode"
-api_profile = "responses"
-model = "gpt-5.6-luna"
+provider = "llmhost"
+api_profile = "chat"
+model = "deepseek-v4-pro"
 kind = "chat"
 tier = "pro"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = { store = false }
+request_options = {}
 
 [[agents.screen.candidates]]
 provider = "nubecloud"
@@ -198,29 +199,9 @@ capabilities = ["text", "tool_calling", "structured_output"]
 request_options = {}
 
 [agents.pscreen]
-model = "gpt_5_6_luna"
+model = "deepseek_pro"
 reasoning_effort = "max"
 required_capabilities = ["text", "tool_calling", "structured_output"]
-
-[[agents.pscreen.candidates]]
-provider = "openrouter"
-api_profile = "responses"
-model = "openai/gpt-5.6-luna-pro"
-kind = "chat"
-tier = "pro"
-reasoning_effort = "max"
-capabilities = ["text", "tool_calling", "structured_output"]
-request_options = { store = false }
-
-[[agents.pscreen.candidates]]
-provider = "packycode"
-api_profile = "responses"
-model = "gpt-5.6-luna"
-kind = "chat"
-tier = "pro"
-reasoning_effort = "max"
-capabilities = ["text", "tool_calling", "structured_output"]
-request_options = { store = false }
 
 [[agents.pscreen.candidates]]
 provider = "nubecloud"
@@ -232,10 +213,30 @@ reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
 request_options = {}
 
+[[agents.pscreen.candidates]]
+provider = "llmhost"
+api_profile = "chat"
+model = "deepseek-v4-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
+
 [agents.fetch]
 model = "deepseek_flash"
-reasoning_effort = "max"
+reasoning_effort = "high"
 required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[[agents.fetch.candidates]]
+provider = "nubecloud"
+api_profile = "chat"
+model = "DeepSeek-V4-Flash"
+kind = "chat"
+tier = "flash"
+reasoning_effort = "high"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
 
 [[agents.fetch.candidates]]
 provider = "llmhost"
@@ -243,17 +244,7 @@ api_profile = "chat"
 model = "deepseek-v4-flash"
 kind = "chat"
 tier = "flash"
-reasoning_effort = "max"
-capabilities = ["text", "tool_calling", "structured_output"]
-request_options = {}
-
-[[agents.fetch.candidates]]
-provider = "nubecloud"
-api_profile = "chat"
-model = "DeepSeek-V4-Flash"
-kind = "chat"
-tier = "flash"
-reasoning_effort = "max"
+reasoning_effort = "high"
 capabilities = ["text", "tool_calling", "structured_output"]
 request_options = {}
 
@@ -263,7 +254,7 @@ api_profile = "responses"
 model = "deepseek-v4-flash"
 kind = "chat"
 tier = "flash"
-reasoning_effort = "max"
+reasoning_effort = "high"
 capabilities = ["text", "tool_calling", "structured_output"]
 request_options = { store = false }
 
@@ -273,9 +264,9 @@ reasoning_effort = "max"
 required_capabilities = ["text", "tool_calling", "structured_output"]
 
 [[agents.report.candidates]]
-provider = "llmhost"
+provider = "nubecloud"
 api_profile = "chat"
-model = "deepseek-v4-flash"
+model = "DeepSeek-V4-Flash"
 kind = "chat"
 tier = "flash"
 reasoning_effort = "max"
@@ -283,9 +274,9 @@ capabilities = ["text", "tool_calling", "structured_output"]
 request_options = {}
 
 [[agents.report.candidates]]
-provider = "nubecloud"
+provider = "llmhost"
 api_profile = "chat"
-model = "DeepSeek-V4-Flash"
+model = "deepseek-v4-flash"
 kind = "chat"
 tier = "flash"
 reasoning_effort = "max"

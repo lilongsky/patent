@@ -44,7 +44,9 @@ def _tool_schema(tool: object) -> dict[str, object]:
         raise ModelTechnicalError("model_construction_failed")
     description = getattr(tool, "description", None) or getattr(tool, "__doc__", "") or ""
     schema = getattr(tool, "args_schema", None)
-    if schema is not None and hasattr(schema, "model_json_schema"):
+    if isinstance(schema, Mapping):
+        input_schema = dict(schema)
+    elif schema is not None and hasattr(schema, "model_json_schema"):
         input_schema = schema.model_json_schema()
     else:
         signature = inspect.signature(tool) if callable(tool) else None
@@ -155,7 +157,16 @@ class _AnthropicMessagesModel(BaseChatModel):
             request["system"] = system
         if stop is not None:
             request["stop_sequences"] = list(stop) if isinstance(stop, (list, tuple)) else [stop]
-        for key in ("temperature", "top_p", "top_k", "thinking", "tools", "tool_choice", "metadata"):
+        tool_choice = options.pop("tool_choice", None)
+        if isinstance(tool_choice, str):
+            tool_choice = (
+                {"type": tool_choice}
+                if tool_choice in {"auto", "any", "none"}
+                else {"type": "tool", "name": tool_choice}
+            )
+        if tool_choice is not None:
+            request["tool_choice"] = tool_choice
+        for key in ("temperature", "top_p", "top_k", "thinking", "tools", "metadata"):
             if key in options:
                 request[key] = options.pop(key)
         if options:
@@ -212,6 +223,7 @@ def _openai_options(candidate: RuntimeCandidate) -> dict[str, object]:
         if key in {"model", "base_url", "api_key", "use_responses_api", "max_retries"}:
             raise ModelTechnicalError("model_configuration_failed")
         options[key] = value
+    options.setdefault("timeout", 120)
     options["max_retries"] = 0
     if candidate.protocol == "openai_responses":
         options["store"] = False

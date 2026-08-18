@@ -3,6 +3,7 @@ from unittest import mock
 
 import httpx
 import openai
+from langchain_core.tools import StructuredTool
 import sys
 import traceback
 import unittest
@@ -66,6 +67,7 @@ class ModelClientTest(unittest.TestCase):
         self.assertIs(calls[0]["store"], False)
         self.assertEqual(calls[0]["reasoning"], {"effort": "high"})
         self.assertNotIn("reasoning_effort", calls[0])
+        self.assertTrue(all(call["timeout"] == 120 for call in calls))
         self.assertEqual(calls[1]["use_responses_api"], False)
         self.assertEqual(calls[1]["reasoning_effort"], "medium")
         self.assertNotIn("store", calls[1])
@@ -153,6 +155,15 @@ class ModelClientTest(unittest.TestCase):
                 "max_tokens": 123,
             },
         )
+        structured_tool = StructuredTool(
+            name="result",
+            description="Return the result.",
+            args_schema={
+                "type": "object",
+                "properties": {"value": {"type": "string"}},
+                "required": ["value"],
+            },
+        )
         response = httpx.Response(
             200,
             json={
@@ -163,12 +174,18 @@ class ModelClientTest(unittest.TestCase):
             request=httpx.Request("POST", private.base_url + "/messages"),
         )
         with mock.patch("patent_review.model_client.httpx.post", return_value=response) as post:
-            build_model(private).invoke("hello")
+            build_model(private).bind_tools(
+                [structured_tool], tool_choice="any"
+            ).invoke("hello")
         payload = post.call_args.kwargs["json"]
         self.assertNotIn("timeout", payload)
         self.assertNotIn("max_retries", payload)
         self.assertNotIn("store", payload)
         self.assertEqual(payload["max_tokens"], 123)
+        self.assertEqual(payload["tool_choice"], {"type": "any"})
+        self.assertEqual(
+            payload["tools"][0]["input_schema"]["required"], ["value"]
+        )
         self.assertEqual(post.call_args.kwargs["timeout"], 3)
 
     def test_opaque_sdk_error_is_not_a_switchable_protocol_failure(self):

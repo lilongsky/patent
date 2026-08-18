@@ -1432,37 +1432,37 @@ class M3Test(unittest.TestCase):
 
 
 class M32FormalTest(unittest.TestCase):
-    def test_source_contract_is_preserved_before_role_aware_runner_path_overlay(self):
+    def test_source_contract_is_rewritten_into_role_aware_runtime_prompts(self):
         source = "read(file_path={project_path}/workspace/{publication_number}/legacy.json)"
         prompts = {
             role: _m3_prompt(role, source)
             for role in ("search", "screen", "fetch", "compare")
         }
         for role, prompt in prompts.items():
-            if role == "fetch":
-                self.assertNotIn(source, prompt)
-                self.assertNotIn("SOURCE PATENT CONTRACT", prompt)
-                self.assertIn("fetch_source(source, doc_id)", prompt)
-                self.assertIn("submit_fetch(receipt_id)", prompt)
-                self.assertIn("finish_fetch", prompt)
-                self.assertNotIn("fetch(doc_id)", prompt)
-                continue
-            self.assertIn(source, prompt)
-            self.assertGreater(prompt.rfind("M3 RUNTIME PATH CONTRACT"), prompt.index(source))
-            self.assertIn("Never prepend project_path, workspace, or case_id", prompt)
-            self.assertIn("Missing paths must not be guessed, derived, or read", prompt)
+            self.assertNotIn(source, prompt)
+            self.assertNotIn("SOURCE PATENT CONTRACT", prompt)
+            self.assertIn("Never prepend project_path", prompt)
+            self.assertIn("guessed, derived, or read", prompt)
+        self.assertIn("explicit fields", prompts["search"])
+        self.assertIn("coincidence", prompts["screen"])
+        self.assertIn("not full disclosure", prompts["compare"])
+        self.assertIn("short citation", prompts["compare"])
         self.assertIn("task_info_path", prompts["search"])
         self.assertIn("feature_path", prompts["search"])
         self.assertNotIn("search_path", prompts["search"])
         self.assertIn("search_path", prompts["screen"])
         self.assertNotIn("task_info_path", prompts["screen"])
         self.assertIn("Runner exclusively owns candidate identity", prompts["screen"])
-        self.assertIn("never return doc_id", prompts["screen"])
+        self.assertIn("doc_id, candidate_doc_id", prompts["screen"])
         self.assertIn("screen_path", prompts["fetch"])
         self.assertIn(
             "Read only the exact supplied screen_path with read_file",
             prompts["fetch"],
         )
+        self.assertIn("fetch_source(source, doc_id)", prompts["fetch"])
+        self.assertIn("submit_fetch(receipt_id)", prompts["fetch"])
+        self.assertIn("finish_fetch", prompts["fetch"])
+        self.assertNotIn("fetch(doc_id)", prompts["fetch"])
         self.assertIn("Read only the exact supplied screen_path", prompts["fetch"])
         self.assertNotIn("task_info_path", prompts["fetch"])
         self.assertNotIn("feature_path", prompts["fetch"])
@@ -1695,6 +1695,38 @@ class M32FormalTest(unittest.TestCase):
             )
             self.assertEqual(validated["source_format"], "epo")
             self.assertNotIn(private, json.dumps([search, fetch, repr(source)]))
+
+    def test_source_accepts_exact_project_launcher(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, settings = fake_patent_source(Path(directory))
+            binary = root / "mcp_servers_mac/epo-ops-mcp/epo-ops-mcp"
+            launcher = root / "scripts/mcp_launcher.py"
+            launcher.parent.mkdir()
+            launcher.write_text(
+                "#!/usr/bin/env python3\nimport os, sys\nos.execv(sys.argv[3], [sys.argv[3]])\n",
+                encoding="utf-8",
+            )
+            launcher.chmod(0o700)
+            settings.write_text(json.dumps({"mcpServers": {"epo": {
+                "type": "stdio",
+                "command": sys.executable,
+                "args": [str(launcher), "epo", "--", str(binary)],
+                "env": {
+                    "EPO_CLIENT_KEY": "test-client-key",
+                    "EPO_CLIENT_SECRET": "test-client-secret",
+                },
+            }}}), encoding="utf-8")
+            source = load_patent_source(
+                root, expected_contract_sha256=contract_sha256(root)
+            )
+            client = EpoMcpClient(source, timeout_seconds=10)
+            schema_hash = hashlib.sha256(json.dumps(
+                FAKE_EPO_SCHEMAS, sort_keys=True, separators=(",", ":")
+            ).encode()).hexdigest()
+            with mock.patch("patent_review.epo_mcp.EPO_TOOL_SCHEMA_SHA256", schema_hash):
+                client.validate()
+            client.close()
+            self.assertEqual(source.command[1:], (str(launcher), "epo", "--", str(binary)))
 
     def test_epo_sections_accept_only_exact_heading_lines(self):
         fulltext = (

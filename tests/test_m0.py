@@ -240,16 +240,16 @@ class ConfigTest(unittest.TestCase):
             {name: (value["model_alias"], value["reasoning_effort_requested"])
             for name, value in snapshots.items()},
             {
-                "coordinator": ("gpt_5_6_luna", "max"),
+                "coordinator": ("deepseek_pro", "high"),
                 "judge": ("kimi_k3", "max"),
                 "feature": ("kimi_k3", "max"),
-                "compare": ("kimi_k3", "max"),
-                "screen": ("gpt_5_6_luna", "max"),
-                "search": ("gpt_5_6_luna", "max"),
-                "paper": ("gpt_5_6_luna", "max"),
-                "pscreen": ("gpt_5_6_luna", "max"),
+                "compare": ("gpt_5_6_luna", "max"),
+                "screen": ("deepseek_pro", "max"),
+                "search": ("deepseek_pro", "high"),
+                "paper": ("deepseek_pro", "high"),
+                "pscreen": ("deepseek_pro", "max"),
                 "report": ("deepseek_flash", "max"),
-                "fetch": ("deepseek_flash", "max"),
+                "fetch": ("deepseek_flash", "high"),
             },
         )
         required = ["text", "tool_calling", "structured_output"]
@@ -260,16 +260,16 @@ class ConfigTest(unittest.TestCase):
         priority = ["llmhost", "openrouter", "packycode", "nubecloud"]
         self.assertTrue(all(value["configured_provider_priority"] == priority for value in snapshots.values()))
         expected_candidates = {
-            "coordinator": [("openrouter", "openai/gpt-5.6-luna-pro"), ("packycode", "gpt-5.6-luna"), ("nubecloud", "DeepSeek-V4-Flash")],
-            "screen": [("openrouter", "openai/gpt-5.6-luna-pro"), ("packycode", "gpt-5.6-luna"), ("nubecloud", "DeepSeek-V4-Flash")],
-            "pscreen": [("openrouter", "openai/gpt-5.6-luna-pro"), ("packycode", "gpt-5.6-luna"), ("nubecloud", "DeepSeek-V4-Flash")],
-            "search": [("packycode", "gpt-5.6-luna"), ("nubecloud", "DeepSeek-V4-Flash")],
-            "paper": [("packycode", "gpt-5.6-luna"), ("nubecloud", "DeepSeek-V4-Flash")],
+            "coordinator": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-pro")],
+            "screen": [("packycode", "grok-4.6"), ("llmhost", "deepseek-v4-pro"), ("nubecloud", "DeepSeek-V4-Flash")],
+            "pscreen": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-pro")],
+            "search": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-pro")],
+            "paper": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-pro")],
             "judge": [("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],
             "feature": [("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],
-            "compare": [("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],
-            "fetch": [("llmhost", "deepseek-v4-flash"), ("nubecloud", "DeepSeek-V4-Flash"), ("packycode", "deepseek-v4-flash")],
-            "report": [("llmhost", "deepseek-v4-flash"), ("nubecloud", "DeepSeek-V4-Flash"), ("packycode", "deepseek-v4-flash")],
+            "compare": [("openrouter", "openai/gpt-5.6-luna-pro"), ("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],
+            "fetch": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-flash"), ("packycode", "deepseek-v4-flash")],
+            "report": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-flash"), ("packycode", "deepseek-v4-flash")],
         }
         self.assertEqual(
             {name: [(candidate["provider"], candidate["model"]) for candidate in value["candidates"]]
@@ -277,7 +277,12 @@ class ConfigTest(unittest.TestCase):
             expected_candidates,
         )
         self.assertEqual(snapshots["feature"]["candidates"][1]["api_profile"], "anthropic")
+        self.assertTrue(all(
+            candidate["request_options"].get("max_tokens") == 2048
+            for candidate in snapshots["compare"]["candidates"][1:]
+        ))
         self.assertEqual(snapshots["fetch"]["candidates"][2]["api_profile"], "responses")
+        self.assertEqual(snapshots["screen"]["candidates"][0]["api_profile"], "responses")
         self.assertRegex(snapshots["feature"]["config_sha256"], r"^[0-9a-f]{64}$")
         with tempfile.TemporaryDirectory() as directory:
             changed_agents = Path(directory) / "agents.toml"
@@ -374,7 +379,7 @@ class ConfigTest(unittest.TestCase):
             root = Path(directory)
             source = write_test_secrets(root).read_text(encoding="utf-8")
             invalid = root / "secrets.toml"
-            invalid.write_text(source.replace("store = false", "", 1), encoding="utf-8")
+            invalid.write_text(source.replace("store = false", "store = true", 1), encoding="utf-8")
             with self.assertRaisesRegex(ConfigError, "store must be false"):
                 validate_config(agents, routing, invalid, environ={})
             invalid.write_text(source.replace('api_key = "test-only-key"', 'api_key = ""', 1), encoding="utf-8")
@@ -435,8 +440,8 @@ class ConfigTest(unittest.TestCase):
         agents = ROOT / "agents" / "agents.toml"
         routing = ROOT / "config" / "model-routing.toml"
         secrets = self.secrets
-        runtime = load_runtime_candidates("coordinator", agents, routing, secrets, environ={})
-        response_candidate = runtime[1]
+        runtime = load_runtime_candidates("screen", agents, routing, secrets, environ={})
+        response_candidate = runtime[0]
         self.assertIs(response_candidate.store, False)
         self.assertIsNone(response_candidate.reasoning_effort_applied)
         self.assertEqual(response_candidate.effort_mode, "model_tier_only")
@@ -448,12 +453,12 @@ class ConfigTest(unittest.TestCase):
             first, second = load_runtime_candidates(
                 "coordinator", agents, routing, enabled, environ={}
             )[:2]
-            self.assertEqual(first.reasoning_effort_requested, "max")
-            self.assertIsNone(first.reasoning_effort_applied)
-            self.assertEqual(first.effort_mode, "model_tier_only")
-            self.assertEqual(second.reasoning_effort_requested, "max")
-            self.assertIsNone(second.reasoning_effort_applied)
-            self.assertEqual(second.effort_mode, "model_tier_only")
+            self.assertEqual(first.reasoning_effort_requested, "high")
+            self.assertEqual(first.reasoning_effort_applied, "high")
+            self.assertEqual(first.effort_mode, "api_parameter")
+            self.assertEqual(second.reasoning_effort_requested, "high")
+            self.assertEqual(second.reasoning_effort_applied, "high")
+            self.assertEqual(second.effort_mode, "api_parameter")
             feature = load_runtime_candidates(
                 "feature", agents, routing, enabled, environ={}
             )[0]
