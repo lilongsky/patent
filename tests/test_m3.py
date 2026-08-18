@@ -818,6 +818,41 @@ class M3Test(unittest.TestCase):
                 "SELECT count(*) FROM tool_calls WHERE task_key = 'search:round_001' AND tool_name = 'epo_search'"
             ).fetchone()[0], 24)
 
+    def test_search_refines_receipt_broader_than_80_candidates(self):
+        calls = 0
+        broad = [
+            {**CANDIDATE, "doc_id": f"US2020{index:07d}A1"}
+            for index in range(81)
+        ]
+
+        def source(_query):
+            nonlocal calls
+            calls += 1
+            return {
+                "status": "success",
+                "results": broad if calls == 1 else [CANDIDATE],
+                "total_results": 81 if calls == 1 else 1,
+            }
+
+        result = self.run_m3(
+            m3_agents=agents(search_calls=2), epo_search=source
+        )
+        self.assertEqual(result["status"], "compare_selected")
+        with contextlib.closing(sqlite3.connect(self.database)) as connection:
+            summaries = [
+                json.loads(row[0])
+                for row in connection.execute(
+                    """SELECT result_summary_json FROM tool_calls
+                       WHERE task_key = 'search:round_001' AND tool_name = 'epo_search'
+                       ORDER BY call_seq"""
+                )
+            ]
+        self.assertEqual(
+            [(item["status"], item["candidate_count"]) for item in summaries],
+            [("failed", 0), ("success", 1)],
+        )
+        self.assertEqual(summaries[0]["error_class"], "search_too_broad")
+
     def test_search_24_failures_create_no_selection(self):
         with self.assertRaisesRegex(M2Error, "selected no candidate"):
             self.run_m3(
@@ -1444,9 +1479,12 @@ class M32FormalTest(unittest.TestCase):
             self.assertIn("Never prepend project_path", prompt)
             self.assertIn("guessed, derived, or read", prompt)
         self.assertIn("explicit fields", prompts["search"])
+        self.assertIn("ta=interface", prompts["search"])
+        self.assertIn("epo_cql_invalid", prompts["search"])
         self.assertIn("coincidence", prompts["screen"])
         self.assertIn("not full disclosure", prompts["compare"])
         self.assertIn("short citation", prompts["compare"])
+        self.assertIn("[relative_path, sha256]", prompts["compare"])
         self.assertIn("task_info_path", prompts["search"])
         self.assertIn("feature_path", prompts["search"])
         self.assertNotIn("search_path", prompts["search"])
@@ -1783,6 +1821,16 @@ class M32FormalTest(unittest.TestCase):
                 result = client.search(request)
             self.assertEqual(result, {"status": "failed", "error_class": "epo_tool_failed"})
             self.assertNotIn(private, json.dumps(result))
+            with mock.patch.object(client, "_start"), mock.patch.object(
+                client,
+                "_exchange",
+                return_value={
+                    "isError": True,
+                    "content": [{"type": "text", "text": "CQL 必须包含字段前缀"}],
+                },
+            ):
+                result = client.search(request)
+            self.assertEqual(result, {"status": "failed", "error_class": "epo_cql_invalid"})
             with mock.patch.object(client, "_start"), mock.patch.object(
                 client,
                 "_exchange",
@@ -2859,7 +2907,8 @@ class M3SchemaRepairTest(unittest.TestCase):
                     "field_paths": ["read_file.relative_path"],
                     "instruction": (
                         "Use only the exact relative paths supplied in the Runner input. "
-                        "For Compare, copy them from packet.inputs."
+                        "For Compare, each packet.inputs value is [relative_path, sha256]; "
+                        "pass only the first value to read_file, never the hash."
                     ),
                 })
                 expected_paths = [

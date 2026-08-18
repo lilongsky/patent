@@ -75,6 +75,28 @@ class ModelClientTest(unittest.TestCase):
         self.assertNotIn("reasoning_effort", calls[2])
         self.assertTrue(all(call["max_retries"] == 0 for call in calls))
 
+    def test_chat_adapter_can_relax_required_tool_choice_for_thinking_provider(self):
+        private = replace(
+            candidate("openai_chat_completions"),
+            request_options={"required_tool_choice_fallback": "auto"},
+        )
+        structured_tool = StructuredTool(
+            name="result",
+            description="Return the result.",
+            args_schema={"type": "object", "properties": {}, "required": []},
+        )
+
+        bound = build_model(private).bind_tools(
+            [structured_tool], tool_choice="required"
+        )
+        named = build_model(private).bind_tools(
+            [structured_tool],
+            tool_choice={"type": "function", "function": {"name": "result"}},
+        )
+
+        self.assertEqual(bound.kwargs["tool_choice"], "auto")
+        self.assertEqual(named.kwargs["tool_choice"]["function"]["name"], "result")
+
     def test_repr_and_errors_never_render_key_endpoint_or_transport_body(self):
         private = candidate("openai_responses")
         model = build_model(private)

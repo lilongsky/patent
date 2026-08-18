@@ -295,7 +295,19 @@ class EpoMcpClient:
         if not isinstance(result, dict):
             raise EpoMcpError("mcp_protocol_error")
         if result.get("isError") is True:
-            raise EpoMcpError("epo_tool_failed")
+            content = result.get("content")
+            text = (
+                content[0].get("text")
+                if isinstance(content, list)
+                and len(content) == 1
+                and isinstance(content[0], dict)
+                else None
+            )
+            raise EpoMcpError(
+                "epo_cql_invalid"
+                if isinstance(text, str) and text.startswith("CQL ")
+                else "epo_tool_failed"
+            )
         content = result.get("content")
         if (
             not isinstance(content, list)

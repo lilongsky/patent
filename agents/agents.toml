@@ -1,5 +1,5 @@
-# 每个 Agent 的 candidates 复用本机 OMO patent-default 模型顺序；Compare
-# 首位是本案 canary 已验证的结构化输出例外，后接 OMO 的两条 Kimi fallback。
+# 每个 Agent 的 candidates 复用本机 OMO patent-default 模型顺序；Feature、
+# Screen 与 Compare 首位是本案 canary 已验证的结构化输出例外，后接 OMO fallback。
 # OpenCode 内建的 opencode/deepseek-v4-flash-free 无可直连 API profile，
 # 因此不写入 LangGraph candidates；其余候选保持 OMO 顺序。
 
@@ -26,7 +26,7 @@ kind = "chat"
 tier = "pro"
 reasoning_effort = "high"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = {}
+request_options = { required_tool_choice_fallback = "auto" }
 
 [agents.search]
 model = "deepseek_pro"
@@ -51,7 +51,7 @@ kind = "chat"
 tier = "pro"
 reasoning_effort = "high"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = {}
+request_options = { required_tool_choice_fallback = "auto" }
 
 [agents.paper]
 model = "deepseek_pro"
@@ -76,7 +76,7 @@ kind = "chat"
 tier = "pro"
 reasoning_effort = "high"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = {}
+request_options = { required_tool_choice_fallback = "auto" }
 
 [agents.judge]
 model = "kimi_k3"
@@ -104,9 +104,19 @@ capabilities = ["text", "tool_calling", "structured_output"]
 request_options = {}
 
 [agents.feature]
-model = "kimi_k3"
+model = "gpt_5_6_luna"
 reasoning_effort = "max"
 required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[[agents.feature.candidates]]
+provider = "openrouter"
+api_profile = "chat"
+model = "openai/gpt-5.6-luna-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
 
 [[agents.feature.candidates]]
 provider = "nubecloud"
@@ -164,9 +174,19 @@ capabilities = ["text", "tool_calling", "structured_output"]
 request_options = { max_tokens = 2048 }
 
 [agents.screen]
-model = "deepseek_pro"
+model = "gpt_5_6_luna"
 reasoning_effort = "max"
 required_capabilities = ["text", "tool_calling", "structured_output"]
+
+[[agents.screen.candidates]]
+provider = "openrouter"
+api_profile = "chat"
+model = "openai/gpt-5.6-luna-pro"
+kind = "chat"
+tier = "pro"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
 
 [[agents.screen.candidates]]
 provider = "packycode"
@@ -186,7 +206,7 @@ kind = "chat"
 tier = "pro"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = {}
+request_options = { required_tool_choice_fallback = "auto" }
 
 [[agents.screen.candidates]]
 provider = "nubecloud"
@@ -221,7 +241,7 @@ kind = "chat"
 tier = "pro"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = {}
+request_options = { required_tool_choice_fallback = "auto" }
 
 [agents.fetch]
 model = "deepseek_flash"
@@ -246,7 +266,7 @@ kind = "chat"
 tier = "flash"
 reasoning_effort = "high"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = {}
+request_options = { required_tool_choice_fallback = "auto" }
 
 [[agents.fetch.candidates]]
 provider = "packycode"
@@ -281,7 +301,7 @@ kind = "chat"
 tier = "flash"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = {}
+request_options = { required_tool_choice_fallback = "auto" }
 
 [[agents.report.candidates]]
 provider = "packycode"

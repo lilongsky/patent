@@ -871,6 +871,41 @@ class M2Test(unittest.TestCase):
                 4,
             )
 
+    def test_task_info_repairs_two_different_business_errors(self):
+        routes, runtime = candidate_routes()
+        case_workspace = self.create_formal_target(self.workspace_root, routes)
+        invalid_claim = task_info()
+        invalid_claim["claims"][0]["text"] = "not continuous"
+        missing_title = task_info()
+        missing_title["patent_title"] = ""
+        model = scripted_task_info_model(invalid_claim, missing_title, task_info())
+
+        with mock.patch("patent_review.runner.build_model", return_value=model):
+            result = _materialize_task_info(
+                case_workspace / "workflow.sqlite",
+                case_workspace,
+                CASE_ID,
+                None,
+                routes["coordinator"],
+                "formal",
+                runtime["coordinator"],
+            )
+
+        self.assertEqual(result["patent_title"], task_info()["patent_title"])
+        feedback = json.loads(
+            (case_workspace / "attempts/task-info/attempt_001/validation_feedback_002.json")
+            .read_text(encoding="utf-8")
+        )
+        self.assertEqual(feedback["error_code"], "required_text_empty")
+        self.assertEqual(feedback["field"], "patent_title")
+        self.assertIsNone(feedback["claim_number"])
+        repair_message = json.loads(model.seen_messages[4][-1].content)
+        self.assertEqual(
+            repair_message["validation_feedback"]["error_code"],
+            "required_text_empty",
+        )
+        self.assertEqual(len(model.seen_messages), 6)
+
     def test_task_info_claim_continuity_second_failure_stops_without_downstream_or_leak(self):
         routes, runtime = candidate_routes()
         case_workspace = self.create_formal_target(self.workspace_root, routes)

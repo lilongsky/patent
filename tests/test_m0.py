@@ -242,9 +242,9 @@ class ConfigTest(unittest.TestCase):
             {
                 "coordinator": ("deepseek_pro", "high"),
                 "judge": ("kimi_k3", "max"),
-                "feature": ("kimi_k3", "max"),
+                "feature": ("gpt_5_6_luna", "max"),
                 "compare": ("gpt_5_6_luna", "max"),
-                "screen": ("deepseek_pro", "max"),
+                "screen": ("gpt_5_6_luna", "max"),
                 "search": ("deepseek_pro", "high"),
                 "paper": ("deepseek_pro", "high"),
                 "pscreen": ("deepseek_pro", "max"),
@@ -261,12 +261,12 @@ class ConfigTest(unittest.TestCase):
         self.assertTrue(all(value["configured_provider_priority"] == priority for value in snapshots.values()))
         expected_candidates = {
             "coordinator": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-pro")],
-            "screen": [("packycode", "grok-4.6"), ("llmhost", "deepseek-v4-pro"), ("nubecloud", "DeepSeek-V4-Flash")],
+            "screen": [("openrouter", "openai/gpt-5.6-luna-pro"), ("packycode", "grok-4.6"), ("llmhost", "deepseek-v4-pro"), ("nubecloud", "DeepSeek-V4-Flash")],
             "pscreen": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-pro")],
             "search": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-pro")],
             "paper": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-pro")],
             "judge": [("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],
-            "feature": [("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],
+            "feature": [("openrouter", "openai/gpt-5.6-luna-pro"), ("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],
             "compare": [("openrouter", "openai/gpt-5.6-luna-pro"), ("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],
             "fetch": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-flash"), ("packycode", "deepseek-v4-flash")],
             "report": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-flash"), ("packycode", "deepseek-v4-flash")],
@@ -276,20 +276,20 @@ class ConfigTest(unittest.TestCase):
              for name, value in snapshots.items()},
             expected_candidates,
         )
-        self.assertEqual(snapshots["feature"]["candidates"][1]["api_profile"], "anthropic")
+        self.assertEqual(snapshots["feature"]["candidates"][2]["api_profile"], "anthropic")
         self.assertTrue(all(
             candidate["request_options"].get("max_tokens") == 2048
             for candidate in snapshots["compare"]["candidates"][1:]
         ))
         self.assertEqual(snapshots["fetch"]["candidates"][2]["api_profile"], "responses")
-        self.assertEqual(snapshots["screen"]["candidates"][0]["api_profile"], "responses")
+        self.assertEqual(snapshots["screen"]["candidates"][1]["api_profile"], "responses")
         self.assertRegex(snapshots["feature"]["config_sha256"], r"^[0-9a-f]{64}$")
         with tempfile.TemporaryDirectory() as directory:
             changed_agents = Path(directory) / "agents.toml"
             changed_agents.write_text(
                 agents.read_text(encoding="utf-8").replace(
-                    '[agents.feature]\nmodel = "kimi_k3"\nreasoning_effort = "max"',
-                    '[agents.feature]\nmodel = "kimi_k3"\nreasoning_effort = "high"',
+                    '[agents.feature]\nmodel = "gpt_5_6_luna"\nreasoning_effort = "max"',
+                    '[agents.feature]\nmodel = "gpt_5_6_luna"\nreasoning_effort = "high"',
                 ),
                 encoding="utf-8",
             )
@@ -311,7 +311,7 @@ class ConfigTest(unittest.TestCase):
             key_runtime["feature"][0].config_sha256,
             snapshots["feature"]["config_sha256"],
         )
-        self.assertEqual(key_runtime["feature"][0].api_key, "override-secret")
+        self.assertEqual(key_runtime["feature"][1].api_key, "override-secret")
         endpoint = "https://override.example.invalid/v1"
         endpoint_overridden, endpoint_runtime = load_runtime_config(
             agents, routing, secrets,
@@ -337,8 +337,8 @@ class ConfigTest(unittest.TestCase):
             "feature", agents, routing, secrets,
             environ={"PATENT_NUBECLOUD_API_KEY": "override-secret"},
         )
-        self.assertEqual(runtime[0].api_key, "override-secret")
-        self.assertNotIn("override-secret", repr(runtime[0]))
+        self.assertEqual(runtime[1].api_key, "override-secret")
+        self.assertNotIn("override-secret", repr(runtime[1]))
         for private in ("override-secret", endpoint, "https://example.invalid/v1"):
             self.assertNotIn(private, json.dumps(key_overridden))
             self.assertNotIn(private, json.dumps(endpoint_overridden))
@@ -441,7 +441,7 @@ class ConfigTest(unittest.TestCase):
         routing = ROOT / "config" / "model-routing.toml"
         secrets = self.secrets
         runtime = load_runtime_candidates("screen", agents, routing, secrets, environ={})
-        response_candidate = runtime[0]
+        response_candidate = runtime[1]
         self.assertIs(response_candidate.store, False)
         self.assertIsNone(response_candidate.reasoning_effort_applied)
         self.assertEqual(response_candidate.effort_mode, "model_tier_only")
@@ -478,11 +478,11 @@ class ConfigTest(unittest.TestCase):
             )
             snapshot = load_route_snapshots(
                 agents, routing, secrets, environ={}
-            )["feature"]
+            )["judge"]
             self.assertIsNone(snapshot["candidates"][0]["compatibility_error"])
             self.assertEqual(snapshot["candidates"][0]["model"], "Kimi-K3")
             candidate = load_runtime_candidates(
-                "feature", agents, routing, secrets, environ={}
+                "judge", agents, routing, secrets, environ={}
             )[0]
             self.assertIsNone(candidate.compatibility_error)
             self.assertEqual(candidate.model, "Kimi-K3")

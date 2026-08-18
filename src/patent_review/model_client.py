@@ -32,10 +32,20 @@ class ModelTechnicalError(RuntimeError):
 
 
 class _RuntimeChatOpenAI(ChatOpenAI):
+    required_tool_choice_fallback: str | None = Field(default=None, exclude=True)
+
     def __repr__(self) -> str:
         return f"ChatOpenAI(model={self.model_name!r}, runtime_config=<redacted>)"
 
     __str__ = __repr__
+
+    def bind_tools(self, tools, *, tool_choice=None, **kwargs):
+        if (
+            (tool_choice is True or tool_choice in ("any", "required"))
+            and self.required_tool_choice_fallback is not None
+        ):
+            tool_choice = self.required_tool_choice_fallback
+        return super().bind_tools(tools, tool_choice=tool_choice, **kwargs)
 
 
 def _tool_schema(tool: object) -> dict[str, object]:
@@ -222,6 +232,11 @@ def _openai_options(candidate: RuntimeCandidate) -> dict[str, object]:
     for key, value in candidate.request_options.items():
         if key in {"model", "base_url", "api_key", "use_responses_api", "max_retries"}:
             raise ModelTechnicalError("model_configuration_failed")
+        if key == "required_tool_choice_fallback":
+            if value != "auto":
+                raise ModelTechnicalError("model_configuration_failed")
+            options[key] = value
+            continue
         options[key] = value
     options.setdefault("timeout", 120)
     options["max_retries"] = 0

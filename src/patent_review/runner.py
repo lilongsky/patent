@@ -170,9 +170,13 @@ M3_PROMPTS = {
 Runner-provided TaskInfo and Feature files before searching. Build English EPO CQL with
 explicit fields, useful word stems, and the supplied prior-art cutoff date. Search for the
 necessary technical features and their functional relationships, not merely the same field
-or generic product type. Exclude known document identities. Use only successful epo_search
-receipts and select exactly one returned doc_id; never invent, normalize, or reorder an
-identity. The Runner owns persistence, call budgets, later rounds, and output files.""",
+or generic product type. Exclude known document identities. A usable receipt must contain
+1-80 canonical candidates; refine the query when a receipt is broader. Select exactly one
+doc_id from a usable epo_search receipt; never invent, normalize, or reorder an identity.
+Use EPO OPS CQL assignment syntax such as `(ta=interface AND ta=message AND
+ta=generat*)`; never use `ta any`, `ti any`, `all`, or `pd <=`. The Runner applies the
+cutoff separately. An `epo_cql_invalid` receipt means correct this syntax before retrying.
+The Runner owns persistence, call budgets, later rounds, and output files.""",
     "screen": """You are the formal M3 single-candidate patent Screen Agent. Read the exact
 Runner-provided Search result first. Assess only the supplied candidate against the search
 goal: technical field alone is insufficient; prefer candidates whose title or abstract
@@ -192,8 +196,9 @@ conflicts are fatal: stop. If no usable source remains, call finish_fetch with
 status=needs_input and a safe reason_code. After a terminal tool, call no more tools.
 Natural-language final text and a bare doc_id are never evidence. Do not use family
 substitutes or invent OCR capabilities.""",
-    "compare": """You are the formal M3 single-document patent Compare Agent. Read every
-exact file in packet.inputs before answering, then compare only this candidate against every
+    "compare": """You are the formal M3 single-document patent Compare Agent. Each
+packet.inputs value is `[relative_path, sha256]`: call read_file only with the first value,
+never with the hash. Read every exact file before answering, then compare only this candidate against every
 Feature in packet order. Treat a feature as disclosed only when the candidate expressly and
 directly supports its technical elements and required functional, structural, temporal, or
 parameter relationship. A component name, broad concept, inference, or equivalence alone is
@@ -3440,16 +3445,31 @@ def validate_task_info(
 
 
 def _task_info_repair_feedback(error: M2Error) -> dict[str, object] | None:
-    if not isinstance(error, _TaskInfoClaimContinuityError):
+    if isinstance(error, _TaskInfoClaimContinuityError):
+        return {
+            "error_code": "claim_text_not_continuous",
+            "field": "claims[].text",
+            "claim_number": error.claim_number,
+            "instruction": (
+                "Re-read the registered selected target_fulltext_path. Replace only claim "
+                f"{error.claim_number} with one continuous passage copied from that normalized fulltext. Do not use PDF "
+                "headers, footers, or parser noise. Return one corrected object only."
+            ),
+        }
+    match = re.fullmatch(
+        r"TaskInfoSchema (patent_title|abstract) must be non-empty", str(error)
+    )
+    if match is None:
         return None
+    field = match.group(1)
     return {
-        "error_code": "claim_text_not_continuous",
-        "field": "claims[].text",
-        "claim_number": error.claim_number,
+        "error_code": "required_text_empty",
+        "field": field,
+        "claim_number": None,
         "instruction": (
-            "Re-read the registered selected target_fulltext_path. Replace only claim "
-            f"{error.claim_number} with one continuous passage copied from that normalized fulltext. Do not use PDF "
-            "headers, footers, or parser noise. Return one corrected object only."
+            "Re-read the registered selected target_fulltext_path. Replace only "
+            f"{field} with the non-empty value expressly shown in the patent heading "
+            "or metadata. Return one corrected object only."
         ),
     }
 
@@ -3688,8 +3708,9 @@ def create_langchain_task_info_builder(
             )
         }
         callbacks = _model_callbacks(context, "task-info", TASK_INFO_PROMPT_HASH)
+        previous_feedback_key: tuple[object, ...] | None = None
         with ls.tracing_context(enabled=False):
-            for repair in range(2):
+            for repair in range(3):
                 payload = {
                     "messages": [{"role": "user", "content": json.dumps(message)}]
                 }
@@ -3720,6 +3741,7 @@ def create_langchain_task_info_builder(
                         "Dates must be 8-digit YYYYMMDD strings; each claim must contain only "
                         "integer claim_number and string text. Return one corrected object only."
                     )
+                    feedback_key = ("schema", *fields)
                     validation_seq += 1
                     raw = json.dumps(
                         error.ai_message.tool_calls,
@@ -3746,10 +3768,11 @@ def create_langchain_task_info_builder(
                             "output_sha256": hashlib.sha256(raw).hexdigest(),
                         },
                     )
-                    if repair:
+                    if repair == 2 or feedback_key == previous_feedback_key:
                         raise _TaskInfoValidationError(
                             "TaskInfoSchema repair remained invalid"
                         ) from None
+                    previous_feedback_key = feedback_key
                     message["validation_feedback"] = feedback
                     continue
                 if not isinstance(result, dict) or "structured_response" not in result:
@@ -3761,6 +3784,12 @@ def create_langchain_task_info_builder(
                 )
                 if feedback is None:
                     break
+                feedback_key = (
+                    "business",
+                    feedback["error_code"],
+                    feedback["field"],
+                    feedback["claim_number"],
+                )
                 validation_seq += 1
                 raw = json.dumps(
                     result["structured_response"],
@@ -3789,10 +3818,11 @@ def create_langchain_task_info_builder(
                         "output_sha256": hashlib.sha256(raw).hexdigest(),
                     },
                 )
-                if repair:
+                if repair == 2 or feedback_key == previous_feedback_key:
                     raise _TaskInfoValidationError(
                         "TaskInfo business repair remained invalid"
                     ) from None
+                previous_feedback_key = feedback_key
                 message["validation_feedback"] = feedback
         if not isinstance(result, dict) or "structured_response" not in result:
             raise M2Error("TaskInfo Agent returned no structured_response")
@@ -4598,7 +4628,8 @@ def create_langchain_m3_agent(
                 "field_paths": field_paths,
                 "instruction": (
                     "Use only the exact relative paths supplied in the Runner input. "
-                    "For Compare, copy them from packet.inputs."
+                    "For Compare, each packet.inputs value is [relative_path, sha256]; "
+                    "pass only the first value to read_file, never the hash."
                     if tool_error
                     else "Return feature_comparisons with every packet feature_id exactly "
                     "once and in packet order; correct the prior structured result."
@@ -6641,9 +6672,12 @@ def _run_m3(
                         seen.add(canonical)
                         safe.append({**item, "doc_id": canonical})
                     receipt.update(
-                        status="success", candidates=safe,
+                        status="failed" if len(safe) > 80 else "success",
+                        candidates=[] if len(safe) > 80 else safe,
                         canonicalization=canonicalization,
                     )
+                    if len(safe) > 80:
+                        receipt["error_class"] = "search_too_broad"
                 else:
                     receipt.update(
                         status="failed",
