@@ -839,6 +839,11 @@ class RetrievalContractValidationTest(unittest.TestCase):
     def test_opencode_static_contract(self):
         self.assertEqual(VALIDATOR.validate_contract(), [])
 
+    def test_orchestrator_reconciles_cancelled_search_before_retry(self):
+        text = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/orchestrator.md").read_text(encoding="utf-8")
+        self.assertIn("`Task cancelled` 不是终态", text)
+        self.assertIn("禁止把 completed/reconciled Search session 复用于另一个 attempt", text)
+
     def test_search_uses_opencode_mcp_tool_names(self):
         text = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
         self.assertFalse(text.startswith("---\n"))
@@ -1225,6 +1230,28 @@ class RetrievalContractValidationTest(unittest.TestCase):
         errors = []
         VALIDATOR.validate_search_result(Path("search.json"), valid_search_result(), errors)
         self.assertEqual(errors, [])
+
+    def test_v2_search_draft_uses_v2_validator(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            attempt_dir = root / "attempts/search_round_001/attempt_001"
+            attempt_dir.mkdir(parents=True)
+            draft_path = attempt_dir / "result.preflight.json"
+            result = valid_search_result()
+            result.update(task_key="search:round_001", attempt_id="attempt_001", round_id="round_001")
+            draft_path.write_text(json.dumps(result), encoding="utf-8")
+            state = {"tasks": {"search:round_001": {"agent": "search", "attempts": [{
+                "attempt_id": "attempt_001",
+                "attempt_dir": "attempts/search_round_001/attempt_001",
+                "status": "running",
+            }]}}}
+            (root / "workflow_state.json").write_text(json.dumps(state), encoding="utf-8")
+            self.assertEqual(VALIDATOR.validate_search_attempt_draft(root, draft_path), [])
+
+            result["search_queries"]["epo"][1]["term_groups"][0]["source"] = "F1/F2.feature_native_en+synonyms_en"
+            draft_path.write_text(json.dumps(result), encoding="utf-8")
+            errors = VALIDATOR.validate_search_attempt_draft(root, draft_path)
+            self.assertTrue(any("native track term_groups" in error for error in errors))
 
     def test_patsnap_relation_can_contribute_machine_or_native_and_functional(self):
         features = {

@@ -5234,6 +5234,11 @@ def validate_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str
     if not isinstance(task, dict) or not isinstance(attempt, dict) or attempt_dir is None:
         return errors
     require(is_under(result_path.resolve(), attempt_dir), f"{result_path}: draft must stay inside the registered attempt_dir", errors)
+    if type(result.get("retrieval_contract_version")) is int and result.get("retrieval_contract_version") == 2:
+        if result.get("search_goal") in {"novelty_search", "common_knowledge_evidence"}:
+            require("patsnap" not in json.dumps(result, ensure_ascii=False).casefold(), f"{result_path}: novelty/common Search v2 is EPO-only", errors)
+        validate_search_result(result_path, result, errors)
+        return errors
     artifact_files = [
         str(path.relative_to(task_dir))
         for path in sorted(attempt_dir.rglob("*"))
@@ -5304,7 +5309,7 @@ def main() -> int:
     parser.add_argument("--route-id", help="gap route id for --patsnap-query")
     parser.add_argument("--route-target", action="append", default=[], help="authoritative target Feature id; repeat as needed")
     parser.add_argument("--retrieval-target", action="append", default=[], help="selected discriminative retrieval target Feature id; repeat as needed")
-    parser.add_argument("--search-attempt-draft", type=Path, help="preflight a Search v3 draft before publishing result.json")
+    parser.add_argument("--search-attempt-draft", type=Path, help="preflight a Search draft before publishing result.json")
     parser.add_argument("--compile-patsnap-suite", type=Path, help="write the canonical Chinese/machine/native PatSnap query suite")
     parser.add_argument("--expansion-target", help="append one same-attempt proximity track for a route target")
     args = parser.parse_args()

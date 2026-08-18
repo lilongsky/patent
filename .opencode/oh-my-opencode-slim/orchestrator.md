@@ -40,6 +40,7 @@
 - 任何下游状态推进、selected pointer 更新或最终回复依赖某个 agent 结果时，必须等待该任务完成或按 `attempt-recovery.md` 明确标记失败/中断；不得在依赖任务仍为 running 时结束本轮。
 - `search`、`screen`、`fetch` 结果和 artifact 到达后，先按合同登记 completed/selected，再立即运行 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}"`，且在 validator 成功前不得启动下游 agent。validator 失败时必须用 state helper 将该 attempt 标记 failed、清空 selected pointer、保留原文件并停止；不得选择缺少 publication-number handoff、EPO evidence 或 v2 enriched log 的 accepted PatSnap Search，不得把 permission denied 或缺失 evidence 当作 completed。
 - 恢复时先逐条对账 `running_tasks`。已存在且有效的结果选择它，仍在运行的任务继续等待，不能重复启动同一 `task_key + attempt_id`。
+- Search 的 `task` 返回 `Task cancelled` 不是终态：必须先以返回的 session/task id 对账会话是否仍为 `busy` / `retry` / fallback、精确 `running_tasks` marker 和指定 `output_file`；任一仍在运行时继续等待，不得关闭 attempt 或登记下一 attempt。只有会话已实际终止且没有有效结果时才标记失败/中断。新的 Search attempt 必须创建全新 session；仅同一仍在运行的 attempt 可继续等待，禁止把 completed/reconciled Search session 复用于另一个 attempt。
 
 ## Subagent
 
