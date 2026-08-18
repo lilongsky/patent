@@ -40,6 +40,11 @@ CONVERTER_SPEC = importlib.util.spec_from_file_location("patsnap_results_to_publ
 assert CONVERTER_SPEC and CONVERTER_SPEC.loader
 CONVERTER = importlib.util.module_from_spec(CONVERTER_SPEC)
 CONVERTER_SPEC.loader.exec_module(CONVERTER)
+SECURITY_PATH = ROOT / "scripts" / "reply_security.py"
+SECURITY_SPEC = importlib.util.spec_from_file_location("workflow_contract_security", SECURITY_PATH)
+assert SECURITY_SPEC and SECURITY_SPEC.loader
+SECURITY = importlib.util.module_from_spec(SECURITY_SPEC)
+SECURITY_SPEC.loader.exec_module(SECURITY)
 
 
 class _DuplicateJSONKey(ValueError):
@@ -183,10 +188,14 @@ EXPRESSION_PURPOSES = {
 }
 _CLEAN_CN_TERM_RE = re.compile(r"^[\u3400-\u9fffA-Za-z0-9](?:[\u3400-\u9fffA-Za-z0-9 /-]*[\u3400-\u9fffA-Za-z0-9])?$")
 V3_RESULT_REQUIRED_KEYS = {"retrieval_contract_version", "task_key", "attempt_id", "round_id", "search_goal", "input_feature", "gap_route_id", "prior_art_cutoff_date", "patsnap_queries", "patsnap_calls"}
-V3_RESULT_OPTIONAL_KEYS = {"fallback_reason", "fallback_source_files", "search_queries", "query_diversity", "query_diagnostics", "enrichment_manifest"}
+V3_RESULT_OPTIONAL_KEYS = {"fallback_reason", "fallback_source_files", "search_queries", "query_diversity", "query_diagnostics", "enrichment_manifest", "inherited_evidence"}
 V3_PURPOSES = {"gap_feature_proximity", "gap_feature_proxy", "gap_technical_relation"}
 V3_EXCEPTIONS = {"single_target_feature_no_sen", "single_word_group_no_w2", "explicit_proximity_relation"}
 V3_EVIDENCE_KEYS = {"schema_version", "evidence_schema_version", "provider", "tool", "recorded_at", "query_sha256", "pub_date_before", "call_role", "call_receipt", "query_validation", "request", "response"}
+V3_INHERITED_EVIDENCE_KEYS = {
+    "source_task_key", "source_attempt_id", "evidence_file", "sha256",
+    "query_id", "role",
+}
 V3_REQUEST_REQUIRED_KEYS = {"method", "path", "body", "output_file", "call_role"}
 V3_TERM_FIELDS = {"zh": ("feature_cn", "synonyms_cn", "key_terms_cn"), "en_native": ("feature_native_en", "synonyms_en"), "en_machine": ("translation_variants_en",)}
 V3_W2_TERM_FIELDS = {"synonyms_cn", "key_terms_cn", "synonyms_en", "translation_variants_en"}
@@ -343,7 +352,7 @@ def validate_contract() -> list[str]:
 
     markers = {
         "AGENTS.md": ["OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true opencode", "orchestrator", "workspace_root", "selected pointers", "MCP launchers bind only the caller root", "user_authorized_override", "attempt_copy", "manual_accept"],
-        ".opencode/oh-my-opencode-slim/orchestrator.md": ["内部名称是 `orchestrator`", "OpenCode 原生 `task`", "task_key + attempt_id", "patent-workflow", "patent-evidence-output", "reply-office-action.md", "scripts/restart_task.py", "scripts/build_task_info.py", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\"", "用户授权例外", "user_authorized_override", "attempt_copy", "manual_accept"],
+        ".opencode/oh-my-opencode-slim/orchestrator.md": ["内部名称是 `orchestrator`", "OpenCode 原生 `task`", "task_key + attempt_id", "patent-workflow", "patent-evidence-output", "reply-office-action.md", "scripts/restart_task.py", "scripts/build_task_info.py", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "--terminalize-runtime", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\"", "用户授权例外", "user_authorized_override", "attempt_copy", "manual_accept"],
         ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "references/reply-office-action.md", "never ask a subagent"],
         ".claude/skills/patent-evidence-output/SKILL.md": ["references/external-prior-art.md", "references/common-knowledge.md", "references/report-output.md", "Do not infer or auto-load"],
         ".opencode/oh-my-opencode-slim/fetch.md": ["mode\": \"target_patent", "case_document", "workspace_root", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "PaddleOCR-VL_paddleocr_vl", "DeepSeek-OCR-2_paddleocr_vl", "annas_article_download", "机器生成模板", "start_reply_case_document_attempt.py", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify"],
@@ -357,7 +366,7 @@ def validate_contract() -> list[str]:
         "mcp_servers_mac/epo-ops-mcp/main.go": ["EPO OPS fulltext does not support CN publications", "get_patent_fulltext"],
         ".opencode/oh-my-opencode-slim/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径", "CLAIM_ONLY_FEATURE_REQUIRED"],
         ".opencode/oh-my-opencode-slim/paper.md": ["CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
-        ".opencode/oh-my-opencode-slim/compare.md": ["selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null", "每次调用只处理**一个** `doc_id`", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}", "compare_NPL_{external_doc_id}", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        ".opencode/oh-my-opencode-slim/compare.md": ["selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null", "每次调用只处理**一个** `doc_id`", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}", "compare_NPL_{external_doc_id}", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote", "--publish-compare-attempt-draft"],
         ".opencode/oh-my-opencode-slim/feature.md": [
             "retrieval_contract_version",
             '"retrieval_contract_version": 3',
@@ -544,6 +553,7 @@ def validate_fetch_attempt(
     result_path: Path,
     task_key: str,
     attempt_id: str,
+    attempt: dict,
     result: dict,
     errors: list[str],
 ) -> None:
@@ -551,6 +561,12 @@ def validate_fetch_attempt(
     if not isinstance(mode, str):
         errors.append(f"{result_path}: fetch result lacks mode")
         return
+    if mode == "comparative_docs":
+        require(
+            ("input_origin" in attempt) == ("input_origin" in result),
+            f"{result_path}: comparative input_origin presence must match state attempt",
+            errors,
+        )
     fulltext_output_file = result.get("file_path")
     fetch_errors = FETCH_VALIDATOR.validate_result(
         result,
@@ -560,8 +576,68 @@ def validate_fetch_attempt(
         fulltext_output_file if isinstance(fulltext_output_file, str) else None,
         task_dir.resolve(),
         result_path,
+        allow_legacy_comparative="input_origin" not in attempt,
+        expected_input_origin=attempt.get("input_origin") if "input_origin" in attempt else None,
     )
     errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
+    input_files = attempt.get("input_files")
+    result_attempts = result.get("attempts")
+    result_attempts = result_attempts if isinstance(result_attempts, list) else []
+    if mode == "comparative_docs" and attempt.get("input_origin") == "screen_selected":
+        d_result_file = result.get("d_result_file")
+        require(
+            isinstance(input_files, list)
+            and isinstance(d_result_file, str)
+            and input_files.count(d_result_file) == 1,
+            f"{result_path}: screen_selected d_result_file must occur exactly once in state attempt input_files",
+            errors,
+        )
+    if (
+        mode == "comparative_docs"
+        and attempt.get("input_origin") == "user_local_pdf"
+    ):
+        source_copy_paths = [
+            item.get("source_copy_path")
+            for item in result_attempts
+            if isinstance(item, dict)
+            and item.get("source") == "local_pdf"
+        ]
+        require(
+            isinstance(input_files, list)
+            and len(source_copy_paths) == 1
+            and isinstance(source_copy_paths[0], str)
+            and input_files.count(source_copy_paths[0]) == 1,
+            f"{result_path}: user_local_pdf source_copy_path must occur exactly once in state attempt input_files",
+            errors,
+        )
+    if mode == "paper_doi" and result.get("method") == "manual_fulltext_ocr":
+        source_copy_paths = [
+            item.get("source_copy_path")
+            for item in result_attempts
+            if isinstance(item, dict)
+            and item.get("source") == "manual_fulltext"
+        ]
+        require(
+            isinstance(input_files, list)
+            and len(source_copy_paths) == 1
+            and isinstance(source_copy_paths[0], str)
+            and input_files.count(source_copy_paths[0]) == 1,
+            f"{result_path}: manual_fulltext source_copy_path must occur exactly once in state attempt input_files",
+            errors,
+        )
+    source_path = result.get("source_path")
+    source_parts = Path(source_path).parts if isinstance(source_path, str) else ()
+    if (
+        mode == "external_document"
+        and isinstance(source_path, str)
+        and not Path(source_path).is_absolute()
+        and source_parts[:2] == ("manual_inputs", "external_document")
+    ):
+        require(
+            isinstance(input_files, list) and input_files.count(source_path) == 1,
+            f"{result_path}: staged external_document source_path must occur exactly once in state attempt input_files",
+            errors,
+        )
     if mode == "case_document":
         require(
             result.get("attempt_dir") == str(attempt_dir.relative_to(task_dir)),
@@ -918,6 +994,13 @@ def validate_compare_result(
     selected_fulltext_sha256: str | None = None,
     selected_doc_id: str | None = None,
     selected_fulltext_path: Path | None = None,
+    expected_output_file: str | None = None,
+    expected_source_round_id: object = None,
+    expected_search_goal: object = None,
+    expected_d_result_file: object = None,
+    expected_h_result_file: object = None,
+    expected_doc_type: str | None = None,
+    expected_external_doc_id: object = None,
 ) -> None:
     """Validate one Compare result against the selected claim-only Feature."""
     require(isinstance(task_info, dict), f"{result_path}: Compare requires selected task_info", errors)
@@ -957,6 +1040,14 @@ def validate_compare_result(
     require(isinstance(result.get("doc_id"), str) and result.get("doc_id"), f"{result_path}: Compare doc_id is required", errors)
     if selected_doc_id is not None:
         require(result.get("doc_id") == selected_doc_id, f"{result_path}: Compare doc_id must bind selected Fetch", errors)
+    if expected_output_file is not None:
+        require(result.get("a_result_file") == expected_output_file, f"{result_path}: Compare a_result_file must bind registered output_file", errors)
+        require(result.get("source_round_id") == expected_source_round_id, f"{result_path}: Compare source_round_id must bind selected source", errors)
+        require(result.get("search_goal") == expected_search_goal, f"{result_path}: Compare search_goal must bind selected source", errors)
+        require(result.get("d_result_file") == expected_d_result_file, f"{result_path}: Compare d_result_file must bind selected source", errors)
+        require(result.get("h_result_file") == expected_h_result_file, f"{result_path}: Compare h_result_file must bind selected source", errors)
+        require(result.get("doc_type") == expected_doc_type, f"{result_path}: Compare doc_type must bind selected Fetch", errors)
+        require(result.get("external_doc_id") == expected_external_doc_id, f"{result_path}: Compare external_doc_id must bind selected Fetch", errors)
 
     feature_items = feature.get("atomic_features") if isinstance(feature, dict) else None
     feature_ids = [item.get("id") for item in feature_items if isinstance(item, dict)] if isinstance(feature_items, list) else []
@@ -1457,7 +1548,7 @@ def _selected_fetch_fulltext(
     state: dict,
     fetch_task_key: object,
     errors: list[str],
-) -> tuple[str, str, str, Path] | None:
+) -> tuple[dict, Path, str, str, str, Path] | None:
     state_path = task_dir / "workflow_state.json"
     tasks = state.get("tasks")
     task = tasks.get(fetch_task_key) if isinstance(tasks, dict) and isinstance(fetch_task_key, str) else None
@@ -1488,7 +1579,92 @@ def _selected_fetch_fulltext(
     require(isinstance(doc_id, str) and doc_id, f"{result_path}: selected Fetch doc_id is required", errors)
     if not isinstance(doc_id, str) or not doc_id:
         return None
-    return fulltext_file, sha256_file(fulltext), doc_id, fulltext
+    return fetched, result_path, fulltext_file, sha256_file(fulltext), doc_id, fulltext
+
+
+def _compare_source_expectations(
+    task_dir: Path,
+    state: dict,
+    fetched: dict,
+    errors: list[str],
+) -> dict | None:
+    if fetched.get("mode") == "comparative_docs":
+        return {
+            "source_round_id": fetched.get("source_round_id"),
+            "search_goal": fetched.get("search_goal"),
+            "d_result_file": fetched.get("d_result_file"),
+            "h_result_file": None,
+            "doc_type": "patent",
+            "external_doc_id": None,
+        }
+    if fetched.get("mode") != "paper_doi":
+        errors.append(f"{task_dir / 'workflow_state.json'}: Compare selected Fetch mode is invalid")
+        return None
+
+    doc_id, external_doc_id = fetched.get("doc_id"), fetched.get("external_doc_id")
+    matches: list[tuple[dict, Path, dict]] = []
+    for _task_key, pscreen, path in _selected_attempt_result(task_dir, state, "pscreen", errors, multiple=True):
+        for field in ("need_fulltext", "optional_fulltext"):
+            for item in pscreen.get(field, []) if isinstance(pscreen.get(field), list) else []:
+                if (
+                    isinstance(item, dict)
+                    and item.get("doc_id") == doc_id
+                    and item.get("external_doc_id") == external_doc_id
+                ):
+                    matches.append((pscreen, path, item))
+    require(len(matches) == 1, f"{task_dir / 'workflow_state.json'}: paper Compare must bind exactly one selected pscreen candidate", errors)
+    if len(matches) != 1:
+        return None
+    pscreen, path, item = matches[0]
+    require(item.get("source_round_id") == pscreen.get("round_id"), f"{path}: paper candidate source_round_id mismatch", errors)
+    return {
+        "source_round_id": item.get("source_round_id"),
+        "search_goal": pscreen.get("paper_search_goal"),
+        "d_result_file": None,
+        "h_result_file": str(path.relative_to(task_dir)),
+        "doc_type": "scholar_paper",
+        "external_doc_id": external_doc_id,
+    }
+
+
+def _validate_root_compare_namespace(
+    task_key: str,
+    attempt_id: str,
+    attempt: dict,
+    fetched: dict,
+    errors: list[str],
+    label: str,
+) -> str | None:
+    doc_id = fetched.get("doc_id")
+    if not isinstance(doc_id, str) or not doc_id:
+        errors.append(f"{label}: selected Fetch doc_id is invalid")
+        return None
+    if fetched.get("mode") == "paper_doi":
+        external_doc_id = fetched.get("external_doc_id")
+        expected_task_key = f"compare_NPL_{external_doc_id}"
+        require(
+            isinstance(external_doc_id, str) and bool(external_doc_id)
+            and doc_id == f"NPL:{external_doc_id}",
+            f"{label}: paper Compare document namespace mismatch",
+            errors,
+        )
+    elif fetched.get("mode") == "comparative_docs":
+        expected_task_key = f"compare_{doc_id}"
+        require(not doc_id.startswith("NPL:"), f"{label}: patent Compare cannot use NPL namespace", errors)
+    else:
+        errors.append(f"{label}: selected Fetch mode is invalid")
+        return None
+    try:
+        doc_id_fs = REPLY_VALIDATOR.recheck_task_key_fs(doc_id)
+    except (TypeError, ValueError) as exc:
+        errors.append(f"{label}: invalid Compare doc_id filesystem mapping: {exc}")
+        return None
+    expected_dir = f"attempts/compare_{doc_id_fs}/{attempt_id}"
+    expected_output = f"{expected_dir}/result.json"
+    require(task_key == expected_task_key, f"{label}: Compare task_key document namespace mismatch", errors)
+    require(attempt.get("attempt_dir") == expected_dir, f"{label}: Compare attempt_dir document namespace mismatch", errors)
+    require(attempt.get("output_file") == expected_output, f"{label}: Compare output_file document namespace mismatch", errors)
+    return expected_output
 
 
 def validate_selected_compare_chain(
@@ -1513,6 +1689,7 @@ def validate_selected_compare_chain(
     compare_results = _selected_attempt_result(task_dir, state, "compare", errors, multiple=True)
     compare_records: list[tuple[dict, str, str]] = []
     for compare_key, compare, compare_path in compare_results:
+        before = len(errors)
         compare_task = state.get("tasks", {}).get(compare_key) if isinstance(state.get("tasks"), dict) else None
         fetch_binding = _selected_fetch_fulltext(
             task_dir,
@@ -1520,10 +1697,24 @@ def validate_selected_compare_chain(
             compare_task.get("source_fetch_task_key") if isinstance(compare_task, dict) else None,
             errors,
         )
-        expected_fulltext_file, expected_fulltext_hash, expected_doc_id, expected_fulltext_path = (
-            fetch_binding if fetch_binding is not None else (None, None, None, None)
+        fetched, _fetch_path, expected_fulltext_file, expected_fulltext_hash, expected_doc_id, expected_fulltext_path = (
+            fetch_binding if fetch_binding is not None else (None, None, None, None, None, None)
         )
-        before = len(errors)
+        attempt = None
+        if isinstance(compare_task, dict) and isinstance(compare_task.get("attempts"), list):
+            attempt = next(
+                (item for item in compare_task["attempts"] if isinstance(item, dict) and item.get("attempt_id") == compare.get("attempt_id")),
+                None,
+            )
+        expected_output = _validate_root_compare_namespace(
+            compare_key,
+            compare.get("attempt_id"),
+            attempt if isinstance(attempt, dict) else {},
+            fetched if isinstance(fetched, dict) else {},
+            errors,
+            str(compare_path),
+        ) if isinstance(compare.get("attempt_id"), str) else None
+        source = _compare_source_expectations(task_dir, state, fetched, errors) if isinstance(fetched, dict) else None
         validate_compare_result(
             compare_path,
             compare,
@@ -1538,6 +1729,13 @@ def validate_selected_compare_chain(
             selected_fulltext_sha256=expected_fulltext_hash,
             selected_doc_id=expected_doc_id,
             selected_fulltext_path=expected_fulltext_path,
+            expected_output_file=expected_output,
+            expected_source_round_id=source.get("source_round_id") if isinstance(source, dict) else None,
+            expected_search_goal=source.get("search_goal") if isinstance(source, dict) else None,
+            expected_d_result_file=source.get("d_result_file") if isinstance(source, dict) else None,
+            expected_h_result_file=source.get("h_result_file") if isinstance(source, dict) else None,
+            expected_doc_type=source.get("doc_type") if isinstance(source, dict) else None,
+            expected_external_doc_id=source.get("external_doc_id") if isinstance(source, dict) else None,
         )
         if len(errors) == before:
             compare_records.append((compare, str(compare_path.relative_to(task_dir)), sha256_file(compare_path)))
@@ -2256,16 +2454,111 @@ def _v3_receipt(request: dict, response: dict, recorded_at: str | None = None) -
     if recorded_at is not None:
         values.append(recorded_at if isinstance(recorded_at, str) else "")
     return hashlib.sha256("".join(f"{len(value.encode('utf-8'))}:{value}" for value in values).encode("utf-8")).hexdigest()
-def _v3_evidence(task_dir: Path, attempt_dir: Path, attempt: dict, call: dict, query: dict, cutoff: str, result_path: Path, errors: list[str], identities: set) -> dict | None:
+
+
+def _v3_inherited_evidence_bindings(
+    task_dir: Path,
+    state: dict,
+    task_key: str,
+    attempt_id: str,
+    attempt: dict,
+    result_path: Path,
+    result: dict,
+    errors: list[str],
+) -> dict[str, tuple[Path, dict, dict]]:
+    """Resolve explicitly selected probe evidence from earlier attempts."""
+    manifest = result.get("inherited_evidence")
+    if manifest is None:
+        return {}
+    label = f"{result_path}: inherited_evidence"
+    if not _v3_keys(manifest, {"schema_version", "task_key", "attempt_id", "entries"}, set(), label, errors):
+        return {}
+    require(
+        manifest.get("schema_version") == "patsnap-inherited-evidence-v1"
+        and manifest.get("task_key") == task_key
+        and manifest.get("attempt_id") == attempt_id,
+        f"{label}: identity/schema is invalid",
+        errors,
+    )
+    entries = manifest.get("entries")
+    require(isinstance(entries, list) and bool(entries), f"{label}: entries must be a non-empty array", errors)
+    tasks = state.get("tasks")
+    task = tasks.get(task_key) if isinstance(tasks, dict) else None
+    attempts = task.get("attempts") if isinstance(task, dict) and task.get("agent") == "search" else None
+    current_index = next(
+        (index for index, item in enumerate(attempts or []) if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
+        None,
+    )
+    require(current_index is not None, f"{label}: current Search attempt is not registered", errors)
+    if not isinstance(entries, list) or current_index is None or not isinstance(attempts, list):
+        return {}
+    current_inputs = attempt.get("input_files")
+    require(isinstance(current_inputs, list), f"{label}: current attempt input_files must be an array", errors)
+    selected_inputs = set(current_inputs) if isinstance(current_inputs, list) else set()
+    bindings: dict[str, tuple[Path, dict, dict]] = {}
+    terminal = {"failed", "interrupted", "completed", "late_completed", "superseded"}
+    for index, entry in enumerate(entries):
+        entry_label = f"{label}.entries[{index}]"
+        if not _v3_keys(entry, V3_INHERITED_EVIDENCE_KEYS, set(), entry_label, errors):
+            continue
+        source_task_key = entry.get("source_task_key")
+        source_attempt_id = entry.get("source_attempt_id")
+        evidence_file = entry.get("evidence_file")
+        digest = entry.get("sha256")
+        valid_identity = (
+            source_task_key == task_key
+            and isinstance(source_attempt_id, str)
+            and isinstance(evidence_file, str)
+            and bool(evidence_file)
+            and isinstance(digest, str)
+            and SHA256_RE.fullmatch(digest) is not None
+            and isinstance(entry.get("query_id"), str)
+            and bool(entry["query_id"])
+            and entry.get("role") == "probe"
+        )
+        require(valid_identity, f"{entry_label}: identity/hash/role is invalid", errors)
+        if not valid_identity:
+            continue
+        source_index = next(
+            (item_index for item_index, item in enumerate(attempts) if isinstance(item, dict) and item.get("attempt_id") == source_attempt_id),
+            None,
+        )
+        require(source_index is not None and source_index < current_index, f"{entry_label}: source attempt must precede the current attempt", errors)
+        if source_index is None or source_index >= current_index:
+            continue
+        source_attempt = attempts[source_index]
+        require(source_attempt.get("status") in terminal, f"{entry_label}: source attempt is not terminal", errors)
+        registered = source_attempt.get("artifact_files")
+        require(isinstance(registered, list) and evidence_file in registered, f"{entry_label}: source evidence is not a registered artifact", errors)
+        require(evidence_file in selected_inputs, f"{entry_label}: source evidence is not selected in current input_files", errors)
+        source_attempt_dir = resolve_under(task_dir, source_attempt.get("attempt_dir"), f"{entry_label}: source attempt_dir", errors)
+        evidence_path = resolve_under(task_dir, evidence_file, f"{entry_label}: evidence_file", errors)
+        if source_attempt_dir is None or evidence_path is None:
+            continue
+        require(source_attempt_dir.is_dir(), f"{entry_label}: source attempt directory is missing", errors)
+        require(is_under(evidence_path, source_attempt_dir / "evidence"), f"{entry_label}: evidence must stay under source attempt/evidence", errors)
+        require(evidence_path.is_file() and not evidence_path.is_symlink(), f"{entry_label}: evidence file is missing or unsafe", errors)
+        if not source_attempt_dir.is_dir() or not is_under(evidence_path, source_attempt_dir / "evidence") or not evidence_path.is_file() or evidence_path.is_symlink():
+            continue
+        require(evidence_file not in bindings, f"{entry_label}: evidence_file is duplicated", errors)
+        if evidence_file not in bindings:
+            bindings[evidence_file] = (source_attempt_dir, source_attempt, entry)
+    return bindings
+
+
+def _v3_evidence(task_dir: Path, attempt_dir: Path, attempt: dict, call: dict, query: dict, cutoff: str, result_path: Path, errors: list[str], identities: set, expected_sha256: str | None = None) -> dict | None:
     label = f"{result_path}: evidence call {call.get('evidence_file')!r}"
     require(isinstance(attempt.get("artifact_files"), list) and call.get("evidence_file") in attempt["artifact_files"], f"{label}: evidence_file is not registered", errors)
     path = resolve_under(task_dir, call.get("evidence_file"), label, errors)
     if path is None or not is_under(path, attempt_dir / "evidence"):
-        errors.append(f"{label}: evidence must stay under current attempt/evidence")
+        errors.append(f"{label}: evidence must stay under its registered attempt/evidence")
         return None
     loaded = _v3_read_json(path, label, errors)
     if loaded is None: return None
     raw, evidence = loaded
+    if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+        errors.append(f"{label}: inherited evidence SHA-256 mismatch")
+        return None
     receipt = evidence.get("call_receipt") if isinstance(evidence, dict) else None
     if not isinstance(evidence, dict) or not _v3_keys(evidence, V3_EVIDENCE_KEYS, set(), label, errors) or not isinstance(receipt, str): return None
     schema = evidence.get("evidence_schema_version")
@@ -3697,13 +3990,37 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
     errors.extend(_v3_validate_relation_suite(by_query, target_union))
     states = {qid: {"cap": 100, "over": 0, "last_accepted": None} for qid in by_query}
     identities, records = set(), []
+    inherited = _v3_inherited_evidence_bindings(
+        task_dir, state, task_key, attempt_id, attempt, result_path, result, errors,
+    )
+    used_inherited: set[str] = set()
     for call in calls:
         if not _v3_keys(call, {"query_id", "role", "evidence_file"}, set(), f"{label}: patsnap_call", errors): continue
         qid, role, evidence_file = call.get("query_id"), call.get("role"), call.get("evidence_file")
         if not (isinstance(qid, str) and qid in by_query and isinstance(role, str) and role in {"probe", "materialize"} and isinstance(evidence_file, str) and evidence_file):
             errors.append(f"{label}: patsnap_call identity/role is invalid")
             continue
-        record = _v3_evidence(task_dir, attempt_dir, attempt, call, by_query[qid], cutoff, result_path, errors, identities)
+        source = inherited.get(evidence_file)
+        expected_sha256 = None
+        if source is None:
+            evidence_attempt_dir, evidence_attempt = attempt_dir, attempt
+        else:
+            evidence_attempt_dir, evidence_attempt, entry = source
+            require(entry.get("query_id") == qid and entry.get("role") == role, f"{label}: inherited evidence call does not match its manifest entry", errors)
+            used_inherited.add(evidence_file)
+            expected_sha256 = entry["sha256"]
+        record = _v3_evidence(
+            task_dir,
+            evidence_attempt_dir,
+            evidence_attempt,
+            call,
+            by_query[qid],
+            cutoff,
+            result_path,
+            errors,
+            identities,
+            expected_sha256,
+        )
         if record is None: continue
         records.append(record)
         qstate = states[qid]
@@ -3716,6 +4033,7 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
                 require(record["path"] != accepted_probe["path"] and record["limit"] <= qstate["cap"] and record["total"] == accepted_probe["total"] and record["normalized_query"] == accepted_probe["normalized_query"] and record["query_sha256"] == accepted_probe["query_sha256"] and record["pub_date_before"] == accepted_probe["pub_date_before"], f"{label}: materialize does not match accepted probe", errors)
         else:
             _v3_probe_state(qstate, record)
+    require(used_inherited == set(inherited), f"{label}: inherited evidence manifest must exactly match used calls", errors)
     errors.extend(_v3_validate_patsnap_call_order(by_query, calls))
     errors.extend(_v3_validate_expansion_prerequisite(by_query, calls, records, states, target_union))
     for qid, qstate in states.items():
@@ -4973,6 +5291,7 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                         result_path,
                                         task_key,
                                         attempt_id,
+                                        attempt,
                                         result,
                                         errors,
                                     )
@@ -5074,7 +5393,30 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
             f"{state_path}: running task {key} is not registered in tasks",
             errors,
         )
+        task = tasks.get(key[0]) if isinstance(tasks, dict) else None
+        attempts = task.get("attempts") if isinstance(task, dict) else None
+        matches = [
+            attempt for attempt in attempts or []
+            if isinstance(attempt, dict) and attempt.get("attempt_id") == key[1]
+        ] if isinstance(attempts, list) else []
+        attempt = matches[0] if len(matches) == 1 else None
+        require(
+            isinstance(attempt, dict)
+            and attempt.get("status") == "running"
+            and running.get("agent") == task.get("agent")
+            and all(
+                running.get(field) == attempt.get(field)
+                for field in ("attempt_dir", "output_file", "input_files")
+            ),
+            f"{state_path}: running task {key} must exactly match its running task attempt",
+            errors,
+        )
         running_seen.add(key)
+
+    try:
+        STATE_UPDATER.validate_runtime_binding_transition(state, state)
+    except ValueError as exc:
+        errors.append(f"{state_path}: {exc}")
 
     for f_result_path in sorted((task_dir / "external_fulltext_results").glob("*_f_result.json")):
         result = load_json(f_result_path, errors)
@@ -5262,13 +5604,167 @@ def validate_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str
     return errors
 
 
-def inspect_workspace(workspace: Path) -> list[str]:
+def _validate_compare_attempt_draft(
+    task_dir: Path,
+    result_path: Path,
+    state: dict,
+    task_info: dict,
+    result: dict,
+) -> list[str]:
+    errors: list[str] = []
+    try:
+        STATE_UPDATER.validate_runtime_binding_transition(state, state)
+    except ValueError as exc:
+        errors.append(f"{task_dir / 'workflow_state.json'}: {exc}")
+    task_key, attempt_id = result.get("task_key"), result.get("attempt_id")
+    tasks = state.get("tasks")
+    task = tasks.get(task_key) if isinstance(tasks, dict) and isinstance(task_key, str) else None
+    attempts = task.get("attempts") if isinstance(task, dict) and task.get("agent") == "compare" else None
+    matches = [
+        item for item in attempts
+        if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+    ] if isinstance(attempts, list) else []
+    require(
+        isinstance(task, dict) and task.get("reply_round_id") is None and len(matches) == 1,
+        f"{result_path}: root Compare task/attempt is not uniquely registered",
+        errors,
+    )
+    if not isinstance(task, dict) or len(matches) != 1:
+        return errors
+    attempt = matches[0]
+    attempt_dir = resolve_under(task_dir, attempt.get("attempt_dir"), f"{result_path}: attempt_dir", errors)
+    if attempt_dir is None:
+        return errors
+    output_path = resolve_under(task_dir, attempt.get("output_file"), f"{result_path}: output_file", errors)
+    require(
+        result_path == attempt_dir / "result.preflight.json" and result_path != output_path,
+        f"{result_path}: Compare draft must be the attempt-local result.preflight.json, not output_file",
+        errors,
+    )
+    require(output_path is not None and not output_path.exists(), f"{result_path}: Compare output_file already exists", errors)
+    markers = [
+        item for item in state.get("running_tasks", [])
+        if isinstance(item, dict)
+        and item.get("task_key") == task_key
+        and item.get("attempt_id") == attempt_id
+    ]
+    require(
+        task.get("status") == "running"
+        and task.get("selected_attempt") is None
+        and attempt.get("status") == "running"
+        and len(markers) == 1
+        and markers[0].get("status") == "running"
+        and markers[0].get("agent") == "compare"
+        and all(
+            markers[0].get(field) == attempt.get(field)
+            for field in ("attempt_dir", "output_file", "input_files")
+        ),
+        f"{result_path}: Compare preflight requires one exact running attempt and marker",
+        errors,
+    )
+
+    feature_results = _selected_attempt_result(task_dir, state, "feature", errors)
+    if len(feature_results) != 1:
+        return errors
+    _feature_key, feature, feature_path = feature_results[0]
+    require(
+        feature.get("retrieval_contract_version") == 3 and feature.get("feature_scope") == "claim_only",
+        f"{feature_path}: selected Feature for Compare must be v3 claim_only",
+        errors,
+    )
+    fetch_binding = _selected_fetch_fulltext(
+        task_dir, state, task.get("source_fetch_task_key"), errors
+    )
+    if fetch_binding is None:
+        return errors
+    fetched, _fetch_path, fulltext_file, fulltext_sha256, doc_id, fulltext_path = fetch_binding
+    expected_output = _validate_root_compare_namespace(
+        task_key,
+        attempt_id,
+        attempt,
+        fetched,
+        errors,
+        str(result_path),
+    )
+    source = _compare_source_expectations(task_dir, state, fetched, errors)
+    validate_compare_result(
+        result_path,
+        result,
+        errors,
+        task_info,
+        feature,
+        expected_task_key=task_key,
+        selected_task_info_sha256=sha256_file(task_dir / "task_info.json"),
+        selected_feature_path=str(feature_path.relative_to(task_dir)),
+        selected_feature_sha256=sha256_file(feature_path),
+        selected_fulltext_file=fulltext_file,
+        selected_fulltext_sha256=fulltext_sha256,
+        selected_doc_id=doc_id,
+        selected_fulltext_path=fulltext_path,
+        expected_output_file=expected_output,
+        expected_source_round_id=source.get("source_round_id") if isinstance(source, dict) else None,
+        expected_search_goal=source.get("search_goal") if isinstance(source, dict) else None,
+        expected_d_result_file=source.get("d_result_file") if isinstance(source, dict) else None,
+        expected_h_result_file=source.get("h_result_file") if isinstance(source, dict) else None,
+        expected_doc_type=source.get("doc_type") if isinstance(source, dict) else None,
+        expected_external_doc_id=source.get("external_doc_id") if isinstance(source, dict) else None,
+    )
+    return errors
+
+
+def validate_compare_attempt_draft(task_dir: Path, result_path: Path) -> list[str]:
+    """Validate one running root Compare draft against selected inputs."""
+    task_dir, result_path = task_dir.resolve(), result_path.resolve()
+    errors: list[str] = []
+    state = load_json(task_dir / "workflow_state.json", errors)
+    task_info = load_json(task_dir / "task_info.json", errors)
+    result = load_json(result_path, errors)
+    if not all(isinstance(value, dict) for value in (state, task_info, result)):
+        return errors
+    return _validate_compare_attempt_draft(task_dir, result_path, state, task_info, result)
+
+
+def publish_compare_attempt_draft(task_dir: Path, result_path: Path) -> list[str]:
+    """Validate and publish a root Compare draft without replacing any output."""
+    task_dir, result_path = task_dir.resolve(), result_path.resolve()
+
+    def publish(state_payload: bytes, _mode: int) -> list[str]:
+        errors: list[str] = []
+        try:
+            state = _strict_json_loads(state_payload.decode("utf-8"))
+            draft = SECURITY.read_path(result_path, "Compare draft")
+            result = _strict_json_loads(draft.data.decode("utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError, _DuplicateJSONKey, SECURITY.SecurityError) as exc:
+            return [f"{result_path}: unreadable Compare publish input: {exc}"]
+        task_info = load_json(task_dir / "task_info.json", errors)
+        if not isinstance(state, dict) or not isinstance(result, dict) or not isinstance(task_info, dict):
+            return errors or [f"{result_path}: Compare publish inputs must be JSON objects"]
+        errors.extend(_validate_compare_attempt_draft(task_dir, result_path, state, task_info, result))
+        if errors:
+            return errors
+        task = state["tasks"][result["task_key"]]
+        attempt = next(item for item in task["attempts"] if item.get("attempt_id") == result["attempt_id"])
+        output_path = task_dir / attempt["output_file"]
+        try:
+            SECURITY.install_bytes(output_path, draft.data, allow_existing_same=False, label="Compare result")
+        except (OSError, SECURITY.SecurityError) as exc:
+            return [f"{output_path}: Compare publish refused: {exc}"]
+        return []
+
+    try:
+        return STATE_UPDATER.with_recovered_state(task_dir / "workflow_state.json", publish)
+    except (OSError, ValueError) as exc:
+        return [f"{task_dir / 'workflow_state.json'}: Compare publish failed: {exc}"]
+
+
+def inspect_workspace(workspace: Path) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
     warnings: list[str] = []
     for task_info_path in workspace.glob("*/task_info.json"):
         try:
             task_info = _strict_json_loads(task_info_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, _DuplicateJSONKey) as exc:
-            warnings.append(f"{task_info_path}: unreadable JSON: {exc}")
+            errors.append(f"{task_info_path}: unreadable JSON: {exc}")
             continue
         missing = sorted(TASK_INFO_FIELDS - task_info.keys())
         if missing:
@@ -5287,7 +5783,7 @@ def inspect_workspace(workspace: Path) -> list[str]:
             payload, _mode = STATE_UPDATER.read_state_readonly(state_path)
             state = _strict_json_loads(payload.decode("utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError, _DuplicateJSONKey) as exc:
-            warnings.append(f"{state_path}: unreadable JSON: {exc}")
+            errors.append(f"{state_path}: unreadable JSON: {exc}")
             continue
         novelty = state.get("search_loops", {}).get("novelty_search", {})
         reason = novelty.get("termination_reason")
@@ -5297,7 +5793,7 @@ def inspect_workspace(workspace: Path) -> list[str]:
             warnings.append(f"{state_path}: contract_version migration required")
         if state.get("contract_version", 0) >= 4 and not isinstance(state.get("search_source_priority"), dict):
             warnings.append(f"{state_path}: search_source_priority missing")
-    return warnings
+    return errors, warnings
 
 
 def main() -> int:
@@ -5310,9 +5806,14 @@ def main() -> int:
     parser.add_argument("--route-target", action="append", default=[], help="authoritative target Feature id; repeat as needed")
     parser.add_argument("--retrieval-target", action="append", default=[], help="selected discriminative retrieval target Feature id; repeat as needed")
     parser.add_argument("--search-attempt-draft", type=Path, help="preflight a Search draft before publishing result.json")
+    parser.add_argument("--compare-attempt-draft", type=Path, help="preflight a root Compare draft before publishing result.json")
+    parser.add_argument("--publish-compare-attempt-draft", type=Path, help="validate and publish a root Compare draft without replacement")
     parser.add_argument("--compile-patsnap-suite", type=Path, help="write the canonical Chinese/machine/native PatSnap query suite")
     parser.add_argument("--expansion-target", help="append one same-attempt proximity track for a route target")
     args = parser.parse_args()
+
+    if sum(bool(value) for value in (args.search_attempt_draft, args.compare_attempt_draft, args.publish_compare_attempt_draft)) > 1:
+        parser.error("choose only one attempt draft preflight")
 
     errors = validate_contract()
     for error in errors:
@@ -5360,7 +5861,25 @@ def main() -> int:
         if draft_errors:
             return 1
 
-    if args.task and not args.search_attempt_draft:
+    if args.compare_attempt_draft:
+        if args.task is None:
+            parser.error("--compare-attempt-draft requires --task")
+        draft_errors = validate_compare_attempt_draft(args.task.resolve(), args.compare_attempt_draft.resolve())
+        for error in draft_errors:
+            print(f"ERROR: {error}")
+        if draft_errors:
+            return 1
+
+    if args.publish_compare_attempt_draft:
+        if args.task is None:
+            parser.error("--publish-compare-attempt-draft requires --task")
+        draft_errors = publish_compare_attempt_draft(args.task.resolve(), args.publish_compare_attempt_draft.resolve())
+        for error in draft_errors:
+            print(f"ERROR: {error}")
+        if draft_errors:
+            return 1
+
+    if args.task and not args.search_attempt_draft and not args.compare_attempt_draft and not args.publish_compare_attempt_draft:
         task_errors = validate_task_workspace(args.task)
         for error in task_errors:
             print(f"ERROR: {error}")
@@ -5368,8 +5887,14 @@ def main() -> int:
             return 1
 
     if args.workspace:
-        for warning in inspect_workspace(ROOT / "workspace"):
+        workspace_errors, workspace_warnings = inspect_workspace(ROOT / "workspace")
+        for error in workspace_errors:
+            print(f"ERROR: {error}")
+        for warning in workspace_warnings:
             print(f"WARNING: {warning}")
+        if workspace_errors:
+            return 1
+        print(f"workspace health: {'WARN' if workspace_warnings else 'OK'} ({len(workspace_warnings)} legacy warning(s))")
     print("workflow contract: OK")
     return 0
 

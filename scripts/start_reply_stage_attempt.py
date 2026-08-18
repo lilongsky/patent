@@ -884,15 +884,30 @@ def mark_interrupted(state_path: Path, expected_revision: int, task_key: str, at
         ]
         marker_indexes = [
             i for i, item in enumerate(running)
-            if isinstance(item, dict) and item.get("task_key") == task_key and item.get("attempt_id") == attempt_id
+            if isinstance(item, dict) and item.get("task_key") == task_key
         ]
-        if len(indexes) != 1 or len(marker_indexes) != 1:
+        if (
+            len(indexes) != 1
+            or len(marker_indexes) != 1
+            or any(
+                i != indexes[0] and isinstance(item, dict) and item.get("status") == "running"
+                for i, item in enumerate(attempts)
+            )
+        ):
             raise ValueError("registered running stage attempt is unavailable for interruption recovery")
         attempt = attempts[indexes[0]]
         marker = running[marker_indexes[0]]
+        if marker.get("attempt_id") != attempt_id or marker.get("status") != "running":
+            raise ValueError("registered running stage marker is inconsistent")
         for field in ("agent", "attempt_dir", "output_file", "input_files"):
             if marker.get(field) != (agent if field == "agent" else attempt.get(field)):
                 raise ValueError("registered running stage marker is inconsistent")
+        if any(
+            field in record
+            for record in (attempt, marker)
+            for field in UPDATER.RUNTIME_BINDING_FIELDS
+        ):
+            raise ValueError("bound runtime must use update_workflow_state.py --terminalize-runtime")
         token = json_pointer_token(task_key)
         return [
             {"op": "replace", "path": f"/tasks/{token}/attempts/{indexes[0]}/status", "value": "interrupted"},
@@ -900,7 +915,12 @@ def mark_interrupted(state_path: Path, expected_revision: int, task_key: str, at
             {"op": "remove", "path": f"/running_tasks/{marker_indexes[0]}"},
         ]
 
-    return UPDATER.update_state_checked(state_path, expected_revision, build_operations)
+    return UPDATER.update_state_checked(
+        state_path,
+        expected_revision,
+        build_operations,
+        _allow_unbound_prelaunch_interrupt=(task_key, attempt_id, "interrupted"),
+    )
 
 
 def verify_attempt(

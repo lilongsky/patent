@@ -246,6 +246,13 @@ class CFTopLevelContractTest(unittest.TestCase):
                 "feature_result_file": str(feature_path.relative_to(root)),
                 "feature_result_sha256": feature_hash,
                 "doc_id": doc_id,
+                "a_result_file": f"attempts/compare_{doc_id}/attempt_001/result.json",
+                "source_round_id": "round_001",
+                "search_goal": "novelty_search",
+                "d_result_file": None,
+                "h_result_file": None,
+                "doc_type": "patent",
+                "external_doc_id": None,
                 "selected_fulltext_file": str(fulltext.relative_to(root)),
                 "selected_fulltext_sha256": VALIDATOR.sha256_file(fulltext),
                 "feature_matrix": matrix,
@@ -316,6 +323,28 @@ class CFTopLevelContractTest(unittest.TestCase):
     def validate(self, root: Path):
         return VALIDATOR.validate_task_workspace(root)
 
+    def running_compare_draft(self):
+        root = self.make_workspace()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        task = state["tasks"]["compare_D1"]
+        attempt = task["attempts"][0]
+        draft_path = self.result_path(root, "compare_D1").with_name("result.preflight.json")
+        write_json(draft_path, json.loads(self.result_path(root, "compare_D1").read_text(encoding="utf-8")))
+        self.result_path(root, "compare_D1").unlink()
+        task.update(status="running", selected_attempt=None)
+        attempt["status"] = "running"
+        state["running_tasks"] = [{
+            "task_key": "compare_D1",
+            "agent": "compare",
+            "attempt_id": "attempt_001",
+            "attempt_dir": attempt["attempt_dir"],
+            "output_file": attempt["output_file"],
+            "status": "running",
+        }]
+        write_json(state_path, state)
+        return root, draft_path
+
     def test_real_entrypoint_accepts_multi_feature_chain(self):
         self.assertEqual(self.validate(self.make_workspace()), [])
 
@@ -332,6 +361,76 @@ class CFTopLevelContractTest(unittest.TestCase):
         rejected = subprocess.run(command, capture_output=True, text=True, check=False)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("not mechanically identical", rejected.stdout)
+
+    def test_compare_draft_preflight_catches_case_identity_before_publish(self):
+        root, draft_path = self.running_compare_draft()
+        self.assertEqual(VALIDATOR.validate_compare_attempt_draft(root, draft_path), [])
+        write_json(self.result_path(root, "compare_D1"), json.loads(draft_path.read_text(encoding="utf-8")))
+        direct_errors = VALIDATOR.validate_compare_attempt_draft(root, self.result_path(root, "compare_D1"))
+        self.assertTrue(any("result.preflight.json, not output_file" in error for error in direct_errors), direct_errors)
+        self.result_path(root, "compare_D1").unlink()
+        accepted = subprocess.run(
+            [sys.executable, str(SCRIPT), "--task", str(root), "--compare-attempt-draft", str(draft_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+
+        draft = json.loads(draft_path.read_text(encoding="utf-8"))
+        draft["task_id"] = draft["doc_id"]
+        write_json(draft_path, draft)
+        errors = VALIDATOR.validate_compare_attempt_draft(root, draft_path)
+        self.assertTrue(any("Compare task_id must use canonical publication identity" in error for error in errors), errors)
+        draft["task_id"] = "CN123A"
+        draft["source_round_id"] = "round_999"
+        write_json(draft_path, draft)
+        errors = VALIDATOR.validate_compare_attempt_draft(root, draft_path)
+        self.assertTrue(any("source_round_id must bind selected source" in error for error in errors), errors)
+
+    def test_compare_draft_publish_is_locked_and_no_clobber(self):
+        root, draft_path = self.running_compare_draft()
+        command = [
+            sys.executable, str(SCRIPT), "--task", str(root),
+            "--publish-compare-attempt-draft", str(draft_path),
+        ]
+        published = subprocess.run(command, capture_output=True, text=True, check=False)
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
+        self.assertEqual(self.result_path(root, "compare_D1").read_bytes(), draft_path.read_bytes())
+        collision = subprocess.run(command, capture_output=True, text=True, check=False)
+        self.assertNotEqual(collision.returncode, 0)
+        self.assertIn("output_file already exists", collision.stdout)
+
+    def test_compare_draft_publish_rechecks_state_and_canonical_namespace(self):
+        root, draft_path = self.running_compare_draft()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        task = state["tasks"]["compare_D1"]
+        task.update(status="completed", selected_attempt="attempt_001")
+        task["attempts"][0]["status"] = "completed"
+        state["running_tasks"] = []
+        write_json(state_path, state)
+        errors = VALIDATOR.publish_compare_attempt_draft(root, draft_path)
+        self.assertTrue(any("exact running attempt" in error for error in errors), errors)
+        self.assertFalse(self.result_path(root, "compare_D1").exists())
+
+        task.update(status="running", selected_attempt=None)
+        attempt = task["attempts"][0]
+        attempt.update({
+            "status": "running",
+            "attempt_dir": "attempts/reply_compare_oa_01_D1/attempt_001",
+            "output_file": "attempts/reply_compare_oa_01_D1/attempt_001/result.json",
+        })
+        moved_draft = root / attempt["attempt_dir"] / "result.preflight.json"
+        write_json(moved_draft, json.loads(draft_path.read_text(encoding="utf-8")))
+        state["running_tasks"] = [{
+            "task_key": "compare_D1", "agent": "compare", "attempt_id": "attempt_001",
+            "attempt_dir": attempt["attempt_dir"], "output_file": attempt["output_file"],
+            "status": "running",
+        }]
+        write_json(state_path, state)
+        errors = VALIDATOR.validate_compare_attempt_draft(root, moved_draft)
+        self.assertTrue(any("document namespace mismatch" in error for error in errors), errors)
 
     def test_real_entrypoint_rejects_description_expanded_claim(self):
         root = self.make_workspace()

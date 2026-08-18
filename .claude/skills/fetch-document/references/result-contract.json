@@ -46,6 +46,7 @@
     },
     "comparative_docs": {
       "required": [
+        "input_origin",
         "batch_id",
         "doc_id",
         "source_round_id",
@@ -56,6 +57,11 @@
         "priority_dates",
         "has_formula",
         "formula_count"
+      ],
+      "input_origins": [
+        "screen_selected",
+        "user_publication_id",
+        "user_local_pdf"
       ],
       "methods": [
         "local_pdf_ocr",

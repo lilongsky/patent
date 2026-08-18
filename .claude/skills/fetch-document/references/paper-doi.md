@@ -22,10 +22,11 @@ If DOI is absent, write `skipped` with `error: "doi_required"`.
 
 If `manual_fulltext_path` is present:
 
-1. Require `manual_fulltext_sha256` and `previous_f_result_file`.
+1. Require `manual_fulltext_path` to be the case-relative `input_file` returned by `scripts/prepare_manual_input.py --kind paper_fulltext`, plus its `sha256` as `manual_fulltext_sha256` and `previous_f_result_file`; never accept the user's original absolute path.
 2. Read the previous result, verify the local file is readable, and calculate the exact SHA-256.
 3. A missing path, stale attempt, or hash mismatch fails without calling Anna.
 4. Normalize into `candidate_file` and apply the same post-extraction identity check. Use `manual_identity_mismatch` for an explicit conflict.
+5. Record exactly one `manual_fulltext` attempt with the staged path as `source_copy_path` and its filename digest as `source_copy_sha256`; the selected state attempt must contain the same path in `input_files`.
 
 An identity mismatch is deterministic: do not retry the same DOI automatically. Wait for a new manual file or abandonment.
 

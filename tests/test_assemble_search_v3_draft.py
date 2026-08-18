@@ -33,6 +33,23 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
     def tearDown(self):
         self.tempdir.cleanup()
 
+    @staticmethod
+    def mark_search_running(root: Path, attempt_id: str = "attempt_001") -> None:
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        task = state["tasks"]["search:round_001"]
+        attempt = next(item for item in task["attempts"] if item["attempt_id"] == attempt_id)
+        attempt.setdefault("input_files", [])
+        attempt["status"] = "running"
+        task.update(status="running", selected_attempt=None)
+        state["running_tasks"] = [{
+            "task_key": "search:round_001", "agent": "search",
+            "attempt_id": attempt_id, "attempt_dir": attempt["attempt_dir"],
+            "output_file": attempt["output_file"], "input_files": attempt["input_files"],
+            "status": "running",
+        }]
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
     def fixture(self):
         root, search_path = fixtures.canonical_v3_fixture(Path(self.tempdir.name) / "task")
         root = Path(root)
@@ -97,6 +114,7 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         }
         semantic_path = root / "semantic.json"
         semantic_path.write_text(json.dumps(semantic, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.mark_search_running(root)
         return root, attempt_dir, feature_path, query_dir, semantic_path
 
     def expansion_fixture(self, *, missing_relation=False):
@@ -213,14 +231,78 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         semantic_path.write_text(json.dumps({"gap_route_id": "gap_route_001", "target_feature_ids": ["F1"]}) + "\n", encoding="utf-8")
         attempt_dir = root / "attempts/search_round_001/attempt_001"
         (attempt_dir / "enriched_candidates.json").unlink(missing_ok=True)
+        self.mark_search_running(root)
         return root, attempt_dir, feature_path, query_dir, semantic_path, search_path, screen_path
 
-    def assemble(self, root, attempt_dir, feature_path, query_dir, semantic_path, output_name="result.assembled.json"):
+    def assemble(
+        self,
+        root,
+        attempt_dir,
+        feature_path,
+        query_dir,
+        semantic_path,
+        output_name="result.assembled.json",
+        *,
+        attempt_id="attempt_001",
+        inherited_evidence_files=None,
+    ):
         output = attempt_dir / output_name
-        result = ASSEMBLER.assemble(root, attempt_dir, feature_path, semantic_path, query_dir, "search:round_001", "attempt_001")
+        result = ASSEMBLER.assemble(
+            root,
+            attempt_dir,
+            feature_path,
+            semantic_path,
+            query_dir,
+            "search:round_001",
+            attempt_id,
+            inherited_evidence_files=inherited_evidence_files,
+        )
         output.write_bytes((json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode())
         self.assertEqual(VALIDATOR.validate_search_attempt_draft(root, output), [])
         return output
+
+    def inherited_fixture(self):
+        root, source_dir, feature_path, query_dir, semantic_path = self.fixture()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        task = state["tasks"]["search:round_001"]
+        source = task["attempts"][0]
+        inherited_files = list(source["artifact_files"])
+        current_dir = root / "attempts/search_round_001/attempt_002"
+        current_evidence = current_dir / "evidence"
+        current_evidence.mkdir(parents=True)
+        current_artifacts = []
+        for name, cql in (("epo_machine.json", "ta=green"), ("epo_native.json", "ta=energy")):
+            (source_dir / "evidence" / name).unlink()
+            target = current_evidence / name
+            fixtures.write_epo_search_output(
+                target,
+                ["EP-1"],
+                keywords=cql,
+                normalized_query=cql,
+                cutoff="20240201",
+                max_results=80,
+            )
+            current_artifacts.append(str(target.relative_to(root)))
+        source["status"] = "interrupted"
+        task["selected_attempt"] = None
+        task["attempts"].append({
+            "attempt_id": "attempt_002",
+            "attempt_dir": str(current_dir.relative_to(root)),
+            "output_file": str((current_dir / "result.json").relative_to(root)),
+            "input_files": inherited_files,
+            "artifact_files": current_artifacts,
+            "status": "running",
+        })
+        task["status"] = "running"
+        state["running_tasks"] = [{
+            "task_key": "search:round_001", "agent": "search",
+            "attempt_id": "attempt_002", "attempt_dir": str(current_dir.relative_to(root)),
+            "output_file": str((current_dir / "result.json").relative_to(root)),
+            "input_files": inherited_files, "status": "running",
+        }]
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return root, current_dir, feature_path, query_dir, semantic_path, inherited_files
 
     def test_real_assembler_and_top_level_preflight_are_deterministic(self):
         root, attempt_dir, feature_path, query_dir, semantic_path = self.fixture()
@@ -230,6 +312,91 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         self.assertEqual(assembled["fallback_reason"], "patsnap_bilingual_no_accepted")
         self.assertEqual(first.read_bytes(), second.read_bytes())
         self.assertEqual(hashlib.sha256(first.read_bytes()).hexdigest(), hashlib.sha256(second.read_bytes()).hexdigest())
+
+    def test_registered_probe_evidence_can_be_inherited_without_copying(self):
+        root, attempt_dir, feature_path, query_dir, semantic_path, inherited_files = self.inherited_fixture()
+        output = self.assemble(
+            root,
+            attempt_dir,
+            feature_path,
+            query_dir,
+            semantic_path,
+            attempt_id="attempt_002",
+            inherited_evidence_files=inherited_files,
+        )
+        result = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(result["inherited_evidence"]["entries"][0]["source_attempt_id"], "attempt_001")
+        self.assertEqual([call["evidence_file"] for call in result["patsnap_calls"]], inherited_files)
+        self.assertFalse(any((attempt_dir / "evidence" / Path(path).name).exists() for path in inherited_files))
+
+    def test_inherited_manifest_is_order_independent(self):
+        root, attempt_dir, feature_path, query_dir, semantic_path, inherited_files = self.inherited_fixture()
+        first = ASSEMBLER.assemble(
+            root, attempt_dir, feature_path, semantic_path, query_dir,
+            "search:round_001", "attempt_002",
+            inherited_evidence_files=inherited_files,
+        )
+        second = ASSEMBLER.assemble(
+            root, attempt_dir, feature_path, semantic_path, query_dir,
+            "search:round_001", "attempt_002",
+            inherited_evidence_files=list(reversed(inherited_files)),
+        )
+        self.assertEqual(first, second)
+
+    def test_terminal_attempt_cannot_be_assembled(self):
+        root, attempt_dir, feature_path, query_dir, semantic_path = self.fixture()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        task = state["tasks"]["search:round_001"]
+        task.update(status="completed", selected_attempt="attempt_001")
+        task["attempts"][0]["status"] = "completed"
+        state["running_tasks"] = []
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(ASSEMBLER.AssemblyError, "exact running attempt"):
+            ASSEMBLER.assemble(
+                root, attempt_dir, feature_path, semantic_path, query_dir,
+                "search:round_001", "attempt_001",
+            )
+
+    def test_inherited_probe_must_match_hash_and_current_input_registration(self):
+        for failure in ("hash", "registration"):
+            with self.subTest(failure=failure):
+                self.tearDown()
+                self.setUp()
+                root, attempt_dir, feature_path, query_dir, semantic_path, inherited_files = self.inherited_fixture()
+                if failure == "hash":
+                    output = self.assemble(
+                        root,
+                        attempt_dir,
+                        feature_path,
+                        query_dir,
+                        semantic_path,
+                        attempt_id="attempt_002",
+                        inherited_evidence_files=inherited_files,
+                    )
+                    source = root / inherited_files[0]
+                    source.write_bytes(source.read_bytes() + b"\n")
+                    self.assertTrue(any(
+                        "SHA-256 mismatch" in error
+                        for error in VALIDATOR.validate_search_attempt_draft(root, output)
+                    ))
+                    continue
+                else:
+                    state_path = root / "workflow_state.json"
+                    state = json.loads(state_path.read_text(encoding="utf-8"))
+                    state["tasks"]["search:round_001"]["attempts"][1]["input_files"].remove(inherited_files[0])
+                    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(ASSEMBLER.AssemblyError):
+                    ASSEMBLER.assemble(
+                        root,
+                        attempt_dir,
+                        feature_path,
+                        semantic_path,
+                        query_dir,
+                        "search:round_001",
+                        "attempt_002",
+                        inherited_evidence_files=inherited_files,
+                    )
 
     def test_compiler_prefers_short_material_and_emits_canonical_proximity(self):
         root, attempt_dir, feature_path, query_dir, semantic_path = self.fixture()
@@ -486,6 +653,13 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         result_path = self.assemble(root, attempt_dir, feature_path, query_dir, semantic_path)
         result = json.loads(result_path.read_text(encoding="utf-8"))
         search_path.write_bytes((json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode())
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        task = state["tasks"]["search:round_001"]
+        task.update(status="completed", selected_attempt="attempt_001")
+        task["attempts"][0]["status"] = "completed"
+        state["running_tasks"] = []
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         log_path = root / result["enrichment_manifest"]["enriched_candidate_log"]
         screen = json.loads(screen_path.read_text(encoding="utf-8"))
         screen["input_search"]["sha256"] = hashlib.sha256(search_path.read_bytes()).hexdigest()

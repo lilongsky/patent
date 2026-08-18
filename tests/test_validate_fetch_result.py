@@ -1,5 +1,8 @@
 import importlib.util
 import hashlib
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +13,61 @@ SPEC = importlib.util.spec_from_file_location("validate_fetch_result", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader
 SPEC.loader.exec_module(MODULE)
+
+
+def comparative_result(root: Path, input_origin: str) -> dict:
+    (root / "task_info.json").write_text(
+        json.dumps({"publication_number": "CN1A"}), encoding="utf-8"
+    )
+    artifact = root / "fulltext.md"
+    artifact.write_text("full text", encoding="utf-8")
+    if input_origin == "screen_selected":
+        (root / "screen.json").write_text(json.dumps({
+            "need_fulltext": [{
+                "doc_id": "CN2A", "doc_type": "patent",
+                "source_round_id": "round_001", "search_goal": "novelty_search",
+                "d_result_file": "screen.json",
+            }],
+            "optional_fulltext": [],
+        }), encoding="utf-8")
+    local_attempt = None
+    if input_origin == "user_local_pdf":
+        payload = b"%PDF-1.7\nlocal patent"
+        digest = hashlib.sha256(payload).hexdigest()
+        source_copy = root / "manual_inputs" / "patent_pdf" / f"{digest}.pdf"
+        source_copy.parent.mkdir(parents=True, exist_ok=True)
+        source_copy.write_bytes(payload)
+        local_attempt = {
+            "source": "local_pdf", "status": "success",
+            "source_copy_path": str(source_copy.relative_to(root)),
+            "source_copy_sha256": digest,
+            "observed_publication_number": "CN2A",
+        }
+    result = MODULE.template_for_mode(
+        "comparative_docs", MODULE.load_contract(), input_origin=input_origin,
+    )
+    result.update({
+        "task_key": "fetch_CN2A", "attempt_id": "attempt_001", "task_id": "CN1A",
+        "status": "success", "file_path": "fulltext.md", "char_count": len("full text"),
+        "error_code": None, "error": None, "doc_id": "CN2A",
+        "source_round_id": "round_001", "search_goal": "novelty_search",
+        "publication_date": "20200101", "filing_date": "20190101",
+        "priority_dates": ["20190101"], "has_formula": False, "formula_count": 0,
+        "batch_id": "batch_001" if input_origin == "screen_selected" else None,
+        "d_result_file": "screen.json" if input_origin == "screen_selected" else None,
+        "method": "local_pdf_ocr" if input_origin == "user_local_pdf" else "google_patents_pdf",
+        "attempts": (
+            [local_attempt,
+             {"source": "paddleocr_vl", "status": "success"}]
+            if input_origin == "user_local_pdf"
+            else [{
+                "source": "google_patents", "status": "success",
+                "identity_match": True, "complete": True,
+                "source_url": "https://patents.google.com/patent/CN2A/en",
+            }, {"source": "google_patents_pdf", "status": "success"}]
+        ),
+    })
+    return result
 
 
 class ValidateFetchResultTest(unittest.TestCase):
@@ -116,8 +174,170 @@ class ValidateFetchResultTest(unittest.TestCase):
             self.assertTrue(any("observed_application_number mismatch" in error for error in MODULE.validate_result(result, "target_patent", "target_patent", "attempt_001", "fulltext.md", root)))
 
     def test_comparative_contract_allows_local_pdf_ocr(self):
-        methods = MODULE.load_contract()["modes"]["comparative_docs"]["methods"]
+        contract = MODULE.load_contract()["modes"]["comparative_docs"]
+        methods = contract["methods"]
         self.assertIn("local_pdf_ocr", methods)
+        self.assertEqual(
+            contract["input_origins"],
+            ["screen_selected", "user_publication_id", "user_local_pdf"],
+        )
+
+    def test_comparative_input_origin_branches_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for input_origin in ("screen_selected", "user_publication_id", "user_local_pdf"):
+                with self.subTest(input_origin=input_origin):
+                    result = comparative_result(root, input_origin)
+                    self.assertEqual(MODULE.validate_result(
+                        result, "comparative_docs", "fetch_CN2A", "attempt_001",
+                        "fulltext.md", root, allow_legacy_comparative=False,
+                        expected_input_origin=input_origin,
+                    ), [])
+
+            screen = comparative_result(root, "screen_selected")
+            screen["batch_id"] = None
+            self.assertIn("screen_selected requires non-empty batch_id", MODULE.validate_result(
+                screen, "comparative_docs", "fetch_CN2A", "attempt_001",
+                "fulltext.md", root, allow_legacy_comparative=False,
+            ))
+
+            direct = comparative_result(root, "user_publication_id")
+            direct.update(batch_id="batch_001", d_result_file="screen.json")
+            self.assertIn(
+                "user_publication_id requires null batch_id and d_result_file",
+                MODULE.validate_result(
+                    direct, "comparative_docs", "fetch_CN2A", "attempt_001",
+                    "fulltext.md", root, allow_legacy_comparative=False,
+                ),
+            )
+
+            spoofed = comparative_result(root, "user_publication_id")
+            spoofed["attempts"] = [{"source": "google_patents", "status": "failed"}]
+            spoof_errors = MODULE.validate_result(
+                spoofed, "comparative_docs", "fetch_CN2A", "attempt_001",
+                "fulltext.md", root, allow_legacy_comparative=False,
+            )
+            self.assertIn(
+                "successful online comparative acquisition lacks exact publication identity evidence",
+                spoof_errors,
+            )
+
+            wrong_namespace = comparative_result(root, "user_publication_id")
+            self.assertIn(
+                "comparative_docs task_key must equal fetch_{doc_id}",
+                MODULE.validate_result(
+                    wrong_namespace, "comparative_docs", "fetch_CN3A", "attempt_001",
+                    "fulltext.md", root, allow_legacy_comparative=False,
+                ),
+            )
+
+            local = comparative_result(root, "user_local_pdf")
+            local["attempts"].append({"source": "google_patents_pdf", "status": "failed"})
+            self.assertTrue(any(
+                error.startswith("local_pdf_ocr attempts must use only local PDF or OCR sources")
+                for error in MODULE.validate_result(
+                    local, "comparative_docs", "fetch_CN2A", "attempt_001",
+                    "fulltext.md", root, allow_legacy_comparative=False,
+                )
+            ))
+
+            local = comparative_result(root, "user_local_pdf")
+            local_attempt = local["attempts"][0]
+            local_attempt["source_copy_sha256"] = "0" * 64
+            self.assertIn(
+                "user_local_pdf source hash mismatch",
+                MODULE.validate_result(
+                    local, "comparative_docs", "fetch_CN2A", "attempt_001",
+                    "fulltext.md", root, allow_legacy_comparative=False,
+                ),
+            )
+
+            local = comparative_result(root, "user_local_pdf")
+            local["attempts"][0]["observed_publication_number"] = "CN3A"
+            self.assertIn(
+                "user_local_pdf observed_publication_number mismatch",
+                MODULE.validate_result(
+                    local, "comparative_docs", "fetch_CN2A", "attempt_001",
+                    "fulltext.md", root, allow_legacy_comparative=False,
+                ),
+            )
+
+            local = comparative_result(root, "user_local_pdf")
+            local.update(status="failed", file_path=None, char_count=None,
+                         error_code="identity_mismatch", error="wrong publication")
+            local["attempts"][0].update(status="failed", observed_publication_number="CN3A")
+            self.assertEqual(MODULE.validate_result(
+                local, "comparative_docs", "fetch_CN2A", "attempt_001",
+                "fulltext.md", root, allow_legacy_comparative=False,
+            ), [])
+
+            missing_identity = comparative_result(root, "user_local_pdf")
+            missing_identity["doc_id"] = None
+            missing_identity["attempts"][0]["observed_publication_number"] = None
+            errors = MODULE.validate_result(
+                missing_identity, "comparative_docs", "fetch_CN2A", "attempt_001",
+                "fulltext.md", root, allow_legacy_comparative=False,
+            )
+            self.assertIn(
+                "comparative_docs doc_id must be a non-empty publication identifier", errors,
+            )
+
+            screen = comparative_result(root, "screen_selected")
+            (root / "screen.json").write_text(json.dumps({
+                "need_fulltext": [], "optional_fulltext": [],
+            }), encoding="utf-8")
+            self.assertIn(
+                "screen_selected candidate is not uniquely bound to the Screen queue",
+                MODULE.validate_result(
+                    screen, "comparative_docs", "fetch_CN2A", "attempt_001",
+                    "fulltext.md", root, allow_legacy_comparative=False,
+                ),
+            )
+
+            wrong_case = comparative_result(root, "user_publication_id")
+            wrong_case["task_id"] = wrong_case["doc_id"]
+            self.assertIn(
+                "comparative_docs task_id must equal task_info publication_number",
+                MODULE.validate_result(
+                    wrong_case, "comparative_docs", "fetch_CN2A", "attempt_001",
+                    "fulltext.md", root, allow_legacy_comparative=False,
+                ),
+            )
+
+    def test_legacy_comparative_is_readable_but_new_cli_requires_origin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            legacy = comparative_result(root, "user_publication_id")
+            legacy.pop("input_origin")
+            self.assertEqual(MODULE.validate_result(
+                legacy, "comparative_docs", "fetch_CN2A", "attempt_001",
+                "fulltext.md", root,
+            ), [])
+            self.assertTrue(any(
+                "input_origin" in error for error in MODULE.validate_result(
+                    legacy, "comparative_docs", "fetch_CN2A", "attempt_001",
+                    "fulltext.md", root, allow_legacy_comparative=False,
+                )
+            ))
+
+            command = [
+                sys.executable, str(SCRIPT), "--workspace-root", str(root),
+                "--result-file", str(root / "result.json"), "--mode", "comparative_docs",
+                "--task-key", "fetch_CN2A", "--attempt-id", "attempt_001",
+                "--fulltext-output-file", "fulltext.md", "--print-template",
+            ]
+            missing = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("comparative_docs requires --input-origin", missing.stderr)
+
+            generated = subprocess.run(
+                command + ["--input-origin", "user_publication_id"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(generated.returncode, 0, generated.stderr)
+            template = json.loads(generated.stdout)
+            self.assertEqual(template["input_origin"], "user_publication_id")
+            self.assertEqual(template["task_id"], "CN1A")
 
     def test_target_application_identity_accepts_known_publication_with_matched_page(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -167,8 +387,11 @@ class ValidateFetchResultTest(unittest.TestCase):
     def test_target_application_identity_accepts_only_verified_local_public_pdf(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "input.pdf"
-            source.write_bytes(b"%PDF-1.4\nlocal public PDF")
+            payload = b"%PDF-1.4\nlocal public PDF"
+            digest = hashlib.sha256(payload).hexdigest()
+            source = root / "manual_inputs" / "patent_pdf" / f"{digest}.pdf"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(payload)
             artifact = root / "fulltext.md"
             artifact.write_text("complete text", encoding="utf-8")
             result = MODULE.template_for_mode("target_patent", MODULE.load_contract())
@@ -182,7 +405,7 @@ class ValidateFetchResultTest(unittest.TestCase):
                 "file_path": "fulltext.md", "char_count": len("complete text"), "error_code": None, "error": None,
                 "attempts": [{
                     "source": "local_public_pdf", "status": "success", "application_identity_status": "passed",
-                    "source_copy_path": "input.pdf", "source_copy_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                    "source_copy_path": str(source.relative_to(root)), "source_copy_sha256": digest,
                     "observed_publication_number": "CN117000001A", "expected_title": "Example", "observed_title": "Example",
                 }, {"source": "pypdf", "status": "success"}],
                 "requested_application_number": "202310293663.6",
@@ -195,6 +418,64 @@ class ValidateFetchResultTest(unittest.TestCase):
             self.assertIn("local public PDF source hash mismatch", MODULE.validate_result(result, "target_patent", "target_patent", "attempt_001", "fulltext.md", root))
             result["attempts"] = [{"source": "local_public_pdf", "status": "success"}]
             self.assertTrue(any("identity attempt" in error for error in MODULE.validate_result(result, "target_patent", "target_patent", "attempt_001", "fulltext.md", root)))
+
+    def test_manual_paper_and_external_sources_bind_staged_content(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifact = root / "fulltext.md"
+            artifact.write_text("verified text", encoding="utf-8")
+
+            paper_payload = b"# Exact paper\n"
+            paper_digest = hashlib.sha256(paper_payload).hexdigest()
+            paper_source = root / "manual_inputs" / "paper_fulltext" / f"{paper_digest}.md"
+            paper_source.parent.mkdir(parents=True)
+            paper_source.write_bytes(paper_payload)
+            paper = MODULE.template_for_mode("paper_doi", MODULE.load_contract())
+            paper.update({
+                "task_key": "fetch_NPL_p1", "attempt_id": "attempt_001",
+                "task_id": "CN1A", "doc_id": "NPL:p1", "external_doc_id": "p1",
+                "source_type": "scholar_paper", "doi": "10.1/example", "title": "Exact paper",
+                "downloaded_file": None, "status": "success", "method": "manual_fulltext_ocr",
+                "file_path": "fulltext.md", "char_count": len("verified text"),
+                "attempts": [{
+                    "source": "manual_fulltext", "status": "success",
+                    "source_copy_path": str(paper_source.relative_to(root)),
+                    "source_copy_sha256": paper_digest,
+                }],
+                "error_code": None, "error": None,
+                "identity_check": {
+                    "status": "passed", "expected_title": "Exact paper",
+                    "observed_title": "Exact paper", "observed_doi": "10.1/example",
+                    "evidence": "header",
+                },
+            })
+            self.assertEqual(MODULE.validate_result(
+                paper, "paper_doi", "fetch_NPL_p1", "attempt_001", "fulltext.md", root,
+            ), [])
+            paper_source.write_bytes(b"changed")
+            self.assertIn("manual_fulltext_ocr source hash mismatch", MODULE.validate_result(
+                paper, "paper_doi", "fetch_NPL_p1", "attempt_001", "fulltext.md", root,
+            ))
+
+            external_payload = b"registered evidence"
+            external_digest = hashlib.sha256(external_payload).hexdigest()
+            external_source = root / "manual_inputs" / "external_document" / f"{external_digest}.txt"
+            external_source.parent.mkdir(parents=True)
+            external_source.write_bytes(external_payload)
+            external = MODULE.template_for_mode("external_document", MODULE.load_contract())
+            external.update({
+                "task_key": "fetch_NPL_e1", "attempt_id": "attempt_001",
+                "task_id": "CN1A", "external_doc_id": "e1", "source_type": "standard",
+                "source_path": str(external_source.relative_to(root)),
+                "status": "success", "method": "local_text", "file_path": "fulltext.md",
+                "char_count": len("verified text"),
+                "attempts": [{"source": "local_text", "status": "success"}],
+                "error_code": None, "error": None,
+            })
+            self.assertEqual(MODULE.validate_result(
+                external, "external_document", "fetch_NPL_e1", "attempt_001",
+                "fulltext.md", root,
+            ), [])
 
     def test_local_pdf_ocr_rejects_online_attempts(self):
         for source in (

@@ -615,62 +615,11 @@ class CandidateGateTest(unittest.TestCase):
                     if artifact is not None and artifact.is_file():
                         pointer["file_path"] = artifact_rel
                         pointer["file_sha256"] = hashlib.sha256(artifact.read_bytes()).hexdigest()
-        ensure_selection_snapshots(self.root, self.state, VALIDATOR.SECURITY)
-        root_operations = []
-        for task_key, task in self.state.get("tasks", {}).items():
-            if (
-                not isinstance(task_key, str)
-                or not isinstance(task, dict)
-                or task.get("reply_round_id") is not None
-                or task.get("agent") not in {"feature", "compare", "judge"}
-                or not isinstance(task.get("selected_attempt"), str)
-            ):
-                continue
-            selected_id = task["selected_attempt"]
-            attempts = task.get("attempts")
-            matches = [
-                attempt for attempt in attempts if isinstance(attempt, dict)
-                and attempt.get("attempt_id") == selected_id
-            ] if isinstance(attempts, list) else []
-            if len(matches) != 1:
-                continue
-            matches[0].pop("result_snapshot_file", None)
-            token = task_key.replace("~", "~0").replace("/", "~1")
-            root_operations.append({
-                "op": "replace",
-                "path": f"/tasks/{token}/selected_attempt",
-                "value": selected_id,
-            })
+        ensure_selection_snapshots(
+            self.root, self.state, VALIDATOR.SECURITY, include_root=True
+        )
         state_path = self.root / "workflow_state.json"
-        if root_operations:
-            preserved_revision = self.state.get("revision")
-            if type(preserved_revision) is not int:
-                preserved_revision = 1
-            self.state["revision"] = preserved_revision - 1
         state_path.write_text(json.dumps(self.state), encoding="utf-8")
-        if root_operations:
-            CANDIDATE.UPDATER.update_state(
-                state_path,
-                preserved_revision - 1,
-                root_operations,
-            )
-            payload, _mode = CANDIDATE.UPDATER.read_state_readonly(state_path)
-            updated = json.loads(payload.decode("utf-8"))
-            for operation in root_operations:
-                task_key = operation["path"].split("/")[2].replace("~1", "/").replace("~0", "~")
-                current_task = self.state["tasks"][task_key]
-                updated_task = updated["tasks"][task_key]
-                selected_id = current_task["selected_attempt"]
-                current_attempt = next(
-                    attempt for attempt in current_task["attempts"]
-                    if attempt.get("attempt_id") == selected_id
-                )
-                updated_attempt = next(
-                    attempt for attempt in updated_task["attempts"]
-                    if attempt.get("attempt_id") == selected_id
-                )
-                current_attempt["result_snapshot_file"] = updated_attempt["result_snapshot_file"]
-            self.state["revision"] = updated["revision"]
 
     def _tree_snapshot(self):
         snapshot = {}

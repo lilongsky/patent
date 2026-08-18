@@ -257,6 +257,31 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
         self.assertEqual(state["tasks"][context["task_key"]]["status"], "interrupted")
         self.assertEqual(state["running_tasks"], [])
 
+    def test_interrupt_rejects_runtime_binding_on_attempt_or_marker(self):
+        self.write_state(self.state_for("reply-review"))
+        context = self.start("reply-review")
+        base = self.read_state()
+
+        for location in ("attempt", "marker"):
+            with self.subTest(location=location):
+                state = json.loads(json.dumps(base))
+                record = (
+                    state["tasks"][context["task_key"]]["attempts"][0]
+                    if location == "attempt"
+                    else state["running_tasks"][0]
+                )
+                record["runtime_task_id"] = "ses_live"
+                record["runtime_generation"] = 1
+                self.write_state(state)
+                before = self.state_path.read_bytes()
+
+                with self.assertRaisesRegex(ValueError, "terminalize-runtime"):
+                    STARTER.mark_interrupted(
+                        self.state_path, context["revision"], context["task_key"], "attempt_001"
+                    )
+
+                self.assertEqual(before, self.state_path.read_bytes())
+
     def test_rejects_wrong_prerequisite_and_non_next_attempt_without_mutating_state(self):
         before = self.state_path.read_bytes()
         with self.assertRaisesRegex(ValueError, "amendment_reviewed"):

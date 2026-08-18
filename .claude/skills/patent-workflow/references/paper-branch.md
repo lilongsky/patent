@@ -44,9 +44,9 @@
 
 四项全部满足时，设置 `barriers.manual_fulltext.status: "blocked"`，`phase` 可显示 `awaiting_manual_fulltext`，并停止进入 `judge` 或生成报告。barrier 只保存 `external_doc_id`、人工文件 SHA-256（如有）及相关 selected `h_result`、失败 F attempt、selected compare 文件指针；标题、DOI和特征详情按指针读取，不复制进 state。
 
-协调者一次性向用户列出待补论文的标题、DOI、自动获取失败原因和仍待确认的特征，并提示两种恢复选择：提供该论文 PDF/Markdown 的本地路径，或明确放弃该论文。不得由协调者自行按标题搜索或替代 `fetch` 获取全文。
+协调者一次性向用户列出待补论文的标题、DOI、自动获取失败原因和仍待确认的特征，并提示两种恢复选择：提供该论文 PDF/Markdown/TXT 的本地路径，或明确放弃该论文。收到路径后先调用 `scripts/prepare_manual_input.py --kind paper_fulltext` 复制为 case-relative 不可变输入；不得把原绝对路径交给 agent，也不得由协调者自行按标题搜索或替代 `fetch` 获取全文。
 
-- 用户提供文件：协调者只校验路径可读、计算 SHA-256 并登记 `paper_doc_task.manual_fulltext_path`；随后分配新的 manual fetch attempt，只重跑该篇 `fetch`。协调者不得自行 OCR、身份校验或写 F 结果。身份通过后选择该 F attempt，只补跑该篇新的 compare attempt，再重新计算 barrier。每个新 SHA-256 允许一次恢复尝试，不计入 Anna 自动获取重试；同一 SHA-256 不得重复启动。
+- 用户提供文件：协调者运行 staging helper，并只登记其返回的 `input_file` / `sha256` 为 `paper_doc_task.manual_fulltext_path` / `manual_fulltext_sha256`；随后分配新的 manual fetch attempt，只重跑该篇 `fetch`。协调者不得自行 OCR、身份校验或写 F 结果。身份通过后选择该 F attempt，只补跑该篇新的 compare attempt，再重新计算 barrier。每个新 SHA-256 允许一次恢复尝试，不计入 Anna 自动获取重试；同一 SHA-256 不得重复启动。
 - 用户明确放弃：只在 state 把该篇 `f_status` 写为 `abandoned` 并记录 `reason: "user_declined_manual_fulltext"`；不得覆盖历史 F attempt。重新计算 barrier；没有其他待补论文时将 barrier 写为 `resolved`，报告必须披露相应证据缺口。
 - manual attempt 失败时保留原文件和失败结果，barrier 继续 blocked；用户提供不同 SHA-256 时创建下一 attempt，不得复用或覆盖旧 attempt 路径。
 - 若失败论文可能涉及的特征已被其他全文覆盖，或后续论文轮次仍有可执行方向，不设置人工断点。

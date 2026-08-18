@@ -842,7 +842,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
     def test_orchestrator_reconciles_cancelled_search_before_retry(self):
         text = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/orchestrator.md").read_text(encoding="utf-8")
         self.assertIn("`Task cancelled` 不是终态", text)
-        self.assertIn("禁止把 completed/reconciled Search session 复用于另一个 attempt", text)
+        self.assertIn("复用同一 session 时 generation 加一", text)
 
     def test_search_uses_opencode_mcp_tool_names(self):
         text = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
@@ -4265,6 +4265,387 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         errors = VALIDATOR.validate_task_workspace(root)
         self.assertTrue(any("success artifact must stay inside attempt_dir" in error for error in errors))
 
+    def test_comparative_fetch_state_origin_prevents_result_legacy_downgrade(self):
+        root = self.make_task()
+        (root / "task_info.json").write_text(
+            json.dumps(valid_task_info(), ensure_ascii=False), encoding="utf-8"
+        )
+        attempt_dir = root / "attempts/fetch_CN2A/attempt_001"
+        artifact = attempt_dir / "artifacts/fulltext.md"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_text("full text", encoding="utf-8")
+        screen_file = root / "attempts/screen_round_001/attempt_001/result.json"
+        screen_file.parent.mkdir(parents=True)
+        screen_rel = str(screen_file.relative_to(root))
+        screen_file.write_text(json.dumps({
+            "need_fulltext": [{
+                "doc_id": "CN2A",
+                "doc_type": "patent",
+                "source_round_id": "round_001",
+                "search_goal": "novelty_search",
+                "d_result_file": screen_rel,
+            }],
+            "optional_fulltext": [],
+        }), encoding="utf-8")
+        result = VALIDATOR.FETCH_VALIDATOR.template_for_mode(
+            "comparative_docs",
+            VALIDATOR.FETCH_VALIDATOR.load_contract(),
+            input_origin="screen_selected",
+            task_id="CN123A",
+        )
+        result.update({
+            "task_key": "fetch_CN2A",
+            "attempt_id": "attempt_001",
+            "status": "success",
+            "method": "google_patents_pdf",
+            "file_path": str(artifact.relative_to(root)),
+            "char_count": len("full text"),
+            "attempts": [{
+                "source": "google_patents",
+                "status": "success",
+                "identity_match": True,
+                "complete": True,
+                "source_url": "https://patents.google.com/patent/CN2A/en",
+            }, {
+                "source": "google_patents_pdf",
+                "status": "success",
+            }],
+            "error_code": None,
+            "error": None,
+            "batch_id": "batch_001",
+            "doc_id": "CN2A",
+            "source_round_id": "round_001",
+            "search_goal": "novelty_search",
+            "d_result_file": screen_rel,
+            "publication_date": "20200101",
+            "filing_date": "20190101",
+            "priority_dates": ["20190101"],
+            "has_formula": False,
+            "formula_count": 0,
+        })
+        result_path = attempt_dir / "result.json"
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state_attempt = {
+            "attempt_id": "attempt_001",
+            "status": "completed",
+            "input_origin": "screen_selected",
+            "attempt_dir": str(attempt_dir.relative_to(root)),
+            "output_file": str(result_path.relative_to(root)),
+            "input_files": [screen_rel],
+            "artifact_files": [str(artifact.relative_to(root))],
+        }
+        state["tasks"]["fetch_CN2A"] = {
+            "agent": "fetch",
+            "status": "completed",
+            "selected_attempt": "attempt_001",
+            "attempts": [state_attempt],
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        legacy_state_attempt = json.loads(json.dumps(state_attempt))
+        del legacy_state_attempt["input_origin"]
+        direct_errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            attempt_dir,
+            result_path,
+            "fetch_CN2A",
+            "attempt_001",
+            legacy_state_attempt,
+            result,
+            direct_errors,
+        )
+        self.assertTrue(any("presence must match" in error for error in direct_errors))
+
+        downgraded = json.loads(json.dumps(result))
+        del downgraded["input_origin"]
+        direct_errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            attempt_dir,
+            result_path,
+            "fetch_CN2A",
+            "attempt_001",
+            state_attempt,
+            downgraded,
+            direct_errors,
+        )
+        self.assertTrue(any("missing fields: input_origin" in error for error in direct_errors))
+        result_path.write_text(json.dumps(downgraded), encoding="utf-8")
+        self.assertTrue(any(
+            "missing fields: input_origin" in error
+            for error in VALIDATOR.validate_task_workspace(root)
+        ))
+
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        state_attempt["input_files"] = []
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertTrue(any(
+            "d_result_file must occur exactly once" in error
+            for error in VALIDATOR.validate_task_workspace(root)
+        ))
+
+        pdf = b"%PDF-1.7\nlocal patent"
+        digest = hashlib.sha256(pdf).hexdigest()
+        source_copy = root / f"manual_inputs/patent_pdf/{digest}.pdf"
+        source_copy.parent.mkdir(parents=True)
+        source_copy.write_bytes(pdf)
+        source_rel = str(source_copy.relative_to(root))
+        result.update({
+            "input_origin": "user_local_pdf",
+            "method": "local_pdf_ocr",
+            "batch_id": None,
+            "d_result_file": None,
+            "attempts": [{
+                "source": "local_pdf",
+                "status": "success",
+                "source_copy_path": source_rel,
+                "source_copy_sha256": digest,
+                "observed_publication_number": "CN2A",
+            }, {
+                "source": "paddleocr_vl",
+                "status": "success",
+            }],
+        })
+        state_attempt.update({"input_origin": "user_local_pdf", "input_files": [source_rel]})
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+        state_attempt["input_files"] = [source_rel, source_rel]
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertTrue(any(
+            "source_copy_path must occur exactly once" in error
+            for error in VALIDATOR.validate_task_workspace(root)
+        ))
+        result.update({"status": "partial", "file_path": None, "char_count": None})
+        result["attempts"][0]["status"] = "failed"
+        state_attempt["input_files"] = []
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertTrue(any(
+            "source_copy_path must occur exactly once" in error
+            for error in VALIDATOR.validate_task_workspace(root)
+        ))
+
+    def test_staged_paper_and_external_fetch_inputs_are_state_bound(self):
+        root = self.make_task()
+        state = json.loads((root / "workflow_state.json").read_text(encoding="utf-8"))
+        paper_attempt = state["tasks"]["fetch:paper_001"]["attempts"][0]
+        paper_result_path = root / paper_attempt["output_file"]
+        paper_result = json.loads(paper_result_path.read_text(encoding="utf-8"))
+        paper_payload = b"paper source"
+        paper_digest = hashlib.sha256(paper_payload).hexdigest()
+        paper_source = f"manual_inputs/paper_fulltext/{paper_digest}.md"
+        (root / paper_source).parent.mkdir(parents=True)
+        (root / paper_source).write_bytes(paper_payload)
+        paper_result.update({
+            "method": "manual_fulltext_ocr",
+            "attempts": [{
+                "source": "manual_fulltext",
+                "status": "success",
+                "source_copy_path": paper_source,
+                "source_copy_sha256": paper_digest,
+            }],
+        })
+        paper_attempt["input_files"] = []
+        errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            root / paper_attempt["attempt_dir"],
+            paper_result_path,
+            "fetch:paper_001",
+            "attempt_001",
+            paper_attempt,
+            paper_result,
+            errors,
+        )
+        marker = "manual_fulltext source_copy_path must occur exactly once"
+        self.assertTrue(any(marker in error for error in errors))
+        paper_attempt["input_files"] = [paper_source]
+        errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            root / paper_attempt["attempt_dir"],
+            paper_result_path,
+            "fetch:paper_001",
+            "attempt_001",
+            paper_attempt,
+            paper_result,
+            errors,
+        )
+        self.assertFalse(any(marker in error for error in errors), errors)
+
+        paper_result.update({
+            "status": "failed",
+            "file_path": None,
+            "char_count": None,
+            "error_code": "manual_identity_failed",
+            "error": "manual source could not be verified",
+        })
+        paper_result["attempts"][0]["status"] = "failed"
+        errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            root / paper_attempt["attempt_dir"],
+            paper_result_path,
+            "fetch:paper_001",
+            "attempt_001",
+            paper_attempt,
+            paper_result,
+            errors,
+        )
+        self.assertFalse(any(marker in error for error in errors), errors)
+        paper_attempt["input_files"] = []
+        errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            root / paper_attempt["attempt_dir"],
+            paper_result_path,
+            "fetch:paper_001",
+            "attempt_001",
+            paper_attempt,
+            paper_result,
+            errors,
+        )
+        self.assertTrue(any(marker in error for error in errors), errors)
+
+        external_dir = root / "attempts/fetch_external_001/attempt_001"
+        external_artifact = external_dir / "artifacts/fulltext.md"
+        external_artifact.parent.mkdir(parents=True)
+        external_artifact.write_text("external text", encoding="utf-8")
+        external_source = "manual_inputs/external_document/" + "b" * 64 + ".txt"
+        (root / external_source).parent.mkdir(parents=True, exist_ok=True)
+        (root / external_source).write_text("external source", encoding="utf-8")
+        external_result = VALIDATOR.FETCH_VALIDATOR.template_for_mode(
+            "external_document", VALIDATOR.FETCH_VALIDATOR.load_contract()
+        )
+        external_result.update({
+            "task_key": "fetch:external_001",
+            "attempt_id": "attempt_001",
+            "task_id": "test-task",
+            "status": "success",
+            "method": "local_text",
+            "file_path": str(external_artifact.relative_to(root)),
+            "char_count": len("external text"),
+            "attempts": [{"source": "local_text", "status": "success"}],
+            "error_code": None,
+            "error": None,
+            "external_doc_id": "external_001",
+            "source_type": "registered_document",
+            "source_path": external_source,
+        })
+        external_attempt = {
+            "attempt_id": "attempt_001",
+            "attempt_dir": str(external_dir.relative_to(root)),
+            "output_file": str((external_dir / "result.json").relative_to(root)),
+            "input_files": [],
+            "artifact_files": [str(external_artifact.relative_to(root))],
+            "status": "completed",
+        }
+        errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            external_dir,
+            external_dir / "result.json",
+            "fetch:external_001",
+            "attempt_001",
+            external_attempt,
+            external_result,
+            errors,
+        )
+        marker = "staged external_document source_path must occur exactly once"
+        self.assertTrue(any(marker in error for error in errors))
+        external_attempt["input_files"] = [external_source]
+        errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            external_dir,
+            external_dir / "result.json",
+            "fetch:external_001",
+            "attempt_001",
+            external_attempt,
+            external_result,
+            errors,
+        )
+        self.assertFalse(any(marker in error for error in errors))
+
+    def test_runtime_binding_is_validated_with_the_exact_running_attempt(self):
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        terminal = json.loads(state_path.read_text(encoding="utf-8"))
+        terminal_attempt = terminal["tasks"]["fetch:paper_001"]["attempts"][0]
+        terminal_attempt.update({"runtime_task_id": "ses_runtime_1", "runtime_generation": 1})
+        state_path.write_text(json.dumps(terminal), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        task = terminal["tasks"]["fetch:paper_001"]
+        task.update({"status": "running", "selected_attempt": None})
+        attempt = task["attempts"][0]
+        attempt.update({"status": "running", "input_files": []})
+        marker = {
+            "task_key": "fetch:paper_001",
+            "agent": "fetch",
+            "attempt_id": "attempt_001",
+            "attempt_dir": attempt["attempt_dir"],
+            "output_file": attempt["output_file"],
+            "input_files": [],
+            "status": "running",
+            "runtime_task_id": "ses_runtime_1",
+            "runtime_generation": 1,
+        }
+        terminal["running_tasks"] = [marker]
+        state_path.write_text(json.dumps(terminal), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        invalid_states = {}
+        missing_pair = json.loads(json.dumps(terminal))
+        del missing_pair["running_tasks"][0]["runtime_generation"]
+        invalid_states["recorded together"] = missing_pair
+        mismatched_marker = json.loads(json.dumps(terminal))
+        mismatched_marker["running_tasks"][0]["runtime_task_id"] = "ses_runtime_2"
+        invalid_states["does not match its attempt"] = mismatched_marker
+        wrong_generation = json.loads(json.dumps(terminal))
+        wrong_generation["tasks"]["fetch:paper_001"]["attempts"][0]["runtime_generation"] = 2
+        wrong_generation["running_tasks"][0]["runtime_generation"] = 2
+        invalid_states["contiguous from 1"] = wrong_generation
+        reused_id = json.loads(json.dumps(terminal))
+        reused_id["tasks"]["compare:D2"] = {
+            "agent": "compare",
+            "status": "failed",
+            "selected_attempt": None,
+            "attempts": [{
+                "attempt_id": "attempt_001",
+                "status": "failed",
+                "attempt_dir": "attempts/compare_D2/attempt_001",
+                "output_file": "attempts/compare_D2/attempt_001/result.json",
+                "artifact_files": [],
+                "runtime_task_id": "ses_runtime_1",
+                "runtime_generation": 1,
+            }],
+        }
+        invalid_states["same agent"] = reused_id
+        wrong_input = json.loads(json.dumps(terminal))
+        wrong_input["running_tasks"][0]["input_files"] = ["wrong.json"]
+        invalid_states["exactly match"] = wrong_input
+
+        for expected, state in invalid_states.items():
+            with self.subTest(expected=expected):
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+                self.assertTrue(any(expected in error for error in VALIDATOR.validate_task_workspace(root)))
+
+        legacy = json.loads(json.dumps(terminal))
+        for record in (
+            legacy["tasks"]["fetch:paper_001"]["attempts"][0],
+            legacy["running_tasks"][0],
+        ):
+            del record["runtime_task_id"]
+            del record["runtime_generation"]
+        state_path.write_text(json.dumps(legacy), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
 
     def test_reply_v1_coordinator_cleanup_exclusivity_marker(self):
         """Verify the coordinator Reply V1 boundary explicitly forbids coordinator-side unlink of old deliveries."""
@@ -4361,6 +4742,24 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         self.assertIn("`claims_basis.kind = hypothetical` 仅可与 `hypothesis.status = unique` 配对", text)
         self.assertIn("`hypothesis.status = unique` 仅在 agent 实际采纳", text)
         self.assertIn("{claim_number, full_text}", text)
+
+    def test_workspace_health_treats_corrupt_state_as_error(self):
+        workspace = Path(self.tempdir.name) / "workspace-health"
+        case = workspace / "CN1A"
+        case.mkdir(parents=True)
+        (case / "workflow_state.json").write_text('{"contract_version": 5,}', encoding="utf-8")
+        errors, warnings = VALIDATOR.inspect_workspace(workspace)
+        self.assertTrue(any("unreadable JSON" in error for error in errors))
+        self.assertEqual(warnings, [])
+
+    def test_workspace_health_keeps_legacy_shape_as_warning(self):
+        workspace = Path(self.tempdir.name) / "workspace-health"
+        case = workspace / "CN1A"
+        case.mkdir(parents=True)
+        (case / "workflow_state.json").write_text(json.dumps({"contract_version": 3}), encoding="utf-8")
+        errors, warnings = VALIDATOR.inspect_workspace(workspace)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("contract_version migration required" in warning for warning in warnings))
 
 
 if __name__ == "__main__":

@@ -39,7 +39,9 @@ def _pointers(round_state: dict) -> list[dict]:
     return pointers
 
 
-def ensure_selection_snapshots(root: Path, state: dict, security) -> None:
+def ensure_selection_snapshots(
+    root: Path, state: dict, security, *, include_root: bool = False
+) -> None:
     """Add missing snapshot bindings while preserving existing bindings verbatim."""
     root = Path(root).resolve()
     snapshots = {}
@@ -99,6 +101,34 @@ def ensure_selection_snapshots(root: Path, state: dict, security) -> None:
             pending.append((round_state, snapshot_field, snapshot))
         for pointer in _pointers(round_state):
             bind(pointer)
+
+    if include_root:
+        for task in (state.get("tasks") or {}).values():
+            if (
+                not isinstance(task, dict)
+                or task.get("reply_round_id") is not None
+                or task.get("agent") not in {"feature", "compare", "judge"}
+                or not isinstance(task.get("selected_attempt"), str)
+            ):
+                continue
+            attempts = task.get("attempts")
+            matches = [
+                attempt for attempt in attempts
+                if isinstance(attempt, dict)
+                and attempt.get("attempt_id") == task["selected_attempt"]
+            ] if isinstance(attempts, list) else []
+            if len(matches) != 1:
+                continue
+            attempt = matches[0]
+            snapshot = read(attempt.get("output_file"), "fixture root output_file")
+            if snapshot is None or snapshot.digest != attempt.get("result_sha256"):
+                continue
+            snapshots.setdefault(snapshot.path, snapshot)
+            expected = security.snapshot_path(root, snapshot).relative_to(root)
+            if attempt.get("result_snapshot_file") == str(expected):
+                continue
+            attempt.pop("result_snapshot_file", None)
+            pending.append((attempt, "result_snapshot_file", snapshot))
 
     bindings, _created = security.materialize(root, list(snapshots.values())) if snapshots else ({}, ())
     for value, snapshot_field, snapshot in pending:

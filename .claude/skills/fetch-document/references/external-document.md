@@ -10,7 +10,7 @@ Do not search for substitutes or related documents.
 
 ## Normalize
 
-1. Resolve relative `fulltext_path` from the task directory. Resolve `./workspace/...` from `{project_path}`.
+1. Resolve the case-relative `fulltext_path` beneath `workspace_root`. A user file must first be imported with `scripts/prepare_manual_input.py --kind external_document`; `./workspace/...`, project-relative, absolute, and escaping paths are invalid for new entries.
 2. Prefer the registered local file:
    - PDF/image: extract with PaddleOCR-VL using the explicit `workspace_root` and absolute paths under that case root; if it is unavailable or returns an error, call `DeepSeek-OCR-2_paddleocr_vl` once with identical arguments.
    - Keep any hash-verified OCR staging, candidate, and restored artifact under the exact `workspace_root`; never use a global configured OCR root, process cwd, or a guessed sibling case.
@@ -23,6 +23,6 @@ Do not search for substitutes or related documents.
 
 ## Output
 
-Use only the generated result template from the parent Skill. Set `source_path` to the actual registered local path or exact registered URL used.
+Use only the generated result template from the parent Skill. For a local source, set `source_path` to the exact `manual_inputs/external_document/<sha256>.<suffix>` path returned by staging and keep it in the state attempt's `input_files`; for a URL source, record the exact HTTPS URL used.
 
 Do not decide date admissibility, evidence strength, D1/D2 status, or legal effect.

@@ -223,7 +223,17 @@ python3 scripts/restart_task.py \
 
 旧 run 位于 `workspace/.history/{publication_number}/run_NNN/`。不得在原 state 中新增 `restart_epoch`，也不得手工覆盖 `task_info.json` 或删除历史 attempt。
 
-若用户提供本地专利 PDF，将文件放在对应 `workspace/{publication_number}/` 下，并在单文献任务中传入相对该目录的 `local_pdf_path`。该 attempt 只做本地文件校验和 OCR；若需改为在线获取，必须创建不含 `local_pdf_path` 的新 attempt。
+若用户提供本地专利 PDF，先复制为 case 内不可变输入（论文人工全文改用 `--kind paper_fulltext`，其他外部文件用 `--kind external_document`）：
+
+```bash
+python3 scripts/prepare_manual_input.py \
+  --workspace-root "$PWD/workspace/{publication_number}" \
+  --kind patent_pdf --source "/absolute/path/to/document.pdf"
+```
+
+只把命令返回的 case-relative `input_file` / `sha256` 登记为 `local_pdf_path` / attempt input，且设置 `input_origin: "user_local_pdf"`；不得把原绝对路径交给 agent。该 attempt 只做本地文件校验和 OCR；若需改为在线获取，必须创建 `input_origin: "user_publication_id"` 且不含 `local_pdf_path` 的新 attempt。
+
+若用户只给出要直接比对的专利公开号，不需要伪造 Search/Screen 结果；以 `input_origin: "user_publication_id"` 直接执行该篇 `fetch -> compare`，`batch_id` / `d_result_file` 均为 `null`。该直接证据不替代正常检索覆盖。Search/Screen 发现的普通候选必须使用 `input_origin: "screen_selected"` 和非空的两个来源字段。
 
 若要加入外部非专利或网络检索结果，把文件写入：
 
