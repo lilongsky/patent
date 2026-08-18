@@ -609,7 +609,8 @@ func (c *publishedSearchClient) requestWithStatus(ctx context.Context, method, e
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				return resp.StatusCode, string(body), nil
 			}
-			if resp.StatusCode == http.StatusUnauthorized && !refreshed {
+			if !refreshed && (resp.StatusCode == http.StatusUnauthorized ||
+				resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "invalid_access_token")) {
 				c.authenticator.ClearToken()
 				token, err = c.authenticator.GetToken(ctx)
 				if err != nil {

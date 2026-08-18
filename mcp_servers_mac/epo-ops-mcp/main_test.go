@@ -955,33 +955,45 @@ func TestPatentAbstractsRejectsAmbiguousDocDBXMLWithoutPublishing(t *testing.T) 
 	}
 }
 
-func TestPatentAbstractsRefreshesBearerAfterUnauthorized(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("PATENT_WORKSPACE_ROOT", root)
-	if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	hits := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-		if hits == 1 {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		body, _ := io.ReadAll(r.Body)
-		requested := []string{}
-		for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
-			requested = append(requested, strings.ReplaceAll(line, ".", ""))
-		}
-		fmt.Fprint(w, abstractTestXML(requested, false))
-	}))
-	defer server.Close()
-	authenticator := &abstractTestAuthenticator{token: "test-token"}
-	if _, err := callPatentAbstracts(t, abstractTestClient(server, authenticator), root, []string{"CN1A1"}); err != nil {
-		t.Fatal(err)
-	}
-	if hits != 2 || authenticator.clears != 1 || authenticator.gets != 2 {
-		t.Fatalf("unexpected auth lifecycle: hits=%d clears=%d gets=%d", hits, authenticator.clears, authenticator.gets)
+func TestPatentAbstractsRefreshesBearerAfterAuthFailure(t *testing.T) {
+	for _, failure := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"unauthorized", http.StatusUnauthorized, ""},
+		{"expired_token", http.StatusBadRequest, "invalid_access_token: Access token has expired"},
+	} {
+		t.Run(failure.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("PATENT_WORKSPACE_ROOT", root)
+			if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			hits := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits++
+				if hits == 1 {
+					w.WriteHeader(failure.status)
+					fmt.Fprint(w, failure.body)
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				requested := []string{}
+				for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+					requested = append(requested, strings.ReplaceAll(line, ".", ""))
+				}
+				fmt.Fprint(w, abstractTestXML(requested, false))
+			}))
+			defer server.Close()
+			authenticator := &abstractTestAuthenticator{token: "test-token"}
+			if _, err := callPatentAbstracts(t, abstractTestClient(server, authenticator), root, []string{"CN1A1"}); err != nil {
+				t.Fatal(err)
+			}
+			if hits != 2 || authenticator.clears != 1 || authenticator.gets != 2 {
+				t.Fatalf("unexpected auth lifecycle: hits=%d clears=%d gets=%d", hits, authenticator.clears, authenticator.gets)
+			}
+		})
 	}
 }
 
