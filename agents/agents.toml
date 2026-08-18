@@ -104,13 +104,13 @@ request_options = {}
 
 [[agents.judge.candidates]]
 provider = "packycode"
-api_profile = "responses"
+api_profile = "anthropic"
 model = "kimi-k3"
 kind = "chat"
 tier = "pro"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = { store = false }
+request_options = {}
 
 [agents.feature]
 model = "kimi_k3"
@@ -129,13 +129,13 @@ request_options = {}
 
 [[agents.feature.candidates]]
 provider = "packycode"
-api_profile = "responses"
+api_profile = "anthropic"
 model = "kimi-k3"
 kind = "chat"
 tier = "pro"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = { store = false }
+request_options = {}
 
 [agents.compare]
 model = "kimi_k3"
@@ -154,13 +154,13 @@ request_options = {}
 
 [[agents.compare.candidates]]
 provider = "packycode"
-api_profile = "responses"
+api_profile = "anthropic"
 model = "kimi-k3"
 kind = "chat"
 tier = "pro"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = { store = false }
+request_options = {}
 
 [agents.screen]
 model = "gpt_5_6_luna"

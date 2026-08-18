@@ -276,6 +276,8 @@ class ConfigTest(unittest.TestCase):
              for name, value in snapshots.items()},
             expected_candidates,
         )
+        self.assertEqual(snapshots["feature"]["candidates"][1]["api_profile"], "anthropic")
+        self.assertEqual(snapshots["fetch"]["candidates"][2]["api_profile"], "responses")
         self.assertRegex(snapshots["feature"]["config_sha256"], r"^[0-9a-f]{64}$")
         with tempfile.TemporaryDirectory() as directory:
             changed_agents = Path(directory) / "agents.toml"
@@ -433,7 +435,7 @@ class ConfigTest(unittest.TestCase):
         agents = ROOT / "agents" / "agents.toml"
         routing = ROOT / "config" / "model-routing.toml"
         secrets = self.secrets
-        runtime = load_runtime_candidates("feature", agents, routing, secrets, environ={})
+        runtime = load_runtime_candidates("coordinator", agents, routing, secrets, environ={})
         response_candidate = runtime[1]
         self.assertIs(response_candidate.store, False)
         self.assertIsNone(response_candidate.reasoning_effort_applied)
