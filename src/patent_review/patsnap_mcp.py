@@ -2,9 +2,11 @@ import hashlib
 import json
 import os
 import queue
+import re
 import stat
 import subprocess
 import threading
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
@@ -65,6 +67,73 @@ class PatsnapMcpError(ConfigError):
     def __init__(self, error_class: str):
         self.error_class = error_class
         super().__init__(error_class)
+
+
+_PATSNAP_PUBLICATION_FIELDS = (
+    "pn",
+    "patent_number",
+    "patentNumber",
+    "publication_number",
+    "publicationNumber",
+)
+_PATSNAP_PUBLICATION_RE = re.compile(r"^[A-Z]{2}[0-9]{1,15}[A-Z][0-9]?$")
+
+
+def project_patsnap_materialize_publication_numbers(path: Path) -> list[str]:
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            evidence = json.load(handle)
+        if (
+            not isinstance(evidence, dict)
+            or evidence.get("provider") != "patsnap"
+            or evidence.get("tool") != "search_patents"
+            or evidence.get("call_role") != "materialize"
+        ):
+            raise ValueError
+        response = evidence.get("response")
+        if (
+            not isinstance(response, dict)
+            or response.get("error") is not None
+            or type(response.get("http_status")) is not int
+            or not 200 <= response["http_status"] < 300
+            or not isinstance(response.get("body"), str)
+        ):
+            raise ValueError
+        envelope = json.loads(response["body"])
+        if (
+            not isinstance(envelope, dict)
+            or envelope.get("status") is not True
+            or type(envelope.get("error_code")) is not int
+            or envelope["error_code"] != 0
+            or not isinstance(envelope.get("data"), dict)
+            or not isinstance(envelope["data"].get("results"), list)
+        ):
+            raise ValueError
+        numbers, seen = [], set()
+        for result in envelope["data"]["results"]:
+            if not isinstance(result, dict):
+                raise ValueError
+            aliases = []
+            for field in _PATSNAP_PUBLICATION_FIELDS:
+                value = result.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    continue
+                normalized = unicodedata.normalize("NFKC", value).strip()
+                normalized = re.sub(r"[\s.-]+", "", normalized).upper()
+                if _PATSNAP_PUBLICATION_RE.fullmatch(normalized) is None:
+                    raise ValueError
+                aliases.append(normalized)
+            if not aliases or len(set(aliases)) != 1:
+                raise ValueError
+            number = aliases[0]
+            if number not in seen:
+                seen.add(number)
+                numbers.append(number)
+        if not numbers:
+            raise ValueError
+        return numbers
+    except (OSError, TypeError, UnicodeError, ValueError):
+        raise PatsnapMcpError("patsnap_evidence_invalid") from None
 
 
 @dataclass(frozen=True, repr=False)

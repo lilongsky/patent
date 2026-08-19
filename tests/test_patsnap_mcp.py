@@ -13,6 +13,7 @@ from patent_review.patsnap_mcp import (  # noqa: E402
     PatsnapMcpError,
     PatsnapSource,
     load_patsnap_source,
+    project_patsnap_materialize_publication_numbers,
 )
 
 
@@ -165,6 +166,57 @@ class PatsnapClientTest(unittest.TestCase):
             source = load_patsnap_source(parent, secrets_file=secrets, environ={})
             self.assertEqual(source.environment, {"PATSNAP_API_KEY": "test-only-key"})
             self.assertNotIn("test-only-key", repr(source))
+
+    def test_materialize_projects_canonical_numbers_in_first_seen_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / "materialize.json"
+            evidence.write_text(json.dumps({
+                "provider": "patsnap",
+                "tool": "search_patents",
+                "call_role": "materialize",
+                "response": {
+                    "http_status": 200,
+                    "body": json.dumps({
+                        "status": True,
+                        "error_code": 0,
+                        "data": {"results": [
+                            {"pn": "cn 123.a-1", "publicationNumber": "CN123A1"},
+                            {"patent_number": "EP 23 A1"},
+                            {"publication_number": "CN.123-A1"},
+                        ]},
+                    }),
+                },
+            }), encoding="utf-8")
+            self.assertEqual(
+                project_patsnap_materialize_publication_numbers(evidence),
+                ["CN123A1", "EP23A1"],
+            )
+
+    def test_materialize_malformed_evidence_fails_closed(self):
+        cases = [
+            {"body": "not-json"},
+            {"results": [{"pn": "CN123A1", "publication_number": "CN124A1"}]},
+            {"results": [{"title": "not an identity"}]},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            for index, case in enumerate(cases):
+                with self.subTest(index=index):
+                    evidence = Path(directory) / f"malformed-{index}.json"
+                    body = case.get("body")
+                    if body is None:
+                        body = json.dumps({
+                            "status": True,
+                            "error_code": 0,
+                            "data": {"results": case["results"]},
+                        })
+                    evidence.write_text(json.dumps({
+                        "provider": "patsnap",
+                        "tool": "search_patents",
+                        "call_role": "materialize",
+                        "response": {"http_status": 200, "body": body},
+                    }), encoding="utf-8")
+                    with self.assertRaisesRegex(PatsnapMcpError, "patsnap_evidence_invalid"):
+                        project_patsnap_materialize_publication_numbers(evidence)
 
 
 if __name__ == "__main__":
