@@ -3226,13 +3226,22 @@ def provide_paper_pdf(
                         raise M2Error("manual paper PDF barrier is already closed")
                 else:
                     _interrupt_running(database, case_id, _m45_fetch_task_key(chain))
+                    retry_manual = reused is None
                     if reused is not None:
-                        _m47_close_selected_manual(
+                        selected = _m47_close_selected_manual(
                             database, case_workspace, case_id, route_snapshots,
                             chain, input_selection, manual_pdf_sha256,
                             update_case_status=False,
                         )
-                    else:
+                        if selected is None:
+                            reused_result = _m47_manual_reuse_result(
+                                case_id, paper_round_id, chain, barrier_selection,
+                                barrier_value, reused, history,
+                            )
+                            retry_manual = reused_result["status"] in {
+                                "m4_6_fetch_failed", "m4_6_fetch_needs_normalization",
+                            }
+                    if retry_manual:
                         _run_m4_6(
                             database, case_workspace, case_id, execution_profile,
                             route_snapshots, _m3_capacities(), m46_fetch_agent,
@@ -3343,10 +3352,14 @@ def provide_paper_pdf(
                 )
                 if selected is not None:
                     return selected
-                return _m47_manual_reuse_result(
+                reused_result = _m47_manual_reuse_result(
                     case_id, paper_round_id, chain, barrier_selection,
                     barrier_value, reused, history,
                 )
+                if reused_result["status"] not in {
+                    "m4_6_fetch_failed", "m4_6_fetch_needs_normalization",
+                }:
+                    return reused_result
             return _run_m4_6(
                 database, case_workspace, case_id, execution_profile,
                 route_snapshots, _m3_capacities(), m46_fetch_agent,
@@ -14088,7 +14101,8 @@ def _m46_fetch_history(
     task_key = _m45_fetch_task_key(chain)
     with closing(sqlite3.connect(database)) as connection:
         attempts = connection.execute(
-            "SELECT attempt_id, status FROM attempts WHERE case_id = ? AND task_key = ?",
+            "SELECT attempt_id, status, error_class FROM attempts "
+            "WHERE case_id = ? AND task_key = ?",
             (case_id, task_key),
         ).fetchall()
         artifact_rows = connection.execute(
@@ -14109,9 +14123,12 @@ def _m46_fetch_history(
             """,
             (case_id, task_key),
         ).fetchall()
-    if any(status == "running" for _attempt_id, status in attempts):
+    if any(status == "running" for _attempt_id, status, _error in attempts):
         raise M2Error("fetch_source_uncertain")
-    if any(status not in {"completed", "partial", "failed", "cancelled"} for _attempt_id, status in attempts):
+    if any(
+        status not in {"completed", "partial", "failed", "cancelled"}
+        for _attempt_id, status, _error in attempts
+    ):
         raise M2Error("fetch_receipt_integrity_failed")
     error, _records = _validated_history_tool_calls(
         database, case_id, task_key, uncertain_error="fetch_source_uncertain",
@@ -14416,7 +14433,15 @@ def _m46_fetch_history(
                     or set(terminal["args"]) != set(args)
                     or terminal["args"] != args
                     or terminal["summary"] != summary
-                    or terminal["call_seq"] != attempt_calls[-1]["call_seq"]
+                    or any(
+                        call["call_seq"] > terminal["call_seq"]
+                        and (
+                            call["tool_name"] not in {"submit_fetch", "finish_fetch"}
+                            or call["status"] != "failed"
+                            or call["error_class"] != "attempt_already_submitted"
+                        )
+                        for call in attempt_calls
+                    )
                     or (
                         source_calls
                         and terminal["call_seq"] <= source_calls[-1]["call_seq"]
@@ -14474,6 +14499,10 @@ def _m46_fetch_history(
         "normalization": normalization,
         "receipts": receipts,
         "results": results,
+        "calls_by_attempt": calls_by_attempt,
+        "attempt_errors": {
+            attempt_id: error_class for attempt_id, _status, error_class in attempts
+        },
         "fatal_error": fatal_error,
     }
 
@@ -14619,10 +14648,29 @@ def _m46_fetch_stage(
         elif manual_markdown_path is None:
             return existing
     if manual_pdf_path is None and manual_markdown_path is None:
-        if isinstance(history.get("terminal"), Mapping):
+        terminal = history.get("terminal")
+        calls = (
+            history["calls_by_attempt"].get(terminal["attempt_id"], [])
+            if isinstance(terminal, Mapping) else []
+        )
+        source_calls = [call for call in calls if call["tool_name"] == "fetch_source"]
+        retry_reclassified_anna = (
+            isinstance(terminal, Mapping)
+            and terminal["result"].get("status") == "failed"
+            and terminal["result"].get("candidate_path") is None
+            and len(source_calls) == 2
+            and source_calls[0]["args"].get("source") == "anna"
+            and source_calls[0]["status"] == "failed"
+            and source_calls[0]["error_class"]
+            in (M410_ANNA_PUBLIC_FALLBACK_ERROR_CLASSES - M47_ANNA_MANUAL_ERROR_CLASSES)
+            and source_calls[1]["args"].get("source") == "public_doi"
+            and source_calls[1]["status"] == "failed"
+            and source_calls[1]["error_class"] in M410_PUBLIC_RECOVERABLE_ERROR_CLASSES
+        )
+        if isinstance(terminal, Mapping) and not retry_reclassified_anna:
             return {
-                "result": history["terminal"]["result"],
-                "artifact": history["terminal"]["artifact"],
+                "result": terminal["result"],
+                "artifact": terminal["artifact"],
             }
     success = history.get("success") if manual_pdf_path is None and manual_markdown_path is None else None
     if isinstance(success, Mapping):
@@ -15334,13 +15382,28 @@ def _m47_manual_reuse_result(
     )
     result = None if result_record is None else result_record.get("result")
     artifact = None if result_record is None else result_record.get("artifact")
-    status = (
-        "m4_6_fetch_needs_normalization"
-        if isinstance(result, Mapping) and result.get("status") == "needs_normalization"
-        else "m4_6_fetch_failed"
-        if isinstance(result, Mapping) and result.get("status") == "failed"
-        else "m4_7_manual_pdf_reused"
-    )
+    if isinstance(result, Mapping) and result.get("status") == "needs_normalization":
+        status = "m4_6_fetch_needs_normalization"
+    elif isinstance(result, Mapping) and result.get("status") == "failed":
+        status = "m4_6_fetch_failed"
+    else:
+        source_calls = [
+            call
+            for call in history["calls_by_attempt"].get(manual_record["attempt_id"], [])
+            if call["tool_name"] == "fetch_source"
+        ]
+        safe_model_rejection = (
+            history["attempt_errors"].get(manual_record["attempt_id"])
+            in {"model_output_failed", "fetch_terminal_missing"}
+            and all(
+                call["status"] == "failed"
+                and call["error_class"] == "npl_fetch_input_read_required"
+                for call in source_calls
+            )
+        )
+        status = (
+            "m4_6_fetch_failed" if safe_model_rejection else "m4_7_manual_pdf_reused"
+        )
     pdf = manual_record.get("pdf")
     return {
         "case_id": case_id,
@@ -15531,8 +15594,6 @@ def _m47_manual_recovery_allowed(
         )
     if failure.get("status") != "failed":
         return False
-    if strict and failure.get("reason_code") != "sources_exhausted":
-        return False
     if failure.get("candidate_path") is not None:
         return False
     if failure.get("content_type") is not None or failure.get("identity_status") != "unknown":
@@ -15571,7 +15632,7 @@ def _m47_manual_recovery_allowed(
             if strict else M410_ANNA_PUBLIC_FALLBACK_ERROR_CLASSES
         )
         public_errors = (
-            {"public_doi_unavailable"}
+            {"public_doi_unavailable", "public_doi_unsafe_url"}
             if strict else M410_PUBLIC_RECOVERABLE_ERROR_CLASSES
         )
         return (
@@ -16817,6 +16878,26 @@ def _m411_persist_loop(
             return current[0]
         previous_count = previous.get("round_count")
         previous_rounds = previous.get("rounds")
+        new_rounds = snapshot.get("rounds")
+        manual_refresh = (
+            history["states"] == ("terminal",)
+            and not history["cleared_values"]
+            and previous.get("status") == "open"
+            and previous.get("termination_reason") == "manual_scheduling_deferred_m4_12"
+            and previous_count == 1
+            and isinstance(previous_rounds, list) and len(previous_rounds) == 1
+            and isinstance(new_rounds, list) and bool(new_rounds)
+            and isinstance(previous_rounds[0], Mapping)
+            and isinstance(new_rounds[0], Mapping)
+            and previous_rounds[0].get("round_id") == new_rounds[0].get("round_id")
+            and previous_rounds[0].get("round_aggregate")
+            != new_rounds[0].get("round_aggregate")
+        )
+        if manual_refresh:
+            clear_selection(database, case_id, "barrier:paper-loop", actor="coordinator")
+            return _m411_persist_loop(
+                database, workspace, case_id, route, snapshot, required_task_keys
+            )
         previous_covered = []
         previous_evidence = []
         previous_coherent = isinstance(previous_rounds, list)

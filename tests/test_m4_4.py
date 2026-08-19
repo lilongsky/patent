@@ -400,6 +400,12 @@ class M44Test(unittest.TestCase):
                 {"schema_version": 1, "status": "completed", "candidates": []},
             )
 
+    def test_pscreen_prompt_separates_primary_classification_from_fetch_projection(self):
+        prompt = runner._pscreen_prompt()
+        self.assertIn("exactly one primary array", prompt)
+        self.assertIn("not a fourth classification", prompt)
+        self.assertIn("exact copy of `high_relevance`", prompt)
+
     def test_paper_tool_budget_stops_adapters_and_returns_terminal_hint(self):
         route = runner._execution_routes("fixture", None)["paper"]
         attempt_id, _attempt_dir = runner._start_attempt(

@@ -108,6 +108,26 @@ class AnnaClientTest(unittest.TestCase):
                 ],
             )
 
+    def test_official_plain_text_no_match_is_business_failure(self):
+        client = AnnaMcpClient(AnnaSource(("missing",), {}))
+        response = {
+            "content": [{
+                "type": "text",
+                "text": "No paper found for DOI: 10.1000/p1",
+            }],
+        }
+        with mock.patch.object(client, "_start"), mock.patch.object(
+            client, "_exchange", return_value=response,
+        ):
+            self.assertEqual(
+                client._safe_call("article_search", {"query": "10.1000/p1"}),
+                {"status": "failed", "error_class": "anna_no_exact_match"},
+            )
+            self.assertEqual(
+                client._safe_call("article_search", {"query": "10.1000/other"}),
+                {"status": "failed", "error_class": "mcp_protocol_error"},
+            )
+
     def test_missing_source_schema_drift_and_error_body_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(AnnaMcpError, "anna_mcp_unavailable"):

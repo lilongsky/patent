@@ -224,16 +224,6 @@ reasoning_effort = "max"
 required_capabilities = ["text", "tool_calling", "structured_output"]
 
 [[agents.pscreen.candidates]]
-provider = "nubecloud"
-api_profile = "chat"
-model = "DeepSeek-V4-Flash"
-kind = "chat"
-tier = "flash"
-reasoning_effort = "max"
-capabilities = ["text", "tool_calling", "structured_output"]
-request_options = {}
-
-[[agents.pscreen.candidates]]
 provider = "llmhost"
 api_profile = "chat"
 model = "deepseek-v4-pro"
@@ -242,6 +232,16 @@ tier = "pro"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
 request_options = { required_tool_choice_fallback = "auto" }
+
+[[agents.pscreen.candidates]]
+provider = "nubecloud"
+api_profile = "chat"
+model = "DeepSeek-V4-Flash"
+kind = "chat"
+tier = "flash"
+reasoning_effort = "max"
+capabilities = ["text", "tool_calling", "structured_output"]
+request_options = {}
 
 [agents.fetch]
 model = "deepseek_flash"

@@ -251,8 +251,16 @@ class AnnaMcpClient:
             or not isinstance(content[0].get("text"), str)
         ):
             raise AnnaMcpError("mcp_protocol_error")
+        text = content[0]["text"].strip()
+        no_match = re.fullmatch(r"No paper found for DOI:\s*(\S+)", text)
+        if (
+            name == "article_search"
+            and no_match is not None
+            and self._doi(no_match.group(1)) == self._doi(arguments.get("query"))
+        ):
+            return {"status": "failed", "error_class": "anna_no_exact_match"}
         try:
-            value = json.loads(content[0]["text"])
+            value = json.loads(text)
         except (UnicodeError, json.JSONDecodeError):
             raise AnnaMcpError("mcp_protocol_error") from None
         if not isinstance(value, dict):

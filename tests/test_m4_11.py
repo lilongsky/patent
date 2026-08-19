@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -334,6 +335,34 @@ class M411Test(unittest.TestCase):
         self.assertIsNone(current_selection(self.database, self.case_id, "paper:paper_round_002"))
         self.assertEqual(self.paper_rounds, [])
         self.assertEqual(case_status(self.workspace_root, self.case_id)["status"], "waiting_user")
+
+    def test_manual_round1_compare_refreshes_deferred_loop(self):
+        self.manual_docs = {"paper-b"}
+        self._baseline()
+        self._run(m4_11=True)
+
+        def fetch(context):
+            context["read_file"](context["pscreen_path"])
+            context["read_file"](context["input_packet_path"])
+            receipt = context["fetch_source"]("mcp_pdf", context["doc_id"])
+            return context["submit_fetch"](receipt["receipt_id"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            pdf = Path(directory) / "paper-b.pdf"
+            pdf.write_bytes(b"%PDF-paper-b")
+            runner.provide_paper_pdf(
+                self.workspace_root, self.case_id, pdf,
+                paper_round_id="paper_round_001", doc_id="paper-b",
+                m46_fetch_agent=fetch, m46_compare_agent=self._compare,
+                pdf_tools={"mcp_pdf": self._pdf},
+            )
+
+        result = self._run(m4_11=True)
+        self.assertEqual(result["status"], "m4_11_coverage_confirmed")
+        self.assertEqual(
+            [row[1] for row in self._loop_rows()],
+            ["select", "clear", "select", "select"],
+        )
 
     def test_manual_round2_waiting_keeps_loop_open(self):
         self._baseline()

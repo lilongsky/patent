@@ -674,6 +674,122 @@ class M47Test(unittest.TestCase):
                 candidate_selections,
             )
 
+    def test_same_manual_pdf_retries_after_completed_fetch_failure(self):
+        self._create_manual_barrier([])
+        pdf_calls = []
+
+        def fetch(context):
+            context["read_file"](context["pscreen_path"])
+            context["read_file"](context["input_packet_path"])
+            value = context["fetch_source"]("mcp_pdf", context["doc_id"])
+            return (
+                context["submit_fetch"](value["receipt_id"])
+                if value["status"] == "success"
+                else context["finish_fetch"]("needs_input", value["reason_code"])
+            )
+
+        def pdf_tool(_request):
+            pdf_calls.append(True)
+            return (
+                {"status": "no_text"}
+                if len(pdf_calls) == 1
+                else {"status": "success", "text": FULLTEXT}
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            pdf = Path(directory) / "manual.pdf"
+            pdf.write_bytes(b"%PDF-1.7 same manual file")
+            first = runner.provide_paper_pdf(
+                self.workspace_root, self.case_id, pdf,
+                paper_round_id="paper_round_001", m46_fetch_agent=fetch,
+                m46_compare_agent=self.base._compare,
+                pdf_tools={"mcp_pdf": pdf_tool},
+            )
+            second = runner.provide_paper_pdf(
+                self.workspace_root, self.case_id, pdf,
+                paper_round_id="paper_round_001", m46_fetch_agent=fetch,
+                m46_compare_agent=self.base._compare,
+                pdf_tools={"mcp_pdf": pdf_tool},
+            )
+        self.assertEqual(first["status"], "m4_6_fetch_needs_normalization")
+        self.assertEqual(second["status"], "m4_6_npl_fetch_compare_selected")
+        self.assertEqual(pdf_calls, [True, True])
+
+    def test_same_manual_pdf_retries_after_safe_model_rejection(self):
+        self._create_manual_barrier([])
+
+        def malformed_fetch(context):
+            context["fetch_source"]("mcp_pdf", context["doc_id"])
+
+        def valid_fetch(context):
+            context["read_file"](context["pscreen_path"])
+            context["read_file"](context["input_packet_path"])
+            value = context["fetch_source"]("mcp_pdf", context["doc_id"])
+            return context["submit_fetch"](value["receipt_id"])
+
+        pdf_calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            pdf = Path(directory) / "manual.pdf"
+            pdf.write_bytes(b"%PDF-1.7 safe model retry")
+            with self.assertRaises(runner.M2Error):
+                runner.provide_paper_pdf(
+                    self.workspace_root, self.case_id, pdf,
+                    paper_round_id="paper_round_001", m46_fetch_agent=malformed_fetch,
+                    m46_compare_agent=self.base._compare,
+                    pdf_tools={"mcp_pdf": lambda _request: self.fail("MCP called")},
+                )
+            with sqlite3.connect(self.database) as connection:
+                error_class = connection.execute(
+                    "SELECT error_class FROM attempts WHERE task_key = ? "
+                    "ORDER BY started_at DESC LIMIT 1",
+                    ("fetch_NPL_aminer-paper-1",),
+                ).fetchone()[0]
+            self.assertEqual(error_class, "fetch_terminal_missing")
+            result = runner.provide_paper_pdf(
+                self.workspace_root, self.case_id, pdf,
+                paper_round_id="paper_round_001", m46_fetch_agent=valid_fetch,
+                m46_compare_agent=self.base._compare,
+                pdf_tools={"mcp_pdf": lambda _request: pdf_calls.append(True) or {
+                    "status": "success", "text": FULLTEXT,
+                }},
+            )
+        self.assertEqual(result["status"], "m4_6_npl_fetch_compare_selected")
+        self.assertEqual(pdf_calls, [True])
+
+    def test_manual_pdf_tolerates_rejected_terminal_after_submit(self):
+        self._create_manual_barrier([])
+
+        def fetch(context):
+            context["read_file"](context["pscreen_path"])
+            context["read_file"](context["input_packet_path"])
+            receipt = context["fetch_source"]("mcp_pdf", context["doc_id"])
+            submitted = context["submit_fetch"](receipt["receipt_id"])
+            context["finish_fetch"]("needs_input", "no_text")
+            return submitted
+
+        with tempfile.TemporaryDirectory() as directory:
+            pdf = Path(directory) / "manual.pdf"
+            pdf.write_bytes(b"%PDF-1.7 extra terminal")
+            result = runner.provide_paper_pdf(
+                self.workspace_root, self.case_id, pdf,
+                paper_round_id="paper_round_001", m46_fetch_agent=fetch,
+                m46_compare_agent=self.base._compare,
+                pdf_tools={"mcp_pdf": lambda _request: {
+                    "status": "success", "text": FULLTEXT,
+                }},
+            )
+
+        self.assertEqual(result["status"], "m4_6_npl_fetch_compare_selected")
+        with sqlite3.connect(self.database) as connection:
+            terminals = connection.execute(
+                "SELECT status, error_class FROM tool_calls WHERE task_key = ? "
+                "AND attempt_id = (SELECT attempt_id FROM attempts WHERE task_key = ? "
+                "ORDER BY started_at DESC LIMIT 1) "
+                "AND tool_name IN ('submit_fetch', 'finish_fetch') ORDER BY call_seq",
+                ("fetch_NPL_aminer-paper-1", "fetch_NPL_aminer-paper-1"),
+            ).fetchall()
+        self.assertEqual(terminals, [("completed", None), ("failed", "attempt_already_submitted")])
+
     def test_same_manual_pdf_after_crash_interrupts_running_attempt_without_replay(self):
         calls = []
         self._create_manual_barrier(calls)
