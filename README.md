@@ -7,7 +7,7 @@
 ## 核心能力
 
 - **语义化 subagent**：协调者按职责调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`report`、`paper` 和 `pscreen`。
-- **按职责路由模型**：模型链、provider 和推理档位由 CC Switch 管理的用户级 OMO Slim 档案控制；仓库不提交项目级模型/provider 配置。
+- **按职责固定模型**：OpenCode 继续使用 CC Switch 管理的 OMO Slim 模型链；Codex 的 Luna 档角色固定为 `gpt-5.6-luna`，K3 档角色固定为 `grok-4.6`。Agent 层不切换 model ID；CC Switch 只在提供同一精确 model ID 的供应商之间 failover，仓库不保存 provider 或凭据。
 - **可执行协调者配置**：主会话使用 `.opencode/oh-my-opencode-slim/orchestrator.md`，界面显示为 `coordinator`、内部名称为 `orchestrator`；根 `AGENTS.md` 只保留所有 agent 共享的不变量。
 - **专用 Skill 隔离**：协调者按阶段加载 `patent-workflow`；`fetch` 只加载单文献 `fetch-document`，不把协调器状态机注入普通 subagent 上下文。
 - **文件驱动断点恢复**：每个任务写入 `workspace/{publication_number}/`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
@@ -70,6 +70,8 @@ workspace/{publication_number}/
 
 每次 subagent 调用都是不可变 attempt；`workflow_state.json` 记录 selected attempt，重做或中断恢复必须创建新 attempt，不能覆盖旧结果。历史固定路径仅作为 legacy input。
 
+Codex 以 `CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent` 启动。每个角色始终使用其固定 model ID；供应商切换只由 CC Switch 对同一 model ID 完成。若运行时失败最终到达 coordinator，该 attempt 终止；后续重试必须创建新 attempt，并继续使用同一角色和同一 model ID。业务、validator、路径/hash/provenance 或 MCP/tool 失败不触发 provider failover。
+
 ## MCP 配置
 
 默认专利主线需要 EPO，并以 PaddleOCR-VL 为主 OCR、DeepSeek-OCR-2 为本地备用 OCR；论文分支需要 AMiner 和 Anna's Archive。
@@ -87,7 +89,7 @@ workspace/{publication_number}/
 构建独立 Go stdio MCP：
 
 ```bash
-go build -C /Users/longskyli/Desktop/OpenCode/patent/mcp_servers_mac/patsnap-search-mcp -o /Users/longskyli/Desktop/OpenCode/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp .
+go build -C /Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp -o /Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp .
 ```
 
 运行环境读取 `PATSNAP_API_KEY`、可选的 `PATSNAP_P002_CALL_CAP` 和工具参数 `workspace_root`。`workspace_root` 必须是调用者根下 `workspace/<case>/` 的绝对案件路径并含 `workflow_state.json`。API Key 唯一填写位置是 CC Switch / Claude 用户级 MCP JSON 中的 `patsnap-search-mcp.env.PATSNAP_API_KEY`；仓库 README、`.env` 和项目级 MCP 配置只保留占位符，不写入真实 key。
@@ -99,7 +101,7 @@ go build -C /Users/longskyli/Desktop/OpenCode/patent/mcp_servers_mac/patsnap-sea
   "patsnap-search-mcp": {
     "type": "stdio",
     "command": "/opt/homebrew/bin/python3",
-    "args": ["/Users/longskyli/Desktop/OpenCode/patent/scripts/mcp_launcher.py", "patsnap", "--", "/Users/longskyli/Desktop/OpenCode/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp"],
+    "args": ["/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py", "patsnap", "--", "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp"],
     "env": {
       "PATSNAP_API_KEY": "<user-managed-api-key>"
     }
@@ -110,15 +112,15 @@ go build -C /Users/longskyli/Desktop/OpenCode/patent/mcp_servers_mac/patsnap-sea
 修改用户级 MCP JSON 后，必须在 CC Switch 对 `patsnap-search-mcp` 执行 Reload；没有 Reload 选项时重启 OpenCode/CC Switch。安全自检只启动本地二进制并请求 `initialize` / `tools/list`，不调用 provider：
 
 ```bash
-test -x /Users/longskyli/Desktop/OpenCode/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp
-test -d /Users/longskyli/Desktop/OpenCode/patent/workspace
+test -x /Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp
+test -d /Users/longskyli/Desktop/Codex/patent/workspace
 python3 - <<'PY'
 import json
 import os
 import subprocess
 
-binary = "/Users/longskyli/Desktop/OpenCode/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp"
-env = {**os.environ, "PATSNAP_API_KEY": "offline-placeholder", "MCP_CALLER_WORKSPACE_ROOT": "/Users/longskyli/Desktop/OpenCode"}
+binary = "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp"
+env = {**os.environ, "PATSNAP_API_KEY": "offline-placeholder", "MCP_CALLER_WORKSPACE_ROOT": "/Users/longskyli/Desktop/Codex/patent"}
 proc = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
 
 def request(message):
@@ -178,7 +180,7 @@ git clone https://github.com/lilongsky/patent.git
 cd patent
 ```
 
-在 CC Switch 的 MCP 管理中配置并启用 EPO、AMiner、Anna、PaddleOCR-VL 和 DeepSeek-OCR-2。全局 MCP 配置只保存静态启动命令和凭据，不保存当前 workspace；launcher 优先读取 Claude 的 `CLAUDE_PROJECT_DIR`，否则捕获 OpenCode 启动时原始 cwd，并仅在子进程中注入 `MCP_CALLER_WORKSPACE_ROOT`。Agent 必须把 `./workspace/<case>` 解析成绝对 `workspace_root` 后传给文件工具。凭据只保存在 CC Switch 管理的用户级配置中。
+在 CC Switch 的 MCP 管理中配置并启用 EPO、AMiner、Anna、PaddleOCR-VL 和 DeepSeek-OCR-2。全局 MCP 配置只保存静态启动命令和凭据，不保存当前 workspace；launcher 按 `CLAUDE_PROJECT_DIR`、显式 `MCP_CALLER_WORKSPACE_ROOT`、启动时原始 cwd 的顺序绑定调用者根，并仅在子进程中注入最终值。Agent 必须把 `./workspace/<case>` 解析成绝对 `workspace_root` 后传给文件工具。凭据只保存在 CC Switch 管理的用户级配置中。
 
 首次使用或切换配置后运行 `opencode mcp list`。诊断结果不得出现缺失环境变量或冲突作用域；不得再以 project/local 作用域注册同名 MCP。
 

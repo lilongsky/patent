@@ -1,0 +1,9 @@
+name = "screen"
+description = "专利摘要筛选专家 - 对检索结果进行初筛并决定是否需要获取全文"
+model = "grok-4.6"
+sandbox_mode = "workspace-write"
+developer_instructions = """
+Before any task action, read `.opencode/oh-my-opencode-slim/screen.md` completely and follow it as the binding business-role contract.
+Codex adaptations override runtime-specific wording in that file: ignore OpenCode/OMO launch syntax, model arrays, abort/replay fallback, and flattened MCP names. Preserve all workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirements.
+Do not use external MCP or web search.
+"""

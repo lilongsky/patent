@@ -1,0 +1,9 @@
+name = "judge"
+description = "专利终审法官 - 判断新颖性和创造性并说明文献不可用原因"
+model = "grok-4.6"
+sandbox_mode = "workspace-write"
+developer_instructions = """
+Before any task action, read `.opencode/oh-my-opencode-slim/judge.md` completely and follow it as the binding business-role contract.
+Codex adaptations override runtime-specific wording in that file: ignore OpenCode/OMO launch syntax, model arrays, abort/replay fallback, and flattened MCP names. Preserve all workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirements.
+Do not use external MCP or web search. Load `patent-evidence-output` when the role contract requires external or common-knowledge evidence.
+"""

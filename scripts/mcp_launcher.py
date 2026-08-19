@@ -12,9 +12,13 @@ from pathlib import Path
 SERVERS = {"deepseek", "paddleocr", "epo", "patsnap", "anna"}
 
 
-def resolve_caller_root(startup_cwd: str, project_dir: str | None = None) -> Path:
+def resolve_caller_root(
+    startup_cwd: str,
+    project_dir: str | None = None,
+    explicit_root: str | None = None,
+) -> Path:
     """Return a safe, existing caller root; never infer a case workspace."""
-    raw = (project_dir or startup_cwd).strip()
+    raw = (project_dir or explicit_root or startup_cwd).strip()
     candidate = Path(raw).expanduser()
     if not candidate.is_absolute():
         candidate = Path(startup_cwd) / candidate
@@ -54,7 +58,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     server, command = args[0], args[2:]
     try:
-        caller_root = resolve_caller_root(startup_cwd, os.environ.get("CLAUDE_PROJECT_DIR"))
+        caller_root = resolve_caller_root(
+            startup_cwd,
+            os.environ.get("CLAUDE_PROJECT_DIR"),
+            os.environ.get("MCP_CALLER_WORKSPACE_ROOT"),
+        )
     except ValueError as exc:
         print(f"mcp launcher: {exc}", file=sys.stderr)
         return 2

@@ -71,6 +71,23 @@ def test_launcher_rejects_root_home_and_missing_directory(tmp_path):
 
 
 class McpLauncherContractTest(unittest.TestCase):
+    def test_explicit_root_wins_over_cwd_but_not_claude_project(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            cwd = base / "cwd"
+            explicit = base / "codex-project"
+            project = base / "claude-project"
+            for path in (cwd, explicit, project):
+                path.mkdir()
+            self.assertEqual(
+                LAUNCHER.resolve_caller_root(str(cwd), explicit_root=str(explicit)),
+                explicit.resolve(),
+            )
+            self.assertEqual(
+                LAUNCHER.resolve_caller_root(str(cwd), str(project), str(explicit)),
+                project.resolve(),
+            )
+
     def test_two_callers_and_lazy_anna_path(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
