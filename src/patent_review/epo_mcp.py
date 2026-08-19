@@ -21,7 +21,7 @@ CONTRACT_PATHS = (
     ".codex/agents/screen.toml",
     ".codex/agents/compare.toml",
 )
-PATENT_CONTRACT_SHA256 = "8348ed4121b3652bf6cb959e0df3ef2dc4ec25c0cb480de740abe20e35ca2183"
+PATENT_CONTRACT_SHA256 = "bfdbc2443905b10ff677fc5c1775c412820ff0d1e1f0154101898704f07a0bf0"
 EPO_TOOL_SCHEMA_SHA256 = "d701715b432e6c9b6995862eff486b1b299c15741fcea334dbb77b5489303ab1"
 EPO_TOOLS = {"search_patents", "get_patent_fulltext", "get_patent_abstracts"}
 EPO_CREDENTIAL_KEYS = {"EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"}
