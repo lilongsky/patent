@@ -707,6 +707,18 @@ func TestExplicitWorkspaceRootBoundaryMatrix(t *testing.T) {
 	} else if err := handle.Close(); err != nil {
 		t.Fatal(err)
 	}
+	nestedCase := filepath.Join(caller, "workspace", "run-1", "CN2A1")
+	if err := os.MkdirAll(nestedCase, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedCase, "workflow.sqlite"), []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if handle, err := openWorkspaceOutputForRoot(nestedCase, filepath.Join(nestedCase, "evidence.json")); err != nil {
+		t.Fatal(err)
+	} else if err := handle.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	outside := t.TempDir()
 	link := filepath.Join(caseRoot, "escape")
@@ -736,8 +748,15 @@ func TestExplicitWorkspaceRootBoundaryMatrix(t *testing.T) {
 	if err := os.MkdirAll(missingState, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openWorkspaceOutputForRoot(missingState, filepath.Join(missingState, "evidence.json")); err == nil || !strings.Contains(err.Error(), "workflow_state.json") {
+	if _, err := openWorkspaceOutputForRoot(missingState, filepath.Join(missingState, "evidence.json")); err == nil || !strings.Contains(err.Error(), "workflow_state.json or workflow.sqlite") {
 		t.Fatalf("missing state was accepted: %v", err)
+	}
+	badSentinel := filepath.Join(caller, "patent", "workspace", "bad-sentinel")
+	if err := os.MkdirAll(filepath.Join(badSentinel, "workflow_state.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openWorkspaceOutputForRoot(badSentinel, filepath.Join(badSentinel, "evidence.json")); err == nil || !strings.Contains(err.Error(), "workflow_state.json or workflow.sqlite") {
+		t.Fatalf("bad state sentinel was accepted: %v", err)
 	}
 }
 

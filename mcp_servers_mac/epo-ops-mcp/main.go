@@ -219,19 +219,31 @@ func validateCaseWorkspaceRoot(workspaceRoot string) (string, string, error) {
 	if rootPath == filepath.Dir(rootPath) || (home != "" && rootPath == home) {
 		return "", "", fmt.Errorf("workspace_root must not be / or the user home")
 	}
-	if filepath.Base(filepath.Dir(rootPath)) != "workspace" {
-		return "", "", fmt.Errorf("workspace_root must be a case directory directly under workspace")
-	}
 	relative, err := filepath.Rel(callerPath, rootPath)
 	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 		return "", "", fmt.Errorf("workspace_root must stay under MCP_CALLER_WORKSPACE_ROOT")
 	}
-	stateInfo, err := os.Lstat(filepath.Join(rootPath, "workflow_state.json"))
-	if err != nil {
-		return "", "", fmt.Errorf("workspace_root must contain workflow_state.json")
+	components := strings.Split(relative, string(filepath.Separator))
+	hasWorkspace := false
+	for _, component := range components[:len(components)-1] {
+		if component == "workspace" {
+			hasWorkspace = true
+			break
+		}
 	}
-	if stateInfo.Mode()&os.ModeSymlink != 0 || !stateInfo.Mode().IsRegular() {
-		return "", "", fmt.Errorf("workflow_state.json must be a regular file")
+	if !hasWorkspace {
+		return "", "", fmt.Errorf("workspace_root must stay under MCP_CALLER_WORKSPACE_ROOT/workspace")
+	}
+	validSentinel := false
+	for _, name := range []string{"workflow_state.json", "workflow.sqlite"} {
+		stateInfo, err := os.Lstat(filepath.Join(rootPath, name))
+		if err == nil && stateInfo.Mode()&os.ModeSymlink == 0 && stateInfo.Mode().IsRegular() {
+			validSentinel = true
+			break
+		}
+	}
+	if !validSentinel {
+		return "", "", fmt.Errorf("workspace_root must contain workflow_state.json or workflow.sqlite")
 	}
 	return configuredRoot, rootPath, nil
 }
@@ -1860,7 +1872,7 @@ func toolsListResult() interface{} {
 						},
 						"workspace_root": map[string]interface{}{
 							"type":        "string",
-							"description": "output_file 的绝对案件根；必须位于 MCP_CALLER_WORKSPACE_ROOT/workspace/<case> 并含 workflow_state.json",
+							"description": "output_file 的绝对案件根；解析后必须位于 MCP_CALLER_WORKSPACE_ROOT 下，且相对路径的末尾前组件中包含 workspace（支持 workspace/<run>/<case> 和 caller/patent/workspace/<case>），并含普通非符号链接文件 workflow_state.json 或 workflow.sqlite",
 						},
 					},
 				},
@@ -1900,7 +1912,7 @@ func toolsListResult() interface{} {
 						},
 						"workspace_root": map[string]interface{}{
 							"type":        "string",
-							"description": "绝对案件根；必须位于 MCP_CALLER_WORKSPACE_ROOT/workspace/<case> 并含 workflow_state.json。",
+							"description": "绝对案件根；解析后必须位于 MCP_CALLER_WORKSPACE_ROOT 下，且相对路径的末尾前组件中包含 workspace（支持 workspace/<run>/<case> 和 caller/patent/workspace/<case>），并含普通非符号链接文件 workflow_state.json 或 workflow.sqlite。",
 						},
 					},
 				},
