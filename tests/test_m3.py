@@ -414,7 +414,14 @@ def fake_patent_source(parent: Path, private: str = "private-client-secret"):
     for index, relative in enumerate(CONTRACT_PATHS):
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"contract-{index} {root}\n", encoding="utf-8")
+        if relative.endswith(".toml"):
+            path.write_text(
+                f'name = "role-{index}"\n'
+                f'developer_instructions = "contract-{index} {root}"\n',
+                encoding="utf-8",
+            )
+        else:
+            path.write_text(f"contract-{index} {root}\n", encoding="utf-8")
     binary = root / "mcp_servers_mac/epo-ops-mcp/epo-ops-mcp"
     binary.parent.mkdir(parents=True)
     schemas = json.dumps(FAKE_EPO_SCHEMAS, ensure_ascii=False)
@@ -445,16 +452,19 @@ def fake_patent_source(parent: Path, private: str = "private-client-secret"):
         encoding="utf-8",
     )
     binary.chmod(0o700)
-    settings = root / ".claude/settings.json"
-    settings.write_text(json.dumps({"mcpServers": {"epo": {
-        "type": "stdio",
-        "command": str(binary),
-        "env": {
-            "EPO_CLIENT_KEY": "test-client-key",
-            "EPO_CLIENT_SECRET": private,
-            "PATENT_WORKSPACE_ROOT": str(root),
-        },
-    }}}), encoding="utf-8")
+    settings = root / ".codex/config.toml"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(
+        "[mcp_servers.epo]\n"
+        'type = "stdio"\n'
+        f"command = {json.dumps(str(binary))}\n"
+        "args = []\n"
+        "[mcp_servers.epo.env]\n"
+        f"EPO_CLIENT_KEY = {json.dumps('test-client-key')}\n"
+        f"EPO_CLIENT_SECRET = {json.dumps(private)}\n"
+        f"PATENT_WORKSPACE_ROOT = {json.dumps(str(root))}\n",
+        encoding="utf-8",
+    )
     return root, settings
 
 
@@ -1732,10 +1742,12 @@ class M32FormalTest(unittest.TestCase):
             root, settings = fake_patent_source(Path(directory), private)
             source = load_patent_source(
                 root,
+                codex_config=settings,
                 expected_contract_sha256=contract_sha256(root),
             )
             self.assertEqual(set(source.prompts), {"search", "screen", "compare"})
             self.assertIn("contract-3", source.prompts["search"])
+            self.assertNotIn("developer_instructions", source.prompts["search"])
             self.assertNotIn(private, repr(source))
             schema_hash = hashlib.sha256(json.dumps(
                 FAKE_EPO_SCHEMAS, sort_keys=True, separators=(",", ":")
@@ -1762,9 +1774,10 @@ class M32FormalTest(unittest.TestCase):
 
     def test_epo_abstracts_adapter_success_and_malformed_summary_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
-            root, _settings = fake_patent_source(Path(directory))
+            root, settings = fake_patent_source(Path(directory))
             source = load_patent_source(
-                root, expected_contract_sha256=contract_sha256(root)
+                root, codex_config=settings,
+                expected_contract_sha256=contract_sha256(root)
             )
             client = EpoMcpClient(source, timeout_seconds=10)
             self.addCleanup(client.close)
@@ -1806,17 +1819,20 @@ class M32FormalTest(unittest.TestCase):
                 encoding="utf-8",
             )
             launcher.chmod(0o700)
-            settings.write_text(json.dumps({"mcpServers": {"epo": {
-                "type": "stdio",
-                "command": sys.executable,
-                "args": [str(launcher), "epo", "--", str(binary)],
-                "env": {
-                    "EPO_CLIENT_KEY": "test-client-key",
-                    "EPO_CLIENT_SECRET": "test-client-secret",
-                },
-            }}}), encoding="utf-8")
+            settings.write_text(
+                "[mcp_servers.epo]\n"
+                'type = "stdio"\n'
+                f"command = {json.dumps(sys.executable)}\n"
+                f"args = [{json.dumps(str(launcher))}, "
+                f"{json.dumps('epo')}, {json.dumps('--')}, {json.dumps(str(binary))}]\n"
+                "[mcp_servers.epo.env]\n"
+                f"EPO_CLIENT_KEY = {json.dumps('test-client-key')}\n"
+                f"EPO_CLIENT_SECRET = {json.dumps('test-client-secret')}\n",
+                encoding="utf-8",
+            )
             source = load_patent_source(
-                root, expected_contract_sha256=contract_sha256(root)
+                root, codex_config=settings,
+                expected_contract_sha256=contract_sha256(root)
             )
             client = EpoMcpClient(source, timeout_seconds=10)
             schema_hash = hashlib.sha256(json.dumps(
@@ -1844,22 +1860,50 @@ class M32FormalTest(unittest.TestCase):
             root, settings = fake_patent_source(parent)
             expected = contract_sha256(root)
             with self.assertRaisesRegex(PatentSourceError, "patent_source_unavailable"):
-                load_patent_source(parent / "missing", claude_config=settings)
+                load_patent_source(parent / "missing", codex_config=settings)
             (root / CONTRACT_PATHS[0]).write_text("drifted", encoding="utf-8")
             with self.assertRaisesRegex(PatentSourceError, "patent_source_contract_mismatch"):
                 load_patent_source(
-                    root, expected_contract_sha256=expected
+                    root, codex_config=settings, expected_contract_sha256=expected
                 )
             (root / CONTRACT_PATHS[0]).write_text(
                 f"contract-0 {root}\n", encoding="utf-8"
             )
+            role_path = root / CONTRACT_PATHS[3]
+            role_path.write_text('name = "role-3"\ndeveloper_instructions = "drifted"\n', encoding="utf-8")
+            with self.assertRaisesRegex(PatentSourceError, "patent_source_contract_mismatch"):
+                load_patent_source(
+                    root, codex_config=settings, expected_contract_sha256=expected
+                )
+            role_path.write_text(
+                f'name = "role-3"\ndeveloper_instructions = "contract-3 {root}"\n',
+                encoding="utf-8",
+            )
             source = load_patent_source(
-                root, expected_contract_sha256=contract_sha256(root)
+                root, codex_config=settings,
+                expected_contract_sha256=contract_sha256(root)
             )
             client = EpoMcpClient(source, timeout_seconds=10)
             with self.assertRaisesRegex(EpoMcpError, "mcp_tool_contract_mismatch"):
                 client.validate()
             client.close()
+
+    def test_source_rejects_malformed_or_missing_agent_instructions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, settings = fake_patent_source(Path(directory))
+            role_path = root / CONTRACT_PATHS[3]
+            role_path.write_text('name = [', encoding="utf-8")
+            with self.assertRaisesRegex(PatentSourceError, "patent_source_unavailable"):
+                load_patent_source(
+                    root, codex_config=settings,
+                    expected_contract_sha256=contract_sha256(root)
+                )
+            role_path.write_text('name = "search"\n', encoding="utf-8")
+            with self.assertRaisesRegex(PatentSourceError, "patent_source_unavailable"):
+                load_patent_source(
+                    root, codex_config=settings,
+                    expected_contract_sha256=contract_sha256(root)
+                )
 
     def test_protocol_errors_and_formal_artifacts_never_echo_source_private_text(self):
         private = "private-client-secret"
@@ -1867,7 +1911,8 @@ class M32FormalTest(unittest.TestCase):
             parent = Path(directory)
             root, settings = fake_patent_source(parent, private)
             source = load_patent_source(
-                root, expected_contract_sha256=contract_sha256(root)
+                root, codex_config=settings,
+                expected_contract_sha256=contract_sha256(root)
             )
             client = EpoMcpClient(source)
             request = {"keywords": "ti=object", "max_results": 100,

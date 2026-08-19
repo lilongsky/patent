@@ -6,6 +6,7 @@ import re
 import stat
 import subprocess
 import threading
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,14 +14,14 @@ from .config import ConfigError
 
 
 CONTRACT_PATHS = (
-    ".claude/skills/patent-workflow/SKILL.md",
-    ".claude/skills/patent-workflow/references/attempt-recovery.md",
-    ".claude/skills/patent-workflow/references/patent-rounds.md",
-    ".opencode/oh-my-opencode-slim/search.md",
-    ".opencode/oh-my-opencode-slim/screen.md",
-    ".opencode/oh-my-opencode-slim/compare.md",
+    ".agents/skills/patent-workflow/SKILL.md",
+    ".agents/skills/patent-workflow/references/attempt-recovery.md",
+    ".agents/skills/patent-workflow/references/patent-rounds.md",
+    ".codex/agents/search.toml",
+    ".codex/agents/screen.toml",
+    ".codex/agents/compare.toml",
 )
-PATENT_CONTRACT_SHA256 = "60bd7c8f47c0d588b978bd0230ebd54956c8554a4f9f3aba0590dae801f6b6de"
+PATENT_CONTRACT_SHA256 = "8348ed4121b3652bf6cb959e0df3ef2dc4ec25c0cb480de740abe20e35ca2183"
 EPO_TOOL_SCHEMA_SHA256 = "d701715b432e6c9b6995862eff486b1b299c15741fcea334dbb77b5489303ab1"
 EPO_TOOLS = {"search_patents", "get_patent_fulltext", "get_patent_abstracts"}
 EPO_CREDENTIAL_KEYS = {"EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"}
@@ -81,10 +82,23 @@ def contract_sha256(root: Path) -> str:
     return digest.hexdigest()
 
 
+def _contract_text(root: Path, relative: str) -> str:
+    try:
+        text = _source_file(root, relative).read_text(encoding="utf-8")
+        if relative.endswith(".toml"):
+            instructions = tomllib.loads(text).get("developer_instructions")
+            if not isinstance(instructions, str) or not instructions.strip():
+                raise ValueError
+            return instructions
+        return text
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError, ValueError):
+        raise PatentSourceError("patent_source_unavailable") from None
+
+
 def load_patent_source(
     root: Path,
     *,
-    claude_config: Path | None = None,
+    codex_config: Path | None = None,
     expected_contract_sha256: str = PATENT_CONTRACT_SHA256,
 ) -> PatentSource:
     try:
@@ -97,19 +111,22 @@ def load_patent_source(
     if actual != expected_contract_sha256:
         raise PatentSourceError("patent_source_contract_mismatch")
     epo_configs = []
-    configs = [claude_config] if claude_config else [
-        root / ".claude/settings.local.json",
-        root / ".claude/settings.json",
-        Path.home() / ".claude.json",
-    ]
+    if codex_config is not None:
+        configs = [codex_config]
+    else:
+        configs = []
+        codex_home = os.environ.get("CODEX_HOME")
+        if codex_home and Path(codex_home).is_absolute():
+            configs.append(Path(codex_home) / "config.toml")
+        configs.append(Path.home() / ".codex-patent-cli/config.toml")
     for config in configs:
         try:
-            settings = json.loads(config.read_text(encoding="utf-8"))
+            settings = tomllib.loads(config.read_text(encoding="utf-8"))
         except FileNotFoundError:
             continue
-        except (OSError, UnicodeError, json.JSONDecodeError):
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError):
             raise PatentSourceError("patent_source_mcp_unavailable") from None
-        servers = settings.get("mcpServers") if isinstance(settings, dict) else None
+        servers = settings.get("mcp_servers") if isinstance(settings, dict) else None
         if isinstance(servers, dict) and isinstance(servers.get("epo"), dict):
             epo_configs.append(servers["epo"])
     binary = _source_file(root, "mcp_servers_mac/epo-ops-mcp/epo-ops-mcp")
@@ -158,13 +175,7 @@ def load_patent_source(
     if epo is None or not stat.S_ISREG(binary.stat().st_mode) or not os.access(binary, os.X_OK):
         raise PatentSourceError("patent_source_mcp_unavailable")
     command, environment = epo
-    try:
-        texts = {
-            relative: _source_file(root, relative).read_text(encoding="utf-8")
-            for relative in CONTRACT_PATHS
-        }
-    except (OSError, UnicodeError):
-        raise PatentSourceError("patent_source_unavailable") from None
+    texts = {relative: _contract_text(root, relative) for relative in CONTRACT_PATHS}
     prompts = {
         role: "\n\n".join(texts[relative] for relative in paths)
         for role, paths in ROLE_CONTRACTS.items()
