@@ -38,7 +38,7 @@ class M53Test(unittest.TestCase):
         def report(context):
             if calls is not None:
                 calls.append(1)
-            packet = json.loads(context["read_file"](context["packet_path"]))
+            packet = context["packet"]
             for path, _sha256 in packet["inputs"].values():
                 context["read_file"](path)
             return context["submit_report"](markdown)
@@ -71,6 +71,10 @@ class M53Test(unittest.TestCase):
         self.assertTrue(packet["compares"])
         self.assertIn("retrieval_rounds", packet)
         self.assertIn("failed_fetches", packet)
+        self.assertFalse(any(
+            key.startswith(("fulltext_", "retrieval_"))
+            for key in packet["inputs"]
+        ))
         self.assertEqual(case_status(self.base.workspace_root, test_m3.CASE_ID)["status"], "completed")
 
         with sqlite3.connect(self.base.database) as connection:

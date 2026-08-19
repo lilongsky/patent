@@ -291,7 +291,7 @@ kind = "chat"
 tier = "flash"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = {}
+request_options = { timeout = 300 }
 
 [[agents.report.candidates]]
 provider = "llmhost"
@@ -301,7 +301,7 @@ kind = "chat"
 tier = "flash"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = { required_tool_choice_fallback = "auto" }
+request_options = { required_tool_choice_fallback = "auto", timeout = 300 }
 
 [[agents.report.candidates]]
 provider = "packycode"
@@ -311,4 +311,4 @@ kind = "chat"
 tier = "flash"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = { store = false }
+request_options = { store = false, timeout = 300 }

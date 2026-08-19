@@ -21776,7 +21776,7 @@ def _m53_selected_judge(
 
 def _m53_retrieval_snapshots(
     database: Path, workspace: Path, case_id: str,
-) -> tuple[list[dict], dict[str, list[str]], dict[str, dict], list[str]]:
+) -> tuple[list[dict], dict[str, dict], list[str]]:
     prefixes = (
         "round-state:", "candidate-state:", "paper-round:",
         "paper-candidates:", "barrier:",
@@ -21787,22 +21787,18 @@ def _m53_retrieval_snapshots(
             (case_id,),
         ) if row[0].startswith(prefixes)]
     rounds = []
-    inputs: dict[str, list[str]] = {}
     bindings: dict[str, dict] = {}
     required: list[str] = []
-    for index, task_key in enumerate(task_keys, 1):
+    for task_key in task_keys:
         selected = _selection_json(database, workspace, case_id, task_key)
         if selected is None:
             continue
         selection, value = selected
         pointer = _m51_pointer({**selection, "task_key": task_key})
         rounds.append({"task_key": task_key, "selection": pointer, "snapshot": value})
-        inputs[f"retrieval_{index:03d}"] = [
-            selection["artifact_path"], selection["artifact_sha256"],
-        ]
         bindings[task_key] = pointer
         required.append(task_key)
-    return rounds, inputs, bindings, required
+    return rounds, bindings, required
 
 
 def _m53_failed_fetches(database: Path, case_id: str) -> list[dict]:
@@ -21845,7 +21841,7 @@ def _m53_build_packet(
         database, workspace, case_id,
         [item["feature_id"] for item in feature_value["features"]],
     )
-    retrieval_rounds, retrieval_inputs, retrieval_bindings, retrieval_required = (
+    retrieval_rounds, retrieval_bindings, retrieval_required = (
         _m53_retrieval_snapshots(database, workspace, case_id)
     )
     inputs: dict[str, list[str]] = {
@@ -21857,10 +21853,6 @@ def _m53_build_packet(
         inputs[f"compare_{index:03d}"] = [
             compare["artifact_path"], compare["artifact_sha256"],
         ]
-        inputs[f"fulltext_{index:03d}"] = [
-            compare["fulltext"]["path"], compare["fulltext"]["sha256"],
-        ]
-    inputs.update(retrieval_inputs)
     bindings = {
         "task-info": _m51_pointer({**task_selection, "task_key": "task-info"}),
         "feature": _m51_pointer({**feature_selection, "task_key": "feature"}),
@@ -22227,7 +22219,7 @@ def _run_m5_3(
             **{path: sha256 for path, sha256 in packet["inputs"].values()},
         }
         calls = {"seq": 0}
-        reads = set()
+        reads = {packet_artifact["relative_path"]}
         submission: dict[str, object] = {}
 
         def read_file(relative_path: str) -> str:
