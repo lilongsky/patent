@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 
-SCRIPT = Path(__file__).parents[1] / ".claude/skills/fetch-document/scripts/validate_fetch_result.py"
+SCRIPT = Path(__file__).parents[1] / ".agents/skills/fetch-document/scripts/validate_fetch_result.py"
 SPEC = importlib.util.spec_from_file_location("validate_fetch_result", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader

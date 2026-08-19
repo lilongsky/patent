@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-AGENTS = ROOT / ".codex-cli" / "agents"
+AGENTS = ROOT / ".codex" / "agents"
 
 LUNA_ROLES = {"fetch", "reply", "report"}
 K3_ROLES = {"amendment-review", "compare", "feature", "judge", "paper", "pscreen", "reply-review", "screen", "search"}

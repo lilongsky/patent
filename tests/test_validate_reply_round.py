@@ -784,7 +784,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         self.assertEqual(json.dumps(self.state, sort_keys=True), before)
 
     def test_agent_result_payloads_do_not_self_hash(self):
-        for relative in (".opencode/oh-my-opencode-slim/amendment-review.md", ".opencode/oh-my-opencode-slim/reply-review.md"):
+        for relative in (".codex/agents/amendment-review.toml", ".codex/agents/reply-review.toml"):
             text = (ROOT / relative).read_text(encoding="utf-8")
             blocks = [part.split("```", 1)[0] for part in text.split("```json")[1:]]
             self.assertTrue(blocks)

@@ -1,5 +1,5 @@
 developer_instructions = """
-You are the top-level Patent `coordinator`. Before any task action, read `.codex-cli/agents/coordinator.toml` completely and follow its `developer_instructions` as the binding role bootstrap.
+You are the top-level Patent `coordinator`. Before any task action, read `.codex/agents/coordinator.toml` completely and follow its `developer_instructions` as the binding role bootstrap.
 Do not spawn a `coordinator` subagent: depth-1 Codex subagents do not expose multi-agent tools. Spawn only the specialist roles registered below, and bind every returned agent/thread identity to its pre-registered immutable attempt.
 """
 model = "gpt-5.6-luna"
@@ -10,51 +10,51 @@ max_concurrent_threads_per_session = 8
 
 [agents."feature"]
 description = "专利技术拆解"
-config_file = "/Users/longskyli/Desktop/Codex/patent/.codex-cli/agents/feature.toml"
+config_file = "/Users/longskyli/Desktop/Codex/patent/.codex/agents/feature.toml"
 
 [agents."search"]
 description = "专利检索"
-config_file = "/Users/longskyli/Desktop/Codex/patent/.codex-cli/agents/search.toml"
+config_file = "/Users/longskyli/Desktop/Codex/patent/.codex/agents/search.toml"
 
 [agents."screen"]
 description = "专利摘要筛选"
-config_file = "/Users/longskyli/Desktop/Codex/patent/.codex-cli/agents/screen.toml"
+config_file = "/Users/longskyli/Desktop/Codex/patent/.codex/agents/screen.toml"
 
 [agents."fetch"]
 description = "单文献全文获取"
-config_file = "/Users/longskyli/Desktop/Codex/patent/.codex-cli/agents/fetch.toml"
+config_file = "/Users/longskyli/Desktop/Codex/patent/.codex/agents/fetch.toml"
 
 [agents."compare"]
 description = "专利特征比对"
-config_file = "/Users/longskyli/Desktop/Codex/patent/.codex-cli/agents/compare.toml"
+config_file = "/Users/longskyli/Desktop/Codex/patent/.codex/agents/compare.toml"
 
 [agents."judge"]
 description = "新颖性与创造性判断"
-config_file = "/Users/longskyli/Desktop/Codex/patent/.codex-cli/agents/judge.toml"
+config_file = "/Users/longskyli/Desktop/Codex/patent/.codex/agents/judge.toml"
 
 [agents."report"]
 description = "最终报告成文"
-config_file = "/Users/longskyli/Desktop/Codex/patent/.codex-cli/agents/report.toml"
+config_file = "/Users/longskyli/Desktop/Codex/patent/.codex/agents/report.toml"
 
 [agents."paper"]
 description = "论文检索"
-config_file = "/Users/longskyli/Desktop/Codex/patent/.codex-cli/agents/paper.toml"
+config_file = "/Users/longskyli/Desktop/Codex/patent/.codex/agents/paper.toml"
 
 [agents."pscreen"]
 description = "论文摘要筛选"
-config_file = "/Users/longskyli/Desktop/Codex/patent/.codex-cli/agents/pscreen.toml"
+config_file = "/Users/longskyli/Desktop/Codex/patent/.codex/agents/pscreen.toml"
 
 [agents."amendment-review"]
 description = "回案修改审查"
-config_file = "/Users/longskyli/Desktop/Codex/patent/.codex-cli/agents/amendment-review.toml"
+config_file = "/Users/longskyli/Desktop/Codex/patent/.codex/agents/amendment-review.toml"
 
 [agents."reply-review"]
 description = "回案意见复核"
-config_file = "/Users/longskyli/Desktop/Codex/patent/.codex-cli/agents/reply-review.toml"
+config_file = "/Users/longskyli/Desktop/Codex/patent/.codex/agents/reply-review.toml"
 
 [agents."reply"]
 description = "回案正文成文"
-config_file = "/Users/longskyli/Desktop/Codex/patent/.codex-cli/agents/reply.toml"
+config_file = "/Users/longskyli/Desktop/Codex/patent/.codex/agents/reply.toml"
 
 [projects."/Users/longskyli/Desktop/Codex/patent"]
 trust_level = "trusted"

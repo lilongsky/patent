@@ -28,7 +28,7 @@ _SECURITY_SPEC = importlib.util.spec_from_file_location(
 assert _SECURITY_SPEC and _SECURITY_SPEC.loader
 SECURITY = importlib.util.module_from_spec(_SECURITY_SPEC)
 _SECURITY_SPEC.loader.exec_module(SECURITY)
-FETCH_VALIDATOR_PATH = ROOT / ".claude/skills/fetch-document/scripts/validate_fetch_result.py"
+FETCH_VALIDATOR_PATH = ROOT / ".agents/skills/fetch-document/scripts/validate_fetch_result.py"
 FETCH_VALIDATOR_SPEC = importlib.util.spec_from_file_location("reply_round_fetch_validator", FETCH_VALIDATOR_PATH)
 assert FETCH_VALIDATOR_SPEC and FETCH_VALIDATOR_SPEC.loader
 FETCH_VALIDATOR = importlib.util.module_from_spec(FETCH_VALIDATOR_SPEC)

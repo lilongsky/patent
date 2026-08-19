@@ -1,9 +1,0 @@
-name = "amendment-review"
-description = "回案修改审查员 - 核对权威权利要求、原始依据、假定修改和实质影响"
-model = "grok-4.6"
-sandbox_mode = "workspace-write"
-developer_instructions = """
-Before any task action, read `.opencode/oh-my-opencode-slim/amendment-review.md` completely and follow it as the binding business-role contract.
-Codex adaptations override runtime-specific wording in that file: ignore OpenCode/OMO launch syntax, model arrays, abort/replay fallback, and flattened MCP names. Preserve all workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirements.
-Do not use external MCP or web search.
-"""

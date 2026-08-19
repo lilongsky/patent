@@ -836,24 +836,43 @@ def claim_task_info():
 
 
 class RetrievalContractValidationTest(unittest.TestCase):
-    def test_opencode_static_contract(self):
+    def test_codex_static_contract(self):
         self.assertEqual(VALIDATOR.validate_contract(), [])
 
-    def test_orchestrator_reconciles_cancelled_search_before_retry(self):
-        text = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/orchestrator.md").read_text(encoding="utf-8")
+    def test_codex_agents_use_task_local_native_io_language(self):
+        root = SCRIPT.parents[1]
+        active_files = [
+            *sorted((root / ".codex/agents").glob("*.toml")),
+            *(root / ".agents/skills").rglob("*.md"),
+        ]
+        active_text = "\n".join(path.read_text(encoding="utf-8") for path in active_files)
+        for forbidden in (
+            "Codex Read",
+            "Codex Write",
+            "read(file_path=",
+            "write(file_path=",
+            "task-notification",
+            "{project_path}",
+            "workspace/{publication_number}",
+            "Bash",
+        ):
+            self.assertNotIn(forbidden, active_text, forbidden)
+
+    def test_coordinator_reconciles_cancelled_search_before_retry(self):
+        text = (SCRIPT.parents[1] / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
         self.assertIn("`Task cancelled` 不是终态", text)
         self.assertIn("复用同一 session 时 generation 加一", text)
 
-    def test_search_uses_opencode_mcp_tool_names(self):
-        text = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
+    def test_search_uses_codex_mcp_tool_names(self):
+        text = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
         self.assertFalse(text.startswith("---\n"))
         for tool in VALIDATOR.REQUIRED_MCP_TOOLS["search"]:
             self.assertIn(tool, text)
-        self.assertNotIn("mcp__", text)
+        self.assertIn("mcp__", text)
 
     def test_m4_prompt_has_one_ordered_contract_and_no_stale_conflicts(self):
-        search = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
-        screen = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/screen.md").read_text(encoding="utf-8")
+        search = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
+        screen = (SCRIPT.parents[1] / ".codex/agents/screen.toml").read_text(encoding="utf-8")
         self.assertIn("P002 中文+英文完成 → publication-number handoff → EPO 摘要 → enriched log → Screen v3", search)
         self.assertNotIn("gap 的 PatSnap 主路径优先且不调用 EPO", search)
         self.assertNotIn("gap 的 PatSnap 主路径优先，不调用 AMiner", search)
@@ -888,8 +907,8 @@ class RetrievalContractValidationTest(unittest.TestCase):
 
     def test_live_gap_agents_fail_closed_on_workspace_and_epo_boundaries(self):
         root = SCRIPT.parents[1]
-        search = (root / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
-        coordinator = (root / ".opencode/oh-my-opencode-slim/orchestrator.md").read_text(encoding="utf-8")
+        search = (root / ".codex/agents/search.toml").read_text(encoding="utf-8")
+        coordinator = (root / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
         self.assertIn("绝对 `workspace_root`", search)
         self.assertIn("禁止根据 `publication_number`", search)
         self.assertIn("不得用 P002 title/abstract 直接生成 enriched log", search)
@@ -904,9 +923,9 @@ class RetrievalContractValidationTest(unittest.TestCase):
 
     def test_selected_gap_fallback_version_contract_is_v3_everywhere(self):
         root = SCRIPT.parents[1]
-        search = (root / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
-        screen = (root / ".opencode/oh-my-opencode-slim/screen.md").read_text(encoding="utf-8")
-        rounds = (root / ".claude/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
+        search = (root / ".codex/agents/search.toml").read_text(encoding="utf-8")
+        screen = (root / ".codex/agents/screen.toml").read_text(encoding="utf-8")
+        rounds = (root / ".agents/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
         self.assertIn("当前 contract-5 selected gap（PatSnap accepted 或 EPO fallback）输出 v3", search)
         self.assertNotIn("真实 PatSnap fallback 或历史未 selected gap 的新 attempt 输出 `retrieval_contract_version: 2`", search)
         self.assertIn("current_patent_gap_round_id", screen)
@@ -917,15 +936,15 @@ class RetrievalContractValidationTest(unittest.TestCase):
 
     def test_screen_is_valid_round_has_one_business_definition(self):
         root = SCRIPT.parents[1]
-        screen = (root / ".opencode/oh-my-opencode-slim/screen.md").read_text(encoding="utf-8")
-        rounds = (root / ".claude/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
+        screen = (root / ".codex/agents/screen.toml").read_text(encoding="utf-8")
+        rounds = (root / ".agents/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
         self.assertIn("严格等于 `bool(high_relevance or low_relevance)`", screen)
         self.assertNotIn("is_valid_round: true` 要求至少一条 accepted 查询", screen)
         self.assertNotIn("candidate_rankings` 完整时，`is_valid_round` 必须为 `true`", screen)
         self.assertIn("历史 artifact 可读不等于当前覆盖完成", rounds)
 
     def test_epo_v3_prompt_names_tool_owned_search_output_contract(self):
-        search = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
+        search = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
         for field in (
             "evidence_schema_version",
             '"original_keywords"',
@@ -942,12 +961,12 @@ class RetrievalContractValidationTest(unittest.TestCase):
             self.assertIn(field, search)
         self.assertIn("EPO v3 SearchOutput", search)
 
-    def test_no_stale_m4_prompt_contract_across_claude_files(self):
+    def test_no_stale_m4_prompt_contract_across_codex_files(self):
         root = SCRIPT.parents[1]
         files = [
             root / "AGENTS.md",
-            *(root / ".claude").rglob("*.md"),
-            *(root / ".opencode/oh-my-opencode-slim").glob("*.md"),
+            *(root / ".agents/skills").rglob("*.md"),
+            *(root / ".codex/agents").glob("*.toml"),
         ]
         text = "\n".join(path.read_text(encoding="utf-8") for path in files if path.is_file())
         for stale in (
@@ -959,7 +978,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
             self.assertNotIn(stale, text)
 
     def test_fetch_prompt_remains_free_of_patsnap(self):
-        self.assertNotIn("patsnap", (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/fetch.md").read_text(encoding="utf-8").casefold())
+        self.assertNotIn("patsnap", (SCRIPT.parents[1] / ".codex/agents/fetch.toml").read_text(encoding="utf-8").casefold())
 
     def test_python_tacd_scanner_matches_go_cases(self):
         for query, valid in GO_SCANNER_CASES:
@@ -4649,18 +4668,18 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
 
     def test_reply_v1_coordinator_cleanup_exclusivity_marker(self):
         """Verify the coordinator Reply V1 boundary explicitly forbids coordinator-side unlink of old deliveries."""
-        ref_text = (VALIDATOR.ROOT / ".claude/skills/patent-workflow/references/reply-office-action.md").read_text(encoding="utf-8")
+        ref_text = (VALIDATOR.ROOT / ".agents/skills/patent-workflow/references/reply-office-action.md").read_text(encoding="utf-8")
         self.assertIn("协调者交付边界", ref_text)
         self.assertIn("协调者绝对不得直接 unlink、删除、清理或覆盖任何旧 attempt-local 输出", ref_text)
         self.assertIn("删除/清理**仅**由", ref_text)
         self.assertIn("验证当前 reply candidate 的轮次、outcome、路径和哈希后执行", ref_text)
-        coordinator_text = (VALIDATOR.ROOT / ".opencode/oh-my-opencode-slim/orchestrator.md").read_text(encoding="utf-8")
+        coordinator_text = (VALIDATOR.ROOT / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
         self.assertIn("协调者交付边界", coordinator_text)
         self.assertIn("协调者绝对不得直接 unlink", coordinator_text)
 
     def test_reply_v1_claim_anchor_coordinator_contract(self):
         """The helper lifecycle is state-bound before an amendment agent may run."""
-        text = (VALIDATOR.ROOT / ".opencode/oh-my-opencode-slim/orchestrator.md").read_text(encoding="utf-8")
+        text = (VALIDATOR.ROOT / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
         for marker in (
             "scripts/claim_anchor.py",
             "--task-key",
@@ -4736,7 +4755,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
 
     def test_amendment_review_paired_enum_rules(self):
         """Verify the amendment-review agent prompt states all allowed claims_basis/hypothesis pairs."""
-        text = (VALIDATOR.ROOT / ".opencode/oh-my-opencode-slim/amendment-review.md").read_text(encoding="utf-8")
+        text = (VALIDATOR.ROOT / ".codex/agents/amendment-review.toml").read_text(encoding="utf-8")
         self.assertIn("`claims_basis.kind` 与 `hypothesis.status` 的允许配对", text)
         self.assertIn("`claims_basis.kind = authoritative` 仅可与 `hypothesis.status`", text)
         self.assertIn("`claims_basis.kind = hypothetical` 仅可与 `hypothesis.status = unique` 配对", text)

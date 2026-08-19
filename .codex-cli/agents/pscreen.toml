@@ -1,9 +1,0 @@
-name = "pscreen"
-description = "论文摘要初筛专家 - 基于 enriched log 对照 feature 特征筛选论文"
-model = "grok-4.6"
-sandbox_mode = "workspace-write"
-developer_instructions = """
-Before any task action, read `.opencode/oh-my-opencode-slim/pscreen.md` completely and follow it as the binding business-role contract.
-Codex adaptations override runtime-specific wording in that file: ignore OpenCode/OMO launch syntax, model arrays, abort/replay fallback, and flattened MCP names. Preserve all workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirements.
-Do not use external MCP or web search.
-"""

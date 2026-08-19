@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 
-SCRIPT = Path(__file__).parents[1] / ".claude/skills/fetch-document/scripts/fetch_google_patent.py"
+SCRIPT = Path(__file__).parents[1] / ".agents/skills/fetch-document/scripts/fetch_google_patent.py"
 SPEC = importlib.util.spec_from_file_location("fetch_google_patent", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader

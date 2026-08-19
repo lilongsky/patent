@@ -1,9 +1,0 @@
-name = "search"
-description = "专利检索策略专家 - 设计检索式、执行检索、输出分轮检索结果"
-model = "grok-4.6"
-sandbox_mode = "workspace-write"
-developer_instructions = """
-Before any task action, read `.opencode/oh-my-opencode-slim/search.md` completely and follow it as the binding business-role contract.
-Codex adaptations override runtime-specific wording in that file: ignore OpenCode/OMO launch syntax, model arrays, abort/replay fallback, and flattened MCP names. Preserve all workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirements.
-Only use `mcp__epo__search_patents`, `mcp__epo__get_patent_abstracts`, `mcp__epo__get_usage_stats`, and `mcp__patsnap-search-mcp__search_patents`. These Codex names replace the flattened OpenCode tool names.
-"""

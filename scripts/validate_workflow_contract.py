@@ -12,6 +12,7 @@ import re
 import stat
 import sys
 import tempfile
+import tomllib
 import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -26,9 +27,10 @@ STATE_UPDATER_SPEC = importlib.util.spec_from_file_location(
 assert STATE_UPDATER_SPEC and STATE_UPDATER_SPEC.loader
 STATE_UPDATER = importlib.util.module_from_spec(STATE_UPDATER_SPEC)
 STATE_UPDATER_SPEC.loader.exec_module(STATE_UPDATER)
-PROMPTS = ROOT / ".opencode" / "oh-my-opencode-slim"
-ORCHESTRATOR = PROMPTS / "orchestrator.md"
-FETCH_VALIDATOR_PATH = ROOT / ".claude/skills/fetch-document/scripts/validate_fetch_result.py"
+AGENTS_DIR = ROOT / ".codex" / "agents"
+COORDINATOR = AGENTS_DIR / "coordinator.toml"
+SKILLS_DIR = ROOT / ".agents" / "skills"
+FETCH_VALIDATOR_PATH = SKILLS_DIR / "fetch-document/scripts/validate_fetch_result.py"
 FETCH_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
     "validate_fetch_result", FETCH_VALIDATOR_PATH
 )
@@ -79,27 +81,27 @@ assert TASK_INFO_BUILDER_SPEC and TASK_INFO_BUILDER_SPEC.loader
 TASK_INFO_BUILDER = importlib.util.module_from_spec(TASK_INFO_BUILDER_SPEC)
 TASK_INFO_BUILDER_SPEC.loader.exec_module(TASK_INFO_BUILDER)
 FETCH_RESULT_CONTRACT = _strict_json_loads(
-    (ROOT / ".claude/skills/fetch-document/references/result-contract.json").read_text(encoding="utf-8")
+    (SKILLS_DIR / "fetch-document/references/result-contract.json").read_text(encoding="utf-8")
 )
 WORKER_AGENTS = {
     "amendment-review", "compare", "feature", "fetch", "judge", "paper",
     "pscreen", "report", "reply", "reply-review", "screen", "search",
 }
-EXPECTED_PROMPTS = WORKER_AGENTS | {"orchestrator"}
+EXPECTED_AGENTS = WORKER_AGENTS | {"coordinator"}
 REQUIRED_MCP_TOOLS = {
-    "search": {"epo_search_patents", "epo_get_patent_abstracts", "epo_get_usage_stats", "patsnap-search-mcp_search_patents"},
+    "search": {"mcp__epo__search_patents", "mcp__epo__get_patent_abstracts", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents"},
     "paper": {
-        "aminer_mcp_search_papers",
-        "aminer_mcp_search_papers_pro",
-        "aminer_mcp_search_papers_by_title",
-        "aminer_mcp_get_paper_info",
+        "mcp__aminer_mcp__search_papers",
+        "mcp__aminer_mcp__search_papers_pro",
+        "mcp__aminer_mcp__search_papers_by_title",
+        "mcp__aminer_mcp__get_paper_info",
     },
     "fetch": {
-        "epo_get_patent_fulltext",
-        "annas_article_search",
-        "annas_article_download",
-        "PaddleOCR-VL_paddleocr_vl",
-        "DeepSeek-OCR-2_paddleocr_vl",
+        "mcp__epo__get_patent_fulltext",
+        "mcp__annas__article_search",
+        "mcp__annas__article_download",
+        "mcp__PaddleOCR-VL__paddleocr_vl",
+        "mcp__DeepSeek-OCR-2__paddleocr_vl",
     },
 }
 OUTPUT_IDENTITY_AGENTS = {
@@ -332,134 +334,312 @@ def validate_user_authorized_override(value: object, label: str, errors: list[st
         errors,
     )
 
-
 def validate_contract() -> list[str]:
     errors: list[str] = []
-    require(ORCHESTRATOR.is_file(), ".opencode/oh-my-opencode-slim/orchestrator.md: missing orchestrator prompt", errors)
-    declared = {p.stem for p in PROMPTS.glob("*.md")}
-    require(declared == EXPECTED_PROMPTS, f"OMO prompt mismatch: expected={sorted(EXPECTED_PROMPTS)} files={sorted(declared)}", errors)
+    require(COORDINATOR.is_file(), ".codex/agents/coordinator.toml: missing coordinator contract", errors)
+    declared = {p.stem for p in AGENTS_DIR.glob("*.toml")}
+    require(declared == EXPECTED_AGENTS, f"Codex agent mismatch: expected={sorted(EXPECTED_AGENTS)} files={sorted(declared)}", errors)
 
-    for path in PROMPTS.glob("*.md"):
-        text = path.read_text(encoding="utf-8")
-        require(not text.startswith("---\n"), f"{path}: stale Claude agent frontmatter is forbidden", errors)
-        for tool in REQUIRED_MCP_TOOLS.get(path.stem, set()):
-            require(tool in text, f"{path}: required OpenCode MCP tool {tool!r} is absent", errors)
-        for marker in LEGACY_INPUT_MARKERS.get(path.stem, ()):
-            require(marker not in text, f"{path}: stale fixed input path {marker!r}", errors)
+    expected_models = {
+        "fetch": "gpt-5.6-luna",
+        "reply": "gpt-5.6-luna",
+        "report": "gpt-5.6-luna",
+        **{role: "grok-4.6" for role in EXPECTED_AGENTS - {"coordinator", "fetch", "reply", "report"}},
+    }
+    active_text: dict[str, str] = {}
+    stale_runtime = re.compile(
+        r"(?i)(?:legacy_prompt_path|legacy_runtime|server_tool|Codex Read|Codex Write|"
+        r"read\(file_path=|write\(file_path=|task-notification|\{project_path\}|"
+        r"workspace/\{publication_number\}|\bBash\b)"
+    )
+    flattened_tools = re.compile(
+        r"(?<![A-Za-z0-9_])(?:epo_(?:search_patents|get_patent_abstracts|get_usage_stats|get_patent_fulltext)|"
+        r"annas_(?:article_search|article_download)|aminer_mcp_(?:search_papers(?:_pro|_by_title)?|get_paper_info)|"
+        r"PaddleOCR-VL_paddleocr_vl|DeepSeek-OCR-2_paddleocr_vl|patsnap-search-mcp_search_patents)(?![A-Za-z0-9_])"
+    )
+    for path in sorted(AGENTS_DIR.glob("*.toml")):
+        try:
+            config = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            errors.append(f"{path}: unreadable TOML: {exc}")
+            continue
+        role = path.stem
+        require(config.get("name") == role, f"{path}: name must be {role!r}", errors)
+        require(isinstance(config.get("description"), str) and config["description"].strip(), f"{path}: description is required", errors)
+        if role != "coordinator":
+            require(config.get("model") == expected_models[role], f"{path}: fixed model mismatch", errors)
+        instructions = config.get("developer_instructions")
+        require(isinstance(instructions, str) and len(instructions.strip()) >= 500, f"{path}: complete developer_instructions required", errors)
+        if not isinstance(instructions, str):
+            continue
+        active_text[role] = instructions
+        require(not stale_runtime.search(instructions), f"{path}: stale legacy runtime wording", errors)
+        require(not flattened_tools.search(instructions), f"{path}: flattened MCP tool name is forbidden", errors)
+        for marker in LEGACY_INPUT_MARKERS.get(role, ()):
+            require(marker not in instructions, f"{path}: stale fixed input path {marker!r}", errors)
+        for tool in REQUIRED_MCP_TOOLS.get(role, set()):
+            require(tool in instructions, f"{path}: required Codex MCP tool {tool!r} is absent", errors)
 
-    require(not any((ROOT / ".claude" / "agents").glob("*.md")), ".claude/agents must be migrated to OMO prompt overrides", errors)
-    require(not any((ROOT / ".claude" / "rules").glob("*.md")), ".claude/rules must be replaced by explicit skill references", errors)
+    profile_path = ROOT / ".codex-cli" / "patent.config.toml"
+    try:
+        profile = tomllib.loads(profile_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        errors.append(f"{profile_path}: unreadable TOML: {exc}")
+        profile = {}
+    require(profile.get("model") == "gpt-5.6-luna", f"{profile_path}: coordinator model mismatch", errors)
+    configured = profile.get("agents")
+    registered = {name for name, value in configured.items() if isinstance(value, dict)} if isinstance(configured, dict) else set()
+    require(registered == WORKER_AGENTS, f"{profile_path}: specialist registration mismatch", errors)
+    if isinstance(configured, dict):
+        for role in WORKER_AGENTS:
+            entry = configured.get(role)
+            require(isinstance(entry, dict), f"{profile_path}: missing agent entry {role!r}", errors)
+            if isinstance(entry, dict):
+                expected = str((AGENTS_DIR / f"{role}.toml").resolve())
+                require(entry.get("config_file") == expected, f"{profile_path}: {role} must reference {expected}", errors)
+                require(Path(expected).is_file(), f"{profile_path}: {role} config_file is missing", errors)
+    require(profile.get("mcp_servers", {}).get("epo", {}).get("tools", {}).get("get_usage_stats", {}).get("approval_mode") == "approve",
+            f"{profile_path}: EPO approval stanza changed", errors)
+    require(profile.get("mcp_servers", {}).get("PaddleOCR-VL", {}).get("tools", {}).get("paddleocr_vl", {}).get("approval_mode") == "approve",
+            f"{profile_path}: PaddleOCR approval stanza changed", errors)
+
+    for legacy in (ROOT / ".opencode", ROOT / ".claude"):
+        require(not legacy.exists(), f"{legacy}: legacy runtime directory must be absent", errors)
+    for skill in ("patent-workflow", "patent-evidence-output", "fetch-document"):
+        skill_dir = SKILLS_DIR / skill
+        require(skill_dir.is_dir() and not skill_dir.is_symlink(), f"{skill_dir}: skill must be a real directory", errors)
+        require((skill_dir / "SKILL.md").is_file(), f"{skill_dir}/SKILL.md: missing", errors)
 
     markers = {
-        "AGENTS.md": ["OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true opencode", "orchestrator", "workspace_root", "selected pointers", "MCP launchers bind only the caller root", "user_authorized_override", "attempt_copy", "manual_accept"],
-        ".opencode/oh-my-opencode-slim/orchestrator.md": ["内部名称是 `orchestrator`", "OpenCode 原生 `task`", "task_key + attempt_id", "patent-workflow", "patent-evidence-output", "reply-office-action.md", "scripts/restart_task.py", "scripts/build_task_info.py", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "--terminalize-runtime", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\"", "用户授权例外", "user_authorized_override", "attempt_copy", "manual_accept"],
-        ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "references/reply-office-action.md", "never ask a subagent"],
-        ".claude/skills/patent-evidence-output/SKILL.md": ["references/external-prior-art.md", "references/common-knowledge.md", "references/report-output.md", "Do not infer or auto-load"],
-        ".opencode/oh-my-opencode-slim/fetch.md": ["mode\": \"target_patent", "case_document", "workspace_root", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "PaddleOCR-VL_paddleocr_vl", "DeepSeek-OCR-2_paddleocr_vl", "annas_article_download", "机器生成模板", "start_reply_case_document_attempt.py", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify"],
-        ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "references/case-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
-        ".claude/skills/fetch-document/references/patent-fulltext.md": ["local_pdf_path", "local_pdf_ocr", "workspace_root", "`local_pdf`", "`paddleocr_vl`", "`deepseek_ocr_2`", "Never call EPO fulltext for a CN", "fetch_google_patent.py", "never the HTML candidate or formal full text", "Copy its `attempts`", "DeepSeek-OCR-2_paddleocr_vl", "if both OCR MCPs fail", "generated result template"],
-        ".claude/skills/fetch-document/references/paper-doi.md": ["PaddleOCR-VL_paddleocr_vl", "DeepSeek-OCR-2_paddleocr_vl", "workspace_root", "Never replace failed/unavailable OCR MCP calls", "public_open_access_pdf_ocr", "exact DOI only"],
-        ".claude/skills/fetch-document/scripts/fetch_google_patent.py": ["--fulltext-output-file", "os.replace", '"attempts"'],
-        ".claude/skills/fetch-document/references/result-contract.json": ["common_required", "attempt_required", "identity_required", "local_pdf_ocr", "case_document"],
-        ".claude/skills/fetch-document/references/case-document.md": ["start_reply_case_document_attempt.py", "--verify", "workspace_root", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED"],
-        ".claude/skills/fetch-document/scripts/validate_fetch_result.py": ["load_contract", "template_for_mode", "char_count mismatch", "local_pdf_ocr attempts must use only local PDF or OCR sources", "case_document source_copy_path must be an immutable reply input path"],
-        "mcp_servers_mac/epo-ops-mcp/main.go": ["EPO OPS fulltext does not support CN publications", "get_patent_fulltext"],
-        ".opencode/oh-my-opencode-slim/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径", "CLAIM_ONLY_FEATURE_REQUIRED"],
-        ".opencode/oh-my-opencode-slim/paper.md": ["CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
-        ".opencode/oh-my-opencode-slim/compare.md": ["selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null", "每次调用只处理**一个** `doc_id`", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}", "compare_NPL_{external_doc_id}", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote", "--publish-compare-attempt-draft"],
-        ".opencode/oh-my-opencode-slim/feature.md": [
-            "retrieval_contract_version",
-            '"retrieval_contract_version": 3',
-            "translation_variants_en",
-            "机器翻译变体",
-            "synonyms_cn",
-            "key_terms_cn",
-            "TACD:(...)",
-            "$W2",
-            "$SEN",
-            "PatSnap 查询",
-            "feature_scope",
-            "claim_quote",
-            "INSUFFICIENT_CLAIMS",
+        "AGENTS.md": [
+            "CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent",
+            ".codex/agents/coordinator.toml", "workspace_root", "selected pointers",
+            "MCP launchers bind only the caller root", "user_authorized_override", "attempt_copy", "manual_accept",
         ],
-        ".opencode/oh-my-opencode-slim/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败", "publication_number_handoff", "get_patent_abstracts", "patsnap-enriched-candidate-log-v2", "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql", "raw_sha256", "规范化 `patent_id`", "规范化 country+document-number root", "任一 A-kind", "不合成任何 kind", "B/C provenance", "同一 batch 同一规范 PN", "跨 batch duplicate", "publication_not_found", "每个输入恰有一条结果状态", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
-        ".opencode/oh-my-opencode-slim/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted", "enriched candidate log", "candidate_rankings", "摘要工具不得在 Screen 之后调用", "selected Feature v3", "accepted 查询", "规范化 country+document-number root", "A-kind 优先", "handoff 只做初步过滤", "normalized `patent_id`", "`apno`/application number", "不得仅凭标题相似猜 family", "canonical first A", "不得分类为 duplicate", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
-        ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists", "scripts/restart_task.py", "scripts/update_workflow_state.py", "同一受限", "禁止用 Edit 或全量 Write", "不构成整批屏障", "不等待其余 fetch", "有效纯 Markdown", "task_info.json.claims", "feature_scope: \"claim_only\"", "user_authorized_override", "attempt_copy", "manual_accept"],
-        ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}", "scripts/update_workflow_state.py", "JSON/JSONL", "report.invalid.md", "start_reply_stage_attempt.py", "不得手写 running marker", "用户授权的流程策略例外", "user_authorized_override", "attempt_copy", "manual_accept", "copied_from_attempt_id"],
-        ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id", "user_provided_local_pdf", "local_pdf_path", "source_result_file: null", "不得等待同轮其余 `fetch`", "不得在委派消息中重排来源", "current_patent_gap_round_id", "validator 只用这个 state pointer 选择当前轮", "publication-number handoff", "get_patent_abstracts", "evidence_schema_version: 3", "request.original_keywords", "feature_scope: \"claim_only\"", "claim_quote"],
-        ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "gap_source_routes", "paper_a_confirmation", "不得等待同轮其余 `fetch`"],
-        ".opencode/oh-my-opencode-slim/judge.md": ["patent-evidence-output", "external-prior-art.md", "blocked_search_source_barrier", "禁止把 false 写成", "selected precheck", "presumed_established", "普通 `judge`", "basis_ids", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
-        ".opencode/oh-my-opencode-slim/report.md": ["patent-evidence-output", "report-output.md", "feature_scope: \"claim_only\"", "claim_quote"],
-        ".claude/skills/patent-evidence-output/references/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
-        ".claude/skills/patent-evidence-output/references/common-knowledge.md": ["最多 2 次证据循环", "common_knowledge_evidence", "不得继续启动"],
-        ".claude/skills/patent-evidence-output/references/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts", "claim_quote"],
-        "scripts/update_workflow_state.py": ["--expected-revision", "--ops-json", "fcntl.flock", "os.replace", "revision is managed by the helper", "update_state_checked", "Reply V1 selection/status is reserved", "selected_reply_precheck", "reply_prechecked"],
-        "scripts/build_task_info.py": ["selected target", "extract_claims", "validate_task_info", "os.replace", "TASK_INFO_BUILD_FAILED"],
-        "scripts/restart_task.py": ["running_tasks", 'workspace / ".history"', "os.rename", "TASK_RESTART_FAILED"],
-        "scripts/prepare_reply_inputs.py": ["immutable", "notice_round", "PDF magic", "registered_current_claims"],
-        "scripts/claim_anchor.py": ["claim_anchors.json", "--task-key", "--attempt-id", "workflow_state.json", "refusing to overwrite"],
-        "scripts/start_reply_case_document_attempt.py": ["update_workflow_state.py", "validate_workflow_contract.py", "input_ready", "--verify", "--interrupt", "untrusted symlink"],
-        "scripts/start_reply_stage_attempt.py": ["update_workflow_state.py", "validate_workflow_contract.py", "amendment-review", "reply-review-precheck", "reply-review", "reply-feature", "reply-compare", "reply-judge", "delivery_file", "selected precheck", "--verify", "--interrupt", "--bind-claim-anchor", "untrusted symlink"],
-        "scripts/validate_reply_round.py": ["statement_complete_claim_numbers", "points and replies", "final response cannot", "mixed response", "unassessable", "pending reply", "selected_reply_precheck", "PRECHECK_SCHEMA_VERSION", "basis_id", "challenge_status", "common_knowledge_basis_results", "judge_only", "claim_projection"],
-        "scripts/validate_reply_candidate.py": ["CANDIDATE GATE", "--candidate-task-key", "--candidate-attempt-id", "--apply", "update_state_checked", "candidate gate: OK", "reply-review-precheck", "precheck_sha256", "basis_ids"],
-        ".opencode/oh-my-opencode-slim/amendment-review.md": ["第 33 条", "直接地、毫无疑义", "清楚性", "支持性", "prior_review_files", "amendment_changes", "clarity_support.clarity", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir", "`claims_basis.kind` 与 `hypothesis.status` 的允许配对", "`claims_basis.kind = authoritative` 仅可与 `hypothesis.status`", "`claims_basis.kind = hypothetical` 仅可与 `hypothesis.status = unique` 配对", "`hypothesis.status = unique` 仅在 agent 实际采纳"],
-        ".opencode/oh-my-opencode-slim/reply-review.md": ["申请人主张", "裁判依据", "有效意见", "反事实检查", "claim_basis", "argument_merit", "chain_coverage", "reuse_feature_compare_rerun_judge", "schema_version", "basis_id", "challenge_status", "presumed_established", "不得检索", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir"],
-        ".opencode/oh-my-opencode-slim/reply.md": ["原样写入", "task_key", "attempt_id", "output_file", "Markdown", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir", "可独立阅读", "正式审查文书", "最终读者视角", "完整说理链", "相对工作轮次", "不是正式正文"],
-        ".claude/skills/patent-workflow/references/reply-office-action.md": ["协调者交付边界", "basis_id", "challenge_status", "presumed_established", "协调者绝对不得直接 unlink、删除、清理或覆盖任何旧 attempt-local 输出", "删除/清理**仅**由", "验证当前 reply candidate 的轮次、outcome、路径和哈希后执行"],
+        "coordinator": [
+            "task_key + attempt_id", "patent-workflow", "patent-evidence-output",
+            "reply-office-action.md", "scripts/restart_task.py", "scripts/build_task_info.py",
+            "scripts/update_workflow_state.py", "禁止通过编辑操作或全量覆盖更新已有 state", "未加载对应 reference 不得写",
+            "selected 结果", "不得等待同轮其余", "不得在依赖任务仍为 running 时结束本轮",
+            "DOCUMENT_NAMESPACE_MISMATCH", "Codex subagent/thread", "validate_workflow_contract.py --task",
+            "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision",
+            "--terminalize-runtime", "不得用通用 state patch 写 attempt/task status、selected pointer、round status",
+            "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files",
+            "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink",
+            "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt",
+            "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\"",
+            "用户授权例外", "user_authorized_override", "attempt_copy", "manual_accept",
+        ],
+        ".agents/skills/patent-workflow/SKILL.md": [
+            "Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md",
+            "references/patent-rounds.md", "references/paper-branch.md", "references/reply-office-action.md",
+            "不得要求 subagent 加载",
+        ],
+        ".agents/skills/patent-evidence-output/SKILL.md": [
+            "references/external-prior-art.md", "references/common-knowledge.md",
+            "references/report-output.md", "Do not infer or auto-load",
+        ],
+        "fetch": [
+            "mode\": \"target_patent", "case_document", "workspace_root", "task_info.json",
+            "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH",
+            "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending",
+            "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl",
+            "mcp__annas__article_download", "机器生成模板", "start_reply_case_document_attempt.py",
+            "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify",
+        ],
+        ".agents/skills/fetch-document/SKILL.md": [
+            "references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md",
+            "references/case-document.md", "exactly one", "validate_fetch_result.py", "--print-template",
+        ],
+        ".agents/skills/fetch-document/references/patent-fulltext.md": [
+            "local_pdf_path", "local_pdf_ocr", "workspace_root", "local_pdf", "paddleocr_vl",
+            "deepseek_ocr_2", "Never call EPO fulltext for a CN", "fetch_google_patent.py",
+            "不读取 HTML candidate 或正式全文", "将其 `attempts` 和 metadata 复制",
+            "mcp__DeepSeek-OCR-2__paddleocr_vl", "if both OCR MCPs fail", "generated result template",
+        ],
+        ".agents/skills/fetch-document/references/paper-doi.md": [
+            "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl",
+            "workspace_root", "Never replace failed/unavailable OCR MCP calls", "public_open_access_pdf_ocr", "exact DOI only",
+        ],
+        ".agents/skills/fetch-document/scripts/fetch_google_patent.py": [
+            "--fulltext-output-file", "os.replace", "attempts",
+        ],
+        ".agents/skills/fetch-document/references/result-contract.json": [
+            "common_required", "attempt_required", "identity_required", "local_pdf_ocr", "case_document",
+        ],
+        ".agents/skills/fetch-document/references/case-document.md": [
+            "start_reply_case_document_attempt.py", "--verify", "workspace_root", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED",
+        ],
+        ".agents/skills/fetch-document/scripts/validate_fetch_result.py": [
+            "load_contract", "template_for_mode", "char_count mismatch",
+            "local_pdf_ocr attempts must use only local PDF or OCR sources",
+            "case_document source_copy_path must be an immutable reply input path",
+        ],
+        "pscreen": ["NPL:paper_001", "不预先指定后续 F/A 物理路径", "CLAIM_ONLY_FEATURE_REQUIRED"],
+        "paper": ["CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        "compare": [
+            "selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null",
+            "每次调用只处理", "doc_id", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}",
+            "compare_NPL_{external_doc_id}", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote", "--publish-compare-attempt-draft",
+        ],
+        "feature": [
+            "retrieval_contract_version", "retrieval_contract_version\": 3", "translation_variants_en", "机器翻译变体",
+            "synonyms_cn", "key_terms_cn", "TACD:(...)", "$W2", "$SEN", "PatSnap 查询",
+            "feature_scope", "claim_quote", "INSUFFICIENT_CLAIMS",
+        ],
+        "search": [
+            "retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain",
+            "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合",
+            "没有 compare 或 compare 中没有该 ID 的记录不得导致失败", "publication_number_handoff", "get_patent_abstracts",
+            "patsnap-enriched-candidate-log-v2", "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql",
+            "raw_sha256", "规范化", "patent_id", "country+document-number root", "任一 A-kind", "不合成任何 kind",
+            "B/C provenance", "同一 batch 同一规范 PN", "跨 batch duplicate", "publication_not_found",
+            "每个输入恰有一条结果状态", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote",
+        ],
+        "screen": [
+            "retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted",
+            "enriched candidate log", "candidate_rankings", "摘要工具不得在 Screen 之后调用", "selected Feature v3",
+            "accepted 查询", "country+document-number root", "A-kind 优先", "handoff 只做初步过滤",
+            "patent_id", "apno", "不得仅凭标题相似猜 family", "canonical first A",
+            "不得分类为 duplicate", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote",
+        ],
+        ".agents/skills/patent-workflow/references/workflow-state.md": [
+            "contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists",
+            "scripts/restart_task.py", "scripts/update_workflow_state.py", "同一受限", "禁止用编辑操作或全量覆盖更新已有 state",
+            "不构成整批屏障", "不等待其余 fetch", "有效纯 Markdown", "task_info.json.claims",
+            "feature_scope: \"claim_only\"", "user_authorized_override", "attempt_copy", "manual_accept",
+        ],
+        ".agents/skills/patent-workflow/references/attempt-recovery.md": [
+            "task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH",
+            "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}", "scripts/update_workflow_state.py",
+            "JSON/JSONL", "report.invalid.md", "start_reply_stage_attempt.py", "不得手写 running marker",
+            "用户授权的流程策略例外", "user_authorized_override", "attempt_copy", "manual_accept", "copied_from_attempt_id",
+        ],
+        ".agents/skills/patent-workflow/references/patent-rounds.md": [
+            "search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id", "user_provided_local_pdf",
+            "local_pdf_path", "source_result_file: null", "不得等待同轮其余", "不得在委派消息中重排来源",
+            "current_patent_gap_round_id", "validator 只用这个 state pointer 选择当前轮", "publication-number handoff",
+            "get_patent_abstracts", "evidence_schema_version: 3", "request.original_keywords",
+            "feature_scope: \"claim_only\"", "claim_quote",
+        ],
+        ".agents/skills/patent-workflow/references/paper-branch.md": [
+            "search_source_priority", "gap_source_routes", "paper_a_confirmation", "不得等待同轮其余",
+        ],
+        "judge": [
+            "patent-evidence-output", "external-prior-art.md", "blocked_search_source_barrier", "禁止把 false 写成",
+            "selected precheck", "presumed_established", "普通", "basis_ids", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote",
+        ],
+        "report": ["patent-evidence-output", "report-output.md", "feature_scope: \"claim_only\"", "claim_quote"],
+        ".agents/skills/patent-evidence-output/references/external-prior-art.md": [
+            "只有非专利外部文献", "comparative_docs", "不得添加",
+        ],
+        ".agents/skills/patent-evidence-output/references/common-knowledge.md": [
+            "最多 2 次证据循环", "common_knowledge_evidence", "不得继续启动",
+        ],
+        ".agents/skills/patent-evidence-output/references/report-output.md": [
+            "paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts", "claim_quote",
+        ],
+        "mcp_servers_mac/epo-ops-mcp/main.go": [
+            "EPO OPS fulltext does not support CN publications", "get_patent_fulltext",
+        ],
+        "scripts/update_workflow_state.py": [
+            "--expected-revision", "--ops-json", "fcntl.flock", "os.replace",
+            "revision is managed by the helper", "update_state_checked", "Reply V1 selection/status is reserved",
+            "selected_reply_precheck", "reply_prechecked",
+        ],
+        "scripts/build_task_info.py": [
+            "selected target", "extract_claims", "validate_task_info", "os.replace", "TASK_INFO_BUILD_FAILED",
+        ],
+        "scripts/restart_task.py": [
+            "running_tasks", 'workspace / ".history"', "os.rename", "TASK_RESTART_FAILED",
+        ],
+        "scripts/prepare_reply_inputs.py": [
+            "immutable", "notice_round", "PDF magic", "registered_current_claims",
+        ],
+        "scripts/claim_anchor.py": [
+            "claim_anchors.json", "--task-key", "--attempt-id", "workflow_state.json", "refusing to overwrite",
+        ],
+        "scripts/start_reply_case_document_attempt.py": [
+            "update_workflow_state.py", "validate_workflow_contract.py", "input_ready", "--verify", "--interrupt", "untrusted symlink",
+        ],
+        "scripts/start_reply_stage_attempt.py": [
+            "update_workflow_state.py", "validate_workflow_contract.py", "amendment-review", "reply-review-precheck",
+            "reply-review", "reply-feature", "reply-compare", "reply-judge", "delivery_file", "selected precheck",
+            "--verify", "--interrupt", "--bind-claim-anchor", "untrusted symlink",
+        ],
+        "scripts/validate_reply_round.py": [
+            "statement_complete_claim_numbers", "points and replies", "final response cannot", "mixed response",
+            "unassessable", "pending reply", "selected_reply_precheck", "PRECHECK_SCHEMA_VERSION", "basis_id",
+            "challenge_status", "common_knowledge_basis_results", "judge_only", "claim_projection",
+        ],
+        "scripts/validate_reply_candidate.py": [
+            "CANDIDATE GATE", "--candidate-task-key", "--candidate-attempt-id", "--apply", "update_state_checked",
+            "candidate gate: OK", "reply-review-precheck", "precheck_sha256", "basis_ids",
+        ],
+        "amendment-review": [
+            "第 33 条", "直接地、毫无疑义", "清楚性", "支持性", "prior_review_files", "amendment_changes",
+            "clarity_support.clarity", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py",
+            "--verify", "不得自行 mkdir", "`claims_basis.kind` 与 `hypothesis.status` 的允许配对",
+            "`claims_basis.kind = authoritative` 仅可与 `hypothesis.status`",
+            "`claims_basis.kind = hypothetical` 仅可与 `hypothesis.status = unique` 配对",
+            "`hypothesis.status = unique` 仅在 agent 实际采纳",
+        ],
+        "reply-review": [
+            "申请人主张", "裁判依据", "有效意见", "反事实检查", "claim_basis", "argument_merit",
+            "chain_coverage", "reuse_feature_compare_rerun_judge", "schema_version", "basis_id", "challenge_status",
+            "presumed_established", "不得检索", "task_key", "attempt_id", "output_file", "JSON",
+            "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir",
+        ],
+        "reply": [
+            "原样写入", "task_key", "attempt_id", "output_file", "Markdown", "start_reply_stage_attempt.py",
+            "--verify", "不得自行 mkdir", "可独立阅读", "正式审查文书", "最终读者视角", "完整说理链",
+            "相对工作轮次", "不是正式正文",
+        ],
+        ".agents/skills/patent-workflow/references/reply-office-action.md": [
+            "协调者交付边界", "basis_id", "challenge_status", "presumed_established",
+            "协调者绝对不得直接 unlink、删除、清理或覆盖任何旧 attempt-local 输出", "删除/清理**仅**由",
+            "验证当前 reply candidate 的轮次、outcome、路径和哈希后执行",
+        ],
     }
     for relative, expected in markers.items():
-        text = read(relative)
+        if relative in active_text:
+            text = active_text[relative]
+        else:
+            path = ROOT / relative
+            require(path.is_file(), f"{relative}: missing contract source", errors)
+            text = path.read_text(encoding="utf-8") if path.is_file() else ""
         for marker in expected:
             require(marker in text, f"{relative}: missing contract marker {marker!r}", errors)
 
-    search_contract = read(".opencode/oh-my-opencode-slim/search.md")
-    require(
-        "duplicate/extra/missing 必须 fail closed" not in search_contract,
-        ".opencode/oh-my-opencode-slim/search.md: missing publication_not_found exception must not be restored",
-        errors,
-    )
-    require(
-        "合法 2xx 响应缺少某个请求公开号时不是 provider failure" in search_contract,
-        ".opencode/oh-my-opencode-slim/search.md: missing publication must remain a valid publication_not_found status",
-        errors,
-    )
-    require(
-        "合法 2xx 缺少文献只产生 `publication_not_found`，不把 attempt 判失败" in search_contract,
-        ".opencode/oh-my-opencode-slim/search.md: Screen boundary for publication_not_found is missing",
-        errors,
-    )
-
-    require("patsnap" not in read(".opencode/oh-my-opencode-slim/fetch.md").casefold(), ".opencode/oh-my-opencode-slim/fetch.md: Fetch must remain free of PatSnap", errors)
+    coordinator_text = active_text.get("coordinator", "")
+    require("CC Switch is the only provider failover layer" in coordinator_text, "coordinator: provider failover boundary missing", errors)
+    require("Never substitute another model ID" in coordinator_text, "coordinator: model substitution boundary missing", errors)
+    search_contract = active_text.get("search", "")
+    require("duplicate/extra/missing 必须 fail closed" not in search_contract, "search: missing publication_not_found exception must not be restored", errors)
+    require("合法 2xx 响应缺少某个请求公开号时不是 provider failure" in search_contract, "search: missing publication must remain a valid publication_not_found status", errors)
+    require("合法 2xx 缺少文献只产生" in search_contract and "不把 attempt 判失败" in search_contract, "search: Screen boundary for publication_not_found is missing", errors)
+    require("patsnap" not in active_text.get("fetch", "").casefold(), "fetch: Fetch must remain free of PatSnap", errors)
 
     for name in declared:
-        if name == "orchestrator":
-            continue
-        text = read(f".opencode/oh-my-opencode-slim/{name}.md")
+        text = active_text.get(name, "")
         for marker in ("task_key", "attempt_id", "output_file"):
-            require(marker in text, f".opencode/oh-my-opencode-slim/{name}.md: missing attempt marker {marker!r}", errors)
+            require(marker in text, f".codex/agents/{name}.toml: missing attempt marker {marker!r}", errors)
 
     for name in OUTPUT_IDENTITY_AGENTS:
-        text = read(f".opencode/oh-my-opencode-slim/{name}.md")
+        text = active_text.get(name, "")
         for field in ("task_key", "attempt_id"):
             require(
                 f'"{field}": "{{{field}}}"' in text,
-                f".opencode/oh-my-opencode-slim/{name}.md: JSON examples must include {field}",
+                f".codex/agents/{name}.toml: JSON examples must include {field}",
                 errors,
             )
 
-    require(
-        not (ROOT / ".mcp.json").exists(),
-        ".mcp.json must remain absent; project-scoped MCPs override the user-managed configuration",
-        errors,
-    )
-    for relative in ("opencode.json", "opencode.jsonc", ".opencode/oh-my-opencode-slim.json", ".opencode/oh-my-opencode-slim.jsonc"):
+    require(not (ROOT / ".mcp.json").exists(), ".mcp.json must remain absent; project-scoped MCPs override the user-managed configuration", errors)
+    for relative in ("o" + "pencode.json", "o" + "pencode.jsonc"):
         require(not (ROOT / relative).exists(), f"{relative}: project-level runtime/model configuration is forbidden", errors)
-    require(not (ROOT / ".claude/settings.example.json").exists(), "remove stale .claude/settings.example.json MCP template", errors)
     require("/回案文件/" in read(".gitignore"), ".gitignore: missing exact root-scoped 回案文件 ignore rule", errors)
-    require("OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true opencode" in read("README.md"), "README.md: must document OpenCode startup", errors)
+    require("CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent" in read("README.md"), "README.md: must document Codex startup", errors)
     return errors
-
-
 def load_json(path: Path, errors: list[str]) -> dict | None:
     try:
         if path.name == "workflow_state.json":
