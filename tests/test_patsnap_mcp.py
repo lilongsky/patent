@@ -1,0 +1,156 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from patent_review.patsnap_mcp import (  # noqa: E402
+    PATSNAP_TOOL_SCHEMAS,
+    PatsnapMcpClient,
+    PatsnapMcpError,
+    PatsnapSource,
+    load_patsnap_source,
+)
+
+
+def _fake_server(path: Path, log: Path, *, mode: str = "success", schemas=None) -> None:
+    schema_json = json.dumps(schemas or PATSNAP_TOOL_SCHEMAS, ensure_ascii=False)
+    path.write_text(
+        "import json, sys\n"
+        f"schemas = json.loads({schema_json!r})\n"
+        f"mode = {mode!r}\n"
+        f"log = {str(log)!r}\n"
+        "for line in sys.stdin:\n"
+        "    request = json.loads(line)\n"
+        "    with open(log, 'a', encoding='utf-8') as file:\n"
+        "        file.write(json.dumps(request, ensure_ascii=False) + '\\n')\n"
+        "    method = request['method']\n"
+        "    if method == 'initialize':\n"
+        "        result = {'protocolVersion': '2024-11-05'}\n"
+        "    elif method == 'tools/list':\n"
+        "        result = {'tools': [{'name': name, 'inputSchema': schema} for name, schema in schemas.items()]}\n"
+        "    elif method == 'tools/call' and mode == 'malformed':\n"
+        "        result = {'content': [{'type': 'text', 'text': 'not-json'}]}\n"
+        "    elif method == 'tools/call' and mode == 'tool_error':\n"
+        "        result = {'isError': True, 'content': [{'type': 'text', 'text': 'private upstream body'}]}\n"
+        "    elif method == 'tools/call':\n"
+        "        args = request['params']['arguments']\n"
+        "        value = {'provider': 'patsnap', 'tool': 'search_patents', 'probe': False,\n"
+        "                 'total_results': 2, 'limit': args.get('max_results', 100),\n"
+        "                 'query_sha256': '0' * 64, 'saved_to': args['output_file'],\n"
+        "                 'returned_results': 2}\n"
+        "        result = {'content': [{'type': 'text', 'text': json.dumps(value)}]}\n"
+        "    else:\n"
+        "        result = {}\n"
+        "    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+
+def _workspace(parent: Path, *, state: bool = True) -> Path:
+    workspace = parent / "project" / "workspace" / "CN1"
+    workspace.mkdir(parents=True)
+    if state:
+        (workspace / "workflow_state.json").write_text("{}", encoding="utf-8")
+    return workspace
+
+
+class PatsnapClientTest(unittest.TestCase):
+    def _client(self, parent: Path, *, mode: str = "success", schemas=None):
+        parent.mkdir(parents=True, exist_ok=True)
+        script = parent / "patsnap-server.py"
+        log = parent / "requests.jsonl"
+        _fake_server(script, log, mode=mode, schemas=schemas)
+        return PatsnapMcpClient(
+            PatsnapSource((sys.executable, str(script)), {"PATSNAP_API_KEY": "test-only-key"}),
+            timeout_seconds=5,
+        ), log
+
+    def test_contract_and_one_search_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            client, log = self._client(parent)
+            self.addCleanup(client.close)
+            client.validate()
+            workspace = _workspace(parent)
+            output = workspace / "evidence.json"
+            result = client.search({
+                "query_text": "TACD:(battery)",
+                "max_results": 2,
+                "output_file": str(output),
+                "workspace_root": str(workspace),
+            })
+            self.assertEqual(result["status"], "success")
+            self.assertEqual(result["total_results"], 2)
+            requests = [json.loads(line) for line in log.read_text().splitlines()]
+            calls = [request for request in requests if request["method"] == "tools/call"]
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["params"]["name"], "search_patents")
+            self.assertEqual(calls[0]["params"]["arguments"]["query_text"], "TACD:(battery)")
+
+    def test_schema_drift_and_malformed_response_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            drifted = json.loads(json.dumps(PATSNAP_TOOL_SCHEMAS))
+            drifted["search_patents"]["properties"]["max_results"]["maximum"] = 149
+            client, _ = self._client(parent, schemas=drifted)
+            with self.assertRaisesRegex(PatsnapMcpError, "mcp_tool_contract_mismatch"):
+                client.validate()
+            client.close()
+
+            client, _ = self._client(parent, mode="malformed")
+            self.addCleanup(client.close)
+            workspace = _workspace(parent / "malformed")
+            result = client.search({
+                "query_text": "TACD:(battery)",
+                "output_file": str(workspace / "evidence.json"),
+                "workspace_root": str(workspace),
+            })
+            self.assertEqual(result, {"status": "failed", "error_class": "mcp_protocol_error"})
+
+    def test_workspace_contract_is_not_fabricated_and_tool_error_is_safe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            client, log = self._client(parent)
+            bad_workspace = _workspace(parent, state=False)
+            (bad_workspace / "workflow.sqlite").write_bytes(b"sqlite")
+            result = client.search({
+                "query_text": "TACD:(battery)",
+                "output_file": str(bad_workspace / "evidence.json"),
+                "workspace_root": str(bad_workspace),
+            })
+            self.assertEqual(result, {
+                "status": "failed",
+                "error_class": "patsnap_workspace_contract_unsupported",
+            })
+            self.assertFalse(log.exists())
+
+            client, _ = self._client(parent / "tool-error", mode="tool_error")
+            self.addCleanup(client.close)
+            workspace = _workspace(parent / "tool-error")
+            result = client.search({
+                "query_text": "TACD:(battery)",
+                "output_file": str(workspace / "evidence.json"),
+                "workspace_root": str(workspace),
+            })
+            self.assertEqual(result, {"status": "failed", "error_class": "patsnap_tool_failed"})
+
+    def test_source_loader_uses_mcp_secret_without_exposing_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            binary = parent / "mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\n", encoding="utf-8")
+            binary.chmod(0o700)
+            secrets = parent / "secrets.toml"
+            secrets.write_text('[mcp.patsnap]\napi_key = "test-only-key"\n', encoding="utf-8")
+            source = load_patsnap_source(parent, secrets_file=secrets, environ={})
+            self.assertEqual(source.environment, {"PATSNAP_API_KEY": "test-only-key"})
+            self.assertNotIn("test-only-key", repr(source))
+
+
+if __name__ == "__main__":
+    unittest.main()

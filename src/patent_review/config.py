@@ -65,6 +65,9 @@ MCP_ENV_FIELDS = {
             "PADDLEOCR_ACCESS_TOKEN",
         ),
     },
+    "patsnap": {
+        "api_key": ("PATENT_MCP_PATSNAP_API_KEY", "PATSNAP_API_KEY"),
+    },
 }
 MCP_CHILD_ENV = {
     "aminer": {"api_key": "AMINER_API_KEY"},
@@ -74,6 +77,7 @@ MCP_CHILD_ENV = {
         "base_url": "ANNAS_BASE_URL",
     },
     "paddleocr": {"access_token": "PADDLEOCR_ACCESS_TOKEN"},
+    "patsnap": {"api_key": "PATSNAP_API_KEY"},
 }
 NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 MODEL_NAME = re.compile(r"^[^\s]{1,255}$")
