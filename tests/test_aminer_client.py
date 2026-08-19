@@ -202,7 +202,9 @@ class AminerClientTest(unittest.TestCase):
         with mock.patch(
             "patent_review.cli._runtime",
             return_value=("formal", {}, {"paper": [], "pscreen": []}),
-        ), mock.patch("patent_review.cli.load_aminer_source", return_value=mock.sentinel.source), mock.patch(
+        ), mock.patch(
+            "patent_review.cli.load_aminer_source", return_value=mock.sentinel.source
+        ) as load_source, mock.patch(
             "patent_review.cli.AminerMcpClient", return_value=fake_client
         ), mock.patch(
             "patent_review.cli.load_mcp_environment",
@@ -211,7 +213,11 @@ class AminerClientTest(unittest.TestCase):
             "patent_review.cli.run_case",
             return_value={"case_id": "CN115600578A", "status": "ok"},
         ) as run, mock.patch("sys.stdout", output):
-            self.assertEqual(cli.main(["case", "run", "CN115600578A", "--m4-4"]), 0)
+            self.assertEqual(cli.main([
+                "case", "run", "CN115600578A", "--m4-4",
+                "--patent-source-root", str(ROOT),
+            ]), 0)
+        self.assertEqual(load_source.call_args.args, (ROOT,))
         fake_client.validate.assert_called_once_with()
         fake_client.close.assert_called_once_with()
         self.assertIs(run.call_args.kwargs["paper_tools"], adapters)

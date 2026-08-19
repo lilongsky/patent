@@ -19,6 +19,7 @@ from patent_review import cli  # noqa: E402
 from patent_review.config import (  # noqa: E402
     ConfigError,
     load_mcp_environment,
+    load_mcp_source_root,
     load_route_snapshots,
     load_runtime_candidates,
     load_runtime_config,
@@ -36,6 +37,7 @@ def write_test_secrets(directory: Path, *, effort: bool = False) -> Path:
         'api_key = ""': 'api_key = "test-only-key"',
         'deepseek_pro = ""': 'deepseek_pro = "test-pro"',
         'deepseek_flash = ""': 'deepseek_flash = "test-flash"',
+        'source_root = ""': f'source_root = "{ROOT}"',
     }
     for old, new in replacements.items():
         source = source.replace(old, new)
@@ -115,6 +117,7 @@ class ConfigTest(unittest.TestCase):
     def test_mcp_secrets_use_toml_then_optional_environment_overrides(self):
         secrets = self.root / "mcp-secrets.toml"
         secrets.write_text(
+            f'[mcp]\nsource_root = "{self.root}"\n\n'
             '[mcp.aminer]\napi_key = "toml-aminer"\n\n'
             '[mcp.anna]\nsecret_key = "toml-anna"\n'
             'download_path = "/portable/downloads"\n'
@@ -126,6 +129,11 @@ class ConfigTest(unittest.TestCase):
             load_mcp_environment("aminer", secrets, environ={}),
             {"AMINER_API_KEY": "toml-aminer"},
         )
+        self.assertEqual(load_mcp_source_root(secrets), self.root.resolve())
+        relative = self.root / "relative-source.toml"
+        relative.write_text('[mcp]\nsource_root = "patent"\n', encoding="utf-8")
+        with self.assertRaisesRegex(ConfigError, "must be an absolute path"):
+            load_mcp_source_root(relative)
         self.assertEqual(
             load_mcp_environment(
                 "aminer", secrets,
@@ -207,6 +215,16 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, r"mcp\.anna\.secret_key"):
             load_mcp_environment("anna", secrets, environ={})
 
+    def test_latest_mcp_caller_root_is_the_parent_of_workspace(self):
+        project = self.root / "project"
+        nested = project / "workspace" / "isolated-run"
+        nested.mkdir(parents=True)
+        self.assertEqual(cli._mcp_caller_root(nested), project.resolve())
+        outside = self.root / "cases"
+        outside.mkdir()
+        with self.assertRaisesRegex(ConfigError, "inside a workspace directory"):
+            cli._mcp_caller_root(outside)
+
     def test_mcp_values_do_not_change_model_route_snapshot(self):
         agents = ROOT / "agents" / "agents.toml"
         routing = ROOT / "config" / "model-routing.toml"
@@ -267,7 +285,7 @@ class ConfigTest(unittest.TestCase):
         expected_candidates = {
             "coordinator": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-pro")],
             "screen": [("openrouter", "openai/gpt-5.6-luna-pro"), ("packycode", "grok-4.6"), ("llmhost", "deepseek-v4-pro"), ("nubecloud", "DeepSeek-V4-Flash")],
-            "pscreen": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-pro")],
+            "pscreen": [("llmhost", "deepseek-v4-pro"), ("nubecloud", "DeepSeek-V4-Flash")],
             "search": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-pro")],
             "paper": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-pro")],
             "judge": [("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],

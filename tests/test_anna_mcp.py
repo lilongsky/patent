@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+ROOT = Path(__file__).resolve().parents[1]
+
 from patent_review import cli
 from patent_review.anna_mcp import (
     ANNA_TOOL_SCHEMAS,
@@ -259,7 +261,10 @@ class AnnaClientTest(unittest.TestCase):
             "patent_review.cli.run_case",
             return_value={"case_id": "CN115600578A", "status": "ok"},
         ) as run, mock.patch("sys.stdout", new_callable=io.StringIO):
-            self.assertEqual(cli.main(["case", "run", "CN115600578A", "--m4-5"]), 0)
+            self.assertEqual(cli.main([
+                "case", "run", "CN115600578A", "--m4-5",
+                "--patent-source-root", str(ROOT),
+            ]), 0)
         fake_client.validate.assert_called_once_with()
         fake_client.close.assert_called_once_with()
         self.assertEqual(
@@ -270,6 +275,7 @@ class AnnaClientTest(unittest.TestCase):
                 "ANNAS_BASE_URL": "annas-archive.li",
             },
         )
+        self.assertEqual(load_source.call_args.args, (ROOT,))
         self.assertEqual(run.call_args.kwargs["anna_tools"], adapters)
         self.assertTrue(run.call_args.kwargs["m4_5"])
         self.assertNotIn("paper_tools", run.call_args.kwargs)

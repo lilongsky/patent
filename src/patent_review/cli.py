@@ -6,7 +6,13 @@ from pathlib import Path
 
 import langsmith as ls
 
-from .config import ConfigError, load_mcp_environment, load_runtime_config, validate_config
+from .config import (
+    ConfigError,
+    load_mcp_environment,
+    load_mcp_source_root,
+    load_runtime_config,
+    validate_config,
+)
 from .db import BusinessRuleError, case_status
 from .aminer_mcp import AminerMcpClient, load_aminer_source
 from .anna_mcp import AnnaMcpClient, load_anna_source
@@ -58,26 +64,43 @@ def _serialized_adapter(adapter, lock):
     return invoke
 
 
+def _mcp_source_root(args) -> Path:
+    return args.patent_source_root or load_mcp_source_root(args.secrets_file)
+
+
+def _mcp_caller_root(workspace_root: Path) -> Path:
+    resolved = workspace_root.resolve()
+    workspace = next(
+        (candidate for candidate in (resolved, *resolved.parents) if candidate.name == "workspace"),
+        None,
+    )
+    if workspace is None:
+        raise ConfigError("formal MCP workspace root must be inside a workspace directory")
+    return workspace.parent
+
+
 @contextmanager
 def _formal_pdf_tools(args, *, serialized: bool):
     pdf_mcp = paddle_ocr = deepseek_ocr = None
     try:
+        source_root = _mcp_source_root(args)
         paddle_environment = load_mcp_environment("paddleocr", args.secrets_file)
-        pdf_mcp = PdfMcpClient(load_pdf_source(args.patent_source_root))
+        pdf_mcp = PdfMcpClient(load_pdf_source(source_root))
         pdf_mcp.validate()
         paddle_ocr = OcrMcpClient(
             load_ocr_source(
-                args.patent_source_root, "paddleocr_vl",
+                source_root, "paddleocr_vl",
                 environment=paddle_environment,
             )
         )
         deepseek_ocr = OcrMcpClient(
-            load_ocr_source(args.patent_source_root, "deepseek_ocr_2")
+            load_ocr_source(source_root, "deepseek_ocr_2")
         )
         ocr_root = args.workspace_root.resolve()
+        caller_root = _mcp_caller_root(args.workspace_root)
         for client in (paddle_ocr, deepseek_ocr):
             client.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
-            client.source.environment["MCP_CALLER_WORKSPACE_ROOT"] = str(ocr_root)
+            client.source.environment["MCP_CALLER_WORKSPACE_ROOT"] = str(caller_root)
             client.workspace_root = ocr_root
         paddle_ocr.validate()
         deepseek_ocr.validate()
@@ -537,7 +560,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
         _add_runtime_options(action)
         action.add_argument(
-            "--patent-source-root", type=Path, default=Path.home() / "Desktop" / "patent"
+            "--patent-source-root", type=Path
         )
         action.add_argument("--workspace-root", type=Path, default=Path("workspace"))
     provide = case_commands.add_parser("provide-pdf", help="submit one local target PDF")
@@ -553,7 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
     provide_paper.add_argument("--paper-round-id", required=True)
     provide_paper.add_argument("--doc-id")
     provide_paper.add_argument(
-        "--patent-source-root", type=Path, default=Path.home() / "Desktop" / "patent"
+        "--patent-source-root", type=Path
     )
     _add_runtime_options(provide_paper)
     provide_paper.add_argument("--workspace-root", type=Path, default=Path("workspace"))
@@ -570,7 +593,7 @@ def build_parser() -> argparse.ArgumentParser:
     manual.add_argument("--barrier-path")
     manual.add_argument("--barrier-sha256")
     manual.add_argument(
-        "--patent-source-root", type=Path, default=Path.home() / "Desktop" / "patent"
+        "--patent-source-root", type=Path
     )
     _add_runtime_options(manual)
     manual.add_argument("--workspace-root", type=Path, default=Path("workspace"))
@@ -665,40 +688,57 @@ def main(argv: list[str] | None = None) -> int:
                 locked_pdf_tools = None
                 public_doi_tools = None
                 try:
+                    base_m3 = (
+                        not any((
+                            args.m4_4, args.m4_5, args.m4_6, args.m4_8, args.m4_10,
+                            args.m4_11, args.m4_12a, args.m4_12b1,
+                            args.m5_1, args.m5_2, args.m5_3,
+                        ))
+                        and runtime_candidates is not None
+                        and {"search", "screen", "fetch", "compare"}
+                        <= set(runtime_candidates)
+                    )
+                    source_root = (
+                        _mcp_source_root(args)
+                        if execution_profile == "formal"
+                        and (requires_aminer or requires_anna or requires_ocr or base_m3)
+                        else args.patent_source_root
+                    )
                     if execution_profile == "formal" and (args.m4_4 or args.m4_11 or args.m4_12a or args.m4_12b1):
                         aminer = AminerMcpClient(
-                            load_aminer_source(environment=aminer_environment)
+                            load_aminer_source(source_root, environment=aminer_environment)
                         )
                         aminer.validate()
                     if execution_profile == "formal" and args.m4_5:
                         anna = AnnaMcpClient(
-                            load_anna_source(environment=anna_environment)
+                            load_anna_source(source_root, environment=anna_environment)
                         )
                         anna.validate()
                     if execution_profile == "formal" and (args.m4_6 or args.m4_8 or args.m4_10 or args.m4_11 or args.m4_12a or args.m4_12b1):
                         anna = AnnaMcpClient(
-                            load_anna_source(environment=anna_environment)
+                            load_anna_source(source_root, environment=anna_environment)
                         )
                         anna.validate()
                         if args.m4_10 or args.m4_11 or args.m4_12a or args.m4_12b1:
                             public_doi = PublicDoiClient()
                             public_doi.validate()
-                        pdf_mcp = PdfMcpClient(load_pdf_source(args.patent_source_root))
+                        pdf_mcp = PdfMcpClient(load_pdf_source(source_root))
                         pdf_mcp.validate()
                         paddle_ocr = OcrMcpClient(
                             load_ocr_source(
-                                args.patent_source_root, "paddleocr_vl",
+                                source_root, "paddleocr_vl",
                                 environment=paddle_environment,
                             )
                         )
                         deepseek_ocr = OcrMcpClient(
-                            load_ocr_source(args.patent_source_root, "deepseek_ocr_2")
+                            load_ocr_source(source_root, "deepseek_ocr_2")
                         )
                         ocr_root = args.workspace_root.resolve()
+                        caller_root = _mcp_caller_root(args.workspace_root)
                         paddle_ocr.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
                         deepseek_ocr.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
-                        paddle_ocr.source.environment["MCP_CALLER_WORKSPACE_ROOT"] = str(ocr_root)
-                        deepseek_ocr.source.environment["MCP_CALLER_WORKSPACE_ROOT"] = str(ocr_root)
+                        paddle_ocr.source.environment["MCP_CALLER_WORKSPACE_ROOT"] = str(caller_root)
+                        deepseek_ocr.source.environment["MCP_CALLER_WORKSPACE_ROOT"] = str(caller_root)
                         paddle_ocr.workspace_root = ocr_root
                         deepseek_ocr.workspace_root = ocr_root
                         if args.m4_8 or args.m4_10 or args.m4_11 or args.m4_12a or args.m4_12b1:
@@ -724,12 +764,8 @@ def main(argv: list[str] | None = None) -> int:
                                 public_doi.tool_adapters()
                                 if public_doi is not None else None
                             )
-                    if execution_profile == "formal" and not args.m4_4 and not args.m4_5 and not args.m4_6 and not args.m4_8 and not args.m4_10 and not args.m4_11 and not args.m4_12a and not args.m4_12b1 and not args.m5_1 and not args.m5_2 and not args.m5_3 and (
-                        runtime_candidates is not None
-                        and {"search", "screen", "fetch", "compare"}
-                        <= set(runtime_candidates)
-                    ):
-                        source = load_patent_source(args.patent_source_root)
+                    if execution_profile == "formal" and base_m3:
+                        source = load_patent_source(source_root)
                         epo = EpoMcpClient(source)
                         epo.validate()
                         compare_sources = formal_compare_fetch_sources()

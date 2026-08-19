@@ -166,6 +166,26 @@ def load_mcp_environment(
     return values
 
 
+def load_mcp_source_root(
+    secrets_path: Path = Path("config/secrets.local.toml"),
+) -> Path:
+    document = _read(secrets_path)
+    mcp = document.get("mcp")
+    value = mcp.get("source_root") if isinstance(mcp, dict) else None
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ConfigError("mcp.source_root is missing or malformed")
+    path = Path(value)
+    if not path.is_absolute():
+        raise ConfigError("mcp.source_root must be an absolute path")
+    try:
+        path = path.resolve(strict=True)
+    except OSError:
+        raise ConfigError("mcp.source_root is unavailable") from None
+    if not path.is_dir() or path in {Path(path.anchor), Path.home().resolve()}:
+        raise ConfigError("mcp.source_root is unavailable")
+    return path
+
+
 def _string_list(value: object, *, allow_empty: bool = False) -> bool:
     return (
         isinstance(value, list)
