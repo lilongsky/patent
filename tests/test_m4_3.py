@@ -1,8 +1,10 @@
 import json
+import hashlib
 import sqlite3
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -46,6 +48,75 @@ def fetch_success(doc_id):
             "Description\nClassification.\n\nClaims\n1. Claim."
         ),
     }
+
+
+def patsnap_evidence(request, *, publication_number="EP1234567A1", total_results=1):
+    role = "probe" if request["probe"] else "materialize"
+    cutoff = datetime.strptime(request["pub_date_before"], "%Y%m%d").date()
+    normalized_query = (
+        f'{request["query_text"].strip()} AND PBDT:[* TO '
+        f'{(cutoff - timedelta(days=1)):%Y%m%d}]'
+    )
+    query_sha256 = hashlib.sha256(normalized_query.encode()).hexdigest()
+    results = [] if request["probe"] else [{"pn": publication_number}]
+    body = json.dumps({
+        "status": True,
+        "error_code": 0,
+        "data": {
+            "results": results,
+            "result_count": len(results),
+            "total_search_result_count": total_results,
+        },
+    })
+    return {
+        "schema_version": "patsnap-mcp-evidence-v1",
+        "evidence_schema_version": 3,
+        "provider": "patsnap",
+        "tool": "search_patents",
+        "recorded_at": "2026-08-20T00:00:00Z",
+        "query_sha256": query_sha256,
+        "pub_date_before": request["pub_date_before"],
+        "call_role": role,
+        "call_receipt": f"receipt-{role}",
+        "query_validation": {
+            "normalized_query": normalized_query,
+            "has_tacd": True,
+        },
+        "request": {
+            "method": "POST",
+            "path": "/search/patent/query-search-patent/v2",
+            "body": json.dumps({
+                "query_text": normalized_query,
+                "limit": 1 if request["probe"] else 100,
+                "offset": 0,
+            }),
+            "output_file": request["output_file"],
+            "probe": request["probe"],
+            "call_role": role,
+        },
+        "response": {"http_status": 200, "body": body},
+    }
+
+
+def patsnap_summary(request, *, total_results=1, returned_results=None):
+    cutoff = datetime.strptime(request["pub_date_before"], "%Y%m%d").date()
+    normalized_query = (
+        f'{request["query_text"].strip()} AND PBDT:[* TO '
+        f'{(cutoff - timedelta(days=1)):%Y%m%d}]'
+    )
+    result = {
+        "status": "success",
+        "provider": "patsnap",
+        "tool": "search_patents",
+        "probe": request["probe"],
+        "total_results": total_results,
+        "limit": 1 if request["probe"] else request["max_results"],
+        "query_sha256": hashlib.sha256(normalized_query.encode()).hexdigest(),
+        "saved_to": request["output_file"],
+    }
+    if not request["probe"]:
+        result["returned_results"] = returned_results if returned_results is not None else 1
+    return result
 
 
 def agents(decide, *, selected_doc_id=None, observed=None, compare_hook=None):
@@ -407,22 +478,25 @@ class M43Test(unittest.TestCase):
     def test_gap_search_registers_real_provider_evidence(self):
         base_doc, gap_doc = "EP2022000001A1", "EP1234567A1"
         provider_calls = []
+        patsnap_requests = []
+        patsnap_max_results = []
+        epo_search_calls = []
         observed = []
+        failed_wrapper_seen = []
 
         def patsnap_search(request):
             provider_calls.append("patsnap_search")
+            patsnap_requests.append((request["query_text"], request["probe"]))
+            patsnap_max_results.append(request["max_results"])
             self.assertFalse(Path(request["output_file"]).exists())
-            Path(request["output_file"]).write_text(json.dumps({
-                "provider": "patsnap", "tool": "search_patents", "call_role": "materialize",
-                "response": {"http_status": 200, "body": json.dumps({
-                    "status": True, "error_code": 0,
-                    "data": {"results": [{"pn": gap_doc}]},
-                })},
-            }), encoding="utf-8")
-            return {
-                "status": "success", "saved_to": request["output_file"],
-                "total_results": 1, "returned_results": 1,
-            }
+            Path(request["output_file"]).write_text(
+                json.dumps(patsnap_evidence(request, publication_number=gap_doc)),
+                encoding="utf-8",
+            )
+            if len(provider_calls) == 1:
+                failed_wrapper_seen.append(True)
+                return {"status": "failed", "error_class": "provider_failed"}
+            return patsnap_summary(request)
 
         def epo_abstracts(request):
             provider_calls.append("epo_abstracts")
@@ -448,7 +522,19 @@ class M43Test(unittest.TestCase):
                 for item in context["previous_compare_evidence"]:
                     context["read_file"](item["artifact_path"])
                 context["read_file"](context["previous_coverage_path"])
-                receipt = context["gap_search"]("TACD=(object)")
+                self.assertEqual(
+                    context["gap_search"]({"zh_query": "bad", "en_query": "TACD=(object)"}),
+                    {"status": "failed", "error_class": "invalid_tool_args"},
+                )
+                receipt = context["gap_search"]({
+                    "zh_query": "TACD=(中文)", "en_query": "TACD=(object)",
+                })
+                self.assertEqual(
+                    context["gap_search"]({
+                        "zh_query": "TACD=(中文)", "en_query": "TACD=(object)",
+                    }),
+                    {"status": "failed", "error_class": "gap_search_already_attempted"},
+                )
             else:
                 receipt = context["epo_search"]("ti=object")
             return {"selected_doc_id": receipt["candidates"][0]["doc_id"]}
@@ -477,11 +563,15 @@ class M43Test(unittest.TestCase):
             ]}
 
         m3_agents = {"search": search, "screen": screen, "fetch": fetch, "compare": compare}
+        def epo_search(request):
+            epo_search_calls.append(request)
+            return {
+                "status": "success", "results": [candidate(base_doc)], "total_results": 1,
+            }
+
         kwargs = {
             "m3_agents": m3_agents,
-            "epo_search": lambda _request: {
-                "status": "success", "results": [candidate(base_doc)], "total_results": 1,
-            },
+            "epo_search": epo_search,
             "compare_fetch_source": lambda context: fetch_success(context["doc_id"]),
             "patsnap_search": patsnap_search,
             "epo_abstracts": epo_abstracts,
@@ -489,7 +579,19 @@ class M43Test(unittest.TestCase):
         self.assertEqual(self.run_m4_3(**kwargs)["status"], "m4_3_round_complete")
         self.assertEqual(self.run_m4_3(**kwargs, resume=True)["status"], "m4_3_coverage_closed")
         self.assertEqual(observed, [base_doc, gap_doc])
-        self.assertEqual(provider_calls, ["patsnap_search", "epo_abstracts"])
+        self.assertEqual(
+            provider_calls,
+            ["patsnap_search"] * 4 + ["epo_abstracts"],
+        )
+        self.assertEqual(failed_wrapper_seen, [True])
+        self.assertEqual(patsnap_requests, [
+            ("TACD=(中文)", True), ("TACD=(中文)", False),
+            ("TACD=(object)", True), ("TACD=(object)", False),
+        ])
+        self.assertEqual(
+            patsnap_max_results, [100] * 4
+        )
+        self.assertEqual(len(epo_search_calls), 1)
         search_selection = current_selection(self.database, CASE_ID, "search:round_002")
         search_value = json.loads((self.workspace / search_selection["artifact_path"]).read_text())
         self.assertEqual(search_value["candidate"]["doc_id"], gap_doc)
@@ -505,12 +607,12 @@ class M43Test(unittest.TestCase):
                 "SELECT tool_name FROM tool_calls WHERE task_key = 'search:round_002' "
                 "AND tool_name IN ('patsnap_search', 'epo_abstracts') ORDER BY call_seq"
             )]
-        self.assertEqual(len(paths), 2)
+        self.assertEqual(len(paths), 5)
         self.assertTrue(all("gap_patsnap" in path or "gap_epo" in path for path in paths))
         self.assertEqual(tools, provider_calls)
         self.assertFalse(any(self.workspace.rglob(".gap_*.json")))
 
-    def test_gap_search_malformed_evidence_falls_back_without_screening_bad_candidate(self):
+    def test_gap_search_wrapper_mismatch_falls_back_without_screening_bad_candidate(self):
         base_doc, fallback_doc, bad_doc = (
             "EP2022000001A1", "EP2022000002A1", "EP1234567A1",
         )
@@ -518,11 +620,13 @@ class M43Test(unittest.TestCase):
         base_agents = agents(lambda _doc_id: "selected", observed=observed)
 
         def patsnap_search(request):
-            Path(request["output_file"]).write_bytes(b"not-json")
-            return {
-                "status": "success", "saved_to": request["output_file"],
-                "total_results": 1, "returned_results": 1,
-            }
+            Path(request["output_file"]).write_text(
+                json.dumps(patsnap_evidence(request, publication_number=bad_doc)),
+                encoding="utf-8",
+            )
+            summary = patsnap_summary(request)
+            summary["total_results"] = 2
+            return summary
 
         def epo_abstracts(_request):
             self.fail("malformed PatSnap evidence must not reach EPO abstracts")
@@ -532,7 +636,9 @@ class M43Test(unittest.TestCase):
                 return base_agents["search"](context)
             context["read_file"](context["task_info_path"])
             context["read_file"](context["feature_path"])
-            failed = context["gap_search"]("TACD=(object)")
+            failed = context["gap_search"]({
+                "zh_query": "TACD=(object)", "en_query": "TACD=(object)",
+            })
             self.assertEqual(failed, {"status": "failed", "error_class": "gap_search_failed"})
             receipt = context["epo_search"]("ti=classification")
             return {"selected_doc_id": receipt["candidates"][0]["doc_id"]}
@@ -575,17 +681,11 @@ class M43Test(unittest.TestCase):
         observed = []
 
         def patsnap_search(request):
-            Path(request["output_file"]).write_text(json.dumps({
-                "provider": "patsnap", "tool": "search_patents", "call_role": "materialize",
-                "response": {"http_status": 200, "body": json.dumps({
-                    "status": True, "error_code": 0,
-                    "data": {"results": [{"pn": gap_doc}]},
-                })},
-            }), encoding="utf-8")
-            return {
-                "status": "success", "saved_to": request["output_file"],
-                "total_results": 1, "returned_results": 1,
-            }
+            Path(request["output_file"]).write_text(
+                json.dumps(patsnap_evidence(request, publication_number=gap_doc)),
+                encoding="utf-8",
+            )
+            return patsnap_summary(request)
 
         def epo_abstracts(_request):
             self.fail("PatSnap artifact errors must not reach EPO abstracts")
@@ -600,7 +700,9 @@ class M43Test(unittest.TestCase):
             for item in context["previous_compare_evidence"]:
                 context["read_file"](item["artifact_path"])
             context["read_file"](context["previous_coverage_path"])
-            receipt = context["gap_search"]("TACD=(object)")
+            receipt = context["gap_search"]({
+                "zh_query": "TACD=(object)", "en_query": "TACD=(object)",
+            })
             fallback_calls.append(receipt)
             fallback = context["epo_search"]("ti=classification")
             return {"selected_doc_id": fallback["candidates"][0]["doc_id"]}
@@ -657,17 +759,11 @@ class M43Test(unittest.TestCase):
         observed = []
 
         def patsnap_search(request):
-            Path(request["output_file"]).write_text(json.dumps({
-                "provider": "patsnap", "tool": "search_patents", "call_role": "materialize",
-                "response": {"http_status": 200, "body": json.dumps({
-                    "status": True, "error_code": 0,
-                    "data": {"results": [{"pn": gap_doc}]},
-                })},
-            }), encoding="utf-8")
-            return {
-                "status": "success", "saved_to": request["output_file"],
-                "total_results": 1, "returned_results": 1,
-            }
+            Path(request["output_file"]).write_text(
+                json.dumps(patsnap_evidence(request, publication_number=gap_doc)),
+                encoding="utf-8",
+            )
+            return patsnap_summary(request)
 
         def epo_abstracts(request):
             number = request["publication_numbers"][0]
@@ -694,7 +790,9 @@ class M43Test(unittest.TestCase):
             for item in context["previous_compare_evidence"]:
                 context["read_file"](item["artifact_path"])
             context["read_file"](context["previous_coverage_path"])
-            receipt = context["gap_search"]("TACD=(object)")
+            receipt = context["gap_search"]({
+                "zh_query": "TACD=(object)", "en_query": "TACD=(object)",
+            })
             fallback_calls.append(receipt)
             fallback = context["epo_search"]("ti=classification")
             return {"selected_doc_id": fallback["candidates"][0]["doc_id"]}
@@ -740,10 +838,11 @@ class M43Test(unittest.TestCase):
                 "WHERE task_key = 'search:round_002' "
                 "AND tool_name IN ('patsnap_search', 'epo_abstracts') ORDER BY call_seq"
             ).fetchall()
-        self.assertEqual(rows, [
-            ("patsnap_search", "completed", None),
-            ("epo_abstracts", "failed", "gap_search_failed"),
-        ])
+        self.assertEqual(
+            rows,
+            [("patsnap_search", "completed", None)] * 4
+            + [("epo_abstracts", "failed", "gap_search_failed")],
+        )
         self.assertFalse(any(self.workspace.rglob(".gap_*.json")))
 
     def test_gap_search_all_unavailable_abstracts_falls_back_to_epo_search(self):
@@ -754,17 +853,12 @@ class M43Test(unittest.TestCase):
         fallback_calls = []
 
         def patsnap_search(request):
-            Path(request["output_file"]).write_text(json.dumps({
-                "provider": "patsnap", "tool": "search_patents", "call_role": "materialize",
-                "response": {"http_status": 200, "body": json.dumps({
-                    "status": True, "error_code": 0,
-                    "data": {"results": [{"pn": gap_doc}]},
-                })},
-            }), encoding="utf-8")
-            return {
-                "status": "success", "saved_to": request["output_file"],
-                "total_results": 1, "returned_results": 1,
-            }
+            self.assertTrue(request["probe"])
+            Path(request["output_file"]).write_text(
+                json.dumps(patsnap_evidence(request, publication_number=gap_doc, total_results=0)),
+                encoding="utf-8",
+            )
+            return patsnap_summary(request, total_results=0, returned_results=0)
 
         def epo_abstracts(request):
             number = request["publication_numbers"][0]
@@ -793,7 +887,9 @@ class M43Test(unittest.TestCase):
             for item in context["previous_compare_evidence"]:
                 context["read_file"](item["artifact_path"])
             context["read_file"](context["previous_coverage_path"])
-            failed = context["gap_search"]("TACD=(object)")
+            failed = context["gap_search"]({
+                "zh_query": "TACD=(object)", "en_query": "TACD=(object)",
+            })
             self.assertEqual(failed, {"status": "failed", "error_class": "gap_search_failed"})
             fallback_calls.append(failed)
             receipt = context["epo_search"]("ti=classification")
@@ -840,12 +936,84 @@ class M43Test(unittest.TestCase):
             [(tool, status, error) for tool, status, error in rows if tool in {
                 "patsnap_search", "epo_abstracts",
             }],
-            [
-                ("patsnap_search", "completed", None),
-                ("epo_abstracts", "failed", "gap_search_failed"),
-            ],
+            [("patsnap_search", "completed", None)] * 2,
         )
         self.assertFalse(any(self.workspace.rglob(".gap_*.json")))
+
+    def test_gap_search_cap_stops_before_materialize_without_epo_fallback(self):
+        base_doc, fallback_doc = "EP2022000001A1", "EP2022000002A1"
+        patsnap_requests = []
+        observed = []
+        base_agents = agents(lambda _doc_id: "selected", observed=observed)
+
+        def patsnap_search(request):
+            patsnap_requests.append(request)
+            Path(request["output_file"]).write_text(
+                json.dumps(patsnap_evidence(request, publication_number=fallback_doc)),
+                encoding="utf-8",
+            )
+            return patsnap_summary(request)
+
+        def epo_abstracts(_request):
+            self.fail("cap before materialize must not call EPO abstracts")
+
+        def search(context):
+            if context.get("search_goal") != "gap_search":
+                return base_agents["search"](context)
+            context["read_file"](context["task_info_path"])
+            context["read_file"](context["feature_path"])
+            for item in context["previous_compare_evidence"]:
+                context["read_file"](item["artifact_path"])
+            context["read_file"](context["previous_coverage_path"])
+            capped = context["gap_search"]({
+                "zh_query": "TACD=(中文)", "en_query": "TACD=(object)",
+            })
+            self.assertEqual(capped, {
+                "status": "failed", "error_class": "P002_CALL_CAP_REACHED",
+            })
+            return {"selected_doc_id": fallback_doc}
+
+        def compare(context):
+            for key, value in context["packet"]["inputs"].items():
+                values = value if key == "previous_compares" else [value]
+                for path, _sha256 in values:
+                    context["read_file"](path)
+            gap_closed = context["packet"].get("round", {}).get("round_id") == "round_002"
+            return {"feature_comparisons": [
+                {"feature_id": "F1", "conclusion": "disclosed", "evidence": "Object data."},
+                {"feature_id": "F2", "conclusion": "disclosed" if gap_closed else "not_disclosed",
+                 "evidence": "Classification." if gap_closed else "No classification."},
+            ]}
+
+        m3_agents = {**base_agents, "search": search, "compare": compare}
+        kwargs = {
+            "m3_agents": m3_agents,
+            "epo_search": lambda request: {
+                "status": "success",
+                "results": [candidate(
+                    fallback_doc if "classification" in request["keywords"] else base_doc
+                )],
+                "total_results": 1,
+            },
+            "compare_fetch_source": lambda context: fetch_success(context["doc_id"]),
+        }
+        self.assertEqual(self.run_m4_3(**kwargs)["status"], "m4_3_round_complete")
+        with mock.patch.object(runner, "PATSNAP_P002_CALL_CAP", 1):
+            with self.assertRaisesRegex(M2Error, "selected no candidate"):
+                self.run_m4_3(
+                    **kwargs, patsnap_search=patsnap_search,
+                    epo_abstracts=epo_abstracts, resume=True,
+                )
+        self.assertEqual(len(patsnap_requests), 1)
+        self.assertTrue(patsnap_requests[0]["probe"])
+        self.assertIsNone(current_selection(self.database, CASE_ID, "search:round_002"))
+        with sqlite3.connect(self.database) as connection:
+            rows = connection.execute(
+                "SELECT status, error_class FROM tool_calls "
+                "WHERE task_key = 'search:round_002' AND tool_name = 'patsnap_search' "
+                "ORDER BY call_seq"
+            ).fetchall()
+        self.assertEqual(rows, [("completed", None), ("failed", "P002_CALL_CAP_REACHED")])
 
     def test_failed_selected_fetch_keeps_barrier_open_and_resume_fills_only_gap(self):
         good_doc, failed_doc = "US20220000001A1", "US20220000002A1"

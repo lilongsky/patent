@@ -8,6 +8,7 @@ import subprocess
 import threading
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -77,6 +78,105 @@ _PATSNAP_PUBLICATION_FIELDS = (
     "publicationNumber",
 )
 _PATSNAP_PUBLICATION_RE = re.compile(r"^[A-Z]{2}[0-9]{1,15}[A-Z][0-9]?$")
+PATSNAP_PROBE_ACCEPTED_MAX_RESULTS = 100
+
+
+def project_patsnap_probe_receipt(
+    path: Path,
+    *,
+    query_text: str,
+    pub_date_before: str,
+    output_file: str,
+) -> dict:
+    """Project one immutable Go P002 probe bound to this provider call."""
+    try:
+        if (
+            not isinstance(query_text, str)
+            or not isinstance(pub_date_before, str)
+            or not isinstance(output_file, str)
+            or re.fullmatch(r"\d{8}", pub_date_before) is None
+        ):
+            raise ValueError
+        query_text = query_text.strip()
+        cutoff = datetime.strptime(pub_date_before, "%Y%m%d").date()
+        upper_bound = cutoff - timedelta(days=1)
+        if upper_bound.strftime("%Y%m%d") < "19000101":
+            raise ValueError
+        normalized_query = f"{query_text} AND PBDT:[* TO {upper_bound:%Y%m%d}]"
+        expected_query_sha256 = hashlib.sha256(normalized_query.encode()).hexdigest()
+        with path.open("r", encoding="utf-8") as handle:
+            evidence = json.load(handle)
+        if (
+            not isinstance(evidence, dict)
+            or evidence.get("schema_version") != "patsnap-mcp-evidence-v1"
+            or evidence.get("evidence_schema_version") != 3
+            or evidence.get("provider") != "patsnap"
+            or evidence.get("tool") != "search_patents"
+            or evidence.get("call_role") != "probe"
+            or not isinstance(evidence.get("query_sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", evidence["query_sha256"]) is None
+            or evidence.get("query_sha256") != expected_query_sha256
+            or evidence.get("pub_date_before") != pub_date_before
+        ):
+            raise ValueError
+        request = evidence.get("request")
+        response = evidence.get("response")
+        validation = evidence.get("query_validation")
+        if (
+            not isinstance(request, dict)
+            or request.get("probe") is not True
+            or request.get("call_role") != "probe"
+            or request.get("output_file") != output_file
+            or not isinstance(request.get("body"), str)
+            or not isinstance(response, dict)
+            or type(response.get("http_status")) is not int
+            or not 200 <= response["http_status"] < 300
+            or response.get("error") not in (None, "")
+            or not isinstance(response.get("body"), str)
+            or not isinstance(validation, dict)
+            or validation.get("has_tacd") is not True
+            or validation.get("normalized_query") != normalized_query
+        ):
+            raise ValueError
+        request_body = json.loads(request["body"])
+        if (
+            not isinstance(request_body, dict)
+            or request_body.get("query_text") != normalized_query
+            or type(request_body.get("limit")) is not int
+            or request_body["limit"] != 1
+            or type(request_body.get("offset")) is not int
+            or request_body["offset"] != 0
+        ):
+            raise ValueError
+        envelope = json.loads(response["body"])
+        data = envelope.get("data") if isinstance(envelope, dict) else None
+        if (
+            not isinstance(envelope, dict)
+            or envelope.get("status") is not True
+            or type(envelope.get("error_code")) is not int
+            or envelope["error_code"] != 0
+            or not isinstance(data, dict)
+            or not isinstance(data.get("results"), list)
+            or type(data.get("result_count")) is not int
+            or data["result_count"] < 0
+            or type(data.get("total_search_result_count")) is not int
+            or data["total_search_result_count"] < 0
+        ):
+            raise ValueError
+        total_results = data["total_search_result_count"]
+        return {
+            "accepted": 1 <= total_results <= PATSNAP_PROBE_ACCEPTED_MAX_RESULTS,
+            "total_results": total_results,
+            "query_sha256": evidence["query_sha256"],
+            "normalized_query": normalized_query,
+            "pub_date_before": pub_date_before,
+            "saved_to": output_file,
+            "role": "probe",
+            "limit": 1,
+            "returned_results": data["result_count"],
+        }
+    except (OSError, TypeError, UnicodeError, ValueError, json.JSONDecodeError):
+        raise PatsnapMcpError("patsnap_evidence_invalid") from None
 
 
 def project_patsnap_materialize_publication_numbers(path: Path) -> list[str]:

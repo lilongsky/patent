@@ -1,4 +1,5 @@
 import json
+import hashlib
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ from patent_review.patsnap_mcp import (  # noqa: E402
     PatsnapSource,
     load_patsnap_source,
     project_patsnap_materialize_publication_numbers,
+    project_patsnap_probe_receipt,
 )
 
 
@@ -217,6 +219,85 @@ class PatsnapClientTest(unittest.TestCase):
                     }), encoding="utf-8")
                     with self.assertRaisesRegex(PatsnapMcpError, "patsnap_evidence_invalid"):
                         project_patsnap_materialize_publication_numbers(evidence)
+
+    def test_probe_acceptance_comes_from_registered_provider_body(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / "probe.json"
+            cutoff = "20220102"
+            normalized_query = "TACD:(sensor) AND PBDT:[* TO 20220101]"
+            query_sha256 = hashlib.sha256(normalized_query.encode()).hexdigest()
+            evidence.write_text(json.dumps({
+                "schema_version": "patsnap-mcp-evidence-v1",
+                "evidence_schema_version": 3,
+                "provider": "patsnap",
+                "tool": "search_patents",
+                "query_sha256": query_sha256,
+                "pub_date_before": cutoff,
+                "call_role": "probe",
+                "query_validation": {
+                    "normalized_query": normalized_query, "has_tacd": True,
+                },
+                "request": {
+                    "method": "POST",
+                    "path": "/search/patent/query-search-patent/v2",
+                    "body": json.dumps({
+                        "query_text": normalized_query, "limit": 1, "offset": 0,
+                    }),
+                    "probe": True, "call_role": "probe", "output_file": str(evidence),
+                },
+                "response": {
+                    "http_status": 200,
+                    "body": json.dumps({
+                        "status": True, "error_code": 0,
+                        "data": {
+                            "results": [], "result_count": 0,
+                            "total_search_result_count": 1,
+                        },
+                    }),
+                },
+            }), encoding="utf-8")
+            self.assertTrue(project_patsnap_probe_receipt(
+                evidence,
+                query_text="TACD:(sensor)",
+                pub_date_before=cutoff,
+                output_file=str(evidence),
+            )["accepted"])
+            value = json.loads(evidence.read_text(encoding="utf-8"))
+            with self.assertRaisesRegex(PatsnapMcpError, "patsnap_evidence_invalid"):
+                project_patsnap_probe_receipt(
+                    evidence,
+                    query_text="TACD:(other)",
+                    pub_date_before=cutoff,
+                    output_file=str(evidence),
+                )
+            with self.assertRaisesRegex(PatsnapMcpError, "patsnap_evidence_invalid"):
+                project_patsnap_probe_receipt(
+                    evidence,
+                    query_text="TACD:(sensor)",
+                    pub_date_before="20220103",
+                    output_file=str(evidence),
+                )
+            with self.assertRaisesRegex(PatsnapMcpError, "patsnap_evidence_invalid"):
+                project_patsnap_probe_receipt(
+                    evidence,
+                    query_text="TACD:(sensor)",
+                    pub_date_before=cutoff,
+                    output_file=str(evidence.with_name("other.json")),
+                )
+            value["response"]["body"] = json.dumps({
+                "status": True, "error_code": 0,
+                "data": {
+                    "results": [], "result_count": 0,
+                    "total_search_result_count": 101,
+                },
+            })
+            evidence.write_text(json.dumps(value), encoding="utf-8")
+            self.assertFalse(project_patsnap_probe_receipt(
+                evidence,
+                query_text="TACD:(sensor)",
+                pub_date_before=cutoff,
+                output_file=str(evidence),
+            )["accepted"])
 
 
 if __name__ == "__main__":

@@ -54,7 +54,10 @@ from .model_client import (
     technical_error_class,
 )
 from .epo_mcp import project_epo_abstract_candidates
-from .patsnap_mcp import project_patsnap_materialize_publication_numbers
+from .patsnap_mcp import (
+    project_patsnap_materialize_publication_numbers,
+    project_patsnap_probe_receipt,
+)
 from .public_doi import (
     PUBLIC_DOI_ERROR_CLASSES,
     PUBLIC_DOI_MAX_BYTES,
@@ -70,6 +73,7 @@ TARGET_FETCH_SOURCES = (
     "epo_fulltext",
 )
 FETCH_SOURCE_LIMIT = 8
+PATSNAP_P002_CALL_CAP = 4
 M45_SCHEMA_VERSION = 2
 M45_ANNA_RESPONSE_SCHEMA_VERSION = 1
 M46_SCHEMA_VERSION = 3
@@ -179,8 +183,13 @@ doc_id from a usable epo_search receipt; never invent, normalize, or reorder an 
 Use EPO OPS CQL assignment syntax such as `(ta=interface AND ta=message AND
 ta=generat*)`; never use `ta any`, `ti any`, `all`, or `pd <=`. The Runner applies the
 cutoff separately. An `epo_cql_invalid` receipt means correct this syntax before retrying.
-For gap_search, call gap_search first; if it fails, you may call epo_search. For
-novelty_search, use only epo_search.
+For gap_search, call gap_search exactly once with the two top-level string fields
+`zh_query` and `en_query`; the Runner fixes Chinese
+probe -> same-query materialize -> English probe -> same-query materialize order. Only
+after an ordinary gap failure may you call epo_search; a P002 call-cap failure stops the
+round, and an accepted PatSnap materialize forbids that fallback. Repeated gap_search calls
+never retry the provider. For novelty_search,
+use only epo_search.
 The Runner owns persistence, call budgets, later rounds, and output files.""",
     "screen": """You are the formal M3 single-candidate patent Screen Agent. Read the exact
 Runner-provided Search result first. Assess only the supplied candidate against the search
@@ -4761,8 +4770,8 @@ def create_langchain_m3_agent(
                 "status": "failed", "error_class": "mcp_protocol_error",
             }
 
-    def gap_search(query: str) -> dict:
-        """Run the bounded PatSnap-to-EPO gap search when the Runner allows it."""
+    def gap_search(zh_query: str, en_query: str) -> dict:
+        """Run one Runner-owned bilingual PatSnap-to-EPO gap search."""
         with tool_lock:
             if active_context.get("search_goal") != "gap_search":
                 return {"status": "failed", "error_class": "source_not_allowed"}
@@ -4770,7 +4779,10 @@ def create_langchain_m3_agent(
                 "patsnap_search", "epo_abstracts", "gap_search",
             )):
                 return {"status": "failed", "error_class": "unavailable"}
-            return active_context["gap_search"](query)
+            return active_context["gap_search"]({
+                "zh_query": zh_query,
+                "en_query": en_query,
+            })
 
     def fetch_source(source: str, doc_id: str) -> dict:
         """Acquire one exact publication from one Runner-approved source."""
@@ -7022,9 +7034,27 @@ def _run_m3(
     if candidate_position > 1 and state["search"] is None:
         raise M2Error("candidate continuation requires a selected Search receipt")
     if state["search"] is None:
-        calls = {"tool_seq": 0, "epo": 0, "receipts": []}
+        calls = {
+            "tool_seq": 0, "epo": 0, "receipts": [], "p002": 0,
+            "p002_cap_reached": False,
+        }
+        gap_state = {
+            "invoked": False,
+            "provider_attempted": False,
+            "accepted_materialize": False,
+        }
+        run_attempt_id = None
 
         def invoke(context, agent):
+            nonlocal run_attempt_id
+            if run_attempt_id != context["_attempt_id"]:
+                run_attempt_id = context["_attempt_id"]
+                calls.update(
+                    tool_seq=0, epo=0, receipts=[], p002=0, p002_cap_reached=False
+                )
+                gap_state.update(
+                    invoked=False, provider_attempted=False, accepted_materialize=False
+                )
             def next_seq():
                 calls["tool_seq"] += 1
                 return calls["tool_seq"]
@@ -7032,20 +7062,35 @@ def _run_m3(
             def read_file(path):
                 return _read_agent_file(workspace, context, search_key, next_seq(), path)
 
-            def gap_search(query):
+            def gap_search(request):
                 failure = {"status": "failed", "error_class": "gap_search_failed"}
                 if round_context is None or round_context.get("search_goal") != "gap_search":
                     return {"status": "failed", "error_class": "source_not_allowed"}
+                if gap_state["invoked"]:
+                    return {"status": "failed", "error_class": "gap_search_already_attempted"}
+                if not isinstance(request, Mapping) or set(request) != {"zh_query", "en_query"}:
+                    return {"status": "failed", "error_class": "invalid_tool_args"}
+                queries = (("zh", request["zh_query"]), ("en", request["en_query"]))
+                if any(
+                    not isinstance(query, str)
+                    or not query.strip()
+                    or len(query) > 3000
+                    or "TACD" not in query.upper()
+                    for _language, query in queries
+                ):
+                    return {"status": "failed", "error_class": "invalid_tool_args"}
+                cap = round_context.get("patsnap_p002_call_cap", PATSNAP_P002_CALL_CAP)
+                if type(cap) is not int or cap < 1:
+                    return {"status": "failed", "error_class": "P002_CALL_CAP_INVALID"}
+                gap_state["invoked"] = True
                 if not callable(patsnap_search) or not callable(epo_abstracts):
                     return {"status": "failed", "error_class": "unavailable"}
-                if not isinstance(query, str) or not query.strip() or len(query) > 3000:
-                    return failure
-                if "TACD" not in query.upper():
-                    return failure
 
                 evidence_dir = workspace / context["_attempt_dir"] / "evidence"
                 evidence_dir.mkdir(parents=True, exist_ok=True)
                 temporary_paths = []
+                evidence_records = []
+                accepted_numbers = []
 
                 def temporary_path(prefix):
                     descriptor, value = tempfile.mkstemp(
@@ -7065,210 +7110,349 @@ def _run_m3(
                         except OSError:
                             pass
 
-                def end_provider(
-                    call_seq, response, *, success, artifact=None, summary=None
-                ):
+                def end_provider(call_seq, response, *, success, artifact=None, summary=None, error_class=None):
                     _record_tool_end(
                         database, case_id, search_key, context["_attempt_id"], call_seq,
                         {"status": "success" if success else "failed"},
-                        error_class=None if success else "gap_search_failed",
+                        error_class=None if success else (error_class or "gap_search_failed"),
                         result_summary=summary or {
                             "status": "success" if success else "failed",
-                            "error_class": None if success else "gap_search_failed",
+                            "error_class": None if success else (error_class or "gap_search_failed"),
                         },
                         artifact=artifact,
                         include_size=False,
                     )
 
-                patsnap_output = temporary_path("gap_patsnap")
-                patsnap_request = {
-                    "query_text": query,
-                    "probe": False,
-                    "max_results": 80,
-                    "pub_date_before": inputs["task_info"]["prior_art_cutoff_date"],
-                    "output_file": str(patsnap_output.resolve()),
-                    "workspace_root": str(workspace.resolve()),
-                }
-                patsnap_seq = next_seq()
-                _record_tool_start(
-                    database, case_id, search_key, context["_attempt_id"], patsnap_seq,
-                    "patsnap_search", execution_profile=profile,
-                    args={
-                        "query_sha256": hashlib.sha256(query.encode()).hexdigest(),
-                        "probe": False, "max_results": 80,
-                        "pub_date_before": patsnap_request["pub_date_before"],
-                    },
-                )
-                patsnap_artifact = None
-                try:
-                    response = patsnap_search(patsnap_request)
-                    if (
-                        not isinstance(response, dict)
-                        or response.get("status") != "success"
-                        or response.get("saved_to") != patsnap_request["output_file"]
-                        or type(response.get("total_results")) is not int
-                        or not 1 <= response["total_results"] <= 80
-                        or type(response.get("returned_results")) is not int
-                        or not 1 <= response["returned_results"] <= response["total_results"]
-                    ):
-                        end_provider(patsnap_seq, response, success=False)
-                        remove_temporary_paths()
-                        return failure
-                    relative = patsnap_output.resolve().relative_to(workspace.resolve()).as_posix()
-                    payload = secure_path(workspace, relative, must_exist=True).read_bytes()
-                    patsnap_artifact = _register_bytes(
-                        database, workspace, case_id, search_key, context["_attempt_id"],
-                        context["_attempt_dir"],
-                        f"evidence/gap_patsnap_{calls['tool_seq']:03d}.json",
-                        "search_receipt", payload,
-                    )
-                    numbers = project_patsnap_materialize_publication_numbers(
-                        secure_path(
-                            workspace, patsnap_artifact["relative_path"], must_exist=True
-                        )
-                    )
-                    known = {
-                        canonical
-                        for value in round_context.get("known_doc_ids", ())
-                        if (canonical := _canonical_doc_id(value)) is not None
+                def valid_summary(response, projected, *, probe):
+                    if not isinstance(response, dict):
+                        return False
+                    if response.get("status") == "failed":
+                        return True
+                    expected = {
+                        "status", "provider", "tool", "probe", "total_results", "limit",
+                        "query_sha256", "saved_to",
                     }
-                    numbers = [
-                        number for number in numbers
-                        if (_canonical_doc_id(number) or number) not in known
-                    ]
-                    if not numbers:
-                        end_provider(
-                            patsnap_seq, response, success=False,
-                            artifact=patsnap_artifact,
+                    if not probe:
+                        expected.add("returned_results")
+                    if (
+                        set(response) != expected
+                        or response.get("status") != "success"
+                        or response.get("provider") != "patsnap"
+                        or response.get("tool") != "search_patents"
+                        or response.get("probe") is not probe
+                        or response.get("saved_to") != projected["saved_to"]
+                        or response.get("total_results") != projected["total_results"]
+                        or response.get("limit") != projected["limit"]
+                        or response.get("query_sha256") != projected["query_sha256"]
+                        or not isinstance(response.get("query_sha256"), str)
+                        or re.fullmatch(r"[0-9a-f]{64}", response["query_sha256"]) is None
+                    ):
+                        return False
+                    if not probe and (
+                        response.get("returned_results") != projected["returned_results"]
+                    ):
+                        return False
+                    return True
+
+                def reserve_p002_call(language, query, probe):
+                    if calls["p002"] >= cap:
+                        calls["p002_cap_reached"] = True
+                        seq = next_seq()
+                        _record_tool_start(
+                            database, case_id, search_key, context["_attempt_id"], seq,
+                            "patsnap_search", execution_profile=profile,
+                            args={
+                                "language": language, "probe": probe, "cap": cap,
+                                "query_sha256": hashlib.sha256(query.encode()).hexdigest(),
+                            },
                         )
-                        remove_temporary_paths()
-                        return failure
-                    end_provider(
-                        patsnap_seq, response, success=True,
-                        artifact=patsnap_artifact,
-                        summary={
-                            "status": "success",
-                            "candidate_count": len(numbers),
-                            "evidence_path": patsnap_artifact["relative_path"],
+                        end_provider(
+                            seq, {"status": "failed"}, success=False,
+                            error_class="P002_CALL_CAP_REACHED",
+                        )
+                        return None
+                    calls["p002"] += 1
+                    gap_state["provider_attempted"] = True
+                    return next_seq()
+
+                def call_patsnap(language, query, *, probe, probe_meta=None):
+                    seq = reserve_p002_call(language, query, probe)
+                    if seq is None:
+                        return "cap", None, None
+                    output = temporary_path(f"gap_patsnap_{language}_{'probe' if probe else 'materialize'}")
+                    request_value = {
+                        "query_text": query,
+                        "probe": probe,
+                        "max_results": 100,
+                        "pub_date_before": inputs["task_info"]["prior_art_cutoff_date"],
+                        "output_file": str(output.resolve()),
+                        "workspace_root": str(workspace.resolve()),
+                    }
+                    _record_tool_start(
+                        database, case_id, search_key, context["_attempt_id"], seq,
+                        "patsnap_search", execution_profile=profile,
+                        args={
+                            "language": language, "probe": probe, "max_results": 100,
+                            "query_sha256": hashlib.sha256(query.encode()).hexdigest(),
+                            "pub_date_before": request_value["pub_date_before"],
                         },
                     )
-                except (ArtifactError, BusinessRuleError, M2Error, sqlite3.Error):
-                    end_provider(
-                        patsnap_seq, {"status": "failed"}, success=False,
-                        artifact=patsnap_artifact,
-                    )
-                    remove_temporary_paths()
-                    raise
-                except Exception:
-                    end_provider(
-                        patsnap_seq, {"status": "failed"}, success=False,
-                        artifact=patsnap_artifact,
-                    )
-                    remove_temporary_paths()
-                    return failure
-
-                epo_output = temporary_path("gap_epo")
-                epo_request = {
-                    "publication_numbers": numbers,
-                    "output_file": str(epo_output.resolve()),
-                    "workspace_root": str(workspace.resolve()),
-                }
-                epo_seq = next_seq()
-                _record_tool_start(
-                    database, case_id, search_key, context["_attempt_id"], epo_seq,
-                    "epo_abstracts", execution_profile=profile,
-                    args={"publication_count": len(numbers)},
-                )
-                epo_artifact = None
-                try:
-                    response = epo_abstracts(epo_request)
-                    if (
-                        not isinstance(response, dict)
-                        or response.get("status") != "success"
-                        or response.get("saved_to") != epo_request["output_file"]
-                    ):
-                        end_provider(epo_seq, response, success=False)
-                        return failure
-                    relative = epo_output.resolve().relative_to(workspace.resolve()).as_posix()
-                    payload = secure_path(workspace, relative, must_exist=True).read_bytes()
-                    epo_artifact = _register_bytes(
-                        database, workspace, case_id, search_key, context["_attempt_id"],
-                        context["_attempt_dir"],
-                        f"evidence/gap_epo_{calls['tool_seq']:03d}.json",
-                        "search_receipt", payload,
-                    )
-                    candidates = project_epo_abstract_candidates(
-                        secure_path(
-                            workspace, epo_artifact["relative_path"], must_exist=True
-                        ),
-                        numbers,
-                        inputs["task_info"]["prior_art_cutoff_date"],
-                    )
-                    if not candidates:
+                    response = {"status": "failed", "error_class": "source_exception"}
+                    artifact = None
+                    try:
+                        try:
+                            response = patsnap_search(request_value)
+                        except (ArtifactError, BusinessRuleError, M2Error, sqlite3.Error):
+                            raise
+                        except Exception:
+                            response = {"status": "failed", "error_class": "source_exception"}
+                        if not isinstance(response, dict):
+                            response = {"status": "failed", "error_class": "mcp_protocol_error"}
+                        if output.exists():
+                            relative = output.resolve().relative_to(workspace.resolve()).as_posix()
+                            payload = secure_path(workspace, relative, must_exist=True).read_bytes()
+                            artifact = _register_bytes(
+                                database, workspace, case_id, search_key, context["_attempt_id"],
+                                context["_attempt_dir"],
+                                f"evidence/gap_patsnap_{calls['p002']:03d}.json",
+                                "search_receipt", payload,
+                            )
+                            evidence_records.append({
+                                "language": language, "role": "probe" if probe else "materialize",
+                                "artifact": artifact,
+                            })
+                        if artifact is None:
+                            end_provider(seq, response, success=False, artifact=artifact)
+                            return "failure", None, None
+                        artifact_path = secure_path(
+                            workspace, artifact["relative_path"], must_exist=True
+                        )
+                        if probe:
+                            projected = project_patsnap_probe_receipt(
+                                artifact_path,
+                                query_text=request_value["query_text"],
+                                pub_date_before=request_value["pub_date_before"],
+                                output_file=request_value["output_file"],
+                            )
+                            if not valid_summary(response, projected, probe=True):
+                                end_provider(seq, response, success=False, artifact=artifact)
+                                return "failure", artifact, None
+                            end_provider(
+                                seq, response, success=True, artifact=artifact,
+                                summary={
+                                    "status": "success", "role": "probe",
+                                    "accepted": projected["accepted"],
+                                    "total_results": projected["total_results"],
+                                    "query_sha256": projected["query_sha256"],
+                                    "saved_to": projected["saved_to"],
+                                    "evidence_path": artifact["relative_path"],
+                                },
+                            )
+                            return "accepted" if projected["accepted"] else "unaccepted", artifact, projected
+                        materialize_evidence = json.loads(artifact_path.read_text(encoding="utf-8"))
+                        if (
+                            not isinstance(materialize_evidence, dict)
+                            or materialize_evidence.get("query_sha256") != probe_meta["query_sha256"]
+                            or materialize_evidence.get("pub_date_before") != probe_meta.get("pub_date_before")
+                            or not isinstance(materialize_evidence.get("request"), dict)
+                            or materialize_evidence["request"].get("probe") is not False
+                            or materialize_evidence["request"].get("call_role") != "materialize"
+                            or materialize_evidence["request"].get("output_file") != request_value["output_file"]
+                        ):
+                            raise ValueError
+                        materialize_response = materialize_evidence.get("response")
+                        if (
+                            not isinstance(materialize_response, dict)
+                            or materialize_response.get("error") not in (None, "")
+                            or type(materialize_response.get("http_status")) is not int
+                            or not 200 <= materialize_response["http_status"] < 300
+                            or not isinstance(materialize_response.get("body"), str)
+                        ):
+                            raise ValueError
+                        materialize_envelope = json.loads(materialize_response["body"])
+                        materialize_data = materialize_envelope.get("data")
+                        if (
+                            not isinstance(materialize_envelope, dict)
+                            or materialize_envelope.get("status") is not True
+                            or type(materialize_envelope.get("error_code")) is not int
+                            or materialize_envelope["error_code"] != 0
+                            or not isinstance(materialize_data, dict)
+                            or not isinstance(materialize_data.get("results"), list)
+                            or type(materialize_data.get("result_count")) is not int
+                            or materialize_data["result_count"] < 0
+                            or type(materialize_data.get("total_search_result_count")) is not int
+                            or materialize_data["total_search_result_count"] < 0
+                        ):
+                            raise ValueError
+                        projected = {
+                            "total_results": materialize_data["total_search_result_count"],
+                            "returned_results": materialize_data["result_count"],
+                            "query_sha256": materialize_evidence["query_sha256"],
+                            "saved_to": materialize_evidence["request"]["output_file"],
+                            "role": "materialize",
+                            "probe": False,
+                            "limit": request_value["max_results"],
+                        }
+                        if not valid_summary(response, projected, probe=False):
+                            end_provider(seq, response, success=False, artifact=artifact)
+                            return "failure", artifact, None
+                        numbers = project_patsnap_materialize_publication_numbers(
+                            artifact_path
+                        )
+                        known = {
+                            canonical
+                            for value in round_context.get("known_doc_ids", ())
+                            if (canonical := _canonical_doc_id(value)) is not None
+                        }
+                        numbers = [
+                            number for number in numbers
+                            if (_canonical_doc_id(number) or number) not in known
+                        ]
+                        gap_state["accepted_materialize"] = True
                         end_provider(
-                            epo_seq, response, success=False, artifact=epo_artifact,
+                            seq, response, success=True, artifact=artifact,
                             summary={
-                                "status": "failed",
-                                "error_class": "gap_search_failed",
-                                "candidate_count": 0,
+                                "status": "success", "role": "materialize",
+                                "candidate_count": len(numbers),
+                                "total_results": projected["total_results"],
+                                "query_sha256": projected["query_sha256"],
+                                "saved_to": projected["saved_to"],
+                                "evidence_path": artifact["relative_path"],
+                            },
+                        )
+                        return "accepted", artifact, numbers
+                    except (ArtifactError, BusinessRuleError, M2Error, sqlite3.Error):
+                        end_provider(seq, {"status": "failed"}, success=False, artifact=artifact)
+                        raise
+                    except Exception:
+                        end_provider(seq, response, success=False, artifact=artifact)
+                        return "failure", artifact, None
+
+                try:
+                    for language, query in queries:
+                        probe_status, _, probe_meta = call_patsnap(
+                            language, query, probe=True
+                        )
+                        if probe_status == "cap":
+                            break
+                        if probe_status != "accepted":
+                            continue
+                        materialize_status, _, numbers = call_patsnap(
+                            language, query, probe=False, probe_meta=probe_meta
+                        )
+                        if materialize_status == "cap":
+                            break
+                        if materialize_status == "accepted":
+                            accepted_numbers.extend(numbers)
+                    if calls["p002_cap_reached"]:
+                        return {"status": "failed", "error_class": "P002_CALL_CAP_REACHED"}
+                    if not accepted_numbers:
+                        return failure
+                    deduped_numbers = list(dict.fromkeys(accepted_numbers))
+                    epo_output = temporary_path("gap_epo")
+                    epo_request = {
+                        "publication_numbers": deduped_numbers,
+                        "output_file": str(epo_output.resolve()),
+                        "workspace_root": str(workspace.resolve()),
+                    }
+                    epo_seq = next_seq()
+                    _record_tool_start(
+                        database, case_id, search_key, context["_attempt_id"], epo_seq,
+                        "epo_abstracts", execution_profile=profile,
+                        args={"publication_count": len(deduped_numbers)},
+                    )
+                    epo_artifact = None
+                    try:
+                        response = epo_abstracts(epo_request)
+                        if (
+                            not isinstance(response, dict)
+                            or response.get("status") != "success"
+                            or response.get("saved_to") != epo_request["output_file"]
+                        ):
+                            end_provider(epo_seq, response, success=False)
+                            return failure
+                        relative = epo_output.resolve().relative_to(workspace.resolve()).as_posix()
+                        payload = secure_path(workspace, relative, must_exist=True).read_bytes()
+                        epo_artifact = _register_bytes(
+                            database, workspace, case_id, search_key, context["_attempt_id"],
+                            context["_attempt_dir"], f"evidence/gap_epo_{calls['tool_seq']:03d}.json",
+                            "search_receipt", payload,
+                        )
+                        candidates = project_epo_abstract_candidates(
+                            secure_path(workspace, epo_artifact["relative_path"], must_exist=True),
+                            deduped_numbers, inputs["task_info"]["prior_art_cutoff_date"],
+                        )
+                        if not candidates:
+                            end_provider(
+                                epo_seq, response, success=False, artifact=epo_artifact,
+                                summary={
+                                    "status": "failed", "error_class": "gap_search_failed",
+                                    "candidate_count": 0, "evidence_path": epo_artifact["relative_path"],
+                                },
+                            )
+                            return failure
+                        end_provider(
+                            epo_seq, response, success=True, artifact=epo_artifact,
+                            summary={
+                                "status": "success", "candidate_count": len(candidates),
                                 "evidence_path": epo_artifact["relative_path"],
                             },
                         )
+                    except (ArtifactError, BusinessRuleError, M2Error, sqlite3.Error):
+                        end_provider(epo_seq, {"status": "failed"}, success=False, artifact=epo_artifact)
+                        raise
+                    except Exception:
+                        end_provider(epo_seq, {"status": "failed"}, success=False, artifact=epo_artifact)
                         return failure
-                    end_provider(
-                        epo_seq, response, success=True, artifact=epo_artifact,
-                        summary={
-                            "status": "success",
-                            "candidate_count": len(candidates),
-                            "evidence_path": epo_artifact["relative_path"],
+                    receipt = {
+                        "schema_version": 1,
+                        "source": "gap_search",
+                        "status": "success",
+                        "query": dict(request),
+                        "patsnap_evidence": [
+                            {
+                                "language": item["language"],
+                                "path": item["artifact"]["relative_path"],
+                                "sha256": item["artifact"]["sha256"],
+                            }
+                            for item in evidence_records
+                        ],
+                        "epo_evidence": {
+                            "path": epo_artifact["relative_path"],
+                            "sha256": epo_artifact["sha256"],
                         },
+                        "candidates": candidates,
+                    }
+                    artifact = _register_json(
+                        database, workspace, case_id, search_key, context["_attempt_id"],
+                        context["_attempt_dir"], f"receipts/gap_{len(calls['receipts']) + 1:03d}.json",
+                        "search_receipt", receipt,
                     )
-                except (ArtifactError, BusinessRuleError, M2Error, sqlite3.Error):
-                    end_provider(
-                        epo_seq, {"status": "failed"}, success=False,
-                        artifact=epo_artifact,
-                    )
-                    raise
-                except Exception:
-                    end_provider(
-                        epo_seq, {"status": "failed"}, success=False,
-                        artifact=epo_artifact,
-                    )
-                    return failure
+                    result = {
+                        "status": "success", "query": dict(request),
+                        "receipt_path": artifact["relative_path"],
+                        "receipt_sha256": artifact["sha256"], "candidates": candidates,
+                    }
+                    calls["receipts"].append(result)
+                    return result
                 finally:
                     remove_temporary_paths()
-
-                receipt = {
-                    "schema_version": 1,
-                    "source": "gap_search",
-                    "status": "success",
-                    "query": query,
-                    "patsnap_evidence": {
-                        "path": patsnap_artifact["relative_path"],
-                        "sha256": patsnap_artifact["sha256"],
-                    },
-                    "epo_evidence": {
-                        "path": epo_artifact["relative_path"],
-                        "sha256": epo_artifact["sha256"],
-                    },
-                    "candidates": candidates,
-                }
-                artifact = _register_json(
-                    database, workspace, case_id, search_key, context["_attempt_id"],
-                    context["_attempt_dir"], f"receipts/gap_{len(calls['receipts']) + 1:03d}.json",
-                    "search_receipt", receipt,
-                )
-                result = {
-                    "status": "success", "query": query,
-                    "receipt_path": artifact["relative_path"],
-                    "receipt_sha256": artifact["sha256"], "candidates": candidates,
-                }
-                calls["receipts"].append(result)
-                return result
 
             def search(query):
                 if not isinstance(query, str) or not query.strip() or len(query) > 4000:
                     return {"status": "failed", "error_class": "invalid_tool_args"}
+                if round_context is not None and round_context.get("search_goal") == "gap_search":
+                    if calls["p002_cap_reached"]:
+                        return {"status": "failed", "error_class": "P002_CALL_CAP_REACHED"}
+                    if callable(patsnap_search) and not gap_state["invoked"]:
+                        return {"status": "failed", "error_class": "gap_search_required"}
+                    if callable(patsnap_search) and not gap_state["provider_attempted"]:
+                        return {"status": "failed", "error_class": "gap_search_required"}
+                    if gap_state["accepted_materialize"]:
+                        return {
+                            "status": "failed",
+                            "error_class": "gap_search_accepted_no_fallback",
+                        }
                 if calls["epo"] >= 24:
                     return {"status": "failed", "error_class": "search_limit_reached"}
                 calls["epo"] += 1
@@ -7439,7 +7623,7 @@ def _run_m3(
                     else 3 if full_receipt_screening else 2 if round_context else 1
                 ),
                 "case_id": case_id, "task_key": search_key,
-                "status": "partial" if calls["epo"] == 24 else "completed",
+        "status": "partial" if calls["epo"] == 24 or calls["p002_cap_reached"] else "completed",
                 "query": receipt["query"], "candidate": candidate,
                 "receipt_path": receipt["receipt_path"], "receipt_sha256": receipt["receipt_sha256"],
                 "feature_path": inputs["feature_path"], "feature_sha256": inputs["feature_sha256"],
