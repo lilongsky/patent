@@ -41,6 +41,7 @@ logs/
 # Local scratch and generated review workspace
 bug/
 workspace/
+/回案文件/
 .tmp/
 attempts/
 outputs/
