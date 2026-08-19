@@ -16,7 +16,7 @@ from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Literal, Mapping, Sequence, TypedDict, get_args
+from typing import Callable, Literal, Mapping, NotRequired, Sequence, TypedDict, get_args
 from urllib.parse import unquote, urlsplit
 
 from langchain.agents.structured_output import StructuredOutputValidationError, ToolStrategy
@@ -103,6 +103,7 @@ ApplicantType = Literal[
 ]
 APPLICANT_TYPES = set(get_args(ApplicantType))
 CLAIM_TYPES = {"independent", "dependent"}
+CLAIM_CATEGORIES = {"method", "apparatus", "system", "storage_medium", "other"}
 EXECUTION_PROFILES = {"fixture", "formal"}
 FIXTURE_CONFIG_HASH = hashlib.sha256(b"patent-review-m2-explicit-fixture-v1").hexdigest()
 M3_MODELS = {
@@ -337,11 +338,14 @@ DOC_ID = re.compile(r"^[A-Z]{2}[A-Z0-9.]{3,30}$")
 TASK_INFO_PROMPT = """Create TaskInfoSchema version 1 for the selected target patent.
 Use read_file on the exact Runner-provided target_fulltext_path before answering. Do not
 guess identifiers, dates, applicants, classifications, or claims. Copy every claim as one
-continuous passage from the selected fulltext. Set prior_art_cutoff_date to the earliest
-priority date, or filing_date when there is no priority date. applicant_type must be exactly
-one of university, research_institute, enterprise, individual, or unknown. Each claim must
-contain only integer claim_number and string text. Dates must be 8-digit YYYYMMDD strings.
-Return only the schema."""
+continuous passage from the selected fulltext. For each claim, also provide type
+(independent/dependent), category (method/apparatus/system/storage_medium/other), and
+depends_on (the earlier claim numbers it explicitly depends on). These fields describe
+the claim source only; do not add technical features from the abstract or description.
+Set prior_art_cutoff_date to the earliest priority date, or filing_date when there is no
+priority date. applicant_type must be exactly one of university, research_institute,
+enterprise, individual, or unknown. Dates must be 8-digit YYYYMMDD strings. Return only
+the schema."""
 TASK_INFO_PROMPT_HASH = hashlib.sha256(TASK_INFO_PROMPT.encode()).hexdigest()
 
 
@@ -349,6 +353,9 @@ TASK_INFO_PROMPT_HASH = hashlib.sha256(TASK_INFO_PROMPT.encode()).hexdigest()
 class ClaimSchema(TypedDict):
     claim_number: int
     text: str
+    type: NotRequired[str]
+    category: NotRequired[str]
+    depends_on: NotRequired[list[int]]
 
 
 @with_config(ConfigDict(extra="forbid", strict=True))
@@ -386,6 +393,40 @@ class FeatureResultSchema(TypedDict):
     task_info_sha256: str
     features: list[FeatureItemSchema]
     claim_relations: list[dict]
+
+
+class FeatureV3ItemSchema(TypedDict):
+    id: str
+    source_claim: int
+    source_claim_type: str
+    source_claim_category: str
+    claim_quote: str
+    feature_cn: str
+    claim_anchor: dict[str, int]
+    feature_en: str
+    feature_native_en: str
+    synonyms_cn: list[str]
+    key_terms_cn: list[str]
+    synonyms_en: list[str]
+    translation_variants_en: list[str]
+    key_terms_en: list[str]
+    is_essential: bool
+    retrieval_priority: int
+    retrieval_reason: str
+
+
+class FeatureV3ResultSchema(TypedDict):
+    retrieval_contract_version: Literal[3]
+    feature_scope: Literal["claim_only"]
+    task_id: str
+    task_key: str
+    attempt_id: str
+    publication_number: str
+    task_info_file: str
+    task_info_sha256: str
+    claims_sha256: str
+    atomic_features: list[FeatureV3ItemSchema]
+    claim_feature_sets: list[dict]
 
 
 @with_config(ConfigDict(extra="forbid", strict=True))
@@ -3390,6 +3431,120 @@ def _string_list(value: object, field: str, *, allow_empty: bool = True) -> list
     return value
 
 
+def _claim_dependencies(text: str, claim_number: int) -> list[int]:
+    prefix = text[:160]
+    match = re.search(r"权利要求\s*([0-9、,，或和至到\-–\s]+)", prefix)
+    if match is None:
+        match = re.search(
+            r"\bclaims?\s+([0-9,\s\-–orandto]+)", prefix, re.IGNORECASE
+        )
+    if match is None:
+        return []
+    numbers: list[int] = []
+    for start, end in re.findall(r"(\d+)(?:\s*[-至到–]\s*(\d+))?", match.group(1)):
+        first = int(start)
+        last = int(end) if end else first
+        numbers.extend(range(first, last + 1))
+    return sorted(number for number in set(numbers) if 0 < number < claim_number)
+
+
+def _claim_category(text: str) -> str:
+    value = text.lower()
+    if "存储介质" in text or "computer-readable" in value or "storage medium" in value:
+        return "storage_medium"
+    if "系统" in text or re.search(r"\bsystem\b", value):
+        return "system"
+    if "装置" in text or "设备" in text or re.search(r"\b(?:apparatus|device)\b", value):
+        return "apparatus"
+    if "方法" in text or re.search(r"\bmethod\b", value):
+        return "method"
+    return "other"
+
+
+def _enrich_task_info_claims(value: TaskInfoSchema) -> TaskInfoSchema:
+    """Add claim provenance metadata only while materializing a new artifact."""
+    normalized = json.loads(json.dumps(value, ensure_ascii=False))
+    claims = []
+    for claim in normalized["claims"]:
+        depends_on = claim.get("depends_on")
+        if depends_on is None:
+            depends_on = _claim_dependencies(claim["text"], claim["claim_number"])
+        claim["depends_on"] = list(depends_on)
+        claim["type"] = claim.get("type") or (
+            "dependent" if depends_on else "independent"
+        )
+        claim["category"] = claim.get("category") or _claim_category(claim["text"])
+        claims.append(claim)
+    normalized["claims"] = claims
+    return normalized
+
+
+def _claims_sha256(claims: object) -> str:
+    payload = json.dumps(
+        claims, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+_CLAIM_COVERAGE_PUNCT_RE = re.compile(
+    r"[，,；;。.!！:：、()（）\[\]【】{}<>《》\"'“”‘’/\\]"
+)
+_CLAIM_REFERENCE_RE = re.compile(
+    r"^\s*(?:(?:根据|如)权利要求[0-9、,，或和至到\-–\s]+所述(?:的)?"
+    r"|(?:The|A|An)\s+[^,;:.]{1,160}?\s+(?:according\s+to|of)\s+"
+    r"(?:any\s+(?:one\s+)?of\s+)?claims?\s+\d+"
+    r"(?:\s*(?:,|or|and|to|-|–)\s*\d+)* )",
+    re.IGNORECASE | re.VERBOSE,
+)
+_ENGLISH_CLAIM_LINK_RE = re.compile(
+    r"^[\s,;:.]*(?:wherein|characterized\s+(?:in\s+that|by))\b[\s,;:.]*",
+    re.IGNORECASE,
+)
+_CHINESE_CLAIM_PREAMBLE_RE = re.compile(
+    r"^\s*(?:(?:所述)?(?:一种|一项|一个)?(?:存储介质|方法|系统|装置|设备|介质|产品|程序)"
+    r"\s*[,，;；:：]?\s*)?其特征在于\s*[,，;；:：]?\s*"
+)
+_CLEAN_CN_TERM_RE = re.compile(
+    r"^[\u3400-\u9fffA-Za-z0-9](?:[\u3400-\u9fffA-Za-z0-9 /-]*[\u3400-\u9fffA-Za-z0-9])?$"
+)
+
+
+def _claim_coverage_signature(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = unicodedata.normalize("NFKC", value)
+    text = _CLAIM_REFERENCE_RE.sub("", text, count=1)
+    text = _CHINESE_CLAIM_PREAMBLE_RE.sub("", text, count=1)
+    text = _ENGLISH_CLAIM_LINK_RE.sub("", text, count=1)
+    text = _CLAIM_COVERAGE_PUNCT_RE.sub("", text)
+    return re.sub(r"\s+", "", text)
+
+
+def _feature_items(value: Mapping[str, object]) -> list[dict]:
+    """Expose one internal feature shape to downstream v1 and v3 paths."""
+    if "features" in value:
+        features = value["features"]
+        return list(features) if isinstance(features, list) else []
+    atomic = value.get("atomic_features")
+    if not isinstance(atomic, list):
+        return []
+    return [
+        {
+            "feature_id": item["id"],
+            "feature_text": item["claim_quote"],
+            "source_claim": item["source_claim"],
+            "source_claim_type": item["source_claim_type"],
+            "source_claim_category": item["source_claim_category"],
+        }
+        for item in atomic
+        if isinstance(item, Mapping)
+        and all(key in item for key in (
+            "id", "claim_quote", "source_claim", "source_claim_type",
+            "source_claim_category",
+        ))
+    ]
+
+
 def validate_task_info(
     case_id: str,
     aliases: set[str],
@@ -3434,8 +3589,14 @@ def validate_task_info(
     previous = 0
     normalized_fulltext = _normalized_text(selected_fulltext)
     for claim in claims:
-        if not isinstance(claim, dict) or set(claim) != {"claim_number", "text"}:
-            raise M2Error("each claim must contain only claim_number and text")
+        if not isinstance(claim, dict) or not {
+            "claim_number", "text"
+        } <= set(claim) or set(claim) - {
+            "claim_number", "text", "type", "category", "depends_on"
+        }:
+            raise M2Error(
+                "each claim must contain claim_number and text, with optional type/category/depends_on"
+            )
         number = claim["claim_number"]
         text = claim["text"]
         if not isinstance(number, int) or isinstance(number, bool) or number <= previous:
@@ -3444,6 +3605,29 @@ def validate_task_info(
             raise M2Error("claim text must be non-empty")
         if _normalized_text(text) not in normalized_fulltext:
             raise _TaskInfoClaimContinuityError(number)
+        depends_on = claim.get("depends_on")
+        if depends_on is not None:
+            if (
+                not isinstance(depends_on, list)
+                or any(
+                    type(item) is not int or not 0 < item < number
+                    for item in depends_on
+                )
+                or len(depends_on) != len(set(depends_on))
+            ):
+                raise M2Error("claim depends_on must contain unique earlier claim numbers")
+        claim_type = claim.get("type")
+        if claim_type is not None and claim_type not in CLAIM_TYPES:
+            raise M2Error("claim type is invalid")
+        category = claim.get("category")
+        if category is not None and (
+            not isinstance(category, str) or category not in CLAIM_CATEGORIES
+        ):
+            raise M2Error("claim category is invalid")
+        if claim_type is not None and depends_on is not None and claim_type != (
+            "dependent" if depends_on else "independent"
+        ):
+            raise M2Error("claim type does not match depends_on")
         previous = number
 
     priority_dates = _string_list(value["priority_dates"], "priority_dates")
@@ -3902,6 +4086,7 @@ def _materialize_task_info(
     )
     try:
         validated = validate_task_info(case_id, aliases, value, fulltext)
+        validated = _enrich_task_info_claims(validated)
         payload = (
             json.dumps(validated, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         ).encode()
@@ -3978,8 +4163,12 @@ def create_langchain_feature_agent(model: object, case_workspace: Path) -> Calla
     tool_call_seq = 0
 
     def read_file(relative_path: str) -> str:
-        """Read one UTF-8 text artifact from this case workspace."""
+        """Read only the selected claims-bearing TaskInfo artifact."""
         nonlocal tool_call_seq
+        if relative_path != active_context.get("task_info_path", "task_info.json"):
+            raise _AgentReadPathError(
+                "Feature may read task_info.json only; claims are the legal source"
+            )
         tool_call_seq += 1
         return _read_agent_file(
             case_workspace, active_context, "feature", tool_call_seq, relative_path
@@ -3989,7 +4178,7 @@ def create_langchain_feature_agent(model: object, case_workspace: Path) -> Calla
         model=model,
         tools=[read_file],
         system_prompt=_feature_prompt(),
-        response_format=FeatureResultSchema,
+        response_format=ToolStrategy(FeatureV3ResultSchema, handle_errors=False),
         checkpointer=False,
         store=None,
         name="feature",
@@ -4003,9 +4192,11 @@ def create_langchain_feature_agent(model: object, case_workspace: Path) -> Calla
             key: context[key]
             for key in (
                 "case_id", "task_info_path", "task_info_sha256",
-                "target_fulltext_path", "target_fulltext_sha256",
             )
+            if key in context
         }
+        if isinstance(context.get("_attempt_id"), str):
+            message["attempt_id"] = context["_attempt_id"]
         callbacks = _model_callbacks(
             context,
             "feature",
@@ -4905,12 +5096,25 @@ def _validate_feature_result(
     task_info: TaskInfoSchema,
     target_fulltext_path: str,
     task_info_sha256: str,
+    *,
+    expected_attempt_id: str | None = None,
 ) -> dict:
+    if not isinstance(value, dict):
+        raise M2Error("Feature result must be an object")
+    if value.get("retrieval_contract_version") == 3:
+        return _validate_feature_v3(
+            case_id,
+            value,
+            task_info,
+            task_info_sha256,
+            expected_attempt_id=expected_attempt_id,
+        )
+
     required = {
         "schema_version", "case_id", "task_key", "selected_target_fulltext",
         "selected_task_info_file", "task_info_sha256", "features", "claim_relations",
     }
-    if not isinstance(value, dict) or set(value) != required:
+    if set(value) != required:
         raise M2Error("Feature result fields do not exactly match schema_version 1")
     if (
         value["schema_version"] != 1
@@ -4955,6 +5159,162 @@ def _validate_feature_result(
     return json.loads(json.dumps(value, ensure_ascii=False))
 
 
+def _validate_feature_v3(
+    case_id: str,
+    value: Mapping[str, object],
+    task_info: TaskInfoSchema,
+    task_info_sha256: str,
+    *,
+    expected_attempt_id: str | None,
+) -> dict:
+    required = {
+        "retrieval_contract_version", "feature_scope", "task_id", "task_key",
+        "attempt_id", "publication_number", "task_info_file", "task_info_sha256",
+        "claims_sha256", "atomic_features", "claim_feature_sets",
+    }
+    if set(value) != required:
+        raise M2Error("Feature v3 fields do not exactly match the claim-only contract")
+    publication = task_info.get("publication_number") or case_id
+    if (
+        value["retrieval_contract_version"] != 3
+        or value["feature_scope"] != "claim_only"
+        or value["task_id"] != publication
+        or value["task_key"] != "feature"
+        or value["publication_number"] != publication
+        or value["task_info_file"] != "task_info.json"
+        or value["task_info_sha256"] != task_info_sha256
+    ):
+        raise M2Error("Feature v3 selected inputs do not match Runner inputs")
+    attempt_id = value["attempt_id"]
+    if not isinstance(attempt_id, str) or not attempt_id.strip():
+        raise M2Error("Feature v3 attempt_id is required")
+    if expected_attempt_id is not None and attempt_id != expected_attempt_id:
+        raise M2Error("Feature v3 attempt_id does not match the current attempt")
+    claims = task_info["claims"]
+    expected_claims_sha256 = _claims_sha256(claims)
+    if value["claims_sha256"] != expected_claims_sha256:
+        raise M2Error("Feature v3 claims_sha256 does not bind TaskInfo claims")
+    features = value["atomic_features"]
+    if not isinstance(features, list) or not features:
+        raise M2Error("Feature v3 atomic_features must be non-empty")
+    claims_by_number = {
+        claim["claim_number"]: claim for claim in claims
+    }
+    feature_ids: set[str] = set()
+    by_claim: dict[int, list[Mapping[str, object]]] = {}
+    feature_fields = {
+        "id", "source_claim", "source_claim_type", "source_claim_category",
+        "claim_quote", "feature_cn", "claim_anchor", "feature_en",
+        "feature_native_en", "synonyms_cn", "key_terms_cn", "synonyms_en",
+        "translation_variants_en", "key_terms_en", "is_essential",
+        "retrieval_priority", "retrieval_reason",
+    }
+    for feature in features:
+        if not isinstance(feature, Mapping) or set(feature) != feature_fields:
+            raise M2Error("Feature v3 atomic feature fields are invalid")
+        feature_id = feature["id"]
+        if (
+            not isinstance(feature_id, str)
+            or not re.fullmatch(r"F[1-9]\d*", feature_id)
+            or feature_id in feature_ids
+        ):
+            raise M2Error("Feature v3 ids must be unique F<number> values")
+        feature_ids.add(feature_id)
+        source_claim = feature["source_claim"]
+        if type(source_claim) is not int:
+            raise M2Error("Feature v3 source_claim is not present in TaskInfo")
+        claim = claims_by_number.get(source_claim)
+        if claim is None:
+            raise M2Error("Feature v3 source_claim is not present in TaskInfo")
+        claim_type = claim.get("type") or (
+            "dependent" if _claim_dependencies(claim["text"], source_claim) else "independent"
+        )
+        claim_category = claim.get("category") or _claim_category(claim["text"])
+        if feature["source_claim_type"] != claim_type:
+            raise M2Error("Feature v3 source_claim_type does not match TaskInfo")
+        if feature["source_claim_category"] != claim_category:
+            raise M2Error("Feature v3 source_claim_category does not match TaskInfo")
+        quote = feature["claim_quote"]
+        feature_cn = feature["feature_cn"]
+        if (
+            not isinstance(quote, str)
+            or not quote.strip()
+            or not isinstance(feature_cn, str)
+            or _normalized_text(quote) != _normalized_text(feature_cn)
+            or feature["is_essential"] is not True
+        ):
+            raise M2Error("Feature v3 claim_quote/feature_cn must be a non-empty essential claim fragment")
+        anchor = feature["claim_anchor"]
+        if not isinstance(anchor, Mapping) or set(anchor) != {"start", "end"}:
+            raise M2Error("Feature v3 claim_anchor is invalid")
+        start, end = anchor["start"], anchor["end"]
+        claim_text = claim["text"]
+        if (
+            type(start) is not int or type(end) is not int
+            or not 0 <= start < end <= len(claim_text)
+            or _normalized_text(claim_text[start:end]) != _normalized_text(quote)
+        ):
+            raise M2Error("Feature v3 claim_anchor does not match claim_quote")
+        if type(feature["retrieval_priority"]) is not int or feature["retrieval_priority"] not in {1, 2, 3}:
+            raise M2Error("Feature v3 retrieval_priority must be 1, 2, or 3")
+        if not isinstance(feature["retrieval_reason"], str) or not feature["retrieval_reason"].strip():
+            raise M2Error("Feature v3 retrieval_reason must be non-empty")
+        for field in ("feature_en", "feature_native_en"):
+            if not isinstance(feature[field], str) or not feature[field].strip():
+                raise M2Error(f"Feature v3 {field} must be non-empty")
+        for field in ("synonyms_cn", "key_terms_cn", "synonyms_en", "translation_variants_en", "key_terms_en"):
+            values = feature[field]
+            if not isinstance(values, list) or any(not isinstance(item, str) or not item.strip() for item in values):
+                raise M2Error(f"Feature v3 {field} must be a string array")
+        if (
+            not feature["synonyms_cn"]
+            or not all(_CLEAN_CN_TERM_RE.fullmatch(item.strip()) for item in feature["synonyms_cn"])
+            or not 2 <= len(feature["key_terms_cn"]) <= 4
+            or not all(
+                _CLEAN_CN_TERM_RE.fullmatch(item.strip()) and re.search(r"[\u3400-\u9fff]", item)
+                for item in feature["key_terms_cn"]
+            )
+            or not 2 <= len(feature["translation_variants_en"]) <= 5
+            or not feature["synonyms_en"]
+            or not feature["key_terms_en"]
+        ):
+            raise M2Error("Feature v3 retrieval-only terms are incomplete or malformed")
+        by_claim.setdefault(source_claim, []).append(feature)
+
+    necessary_by_claim: dict[int, list[str]] = {}
+    expected_sets = []
+    for claim in claims:
+        number = claim["claim_number"]
+        own = by_claim.get(number, [])
+        previous_end = -1
+        fragments = []
+        for feature in own:
+            start = feature["claim_anchor"]["start"]
+            end = feature["claim_anchor"]["end"]
+            if start < previous_end:
+                raise M2Error("Feature v3 claim anchors overlap or are out of order")
+            previous_end = end
+            fragments.append(claim["text"][start:end])
+        if _claim_coverage_signature("".join(fragments)) != _claim_coverage_signature(claim["text"]):
+            raise M2Error(f"Feature v3 claim {number} anchors do not cover the complete claim")
+        inherited = []
+        for parent in claim.get("depends_on", _claim_dependencies(claim["text"], number)):
+            inherited.extend(necessary_by_claim.get(parent, []))
+        own_ids = [feature["id"] for feature in own]
+        inherited = list(dict.fromkeys(inherited))
+        necessary = list(dict.fromkeys([*own_ids, *inherited]))
+        necessary_by_claim[number] = necessary
+        expected_sets.append({
+            "claim_number": number,
+            "own_feature_ids": own_ids,
+            "inherited_feature_ids": inherited,
+            "necessary_feature_ids": necessary,
+        })
+    if value["claim_feature_sets"] != expected_sets:
+        raise M2Error("Feature v3 claim_feature_sets are not mechanically derived")
+    return json.loads(json.dumps(value, ensure_ascii=False))
+
+
 def _run_feature(
     database: Path,
     case_workspace: Path,
@@ -4977,9 +5337,10 @@ def _run_feature(
         raise M2Error("task_info.json hash does not match selected TaskInfo")
     existing = _selection_json(database, case_workspace, case_id, "feature")
     if existing is not None:
-        _, result = existing
+        selection, result = existing
         _validate_feature_result(
-            case_id, result, task_info, fetch_result["fulltext_path"], root_sha256
+            case_id, result, task_info, fetch_result["fulltext_path"], root_sha256,
+            expected_attempt_id=selection["attempt_id"],
         )
         return result
     if feature_agent is None and runtime_candidates is None:
@@ -5011,6 +5372,7 @@ def _run_feature(
         validated = _validate_feature_result(
             case_id, feature_value, task_info,
             fetch_result["fulltext_path"], root_sha256,
+            expected_attempt_id=attempt_id,
         )
     except Exception:
         terminate_attempt(
@@ -5119,7 +5481,8 @@ def _m3_inputs(database: Path, workspace: Path, case_id: str) -> dict:
     if task_sha != task_selection["artifact_sha256"]:
         raise M2Error("task_info.json hash does not match selected TaskInfo")
     feature_value = _validate_feature_result(
-        case_id, feature_value, task_info, fetch_result["fulltext_path"], task_sha
+        case_id, feature_value, task_info, fetch_result["fulltext_path"], task_sha,
+        expected_attempt_id=feature_selection["attempt_id"],
     )
     return {
         "task_info_path": "task_info.json", "task_info_sha256": task_sha,
@@ -6011,7 +6374,7 @@ def _paper_inputs(
             dois.append(normalized)
     if len(dois) != len(set(dois)):
         raise M2Error("known_dois must not contain duplicates")
-    feature_ids = [item["feature_id"] for item in base["feature"]["features"]]
+    feature_ids = [item["feature_id"] for item in _feature_items(base["feature"])]
     context = {
         "case_id": case_id,
         "paper_round_id": paper_round_id,
@@ -6583,7 +6946,7 @@ def _m3_state(
         }
     if packet_value != expected_packet:
         raise M2Error("selected Compare packet bindings mismatch")
-    feature_ids = [item["feature_id"] for item in inputs["feature"]["features"]]
+    feature_ids = [item["feature_id"] for item in _feature_items(inputs["feature"])]
     comparisons = compare_result["feature_comparisons"]
     if not isinstance(comparisons, list) or [
         item.get("feature_id") if isinstance(item, dict) else None for item in comparisons
@@ -7891,7 +8254,7 @@ def _run_m3(
             if not isinstance(value, dict) or set(value) != {"feature_comparisons"}:
                 raise M2Error("Compare Agent result is invalid")
             comparisons = value["feature_comparisons"]
-            feature_ids = [item["feature_id"] for item in inputs["feature"]["features"]]
+            feature_ids = [item["feature_id"] for item in _feature_items(inputs["feature"])]
             if not isinstance(comparisons, list) or [
                 item.get("feature_id") if isinstance(item, dict) else None for item in comparisons
             ] != feature_ids or any(
@@ -7960,7 +8323,7 @@ def _m4_1_round_snapshot(case_id: str, state: Mapping[str, object]) -> dict:
         "search_goal": "novelty_search" if context is None else context["search_goal"],
         "source_round_id": None if context is None else context["source_round_id"],
         "target_feature_ids": (
-            [item["feature_id"] for item in state["inputs"]["feature"]["features"]]
+            [item["feature_id"] for item in _feature_items(state["inputs"]["feature"])]
             if context is None else context["target_feature_ids"]
         ),
         "known_doc_ids": [] if context is None else context["known_doc_ids"],
@@ -7977,7 +8340,7 @@ def _m4_1_round_snapshot(case_id: str, state: Mapping[str, object]) -> dict:
 
 def _m4_1_coverage_snapshot(case_id: str, states: Sequence[Mapping[str, object]]) -> dict:
     feature_ids = [
-        item["feature_id"] for item in states[0]["inputs"]["feature"]["features"]
+        item["feature_id"] for item in _feature_items(states[0]["inputs"]["feature"])
     ]
     covered, evidence, round_barriers = set(), [], {}
     for state in states:
@@ -8339,7 +8702,7 @@ def _m4_3_round_snapshot(
     candidate_snapshot: Mapping[str, object],
 ) -> dict:
     first = states[0]
-    feature_ids = [item["feature_id"] for item in first["inputs"]["feature"]["features"]]
+    feature_ids = [item["feature_id"] for item in _feature_items(first["inputs"]["feature"])]
     covered = {
         item["feature_id"]
         for state in states
@@ -8383,7 +8746,7 @@ def _m4_3_coverage_snapshot(
     prior_coverage: Mapping[str, object] | None = None,
 ) -> dict:
     first = states[0]
-    feature_ids = [item["feature_id"] for item in first["inputs"]["feature"]["features"]]
+    feature_ids = [item["feature_id"] for item in _feature_items(first["inputs"]["feature"])]
     covered = set() if prior_coverage is None else set(prior_coverage["covered_feature_ids"])
     evidence = [] if prior_coverage is None else list(prior_coverage["selected_compare_evidence"])
     for state in states:
@@ -9573,7 +9936,7 @@ def _m45_selected_chain(
     if paper_chain is None:
         raise M2Error("M4.5 selected Paper chain disappeared")
     paper_selection, paper_result, candidates = paper_chain
-    feature_ids = [item["feature_id"] for item in inputs["feature"]["features"]]
+    feature_ids = [item["feature_id"] for item in _feature_items(inputs["feature"])]
     pscreen_chain = _pscreen_selected(
         database, workspace, case_id, paper_round_id,
         paper_selection, paper_result, candidates, feature_ids, inputs,
@@ -16464,7 +16827,7 @@ def _m411_round_state(
     if paper_chain is None:
         raise M2Error("M4.11 selected Paper chain disappeared")
     paper_selection, paper_result, candidates = paper_chain
-    feature_ids = [item["feature_id"] for item in inputs["feature"]["features"]]
+    feature_ids = [item["feature_id"] for item in _feature_items(inputs["feature"])]
     pscreen_chain = _pscreen_selected(
         database, workspace, case_id, paper_round_id,
         paper_selection, paper_result, candidates, feature_ids, inputs,
@@ -20057,7 +20420,7 @@ def _run_m4_4(
         database, workspace, case_id, profile, routes, capacities,
         pscreen_agent, runtime_candidates,
         paper_selection, paper_result, candidates,
-        [item["feature_id"] for item in paper_inputs["feature"]["features"]],
+        [item["feature_id"] for item in _feature_items(paper_inputs["feature"])],
         paper_inputs,
         paper_round_id=paper_round_id,
     )
@@ -20070,7 +20433,7 @@ def _run_m4_4(
     pscreen_chain = _pscreen_selected(
         database, workspace, case_id, paper_round_id,
         paper_selection, paper_result, candidates,
-        [item["feature_id"] for item in paper_inputs["feature"]["features"]],
+        [item["feature_id"] for item in _feature_items(paper_inputs["feature"])],
         paper_inputs,
     )
     if pscreen_chain is None:
@@ -20490,7 +20853,7 @@ def _m51_build_packet(
         raise M2Error("M5.1 selected inputs are incomplete")
     task_selection, task_value = task
     feature_selection, feature_value = feature
-    feature_ids = [item["feature_id"] for item in feature_value["features"]]
+    feature_ids = [item["feature_id"] for item in _feature_items(feature_value)]
     compares = _m51_selected_compares(database, workspace, case_id, feature_ids)
     packet_inputs = {
         "task_info": [task_selection["artifact_path"], task_selection["artifact_sha256"]],
@@ -20508,7 +20871,7 @@ def _m51_build_packet(
         "claim_numbers": [item["claim_number"] for item in task_value["claims"]],
         "feature_claims": {
             item["feature_id"]: item["source_claim"]
-            for item in feature_value["features"]
+            for item in _feature_items(feature_value)
         },
         "selected_task_info": _m51_pointer({**task_selection, "task_key": "task-info"}),
         "selected_feature": _m51_pointer({**feature_selection, "task_key": "feature"}),
@@ -21839,7 +22202,7 @@ def _m53_build_packet(
     judge_selection, judge_value, judge_packet = judge
     compares = _m51_selected_compares(
         database, workspace, case_id,
-        [item["feature_id"] for item in feature_value["features"]],
+        [item["feature_id"] for item in _feature_items(feature_value)],
     )
     retrieval_rounds, retrieval_bindings, retrieval_required = (
         _m53_retrieval_snapshots(database, workspace, case_id)
@@ -21885,7 +22248,7 @@ def _m53_build_packet(
             "packet_path": judge_value["packet_path"],
             "packet_sha256": judge_value["packet_sha256"],
         },
-        "feature_order": [item["feature_id"] for item in feature_value["features"]],
+        "feature_order": [item["feature_id"] for item in _feature_items(feature_value)],
         "claim_numbers": [item["claim_number"] for item in task_value["claims"]],
         "compares": compares,
         "retrieval_rounds": retrieval_rounds,
