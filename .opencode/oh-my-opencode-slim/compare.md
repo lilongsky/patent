@@ -13,7 +13,7 @@
 
 ### 输入文件
 - 任务消息指定的 `task_info_file`、selected `feature_result_file`
-- 任务消息指定的 selected `source_result_file`（专利 screen 或论文 pscreen）；selected F 为 `local_pdf_ocr` 时必须显式传 `source_result_file: null`
+- 任务消息指定的 selected `source_result_file`（专利 screen 或论文 pscreen）；selected F 的 `input_origin` 为 `user_publication_id` / `user_local_pdf` 时必须显式传 `source_result_file: null`（缺少 `input_origin` 的 legacy `local_pdf_ocr` 同样传 `null`）
 - 任务消息指定的 selected `f_result_file` 和其中一致的 `fulltext_file`
 - coordinator 必须在 `workflow_state.tasks[compare_key].source_fetch_task_key` 登记本 Compare 所采用的 selected Fetch task；该 state 绑定比 Compare 自报的全文路径更权威。
 
@@ -22,9 +22,9 @@
 
 ## 执行流程
 
-**【重要】每次调用必须重新载入所有文件，不使用任何历史 session 中的记忆！**
+**【重要】每个新 attempt 都必须重新读取并核验任务消息指定的文件；协调者用同一 `runtime_task_id` 续作时，可以复用该 session 已完成的分析，但历史记忆不是证据，所有最终指针、哈希和引文仍以本次读取为准。**
 
-1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`source_result_file`（可为 `null`）、`f_result_file`、`fulltext_file` 和**单个** `doc_id`（**不是列表**）。论文/NPL 还必须传入 `external_doc_id`、`doc_type: "scholar_paper"`，其 `doc_id` 固定为 `NPL:{external_doc_id}`。输出中的 `selected_fulltext_file` 必须原样记录该 `fulltext_file` 指针，并且该路径/SHA 必须等于 state 的 `source_fetch_task_key` 所选 Fetch result.file_path/实际字节 SHA；Compare 不得自己选择候选全文。读取任何输入前先校验命名空间：
+1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`source_result_file`（可为 `null`）、`f_result_file`、`fulltext_file` 和**单个** `doc_id`（**不是列表**）。论文/NPL 还必须传入 `external_doc_id`、`doc_type: "scholar_paper"`，其 `doc_id` 固定为 `NPL:{external_doc_id}`。普通审查输出的 `task_id` 必须逐字等于目标案件 `publication_number`，候选身份只写入 `doc_id`。输出中的 `selected_fulltext_file` 必须原样记录该 `fulltext_file` 指针，并且该路径/SHA 必须等于 state 的 `source_fetch_task_key` 所选 Fetch result.file_path/实际字节 SHA；Compare 不得自己选择候选全文。读取任何输入前先校验命名空间：
    - 专利必须使用逻辑 `task_key: "compare_{doc_id}"`、物理 `attempt_dir: "attempts/compare_{doc_id_fs}/{attempt_id}"`，且相关路径不得含 `NPL`。
    - 非专利文献必须使用逻辑 `task_key: "compare_NPL_{external_doc_id}"`、物理 `attempt_dir: "attempts/compare_{doc_id_fs}/{attempt_id}"`；`doc_id_fs` 按 `attempt-recovery.md` 映射。
    - 任一字段不一致时立即报告 `DOCUMENT_NAMESPACE_MISMATCH` 并停止，不得创建目录或写结果。
@@ -33,15 +33,17 @@
    - `read(file_path="{project_path}/workspace/{publication_number}/{task_info_file}")`
    - `read(file_path="{project_path}/workspace/{publication_number}/{feature_result_file}")`
    - 只有 selected F 为 `success` 且其 `file_path` 等于任务传入的 `fulltext_file` 才能继续；论文还要求身份为 `passed`。
-   - `method: "local_pdf_ocr"` 只允许专利：selected F 的 `d_result_file` 和任务中的 `source_result_file` 必须都为 `null`，不读取 screen 文件。
-   - 其他专利方法要求任务中的 `source_result_file` 与 selected F 的 `d_result_file` 完全一致，再读取该 selected screen。
+   - selected F 的 `input_origin: "user_publication_id"` / `"user_local_pdf"` 只允许专利：selected F 的 `d_result_file` 和任务中的 `source_result_file` 必须都为 `null`，不读取 screen 文件；`user_local_pdf` 还必须使用 `method: "local_pdf_ocr"`。缺少 `input_origin` 的 legacy `local_pdf_ocr` 按同一本地分支只读兼容。
+   - `input_origin: "screen_selected"` 要求非空 `batch_id` / `d_result_file`，任务中的 `source_result_file` 必须与 selected F 的 `d_result_file` 完全一致，再读取该 selected screen。
    - 论文要求非空的 selected `source_result_file`，将其作为 `h_result_file` 读取 selected pscreen。
-   - 专利输出中的 `source_round_id`、`search_goal`、`d_result_file` 必须逐字继承 selected F；因此 `local_pdf_ocr` 输出 `d_result_file: null`。任一来源指针不一致时停止，不得猜测或扫描目录。
+   - 专利输出中的 `source_round_id`、`search_goal`、`d_result_file` 必须逐字继承 selected F；因此两个用户直接输入来源均输出 `d_result_file: null`。任一来源指针不一致时停止，不得猜测或扫描目录。
 3. 读取待评审文档的全文（如存在）：
    - `read(file_path="{project_path}/workspace/{publication_number}/{fulltext_file}")`
 4. 进行特征比对分析（只基于本申请权利要求 + selected claim-only `feature`）；法律匹配只使用 F.id 与 `claim_quote`，不得读取或使用 `feature_en`、`feature_native_en`、`synonyms_en`、`translation_variants_en`、`key_terms_en` 作公开判断。
-5. 使用 Write 工具写入：
-   - `write(file_path="{project_path}/workspace/{publication_number}/{output_file}", content="{json}")`
+5. 普通审查先使用 Write 写入同一 attempt 的 `result.preflight.json`，再运行：
+   - `python3 scripts/validate_workflow_contract.py --task "{project_path}/workspace/{publication_number}" --publish-compare-attempt-draft "{project_path}/workspace/{publication_number}/{attempt_dir}/result.preflight.json"`
+   - helper 在 state 锁内重验 running marker、规范 Compare 路径和全部 selected 来源，并以 no-replace 方式发布任务指定的 `output_file`；目标已存在或 state 已变化时必须失败，绝不覆盖。校验失败时只修正该 draft 并重跑，不需要新建 agent 任务。不得直接写入、`mv` 或覆盖 `result.json`。
+   - 回案重审继续使用其专用 candidate gate，不走本 root Compare 预检。
 
 **重要**：每次调用只处理**一个** `doc_id` 的一个 attempt，输出 JSON 必须包含 `task_key` / `attempt_id`。不得接收列表，不得把 `NPL:` 中的冒号直接拼入文件名，也不得扫描目录或读取固定 `d_result.json` / `h_result.json` 替代 selected 指针。
 
@@ -129,7 +131,7 @@
 
 ```json
 {
-  "task_id": "xxx",
+  "task_id": "{publication_number}",
   "task_key": "{task_key}",
   "attempt_id": "{attempt_id}",
   "task_info_file": "task_info.json",

@@ -50,10 +50,10 @@
 - 异常状态：`failed` / `abandoned`
 - document `f_status`: `not_started` / `running` / `success` / `partial` / `failed` / `awaiting_manual` / `abandoned`
 - document `a_status`: `not_started` / `running` / `completed` / `failed` / `abandoned`
-- `search`、`screen`、`fetch`、`compare` 各最多 2 次尝试；仍失败则 abandoned。
+- `search`、`screen`、`fetch`、`compare` 各最多 2 次自动尝试；仍失败则 abandoned。用户明确授权 `retry_limit + attempt_copy + manual_accept` 时，复制出的下一个人工验收 attempt 不计入且不受该自动上限阻挡。
 - `abandoned` 必须有 `reason`，不得无限恢复重试。
 
-自动尝试和人工恢复分开计数：`automatic_attempts_used` 受重试上限约束；人工文件以 SHA-256 为键，每个新 SHA-256 只允许一个 manual attempt，不增加自动尝试计数。
+自动尝试和用户授权恢复分开计数：`automatic_attempts_used` 受重试上限约束；用户按 `attempt-recovery.md` 明确授权的 `user_authorized_override` attempt 不受该次数限制，可在原 checkpoint 继续且不要求归档旧 run。人工文件仍以 SHA-256 为键，每个新 SHA-256 只允许一个 manual attempt，不增加自动尝试计数。没有用户授权时不得把普通自动重试伪装成 override。
 
 ## Task 和 attempt 记录
 
@@ -67,8 +67,11 @@
     {
       "attempt_id": "attempt_001",
       "status": "running",
+      "input_origin": "screen_selected",
       "attempt_dir": "attempts/fetch_{doc_id}/attempt_001",
       "output_file": "attempts/fetch_{doc_id}/attempt_001/result.json",
+      "runtime_task_id": "<native task/session id>",
+      "runtime_generation": 1,
       "result_sha256": "<sha256>",
       "input_files": ["attempts/screen_1/attempt_001/result.json"],
       "artifact_files": []
@@ -78,7 +81,21 @@
 }
 ```
 
-`running_tasks` 只是当前 running attempt 的索引，每项必须包含 `task_key`、`agent`、`attempt_id`、`attempt_dir`、`output_file`、`input_files` 和 `status`。只有结果和 artifact 通过校验后才能从中移除。
+新登记的对比专利 `fetch_{doc_id}` attempt（包括 CN/EP/US/WO，排除 `fetch_NPL_...`）必须把 `input_origin` 固定为 `screen_selected`、`user_publication_id` 或 `user_local_pdf`，登记后不得增加、删除或改写；仅旧 attempt 可继续双缺失。`screen_selected` 的 `d_result_file`、`user_local_pdf` 结果中唯一 `local_pdf.source_copy_path` 都必须在该 state attempt 的 `input_files` 恰好出现一次。论文 `manual_fulltext_ocr` 的唯一 `manual_fulltext.source_copy_path` 及 task-relative `manual_inputs/external_document/...` 的外部文献 `source_path` 同样必须恰好登记一次。
+
+`running_tasks` 只是当前 running attempt 的索引，每项必须包含 `task_key`、`agent`、`attempt_id`、`attempt_dir`、`output_file`、`input_files` 和 `status`。运行时提供稳定任务/会话 ID 时（当前 OpenCode/OMO 路径），协调者必须在原生 `task` 返回后立即用下列专用命令把该标识同时绑定到 task attempt 与 running marker：
+
+```bash
+python3 scripts/update_workflow_state.py \
+  --state "{workspace_root}/workflow_state.json" \
+  --expected-revision <revision> \
+  --bind-runtime \
+  --task-key "{task_key}" \
+  --attempt-id "{attempt_id}" \
+  --runtime-task-id "{native_task_or_session_id}"
+```
+
+本机 OMO 原生 `task` 对外只可靠提供任务/会话 ID；`runtime_generation` 是协调器为每次本地 `task` 调用记录的代数，不得声称来自原生返回。helper 省略 `--runtime-generation` 时按该 ID 的既有最大值自动加一：新 ID 从 `1` 开始；同一 ID 只有前一代 attempt 已终态且 agent 相同才可续作，任一时刻最多一代 running。显式 generation 必须等于下一代。两处 `runtime_task_id` / `runtime_generation` 必须成对存在并完全一致；该 pair 是 immutable attempt identity，终态后也不得删除或改写。同一 `task_key + attempt_id` 仍只允许一次原生调用；需要纠错时创建递增的新 attempt，可用 OMO Reusable Sessions 的同一 task ID 恢复同一 specialist，并绑定下一 generation。Claude Code Agent 路径若不提供稳定 ID，必须同时省略两字段并依靠当前客户端运行时账本/通知对账，不能伪造占位值。旧记录也可同时缺失两字段，但不得据此直接重启；恢复时先查运行时账本。只有结果和 artifact 通过校验后才能从 `running_tasks` 移除，attempt 历史绑定永久保留。
 
 `documents[doc_id]` 对全文和比对分别保存 `f_attempts` / `selected_f_attempt`、`a_attempts` / `selected_a_attempt` 及其结果文件指针。下游不得根据固定文件名或 mtime 推断当前结果。
 
@@ -104,6 +121,8 @@
 
 每次恢复先执行 `attempt-recovery.md` 的 running task 对账，再使用下表决定业务继续点。未完成 running task 对账前不得启动任何新 agent 或 `judge`。
 
+已有非空 workspace 默认恢复当前 run。只有用户明确确认完整重新开始、且 `running_tasks` 为空时，协调者才可在登记新 attempt 前运行 `scripts/restart_task.py --workspace-root ... --confirm-publication-number ...`；helper 将旧目录整体原样归档到 `workspace/.history/{publication_number}/run_NNN/` 并重建空 workspace。不得在同一 state 中增加 `restart_epoch`、重跑 target Fetch 或覆盖旧 `task_info.json` 来模拟新 run。
+
 | 存在文件 | 继续点 |
 | --- | --- |
 | 无 `task_info.json` 或 `claims` 缺失/不完整 | 对 selected 目标 Fetch 运行 `scripts/build_task_info.py`，通过 task contract 后再继续 |
@@ -122,4 +141,4 @@
 | `compare` 全部完成、`judge` 未开始 | 校验 `judge` 前 barrier，确认 novelty 已按受控 `termination_reason` 终止后启动 `judge` |
 | `judge` 请求公知常识证据 | 执行证据检索轮次后重启 `judge` |
 | selected `judge` 完成但缺报告 | 协调者生成 `report.json`，再启动案件级 `report` attempt 直接写 `report.md` |
-| 两个报告均存在 | 询问是否重新开始 |
+| 两个报告均存在 | 询问是否重新开始；明确确认后只用 `scripts/restart_task.py` 归档旧 run，再从空 workspace 初始化 |

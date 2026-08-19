@@ -28,7 +28,7 @@ const (
 	p002Path        = "/search/patent/query-search-patent/v2"
 	defaultMax      = 100
 	maxResults      = 150
-	maxQueryChars   = 12000
+	maxQueryChars   = 3000
 )
 
 type rpcRequest struct {
@@ -71,6 +71,7 @@ type searchArgs struct {
 	MaxResults    int    `json:"max_results"`
 	PubDateBefore string `json:"pub_date_before"`
 	OutputFile    string `json:"output_file"`
+	WorkspaceRoot string `json:"workspace_root"`
 }
 
 type searchRequestBody struct {
@@ -372,6 +373,89 @@ func workspaceOutputPath(outputFile string) (string, error) {
 	return outputPath, nil
 }
 
+func validateCaseWorkspaceRoot(workspaceRoot string) (string, string, error) {
+	if !filepath.IsAbs(workspaceRoot) {
+		return "", "", fmt.Errorf("workspace_root must be an absolute path")
+	}
+	caller := strings.TrimSpace(os.Getenv("MCP_CALLER_WORKSPACE_ROOT"))
+	if caller == "" || !filepath.IsAbs(caller) {
+		return "", "", fmt.Errorf("MCP_CALLER_WORKSPACE_ROOT must be set to an absolute directory")
+	}
+	configuredCaller, err := filepath.Abs(caller)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid MCP_CALLER_WORKSPACE_ROOT: %w", err)
+	}
+	callerPath, err := filepath.EvalSymlinks(configuredCaller)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve MCP_CALLER_WORKSPACE_ROOT: %w", err)
+	}
+	callerInfo, err := os.Stat(callerPath)
+	if err != nil || !callerInfo.IsDir() {
+		return "", "", fmt.Errorf("MCP_CALLER_WORKSPACE_ROOT must be a directory")
+	}
+	home, _ := os.UserHomeDir()
+	if callerPath == filepath.Dir(callerPath) || (home != "" && callerPath == home) {
+		return "", "", fmt.Errorf("MCP_CALLER_WORKSPACE_ROOT must not be / or the user home")
+	}
+	configuredRoot, err := filepath.Abs(workspaceRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid workspace_root: %w", err)
+	}
+	rootPath, err := filepath.EvalSymlinks(configuredRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve workspace_root: %w", err)
+	}
+	rootInfo, err := os.Stat(rootPath)
+	if err != nil || !rootInfo.IsDir() {
+		return "", "", fmt.Errorf("workspace_root must be an existing directory")
+	}
+	if rootPath == filepath.Dir(rootPath) || (home != "" && rootPath == home) {
+		return "", "", fmt.Errorf("workspace_root must not be / or the user home")
+	}
+	if filepath.Base(filepath.Dir(rootPath)) != "workspace" {
+		return "", "", fmt.Errorf("workspace_root must be a case directory directly under workspace")
+	}
+	relative, err := filepath.Rel(callerPath, rootPath)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", "", fmt.Errorf("workspace_root must stay under MCP_CALLER_WORKSPACE_ROOT")
+	}
+	stateInfo, err := os.Lstat(filepath.Join(rootPath, "workflow_state.json"))
+	if err != nil {
+		return "", "", fmt.Errorf("workspace_root must contain workflow_state.json")
+	}
+	if stateInfo.Mode()&os.ModeSymlink != 0 || !stateInfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("workflow_state.json must be a regular file")
+	}
+	return configuredRoot, rootPath, nil
+}
+
+func workspaceOutputPathForRoot(workspaceRoot, outputFile string) (string, error) {
+	_, rootPath, err := validateCaseWorkspaceRoot(workspaceRoot)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(outputFile) {
+		return "", fmt.Errorf("output_file must be an absolute path under workspace_root")
+	}
+	outputPath, err := filepath.Abs(outputFile)
+	if err != nil {
+		return "", fmt.Errorf("invalid output_file: %w", err)
+	}
+	parentPath, err := filepath.EvalSymlinks(filepath.Dir(outputPath))
+	if err != nil {
+		return "", fmt.Errorf("output_file parent must already exist: %w", err)
+	}
+	if info, statErr := os.Stat(parentPath); statErr != nil || !info.IsDir() {
+		return "", fmt.Errorf("output_file parent must be a directory: %w", statErr)
+	}
+	outputPath = filepath.Join(parentPath, filepath.Base(outputPath))
+	relative, err := filepath.Rel(rootPath, parentPath)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("output_file must stay under workspace_root")
+	}
+	return outputPath, nil
+}
+
 type workspaceOutputHandle struct {
 	workspaceRoot       *os.Root
 	parentRoot          *os.Root
@@ -401,20 +485,32 @@ func (h *workspaceOutputHandle) Close() error {
 }
 
 func openWorkspaceOutput(outputFile string) (*workspaceOutputHandle, error) {
+	return openWorkspaceOutputWithRoot(strings.TrimSpace(os.Getenv("PATENT_WORKSPACE_ROOT")), outputFile, false)
+}
+
+func openWorkspaceOutputForRoot(workspaceRoot, outputFile string) (*workspaceOutputHandle, error) {
+	return openWorkspaceOutputWithRoot(workspaceRoot, outputFile, true)
+}
+
+func openWorkspaceOutputWithRoot(root, outputFile string, strict bool) (*workspaceOutputHandle, error) {
 	if !filepath.IsAbs(outputFile) {
 		return nil, fmt.Errorf("output_file must be an absolute path under PATENT_WORKSPACE_ROOT")
 	}
-	root := strings.TrimSpace(os.Getenv("PATENT_WORKSPACE_ROOT"))
-	if root == "" {
-		return nil, fmt.Errorf("PATENT_WORKSPACE_ROOT must be set before writing output_file")
+	var configuredRootPath, rootPath string
+	var err error
+	if strict {
+		configuredRootPath, rootPath, err = validateCaseWorkspaceRoot(root)
+	} else {
+		if root == "" {
+			return nil, fmt.Errorf("PATENT_WORKSPACE_ROOT must be set before writing output_file")
+		}
+		configuredRootPath, err = filepath.Abs(root)
+		if err == nil {
+			rootPath, err = filepath.EvalSymlinks(configuredRootPath)
+		}
 	}
-	configuredRootPath, err := filepath.Abs(root)
 	if err != nil {
-		return nil, fmt.Errorf("invalid PATENT_WORKSPACE_ROOT: %w", err)
-	}
-	rootPath, err := filepath.EvalSymlinks(configuredRootPath)
-	if err != nil {
-		return nil, fmt.Errorf("resolve PATENT_WORKSPACE_ROOT: %w", err)
+		return nil, fmt.Errorf("resolve workspace root: %w", err)
 	}
 	outputPath, err := filepath.Abs(outputFile)
 	if err != nil {
@@ -651,7 +747,11 @@ func effectiveSearchQuery(queryText, pubDateBefore string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%s AND PBDT:[* TO %s]", queryText, upperBound), nil
+	effective := fmt.Sprintf("%s AND PBDT:[* TO %s]", queryText, upperBound)
+	if utf8.RuneCountInString(effective) > maxQueryChars {
+		return "", fmt.Errorf("query_text with date cutoff must be at most %d characters", maxQueryChars)
+	}
+	return effective, nil
 }
 
 func pbdtUpperBound(pubDateBefore string) (string, error) {
@@ -815,7 +915,13 @@ func handleSearchPatents(ctx context.Context, c *patsnapClient, raw json.RawMess
 	if err := decodeToolArgs(raw, &args); err != nil {
 		return "", fmt.Errorf("invalid search_patents arguments")
 	}
+	if strings.TrimSpace(args.WorkspaceRoot) == "" && strings.TrimSpace(os.Getenv("MCP_CALLER_WORKSPACE_ROOT")) != "" {
+		return "", fmt.Errorf("workspace_root is required")
+	}
 	outputHandle, err := openWorkspaceOutput(args.OutputFile)
+	if strings.TrimSpace(args.WorkspaceRoot) != "" {
+		outputHandle, err = openWorkspaceOutputForRoot(args.WorkspaceRoot, args.OutputFile)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -901,7 +1007,7 @@ func toolsListResult() interface{} {
 				"inputSchema": map[string]interface{}{
 					"type":                 "object",
 					"additionalProperties": false,
-					"required":             []string{"query_text", "output_file"},
+					"required":             []string{"query_text", "output_file", "workspace_root"},
 					"properties": map[string]interface{}{
 						"query_text": map[string]interface{}{
 							"type": "string", "minLength": 1, "maxLength": maxQueryChars,
@@ -918,7 +1024,10 @@ func toolsListResult() interface{} {
 							"type": "string", "pattern": "^[0-9]{8}$", "description": "可选，公开日截止条件，格式 YYYYMMDD。",
 						},
 						"output_file": map[string]interface{}{
-							"type": "string", "description": "PATENT_WORKSPACE_ROOT 下、父目录已存在的绝对证据文件路径。",
+							"type": "string", "description": "workspace_root 下、父目录已存在的绝对证据文件路径。",
+						},
+						"workspace_root": map[string]interface{}{
+							"type": "string", "description": "绝对案件根；必须位于 MCP_CALLER_WORKSPACE_ROOT/workspace/<case> 并含 workflow_state.json。",
 						},
 					},
 				},

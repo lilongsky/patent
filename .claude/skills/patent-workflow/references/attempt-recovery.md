@@ -34,9 +34,32 @@
 
 协调者必须在登记 `running_tasks` 前核对这组映射；任一字段不一致时报告 `DOCUMENT_NAMESPACE_MISMATCH` 并停止启动该 attempt。尚未启动的错误登记应直接改正；已经启动或完成的既往 attempt 保持不可变，不重命名、不迁移。`case-document:oa_NN:<role>` 是唯一例外：必须由 `scripts/start_reply_case_document_attempt.py` 先完整校验，再以一次 state transaction 登记 task、attempt 和 `running_tasks`，随后独占创建精确目录；协调者和 `fetch` 都不得替代该 helper 的登记或 mkdir。
 
+## 用户授权的流程策略例外
+
+用户对当前案件明确授权后，可以突破其点名的任意流程策略限制，包括自动重试次数、`abandoned` 后继续、阶段路由和 agent 职责边界；可以单次授权，也可以明确授权在指定 scope 内持续重试。本节优先于其他 reference 中的重试和职责策略。它不是完整重开：继续使用原 `workspace_root` 和 `task_key`，分配下一个递增 `attempt_id`，保留失败 attempt 和 selected 上游结果，不调用 `scripts/restart_task.py`。
+
+每个例外 attempt 必须登记：
+
+```json
+{
+  "user_authorized_override": {
+    "authorized_by": "user",
+    "scope": ["retry_limit", "agent_role"],
+    "reason": "模型或执行环境已更换，继续当前 checkpoint",
+    "executor": "coordinator"
+  }
+}
+```
+
+`scope` 只覆盖用户点名的策略，`reason` 使用短摘要，`executor` 记录实际执行者。普通职责例外不改变逻辑 task 的 agent/schema：实际执行者仍须生成该 task 合同要求的结果并通过相同 validator。
+
+用户明确点名已有 attempt 并要求人工直接通过时，允许不启动 agent，直接把该 attempt 的无 artifact JSON 结果复制到下一个递增 attempt，只把顶层 `attempt_id` 改为新 ID。新 attempt 必须登记 `scope: ["retry_limit", "attempt_copy", "manual_accept"]`、`copied_from_attempt_id`、`copied_from_result_sha256` 和新结果的 `result_sha256`；`input_files` 必须与来源一致。该人工验收 attempt 跳过同一 task 的语义 validator，可直接标记 `completed` 并 selected，且不受普通 attempt 上限限制。
+
+人工复制仍不能覆盖或修改旧 attempt、复制 artifact、逃逸 `workspace_root`、改动除顶层 `attempt_id` 外的结果字段，或绕过路径/身份/hash/来源核对、锁和原子 state 写入。其他用户授权也不能降低输入、结果或证据校验。
+
 ## 启动协议
 
-1. 协调者先在 `workflow_state.json.running_tasks` 登记 `task_key`、`agent`、`attempt_id`、输入文件、`output_file`、`attempt_dir`、`status: running`，再启动 agent。`case-document:oa_NN:<role>` 必须调用 `start_reply_case_document_attempt.py --expected-revision` 完成这一步；agent 只可在 `--verify` 成功后执行。后续推进依赖该结果时必须等待其完成或按本合同标记失败/中断；不得以后台启动代替结果确认。
+1. 协调者先在 `workflow_state.json.running_tasks` 登记 `task_key`、`agent`、`attempt_id`、输入文件、`output_file`、`attempt_dir`、`status: running`，再且只调用一次 agent。`case-document:oa_NN:<role>` 必须调用 `start_reply_case_document_attempt.py --expected-revision` 完成这一步；agent 只可在 `--verify` 成功后执行。运行时提供稳定任务/会话 ID 时（当前 OpenCode/OMO 路径），原生 `task` 一返回该 ID，必须立即运行 `scripts/update_workflow_state.py --bind-runtime --task-key ... --attempt-id ... --runtime-task-id ... --expected-revision ...`，在同一原子 transaction 将该 ID 与 helper 计算的本地 generation 写入 task attempt 和 marker；原生 `task` 不提供 generation。新 ID 从 `1` 开始；同一 agent 的 Reusable Session 只有前代终态后才能绑定下一代。绑定成功前不得 fallback/cancel/relaunch 或启动下游。运行时不提供稳定 ID 时（Claude Code Agent 路径）两字段必须同时省略，不得编造 ID。
 2. 每次调用只包含一个 agent 合同允许的最小任务：一个 round、一个文献或一次 judge。`fetch` / `compare` 禁止接收文献列表。
 3. 协调者必须传入绝对 `workspace_root`；agent 必须使用任务消息传入的精确输入和输出指针，并把每个相对指针解析为 `workspace_root/{relative_path}`，不得扫描目录猜测“最新”文件、相对进程 cwd 解析或回退到固定旧路径。
 4. 除 `case-document` 与回案 `amendment-review` / `reply-review-precheck` / `reply-review` / `reply` 外，agent 开始时用 Bash `mkdir -p "{workspace_root}/{attempt_dir}"`；需要子目录时一并创建。这些受限回案任务的根 attempt 目录仅能由相应 start helper 创建，agent 在 `--verify` 后只能创建任务指定的 attempt 内子文件。Bash 只用于目录创建和合同明确允许的原子移动，不得用 `cat`、重定向或脚本写 JSON。
@@ -46,6 +69,8 @@
 
 attempt 结果不可覆盖。结果 payload 不含自身 `result_sha256`；协调者必须在显式 `workspace_root` 下校验结果最小字段和 artifact，确认结果与 artifact 均未逃逸该根目录后，才能将 attempt 写入对应 task/document 的 `attempts` 并设置 `selected_attempt`。需要选择的 JSON/Markdown 结果由协调者对实际文件计算 SHA-256；generic CLI 仅可在当前唯一 running、未 selected attempt 上首次登记该 hash，`input_files`、`artifact_files` 和 claim-anchor metadata 只能由 checked helper 同步，历史或已有 hash 不可改写。候选门随后在锁内登记 selected pointer 的相同 `result_sha256`，并核对三方一致。下游只接收 state 指向的 selected 结果文件；不得通过固定文件名、目录顺序或修改时间选择结果。
 
+Search 的唯一继承例外是 assembler 的 `--inherit-evidence-file`：只可显式选择同一 task 更早终态 attempt 已登记的 P002 probe；每个旧 evidence path 必须先纳入当前 attempt 的 `input_files`，assembler 再自动计算 hash 并把 typed manifest 写入当前结果。不得手填 hash，materialize 仍必须发生在当前 attempt。
+
 第一个通过校验并被协调者选中的 attempt 保持有效。较早的中断 attempt 延迟完成时只登记为 `late_completed`；较晚的重复结果登记为 `superseded`，二者均不得自动替换 `selected_attempt`。
 
 ## 中断恢复
@@ -53,12 +78,13 @@ attempt 结果不可覆盖。结果 payload 不含自身 `result_sha256`；协�
 恢复时逐条核对 `running_tasks`：
 
 1. 非 `report` 的 `output_file` 存在且 JSON、身份和 artifact 通过校验：标记 completed，选择该 attempt，移出 `running_tasks`，不得重跑。`report.md` 存在时，先将 attempt 标记 completed 但不 selected，再运行 task validator；全部通过后选择该 attempt 并移出 `running_tasks`，不得重跑。
-2. 非 `report` 的 `output_file` 存在但 JSON 无效、字段缺失或 artifact 不完整：标记 failed，保留原文件，创建下一 attempt。task validator 报告 `report.md` 不是纯 Markdown或仍是 JSON/JSONL 包装时，标记 failed，将原文件原子移动到未占用的 `{attempt_dir}/report.invalid.md` 并登记为 artifact，再创建下一 attempt；只有其他校验错误时保留 `report.md` 并修复 state，不得重启 `report`。
-3. `output_file` 不存在且当前运行时确认子 agent 仍在执行：继续等待，不得重复启动。
-4. `output_file` 不存在且无法确认子 agent 存活：标记 interrupted，创建下一 attempt；新 attempt 必须使用新目录和新输出文件。
-5. 同一 `task_key + attempt_id` 永远不得启动两次。
+2. 非 `report` 的 `output_file` 存在但 JSON 无效、字段缺失、validator 失败或 artifact 不完整：标记 failed，保留原文件，最多创建一个新路径的新纠错 attempt；不得修补旧结果。已绑定的 Reusable Session 可用时，以同一 task ID resume 同一 agent，传新 attempt 路径和精确错误并绑定下一 generation；否则为新 attempt 启动一次新的 agent 调用。纠错 attempt 再失败即停止。task validator 报告 `report.md` 不是纯 Markdown 或仍是 JSON/JSONL 包装时，将原文件原子移动到未占用的 `{attempt_dir}/report.invalid.md` 并登记为 artifact。
+3. 检查缺失输出、`Task cancelled`、cancel 或 fallback 前，已绑定 marker 必须按精确 `runtime_task_id + runtime_generation` 对账；未绑定 marker 必须查当前客户端运行时账本/通知和协调会话。只看文件缺失不构成终态；任务仍是 `busy`、`running`、`retry` 或同一次调用内部 fallback 时继续等待，不得重复启动。
+4. 运行时确认终止且没有有效结果时，才把原 attempt 标记 interrupted/failed 并创建下一 attempt；新 attempt 必须使用新 ID、目录和输出文件。OpenCode/OMO 的新调用还必须使用新 runtime pair；同一 session 恢复时 generation 加一，新 session 从一开始。同一次原生调用内部 provider 模型切换不增加 generation。
+5. 旧 running 记录若两项 runtime 字段同时缺失，先查当前客户端运行时账本/通知和协调会话；运行时能提供稳定 ID 且可唯一确认时先补绑定并继续对账，否则保持无绑定路径。确认没有存活子任务后才可 interrupt；不得因为旧字段缺失直接启动替代任务。
+6. 同一 `task_key + attempt_id` 永远不得启动两次；attempt 达到 `completed`、`failed`、`interrupted`、`late_completed` 或 `superseded` 后，任何重跑都必须创建下一 attempt。
 
-协调者不得替 agent 生成、修补或覆盖 G/H/F/A/B 结果，也不得用 Bash 绕过 Write 的并发保护；`scripts/update_workflow_state.py` 是更新已有 state 的唯一例外。
+除上述用户授权的 identity-only attempt copy 外，协调者不得替 agent 生成、修补或覆盖 G/H/F/A/B 结果，也不得用 Bash 绕过 Write 的并发保护；`scripts/update_workflow_state.py` 是更新已有 state 的唯一例外。
 
 ## 兼容旧文件
 

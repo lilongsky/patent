@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -954,33 +955,45 @@ func TestPatentAbstractsRejectsAmbiguousDocDBXMLWithoutPublishing(t *testing.T) 
 	}
 }
 
-func TestPatentAbstractsRefreshesBearerAfterUnauthorized(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("PATENT_WORKSPACE_ROOT", root)
-	if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	hits := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-		if hits == 1 {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		body, _ := io.ReadAll(r.Body)
-		requested := []string{}
-		for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
-			requested = append(requested, strings.ReplaceAll(line, ".", ""))
-		}
-		fmt.Fprint(w, abstractTestXML(requested, false))
-	}))
-	defer server.Close()
-	authenticator := &abstractTestAuthenticator{token: "test-token"}
-	if _, err := callPatentAbstracts(t, abstractTestClient(server, authenticator), root, []string{"CN1A1"}); err != nil {
-		t.Fatal(err)
-	}
-	if hits != 2 || authenticator.clears != 1 || authenticator.gets != 2 {
-		t.Fatalf("unexpected auth lifecycle: hits=%d clears=%d gets=%d", hits, authenticator.clears, authenticator.gets)
+func TestPatentAbstractsRefreshesBearerAfterAuthFailure(t *testing.T) {
+	for _, failure := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"unauthorized", http.StatusUnauthorized, ""},
+		{"expired_token", http.StatusBadRequest, "invalid_access_token: Access token has expired"},
+	} {
+		t.Run(failure.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("PATENT_WORKSPACE_ROOT", root)
+			if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			hits := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits++
+				if hits == 1 {
+					w.WriteHeader(failure.status)
+					fmt.Fprint(w, failure.body)
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				requested := []string{}
+				for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+					requested = append(requested, strings.ReplaceAll(line, ".", ""))
+				}
+				fmt.Fprint(w, abstractTestXML(requested, false))
+			}))
+			defer server.Close()
+			authenticator := &abstractTestAuthenticator{token: "test-token"}
+			if _, err := callPatentAbstracts(t, abstractTestClient(server, authenticator), root, []string{"CN1A1"}); err != nil {
+				t.Fatal(err)
+			}
+			if hits != 2 || authenticator.clears != 1 || authenticator.gets != 2 {
+				t.Fatalf("unexpected auth lifecycle: hits=%d clears=%d gets=%d", hits, authenticator.clears, authenticator.gets)
+			}
+		})
 	}
 }
 
@@ -1038,4 +1051,172 @@ func containsString(values []string, wanted string) bool {
 		}
 	}
 	return false
+}
+
+func strictCaseRoot(t *testing.T, caller, name string) string {
+	t.Helper()
+	root := filepath.Join(caller, "patent", "workspace", name)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "workflow_state.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func TestExplicitWorkspaceRootBoundaryMatrix(t *testing.T) {
+	caller := t.TempDir()
+	caseRoot := strictCaseRoot(t, caller, "CN1A1")
+	sibling := strictCaseRoot(t, caller, "CN2A1")
+	outsideCaller := t.TempDir()
+	outsideCase := strictCaseRoot(t, outsideCaller, "CN3A1")
+	t.Setenv("MCP_CALLER_WORKSPACE_ROOT", caller)
+
+	insideParent := filepath.Join(caseRoot, "attempts")
+	if err := os.Mkdir(insideParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if handle, err := openWorkspaceOutputForRoot(caseRoot, filepath.Join(insideParent, "evidence.json")); err != nil {
+		t.Fatal(err)
+	} else if err := handle.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	outside := t.TempDir()
+	link := filepath.Join(caseRoot, "escape")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	checks := []struct {
+		name string
+		root string
+		path string
+		want string
+	}{
+		{"sibling", caseRoot, filepath.Join(sibling, "evidence.json"), "workspace_root"},
+		{"caller escape", caseRoot, filepath.Join(outsideCase, "evidence.json"), "workspace_root"},
+		{"relative root", "relative", filepath.Join(caseRoot, "evidence.json"), "absolute"},
+		{"relative output", caseRoot, "relative.json", "absolute"},
+		{"symlink escape", caseRoot, filepath.Join(link, "evidence.json"), "workspace_root"},
+	}
+	for _, check := range checks {
+		t.Run(check.name, func(t *testing.T) {
+			if _, err := openWorkspaceOutputForRoot(check.root, check.path); err == nil || !strings.Contains(err.Error(), check.want) {
+				t.Fatalf("got %v, want error containing %q", err, check.want)
+			}
+		})
+	}
+	missingState := filepath.Join(caller, "patent", "workspace", "missing")
+	if err := os.MkdirAll(missingState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openWorkspaceOutputForRoot(missingState, filepath.Join(missingState, "evidence.json")); err == nil || !strings.Contains(err.Error(), "workflow_state.json") {
+		t.Fatalf("missing state was accepted: %v", err)
+	}
+	stateLink := filepath.Join(caller, "patent", "workspace", "state-link")
+	if err := os.MkdirAll(stateLink, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "state.json"), filepath.Join(stateLink, "workflow_state.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openWorkspaceOutputForRoot(stateLink, filepath.Join(stateLink, "evidence.json")); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("state symlink was accepted: %v", err)
+	}
+}
+
+func TestExplicitWorkspaceRootRejectsBeforeEPORequest(t *testing.T) {
+	caller := t.TempDir()
+	valid := strictCaseRoot(t, caller, "CN1A1")
+	t.Setenv("MCP_CALLER_WORKSPACE_ROOT", caller)
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) { hits++ }))
+	defer server.Close()
+	client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+	missing := filepath.Join(caller, "patent", "workspace", "missing")
+	output := filepath.Join(valid, "evidence.json")
+	raw, err := json.Marshal(SearchArgs{Keywords: "ta=battery", OutputFile: output, WorkspaceRoot: missing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handleSearchPatents(context.Background(), client, raw); err == nil {
+		t.Fatal("invalid workspace_root reached EPO")
+	}
+	if hits != 0 {
+		t.Fatalf("EPO received %d requests before workspace validation", hits)
+	}
+}
+
+func TestExplicitWorkspaceRootDoesNotLeakLegacyOutputHandle(t *testing.T) {
+	fdDir := "/dev/fd"
+	if runtime.GOOS == "linux" {
+		fdDir = "/proc/self/fd"
+	}
+	countFDs := func() int {
+		directory, err := os.Open(fdDir)
+		if err != nil {
+			t.Skipf("fd directory unavailable: %v", err)
+		}
+		entries, err := directory.Readdirnames(-1)
+		_ = directory.Close()
+		if err != nil {
+			t.Skipf("fd directory unavailable: %v", err)
+		}
+		return len(entries)
+	}
+
+	t.Run("search", func(t *testing.T) {
+		caller := t.TempDir()
+		caseRoot := strictCaseRoot(t, caller, "CN1A1")
+		t.Setenv("MCP_CALLER_WORKSPACE_ROOT", caller)
+		t.Setenv("PATENT_WORKSPACE_ROOT", caller)
+		raw, err := json.Marshal(SearchArgs{
+			Keywords:      "(",
+			OutputFile:    filepath.Join(caseRoot, "evidence.json"),
+			WorkspaceRoot: caseRoot,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := countFDs()
+		for range 4 {
+			if _, err := handleSearchPatents(context.Background(), nil, raw); err == nil {
+				t.Fatal("invalid CQL unexpectedly passed")
+			}
+		}
+		if leaked := countFDs() - before; leaked > 1 {
+			t.Fatalf("explicit workspace search leaked %d file descriptors", leaked)
+		}
+	})
+
+	t.Run("abstracts", func(t *testing.T) {
+		caller := t.TempDir()
+		caseRoot := strictCaseRoot(t, caller, "CN1A1")
+		t.Setenv("MCP_CALLER_WORKSPACE_ROOT", caller)
+		t.Setenv("PATENT_WORKSPACE_ROOT", caller)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, abstractTestXML([]string{"CN1A1"}, false))
+		}))
+		defer server.Close()
+		client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+		before := countFDs()
+		for index := range 4 {
+			raw, err := json.Marshal(AbstractArgs{
+				PublicationNumbers: []string{"CN1A1"},
+				OutputFile:         filepath.Join(caseRoot, fmt.Sprintf("abstract-%d.json", index)),
+				WorkspaceRoot:      caseRoot,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := handleGetPatentAbstracts(context.Background(), client, raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+		server.CloseClientConnections()
+		if leaked := countFDs() - before; leaked > 1 {
+			t.Fatalf("explicit workspace abstracts leaked %d file descriptors", leaked)
+		}
+	})
 }

@@ -836,16 +836,24 @@ def claim_task_info():
 
 
 class RetrievalContractValidationTest(unittest.TestCase):
-    def test_search_frontmatter_matches_registered_server_and_tools(self):
-        text = (SCRIPT.parents[1] / ".claude/agents/search.md").read_text(encoding="utf-8")
-        frontmatter = VALIDATOR.parse_frontmatter(text)
-        self.assertIsNotNone(frontmatter)
-        self.assertEqual(frontmatter["tools"], VALIDATOR.SEARCH_FRONTMATTER_TOOLS)
-        self.assertEqual(frontmatter["mcpServers"], VALIDATOR.SEARCH_FRONTMATTER_SERVERS)
+    def test_dual_host_static_contract(self):
+        self.assertEqual(VALIDATOR.validate_contract(), [])
+
+    def test_orchestrator_reconciles_cancelled_search_before_retry(self):
+        text = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/orchestrator.md").read_text(encoding="utf-8")
+        self.assertIn("`Task cancelled` 不是终态", text)
+        self.assertIn("复用同一 session 时 generation 加一", text)
+
+    def test_search_uses_opencode_mcp_tool_names(self):
+        text = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
+        self.assertFalse(text.startswith("---\n"))
+        for tool in VALIDATOR.REQUIRED_MCP_TOOLS["search"]:
+            self.assertIn(tool, text)
+        self.assertNotIn("mcp__", text)
 
     def test_m4_prompt_has_one_ordered_contract_and_no_stale_conflicts(self):
-        search = (SCRIPT.parents[1] / ".claude/agents/search.md").read_text(encoding="utf-8")
-        screen = (SCRIPT.parents[1] / ".claude/agents/screen.md").read_text(encoding="utf-8")
+        search = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
+        screen = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/screen.md").read_text(encoding="utf-8")
         self.assertIn("P002 中文+英文完成 → publication-number handoff → EPO 摘要 → enriched log → Screen v3", search)
         self.assertNotIn("gap 的 PatSnap 主路径优先且不调用 EPO", search)
         self.assertNotIn("gap 的 PatSnap 主路径优先，不调用 AMiner", search)
@@ -880,8 +888,8 @@ class RetrievalContractValidationTest(unittest.TestCase):
 
     def test_live_gap_agents_fail_closed_on_workspace_and_epo_boundaries(self):
         root = SCRIPT.parents[1]
-        search = (root / ".claude/agents/search.md").read_text(encoding="utf-8")
-        coordinator = (root / ".claude/agents/coordinator.md").read_text(encoding="utf-8")
+        search = (root / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
+        coordinator = (root / ".opencode/oh-my-opencode-slim/orchestrator.md").read_text(encoding="utf-8")
         self.assertIn("绝对 `workspace_root`", search)
         self.assertIn("禁止根据 `publication_number`", search)
         self.assertIn("不得用 P002 title/abstract 直接生成 enriched log", search)
@@ -896,8 +904,8 @@ class RetrievalContractValidationTest(unittest.TestCase):
 
     def test_selected_gap_fallback_version_contract_is_v3_everywhere(self):
         root = SCRIPT.parents[1]
-        search = (root / ".claude/agents/search.md").read_text(encoding="utf-8")
-        screen = (root / ".claude/agents/screen.md").read_text(encoding="utf-8")
+        search = (root / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
+        screen = (root / ".opencode/oh-my-opencode-slim/screen.md").read_text(encoding="utf-8")
         rounds = (root / ".claude/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
         self.assertIn("当前 contract-5 selected gap（PatSnap accepted 或 EPO fallback）输出 v3", search)
         self.assertNotIn("真实 PatSnap fallback 或历史未 selected gap 的新 attempt 输出 `retrieval_contract_version: 2`", search)
@@ -909,7 +917,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
 
     def test_screen_is_valid_round_has_one_business_definition(self):
         root = SCRIPT.parents[1]
-        screen = (root / ".claude/agents/screen.md").read_text(encoding="utf-8")
+        screen = (root / ".opencode/oh-my-opencode-slim/screen.md").read_text(encoding="utf-8")
         rounds = (root / ".claude/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
         self.assertIn("严格等于 `bool(high_relevance or low_relevance)`", screen)
         self.assertNotIn("is_valid_round: true` 要求至少一条 accepted 查询", screen)
@@ -917,7 +925,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
         self.assertIn("历史 artifact 可读不等于当前覆盖完成", rounds)
 
     def test_epo_v3_prompt_names_tool_owned_search_output_contract(self):
-        search = (SCRIPT.parents[1] / ".claude/agents/search.md").read_text(encoding="utf-8")
+        search = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
         for field in (
             "evidence_schema_version",
             '"original_keywords"',
@@ -936,7 +944,11 @@ class RetrievalContractValidationTest(unittest.TestCase):
 
     def test_no_stale_m4_prompt_contract_across_claude_files(self):
         root = SCRIPT.parents[1]
-        files = [root / "CLAUDE.md", *(root / ".claude").rglob("*.md")]
+        files = [
+            root / "AGENTS.md",
+            *(root / ".claude").rglob("*.md"),
+            *(root / ".opencode/oh-my-opencode-slim").glob("*.md"),
+        ]
         text = "\n".join(path.read_text(encoding="utf-8") for path in files if path.is_file())
         for stale in (
             "gap 的 PatSnap 主路径优先且不调用 EPO",
@@ -947,33 +959,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
             self.assertNotIn(stale, text)
 
     def test_fetch_prompt_remains_free_of_patsnap(self):
-        self.assertNotIn("patsnap", (SCRIPT.parents[1] / ".claude/agents/fetch.md").read_text(encoding="utf-8").casefold())
-
-    def test_frontmatter_rejects_duplicate_contract_keys(self):
-        for key, value in (("name", "search"), ("tools", "[Read]"), ("mcpServers", "[epo]")):
-            with self.subTest(key=key):
-                source = "\n".join([
-                    "---", "name: search", "description: test", "tools: [Read]",
-                    "mcpServers: [epo]", "model: fable", f"{key}: {value}", "---", "",
-                ])
-                self.assertIsNone(VALIDATOR.parse_frontmatter(source))
-
-    def test_frontmatter_rejects_bad_quotes_and_empty_list_items(self):
-        base = ["---", "name: search", "description: test", "tools: [Read, Write]", "mcpServers: [epo]", "model: fable", "---", ""]
-        for name, replacement in (
-            ("unclosed quote", 'name: "search'),
-            ("mismatched quote", 'name: "search\''),
-            ("double comma", "tools: [Read,, Write]"),
-            ("leading comma", "tools: [, Read, Write]"),
-            ("trailing comma", "tools: [Read, Write,]"),
-            ("flow map", "description: {bad: value}"),
-            ("anchor", "description: &x test"),
-            ("block scalar", "description: >"),
-        ):
-            with self.subTest(name=name):
-                source = list(base)
-                source[1 if name.endswith("quote") else 3] = replacement
-                self.assertIsNone(VALIDATOR.parse_frontmatter("\n".join(source)))
+        self.assertNotIn("patsnap", (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/fetch.md").read_text(encoding="utf-8").casefold())
 
     def test_python_tacd_scanner_matches_go_cases(self):
         for query, valid in GO_SCANNER_CASES:
@@ -1023,6 +1009,41 @@ class RetrievalContractValidationTest(unittest.TestCase):
         VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
         self.assertEqual(errors, [])
 
+    def test_v3_feature_retrieval_priority_is_optional_for_legacy_but_pairwise_when_present(self):
+        result = valid_feature_result()
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
+        self.assertEqual(errors, [])
+
+        result["atomic_features"][0].update({
+            "retrieval_priority": 1,
+            "retrieval_reason": "claims-internal route-distinguishing action",
+        })
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
+        self.assertEqual(errors, [])
+
+        result["atomic_features"][0].pop("retrieval_reason")
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
+        self.assertTrue(any("retrieval_priority and retrieval_reason" in error for error in errors))
+
+        result["atomic_features"][0]["retrieval_reason"] = "claims-internal route-distinguishing action"
+        result["atomic_features"][0]["retrieval_priority"] = 4
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
+        self.assertTrue(any("retrieval_priority must be integer 1, 2, or 3" in error for error in errors))
+
+    def test_v3_feature_retrieval_priority_rejects_partial_annotation(self):
+        result = claim_only_feature()
+        result["atomic_features"][0].update({
+            "retrieval_priority": 1,
+            "retrieval_reason": "claims-internal route-distinguishing action",
+        })
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, claim_task_info())
+        self.assertTrue(any("all v3 atomic features" in error for error in errors))
+
     def test_v2_feature_keeps_old_rules(self):
         errors = []
         VALIDATOR.validate_feature_result(Path("feature.json"), valid_feature_result(version=2), errors)
@@ -1033,6 +1054,91 @@ class RetrievalContractValidationTest(unittest.TestCase):
         VALIDATOR.validate_feature_result(
             Path("feature.json"), claim_only_feature(), errors, claim_task_info()
         )
+        self.assertEqual(errors, [])
+
+    def test_claim_coverage_ignores_english_dependency_prefix(self):
+        for claim, own_text in (
+            ("The method according to claim 1, wherein an added step", "an added step"),
+            ("The method of claim 4, wherein an added step", "an added step"),
+            ("The method according to claim 4 or 5, characterized in that an added step", "an added step"),
+        ):
+            with self.subTest(claim=claim):
+                self.assertEqual(
+                    VALIDATOR.claim_coverage_signature(claim),
+                    VALIDATOR.claim_coverage_signature(own_text),
+                )
+
+    def test_claim_coverage_ignores_chinese_dependent_preamble_only(self):
+        claim = "根据权利要求1所述的方法，其特征在于，新增技术正文"
+        self.assertEqual(
+            VALIDATOR.claim_coverage_signature(claim),
+            VALIDATOR.claim_coverage_signature("新增技术正文"),
+        )
+        self.assertEqual(
+            VALIDATOR.claim_coverage_signature("根据权利要求1所述的一种方法，其特征在于，新增技术正文"),
+            VALIDATOR.claim_coverage_signature("新增技术正文"),
+        )
+        for word in ("包括", "包含", "至少", "用于", "响应于"):
+            with self.subTest(word=word):
+                self.assertNotEqual(
+                    VALIDATOR.claim_coverage_signature(f"根据权利要求1所述的方法，其特征在于，{word}新增技术正文"),
+                    VALIDATOR.claim_coverage_signature("新增技术正文"),
+                )
+
+    def test_claim_only_feature_accepts_dependent_anchor_without_preamble(self):
+        prefix = "根据权利要求1所述的方法，其特征在于，"
+        task_info = {
+            "task_id": "CN123A",
+            "publication_number": "CN123A",
+            "claims": [
+                {
+                    "claim_number": 1,
+                    "type": "independent",
+                    "category": "method",
+                    "text": "基础步骤",
+                },
+                {
+                    "claim_number": 2,
+                    "type": "dependent",
+                    "category": "method",
+                    "depends_on": [1],
+                    "text": prefix + "新增技术正文",
+                },
+            ],
+        }
+        result = valid_feature_result(task_info=task_info)
+        result["atomic_features"][0].update({
+            "claim_quote": "基础步骤",
+            "feature_cn": "基础步骤",
+            "claim_anchor": {"start": 0, "end": len("基础步骤")},
+        })
+        dependent = dict(result["atomic_features"][0])
+        dependent.update({
+            "id": "F2",
+            "source_claim": 2,
+            "source_claim_type": "dependent",
+            "claim_quote": "新增技术正文",
+            "feature_cn": "新增技术正文",
+            "claim_anchor": {"start": len(prefix), "end": len(prefix) + len("新增技术正文")},
+        })
+        result["atomic_features"].append(dependent)
+        result["claims_sha256"] = VALIDATOR.sha256_json(task_info["claims"])
+        result["claim_feature_sets"] = [
+            {
+                "claim_number": 1,
+                "own_feature_ids": ["F1"],
+                "inherited_feature_ids": [],
+                "necessary_feature_ids": ["F1"],
+            },
+            {
+                "claim_number": 2,
+                "own_feature_ids": ["F2"],
+                "inherited_feature_ids": ["F1"],
+                "necessary_feature_ids": ["F2", "F1"],
+            },
+        ]
+        errors = []
+        VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, task_info)
         self.assertEqual(errors, [])
 
     def test_claim_only_feature_rejects_specification_expansion(self):
@@ -1125,6 +1231,28 @@ class RetrievalContractValidationTest(unittest.TestCase):
         VALIDATOR.validate_search_result(Path("search.json"), valid_search_result(), errors)
         self.assertEqual(errors, [])
 
+    def test_v2_search_draft_uses_v2_validator(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            attempt_dir = root / "attempts/search_round_001/attempt_001"
+            attempt_dir.mkdir(parents=True)
+            draft_path = attempt_dir / "result.preflight.json"
+            result = valid_search_result()
+            result.update(task_key="search:round_001", attempt_id="attempt_001", round_id="round_001")
+            draft_path.write_text(json.dumps(result), encoding="utf-8")
+            state = {"tasks": {"search:round_001": {"agent": "search", "attempts": [{
+                "attempt_id": "attempt_001",
+                "attempt_dir": "attempts/search_round_001/attempt_001",
+                "status": "running",
+            }]}}}
+            (root / "workflow_state.json").write_text(json.dumps(state), encoding="utf-8")
+            self.assertEqual(VALIDATOR.validate_search_attempt_draft(root, draft_path), [])
+
+            result["search_queries"]["epo"][1]["term_groups"][0]["source"] = "F1/F2.feature_native_en+synonyms_en"
+            draft_path.write_text(json.dumps(result), encoding="utf-8")
+            errors = VALIDATOR.validate_search_attempt_draft(root, draft_path)
+            self.assertTrue(any("native track term_groups" in error for error in errors))
+
     def test_patsnap_relation_can_contribute_machine_or_native_and_functional(self):
         features = {
             "F1": {"translation_variants_en": ["data aggregation"], "feature_native_en": "data aggregation", "synonyms_en": ["data summarization"]},
@@ -1209,6 +1337,42 @@ class RetrievalContractValidationTest(unittest.TestCase):
                 errors = []
                 VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", set(query["scope"]["target_feature_ids"]), errors)
                 self.assertTrue(errors)
+
+    def test_relation_query_allows_five_targets_but_rejects_six(self):
+        features = {
+            f"F{index}": {"translation_variants_en": [f"term{index}"]}
+            for index in range(1, 7)
+        }
+
+        def relation(targets, purpose="gap_technical_relation"):
+            groups = [
+                {"target_feature_id": target, "terms": [features[target]["translation_variants_en"][0]], "source": f"{target}.translation_variants_en"}
+                for target in targets
+            ]
+            text = "TACD:(" + " $SEN ".join(f"({group['terms'][0]})" for group in groups) + ")"
+            return {
+                "query_id": "bounded-relation",
+                "scope": {"gap_route_id": "route", "language": "en", "purpose": purpose, "target_feature_ids": targets},
+                "query_text": text,
+                "expression_source": "translation_variants_en",
+                "term_groups": groups,
+            }
+
+        for count in (4, 5):
+            errors = []
+            query = relation([f"F{index}" for index in range(1, count + 1)])
+            VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", set(query["scope"]["target_feature_ids"]), errors)
+            self.assertEqual(errors, [])
+
+        errors = []
+        query = relation([f"F{index}" for index in range(1, 7)])
+        VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", set(query["scope"]["target_feature_ids"]), errors)
+        self.assertTrue(any("at most 5 target features" in error for error in errors))
+
+        errors = []
+        query = relation([f"F{index}" for index in range(1, 7)], purpose="gap_feature_proxy")
+        VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", set(query["scope"]["target_feature_ids"]), errors)
+        self.assertTrue(any("at most 5 target features" in error for error in errors))
 
     def test_explicit_proximity_metadata_cannot_bypass_sen_or_w2(self):
         features = {
@@ -2348,6 +2512,26 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         query_path.write_text(json.dumps(query, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertTrue(VALIDATOR.validate_patsnap_query_file(feature_path, query_path, "gap_route_001", ["F1"]))
 
+        feature = json.loads(feature_path.read_text(encoding="utf-8"))
+        second = json.loads(json.dumps(feature["atomic_features"][0], ensure_ascii=False))
+        second["id"] = "F2"
+        feature["atomic_features"][0].update({"retrieval_priority": 1, "retrieval_reason": "route-distinguishing claim action"})
+        second.update({"retrieval_priority": 2, "retrieval_reason": "lower-priority claim step"})
+        feature["atomic_features"].append(second)
+        priority_feature_path = search_path.parent / "priority-feature.json"
+        priority_feature_path.write_text(json.dumps(feature, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        priority_query_path = search_path.parent / "priority-query.json"
+        priority_query_path.write_text(json.dumps(search["patsnap_queries"][0], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertTrue(
+            VALIDATOR.validate_patsnap_query_file(
+                priority_feature_path,
+                priority_query_path,
+                "gap_route_001",
+                ["F1", "F2"],
+                retrieval_targets=["F2"],
+            )
+        )
+
         self.assertEqual(VALIDATOR.validate_search_attempt_draft(Path(root), search_path), [])
         draft_path = search_path.parent / "result.preflight.json"
         for key in ("enriched_candidate_log", "publication_number_handoff", "epo_abstract_evidence_file"):
@@ -2442,7 +2626,6 @@ class M4EnrichmentValidationTest(unittest.TestCase):
     def test_search_diagnostics_and_screen_completion_are_single_truth(self):
         root, search_path, screen_path = self.fixture(identity_case=True)
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
-
         search = json.loads(search_path.read_text(encoding="utf-8"))
         search["query_diagnostics"]["claim_scope_recall_query_present"] = True
         search_path.write_text(json.dumps(search, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -2996,6 +3179,54 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         errors = VALIDATOR.validate_task_workspace(root)
         self.assertTrue(any("covered_feature_ids" in error or "re_search_needed" in error for error in errors))
+
+    def test_screen_counts_only_evidence_backed_incidental_match(self):
+        result = valid_screen_result()
+        result.update({
+            "retrieval_contract_version": 3,
+            "task_key": "screen:round_001",
+            "attempt_id": "attempt_001",
+            "round_id": "round_001",
+            "search_goal": "gap_search",
+            "candidate_rankings": [{"candidate_key": "D1"}],
+        })
+        candidate = {
+            "doc_id": "D1",
+            "doc_type": "patent",
+            "title": "Candidate",
+            "relevance_score": 0.9,
+            "matched_features": ["F2"],
+            "unmatched_features": [],
+            "technical_field_match": True,
+            "reason": "high relevance with direct evidence",
+        }
+        result["high_relevance"] = [candidate]
+        result["new_candidate_doc_ids"] = ["D1"]
+        result["coverage_observations"].update({
+            "covered_feature_ids": ["F2"],
+            "unsearched_essential_feature_ids": [],
+            "gap_features_for_search": ["F1"],
+        })
+        result["re_search_needed"] = True
+        result["summary"] = "Coverage incomplete; re-search is required."
+        result["re_search_suggestion"] = {"reason": "search F1", "keyword_adjustment": "add F1"}
+        errors = []
+        VALIDATOR._m4_validate_screen_business(
+            Path("."), Path("screen.json"), result, errors,
+            selected_feature_ids={"F1", "F2"},
+            accepted_feature_ids={"F1"},
+        )
+        self.assertEqual(errors, [])
+
+        result["coverage_observations"]["covered_feature_ids"] = ["F2"]
+        result["high_relevance"][0]["matched_features"] = []
+        errors = []
+        VALIDATOR._m4_validate_screen_business(
+            Path("."), Path("screen.json"), result, errors,
+            selected_feature_ids={"F1", "F2"},
+            accepted_feature_ids={"F1"},
+        )
+        self.assertTrue(any("covered_feature_ids" in error for error in errors))
 
     def test_bidirectional_pn_patent_id_alias_map_rejects_ambiguity(self):
         root, search_path, _ = self.fixture(identity_case=True)
@@ -3604,6 +3835,79 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
     def test_completed_selected_paper_attempt_passes(self):
         self.assertEqual(VALIDATOR.validate_task_workspace(self.make_task()), [])
 
+    def test_user_authorized_override_is_audited(self):
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        attempt = state["tasks"]["fetch:paper_001"]["attempts"][0]
+        attempt["user_authorized_override"] = {
+            "authorized_by": "user",
+            "scope": ["retry_limit", "agent_role"],
+            "reason": "continue from the current checkpoint",
+            "executor": "coordinator",
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        attempt["user_authorized_override"]["scope"] = []
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("override scope" in error for error in errors))
+
+    def test_user_accepted_copy_skips_feature_semantics_but_keeps_copy_audit(self):
+        root = self.make_task()
+        source = root / "attempts/feature/attempt_001/result.json"
+        copied = root / "attempts/feature/attempt_002/result.json"
+        source.parent.mkdir(parents=True)
+        copied.parent.mkdir(parents=True)
+        payload = {
+            "task_key": "feature",
+            "attempt_id": "attempt_001",
+            "retrieval_contract_version": 2,
+            "atomic_features": [{"id": "F1", "translation_variants_en": ["one"]}],
+        }
+        source.write_text(json.dumps(payload), encoding="utf-8")
+        payload["attempt_id"] = "attempt_002"
+        copied.write_text(json.dumps(payload), encoding="utf-8")
+        source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+        copied_hash = hashlib.sha256(copied.read_bytes()).hexdigest()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"]["feature"] = {
+            "agent": "feature", "status": "completed", "selected_attempt": "attempt_002",
+            "attempts": [
+                {
+                    "attempt_id": "attempt_001", "status": "failed",
+                    "attempt_dir": "attempts/feature/attempt_001",
+                    "output_file": "attempts/feature/attempt_001/result.json",
+                    "input_files": [], "artifact_files": [], "result_sha256": source_hash,
+                },
+                {
+                    "attempt_id": "attempt_002", "status": "completed",
+                    "attempt_dir": "attempts/feature/attempt_002",
+                    "output_file": "attempts/feature/attempt_002/result.json",
+                    "input_files": [], "artifact_files": [], "result_sha256": copied_hash,
+                    "copied_from_attempt_id": "attempt_001",
+                    "copied_from_result_sha256": source_hash,
+                    "user_authorized_override": {
+                        "authorized_by": "user",
+                        "scope": ["retry_limit", "attempt_copy", "manual_accept"],
+                        "reason": "manual acceptance",
+                        "executor": "coordinator",
+                    },
+                },
+            ],
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+        state["tasks"]["feature"]["attempts"][1]["user_authorized_override"]["scope"].remove("retry_limit")
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertTrue(any(
+            "retry_limit/attempt_copy/manual_accept" in error
+            for error in VALIDATOR.validate_task_workspace(root)
+        ))
+
     def test_selected_target_requires_canonical_task_info(self):
         root = self.make_task()
         state_path = root / "workflow_state.json"
@@ -3961,6 +4265,387 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         errors = VALIDATOR.validate_task_workspace(root)
         self.assertTrue(any("success artifact must stay inside attempt_dir" in error for error in errors))
 
+    def test_comparative_fetch_state_origin_prevents_result_legacy_downgrade(self):
+        root = self.make_task()
+        (root / "task_info.json").write_text(
+            json.dumps(valid_task_info(), ensure_ascii=False), encoding="utf-8"
+        )
+        attempt_dir = root / "attempts/fetch_CN2A/attempt_001"
+        artifact = attempt_dir / "artifacts/fulltext.md"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_text("full text", encoding="utf-8")
+        screen_file = root / "attempts/screen_round_001/attempt_001/result.json"
+        screen_file.parent.mkdir(parents=True)
+        screen_rel = str(screen_file.relative_to(root))
+        screen_file.write_text(json.dumps({
+            "need_fulltext": [{
+                "doc_id": "CN2A",
+                "doc_type": "patent",
+                "source_round_id": "round_001",
+                "search_goal": "novelty_search",
+                "d_result_file": screen_rel,
+            }],
+            "optional_fulltext": [],
+        }), encoding="utf-8")
+        result = VALIDATOR.FETCH_VALIDATOR.template_for_mode(
+            "comparative_docs",
+            VALIDATOR.FETCH_VALIDATOR.load_contract(),
+            input_origin="screen_selected",
+            task_id="CN123A",
+        )
+        result.update({
+            "task_key": "fetch_CN2A",
+            "attempt_id": "attempt_001",
+            "status": "success",
+            "method": "google_patents_pdf",
+            "file_path": str(artifact.relative_to(root)),
+            "char_count": len("full text"),
+            "attempts": [{
+                "source": "google_patents",
+                "status": "success",
+                "identity_match": True,
+                "complete": True,
+                "source_url": "https://patents.google.com/patent/CN2A/en",
+            }, {
+                "source": "google_patents_pdf",
+                "status": "success",
+            }],
+            "error_code": None,
+            "error": None,
+            "batch_id": "batch_001",
+            "doc_id": "CN2A",
+            "source_round_id": "round_001",
+            "search_goal": "novelty_search",
+            "d_result_file": screen_rel,
+            "publication_date": "20200101",
+            "filing_date": "20190101",
+            "priority_dates": ["20190101"],
+            "has_formula": False,
+            "formula_count": 0,
+        })
+        result_path = attempt_dir / "result.json"
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state_attempt = {
+            "attempt_id": "attempt_001",
+            "status": "completed",
+            "input_origin": "screen_selected",
+            "attempt_dir": str(attempt_dir.relative_to(root)),
+            "output_file": str(result_path.relative_to(root)),
+            "input_files": [screen_rel],
+            "artifact_files": [str(artifact.relative_to(root))],
+        }
+        state["tasks"]["fetch_CN2A"] = {
+            "agent": "fetch",
+            "status": "completed",
+            "selected_attempt": "attempt_001",
+            "attempts": [state_attempt],
+        }
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        legacy_state_attempt = json.loads(json.dumps(state_attempt))
+        del legacy_state_attempt["input_origin"]
+        direct_errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            attempt_dir,
+            result_path,
+            "fetch_CN2A",
+            "attempt_001",
+            legacy_state_attempt,
+            result,
+            direct_errors,
+        )
+        self.assertTrue(any("presence must match" in error for error in direct_errors))
+
+        downgraded = json.loads(json.dumps(result))
+        del downgraded["input_origin"]
+        direct_errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            attempt_dir,
+            result_path,
+            "fetch_CN2A",
+            "attempt_001",
+            state_attempt,
+            downgraded,
+            direct_errors,
+        )
+        self.assertTrue(any("missing fields: input_origin" in error for error in direct_errors))
+        result_path.write_text(json.dumps(downgraded), encoding="utf-8")
+        self.assertTrue(any(
+            "missing fields: input_origin" in error
+            for error in VALIDATOR.validate_task_workspace(root)
+        ))
+
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        state_attempt["input_files"] = []
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertTrue(any(
+            "d_result_file must occur exactly once" in error
+            for error in VALIDATOR.validate_task_workspace(root)
+        ))
+
+        pdf = b"%PDF-1.7\nlocal patent"
+        digest = hashlib.sha256(pdf).hexdigest()
+        source_copy = root / f"manual_inputs/patent_pdf/{digest}.pdf"
+        source_copy.parent.mkdir(parents=True)
+        source_copy.write_bytes(pdf)
+        source_rel = str(source_copy.relative_to(root))
+        result.update({
+            "input_origin": "user_local_pdf",
+            "method": "local_pdf_ocr",
+            "batch_id": None,
+            "d_result_file": None,
+            "attempts": [{
+                "source": "local_pdf",
+                "status": "success",
+                "source_copy_path": source_rel,
+                "source_copy_sha256": digest,
+                "observed_publication_number": "CN2A",
+            }, {
+                "source": "paddleocr_vl",
+                "status": "success",
+            }],
+        })
+        state_attempt.update({"input_origin": "user_local_pdf", "input_files": [source_rel]})
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+        state_attempt["input_files"] = [source_rel, source_rel]
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertTrue(any(
+            "source_copy_path must occur exactly once" in error
+            for error in VALIDATOR.validate_task_workspace(root)
+        ))
+        result.update({"status": "partial", "file_path": None, "char_count": None})
+        result["attempts"][0]["status"] = "failed"
+        state_attempt["input_files"] = []
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertTrue(any(
+            "source_copy_path must occur exactly once" in error
+            for error in VALIDATOR.validate_task_workspace(root)
+        ))
+
+    def test_staged_paper_and_external_fetch_inputs_are_state_bound(self):
+        root = self.make_task()
+        state = json.loads((root / "workflow_state.json").read_text(encoding="utf-8"))
+        paper_attempt = state["tasks"]["fetch:paper_001"]["attempts"][0]
+        paper_result_path = root / paper_attempt["output_file"]
+        paper_result = json.loads(paper_result_path.read_text(encoding="utf-8"))
+        paper_payload = b"paper source"
+        paper_digest = hashlib.sha256(paper_payload).hexdigest()
+        paper_source = f"manual_inputs/paper_fulltext/{paper_digest}.md"
+        (root / paper_source).parent.mkdir(parents=True)
+        (root / paper_source).write_bytes(paper_payload)
+        paper_result.update({
+            "method": "manual_fulltext_ocr",
+            "attempts": [{
+                "source": "manual_fulltext",
+                "status": "success",
+                "source_copy_path": paper_source,
+                "source_copy_sha256": paper_digest,
+            }],
+        })
+        paper_attempt["input_files"] = []
+        errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            root / paper_attempt["attempt_dir"],
+            paper_result_path,
+            "fetch:paper_001",
+            "attempt_001",
+            paper_attempt,
+            paper_result,
+            errors,
+        )
+        marker = "manual_fulltext source_copy_path must occur exactly once"
+        self.assertTrue(any(marker in error for error in errors))
+        paper_attempt["input_files"] = [paper_source]
+        errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            root / paper_attempt["attempt_dir"],
+            paper_result_path,
+            "fetch:paper_001",
+            "attempt_001",
+            paper_attempt,
+            paper_result,
+            errors,
+        )
+        self.assertFalse(any(marker in error for error in errors), errors)
+
+        paper_result.update({
+            "status": "failed",
+            "file_path": None,
+            "char_count": None,
+            "error_code": "manual_identity_failed",
+            "error": "manual source could not be verified",
+        })
+        paper_result["attempts"][0]["status"] = "failed"
+        errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            root / paper_attempt["attempt_dir"],
+            paper_result_path,
+            "fetch:paper_001",
+            "attempt_001",
+            paper_attempt,
+            paper_result,
+            errors,
+        )
+        self.assertFalse(any(marker in error for error in errors), errors)
+        paper_attempt["input_files"] = []
+        errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            root / paper_attempt["attempt_dir"],
+            paper_result_path,
+            "fetch:paper_001",
+            "attempt_001",
+            paper_attempt,
+            paper_result,
+            errors,
+        )
+        self.assertTrue(any(marker in error for error in errors), errors)
+
+        external_dir = root / "attempts/fetch_external_001/attempt_001"
+        external_artifact = external_dir / "artifacts/fulltext.md"
+        external_artifact.parent.mkdir(parents=True)
+        external_artifact.write_text("external text", encoding="utf-8")
+        external_source = "manual_inputs/external_document/" + "b" * 64 + ".txt"
+        (root / external_source).parent.mkdir(parents=True, exist_ok=True)
+        (root / external_source).write_text("external source", encoding="utf-8")
+        external_result = VALIDATOR.FETCH_VALIDATOR.template_for_mode(
+            "external_document", VALIDATOR.FETCH_VALIDATOR.load_contract()
+        )
+        external_result.update({
+            "task_key": "fetch:external_001",
+            "attempt_id": "attempt_001",
+            "task_id": "test-task",
+            "status": "success",
+            "method": "local_text",
+            "file_path": str(external_artifact.relative_to(root)),
+            "char_count": len("external text"),
+            "attempts": [{"source": "local_text", "status": "success"}],
+            "error_code": None,
+            "error": None,
+            "external_doc_id": "external_001",
+            "source_type": "registered_document",
+            "source_path": external_source,
+        })
+        external_attempt = {
+            "attempt_id": "attempt_001",
+            "attempt_dir": str(external_dir.relative_to(root)),
+            "output_file": str((external_dir / "result.json").relative_to(root)),
+            "input_files": [],
+            "artifact_files": [str(external_artifact.relative_to(root))],
+            "status": "completed",
+        }
+        errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            external_dir,
+            external_dir / "result.json",
+            "fetch:external_001",
+            "attempt_001",
+            external_attempt,
+            external_result,
+            errors,
+        )
+        marker = "staged external_document source_path must occur exactly once"
+        self.assertTrue(any(marker in error for error in errors))
+        external_attempt["input_files"] = [external_source]
+        errors = []
+        VALIDATOR.validate_fetch_attempt(
+            root,
+            external_dir,
+            external_dir / "result.json",
+            "fetch:external_001",
+            "attempt_001",
+            external_attempt,
+            external_result,
+            errors,
+        )
+        self.assertFalse(any(marker in error for error in errors))
+
+    def test_runtime_binding_is_validated_with_the_exact_running_attempt(self):
+        root = self.make_task()
+        state_path = root / "workflow_state.json"
+        terminal = json.loads(state_path.read_text(encoding="utf-8"))
+        terminal_attempt = terminal["tasks"]["fetch:paper_001"]["attempts"][0]
+        terminal_attempt.update({"runtime_task_id": "ses_runtime_1", "runtime_generation": 1})
+        state_path.write_text(json.dumps(terminal), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        task = terminal["tasks"]["fetch:paper_001"]
+        task.update({"status": "running", "selected_attempt": None})
+        attempt = task["attempts"][0]
+        attempt.update({"status": "running", "input_files": []})
+        marker = {
+            "task_key": "fetch:paper_001",
+            "agent": "fetch",
+            "attempt_id": "attempt_001",
+            "attempt_dir": attempt["attempt_dir"],
+            "output_file": attempt["output_file"],
+            "input_files": [],
+            "status": "running",
+            "runtime_task_id": "ses_runtime_1",
+            "runtime_generation": 1,
+        }
+        terminal["running_tasks"] = [marker]
+        state_path.write_text(json.dumps(terminal), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        invalid_states = {}
+        missing_pair = json.loads(json.dumps(terminal))
+        del missing_pair["running_tasks"][0]["runtime_generation"]
+        invalid_states["recorded together"] = missing_pair
+        mismatched_marker = json.loads(json.dumps(terminal))
+        mismatched_marker["running_tasks"][0]["runtime_task_id"] = "ses_runtime_2"
+        invalid_states["does not match its attempt"] = mismatched_marker
+        wrong_generation = json.loads(json.dumps(terminal))
+        wrong_generation["tasks"]["fetch:paper_001"]["attempts"][0]["runtime_generation"] = 2
+        wrong_generation["running_tasks"][0]["runtime_generation"] = 2
+        invalid_states["contiguous from 1"] = wrong_generation
+        reused_id = json.loads(json.dumps(terminal))
+        reused_id["tasks"]["compare:D2"] = {
+            "agent": "compare",
+            "status": "failed",
+            "selected_attempt": None,
+            "attempts": [{
+                "attempt_id": "attempt_001",
+                "status": "failed",
+                "attempt_dir": "attempts/compare_D2/attempt_001",
+                "output_file": "attempts/compare_D2/attempt_001/result.json",
+                "artifact_files": [],
+                "runtime_task_id": "ses_runtime_1",
+                "runtime_generation": 1,
+            }],
+        }
+        invalid_states["same agent"] = reused_id
+        wrong_input = json.loads(json.dumps(terminal))
+        wrong_input["running_tasks"][0]["input_files"] = ["wrong.json"]
+        invalid_states["exactly match"] = wrong_input
+
+        for expected, state in invalid_states.items():
+            with self.subTest(expected=expected):
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+                self.assertTrue(any(expected in error for error in VALIDATOR.validate_task_workspace(root)))
+
+        legacy = json.loads(json.dumps(terminal))
+        for record in (
+            legacy["tasks"]["fetch:paper_001"]["attempts"][0],
+            legacy["running_tasks"][0],
+        ):
+            del record["runtime_task_id"]
+            del record["runtime_generation"]
+        state_path.write_text(json.dumps(legacy), encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
 
     def test_reply_v1_coordinator_cleanup_exclusivity_marker(self):
         """Verify the coordinator Reply V1 boundary explicitly forbids coordinator-side unlink of old deliveries."""
@@ -3969,13 +4654,13 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         self.assertIn("协调者绝对不得直接 unlink、删除、清理或覆盖任何旧 attempt-local 输出", ref_text)
         self.assertIn("删除/清理**仅**由", ref_text)
         self.assertIn("验证当前 reply candidate 的轮次、outcome、路径和哈希后执行", ref_text)
-        coordinator_text = (VALIDATOR.ROOT / ".claude/agents/coordinator.md").read_text(encoding="utf-8")
+        coordinator_text = (VALIDATOR.ROOT / ".opencode/oh-my-opencode-slim/orchestrator.md").read_text(encoding="utf-8")
         self.assertIn("协调者交付边界", coordinator_text)
         self.assertIn("协调者绝对不得直接 unlink", coordinator_text)
 
     def test_reply_v1_claim_anchor_coordinator_contract(self):
         """The helper lifecycle is state-bound before an amendment agent may run."""
-        text = (VALIDATOR.ROOT / ".claude/agents/coordinator.md").read_text(encoding="utf-8")
+        text = (VALIDATOR.ROOT / ".opencode/oh-my-opencode-slim/orchestrator.md").read_text(encoding="utf-8")
         for marker in (
             "scripts/claim_anchor.py",
             "--task-key",
@@ -4051,12 +4736,30 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
 
     def test_amendment_review_paired_enum_rules(self):
         """Verify the amendment-review agent prompt states all allowed claims_basis/hypothesis pairs."""
-        text = (VALIDATOR.ROOT / ".claude/agents/amendment-review.md").read_text(encoding="utf-8")
+        text = (VALIDATOR.ROOT / ".opencode/oh-my-opencode-slim/amendment-review.md").read_text(encoding="utf-8")
         self.assertIn("`claims_basis.kind` 与 `hypothesis.status` 的允许配对", text)
         self.assertIn("`claims_basis.kind = authoritative` 仅可与 `hypothesis.status`", text)
         self.assertIn("`claims_basis.kind = hypothetical` 仅可与 `hypothesis.status = unique` 配对", text)
         self.assertIn("`hypothesis.status = unique` 仅在 agent 实际采纳", text)
         self.assertIn("{claim_number, full_text}", text)
+
+    def test_workspace_health_treats_corrupt_state_as_error(self):
+        workspace = Path(self.tempdir.name) / "workspace-health"
+        case = workspace / "CN1A"
+        case.mkdir(parents=True)
+        (case / "workflow_state.json").write_text('{"contract_version": 5,}', encoding="utf-8")
+        errors, warnings = VALIDATOR.inspect_workspace(workspace)
+        self.assertTrue(any("unreadable JSON" in error for error in errors))
+        self.assertEqual(warnings, [])
+
+    def test_workspace_health_keeps_legacy_shape_as_warning(self):
+        workspace = Path(self.tempdir.name) / "workspace-health"
+        case = workspace / "CN1A"
+        case.mkdir(parents=True)
+        (case / "workflow_state.json").write_text(json.dumps({"contract_version": 3}), encoding="utf-8")
+        errors, warnings = VALIDATOR.inspect_workspace(workspace)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("contract_version migration required" in warning for warning in warnings))
 
 
 if __name__ == "__main__":

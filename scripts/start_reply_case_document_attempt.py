@@ -271,37 +271,61 @@ def start_attempt(state_value: Path, expected_revision: int, notice_round: int, 
 
 
 def mark_interrupted(state_path: Path, expected_revision: int, task_key: str, attempt_id: str) -> int:
-    _path, state = read_state(state_path, recover=True)
-    if state.get("revision") != expected_revision:
-        raise ValueError("cannot recover attempt after concurrent state change")
-    task = state.get("tasks", {}).get(task_key) if isinstance(state.get("tasks"), dict) else None
-    if (
-        not CASE_DOCUMENT_TASK_RE.fullmatch(task_key)
-        or not isinstance(task, dict)
-        or task.get("agent") != "fetch"
-        or task.get("selected_attempt") is not None
-        or task.get("status") != "running"
-    ):
-        raise ValueError("registered running task is unavailable for interruption recovery")
-    attempts = task.get("attempts")
-    if not isinstance(attempts, list):
-        raise ValueError("registered running task has no attempts array")
-    indexes = _unique_attempt_indexes(attempts, attempt_id)
-    index = indexes[0] if len(indexes) == 1 and attempts[indexes[0]].get("status") == "running" else None
-    running = state.get("running_tasks")
-    running_indexes = [
-        i for i, item in enumerate(running if isinstance(running, list) else [])
-        if isinstance(item, dict) and item.get("task_key") == task_key and item.get("attempt_id") == attempt_id
-    ]
-    if index is None or len(running_indexes) != 1:
-        raise ValueError("registered running attempt is unavailable for interruption recovery")
-    running_index = running_indexes[0]
-    token = json_pointer_token(task_key)
-    return UPDATER.update_state(state_path, expected_revision, [
-        {"op": "replace", "path": f"/tasks/{token}/attempts/{index}/status", "value": "interrupted"},
-        {"op": "replace", "path": f"/tasks/{token}/status", "value": "interrupted"},
-        {"op": "remove", "path": f"/running_tasks/{running_index}"},
-    ])
+    def build_operations(state: dict) -> list[dict]:
+        task = state.get("tasks", {}).get(task_key) if isinstance(state.get("tasks"), dict) else None
+        if (
+            not CASE_DOCUMENT_TASK_RE.fullmatch(task_key)
+            or not isinstance(task, dict)
+            or task.get("agent") != "fetch"
+            or task.get("selected_attempt") is not None
+            or task.get("status") != "running"
+        ):
+            raise ValueError("registered running task is unavailable for interruption recovery")
+        attempts = task.get("attempts")
+        running = state.get("running_tasks")
+        if not isinstance(attempts, list) or not isinstance(running, list):
+            raise ValueError("registered running task is malformed")
+        indexes = _unique_attempt_indexes(attempts, attempt_id)
+        marker_indexes = [
+            i for i, item in enumerate(running)
+            if isinstance(item, dict) and item.get("task_key") == task_key
+        ]
+        if (
+            len(indexes) != 1
+            or attempts[indexes[0]].get("status") != "running"
+            or len(marker_indexes) != 1
+            or any(
+                i != indexes[0] and isinstance(item, dict) and item.get("status") == "running"
+                for i, item in enumerate(attempts)
+            )
+        ):
+            raise ValueError("registered running attempt is unavailable for interruption recovery")
+        attempt = attempts[indexes[0]]
+        marker = running[marker_indexes[0]]
+        if marker.get("attempt_id") != attempt_id or marker.get("status") != "running":
+            raise ValueError("registered running marker is inconsistent")
+        for field in ("agent", "attempt_dir", "output_file", "input_files"):
+            if marker.get(field) != ("fetch" if field == "agent" else attempt.get(field)):
+                raise ValueError("registered running marker is inconsistent")
+        if any(
+            field in record
+            for record in (attempt, marker)
+            for field in UPDATER.RUNTIME_BINDING_FIELDS
+        ):
+            raise ValueError("bound runtime must use update_workflow_state.py --terminalize-runtime")
+        token = json_pointer_token(task_key)
+        return [
+            {"op": "replace", "path": f"/tasks/{token}/attempts/{indexes[0]}/status", "value": "interrupted"},
+            {"op": "replace", "path": f"/tasks/{token}/status", "value": "interrupted"},
+            {"op": "remove", "path": f"/running_tasks/{marker_indexes[0]}"},
+        ]
+
+    return UPDATER.update_state_checked(
+        state_path,
+        expected_revision,
+        build_operations,
+        _allow_unbound_prelaunch_interrupt=(task_key, attempt_id, "interrupted"),
+    )
 
 
 def verify_attempt(state_value: Path, notice_round: int, role: str, attempt_id: str) -> dict:

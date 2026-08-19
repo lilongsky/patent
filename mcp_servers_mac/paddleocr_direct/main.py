@@ -18,6 +18,9 @@ import sys
 import urllib.request
 from typing import Optional
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from mcp_workspace import atomic_write_text, workspace_file
+
 SERVER_URL = os.environ.get("PADDLEOCR_SERVER_URL", "").rstrip("/")
 ACCESS_TOKEN = (
     os.environ.get("PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN")
@@ -41,7 +44,11 @@ class SDKUnavailableError(RuntimeError):
     """Raised when the PaddleOCR async API SDK is not installed."""
 
 
-def _workspace_path(value: str, parameter: str) -> pathlib.Path:
+def _workspace_path(
+    value: str, parameter: str, workspace_root: Optional[str] = None
+) -> pathlib.Path:
+    if workspace_root is not None:
+        return workspace_file(value, workspace_root, parameter, must_exist=parameter == "input_data")
     root_value = os.environ.get("PATENT_WORKSPACE_ROOT")
     if not root_value:
         raise RuntimeError("PATENT_WORKSPACE_ROOT must be set for OCR file access")
@@ -177,21 +184,25 @@ async def _paddleocr_vl(
     input_data: str,
     output_file: Optional[str] = None,
     file_type: Optional[str] = None,
+    workspace_root: Optional[str] = None,
 ) -> str:
     """
     Extract markdown from a PDF/image via AIStudio API.
 
-    - input_data: absolute local file path under PATENT_WORKSPACE_ROOT
+    - input_data: absolute local file path under workspace_root
     - output_file: if given, write text there and return JSON summary only
     - file_type: "pdf" | "image" (auto-detected from extension when omitted)
     """
-    source = _workspace_path(input_data, "input_data")
+    source = _workspace_path(input_data, "input_data", workspace_root)
+    output_path = (
+        _workspace_path(output_file, "output_file", workspace_root)
+        if output_file
+        else None
+    )
     markdown = await _call_aistudio(str(source))
 
-    if output_file:
-        out = _workspace_path(output_file, "output_file")
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(markdown, encoding="utf-8")
+    if output_path is not None:
+        atomic_write_text(output_path, markdown, prefix=".paddleocr-")
         return json.dumps(
             {
                 "status": "success",
@@ -224,12 +235,12 @@ TOOLS = [
             "properties": {
                 "input_data": {
                     "type": "string",
-                    "description": "Absolute path to a local PDF or image under PATENT_WORKSPACE_ROOT.",
+                    "description": "Absolute path to a local PDF or image under workspace_root.",
                 },
                 "output_file": {
                     "type": "string",
                     "description": (
-                        "Absolute path under PATENT_WORKSPACE_ROOT where extracted markdown should be written. "
+                        "Absolute path under workspace_root where extracted markdown should be written. "
                         "When provided, returns {status, output_file, char_count} instead of full text. "
                         "Recommended for all patent full-text extraction to avoid context overflow."
                     ),
@@ -239,8 +250,12 @@ TOOLS = [
                     "enum": ["pdf", "image"],
                     "description": "File type override. Auto-detected from file extension when omitted.",
                 },
+                "workspace_root": {
+                    "type": "string",
+                    "description": "Absolute existing case directory under the caller's workspace/ directory; it must contain workflow_state.json.",
+                },
             },
-            "required": ["input_data"],
+            "required": ["input_data", "workspace_root"],
         },
     }
 ]
@@ -277,6 +292,7 @@ async def _handle(request: dict) -> Optional[dict]:
                     input_data=args["input_data"],
                     output_file=args.get("output_file"),
                     file_type=args.get("file_type"),
+                    workspace_root=args["workspace_root"],
                 )
                 return {
                     "jsonrpc": "2.0",

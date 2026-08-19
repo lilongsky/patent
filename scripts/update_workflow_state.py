@@ -61,7 +61,18 @@ REPLY_ATTEMPT_METADATA_FIELDS = frozenset({
     "result_sha256",
 })
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+ATTEMPT_ID_RE = re.compile(r"^attempt_(\d{3})$")
+MANUAL_ACCEPT_COPY_SCOPES = frozenset({"retry_limit", "attempt_copy", "manual_accept"})
 RECOVERY_VERSION = 1
+RUNTIME_BINDING_FIELDS = ("runtime_task_id", "runtime_generation")
+COMPARATIVE_FETCH_TASK_RE = re.compile(r"^fetch_(?!NPL_).+$")
+FETCH_INPUT_ORIGINS = frozenset({
+    "screen_selected", "user_publication_id", "user_local_pdf",
+})
+TERMINAL_ATTEMPT_STATUSES = frozenset({
+    "completed", "failed", "interrupted", "late_completed", "superseded",
+})
+_NO_STATE_CHANGE = object()
 
 
 class StateRecoveryError(OSError):
@@ -143,6 +154,10 @@ def apply_operations(state: dict[str, Any], operations: object) -> None:
                 del parent[index]
         else:
             raise ValueError(f"path is not a container: {pointer!r}")
+
+
+def json_pointer_token(value: str) -> str:
+    return value.replace("~", "~0").replace("/", "~1")
 
 
 def _normalize_system_alias(path: Path) -> Path:
@@ -734,6 +749,8 @@ def _update_state(
     protect_reply_selection: bool = False,
     before_replace: Callable[[], None] | None = None,
     after_replace: Callable[[], None] | None = None,
+    _allow_runtime_terminalization: tuple[str, str, str, int, str] | None = None,
+    _allow_unbound_prelaunch_interrupt: tuple[str, str, str] | None = None,
 ) -> int:
     parent_fd = _open_state_parent(state_path)
     created_root_snapshots: list[Path] = []
@@ -755,8 +772,12 @@ def _update_state(
         # operations are allowed to reach the persisted state.
         snapshot = json.loads(json.dumps(original))
         operations = build_operations(snapshot)
+        if operations is _NO_STATE_CHANGE:
+            return revision
         if protect_reply_selection:
             reject_cli_reply_selection_operations(operations, original)
+        reject_immutable_attempt_status_operations(operations, original)
+        validate_user_accepted_attempt_copy_operations(state_path, original, operations)
         if isinstance(operations, list):
             operations = [
                 *operations,
@@ -764,7 +785,14 @@ def _update_state(
                     state_path, original, operations, created=created_root_snapshots
                 ),
             ]
+        previous_state = json.loads(json.dumps(original))
         apply_operations(original, operations)
+        validate_runtime_binding_transition(
+            previous_state,
+            original,
+            _allow_runtime_terminalization=_allow_runtime_terminalization,
+            _allow_unbound_prelaunch_interrupt=_allow_unbound_prelaunch_interrupt,
+        )
         original["revision"] = revision + 1
         next_payload = (json.dumps(original, ensure_ascii=False, indent=2) + "\n").encode()
         _write_state(
@@ -801,6 +829,523 @@ def _update_state(
         os.close(parent_fd)
 
 
+def reject_immutable_attempt_status_operations(
+    operations: object, state: dict[str, Any] | None = None
+) -> None:
+    """Keep generic patches from reviving historical attempts."""
+    if not isinstance(operations, list) or not isinstance(state, dict):
+        return
+    original_tasks = state.get("tasks")
+    if not isinstance(original_tasks, dict):
+        return
+    projected = json.loads(json.dumps(state))
+    apply_operations(projected, operations)
+    projected_tasks = projected.get("tasks")
+    for task_key, original_task in original_tasks.items():
+        if not isinstance(original_task, dict) or not isinstance(original_task.get("attempts"), list):
+            continue
+        projected_task = projected_tasks.get(task_key) if isinstance(projected_tasks, dict) else None
+        projected_attempts = projected_task.get("attempts") if isinstance(projected_task, dict) else None
+        for original_attempt in original_task["attempts"]:
+            if not isinstance(original_attempt, dict):
+                continue
+            status = original_attempt.get("status")
+            if status not in {"failed", "interrupted"}:
+                continue
+            attempt_id = original_attempt.get("attempt_id")
+            matches = [
+                attempt for attempt in projected_attempts or []
+                if isinstance(attempt, dict) and attempt.get("attempt_id") == attempt_id
+            ] if isinstance(projected_attempts, list) else []
+            allowed = {"failed"} if status == "failed" else {"interrupted", "late_completed"}
+            if len(matches) == 1 and matches[0].get("status") in allowed:
+                continue
+            raise ValueError(
+                "failed attempts are immutable; create a new attempt"
+                if status == "failed"
+                else "interrupted attempts may only remain interrupted or become late_completed"
+            )
+
+
+def _runtime_binding(record: object, label: str) -> tuple[str, int] | None:
+    if not isinstance(record, dict):
+        return None
+    present = [field in record for field in RUNTIME_BINDING_FIELDS]
+    if not any(present):
+        return None
+    if not all(present):
+        raise ValueError(f"{label}: runtime_task_id and runtime_generation must be recorded together")
+    runtime_task_id = record["runtime_task_id"]
+    runtime_generation = record["runtime_generation"]
+    if not isinstance(runtime_task_id, str) or not runtime_task_id.strip():
+        raise ValueError(f"{label}: runtime_task_id must be a non-empty string")
+    if type(runtime_generation) is not int or runtime_generation < 1:
+        raise ValueError(f"{label}: runtime_generation must be a positive integer")
+    return runtime_task_id, runtime_generation
+
+
+def validate_runtime_binding_transition(
+    original: dict[str, Any],
+    projected: dict[str, Any],
+    *,
+    _allow_runtime_terminalization: tuple[str, str, str, int, str] | None = None,
+    _allow_unbound_prelaunch_interrupt: tuple[str, str, str] | None = None,
+) -> None:
+    """Keep runtime and new comparative Fetch identities immutable."""
+
+    def task_attempts(state: dict[str, Any]) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        found: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        tasks = state.get("tasks")
+        if not isinstance(tasks, dict):
+            return found
+        for task_key, task in tasks.items():
+            attempts = task.get("attempts") if isinstance(task, dict) else None
+            if not isinstance(task_key, str) or not isinstance(attempts, list):
+                continue
+            for attempt in attempts:
+                attempt_id = attempt.get("attempt_id") if isinstance(attempt, dict) else None
+                if isinstance(attempt_id, str) and attempt_id:
+                    found.setdefault((task_key, attempt_id), []).append(attempt)
+        return found
+
+    original_attempts = task_attempts(original)
+    projected_attempts = task_attempts(projected)
+    original_tasks = original.get("tasks")
+    projected_tasks = projected.get("tasks")
+
+    def marker_task_keys(state: dict[str, Any]) -> set[str]:
+        running = state.get("running_tasks")
+        tasks = state.get("tasks")
+        if not isinstance(running, list) or not isinstance(tasks, dict):
+            return set()
+        return {
+            marker["task_key"]
+            for marker in running
+            if isinstance(marker, dict)
+            and isinstance(marker.get("task_key"), str)
+            and isinstance(tasks.get(marker["task_key"]), dict)
+            and isinstance(tasks[marker["task_key"]].get("attempts"), list)
+        }
+
+    def modern_attempt_task_keys(state: dict[str, Any]) -> set[str]:
+        tasks = state.get("tasks")
+        if not isinstance(tasks, dict):
+            return set()
+        return {
+            task_key
+            for task_key, task in tasks.items()
+            if isinstance(task_key, str)
+            and isinstance(task, dict)
+            and isinstance(task.get("attempts"), list)
+            and any(
+                isinstance(attempt, dict)
+                and attempt.get("status") == "running"
+                and isinstance(attempt.get("attempt_id"), str)
+                and bool(attempt["attempt_id"])
+                and isinstance(attempt.get("attempt_dir"), str)
+                and bool(attempt["attempt_dir"])
+                and isinstance(attempt.get("output_file"), str)
+                and bool(attempt["output_file"])
+                and isinstance(attempt.get("input_files"), list)
+                for attempt in task["attempts"]
+            )
+        }
+
+    modern_task_keys = (
+        marker_task_keys(original)
+        | marker_task_keys(projected)
+        | modern_attempt_task_keys(original)
+        | modern_attempt_task_keys(projected)
+    )
+
+    for key, attempts in original_attempts.items():
+        if len(attempts) != 1:
+            if any("input_origin" in attempt for attempt in attempts):
+                raise ValueError(f"task attempt {key!r}: input_origin is ambiguous")
+            continue
+        projected_matches = projected_attempts.get(key, [])
+        if len(projected_matches) != 1:
+            if "input_origin" in attempts[0]:
+                raise ValueError(f"task attempt {key!r}: input_origin is immutable")
+            continue
+        before, after = attempts[0], projected_matches[0]
+        if ("input_origin" in before) != ("input_origin" in after):
+            raise ValueError(f"task attempt {key!r}: input_origin is immutable")
+        if "input_origin" not in before:
+            continue
+        if (
+            before.get("input_origin") not in FETCH_INPUT_ORIGINS
+            or after.get("input_origin") != before.get("input_origin")
+        ):
+            raise ValueError(f"task attempt {key!r}: input_origin is invalid or immutable")
+
+    for key, attempts in projected_attempts.items():
+        task_key, _attempt_id = key
+        if any(
+            "input_origin" in attempt
+            and attempt.get("input_origin") not in FETCH_INPUT_ORIGINS
+            for attempt in attempts
+        ):
+            raise ValueError(f"task attempt {key!r}: input_origin is invalid")
+        task = projected_tasks.get(task_key) if isinstance(projected_tasks, dict) else None
+        original_task = original_tasks.get(task_key) if isinstance(original_tasks, dict) else None
+        already_comparative = (
+            isinstance(original_task, dict)
+            and original_task.get("agent") == "fetch"
+            and COMPARATIVE_FETCH_TASK_RE.fullmatch(task_key) is not None
+            and key in original_attempts
+        )
+        if (
+            not isinstance(task, dict)
+            or task.get("agent") != "fetch"
+            or COMPARATIVE_FETCH_TASK_RE.fullmatch(task_key) is None
+            or already_comparative
+        ):
+            continue
+        if (
+            len(attempts) != 1
+            or attempts[0].get("input_origin") not in FETCH_INPUT_ORIGINS
+        ):
+            raise ValueError(
+                f"new comparative Fetch attempt {key!r} requires a valid input_origin"
+            )
+
+    original_bindings: dict[tuple[str, str], tuple[str, int]] = {}
+    projected_bindings: dict[tuple[str, str], tuple[str, int]] = {}
+    runtime_records: dict[str, list[tuple[int, tuple[str, str], dict[str, Any], str]]] = {}
+
+    for key, attempts in original_attempts.items():
+        bindings = [
+            binding
+            for index, attempt in enumerate(attempts)
+            if (binding := _runtime_binding(attempt, f"task attempt {key!r} #{index + 1}")) is not None
+        ]
+        if bindings:
+            if len(attempts) != 1 or len(bindings) != 1:
+                raise ValueError(f"task attempt {key!r}: runtime binding identity is ambiguous")
+            original_bindings[key] = bindings[0]
+
+    for key, attempts in projected_attempts.items():
+        bindings = [
+            binding
+            for index, attempt in enumerate(attempts)
+            if (binding := _runtime_binding(attempt, f"task attempt {key!r} #{index + 1}")) is not None
+        ]
+        if not bindings:
+            continue
+        if len(attempts) != 1 or len(bindings) != 1:
+            raise ValueError(f"task attempt {key!r}: runtime binding identity is ambiguous")
+        binding = bindings[0]
+        task = projected_tasks.get(key[0]) if isinstance(projected_tasks, dict) else None
+        agent = task.get("agent") if isinstance(task, dict) else None
+        if not isinstance(agent, str) or not agent:
+            raise ValueError(f"task attempt {key!r}: runtime binding requires a task agent")
+        runtime_records.setdefault(binding[0], []).append((binding[1], key, attempts[0], agent))
+        projected_bindings[key] = binding
+
+    for runtime_task_id, records in runtime_records.items():
+        agents = {record[3] for record in records}
+        generations = sorted(record[0] for record in records)
+        if len(agents) != 1:
+            raise ValueError(
+                f"runtime_task_id {runtime_task_id!r} may only be resumed by the same agent"
+            )
+        if generations != list(range(1, len(records) + 1)):
+            raise ValueError(
+                f"runtime_task_id {runtime_task_id!r} generations must be unique and contiguous from 1"
+            )
+        newest = generations[-1]
+        for generation, key, attempt, _agent in records:
+            status = attempt.get("status")
+            if status not in TERMINAL_ATTEMPT_STATUSES | {"running"}:
+                raise ValueError(f"task attempt {key!r}: bound runtime status is invalid")
+            if generation != newest and status not in TERMINAL_ATTEMPT_STATUSES:
+                raise ValueError(
+                    f"runtime_task_id {runtime_task_id!r} previous generation must be terminal before resume"
+                )
+
+    for key, binding in original_bindings.items():
+        if projected_bindings.get(key) != binding:
+            raise ValueError(
+                f"task attempt {key!r}: runtime binding is immutable; create a new attempt"
+            )
+
+    original_running = original.get("running_tasks")
+    for marker in original_running if isinstance(original_running, list) else []:
+        task_key = marker.get("task_key") if isinstance(marker, dict) else None
+        attempt_id = marker.get("attempt_id") if isinstance(marker, dict) else None
+        if not isinstance(task_key, str) or not isinstance(attempt_id, str):
+            continue
+        key = (task_key, attempt_id)
+        original_matches = original_attempts.get(key, [])
+        projected_matches = projected_attempts.get(key, [])
+        before = original_matches[0] if len(original_matches) == 1 else None
+        after = projected_matches[0] if len(projected_matches) == 1 else None
+        if not (
+            isinstance(before, dict)
+            and before.get("status") == "running"
+            and isinstance(after, dict)
+            and after.get("status") in {"failed", "interrupted"}
+        ):
+            continue
+        binding = original_bindings.get(key)
+        marker_binding = _runtime_binding(marker, f"running task {key!r}")
+        if binding is None:
+            allowed = (task_key, attempt_id, after["status"])
+            if (
+                marker_binding is not None
+                or after["status"] != "interrupted"
+                or _allow_unbound_prelaunch_interrupt != allowed
+            ):
+                raise ValueError(
+                    f"task attempt {key!r}: modern running attempt must be bound and explicitly terminalized"
+                )
+            continue
+        allowed = (task_key, attempt_id, binding[0], binding[1], after["status"])
+        if marker_binding != binding or _allow_runtime_terminalization != allowed:
+            raise ValueError(
+                f"task attempt {key!r}: modern running attempt must be bound and explicitly terminalized"
+            )
+
+    projected_markers: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    running = projected.get("running_tasks")
+    if isinstance(running, list):
+        for index, marker in enumerate(running):
+            binding = _runtime_binding(marker, f"running_tasks[{index}]")
+            task_key = marker.get("task_key") if isinstance(marker, dict) else None
+            attempt_id = marker.get("attempt_id") if isinstance(marker, dict) else None
+            if not isinstance(task_key, str):
+                if binding is not None:
+                    raise ValueError(f"running_tasks[{index}]: runtime binding requires task_key and attempt_id")
+                continue
+            if not isinstance(attempt_id, str) or not attempt_id:
+                raise ValueError(f"running_tasks[{index}]: modern marker requires attempt_id")
+            key = (task_key, attempt_id)
+            projected_markers.setdefault(key, []).append(marker)
+            task = projected_tasks.get(task_key) if isinstance(projected_tasks, dict) else None
+            attempts = projected_attempts.get(key, [])
+            if (
+                not isinstance(task, dict)
+                or len(attempts) != 1
+                or attempts[0].get("status") != "running"
+                or task.get("status") != "running"
+                or task.get("selected_attempt") is not None
+                or marker.get("status") != "running"
+                or marker.get("agent") != task.get("agent")
+                or any(
+                    marker.get(field) != attempts[0].get(field)
+                    for field in ("attempt_dir", "output_file", "input_files")
+                )
+            ):
+                raise ValueError(f"running task {key!r}: marker must exactly match one running attempt")
+            attempt_binding = projected_bindings.get(key)
+            if binding is None:
+                if attempt_binding is not None:
+                    raise ValueError(f"running task {key!r}: runtime binding is missing from its marker")
+                continue
+            if len(attempts) != 1 or binding != attempt_binding:
+                raise ValueError(f"running task {key!r}: runtime binding does not match its attempt")
+
+    for task_key in modern_task_keys:
+        task = projected_tasks.get(task_key) if isinstance(projected_tasks, dict) else None
+        attempts = task.get("attempts") if isinstance(task, dict) else None
+        if not isinstance(attempts, list):
+            raise ValueError(f"modern task {task_key!r}: attempts must be an array")
+        running_attempts = [
+            attempt for attempt in attempts
+            if isinstance(attempt, dict) and attempt.get("status") == "running"
+        ]
+        task_markers = [
+            marker for marker in (running if isinstance(running, list) else [])
+            if isinstance(marker, dict) and marker.get("task_key") == task_key
+        ]
+        if running_attempts or task_markers:
+            if task.get("status") != "running" or task.get("selected_attempt") is not None:
+                raise ValueError(
+                    f"modern task {task_key!r}: live attempt/marker requires an unselected running task"
+                )
+        if len(running_attempts) > 1:
+            raise ValueError(f"modern task {task_key!r}: at most one attempt may be running")
+        if len(running_attempts) == 1:
+            attempt_id = running_attempts[0].get("attempt_id")
+            key = (task_key, attempt_id)
+            if (
+                not isinstance(attempt_id, str)
+                or not attempt_id
+                or len(projected_attempts.get(key, [])) != 1
+                or len(projected_markers.get(key, [])) != 1
+            ):
+                raise ValueError(
+                    f"modern task {task_key!r}: running attempt requires one exact marker"
+                )
+
+    for key, binding in projected_bindings.items():
+        attempts = projected_attempts.get(key, [])
+        markers = projected_markers.get(key, [])
+        if len(attempts) != 1:
+            raise ValueError(f"task attempt {key!r}: runtime binding identity is ambiguous")
+        if attempts[0].get("status") == "running":
+            if (
+                len(markers) != 1
+                or _runtime_binding(markers[0], f"running task {key!r}") != binding
+            ):
+                raise ValueError(f"task attempt {key!r}: runtime binding requires one matching running marker")
+        elif markers:
+            raise ValueError(f"task attempt {key!r}: terminal runtime binding cannot have a running marker")
+
+    for key, attempts in original_attempts.items():
+        if not any(attempt.get("status") in TERMINAL_ATTEMPT_STATUSES for attempt in attempts):
+            continue
+        projected_matches = projected_attempts.get(key, [])
+        if any(attempt.get("status") == "running" for attempt in projected_matches) or key in projected_markers:
+            raise ValueError(f"terminal task attempt {key!r} cannot be relaunched; create a new attempt")
+
+
+def user_accepted_attempt_copy_requested(attempt: object) -> bool:
+    if not isinstance(attempt, dict):
+        return False
+    override = attempt.get("user_authorized_override")
+    scope = override.get("scope") if isinstance(override, dict) else None
+    return (
+        "copied_from_attempt_id" in attempt
+        or "copied_from_result_sha256" in attempt
+        or isinstance(scope, list)
+        and any(item in {"attempt_copy", "manual_accept"} for item in scope if isinstance(item, str))
+    )
+
+
+def validate_user_accepted_attempt_copy(
+    root: Path,
+    task_key: str,
+    attempt: dict[str, Any],
+    prior_attempts: list[object],
+) -> None:
+    """Audit an identity-only copy accepted directly by the user."""
+    override = attempt.get("user_authorized_override")
+    scope = override.get("scope") if isinstance(override, dict) else None
+    if (
+        not isinstance(override, dict)
+        or override.get("authorized_by") != "user"
+        or not isinstance(scope, list)
+        or not all(isinstance(item, str) and item for item in scope)
+        or len(scope) != len(set(scope))
+        or not MANUAL_ACCEPT_COPY_SCOPES.issubset(set(scope))
+        or not isinstance(override.get("reason"), str)
+        or not override["reason"].strip()
+        or not isinstance(override.get("executor"), str)
+        or not override["executor"].strip()
+    ):
+        raise ValueError("manual attempt copy requires explicit user retry_limit/attempt_copy/manual_accept authorization")
+    attempt_id = attempt.get("attempt_id")
+    match = ATTEMPT_ID_RE.fullmatch(attempt_id) if isinstance(attempt_id, str) else None
+    source_id = attempt.get("copied_from_attempt_id")
+    source_matches = [
+        item for item in prior_attempts
+        if isinstance(item, dict) and item.get("attempt_id") == source_id
+    ]
+    prior_numbers = [
+        int(found.group(1))
+        for item in prior_attempts
+        if isinstance(item, dict)
+        and isinstance(item.get("attempt_id"), str)
+        and (found := ATTEMPT_ID_RE.fullmatch(item["attempt_id"]))
+    ]
+    if match is None or not prior_numbers or int(match.group(1)) != max(prior_numbers) + 1:
+        raise ValueError("manual attempt copy must use the next sequential attempt_id")
+    if len(source_matches) != 1 or source_id == attempt_id:
+        raise ValueError("manual attempt copy source must be one prior attempt")
+    source = source_matches[0]
+    if source.get("status") not in {"failed", "interrupted", "completed", "late_completed", "superseded"}:
+        raise ValueError("manual attempt copy source must be terminal")
+    if attempt.get("status") not in {"completed", "superseded"}:
+        raise ValueError("manual attempt copy must be completed or superseded")
+    if source.get("artifact_files", []) != [] or attempt.get("artifact_files", []) != []:
+        raise ValueError("manual attempt copy supports artifact-free results only")
+    if attempt.get("input_files", []) != source.get("input_files", []):
+        raise ValueError("manual attempt copy must preserve input_files")
+
+    source_hash = source.get("result_sha256")
+    copied_from_hash = attempt.get("copied_from_result_sha256")
+    result_hash = attempt.get("result_sha256")
+    if not all(isinstance(value, str) and SHA256_RE.fullmatch(value) for value in (source_hash, copied_from_hash, result_hash)):
+        raise ValueError("manual attempt copy requires source and result SHA-256 bindings")
+    if copied_from_hash != source_hash:
+        raise ValueError("manual attempt copy source SHA-256 mismatch")
+    try:
+        source_dir, source_output = REPLY_SECURITY.validate_root_selected_attempt(
+            root, task_key, source_id, source.get("attempt_dir"), source.get("output_file"),
+            label=f"manual attempt copy source {task_key}",
+        )
+        copy_dir, copy_output = REPLY_SECURITY.validate_root_selected_attempt(
+            root, task_key, attempt_id, attempt.get("attempt_dir"), attempt.get("output_file"),
+            label=f"manual attempt copy {task_key}",
+        )
+        if copy_dir != source_dir.parent / attempt_id or copy_output.relative_to(copy_dir) != source_output.relative_to(source_dir):
+            raise ValueError("manual attempt copy must preserve the source-relative output path")
+        source_snapshot = REPLY_SECURITY.read_relative(root, source["output_file"], f"manual attempt copy source {task_key}")
+        copy_snapshot = REPLY_SECURITY.read_relative(root, attempt["output_file"], f"manual attempt copy {task_key}")
+        source_payload = REPLY_SECURITY.parse_json(source_snapshot, f"manual attempt copy source {task_key}")
+        copy_payload = REPLY_SECURITY.parse_json(copy_snapshot, f"manual attempt copy {task_key}")
+        REPLY_SECURITY.validate_root_selected_attempt(
+            root, task_key, source_id, source["attempt_dir"], source["output_file"],
+            payload=source_payload, label=f"manual attempt copy source {task_key}",
+        )
+        REPLY_SECURITY.validate_root_selected_attempt(
+            root, task_key, attempt_id, attempt["attempt_dir"], attempt["output_file"],
+            payload=copy_payload, label=f"manual attempt copy {task_key}",
+        )
+    except REPLY_SECURITY.SecurityError as exc:
+        raise ValueError("manual attempt copy identity/path is invalid") from exc
+    if source_snapshot.digest != source_hash or copy_snapshot.digest != result_hash:
+        raise ValueError("manual attempt copy file SHA-256 mismatch")
+    expected = json.loads(json.dumps(source_payload))
+    expected["attempt_id"] = attempt_id
+    if copy_payload != expected:
+        raise ValueError("manual attempt copy may change only the top-level attempt_id")
+
+
+def validate_user_accepted_attempt_copy_operations(
+    state_path: Path, state: dict[str, Any], operations: object
+) -> None:
+    if not isinstance(operations, list):
+        return
+    projected = json.loads(json.dumps(state))
+    apply_operations(projected, operations)
+    original_tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    projected_tasks = projected.get("tasks") if isinstance(projected.get("tasks"), dict) else {}
+    for task_key, task in projected_tasks.items():
+        if not isinstance(task_key, str) or not isinstance(task, dict):
+            continue
+        attempts = task.get("attempts")
+        if not isinstance(attempts, list):
+            continue
+        original_task = original_tasks.get(task_key)
+        original_attempts = original_task.get("attempts") if isinstance(original_task, dict) else []
+        original_by_id = {
+            item.get("attempt_id"): item
+            for item in original_attempts
+            if isinstance(item, dict) and isinstance(item.get("attempt_id"), str)
+        } if isinstance(original_attempts, list) else {}
+        for index, attempt in enumerate(attempts):
+            if not user_accepted_attempt_copy_requested(attempt):
+                continue
+            attempt_id = attempt.get("attempt_id")
+            original_attempt = original_by_id.get(attempt_id)
+            if original_attempt is not None and not user_accepted_attempt_copy_requested(original_attempt):
+                raise ValueError("manual acceptance must create a new copied attempt")
+            validate_user_accepted_attempt_copy(state_path.parent, task_key, attempt, attempts[:index])
+            if original_attempt is None:
+                if (
+                    index != len(attempts) - 1
+                    or task.get("selected_attempt") != attempt_id
+                    or task.get("status") != "completed"
+                    or attempt.get("status") != "completed"
+                ):
+                    raise ValueError("new manual attempt copy must be latest, completed, and selected atomically")
+            elif isinstance(original_task, dict) and original_task.get("selected_attempt") != task.get("selected_attempt") == attempt_id:
+                raise ValueError("manual rollback must create a new copied attempt")
+
+
 def update_state(
     state_path: Path,
     expected_revision: int,
@@ -822,6 +1367,7 @@ def update_state_checked(
     *,
     before_replace: Callable[[], None] | None = None,
     after_replace: Callable[[], None] | None = None,
+    _allow_unbound_prelaunch_interrupt: tuple[str, str, str] | None = None,
 ) -> int:
     """Revalidate the locked current state, then apply one restricted patch.
 
@@ -835,6 +1381,226 @@ def update_state_checked(
         build_operations,
         before_replace=before_replace,
         after_replace=after_replace,
+        _allow_unbound_prelaunch_interrupt=_allow_unbound_prelaunch_interrupt,
+    )
+
+
+def bind_runtime_task(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+    runtime_task_id: str,
+    runtime_generation: int | None = None,
+) -> int:
+    """Atomically bind one returned runtime execution to one running attempt."""
+    if not isinstance(task_key, str) or not task_key:
+        raise ValueError("task_key must be a non-empty string")
+    if not isinstance(attempt_id, str) or not attempt_id:
+        raise ValueError("attempt_id must be a non-empty string")
+    if not isinstance(runtime_task_id, str) or not runtime_task_id.strip():
+        raise ValueError("runtime_task_id must be a non-empty string")
+    if runtime_generation is not None and (
+        type(runtime_generation) is not int or runtime_generation < 1
+    ):
+        raise ValueError("runtime_generation must be a positive integer")
+
+    def build_operations(state: dict[str, Any]) -> object:
+        tasks = state.get("tasks")
+        running = state.get("running_tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if not isinstance(task, dict) or not isinstance(running, list):
+            raise ValueError("state tasks/running_tasks are invalid")
+        if task.get("status") != "running" or task.get("selected_attempt") is not None:
+            raise ValueError("runtime binding requires one unselected running task")
+        attempts = task.get("attempts")
+        attempt_matches = [
+            (index, attempt)
+            for index, attempt in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(attempt, dict) and attempt.get("attempt_id") == attempt_id
+        ]
+        marker_matches = [
+            (index, marker)
+            for index, marker in enumerate(running)
+            if isinstance(marker, dict)
+            and marker.get("task_key") == task_key
+            and marker.get("attempt_id") == attempt_id
+        ]
+        if len(attempt_matches) != 1 or len(marker_matches) != 1:
+            raise ValueError("runtime binding requires one matching task attempt and running marker")
+        attempt_index, attempt = attempt_matches[0]
+        marker_index, marker = marker_matches[0]
+        if attempt.get("status") != "running" or marker.get("status") != "running":
+            raise ValueError("runtime binding requires running attempt and marker statuses")
+        if marker.get("agent") != task.get("agent") or any(
+            marker.get(field) != attempt.get(field)
+            for field in ("attempt_dir", "output_file", "input_files")
+        ):
+            raise ValueError("runtime binding requires matching task attempt and marker identity")
+
+        attempt_binding = _runtime_binding(attempt, f"task attempt {(task_key, attempt_id)!r}")
+        marker_binding = _runtime_binding(marker, f"running task {(task_key, attempt_id)!r}")
+        if attempt_binding is not None or marker_binding is not None:
+            if (
+                attempt_binding is None
+                or marker_binding != attempt_binding
+                or attempt_binding[0] != runtime_task_id
+                or (
+                    runtime_generation is not None
+                    and attempt_binding[1] != runtime_generation
+                )
+            ):
+                raise ValueError(
+                    "task attempt is already bound to another runtime execution; create a new attempt"
+                )
+            return _NO_STATE_CHANGE
+
+        history: list[tuple[int, str, object]] = []
+        for prior_task in tasks.values():
+            if not isinstance(prior_task, dict):
+                continue
+            prior_agent = prior_task.get("agent")
+            prior_attempts = prior_task.get("attempts")
+            for prior_attempt in prior_attempts if isinstance(prior_attempts, list) else []:
+                binding = _runtime_binding(prior_attempt, "prior task attempt")
+                if binding is not None and binding[0] == runtime_task_id:
+                    history.append((binding[1], str(prior_agent), prior_attempt.get("status")))
+        if history:
+            if any(agent != task.get("agent") for _generation, agent, _status in history):
+                raise ValueError("runtime task/session may only be resumed by the same agent")
+            if any(status not in TERMINAL_ATTEMPT_STATUSES for _generation, _agent, status in history):
+                raise ValueError("previous runtime generation must be terminal before resume")
+        next_generation = max((generation for generation, _agent, _status in history), default=0) + 1
+        if runtime_generation is not None and runtime_generation != next_generation:
+            raise ValueError(
+                f"runtime_generation must equal next local generation {next_generation}"
+            )
+        requested = (runtime_task_id, next_generation)
+
+        task_token = json_pointer_token(task_key)
+        return [
+            {
+                "op": "add",
+                "path": f"/tasks/{task_token}/attempts/{attempt_index}/runtime_task_id",
+                "value": requested[0],
+            },
+            {
+                "op": "add",
+                "path": f"/tasks/{task_token}/attempts/{attempt_index}/runtime_generation",
+                "value": requested[1],
+            },
+            {
+                "op": "add",
+                "path": f"/running_tasks/{marker_index}/runtime_task_id",
+                "value": requested[0],
+            },
+            {
+                "op": "add",
+                "path": f"/running_tasks/{marker_index}/runtime_generation",
+                "value": requested[1],
+            },
+        ]
+
+    return update_state_checked(state_path, expected_revision, build_operations)
+
+
+def terminalize_runtime_task(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+    runtime_task_id: str,
+    runtime_generation: int,
+    terminal_status: str,
+) -> int:
+    """Explicitly terminalize one exact bound runtime with no result output."""
+    if not all(isinstance(value, str) and value for value in (task_key, attempt_id, runtime_task_id)):
+        raise ValueError("runtime terminalization identity must use non-empty strings")
+    if type(runtime_generation) is not int or runtime_generation < 1:
+        raise ValueError("runtime_generation must be a positive integer")
+    if terminal_status not in {"failed", "interrupted"}:
+        raise ValueError("terminal_status must be failed or interrupted")
+    authorization = (
+        task_key, attempt_id, runtime_task_id, runtime_generation, terminal_status,
+    )
+
+    def build_operations(state: dict[str, Any]) -> object:
+        tasks = state.get("tasks")
+        running = state.get("running_tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if not isinstance(task, dict) or not isinstance(running, list):
+            raise ValueError("state tasks/running_tasks are invalid")
+        if task.get("status") != "running" or task.get("selected_attempt") is not None:
+            raise ValueError("runtime terminalization requires one unselected running task")
+        attempts = task.get("attempts")
+        attempt_matches = [
+            (index, attempt)
+            for index, attempt in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(attempt, dict) and attempt.get("attempt_id") == attempt_id
+        ]
+        marker_matches = [
+            (index, marker)
+            for index, marker in enumerate(running)
+            if isinstance(marker, dict) and marker.get("task_key") == task_key
+        ]
+        if len(attempt_matches) != 1 or len(marker_matches) != 1:
+            raise ValueError("runtime terminalization requires one exact attempt and marker")
+        attempt_index, attempt = attempt_matches[0]
+        marker_index, marker = marker_matches[0]
+        if (
+            marker.get("attempt_id") != attempt_id
+            or attempt.get("status") != "running"
+            or marker.get("status") != "running"
+            or marker.get("agent") != task.get("agent")
+            or any(
+                marker.get(field) != attempt.get(field)
+                for field in ("attempt_dir", "output_file", "input_files")
+            )
+            or _runtime_binding(attempt, "runtime terminalization attempt")
+            != (runtime_task_id, runtime_generation)
+            or _runtime_binding(marker, "runtime terminalization marker")
+            != (runtime_task_id, runtime_generation)
+        ):
+            raise ValueError("runtime terminalization identity does not exactly match")
+        output_file = attempt.get("output_file")
+        try:
+            REPLY_SECURITY.validate_root_selected_attempt(
+                state_path.parent,
+                task_key,
+                attempt_id,
+                attempt.get("attempt_dir"),
+                output_file,
+                label="runtime terminalization",
+            )
+            with REPLY_SECURITY.open_parent(
+                state_path.parent, output_file, create=False
+            ) as (parent_fd, leaf):
+                try:
+                    os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise ValueError(
+                        "runtime terminalization requires output_file to be absent"
+                    )
+        except REPLY_SECURITY.SecurityError as exc:
+            raise ValueError("runtime terminalization output_file is invalid") from exc
+        task_token = json_pointer_token(task_key)
+        return [
+            {"op": "replace", "path": f"/tasks/{task_token}/status", "value": terminal_status},
+            {
+                "op": "replace",
+                "path": f"/tasks/{task_token}/attempts/{attempt_index}/status",
+                "value": terminal_status,
+            },
+            {"op": "remove", "path": f"/running_tasks/{marker_index}"},
+        ]
+
+    return _update_state(
+        state_path,
+        expected_revision,
+        build_operations,
+        _allow_runtime_terminalization=authorization,
     )
 
 
@@ -907,6 +1673,16 @@ def _root_selection_snapshot_operations(
         index, attempt = matches[0]
         if attempt.get("status") not in {"completed", "late_completed"}:
             raise ValueError(f"root selection {task_key!r}: selected attempt is incomplete")
+        original_task = state.get("tasks", {}).get(task_key) if isinstance(state.get("tasks"), dict) else None
+        original_attempts = original_task.get("attempts") if isinstance(original_task, dict) else None
+        original_matches = [
+            candidate for candidate in original_attempts
+            if isinstance(candidate, dict) and candidate.get("attempt_id") == attempt_id
+        ] if isinstance(original_attempts, list) else []
+        if len(original_matches) == 1 and original_matches[0].get("status") in {"failed", "interrupted"}:
+            raise ValueError(
+                f"root selection {task_key!r}: failed/interrupted attempts are immutable; create a new attempt"
+            )
         output_file = attempt.get("output_file")
         expected_hash = attempt.get("result_sha256")
         if not isinstance(output_file, str) or not output_file:
@@ -943,6 +1719,32 @@ def _root_selection_snapshot_operations(
             )
         except REPLY_SECURITY.SecurityError as exc:
             raise ValueError(f"root selection {task_key!r}: result identity/path mismatch") from exc
+        manual_accept = user_accepted_attempt_copy_requested(attempt)
+        if task.get("agent") == "feature" and task.get("reply_round_id") is None and not manual_accept:
+            validator_spec = importlib.util.spec_from_file_location(
+                "workflow_feature_candidate_validator", ROOT / "scripts" / "validate_workflow_contract.py"
+            )
+            assert validator_spec and validator_spec.loader
+            validator = importlib.util.module_from_spec(validator_spec)
+            validator_spec.loader.exec_module(validator)
+            feature_errors: list[str] = []
+            task_info_path = root / "task_info.json"
+            claim_task_info = (
+                validator.load_json(task_info_path, feature_errors)
+                if payload.get("retrieval_contract_version") == 3
+                else None
+            )
+            validator.validate_feature_result(
+                snapshot.path,
+                payload,
+                feature_errors,
+                claim_task_info,
+                task_info_path if payload.get("retrieval_contract_version") == 3 else None,
+            )
+            if feature_errors:
+                raise ValueError(
+                    f"root selection {task_key!r}: Feature candidate failed validation: {feature_errors[0]}"
+                )
         destination = REPLY_SECURITY.snapshot_path(root, snapshot)
         relative_snapshot = str(destination.relative_to(root))
         existing = attempt.get("result_snapshot_file")
@@ -1216,17 +2018,87 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--state", required=True, type=state_path)
     parser.add_argument("--expected-revision", required=True, type=int)
-    parser.add_argument("--ops-json", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--ops-json")
+    mode.add_argument("--bind-runtime", action="store_true")
+    mode.add_argument("--terminalize-runtime", action="store_true")
+    parser.add_argument("--task-key")
+    parser.add_argument("--attempt-id")
+    parser.add_argument("--runtime-task-id")
+    parser.add_argument("--runtime-generation", type=int)
+    parser.add_argument("--terminal-status", choices=("failed", "interrupted"))
     args = parser.parse_args()
     try:
-        operations = json.loads(args.ops_json)
-        revision = update_state(
-            args.state, args.expected_revision, operations, protect_reply_selection=True
-        )
+        if args.bind_runtime:
+            if args.terminal_status is not None:
+                raise ValueError("--terminal-status requires --terminalize-runtime")
+            if any(value is None for value in (args.task_key, args.attempt_id, args.runtime_task_id)):
+                raise ValueError(
+                    "--bind-runtime requires --task-key, --attempt-id, "
+                    "and --runtime-task-id"
+                )
+            revision = bind_runtime_task(
+                args.state,
+                args.expected_revision,
+                args.task_key,
+                args.attempt_id,
+                args.runtime_task_id,
+                args.runtime_generation,
+            )
+            payload, _mode = read_state_readonly(args.state)
+            bound_state = json.loads(payload.decode("utf-8"))
+            bound_task = bound_state.get("tasks", {}).get(args.task_key)
+            bound_attempts = bound_task.get("attempts") if isinstance(bound_task, dict) else None
+            bound_matches = [
+                attempt for attempt in bound_attempts or []
+                if isinstance(attempt, dict) and attempt.get("attempt_id") == args.attempt_id
+            ] if isinstance(bound_attempts, list) else []
+            if len(bound_matches) != 1:
+                raise ValueError("bound runtime attempt could not be reread")
+            runtime_generation = bound_matches[0].get("runtime_generation")
+        elif args.terminalize_runtime:
+            if any(value is None for value in (
+                args.task_key, args.attempt_id, args.runtime_task_id,
+                args.runtime_generation, args.terminal_status,
+            )):
+                raise ValueError(
+                    "--terminalize-runtime requires --task-key, --attempt-id, "
+                    "--runtime-task-id, --runtime-generation, and --terminal-status"
+                )
+            revision = terminalize_runtime_task(
+                args.state,
+                args.expected_revision,
+                args.task_key,
+                args.attempt_id,
+                args.runtime_task_id,
+                args.runtime_generation,
+                args.terminal_status,
+            )
+            runtime_generation = args.runtime_generation
+        else:
+            if any(value is not None for value in (
+                args.task_key, args.attempt_id, args.runtime_task_id,
+                args.runtime_generation, args.terminal_status,
+            )):
+                raise ValueError("runtime binding arguments require --bind-runtime")
+            operations = json.loads(args.ops_json)
+            revision = update_state(
+                args.state, args.expected_revision, operations, protect_reply_selection=True
+            )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    print(json.dumps({"state": str(args.state), "revision": revision}))
+    result = {"state": str(args.state), "revision": revision}
+    if args.bind_runtime or args.terminalize_runtime:
+        result.update({
+            "task_key": args.task_key,
+            "attempt_id": args.attempt_id,
+            "runtime_task_id": args.runtime_task_id,
+            "runtime_generation": runtime_generation,
+        })
+    if args.terminalize_runtime:
+        result["terminal_status"] = args.terminal_status
+    print(json.dumps(result))
     return 0
 
 

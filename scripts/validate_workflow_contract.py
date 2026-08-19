@@ -26,8 +26,10 @@ STATE_UPDATER_SPEC = importlib.util.spec_from_file_location(
 assert STATE_UPDATER_SPEC and STATE_UPDATER_SPEC.loader
 STATE_UPDATER = importlib.util.module_from_spec(STATE_UPDATER_SPEC)
 STATE_UPDATER_SPEC.loader.exec_module(STATE_UPDATER)
-AGENTS = ROOT / ".claude" / "agents"
-COORDINATOR = AGENTS / "coordinator.md"
+PROMPTS = ROOT / ".opencode" / "oh-my-opencode-slim"
+ORCHESTRATOR = PROMPTS / "orchestrator.md"
+CLAUDE_AGENTS = ROOT / ".claude" / "agents"
+CLAUDE_COORDINATOR = CLAUDE_AGENTS / "coordinator.md"
 FETCH_VALIDATOR_PATH = ROOT / ".claude/skills/fetch-document/scripts/validate_fetch_result.py"
 FETCH_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
     "validate_fetch_result", FETCH_VALIDATOR_PATH
@@ -40,6 +42,11 @@ CONVERTER_SPEC = importlib.util.spec_from_file_location("patsnap_results_to_publ
 assert CONVERTER_SPEC and CONVERTER_SPEC.loader
 CONVERTER = importlib.util.module_from_spec(CONVERTER_SPEC)
 CONVERTER_SPEC.loader.exec_module(CONVERTER)
+SECURITY_PATH = ROOT / "scripts" / "reply_security.py"
+SECURITY_SPEC = importlib.util.spec_from_file_location("workflow_contract_security", SECURITY_PATH)
+assert SECURITY_SPEC and SECURITY_SPEC.loader
+SECURITY = importlib.util.module_from_spec(SECURITY_SPEC)
+SECURITY_SPEC.loader.exec_module(SECURITY)
 
 
 class _DuplicateJSONKey(ValueError):
@@ -76,34 +83,46 @@ TASK_INFO_BUILDER_SPEC.loader.exec_module(TASK_INFO_BUILDER)
 FETCH_RESULT_CONTRACT = _strict_json_loads(
     (ROOT / ".claude/skills/fetch-document/references/result-contract.json").read_text(encoding="utf-8")
 )
-EXPECTED_MODELS = {
-    "amendment-review": "opus",
-    "compare": "opus",
-    "feature": "opus",
-    "fetch": "haiku",
-    "judge": "opus",
-    "paper": "sonnet",
-    "pscreen": "sonnet",
-    "report": "haiku",
-    "reply": "haiku",
-    "reply-review": "opus",
-    "screen": "sonnet",
-    "search": "sonnet",
+WORKER_AGENTS = {
+    "amendment-review", "compare", "feature", "fetch", "judge", "paper",
+    "pscreen", "report", "reply", "reply-review", "screen", "search",
+}
+EXPECTED_PROMPTS = WORKER_AGENTS | {"orchestrator"}
+EXPECTED_CLAUDE_MODELS = {
+    "amendment-review": "opus", "compare": "opus", "coordinator": "sonnet",
+    "feature": "opus", "fetch": "haiku", "judge": "opus", "paper": "sonnet",
+    "pscreen": "sonnet", "report": "haiku", "reply": "haiku",
+    "reply-review": "opus", "screen": "sonnet", "search": "sonnet",
 }
 REQUIRED_MCP_TOOLS = {
-    "search": {"mcp__epo__search_patents", "mcp__epo__get_patent_abstracts", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents"},
+    "search": {"epo_search_patents", "epo_get_patent_abstracts", "epo_get_usage_stats", "patsnap-search-mcp_search_patents"},
     "paper": {
-        "mcp__aminer_mcp__search_papers",
-        "mcp__aminer_mcp__search_papers_pro",
-        "mcp__aminer_mcp__search_papers_by_title",
-        "mcp__aminer_mcp__get_paper_info",
+        "aminer_mcp_search_papers",
+        "aminer_mcp_search_papers_pro",
+        "aminer_mcp_search_papers_by_title",
+        "aminer_mcp_get_paper_info",
     },
     "fetch": {
-        "mcp__epo__get_patent_fulltext",
-        "mcp__annas__article_search",
-        "mcp__annas__article_download",
-        "mcp__PaddleOCR-VL__paddleocr_vl",
-        "mcp__DeepSeek-OCR-2__paddleocr_vl",
+        "epo_get_patent_fulltext",
+        "annas_article_search",
+        "annas_article_download",
+        "PaddleOCR-VL_paddleocr_vl",
+        "DeepSeek-OCR-2_paddleocr_vl",
+    },
+}
+CLAUDE_REQUIRED_MCP_TOOLS = {
+    "search": {
+    "mcp__epo__search_patents", "mcp__epo__get_patent_abstracts",
+    "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents",
+    },
+    "paper": {
+    "mcp__aminer_mcp__search_papers", "mcp__aminer_mcp__search_papers_pro",
+    "mcp__aminer_mcp__search_papers_by_title", "mcp__aminer_mcp__get_paper_info",
+    },
+    "fetch": {
+    "mcp__epo__get_patent_fulltext", "mcp__annas__article_search",
+    "mcp__annas__article_download", "mcp__PaddleOCR-VL__paddleocr_vl",
+    "mcp__DeepSeek-OCR-2__paddleocr_vl",
     },
 }
 OUTPUT_IDENTITY_AGENTS = {
@@ -192,13 +211,23 @@ EXPRESSION_PURPOSES = {
 }
 _CLEAN_CN_TERM_RE = re.compile(r"^[\u3400-\u9fffA-Za-z0-9](?:[\u3400-\u9fffA-Za-z0-9 /-]*[\u3400-\u9fffA-Za-z0-9])?$")
 V3_RESULT_REQUIRED_KEYS = {"retrieval_contract_version", "task_key", "attempt_id", "round_id", "search_goal", "input_feature", "gap_route_id", "prior_art_cutoff_date", "patsnap_queries", "patsnap_calls"}
-V3_RESULT_OPTIONAL_KEYS = {"fallback_reason", "fallback_source_files", "search_queries", "query_diversity", "query_diagnostics", "enrichment_manifest"}
+V3_RESULT_OPTIONAL_KEYS = {"fallback_reason", "fallback_source_files", "search_queries", "query_diversity", "query_diagnostics", "enrichment_manifest", "inherited_evidence"}
 V3_PURPOSES = {"gap_feature_proximity", "gap_feature_proxy", "gap_technical_relation"}
 V3_EXCEPTIONS = {"single_target_feature_no_sen", "single_word_group_no_w2", "explicit_proximity_relation"}
 V3_EVIDENCE_KEYS = {"schema_version", "evidence_schema_version", "provider", "tool", "recorded_at", "query_sha256", "pub_date_before", "call_role", "call_receipt", "query_validation", "request", "response"}
+V3_INHERITED_EVIDENCE_KEYS = {
+    "source_task_key", "source_attempt_id", "evidence_file", "sha256",
+    "query_id", "role",
+}
 V3_REQUEST_REQUIRED_KEYS = {"method", "path", "body", "output_file", "call_role"}
 V3_TERM_FIELDS = {"zh": ("feature_cn", "synonyms_cn", "key_terms_cn"), "en_native": ("feature_native_en", "synonyms_en"), "en_machine": ("translation_variants_en",)}
 V3_W2_TERM_FIELDS = {"synonyms_cn", "key_terms_cn", "synonyms_en", "translation_variants_en"}
+V3_PATSNAP_MAX_QUERY_CHARS = 3000
+V3_PATSNAP_CUTOFF_SUFFIX = " AND PBDT:[* TO 00000000]"
+V3_PATSNAP_QUERY_MAX_CHARS = V3_PATSNAP_MAX_QUERY_CHARS - len(V3_PATSNAP_CUTOFF_SUFFIX)
+V3_RELATION_BATCH_SIZE = 3
+V3_PATSNAP_MAX_TARGETS = 5
+V3_RETRIEVAL_PRIORITIES = {1, 2, 3}
 V3_FORBIDDEN_FIELDS_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(TTL|ABST|CLMS|ICLMS|DESC|TA|TAC)\s*:")
 V3_RECORDED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$")
 M4_ROUND_ID_RE = re.compile(r"^round_(\d{3})$")
@@ -207,8 +236,6 @@ M4_TRACK_PURPOSES = {
     "native_expression_track": "native_expression_proximity",
     "functional_chain_track": "functional_chain",
 }
-SEARCH_FRONTMATTER_TOOLS = ["Read", "Write", "Bash", "WebFetch", "WebSearch", "mcp__epo__search_patents", "mcp__epo__get_patent_abstracts", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents"]
-SEARCH_FRONTMATTER_SERVERS = ["epo", "patsnap-search-mcp"]
 M4_MANIFEST_KEYS = {"enriched_candidate_log", "p011_evidence_files"}
 M4_LOG_KEYS = {"schema_version", "candidates"}
 M4_CANDIDATE_KEYS = {"candidate_key", "identity", "primary_provenance", "supplemental_provenance", "p011"}
@@ -248,6 +275,7 @@ TARGET_TASK_KEYS = {"target_patent", "fetch:target"}
 RETRIEVAL_ONLY_FEATURE_KEYS = {
     "feature_en", "feature_native_en", "synonyms_cn", "synonyms_en",
     "translation_variants_en", "key_terms_cn", "key_terms_en",
+    "retrieval_priority", "retrieval_reason",
 }
 CLAIM_ONLY_FEATURE_KEYS = {
     "id", "source_claim", "source_claim_type", "source_claim_category",
@@ -266,65 +294,6 @@ def read(relative: str) -> str:
     return (ROOT / relative).read_text(encoding="utf-8")
 
 
-def _frontmatter_scalar(value: str) -> str | None:
-    if not value:
-        return ""
-    if value[0] in "'\"":
-        return value[1:-1] if len(value) > 1 and value[-1] == value[0] else None
-    if value[-1] in "'\"" or value[0] in "{}[],&*!|>@`#?":
-        return None
-    return value
-
-
-def parse_frontmatter(text: str) -> dict[str, object] | None:
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
-        return None
-    if "---" not in lines[1:]: return None
-    end = lines.index("---", 1)
-    fields: dict[str, object] = {}
-    index = 1
-    while index < end:
-        line = lines[index].strip()
-        index += 1
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("-"): return None
-        key, separator, value = line.partition(":")
-        if not separator: return None
-        key, value = key.strip(), value.strip()
-        if not key or key in fields or any(char.isspace() for char in key): return None
-        if value.startswith("[") or value.endswith("]"):
-            if not (value.startswith("[") and value.endswith("]")):
-                return None
-            raw_items = [item.strip() for item in value[1:-1].split(",")]
-            if any(not item for item in raw_items):
-                return None
-            items = [_frontmatter_scalar(item) for item in raw_items]
-            if any(item is None or not item for item in items):
-                return None
-            fields[key] = items
-        elif value:
-            parsed = _frontmatter_scalar(value)
-            if parsed is None:
-                return None
-            fields[key] = parsed
-        else:
-            items: list[str] = []
-            while index < end:
-                item = lines[index].strip()
-                if not item or item.startswith("#"):
-                    index += 1
-                    continue
-                if not item.startswith("-") or ":" in item[1:]:
-                    break
-                parsed = _frontmatter_scalar(item[1:].strip())
-                if parsed is None or not parsed:
-                    return None
-                items.append(parsed)
-                index += 1
-            fields[key] = items
-    return fields
 def require(condition: bool, message: str, errors: list[str]) -> None:
     if not condition:
         errors.append(message)
@@ -359,91 +328,107 @@ def sha256_json(value: object) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def validate_user_authorized_override(value: object, label: str, errors: list[str]) -> None:
+    if value is None:
+        return
+    if not isinstance(value, dict):
+        errors.append(f"{label}: user_authorized_override must be an object")
+        return
+    scope = value.get("scope")
+    require(value.get("authorized_by") == "user", f"{label}: override authorized_by must be user", errors)
+    require(
+        isinstance(scope, list)
+        and bool(scope)
+        and all(isinstance(item, str) and bool(item.strip()) for item in scope)
+        and len(scope) == len(set(scope)),
+        f"{label}: override scope must be a non-empty unique string array",
+        errors,
+    )
+    require(
+        isinstance(value.get("reason"), str) and bool(value["reason"].strip()),
+        f"{label}: override reason must be non-empty",
+        errors,
+    )
+    require(
+        isinstance(value.get("executor"), str) and bool(value["executor"].strip()),
+        f"{label}: override executor must be non-empty",
+        errors,
+    )
+
+
 def validate_contract() -> list[str]:
     errors: list[str] = []
-    require(COORDINATOR.is_file(), ".claude/agents/coordinator.md: missing executable coordinator", errors)
-    coordinator = COORDINATOR.read_text(encoding="utf-8") if COORDINATOR.is_file() else ""
-    match = re.search(r"Agent\(([^)]+)\)", coordinator)
-    require(match is not None, "coordinator: missing scoped Agent(...) list", errors)
+    require(ORCHESTRATOR.is_file(), ".opencode/oh-my-opencode-slim/orchestrator.md: missing orchestrator prompt", errors)
+    declared = {p.stem for p in PROMPTS.glob("*.md")}
+    require(declared == EXPECTED_PROMPTS, f"OMO prompt mismatch: expected={sorted(EXPECTED_PROMPTS)} files={sorted(declared)}", errors)
 
-    declared = {p.stem for p in AGENTS.glob("*.md")}
-    workers = declared - {"coordinator"}
-    callable_names = {x.strip() for x in match.group(1).split(",")} if match else set()
-    require(callable_names == workers, f"agent mismatch: coordinator={sorted(callable_names)} files={sorted(workers)}", errors)
-    require(set(EXPECTED_MODELS) == workers, "model tier map must cover every worker agent", errors)
-    coordinator_model = re.search(r"^model:\s*(\S+)$", coordinator, re.MULTILINE)
-    require(
-        coordinator_model is not None and coordinator_model.group(1) == "sonnet",
-        "coordinator: model must be sonnet",
-        errors,
-    )
-    coordinator_tools = re.search(r"^tools:\s*(.+)$", coordinator, re.MULTILINE)
-    require(
-        coordinator_tools is not None and "Edit" not in coordinator_tools.group(1),
-        "coordinator: Edit cannot atomically update a multi-field state transition",
-        errors,
-    )
-
-    for path in AGENTS.glob("*.md"):
-        if path == COORDINATOR:
-            continue
+    for path in PROMPTS.glob("*.md"):
         text = path.read_text(encoding="utf-8")
-        frontmatter = parse_frontmatter(text)
-        name = frontmatter.get("name") if isinstance(frontmatter, dict) else None
-        require(name == path.stem, f"{path}: frontmatter name must match filename", errors)
-        model = frontmatter.get("model") if isinstance(frontmatter, dict) else None
-        expected_model = EXPECTED_MODELS.get(path.stem)
-        require(
-            expected_model is not None and model == expected_model,
-            f"{path}: model must be {expected_model}",
-            errors,
-        )
+        require(not text.startswith("---\n"), f"{path}: stale Claude agent frontmatter is forbidden", errors)
         for tool in REQUIRED_MCP_TOOLS.get(path.stem, set()):
-            require(isinstance(frontmatter, dict) and tool in frontmatter.get("tools", []), f"{path}: required MCP tool {tool!r} is absent from tools allowlist", errors)
-        if path.stem == "search":
-            require(
-                isinstance(frontmatter, dict)
-                and set(frontmatter) == {"name", "description", "tools", "mcpServers", "model"}
-                and isinstance(frontmatter.get("description"), str)
-                and bool(frontmatter["description"].strip())
-                and frontmatter.get("tools") == SEARCH_FRONTMATTER_TOOLS
-                and frontmatter.get("mcpServers") == SEARCH_FRONTMATTER_SERVERS,
-                f"{path}: search frontmatter keys/description/tools/server allowlist is invalid",
-                errors,
-            )
+            require(tool in text, f"{path}: required OpenCode MCP tool {tool!r} is absent", errors)
         for marker in LEGACY_INPUT_MARKERS.get(path.stem, ()):
             require(marker not in text, f"{path}: stale fixed input path {marker!r}", errors)
 
-    coordinator_rules = (
-        "workflow-state.md",
-        "attempt-recovery.md",
-        "cdfa-rounds.md",
-        "paper-branch.md",
+    claude_declared = {path.stem for path in CLAUDE_AGENTS.glob("*.md")}
+    require(
+        claude_declared == set(EXPECTED_CLAUDE_MODELS),
+        f"Claude agent mismatch: expected={sorted(EXPECTED_CLAUDE_MODELS)} files={sorted(claude_declared)}",
+        errors,
     )
-    for filename in coordinator_rules:
+    coordinator = CLAUDE_COORDINATOR.read_text(encoding="utf-8") if CLAUDE_COORDINATOR.is_file() else ""
+    callable_match = re.search(r"Agent\(([^)]+)\)", coordinator)
+    callable_names = {item.strip() for item in callable_match.group(1).split(",")} if callable_match else set()
+    require(callable_names == WORKER_AGENTS, "Claude coordinator Agent(...) allowlist must cover every worker", errors)
+    for path in CLAUDE_AGENTS.glob("*.md"):
+        text = path.read_text(encoding="utf-8")
+        parts = text.split("---", 2)
+        frontmatter = parts[1] if len(parts) == 3 and not parts[0] else ""
+        require(bool(frontmatter), f"{path}: missing Claude agent frontmatter", errors)
+        require(bool(re.search(rf"^name:\s*{re.escape(path.stem)}\s*$", frontmatter, re.MULTILINE)), f"{path}: frontmatter name must match filename", errors)
+        model = EXPECTED_CLAUDE_MODELS.get(path.stem)
+        require(bool(re.search(rf"^model:\s*{model}\s*$", frontmatter, re.MULTILINE)), f"{path}: model must be {model}", errors)
+        for tool in CLAUDE_REQUIRED_MCP_TOOLS.get(path.stem, set()):
+            require(tool in frontmatter, f"{path}: required Claude MCP tool {tool!r} is absent from tools allowlist", errors)
+        for marker in LEGACY_INPUT_MARKERS.get(path.stem, ()):
+            require(marker not in text, f"{path}: stale fixed input path {marker!r}", errors)
+        if path.stem != "coordinator":
+            for marker in ("task_key", "attempt_id", "output_file"):
+                require(marker in text, f"{path}: missing attempt marker {marker!r}", errors)
+
+    declared_rules = {path.name for path in (ROOT / ".claude" / "rules").glob("*.md")}
+    require(
+        declared_rules == {"common-knowledge.md", "external-prior-art.md", "report-output.md"},
+        f"Claude rule mismatch: files={sorted(declared_rules)}",
+        errors,
+    )
+    for skill in ("fetch-document", "patent-evidence-output", "patent-workflow"):
+        link = ROOT / ".agents" / "skills" / skill
         require(
-            not (ROOT / ".claude" / "rules" / filename).exists(),
-            f".claude/rules/{filename}: coordinator-only contract must live in patent-workflow skill",
+            link.is_symlink() and link.resolve() == (ROOT / ".claude" / "skills" / skill).resolve(),
+            f"{link}: must reuse the matching Claude skill by symlink",
             errors,
         )
+    require("claude --agent coordinator" in (ROOT / "CLAUDE.md").read_text(encoding="utf-8"), "CLAUDE.md: missing Claude coordinator startup", errors)
 
     markers = {
-        "CLAUDE.md": ["claude --agent coordinator", "workspace_root", "selected pointers"],
-        ".claude/agents/coordinator.md": ["patent-workflow", "reply-office-action.md", "scripts/build_task_info.py", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\""],
+        "AGENTS.md": ["OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true opencode", "orchestrator", "workspace_root", "selected pointers", "MCP launchers bind only the caller root", "user_authorized_override", "attempt_copy", "manual_accept"],
+        ".opencode/oh-my-opencode-slim/orchestrator.md": ["内部名称是 `orchestrator`", "OpenCode 原生 `task`", "task_key + attempt_id", "patent-workflow", "patent-evidence-output", "reply-office-action.md", "scripts/restart_task.py", "scripts/build_task_info.py", "scripts/update_workflow_state.py", "禁止用 Edit 或全量 Write", "未加载对应 reference 不得写", "selected 结果", "不得等待同轮其余 `fetch`", "不得在依赖任务仍为 running 时结束本轮", "DOCUMENT_NAMESPACE_MISMATCH", "task-notification", "validate_workflow_contract.py --task", "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision", "--terminalize-runtime", "不得用通用 state patch 写 attempt/task status、selected pointer、round status", "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files", "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink", "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt", "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\"", "用户授权例外", "user_authorized_override", "attempt_copy", "manual_accept"],
         ".claude/skills/patent-workflow/SKILL.md": ["Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md", "references/reply-office-action.md", "never ask a subagent"],
-        ".claude/agents/fetch.md": ["mode\": \"target_patent", "case_document", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "mcp__annas__article_download", "机器生成模板", "start_reply_case_document_attempt.py", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify"],
+        ".claude/skills/patent-evidence-output/SKILL.md": ["references/external-prior-art.md", "references/common-knowledge.md", "references/report-output.md", "Do not infer or auto-load"],
+        ".opencode/oh-my-opencode-slim/fetch.md": ["mode\": \"target_patent", "case_document", "workspace_root", "`task_info.json` 由协调者", "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending", "PaddleOCR-VL_paddleocr_vl", "DeepSeek-OCR-2_paddleocr_vl", "annas_article_download", "机器生成模板", "start_reply_case_document_attempt.py", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify"],
         ".claude/skills/fetch-document/SKILL.md": ["references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md", "references/case-document.md", "exactly one", "validate_fetch_result.py", "--print-template"],
-        ".claude/skills/fetch-document/references/patent-fulltext.md": ["local_pdf_path", "local_pdf_ocr", "`local_pdf`", "`paddleocr_vl`", "`deepseek_ocr_2`", "Never call EPO fulltext for a CN", "fetch_google_patent.py", "never the HTML candidate or formal full text", "Copy its `attempts`", "mcp__DeepSeek-OCR-2__paddleocr_vl", "if both OCR MCPs fail", "generated result template"],
-        ".claude/skills/fetch-document/references/paper-doi.md": ["mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl", "Never replace failed/unavailable OCR MCP calls", "public_open_access_pdf_ocr", "exact DOI only"],
+        ".claude/skills/fetch-document/references/patent-fulltext.md": ["local_pdf_path", "local_pdf_ocr", "workspace_root", "`local_pdf`", "`paddleocr_vl`", "`deepseek_ocr_2`", "Never call EPO fulltext for a CN", "fetch_google_patent.py", "never the HTML candidate or formal full text", "Copy its `attempts`", "DeepSeek-OCR-2_paddleocr_vl", "if both OCR MCPs fail", "generated result template"],
+        ".claude/skills/fetch-document/references/paper-doi.md": ["PaddleOCR-VL_paddleocr_vl", "DeepSeek-OCR-2_paddleocr_vl", "workspace_root", "Never replace failed/unavailable OCR MCP calls", "public_open_access_pdf_ocr", "exact DOI only"],
         ".claude/skills/fetch-document/scripts/fetch_google_patent.py": ["--fulltext-output-file", "os.replace", '"attempts"'],
         ".claude/skills/fetch-document/references/result-contract.json": ["common_required", "attempt_required", "identity_required", "local_pdf_ocr", "case_document"],
-        ".claude/skills/fetch-document/references/case-document.md": ["start_reply_case_document_attempt.py", "--verify", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED"],
+        ".claude/skills/fetch-document/references/case-document.md": ["start_reply_case_document_attempt.py", "--verify", "workspace_root", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED"],
         ".claude/skills/fetch-document/scripts/validate_fetch_result.py": ["load_contract", "template_for_mode", "char_count mismatch", "local_pdf_ocr attempts must use only local PDF or OCR sources", "case_document source_copy_path must be an immutable reply input path"],
         "mcp_servers_mac/epo-ops-mcp/main.go": ["EPO OPS fulltext does not support CN publications", "get_patent_fulltext"],
-        ".claude/agents/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径", "CLAIM_ONLY_FEATURE_REQUIRED"],
-        ".claude/agents/paper.md": ["CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
-        ".claude/agents/compare.md": ["selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null", "每次调用只处理**一个** `doc_id`", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}", "compare_NPL_{external_doc_id}", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
-        ".claude/agents/feature.md": [
+        ".opencode/oh-my-opencode-slim/pscreen.md": ["\"doc_id\": \"NPL:paper_001\"", "不预先指定后续 F/A 物理路径", "CLAIM_ONLY_FEATURE_REQUIRED"],
+        ".opencode/oh-my-opencode-slim/paper.md": ["CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        ".opencode/oh-my-opencode-slim/compare.md": ["selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null", "每次调用只处理**一个** `doc_id`", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}", "compare_NPL_{external_doc_id}", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote", "--publish-compare-attempt-draft"],
+        ".opencode/oh-my-opencode-slim/feature.md": [
             "retrieval_contract_version",
             '"retrieval_contract_version": 3',
             "translation_variants_en",
@@ -458,27 +443,29 @@ def validate_contract() -> list[str]:
             "claim_quote",
             "INSUFFICIENT_CLAIMS",
         ],
-        ".claude/agents/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败", "publication_number_handoff", "get_patent_abstracts", "patsnap-enriched-candidate-log-v2", "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql", "raw_sha256", "规范化 `patent_id`", "规范化 country+document-number root", "任一 A-kind", "不合成任何 kind", "B/C provenance", "同一 batch 同一规范 PN", "跨 batch duplicate", "publication_not_found", "每个输入恰有一条结果状态", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
-        ".claude/agents/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted", "enriched candidate log", "candidate_rankings", "摘要工具不得在 Screen 之后调用", "selected Feature v3", "accepted 查询", "规范化 country+document-number root", "A-kind 优先", "handoff 只做初步过滤", "normalized `patent_id`", "`apno`/application number", "不得仅凭标题相似猜 family", "canonical first A", "不得分类为 duplicate", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
-        ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists", "scripts/update_workflow_state.py", "同一受限", "禁止用 Edit 或全量 Write", "不构成整批屏障", "不等待其余 fetch", "有效纯 Markdown", "task_info.json.claims", "feature_scope: \"claim_only\""],
-        ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}", "scripts/update_workflow_state.py", "JSON/JSONL", "report.invalid.md", "start_reply_stage_attempt.py", "不得手写 running marker"],
+        ".opencode/oh-my-opencode-slim/search.md": ["retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain", "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合", "没有 compare 或 compare 中没有该 ID 的记录不得导致失败", "publication_number_handoff", "get_patent_abstracts", "patsnap-enriched-candidate-log-v2", "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql", "raw_sha256", "规范化 `patent_id`", "规范化 country+document-number root", "任一 A-kind", "不合成任何 kind", "B/C provenance", "同一 batch 同一规范 PN", "跨 batch duplicate", "publication_not_found", "每个输入恰有一条结果状态", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        ".opencode/oh-my-opencode-slim/screen.md": ["retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted", "enriched candidate log", "candidate_rankings", "摘要工具不得在 Screen 之后调用", "selected Feature v3", "accepted 查询", "规范化 country+document-number root", "A-kind 优先", "handoff 只做初步过滤", "normalized `patent_id`", "`apno`/application number", "不得仅凭标题相似猜 family", "canonical first A", "不得分类为 duplicate", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        ".claude/skills/patent-workflow/references/workflow-state.md": ["contract 5", "search_source_priority", "gap_source_routes", "search_gap_exists", "scripts/restart_task.py", "scripts/update_workflow_state.py", "同一受限", "禁止用 Edit 或全量 Write", "不构成整批屏障", "不等待其余 fetch", "有效纯 Markdown", "task_info.json.claims", "feature_scope: \"claim_only\"", "user_authorized_override", "attempt_copy", "manual_accept"],
+        ".claude/skills/patent-workflow/references/attempt-recovery.md": ["task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH", "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}", "scripts/update_workflow_state.py", "JSON/JSONL", "report.invalid.md", "start_reply_stage_attempt.py", "不得手写 running marker", "用户授权的流程策略例外", "user_authorized_override", "attempt_copy", "manual_accept", "copied_from_attempt_id"],
         ".claude/skills/patent-workflow/references/patent-rounds.md": ["search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id", "user_provided_local_pdf", "local_pdf_path", "source_result_file: null", "不得等待同轮其余 `fetch`", "不得在委派消息中重排来源", "current_patent_gap_round_id", "validator 只用这个 state pointer 选择当前轮", "publication-number handoff", "get_patent_abstracts", "evidence_schema_version: 3", "request.original_keywords", "feature_scope: \"claim_only\"", "claim_quote"],
         ".claude/skills/patent-workflow/references/paper-branch.md": ["search_source_priority", "gap_source_routes", "paper_a_confirmation", "不得等待同轮其余 `fetch`"],
-        ".claude/agents/judge.md": ["blocked_search_source_barrier", "禁止把 false 写成", "selected precheck", "presumed_established", "普通 `judge`", "basis_ids", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
-        ".claude/agents/report.md": ["feature_scope: \"claim_only\"", "claim_quote"],
-        ".claude/rules/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
-        ".claude/rules/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts", "claim_quote"],
+        ".opencode/oh-my-opencode-slim/judge.md": ["patent-evidence-output", "external-prior-art.md", "blocked_search_source_barrier", "禁止把 false 写成", "selected precheck", "presumed_established", "普通 `judge`", "basis_ids", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
+        ".opencode/oh-my-opencode-slim/report.md": ["patent-evidence-output", "report-output.md", "feature_scope: \"claim_only\"", "claim_quote"],
+        ".claude/skills/patent-evidence-output/references/external-prior-art.md": ["只有非专利外部文献", "comparative_docs", "不得添加 `NPL`"],
+        ".claude/skills/patent-evidence-output/references/common-knowledge.md": ["最多 2 次证据循环", "common_knowledge_evidence", "不得继续启动"],
+        ".claude/skills/patent-evidence-output/references/report-output.md": ["paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts", "claim_quote"],
         "scripts/update_workflow_state.py": ["--expected-revision", "--ops-json", "fcntl.flock", "os.replace", "revision is managed by the helper", "update_state_checked", "Reply V1 selection/status is reserved", "selected_reply_precheck", "reply_prechecked"],
         "scripts/build_task_info.py": ["selected target", "extract_claims", "validate_task_info", "os.replace", "TASK_INFO_BUILD_FAILED"],
+        "scripts/restart_task.py": ["running_tasks", 'workspace / ".history"', "os.rename", "TASK_RESTART_FAILED"],
         "scripts/prepare_reply_inputs.py": ["immutable", "notice_round", "PDF magic", "registered_current_claims"],
         "scripts/claim_anchor.py": ["claim_anchors.json", "--task-key", "--attempt-id", "workflow_state.json", "refusing to overwrite"],
         "scripts/start_reply_case_document_attempt.py": ["update_workflow_state.py", "validate_workflow_contract.py", "input_ready", "--verify", "--interrupt", "untrusted symlink"],
         "scripts/start_reply_stage_attempt.py": ["update_workflow_state.py", "validate_workflow_contract.py", "amendment-review", "reply-review-precheck", "reply-review", "reply-feature", "reply-compare", "reply-judge", "delivery_file", "selected precheck", "--verify", "--interrupt", "--bind-claim-anchor", "untrusted symlink"],
         "scripts/validate_reply_round.py": ["statement_complete_claim_numbers", "points and replies", "final response cannot", "mixed response", "unassessable", "pending reply", "selected_reply_precheck", "PRECHECK_SCHEMA_VERSION", "basis_id", "challenge_status", "common_knowledge_basis_results", "judge_only", "claim_projection"],
         "scripts/validate_reply_candidate.py": ["CANDIDATE GATE", "--candidate-task-key", "--candidate-attempt-id", "--apply", "update_state_checked", "candidate gate: OK", "reply-review-precheck", "precheck_sha256", "basis_ids"],
-        ".claude/agents/amendment-review.md": ["第 33 条", "直接地、毫无疑义", "清楚性", "支持性", "prior_review_files", "amendment_changes", "clarity_support.clarity", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir", "`claims_basis.kind` 与 `hypothesis.status` 的允许配对", "`claims_basis.kind = authoritative` 仅可与 `hypothesis.status`", "`claims_basis.kind = hypothetical` 仅可与 `hypothesis.status = unique` 配对", "`hypothesis.status = unique` 仅在 agent 实际采纳"],
-        ".claude/agents/reply-review.md": ["申请人主张", "裁判依据", "有效意见", "反事实检查", "claim_basis", "argument_merit", "chain_coverage", "reuse_feature_compare_rerun_judge", "schema_version", "basis_id", "challenge_status", "presumed_established", "不得检索", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir"],
-        ".claude/agents/reply.md": ["原样写入", "task_key", "attempt_id", "output_file", "Markdown", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir", "可独立阅读", "正式审查文书", "最终读者视角", "完整说理链", "相对工作轮次", "不是正式正文"],
+        ".opencode/oh-my-opencode-slim/amendment-review.md": ["第 33 条", "直接地、毫无疑义", "清楚性", "支持性", "prior_review_files", "amendment_changes", "clarity_support.clarity", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir", "`claims_basis.kind` 与 `hypothesis.status` 的允许配对", "`claims_basis.kind = authoritative` 仅可与 `hypothesis.status`", "`claims_basis.kind = hypothetical` 仅可与 `hypothesis.status = unique` 配对", "`hypothesis.status = unique` 仅在 agent 实际采纳"],
+        ".opencode/oh-my-opencode-slim/reply-review.md": ["申请人主张", "裁判依据", "有效意见", "反事实检查", "claim_basis", "argument_merit", "chain_coverage", "reuse_feature_compare_rerun_judge", "schema_version", "basis_id", "challenge_status", "presumed_established", "不得检索", "task_key", "attempt_id", "output_file", "JSON", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir"],
+        ".opencode/oh-my-opencode-slim/reply.md": ["原样写入", "task_key", "attempt_id", "output_file", "Markdown", "start_reply_stage_attempt.py", "--verify", "不得自行 mkdir", "可独立阅读", "正式审查文书", "最终读者视角", "完整说理链", "相对工作轮次", "不是正式正文"],
         ".claude/skills/patent-workflow/references/reply-office-action.md": ["协调者交付边界", "basis_id", "challenge_status", "presumed_established", "协调者绝对不得直接 unlink、删除、清理或覆盖任何旧 attempt-local 输出", "删除/清理**仅**由", "验证当前 reply candidate 的轮次、outcome、路径和哈希后执行"],
     }
     for relative, expected in markers.items():
@@ -486,38 +473,38 @@ def validate_contract() -> list[str]:
         for marker in expected:
             require(marker in text, f"{relative}: missing contract marker {marker!r}", errors)
 
-    search_contract = read(".claude/agents/search.md")
+    search_contract = read(".opencode/oh-my-opencode-slim/search.md")
     require(
         "duplicate/extra/missing 必须 fail closed" not in search_contract,
-        ".claude/agents/search.md: missing publication_not_found exception must not be restored",
+        ".opencode/oh-my-opencode-slim/search.md: missing publication_not_found exception must not be restored",
         errors,
     )
     require(
         "合法 2xx 响应缺少某个请求公开号时不是 provider failure" in search_contract,
-        ".claude/agents/search.md: missing publication must remain a valid publication_not_found status",
+        ".opencode/oh-my-opencode-slim/search.md: missing publication must remain a valid publication_not_found status",
         errors,
     )
     require(
         "合法 2xx 缺少文献只产生 `publication_not_found`，不把 attempt 判失败" in search_contract,
-        ".claude/agents/search.md: Screen boundary for publication_not_found is missing",
+        ".opencode/oh-my-opencode-slim/search.md: Screen boundary for publication_not_found is missing",
         errors,
     )
 
-    require("patsnap" not in read(".claude/agents/fetch.md").casefold(), ".claude/agents/fetch.md: Fetch must remain free of PatSnap", errors)
+    require("patsnap" not in read(".opencode/oh-my-opencode-slim/fetch.md").casefold(), ".opencode/oh-my-opencode-slim/fetch.md: Fetch must remain free of PatSnap", errors)
 
     for name in declared:
-        if name == "coordinator":
+        if name == "orchestrator":
             continue
-        text = read(f".claude/agents/{name}.md")
+        text = read(f".opencode/oh-my-opencode-slim/{name}.md")
         for marker in ("task_key", "attempt_id", "output_file"):
-            require(marker in text, f".claude/agents/{name}.md: missing attempt marker {marker!r}", errors)
+            require(marker in text, f".opencode/oh-my-opencode-slim/{name}.md: missing attempt marker {marker!r}", errors)
 
     for name in OUTPUT_IDENTITY_AGENTS:
-        text = read(f".claude/agents/{name}.md")
+        text = read(f".opencode/oh-my-opencode-slim/{name}.md")
         for field in ("task_key", "attempt_id"):
             require(
                 f'"{field}": "{{{field}}}"' in text,
-                f".claude/agents/{name}.md: JSON examples must include {field}",
+                f".opencode/oh-my-opencode-slim/{name}.md: JSON examples must include {field}",
                 errors,
             )
 
@@ -526,8 +513,12 @@ def validate_contract() -> list[str]:
         ".mcp.json must remain absent; project-scoped MCPs override the user-managed configuration",
         errors,
     )
+    for relative in ("opencode.json", "opencode.jsonc", ".opencode/oh-my-opencode-slim.json", ".opencode/oh-my-opencode-slim.jsonc"):
+        require(not (ROOT / relative).exists(), f"{relative}: project-level runtime/model configuration is forbidden", errors)
     require(not (ROOT / ".claude/settings.example.json").exists(), "remove stale .claude/settings.example.json MCP template", errors)
-    require("claude --agent coordinator" in read("README.md"), "README.md: must document coordinator startup", errors)
+    require("/回案文件/" in read(".gitignore"), ".gitignore: missing exact root-scoped 回案文件 ignore rule", errors)
+    require("OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true opencode" in read("README.md"), "README.md: must document OpenCode startup", errors)
+    require("claude --agent coordinator" in read("README.md"), "README.md: must document Claude coordinator startup", errors)
     return errors
 
 
@@ -624,6 +615,7 @@ def validate_fetch_attempt(
     result_path: Path,
     task_key: str,
     attempt_id: str,
+    attempt: dict,
     result: dict,
     errors: list[str],
 ) -> None:
@@ -631,6 +623,12 @@ def validate_fetch_attempt(
     if not isinstance(mode, str):
         errors.append(f"{result_path}: fetch result lacks mode")
         return
+    if mode == "comparative_docs":
+        require(
+            ("input_origin" in attempt) == ("input_origin" in result),
+            f"{result_path}: comparative input_origin presence must match state attempt",
+            errors,
+        )
     fulltext_output_file = result.get("file_path")
     fetch_errors = FETCH_VALIDATOR.validate_result(
         result,
@@ -640,8 +638,68 @@ def validate_fetch_attempt(
         fulltext_output_file if isinstance(fulltext_output_file, str) else None,
         task_dir.resolve(),
         result_path,
+        allow_legacy_comparative="input_origin" not in attempt,
+        expected_input_origin=attempt.get("input_origin") if "input_origin" in attempt else None,
     )
     errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
+    input_files = attempt.get("input_files")
+    result_attempts = result.get("attempts")
+    result_attempts = result_attempts if isinstance(result_attempts, list) else []
+    if mode == "comparative_docs" and attempt.get("input_origin") == "screen_selected":
+        d_result_file = result.get("d_result_file")
+        require(
+            isinstance(input_files, list)
+            and isinstance(d_result_file, str)
+            and input_files.count(d_result_file) == 1,
+            f"{result_path}: screen_selected d_result_file must occur exactly once in state attempt input_files",
+            errors,
+        )
+    if (
+        mode == "comparative_docs"
+        and attempt.get("input_origin") == "user_local_pdf"
+    ):
+        source_copy_paths = [
+            item.get("source_copy_path")
+            for item in result_attempts
+            if isinstance(item, dict)
+            and item.get("source") == "local_pdf"
+        ]
+        require(
+            isinstance(input_files, list)
+            and len(source_copy_paths) == 1
+            and isinstance(source_copy_paths[0], str)
+            and input_files.count(source_copy_paths[0]) == 1,
+            f"{result_path}: user_local_pdf source_copy_path must occur exactly once in state attempt input_files",
+            errors,
+        )
+    if mode == "paper_doi" and result.get("method") == "manual_fulltext_ocr":
+        source_copy_paths = [
+            item.get("source_copy_path")
+            for item in result_attempts
+            if isinstance(item, dict)
+            and item.get("source") == "manual_fulltext"
+        ]
+        require(
+            isinstance(input_files, list)
+            and len(source_copy_paths) == 1
+            and isinstance(source_copy_paths[0], str)
+            and input_files.count(source_copy_paths[0]) == 1,
+            f"{result_path}: manual_fulltext source_copy_path must occur exactly once in state attempt input_files",
+            errors,
+        )
+    source_path = result.get("source_path")
+    source_parts = Path(source_path).parts if isinstance(source_path, str) else ()
+    if (
+        mode == "external_document"
+        and isinstance(source_path, str)
+        and not Path(source_path).is_absolute()
+        and source_parts[:2] == ("manual_inputs", "external_document")
+    ):
+        require(
+            isinstance(input_files, list) and input_files.count(source_path) == 1,
+            f"{result_path}: staged external_document source_path must occur exactly once in state attempt input_files",
+            errors,
+        )
     if mode == "case_document":
         require(
             result.get("attempt_dir") == str(attempt_dir.relative_to(task_dir)),
@@ -662,7 +720,21 @@ def normalize_claim_fragment(value: object) -> str:
 
 
 _CLAIM_REFERENCE_RE = re.compile(
-    r"^\s*(?:根据|如)权利要求[0-9、,，或和至到\-–\s]+所述(?:的)?"
+    r"^\s*(?:"
+    r"(?:根据|如)权利要求[0-9、,，或和至到\-–\s]+所述(?:的)?"
+    r"|(?:The|A|An)\s+[^,;:.]{1,160}?\s+(?:according\s+to|of)\s+"
+    r"(?:any\s+(?:one\s+)?of\s+)?claims?\s+\d+"
+    r"(?:\s*(?:,|or|and|to|-|–)\s*\d+)*"
+    r")",
+    re.IGNORECASE,
+)
+_ENGLISH_CLAIM_LINK_RE = re.compile(
+    r"^[\s,;:.]*(?:wherein|characterized\s+(?:in\s+that|by))\b[\s,;:.]*",
+    re.IGNORECASE,
+)
+_CHINESE_CLAIM_PREAMBLE_RE = re.compile(
+    r"^\s*(?:(?:所述)?(?:一种|一项|一个)?(?:存储介质|方法|系统|装置|设备|介质|产品|程序)\s*[,，;；:：]?\s*)?"
+    r"其特征在于\s*[,，;；:：]?\s*"
 )
 _CLAIM_COVERAGE_PUNCT_RE = re.compile(r"[，,；;。.!！:：、()（）\[\]【】{}<>《》\"'“”‘’/\\]")
 
@@ -672,7 +744,11 @@ def claim_coverage_signature(value: object) -> str:
     if not isinstance(value, str):
         return ""
     text = unicodedata.normalize("NFKC", value)
-    text = _CLAIM_REFERENCE_RE.sub("", text)
+    reference = _CLAIM_REFERENCE_RE.match(text)
+    if reference:
+        text = text[reference.end():]
+        text = _CHINESE_CLAIM_PREAMBLE_RE.sub("", text, count=1)
+    text = _ENGLISH_CLAIM_LINK_RE.sub("", text)
     text = _CLAIM_COVERAGE_PUNCT_RE.sub("", text)
     return re.sub(r"\s+", "", text)
 
@@ -722,6 +798,11 @@ def validate_feature_result(
             if type(number) is int and number > 0:
                 require(number not in claims_by_number, f"{result_path}: duplicate task_info claim {number}", errors)
                 claims_by_number[number] = claim
+    retrieval_fields_all = {"retrieval_priority", "retrieval_reason"}
+    retrieval_annotations_present = any(
+        isinstance(feature, dict) and bool(retrieval_fields_all & set(feature))
+        for feature in (features if isinstance(features, list) else [])
+    )
     for feature in features if isinstance(features, list) else []:
         if not isinstance(feature, dict):
             errors.append(f"{result_path}: atomic feature must be an object")
@@ -736,6 +817,24 @@ def validate_feature_result(
             continue
         unknown = set(feature) - CLAIM_ONLY_FEATURE_KEYS
         require(not unknown, f"{result_path}: feature {feature.get('id')!r} contains unsupported fields: {sorted(unknown)}", errors)
+        retrieval_fields = retrieval_fields_all & set(feature)
+        if retrieval_annotations_present:
+            require(
+                retrieval_fields == retrieval_fields_all,
+                f"{result_path}: all v3 atomic features must provide retrieval_priority and retrieval_reason together",
+                errors,
+            )
+            if retrieval_fields == retrieval_fields_all:
+                require(
+                    type(feature.get("retrieval_priority")) is int and feature.get("retrieval_priority") in V3_RETRIEVAL_PRIORITIES,
+                    f"{result_path}: feature {feature.get('id')!r} retrieval_priority must be integer 1, 2, or 3",
+                    errors,
+                )
+                require(
+                    isinstance(feature.get("retrieval_reason"), str) and bool(feature["retrieval_reason"].strip()),
+                    f"{result_path}: feature {feature.get('id')!r} retrieval_reason must be a non-empty string",
+                    errors,
+                )
         for field in ("feature_en", "feature_native_en", "synonyms_cn", "key_terms_cn", "synonyms_en", "translation_variants_en", "key_terms_en"):
             require(field in feature, f"{result_path}: retrieval-only {field} is required for Search", errors)
         for field in ("feature_en", "feature_native_en"):
@@ -957,6 +1056,13 @@ def validate_compare_result(
     selected_fulltext_sha256: str | None = None,
     selected_doc_id: str | None = None,
     selected_fulltext_path: Path | None = None,
+    expected_output_file: str | None = None,
+    expected_source_round_id: object = None,
+    expected_search_goal: object = None,
+    expected_d_result_file: object = None,
+    expected_h_result_file: object = None,
+    expected_doc_type: str | None = None,
+    expected_external_doc_id: object = None,
 ) -> None:
     """Validate one Compare result against the selected claim-only Feature."""
     require(isinstance(task_info, dict), f"{result_path}: Compare requires selected task_info", errors)
@@ -996,6 +1102,14 @@ def validate_compare_result(
     require(isinstance(result.get("doc_id"), str) and result.get("doc_id"), f"{result_path}: Compare doc_id is required", errors)
     if selected_doc_id is not None:
         require(result.get("doc_id") == selected_doc_id, f"{result_path}: Compare doc_id must bind selected Fetch", errors)
+    if expected_output_file is not None:
+        require(result.get("a_result_file") == expected_output_file, f"{result_path}: Compare a_result_file must bind registered output_file", errors)
+        require(result.get("source_round_id") == expected_source_round_id, f"{result_path}: Compare source_round_id must bind selected source", errors)
+        require(result.get("search_goal") == expected_search_goal, f"{result_path}: Compare search_goal must bind selected source", errors)
+        require(result.get("d_result_file") == expected_d_result_file, f"{result_path}: Compare d_result_file must bind selected source", errors)
+        require(result.get("h_result_file") == expected_h_result_file, f"{result_path}: Compare h_result_file must bind selected source", errors)
+        require(result.get("doc_type") == expected_doc_type, f"{result_path}: Compare doc_type must bind selected Fetch", errors)
+        require(result.get("external_doc_id") == expected_external_doc_id, f"{result_path}: Compare external_doc_id must bind selected Fetch", errors)
 
     feature_items = feature.get("atomic_features") if isinstance(feature, dict) else None
     feature_ids = [item.get("id") for item in feature_items if isinstance(item, dict)] if isinstance(feature_items, list) else []
@@ -1496,7 +1610,7 @@ def _selected_fetch_fulltext(
     state: dict,
     fetch_task_key: object,
     errors: list[str],
-) -> tuple[str, str, str, Path] | None:
+) -> tuple[dict, Path, str, str, str, Path] | None:
     state_path = task_dir / "workflow_state.json"
     tasks = state.get("tasks")
     task = tasks.get(fetch_task_key) if isinstance(tasks, dict) and isinstance(fetch_task_key, str) else None
@@ -1527,7 +1641,92 @@ def _selected_fetch_fulltext(
     require(isinstance(doc_id, str) and doc_id, f"{result_path}: selected Fetch doc_id is required", errors)
     if not isinstance(doc_id, str) or not doc_id:
         return None
-    return fulltext_file, sha256_file(fulltext), doc_id, fulltext
+    return fetched, result_path, fulltext_file, sha256_file(fulltext), doc_id, fulltext
+
+
+def _compare_source_expectations(
+    task_dir: Path,
+    state: dict,
+    fetched: dict,
+    errors: list[str],
+) -> dict | None:
+    if fetched.get("mode") == "comparative_docs":
+        return {
+            "source_round_id": fetched.get("source_round_id"),
+            "search_goal": fetched.get("search_goal"),
+            "d_result_file": fetched.get("d_result_file"),
+            "h_result_file": None,
+            "doc_type": "patent",
+            "external_doc_id": None,
+        }
+    if fetched.get("mode") != "paper_doi":
+        errors.append(f"{task_dir / 'workflow_state.json'}: Compare selected Fetch mode is invalid")
+        return None
+
+    doc_id, external_doc_id = fetched.get("doc_id"), fetched.get("external_doc_id")
+    matches: list[tuple[dict, Path, dict]] = []
+    for _task_key, pscreen, path in _selected_attempt_result(task_dir, state, "pscreen", errors, multiple=True):
+        for field in ("need_fulltext", "optional_fulltext"):
+            for item in pscreen.get(field, []) if isinstance(pscreen.get(field), list) else []:
+                if (
+                    isinstance(item, dict)
+                    and item.get("doc_id") == doc_id
+                    and item.get("external_doc_id") == external_doc_id
+                ):
+                    matches.append((pscreen, path, item))
+    require(len(matches) == 1, f"{task_dir / 'workflow_state.json'}: paper Compare must bind exactly one selected pscreen candidate", errors)
+    if len(matches) != 1:
+        return None
+    pscreen, path, item = matches[0]
+    require(item.get("source_round_id") == pscreen.get("round_id"), f"{path}: paper candidate source_round_id mismatch", errors)
+    return {
+        "source_round_id": item.get("source_round_id"),
+        "search_goal": pscreen.get("paper_search_goal"),
+        "d_result_file": None,
+        "h_result_file": str(path.relative_to(task_dir)),
+        "doc_type": "scholar_paper",
+        "external_doc_id": external_doc_id,
+    }
+
+
+def _validate_root_compare_namespace(
+    task_key: str,
+    attempt_id: str,
+    attempt: dict,
+    fetched: dict,
+    errors: list[str],
+    label: str,
+) -> str | None:
+    doc_id = fetched.get("doc_id")
+    if not isinstance(doc_id, str) or not doc_id:
+        errors.append(f"{label}: selected Fetch doc_id is invalid")
+        return None
+    if fetched.get("mode") == "paper_doi":
+        external_doc_id = fetched.get("external_doc_id")
+        expected_task_key = f"compare_NPL_{external_doc_id}"
+        require(
+            isinstance(external_doc_id, str) and bool(external_doc_id)
+            and doc_id == f"NPL:{external_doc_id}",
+            f"{label}: paper Compare document namespace mismatch",
+            errors,
+        )
+    elif fetched.get("mode") == "comparative_docs":
+        expected_task_key = f"compare_{doc_id}"
+        require(not doc_id.startswith("NPL:"), f"{label}: patent Compare cannot use NPL namespace", errors)
+    else:
+        errors.append(f"{label}: selected Fetch mode is invalid")
+        return None
+    try:
+        doc_id_fs = REPLY_VALIDATOR.recheck_task_key_fs(doc_id)
+    except (TypeError, ValueError) as exc:
+        errors.append(f"{label}: invalid Compare doc_id filesystem mapping: {exc}")
+        return None
+    expected_dir = f"attempts/compare_{doc_id_fs}/{attempt_id}"
+    expected_output = f"{expected_dir}/result.json"
+    require(task_key == expected_task_key, f"{label}: Compare task_key document namespace mismatch", errors)
+    require(attempt.get("attempt_dir") == expected_dir, f"{label}: Compare attempt_dir document namespace mismatch", errors)
+    require(attempt.get("output_file") == expected_output, f"{label}: Compare output_file document namespace mismatch", errors)
+    return expected_output
 
 
 def validate_selected_compare_chain(
@@ -1552,6 +1751,7 @@ def validate_selected_compare_chain(
     compare_results = _selected_attempt_result(task_dir, state, "compare", errors, multiple=True)
     compare_records: list[tuple[dict, str, str]] = []
     for compare_key, compare, compare_path in compare_results:
+        before = len(errors)
         compare_task = state.get("tasks", {}).get(compare_key) if isinstance(state.get("tasks"), dict) else None
         fetch_binding = _selected_fetch_fulltext(
             task_dir,
@@ -1559,10 +1759,24 @@ def validate_selected_compare_chain(
             compare_task.get("source_fetch_task_key") if isinstance(compare_task, dict) else None,
             errors,
         )
-        expected_fulltext_file, expected_fulltext_hash, expected_doc_id, expected_fulltext_path = (
-            fetch_binding if fetch_binding is not None else (None, None, None, None)
+        fetched, _fetch_path, expected_fulltext_file, expected_fulltext_hash, expected_doc_id, expected_fulltext_path = (
+            fetch_binding if fetch_binding is not None else (None, None, None, None, None, None)
         )
-        before = len(errors)
+        attempt = None
+        if isinstance(compare_task, dict) and isinstance(compare_task.get("attempts"), list):
+            attempt = next(
+                (item for item in compare_task["attempts"] if isinstance(item, dict) and item.get("attempt_id") == compare.get("attempt_id")),
+                None,
+            )
+        expected_output = _validate_root_compare_namespace(
+            compare_key,
+            compare.get("attempt_id"),
+            attempt if isinstance(attempt, dict) else {},
+            fetched if isinstance(fetched, dict) else {},
+            errors,
+            str(compare_path),
+        ) if isinstance(compare.get("attempt_id"), str) else None
+        source = _compare_source_expectations(task_dir, state, fetched, errors) if isinstance(fetched, dict) else None
         validate_compare_result(
             compare_path,
             compare,
@@ -1577,6 +1791,13 @@ def validate_selected_compare_chain(
             selected_fulltext_sha256=expected_fulltext_hash,
             selected_doc_id=expected_doc_id,
             selected_fulltext_path=expected_fulltext_path,
+            expected_output_file=expected_output,
+            expected_source_round_id=source.get("source_round_id") if isinstance(source, dict) else None,
+            expected_search_goal=source.get("search_goal") if isinstance(source, dict) else None,
+            expected_d_result_file=source.get("d_result_file") if isinstance(source, dict) else None,
+            expected_h_result_file=source.get("h_result_file") if isinstance(source, dict) else None,
+            expected_doc_type=source.get("doc_type") if isinstance(source, dict) else None,
+            expected_external_doc_id=source.get("external_doc_id") if isinstance(source, dict) else None,
         )
         if len(errors) == before:
             compare_records.append((compare, str(compare_path.relative_to(task_dir)), sha256_file(compare_path)))
@@ -2144,7 +2365,11 @@ def _m4_epo_track(purpose: object) -> str | None:
     return next((track for track, expected in M4_TRACK_PURPOSES.items() if purpose == expected), None)
 
 
-def _m4_query_diagnostics(by_query: dict[str, dict], states: dict[str, dict], result: dict) -> dict[str, object]:
+def _m4_query_diagnostics(
+    by_query: dict[str, dict],
+    states: dict[str, dict],
+    result: dict,
+) -> dict[str, object]:
     attempted: set[str] = set()
     accepted: set[str] = set()
     claim_scope = False
@@ -2244,6 +2469,7 @@ def _v3_validate_query(result_path: Path, query: object, feature_map: dict[str, 
         used.add(field)
     require(seen == set(target_ids) and expression == "+".join(field for field in allowed if field in used), f"{label} {query_id!r}: term groups/expression_source mismatch", errors)
     raw = text.strip()
+    require(len(raw) <= V3_PATSNAP_QUERY_MAX_CHARS, f"{label} {query_id!r}: query plus PBDT cutoff must be at most {V3_PATSNAP_MAX_QUERY_CHARS} characters", errors)
     tacd_text = _v3_tacd_text(raw)
     declared_terms = [term for group in groups if isinstance(group, dict) and isinstance(group.get("terms"), list) for term in group["terms"] if isinstance(term, str)]
     require(tacd_text and all(_v3_term_in_tacd(term, tacd_text) for term in declared_terms), f"{label} {query_id!r}: terms must occur in real TACD", errors)
@@ -2273,6 +2499,7 @@ def _v3_validate_query(result_path: Path, query: object, feature_map: dict[str, 
     if len(target_ids) == 1:
         require(not has_sen, f"{label} {query_id!r}: single feature queries must contain zero $SEN", errors)
     elif len(target_ids) > 1:
+        require(len(target_ids) <= V3_PATSNAP_MAX_TARGETS, f"{label} {query_id!r}: a P002 query may contain at most {V3_PATSNAP_MAX_TARGETS} target features", errors)
         require(relation_explicit, f"{label} {query_id!r}: $SEN must connect every feature group", errors)
     if exception == "single_target_feature_no_sen":
         require(len(target_ids) == 1 and not has_sen, f"{label} {query_id!r}: invalid single-target exception", errors)
@@ -2289,16 +2516,111 @@ def _v3_receipt(request: dict, response: dict, recorded_at: str | None = None) -
     if recorded_at is not None:
         values.append(recorded_at if isinstance(recorded_at, str) else "")
     return hashlib.sha256("".join(f"{len(value.encode('utf-8'))}:{value}" for value in values).encode("utf-8")).hexdigest()
-def _v3_evidence(task_dir: Path, attempt_dir: Path, attempt: dict, call: dict, query: dict, cutoff: str, result_path: Path, errors: list[str], identities: set) -> dict | None:
+
+
+def _v3_inherited_evidence_bindings(
+    task_dir: Path,
+    state: dict,
+    task_key: str,
+    attempt_id: str,
+    attempt: dict,
+    result_path: Path,
+    result: dict,
+    errors: list[str],
+) -> dict[str, tuple[Path, dict, dict]]:
+    """Resolve explicitly selected probe evidence from earlier attempts."""
+    manifest = result.get("inherited_evidence")
+    if manifest is None:
+        return {}
+    label = f"{result_path}: inherited_evidence"
+    if not _v3_keys(manifest, {"schema_version", "task_key", "attempt_id", "entries"}, set(), label, errors):
+        return {}
+    require(
+        manifest.get("schema_version") == "patsnap-inherited-evidence-v1"
+        and manifest.get("task_key") == task_key
+        and manifest.get("attempt_id") == attempt_id,
+        f"{label}: identity/schema is invalid",
+        errors,
+    )
+    entries = manifest.get("entries")
+    require(isinstance(entries, list) and bool(entries), f"{label}: entries must be a non-empty array", errors)
+    tasks = state.get("tasks")
+    task = tasks.get(task_key) if isinstance(tasks, dict) else None
+    attempts = task.get("attempts") if isinstance(task, dict) and task.get("agent") == "search" else None
+    current_index = next(
+        (index for index, item in enumerate(attempts or []) if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
+        None,
+    )
+    require(current_index is not None, f"{label}: current Search attempt is not registered", errors)
+    if not isinstance(entries, list) or current_index is None or not isinstance(attempts, list):
+        return {}
+    current_inputs = attempt.get("input_files")
+    require(isinstance(current_inputs, list), f"{label}: current attempt input_files must be an array", errors)
+    selected_inputs = set(current_inputs) if isinstance(current_inputs, list) else set()
+    bindings: dict[str, tuple[Path, dict, dict]] = {}
+    terminal = {"failed", "interrupted", "completed", "late_completed", "superseded"}
+    for index, entry in enumerate(entries):
+        entry_label = f"{label}.entries[{index}]"
+        if not _v3_keys(entry, V3_INHERITED_EVIDENCE_KEYS, set(), entry_label, errors):
+            continue
+        source_task_key = entry.get("source_task_key")
+        source_attempt_id = entry.get("source_attempt_id")
+        evidence_file = entry.get("evidence_file")
+        digest = entry.get("sha256")
+        valid_identity = (
+            source_task_key == task_key
+            and isinstance(source_attempt_id, str)
+            and isinstance(evidence_file, str)
+            and bool(evidence_file)
+            and isinstance(digest, str)
+            and SHA256_RE.fullmatch(digest) is not None
+            and isinstance(entry.get("query_id"), str)
+            and bool(entry["query_id"])
+            and entry.get("role") == "probe"
+        )
+        require(valid_identity, f"{entry_label}: identity/hash/role is invalid", errors)
+        if not valid_identity:
+            continue
+        source_index = next(
+            (item_index for item_index, item in enumerate(attempts) if isinstance(item, dict) and item.get("attempt_id") == source_attempt_id),
+            None,
+        )
+        require(source_index is not None and source_index < current_index, f"{entry_label}: source attempt must precede the current attempt", errors)
+        if source_index is None or source_index >= current_index:
+            continue
+        source_attempt = attempts[source_index]
+        require(source_attempt.get("status") in terminal, f"{entry_label}: source attempt is not terminal", errors)
+        registered = source_attempt.get("artifact_files")
+        require(isinstance(registered, list) and evidence_file in registered, f"{entry_label}: source evidence is not a registered artifact", errors)
+        require(evidence_file in selected_inputs, f"{entry_label}: source evidence is not selected in current input_files", errors)
+        source_attempt_dir = resolve_under(task_dir, source_attempt.get("attempt_dir"), f"{entry_label}: source attempt_dir", errors)
+        evidence_path = resolve_under(task_dir, evidence_file, f"{entry_label}: evidence_file", errors)
+        if source_attempt_dir is None or evidence_path is None:
+            continue
+        require(source_attempt_dir.is_dir(), f"{entry_label}: source attempt directory is missing", errors)
+        require(is_under(evidence_path, source_attempt_dir / "evidence"), f"{entry_label}: evidence must stay under source attempt/evidence", errors)
+        require(evidence_path.is_file() and not evidence_path.is_symlink(), f"{entry_label}: evidence file is missing or unsafe", errors)
+        if not source_attempt_dir.is_dir() or not is_under(evidence_path, source_attempt_dir / "evidence") or not evidence_path.is_file() or evidence_path.is_symlink():
+            continue
+        require(evidence_file not in bindings, f"{entry_label}: evidence_file is duplicated", errors)
+        if evidence_file not in bindings:
+            bindings[evidence_file] = (source_attempt_dir, source_attempt, entry)
+    return bindings
+
+
+def _v3_evidence(task_dir: Path, attempt_dir: Path, attempt: dict, call: dict, query: dict, cutoff: str, result_path: Path, errors: list[str], identities: set, expected_sha256: str | None = None) -> dict | None:
     label = f"{result_path}: evidence call {call.get('evidence_file')!r}"
     require(isinstance(attempt.get("artifact_files"), list) and call.get("evidence_file") in attempt["artifact_files"], f"{label}: evidence_file is not registered", errors)
     path = resolve_under(task_dir, call.get("evidence_file"), label, errors)
     if path is None or not is_under(path, attempt_dir / "evidence"):
-        errors.append(f"{label}: evidence must stay under current attempt/evidence")
+        errors.append(f"{label}: evidence must stay under its registered attempt/evidence")
         return None
     loaded = _v3_read_json(path, label, errors)
     if loaded is None: return None
     raw, evidence = loaded
+    if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+        errors.append(f"{label}: inherited evidence SHA-256 mismatch")
+        return None
     receipt = evidence.get("call_receipt") if isinstance(evidence, dict) else None
     if not isinstance(evidence, dict) or not _v3_keys(evidence, V3_EVIDENCE_KEYS, set(), label, errors) or not isinstance(receipt, str): return None
     schema = evidence.get("evidence_schema_version")
@@ -2333,6 +2655,7 @@ def _v3_evidence(task_dir: Path, attempt_dir: Path, attempt: dict, call: dict, q
     if pbdt_upper_bound is None:
         return None
     expected = query["query_text"].strip() + f" AND PBDT:[* TO {pbdt_upper_bound}]"
+    require(len(expected) <= V3_PATSNAP_MAX_QUERY_CHARS, f"{label}: normalized query plus cutoff exceeds the PatSnap {V3_PATSNAP_MAX_QUERY_CHARS}-character limit", errors)
     limit = body_value.get("limit")
     require(body_value.get("query_text") == expected and type(limit) is int and type(body_value.get("offset")) is int and body_value.get("offset") == 0, f"{label}: normalized request is invalid", errors)
     if type(limit) is not int: return None
@@ -3576,6 +3899,52 @@ def _v3_patsnap_track(query: dict) -> str | None:
     return None
 
 
+def _v3_relation_target_batches(route_targets: set[str] | list[str]) -> list[list[str]]:
+    """Partition authoritative targets into deterministic, executable relation batches."""
+    remaining = sorted(route_targets)
+    if len(remaining) <= V3_RELATION_BATCH_SIZE:
+        return [remaining] if remaining else []
+    batches: list[list[str]] = []
+    while len(remaining) > V3_RELATION_BATCH_SIZE:
+        size = 2 if len(remaining) == V3_RELATION_BATCH_SIZE + 1 else V3_RELATION_BATCH_SIZE
+        batches.append(remaining[:size])
+        remaining = remaining[size:]
+    if remaining:
+        batches.append(remaining)
+    return batches
+
+
+def _v3_validate_relation_suite(query_by_id: dict[str, dict], route_targets: set[str]) -> list[str]:
+    """Require one zh/machine/native relation triplet per deterministic target batch."""
+    if len(route_targets) <= 1:
+        return []
+    relation_queries = [
+        query
+        for query in query_by_id.values()
+        if query.get("scope", {}).get("purpose") == "gap_technical_relation"
+    ]
+    expected_batches = [tuple(batch) for batch in _v3_relation_target_batches(route_targets)]
+    by_batch: dict[tuple[str, ...], list[dict]] = {batch: [] for batch in expected_batches}
+    errors: list[str] = []
+    for query in relation_queries:
+        targets = query.get("scope", {}).get("target_feature_ids")
+        key = tuple(targets) if isinstance(targets, list) else ()
+        if key in by_batch:
+            by_batch[key].append(query)
+        else:
+            errors.append("P002 relation query target batch is not the deterministic route partition")
+    if len(relation_queries) != len(expected_batches) * 3:
+        errors.append("P002 relation suite must contain exactly three tracks per target batch")
+    for batch, queries in by_batch.items():
+        if len(queries) != 3:
+            errors.append(f"P002 relation batch {list(batch)!r} must contain zh, machine, and native tracks")
+            continue
+        tracks = {_v3_patsnap_track(query) for query in queries}
+        if tracks != {"zh", "machine", "native"}:
+            errors.append(f"P002 relation batch {list(batch)!r} must contain zh, machine, and native tracks")
+    return errors
+
+
 def _v3_validate_expansion_prerequisite(
     query_by_id: dict[str, dict],
     calls: list[dict],
@@ -3603,11 +3972,11 @@ def _v3_validate_expansion_prerequisite(
         for query_id, query in query_by_id.items()
         if query.get("scope", {}).get("purpose") == "gap_technical_relation"
     ]
-    require_local(len(relation_ids) == 3, "P002 expansion requires all three relation queries")
+    relation_batches = _v3_relation_target_batches(route_targets)
+    expected_relation_count = len(relation_batches) * 3
+    require_local(len(relation_ids) == expected_relation_count, "P002 expansion requires all three tracks for every relation target batch")
     require_local(len(expansion_ids) == 3, "P002 expansion requires all three proximity queries")
-
-    relation_targets = [set(query_by_id[qid].get("scope", {}).get("target_feature_ids", [])) for qid in relation_ids]
-    require_local(bool(relation_targets) and all(targets == route_targets for targets in relation_targets), "P002 relation queries must each cover the route targets")
+    errors.extend(_v3_validate_relation_suite(query_by_id, route_targets))
 
     expansion_targets = [set(query_by_id[qid].get("scope", {}).get("target_feature_ids", [])) for qid in expansion_ids]
     expanded_target_union = set().union(*expansion_targets) if expansion_targets else set()
@@ -3620,14 +3989,14 @@ def _v3_validate_expansion_prerequisite(
 
     relation_calls = [(index, call) for index, call in enumerate(calls) if call.get("query_id") in relation_ids]
     expansion_calls = [(index, call) for index, call in enumerate(calls) if call.get("query_id") in expansion_ids]
-    require_local(len(relation_calls) == 3 and all(call.get("role") == "probe" for _, call in relation_calls), "P002 relation phase must have exactly three probe calls")
+    require_local(len(relation_calls) == expected_relation_count and all(call.get("role") == "probe" for _, call in relation_calls), "P002 relation phase must probe every relation track")
     require_local(bool(expansion_calls) and (not relation_calls or max(index for index, _ in relation_calls) < min(index for index, _ in expansion_calls)), "P002 expansion must follow the relation phase")
 
     relation_records = [record for record in records if record.get("query_id") in relation_ids]
     require_local(
-        len(relation_records) == 3
+        len(relation_records) == expected_relation_count
         and all(record.get("role") == "probe" and not record.get("error") and record.get("total") == 0 for record in relation_records),
-        "P002 expansion requires three typed-zero relation probes",
+        "P002 expansion requires every relation track to be a typed-zero probe",
     )
     require_local(all(states.get(query_id, {}).get("last_accepted") is None for query_id in relation_ids), "P002 relation phase must not materialize or accept before expansion")
     return errors
@@ -3679,16 +4048,41 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
             require(valid["query_id"] not in by_query, f"{label}: query_id is duplicated", errors)
             by_query[valid["query_id"]] = valid
     target_union = set().union(*(set(query["scope"]["target_feature_ids"]) for query in by_query.values()))
-    require(target_union == route_targets, f"{label}: query target union must equal route targets", errors)
+    require(bool(target_union) and target_union <= route_targets, f"{label}: query target union must be a non-empty subset of route targets", errors)
+    errors.extend(_v3_validate_relation_suite(by_query, target_union))
     states = {qid: {"cap": 100, "over": 0, "last_accepted": None} for qid in by_query}
     identities, records = set(), []
+    inherited = _v3_inherited_evidence_bindings(
+        task_dir, state, task_key, attempt_id, attempt, result_path, result, errors,
+    )
+    used_inherited: set[str] = set()
     for call in calls:
         if not _v3_keys(call, {"query_id", "role", "evidence_file"}, set(), f"{label}: patsnap_call", errors): continue
         qid, role, evidence_file = call.get("query_id"), call.get("role"), call.get("evidence_file")
         if not (isinstance(qid, str) and qid in by_query and isinstance(role, str) and role in {"probe", "materialize"} and isinstance(evidence_file, str) and evidence_file):
             errors.append(f"{label}: patsnap_call identity/role is invalid")
             continue
-        record = _v3_evidence(task_dir, attempt_dir, attempt, call, by_query[qid], cutoff, result_path, errors, identities)
+        source = inherited.get(evidence_file)
+        expected_sha256 = None
+        if source is None:
+            evidence_attempt_dir, evidence_attempt = attempt_dir, attempt
+        else:
+            evidence_attempt_dir, evidence_attempt, entry = source
+            require(entry.get("query_id") == qid and entry.get("role") == role, f"{label}: inherited evidence call does not match its manifest entry", errors)
+            used_inherited.add(evidence_file)
+            expected_sha256 = entry["sha256"]
+        record = _v3_evidence(
+            task_dir,
+            evidence_attempt_dir,
+            evidence_attempt,
+            call,
+            by_query[qid],
+            cutoff,
+            result_path,
+            errors,
+            identities,
+            expected_sha256,
+        )
         if record is None: continue
         records.append(record)
         qstate = states[qid]
@@ -3701,8 +4095,9 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
                 require(record["path"] != accepted_probe["path"] and record["limit"] <= qstate["cap"] and record["total"] == accepted_probe["total"] and record["normalized_query"] == accepted_probe["normalized_query"] and record["query_sha256"] == accepted_probe["query_sha256"] and record["pub_date_before"] == accepted_probe["pub_date_before"], f"{label}: materialize does not match accepted probe", errors)
         else:
             _v3_probe_state(qstate, record)
+    require(used_inherited == set(inherited), f"{label}: inherited evidence manifest must exactly match used calls", errors)
     errors.extend(_v3_validate_patsnap_call_order(by_query, calls))
-    errors.extend(_v3_validate_expansion_prerequisite(by_query, calls, records, states, route_targets))
+    errors.extend(_v3_validate_expansion_prerequisite(by_query, calls, records, states, target_union))
     for qid, qstate in states.items():
         require(any(record.get("query_id") == qid and record.get("role") == "probe" for record in records), f"{label}: query {qid!r} has no probe call", errors)
     languages = {by_query[record["query_id"]]["scope"]["language"] for record in records if record["query_id"] in by_query}
@@ -3716,7 +4111,9 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
             accepted_feature_ids.update(by_query[query_id]["scope"]["target_feature_ids"])
     for query in result.get("search_queries", {}).get("epo", []) if isinstance(result.get("search_queries"), dict) else []:
         if isinstance(query, dict) and query.get("accepted") is True:
-            accepted_feature_ids.update(feature_id for feature_id in query.get("basis_feature_ids", []) if isinstance(feature_id, str))
+            basis_ids = query.get("basis_feature_ids")
+            require(is_unique_string_list(basis_ids), f"{label}: accepted EPO query basis must be a unique string array", errors)
+            accepted_feature_ids.update(feature_id for feature_id in basis_ids if isinstance(feature_id, str) and feature_id in target_union)
     query_diagnostics = _m4_query_diagnostics(by_query, states, result)
     if require_enrichment or "query_diagnostics" in result:
         _m4_validate_query_diagnostics(result_path, result, query_diagnostics, errors)
@@ -3917,8 +4314,6 @@ def _m4_validate_screen_business(
     covered_feature_ids = set(coverage.get("covered_feature_ids", [])) if isinstance(coverage.get("covered_feature_ids"), list) else set()
     if selected_feature_ids is not None:
         require(covered_feature_ids <= selected_feature_ids, f"{label}: covered_feature_ids must be selected Feature v3 IDs", errors)
-    if accepted_feature_ids is not None:
-        require(covered_feature_ids <= accepted_feature_ids, f"{label}: covered_feature_ids must be covered by accepted Search query targets", errors)
     if attempted_tracks is not None and accepted_tracks is not None:
         require(accepted_tracks <= attempted_tracks, f"{label}: accepted Search tracks must be a subset of attempted tracks", errors)
         for track in M4_TRACK_PURPOSES:
@@ -4019,11 +4414,11 @@ def _m4_validate_screen_business(
     require(new_set <= ranked_set and duplicate_set <= ranked_set and excluded_set <= ranked_set, f"{label}: business candidates must come from candidate_rankings", errors)
 
     if selected_feature_ids is not None and accepted_feature_ids is not None:
-        expected_covered = high_matched_features & selected_feature_ids & accepted_feature_ids
-        expected_unsearched = selected_feature_ids - accepted_feature_ids
+        expected_covered = high_matched_features & selected_feature_ids
+        expected_unsearched = selected_feature_ids - (accepted_feature_ids | expected_covered)
         expected_gap = selected_feature_ids - expected_covered
-        require(covered_feature_ids == expected_covered, f"{label}: covered_feature_ids must equal high-relevance matched features intersected with accepted targets", errors)
-        require(coverage.get("unsearched_essential_feature_ids") == sorted(expected_unsearched), f"{label}: unsearched_essential_feature_ids is not derived from selected/accepted targets", errors)
+        require(covered_feature_ids == expected_covered, f"{label}: covered_feature_ids must equal high-relevance matched route features, including evidence-backed incidental matches", errors)
+        require(coverage.get("unsearched_essential_feature_ids") == sorted(expected_unsearched), f"{label}: unsearched_essential_feature_ids is not derived from accepted targets plus evidence-backed coverage", errors)
         require(coverage.get("gap_features_for_search") == sorted(expected_gap), f"{label}: gap_features_for_search is not derived from selected/covered features", errors)
         require(result.get("re_search_needed") is (bool(expected_gap)), f"{label}: re_search_needed is inconsistent with uncovered features", errors)
 
@@ -4784,13 +5179,34 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
             require(isinstance(attempts, list) and attempts, f"{state_path}: task {task_key!r} has no attempts", errors)
             by_id: dict[str, dict] = {}
             if isinstance(attempts, list):
-                for attempt in attempts:
+                for attempt_index, attempt in enumerate(attempts):
                     if not isinstance(attempt, dict) or not isinstance(attempt.get("attempt_id"), str):
                         errors.append(f"{state_path}: task {task_key!r} has invalid attempt")
                         continue
                     attempt_id = attempt["attempt_id"]
                     require(attempt_id not in by_id, f"{state_path}: duplicate {task_key!r} {attempt_id!r}", errors)
                     by_id[attempt_id] = attempt
+                    validate_user_authorized_override(
+                        attempt.get("user_authorized_override"),
+                        f"{state_path}: attempt {task_key!r}/{attempt_id}",
+                        errors,
+                    )
+                    manual_accept_copy = False
+                    if STATE_UPDATER.user_accepted_attempt_copy_requested(attempt):
+                        try:
+                            STATE_UPDATER.validate_user_accepted_attempt_copy(
+                                task_dir, task_key, attempt, attempts[:attempt_index]
+                            )
+                        except ValueError as exc:
+                            errors.append(f"{state_path}: attempt {task_key!r}/{attempt_id}: {exc}")
+                        else:
+                            manual_accept_copy = True
+                            if task.get("selected_attempt") == attempt_id:
+                                require(
+                                    task.get("status") == "completed" and attempt.get("status") == "completed",
+                                    f"{state_path}: selected manual attempt copy {task_key!r}/{attempt_id} must be completed",
+                                    errors,
+                                )
                     attempt_dir = resolve_under(
                         task_dir,
                         attempt.get("attempt_dir"),
@@ -4928,6 +5344,8 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                     continue
                                 require(result.get("task_key") == task_key, f"{result_path}: task_key mismatch", errors)
                                 require(result.get("attempt_id") == attempt_id, f"{result_path}: attempt_id mismatch", errors)
+                                if manual_accept_copy:
+                                    continue
                                 if task.get("agent") == "fetch" and attempt_dir is not None:
                                     validate_fetch_attempt(
                                         task_dir,
@@ -4935,6 +5353,7 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
                                         result_path,
                                         task_key,
                                         attempt_id,
+                                        attempt,
                                         result,
                                         errors,
                                     )
@@ -5036,7 +5455,30 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
             f"{state_path}: running task {key} is not registered in tasks",
             errors,
         )
+        task = tasks.get(key[0]) if isinstance(tasks, dict) else None
+        attempts = task.get("attempts") if isinstance(task, dict) else None
+        matches = [
+            attempt for attempt in attempts or []
+            if isinstance(attempt, dict) and attempt.get("attempt_id") == key[1]
+        ] if isinstance(attempts, list) else []
+        attempt = matches[0] if len(matches) == 1 else None
+        require(
+            isinstance(attempt, dict)
+            and attempt.get("status") == "running"
+            and running.get("agent") == task.get("agent")
+            and all(
+                running.get(field) == attempt.get(field)
+                for field in ("attempt_dir", "output_file", "input_files")
+            ),
+            f"{state_path}: running task {key} must exactly match its running task attempt",
+            errors,
+        )
         running_seen.add(key)
+
+    try:
+        STATE_UPDATER.validate_runtime_binding_transition(state, state)
+    except ValueError as exc:
+        errors.append(f"{state_path}: {exc}")
 
     for f_result_path in sorted((task_dir / "external_fulltext_results").glob("*_f_result.json")):
         result = load_json(f_result_path, errors)
@@ -5048,7 +5490,13 @@ def validate_task_workspace(task_dir: Path) -> list[str]:
     return errors
 
 
-def validate_patsnap_query_file(feature_path: Path, query_path: Path, route_id: str, route_targets: list[str]) -> list[str]:
+def validate_patsnap_query_file(
+    feature_path: Path,
+    query_path: Path,
+    route_id: str,
+    route_targets: list[str],
+    retrieval_targets: list[str] | None = None,
+) -> list[str]:
     errors: list[str] = []
     feature = load_json(feature_path, errors)
     query = load_json(query_path, errors)
@@ -5060,12 +5508,21 @@ def validate_patsnap_query_file(feature_path: Path, query_path: Path, route_id: 
     }
     require(bool(feature_map), f"{feature_path}: Feature atomic_features are required", errors)
     require(is_unique_string_list(route_targets), f"{query_path}: route targets must be unique strings", errors)
-    if isinstance(query, dict) and feature_map and is_unique_string_list(route_targets):
-        _v3_validate_query(query_path, query, feature_map, route_id, set(route_targets), errors)
+    targets = retrieval_targets if retrieval_targets is not None else route_targets
+    require(is_unique_string_list(targets) and bool(targets) and set(targets) <= set(route_targets), f"{query_path}: retrieval targets must be a non-empty route subset", errors)
+    if isinstance(query, dict) and feature_map and is_unique_string_list(route_targets) and is_unique_string_list(targets):
+        _v3_validate_query(query_path, query, feature_map, route_id, set(targets), errors)
     return errors
 
 
-def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: str, route_targets: list[str], expansion_target: str | None = None) -> list[str]:
+def compile_patsnap_query_suite(
+    feature_path: Path,
+    output_dir: Path,
+    route_id: str,
+    route_targets: list[str],
+    expansion_target: str | None = None,
+    retrieval_targets: list[str] | None = None,
+) -> list[str]:
     errors: list[str] = []
     feature = load_json(feature_path, errors)
     features = feature.get("atomic_features") if isinstance(feature, dict) else None
@@ -5074,19 +5531,26 @@ def compile_patsnap_query_suite(feature_path: Path, output_dir: Path, route_id: 
         for item in (features if isinstance(features, list) else [])
         if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
     }
-    targets = sorted(route_targets)
-    require(is_unique_string_list(targets) and set(targets) <= set(feature_map), f"{feature_path}: compile route targets are invalid", errors)
+    route_targets = sorted(route_targets)
+    targets = sorted(retrieval_targets if retrieval_targets is not None else route_targets)
+    require(is_unique_string_list(route_targets) and set(route_targets) <= set(feature_map), f"{feature_path}: compile route targets are invalid", errors)
+    require(is_unique_string_list(targets) and bool(targets) and set(targets) <= set(route_targets), f"{feature_path}: compile retrieval targets must be a non-empty route subset", errors)
     if expansion_target is not None:
-        require(len(targets) > 1 and expansion_target in targets, f"{feature_path}: expansion target must be one route target in a multi-target route", errors)
+        require(len(targets) > 1 and expansion_target in targets, f"{feature_path}: expansion target must be one retrieval target in a multi-target subset", errors)
     if errors:
         return errors
 
+    relation_batches = _v3_relation_target_batches(targets)
     relation_purpose = "gap_technical_relation" if len(targets) > 1 else "gap_feature_proximity"
-    specs = [
-        ("patsnap_zh_feature_cn", "zh", ("key_terms_cn", "synonyms_cn", "feature_cn"), targets, relation_purpose),
-        ("patsnap_en_machine", "en", ("translation_variants_en",), targets, relation_purpose),
-        ("patsnap_en_native", "en", ("synonyms_en", "feature_native_en"), targets, relation_purpose),
-    ]
+    specs = []
+    for batch_index, batch in enumerate(relation_batches, start=1):
+        suffix = f"_{batch_index:03d}" if len(relation_batches) > 1 else ""
+        batch_targets = list(batch)
+        specs.extend([
+            (f"patsnap_zh_feature_cn{suffix}", "zh", ("key_terms_cn", "synonyms_cn", "feature_cn"), batch_targets, relation_purpose),
+            (f"patsnap_en_machine{suffix}", "en", ("translation_variants_en",), batch_targets, relation_purpose),
+            (f"patsnap_en_native{suffix}", "en", ("synonyms_en", "feature_native_en"), batch_targets, relation_purpose),
+        ])
     if expansion_target is not None:
         expansion_targets = [expansion_target]
         expansion_prefix = f"patsnap_expansion_{_v3_safe_target_suffix(expansion_target)}"
@@ -5174,6 +5638,11 @@ def validate_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str
     if not isinstance(task, dict) or not isinstance(attempt, dict) or attempt_dir is None:
         return errors
     require(is_under(result_path.resolve(), attempt_dir), f"{result_path}: draft must stay inside the registered attempt_dir", errors)
+    if type(result.get("retrieval_contract_version")) is int and result.get("retrieval_contract_version") == 2:
+        if result.get("search_goal") in {"novelty_search", "common_knowledge_evidence"}:
+            require("patsnap" not in json.dumps(result, ensure_ascii=False).casefold(), f"{result_path}: novelty/common Search v2 is EPO-only", errors)
+        validate_search_result(result_path, result, errors)
+        return errors
     artifact_files = [
         str(path.relative_to(task_dir))
         for path in sorted(attempt_dir.rglob("*"))
@@ -5197,13 +5666,167 @@ def validate_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str
     return errors
 
 
-def inspect_workspace(workspace: Path) -> list[str]:
+def _validate_compare_attempt_draft(
+    task_dir: Path,
+    result_path: Path,
+    state: dict,
+    task_info: dict,
+    result: dict,
+) -> list[str]:
+    errors: list[str] = []
+    try:
+        STATE_UPDATER.validate_runtime_binding_transition(state, state)
+    except ValueError as exc:
+        errors.append(f"{task_dir / 'workflow_state.json'}: {exc}")
+    task_key, attempt_id = result.get("task_key"), result.get("attempt_id")
+    tasks = state.get("tasks")
+    task = tasks.get(task_key) if isinstance(tasks, dict) and isinstance(task_key, str) else None
+    attempts = task.get("attempts") if isinstance(task, dict) and task.get("agent") == "compare" else None
+    matches = [
+        item for item in attempts
+        if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+    ] if isinstance(attempts, list) else []
+    require(
+        isinstance(task, dict) and task.get("reply_round_id") is None and len(matches) == 1,
+        f"{result_path}: root Compare task/attempt is not uniquely registered",
+        errors,
+    )
+    if not isinstance(task, dict) or len(matches) != 1:
+        return errors
+    attempt = matches[0]
+    attempt_dir = resolve_under(task_dir, attempt.get("attempt_dir"), f"{result_path}: attempt_dir", errors)
+    if attempt_dir is None:
+        return errors
+    output_path = resolve_under(task_dir, attempt.get("output_file"), f"{result_path}: output_file", errors)
+    require(
+        result_path == attempt_dir / "result.preflight.json" and result_path != output_path,
+        f"{result_path}: Compare draft must be the attempt-local result.preflight.json, not output_file",
+        errors,
+    )
+    require(output_path is not None and not output_path.exists(), f"{result_path}: Compare output_file already exists", errors)
+    markers = [
+        item for item in state.get("running_tasks", [])
+        if isinstance(item, dict)
+        and item.get("task_key") == task_key
+        and item.get("attempt_id") == attempt_id
+    ]
+    require(
+        task.get("status") == "running"
+        and task.get("selected_attempt") is None
+        and attempt.get("status") == "running"
+        and len(markers) == 1
+        and markers[0].get("status") == "running"
+        and markers[0].get("agent") == "compare"
+        and all(
+            markers[0].get(field) == attempt.get(field)
+            for field in ("attempt_dir", "output_file", "input_files")
+        ),
+        f"{result_path}: Compare preflight requires one exact running attempt and marker",
+        errors,
+    )
+
+    feature_results = _selected_attempt_result(task_dir, state, "feature", errors)
+    if len(feature_results) != 1:
+        return errors
+    _feature_key, feature, feature_path = feature_results[0]
+    require(
+        feature.get("retrieval_contract_version") == 3 and feature.get("feature_scope") == "claim_only",
+        f"{feature_path}: selected Feature for Compare must be v3 claim_only",
+        errors,
+    )
+    fetch_binding = _selected_fetch_fulltext(
+        task_dir, state, task.get("source_fetch_task_key"), errors
+    )
+    if fetch_binding is None:
+        return errors
+    fetched, _fetch_path, fulltext_file, fulltext_sha256, doc_id, fulltext_path = fetch_binding
+    expected_output = _validate_root_compare_namespace(
+        task_key,
+        attempt_id,
+        attempt,
+        fetched,
+        errors,
+        str(result_path),
+    )
+    source = _compare_source_expectations(task_dir, state, fetched, errors)
+    validate_compare_result(
+        result_path,
+        result,
+        errors,
+        task_info,
+        feature,
+        expected_task_key=task_key,
+        selected_task_info_sha256=sha256_file(task_dir / "task_info.json"),
+        selected_feature_path=str(feature_path.relative_to(task_dir)),
+        selected_feature_sha256=sha256_file(feature_path),
+        selected_fulltext_file=fulltext_file,
+        selected_fulltext_sha256=fulltext_sha256,
+        selected_doc_id=doc_id,
+        selected_fulltext_path=fulltext_path,
+        expected_output_file=expected_output,
+        expected_source_round_id=source.get("source_round_id") if isinstance(source, dict) else None,
+        expected_search_goal=source.get("search_goal") if isinstance(source, dict) else None,
+        expected_d_result_file=source.get("d_result_file") if isinstance(source, dict) else None,
+        expected_h_result_file=source.get("h_result_file") if isinstance(source, dict) else None,
+        expected_doc_type=source.get("doc_type") if isinstance(source, dict) else None,
+        expected_external_doc_id=source.get("external_doc_id") if isinstance(source, dict) else None,
+    )
+    return errors
+
+
+def validate_compare_attempt_draft(task_dir: Path, result_path: Path) -> list[str]:
+    """Validate one running root Compare draft against selected inputs."""
+    task_dir, result_path = task_dir.resolve(), result_path.resolve()
+    errors: list[str] = []
+    state = load_json(task_dir / "workflow_state.json", errors)
+    task_info = load_json(task_dir / "task_info.json", errors)
+    result = load_json(result_path, errors)
+    if not all(isinstance(value, dict) for value in (state, task_info, result)):
+        return errors
+    return _validate_compare_attempt_draft(task_dir, result_path, state, task_info, result)
+
+
+def publish_compare_attempt_draft(task_dir: Path, result_path: Path) -> list[str]:
+    """Validate and publish a root Compare draft without replacing any output."""
+    task_dir, result_path = task_dir.resolve(), result_path.resolve()
+
+    def publish(state_payload: bytes, _mode: int) -> list[str]:
+        errors: list[str] = []
+        try:
+            state = _strict_json_loads(state_payload.decode("utf-8"))
+            draft = SECURITY.read_path(result_path, "Compare draft")
+            result = _strict_json_loads(draft.data.decode("utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError, _DuplicateJSONKey, SECURITY.SecurityError) as exc:
+            return [f"{result_path}: unreadable Compare publish input: {exc}"]
+        task_info = load_json(task_dir / "task_info.json", errors)
+        if not isinstance(state, dict) or not isinstance(result, dict) or not isinstance(task_info, dict):
+            return errors or [f"{result_path}: Compare publish inputs must be JSON objects"]
+        errors.extend(_validate_compare_attempt_draft(task_dir, result_path, state, task_info, result))
+        if errors:
+            return errors
+        task = state["tasks"][result["task_key"]]
+        attempt = next(item for item in task["attempts"] if item.get("attempt_id") == result["attempt_id"])
+        output_path = task_dir / attempt["output_file"]
+        try:
+            SECURITY.install_bytes(output_path, draft.data, allow_existing_same=False, label="Compare result")
+        except (OSError, SECURITY.SecurityError) as exc:
+            return [f"{output_path}: Compare publish refused: {exc}"]
+        return []
+
+    try:
+        return STATE_UPDATER.with_recovered_state(task_dir / "workflow_state.json", publish)
+    except (OSError, ValueError) as exc:
+        return [f"{task_dir / 'workflow_state.json'}: Compare publish failed: {exc}"]
+
+
+def inspect_workspace(workspace: Path) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
     warnings: list[str] = []
     for task_info_path in workspace.glob("*/task_info.json"):
         try:
             task_info = _strict_json_loads(task_info_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, _DuplicateJSONKey) as exc:
-            warnings.append(f"{task_info_path}: unreadable JSON: {exc}")
+            errors.append(f"{task_info_path}: unreadable JSON: {exc}")
             continue
         missing = sorted(TASK_INFO_FIELDS - task_info.keys())
         if missing:
@@ -5222,7 +5845,7 @@ def inspect_workspace(workspace: Path) -> list[str]:
             payload, _mode = STATE_UPDATER.read_state_readonly(state_path)
             state = _strict_json_loads(payload.decode("utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError, _DuplicateJSONKey) as exc:
-            warnings.append(f"{state_path}: unreadable JSON: {exc}")
+            errors.append(f"{state_path}: unreadable JSON: {exc}")
             continue
         novelty = state.get("search_loops", {}).get("novelty_search", {})
         reason = novelty.get("termination_reason")
@@ -5232,7 +5855,7 @@ def inspect_workspace(workspace: Path) -> list[str]:
             warnings.append(f"{state_path}: contract_version migration required")
         if state.get("contract_version", 0) >= 4 and not isinstance(state.get("search_source_priority"), dict):
             warnings.append(f"{state_path}: search_source_priority missing")
-    return warnings
+    return errors, warnings
 
 
 def main() -> int:
@@ -5243,10 +5866,16 @@ def main() -> int:
     parser.add_argument("--feature", type=Path, help="selected Feature result for --patsnap-query")
     parser.add_argument("--route-id", help="gap route id for --patsnap-query")
     parser.add_argument("--route-target", action="append", default=[], help="authoritative target Feature id; repeat as needed")
-    parser.add_argument("--search-attempt-draft", type=Path, help="preflight a Search v3 draft before publishing result.json")
+    parser.add_argument("--retrieval-target", action="append", default=[], help="selected discriminative retrieval target Feature id; repeat as needed")
+    parser.add_argument("--search-attempt-draft", type=Path, help="preflight a Search draft before publishing result.json")
+    parser.add_argument("--compare-attempt-draft", type=Path, help="preflight a root Compare draft before publishing result.json")
+    parser.add_argument("--publish-compare-attempt-draft", type=Path, help="validate and publish a root Compare draft without replacement")
     parser.add_argument("--compile-patsnap-suite", type=Path, help="write the canonical Chinese/machine/native PatSnap query suite")
     parser.add_argument("--expansion-target", help="append one same-attempt proximity track for a route target")
     args = parser.parse_args()
+
+    if sum(bool(value) for value in (args.search_attempt_draft, args.compare_attempt_draft, args.publish_compare_attempt_draft)) > 1:
+        parser.error("choose only one attempt draft preflight")
 
     errors = validate_contract()
     for error in errors:
@@ -5257,7 +5886,14 @@ def main() -> int:
     if args.compile_patsnap_suite:
         if args.feature is None or not args.route_id or not args.route_target:
             parser.error("--compile-patsnap-suite requires --feature, --route-id, and at least one --route-target")
-        compile_errors = compile_patsnap_query_suite(args.feature.resolve(), args.compile_patsnap_suite.resolve(), args.route_id, args.route_target, args.expansion_target)
+        compile_errors = compile_patsnap_query_suite(
+            args.feature.resolve(),
+            args.compile_patsnap_suite.resolve(),
+            args.route_id,
+            args.route_target,
+            args.expansion_target,
+            args.retrieval_target or None,
+        )
         for error in compile_errors:
             print(f"ERROR: {error}")
         if compile_errors:
@@ -5266,7 +5902,13 @@ def main() -> int:
     if args.patsnap_query:
         if args.feature is None or not args.route_id or not args.route_target:
             parser.error("--patsnap-query requires --feature, --route-id, and at least one --route-target")
-        query_errors = validate_patsnap_query_file(args.feature.resolve(), args.patsnap_query.resolve(), args.route_id, args.route_target)
+        query_errors = validate_patsnap_query_file(
+            args.feature.resolve(),
+            args.patsnap_query.resolve(),
+            args.route_id,
+            args.route_target,
+            args.retrieval_target or None,
+        )
         for error in query_errors:
             print(f"ERROR: {error}")
         if query_errors:
@@ -5281,7 +5923,25 @@ def main() -> int:
         if draft_errors:
             return 1
 
-    if args.task and not args.search_attempt_draft:
+    if args.compare_attempt_draft:
+        if args.task is None:
+            parser.error("--compare-attempt-draft requires --task")
+        draft_errors = validate_compare_attempt_draft(args.task.resolve(), args.compare_attempt_draft.resolve())
+        for error in draft_errors:
+            print(f"ERROR: {error}")
+        if draft_errors:
+            return 1
+
+    if args.publish_compare_attempt_draft:
+        if args.task is None:
+            parser.error("--publish-compare-attempt-draft requires --task")
+        draft_errors = publish_compare_attempt_draft(args.task.resolve(), args.publish_compare_attempt_draft.resolve())
+        for error in draft_errors:
+            print(f"ERROR: {error}")
+        if draft_errors:
+            return 1
+
+    if args.task and not args.search_attempt_draft and not args.compare_attempt_draft and not args.publish_compare_attempt_draft:
         task_errors = validate_task_workspace(args.task)
         for error in task_errors:
             print(f"ERROR: {error}")
@@ -5289,8 +5949,14 @@ def main() -> int:
             return 1
 
     if args.workspace:
-        for warning in inspect_workspace(ROOT / "workspace"):
+        workspace_errors, workspace_warnings = inspect_workspace(ROOT / "workspace")
+        for error in workspace_errors:
+            print(f"ERROR: {error}")
+        for warning in workspace_warnings:
             print(f"WARNING: {warning}")
+        if workspace_errors:
+            return 1
+        print(f"workspace health: {'WARN' if workspace_warnings else 'OK'} ({len(workspace_warnings)} legacy warning(s))")
     print("workflow contract: OK")
     return 0
 

@@ -257,6 +257,30 @@ class CaseDocumentAttemptStartTest(unittest.TestCase):
         self.assertTrue((self.root / context["attempt_dir"]).is_dir())
         self.assertEqual(WORKFLOW.validate_task_workspace(self.root), [])
 
+    def test_crash_recovery_rejects_runtime_binding_on_attempt_or_marker(self):
+        context = self.start()
+        base = self.read_state()
+
+        for location in ("attempt", "marker"):
+            with self.subTest(location=location):
+                state = json.loads(json.dumps(base))
+                record = (
+                    state["tasks"][context["task_key"]]["attempts"][0]
+                    if location == "attempt"
+                    else state["running_tasks"][0]
+                )
+                record["runtime_task_id"] = "ses_live"
+                record["runtime_generation"] = 1
+                self.write_state(state)
+                before = self.state_path.read_bytes()
+
+                with self.assertRaisesRegex(ValueError, "terminalize-runtime"):
+                    STARTER.mark_interrupted(
+                        self.state_path, context["revision"], context["task_key"], "attempt_001"
+                    )
+
+                self.assertEqual(before, self.state_path.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

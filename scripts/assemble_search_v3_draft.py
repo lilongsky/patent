@@ -35,7 +35,7 @@ class AssemblyError(ValueError):
     pass
 
 
-SEMANTIC_KEYS = {"gap_route_id", "target_feature_ids", "search_queries"}
+SEMANTIC_KEYS = {"gap_route_id", "target_feature_ids", "retrieval_target_feature_ids", "search_queries"}
 EPO_SEMANTIC_KEYS = {"purpose", "basis_feature_ids", "term_groups", "mandatory_terms_not_in_feature", "cql", "accepted"}
 
 
@@ -112,6 +112,25 @@ def authoritative_context(task_root: Path, state: dict, task_key: str, attempt_i
     attempt = next((item for item in task.get("attempts", []) if isinstance(item, dict) and item.get("attempt_id") == attempt_id), None)
     if not isinstance(attempt, dict):
         raise AssemblyError("search attempt is not registered")
+    markers = [
+        item for item in state.get("running_tasks", [])
+        if isinstance(item, dict)
+        and item.get("task_key") == task_key
+        and item.get("attempt_id") == attempt_id
+    ]
+    if (
+        task.get("status") != "running"
+        or task.get("selected_attempt") is not None
+        or attempt.get("status") != "running"
+        or len(markers) != 1
+        or markers[0].get("status") != "running"
+        or markers[0].get("agent") != "search"
+        or any(
+            markers[0].get(field) != attempt.get(field)
+            for field in ("attempt_dir", "output_file", "input_files")
+        )
+    ):
+        raise AssemblyError("Search assembly requires one exact running attempt and marker")
     registered_attempt_dir = CONVERTER._absolute_path(task_root / attempt.get("attempt_dir", ""))
     if not attempt.get("attempt_dir") or not registered_attempt_dir.is_dir():
         raise AssemblyError("registered search attempt directory is missing")
@@ -138,6 +157,10 @@ def authoritative_context(task_root: Path, state: dict, task_key: str, attempt_i
         raise AssemblyError("semantic gap targets do not match the authoritative route")
     if not isinstance(targets, list) or not targets or len(set(targets)) != len(targets):
         raise AssemblyError("gap route targets are required")
+    retrieval_targets = semantic.get("retrieval_target_feature_ids", targets)
+    if not isinstance(retrieval_targets, list) or not retrieval_targets or len(set(retrieval_targets)) != len(retrieval_targets) or not set(retrieval_targets) <= set(targets):
+        raise AssemblyError("semantic retrieval targets must be a non-empty route subset")
+    retrieval_targets = sorted(retrieval_targets)
     cutoff = state.get("prior_art_cutoff_date")
     task_info = read_json(task_root / "task_info.json")
     if not isinstance(cutoff, str) or task_info.get("prior_art_cutoff_date") != cutoff:
@@ -148,12 +171,14 @@ def authoritative_context(task_root: Path, state: dict, task_key: str, attempt_i
         "attempt_dir": registered_attempt_dir,
         "round": round_state,
         "targets": sorted(targets),
+        "retrieval_targets": retrieval_targets,
     }
 
 
-def load_query_suite(query_dir: Path, feature_path: Path, route_id: str, route_targets: list[str]) -> dict[str, dict]:
+def load_query_suite(query_dir: Path, feature_path: Path, route_id: str, route_targets: list[str], retrieval_targets: list[str] | None = None) -> dict[str, dict]:
     queries: dict[str, dict] = {}
     seen_query_text: set[str] = set()
+    selected_targets = sorted(retrieval_targets if retrieval_targets is not None else route_targets)
     for path in sorted(query_dir.rglob("*.json")):
         query_errors: list[str] = []
         loaded = VALIDATOR._v3_read_json(path, str(path), query_errors)
@@ -175,12 +200,22 @@ def load_query_suite(query_dir: Path, feature_path: Path, route_id: str, route_t
             expected_name = f"{prefix}en_machine.json"
         elif language == "en" and expression_fields <= {"feature_native_en", "synonyms_en"}:
             expected_name = f"{prefix}en_native.json"
+        if expected_name is not None and not expansion and scope.get("purpose") == "gap_technical_relation" and len(selected_targets) > VALIDATOR.V3_RELATION_BATCH_SIZE:
+            relation_batches = VALIDATOR._v3_relation_target_batches(selected_targets)
+            batch = tuple(query_targets) if isinstance(query_targets, list) else ()
+            try:
+                batch_index = [tuple(item) for item in relation_batches].index(batch) + 1
+            except ValueError as exc:
+                raise AssemblyError("canonical relation query target batch is not deterministic") from exc
+            expected_name = expected_name.replace(".json", f"_{batch_index:03d}.json")
         if expected_name is None or path.name != expected_name or query.get("query_id") != Path(expected_name).stem:
             raise AssemblyError("canonical query file identity is invalid")
         if not isinstance(query_targets, list) or not set(query_targets) <= set(route_targets):
             if expansion:
                 raise AssemblyError("canonical expansion target is outside the authoritative route")
             continue
+        if not set(query_targets) <= set(selected_targets):
+            raise AssemblyError("canonical query target is outside the selected retrieval subset")
         query_text = query.get("query_text")
         if not isinstance(query_text, str) or query_text in seen_query_text:
             raise AssemblyError("canonical query text is duplicated")
@@ -253,7 +288,33 @@ def _patsnap_fact(evidence: dict) -> tuple[str | None, int | None]:
     return None, data["total_search_result_count"]
 
 
-def _patsnap_calls(task_root: Path, attempt_dir: Path, queries: dict[str, dict], cutoff: str) -> tuple[list[dict], dict[str, dict], list[tuple[str, dict, dict]], set[tuple[str, str]]]:
+def _query_for_evidence(evidence: dict, queries: dict[str, dict], cutoff: str) -> dict:
+    request = evidence.get("request")
+    try:
+        body = json.loads(request.get("body", "")) if isinstance(request, dict) else None
+    except (TypeError, json.JSONDecodeError):
+        body = None
+    normalized = body.get("query_text") if isinstance(body, dict) else None
+    upper_bound = VALIDATOR._v3_pbdt_upper_bound(cutoff)
+    query = next(
+        (
+            value for value in queries.values()
+            if normalized == value.get("query_text", "").strip() + f" AND PBDT:[* TO {upper_bound}]"
+        ),
+        None,
+    )
+    if query is None:
+        raise AssemblyError("P002 evidence is not bound to the canonical query suite")
+    return query
+
+
+def _patsnap_calls(
+    task_root: Path,
+    attempt_dir: Path,
+    queries: dict[str, dict],
+    cutoff: str,
+    inherited: dict[str, tuple[Path, dict, dict]],
+) -> tuple[list[dict], dict[str, dict], list[tuple[str, dict, dict]], set[tuple[str, str]]]:
     evidence_items = []
     evidence_dir = attempt_dir / "evidence"
     pbdt_upper_bound = VALIDATOR._v3_pbdt_upper_bound(cutoff)
@@ -262,32 +323,36 @@ def _patsnap_calls(task_root: Path, attempt_dir: Path, queries: dict[str, dict],
     artifact_files = attempt_artifact_files(task_root, attempt_dir)
     checked_attempt = {"artifact_files": artifact_files}
     identities: set[tuple[str, str]] = set()
-    for path in sorted(evidence_dir.rglob("*.json")):
+    sources = [
+        (path, attempt_dir, checked_attempt, None)
+        for path in sorted(evidence_dir.rglob("*.json"))
+    ]
+    for relative, (source_attempt_dir, source_attempt, entry) in inherited.items():
+        sources.append((task_root / relative, source_attempt_dir, source_attempt, entry))
+    seen_paths: set[str] = set()
+    for path, evidence_attempt_dir, evidence_attempt, inherited_entry in sources:
+        relative = relative_to(task_root, path)
+        if relative in seen_paths:
+            raise AssemblyError("P002 evidence path is duplicated")
+        seen_paths.add(relative)
         evidence = read_json(path)
         if evidence.get("provider") != "patsnap" or evidence.get("tool") != "search_patents":
             continue
-        request = evidence.get("request")
-        body = None
-        if isinstance(request, dict):
-            try:
-                body = json.loads(request.get("body", ""))
-            except (TypeError, json.JSONDecodeError):
-                body = None
-        normalized = body.get("query_text") if isinstance(body, dict) else None
-        query = next(
-            (
-                value for value in queries.values()
-                if normalized == value.get("query_text", "").strip() + f" AND PBDT:[* TO {pbdt_upper_bound}]"
-            ),
-            None,
-        )
-        if query is None:
-            raise AssemblyError("P002 evidence is not bound to the canonical query suite")
+        query = _query_for_evidence(evidence, queries, cutoff)
         role = evidence.get("call_role")
         if role not in {"probe", "materialize"}:
             raise AssemblyError("P002 evidence has an invalid call role")
         recorded_at = evidence.get("recorded_at")
-        evidence_items.append((recorded_at if isinstance(recorded_at, str) else "", relative_to(task_root, path), path, evidence, query))
+        evidence_items.append((
+            recorded_at if isinstance(recorded_at, str) else "",
+            relative,
+            path,
+            evidence,
+            query,
+            evidence_attempt_dir,
+            evidence_attempt,
+            inherited_entry,
+        ))
     evidence_items.sort(key=lambda item: (item[0], _query_order(item[4]), item[1]))
     if not evidence_items:
         raise AssemblyError("no P002 evidence found")
@@ -295,18 +360,23 @@ def _patsnap_calls(task_root: Path, attempt_dir: Path, queries: dict[str, dict],
     query_by_id: dict[str, dict] = {}
     calls = []
     facts = []
-    for _, relative, _, evidence, query in evidence_items:
+    for _, relative, _, evidence, query, evidence_attempt_dir, evidence_attempt, inherited_entry in evidence_items:
         qid = _query_id(query)
         if qid not in query_by_id:
             query_copy = json.loads(json.dumps(query, ensure_ascii=False))
             query_copy["query_id"] = qid
             query_by_id[qid] = query_copy
         call = {"query_id": qid, "role": evidence["call_role"], "evidence_file": relative}
+        if inherited_entry is not None and (
+            inherited_entry.get("query_id") != qid
+            or inherited_entry.get("role") != call["role"]
+        ):
+            raise AssemblyError("inherited evidence does not match its manifest query/role")
         validation_errors: list[str] = []
         record = VALIDATOR._v3_evidence(
             task_root,
-            attempt_dir,
-            checked_attempt,
+            evidence_attempt_dir,
+            evidence_attempt,
             call,
             query_by_id[qid],
             cutoff,
@@ -773,7 +843,7 @@ def _epo_raws(attempt_dir: Path) -> list[tuple[Path, dict]]:
     return raws
 
 
-def _epo_queries(task_root: Path, attempt_dir: Path, semantic: dict) -> list[dict]:
+def _epo_queries(task_root: Path, attempt_dir: Path, semantic: dict, retrieval_targets: set[str]) -> list[dict]:
     semantic_queries = semantic.get("search_queries", {}).get("epo") if isinstance(semantic.get("search_queries"), dict) else None
     if not isinstance(semantic_queries, list) or not semantic_queries:
         raise AssemblyError("semantic handoff must provide EPO query choices for fallback")
@@ -798,6 +868,9 @@ def _epo_queries(task_root: Path, attempt_dir: Path, semantic: dict) -> list[dic
         groups = semantic_query.get("term_groups")
         if not isinstance(groups, list) or not groups:
             raise AssemblyError("EPO semantic query must retain term groups")
+        basis_ids = semantic_query.get("basis_feature_ids")
+        if not isinstance(basis_ids, list) or not basis_ids or not set(basis_ids) <= retrieval_targets:
+            raise AssemblyError("EPO semantic query basis must stay inside the selected retrieval subset")
         sources = {group.get("source", "") for group in groups if isinstance(group, dict)}
         if all(source.endswith(".translation_variants_en") for source in sources):
             expression_source = "translation_variants_en"
@@ -808,7 +881,7 @@ def _epo_queries(task_root: Path, attempt_dir: Path, semantic: dict) -> list[dic
         output.append({
             "purpose": semantic_query.get("purpose"),
             "expression_source": expression_source,
-            "basis_feature_ids": semantic_query.get("basis_feature_ids"),
+            "basis_feature_ids": basis_ids,
             "term_groups": groups,
             "mandatory_terms_not_in_feature": semantic_query.get("mandatory_terms_not_in_feature", []),
             "cql": request.get("normalized_cql"),
@@ -827,6 +900,101 @@ def _epo_queries(task_root: Path, attempt_dir: Path, semantic: dict) -> list[dic
     return output
 
 
+def _inherited_evidence(
+    task_root: Path,
+    state: dict,
+    task_key: str,
+    attempt_id: str,
+    attempt: dict,
+    evidence_files: list[str],
+    queries: dict[str, dict],
+    cutoff: str,
+) -> tuple[dict | None, dict[str, tuple[Path, dict, dict]]]:
+    if not evidence_files:
+        return None, {}
+    tasks = state.get("tasks")
+    task = tasks.get(task_key) if isinstance(tasks, dict) else None
+    attempts = task.get("attempts") if isinstance(task, dict) else None
+    current_index = next(
+        (index for index, item in enumerate(attempts or []) if isinstance(item, dict) and item.get("attempt_id") == attempt_id),
+        None,
+    )
+    if current_index is None or not isinstance(attempts, list):
+        raise AssemblyError("current Search attempt is not registered")
+    if len(evidence_files) != len(set(evidence_files)):
+        raise AssemblyError("--inherit-evidence-file must not be duplicated")
+    entries = []
+    terminal = {"failed", "interrupted", "completed", "late_completed", "superseded"}
+    current_inputs = attempt.get("input_files")
+    if not isinstance(current_inputs, list):
+        raise AssemblyError("current Search attempt input_files must be an array")
+    for relative in sorted(evidence_files):
+        if not isinstance(relative, str) or not relative or Path(relative).is_absolute() or ".." in Path(relative).parts:
+            raise AssemblyError("--inherit-evidence-file must be task-relative")
+        sources = [
+            item for item in attempts[:current_index]
+            if isinstance(item, dict)
+            and isinstance(item.get("artifact_files"), list)
+            and relative in item["artifact_files"]
+        ]
+        if len(sources) != 1:
+            raise AssemblyError("inherited evidence must belong to exactly one earlier Search attempt")
+        source = sources[0]
+        if source.get("status") not in terminal or relative not in current_inputs:
+            raise AssemblyError("inherited evidence must be terminal and selected in current input_files")
+        path_errors: list[str] = []
+        source_dir = VALIDATOR.resolve_under(
+            task_root, source.get("attempt_dir"), "inherited source attempt", path_errors,
+        )
+        evidence_path = VALIDATOR.resolve_under(
+            task_root, relative, "inherited evidence", path_errors,
+        )
+        if (
+            path_errors
+            or source_dir is None
+            or evidence_path is None
+            or not source_dir.is_dir()
+            or not VALIDATOR.is_under(evidence_path, source_dir / "evidence")
+        ):
+            raise AssemblyError("inherited evidence path is not safely bound to its source attempt")
+        read_errors: list[str] = []
+        loaded = VALIDATOR._v3_read_json(evidence_path, "inherited evidence", read_errors)
+        if read_errors or loaded is None or not isinstance(loaded[1], dict):
+            raise AssemblyError("inherited evidence is not a safe JSON object")
+        raw, evidence = loaded
+        if evidence.get("call_role") != "probe":
+            raise AssemblyError("only P002 probe evidence may be inherited")
+        query = _query_for_evidence(evidence, queries, cutoff)
+        entries.append({
+            "source_task_key": task_key,
+            "source_attempt_id": source["attempt_id"],
+            "evidence_file": relative,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "query_id": _query_id(query),
+            "role": "probe",
+        })
+    manifest = {
+        "schema_version": "patsnap-inherited-evidence-v1",
+        "task_key": task_key,
+        "attempt_id": attempt_id,
+        "entries": entries,
+    }
+    errors: list[str] = []
+    bindings = VALIDATOR._v3_inherited_evidence_bindings(
+        task_root,
+        state,
+        task_key,
+        attempt_id,
+        attempt,
+        Path("result.preflight.json"),
+        {"inherited_evidence": manifest},
+        errors,
+    )
+    if errors:
+        raise AssemblyError("; ".join(errors))
+    return manifest, bindings
+
+
 def _assemble_with_handles(
     task_root: Path,
     attempt_dir: Path,
@@ -837,6 +1005,7 @@ def _assemble_with_handles(
     attempt_id: str,
     workspace_fd: int,
     attempt_fd: int,
+    inherited_evidence_files: list[str],
 ) -> dict:
     task_root = CONVERTER._absolute_path(task_root)
     canonical_root = CONVERTER._canonical_root_path(task_root)
@@ -860,12 +1029,30 @@ def _assemble_with_handles(
     if attempt_dir != context["attempt_dir"]:
         raise AssemblyError("--attempt-dir does not match the registered Search attempt")
     feature = feature_reference(task_root, state, feature_path)
-    queries = load_query_suite(query_dir, feature_path, route_id, context["targets"])
+    queries = load_query_suite(query_dir, feature_path, route_id, context["targets"], context["retrieval_targets"])
+    inherited_manifest, inherited_bindings = _inherited_evidence(
+        task_root,
+        state,
+        task_key,
+        attempt_id,
+        context["attempt"],
+        inherited_evidence_files,
+        queries,
+        cutoff,
+    )
+    relation_errors = VALIDATOR._v3_validate_relation_suite(
+        {query["query_id"]: query for query in queries.values()},
+        set(context["retrieval_targets"]),
+    )
+    if relation_errors:
+        raise AssemblyError("; ".join(relation_errors))
     retired_errors: list[str] = []
     VALIDATOR._m4_reject_current_retired_bibliography(attempt_dir, attempt_dir / "result.preflight.json", retired_errors)
     if retired_errors:
         raise AssemblyError("current attempt contains retired bibliography evidence")
-    calls, query_by_id, facts, identities = _patsnap_calls(task_root, attempt_dir, queries, cutoff)
+    calls, query_by_id, facts, identities = _patsnap_calls(
+        task_root, attempt_dir, queries, cutoff, inherited_bindings,
+    )
 
     states = {query_id: {"cap": 100, "over": 0, "last_accepted": None} for query_id in query_by_id}
     materialize_counts = {query_id: 0 for query_id in query_by_id}
@@ -908,7 +1095,7 @@ def _assemble_with_handles(
         calls,
         [record for _, _, record in facts],
         states,
-        set(context["targets"]),
+        set().union(*(set(query["scope"]["target_feature_ids"]) for query in query_by_id.values())),
     )
     if expansion_errors:
         raise AssemblyError("P002 expansion prerequisite failed")
@@ -945,7 +1132,7 @@ def _assemble_with_handles(
         )
         epo_queries = []
     else:
-        epo_queries = _epo_queries(task_root, attempt_dir, semantic)
+        epo_queries = _epo_queries(task_root, attempt_dir, semantic, set(context["retrieval_targets"]))
     error_kinds = {kind for _, kind in errors}
     if not accepted and errors:
         if len(error_kinds) != 1:
@@ -971,6 +1158,8 @@ def _assemble_with_handles(
             "patsnap_queries": [query_by_id[key] for key in sorted(query_by_id, key=lambda key: _query_order(query_by_id[key]))],
             "patsnap_calls": calls,
         }
+        if inherited_manifest is not None:
+            result["inherited_evidence"] = inherited_manifest
         if accepted:
             result["enrichment_manifest"] = enrichment_manifest
         else:
@@ -993,7 +1182,10 @@ def _assemble_with_handles(
                 "narrowing_terms_required_by_all_accepted_queries": diagnostics["narrowing_terms_required_by_all_accepted_queries"],
             }
         result["query_diagnostics"] = diagnostics
-        checked_attempt = {"artifact_files": attempt_artifact_files(task_root, attempt_dir)}
+        checked_attempt = dict(
+            context["attempt"],
+            artifact_files=attempt_artifact_files(task_root, attempt_dir),
+        )
         validation_errors: list[str] = []
         if accepted:
             validation = VALIDATOR.validate_search_v3_attempt(
@@ -1041,6 +1233,7 @@ def assemble(
     task_key: str,
     attempt_id: str,
     *,
+    inherited_evidence_files: list[str] | None = None,
     workspace_fd: int | None = None,
     attempt_fd: int | None = None,
 ) -> dict:
@@ -1061,6 +1254,7 @@ def assemble(
             attempt_id,
             workspace_fd,
             attempt_fd,
+            inherited_evidence_files or [],
         )
     finally:
         if owned_handles:
@@ -1077,6 +1271,12 @@ def main() -> int:
     parser.add_argument("--query-dir", type=Path, required=True, help="canonical compiler output, recursively")
     parser.add_argument("--task-key", required=True)
     parser.add_argument("--attempt-id", required=True)
+    parser.add_argument(
+        "--inherit-evidence-file",
+        action="append",
+        default=[],
+        help="task-relative P002 probe artifact selected from an earlier attempt; repeat as needed",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     workspace_fd = attempt_fd = -1
@@ -1100,6 +1300,7 @@ def main() -> int:
             args.query_dir,
             args.task_key,
             args.attempt_id,
+            inherited_evidence_files=args.inherit_evidence_file,
             workspace_fd=workspace_fd,
             attempt_fd=attempt_fd,
         )

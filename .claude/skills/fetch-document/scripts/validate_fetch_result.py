@@ -31,6 +31,9 @@ CASE_COPY_RE = re.compile(
     r"^reply_rounds/(oa_(\d{2})_reply)/inputs/([a-z0-9_]+)/([0-9a-f]{64})(\.[^/]+)$"
 )
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+MANUAL_INPUT_RE = re.compile(
+    r"^manual_inputs/(patent_pdf|paper_fulltext|external_document)/([0-9a-f]{64})(\.[a-z0-9]{1,10})$"
+)
 CASE_TASK_RE = re.compile(r"^case-document:(oa_(\d{2})):([a-z0-9_]+)$")
 CN_A_PUBLICATION_RE = re.compile(r"^CN\d+A$")
 CN_APPLICATION_RE = re.compile(r"^\d{13}$")
@@ -51,13 +54,68 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def template_for_mode(mode: str, contract: dict) -> dict:
+def validate_staged_source(
+    workspace_root: Path,
+    path_value: object,
+    digest_value: object,
+    kind: str,
+    label: str,
+    errors: list[str],
+    *,
+    require_pdf: bool = False,
+) -> Path | None:
+    match = MANUAL_INPUT_RE.fullmatch(path_value) if isinstance(path_value, str) else None
+    if match is None or match.group(1) != kind:
+        errors.append(f"{label} must use a staged content-addressed {kind} path")
+        return None
+    digest = match.group(2)
+    if digest_value is not None and digest_value != digest:
+        errors.append(f"{label} source hash mismatch")
+        return None
+    candidate = workspace_root / path_value
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(workspace_root)
+    except (OSError, ValueError):
+        errors.append(f"{label} source copy escapes workspace_root")
+        return None
+    cursor = candidate
+    while cursor != workspace_root:
+        if cursor.is_symlink():
+            errors.append(f"{label} source copy contains a symlink")
+            return None
+        cursor = cursor.parent
+    if not resolved.is_file():
+        errors.append(f"{label} source copy is missing")
+        return None
+    if require_pdf:
+        with resolved.open("rb") as handle:
+            if handle.read(5) != b"%PDF-":
+                errors.append(f"{label} source copy is not a PDF")
+                return None
+    if sha256_file(resolved) != digest:
+        errors.append(f"{label} source hash mismatch")
+        return None
+    return resolved
+
+
+def template_for_mode(
+    mode: str, contract: dict, *, input_origin: str | None = None,
+    task_id: str | None = None,
+) -> dict:
     mode_contract = contract["modes"].get(mode)
     if mode_contract is None:
         raise ValueError(f"unknown mode: {mode}")
+    origins = mode_contract.get("input_origins", [])
+    if input_origin is not None and input_origin not in origins:
+        raise ValueError(f"invalid input_origin for {mode}: {input_origin}")
     fields = contract["common_required"] + mode_contract["required"] + mode_contract.get("identity_fields", [])
     template = {field: None for field in fields}
     template["mode"] = mode
+    if "input_origin" in template:
+        template["input_origin"] = input_origin
+    if task_id is not None:
+        template["task_id"] = task_id
     template["attempts"] = []
     if "priority_dates" in template:
         template["priority_dates"] = []
@@ -66,6 +124,19 @@ def template_for_mode(mode: str, contract: dict) -> dict:
             field: None for field in mode_contract.get("identity_required", [])
         }
     return template
+
+
+def workspace_publication_number(workspace_root: Path) -> str:
+    if not workspace_root.is_absolute():
+        raise ValueError("workspace_root must be absolute")
+    try:
+        task_info = json.loads((workspace_root.resolve() / "task_info.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"comparative_docs requires readable task_info.json: {exc}") from exc
+    publication_number = task_info.get("publication_number") if isinstance(task_info, dict) else None
+    if not isinstance(publication_number, str) or not publication_number.strip():
+        raise ValueError("comparative_docs requires task_info.json publication_number")
+    return publication_number
 
 
 def normalize_application_number(value: object) -> str:
@@ -123,25 +194,10 @@ def validate_target_application_identity(result: dict, errors: list[str], worksp
             local_attempt = local_attempts[0]
             copy_path = local_attempt.get("source_copy_path")
             copy_sha256 = local_attempt.get("source_copy_sha256")
-            if not isinstance(copy_path, str) or Path(copy_path).is_absolute():
-                errors.append("local public PDF source_copy_path must be task-relative")
-            elif not isinstance(copy_sha256, str) or SHA256_RE.fullmatch(copy_sha256) is None:
-                errors.append("local public PDF source_copy_sha256 is invalid")
-            else:
-                source_copy = (workspace_root / copy_path).resolve()
-                try:
-                    source_copy.relative_to(workspace_root)
-                except ValueError:
-                    errors.append("local public PDF source_copy_path escapes workspace_root")
-                else:
-                    if not source_copy.is_file():
-                        errors.append("local public PDF source copy is missing")
-                    else:
-                        with source_copy.open("rb") as handle:
-                            if handle.read(5) != b"%PDF-":
-                                errors.append("local public PDF source copy is not a PDF")
-                            elif sha256_file(source_copy) != copy_sha256:
-                                errors.append("local public PDF source hash mismatch")
+            validate_staged_source(
+                workspace_root, copy_path, copy_sha256, "patent_pdf",
+                "local public PDF", errors, require_pdf=True,
+            )
             if normalize_doc_id(local_attempt.get("observed_publication_number")) != normalize_doc_id(result.get("doc_id")):
                 errors.append("local public PDF observed_publication_number mismatch")
             if not isinstance(local_attempt.get("expected_title"), str) or not local_attempt["expected_title"].strip() or local_attempt.get("observed_title") != local_attempt["expected_title"]:
@@ -181,6 +237,7 @@ def validate_target_application_identity(result: dict, errors: list[str], worksp
 def validate_result(
     result: dict, mode: str, task_key: str, attempt_id: str,
     fulltext_output_file: str | None, workspace_root: Path, result_file: Path | None = None,
+    *, allow_legacy_comparative: bool = True, expected_input_origin: str | None = None,
 ) -> list[str]:
     errors: list[str] = []
     if not workspace_root.is_absolute():
@@ -210,6 +267,9 @@ def validate_result(
     if mode_contract is None:
         return [f"unknown mode: {mode}"]
     required = set(contract["common_required"]) | set(mode_contract["required"])
+    legacy_comparative = mode == "comparative_docs" and "input_origin" not in result
+    if legacy_comparative and allow_legacy_comparative:
+        required.discard("input_origin")
     missing = sorted(required - result.keys())
     if missing:
         errors.append(f"missing fields: {', '.join(missing)}")
@@ -277,7 +337,140 @@ def validate_result(
                     errors.append("target claims_section.section_boundary is invalid")
             if method == "google_patents_application_discovery":
                 errors.append("application discovery alone cannot be a successful target fetch")
-    if mode == "comparative_docs" and method == "local_pdf_ocr":
+    if mode == "comparative_docs" and not legacy_comparative:
+        input_origin = result.get("input_origin")
+        origins = set(mode_contract.get("input_origins", []))
+        if input_origin not in origins:
+            errors.append("comparative_docs input_origin is invalid")
+        if expected_input_origin is not None and input_origin != expected_input_origin:
+            errors.append("comparative_docs input_origin does not match CLI input")
+        try:
+            publication_number = workspace_publication_number(workspace_root)
+        except ValueError as exc:
+            errors.append(str(exc))
+        else:
+            if result.get("task_id") != publication_number:
+                errors.append("comparative_docs task_id must equal task_info publication_number")
+
+        batch_id = result.get("batch_id")
+        d_result_file = result.get("d_result_file")
+        doc_id = result.get("doc_id")
+        if not isinstance(doc_id, str) or not doc_id.strip():
+            errors.append("comparative_docs doc_id must be a non-empty publication identifier")
+        elif task_key != f"fetch_{doc_id}":
+            errors.append("comparative_docs task_key must equal fetch_{doc_id}")
+        if input_origin == "screen_selected":
+            if not isinstance(batch_id, str) or not batch_id.strip():
+                errors.append("screen_selected requires non-empty batch_id")
+            if not isinstance(d_result_file, str) or not d_result_file.strip() or Path(d_result_file).is_absolute():
+                errors.append("screen_selected requires task-relative d_result_file")
+            else:
+                screen_result = (workspace_root / d_result_file).resolve()
+                try:
+                    screen_result.relative_to(workspace_root)
+                except ValueError:
+                    errors.append("screen_selected d_result_file escapes workspace_root")
+                else:
+                    if not screen_result.is_file():
+                        errors.append("screen_selected d_result_file is missing")
+                    else:
+                        try:
+                            screen = json.loads(screen_result.read_text(encoding="utf-8"))
+                        except (OSError, UnicodeError, json.JSONDecodeError):
+                            errors.append("screen_selected d_result_file is unreadable")
+                        else:
+                            queues = [
+                                item
+                                for name in ("need_fulltext", "optional_fulltext")
+                                for item in (screen.get(name, []) if isinstance(screen, dict) else [])
+                                if isinstance(item, dict)
+                            ]
+                            expected = {
+                                "doc_id": doc_id,
+                                "doc_type": "patent",
+                                "source_round_id": result.get("source_round_id"),
+                                "search_goal": result.get("search_goal"),
+                                "d_result_file": d_result_file,
+                            }
+                            if sum(all(item.get(key) == value for key, value in expected.items()) for item in queues) != 1:
+                                errors.append("screen_selected candidate is not uniquely bound to the Screen queue")
+            if method == "local_pdf_ocr":
+                errors.append("screen_selected cannot use local_pdf_ocr")
+        elif input_origin == "user_publication_id":
+            if batch_id is not None or d_result_file is not None:
+                errors.append("user_publication_id requires null batch_id and d_result_file")
+            if method == "local_pdf_ocr":
+                errors.append("user_publication_id cannot use local_pdf_ocr")
+        elif input_origin == "user_local_pdf":
+            if batch_id is not None or d_result_file is not None:
+                errors.append("user_local_pdf requires null batch_id and d_result_file")
+            if method != "local_pdf_ocr":
+                errors.append("user_local_pdf requires method local_pdf_ocr")
+            local_attempts = [
+                attempt for attempt in (attempts if isinstance(attempts, list) else [])
+                if isinstance(attempt, dict)
+                and attempt.get("source") == "local_pdf"
+            ]
+            if len(local_attempts) != 1:
+                errors.append("user_local_pdf requires exactly one local_pdf attempt")
+            else:
+                local_attempt = local_attempts[0]
+                copy_path = local_attempt.get("source_copy_path")
+                copy_sha256 = local_attempt.get("source_copy_sha256")
+                validate_staged_source(
+                    workspace_root, copy_path, copy_sha256, "patent_pdf",
+                    "user_local_pdf", errors, require_pdf=True,
+                )
+                if result.get("status") == "success":
+                    if local_attempt.get("status") != "success":
+                        errors.append("successful user_local_pdf requires a successful local_pdf attempt")
+                    observed = normalize_doc_id(local_attempt.get("observed_publication_number"))
+                    if not observed or observed != normalize_doc_id(doc_id):
+                        errors.append("user_local_pdf observed_publication_number mismatch")
+
+        if input_origin in {"screen_selected", "user_publication_id"}:
+            online_attempts = [
+                attempt for attempt in (attempts if isinstance(attempts, list) else [])
+                if isinstance(attempt, dict)
+            ]
+            google_attempts = [item for item in online_attempts if item.get("source") == "google_patents"]
+            if not google_attempts:
+                errors.append("online comparative acquisition must record a Google Patents attempt")
+            if result.get("status") == "success":
+                google_urls = {
+                    f"https://patents.google.com/patent/{doc_id}/en",
+                    f"https://patents.google.com/patent/{doc_id}/zh",
+                }
+                google_identity = any(
+                    item.get("identity_match") is True and item.get("source_url") in google_urls
+                    for item in google_attempts
+                )
+                fallback_identity = any(
+                    item.get("status") == "success"
+                    and normalize_doc_id(item.get("observed_publication_number")) == normalize_doc_id(doc_id)
+                    and isinstance(item.get("source_url"), str)
+                    and bool(item["source_url"].strip())
+                    for item in online_attempts
+                )
+                if not google_identity and not fallback_identity:
+                    errors.append("successful online comparative acquisition lacks exact publication identity evidence")
+                if method == "google_patents_html" and not any(
+                    item.get("status") == "success" and item.get("complete") is True
+                    for item in google_attempts
+                ):
+                    errors.append("google_patents_html success requires one complete Google Patents attempt")
+                if method == "google_patents_pdf" and not any(
+                    item.get("source") == "google_patents_pdf" and item.get("status") == "success"
+                    for item in online_attempts
+                ):
+                    errors.append("google_patents_pdf success requires one successful PDF attempt")
+                if method == "existing_file":
+                    errors.append("online comparative acquisition cannot use method existing_file")
+
+    if mode == "comparative_docs" and (
+        (legacy_comparative and method == "local_pdf_ocr")
+        or result.get("input_origin") == "user_local_pdf"
+    ):
         sources = {
             str(attempt.get("source", "")).strip().casefold()
             for attempt in (attempts if isinstance(attempts, list) else [])
@@ -394,6 +587,34 @@ def validate_result(
         if task_match is None:
             errors.append("case_document task_key must stay outside prior-art document namespaces")
 
+    if mode == "paper_doi" and method == "manual_fulltext_ocr":
+        manual_attempts = [
+            attempt for attempt in (attempts if isinstance(attempts, list) else [])
+            if isinstance(attempt, dict) and attempt.get("source") == "manual_fulltext"
+        ]
+        if len(manual_attempts) != 1:
+            errors.append("manual_fulltext_ocr requires exactly one manual_fulltext attempt")
+        else:
+            validate_staged_source(
+                workspace_root,
+                manual_attempts[0].get("source_copy_path"),
+                manual_attempts[0].get("source_copy_sha256"),
+                "paper_fulltext",
+                "manual_fulltext_ocr",
+                errors,
+            )
+
+    if mode == "external_document":
+        source_path = result.get("source_path")
+        if method == "exact_url_pdf_ocr":
+            if not isinstance(source_path, str) or not source_path.startswith("https://"):
+                errors.append("exact_url_pdf_ocr requires an HTTPS source_path")
+        else:
+            validate_staged_source(
+                workspace_root, source_path, None, "external_document",
+                "external_document", errors,
+            )
+
     if result.get("status") == "success":
         if fulltext_output_file is None:
             errors.append("success requires task-relative fulltext_output_file")
@@ -428,12 +649,24 @@ def main() -> int:
     parser.add_argument("--task-key", required=True)
     parser.add_argument("--attempt-id", required=True)
     parser.add_argument("--fulltext-output-file", required=True)
+    parser.add_argument(
+        "--input-origin",
+        choices=("screen_selected", "user_publication_id", "user_local_pdf"),
+    )
     parser.add_argument("--print-template", action="store_true")
     args = parser.parse_args()
 
+    if args.mode == "comparative_docs" and args.input_origin is None:
+        parser.error("comparative_docs requires --input-origin")
+    if args.mode != "comparative_docs" and args.input_origin is not None:
+        parser.error("--input-origin is only valid for comparative_docs")
+
     if args.print_template:
         try:
-            print(json.dumps(template_for_mode(args.mode, load_contract()), indent=2))
+            task_id = workspace_publication_number(args.workspace_root) if args.mode == "comparative_docs" else None
+            print(json.dumps(template_for_mode(
+                args.mode, load_contract(), input_origin=args.input_origin, task_id=task_id,
+            ), indent=2))
         except (OSError, json.JSONDecodeError, KeyError, ValueError) as exc:
             print(f"invalid result contract: {exc}", file=sys.stderr)
             return 1
@@ -447,6 +680,7 @@ def main() -> int:
     errors = validate_result(
         result, args.mode, args.task_key, args.attempt_id,
         args.fulltext_output_file, args.workspace_root, args.result_file,
+        allow_legacy_comparative=False, expected_input_origin=args.input_origin,
     )
     if errors:
         print("\n".join(errors), file=sys.stderr)
