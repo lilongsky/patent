@@ -13,23 +13,47 @@ from pathlib import Path
 from .config import ConfigError
 
 
-CONTRACT_PATHS = (
+AGENT_ROLES = (
+    "coordinator",
+    "feature",
+    "search",
+    "screen",
+    "fetch",
+    "compare",
+    "paper",
+    "pscreen",
+    "judge",
+    "report",
+    "amendment-review",
+    "reply-review",
+    "reply",
+)
+SKILL_CONTRACT_PATHS = (
     ".agents/skills/patent-workflow/SKILL.md",
     ".agents/skills/patent-workflow/references/attempt-recovery.md",
     ".agents/skills/patent-workflow/references/patent-rounds.md",
-    ".codex/agents/search.toml",
-    ".codex/agents/screen.toml",
-    ".codex/agents/compare.toml",
 )
-PATENT_CONTRACT_SHA256 = "bfdbc2443905b10ff677fc5c1775c412820ff0d1e1f0154101898704f07a0bf0"
+CONTRACT_PATHS = SKILL_CONTRACT_PATHS + tuple(
+    f".codex/agents/{role}.toml" for role in AGENT_ROLES
+)
+PATENT_CONTRACT_SHA256 = "3f8063ea23843986072f56e00a58cc482396e9e9036e5f4ea74feb3153ace63e"
 EPO_TOOL_SCHEMA_SHA256 = "d701715b432e6c9b6995862eff486b1b299c15741fcea334dbb77b5489303ab1"
 EPO_TOOLS = {"search_patents", "get_patent_fulltext", "get_patent_abstracts"}
 EPO_CREDENTIAL_KEYS = {"EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"}
 EPO_ENV_KEYS = {"EPO_CLIENT_KEY", "EPO_CLIENT_SECRET", "PATENT_WORKSPACE_ROOT"}
 ROLE_CONTRACTS = {
-    "search": (CONTRACT_PATHS[3], CONTRACT_PATHS[2]),
-    "screen": (CONTRACT_PATHS[4], CONTRACT_PATHS[2]),
-    "compare": (CONTRACT_PATHS[1], CONTRACT_PATHS[5]),
+    "search": (
+        ".codex/agents/search.toml",
+        ".agents/skills/patent-workflow/references/patent-rounds.md",
+    ),
+    "screen": (
+        ".codex/agents/screen.toml",
+        ".agents/skills/patent-workflow/references/patent-rounds.md",
+    ),
+    "compare": (
+        ".agents/skills/patent-workflow/references/attempt-recovery.md",
+        ".codex/agents/compare.toml",
+    ),
 }
 
 

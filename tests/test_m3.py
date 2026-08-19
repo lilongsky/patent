@@ -1746,7 +1746,7 @@ class M32FormalTest(unittest.TestCase):
                 expected_contract_sha256=contract_sha256(root),
             )
             self.assertEqual(set(source.prompts), {"search", "screen", "compare"})
-            self.assertIn("contract-3", source.prompts["search"])
+            self.assertIn("contract-5", source.prompts["search"])
             self.assertNotIn("developer_instructions", source.prompts["search"])
             self.assertNotIn(private, repr(source))
             schema_hash = hashlib.sha256(json.dumps(
@@ -1861,24 +1861,23 @@ class M32FormalTest(unittest.TestCase):
             expected = contract_sha256(root)
             with self.assertRaisesRegex(PatentSourceError, "patent_source_unavailable"):
                 load_patent_source(parent / "missing", codex_config=settings)
-            (root / CONTRACT_PATHS[0]).write_text("drifted", encoding="utf-8")
+            skill_path = root / ".agents/skills/patent-workflow/SKILL.md"
+            skill_path.write_text("drifted", encoding="utf-8")
             with self.assertRaisesRegex(PatentSourceError, "patent_source_contract_mismatch"):
                 load_patent_source(
                     root, codex_config=settings, expected_contract_sha256=expected
                 )
-            (root / CONTRACT_PATHS[0]).write_text(
+            skill_path.write_text(
                 f"contract-0 {root}\n", encoding="utf-8"
             )
-            role_path = root / CONTRACT_PATHS[3]
-            role_path.write_text('name = "role-3"\ndeveloper_instructions = "drifted"\n', encoding="utf-8")
+            role_path = root / ".codex/agents/reply.toml"
+            original_role = role_path.read_bytes()
+            role_path.write_bytes(original_role + b"\n")
             with self.assertRaisesRegex(PatentSourceError, "patent_source_contract_mismatch"):
                 load_patent_source(
                     root, codex_config=settings, expected_contract_sha256=expected
                 )
-            role_path.write_text(
-                f'name = "role-3"\ndeveloper_instructions = "contract-3 {root}"\n',
-                encoding="utf-8",
-            )
+            role_path.write_bytes(original_role)
             source = load_patent_source(
                 root, codex_config=settings,
                 expected_contract_sha256=contract_sha256(root)
@@ -1891,7 +1890,7 @@ class M32FormalTest(unittest.TestCase):
     def test_source_rejects_malformed_or_missing_agent_instructions(self):
         with tempfile.TemporaryDirectory() as directory:
             root, settings = fake_patent_source(Path(directory))
-            role_path = root / CONTRACT_PATHS[3]
+            role_path = root / ".codex/agents/search.toml"
             role_path.write_text('name = [', encoding="utf-8")
             with self.assertRaisesRegex(PatentSourceError, "patent_source_unavailable"):
                 load_patent_source(
