@@ -385,6 +385,27 @@ FAKE_EPO_SCHEMAS = {
         "required": ["doc_id"],
         "properties": {"doc_id": {"type": "string"}},
     },
+    "get_patent_abstracts": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["publication_numbers", "output_file", "workspace_root"],
+        "properties": {
+            "publication_numbers": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string"},
+                "description": "规范公开号数组；工具不在 schema 层限制总数，内部每100件分批。",
+            },
+            "output_file": {
+                "type": "string",
+                "description": "workspace_root 下、父目录已存在的绝对证据文件路径。",
+            },
+            "workspace_root": {
+                "type": "string",
+                "description": "绝对案件根；必须位于 MCP_CALLER_WORKSPACE_ROOT/workspace/<case> 并含 workflow_state.json。",
+            },
+        },
+    },
 }
 
 
@@ -411,6 +432,11 @@ def fake_patent_source(parent: Path, private: str = "private-client-secret"):
         "'total_results': 1, 'results': [{'id': 'EP3416029A1', "
         "'title': 'Prior object processing', 'abstract': 'Object data.', "
         "'publication_date': '20200102'}]}\n"
+        " elif request['params']['name'] == 'get_patent_abstracts': value = {"
+        "'provider': 'epo', 'tool': 'get_patent_abstracts', "
+        "'input_count': len(request['params']['arguments']['publication_numbers']), "
+        "'batch_count': (len(request['params']['arguments']['publication_numbers']) + 99) // 100, "
+        "'saved_to': request['params']['arguments']['output_file']}\n"
         " else: value = {'doc_id': request['params']['arguments']['doc_id'], "
         "'fulltext': '【说明书】\\nDescription.\\n【权利要求书】\\n1. Object data.'}\n"
         " if method == 'tools/call': result = {'content': [{"
@@ -1733,6 +1759,41 @@ class M32FormalTest(unittest.TestCase):
             )
             self.assertEqual(validated["source_format"], "epo")
             self.assertNotIn(private, json.dumps([search, fetch, repr(source)]))
+
+    def test_epo_abstracts_adapter_success_and_malformed_summary_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, _settings = fake_patent_source(Path(directory))
+            source = load_patent_source(
+                root, expected_contract_sha256=contract_sha256(root)
+            )
+            client = EpoMcpClient(source, timeout_seconds=10)
+            self.addCleanup(client.close)
+            schema_hash = hashlib.sha256(json.dumps(
+                FAKE_EPO_SCHEMAS, sort_keys=True, separators=(",", ":")
+            ).encode()).hexdigest()
+            request = {
+                "publication_numbers": [f"EP{index:010d}A1" for index in range(201)],
+                "output_file": str(Path(directory) / "abstracts.json"),
+                "workspace_root": str(root),
+            }
+            with mock.patch("patent_review.epo_mcp.EPO_TOOL_SCHEMA_SHA256", schema_hash):
+                client.validate()
+                result = client.abstracts(request)
+            self.assertEqual(result, {
+                "status": "success",
+                "provider": "epo",
+                "tool": "get_patent_abstracts",
+                "input_count": 201,
+                "batch_count": 3,
+                "saved_to": request["output_file"],
+            })
+            with mock.patch.object(client, "_exchange", return_value={
+                "content": [{"type": "text", "text": "{}"}],
+            }):
+                self.assertEqual(
+                    client.abstracts(request),
+                    {"status": "failed", "error_class": "mcp_protocol_error"},
+                )
 
     def test_source_accepts_exact_project_launcher(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -21,8 +21,8 @@ CONTRACT_PATHS = (
     ".opencode/oh-my-opencode-slim/compare.md",
 )
 PATENT_CONTRACT_SHA256 = "60bd7c8f47c0d588b978bd0230ebd54956c8554a4f9f3aba0590dae801f6b6de"
-EPO_TOOL_SCHEMA_SHA256 = "0a10108ef74795dc9f892ac991ce4fd693462a47b4fbcec8f1bd13fd2d4ff6aa"
-EPO_TOOLS = {"search_patents", "get_patent_fulltext"}
+EPO_TOOL_SCHEMA_SHA256 = "d701715b432e6c9b6995862eff486b1b299c15741fcea334dbb77b5489303ab1"
+EPO_TOOLS = {"search_patents", "get_patent_fulltext", "get_patent_abstracts"}
 EPO_CREDENTIAL_KEYS = {"EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"}
 EPO_ENV_KEYS = {"EPO_CLIENT_KEY", "EPO_CLIENT_SECRET", "PATENT_WORKSPACE_ROOT"}
 ROLE_CONTRACTS = {
@@ -346,6 +346,42 @@ class EpoMcpClient:
                     for item in results if isinstance(item, dict)
                 ],
             }
+        except EpoMcpError as error:
+            return {"status": "failed", "error_class": error.error_class}
+
+    def abstracts(self, request: dict) -> dict:
+        try:
+            required = {"publication_numbers", "output_file", "workspace_root"}
+            if (
+                not isinstance(request, dict)
+                or set(request) != required
+                or not isinstance(request["publication_numbers"], list)
+                or not request["publication_numbers"]
+                or any(not isinstance(value, str) for value in request["publication_numbers"])
+                or any(
+                    not isinstance(request[name], str) or not request[name]
+                    for name in ("output_file", "workspace_root")
+                )
+            ):
+                raise EpoMcpError("invalid_tool_args")
+            value = self._call("get_patent_abstracts", request)
+            response_fields = {"provider", "tool", "input_count", "batch_count", "saved_to"}
+            if (
+                not isinstance(value, dict)
+                or set(value) != response_fields
+                or value.get("provider") != "epo"
+                or value.get("tool") != "get_patent_abstracts"
+                or not isinstance(value.get("input_count"), int)
+                or isinstance(value.get("input_count"), bool)
+                or value["input_count"] != len(request["publication_numbers"])
+                or not isinstance(value.get("batch_count"), int)
+                or isinstance(value.get("batch_count"), bool)
+                or value["batch_count"] != (len(request["publication_numbers"]) + 99) // 100
+                or not isinstance(value.get("saved_to"), str)
+                or value["saved_to"] != request["output_file"]
+            ):
+                raise EpoMcpError("mcp_protocol_error")
+            return {"status": "success", **value}
         except EpoMcpError as error:
             return {"status": "failed", "error_class": error.error_class}
 
