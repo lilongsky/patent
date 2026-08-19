@@ -36,19 +36,19 @@ def validate_workspace_root(workspace_root: str, caller_root: str | None = None)
         raise WorkspaceError("workspace_root must be an existing directory")
     if root == Path(root.anchor) or root == Path.home().resolve():
         raise WorkspaceError("workspace_root must not be / or the user home")
-    if root.parent.name != "workspace":
-        raise WorkspaceError("workspace_root must be a case directory directly under workspace")
     try:
         root.relative_to(caller)
     except ValueError as exc:
         raise WorkspaceError("workspace_root must stay under MCP_CALLER_WORKSPACE_ROOT") from exc
-    state = root / "workflow_state.json"
-    try:
-        state_info = state.lstat()
-    except FileNotFoundError as exc:
-        raise WorkspaceError("workspace_root must contain workflow_state.json") from exc
-    if stat.S_ISLNK(state_info.st_mode) or not stat.S_ISREG(state_info.st_mode):
-        raise WorkspaceError("workflow_state.json must be a regular file")
+    for state in (root / "workflow_state.json", root / "workflow.sqlite"):
+        try:
+            state_info = state.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISLNK(state_info.st_mode) and stat.S_ISREG(state_info.st_mode):
+            break
+    else:
+        raise WorkspaceError("workspace_root must contain workflow_state.json or workflow.sqlite")
     return root
 
 

@@ -29,7 +29,7 @@ def test_case_root_and_exact_file_boundary_matrix(tmp_path, monkeypatch):
     outside.mkdir()
     monkeypatch.setenv("MCP_CALLER_WORKSPACE_ROOT", str(caller))
 
-    assert WORKSPACE.validate_workspace_root(str(case)) == case
+    assert WORKSPACE.validate_workspace_root(str(case)) == case.resolve()
     inside = case / "attempts" / "evidence.json"
     inside.parent.mkdir()
     assert WORKSPACE.workspace_file(str(inside), str(case), "output_file", must_exist=False) == inside
@@ -46,6 +46,16 @@ def test_case_root_and_exact_file_boundary_matrix(tmp_path, monkeypatch):
             assert marker in str(exc)
         else:
             raise AssertionError(f"accepted unsafe path: {path}")
+
+
+def test_case_root_may_be_nested_under_caller(tmp_path, monkeypatch):
+    caller = tmp_path / "workspace"
+    case = caller / "isolated-run" / "CN1A1"
+    case.mkdir(parents=True)
+    (case / "workflow.sqlite").write_bytes(b"")
+    monkeypatch.setenv("MCP_CALLER_WORKSPACE_ROOT", str(caller))
+
+    assert WORKSPACE.validate_workspace_root(str(case)) == case.resolve()
 
 
 def test_missing_state_and_symlink_escape_fail_closed(tmp_path, monkeypatch):
