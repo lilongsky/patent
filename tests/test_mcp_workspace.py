@@ -49,13 +49,19 @@ def test_case_root_and_exact_file_boundary_matrix(tmp_path, monkeypatch):
 
 
 def test_case_root_may_be_nested_under_caller(tmp_path, monkeypatch):
-    caller = tmp_path / "workspace"
-    case = caller / "isolated-run" / "CN1A1"
+    caller = tmp_path / "project"
+    case = caller / "workspace" / "isolated-run" / "CN1A1"
     case.mkdir(parents=True)
     (case / "workflow.sqlite").write_bytes(b"")
     monkeypatch.setenv("MCP_CALLER_WORKSPACE_ROOT", str(caller))
 
     assert WORKSPACE.validate_workspace_root(str(case)) == case.resolve()
+
+    outside = caller / "not-workspace" / "CN2A1"
+    outside.mkdir(parents=True)
+    (outside / "workflow.sqlite").write_bytes(b"")
+    with unittest.TestCase().assertRaisesRegex(ValueError, "MCP_CALLER_WORKSPACE_ROOT/workspace"):
+        WORKSPACE.validate_workspace_root(str(outside))
 
 
 def test_missing_state_and_symlink_escape_fail_closed(tmp_path, monkeypatch):
@@ -116,6 +122,17 @@ class McpWorkspaceContractTest(unittest.TestCase):
                 for value in (str(sibling / "evidence.json"), "relative.json", str(outside / "evidence.json")):
                     with self.assertRaises(ValueError):
                         WORKSPACE.workspace_file(value, str(case), "output_file", must_exist=False)
+
+                nested = caller / "workspace" / "isolated-run" / "CN3A1"
+                nested.mkdir(parents=True)
+                (nested / "workflow.sqlite").write_bytes(b"")
+                self.assertEqual(WORKSPACE.validate_workspace_root(str(nested)), nested.resolve())
+
+                wrong_parent = caller / "not-workspace" / "CN4A1"
+                wrong_parent.mkdir(parents=True)
+                (wrong_parent / "workflow.sqlite").write_bytes(b"")
+                with self.assertRaisesRegex(ValueError, "MCP_CALLER_WORKSPACE_ROOT/workspace"):
+                    WORKSPACE.validate_workspace_root(str(wrong_parent))
 
     def test_missing_state_and_symlink_escape_fail(self):
         with tempfile.TemporaryDirectory() as directory:

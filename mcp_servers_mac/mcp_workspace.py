@@ -37,9 +37,11 @@ def validate_workspace_root(workspace_root: str, caller_root: str | None = None)
     if root == Path(root.anchor) or root == Path.home().resolve():
         raise WorkspaceError("workspace_root must not be / or the user home")
     try:
-        root.relative_to(caller)
+        relative = root.relative_to(caller)
     except ValueError as exc:
         raise WorkspaceError("workspace_root must stay under MCP_CALLER_WORKSPACE_ROOT") from exc
+    if "workspace" not in relative.parts[:-1]:
+        raise WorkspaceError("workspace_root must stay under MCP_CALLER_WORKSPACE_ROOT/workspace")
     for state in (root / "workflow_state.json", root / "workflow.sqlite"):
         try:
             state_info = state.lstat()
