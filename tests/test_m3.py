@@ -407,6 +407,17 @@ FAKE_EPO_SCHEMAS = {
             },
         },
     },
+    "get_usage_stats": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["time_range"],
+        "properties": {
+            "time_range": {
+                "type": "string",
+                "description": "时间范围，格式：单日 dd/mm/yyyy 或区间 dd/mm/yyyy~dd/mm/yyyy",
+            },
+        },
+    },
 }
 
 
@@ -445,6 +456,11 @@ def fake_patent_source(parent: Path, private: str = "private-client-secret"):
         "'input_count': len(request['params']['arguments']['publication_numbers']), "
         "'batch_count': (len(request['params']['arguments']['publication_numbers']) + 99) // 100, "
         "'saved_to': request['params']['arguments']['output_file']}\n"
+        " elif request['params']['name'] == 'get_usage_stats': value = {"
+        "'time_range': request['params']['arguments']['time_range'], 'total_bytes': 123, "
+        "'total_mb': '0.00', 'total_messages': 2, 'entries_count': 1, "
+        "'entries': [{'Timestamp': 1710000000, 'TotalResponseSize': 123, "
+        "'MessageCount': 2, 'Service': 'published-data'}]}\n"
         " else: value = {'doc_id': request['params']['arguments']['doc_id'], "
         "'fulltext': '【说明书】\\nDescription.\\n【权利要求书】\\n1. Object data.'}\n"
         " if method == 'tools/call': result = {'content': [{"
@@ -699,6 +715,37 @@ class M3Test(unittest.TestCase):
         return run_case(
             self.workspace_root, CASE_ID, fetch_sources={}, **values
         )
+
+    def test_usage_stats_failure_is_structured_and_does_not_retry_search(self):
+        usage_calls = []
+
+        def search(context):
+            context["read_file"](context["task_info_path"])
+            context["read_file"](context["feature_path"])
+            usage_calls.append(context["epo_usage_stats"]("19/04/2026"))
+            receipt = context["epo_search"]("ti=object")
+            return {"selected_doc_id": receipt["candidates"][0]["doc_id"]}
+
+        result = self.run_m3(
+            m3_agents={**agents(), "search": search},
+            epo_usage_stats=lambda _request: {
+                "status": "failed", "error_class": "mcp_protocol_error",
+            },
+        )
+        self.assertEqual(result["status"], "compare_selected")
+        self.assertEqual(usage_calls, [{
+            "status": "failed", "error_class": "mcp_protocol_error",
+        }])
+        with sqlite3.connect(self.database) as connection:
+            row = connection.execute(
+                """SELECT status, error_class, result_summary_json
+                   FROM tool_calls
+                   WHERE task_key = 'search:round_001' AND tool_name = 'usage_stats'"""
+            ).fetchone()
+        self.assertEqual(row[:2], ("failed", "mcp_protocol_error"))
+        self.assertEqual(json.loads(row[2]), {
+            "error_class": "mcp_protocol_error", "status": "failed",
+        })
 
     def test_single_candidate_vertical_chain_binds_artifacts_selections_and_telemetry(self):
         result = self.run_m3()
@@ -1572,6 +1619,22 @@ class M32FormalTest(unittest.TestCase):
             for tool in request["tools"]
         ))
 
+    def test_formal_search_agent_exposes_usage_stats_tool(self):
+        captured = []
+
+        def create_graph(**kwargs):
+            captured.append(kwargs)
+            return lambda _payload, _config=None: {"messages": []}
+
+        with mock.patch("langchain.agents.create_agent", side_effect=create_graph):
+            create_langchain_m3_agent("search", NoopChatModel(), ROOT, "search prompt")
+
+        self.assertEqual(
+            [getattr(tool, "name", getattr(tool, "__name__", None))
+             for tool in captured[0]["tools"]],
+            ["read_file", "epo_search", "gap_search", "usage_stats"],
+        )
+
     def test_formal_screen_agent_returns_only_decision(self):
         agent = create_langchain_m3_agent(
             "screen", ScreenDecisionChatModel(), ROOT, "source contract"
@@ -1808,6 +1871,66 @@ class M32FormalTest(unittest.TestCase):
                     client.abstracts(request),
                     {"status": "failed", "error_class": "mcp_protocol_error"},
                 )
+
+    def test_epo_usage_stats_adapter_success_and_errors_are_redacted(self):
+        private = "private usage response"
+        with tempfile.TemporaryDirectory() as directory:
+            root, settings = fake_patent_source(Path(directory), private)
+            source = load_patent_source(
+                root, codex_config=settings,
+                expected_contract_sha256=contract_sha256(root)
+            )
+            client = EpoMcpClient(source, timeout_seconds=10)
+            self.addCleanup(client.close)
+            schema_hash = hashlib.sha256(json.dumps(
+                FAKE_EPO_SCHEMAS, sort_keys=True, separators=(",", ":")
+            ).encode()).hexdigest()
+            request = {"time_range": "19/04/2026"}
+            with mock.patch("patent_review.epo_mcp.EPO_TOOL_SCHEMA_SHA256", schema_hash):
+                client.validate()
+                self.assertEqual(client.usage_stats(request), {
+                    "status": "success",
+                    "time_range": request["time_range"],
+                    "total_bytes": 123,
+                    "total_mb": "0.00",
+                    "total_messages": 2,
+                    "entries_count": 1,
+                    "entries": [{
+                        "Timestamp": 1710000000,
+                        "TotalResponseSize": 123,
+                        "MessageCount": 2,
+                        "Service": "published-data",
+                    }],
+                })
+            with mock.patch.object(client, "_exchange", return_value={
+                "content": [{"type": "text", "text": "{}"}],
+            }):
+                self.assertEqual(client.usage_stats(request), {
+                    "status": "failed", "error_class": "mcp_protocol_error",
+                })
+            malformed_entries = {
+                "time_range": request["time_range"],
+                "total_bytes": 123,
+                "total_mb": "0.00",
+                "total_messages": 2,
+                "entries_count": 1,
+                "entries": [{"message_count": 2}],
+            }
+            with mock.patch.object(client, "_exchange", return_value={
+                "content": [{"type": "text", "text": json.dumps(malformed_entries)}],
+            }):
+                result = client.usage_stats(request)
+            self.assertEqual(result, {
+                "status": "failed", "error_class": "mcp_protocol_error",
+            })
+            self.assertNotIn("message_count", json.dumps(result))
+            with mock.patch.object(client, "_exchange", return_value={
+                "isError": True,
+                "content": [{"type": "text", "text": private}],
+            }):
+                result = client.usage_stats(request)
+            self.assertEqual(result, {"status": "failed", "error_class": "epo_tool_failed"})
+            self.assertNotIn(private, json.dumps(result))
 
     def test_epo_abstract_projection_keeps_found_order_and_skips_unavailable(self):
         numbers = ["EP1234567A1", "EP1234568A1"]
@@ -2096,9 +2219,31 @@ class M32FormalTest(unittest.TestCase):
         self.assertIs(run.call_args.kwargs["m3_prompts"], source.prompts)
         self.assertTrue(callable(run.call_args.kwargs["patsnap_search"]))
         self.assertIs(run.call_args.kwargs["epo_abstracts"], fake_epo.abstracts)
+        self.assertIs(run.call_args.kwargs["epo_usage_stats"], fake_epo.usage_stats)
         fake_epo.validate.assert_called_once_with()
         fake_epo.close.assert_called_once_with()
         self.assertEqual(json.loads(output.getvalue())["status"], "compare_selected")
+
+    def test_formal_cli_m52_initializes_epo_m3_dependencies(self):
+        fake_epo = mock.Mock()
+        source = mock.Mock(prompts={role: role for role in ("search", "screen", "compare")})
+        configured = {role: [] for role in ("search", "screen", "fetch", "compare")}
+        with mock.patch("patent_review.cli._runtime", return_value=("formal", {}, configured)), mock.patch(
+            "patent_review.cli.load_patent_source", return_value=source
+        ), mock.patch("patent_review.cli.EpoMcpClient", return_value=fake_epo), mock.patch(
+            "patent_review.cli.formal_fetch_sources", return_value={}
+        ), mock.patch(
+            "patent_review.cli.run_case", return_value={"case_id": CASE_ID, "status": "m5_2"}
+        ) as run:
+            self.assertEqual(cli.main(["case", "run", CASE_ID, "--m5-2"]), 0)
+        kwargs = run.call_args.kwargs
+        self.assertTrue(kwargs["m5_2"])
+        self.assertIs(kwargs["epo_search"], fake_epo.search)
+        self.assertIs(kwargs["epo_abstracts"], fake_epo.abstracts)
+        self.assertIs(kwargs["epo_usage_stats"], fake_epo.usage_stats)
+        self.assertIs(kwargs["compare_fetch_source"]["epo_fulltext"], fake_epo.fetch)
+        fake_epo.validate.assert_called_once_with()
+        fake_epo.close.assert_called_once_with()
 
     def test_lazy_patsnap_loads_on_first_search_reuses_and_closes_once(self):
         source_root = Path("/source")

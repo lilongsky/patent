@@ -4747,6 +4747,20 @@ def create_langchain_m3_agent(
         with tool_lock:
             return active_context["epo_search"](query)
 
+    def usage_stats(time_range: str) -> dict:
+        """Read optional EPO usage diagnostics; failures do not affect Search."""
+        with tool_lock:
+            adapter = active_context.get("epo_usage_stats")
+            if not callable(adapter):
+                return {"status": "failed", "error_class": "unavailable"}
+            try:
+                result = adapter(time_range)
+            except Exception:
+                return {"status": "failed", "error_class": "source_exception"}
+            return result if isinstance(result, dict) else {
+                "status": "failed", "error_class": "mcp_protocol_error",
+            }
+
     def gap_search(query: str) -> dict:
         """Run the bounded PatSnap-to-EPO gap search when the Runner allows it."""
         with tool_lock:
@@ -4780,7 +4794,7 @@ def create_langchain_m3_agent(
             return result
 
     tools = {
-        "search": [read_file, epo_search, gap_search],
+        "search": [read_file, epo_search, gap_search, usage_stats],
         "screen": [read_file],
         "fetch": [read_file, fetch_source, submit_fetch, finish_fetch],
         "npl_fetch": [read_file, fetch_source, submit_fetch, finish_fetch],
@@ -6992,6 +7006,7 @@ def _run_m3(
     stop_after_screen: bool = False,
     patsnap_search: Callable[[dict], object] | None = None,
     epo_abstracts: Callable[[dict], object] | None = None,
+    epo_usage_stats: Callable[[dict], object] | None = None,
 ) -> dict:
     search_key = f"search:{round_id}"
     screen_key = (
@@ -7339,6 +7354,45 @@ def _run_m3(
                 calls["receipts"].append(result)
                 return result
 
+            def usage_stats(time_range):
+                if not isinstance(time_range, str) or not time_range.strip():
+                    return {"status": "failed", "error_class": "invalid_tool_args"}
+                seq = next_seq()
+                _record_tool_start(
+                    database, case_id, search_key, context["_attempt_id"], seq,
+                    "usage_stats", execution_profile=profile,
+                    args={"time_range_sha256": hashlib.sha256(time_range.encode()).hexdigest()},
+                )
+                try:
+                    raw = (
+                        epo_usage_stats({"time_range": time_range})
+                        if callable(epo_usage_stats)
+                        else {"status": "failed", "error_class": "unavailable"}
+                    )
+                except Exception:
+                    raw = {"status": "failed", "error_class": "source_exception"}
+                if not isinstance(raw, dict):
+                    raw = {"status": "failed", "error_class": "mcp_protocol_error"}
+                error_class = None
+                if raw.get("status") != "success":
+                    error_class = _safe_error(raw.get("error_class"), "source_failed")
+                    raw = {"status": "failed", "error_class": error_class}
+                summary = {
+                    "status": "success" if raw.get("status") == "success" else "failed",
+                }
+                if error_class is not None:
+                    summary["error_class"] = error_class
+                elif isinstance(raw.get("entries_count"), int):
+                    summary["entries_count"] = raw["entries_count"]
+                _record_tool_end(
+                    database, case_id, search_key, context["_attempt_id"], seq,
+                    raw,
+                    error_class=error_class,
+                    result_summary=summary,
+                    include_size=False,
+                )
+                return raw
+
             agent_context = {
                 **context,
                 **inputs,
@@ -7346,6 +7400,8 @@ def _run_m3(
                 "gap_search": gap_search,
                 "patsnap_search": patsnap_search,
                 "epo_abstracts": epo_abstracts,
+                "epo_usage_stats": usage_stats,
+                "usage_stats": usage_stats,
                 "read_file": read_file,
                 "prior_art_cutoff_date": inputs["task_info"]["prior_art_cutoff_date"],
                 "round_id": round_id,
@@ -8786,6 +8842,7 @@ def _run_m4_2_round(
     round_context: Mapping[str, object] | None,
     patsnap_search: Callable[[dict], object] | None = None,
     epo_abstracts: Callable[[dict], object] | None = None,
+    epo_usage_stats: Callable[[dict], object] | None = None,
 ) -> tuple[dict, dict, dict]:
     states = []
     position = 1
@@ -8796,6 +8853,7 @@ def _run_m4_2_round(
             round_id=round_id, round_context=round_context,
             candidate_position=position,
             patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
+            epo_usage_stats=epo_usage_stats,
         )
         state = _m3_state(
             database, workspace, case_id, round_id, round_context, position
@@ -9231,6 +9289,7 @@ def _run_m4_3(
     prior_coverage: Mapping[str, object] | None = None,
     patsnap_search: Callable[[dict], object] | None = None,
     epo_abstracts: Callable[[dict], object] | None = None,
+    epo_usage_stats: Callable[[dict], object] | None = None,
 ) -> dict:
     states = _m4_3_states(database, workspace, case_id, round_id, round_context)
     if states[0]["search"] is None:
@@ -9243,6 +9302,7 @@ def _run_m4_3(
                 round_id=round_id, round_context=round_context,
                 full_receipt_screening=True, stop_after_screen=True,
                 patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
+                epo_usage_stats=epo_usage_stats,
             )
         except sqlite3.Error:
             raise
@@ -9285,6 +9345,7 @@ def _run_m4_3(
                 candidate_position=state["candidate_position"],
                 full_receipt_screening=True, stop_after_screen=True,
                 patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
+                epo_usage_stats=epo_usage_stats,
             )
         except sqlite3.Error:
             raise
@@ -9347,6 +9408,7 @@ def _run_m4_3(
                     candidate_position=state["candidate_position"],
                     full_receipt_screening=True,
                     patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
+                    epo_usage_stats=epo_usage_stats,
                 )
                 futures.append((state, task_keys, previous, future))
             for state, task_keys, previous, future in futures:
@@ -20749,6 +20811,7 @@ def _run_m4_1(
     candidate_continuation: bool = False,
     patsnap_search: Callable[[dict], object] | None = None,
     epo_abstracts: Callable[[dict], object] | None = None,
+    epo_usage_stats: Callable[[dict], object] | None = None,
 ) -> dict:
     round_1_candidate_selection = round_1_candidate_snapshot = None
     if candidate_continuation:
@@ -20757,6 +20820,7 @@ def _run_m4_1(
             epo_search, fetch_source, runtime_candidates, prompts,
             round_id="round_001", round_context=None,
             patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
+            epo_usage_stats=epo_usage_stats,
         )
         round_1_snapshot = _m4_2_round_snapshot(
             case_id, round_1, round_1_candidate_selection, round_1_candidate_snapshot
@@ -20843,6 +20907,7 @@ def _run_m4_1(
             epo_search, fetch_source, runtime_candidates, prompts,
             round_id="round_002", round_context=round_context,
             patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
+            epo_usage_stats=epo_usage_stats,
         )
         round_2_snapshot = _m4_2_round_snapshot(
             case_id, round_2, round_2_candidate_selection, round_2_candidate_snapshot
@@ -20853,6 +20918,7 @@ def _run_m4_1(
             epo_search, fetch_source, runtime_candidates, prompts,
             round_id="round_002", round_context=round_context,
             patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
+            epo_usage_stats=epo_usage_stats,
         )
         round_2 = _m3_state(database, workspace, case_id, "round_002", round_context)
         round_2_snapshot = _m4_1_round_snapshot(case_id, round_2)
@@ -22020,6 +22086,7 @@ def _run_m5_2(
     compare_fetch_source: Callable[[dict], object] | Mapping[str, Callable[[dict], object]],
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
     prompts: Mapping[str, str],
+    epo_usage_stats: Callable[[dict], object] | None = None,
 ) -> dict:
     if profile == "formal" and (
         runtime_candidates is None or "judge" not in runtime_candidates
@@ -22140,6 +22207,7 @@ def _run_m5_2(
                     database, workspace, case_id, profile, routes, capacities,
                     m3_agents, bounded_search, compare_fetch_source, runtime_candidates,
                     round_prompts, round_id=round_id, round_context=round_context,
+                    epo_usage_stats=epo_usage_stats,
                 )
                 for attempted in candidate_snapshot.get("attempted", []):
                     used_doc_ids.add(attempted["doc_id"])
@@ -23575,6 +23643,7 @@ def _run_case_impl(
     epo_search: Callable[[dict], object] | None = None,
     patsnap_search: Callable[[dict], object] | None = None,
     epo_abstracts: Callable[[dict], object] | None = None,
+    epo_usage_stats: Callable[[dict], object] | None = None,
     compare_fetch_source: Callable[[dict], object]
     | Mapping[str, Callable[[dict], object]] | None = None,
     m3_prompts: Mapping[str, str] | None = None,
@@ -23749,6 +23818,7 @@ def _run_case_impl(
                     round_context=m4_3_resume["round_context"],
                     prior_coverage=m4_3_resume["prior_coverage"],
                     patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
+                    epo_usage_stats=epo_usage_stats,
                 )
         initial = _technical_state(database, case_id, "coordinator")
 
@@ -23827,6 +23897,7 @@ def _run_case_impl(
                     database, case_workspace, case_id, execution_profile,
                     route_snapshots, capacities, judge_agent, m3_agents or {},
                     epo_search, compare_fetch_source, runtime_candidates, prompts,
+                    epo_usage_stats=epo_usage_stats,
                 )
             if m5_1:
                 return _run_m5_1(
@@ -23912,6 +23983,7 @@ def _run_case_impl(
                         route_snapshots, capacities, m3_agents or {},
                         epo_search, compare_fetch_source, runtime_candidates, prompts,
                         patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
+                        epo_usage_stats=epo_usage_stats,
                     )
                 if m4_2:
                     return _run_m4_1(
@@ -23920,12 +23992,14 @@ def _run_case_impl(
                         epo_search, compare_fetch_source, runtime_candidates,
                         prompts, candidate_continuation=True,
                         patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
+                        epo_usage_stats=epo_usage_stats,
                     )
                 result = _run_m3(
                     database, case_workspace, case_id, execution_profile,
                     route_snapshots, capacities, m3_agents or {},
                     epo_search, compare_fetch_source, runtime_candidates,
                     prompts, patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
+                    epo_usage_stats=epo_usage_stats,
                 )
                 if m4_1:
                     return _run_m4_1(
@@ -23933,6 +24007,7 @@ def _run_case_impl(
                         route_snapshots, capacities, m3_agents or {},
                         epo_search, compare_fetch_source, runtime_candidates,
                         prompts, patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
+                        epo_usage_stats=epo_usage_stats,
                     )
                 return result
             return {"case_id": case_id, "status": "feature_selected"}
@@ -23976,6 +24051,7 @@ def run_case(
     capture_model_io: bool = False,
     patsnap_search: Callable[[dict], object] | None = None,
     epo_abstracts: Callable[[dict], object] | None = None,
+    epo_usage_stats: Callable[[dict], object] | None = None,
     **kwargs,
 ) -> dict:
     if not isinstance(capture_model_io, bool):
@@ -23990,6 +24066,7 @@ def run_case(
             m5_4=m5_4,
             patsnap_search=patsnap_search,
             epo_abstracts=epo_abstracts,
+            epo_usage_stats=epo_usage_stats,
             **kwargs,
         )
 

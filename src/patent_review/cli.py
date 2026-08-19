@@ -716,7 +716,7 @@ def main(argv: list[str] | None = None) -> int:
                         not any((
                             args.m4_4, args.m4_5, args.m4_6, args.m4_8, args.m4_10,
                             args.m4_11, args.m4_12a, args.m4_12b1,
-                            args.m5_1, args.m5_2, args.m5_3,
+                            args.m5_1, args.m5_3,
                         ))
                         and runtime_candidates is not None
                         and {"search", "screen", "fetch", "compare"}
@@ -839,6 +839,7 @@ def main(argv: list[str] | None = None) -> int:
                                 else {
                                     "epo_search": epo.search,
                                     "epo_abstracts": epo.abstracts,
+                                    "epo_usage_stats": epo.usage_stats,
                                     "patsnap_search": patsnap_search,
                                     "compare_fetch_source": compare_sources,
                                     "m3_prompts": source.prompts,

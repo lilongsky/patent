@@ -38,8 +38,13 @@ CONTRACT_PATHS = SKILL_CONTRACT_PATHS + tuple(
     f".codex/agents/{role}.toml" for role in AGENT_ROLES
 )
 PATENT_CONTRACT_SHA256 = "1f0877a399e68c67212c6ba26efc6dfdda3df740563effefefcd09a072602fcb"
-EPO_TOOL_SCHEMA_SHA256 = "44f1d59cb5bb4698a137d25a2b1641bce443a436abd1f1b1bc634fad914277bb"
-EPO_TOOLS = {"search_patents", "get_patent_fulltext", "get_patent_abstracts"}
+EPO_TOOL_SCHEMA_SHA256 = "ee55512b5c1251a04a2ec9a9b3ca70c2221c1757777d353eb169313f323a10d0"
+EPO_TOOLS = {
+    "search_patents",
+    "get_patent_fulltext",
+    "get_patent_abstracts",
+    "get_usage_stats",
+}
 EPO_CREDENTIAL_KEYS = {"EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"}
 EPO_ENV_KEYS = {"EPO_CLIENT_KEY", "EPO_CLIENT_SECRET", "PATENT_WORKSPACE_ROOT"}
 ROLE_CONTRACTS = {
@@ -459,7 +464,9 @@ class EpoMcpClient:
             )
             raise EpoMcpError(
                 "epo_cql_invalid"
-                if isinstance(text, str) and text.startswith("CQL ")
+                if name == "search_patents"
+                and isinstance(text, str)
+                and text.startswith("CQL ")
                 else "epo_tool_failed"
             )
         content = result.get("content")
@@ -533,6 +540,54 @@ class EpoMcpClient:
                 or value["batch_count"] != (len(request["publication_numbers"]) + 99) // 100
                 or not isinstance(value.get("saved_to"), str)
                 or value["saved_to"] != request["output_file"]
+            ):
+                raise EpoMcpError("mcp_protocol_error")
+            return {"status": "success", **value}
+        except EpoMcpError as error:
+            return {"status": "failed", "error_class": error.error_class}
+
+    def usage_stats(self, request: dict) -> dict:
+        try:
+            if (
+                not isinstance(request, dict)
+                or set(request) != {"time_range"}
+                or not isinstance(request["time_range"], str)
+                or not request["time_range"].strip()
+            ):
+                raise EpoMcpError("invalid_tool_args")
+            value = self._call("get_usage_stats", request)
+            required = {
+                "time_range", "total_bytes", "total_mb", "total_messages",
+                "entries_count", "entries",
+            }
+            entry_fields = {
+                "Timestamp", "TotalResponseSize", "MessageCount", "Service",
+            }
+            if (
+                set(value) != required
+                or not isinstance(value["time_range"], str)
+                or value["time_range"] != request["time_range"]
+                or not isinstance(value["total_bytes"], int)
+                or isinstance(value["total_bytes"], bool)
+                or not isinstance(value["total_mb"], str)
+                or not isinstance(value["total_messages"], int)
+                or isinstance(value["total_messages"], bool)
+                or not isinstance(value["entries_count"], int)
+                or isinstance(value["entries_count"], bool)
+                or not isinstance(value["entries"], list)
+                or value["entries_count"] != len(value["entries"])
+                or any(
+                    not isinstance(entry, dict)
+                    or set(entry) != entry_fields
+                    or not isinstance(entry["Timestamp"], int)
+                    or isinstance(entry["Timestamp"], bool)
+                    or not isinstance(entry["TotalResponseSize"], int)
+                    or isinstance(entry["TotalResponseSize"], bool)
+                    or not isinstance(entry["MessageCount"], int)
+                    or isinstance(entry["MessageCount"], bool)
+                    or not isinstance(entry["Service"], str)
+                    for entry in value["entries"]
+                )
             ):
                 raise EpoMcpError("mcp_protocol_error")
             return {"status": "success", **value}
