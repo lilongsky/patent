@@ -118,7 +118,8 @@ class ConfigTest(unittest.TestCase):
             '[mcp.aminer]\napi_key = "toml-aminer"\n\n'
             '[mcp.anna]\nsecret_key = "toml-anna"\n'
             'download_path = "/portable/downloads"\n'
-            'base_url = "annas-archive.li"\n',
+            'base_url = "annas-archive.li"\n\n'
+            '[mcp.paddleocr]\naccess_token = "toml-paddle"\n',
             encoding="utf-8",
         )
         self.assertEqual(
@@ -165,6 +166,10 @@ class ConfigTest(unittest.TestCase):
                 },
             )["ANNAS_BASE_URL"],
             "project.example",
+        )
+        self.assertEqual(
+            load_mcp_environment("paddleocr", secrets, environ={}),
+            {"PADDLEOCR_ACCESS_TOKEN": "toml-paddle"},
         )
         empty_base_url = self.root / "mcp-secrets-empty-base-url.toml"
         empty_base_url.write_text(

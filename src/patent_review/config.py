@@ -58,6 +58,13 @@ MCP_ENV_FIELDS = {
         "download_path": ("PATENT_MCP_ANNAS_DOWNLOAD_PATH", "ANNAS_DOWNLOAD_PATH"),
         "base_url": ("PATENT_MCP_ANNAS_BASE_URL", "ANNAS_BASE_URL"),
     },
+    "paddleocr": {
+        "access_token": (
+            "PATENT_MCP_PADDLEOCR_ACCESS_TOKEN",
+            "PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN",
+            "PADDLEOCR_ACCESS_TOKEN",
+        ),
+    },
 }
 MCP_CHILD_ENV = {
     "aminer": {"api_key": "AMINER_API_KEY"},
@@ -66,6 +73,7 @@ MCP_CHILD_ENV = {
         "download_path": "ANNAS_DOWNLOAD_PATH",
         "base_url": "ANNAS_BASE_URL",
     },
+    "paddleocr": {"access_token": "PADDLEOCR_ACCESS_TOKEN"},
 }
 NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 MODEL_NAME = re.compile(r"^[^\s]{1,255}$")
@@ -145,7 +153,7 @@ def load_mcp_environment(
         if field_name == "base_url" and (value is None or value == ""):
             continue
         valid = isinstance(value, str) and bool(value) and value == value.strip()
-        if valid and field_name in {"api_key", "secret_key"}:
+        if valid and field_name in {"api_key", "secret_key", "access_token"}:
             valid = not any(character.isspace() for character in value)
         elif valid and field_name == "download_path":
             valid = Path(value).is_absolute()

@@ -62,10 +62,14 @@ def _serialized_adapter(adapter, lock):
 def _formal_pdf_tools(args, *, serialized: bool):
     pdf_mcp = paddle_ocr = deepseek_ocr = None
     try:
+        paddle_environment = load_mcp_environment("paddleocr", args.secrets_file)
         pdf_mcp = PdfMcpClient(load_pdf_source(args.patent_source_root))
         pdf_mcp.validate()
         paddle_ocr = OcrMcpClient(
-            load_ocr_source(args.patent_source_root, "paddleocr_vl")
+            load_ocr_source(
+                args.patent_source_root, "paddleocr_vl",
+                environment=paddle_environment,
+            )
         )
         deepseek_ocr = OcrMcpClient(
             load_ocr_source(args.patent_source_root, "deepseek_ocr_2")
@@ -73,6 +77,7 @@ def _formal_pdf_tools(args, *, serialized: bool):
         ocr_root = args.workspace_root.resolve()
         for client in (paddle_ocr, deepseek_ocr):
             client.source.environment["PATENT_WORKSPACE_ROOT"] = str(ocr_root)
+            client.source.environment["MCP_CALLER_WORKSPACE_ROOT"] = str(ocr_root)
             client.workspace_root = ocr_root
         paddle_ocr.validate()
         deepseek_ocr.validate()
@@ -634,6 +639,7 @@ def main(argv: list[str] | None = None) -> int:
                 execution_profile, routes, runtime_candidates = _runtime(args)
                 requires_aminer = args.m4_4 or args.m4_11 or args.m4_12a or args.m4_12b1
                 requires_anna = args.m4_5 or args.m4_6 or args.m4_8 or args.m4_10 or args.m4_11 or args.m4_12a or args.m4_12b1
+                requires_ocr = args.m4_6 or args.m4_8 or args.m4_10 or args.m4_11 or args.m4_12a or args.m4_12b1
                 aminer_environment = (
                     load_mcp_environment("aminer", args.secrets_file)
                     if execution_profile == "formal" and requires_aminer else None
@@ -641,6 +647,10 @@ def main(argv: list[str] | None = None) -> int:
                 anna_environment = (
                     load_mcp_environment("anna", args.secrets_file)
                     if execution_profile == "formal" and requires_anna else None
+                )
+                paddle_environment = (
+                    load_mcp_environment("paddleocr", args.secrets_file)
+                    if execution_profile == "formal" and requires_ocr else None
                 )
                 task_value = document.get("task_info")
                 epo = None
@@ -676,7 +686,10 @@ def main(argv: list[str] | None = None) -> int:
                         pdf_mcp = PdfMcpClient(load_pdf_source(args.patent_source_root))
                         pdf_mcp.validate()
                         paddle_ocr = OcrMcpClient(
-                            load_ocr_source(args.patent_source_root, "paddleocr_vl")
+                            load_ocr_source(
+                                args.patent_source_root, "paddleocr_vl",
+                                environment=paddle_environment,
+                            )
                         )
                         deepseek_ocr = OcrMcpClient(
                             load_ocr_source(args.patent_source_root, "deepseek_ocr_2")

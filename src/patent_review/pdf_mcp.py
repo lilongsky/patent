@@ -8,7 +8,7 @@ import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
 from .config import ConfigError
 
@@ -87,13 +87,31 @@ def _source_script(root: Path, relative: str, expected_sha256: str) -> Path:
     return script
 
 
+def _source_python(script: Path) -> Path:
+    environment = script.parent / ".venv"
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if (
+        environment.is_symlink()
+        or not environment.is_dir()
+        or not python.is_file()
+        or not os.access(python, os.X_OK)
+    ):
+        raise PdfMcpError("pdf_mcp_unavailable")
+    return python
+
+
 def load_pdf_source(root: Path | None = None) -> PdfSource:
     root = Path(__file__).resolve().parents[2] if root is None else root
     script = _source_script(root, "mcp_servers_mac/mcp_pdf/main.py", PDF_SERVER_SHA256)
     return PdfSource((sys.executable, str(script)), {}, "extract_pdf_text", PDF_SERVER_SHA256)
 
 
-def load_ocr_source(root: Path | None, source: str) -> PdfSource:
+def load_ocr_source(
+    root: Path | None,
+    source: str,
+    *,
+    environment: Mapping[str, str] | None = None,
+) -> PdfSource:
     root = Path(__file__).resolve().parents[2] if root is None else root
     if source == "paddleocr_vl":
         relative, digest = "mcp_servers_mac/paddleocr_direct/main.py", PADDLE_SERVER_SHA256
@@ -104,9 +122,12 @@ def load_ocr_source(root: Path | None, source: str) -> PdfSource:
     else:
         raise PdfMcpError("pdf_mcp_source_invalid")
     script = _source_script(root, relative, digest)
+    child_environment = {"PATENT_WORKSPACE_ROOT": str(Path(root).resolve(strict=True))}
+    if environment is not None:
+        child_environment.update(environment)
     return PdfSource(
-        (sys.executable, str(script)),
-        {"PATENT_WORKSPACE_ROOT": str(Path(root).resolve(strict=True))},
+        (str(_source_python(script)), str(script)),
+        child_environment,
         "paddleocr_vl",
         digest,
     )

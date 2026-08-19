@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -19,6 +20,7 @@ from patent_review.pdf_mcp import (
     PDF_TOOL_SCHEMA_SHA256,
     OCR_TOOL_SCHEMA_SHA256,
     PdfSource,
+    load_ocr_source,
     load_pdf_source,
     PDF_SERVER_SHA256,
 )
@@ -547,6 +549,22 @@ class M46Test(unittest.TestCase):
             ocr_client.close()
             self.assertIsNone(pdf_client.process)
             self.assertIsNone(ocr_client.process)
+
+    def test_ocr_source_uses_its_locked_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "mcp_servers_mac/paddleocr_direct/main.py"
+            script.parent.mkdir(parents=True)
+            script.write_text("", encoding="utf-8")
+            python = script.parent / ".venv" / (
+                "Scripts/python.exe" if os.name == "nt" else "bin/python"
+            )
+            python.parent.mkdir(parents=True)
+            python.write_text("", encoding="utf-8")
+            python.chmod(0o700)
+            with mock.patch("patent_review.pdf_mcp._source_script", return_value=script):
+                source = load_ocr_source(root, "paddleocr_vl")
+            self.assertEqual(source.command, (str(python), str(script)))
 
     def test_real_local_pdf_server_extracts_synthetic_text_layer_offline(self):
         import fitz
