@@ -7,6 +7,7 @@ import stat
 import subprocess
 import threading
 import tomllib
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -65,6 +66,124 @@ class EpoMcpError(PatentSourceError):
     def __init__(self, error_class: str):
         self.error_class = error_class
         super().__init__(error_class)
+
+
+_EPO_PUBLICATION_NUMBER = re.compile(r"^[A-Z]{2}\d{1,15}[A-Z]\d?$")
+
+
+def _normalize_epo_publication_number(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = re.sub(r"[\s.-]+", "", unicodedata.normalize("NFKC", value).upper())
+    return normalized if _EPO_PUBLICATION_NUMBER.fullmatch(normalized) else None
+
+
+def project_epo_abstract_candidates(
+    path: Path,
+    expected_publication_numbers: list[str],
+    prior_art_cutoff_date: str,
+) -> list[dict]:
+    try:
+        if (
+            not isinstance(expected_publication_numbers, list)
+            or any(not isinstance(value, str) or not value for value in expected_publication_numbers)
+            or not isinstance(prior_art_cutoff_date, str)
+            or re.fullmatch(r"\d{8}", prior_art_cutoff_date) is None
+        ):
+            raise ValueError
+        expected_normalized = [
+            _normalize_epo_publication_number(value)
+            for value in expected_publication_numbers
+        ]
+        if any(value is None for value in expected_normalized):
+            raise ValueError
+
+        with Path(path).open("r", encoding="utf-8") as handle:
+            evidence = json.load(handle)
+        if (
+            not isinstance(evidence, dict)
+            or evidence.get("provider") != "epo"
+            or evidence.get("tool") != "get_patent_abstracts"
+            or evidence.get("schema_version") != "epo-patent-abstracts-evidence-v1"
+            or type(evidence.get("evidence_schema_version")) is not int
+            or evidence["evidence_schema_version"] != 1
+        ):
+            raise ValueError
+        request = evidence.get("request")
+        results = evidence.get("results")
+        if (
+            not isinstance(request, dict)
+            or request.get("publication_numbers") != expected_publication_numbers
+            or not isinstance(results, list)
+            or len(results) != len(expected_publication_numbers)
+        ):
+            raise ValueError
+
+        candidates = []
+        common_fields = {"requested_publication_number", "status"}
+        found_fields = common_fields | {
+            "publication_number", "title", "abstract", "publication_date", "abstract_language",
+        }
+        unavailable_fields = common_fields | {
+            "publication_number", "title", "publication_date", "abstract_language",
+        }
+        for expected, expected_normalized_value, item in zip(
+            expected_publication_numbers, expected_normalized, results
+        ):
+            if not isinstance(item, dict) or item.get("requested_publication_number") != expected:
+                raise ValueError
+            status = item.get("status")
+            if status == "found":
+                if not common_fields <= set(item) or not set(item) <= found_fields:
+                    raise ValueError
+                publication = _normalize_epo_publication_number(item.get("publication_number"))
+                if publication != expected_normalized_value:
+                    raise ValueError
+                if any(
+                    not isinstance(item.get(field), str) or not item[field].strip()
+                    for field in ("title", "abstract")
+                ):
+                    raise ValueError
+                publication_date = item.get("publication_date")
+                if (
+                    not isinstance(publication_date, str)
+                    or re.fullmatch(r"\d{8}", publication_date) is None
+                    or publication_date >= prior_art_cutoff_date
+                ):
+                    raise ValueError
+                if "abstract_language" in item and (
+                    not isinstance(item["abstract_language"], str)
+                    or not item["abstract_language"].strip()
+                ):
+                    raise ValueError
+                candidates.append({
+                    "doc_id": publication,
+                    "title": item["title"],
+                    "abstract": item["abstract"],
+                    "publication_date": publication_date,
+                })
+            elif status in {"publication_not_found", "abstract_unavailable"}:
+                if not common_fields <= set(item) or not set(item) <= unavailable_fields:
+                    raise ValueError
+                if "publication_number" in item:
+                    publication = _normalize_epo_publication_number(item["publication_number"])
+                    if publication != expected_normalized_value:
+                        raise ValueError
+                for field in ("title", "abstract_language"):
+                    if field in item and (
+                        not isinstance(item[field], str) or not item[field].strip()
+                    ):
+                        raise ValueError
+                if "publication_date" in item and (
+                    not isinstance(item["publication_date"], str)
+                    or re.fullmatch(r"\d{8}", item["publication_date"]) is None
+                ):
+                    raise ValueError
+            else:
+                raise ValueError
+        return candidates
+    except (OSError, TypeError, UnicodeError, ValueError) as error:
+        raise EpoMcpError("epo_abstract_evidence_invalid") from error
 
 
 @dataclass(frozen=True, repr=False)

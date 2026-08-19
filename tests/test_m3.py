@@ -35,6 +35,7 @@ from patent_review.epo_mcp import (  # noqa: E402
     PatentSourceError,
     contract_sha256,
     load_patent_source,
+    project_epo_abstract_candidates,
 )
 from patent_review.model_client import ModelTechnicalError  # noqa: E402
 from patent_review.runner import (  # noqa: E402
@@ -1807,6 +1808,80 @@ class M32FormalTest(unittest.TestCase):
                     client.abstracts(request),
                     {"status": "failed", "error_class": "mcp_protocol_error"},
                 )
+
+    def test_epo_abstract_projection_keeps_found_order_and_skips_unavailable(self):
+        numbers = ["EP1234567A1", "EP1234568A1"]
+        evidence = {
+            "provider": "epo",
+            "tool": "get_patent_abstracts",
+            "schema_version": "epo-patent-abstracts-evidence-v1",
+            "evidence_schema_version": 1,
+            "request": {"publication_numbers": numbers},
+            "results": [
+                {
+                    "requested_publication_number": numbers[0],
+                    "status": "found",
+                    "publication_number": numbers[0],
+                    "title": "Prior title",
+                    "abstract": "Prior abstract",
+                    "publication_date": "20200102",
+                },
+                {
+                    "requested_publication_number": numbers[1],
+                    "status": "abstract_unavailable",
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "epo-abstracts.json"
+            path.write_text(json.dumps(evidence), encoding="utf-8")
+            self.assertEqual(
+                project_epo_abstract_candidates(path, numbers, "20220102"),
+                [{
+                    "doc_id": numbers[0],
+                    "title": "Prior title",
+                    "abstract": "Prior abstract",
+                    "publication_date": "20200102",
+                }],
+            )
+
+    def test_epo_abstract_projection_rejects_malformed_result_table(self):
+        numbers = ["EP1234567A1", "EP1234568A1"]
+        evidence = {
+            "provider": "epo",
+            "tool": "get_patent_abstracts",
+            "schema_version": "epo-patent-abstracts-evidence-v1",
+            "evidence_schema_version": 1,
+            "request": {"publication_numbers": numbers},
+            "results": [
+                {
+                    "requested_publication_number": numbers[0],
+                    "status": "found",
+                    "publication_number": numbers[0],
+                    "title": "Prior title",
+                    "abstract": "Prior abstract",
+                    "publication_date": "20200102",
+                },
+                {
+                    "requested_publication_number": numbers[1],
+                    "status": "abstract_unavailable",
+                },
+            ],
+        }
+        mutations = (
+            lambda item: item.update(publication_number=numbers[1]),
+            lambda item: item.update(publication_date="20220103"),
+            lambda item: item.update(status="unknown"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for index, mutate in enumerate(mutations):
+                with self.subTest(index=index):
+                    bad = {**evidence, "results": [dict(item) for item in evidence["results"]]}
+                    mutate(bad["results"][0])
+                    path = Path(directory) / f"malformed-{index}.json"
+                    path.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaisesRegex(EpoMcpError, "epo_abstract_evidence_invalid"):
+                        project_epo_abstract_candidates(path, numbers, "20220102")
 
     def test_source_accepts_exact_project_launcher(self):
         with tempfile.TemporaryDirectory() as directory:
