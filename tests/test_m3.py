@@ -2094,9 +2094,36 @@ class M32FormalTest(unittest.TestCase):
             "google_patents_pdf", "google_patents_html",
         )))
         self.assertIs(run.call_args.kwargs["m3_prompts"], source.prompts)
+        self.assertTrue(callable(run.call_args.kwargs["patsnap_search"]))
+        self.assertIs(run.call_args.kwargs["epo_abstracts"], fake_epo.abstracts)
         fake_epo.validate.assert_called_once_with()
         fake_epo.close.assert_called_once_with()
         self.assertEqual(json.loads(output.getvalue())["status"], "compare_selected")
+
+    def test_lazy_patsnap_loads_on_first_search_reuses_and_closes_once(self):
+        source_root = Path("/source")
+        secrets_file = Path("/secrets.toml")
+        fake_source = mock.sentinel.source
+        fake_client = mock.Mock()
+        fake_client.search.side_effect = [{"status": "first"}, {"status": "second"}]
+        with mock.patch(
+            "patent_review.cli.load_patsnap_source", return_value=fake_source
+        ) as load, mock.patch(
+            "patent_review.cli.PatsnapMcpClient", return_value=fake_client
+        ) as client:
+            search, close = cli._lazy_patsnap_tools(source_root, secrets_file)
+            load.assert_not_called()
+            client.assert_not_called()
+            self.assertEqual(search({"query": 1}), {"status": "first"})
+            load.assert_called_once_with(source_root, secrets_file=secrets_file)
+            client.assert_called_once_with(fake_source)
+            fake_client.validate.assert_called_once_with()
+            self.assertEqual(search({"query": 2}), {"status": "second"})
+            self.assertEqual(load.call_count, 1)
+            self.assertEqual(client.call_count, 1)
+            close()
+            close()
+        fake_client.close.assert_called_once_with()
 
 
 class M3SchemaRepairTest(unittest.TestCase):

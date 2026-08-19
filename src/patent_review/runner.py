@@ -53,6 +53,8 @@ from .model_client import (
     invoke_model,
     technical_error_class,
 )
+from .epo_mcp import project_epo_abstract_candidates
+from .patsnap_mcp import project_patsnap_materialize_publication_numbers
 from .public_doi import (
     PUBLIC_DOI_ERROR_CLASSES,
     PUBLIC_DOI_MAX_BYTES,
@@ -177,6 +179,8 @@ doc_id from a usable epo_search receipt; never invent, normalize, or reorder an 
 Use EPO OPS CQL assignment syntax such as `(ta=interface AND ta=message AND
 ta=generat*)`; never use `ta any`, `ti any`, `all`, or `pd <=`. The Runner applies the
 cutoff separately. An `epo_cql_invalid` receipt means correct this syntax before retrying.
+For gap_search, call gap_search first; if it fails, you may call epo_search. For
+novelty_search, use only epo_search.
 The Runner owns persistence, call budgets, later rounds, and output files.""",
     "screen": """You are the formal M3 single-candidate patent Screen Agent. Read the exact
 Runner-provided Search result first. Assess only the supplied candidate against the search
@@ -4743,6 +4747,17 @@ def create_langchain_m3_agent(
         with tool_lock:
             return active_context["epo_search"](query)
 
+    def gap_search(query: str) -> dict:
+        """Run the bounded PatSnap-to-EPO gap search when the Runner allows it."""
+        with tool_lock:
+            if active_context.get("search_goal") != "gap_search":
+                return {"status": "failed", "error_class": "source_not_allowed"}
+            if not all(callable(active_context.get(name)) for name in (
+                "patsnap_search", "epo_abstracts", "gap_search",
+            )):
+                return {"status": "failed", "error_class": "unavailable"}
+            return active_context["gap_search"](query)
+
     def fetch_source(source: str, doc_id: str) -> dict:
         """Acquire one exact publication from one Runner-approved source."""
         with tool_lock:
@@ -4765,7 +4780,7 @@ def create_langchain_m3_agent(
             return result
 
     tools = {
-        "search": [read_file, epo_search],
+        "search": [read_file, epo_search, gap_search],
         "screen": [read_file],
         "fetch": [read_file, fetch_source, submit_fetch, finish_fetch],
         "npl_fetch": [read_file, fetch_source, submit_fetch, finish_fetch],
@@ -6975,6 +6990,8 @@ def _run_m3(
     candidate_position: int = 1,
     full_receipt_screening: bool = False,
     stop_after_screen: bool = False,
+    patsnap_search: Callable[[dict], object] | None = None,
+    epo_abstracts: Callable[[dict], object] | None = None,
 ) -> dict:
     search_key = f"search:{round_id}"
     screen_key = (
@@ -6999,6 +7016,240 @@ def _run_m3(
 
             def read_file(path):
                 return _read_agent_file(workspace, context, search_key, next_seq(), path)
+
+            def gap_search(query):
+                failure = {"status": "failed", "error_class": "gap_search_failed"}
+                if round_context is None or round_context.get("search_goal") != "gap_search":
+                    return {"status": "failed", "error_class": "source_not_allowed"}
+                if not callable(patsnap_search) or not callable(epo_abstracts):
+                    return {"status": "failed", "error_class": "unavailable"}
+                if not isinstance(query, str) or not query.strip() or len(query) > 3000:
+                    return failure
+                if "TACD" not in query.upper():
+                    return failure
+
+                evidence_dir = workspace / context["_attempt_dir"] / "evidence"
+                evidence_dir.mkdir(parents=True, exist_ok=True)
+                temporary_paths = []
+
+                def temporary_path(prefix):
+                    descriptor, value = tempfile.mkstemp(
+                        prefix=f".{prefix}_", suffix=".json", dir=evidence_dir
+                    )
+                    os.close(descriptor)
+                    path = Path(value)
+                    path.unlink()
+                    temporary_paths.append(path)
+                    return path
+
+                def remove_temporary_paths():
+                    for path in temporary_paths:
+                        try:
+                            if path.is_file() or path.is_symlink():
+                                path.unlink()
+                        except OSError:
+                            pass
+
+                def end_provider(
+                    call_seq, response, *, success, artifact=None, summary=None
+                ):
+                    _record_tool_end(
+                        database, case_id, search_key, context["_attempt_id"], call_seq,
+                        {"status": "success" if success else "failed"},
+                        error_class=None if success else "gap_search_failed",
+                        result_summary=summary or {
+                            "status": "success" if success else "failed",
+                            "error_class": None if success else "gap_search_failed",
+                        },
+                        artifact=artifact,
+                        include_size=False,
+                    )
+
+                patsnap_output = temporary_path("gap_patsnap")
+                patsnap_request = {
+                    "query_text": query,
+                    "probe": False,
+                    "max_results": 80,
+                    "pub_date_before": inputs["task_info"]["prior_art_cutoff_date"],
+                    "output_file": str(patsnap_output.resolve()),
+                    "workspace_root": str(workspace.resolve()),
+                }
+                patsnap_seq = next_seq()
+                _record_tool_start(
+                    database, case_id, search_key, context["_attempt_id"], patsnap_seq,
+                    "patsnap_search", execution_profile=profile,
+                    args={
+                        "query_sha256": hashlib.sha256(query.encode()).hexdigest(),
+                        "probe": False, "max_results": 80,
+                        "pub_date_before": patsnap_request["pub_date_before"],
+                    },
+                )
+                patsnap_artifact = None
+                try:
+                    response = patsnap_search(patsnap_request)
+                    if (
+                        not isinstance(response, dict)
+                        or response.get("status") != "success"
+                        or response.get("saved_to") != patsnap_request["output_file"]
+                        or type(response.get("total_results")) is not int
+                        or not 1 <= response["total_results"] <= 80
+                        or type(response.get("returned_results")) is not int
+                        or not 1 <= response["returned_results"] <= response["total_results"]
+                    ):
+                        end_provider(patsnap_seq, response, success=False)
+                        remove_temporary_paths()
+                        return failure
+                    relative = patsnap_output.resolve().relative_to(workspace.resolve()).as_posix()
+                    payload = secure_path(workspace, relative, must_exist=True).read_bytes()
+                    patsnap_artifact = _register_bytes(
+                        database, workspace, case_id, search_key, context["_attempt_id"],
+                        context["_attempt_dir"],
+                        f"evidence/gap_patsnap_{calls['tool_seq']:03d}.json",
+                        "search_receipt", payload,
+                    )
+                    numbers = project_patsnap_materialize_publication_numbers(
+                        secure_path(
+                            workspace, patsnap_artifact["relative_path"], must_exist=True
+                        )
+                    )
+                    known = {
+                        canonical
+                        for value in round_context.get("known_doc_ids", ())
+                        if (canonical := _canonical_doc_id(value)) is not None
+                    }
+                    numbers = [
+                        number for number in numbers
+                        if (_canonical_doc_id(number) or number) not in known
+                    ]
+                    if not numbers:
+                        end_provider(
+                            patsnap_seq, response, success=False,
+                            artifact=patsnap_artifact,
+                        )
+                        remove_temporary_paths()
+                        return failure
+                    end_provider(
+                        patsnap_seq, response, success=True,
+                        artifact=patsnap_artifact,
+                        summary={
+                            "status": "success",
+                            "candidate_count": len(numbers),
+                            "evidence_path": patsnap_artifact["relative_path"],
+                        },
+                    )
+                except (ArtifactError, BusinessRuleError, M2Error, sqlite3.Error):
+                    end_provider(
+                        patsnap_seq, {"status": "failed"}, success=False,
+                        artifact=patsnap_artifact,
+                    )
+                    remove_temporary_paths()
+                    raise
+                except Exception:
+                    end_provider(
+                        patsnap_seq, {"status": "failed"}, success=False,
+                        artifact=patsnap_artifact,
+                    )
+                    remove_temporary_paths()
+                    return failure
+
+                epo_output = temporary_path("gap_epo")
+                epo_request = {
+                    "publication_numbers": numbers,
+                    "output_file": str(epo_output.resolve()),
+                    "workspace_root": str(workspace.resolve()),
+                }
+                epo_seq = next_seq()
+                _record_tool_start(
+                    database, case_id, search_key, context["_attempt_id"], epo_seq,
+                    "epo_abstracts", execution_profile=profile,
+                    args={"publication_count": len(numbers)},
+                )
+                epo_artifact = None
+                try:
+                    response = epo_abstracts(epo_request)
+                    if (
+                        not isinstance(response, dict)
+                        or response.get("status") != "success"
+                        or response.get("saved_to") != epo_request["output_file"]
+                    ):
+                        end_provider(epo_seq, response, success=False)
+                        return failure
+                    relative = epo_output.resolve().relative_to(workspace.resolve()).as_posix()
+                    payload = secure_path(workspace, relative, must_exist=True).read_bytes()
+                    epo_artifact = _register_bytes(
+                        database, workspace, case_id, search_key, context["_attempt_id"],
+                        context["_attempt_dir"],
+                        f"evidence/gap_epo_{calls['tool_seq']:03d}.json",
+                        "search_receipt", payload,
+                    )
+                    candidates = project_epo_abstract_candidates(
+                        secure_path(
+                            workspace, epo_artifact["relative_path"], must_exist=True
+                        ),
+                        numbers,
+                        inputs["task_info"]["prior_art_cutoff_date"],
+                    )
+                    if not candidates:
+                        end_provider(
+                            epo_seq, response, success=False, artifact=epo_artifact,
+                            summary={
+                                "status": "failed",
+                                "error_class": "gap_search_failed",
+                                "candidate_count": 0,
+                                "evidence_path": epo_artifact["relative_path"],
+                            },
+                        )
+                        return failure
+                    end_provider(
+                        epo_seq, response, success=True, artifact=epo_artifact,
+                        summary={
+                            "status": "success",
+                            "candidate_count": len(candidates),
+                            "evidence_path": epo_artifact["relative_path"],
+                        },
+                    )
+                except (ArtifactError, BusinessRuleError, M2Error, sqlite3.Error):
+                    end_provider(
+                        epo_seq, {"status": "failed"}, success=False,
+                        artifact=epo_artifact,
+                    )
+                    raise
+                except Exception:
+                    end_provider(
+                        epo_seq, {"status": "failed"}, success=False,
+                        artifact=epo_artifact,
+                    )
+                    return failure
+                finally:
+                    remove_temporary_paths()
+
+                receipt = {
+                    "schema_version": 1,
+                    "source": "gap_search",
+                    "status": "success",
+                    "query": query,
+                    "patsnap_evidence": {
+                        "path": patsnap_artifact["relative_path"],
+                        "sha256": patsnap_artifact["sha256"],
+                    },
+                    "epo_evidence": {
+                        "path": epo_artifact["relative_path"],
+                        "sha256": epo_artifact["sha256"],
+                    },
+                    "candidates": candidates,
+                }
+                artifact = _register_json(
+                    database, workspace, case_id, search_key, context["_attempt_id"],
+                    context["_attempt_dir"], f"receipts/gap_{len(calls['receipts']) + 1:03d}.json",
+                    "search_receipt", receipt,
+                )
+                result = {
+                    "status": "success", "query": query,
+                    "receipt_path": artifact["relative_path"],
+                    "receipt_sha256": artifact["sha256"], "candidates": candidates,
+                }
+                calls["receipts"].append(result)
+                return result
 
             def search(query):
                 if not isinstance(query, str) or not query.strip() or len(query) > 4000:
@@ -7092,6 +7343,9 @@ def _run_m3(
                 **context,
                 **inputs,
                 "epo_search": search,
+                "gap_search": gap_search,
+                "patsnap_search": patsnap_search,
+                "epo_abstracts": epo_abstracts,
                 "read_file": read_file,
                 "prior_art_cutoff_date": inputs["task_info"]["prior_art_cutoff_date"],
                 "round_id": round_id,
@@ -8530,6 +8784,8 @@ def _run_m4_2_round(
     *,
     round_id: str,
     round_context: Mapping[str, object] | None,
+    patsnap_search: Callable[[dict], object] | None = None,
+    epo_abstracts: Callable[[dict], object] | None = None,
 ) -> tuple[dict, dict, dict]:
     states = []
     position = 1
@@ -8539,6 +8795,7 @@ def _run_m4_2_round(
             epo_search, fetch_source, runtime_candidates, prompts,
             round_id=round_id, round_context=round_context,
             candidate_position=position,
+            patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
         )
         state = _m3_state(
             database, workspace, case_id, round_id, round_context, position
@@ -8972,6 +9229,8 @@ def _run_m4_3(
     round_id: str = "round_001",
     round_context: Mapping[str, object] | None = None,
     prior_coverage: Mapping[str, object] | None = None,
+    patsnap_search: Callable[[dict], object] | None = None,
+    epo_abstracts: Callable[[dict], object] | None = None,
 ) -> dict:
     states = _m4_3_states(database, workspace, case_id, round_id, round_context)
     if states[0]["search"] is None:
@@ -8983,6 +9242,7 @@ def _run_m4_3(
                 epo_search, fetch_source, runtime_candidates, prompts,
                 round_id=round_id, round_context=round_context,
                 full_receipt_screening=True, stop_after_screen=True,
+                patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
             )
         except sqlite3.Error:
             raise
@@ -9024,6 +9284,7 @@ def _run_m4_3(
                 round_id=round_id, round_context=round_context,
                 candidate_position=state["candidate_position"],
                 full_receipt_screening=True, stop_after_screen=True,
+                patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
             )
         except sqlite3.Error:
             raise
@@ -9085,6 +9346,7 @@ def _run_m4_3(
                     round_id=round_id, round_context=round_context,
                     candidate_position=state["candidate_position"],
                     full_receipt_screening=True,
+                    patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
                 )
                 futures.append((state, task_keys, previous, future))
             for state, task_keys, previous, future in futures:
@@ -20485,6 +20747,8 @@ def _run_m4_1(
     prompts: Mapping[str, str],
     *,
     candidate_continuation: bool = False,
+    patsnap_search: Callable[[dict], object] | None = None,
+    epo_abstracts: Callable[[dict], object] | None = None,
 ) -> dict:
     round_1_candidate_selection = round_1_candidate_snapshot = None
     if candidate_continuation:
@@ -20492,6 +20756,7 @@ def _run_m4_1(
             database, workspace, case_id, profile, routes, capacities, agents,
             epo_search, fetch_source, runtime_candidates, prompts,
             round_id="round_001", round_context=None,
+            patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
         )
         round_1_snapshot = _m4_2_round_snapshot(
             case_id, round_1, round_1_candidate_selection, round_1_candidate_snapshot
@@ -20577,6 +20842,7 @@ def _run_m4_1(
             database, workspace, case_id, profile, routes, capacities, agents,
             epo_search, fetch_source, runtime_candidates, prompts,
             round_id="round_002", round_context=round_context,
+            patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
         )
         round_2_snapshot = _m4_2_round_snapshot(
             case_id, round_2, round_2_candidate_selection, round_2_candidate_snapshot
@@ -20586,6 +20852,7 @@ def _run_m4_1(
             database, workspace, case_id, profile, routes, capacities, agents,
             epo_search, fetch_source, runtime_candidates, prompts,
             round_id="round_002", round_context=round_context,
+            patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
         )
         round_2 = _m3_state(database, workspace, case_id, "round_002", round_context)
         round_2_snapshot = _m4_1_round_snapshot(case_id, round_2)
@@ -23306,6 +23573,8 @@ def _run_case_impl(
     public_doi_tools: Mapping[str, Callable[[dict], object]] | None = None,
     m3_agents: Mapping[str, Callable[[dict], object]] | None = None,
     epo_search: Callable[[dict], object] | None = None,
+    patsnap_search: Callable[[dict], object] | None = None,
+    epo_abstracts: Callable[[dict], object] | None = None,
     compare_fetch_source: Callable[[dict], object]
     | Mapping[str, Callable[[dict], object]] | None = None,
     m3_prompts: Mapping[str, str] | None = None,
@@ -23479,6 +23748,7 @@ def _run_case_impl(
                     round_id=m4_3_resume["round_id"],
                     round_context=m4_3_resume["round_context"],
                     prior_coverage=m4_3_resume["prior_coverage"],
+                    patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
                 )
         initial = _technical_state(database, case_id, "coordinator")
 
@@ -23641,6 +23911,7 @@ def _run_case_impl(
                         database, case_workspace, case_id, execution_profile,
                         route_snapshots, capacities, m3_agents or {},
                         epo_search, compare_fetch_source, runtime_candidates, prompts,
+                        patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
                     )
                 if m4_2:
                     return _run_m4_1(
@@ -23648,19 +23919,20 @@ def _run_case_impl(
                         route_snapshots, capacities, m3_agents or {},
                         epo_search, compare_fetch_source, runtime_candidates,
                         prompts, candidate_continuation=True,
+                        patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
                     )
                 result = _run_m3(
                     database, case_workspace, case_id, execution_profile,
                     route_snapshots, capacities, m3_agents or {},
                     epo_search, compare_fetch_source, runtime_candidates,
-                    prompts,
+                    prompts, patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
                 )
                 if m4_1:
                     return _run_m4_1(
                         database, case_workspace, case_id, execution_profile,
                         route_snapshots, capacities, m3_agents or {},
                         epo_search, compare_fetch_source, runtime_candidates,
-                        prompts,
+                        prompts, patsnap_search=patsnap_search, epo_abstracts=epo_abstracts,
                     )
                 return result
             return {"case_id": case_id, "status": "feature_selected"}
@@ -23702,6 +23974,8 @@ def run_case(
     user_input: str | None = None,
     m5_4: bool = False,
     capture_model_io: bool = False,
+    patsnap_search: Callable[[dict], object] | None = None,
+    epo_abstracts: Callable[[dict], object] | None = None,
     **kwargs,
 ) -> dict:
     if not isinstance(capture_model_io, bool):
@@ -23714,6 +23988,8 @@ def run_case(
             coordinator_agent=coordinator_agent,
             user_input=user_input,
             m5_4=m5_4,
+            patsnap_search=patsnap_search,
+            epo_abstracts=epo_abstracts,
             **kwargs,
         )
 

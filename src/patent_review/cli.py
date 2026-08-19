@@ -18,6 +18,7 @@ from .aminer_mcp import AminerMcpClient, load_aminer_source
 from .anna_mcp import AnnaMcpClient, load_anna_source
 from .epo_mcp import EpoMcpClient, load_patent_source
 from .pdf_mcp import OcrMcpClient, PdfMcpClient, load_ocr_source, load_pdf_source
+from .patsnap_mcp import PatsnapMcpClient, load_patsnap_source
 from .public_doi import PublicDoiClient
 from .google_patents import (
     formal_compare_fetch_sources,
@@ -77,6 +78,27 @@ def _mcp_caller_root(workspace_root: Path) -> Path:
     if workspace is None:
         raise ConfigError("formal MCP workspace root must be inside a workspace directory")
     return workspace.parent
+
+
+def _lazy_patsnap_tools(source_root: Path, secrets_file: Path):
+    client = None
+
+    def search(request):
+        nonlocal client
+        if client is None:
+            client = PatsnapMcpClient(
+                load_patsnap_source(source_root, secrets_file=secrets_file)
+            )
+            client.validate()
+        return client.search(request)
+
+    def close():
+        nonlocal client
+        if client is not None:
+            client.close()
+            client = None
+
+    return search, close
 
 
 @contextmanager
@@ -687,6 +709,8 @@ def main(argv: list[str] | None = None) -> int:
                 locked_anna_tools = None
                 locked_pdf_tools = None
                 public_doi_tools = None
+                patsnap_search = None
+                close_patsnap = None
                 try:
                     base_m3 = (
                         not any((
@@ -768,6 +792,9 @@ def main(argv: list[str] | None = None) -> int:
                         source = load_patent_source(source_root)
                         epo = EpoMcpClient(source)
                         epo.validate()
+                        patsnap_search, close_patsnap = _lazy_patsnap_tools(
+                            source_root, args.secrets_file
+                        )
                         compare_sources = formal_compare_fetch_sources()
                         compare_sources["epo_fulltext"] = epo.fetch
                     result = run_case(
@@ -811,6 +838,8 @@ def main(argv: list[str] | None = None) -> int:
                                 if epo is None
                                 else {
                                     "epo_search": epo.search,
+                                    "epo_abstracts": epo.abstracts,
+                                    "patsnap_search": patsnap_search,
                                     "compare_fetch_source": compare_sources,
                                     "m3_prompts": source.prompts,
                                 }
@@ -899,6 +928,8 @@ def main(argv: list[str] | None = None) -> int:
                         aminer.close()
                     if epo is not None:
                         epo.close()
+                    if close_patsnap is not None:
+                        close_patsnap()
                     if anna is not None:
                         anna.close()
                     if pdf_mcp is not None:
