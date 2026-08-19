@@ -27,8 +27,9 @@ arbitrary document or path and does not rewrite M4.12b1 history.
 - A decline is an explicit `user_declined` or `manual_abandoned` action. Its
   receipt contains only safe candidate/barrier identity, enum, timestamp,
   sequence, and hash/count summaries. It is not coverage and never creates a
-  Compare. A closed barrier with remaining gaps is `incomplete/manual_exhausted`,
-  not Judge-ready.
+  Compare. A closed barrier with remaining gaps is `incomplete/manual_exhausted`;
+  M5.1 may proceed from the remaining validated Compare evidence only after every
+  candidate has such an explicit resolution.
 
 ## Deferred
 

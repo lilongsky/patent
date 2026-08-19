@@ -44,6 +44,7 @@ class M51Test(unittest.TestCase):
 
         def judge(context):
             packet = json.loads(context["read_file"](context["packet_path"]))
+            self.assertFalse(any(key.startswith("fulltext_") for key in packet["inputs"]))
             for path, _sha256 in packet["inputs"].values():
                 context["read_file"](path)
                 reads.append(path)
@@ -85,10 +86,30 @@ class M51Test(unittest.TestCase):
         )
 
         self.assertEqual(result["status"], "m5_1_judge_selected")
-        self.assertEqual(len(reads), 6)
+        self.assertEqual(len(reads), 4)
         self.assertIsNotNone(
             current_selection(self.base.database, test_m3.CASE_ID, runner.M51_TASK_KEY)
         )
+
+    def test_injected_packet_does_not_require_duplicate_tool_read(self):
+        self._complete_m4()
+
+        def judge(context):
+            read_file = context["read_file"]
+            return self._judge({
+                **context,
+                "read_file": lambda path: (
+                    json.dumps(context["packet"])
+                    if path == context["packet_path"]
+                    else read_file(path)
+                ),
+            })
+
+        result = runner.run_case(
+            self.base.workspace_root, test_m3.CASE_ID, fetch_sources={},
+            m5_1=True, judge_agent=judge,
+        )
+        self.assertEqual(result["status"], "m5_1_judge_selected")
 
     def _judge_request(self, calls):
         def judge(context):
@@ -569,7 +590,7 @@ class M51IncompleteTest(unittest.TestCase):
         self.assertEqual(result["waiting_input_type"], "manual_paper_pdf")
         self.assertEqual(calls, [])
 
-    def test_manual_exhausted_returns_incomplete_without_judge_call(self):
+    def test_user_declined_manual_exhausted_runs_judge(self):
         self.base.base.manual_docs = {"paper-b"}
         self.base.base.compare_mode = "round2_gap"
         self.base.base._baseline()
@@ -589,16 +610,19 @@ class M51IncompleteTest(unittest.TestCase):
             barrier_sha256=barrier["artifact_sha256"],
         )
         calls = []
+        def judge(context):
+            calls.append(1)
+            return M51Test._judge(context)
+
         result = runner.run_case(
             self.base.base.workspace_root,
             self.base.base.case_id,
             fetch_sources={},
             m5_1=True,
-            judge_agent=lambda _context: calls.append(1),
+            judge_agent=judge,
         )
-        self.assertEqual(result["status"], "waiting_incomplete")
-        self.assertEqual(result["waiting_input_type"], "manual_exhausted")
-        self.assertEqual(calls, [])
+        self.assertEqual(result["status"], "m5_1_judge_selected")
+        self.assertEqual(calls, [1])
 
 
 class M51M4Test(unittest.TestCase):

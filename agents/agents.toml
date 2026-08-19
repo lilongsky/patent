@@ -91,7 +91,7 @@ kind = "chat"
 tier = "pro"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = {}
+request_options = { timeout = 300 }
 
 [[agents.judge.candidates]]
 provider = "packycode"
@@ -101,7 +101,7 @@ kind = "chat"
 tier = "pro"
 reasoning_effort = "max"
 capabilities = ["text", "tool_calling", "structured_output"]
-request_options = {}
+request_options = { timeout = 300 }
 
 [agents.feature]
 model = "gpt_5_6_luna"

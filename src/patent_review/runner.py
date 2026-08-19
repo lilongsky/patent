@@ -20332,6 +20332,23 @@ def _m51_gate(
         value = selected[1]
         if task_key == M412B1_MANUAL_TASK_KEY:
             return False, "manual_paper_pdf", "incomplete"
+        if (
+            value.get("status") == "closed"
+            and value.get("termination_reason") == "manual_exhausted"
+        ):
+            manual = _selection_json(
+                database, workspace, case_id, M412B1_MANUAL_TASK_KEY,
+            )
+            history = None if manual is None else _m412b2_history(
+                database, workspace, case_id, manual[0], manual[1],
+            )
+            if (
+                history is None
+                or history["selections"][-1] != selected[0]
+                or history["values"][-1] != value
+            ):
+                raise M2Error("M5.1 manual resolution history is invalid")
+            return True, None, "incomplete"
         if value.get("status") != "closed" or value.get("coverage_status") != "complete":
             return False, value.get("termination_reason") or "incomplete", "incomplete"
         return True, None, "complete"
@@ -20482,9 +20499,6 @@ def _m51_build_packet(
     for index, compare in enumerate(compares, 1):
         packet_inputs[f"compare_{index:03d}"] = [
             compare["artifact_path"], compare["artifact_sha256"],
-        ]
-        packet_inputs[f"fulltext_{index:03d}"] = [
-            compare["fulltext"]["path"], compare["fulltext"]["sha256"],
         ]
     packet = {
         "schema_version": M51_SCHEMA_VERSION,
@@ -20748,7 +20762,7 @@ def _run_m5_1(
             **{path: sha256 for path, sha256 in packet["inputs"].values()},
         }
         calls = {"seq": 0}
-        reads = set()
+        reads = {packet_artifact["relative_path"]}
         submission = {}
 
         def read_file(relative_path: str) -> str:
@@ -21024,7 +21038,7 @@ def _m52_judge(
         for value in packet["inputs"].values():
             allowed[value[0]] = value[1]
         calls = {"seq": 0}
-        reads = set()
+        reads = {packet_artifact["relative_path"]}
         submission = {}
 
         def read_file(relative_path: str) -> str:
