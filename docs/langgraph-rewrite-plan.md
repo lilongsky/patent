@@ -240,6 +240,15 @@ authors、全文、URL、path 或 provider body；空 barrier 保持案件 activ
 - retry/fallback、崩溃恢复、用户 PDF、并发、复用、篡改检测、selection 回滚全部通过。
 - 用户人工审核真实 Judge 结论、证据链和最终报告。
 
+2026-08-20 检查点：`CN115563934A` 已在真实 provider/MCP 链路完成，案件状态为
+`completed / m5_3_report_selected`；Judge 选中
+`attempts/judge_m5-1/attempt_009/result.json`（SHA-256
+`90d536c775aabec9019bc5049ad9e10b34fa0c450a1bd19e952de2821af31b2e`），最终报告选中
+`report_attempt_001.md`（SHA-256
+`1202186d5ee5ad143bae718f4cdf64158b6173feecc41d791641b155820558b0`），并已完成人工审核。
+该检查点不代表 M6 完成：报告内容可接受但所用 Agent/MCP 基线已落后，须先对齐
+`Codex/patent` 的现行合同，再完成多协议 smoke test 与整体验收门。
+
 只有全部通过后：
 
 - 删除 Claude Code 入口、旧状态写入器和旧报告转换器。
