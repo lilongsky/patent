@@ -47,7 +47,7 @@ PATSNAP_TOOL_SCHEMAS = {
             },
             "workspace_root": {
                 "type": "string",
-                "description": "绝对案件根；必须位于 MCP_CALLER_WORKSPACE_ROOT/workspace/<case> 并含 workflow_state.json。",
+                "description": "绝对案件根；解析后必须位于 MCP_CALLER_WORKSPACE_ROOT 下，且相对路径的末尾前组件中包含 workspace（支持 workspace/<run>/<case> 和 caller/patent/workspace/<case>），并含普通非符号链接文件 workflow_state.json 或 workflow.sqlite。",
             },
         },
     },
@@ -255,16 +255,24 @@ class PatsnapMcpClient:
             raise PatsnapMcpError(PATSNAP_WORKSPACE_ERROR)
         try:
             workspace = Path(value).resolve(strict=True)
-            if not workspace.is_dir() or workspace.parent.name != "workspace":
+            if not workspace.is_dir():
                 raise PatsnapMcpError(PATSNAP_WORKSPACE_ERROR)
-            state = workspace / "workflow_state.json"
-            if state.is_symlink() or not state.is_file():
+            workspace_ancestor = next(
+                (ancestor for ancestor in workspace.parents if ancestor.name == "workspace"),
+                None,
+            )
+            if workspace_ancestor is None:
+                raise PatsnapMcpError(PATSNAP_WORKSPACE_ERROR)
+            if not any(
+                not (sentinel := workspace / name).is_symlink() and sentinel.is_file()
+                for name in ("workflow_state.json", "workflow.sqlite")
+            ):
                 raise PatsnapMcpError(PATSNAP_WORKSPACE_ERROR)
         except PatsnapMcpError:
             raise
         except (OSError, ValueError):
             raise PatsnapMcpError(PATSNAP_WORKSPACE_ERROR) from None
-        return workspace.parent.parent
+        return workspace_ancestor.parent
 
     @staticmethod
     def _validate_request(request: object) -> dict:

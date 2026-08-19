@@ -402,7 +402,7 @@ FAKE_EPO_SCHEMAS = {
             },
             "workspace_root": {
                 "type": "string",
-                "description": "绝对案件根；必须位于 MCP_CALLER_WORKSPACE_ROOT/workspace/<case> 并含 workflow_state.json。",
+                "description": "绝对案件根；解析后必须位于 MCP_CALLER_WORKSPACE_ROOT 下，且相对路径的末尾前组件中包含 workspace（支持 workspace/<run>/<case> 和 caller/patent/workspace/<case>），并含普通非符号链接文件 workflow_state.json 或 workflow.sqlite。",
             },
         },
     },

@@ -91,6 +91,22 @@ class PatsnapClientTest(unittest.TestCase):
             self.assertEqual(calls[0]["params"]["name"], "search_patents")
             self.assertEqual(calls[0]["params"]["arguments"]["query_text"], "TACD:(battery)")
 
+    def test_nested_sqlite_workspace_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            client, _ = self._client(parent)
+            self.addCleanup(client.close)
+            workspace = parent / "project" / "workspace" / "run-001" / "CN1"
+            workspace.mkdir(parents=True)
+            (workspace / "workflow.sqlite").write_bytes(b"SQLite format 3\x00")
+            result = client.search({
+                "query_text": "TACD:(battery)",
+                "output_file": str(workspace / "evidence.json"),
+                "workspace_root": str(workspace),
+            })
+            self.assertEqual(result["status"], "success")
+            self.assertEqual(client.process_caller_root, (parent / "project").resolve())
+
     def test_schema_drift_and_malformed_response_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             parent = Path(directory)
@@ -116,7 +132,6 @@ class PatsnapClientTest(unittest.TestCase):
             parent = Path(directory)
             client, log = self._client(parent)
             bad_workspace = _workspace(parent, state=False)
-            (bad_workspace / "workflow.sqlite").write_bytes(b"sqlite")
             result = client.search({
                 "query_text": "TACD:(battery)",
                 "output_file": str(bad_workspace / "evidence.json"),
