@@ -261,6 +261,16 @@ Anthropic-compatible 路由调用 Haiku 别名（实际映射为 DeepSeek Flash�
 至此三种协议的独立真实 smoke 均通过；本机代理地址和凭据未写入仓库。PackyCode
 Anthropic profile 的 Kimi 授权问题仍保留为该候选自身的配置问题，正式 Agent 路由未自动换模型。
 
+2026-08-20 当前合同已对齐 `Codex/patent` 的 `runtime/codex@c0aad431`：13 个 Agent
+与 5 个 Skill 的 aggregate SHA-256 为
+`06d595373851f3123cdc04dc3165d140dedc1d0e8aa2a3c6a4b594d44b920f63`。相对 canary
+所用合同，本次 source 变化仅补齐显式 `model_reasoning_effort`，未修改业务 prompt。PatSnap
+正式客户端另以隔离 workspace 完成真实 P002 probe：`status=success`、`total_results=38625`，
+query SHA-256 为 `3adb07fd6629d28ba258d2cbd67153a5fbc28ce1ea00976369e4fb1deaab1728`，
+脱敏证据 SHA-256 为 `1c870b95ee69e359e1e249805f2a63cebd9beede3c36e7e457d3f96276fc2961`；
+该 probe 未写入已完成案件。由此 M6 的非破坏性功能验收完成；删除旧 Claude Code 入口等最终
+切换动作仍保持显式、独立处理。
+
 只有全部通过后：
 
 - 删除 Claude Code 入口、旧状态写入器和旧报告转换器。
