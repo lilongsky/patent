@@ -134,6 +134,12 @@ AMENDMENT_REVIEW_CONFIG_KEY = "amendment_review"
 AMENDMENT_REVIEW_MODELS = {
     AMENDMENT_REVIEW_CONFIG_KEY: ("gpt_5_6_luna", "max"),
 }
+REPLY_REVIEW_PRECHECK_SCHEMA_VERSION = 2
+REPLY_REVIEW_ROLE = "reply-review"
+REPLY_REVIEW_CONFIG_KEY = "reply_review"
+REPLY_REVIEW_MODELS = {
+    REPLY_REVIEW_CONFIG_KEY: ("gpt_5_6_luna", "max"),
+}
 M54_TASK_KEY = "coordinator"
 REPLY_INPUT_ROLES = (
     "previous_office_action",
@@ -189,6 +195,28 @@ Return exactly one JSON object (no prose, no Markdown fence) with exactly these 
 The Runner derives the gate status; do not return a gate or claim that a legal review is
 complete. `input_hashes` must reproduce every role/hash in the selected manifest exactly.
 """
+REPLY_REVIEW_PRECHECK_PROMPT = """You are the local precheck for a Chinese patent office-action reply.
+Use only the Runner-supplied selected files and evidence pointers. Do not use MCP, PatSnap,
+web search, fetch, OCR, or any network, and do not write files. This is a routing precheck,
+not a final opinion and not reply drafting.
+
+Read the supplied packet and every selected file before deciding. For each applicant point,
+state whether the limitation is explicit, necessarily implied, absent, or ambiguous in the
+current claims; whether it undermines the prior novelty/inventive-step reasoning; whether
+the outcome may change; and whether the selected Feature/Compare/Judge chain covers it.
+Apply the Chinese patent examination boundary: do not silently import description matter
+into the claims, and do not treat a new prior-art search as part of this task.
+
+The Runner derives the route from your ordered point judgments; do not return a route, a
+new-evidence flag, or a search flag. The two rerun routes only plan work; this stage never
+runs them. If selected evidence is missing or cannot be bound, report the point as
+uncertain or not covered.
+
+Return one JSON object only (a single JSON code fence is accepted) with exactly the schema
+described in the user packet: schema_version 2, phase precheck, case/task/attempt identity,
+reply-round/notice identity, input manifest and amendment pointers, basis_ids,
+and ordered points. Do not return route, new-prior-art/search flags, a final outcome,
+disposition, reply_plan, or prose outside the JSON object."""
 REPORT_REQUIRED_HEADINGS = (
     "## 一、结论速览",
     "## 二、审查依据和判断标准",
@@ -569,6 +597,40 @@ class AmendmentReviewAgentResultSchema(TypedDict):
     reason: str
 
 
+@with_config(ConfigDict(extra="forbid", strict=True))
+class ReplyReviewPointSchema(TypedDict):
+    point_id: int
+    basis_id: str
+    challenge_status: Literal[
+        "none", "denied", "evidence_requested", "denied_and_evidence_requested"
+    ]
+    used_in_prior_office_action: bool
+    argument_summary: str
+    claim_basis: Literal["explicit", "necessarily_implied", "absent", "ambiguous"]
+    argument_merit: Literal["supported", "unsupported", "needs_recheck"]
+    outcome_impact: Literal["none", "may_change", "changes"]
+    chain_coverage: Literal["covered", "not_covered", "uncertain"]
+    counterfactual_issue: NotRequired[str]
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class ReplyReviewPrecheckAgentResultSchema(TypedDict):
+    schema_version: Literal[2]
+    phase: Literal["precheck"]
+    case_id: str
+    task_key: str
+    attempt_id: str
+    reply_round_id: str
+    notice_round: int
+    input_manifest_file: str
+    input_manifest_sha256: str
+    input_hashes: dict[str, str]
+    amendment_review_file: str
+    amendment_review_sha256: str
+    basis_ids: list[str]
+    points: list[ReplyReviewPointSchema]
+
+
 class M2Error(BusinessRuleError):
     pass
 
@@ -700,6 +762,7 @@ def _execution_routes(profile: str, routes: Mapping[str, dict] | None) -> dict[s
             **JUDGE_MODELS,
             **REPORT_MODELS,
             **AMENDMENT_REVIEW_MODELS,
+            **REPLY_REVIEW_MODELS,
         }
         for role, (model, effort) in contracts.items():
             candidate = {
@@ -1612,6 +1675,26 @@ def _amendment_review_model_output(value: object) -> dict:
         raise M2Error("amendment_review_structured_output_invalid") from None
 
 
+def _reply_review_precheck_model_output(value: object) -> dict:
+    try:
+        if isinstance(value, str):
+            value = _m3_structured_response(
+                {"messages": [{"type": "ai", "content": value}]},
+                ReplyReviewPrecheckAgentResultSchema,
+            )
+        elif isinstance(value, Mapping) and "structured_response" in value:
+            value = value["structured_response"]
+        elif isinstance(value, Mapping) and "messages" in value:
+            value = _m3_structured_response(value, ReplyReviewPrecheckAgentResultSchema)
+        if not isinstance(value, Mapping):
+            raise ValueError("reply review precheck output must be an object")
+        return dict(TypeAdapter(ReplyReviewPrecheckAgentResultSchema).validate_python(
+            value, strict=True,
+        ))
+    except (LookupError, TypeError, ValueError):
+        raise M2Error("reply_review_precheck_structured_output_invalid") from None
+
+
 def _validate_amendment_review_model_output(
     value: Mapping[str, object],
     manifest: Mapping[str, object],
@@ -1724,6 +1807,251 @@ def _amendment_review_response(
     }
 
 
+def _reply_review_precheck_task_key(notice_round: int) -> str:
+    if (
+        isinstance(notice_round, bool)
+        or not isinstance(notice_round, int)
+        or not 2 <= notice_round <= 99
+    ):
+        raise M2Error("notice_round must be an integer from 2 through 99")
+    return f"reply-review-precheck:oa_{notice_round:02d}"
+
+
+def _reply_review_selected_evidence(
+    database: Path, workspace: Path, case_id: str,
+) -> dict | None:
+    selected = _selection_json(database, workspace, case_id, M51_TASK_KEY)
+    if selected is None:
+        return None
+    judge_selected = _m53_selected_judge(database, workspace, case_id)
+    if judge_selected is None:
+        raise M2Error("selected Judge evidence is incomplete")
+    judge_selection, judge_result, judge_packet = judge_selected
+    current_packet, _required = _m51_build_packet(database, workspace, case_id)
+    if current_packet != judge_packet:
+        raise M2Error("selected Judge evidence does not match current inputs")
+    return {
+        "selected_task_info": dict(current_packet["selected_task_info"]),
+        "selected_feature": dict(current_packet["selected_feature"]),
+        "selected_judge": _m48_pointer(judge_selection, M51_TASK_KEY),
+        "judge_packet": {
+            "path": judge_result.get("packet_path"),
+            "sha256": judge_result.get("packet_sha256"),
+        },
+        "compares": [dict(compare) for compare in current_packet["compares"]],
+    }
+
+
+def _reply_review_precheck_inputs(
+    database: Path, workspace: Path, case_id: str, notice_round: int,
+) -> tuple[dict, dict, dict | None, dict[str, str], list[str]]:
+    manifest = _selected_reply_input_manifest(
+        database, workspace, case_id, notice_round,
+    )
+    amendment_task_key = _amendment_review_task_key(notice_round)
+    selected = _selection_json(database, workspace, case_id, amendment_task_key)
+    if selected is None:
+        raise M2Error("M7.2 requires the selected M7.1 amendment review")
+    amendment_selection, amendment_value = selected
+    amendment_contract = amendment_value.get("execution_contract")
+    if not isinstance(amendment_contract, Mapping):
+        raise M2Error("selected M7.1 execution contract is missing")
+    _amendment_review_result_contract(
+        database, workspace, case_id, amendment_task_key,
+        amendment_selection, manifest, amendment_value, amendment_contract,
+    )
+    if amendment_value.get("gate", {}).get("status") != "proceed":
+        raise M2Error("M7.2 requires selected M7.1 gate.proceed")
+    evidence = _reply_review_selected_evidence(database, workspace, case_id)
+    allowed: dict[str, str] = {}
+
+    def add(path: object, sha256: object) -> None:
+        if not isinstance(path, str) or not isinstance(sha256, str):
+            raise M2Error("selected reply-review input pointer is invalid")
+        _registered_artifact(database, workspace, case_id, path, sha256)
+        previous = allowed.get(path)
+        if previous is not None and previous != sha256:
+            raise M2Error(f"selected reply-review input hash changed: {path}")
+        allowed[path] = sha256
+
+    add(manifest["manifest_path"], manifest["manifest_sha256"])
+    for item in manifest["inputs"].values():
+        add(item["path"], item["sha256"])
+    add(amendment_selection["artifact_path"], amendment_selection["artifact_sha256"])
+    required_tasks = [manifest["task_key"], amendment_task_key]
+    if evidence is not None:
+        add(evidence["selected_judge"]["artifact_path"], evidence["selected_judge"]["artifact_sha256"])
+        add(evidence["judge_packet"]["path"], evidence["judge_packet"]["sha256"])
+        for key in ("selected_task_info", "selected_feature"):
+            pointer = evidence[key]
+            add(pointer["artifact_path"], pointer["artifact_sha256"])
+            required_tasks.append(pointer["task_key"])
+        for compare in evidence["compares"]:
+            add(compare["artifact_path"], compare["artifact_sha256"])
+            add(compare["fulltext"]["path"], compare["fulltext"]["sha256"])
+            required_tasks.append(compare["task_key"])
+        required_tasks.append(M51_TASK_KEY)
+    packet = {
+        "schema_version": 1,
+        "case_id": case_id,
+        "task_key": _reply_review_precheck_task_key(notice_round),
+        "phase": "precheck",
+        "reply_round_id": manifest["reply_round_id"],
+        "notice_round": notice_round,
+        "selected_manifest": {
+            "path": manifest["manifest_path"],
+            "sha256": manifest["manifest_sha256"],
+        },
+        "selected_amendment_review": _m48_pointer(
+            amendment_selection, amendment_task_key,
+        ),
+        "input_hashes": {
+            role: item["sha256"] for role, item in manifest["inputs"].items()
+        },
+        "selected_evidence": evidence,
+    }
+    return manifest, amendment_selection, evidence, allowed, list(dict.fromkeys(required_tasks))
+
+
+def _validate_reply_review_precheck_model_output(
+    value: Mapping[str, object], manifest: Mapping[str, object],
+    amendment_selection: Mapping[str, object], case_id: str,
+    task_key: str, attempt_id: str,
+) -> dict:
+    expected = {
+        "schema_version": REPLY_REVIEW_PRECHECK_SCHEMA_VERSION,
+        "phase": "precheck",
+        "case_id": case_id,
+        "task_key": task_key,
+        "attempt_id": attempt_id,
+        "reply_round_id": manifest["reply_round_id"],
+        "notice_round": manifest["value"]["notice_round"],
+        "input_manifest_file": manifest["manifest_path"],
+        "input_manifest_sha256": manifest["manifest_sha256"],
+        "input_hashes": {
+            role: item["sha256"] for role, item in manifest["inputs"].items()
+        },
+        "amendment_review_file": amendment_selection["artifact_path"],
+        "amendment_review_sha256": amendment_selection["artifact_sha256"],
+    }
+    for key, expected_value in expected.items():
+        if value.get(key) != expected_value:
+            raise M2Error(f"reply review precheck output {key} does not match selected inputs")
+    basis_ids = value.get("basis_ids")
+    points = value.get("points")
+    if (
+        not isinstance(basis_ids, list) or not basis_ids
+        or any(not isinstance(item, str) or not item.strip() for item in basis_ids)
+        or len(set(basis_ids)) != len(basis_ids)
+        or not isinstance(points, list) or not points
+    ):
+        raise M2Error("reply review precheck basis or points are invalid")
+    seen_points = set()
+    point_basis_ids = []
+    for point in points:
+        if not isinstance(point, Mapping):
+            raise M2Error("reply review precheck point is invalid")
+        point_id = point.get("point_id")
+        if (
+            isinstance(point_id, bool) or not isinstance(point_id, int)
+            or point_id <= 0 or point_id in seen_points
+            or point.get("basis_id") not in basis_ids
+            or not isinstance(point.get("argument_summary"), str)
+            or not point["argument_summary"].strip()
+        ):
+            raise M2Error("reply review precheck point identity is invalid")
+        if "counterfactual_issue" in point and point.get("claim_basis") != "absent":
+            raise M2Error("counterfactual_issue is only valid for absent claim matter")
+        seen_points.add(point_id)
+        point_basis_ids.append(point["basis_id"])
+    if point_basis_ids != basis_ids:
+        raise M2Error("reply review precheck basis order is incomplete")
+    return dict(value)
+
+
+def _reply_review_precheck_route(value: Mapping[str, object], evidence: Mapping[str, object] | None) -> str:
+    if evidence is None:
+        return "blocked_full_review"
+    points = value["points"]
+    if any(
+        point["used_in_prior_office_action"] is False
+        or point["claim_basis"] == "ambiguous"
+        for point in points
+    ):
+        return "blocked_full_review"
+    if any(point["chain_coverage"] == "not_covered" for point in points):
+        return "needs_new_evidence"
+    if any(
+        point["argument_merit"] == "needs_recheck"
+        or point["outcome_impact"] in {"may_change", "changes"}
+        or point["chain_coverage"] == "uncertain"
+        for point in points
+    ):
+        return "needs_recheck"
+    return "reuse_existing_chain"
+
+
+def _reply_review_precheck_result_contract(
+    database: Path, workspace: Path, case_id: str, task_key: str,
+    selection: Mapping[str, object], manifest: Mapping[str, object],
+    amendment_selection: Mapping[str, object], evidence: Mapping[str, object] | None,
+    value: Mapping[str, object], execution_contract: Mapping[str, object],
+) -> dict:
+    if (
+        value.get("schema_version") != REPLY_REVIEW_PRECHECK_SCHEMA_VERSION
+        or value.get("phase") != "precheck"
+        or value.get("case_id") != case_id
+        or value.get("task_key") != task_key
+        or value.get("status") != "completed"
+        or value.get("attempt_id") != selection["attempt_id"]
+        or value.get("execution_contract") != execution_contract
+        or value.get("route") != _reply_review_precheck_route(value, evidence)
+    ):
+        raise M2Error("selected reply review precheck result is invalid")
+    packet_path = value.get("packet_path")
+    packet_sha256 = value.get("packet_sha256")
+    if not isinstance(packet_path, str) or not isinstance(packet_sha256, str):
+        raise M2Error("selected reply review precheck packet pointer is invalid")
+    packet_artifact = _registered_artifact(
+        database, workspace, case_id, packet_path, packet_sha256,
+    )
+    if (
+        packet_artifact["kind"] != "reply_review_precheck_input_packet"
+        or packet_artifact["task_key"] != task_key
+        or packet_artifact["attempt_id"] != selection["attempt_id"]
+    ):
+        raise M2Error("selected reply review precheck packet binding is invalid")
+    result = _validate_reply_review_precheck_model_output(
+        {key: value.get(key) for key in (
+            "schema_version", "phase", "case_id", "task_key", "attempt_id", "reply_round_id",
+            "notice_round", "input_manifest_file",
+            "input_manifest_sha256", "input_hashes", "amendment_review_file",
+            "amendment_review_sha256", "basis_ids", "points",
+        )},
+        manifest, amendment_selection, case_id, task_key, selection["attempt_id"],
+    )
+    del result
+    return dict(value)
+
+
+def _reply_review_precheck_response(
+    case_id: str, task_key: str, selection: Mapping[str, object],
+    value: Mapping[str, object], *, reused: bool,
+) -> dict:
+    return {
+        "case_id": case_id,
+        "task_key": task_key,
+        "status": "reply_review_precheck_reused" if reused else "reply_review_precheck_selected",
+        "route": value["route"],
+        "attempt_id": selection["attempt_id"],
+        "result_path": selection["artifact_path"],
+        "result_sha256": selection["artifact_sha256"],
+        "precheck_path": selection["artifact_path"],
+        "precheck_sha256": selection["artifact_sha256"],
+        "reply_review_calls": 0 if reused else 1,
+    }
+
+
 def create_langchain_amendment_review_agent(
     model: object, case_workspace: Path, prompt: str | None = None,
 ) -> Callable[[dict], object]:
@@ -1762,6 +2090,66 @@ def create_langchain_amendment_review_agent(
             "input_manifest_sha256": context["input_manifest_sha256"],
             "input_hashes": context["input_hashes"],
             "input_files": list(context["allowed_inputs"]),
+        }
+        callbacks = _model_callbacks(
+            context, context["task_key"], hashlib.sha256(system_prompt.encode()).hexdigest(),
+        )
+        with ls.tracing_context(enabled=False):
+            return invoke_model(
+                lambda: graph.invoke(
+                    {"messages": [{"role": "user", "content": json.dumps(message)}]},
+                    {"callbacks": callbacks},
+                )
+            )
+
+    invoke._records_model_calls = True
+    return invoke
+
+
+def create_langchain_reply_review_precheck_agent(
+    model: object, case_workspace: Path, prompt: str | None = None,
+) -> Callable[[dict], object]:
+    from langchain.agents import create_agent
+    import langsmith as ls
+
+    active_context: dict = {}
+    tool_lock = threading.Lock()
+    system_prompt = REPLY_REVIEW_PRECHECK_PROMPT if prompt is None else prompt
+
+    def read_file(relative_path: str) -> str:
+        """Read one Runner-approved selected reply-review artifact."""
+        with tool_lock:
+            return active_context["read_file"](relative_path)
+
+    graph = create_agent(
+        model=model,
+        tools=[read_file],
+        system_prompt=system_prompt,
+        response_format=ToolStrategy(
+            ReplyReviewPrecheckAgentResultSchema, handle_errors=False,
+        ),
+        checkpointer=False,
+        store=None,
+        name=REPLY_REVIEW_ROLE,
+    )
+
+    def invoke(context: dict) -> object:
+        nonlocal active_context
+        active_context = context
+        message = {
+            "case_id": context["case_id"],
+            "task_key": context["task_key"],
+            "attempt_id": context["_attempt_id"],
+            "reply_round_id": context["reply_round_id"],
+            "notice_round": context["notice_round"],
+            "input_manifest_file": context["input_manifest_file"],
+            "input_manifest_sha256": context["input_manifest_sha256"],
+            "input_hashes": context["input_hashes"],
+            "amendment_review_file": context["amendment_review_file"],
+            "amendment_review_sha256": context["amendment_review_sha256"],
+            "packet_path": context["packet_path"],
+            "packet_sha256": context["packet_sha256"],
+            "selected_evidence": context["packet"].get("selected_evidence"),
         }
         callbacks = _model_callbacks(
             context, context["task_key"], hashlib.sha256(system_prompt.encode()).hexdigest(),
@@ -1960,6 +2348,218 @@ def run_amendment_review(
         )
         _update_case(database, case_id, "active", "m7_1_amendment_review_selected")
         return _amendment_review_response(
+            case_id, task_key,
+            {
+                "attempt_id": attempt_id,
+                "artifact_path": artifact["relative_path"],
+                "artifact_sha256": artifact["sha256"],
+            },
+            result,
+            reused=False,
+        )
+
+
+def run_reply_review_precheck(
+    workspace_root: Path,
+    identifier: str,
+    notice_round: int,
+    *,
+    reply_review_agent: Callable[[dict], object] | None = None,
+    execution_profile: str = "fixture",
+    routes: Mapping[str, dict] | None = None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None = None,
+    source_contract_sha256: str | None = None,
+    resume: bool = False,
+) -> dict:
+    """Classify reply-review reuse without running any downstream Agent."""
+    task_key = _reply_review_precheck_task_key(notice_round)
+    route_snapshots = _execution_routes(execution_profile, routes)
+    route = _reply_review_route(route_snapshots)
+    if execution_profile == "fixture" and not callable(reply_review_agent):
+        raise M2Error("M7.2 fixture requires a reply-review precheck agent")
+    if execution_profile == "formal" and reply_review_agent is not None:
+        raise M2Error("formal M7.2 reply-review agent is fixed by the runtime")
+    if execution_profile == "formal" and (
+        runtime_candidates is None or REPLY_REVIEW_CONFIG_KEY not in runtime_candidates
+    ):
+        raise M2Error("M7.2 formal model candidates are not configured")
+    if execution_profile == "formal" and not _source_contract_sha256_ready(
+        source_contract_sha256
+    ):
+        raise M2Error("M7.2 formal 13+5 source contract is not configured")
+    execution_contract = {
+        "source_contract_sha256": source_contract_sha256,
+        "prompt_sha256": hashlib.sha256(
+            REPLY_REVIEW_PRECHECK_PROMPT.encode()
+        ).hexdigest(),
+        "route_config_sha256": route["config_sha256"],
+        "mcp_access": [],
+    }
+    capacities = _m3_capacities()
+    case_id, case_workspace, database = _case_paths(workspace_root, identifier)
+    with case_lock(case_workspace):
+        (
+            manifest, amendment_selection, evidence, allowed, required_tasks,
+        ) = _reply_review_precheck_inputs(
+            database, case_workspace, case_id, notice_round,
+        )
+        packet = {
+            "schema_version": 1,
+            "case_id": case_id,
+            "task_key": task_key,
+            "phase": "precheck",
+            "reply_round_id": manifest["reply_round_id"],
+            "notice_round": notice_round,
+            "execution_contract": execution_contract,
+            "selected_manifest": {
+                "path": manifest["manifest_path"],
+                "sha256": manifest["manifest_sha256"],
+            },
+            "selected_amendment_review": _m48_pointer(
+                amendment_selection, _amendment_review_task_key(notice_round),
+            ),
+            "input_hashes": {
+                role: item["sha256"] for role, item in manifest["inputs"].items()
+            },
+            "selected_evidence": evidence,
+        }
+        selected = _selection_json(database, case_workspace, case_id, task_key)
+        if resume:
+            _interrupt_running(database, case_id, task_key)
+        if selected is not None:
+            selection, value = selected
+            packet_path = value.get("packet_path")
+            packet_sha256 = value.get("packet_sha256")
+            if (
+                value.get("execution_contract") == execution_contract
+                and isinstance(packet_path, str)
+                and isinstance(packet_sha256, str)
+            ):
+                packet_artifact = _registered_artifact(
+                    database, case_workspace, case_id, packet_path, packet_sha256,
+                )
+                try:
+                    existing_packet = json.loads(
+                        (case_workspace / packet_artifact["relative_path"]).read_text(
+                            encoding="utf-8"
+                        )
+                    )
+                except (OSError, UnicodeError, json.JSONDecodeError) as error:
+                    raise M2Error("selected reply review precheck packet is unreadable") from error
+                if existing_packet == packet:
+                    _reply_review_precheck_result_contract(
+                        database, case_workspace, case_id, task_key,
+                        selection, manifest, amendment_selection, evidence,
+                        value, execution_contract,
+                    )
+                    return _reply_review_precheck_response(
+                        case_id, task_key, selection, value, reused=True,
+                    )
+
+        def invoke(context: dict, agent: Callable[[dict], object]) -> object:
+            packet_artifact = _register_json(
+                database, case_workspace, case_id, task_key, context["_attempt_id"],
+                context["_attempt_dir"], "input_packet.json",
+                "reply_review_precheck_input_packet", packet,
+            )
+            reads: set[str] = set()
+            calls = {"seq": 0}
+            read_allowed = {
+                packet_artifact["relative_path"]: packet_artifact["sha256"],
+                **allowed,
+            }
+
+            def read_file(relative_path: str) -> str:
+                if relative_path not in read_allowed:
+                    raise _AgentReadPathError(
+                        "reply-review precheck read_file path is not Runner-approved"
+                    )
+                _registered_artifact(
+                    database, case_workspace, case_id,
+                    relative_path, read_allowed[relative_path],
+                )
+                calls["seq"] += 1
+                reads.add(relative_path)
+                return _read_agent_file(
+                    case_workspace, context, task_key, calls["seq"], relative_path,
+                )
+
+            value_context = {
+                **context,
+                "packet": packet,
+                "packet_path": packet_artifact["relative_path"],
+                "packet_sha256": packet_artifact["sha256"],
+                "reply_round_id": manifest["reply_round_id"],
+                "notice_round": notice_round,
+                "input_manifest_file": manifest["manifest_path"],
+                "input_manifest_sha256": manifest["manifest_sha256"],
+                "input_hashes": packet["input_hashes"],
+                "amendment_review_file": amendment_selection["artifact_path"],
+                "amendment_review_sha256": amendment_selection["artifact_sha256"],
+                "allowed_inputs": tuple(allowed),
+                "read_file": read_file,
+            }
+            try:
+                value = agent(value_context)
+            except M2Error:
+                raise
+            except Exception as error:
+                raise M2Error("reply_review_precheck_agent_failed") from error
+            if set(allowed) - reads:
+                raise _M3RequiredArtifactReadError(
+                    "reply-review precheck required artifact reads were incomplete"
+                )
+            value = _reply_review_precheck_model_output(value)
+            return _validate_reply_review_precheck_model_output(
+                value, manifest, amendment_selection, case_id, task_key,
+                context["_attempt_id"],
+            )
+
+        value, attempt_id, attempt_dir = _m4_4_model(
+            database, case_workspace, case_id, task_key, route,
+            execution_profile, capacities["judge"], invoke, reply_review_agent,
+            None if runtime_candidates is None else runtime_candidates.get(
+                REPLY_REVIEW_CONFIG_KEY
+            ),
+            REPLY_REVIEW_PRECHECK_PROMPT,
+            {"reply_round_id": manifest["reply_round_id"], "notice_round": notice_round},
+            role=REPLY_REVIEW_ROLE,
+            agent_factory=create_langchain_reply_review_precheck_agent,
+        )
+        try:
+            route_name = _reply_review_precheck_route(value, evidence)
+            result = {
+                **value,
+                "status": "completed",
+                "route": route_name,
+                "uses_new_prior_art": False,
+                "automatic_search": False,
+                "execution_contract": execution_contract,
+                "packet_path": f"{attempt_dir}/input_packet.json",
+                "packet_sha256": sha256_file(
+                    case_workspace / f"{attempt_dir}/input_packet.json"
+                )[0],
+            }
+            artifact = _register_json(
+                database, case_workspace, case_id, task_key, attempt_id,
+                attempt_dir, "result.json", "reply_review_precheck_result", result,
+            )
+            terminate_attempt(database, case_id, task_key, attempt_id, "completed")
+        except Exception as error:
+            terminate_attempt(
+                database, case_id, task_key, attempt_id, "failed",
+                error_class="reply_review_precheck_persist_failed",
+            )
+            if isinstance(error, M2Error):
+                raise
+            raise M2Error("reply_review_precheck_persist_failed") from error
+        select_attempt(
+            database, case_workspace, case_id, task_key, attempt_id,
+            artifact["relative_path"], artifact["sha256"], actor="coordinator",
+            expected_role=REPLY_REVIEW_ROLE, required_task_keys=required_tasks,
+        )
+        _update_case(database, case_id, "active", "m7_2_reply_review_precheck_selected")
+        return _reply_review_precheck_response(
             case_id, task_key,
             {
                 "attempt_id": attempt_id,
@@ -6419,6 +7019,18 @@ def _amendment_review_route(routes: Mapping[str, dict]) -> dict:
         for candidate in _route_candidates(route)
     ):
         raise M2Error("M7.1 route contract mismatch: amendment-review")
+    return route
+
+
+def _reply_review_route(routes: Mapping[str, dict]) -> dict:
+    route = routes.get(REPLY_REVIEW_CONFIG_KEY)
+    _model, effort = REPLY_REVIEW_MODELS[REPLY_REVIEW_CONFIG_KEY]
+    if route is None or any(
+        candidate["reasoning_effort_requested"] != effort
+        or candidate.get("tier") not in {"pro", "fixture"}
+        for candidate in _route_candidates(route)
+    ):
+        raise M2Error("M7.2 route contract mismatch: reply-review")
     return route
 
 
