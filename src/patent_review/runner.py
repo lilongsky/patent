@@ -141,6 +141,12 @@ REPLY_REVIEW_CONFIG_KEY = "reply_review"
 REPLY_REVIEW_MODELS = {
     REPLY_REVIEW_CONFIG_KEY: ("gpt_5_6_luna", "max"),
 }
+REPLY_ROLE = "reply"
+REPLY_CONFIG_KEY = "reply"
+REPLY_MODELS = {
+    REPLY_CONFIG_KEY: ("gpt_5_6_luna", "max"),
+}
+REPLY_SCHEMA_VERSION = 1
 M54_TASK_KEY = "coordinator"
 REPLY_INPUT_ROLES = (
     "previous_office_action",
@@ -237,6 +243,22 @@ local identity; never add application_number. route must be reuse_existing_chain
 result must set uses_new_prior_art, automatic_search, existing_evidence_rechecked, and
 full_review_handoff to false. Each reply_plan assessment is a short structured object,
 not a drafted answer. Evidence paths must be selected paths supplied by the Runner."""
+REPLY_PROMPT = """You are the local Markdown reply Agent for one Chinese patent office-action reply.
+Use only the Runner packet and the selected reply-review final result. Read both exact files
+before writing. Do not read, infer, or request M7.0/M7.1/precheck/Judge/Compare/fulltext
+artifacts. Do not use MCP, PatSnap, web search, fetch, OCR, or any network, and do not write
+files. Use only each point's argument_summary and its reply_plan assessment.text; do not add
+professional judgment, facts, evidence, claim numbers, statutes, or conclusions.
+
+Return the complete Markdown body through submit_reply exactly once. Return no JSON, code
+fence, Markdown heading, table, bold text, or footnote. Use the fixed labels "申请人认为："
+and "对此，审查员答复如下：". Under the first label, list every point as （1）、（2）...
+in packet order. Under the second label, answer every point as 针对（1）... in the same order.
+For mixed output, each review_note point must contain 【复核注：...】 and the body must not
+contain "综上". For negative output, omit review notes and end exactly with
+"综上，申请人的意见不具有说服力。". For overcome output, do not say that the applicant's
+opinion is correct, convincing, or persuasive, and do not use the negative concluding sentence.
+"""
 REPORT_REQUIRED_HEADINGS = (
     "## 一、结论速览",
     "## 二、审查依据和判断标准",
@@ -848,6 +870,7 @@ def _execution_routes(profile: str, routes: Mapping[str, dict] | None) -> dict[s
             **REPORT_MODELS,
             **AMENDMENT_REVIEW_MODELS,
             **REPLY_REVIEW_MODELS,
+            **REPLY_MODELS,
         }
         for role, (model, effort) in contracts.items():
             candidate = {
@@ -3199,6 +3222,604 @@ def run_reply_review_final(
         )
 
 
+def _reply_task_key(notice_round: int) -> str:
+    _reply_review_final_task_key(notice_round)
+    return f"reply:oa_{notice_round:02d}"
+
+
+_REPLY_OUTPUT_NAMES = {
+    "negative": "oa_{round:02d}_office_action_response.md",
+    "mixed": "oa_{round:02d}_office_action_response.draft.md",
+    "overcome": "oa_{round:02d}_novelty_inventiveness_overcome_analysis.md",
+}
+_REPLY_POSITIVE_OPINION_RE = re.compile(
+    r"(?:申请人(?:的)?(?:(?:上述|相关|所作)(?:的)?)?|上述|该|相关)"
+    r"(?:意见|陈述|主张|所述|理由|说法)"
+    r"[\s，、：:；;（）()]{0,8}(?:(?:是|为|属)\s*)?"
+    r"(?:正确|成立|有理|合理|有道理|充分|应予采纳|值得采纳|应予支持|具有说服力)"
+)
+
+
+def _reply_validate_markdown(value: object, final_result: Mapping[str, object]) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise M2Error("reply Markdown must be a non-empty string")
+    text = value.strip()
+    if text.startswith("```"):
+        raise M2Error("reply output must be plain Markdown")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, (dict, list)):
+        raise M2Error("reply output must be Markdown, not JSON")
+    lines = [line for line in text.splitlines() if line.strip()]
+    if any(line.lstrip().startswith("#") for line in lines):
+        raise M2Error("reply Markdown must not contain headings")
+    if (
+        any(line.lstrip().startswith("|") or "|---" in line for line in lines)
+        or re.search(r"(?m)^\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$", text)
+        or "<table" in text.casefold()
+    ):
+        raise M2Error("reply Markdown must not contain tables")
+    if re.search(r"\*\*|__", text):
+        raise M2Error("reply Markdown must not contain bold text")
+    if re.search(r"\[\^[^\]\r\n]+\](?::)?", text):
+        raise M2Error("reply Markdown must not contain footnotes")
+    if "申请人认为：" not in text or "对此，审查员答复如下：" not in text:
+        raise M2Error("reply Markdown fixed labels are missing")
+    applicant_start = text.find("申请人认为：")
+    response_start = text.find("对此，审查员答复如下：")
+    if applicant_start < 0 or response_start <= applicant_start:
+        raise M2Error("reply Markdown fixed labels are out of order")
+    points = final_result.get("points")
+    plan = final_result.get("reply_plan")
+    if not isinstance(points, list) or not points or not isinstance(plan, list):
+        raise M2Error("selected reply points are invalid")
+    expected_ids = []
+    dispositions = {}
+    for point, item in zip(points, plan, strict=True):
+        if not isinstance(point, Mapping) or not isinstance(item, Mapping):
+            raise M2Error("selected reply point is invalid")
+        point_id = point.get("point_id")
+        if type(point_id) is not int or point_id <= 0 or point_id in expected_ids:
+            raise M2Error("selected reply point identity is invalid")
+        if not isinstance(point.get("argument_summary"), str) or not point["argument_summary"].strip():
+            raise M2Error("selected reply argument summary is invalid")
+        assessment = item.get("assessment")
+        if not isinstance(assessment, Mapping) or not isinstance(assessment.get("text"), str):
+            raise M2Error("selected reply assessment is invalid")
+        expected_ids.append(point_id)
+        dispositions[point_id] = item.get("disposition")
+    applicant_text = text[applicant_start:response_start]
+    applicant_matches = list(re.finditer(
+        r"(?m)^\s*[（(](\d+)[）)]", applicant_text,
+    ))
+    applicant_ids = [int(item.group(1)) for item in applicant_matches]
+    response_text = text[response_start:]
+    response_matches = list(re.finditer(
+        r"针对[（(](\d+)[）)]", response_text,
+    ))
+    response_ids = [int(item.group(1)) for item in response_matches]
+    if applicant_ids != expected_ids or response_ids != expected_ids:
+        raise M2Error("reply Markdown point order is invalid")
+    response_segments = {}
+    for index, (point, item, applicant_match, response_match) in enumerate(zip(
+        points, plan, applicant_matches, response_matches, strict=True,
+    )):
+        applicant_end = (
+            applicant_matches[index + 1].start()
+            if index + 1 < len(applicant_matches) else len(applicant_text)
+        )
+        response_end = (
+            response_matches[index + 1].start()
+            if index + 1 < len(response_matches) else len(response_text)
+        )
+        applicant_segment = applicant_text[applicant_match.start():applicant_end]
+        response_segment = response_text[response_match.start():response_end]
+        if point["argument_summary"].strip() not in applicant_segment:
+            raise M2Error("reply Markdown applicant argument is missing")
+        if item["assessment"]["text"].strip() not in response_segment:
+            raise M2Error("reply Markdown assessment is missing")
+        response_segments[point["point_id"]] = response_segment
+    outcome = final_result.get("outcome")
+    if outcome not in _REPLY_OUTPUT_NAMES:
+        raise M2Error("selected reply outcome is invalid")
+    if outcome == "negative":
+        if "【复核注：" in text or lines[-1] != "综上，申请人的意见不具有说服力。":
+            raise M2Error("negative reply Markdown conclusion or review note is invalid")
+    elif outcome == "mixed":
+        if "综上" in text:
+            raise M2Error("mixed reply Markdown must not contain a conclusion")
+        for point_id, disposition in dispositions.items():
+            if (
+                disposition in {"review_note", "overcome"}
+                and "【复核注：" not in response_segments[point_id]
+            ):
+                raise M2Error("mixed reply review note is missing")
+    else:
+        if "不具有说服力" in text or _REPLY_POSITIVE_OPINION_RE.search(text):
+            raise M2Error("overcome reply Markdown conclusion is invalid")
+    return value
+
+
+def _reply_selected_final(
+    database: Path, workspace: Path, case_id: str, notice_round: int,
+) -> tuple[dict, dict, dict]:
+    final_task_key = _reply_review_final_task_key(notice_round)
+    selected = _selection_json(database, workspace, case_id, final_task_key)
+    if selected is None:
+        raise M2Error("M7.3 requires the selected reply-review final result")
+    selection, value = selected
+    packet_path = value.get("packet_path")
+    packet_sha256 = value.get("packet_sha256")
+    execution_contract = value.get("execution_contract")
+    if (
+        not isinstance(packet_path, str)
+        or not isinstance(packet_sha256, str)
+        or not isinstance(execution_contract, Mapping)
+    ):
+        raise M2Error("selected reply-review final result is invalid")
+    packet_artifact = _registered_artifact(
+        database, workspace, case_id, packet_path, packet_sha256,
+    )
+    if (
+        packet_artifact["kind"] != "reply_review_final_input_packet"
+        or packet_artifact["task_key"] != final_task_key
+        or packet_artifact["attempt_id"] != selection["attempt_id"]
+    ):
+        raise M2Error("selected reply-review final packet binding is invalid")
+    try:
+        packet = json.loads(
+            (workspace / packet_artifact["relative_path"]).read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("selected reply-review final packet is unreadable") from error
+    (
+        manifest, amendment_selection, precheck_selection, precheck_value,
+        evidence, _allowed, _required,
+    ) = _reply_review_final_inputs(database, workspace, case_id, notice_round)
+    if evidence is None:
+        raise M2Error("selected reply-review final evidence is incomplete")
+    expected_packet = {
+        "schema_version": REPLY_REVIEW_FINAL_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": final_task_key,
+        "phase": "final",
+        "route": "reuse_existing_chain",
+        "reply_round_id": manifest["reply_round_id"],
+        "notice_round": notice_round,
+        "execution_contract": dict(execution_contract),
+        "selected_manifest": {
+            "path": manifest["manifest_path"],
+            "sha256": manifest["manifest_sha256"],
+        },
+        "selected_amendment_review": _m48_pointer(
+            amendment_selection, _amendment_review_task_key(notice_round),
+        ),
+        "selected_precheck": _m48_pointer(
+            precheck_selection, _reply_review_precheck_task_key(notice_round),
+        ),
+        "input_hashes": {
+            role: item["sha256"] for role, item in manifest["inputs"].items()
+        },
+        "selected_evidence": evidence,
+    }
+    if not isinstance(packet, Mapping) or dict(packet) != expected_packet:
+        raise M2Error("selected reply-review final packet is invalid")
+    _reply_review_final_result_contract(
+        database, workspace, case_id, final_task_key, selection,
+        manifest, amendment_selection, precheck_selection, precheck_value,
+        evidence, value, execution_contract,
+    )
+    return {**selection, "task_key": final_task_key}, value, packet
+
+
+def _reply_result_artifact(
+    database: Path, workspace: Path, case_id: str, task_key: str, attempt_id: str,
+) -> dict:
+    with closing(sqlite3.connect(database)) as connection:
+        row = connection.execute(
+            """
+            SELECT relative_path, sha256 FROM artifacts
+            WHERE case_id = ? AND task_key = ? AND attempt_id = ? AND kind = 'reply_result'
+            """,
+            (case_id, task_key, attempt_id),
+        ).fetchone()
+    if row is None:
+        raise M2Error("reply result metadata is missing")
+    return _registered_artifact(database, workspace, case_id, row[0], row[1])
+
+
+def _reply_result_value(
+    database: Path, workspace: Path, case_id: str, task_key: str,
+    selection: Mapping[str, object],
+) -> tuple[dict, dict]:
+    result_artifact = _reply_result_artifact(
+        database, workspace, case_id, task_key, selection["attempt_id"],
+    )
+    try:
+        result = json.loads(
+            (workspace / result_artifact["relative_path"]).read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("reply result is unreadable") from error
+    if (
+        not isinstance(result, dict)
+        or result.get("schema_version") != REPLY_SCHEMA_VERSION
+        or result.get("case_id") != case_id
+        or result.get("task_key") != task_key
+        or result.get("status") != "completed"
+        or result.get("attempt_id") != selection["attempt_id"]
+    ):
+        raise M2Error("reply result is invalid")
+    return result_artifact, result
+
+
+def _reply_read_result(
+    database: Path, workspace: Path, case_id: str, task_key: str,
+    selection: Mapping[str, object], execution_contract: Mapping[str, object],
+) -> tuple[dict, dict]:
+    _registered_artifact(
+        database, workspace, case_id,
+        selection["artifact_path"], selection["artifact_sha256"],
+    )
+    result_artifact, result = _reply_result_value(
+        database, workspace, case_id, task_key, selection,
+    )
+    if result.get("execution_contract") != execution_contract:
+        raise M2Error("reply result is invalid")
+    packet_path, packet_sha256 = result.get("packet_path"), result.get("packet_sha256")
+    markdown_path = result.get("markdown_path")
+    markdown_sha256 = result.get("markdown_sha256")
+    delivery_path = result.get("delivery_path")
+    delivery_sha256 = result.get("delivery_sha256")
+    if not all(isinstance(item, str) and item for item in (
+        packet_path, packet_sha256, markdown_path, markdown_sha256,
+        delivery_path, delivery_sha256,
+    )):
+        raise M2Error("reply result pointers are invalid")
+    packet_artifact = _registered_artifact(
+        database, workspace, case_id, packet_path, packet_sha256,
+    )
+    markdown_artifact = _registered_artifact(
+        database, workspace, case_id, markdown_path, markdown_sha256,
+    )
+    delivery_artifact = _registered_artifact(
+        database, workspace, case_id, delivery_path, delivery_sha256,
+    )
+    if (
+        result_artifact["task_key"] != task_key
+        or result_artifact["attempt_id"] != selection["attempt_id"]
+        or packet_artifact["kind"] != "reply_input_packet"
+        or packet_artifact["attempt_id"] != selection["attempt_id"]
+        or markdown_artifact["kind"] != "reply_markdown"
+        or markdown_artifact["attempt_id"] != selection["attempt_id"]
+        or delivery_artifact["kind"] != "reply_delivery"
+        or delivery_artifact["attempt_id"] != selection["attempt_id"]
+        or selection["artifact_path"] != markdown_path
+        or selection["artifact_sha256"] != markdown_sha256
+        or markdown_sha256 != delivery_sha256
+    ):
+        raise M2Error("reply result artifacts are not bound to its attempt")
+    try:
+        markdown = (workspace / markdown_path).read_bytes()
+        delivery = (workspace / delivery_path).read_bytes()
+        packet = json.loads((workspace / packet_path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("reply Markdown artifacts are unreadable") from error
+    if markdown != delivery or not isinstance(packet, Mapping):
+        raise M2Error("reply Markdown artifacts differ")
+    packet_points = packet.get("points")
+    if not isinstance(packet_points, list):
+        raise M2Error("reply input packet points are invalid")
+    _reply_validate_markdown(markdown.decode("utf-8"), {
+        "outcome": packet.get("outcome"),
+        "points": [
+            {
+                "point_id": item.get("point_id"),
+                "argument_summary": item.get("argument_summary"),
+            }
+            for item in packet_points
+            if isinstance(item, Mapping)
+        ],
+        "reply_plan": [
+            {
+                "disposition": item.get("disposition"),
+                "assessment": {"text": item.get("assessment_text")},
+            }
+            for item in packet_points
+            if isinstance(item, Mapping)
+        ],
+    })
+    return result, dict(packet)
+
+
+def _reply_packet(
+    case_id: str, task_key: str, notice_round: int,
+    final_selection: Mapping[str, object], final_result: Mapping[str, object],
+) -> dict:
+    points = final_result.get("points")
+    plan = final_result.get("reply_plan")
+    if not isinstance(points, list) or not isinstance(plan, list) or len(points) != len(plan):
+        raise M2Error("selected reply-review final plan is invalid")
+    output_points = []
+    for point, item in zip(points, plan, strict=True):
+        if not isinstance(point, Mapping) or not isinstance(item, Mapping):
+            raise M2Error("selected reply-review final point is invalid")
+        assessment = item.get("assessment")
+        if not isinstance(assessment, Mapping) or not isinstance(assessment.get("text"), str):
+            raise M2Error("selected reply-review final assessment is invalid")
+        output_points.append({
+            "point_id": point.get("point_id"),
+            "argument_summary": point.get("argument_summary"),
+            "disposition": item.get("disposition"),
+            "assessment_text": assessment["text"],
+        })
+    return {
+        "schema_version": REPLY_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": task_key,
+        "phase": "m7_3",
+        "reply_round_id": final_result["reply_round_id"],
+        "notice_round": notice_round,
+        "outcome": final_result["outcome"],
+        "selected_final_result": {
+            "task_key": final_selection["task_key"],
+            "attempt_id": final_selection["attempt_id"],
+            "artifact_path": final_selection["artifact_path"],
+            "artifact_sha256": final_selection["artifact_sha256"],
+        },
+        "points": output_points,
+    }
+
+
+def _reply_output_filename(notice_round: int, outcome: str) -> str:
+    try:
+        return _REPLY_OUTPUT_NAMES[outcome].format(round=notice_round)
+    except KeyError:
+        raise M2Error("selected reply outcome is invalid") from None
+
+
+def _reply_delivery_filename(
+    workspace: Path, notice_round: int, outcome: str, attempt_id: str,
+) -> str:
+    filename = _reply_output_filename(notice_round, outcome)
+    path = Path(filename)
+    return (
+        filename if not (workspace / filename).exists()
+        else f"{path.stem}_{attempt_id}{path.suffix}"
+    )
+
+
+def _reply_register_markdown(
+    database: Path, workspace: Path, case_id: str, task_key: str,
+    attempt_id: str, attempt_dir: str, markdown: str, filename: str,
+) -> tuple[dict, dict]:
+    payload = markdown.encode("utf-8")
+    markdown_artifact = _register_bytes(
+        database, workspace, case_id, task_key, attempt_id, attempt_dir,
+        "reply.md", "reply_markdown", payload,
+    )
+    temporary = f"{attempt_dir}/.{filename}.tmp"
+    (workspace / temporary).write_bytes(payload)
+    delivery_artifact = register_root_artifact(
+        database, workspace, case_id, task_key, attempt_id,
+        temporary, filename, "reply_delivery", markdown_artifact["sha256"],
+    )
+    os.chmod(workspace / delivery_artifact["relative_path"], 0o444)
+    return markdown_artifact, delivery_artifact
+
+
+def _reply_response(
+    case_id: str, task_key: str, selection: Mapping[str, object],
+    result: Mapping[str, object], *, reused: bool,
+) -> dict:
+    outcome = result["outcome"]
+    draft = outcome == "mixed"
+    return {
+        "case_id": case_id,
+        "task_key": task_key,
+        "status": (
+            "reply_draft_reused" if draft and reused else
+            "reply_reused" if reused else
+            "reply_draft_selected" if draft else "reply_selected"
+        ),
+        "outcome": outcome,
+        "attempt_id": selection["attempt_id"],
+        "reply_path": result["delivery_path"],
+        "reply_sha256": result["delivery_sha256"],
+        "delivery_path": result["delivery_path"],
+        "delivery_sha256": result["delivery_sha256"],
+        "attempt_markdown_path": result["markdown_path"],
+        "attempt_markdown_sha256": result["markdown_sha256"],
+        "reply_calls": 0 if reused else 1,
+    }
+
+
+def run_reply(
+    workspace_root: Path,
+    identifier: str,
+    notice_round: int,
+    *,
+    reply_agent: Callable[[dict], object] | None = None,
+    execution_profile: str = "fixture",
+    routes: Mapping[str, dict] | None = None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None = None,
+    source_contract_sha256: str | None = None,
+    resume: bool = False,
+) -> dict:
+    task_key = _reply_task_key(notice_round)
+    route_snapshots = _execution_routes(execution_profile, routes)
+    route = _reply_route(route_snapshots)
+    if execution_profile == "fixture" and not callable(reply_agent):
+        raise M2Error("M7.3 fixture requires a reply agent")
+    if execution_profile == "formal" and reply_agent is not None:
+        raise M2Error("formal M7.3 reply agent is fixed by the runtime")
+    if execution_profile == "formal" and (
+        runtime_candidates is None or REPLY_CONFIG_KEY not in runtime_candidates
+    ):
+        raise M2Error("M7.3 formal model candidates are not configured")
+    if execution_profile == "formal" and not _source_contract_sha256_ready(
+        source_contract_sha256
+    ):
+        raise M2Error("M7.3 formal 13+5 source contract is not configured")
+    execution_contract = {
+        "source_contract_sha256": source_contract_sha256,
+        "prompt_sha256": hashlib.sha256(REPLY_PROMPT.encode()).hexdigest(),
+        "route_config_sha256": route["config_sha256"],
+        "mcp_access": [],
+    }
+    capacities = _m3_capacities()
+    case_id, case_workspace, database = _case_paths(workspace_root, identifier)
+    with case_lock(case_workspace):
+        final_selection, final_result, _final_packet = _reply_selected_final(
+            database, case_workspace, case_id, notice_round,
+        )
+        packet = _reply_packet(
+            case_id, task_key, notice_round, final_selection, final_result,
+        )
+        selected = current_selection(database, case_id, task_key)
+        if resume:
+            _interrupt_running(database, case_id, task_key)
+        if selected is not None:
+            _artifact, selected_result = _reply_result_value(
+                database, case_workspace, case_id, task_key, selected,
+            )
+            if selected_result.get("execution_contract") == execution_contract:
+                result, existing_packet = _reply_read_result(
+                    database, case_workspace, case_id, task_key,
+                    selected, execution_contract,
+                )
+                if existing_packet == packet:
+                    return _reply_response(
+                        case_id, task_key, selected, result, reused=True,
+                    )
+
+        def invoke(context: dict, agent: Callable[[dict], object]) -> object:
+            packet_artifact = _register_json(
+                database, case_workspace, case_id, task_key, context["_attempt_id"],
+                context["_attempt_dir"], "input_packet.json", "reply_input_packet", packet,
+            )
+            allowed = {
+                packet_artifact["relative_path"]: packet_artifact["sha256"],
+                final_selection["artifact_path"]: final_selection["artifact_sha256"],
+            }
+            reads: set[str] = set()
+            submission: dict[str, str] = {}
+            calls = {"seq": 0}
+
+            def read_file(relative_path: str) -> str:
+                if relative_path not in allowed:
+                    raise _AgentReadPathError("reply read_file path is not Runner-approved")
+                _registered_artifact(
+                    database, case_workspace, case_id,
+                    relative_path, allowed[relative_path],
+                )
+                calls["seq"] += 1
+                reads.add(relative_path)
+                return _read_agent_file(
+                    case_workspace, context, task_key, calls["seq"], relative_path,
+                )
+
+            def submit_reply(markdown: object) -> dict:
+                if submission:
+                    raise M2Error("reply submit_reply may be called only once")
+                if reads != set(allowed):
+                    raise _M3RequiredArtifactReadError(
+                        "reply required artifact reads were incomplete"
+                    )
+                calls["seq"] += 1
+                normalized = _reply_validate_markdown(markdown, final_result)
+                submission["value"] = normalized
+                context["_reply_submission"] = normalized
+                return {"status": "submitted"}
+
+            value_context = {
+                **context,
+                "packet": packet,
+                "packet_path": packet_artifact["relative_path"],
+                "packet_sha256": packet_artifact["sha256"],
+                "selected_final_result": final_selection["artifact_path"],
+                "allowed_inputs": tuple(allowed),
+                "read_file": read_file,
+                "submit_reply": submit_reply,
+            }
+            returned = agent(value_context)
+            if not submission and isinstance(returned, str):
+                submit_reply(returned)
+            if reads != set(allowed):
+                raise _M3RequiredArtifactReadError(
+                    "reply required artifact reads were incomplete"
+                )
+            if not submission:
+                raise M2Error("reply_agent_failed")
+            return submission["value"]
+
+        value, attempt_id, attempt_dir = _m4_4_model(
+            database, case_workspace, case_id, task_key, route,
+            execution_profile, capacities["reply"], invoke, reply_agent,
+            None if runtime_candidates is None else runtime_candidates.get(REPLY_CONFIG_KEY),
+            REPLY_PROMPT, {"packet": packet}, role=REPLY_ROLE,
+            agent_factory=create_langchain_reply_agent,
+        )
+        try:
+            markdown = _reply_validate_markdown(value, final_result)
+            filename = _reply_delivery_filename(
+                case_workspace, notice_round, final_result["outcome"], attempt_id,
+            )
+            markdown_artifact, delivery_artifact = _reply_register_markdown(
+                database, case_workspace, case_id, task_key, attempt_id,
+                attempt_dir, markdown, filename,
+            )
+            packet_path = f"{attempt_dir}/input_packet.json"
+            result = {
+                "schema_version": REPLY_SCHEMA_VERSION,
+                "case_id": case_id,
+                "task_key": task_key,
+                "status": "completed",
+                "attempt_id": attempt_id,
+                "outcome": final_result["outcome"],
+                "packet_path": packet_path,
+                "packet_sha256": sha256_file(case_workspace / packet_path)[0],
+                "markdown_path": markdown_artifact["relative_path"],
+                "markdown_sha256": markdown_artifact["sha256"],
+                "delivery_path": delivery_artifact["relative_path"],
+                "delivery_sha256": delivery_artifact["sha256"],
+                "execution_contract": execution_contract,
+            }
+            _register_json(
+                database, case_workspace, case_id, task_key, attempt_id,
+                attempt_dir, "result.json", "reply_result", result,
+            )
+            terminate_attempt(database, case_id, task_key, attempt_id, "completed")
+        except Exception as error:
+            terminate_attempt(
+                database, case_id, task_key, attempt_id, "failed",
+                error_class="reply_persist_failed",
+            )
+            if isinstance(error, M2Error):
+                raise
+            raise M2Error("reply_persist_failed") from error
+        selection = {
+            "task_key": task_key,
+            "attempt_id": attempt_id,
+            "artifact_path": result["markdown_path"],
+            "artifact_sha256": result["markdown_sha256"],
+        }
+        select_attempt(
+            database, case_workspace, case_id, task_key, attempt_id,
+            selection["artifact_path"], selection["artifact_sha256"],
+            actor="coordinator", expected_role=REPLY_ROLE,
+            required_task_keys=[final_selection["task_key"]],
+        )
+        phase = (
+            "m7_3_reply_draft_selected"
+            if final_result["outcome"] == "mixed" else "m7_3_reply_selected"
+        )
+        _update_case(database, case_id, "active", phase)
+        return _reply_response(case_id, task_key, selection, result, reused=False)
+
+
 def _update_case(database: Path, case_id: str, status: str, phase: str) -> None:
     with transaction(database) as connection:
         connection.execute(
@@ -4065,7 +4686,7 @@ def _invoke_candidate_model(
             raise
         except Exception as error:
             fixed_agent_error = (
-                role in {"judge", "report"}
+                role in {"judge", "report", REPLY_ROLE}
                 and fixed_invoke is not None
                 and not isinstance(error, M2Error)
             )
@@ -4108,6 +4729,7 @@ def _invoke_candidate_model(
                         "feature": "feature_agent_failed",
                         "task-info": "task_info_builder_failed",
                         REPORT_TASK_KEY: "report_agent_failed",
+                        REPLY_ROLE: "reply_agent_failed",
                     }
                     .get(task_key, error_class)
                     if fixed_invoke is not None else error_class
@@ -4116,7 +4738,9 @@ def _invoke_candidate_model(
             if fixed_agent_error:
                 if role == "judge":
                     raise M2Error("judge_agent_failed") from None
-                raise M2Error("report_agent_failed") from None
+                raise M2Error(
+                    "reply_agent_failed" if role == REPLY_ROLE else "report_agent_failed"
+                ) from None
             if fixed_invoke is not None:
                 if role == "coordinator":
                     if isinstance(error, M2Error):
@@ -6727,6 +7351,78 @@ def create_langchain_report_agent(
     return invoke
 
 
+def create_langchain_reply_agent(
+    model: object, case_workspace: Path, prompt: str | None = None,
+) -> Callable[[dict], object]:
+    from langchain.agents import create_agent
+    import langsmith as ls
+
+    active_context: dict = {}
+    tool_lock = threading.Lock()
+    system_prompt = REPLY_PROMPT if prompt is None else prompt
+
+    def read_file(relative_path: str) -> str:
+        """Read one Runner-approved reply artifact."""
+        with tool_lock:
+            return active_context["read_file"](relative_path)
+
+    def submit_reply(markdown: str) -> dict:
+        """Submit the complete Markdown reply exactly once."""
+        with tool_lock:
+            result = active_context["submit_reply"](markdown)
+            if isinstance(result, dict) and result.get("status") == "submitted":
+                active_context["_reply_submitted"] = True
+            return result
+
+    graph = create_agent(
+        model=model,
+        tools=[read_file, submit_reply],
+        system_prompt=system_prompt,
+        checkpointer=False,
+        store=None,
+        name=REPLY_ROLE,
+    )
+
+    def invoke(context: dict) -> object:
+        nonlocal active_context
+        active_context = context
+        message = {
+            "case_id": context["case_id"],
+            "task_key": context["task_key"],
+            "packet_path": context["packet_path"],
+            "packet_sha256": context["packet_sha256"],
+            "selected_final_result": context["selected_final_result"],
+        }
+        callbacks = _model_callbacks(
+            context, context["task_key"], hashlib.sha256(system_prompt.encode()).hexdigest(),
+        )
+        with ls.tracing_context(enabled=False):
+            result = invoke_model(
+                lambda: graph.invoke(
+                    {"messages": [{"role": "user", "content": json.dumps(message)}]},
+                    {"callbacks": callbacks},
+                )
+            )
+        if context.get("_reply_submitted") is not True:
+            messages = result.get("messages") if isinstance(result, Mapping) else None
+            content = getattr(messages[-1], "content", None) if messages else None
+            if isinstance(content, list):
+                content = "\n".join(
+                    item["text"] for item in content
+                    if isinstance(item, Mapping)
+                    and item.get("type") == "text"
+                    and isinstance(item.get("text"), str)
+                )
+            if isinstance(content, str) and content.strip():
+                submit_reply(content)
+        if context.get("_reply_submitted") is not True:
+            raise M2Error("reply_agent_failed")
+        return True
+
+    invoke._records_model_calls = True
+    return invoke
+
+
 def create_langchain_m3_agent(
     role: str, model: object, case_workspace: Path, prompt: str
 ) -> Callable[[dict], object]:
@@ -7662,6 +8358,18 @@ def _reply_review_route(routes: Mapping[str, dict]) -> dict:
     return route
 
 
+def _reply_route(routes: Mapping[str, dict]) -> dict:
+    route = routes.get(REPLY_CONFIG_KEY)
+    _model, effort = REPLY_MODELS[REPLY_CONFIG_KEY]
+    if route is None or any(
+        candidate["reasoning_effort_requested"] != effort
+        or candidate.get("tier") not in {"pro", "fixture"}
+        for candidate in _route_candidates(route)
+    ):
+        raise M2Error("M7.3 route contract mismatch: reply")
+    return route
+
+
 def _m3_capacities() -> dict[str, threading.BoundedSemaphore]:
     # ponytail: per-run only; cross-case scheduling belongs to a later milestone.
     search = threading.BoundedSemaphore(3)
@@ -7675,6 +8383,7 @@ def _m3_capacities() -> dict[str, threading.BoundedSemaphore]:
         "compare": threading.BoundedSemaphore(10),
         "judge": threading.BoundedSemaphore(1),
         "report": threading.BoundedSemaphore(1),
+        "reply": threading.BoundedSemaphore(1),
     }
 
 

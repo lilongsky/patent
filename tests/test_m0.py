@@ -257,7 +257,7 @@ class ConfigTest(unittest.TestCase):
         ))
         self.assertEqual(set(snapshots), {
             "coordinator", "judge", "feature", "compare", "screen", "search", "paper",
-            "pscreen", "report", "fetch", "amendment_review", "reply_review"
+            "pscreen", "report", "fetch", "amendment_review", "reply_review", "reply"
         })
         self.assertEqual(
             {name: (value["model_alias"], value["reasoning_effort_requested"])
@@ -275,6 +275,7 @@ class ConfigTest(unittest.TestCase):
                 "fetch": ("deepseek_flash", "high"),
                 "amendment_review": ("gpt_5_6_luna", "max"),
                 "reply_review": ("gpt_5_6_luna", "max"),
+                "reply": ("gpt_5_6_luna", "max"),
             },
         )
         required = ["text", "tool_calling", "structured_output"]
@@ -297,6 +298,7 @@ class ConfigTest(unittest.TestCase):
             "report": [("nubecloud", "DeepSeek-V4-Flash"), ("llmhost", "deepseek-v4-flash"), ("packycode", "deepseek-v4-flash")],
             "amendment_review": [("openrouter", "openai/gpt-5.6-luna-pro"), ("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],
             "reply_review": [("openrouter", "openai/gpt-5.6-luna-pro"), ("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],
+            "reply": [("openrouter", "openai/gpt-5.6-luna-pro"), ("nubecloud", "Kimi-K3"), ("packycode", "kimi-k3")],
         }
         self.assertEqual(
             {name: [(candidate["provider"], candidate["model"]) for candidate in value["candidates"]]

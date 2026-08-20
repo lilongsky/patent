@@ -36,6 +36,7 @@ from .runner import (
     provide_paper_pdf,
     provide_pdf,
     run_amendment_review,
+    run_reply,
     run_reply_review_final,
     run_reply_review_precheck,
     run_case,
@@ -614,6 +615,22 @@ def _fixture_m72(document: dict, *, final: bool = False):
     return reply_review
 
 
+def _fixture_m73(document: dict):
+    value = document.get("m7_3", document.get("reply", {}))
+    if not isinstance(value, dict):
+        return None
+    configured = value.get("markdown", value.get("output", value))
+
+    def reply(context):
+        context["read_file"](context["packet_path"])
+        for path in context["allowed_inputs"]:
+            if path != context["packet_path"]:
+                context["read_file"](path)
+        return configured
+
+    return reply
+
+
 def _runtime(args) -> tuple[str, dict | None, dict | None]:
     if args.fixture is not None:
         return "fixture", None, None
@@ -727,9 +744,13 @@ def build_parser() -> argparse.ArgumentParser:
             "--m7-2-final", action="store_true",
             help="run the final reply-review over the selected reusable evidence chain",
         )
+        milestone.add_argument(
+            "--m7-3", action="store_true",
+            help="generate and select the Markdown reply from the selected final review",
+        )
         action.add_argument(
             "--notice-round", type=int,
-            help="office-action round for M7.1/M7.2 (for example, 2)",
+            help="office-action round for M7.1/M7.2/M7.3 (for example, 2)",
         )
         action.add_argument(
             "--m5-4", action="store_true",
@@ -856,6 +877,28 @@ def main(argv: list[str] | None = None) -> int:
             elif action in {("case", "run"), ("case", "resume")}:
                 document = _fixture(args.fixture)
                 execution_profile, routes, runtime_candidates = _runtime(args)
+                if args.m7_3:
+                    reply_contract_sha256 = None
+                    if execution_profile == "formal":
+                        reply_contract_sha256 = load_patent_contracts(
+                            _mcp_source_root(args)
+                        ).contract_sha256
+                    result = run_reply(
+                        args.workspace_root,
+                        args.case_id,
+                        args.notice_round,
+                        reply_agent=(
+                            _fixture_m73(document)
+                            if execution_profile == "fixture" else None
+                        ),
+                        execution_profile=execution_profile,
+                        routes=routes,
+                        runtime_candidates=runtime_candidates,
+                        source_contract_sha256=reply_contract_sha256,
+                        resume=action == ("case", "resume"),
+                    )
+                    print(json.dumps(result, ensure_ascii=False))
+                    return 0
                 if args.m7_2_final:
                     reply_review_contract_sha256 = None
                     if execution_profile == "formal":
