@@ -20,7 +20,7 @@ from typing import Callable, Literal, Mapping, NotRequired, Sequence, TypedDict,
 from urllib.parse import unquote, urlsplit
 
 from langchain.agents.structured_output import StructuredOutputValidationError, ToolStrategy
-from pydantic import ConfigDict, with_config
+from pydantic import ConfigDict, TypeAdapter, with_config
 
 from .artifacts import ArtifactError, secure_path, sha256_file
 from .config import RuntimeCandidate
@@ -516,6 +516,46 @@ class CoordinatorInterruptSchema(TypedDict):
 
 class M2Error(BusinessRuleError):
     pass
+
+
+def _m3_structured_response(result: object, schema: object) -> object:
+    if isinstance(result, Mapping) and "structured_response" in result:
+        return result["structured_response"]
+    messages = result.get("messages") if isinstance(result, Mapping) else None
+    if not isinstance(messages, (list, tuple)) or not messages:
+        raise LookupError("structured_response missing")
+    final = next(
+        (
+            message for message in reversed(messages)
+            if getattr(message, "type", None) == "ai"
+            or isinstance(message, Mapping) and message.get("type") == "ai"
+        ),
+        None,
+    )
+    if final is None:
+        raise LookupError("AI message missing")
+    content = (
+        final.get("content") if isinstance(final, Mapping)
+        else getattr(final, "content", None)
+    )
+    if not isinstance(content, str):
+        raise ValueError("invalid M3 structured output")
+    text = content.strip()
+    if text.startswith("```"):
+        match = re.fullmatch(r"```json[ \t]*\r?\n(.*?)\r?\n```", text, re.DOTALL)
+        if match is None:
+            raise ValueError("invalid M3 structured output")
+        text = match.group(1).strip()
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError):
+        raise ValueError("invalid M3 structured output") from None
+    if not isinstance(value, dict):
+        raise ValueError("invalid M3 structured output")
+    try:
+        return TypeAdapter(schema).validate_python(value, strict=True)
+    except (TypeError, ValueError):
+        raise ValueError("invalid M3 structured output") from None
 
 
 class _ModelIOCaptureError(M2Error):
@@ -5110,8 +5150,26 @@ def create_langchain_m3_agent(
                         None,
                     )
                 else:
-                    if isinstance(result, dict) and "structured_response" in result:
-                        value = result["structured_response"]
+                    has_structured_response = (
+                        isinstance(result, Mapping) and "structured_response" in result
+                    )
+                    try:
+                        value = _m3_structured_response(result, schemas[role])
+                    except LookupError:
+                        feedback = reject_output(
+                            "structured_response_missing",
+                            ["structured_response"],
+                            result,
+                        )
+                    except (TypeError, ValueError):
+                        feedback = reject_output(
+                            "structured_output_validation_failed",
+                            ["structured_response"],
+                            result,
+                        )
+                    else:
+                        if not has_structured_response:
+                            result = {**result, "structured_response": value}
                         validator = context.get("_compare_result_validator")
                         try:
                             if role == "compare" and callable(validator):
@@ -5130,12 +5188,6 @@ def create_langchain_m3_agent(
                             ):
                                 break
                             feedback = reject_required_reads(value)
-                    else:
-                        feedback = reject_output(
-                            "structured_response_missing",
-                            ["structured_response"],
-                            result,
-                        )
                 if repair:
                     if feedback["error_code"] == "artifact_read_failed":
                         raise _M3ToolInputValidationError(

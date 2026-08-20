@@ -1553,6 +1553,55 @@ class M3Test(unittest.TestCase):
 
 
 class M32FormalTest(unittest.TestCase):
+    def test_screen_accepts_json_text_and_rejects_invalid_json_shapes(self):
+        context = {
+            "case_id": CASE_ID,
+            "task_key": "screen:round_001",
+            "search_path": "search.json",
+            "search_sha256": "a" * 64,
+            "candidate": CANDIDATE,
+            "read_file": lambda _path: "search result",
+        }
+
+        def invoke(content):
+            calls = 0
+
+            def create_graph(**kwargs):
+                class Graph:
+                    def invoke(self, _payload, _config=None):
+                        nonlocal calls
+                        calls += 1
+                        kwargs["tools"][0]("search.json")
+                        return {"messages": [AIMessage(content=content)]}
+
+                return Graph()
+
+            with mock.patch("langchain.agents.create_agent", side_effect=create_graph):
+                agent = create_langchain_m3_agent(
+                    "screen", NoopChatModel(), ROOT, "screen prompt"
+                )
+                return agent(context), calls
+
+        for content in (
+            '{"decision":"selected"}',
+            '```json\n{"decision":"selected"}\n```',
+        ):
+            with self.subTest(content=content):
+                value, calls = invoke(content)
+                self.assertEqual(value, {"decision": "selected"})
+                self.assertEqual(calls, 1)
+        for content in (
+            '[{"decision":"selected"}]',
+            'prefix {"decision":"selected"}',
+            '{"decision":"selected","extra":true}',
+        ):
+            with self.subTest(content=content):
+                with self.assertRaises(runner._M3StructuredOutputValidationError):
+                    invoke(content)
+
+        with self.assertRaises(LookupError):
+            runner._m3_structured_response({}, runner.ScreenAgentResultSchema)
+
     def test_source_contract_is_rewritten_into_role_aware_runtime_prompts(self):
         source = "read(file_path={project_path}/workspace/{publication_number}/legacy.json)"
         prompts = {
