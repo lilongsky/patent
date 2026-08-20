@@ -289,6 +289,8 @@ attempt、artifact 和 selection。
 - M7.2：在 selected amendment-review 上顺序加入 reply-review precheck/final；需要新证据或
   Feature/Compare/Judge 重跑的 route 继续显式停住。
 - M7.3：仅在 selected final review 允许时生成并选择原始 Markdown reply。
+- M7.4：对 M7.2 的非复用 route 仅由 Runner 持久化用户交接并进入 `waiting_user`；零模型、零 MCP，
+  不创建 reply-review final 或 Markdown reply。
 
 三个新增 Agent 均不直接调用 MCP；专利、论文、PDF/OCR 能力只由已有检索/获取阶段按需调用。
 

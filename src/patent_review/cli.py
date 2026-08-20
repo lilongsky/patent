@@ -37,6 +37,7 @@ from .runner import (
     provide_pdf,
     run_amendment_review,
     run_reply,
+    run_reply_review_handoff,
     run_reply_review_final,
     run_reply_review_precheck,
     run_case,
@@ -748,9 +749,13 @@ def build_parser() -> argparse.ArgumentParser:
             "--m7-3", action="store_true",
             help="generate and select the Markdown reply from the selected final review",
         )
+        milestone.add_argument(
+            "--m7-4", action="store_true",
+            help="persist a user handoff for a non-reusable reply-review route",
+        )
         action.add_argument(
             "--notice-round", type=int,
-            help="office-action round for M7.1/M7.2/M7.3 (for example, 2)",
+            help="office-action round for M7.1/M7.2/M7.3/M7.4 (for example, 2)",
         )
         action.add_argument(
             "--m5-4", action="store_true",
@@ -877,6 +882,23 @@ def main(argv: list[str] | None = None) -> int:
             elif action in {("case", "run"), ("case", "resume")}:
                 document = _fixture(args.fixture)
                 execution_profile, routes, runtime_candidates = _runtime(args)
+                if args.m7_4:
+                    handoff_contract_sha256 = None
+                    if execution_profile == "formal":
+                        handoff_contract_sha256 = load_patent_contracts(
+                            _mcp_source_root(args)
+                        ).contract_sha256
+                    result = run_reply_review_handoff(
+                        args.workspace_root,
+                        args.case_id,
+                        args.notice_round,
+                        execution_profile=execution_profile,
+                        routes=routes,
+                        source_contract_sha256=handoff_contract_sha256,
+                        resume=action == ("case", "resume"),
+                    )
+                    print(json.dumps(result, ensure_ascii=False))
+                    return 0
                 if args.m7_3:
                     reply_contract_sha256 = None
                     if execution_profile == "formal":

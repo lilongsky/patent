@@ -147,6 +147,31 @@ REPLY_MODELS = {
     REPLY_CONFIG_KEY: ("gpt_5_6_luna", "max"),
 }
 REPLY_SCHEMA_VERSION = 1
+REPLY_REVIEW_HANDOFF_SCHEMA_VERSION = 1
+REPLY_REVIEW_HANDOFF_PHASE = "m7_4_reply_review_handoff"
+REPLY_REVIEW_HANDOFF_WAITING_TYPE = "reply_review_handoff"
+REPLY_REVIEW_HANDOFF_ROUTES = frozenset({
+    "blocked_full_review", "needs_new_evidence", "needs_recheck",
+})
+REPLY_REVIEW_HANDOFF_MESSAGES = {
+    "blocked_full_review": "selected reply inputs require a full review before drafting",
+    "needs_new_evidence": "selected reply points require new evidence before final review",
+    "needs_recheck": "selected reply points require a recheck of the existing evidence before final review",
+}
+_REPLY_REVIEW_HANDOFF_LOCAL_CONTRACT = {
+    "schema_version": REPLY_REVIEW_HANDOFF_SCHEMA_VERSION,
+    "phase": REPLY_REVIEW_HANDOFF_PHASE,
+    "routes": sorted(REPLY_REVIEW_HANDOFF_ROUTES),
+    "model_calls": 0,
+    "mcp_access": [],
+    "case_status": "waiting_user",
+}
+REPLY_REVIEW_HANDOFF_CONTRACT_SHA256 = hashlib.sha256(
+    json.dumps(
+        _REPLY_REVIEW_HANDOFF_LOCAL_CONTRACT,
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+).hexdigest()
 M54_TASK_KEY = "coordinator"
 REPLY_INPUT_ROLES = (
     "previous_office_action",
@@ -2029,25 +2054,6 @@ def _reply_review_precheck_inputs(
             add(compare["fulltext"]["path"], compare["fulltext"]["sha256"])
             required_tasks.append(compare["task_key"])
         required_tasks.append(M51_TASK_KEY)
-    packet = {
-        "schema_version": 1,
-        "case_id": case_id,
-        "task_key": _reply_review_precheck_task_key(notice_round),
-        "phase": "precheck",
-        "reply_round_id": manifest["reply_round_id"],
-        "notice_round": notice_round,
-        "selected_manifest": {
-            "path": manifest["manifest_path"],
-            "sha256": manifest["manifest_sha256"],
-        },
-        "selected_amendment_review": _m48_pointer(
-            amendment_selection, amendment_task_key,
-        ),
-        "input_hashes": {
-            role: item["sha256"] for role, item in manifest["inputs"].items()
-        },
-        "selected_evidence": evidence,
-    }
     return manifest, amendment_selection, evidence, allowed, list(dict.fromkeys(required_tasks))
 
 
@@ -2169,6 +2175,33 @@ def _reply_review_precheck_route(value: Mapping[str, object], evidence: Mapping[
     return "reuse_existing_chain"
 
 
+def _reply_review_precheck_packet(
+    case_id: str, task_key: str, notice_round: int,
+    execution_contract: Mapping[str, object], manifest: Mapping[str, object],
+    amendment_selection: Mapping[str, object], evidence: Mapping[str, object] | None,
+) -> dict:
+    return {
+        "schema_version": 1,
+        "case_id": case_id,
+        "task_key": task_key,
+        "phase": "precheck",
+        "reply_round_id": manifest["reply_round_id"],
+        "notice_round": notice_round,
+        "execution_contract": dict(execution_contract),
+        "selected_manifest": {
+            "path": manifest["manifest_path"],
+            "sha256": manifest["manifest_sha256"],
+        },
+        "selected_amendment_review": _m48_pointer(
+            amendment_selection, _amendment_review_task_key(notice_round),
+        ),
+        "input_hashes": {
+            role: item["sha256"] for role, item in manifest["inputs"].items()
+        },
+        "selected_evidence": evidence,
+    }
+
+
 def _reply_review_precheck_result_contract(
     database: Path, workspace: Path, case_id: str, task_key: str,
     selection: Mapping[str, object], manifest: Mapping[str, object],
@@ -2199,6 +2232,18 @@ def _reply_review_precheck_result_contract(
         or packet_artifact["attempt_id"] != selection["attempt_id"]
     ):
         raise M2Error("selected reply review precheck packet binding is invalid")
+    try:
+        packet = json.loads(
+            (workspace / packet_artifact["relative_path"]).read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("selected reply review precheck packet is unreadable") from error
+    expected_packet = _reply_review_precheck_packet(
+        case_id, task_key, manifest["value"]["notice_round"],
+        execution_contract, manifest, amendment_selection, evidence,
+    )
+    if not isinstance(packet, Mapping) or dict(packet) != expected_packet:
+        raise M2Error("selected reply review precheck packet is invalid")
     result = _validate_reply_review_precheck_model_output(
         {key: value.get(key) for key in (
             "schema_version", "phase", "case_id", "task_key", "attempt_id", "reply_round_id",
@@ -2369,6 +2414,155 @@ def _reply_review_precheck_response(
         "precheck_path": selection["artifact_path"],
         "precheck_sha256": selection["artifact_sha256"],
         "reply_review_calls": 0 if reused else 1,
+    }
+
+
+def _reply_review_handoff_task_key(notice_round: int) -> str:
+    _reply_review_precheck_task_key(notice_round)
+    return f"reply-review-handoff:oa_{notice_round:02d}"
+
+
+def _reply_review_handoff_affected_points(
+    value: Mapping[str, object], route: str, evidence: Mapping[str, object] | None,
+) -> list[int]:
+    points = value.get("points")
+    if not isinstance(points, list) or not points:
+        raise M2Error("M7.4 precheck points are invalid")
+    point_ids: list[int] = []
+    for point in points:
+        if not isinstance(point, Mapping):
+            raise M2Error("M7.4 precheck point is invalid")
+        point_id = point.get("point_id")
+        if (
+            isinstance(point_id, bool) or not isinstance(point_id, int)
+            or point_id <= 0 or point_id in point_ids
+        ):
+            raise M2Error("M7.4 precheck point identity is invalid")
+        point_ids.append(point_id)
+    if route == "blocked_full_review" and evidence is None:
+        return point_ids
+    if route == "blocked_full_review":
+        affected = [
+            point["point_id"] for point in points
+            if point.get("used_in_prior_office_action") is False
+            or point.get("claim_basis") == "ambiguous"
+        ]
+    elif route == "needs_new_evidence":
+        affected = [
+            point["point_id"] for point in points
+            if point.get("chain_coverage") == "not_covered"
+        ]
+    elif route == "needs_recheck":
+        affected = [
+            point["point_id"] for point in points
+            if point.get("argument_merit") == "needs_recheck"
+            or point.get("outcome_impact") in {"may_change", "changes"}
+            or point.get("chain_coverage") == "uncertain"
+        ]
+    else:
+        raise M2Error("M7.4 precheck route is invalid")
+    if not affected or any(point_id not in point_ids for point_id in affected):
+        raise M2Error("M7.4 precheck affected points are invalid")
+    return affected
+
+
+def _reply_review_handoff_result_contract(
+    database: Path, workspace: Path, case_id: str, task_key: str,
+    selection: Mapping[str, object], value: Mapping[str, object],
+    execution_contract: Mapping[str, object],
+) -> dict:
+    result_keys = {
+        "schema_version", "case_id", "task_key", "status", "attempt_id",
+        "phase", "reply_round_id", "notice_round", "execution_contract",
+        "selected_manifest", "selected_amendment_review", "selected_precheck",
+        "input_hashes", "route", "affected_point_ids", "waiting_input_type",
+        "waiting_phase", "message", "packet_path", "packet_sha256",
+    }
+    if (
+        set(value) != result_keys
+        or value.get("schema_version") != REPLY_REVIEW_HANDOFF_SCHEMA_VERSION
+        or value.get("case_id") != case_id
+        or value.get("task_key") != task_key
+        or value.get("status") != "completed"
+        or value.get("attempt_id") != selection.get("attempt_id")
+        or value.get("phase") != REPLY_REVIEW_HANDOFF_PHASE
+        or value.get("execution_contract") != execution_contract
+        or value.get("route") not in REPLY_REVIEW_HANDOFF_ROUTES
+        or value.get("waiting_input_type") != REPLY_REVIEW_HANDOFF_WAITING_TYPE
+        or value.get("waiting_phase") != REPLY_REVIEW_HANDOFF_PHASE
+        or not isinstance(value.get("message"), str)
+        or not value["message"].strip()
+    ):
+        raise M2Error("selected M7.4 handoff result is invalid")
+    result_artifact = _registered_artifact(
+        database, workspace, case_id,
+        selection["artifact_path"], selection["artifact_sha256"],
+    )
+    if (
+        result_artifact["kind"] != "reply_review_handoff_result"
+        or result_artifact["task_key"] != task_key
+        or result_artifact["attempt_id"] != selection["attempt_id"]
+    ):
+        raise M2Error("selected M7.4 handoff result binding is invalid")
+    packet_path = value.get("packet_path")
+    packet_sha256 = value.get("packet_sha256")
+    if not isinstance(packet_path, str) or not isinstance(packet_sha256, str):
+        raise M2Error("selected M7.4 handoff packet pointer is invalid")
+    packet_artifact = _registered_artifact(
+        database, workspace, case_id, packet_path, packet_sha256,
+    )
+    if (
+        packet_artifact["kind"] != "reply_review_handoff_input_packet"
+        or packet_artifact["task_key"] != task_key
+        or packet_artifact["attempt_id"] != selection["attempt_id"]
+    ):
+        raise M2Error("selected M7.4 handoff packet binding is invalid")
+    try:
+        packet = json.loads(
+            (workspace / packet_artifact["relative_path"]).read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise M2Error("selected M7.4 handoff packet is unreadable") from error
+    packet_keys = {
+        "schema_version", "case_id", "task_key", "phase", "reply_round_id",
+        "notice_round", "execution_contract", "selected_manifest",
+        "selected_amendment_review", "selected_precheck", "input_hashes",
+        "route", "affected_point_ids", "waiting_input_type", "waiting_phase",
+        "message",
+    }
+    if not isinstance(packet, Mapping) or set(packet) != packet_keys:
+        raise M2Error("selected M7.4 handoff packet is invalid")
+    if (
+        packet.get("schema_version") != REPLY_REVIEW_HANDOFF_SCHEMA_VERSION
+        or packet.get("case_id") != case_id
+        or packet.get("task_key") != task_key
+        or packet.get("phase") != REPLY_REVIEW_HANDOFF_PHASE
+        or packet.get("execution_contract") != execution_contract
+    ):
+        raise M2Error("selected M7.4 handoff packet identity is invalid")
+    for key in packet_keys - {"schema_version", "case_id", "task_key", "phase"}:
+        if value.get(key) != packet.get(key):
+            raise M2Error("selected M7.4 handoff result and packet differ")
+    return dict(packet)
+
+
+def _reply_review_handoff_response(
+    case_id: str, task_key: str, selection: Mapping[str, object],
+    value: Mapping[str, object], *, reused: bool,
+) -> dict:
+    return {
+        "case_id": case_id,
+        "task_key": task_key,
+        "status": "reply_review_handoff_reused" if reused else "reply_review_handoff_selected",
+        "route": value["route"],
+        "affected_point_ids": list(value["affected_point_ids"]),
+        "waiting_input_type": value["waiting_input_type"],
+        "waiting_phase": value["waiting_phase"],
+        "message": value["message"],
+        "attempt_id": selection["attempt_id"],
+        "result_path": selection["artifact_path"],
+        "result_sha256": selection["artifact_sha256"],
+        "handoff_calls": 0 if reused else 1,
     }
 
 
@@ -2840,26 +3034,10 @@ def run_reply_review_precheck(
         ) = _reply_review_precheck_inputs(
             database, case_workspace, case_id, notice_round,
         )
-        packet = {
-            "schema_version": 1,
-            "case_id": case_id,
-            "task_key": task_key,
-            "phase": "precheck",
-            "reply_round_id": manifest["reply_round_id"],
-            "notice_round": notice_round,
-            "execution_contract": execution_contract,
-            "selected_manifest": {
-                "path": manifest["manifest_path"],
-                "sha256": manifest["manifest_sha256"],
-            },
-            "selected_amendment_review": _m48_pointer(
-                amendment_selection, _amendment_review_task_key(notice_round),
-            ),
-            "input_hashes": {
-                role: item["sha256"] for role, item in manifest["inputs"].items()
-            },
-            "selected_evidence": evidence,
-        }
+        packet = _reply_review_precheck_packet(
+            case_id, task_key, notice_round, execution_contract,
+            manifest, amendment_selection, evidence,
+        )
         selected = _selection_json(database, case_workspace, case_id, task_key)
         if resume:
             _interrupt_running(database, case_id, task_key)
@@ -3005,6 +3183,175 @@ def run_reply_review_precheck(
             },
             result,
             reused=False,
+        )
+
+
+def run_reply_review_handoff(
+    workspace_root: Path,
+    identifier: str,
+    notice_round: int,
+    *,
+    execution_profile: str = "fixture",
+    routes: Mapping[str, dict] | None = None,
+    source_contract_sha256: str | None = None,
+    resume: bool = False,
+) -> dict:
+    """Persist a Runner-only handoff for every non-reusable precheck route."""
+    task_key = _reply_review_handoff_task_key(notice_round)
+    route_snapshots = _execution_routes(execution_profile, routes)
+    runner_route = route_snapshots.get("coordinator")
+    if not isinstance(runner_route, Mapping):
+        raise M2Error("M7.4 coordinator route is not configured")
+    if execution_profile == "formal" and not _source_contract_sha256_ready(
+        source_contract_sha256
+    ):
+        raise M2Error("M7.4 formal 13+5 source contract is not configured")
+    execution_contract = {
+        "source_contract_sha256": source_contract_sha256,
+        "local_contract_sha256": REPLY_REVIEW_HANDOFF_CONTRACT_SHA256,
+        "mcp_access": [],
+        "model_calls": 0,
+    }
+    case_id, case_workspace, database = _case_paths(workspace_root, identifier)
+    with case_lock(case_workspace):
+        (
+            manifest, amendment_selection, evidence, _allowed, required_tasks,
+        ) = _reply_review_precheck_inputs(
+            database, case_workspace, case_id, notice_round,
+        )
+        precheck_task_key = _reply_review_precheck_task_key(notice_round)
+        selected_precheck = _selection_json(
+            database, case_workspace, case_id, precheck_task_key,
+        )
+        if selected_precheck is None:
+            raise M2Error("M7.4 requires the selected M7.2 precheck")
+        precheck_selection, precheck_value = selected_precheck
+        precheck_execution_contract = precheck_value.get("execution_contract")
+        if not isinstance(precheck_execution_contract, Mapping):
+            raise M2Error("selected M7.2 precheck execution contract is missing")
+        try:
+            _reply_review_precheck_result_contract(
+                database, case_workspace, case_id, precheck_task_key,
+                precheck_selection, manifest, amendment_selection, evidence,
+                precheck_value, precheck_execution_contract,
+            )
+        except M2Error:
+            raise
+        except (KeyError, TypeError, ValueError) as error:
+            raise M2Error("selected M7.2 precheck is malformed") from error
+        route_name = precheck_value.get("route")
+        if route_name not in REPLY_REVIEW_HANDOFF_ROUTES:
+            if route_name == "reuse_existing_chain":
+                raise M2Error("M7.4 is not required for reuse_existing_chain")
+            raise M2Error("M7.4 precheck route is invalid")
+        affected_point_ids = _reply_review_handoff_affected_points(
+            precheck_value, route_name, evidence,
+        )
+        packet = {
+            "schema_version": REPLY_REVIEW_HANDOFF_SCHEMA_VERSION,
+            "case_id": case_id,
+            "task_key": task_key,
+            "phase": REPLY_REVIEW_HANDOFF_PHASE,
+            "reply_round_id": manifest["reply_round_id"],
+            "notice_round": notice_round,
+            "execution_contract": execution_contract,
+            "selected_manifest": _m48_pointer(
+                manifest["selection"], manifest["task_key"],
+            ),
+            "selected_amendment_review": _m48_pointer(
+                amendment_selection, _amendment_review_task_key(notice_round),
+            ),
+            "selected_precheck": _m48_pointer(
+                precheck_selection, precheck_task_key,
+            ),
+            "input_hashes": {
+                role: item["sha256"] for role, item in manifest["inputs"].items()
+            },
+            "route": route_name,
+            "affected_point_ids": affected_point_ids,
+            "waiting_input_type": REPLY_REVIEW_HANDOFF_WAITING_TYPE,
+            "waiting_phase": REPLY_REVIEW_HANDOFF_PHASE,
+            "message": REPLY_REVIEW_HANDOFF_MESSAGES[route_name],
+        }
+        selected = _selection_json(
+            database, case_workspace, case_id, task_key,
+        )
+        if resume:
+            _interrupt_running(database, case_id, task_key)
+        if selected is not None:
+            selection, value = selected
+            if value.get("execution_contract") == execution_contract:
+                existing_packet = _reply_review_handoff_result_contract(
+                    database, case_workspace, case_id, task_key,
+                    selection, value, execution_contract,
+                )
+                if existing_packet == packet:
+                    _update_case(
+                        database, case_id, "waiting_user", REPLY_REVIEW_HANDOFF_PHASE,
+                    )
+                    return _reply_review_handoff_response(
+                        case_id, task_key, selection, value, reused=True,
+                    )
+
+        attempt_id: str | None = None
+        completed = False
+        try:
+            attempt_id, attempt_dir = _start_attempt(
+                database, case_workspace, case_id, task_key,
+                "coordinator", runner_route,
+            )
+            packet_artifact = _register_json(
+                database, case_workspace, case_id, task_key, attempt_id,
+                attempt_dir, "input_packet.json",
+                "reply_review_handoff_input_packet", packet,
+            )
+            result = {
+                **packet,
+                "status": "completed",
+                "attempt_id": attempt_id,
+                "packet_path": packet_artifact["relative_path"],
+                "packet_sha256": packet_artifact["sha256"],
+            }
+            result_artifact = _register_json(
+                database, case_workspace, case_id, task_key, attempt_id,
+                attempt_dir, "result.json",
+                "reply_review_handoff_result", result,
+            )
+            selection = {
+                "task_key": task_key,
+                "attempt_id": attempt_id,
+                "artifact_path": result_artifact["relative_path"],
+                "artifact_sha256": result_artifact["sha256"],
+            }
+            _reply_review_handoff_result_contract(
+                database, case_workspace, case_id, task_key,
+                selection, result, execution_contract,
+            )
+            terminate_attempt(
+                database, case_id, task_key, attempt_id, "completed",
+            )
+            completed = True
+        except Exception as error:
+            if attempt_id is not None and not completed:
+                try:
+                    terminate_attempt(
+                        database, case_id, task_key, attempt_id, "failed",
+                        error_class="reply_review_handoff_persist_failed",
+                    )
+                except Exception as cleanup_error:
+                    raise M2Error("reply_review_handoff_persist_failed") from cleanup_error
+            if isinstance(error, M2Error):
+                raise
+            raise M2Error("reply_review_handoff_persist_failed") from error
+        select_attempt(
+            database, case_workspace, case_id, task_key, attempt_id,
+            selection["artifact_path"], selection["artifact_sha256"],
+            actor="coordinator", expected_role="coordinator",
+            required_task_keys=list(dict.fromkeys([precheck_task_key, *required_tasks])),
+        )
+        _update_case(database, case_id, "waiting_user", REPLY_REVIEW_HANDOFF_PHASE)
+        return _reply_review_handoff_response(
+            case_id, task_key, selection, result, reused=False,
         )
 
 
