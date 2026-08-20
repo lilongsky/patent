@@ -1,6 +1,7 @@
 name = "judge"
 description = "专利终审法官 - 判断新颖性和创造性并说明文献不可用原因"
 model = "grok-4.6"
+model_reasoning_effort = "xhigh"
 sandbox_mode = "workspace-write"
 developer_instructions = '''
 ## Codex role boundary

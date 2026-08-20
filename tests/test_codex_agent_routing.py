@@ -14,11 +14,16 @@ class CodexAgentRoutingTests(unittest.TestCase):
     def test_two_fixed_models_without_agent_fallback(self):
         profile = tomllib.loads((ROOT / ".codex-cli" / "patent.config.toml").read_text())
         self.assertEqual(profile["model"], "gpt-5.6-luna")
+        self.assertEqual(profile["model_reasoning_effort"], "max")
 
-        expected = {**dict.fromkeys(LUNA_ROLES, "gpt-5.6-luna"), **dict.fromkeys(K3_ROLES, "grok-4.6")}
-        for role, model in expected.items():
+        expected = {
+            **dict.fromkeys(LUNA_ROLES, ("gpt-5.6-luna", "max")),
+            **dict.fromkeys(K3_ROLES, ("grok-4.6", "xhigh")),
+        }
+        for role, (model, reasoning_effort) in expected.items():
             config = tomllib.loads((AGENTS / f"{role}.toml").read_text())
             self.assertEqual(config["model"], model, role)
+            self.assertEqual(config["model_reasoning_effort"], reasoning_effort, role)
             self.assertIn(role, profile["agents"])
 
         registered = {name for name, value in profile["agents"].items() if isinstance(value, dict)}

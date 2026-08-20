@@ -1,6 +1,7 @@
 name = "search"
 description = "专利检索策略专家 - 设计检索式、执行检索、输出分轮检索结果"
 model = "grok-4.6"
+model_reasoning_effort = "xhigh"
 sandbox_mode = "workspace-write"
 developer_instructions = '''
 ## Codex role boundary

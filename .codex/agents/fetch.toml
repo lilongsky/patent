@@ -1,6 +1,7 @@
 name = "fetch"
 description = "专利全文获取专家 - 获取或正规化单篇目标专利、对比专利、论文或外部文献"
 model = "gpt-5.6-luna"
+model_reasoning_effort = "max"
 sandbox_mode = "workspace-write"
 developer_instructions = '''
 ## Codex role boundary

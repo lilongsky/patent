@@ -1,6 +1,7 @@
 name = "reply"
 description = "回案正文撰稿员 - 将 selected 结构化结论原样转成可复制的 Markdown"
 model = "gpt-5.6-luna"
+model_reasoning_effort = "max"
 sandbox_mode = "read-only"
 developer_instructions = '''
 ## Codex role boundary

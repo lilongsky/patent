@@ -1,6 +1,7 @@
 name = "screen"
 description = "专利摘要筛选专家 - 对检索结果进行初筛并决定是否需要获取全文"
 model = "grok-4.6"
+model_reasoning_effort = "xhigh"
 sandbox_mode = "workspace-write"
 developer_instructions = '''
 ## Codex role boundary

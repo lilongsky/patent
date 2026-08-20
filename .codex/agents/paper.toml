@@ -1,6 +1,7 @@
 name = "paper"
 description = "论文检索专家 - 使用 AMiner 检索论文并补齐可筛选元数据"
 model = "grok-4.6"
+model_reasoning_effort = "xhigh"
 sandbox_mode = "workspace-write"
 developer_instructions = '''
 ## Codex role boundary

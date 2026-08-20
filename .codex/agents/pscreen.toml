@@ -1,6 +1,7 @@
 name = "pscreen"
 description = "论文摘要初筛专家 - 基于 enriched log 对照 feature 特征筛选论文"
 model = "grok-4.6"
+model_reasoning_effort = "xhigh"
 sandbox_mode = "workspace-write"
 developer_instructions = '''
 ## Codex role boundary

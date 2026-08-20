@@ -346,6 +346,9 @@ def validate_contract() -> list[str]:
         "report": "gpt-5.6-luna",
         **{role: "grok-4.6" for role in EXPECTED_AGENTS - {"coordinator", "fetch", "reply", "report"}},
     }
+    expected_efforts = {
+        role: "max" if model == "gpt-5.6-luna" else "xhigh" for role, model in expected_models.items()
+    }
     active_text: dict[str, str] = {}
     stale_runtime = re.compile(
         r"(?i)(?:legacy_prompt_path|legacy_runtime|server_tool|Codex Read|Codex Write|"
@@ -368,6 +371,7 @@ def validate_contract() -> list[str]:
         require(isinstance(config.get("description"), str) and config["description"].strip(), f"{path}: description is required", errors)
         if role != "coordinator":
             require(config.get("model") == expected_models[role], f"{path}: fixed model mismatch", errors)
+            require(config.get("model_reasoning_effort") == expected_efforts[role], f"{path}: fixed reasoning effort mismatch", errors)
         instructions = config.get("developer_instructions")
         require(isinstance(instructions, str) and len(instructions.strip()) >= 500, f"{path}: complete developer_instructions required", errors)
         if not isinstance(instructions, str):
@@ -387,6 +391,7 @@ def validate_contract() -> list[str]:
         errors.append(f"{profile_path}: unreadable TOML: {exc}")
         profile = {}
     require(profile.get("model") == "gpt-5.6-luna", f"{profile_path}: coordinator model mismatch", errors)
+    require(profile.get("model_reasoning_effort") == "max", f"{profile_path}: coordinator reasoning effort mismatch", errors)
     configured = profile.get("agents")
     registered = {name for name, value in configured.items() if isinstance(value, dict)} if isinstance(configured, dict) else set()
     require(registered == WORKER_AGENTS, f"{profile_path}: specialist registration mismatch", errors)
