@@ -74,6 +74,15 @@ class RetrievalContractValidationTest(unittest.TestCase):
         VALIDATOR.validate_search_result(Path("search.json"), valid_search_result(), errors)
         self.assertEqual(errors, [])
 
+    def test_search_accepts_declared_terms_covered_by_cql_wildcards(self):
+        result = valid_search_result()
+        query = result["search_queries"]["epo"][2]
+        query["term_groups"][0]["terms"] = ["generating", "interface"]
+        query["cql"] = "ta=generat* AND ta=interfac*"
+        errors = []
+        VALIDATOR.validate_search_result(Path("search.json"), result, errors)
+        self.assertEqual(errors, [])
+
     def test_search_rejects_missing_machine_translation_track(self):
         result = valid_search_result()
         result["search_queries"]["epo"] = [
@@ -105,6 +114,13 @@ class RetrievalContractValidationTest(unittest.TestCase):
         errors = []
         VALIDATOR.validate_search_result(Path("search.json"), result, errors)
         self.assertTrue(any("does not use it in cql" in error for error in errors))
+
+    def test_search_rejects_empty_declared_term(self):
+        result = valid_search_result()
+        result["search_queries"]["epo"][0]["term_groups"][0]["terms"] = [""]
+        errors = []
+        VALIDATOR.validate_search_result(Path("search.json"), result, errors)
+        self.assertTrue(any("invalid term_group" in error for error in errors))
 
     def test_screen_requires_blocker_when_expression_track_not_accepted(self):
         result = valid_screen_result()

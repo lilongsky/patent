@@ -399,6 +399,11 @@ def normalized_words(value: str) -> set[str]:
     return {word.rstrip("*") for word in re.findall(r"[a-z0-9]+\*?", value.lower())}
 
 
+def term_used_in_cql(term: str, cql: str) -> bool:
+    cql_words = re.findall(r"[a-z0-9]+\*?", cql.lower())
+    return all(any(word == declared or word.endswith("*") and declared.startswith(word[:-1]) for word in cql_words) for declared in normalized_words(term))
+
+
 def validate_search_result(result_path: Path, result: dict, errors: list[str]) -> None:
     queries = result.get("search_queries", {}).get("epo")
     require(isinstance(queries, list) and queries, f"{result_path}: search_queries.epo must be a non-empty array", errors)
@@ -419,15 +424,14 @@ def validate_search_result(result_path: Path, result: dict, errors: list[str]) -
         require(bool(query.get("term_groups")), f"{result_path}: query {purpose!r} needs term_groups", errors)
         for group in query.get("term_groups", []) if isinstance(query.get("term_groups"), list) else []:
             require(
-                isinstance(group, dict) and bool(group.get("terms")) and bool(group.get("source")),
+                isinstance(group, dict) and is_unique_string_list(group.get("terms")) and bool(group.get("source")),
                 f"{result_path}: query {purpose!r} has invalid term_group",
                 errors,
             )
             if isinstance(group, dict) and isinstance(query.get("cql"), str):
-                cql_words = normalized_words(query["cql"])
                 for term in group.get("terms", []) if isinstance(group.get("terms"), list) else []:
                     require(
-                        normalized_words(str(term)).issubset(cql_words),
+                        term_used_in_cql(str(term), query["cql"]),
                         f"{result_path}: query {purpose!r} declares term {term!r} but does not use it in cql",
                         errors,
                     )
