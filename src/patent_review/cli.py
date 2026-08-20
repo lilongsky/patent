@@ -16,7 +16,7 @@ from .config import (
 from .db import BusinessRuleError, case_status
 from .aminer_mcp import AminerMcpClient, load_aminer_source
 from .anna_mcp import AnnaMcpClient, load_anna_source
-from .epo_mcp import EpoMcpClient, load_patent_source
+from .epo_mcp import EpoMcpClient, load_patent_contracts, load_patent_source
 from .pdf_mcp import OcrMcpClient, PdfMcpClient, load_ocr_source, load_pdf_source
 from .patsnap_mcp import PatsnapMcpClient, load_patsnap_converter, load_patsnap_source
 from .public_doi import PublicDoiClient
@@ -726,9 +726,13 @@ def main(argv: list[str] | None = None) -> int:
                     source_root = (
                         _mcp_source_root(args)
                         if execution_profile == "formal"
-                        and (requires_aminer or requires_anna or requires_ocr or base_m3)
+                        and (requires_aminer or requires_anna or requires_ocr or base_m3 or args.m5_3)
                         else args.patent_source_root
                     )
+                    report_contract_sha256 = None
+                    if execution_profile == "formal" and args.m5_3:
+                        contracts = load_patent_contracts(source_root)
+                        report_contract_sha256 = contracts.contract_sha256
                     if execution_profile == "formal" and (args.m4_4 or args.m4_11 or args.m4_12a or args.m4_12b1):
                         aminer = AminerMcpClient(
                             load_aminer_source(source_root, environment=aminer_environment)
@@ -832,6 +836,7 @@ def main(argv: list[str] | None = None) -> int:
                         execution_profile=execution_profile,
                         routes=routes,
                         runtime_candidates=runtime_candidates,
+                        report_contract_sha256=report_contract_sha256,
                         **(
                             _fixture_m3(document)
                             if execution_profile == "fixture"

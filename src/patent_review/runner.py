@@ -22805,6 +22805,12 @@ def _m53_validate_markdown(value: object) -> str:
     return value
 
 
+def _m53_report_contract_ready(contract_sha256: object) -> bool:
+    return isinstance(contract_sha256, str) and re.fullmatch(
+        r"[0-9a-f]{64}", contract_sha256,
+    ) is not None
+
+
 def _m53_selected_judge(
     database: Path, workspace: Path, case_id: str,
 ) -> tuple[dict, dict, dict] | None:
@@ -22904,6 +22910,7 @@ def _m53_failed_fetches(database: Path, case_id: str) -> list[dict]:
 
 def _m53_build_packet(
     database: Path, workspace: Path, case_id: str,
+    report_contract_sha256: str | None = None,
 ) -> tuple[dict, list[str], dict[str, dict]]:
     m3 = _m3_inputs(database, workspace, case_id)
     task = _selection_json(database, workspace, case_id, "task-info")
@@ -22975,6 +22982,8 @@ def _m53_build_packet(
             "feature": m3["feature_sha256"],
         },
     }
+    if report_contract_sha256 is not None:
+        packet["report_contract_sha256"] = report_contract_sha256
     return packet, required, bindings
 
 
@@ -23154,6 +23163,7 @@ def _m53_complete(
 
 def _m53_finalize_running_report(
     database: Path, workspace: Path, case_id: str,
+    report_contract_sha256: str | None = None,
 ) -> None:
     with closing(sqlite3.connect(database)) as connection:
         running = connection.execute(
@@ -23170,7 +23180,9 @@ def _m53_finalize_running_report(
         ready, _, _ = _m51_gate(database, workspace, case_id)
         if not ready or _m53_selected_judge(database, workspace, case_id) is None:
             return
-        packet, required, bindings = _m53_build_packet(database, workspace, case_id)
+        packet, required, bindings = _m53_build_packet(
+            database, workspace, case_id, report_contract_sha256,
+        )
     except (M2Error, OSError, sqlite3.Error):
         return
     expected_bindings = {key: bindings[key] for key in sorted(bindings)}
@@ -23231,7 +23243,10 @@ def _run_m5_3(
     routes: Mapping[str, dict], capacities: Mapping[str, threading.BoundedSemaphore],
     report_agent: Callable[[dict], object] | None,
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
+    report_contract_sha256: str | None = None,
 ) -> dict:
+    if profile == "formal" and not _m53_report_contract_ready(report_contract_sha256):
+        raise M2Error("M5.3 formal Report source contract is not configured")
     ready, reason, coverage_status = _m51_gate(database, workspace, case_id)
     if not ready:
         return {
@@ -23254,7 +23269,9 @@ def _run_m5_3(
         runtime_candidates is None or "report" not in runtime_candidates
     ):
         raise M2Error("M5.3 formal model candidates are not configured")
-    packet, required, bindings = _m53_build_packet(database, workspace, case_id)
+    packet, required, bindings = _m53_build_packet(
+        database, workspace, case_id, report_contract_sha256,
+    )
     selected = current_selection(database, case_id, REPORT_TASK_KEY)
     if selected is not None:
         selected_selection = selected
@@ -24027,6 +24044,7 @@ def _run_case_impl(
     compare_fetch_source: Callable[[dict], object]
     | Mapping[str, Callable[[dict], object]] | None = None,
     m3_prompts: Mapping[str, str] | None = None,
+    report_contract_sha256: str | None = None,
     m4_1: bool = False,
     m4_2: bool = False,
     m4_3: bool = False,
@@ -24068,6 +24086,10 @@ def _run_case_impl(
             raise M2Error("M5.3 fixture requires a Report agent")
         if execution_profile == "formal" and report_agent is not None:
             raise M2Error("formal M5.3 Report is fixed by the runtime")
+        if execution_profile == "formal" and not _m53_report_contract_ready(
+            report_contract_sha256,
+        ):
+            raise M2Error("M5.3 formal Report source contract is not configured")
         if execution_profile == "formal" and (
             runtime_candidates is None or "report" not in runtime_candidates
         ):
@@ -24172,7 +24194,9 @@ def _run_case_impl(
     with case_lock(case_workspace):
         if resume:
             if m5_3:
-                _m53_finalize_running_report(database, case_workspace, case_id)
+                _m53_finalize_running_report(
+                    database, case_workspace, case_id, report_contract_sha256,
+                )
             _interrupt_running(database, case_id)
         if feature_only:
             result = _run_feature(
@@ -24270,6 +24294,7 @@ def _run_case_impl(
                 return _run_m5_3(
                     database, case_workspace, case_id, execution_profile,
                     route_snapshots, capacities, report_agent, runtime_candidates,
+                    report_contract_sha256,
                 )
             if m5_2:
                 if not m3_requested:

@@ -51,6 +51,56 @@ class M53Test(unittest.TestCase):
             m5_3=True, report_agent=agent, resume=resume,
         )
 
+    def test_formal_report_contract_is_preflighted_and_bound_to_packet(self):
+        routes, _runtime = test_m3.formal_routes()
+        with sqlite3.connect(self.base.database) as connection:
+            before = connection.execute(
+                "SELECT count(*) FROM attempts WHERE case_id = ? AND task_key = ?",
+                (test_m3.CASE_ID, runner.REPORT_TASK_KEY),
+            ).fetchone()[0]
+        with self.assertRaisesRegex(runner.M2Error, "source contract"):
+            runner.run_case(
+                self.base.workspace_root, test_m3.CASE_ID, fetch_sources={},
+                m5_3=True, execution_profile="formal", routes=routes, runtime_candidates={},
+            )
+        with sqlite3.connect(self.base.database) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM attempts WHERE case_id = ? AND task_key = ?",
+                (test_m3.CASE_ID, runner.REPORT_TASK_KEY),
+            ).fetchone()[0], before)
+
+        captured = {}
+
+        def build_packet(_database, _workspace, _case_id, contract_sha256=None):
+            captured["packet_hash"] = contract_sha256
+            return {
+                "inputs": {}, "selection_bindings": {},
+                "report_contract_sha256": contract_sha256,
+            }, [], {}
+
+        def capture_model(*args, **_kwargs):
+            captured["prompt"] = args[10]
+            captured["packet"] = args[11]["packet"]
+            raise RuntimeError("stop before model")
+
+        with mock.patch.object(runner, "_m51_gate", return_value=(True, None, "complete")), \
+             mock.patch.object(runner, "_m53_selected_judge", return_value=({}, {}, {})), \
+             mock.patch.object(runner, "_m53_build_packet", side_effect=build_packet), \
+             mock.patch.object(runner, "current_selection", return_value=None), \
+             mock.patch.object(runner, "_m53_recoverable_report", return_value=None), \
+             mock.patch.object(runner, "_update_case"), \
+             mock.patch.object(runner, "_report_route", return_value={}), \
+             mock.patch.object(runner, "_m4_4_model", side_effect=capture_model):
+            with self.assertRaisesRegex(RuntimeError, "stop before model"):
+                runner._run_m5_3(
+                    self.base.database, self.base.workspace, test_m3.CASE_ID,
+                    "formal", {}, runner._m3_capacities(), None, {"report": []},
+                    "a" * 64,
+                )
+        self.assertEqual(captured["prompt"], runner._report_prompt())
+        self.assertEqual(captured["packet_hash"], "a" * 64)
+        self.assertEqual(captured["packet"]["report_contract_sha256"], "a" * 64)
+
     def test_report_is_selected_as_root_immutable_markdown_and_same_input_reuses(self):
         first = self._run_report(self._report())
         self.assertEqual(first["status"], "m5_3_report_selected")
@@ -67,6 +117,7 @@ class M53Test(unittest.TestCase):
         packet = json.loads(
             (self.base.workspace / result["packet_path"]).read_text(encoding="utf-8")
         )
+        self.assertNotIn("report_contract_sha256", packet)
         self.assertTrue(packet["selected_judge"])
         self.assertTrue(packet["compares"])
         self.assertIn("retrieval_rounds", packet)

@@ -33,11 +33,13 @@ SKILL_CONTRACT_PATHS = (
     ".agents/skills/patent-workflow/SKILL.md",
     ".agents/skills/patent-workflow/references/attempt-recovery.md",
     ".agents/skills/patent-workflow/references/patent-rounds.md",
+    ".agents/skills/patent-evidence-output/SKILL.md",
+    ".agents/skills/patent-evidence-output/references/report-output.md",
 )
 CONTRACT_PATHS = SKILL_CONTRACT_PATHS + tuple(
     f".codex/agents/{role}.toml" for role in AGENT_ROLES
 )
-PATENT_CONTRACT_SHA256 = "1f0877a399e68c67212c6ba26efc6dfdda3df740563effefefcd09a072602fcb"
+PATENT_CONTRACT_SHA256 = "250b5cf292cff1bd87ff45816dbd75f5f26d58462e0a0609370d92efc9d2fb23"
 EPO_TOOL_SCHEMA_SHA256 = "ee55512b5c1251a04a2ec9a9b3ca70c2221c1757777d353eb169313f323a10d0"
 EPO_TOOLS = {
     "search_patents",
@@ -222,6 +224,15 @@ class PatentSource:
         return "PatentSource(command=<source-managed>, environment=<redacted>)"
 
 
+@dataclass(frozen=True, repr=False)
+class PatentContracts:
+    prompts: dict[str, str]
+    contract_sha256: str
+
+    def __repr__(self) -> str:
+        return "PatentContracts(prompts=<source-managed>)"
+
+
 def _source_file(root: Path, relative: str) -> Path:
     path = root / relative
     try:
@@ -263,12 +274,11 @@ def _contract_text(root: Path, relative: str) -> str:
         raise PatentSourceError("patent_source_unavailable") from None
 
 
-def load_patent_source(
+def load_patent_contracts(
     root: Path,
     *,
-    codex_config: Path | None = None,
     expected_contract_sha256: str = PATENT_CONTRACT_SHA256,
-) -> PatentSource:
+) -> PatentContracts:
     try:
         root = root.resolve(strict=True)
     except OSError:
@@ -278,6 +288,24 @@ def load_patent_source(
     actual = contract_sha256(root)
     if actual != expected_contract_sha256:
         raise PatentSourceError("patent_source_contract_mismatch")
+    texts = {relative: _contract_text(root, relative) for relative in CONTRACT_PATHS}
+    prompts = {
+        role: "\n\n".join(texts[relative] for relative in paths)
+        for role, paths in ROLE_CONTRACTS.items()
+    }
+    return PatentContracts(prompts, actual)
+
+
+def load_patent_source(
+    root: Path,
+    *,
+    codex_config: Path | None = None,
+    expected_contract_sha256: str = PATENT_CONTRACT_SHA256,
+) -> PatentSource:
+    contracts = load_patent_contracts(
+        root, expected_contract_sha256=expected_contract_sha256,
+    )
+    root = root.resolve(strict=True)
     epo_configs = []
     if codex_config is not None:
         configs = [codex_config]
@@ -343,16 +371,8 @@ def load_patent_source(
     if epo is None or not stat.S_ISREG(binary.stat().st_mode) or not os.access(binary, os.X_OK):
         raise PatentSourceError("patent_source_mcp_unavailable")
     command, environment = epo
-    texts = {relative: _contract_text(root, relative) for relative in CONTRACT_PATHS}
-    prompts = {
-        role: "\n\n".join(texts[relative] for relative in paths)
-        for role, paths in ROLE_CONTRACTS.items()
-    }
     return PatentSource(
-        command,
-        environment,
-        prompts,
-        actual,
+        command, environment, contracts.prompts, contracts.contract_sha256,
     )
 
 

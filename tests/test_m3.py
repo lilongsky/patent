@@ -34,6 +34,7 @@ from patent_review.epo_mcp import (  # noqa: E402
     EpoMcpError,
     PatentSourceError,
     contract_sha256,
+    load_patent_contracts,
     load_patent_source,
     project_epo_abstract_candidates,
     project_epo_abstract_enrichment,
@@ -1811,9 +1812,14 @@ class M32FormalTest(unittest.TestCase):
                 expected_contract_sha256=contract_sha256(root),
             )
             self.assertEqual(set(source.prompts), {"search", "screen", "compare"})
-            self.assertIn("contract-5", source.prompts["search"])
+            self.assertIn("contract-7", source.prompts["search"])
             self.assertNotIn("developer_instructions", source.prompts["search"])
             self.assertNotIn(private, repr(source))
+            contracts = load_patent_contracts(
+                root, expected_contract_sha256=contract_sha256(root),
+            )
+            self.assertEqual(contracts.contract_sha256, contract_sha256(root))
+            self.assertEqual(contracts.prompts, source.prompts)
             schema_hash = hashlib.sha256(json.dumps(
                 FAKE_EPO_SCHEMAS, sort_keys=True, separators=(",", ":")
             ).encode()).hexdigest()
@@ -1844,6 +1850,14 @@ class M32FormalTest(unittest.TestCase):
                 root, codex_config=settings,
                 expected_contract_sha256=contract_sha256(root)
             )
+            report_path = root / ".agents/skills/patent-evidence-output/references/report-output.md"
+            original_report = report_path.read_bytes()
+            report_path.write_bytes(original_report + b"\n")
+            with self.assertRaisesRegex(PatentSourceError, "patent_source_contract_mismatch"):
+                load_patent_contracts(
+                    root, expected_contract_sha256=source.contract_sha256,
+                )
+            report_path.write_bytes(original_report)
             client = EpoMcpClient(source, timeout_seconds=10)
             self.addCleanup(client.close)
             schema_hash = hashlib.sha256(json.dumps(
