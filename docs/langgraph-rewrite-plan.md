@@ -256,6 +256,11 @@ authors、全文、URL、path 或 provider body；空 barrier 保持案件 activ
 “两种协议通过”，不满足“三种协议分别通过”；OMO 的 PackyCode 路由使用 OpenAI SDK，
 不能充当 Anthropic 验收。正式路由未因本次 smoke 自动换模型。
 
+随后在 `7b3f951` 基线上完成官方 `ChatAnthropic` 适配，并通过现有 Claude/CC Switch
+Anthropic-compatible 路由调用 Haiku 别名（实际映射为 DeepSeek Flash）返回预期标记。
+至此三种协议的独立真实 smoke 均通过；本机代理地址和凭据未写入仓库。PackyCode
+Anthropic profile 的 Kimi 授权问题仍保留为该候选自身的配置问题，正式 Agent 路由未自动换模型。
+
 只有全部通过后：
 
 - 删除 Claude Code 入口、旧状态写入器和旧报告转换器。
