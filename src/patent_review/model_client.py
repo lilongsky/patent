@@ -69,7 +69,7 @@ _ANTHROPIC_REQUEST_OPTION_KEYS = {
 def _anthropic_options(candidate: RuntimeCandidate) -> dict[str, object]:
     options = {
         "model": candidate.model,
-        "base_url": candidate.base_url,
+        "base_url": candidate.base_url.rstrip("/").removesuffix("/v1"),
         "api_key": candidate.api_key,
         "max_retries": 0,
     }

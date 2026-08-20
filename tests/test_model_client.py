@@ -189,7 +189,7 @@ class ModelClientTest(unittest.TestCase):
             calls,
             [{
                 "model": private.model,
-                "base_url": private.base_url,
+                "base_url": "https://private-endpoint.invalid",
                 "api_key": private.api_key,
                 "max_retries": 0,
                 "timeout": 3,
