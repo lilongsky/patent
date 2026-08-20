@@ -411,6 +411,7 @@ class FeatureResultSchema(TypedDict):
     claim_relations: list[dict]
 
 
+@with_config(ConfigDict(extra="forbid", strict=True))
 class FeatureV3ItemSchema(TypedDict):
     id: str
     source_claim: int
@@ -431,6 +432,7 @@ class FeatureV3ItemSchema(TypedDict):
     retrieval_reason: str
 
 
+@with_config(ConfigDict(extra="forbid", strict=True))
 class FeatureV3ResultSchema(TypedDict):
     retrieval_contract_version: Literal[3]
     feature_scope: Literal["claim_only"]
@@ -4028,10 +4030,18 @@ def create_langchain_task_info_builder(
                     previous_feedback_key = feedback_key
                     message["validation_feedback"] = feedback
                     continue
-                if not isinstance(result, dict) or "structured_response" not in result:
-                    raise M2Error("TaskInfo Agent returned no structured_response")
+                try:
+                    structured_response = _m3_structured_response(result, TaskInfoSchema)
+                except LookupError:
+                    raise M2Error(
+                        "TaskInfo Agent returned no structured_response"
+                    ) from None
+                except (TypeError, ValueError):
+                    raise _TaskInfoValidationError(
+                        "TaskInfo Agent returned invalid structured output"
+                    ) from None
                 feedback = (
-                    context["_task_info_repair_feedback"](result["structured_response"])
+                    context["_task_info_repair_feedback"](structured_response)
                     if callable(context.get("_task_info_repair_feedback"))
                     else None
                 )
@@ -4045,7 +4055,7 @@ def create_langchain_task_info_builder(
                 )
                 validation_seq += 1
                 raw = json.dumps(
-                    result["structured_response"],
+                    structured_response,
                     ensure_ascii=False,
                     sort_keys=True,
                     separators=(",", ":"),
@@ -4077,9 +4087,7 @@ def create_langchain_task_info_builder(
                     ) from None
                 previous_feedback_key = feedback_key
                 message["validation_feedback"] = feedback
-        if not isinstance(result, dict) or "structured_response" not in result:
-            raise M2Error("TaskInfo Agent returned no structured_response")
-        return result["structured_response"]
+        return structured_response
 
     invoke._records_model_calls = True
     return invoke
@@ -4264,9 +4272,12 @@ def create_langchain_feature_agent(model: object, case_workspace: Path) -> Calla
                 lambda: graph.invoke(payload, {"callbacks": callbacks})
                 if callbacks else graph.invoke(payload)
             )
-        if not isinstance(result, dict) or "structured_response" not in result:
-            raise M2Error("Feature Agent returned no structured_response")
-        return result["structured_response"]
+        try:
+            return _m3_structured_response(result, FeatureV3ResultSchema)
+        except LookupError:
+            raise M2Error("Feature Agent returned no structured_response") from None
+        except (TypeError, ValueError):
+            raise M2Error("Feature Agent returned invalid structured output") from None
 
     invoke._records_model_calls = True
     return invoke

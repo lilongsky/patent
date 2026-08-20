@@ -1780,6 +1780,72 @@ class M2Test(unittest.TestCase):
         )
         self.assertNotIn(b"private target text", database.read_bytes())
 
+    def test_feature_and_task_info_factories_parse_only_strict_json_text(self):
+        feature = {
+            "retrieval_contract_version": 3,
+            "feature_scope": "claim_only",
+            "task_id": CASE_ID,
+            "task_key": "feature",
+            "attempt_id": "attempt_001",
+            "publication_number": CASE_ID,
+            "task_info_file": "task_info.json",
+            "task_info_sha256": "a" * 64,
+            "claims_sha256": "b" * 64,
+            "atomic_features": [],
+            "claim_feature_sets": [],
+        }
+        cases = (
+            (
+                create_langchain_feature_agent,
+                feature,
+                {"case_id": CASE_ID, "task_info_path": "task_info.json"},
+            ),
+            (
+                create_langchain_task_info_builder,
+                task_info(),
+                {
+                    "case_id": CASE_ID,
+                    "aliases": [CASE_ID, APPLICATION_ID],
+                    "target_fetch_result": {"status": "success"},
+                    "target_fulltext_path": "attempts/target/fulltext.md",
+                    "target_fulltext_sha256": "b" * 64,
+                },
+            ),
+        )
+
+        @contextlib.contextmanager
+        def tracing_context(**_kwargs):
+            yield
+
+        def invoke(factory, context, content):
+            class Graph:
+                def invoke(self, *_args, **_kwargs):
+                    return {"messages": [AIMessage(content=content)]}
+
+            with mock.patch(
+                "langchain.agents.create_agent", return_value=Graph()
+            ), mock.patch("langsmith.tracing_context", tracing_context):
+                return factory("fake-model", self.workspace_root)(context)
+
+        for factory, value, context in cases:
+            payload = json.dumps(value, ensure_ascii=False)
+            version_field = (
+                "retrieval_contract_version"
+                if "retrieval_contract_version" in value else "schema_version"
+            )
+            for content in (payload, f"```json\n{payload}\n```"):
+                with self.subTest(factory=factory.__name__, valid=content[:8]):
+                    self.assertEqual(invoke(factory, context, content), value)
+            for content in (
+                "[]",
+                f"prefix {payload}",
+                json.dumps({**value, "extra": True}, ensure_ascii=False),
+                json.dumps({**value, version_field: "bad"}, ensure_ascii=False),
+            ):
+                with self.subTest(factory=factory.__name__, invalid=content[:8]):
+                    with self.assertRaises(M2Error):
+                        invoke(factory, context, content)
+
     def test_cli_create_run_resume_and_provide_pdf_are_available(self):
         fixture = Path(self.temporary.name) / "fixture.json"
         fixture.write_text(json.dumps({
