@@ -292,6 +292,15 @@ attempt、artifact 和 selection。
 - M7.4：对 M7.2 的非复用 route 仅由 Runner 持久化用户交接并进入 `waiting_user`；零模型、零 MCP，
   不创建 reply-review final 或 Markdown reply。
 
+2026-08-20 M7.3 正式路由 canary：上游 M7.0–M7.2 使用隔离的合成 fixture，仅 Reply Agent
+使用正式 provider。`openrouter/openai/gpt-5.6-luna-pro` 以 `max` 合同完成 3 次实际
+模型调用，生成并选中 `attempt_001`；Markdown SHA-256 为
+`10e3c5e6399013d6a16da2d53717c1e7ab17fc0d9f7e3fa1a5b2513566b36dbf`。同输入 resume 复用
+同一 attempt，模型调用数保持 3，且 `reply_calls=0`。执行合同绑定当前 13 Agent + 5 Skill
+aggregate `06d595373851f3123cdc04dc3165d140dedc1d0e8aa2a3c6a4b594d44b920f63`，全程无 MCP。
+该结果只验收正式 Reply 模型/工具/持久化与恢复链，不代替基于用户六类实际回案输入的
+专业内容验收。
+
 三个新增 Agent 均不直接调用 MCP；专利、论文、PDF/OCR 能力只由已有检索/获取阶段按需调用。
 
 ## 5. 测试策略
