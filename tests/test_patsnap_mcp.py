@@ -4,15 +4,18 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+import patent_review.patsnap_mcp as patsnap_mcp  # noqa: E402
 from patent_review.patsnap_mcp import (  # noqa: E402
     PATSNAP_TOOL_SCHEMAS,
     PatsnapMcpClient,
     PatsnapMcpError,
     PatsnapSource,
+    load_patsnap_converter,
     load_patsnap_source,
     project_patsnap_materialize_publication_numbers,
     project_patsnap_probe_receipt,
@@ -168,6 +171,24 @@ class PatsnapClientTest(unittest.TestCase):
             source = load_patsnap_source(parent, secrets_file=secrets, environ={})
             self.assertEqual(source.environment, {"PATSNAP_API_KEY": "test-only-key"})
             self.assertNotIn("test-only-key", repr(source))
+
+    def test_converter_loader_uses_temporary_pinned_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "scripts/patsnap_results_to_publication_numbers.py"
+            script.parent.mkdir(parents=True)
+            script.write_text("def convert(*args):\n    return {}\n", encoding="utf-8")
+            digest = hashlib.sha256(script.read_bytes()).hexdigest()
+            with mock.patch.object(patsnap_mcp, "PATSNAP_CONVERTER_SHA256", digest):
+                self.assertTrue(callable(load_patsnap_converter(root)))
+
+    def test_converter_loader_rejects_hash_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "scripts/patsnap_results_to_publication_numbers.py"
+            script.parent.mkdir(parents=True)
+            script.write_text("def convert(*args):\n    return {}\n", encoding="utf-8")
+            with self.assertRaisesRegex(PatsnapMcpError, "patsnap_converter_unavailable"):
+                load_patsnap_converter(Path(directory))
 
     def test_materialize_projects_canonical_numbers_in_first_seen_order(self):
         with tempfile.TemporaryDirectory() as directory:

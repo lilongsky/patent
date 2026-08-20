@@ -3,6 +3,7 @@ import json
 import os
 import queue
 import re
+import runpy
 import stat
 import subprocess
 import threading
@@ -60,6 +61,8 @@ PATSNAP_TOOL_SCHEMA_SHA256 = hashlib.sha256(
     json.dumps(PATSNAP_TOOL_SCHEMAS, sort_keys=True, separators=(",", ":")).encode()
 ).hexdigest()
 PATSNAP_BINARY_RELATIVE = "mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp"
+PATSNAP_CONVERTER_RELATIVE = "scripts/patsnap_results_to_publication_numbers.py"
+PATSNAP_CONVERTER_SHA256 = "b2a1a07b76c551e2fd65a8fa3c6d581eb13c8b3a17f4054199c8b7b345727703"
 PATSNAP_API_KEY = "PATSNAP_API_KEY"
 PATSNAP_WORKSPACE_ERROR = "patsnap_workspace_contract_unsupported"
 
@@ -79,6 +82,10 @@ _PATSNAP_PUBLICATION_FIELDS = (
 )
 _PATSNAP_PUBLICATION_RE = re.compile(r"^[A-Z]{2}[0-9]{1,15}[A-Z][0-9]?$")
 PATSNAP_PROBE_ACCEPTED_MAX_RESULTS = 100
+PATSNAP_PUBLICATION_HANDOFF_SCHEMA_VERSION = "patsnap-publication-number-handoff-v1"
+_PATSNAP_HANDOFF_PROVENANCE_FIELDS = frozenset(
+    {"language", "query_id", "evidence_file", "result_index"}
+)
 
 
 def project_patsnap_probe_receipt(
@@ -236,6 +243,71 @@ def project_patsnap_materialize_publication_numbers(path: Path) -> list[str]:
         raise PatsnapMcpError("patsnap_evidence_invalid") from None
 
 
+def validate_patsnap_publication_handoff(value: object) -> list[dict]:
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"schema_version", "candidates"}
+        or value.get("schema_version") != PATSNAP_PUBLICATION_HANDOFF_SCHEMA_VERSION
+        or not isinstance(value.get("candidates"), list)
+    ):
+        raise ValueError("invalid PatSnap publication handoff schema")
+    candidates = value["candidates"]
+    seen_keys, seen_numbers = set(), set()
+    for candidate in candidates:
+        if (
+            not isinstance(candidate, dict)
+            or set(candidate) != {
+                "candidate_key", "publication_number",
+                "primary_provenance", "supplemental_provenance",
+            }
+            or not isinstance(candidate.get("candidate_key"), str)
+            or not candidate["candidate_key"]
+            or not isinstance(candidate.get("publication_number"), str)
+            or _PATSNAP_PUBLICATION_RE.fullmatch(candidate["publication_number"]) is None
+            or not isinstance(candidate.get("supplemental_provenance"), list)
+        ):
+            raise ValueError("invalid PatSnap publication handoff candidate")
+        candidate_key = candidate["candidate_key"]
+        publication_number = candidate["publication_number"]
+        if candidate_key.startswith("pn:"):
+            if candidate_key != f"pn:{publication_number.casefold()}":
+                raise ValueError("PatSnap publication handoff candidate key mismatch")
+        elif candidate_key.startswith("patent_id:"):
+            if not candidate_key.removeprefix("patent_id:"):
+                raise ValueError("PatSnap publication handoff patent id is empty")
+        else:
+            raise ValueError("invalid PatSnap publication handoff candidate key")
+        if candidate_key in seen_keys or publication_number in seen_numbers:
+            raise ValueError("duplicate PatSnap publication handoff candidate")
+        seen_keys.add(candidate_key)
+        seen_numbers.add(publication_number)
+
+        provenance_values = [candidate["primary_provenance"], *candidate["supplemental_provenance"]]
+        seen_provenance = set()
+        for provenance in provenance_values:
+            if (
+                not isinstance(provenance, dict)
+                or set(provenance) != _PATSNAP_HANDOFF_PROVENANCE_FIELDS
+                or provenance.get("language") not in {"zh", "en"}
+                or not isinstance(provenance.get("query_id"), str)
+                or not provenance["query_id"]
+                or not isinstance(provenance.get("evidence_file"), str)
+                or not provenance["evidence_file"]
+                or Path(provenance["evidence_file"]).is_absolute()
+                or ".." in Path(provenance["evidence_file"]).parts
+                or type(provenance.get("result_index")) is not int
+                or provenance["result_index"] < 0
+            ):
+                raise ValueError("invalid PatSnap publication handoff provenance")
+            provenance_key = tuple(provenance[field] for field in (
+                "language", "query_id", "evidence_file", "result_index",
+            ))
+            if provenance_key in seen_provenance:
+                raise ValueError("duplicate PatSnap publication handoff provenance")
+            seen_provenance.add(provenance_key)
+    return candidates
+
+
 @dataclass(frozen=True, repr=False)
 class PatsnapSource:
     command: tuple[str, ...]
@@ -277,6 +349,30 @@ def load_patsnap_source(
     if not isinstance(key, str) or not key or key != key.strip() or any(c.isspace() for c in key):
         raise PatsnapMcpError("patsnap_api_key_missing")
     return PatsnapSource((str(binary),), child_environment)
+
+
+def load_patsnap_converter(root: Path | None = None) -> Callable:
+    root = Path(__file__).resolve().parents[2] if root is None else root
+    try:
+        root = root.resolve(strict=True)
+        converter_path = root / PATSNAP_CONVERTER_RELATIVE
+        converter = converter_path.resolve(strict=True)
+        if (
+            not root.is_dir()
+            or converter_path.is_symlink()
+            or not converter.is_file()
+            or not converter.is_relative_to(root)
+            or not stat.S_ISREG(converter.stat().st_mode)
+            or hashlib.sha256(converter.read_bytes()).hexdigest() != PATSNAP_CONVERTER_SHA256
+        ):
+            raise OSError
+        namespace = runpy.run_path(str(converter), run_name="_patsnap_publication_converter")
+        convert = namespace.get("convert")
+        if not callable(convert):
+            raise TypeError
+        return convert
+    except Exception:
+        raise PatsnapMcpError("patsnap_converter_unavailable") from None
 
 
 class PatsnapMcpClient:

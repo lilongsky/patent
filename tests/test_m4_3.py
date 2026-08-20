@@ -119,6 +119,40 @@ def patsnap_summary(request, *, total_results=1, returned_results=None):
     return result
 
 
+def patsnap_handoff_fixture(workspace, _attempt, calls, output):
+    candidates = {}
+    for call in calls:
+        evidence = json.loads((workspace / call["evidence_file"]).read_text(encoding="utf-8"))
+        results = json.loads(evidence["response"]["body"])["data"]["results"]
+        for result_index, result in enumerate(results):
+            publication_number = result["pn"].replace(" ", "").upper()
+            provenance = {
+                "language": call["language"],
+                "query_id": call["query_id"],
+                "evidence_file": call["evidence_file"],
+                "result_index": result_index,
+            }
+            candidate = candidates.get(publication_number)
+            if candidate is None:
+                candidates[publication_number] = {
+                    "candidate_key": f"pn:{publication_number.casefold()}",
+                    "publication_number": publication_number,
+                    "primary_provenance": provenance,
+                    "supplemental_provenance": [],
+                }
+            elif call["language"] == "zh":
+                candidate["supplemental_provenance"].insert(0, candidate["primary_provenance"])
+                candidate["primary_provenance"] = provenance
+            else:
+                candidate["supplemental_provenance"].append(provenance)
+    handoff = {
+        "schema_version": "patsnap-publication-number-handoff-v1",
+        "candidates": list(candidates.values()),
+    }
+    output.write_text(json.dumps(handoff, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return handoff
+
+
 def agents(decide, *, selected_doc_id=None, observed=None, compare_hook=None):
     observed = observed if observed is not None else []
 
@@ -195,7 +229,7 @@ class M43Test(unittest.TestCase):
 
     def run_m4_3(
         self, *, m3_agents, epo_search, compare_fetch_source,
-        patsnap_search=None, epo_abstracts=None, resume=False,
+        patsnap_search=None, epo_abstracts=None, patsnap_converter=None, resume=False,
     ):
         return run_case(
             self.workspace_root,
@@ -205,6 +239,7 @@ class M43Test(unittest.TestCase):
             epo_search=epo_search,
             patsnap_search=patsnap_search,
             epo_abstracts=epo_abstracts,
+            patsnap_converter=patsnap_converter or patsnap_handoff_fixture,
             compare_fetch_source=compare_fetch_source,
             m4_3=True,
             resume=resume,
@@ -481,6 +516,7 @@ class M43Test(unittest.TestCase):
         patsnap_requests = []
         patsnap_max_results = []
         epo_search_calls = []
+        epo_handoff_numbers = []
         observed = []
         failed_wrapper_seen = []
 
@@ -500,6 +536,7 @@ class M43Test(unittest.TestCase):
 
         def epo_abstracts(request):
             provider_calls.append("epo_abstracts")
+            epo_handoff_numbers.append(list(request["publication_numbers"]))
             self.assertFalse(Path(request["output_file"]).exists())
             number = request["publication_numbers"][0]
             Path(request["output_file"]).write_text(json.dumps({
@@ -592,6 +629,7 @@ class M43Test(unittest.TestCase):
             patsnap_max_results, [100] * 4
         )
         self.assertEqual(len(epo_search_calls), 1)
+        self.assertEqual(epo_handoff_numbers, [[gap_doc]])
         search_selection = current_selection(self.database, CASE_ID, "search:round_002")
         search_value = json.loads((self.workspace / search_selection["artifact_path"]).read_text())
         self.assertEqual(search_value["candidate"]["doc_id"], gap_doc)
@@ -603,13 +641,114 @@ class M43Test(unittest.TestCase):
                 "SELECT relative_path FROM artifacts WHERE task_key = 'search:round_002' "
                 "AND relative_path LIKE '%/evidence/gap_%' ORDER BY relative_path"
             )]
+            handoff = connection.execute(
+                "SELECT relative_path, kind, sha256 FROM artifacts "
+                "WHERE task_key = 'search:round_002' AND kind = 'publication_number_handoff'"
+            ).fetchone()
             tools = [row[0] for row in connection.execute(
                 "SELECT tool_name FROM tool_calls WHERE task_key = 'search:round_002' "
                 "AND tool_name IN ('patsnap_search', 'epo_abstracts') ORDER BY call_seq"
             )]
         self.assertEqual(len(paths), 5)
         self.assertTrue(all("gap_patsnap" in path or "gap_epo" in path for path in paths))
+        self.assertIsNotNone(handoff)
+        handoff_path, handoff_kind, handoff_sha256 = handoff
+        self.assertEqual(handoff_kind, "publication_number_handoff")
+        search_value = json.loads((self.workspace / search_selection["artifact_path"]).read_text())
+        receipt_value = json.loads((self.workspace / search_value["receipt_path"]).read_text())
+        self.assertEqual(receipt_value["publication_number_handoff"], {
+            "path": handoff_path,
+            "sha256": handoff_sha256,
+        })
         self.assertEqual(tools, provider_calls)
+        self.assertFalse(any(self.workspace.rglob(".gap_*.json")))
+
+    def test_gap_search_converter_failure_stops_without_epo_or_progress(self):
+        base_doc, gap_doc = "EP2022000001A1", "EP1234567A1"
+        provider_calls = []
+        epo_search_calls = []
+
+        def patsnap_search(request):
+            provider_calls.append("patsnap_search")
+            Path(request["output_file"]).write_text(
+                json.dumps(patsnap_evidence(request, publication_number=gap_doc)),
+                encoding="utf-8",
+            )
+            return patsnap_summary(request)
+
+        def epo_abstracts(_request):
+            self.fail("converter failure must not reach EPO abstracts")
+
+        base_agents = agents(lambda _doc_id: "selected")
+
+        def search(context):
+            if context.get("search_goal") != "gap_search":
+                return base_agents["search"](context)
+            context["read_file"](context["task_info_path"])
+            context["read_file"](context["feature_path"])
+            failed = context["gap_search"]({
+                "zh_query": "TACD=(中文)", "en_query": "TACD=(object)",
+            })
+            self.assertEqual(
+                failed,
+                {"status": "failed", "error_class": "publication_number_handoff_failed"},
+            )
+            self.assertEqual(
+                context["epo_search"]("ti=classification"),
+                {"status": "failed", "error_class": "gap_search_handoff_failed"},
+            )
+            return {"selected_doc_id": base_doc}
+
+        def epo_search(request):
+            epo_search_calls.append(request)
+            return {
+                "status": "success", "results": [candidate(base_doc)], "total_results": 1,
+            }
+
+        def compare(context):
+            for key, value in context["packet"]["inputs"].items():
+                values = value if key == "previous_compares" else [value]
+                for path, _sha256 in values:
+                    context["read_file"](path)
+            gap_closed = context.get("round_id") == "round_002"
+            return {"feature_comparisons": [
+                {"feature_id": "F1", "conclusion": "disclosed", "evidence": "Object data."},
+                {"feature_id": "F2", "conclusion": "disclosed" if gap_closed else "not_disclosed",
+                 "evidence": "Classification." if gap_closed else "No classification."},
+            ]}
+
+        def malformed_converter(_workspace, _attempt, _calls, output):
+            output.write_text("{}", encoding="utf-8")
+
+        m3_agents = {**base_agents, "search": search, "compare": compare}
+        kwargs = {
+            "m3_agents": m3_agents,
+            "epo_search": epo_search,
+            "compare_fetch_source": lambda context: fetch_success(context["doc_id"]),
+            "patsnap_search": patsnap_search,
+            "epo_abstracts": epo_abstracts,
+        }
+        self.assertEqual(self.run_m4_3(**kwargs)["status"], "m4_3_round_complete")
+        with self.assertRaisesRegex(M2Error, "selected no candidate"):
+            self.run_m4_3(
+                **kwargs, patsnap_converter=malformed_converter, resume=True,
+            )
+        self.assertEqual(len(epo_search_calls), 1)
+        self.assertEqual(provider_calls, ["patsnap_search"] * 4)
+        with sqlite3.connect(self.database) as connection:
+            rows = connection.execute(
+                "SELECT tool_name, status, error_class FROM tool_calls "
+                "WHERE task_key = 'search:round_002' ORDER BY call_seq"
+            ).fetchall()
+            handoffs = connection.execute(
+                "SELECT count(*) FROM artifacts WHERE task_key = 'search:round_002' "
+                "AND kind = 'publication_number_handoff'"
+            ).fetchone()[0]
+        self.assertEqual(
+            [row for row in rows if row[0] in {"patsnap_search", "epo_abstracts", "epo_search"}],
+            [("patsnap_search", "completed", None)] * 4,
+        )
+        self.assertEqual(handoffs, 0)
         self.assertFalse(any(self.workspace.rglob(".gap_*.json")))
 
     def test_gap_search_wrapper_mismatch_falls_back_without_screening_bad_candidate(self):

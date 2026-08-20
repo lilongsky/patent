@@ -18,7 +18,7 @@ from .aminer_mcp import AminerMcpClient, load_aminer_source
 from .anna_mcp import AnnaMcpClient, load_anna_source
 from .epo_mcp import EpoMcpClient, load_patent_source
 from .pdf_mcp import OcrMcpClient, PdfMcpClient, load_ocr_source, load_pdf_source
-from .patsnap_mcp import PatsnapMcpClient, load_patsnap_source
+from .patsnap_mcp import PatsnapMcpClient, load_patsnap_converter, load_patsnap_source
 from .public_doi import PublicDoiClient
 from .google_patents import (
     formal_compare_fetch_sources,
@@ -710,6 +710,7 @@ def main(argv: list[str] | None = None) -> int:
                 locked_pdf_tools = None
                 public_doi_tools = None
                 patsnap_search = None
+                patsnap_converter = None
                 close_patsnap = None
                 try:
                     base_m3 = (
@@ -795,6 +796,7 @@ def main(argv: list[str] | None = None) -> int:
                         patsnap_search, close_patsnap = _lazy_patsnap_tools(
                             source_root, args.secrets_file
                         )
+                        patsnap_converter = load_patsnap_converter(source_root)
                         compare_sources = formal_compare_fetch_sources()
                         compare_sources["epo_fulltext"] = epo.fetch
                     result = run_case(
@@ -841,6 +843,7 @@ def main(argv: list[str] | None = None) -> int:
                                     "epo_abstracts": epo.abstracts,
                                     "epo_usage_stats": epo.usage_stats,
                                     "patsnap_search": patsnap_search,
+                                    "patsnap_converter": patsnap_converter,
                                     "compare_fetch_source": compare_sources,
                                     "m3_prompts": source.prompts,
                                 }
