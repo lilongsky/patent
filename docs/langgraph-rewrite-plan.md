@@ -249,6 +249,13 @@ authors、全文、URL、path 或 provider body；空 barrier 保持案件 activ
 该检查点不代表 M6 完成：报告内容可接受但所用 Agent/MCP 基线已落后，须先对齐
 `Codex/patent` 的现行合同，再完成多协议 smoke test 与整体验收门。
 
+2026-08-20 当前基线协议 smoke：OpenAI-compatible Chat Completions 已分别用
+`nubecloud/DeepSeek-V4-Flash` 和 `nubecloud/Kimi-K3` 返回预期标记；OpenAI Responses
+已用 `packycode/grok-4.6` 返回预期标记。PackyCode Anthropic profile 尚未通过：
+`kimi-k3` 不在当前凭据组覆盖范围，`grok-4.6` 又不支持 Messages 协议。因而当前只满足
+“两种协议通过”，不满足“三种协议分别通过”；OMO 的 PackyCode 路由使用 OpenAI SDK，
+不能充当 Anthropic 验收。正式路由未因本次 smoke 自动换模型。
+
 只有全部通过后：
 
 - 删除 Claude Code 入口、旧状态写入器和旧报告转换器。
