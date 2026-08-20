@@ -53,7 +53,7 @@ from .model_client import (
     invoke_model,
     technical_error_class,
 )
-from .epo_mcp import project_epo_abstract_candidates
+from .epo_mcp import project_epo_abstract_enrichment
 from .patsnap_mcp import (
     project_patsnap_probe_receipt,
     validate_patsnap_publication_handoff,
@@ -192,7 +192,9 @@ never retry the provider. For novelty_search,
 use only epo_search.
 The Runner owns persistence, call budgets, later rounds, and output files.""",
     "screen": """You are the formal M3 single-candidate patent Screen Agent. Read the exact
-Runner-provided Search result first. Assess only the supplied candidate against the search
+Runner-provided Search result first. When an enrichment_manifest is supplied, also read its
+exact publication handoff, enriched candidate log, and EPO abstract evidence paths before
+deciding; never call EPO yourself. Assess only the supplied candidate against the search
 goal: technical field alone is insufficient; prefer candidates whose title or abstract
 actually discloses necessary features or their functional relationship and merits fulltext
 review. Reject duplicates, post-cutoff documents, and candidates supported only by keyword
@@ -267,7 +269,8 @@ This role may call read_file only with the exact supplied task_info_path or feat
 values. Never prepend project_path, workspace, or case_id; never use absolute paths or
 invent legacy fixed names. Missing paths must not be guessed, derived, or read.""",
     "screen": """M3 RUNTIME PATH CONTRACT (takes precedence for this Runner):
-This role may call read_file only with the exact supplied search_path value. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names.
+This role may call read_file only with the exact supplied search_path and any exact paths in
+enrichment_manifest. Never prepend project_path, workspace, or case_id; never use absolute paths or invent legacy fixed names.
 The Runner exclusively owns candidate identity, candidate position, and persisted doc_id.
 After the required read_file call, return only the ScreenAgentResultSchema structured tool
 result with exactly one field: decision, set to selected or rejected. Never return prose,
@@ -4539,7 +4542,27 @@ def _m3_required_artifact_reads(
         ))
         return reads
     if role == "screen":
-        return [pair("search_path", context["search_path"], context["search_sha256"])]
+        reads = [pair("search_path", context["search_path"], context["search_sha256"])]
+        manifest = context.get("enrichment_manifest")
+        if manifest is None:
+            return reads
+        if not isinstance(manifest, Mapping) or set(manifest) != {
+            "enriched_candidate_log", "publication_number_handoff",
+            "epo_abstract_evidence_file",
+        }:
+            raise M2Error("screen enrichment manifest is invalid")
+        for key in (
+            "publication_number_handoff", "enriched_candidate_log",
+            "epo_abstract_evidence_file",
+        ):
+            pointer = manifest[key]
+            if not isinstance(pointer, Mapping) or set(pointer) != {"path", "sha256"}:
+                raise M2Error("screen enrichment manifest pointer is invalid")
+            reads.append(pair(
+                f"enrichment_manifest.{key}.path",
+                pointer.get("path"), pointer.get("sha256"),
+            ))
+        return reads
     if role == "npl_fetch":
         return [
             pair("pscreen_path", context["pscreen_path"], context["pscreen_sha256"]),
@@ -5001,7 +5024,10 @@ def create_langchain_m3_agent(
                 "known_doc_ids", "previous_compare_path", "previous_compare_sha256",
                 *M4_3_FOLLOWUP_CONTEXT_FIELDS,
             ),
-            "screen": ("round_id", "search_goal", "target_feature_ids", "known_doc_ids"),
+            "screen": (
+                "round_id", "search_goal", "target_feature_ids", "known_doc_ids",
+                "enrichment_manifest",
+            ),
             "npl_fetch": (
                 "phase", "allowed_sources", "source_priority", "existing_receipts",
             ),
@@ -6744,6 +6770,39 @@ def _validate_paper_log(
     return candidates
 
 
+def _m3_enrichment_manifest(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    task_key: str,
+    attempt_id: str,
+    value: object,
+) -> dict | None:
+    if value is None:
+        return None
+    expected = {
+        "enriched_candidate_log": "enriched_candidate_log",
+        "publication_number_handoff": "publication_number_handoff",
+        "epo_abstract_evidence_file": "search_receipt",
+    }
+    if not isinstance(value, dict) or set(value) != set(expected):
+        raise M2Error("PatSnap enrichment manifest is invalid")
+    for key, kind in expected.items():
+        pointer = value[key]
+        if not isinstance(pointer, dict) or set(pointer) != {"path", "sha256"}:
+            raise M2Error("PatSnap enrichment manifest pointer is invalid")
+        artifact = _registered_artifact(
+            database, workspace, case_id, pointer.get("path"), pointer.get("sha256"),
+        )
+        if (
+            artifact["task_key"] != task_key
+            or artifact["attempt_id"] != attempt_id
+            or artifact["kind"] != kind
+        ):
+            raise M2Error("PatSnap enrichment manifest artifact binding is invalid")
+    return value
+
+
 def _m3_state(
     database: Path,
     workspace: Path,
@@ -6780,6 +6839,8 @@ def _m3_state(
         )
     if full_receipt_screening:
         search_fields.add("candidate_mode")
+    if isinstance(search_result, dict) and "enrichment_manifest" in search_result:
+        search_fields.add("enrichment_manifest")
     if (
         not isinstance(search_result, dict)
         or set(search_result) != search_fields
@@ -6824,6 +6885,12 @@ def _m3_state(
         or selected_candidate not in receipt_candidates
     ):
         raise M2Error("selected Search candidate is not bound to its source receipt")
+    manifest = _m3_enrichment_manifest(
+        database, workspace, case_id, search_key, search_selection["attempt_id"],
+        search_result.get("enrichment_manifest"),
+    )
+    if manifest != receipt_value.get("enrichment_manifest"):
+        raise M2Error("selected Search enrichment manifest is not bound to its receipt")
     if any(
         not isinstance(item, dict)
         or set(item) != {"doc_id", "title", "abstract", "publication_date"}
@@ -7385,17 +7452,20 @@ def _run_m3(
                         for value in round_context.get("known_doc_ids", ())
                         if (canonical := _canonical_doc_id(value)) is not None
                     }
-                    deduped_numbers = [
+                    handoff_numbers = [
+                        candidate["publication_number"] for candidate in handoff_candidates
+                    ]
+                    new_numbers = [
                         candidate["publication_number"]
                         for candidate in handoff_candidates
                         if (_canonical_doc_id(candidate["publication_number"]) or candidate["publication_number"])
                         not in known
                     ]
-                    if not deduped_numbers:
+                    if not new_numbers:
                         return failure
                     epo_output = temporary_path("gap_epo")
                     epo_request = {
-                        "publication_numbers": deduped_numbers,
+                        "publication_numbers": handoff_numbers,
                         "output_file": str(epo_output.resolve()),
                         "workspace_root": str(workspace.resolve()),
                     }
@@ -7403,7 +7473,7 @@ def _run_m3(
                     _record_tool_start(
                         database, case_id, search_key, context["_attempt_id"], epo_seq,
                         "epo_abstracts", execution_profile=profile,
-                        args={"publication_count": len(deduped_numbers)},
+                        args={"publication_count": len(handoff_numbers)},
                     )
                     epo_artifact = None
                     try:
@@ -7422,9 +7492,60 @@ def _run_m3(
                             context["_attempt_dir"], f"evidence/gap_epo_{calls['tool_seq']:03d}.json",
                             "search_receipt", payload,
                         )
-                        candidates = project_epo_abstract_candidates(
+                        projected_candidates, epo_results = project_epo_abstract_enrichment(
                             secure_path(workspace, epo_artifact["relative_path"], must_exist=True),
-                            deduped_numbers, inputs["task_info"]["prior_art_cutoff_date"],
+                            handoff_numbers, inputs["task_info"]["prior_art_cutoff_date"],
+                        )
+                        candidates = [
+                            candidate for candidate in projected_candidates
+                            if candidate["doc_id"] not in known
+                        ]
+                        def enriched_identity(candidate):
+                            publication = candidate["publication_number"]
+                            key = candidate["candidate_key"]
+                            if key.startswith("pn:"):
+                                return {"pn": publication}
+                            reference = candidate["primary_provenance"]
+                            evidence = json.loads(secure_path(
+                                workspace, reference["evidence_file"], must_exist=True,
+                            ).read_text(encoding="utf-8"))
+                            envelope = json.loads(evidence["response"]["body"])
+                            item = envelope["data"]["results"][reference["result_index"]]
+                            values = [
+                                item[field].strip()
+                                for field in ("patent_id", "patentId", "id")
+                                if isinstance(item.get(field), str) and item[field].strip()
+                            ]
+                            normalized = {
+                                unicodedata.normalize("NFKC", value).casefold()
+                                for value in values
+                            }
+                            if normalized != {key.split(":", 1)[1]}:
+                                raise ValueError("PatSnap candidate identity is not bound")
+                            return {"patent_id": values[0], "pn": publication}
+
+                        log_value = {
+                            "schema_version": "patsnap-enriched-candidate-log-v2",
+                            "candidates": [
+                                {
+                                    "candidate_key": candidate["candidate_key"],
+                                    "identity": enriched_identity(candidate),
+                                    "publication_number": candidate["publication_number"],
+                                    "primary_provenance": candidate["primary_provenance"],
+                                    "supplemental_provenance": candidate["supplemental_provenance"],
+                                    "epo_abstract": {
+                                        "evidence_file": epo_artifact["relative_path"],
+                                        "response_index": index,
+                                        "status": epo_results[index]["status"],
+                                    },
+                                }
+                                for index, candidate in enumerate(handoff_candidates)
+                            ],
+                        }
+                        log_artifact = _register_json(
+                            database, workspace, case_id, search_key,
+                            context["_attempt_id"], context["_attempt_dir"],
+                            "enriched_candidates.json", "enriched_candidate_log", log_value,
                         )
                         if not candidates:
                             end_provider(
@@ -7461,13 +7582,19 @@ def _run_m3(
                             }
                             for item in evidence_records
                         ],
-                        "publication_number_handoff": {
-                            "path": handoff_artifact["relative_path"],
-                            "sha256": handoff_artifact["sha256"],
-                        },
-                        "epo_evidence": {
-                            "path": epo_artifact["relative_path"],
-                            "sha256": epo_artifact["sha256"],
+                        "enrichment_manifest": {
+                            "enriched_candidate_log": {
+                                "path": log_artifact["relative_path"],
+                                "sha256": log_artifact["sha256"],
+                            },
+                            "publication_number_handoff": {
+                                "path": handoff_artifact["relative_path"],
+                                "sha256": handoff_artifact["sha256"],
+                            },
+                            "epo_abstract_evidence_file": {
+                                "path": epo_artifact["relative_path"],
+                                "sha256": epo_artifact["sha256"],
+                            },
                         },
                         "candidates": candidates,
                     }
@@ -7480,6 +7607,7 @@ def _run_m3(
                         "status": "success", "query": dict(request),
                         "receipt_path": artifact["relative_path"],
                         "receipt_sha256": artifact["sha256"], "candidates": candidates,
+                        "enrichment_manifest": receipt["enrichment_manifest"],
                     }
                     calls["receipts"].append(result)
                     return result
@@ -7684,6 +7812,8 @@ def _run_m3(
             }
             if full_receipt_screening:
                 result["candidate_mode"] = "full_receipt_screening"
+            if "enrichment_manifest" in receipt:
+                result["enrichment_manifest"] = receipt["enrichment_manifest"]
             if round_context is not None:
                 result.update({
                     key: round_context[key]
@@ -7731,6 +7861,8 @@ def _run_m3(
                 "candidate": candidate, "candidate_position": candidate_position,
                 "read_file": read_file, "round_id": round_id,
             }
+            if "enrichment_manifest" in search_result:
+                agent_context["enrichment_manifest"] = search_result["enrichment_manifest"]
             if round_context is not None:
                 agent_context.update(round_context)
             return agent(agent_context)

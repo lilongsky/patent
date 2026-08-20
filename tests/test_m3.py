@@ -36,6 +36,7 @@ from patent_review.epo_mcp import (  # noqa: E402
     contract_sha256,
     load_patent_source,
     project_epo_abstract_candidates,
+    project_epo_abstract_enrichment,
 )
 from patent_review.model_client import ModelTechnicalError  # noqa: E402
 from patent_review.runner import (  # noqa: E402
@@ -1966,6 +1967,14 @@ class M32FormalTest(unittest.TestCase):
                     "abstract": "Prior abstract",
                     "publication_date": "20200102",
                 }],
+            )
+            candidates, results = project_epo_abstract_enrichment(
+                path, numbers, "20220102",
+            )
+            self.assertEqual(candidates[0]["doc_id"], numbers[0])
+            self.assertEqual(
+                [item["status"] for item in results],
+                ["found", "abstract_unavailable"],
             )
 
     def test_epo_abstract_projection_rejects_malformed_result_table(self):

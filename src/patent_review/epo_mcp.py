@@ -83,11 +83,11 @@ def _normalize_epo_publication_number(value: object) -> str | None:
     return normalized if _EPO_PUBLICATION_NUMBER.fullmatch(normalized) else None
 
 
-def project_epo_abstract_candidates(
+def _project_epo_abstracts(
     path: Path,
     expected_publication_numbers: list[str],
     prior_art_cutoff_date: str,
-) -> list[dict]:
+) -> tuple[list[dict], list[dict]]:
     try:
         if (
             not isinstance(expected_publication_numbers, list)
@@ -186,9 +186,29 @@ def project_epo_abstract_candidates(
                     raise ValueError
             else:
                 raise ValueError
-        return candidates
+        return candidates, results
     except (OSError, TypeError, UnicodeError, ValueError) as error:
         raise EpoMcpError("epo_abstract_evidence_invalid") from error
+
+
+def project_epo_abstract_candidates(
+    path: Path,
+    expected_publication_numbers: list[str],
+    prior_art_cutoff_date: str,
+) -> list[dict]:
+    return _project_epo_abstracts(
+        path, expected_publication_numbers, prior_art_cutoff_date,
+    )[0]
+
+
+def project_epo_abstract_enrichment(
+    path: Path,
+    expected_publication_numbers: list[str],
+    prior_art_cutoff_date: str,
+) -> tuple[list[dict], list[dict]]:
+    return _project_epo_abstracts(
+        path, expected_publication_numbers, prior_art_cutoff_date,
+    )
 
 
 @dataclass(frozen=True, repr=False)

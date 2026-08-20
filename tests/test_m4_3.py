@@ -578,6 +578,8 @@ class M43Test(unittest.TestCase):
 
         def screen(context):
             context["read_file"](context["search_path"])
+            for pointer in context.get("enrichment_manifest", {}).values():
+                context["read_file"](pointer["path"])
             observed.append(context["candidate"]["doc_id"])
             return {"decision": "selected"}
 
@@ -645,6 +647,10 @@ class M43Test(unittest.TestCase):
                 "SELECT relative_path, kind, sha256 FROM artifacts "
                 "WHERE task_key = 'search:round_002' AND kind = 'publication_number_handoff'"
             ).fetchone()
+            enriched = connection.execute(
+                "SELECT relative_path, kind, sha256 FROM artifacts "
+                "WHERE task_key = 'search:round_002' AND kind = 'enriched_candidate_log'"
+            ).fetchone()
             tools = [row[0] for row in connection.execute(
                 "SELECT tool_name FROM tool_calls WHERE task_key = 'search:round_002' "
                 "AND tool_name IN ('patsnap_search', 'epo_abstracts') ORDER BY call_seq"
@@ -652,13 +658,28 @@ class M43Test(unittest.TestCase):
         self.assertEqual(len(paths), 5)
         self.assertTrue(all("gap_patsnap" in path or "gap_epo" in path for path in paths))
         self.assertIsNotNone(handoff)
+        self.assertIsNotNone(enriched)
         handoff_path, handoff_kind, handoff_sha256 = handoff
+        enriched_path, enriched_kind, enriched_sha256 = enriched
         self.assertEqual(handoff_kind, "publication_number_handoff")
+        self.assertEqual(enriched_kind, "enriched_candidate_log")
         search_value = json.loads((self.workspace / search_selection["artifact_path"]).read_text())
         receipt_value = json.loads((self.workspace / search_value["receipt_path"]).read_text())
-        self.assertEqual(receipt_value["publication_number_handoff"], {
-            "path": handoff_path,
-            "sha256": handoff_sha256,
+        manifest = receipt_value["enrichment_manifest"]
+        self.assertEqual(search_value["enrichment_manifest"], manifest)
+        self.assertEqual(manifest["publication_number_handoff"], {
+            "path": handoff_path, "sha256": handoff_sha256,
+        })
+        self.assertEqual(manifest["enriched_candidate_log"], {
+            "path": enriched_path, "sha256": enriched_sha256,
+        })
+        log = json.loads((self.workspace / enriched_path).read_text())
+        self.assertEqual(log["schema_version"], "patsnap-enriched-candidate-log-v2")
+        self.assertEqual(log["candidates"][0]["candidate_key"], f"pn:{gap_doc.casefold()}")
+        self.assertEqual(log["candidates"][0]["epo_abstract"], {
+            "evidence_file": manifest["epo_abstract_evidence_file"]["path"],
+            "response_index": 0,
+            "status": "found",
         })
         self.assertEqual(tools, provider_calls)
         self.assertFalse(any(self.workspace.rglob(".gap_*.json")))
