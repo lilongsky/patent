@@ -3,6 +3,7 @@ from unittest import mock
 
 import httpx
 import openai
+import anthropic
 from langchain_core.tools import StructuredTool
 import sys
 import traceback
@@ -166,18 +167,61 @@ class ModelClientTest(unittest.TestCase):
             "model_configuration_failed",
         )
 
-    def test_anthropic_local_options_are_not_sent_in_request_json(self):
+    def test_anthropic_constructor_arguments_and_local_options(self):
         private = replace(
             candidate("anthropic"),
             request_options={
                 "timeout": 3,
-                "max_retries": 0,
-                "store": False,
                 "temperature": 0.2,
                 "max_tokens": 123,
+                "top_p": 0.8,
             },
         )
-        structured_tool = StructuredTool(
+        built = object()
+        calls = []
+
+        def constructor(**kwargs):
+            calls.append(kwargs)
+            return built
+
+        self.assertIs(build_model(private, constructor=constructor), built)
+        self.assertEqual(
+            calls,
+            [{
+                "model": private.model,
+                "base_url": private.base_url,
+                "api_key": private.api_key,
+                "max_retries": 0,
+                "timeout": 3,
+                "temperature": 0.2,
+                "max_tokens": 123,
+                "top_p": 0.8,
+            }],
+        )
+
+        for key, value in {
+            "max_retries": 0,
+            "store": False,
+            "model": "other-model",
+            "base_url": "https://other.invalid",
+            "api_key": "other-key",
+            "protocol": "anthropic",
+            "headers": {"x-test": "value"},
+            "unknown_option": True,
+        }.items():
+            with self.subTest(key=key):
+                with self.assertRaises(ModelTechnicalError) as error:
+                    build_model(
+                        replace(private, request_options={key: value}),
+                        constructor=constructor,
+                    )
+                self.assertEqual(error.exception.error_class, "model_configuration_failed")
+
+        model = build_model(replace(private, request_options={}))
+        rendered = repr(model) + str(model)
+        self.assertNotIn(private.api_key, rendered)
+        self.assertNotIn(private.base_url, rendered)
+        tool = StructuredTool(
             name="result",
             description="Return the result.",
             args_schema={
@@ -186,29 +230,43 @@ class ModelClientTest(unittest.TestCase):
                 "required": ["value"],
             },
         )
-        response = httpx.Response(
-            200,
-            json={
-                "id": "msg_1",
-                "model": "provider-model",
-                "content": [{"type": "text", "text": "ok"}],
-            },
-            request=httpx.Request("POST", private.base_url + "/messages"),
-        )
-        with mock.patch("patent_review.model_client.httpx.post", return_value=response) as post:
-            build_model(private).bind_tools(
-                [structured_tool], tool_choice="any"
-            ).invoke("hello")
-        payload = post.call_args.kwargs["json"]
-        self.assertNotIn("timeout", payload)
-        self.assertNotIn("max_retries", payload)
-        self.assertNotIn("store", payload)
-        self.assertEqual(payload["max_tokens"], 123)
-        self.assertEqual(payload["tool_choice"], {"type": "any"})
+        bound = model.bind_tools([tool], tool_choice="any")
+        self.assertEqual(bound.kwargs["tool_choice"], {"type": "any"})
+        self.assertEqual(bound.kwargs["tools"][0]["input_schema"]["required"], ["value"])
+
+    def test_anthropic_sdk_errors_keep_technical_error_classes(self):
+        request = httpx.Request("POST", "https://private-endpoint.invalid/v1")
         self.assertEqual(
-            payload["tools"][0]["input_schema"]["required"], ["value"]
+            technical_error_class(anthropic.APITimeoutError(request)),
+            "model_timeout",
         )
-        self.assertEqual(post.call_args.kwargs["timeout"], 3)
+        self.assertEqual(
+            technical_error_class(anthropic.APIConnectionError(request=request)),
+            "model_connection_failed",
+        )
+        response = httpx.Response(
+            429,
+            json={"error": {"type": "rate_limit_error"}},
+            request=request,
+        )
+        self.assertEqual(
+            technical_error_class(
+                anthropic.RateLimitError(
+                    "rate limited", response=response, body=response.json()
+                )
+            ),
+            "model_rate_limited",
+        )
+        self.assertEqual(
+            technical_error_class(
+                anthropic.APIStatusError(
+                    "server failed",
+                    response=httpx.Response(500, request=request),
+                    body=None,
+                )
+            ),
+            "model_server_failed",
+        )
 
     def test_opaque_sdk_error_is_not_a_switchable_protocol_failure(self):
         error = openai.APIError(

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 PROTOCOLS = {"anthropic", "openai_responses", "openai_chat_completions"}
 TRANSPORTS = {
-    "anthropic": "httpx_anthropic_messages",
+    "anthropic": "langchain_anthropic",
     "openai_responses": "langchain_openai_responses",
     "openai_chat_completions": "langchain_openai_chat_completions",
 }
