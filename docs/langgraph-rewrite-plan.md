@@ -277,6 +277,21 @@ query SHA-256 为 `3adb07fd6629d28ba258d2cbd67153a5fbc28ce1ea00976369e4fb1deaab1
 - 更新 README 为 Python/LangGraph 唯一运行方式。
 - 旧案件 importer 仍不实现，另立后续任务。
 
+### M7：回案审查与答复
+
+不迁移旧 `workflow_state.json` 回复状态机；继续复用本项目的 SQLite task、immutable
+attempt、artifact 和 selection。
+
+- M7.0：`prepare-reply-inputs` 仅接收六类已规范化 UTF-8 文本，生成一轮 content-addressed
+  输入 artifact 与 manifest selection；全程零模型、零 MCP。
+- M7.1：只接入 `amendment-review` 的 selected manifest → structured result → gate，先支持
+  `proceed`、`blocked_input` 和 `blocked_full_review`，不提前重跑检索。
+- M7.2：在 selected amendment-review 上顺序加入 reply-review precheck/final；需要新证据或
+  Feature/Compare/Judge 重跑的 route 继续显式停住。
+- M7.3：仅在 selected final review 允许时生成并选择原始 Markdown reply。
+
+三个新增 Agent 均不直接调用 MCP；专利、论文、PDF/OCR 能力只由已有检索/获取阶段按需调用。
+
 ## 5. 测试策略
 
 - 延续标准库 `unittest`，不引入第二套测试框架。

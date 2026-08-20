@@ -129,6 +129,14 @@ M52_SCHEMA_VERSION = 1
 M53_TASK_KEY = REPORT_TASK_KEY
 M53_SCHEMA_VERSION = 1
 M54_TASK_KEY = "coordinator"
+REPLY_INPUT_ROLES = (
+    "previous_office_action",
+    "applicant_statement",
+    "current_claims",
+    "unchanged_declaration",
+    "original_claims",
+    "original_description",
+)
 M52_MAX_ROUNDS = 2
 M52_MAX_EVIDENCE_PER_REQUEST = 3
 M54_WAITING_TYPES = {
@@ -1245,6 +1253,214 @@ def _selection_json(
     if not isinstance(value, dict):
         raise M2Error(f"selected {task_key} result must be an object")
     return selection, value
+
+
+def _reply_input_manifest_matches(
+    value: object,
+    case_id: str,
+    reply_round_id: str,
+    notice_round: int,
+    expected: Mapping[str, dict],
+) -> bool:
+    if not isinstance(value, dict) or set(value) != {
+        "schema_version", "case_id", "reply_round_id", "notice_round", "inputs",
+    }:
+        return False
+    if (
+        value["schema_version"] != 1
+        or value["case_id"] != case_id
+        or value["reply_round_id"] != reply_round_id
+        or value["notice_round"] != notice_round
+        or not isinstance(value["inputs"], list)
+        or len(value["inputs"]) != len(expected)
+    ):
+        return False
+    entries = []
+    for entry in value["inputs"]:
+        if not isinstance(entry, dict) or set(entry) != {
+            "role", "path", "sha256", "size_bytes",
+        }:
+            return False
+        role = entry["role"]
+        if role not in expected or not isinstance(entry["path"], str):
+            return False
+        if entry["sha256"] != expected[role]["sha256"]:
+            return False
+        if entry["size_bytes"] != expected[role]["size_bytes"]:
+            return False
+        entries.append(role)
+    return entries == sorted(expected) and len(set(entries)) == len(expected)
+
+
+def prepare_reply_inputs(
+    workspace_root: Path,
+    case_id: str,
+    notice_round: int,
+    inputs: Mapping[str, Path],
+    *,
+    execution_profile: str = "formal",
+    routes: Mapping[str, dict] | None = None,
+) -> dict:
+    """Persist the six immutable source files for one office-action reply round."""
+    if (
+        isinstance(notice_round, bool)
+        or not isinstance(notice_round, int)
+        or not 2 <= notice_round <= 99
+    ):
+        raise M2Error("notice_round must be an integer from 2 through 99")
+    if not isinstance(inputs, Mapping) or set(inputs) != set(REPLY_INPUT_ROLES):
+        raise M2Error(
+            "inputs must contain exactly: " + ", ".join(REPLY_INPUT_ROLES)
+        )
+    prepared: dict[str, dict] = {}
+    for role in sorted(REPLY_INPUT_ROLES):
+        path = inputs[role]
+        if not isinstance(path, Path) or not path.is_absolute():
+            raise M2Error(f"reply input {role} must be an absolute Path")
+        try:
+            if (
+                path.is_symlink()
+                or not path.is_file()
+                or not stat.S_ISREG(path.stat().st_mode)
+            ):
+                raise M2Error(f"reply input {role} must be an existing regular file")
+            payload = path.read_bytes()
+            payload.decode("utf-8")
+        except M2Error:
+            raise
+        except (OSError, UnicodeError) as error:
+            raise M2Error(f"reply input {role} is unreadable or not UTF-8") from error
+        if not payload:
+            raise M2Error(f"reply input {role} must not be empty")
+        prepared[role] = {
+            "payload": payload,
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "size_bytes": len(payload),
+        }
+
+    route_snapshot = _execution_routes(execution_profile, routes)["coordinator"]
+    task_key = f"reply-inputs:oa_{notice_round:02d}"
+    reply_round_id = f"oa_{notice_round:02d}_reply"
+    canonical_case_id, case_workspace, database = _case_paths(workspace_root, case_id)
+    with case_lock(case_workspace):
+        selected = _selection_json(database, case_workspace, canonical_case_id, task_key)
+        if selected is not None and _reply_input_manifest_matches(
+            selected[1], canonical_case_id, reply_round_id, notice_round, prepared
+        ):
+            for entry in selected[1]["inputs"]:
+                artifact = _registered_artifact(
+                    database,
+                    case_workspace,
+                    canonical_case_id,
+                    entry["path"],
+                    entry["sha256"],
+                )
+                if (
+                    artifact["kind"] != "reply_input"
+                    or artifact["size_bytes"] != entry["size_bytes"]
+                ):
+                    raise M2Error("reply input artifact binding is invalid")
+            _update_case(
+                database, canonical_case_id, "active", "m7_0_reply_inputs_selected"
+            )
+            return {
+                "status": "reply_inputs_reused",
+                "task_key": task_key,
+                "attempt_id": selected[0]["attempt_id"],
+                "manifest_path": selected[0]["artifact_path"],
+                "manifest_sha256": selected[0]["artifact_sha256"],
+            }
+
+        attempt_id = None
+        completed = False
+        try:
+            attempt_id, attempt_dir = _start_attempt(
+                database,
+                case_workspace,
+                canonical_case_id,
+                task_key,
+                "coordinator",
+                route_snapshot,
+            )
+            entries = []
+            for role in sorted(REPLY_INPUT_ROLES):
+                item = prepared[role]
+                artifact = _register_bytes(
+                    database,
+                    case_workspace,
+                    canonical_case_id,
+                    task_key,
+                    attempt_id,
+                    attempt_dir,
+                    f"inputs/{role}/{item['sha256']}.md",
+                    "reply_input",
+                    item["payload"],
+                )
+                entries.append({
+                    "role": role,
+                    "path": artifact["relative_path"],
+                    "sha256": item["sha256"],
+                    "size_bytes": item["size_bytes"],
+                })
+            manifest = {
+                "schema_version": 1,
+                "case_id": canonical_case_id,
+                "reply_round_id": reply_round_id,
+                "notice_round": notice_round,
+                "inputs": entries,
+            }
+            manifest_artifact = _register_json(
+                database,
+                case_workspace,
+                canonical_case_id,
+                task_key,
+                attempt_id,
+                attempt_dir,
+                "manifest.json",
+                "reply_input_manifest",
+                manifest,
+            )
+            terminate_attempt(
+                database, canonical_case_id, task_key, attempt_id, "completed"
+            )
+            completed = True
+            select_attempt(
+                database,
+                case_workspace,
+                canonical_case_id,
+                task_key,
+                attempt_id,
+                manifest_artifact["relative_path"],
+                manifest_artifact["sha256"],
+                actor="user",
+                expected_role="coordinator",
+            )
+            _update_case(
+                database, canonical_case_id, "active", "m7_0_reply_inputs_selected"
+            )
+        except Exception as error:
+            if attempt_id is not None and not completed:
+                try:
+                    terminate_attempt(
+                        database,
+                        canonical_case_id,
+                        task_key,
+                        attempt_id,
+                        "failed",
+                        error_class="reply_input_failed",
+                    )
+                except Exception as cleanup_error:
+                    raise M2Error("reply input preparation failed") from cleanup_error
+            if isinstance(error, BusinessRuleError):
+                raise
+            raise M2Error("reply input preparation failed") from error
+        return {
+            "status": "reply_inputs_prepared",
+            "task_key": task_key,
+            "attempt_id": attempt_id,
+            "manifest_path": manifest_artifact["relative_path"],
+            "manifest_sha256": manifest_artifact["sha256"],
+        }
 
 
 def _update_case(database: Path, case_id: str, status: str, phase: str) -> None:

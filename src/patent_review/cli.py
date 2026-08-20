@@ -27,10 +27,12 @@ from .google_patents import (
     process_local_pdf,
 )
 from .runner import (
+    REPLY_INPUT_ROLES,
     REPORT_REQUIRED_HEADINGS,
     create_case_from_identifier,
     create_case_from_pdf,
     decline_manual_fulltext,
+    prepare_reply_inputs,
     provide_paper_pdf,
     provide_pdf,
     run_case,
@@ -498,6 +500,21 @@ def _add_runtime_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--secrets-file", type=Path, default=Path("config/secrets.local.toml"))
 
 
+def _reply_input_argument(value: str) -> tuple[str, Path]:
+    role, separator, raw_path = value.partition("=")
+    path = Path(raw_path) if separator else Path()
+    if (
+        not separator
+        or role not in REPLY_INPUT_ROLES
+        or not raw_path
+        or not path.is_absolute()
+    ):
+        raise argparse.ArgumentTypeError(
+            "--input must be role=/absolute/path for one of the six reply-input roles"
+        )
+    return role, path
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="patent")
     parser.add_argument("--version", action="version", version="%(prog)s 0.1.0")
@@ -602,6 +619,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_runtime_options(provide_paper)
     provide_paper.add_argument("--workspace-root", type=Path, default=Path("workspace"))
+    reply_inputs = case_commands.add_parser(
+        "prepare-reply-inputs", help="persist one office-action reply input manifest"
+    )
+    reply_inputs.add_argument("case_id")
+    reply_inputs.add_argument("--notice-round", type=int, required=True)
+    reply_inputs.add_argument(
+        "--input", dest="reply_inputs", action="append", type=_reply_input_argument, required=True
+    )
+    _add_runtime_options(reply_inputs)
+    reply_inputs.add_argument("--workspace-root", type=Path, default=Path("workspace"))
     manual = case_commands.add_parser(
         "manual-fulltext", help="submit or explicitly decline one M4.12b2 candidate"
     )
@@ -639,6 +666,7 @@ def main(argv: list[str] | None = None) -> int:
         ("case", "resume"),
         ("case", "provide-pdf"),
         ("case", "provide-paper-pdf"),
+        ("case", "prepare-reply-inputs"),
         ("case", "manual-fulltext"),
         ("case", "status"),
     }:
@@ -1060,6 +1088,28 @@ def main(argv: list[str] | None = None) -> int:
                         ),
                         ensure_ascii=False,
                     ))
+            elif action == ("case", "prepare-reply-inputs"):
+                inputs = {}
+                for role, path in args.reply_inputs:
+                    if role in inputs:
+                        raise BusinessRuleError(f"duplicate --input role: {role}")
+                    inputs[role] = path
+                if set(inputs) != set(REPLY_INPUT_ROLES):
+                    raise BusinessRuleError(
+                        "--input must contain exactly: " + ", ".join(REPLY_INPUT_ROLES)
+                    )
+                execution_profile, routes, _runtime_candidates = _runtime(args)
+                print(json.dumps(
+                    prepare_reply_inputs(
+                        args.workspace_root,
+                        args.case_id,
+                        args.notice_round,
+                        inputs,
+                        execution_profile=execution_profile,
+                        routes=routes,
+                    ),
+                    ensure_ascii=False,
+                ))
             else:
                 print(json.dumps(case_status(args.workspace_root, args.case_id), ensure_ascii=False))
     except (ConfigError, BusinessRuleError) as error:
