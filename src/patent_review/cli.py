@@ -36,6 +36,7 @@ from .runner import (
     provide_paper_pdf,
     provide_pdf,
     run_amendment_review,
+    run_reply_review_final,
     run_reply_review_precheck,
     run_case,
     submit_manual_fulltext,
@@ -518,21 +519,28 @@ def _fixture_m71(document: dict):
     return amendment_review
 
 
-def _fixture_m72(document: dict):
-    value = document.get("m7_2_precheck", document.get("reply_review_precheck", {}))
+def _fixture_m72(document: dict, *, final: bool = False):
+    value = (
+        document.get("m7_2_final", document.get("reply_review_final", {}))
+        if final else document.get("m7_2_precheck", document.get("reply_review_precheck", {}))
+    )
     if not isinstance(value, dict):
         return None
     configured = value.get("result", value.get("output", value))
 
     def reply_review(context):
         context["read_file"](context["packet_path"])
+        contents = {}
         for path in context["allowed_inputs"]:
-            context["read_file"](path)
+            contents[path] = context["read_file"](path)
         if not isinstance(configured, dict):
             return configured
+        precheck = (
+            json.loads(contents[context["precheck_file"]]) if final else None
+        )
         result = dict(configured)
         result.setdefault("schema_version", 2)
-        result.setdefault("phase", "precheck")
+        result.setdefault("phase", "final" if final else "precheck")
         result.setdefault("case_id", context["case_id"])
         result.setdefault("task_key", context["task_key"])
         result.setdefault("attempt_id", context["_attempt_id"])
@@ -543,8 +551,8 @@ def _fixture_m72(document: dict):
         result.setdefault("input_hashes", context["input_hashes"])
         result.setdefault("amendment_review_file", context["amendment_review_file"])
         result.setdefault("amendment_review_sha256", context["amendment_review_sha256"])
-        result.setdefault("basis_ids", ["ck-1"])
-        result.setdefault("points", [{
+        result.setdefault("basis_ids", precheck["basis_ids"] if final else ["ck-1"])
+        result.setdefault("points", precheck["points"] if final else [{
             "point_id": 1,
             "basis_id": "ck-1",
             "challenge_status": "none",
@@ -555,6 +563,52 @@ def _fixture_m72(document: dict):
             "outcome_impact": "none",
             "chain_coverage": "covered",
         }])
+        if final:
+            result.setdefault("route", "reuse_existing_chain")
+            result.setdefault("precheck_file", context["precheck_file"])
+            result.setdefault("precheck_sha256", context["precheck_sha256"])
+            result.setdefault("amendment_review_file", context["amendment_review_file"])
+            result.setdefault("amendment_review_sha256", context["amendment_review_sha256"])
+            compares = context["packet"].get("selected_evidence", {}).get("compares", [])
+            result.setdefault(
+                "prior_art_fulltext_files",
+                [item["fulltext"]["path"] for item in compares],
+            )
+            result.setdefault("outcome", "negative")
+            judge_path = context["packet"]["selected_evidence"]["selected_judge"][
+                "artifact_path"
+            ]
+            result.setdefault("reply_plan", [{
+                "point_id": point["point_id"],
+                "basis_id": point["basis_id"],
+                "disposition": "negative",
+                "assessment": {"kind": "negative_reason", "text": "fixture"},
+                "evidence_files": [judge_path],
+            } for point in result["points"]])
+            basis_statuses = [
+                "presumed_established"
+                if point["challenge_status"] == "none" else "sufficient"
+                for point in result["points"]
+            ]
+            result.setdefault(
+                "common_knowledge",
+                {
+                    "used_in_prior_office_action": True,
+                    "evidence_status": basis_statuses[0]
+                    if len(set(basis_statuses)) == 1 else "per_basis",
+                },
+            )
+            result.setdefault("common_knowledge_basis_results", [{
+                "basis_id": point["basis_id"],
+                "used_in_prior_office_action": True,
+                "challenge_status": point["challenge_status"],
+                "evidence_status": status,
+                "evidence_files": [] if status == "presumed_established" else [judge_path],
+            } for point, status in zip(result["points"], basis_statuses, strict=True)])
+            result.setdefault("uses_new_prior_art", False)
+            result.setdefault("automatic_search", False)
+            result.setdefault("existing_evidence_rechecked", False)
+            result.setdefault("full_review_handoff", False)
         return result
 
     return reply_review
@@ -668,6 +722,10 @@ def build_parser() -> argparse.ArgumentParser:
         milestone.add_argument(
             "--m7-2-precheck", action="store_true",
             help="run the reply-review precheck without rerunning evidence or drafting",
+        )
+        milestone.add_argument(
+            "--m7-2-final", action="store_true",
+            help="run the final reply-review over the selected reusable evidence chain",
         )
         action.add_argument(
             "--notice-round", type=int,
@@ -798,6 +856,28 @@ def main(argv: list[str] | None = None) -> int:
             elif action in {("case", "run"), ("case", "resume")}:
                 document = _fixture(args.fixture)
                 execution_profile, routes, runtime_candidates = _runtime(args)
+                if args.m7_2_final:
+                    reply_review_contract_sha256 = None
+                    if execution_profile == "formal":
+                        reply_review_contract_sha256 = load_patent_contracts(
+                            _mcp_source_root(args)
+                        ).contract_sha256
+                    result = run_reply_review_final(
+                        args.workspace_root,
+                        args.case_id,
+                        args.notice_round,
+                        reply_review_agent=(
+                            _fixture_m72(document, final=True)
+                            if execution_profile == "fixture" else None
+                        ),
+                        execution_profile=execution_profile,
+                        routes=routes,
+                        runtime_candidates=runtime_candidates,
+                        source_contract_sha256=reply_review_contract_sha256,
+                        resume=action == ("case", "resume"),
+                    )
+                    print(json.dumps(result, ensure_ascii=False))
+                    return 0
                 if args.m7_2_precheck:
                     reply_review_contract_sha256 = None
                     if execution_profile == "formal":
