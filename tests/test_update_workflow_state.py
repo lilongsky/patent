@@ -1480,6 +1480,68 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                     UPDATER.update_state(state_path, 1, operations, protect_reply_selection=True)
                 self.assertEqual(state_path.read_bytes(), before)
 
+    def test_user_can_revalidate_unchanged_search_after_validator_fix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "attempts/search_round_001/attempt_001/result.json"
+            output.parent.mkdir(parents=True)
+            query = lambda purpose, source, terms, term_source, cql: {
+                "purpose": purpose, "expression_source": source,
+                "basis_feature_ids": ["F1"],
+                "term_groups": [{"terms": terms, "source": term_source}],
+                "mandatory_terms_not_in_feature": [], "cql": cql,
+                "total_results": 1, "accepted": True,
+            }
+            result = {
+                "task_key": "search:round_001", "attempt_id": "attempt_001",
+                "round_id": "round_001", "retrieval_contract_version": 2,
+                "search_goal": "novelty_search",
+                "search_queries": {"epo": [
+                    query("machine_translation_proximity", "translation_variants_en", ["form"], "F1.translation_variants_en", "ta=form"),
+                    query("native_expression_proximity", "feature_native_en+synonyms_en", ["interface"], "F1.feature_native_en", "ta=interfac*"),
+                    query("functional_chain", "atomic_features", ["generating"], "F1.feature_native_en", "ta=generat*"),
+                ]},
+                "query_diversity": {
+                    "machine_translation_track_attempted": True,
+                    "native_expression_track_attempted": True,
+                    "functional_chain_track_attempted": True,
+                    "claim_scope_recall_query_present": True,
+                    "narrowing_terms_required_by_all_accepted_queries": [],
+                },
+            }
+            output.write_text(json.dumps(result), encoding="utf-8")
+            state_path = root / "workflow_state.json"
+            attempt = {
+                "attempt_id": "attempt_001", "status": "failed",
+                "attempt_dir": "attempts/search_round_001/attempt_001",
+                "output_file": "attempts/search_round_001/attempt_001/result.json",
+                "input_files": [], "artifact_files": [],
+                "result_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+                "reason": "workflow_contract_validation_failed_search_query_term_cql_mismatch",
+            }
+            state_path.write_text(json.dumps({
+                "revision": 1, "running_tasks": [],
+                "tasks": {"search:round_001": {
+                    "agent": "search", "status": "failed", "selected_attempt": None,
+                    "attempts": [attempt],
+                }},
+            }), encoding="utf-8")
+            override = {
+                "authorized_by": "user", "scope": ["validator_revalidation"],
+                "reason": "accept valid wildcard CQL after validator fix",
+                "executor": "coordinator",
+            }
+            revision = UPDATER.update_state(state_path, 1, [
+                {"op": "replace", "path": "/tasks/search:round_001/attempts/0/status", "value": "completed"},
+                {"op": "add", "path": "/tasks/search:round_001/attempts/0/user_authorized_override", "value": override},
+                {"op": "replace", "path": "/tasks/search:round_001/status", "value": "completed"},
+                {"op": "replace", "path": "/tasks/search:round_001/selected_attempt", "value": "attempt_001"},
+            ])
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(revision, 2)
+            self.assertEqual(updated["tasks"]["search:round_001"]["selected_attempt"], "attempt_001")
+            self.assertEqual(updated["tasks"]["search:round_001"]["attempts"][0]["status"], "completed")
+
     def test_generic_patch_cannot_revive_failed_attempt_in_two_transactions(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

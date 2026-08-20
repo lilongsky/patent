@@ -4287,6 +4287,9 @@ def query_terms(query: dict) -> set[str]:
     return terms
 def normalized_words(value: str) -> set[str]:
     return {word.rstrip("*") for word in re.findall(r"[a-z0-9]+\*?", value.lower())}
+def term_used_in_cql(term: str, cql: str) -> bool:
+    cql_words = re.findall(r"[a-z0-9]+\*?", cql.lower())
+    return all(any(word == declared or word.endswith("*") and declared.startswith(word[:-1]) for word in cql_words) for declared in normalized_words(term))
 def validate_search_result(result_path: Path, result: dict, errors: list[str]) -> None:
     search_queries = result.get("search_queries")
     queries = search_queries.get("epo") if isinstance(search_queries, dict) else None
@@ -4310,10 +4313,9 @@ def validate_search_result(result_path: Path, result: dict, errors: list[str]) -
             terms = group.get("terms") if isinstance(group, dict) else None
             require(isinstance(group, dict) and is_unique_string_list(terms) and bool(group.get("source")), f"{result_path}: query {purpose!r} has invalid term_group", errors)
             if isinstance(group, dict) and isinstance(query.get("cql"), str):
-                cql_words = normalized_words(query["cql"])
                 for term in terms if isinstance(terms, list) else []:
                     require(
-                        normalized_words(str(term)).issubset(cql_words),
+                        term_used_in_cql(str(term), query["cql"]),
                         f"{result_path}: query {purpose!r} declares term {term!r} but does not use it in cql",
                         errors,
                     )

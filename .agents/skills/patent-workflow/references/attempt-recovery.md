@@ -73,6 +73,8 @@ Search 的唯一继承例外是 assembler 的 `--inherit-evidence-file`：只可
 
 第一个通过校验并被协调者选中的 attempt 保持有效。较早的中断 attempt 延迟完成时只登记为 `late_completed`；较晚的重复结果登记为 `superseded`，二者均不得自动替换 `selected_attempt`。
 
+若 Search 仅因后来确认有误的 workflow validator 被登记为 `failed`，用户可明确授权 `scope: ["validator_revalidation"]`：受控 state helper 必须在锁内确认结果与 SHA-256 未变、artifact 安全可读且修复后的 Search preflight 通过，才可将同一 attempt 原子改为 `completed` 并 selected。保留原失败 `reason` 和 runtime identity；不得借此修补结果、跳过真实语义错误或复活其他 failed attempt。
+
 ## 中断恢复
 
 恢复时逐条核对 `running_tasks`：

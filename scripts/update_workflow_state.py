@@ -63,6 +63,7 @@ REPLY_ATTEMPT_METADATA_FIELDS = frozenset({
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 ATTEMPT_ID_RE = re.compile(r"^attempt_(\d{3})$")
 MANUAL_ACCEPT_COPY_SCOPES = frozenset({"retry_limit", "attempt_copy", "manual_accept"})
+VALIDATOR_REVALIDATION_SCOPE = frozenset({"validator_revalidation"})
 RECOVERY_VERSION = 1
 RUNTIME_BINDING_FIELDS = ("runtime_task_id", "runtime_generation")
 COMPARATIVE_FETCH_TASK_RE = re.compile(r"^fetch_(?!NPL_).+$")
@@ -776,7 +777,12 @@ def _update_state(
             return revision
         if protect_reply_selection:
             reject_cli_reply_selection_operations(operations, original)
-        reject_immutable_attempt_status_operations(operations, original)
+        revalidated_attempts = validate_revalidated_search_attempt_operations(
+            state_path, original, operations
+        )
+        reject_immutable_attempt_status_operations(
+            operations, original, revalidated_attempts=revalidated_attempts
+        )
         validate_user_accepted_attempt_copy_operations(state_path, original, operations)
         if isinstance(operations, list):
             operations = [
@@ -829,8 +835,98 @@ def _update_state(
         os.close(parent_fd)
 
 
+def validate_revalidated_search_attempt_operations(
+    state_path: Path, state: dict[str, Any], operations: object
+) -> set[tuple[str, str]]:
+    """Allow an unchanged Search result rejected only by a fixed validator."""
+    if not isinstance(operations, list):
+        return set()
+    projected = json.loads(json.dumps(state))
+    apply_operations(projected, operations)
+    original_tasks = state.get("tasks")
+    projected_tasks = projected.get("tasks")
+    allowed: set[tuple[str, str]] = set()
+    for task_key, original_task in original_tasks.items() if isinstance(original_tasks, dict) else []:
+        projected_task = projected_tasks.get(task_key) if isinstance(projected_tasks, dict) else None
+        if not isinstance(original_task, dict) or original_task.get("agent") != "search" or not isinstance(projected_task, dict):
+            continue
+        original_attempts = original_task.get("attempts")
+        projected_attempts = projected_task.get("attempts")
+        for original_attempt in original_attempts if isinstance(original_attempts, list) else []:
+            if not isinstance(original_attempt, dict) or original_attempt.get("status") != "failed":
+                continue
+            attempt_id = original_attempt.get("attempt_id")
+            matches = [
+                attempt for attempt in projected_attempts or []
+                if isinstance(attempt, dict) and attempt.get("attempt_id") == attempt_id
+            ] if isinstance(projected_attempts, list) else []
+            if len(matches) != 1 or matches[0].get("status") != "completed":
+                continue
+            attempt = matches[0]
+            override = attempt.get("user_authorized_override")
+            scope = override.get("scope") if isinstance(override, dict) else None
+            if (
+                not isinstance(override, dict)
+                or override.get("authorized_by") != "user"
+                or not isinstance(scope, list)
+                or set(scope) != VALIDATOR_REVALIDATION_SCOPE
+                or len(scope) != 1
+                or not isinstance(override.get("reason"), str)
+                or not override["reason"].strip()
+                or override.get("executor") != "coordinator"
+            ):
+                continue
+            if (
+                not isinstance(attempt_id, str)
+                or projected_task.get("status") != "completed"
+                or projected_task.get("selected_attempt") != attempt_id
+                or not str(original_attempt.get("reason", "")).startswith("workflow_contract_validation_failed_")
+            ):
+                raise ValueError("validator revalidation requires one failed Search attempt selected atomically")
+            expected_attempt = json.loads(json.dumps(original_attempt))
+            expected_attempt.update(status="completed", user_authorized_override=override)
+            if attempt != expected_attempt:
+                raise ValueError("validator revalidation may change only status and authorization metadata")
+            try:
+                output = REPLY_SECURITY.read_relative(
+                    state_path.parent, attempt.get("output_file"), "validator-revalidated Search result"
+                )
+                payload = REPLY_SECURITY.parse_json(output, "validator-revalidated Search result")
+                REPLY_SECURITY.validate_root_selected_attempt(
+                    state_path.parent, task_key, attempt_id, attempt.get("attempt_dir"),
+                    attempt.get("output_file"), payload=payload,
+                    label="validator-revalidated Search result",
+                )
+                for artifact in attempt.get("artifact_files", []):
+                    REPLY_SECURITY.read_relative(
+                        state_path.parent, artifact, "validator-revalidated Search artifact"
+                    )
+            except REPLY_SECURITY.SecurityError as exc:
+                raise ValueError("validator-revalidated Search evidence is unsafe") from exc
+            if output.digest != attempt.get("result_sha256"):
+                raise ValueError("validator-revalidated Search result SHA-256 mismatch")
+            validator_spec = importlib.util.spec_from_file_location(
+                "workflow_state_search_validator", ROOT / "scripts" / "validate_workflow_contract.py"
+            )
+            assert validator_spec and validator_spec.loader
+            validator = importlib.util.module_from_spec(validator_spec)
+            validator_spec.loader.exec_module(validator)
+            errors: list[str] = []
+            if payload.get("retrieval_contract_version") != 2:
+                errors.append("validator revalidation currently supports Search v2 only")
+            elif payload.get("search_goal") in {"novelty_search", "common_knowledge_evidence"} and "patsnap" in json.dumps(payload, ensure_ascii=False).casefold():
+                errors.append("novelty/common Search v2 must remain EPO-only")
+            else:
+                validator.validate_search_result(output.path, payload, errors)
+            if errors:
+                raise ValueError(f"validator-revalidated Search result is still invalid: {errors[0]}")
+            allowed.add((task_key, attempt_id))
+    return allowed
+
+
 def reject_immutable_attempt_status_operations(
-    operations: object, state: dict[str, Any] | None = None
+    operations: object, state: dict[str, Any] | None = None,
+    *, revalidated_attempts: set[tuple[str, str]] = frozenset(),
 ) -> None:
     """Keep generic patches from reviving historical attempts."""
     if not isinstance(operations, list) or not isinstance(state, dict):
@@ -857,6 +953,13 @@ def reject_immutable_attempt_status_operations(
                 attempt for attempt in projected_attempts or []
                 if isinstance(attempt, dict) and attempt.get("attempt_id") == attempt_id
             ] if isinstance(projected_attempts, list) else []
+            if (
+                status == "failed"
+                and (task_key, attempt_id) in revalidated_attempts
+                and len(matches) == 1
+                and matches[0].get("status") == "completed"
+            ):
+                continue
             allowed = {"failed"} if status == "failed" else {"interrupted", "late_completed"}
             if len(matches) == 1 and matches[0].get("status") in allowed:
                 continue

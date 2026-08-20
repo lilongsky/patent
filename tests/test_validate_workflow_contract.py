@@ -1250,6 +1250,15 @@ class RetrievalContractValidationTest(unittest.TestCase):
         VALIDATOR.validate_search_result(Path("search.json"), valid_search_result(), errors)
         self.assertEqual(errors, [])
 
+    def test_search_accepts_declared_terms_covered_by_cql_wildcards(self):
+        result = valid_search_result()
+        query = result["search_queries"]["epo"][2]
+        query["term_groups"][0]["terms"] = ["generating", "interface"]
+        query["cql"] = "ta=generat* AND ta=interfac*"
+        errors = []
+        VALIDATOR.validate_search_result(Path("search.json"), result, errors)
+        self.assertEqual(errors, [])
+
     def test_v2_search_draft_uses_v2_validator(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
