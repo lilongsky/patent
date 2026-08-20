@@ -35,6 +35,7 @@ from .runner import (
     prepare_reply_inputs,
     provide_paper_pdf,
     provide_pdf,
+    run_amendment_review,
     run_case,
     submit_manual_fulltext,
 )
@@ -484,6 +485,38 @@ def _fixture_m54(document: dict) -> dict:
     return {"coordinator_agent": coordinator}
 
 
+def _fixture_m71(document: dict):
+    value = document.get("m7_1", document.get("amendment_review", {}))
+    if not isinstance(value, dict):
+        return None
+    configured = value.get("result", value.get("output", value))
+
+    def amendment_review(context):
+        context["read_file"](context["input_manifest_file"])
+        for path in context["allowed_inputs"]:
+            context["read_file"](path)
+        if not isinstance(configured, dict):
+            return configured
+        result = dict(configured)
+        result.setdefault("schema_version", 1)
+        result.setdefault("case_id", context["case_id"])
+        result.setdefault("task_key", context["task_key"])
+        result.setdefault("attempt_id", context["_attempt_id"])
+        result.setdefault("reply_round_id", context["reply_round_id"])
+        result.setdefault("notice_round", context["notice_round"])
+        result.setdefault("input_manifest_file", context["input_manifest_file"])
+        result.setdefault("input_manifest_sha256", context["input_manifest_sha256"])
+        result.setdefault("input_hashes", context["input_hashes"])
+        result.setdefault("unchanged_declaration", "unchanged")
+        result.setdefault("input_complete", True)
+        result.setdefault("requires_full_review", False)
+        result.setdefault("new_evidence_required", False)
+        result.setdefault("reason", "fixture unchanged declaration")
+        return result
+
+    return amendment_review
+
+
 def _runtime(args) -> tuple[str, dict | None, dict | None]:
     if args.fixture is not None:
         return "fixture", None, None
@@ -584,6 +617,14 @@ def build_parser() -> argparse.ArgumentParser:
         milestone.add_argument(
             "--m5-3", action="store_true",
             help="generate and select the immutable final Markdown Report",
+        )
+        milestone.add_argument(
+            "--m7-1", action="store_true",
+            help="run the unchanged-declaration amendment-review gate",
+        )
+        action.add_argument(
+            "--notice-round", type=int,
+            help="office-action round for M7.1 (for example, 2)",
         )
         action.add_argument(
             "--m5-4", action="store_true",
@@ -710,6 +751,28 @@ def main(argv: list[str] | None = None) -> int:
             elif action in {("case", "run"), ("case", "resume")}:
                 document = _fixture(args.fixture)
                 execution_profile, routes, runtime_candidates = _runtime(args)
+                if args.m7_1:
+                    amendment_contract_sha256 = None
+                    if execution_profile == "formal":
+                        amendment_contract_sha256 = load_patent_contracts(
+                            _mcp_source_root(args)
+                        ).contract_sha256
+                    result = run_amendment_review(
+                        args.workspace_root,
+                        args.case_id,
+                        args.notice_round,
+                        amendment_agent=(
+                            _fixture_m71(document)
+                            if execution_profile == "fixture" else None
+                        ),
+                        execution_profile=execution_profile,
+                        routes=routes,
+                        runtime_candidates=runtime_candidates,
+                        amendment_contract_sha256=amendment_contract_sha256,
+                        resume=action == ("case", "resume"),
+                    )
+                    print(json.dumps(result, ensure_ascii=False))
+                    return 0
                 requires_aminer = args.m4_4 or args.m4_11 or args.m4_12a or args.m4_12b1
                 requires_anna = args.m4_5 or args.m4_6 or args.m4_8 or args.m4_10 or args.m4_11 or args.m4_12a or args.m4_12b1
                 requires_ocr = args.m4_6 or args.m4_8 or args.m4_10 or args.m4_11 or args.m4_12a or args.m4_12b1

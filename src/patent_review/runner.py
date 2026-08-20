@@ -128,6 +128,12 @@ M52_TASK_KEY = "judge:m5-2"
 M52_SCHEMA_VERSION = 1
 M53_TASK_KEY = REPORT_TASK_KEY
 M53_SCHEMA_VERSION = 1
+AMENDMENT_REVIEW_SCHEMA_VERSION = 1
+AMENDMENT_REVIEW_ROLE = "amendment-review"
+AMENDMENT_REVIEW_CONFIG_KEY = "amendment_review"
+AMENDMENT_REVIEW_MODELS = {
+    AMENDMENT_REVIEW_CONFIG_KEY: ("gpt_5_6_luna", "max"),
+}
 M54_TASK_KEY = "coordinator"
 REPLY_INPUT_ROLES = (
     "previous_office_action",
@@ -162,6 +168,27 @@ M54_COORDINATOR_PROMPT = (
     "The message is returned for this turn only and is never persisted. On an unsatisfied "
     "answer return waiting with the same technical fields. Never complete the case."
 )
+AMENDMENT_REVIEW_PROMPT = """You are the formal amendment-review gate for one office-action reply round.
+Use only the six Runner-selected UTF-8 files and the selected immutable manifest. The
+Runner gives you one local read_file tool; it is not an MCP tool. Never use the network,
+web search, OCR, patent or paper tools, and never write any file.
+
+Read the manifest and all six input files before deciding. This first M7.1 slice only
+classifies whether an unchanged declaration can be trusted. Do not perform the later
+Article 33, clarity/support, reply-review, evidence retrieval, or reply drafting work.
+Treat a claim text change, an unclear or incomplete declaration, contradictory inputs, or
+any need for new evidence/full legal review as fail-closed. Do not invent missing claims
+or treat an applicant's fragment as an authoritative complete claim set.
+
+Return exactly one JSON object (no prose, no Markdown fence) with exactly these fields:
+{\"schema_version\":1,\"case_id\":\"...\",\"task_key\":\"...\",\"attempt_id\":\"...\",
+\"reply_round_id\":\"...\",\"notice_round\":2,\"input_manifest_file\":\"...\",
+\"input_manifest_sha256\":\"...\",\"input_hashes\":{\"role\":\"sha256\"},
+\"unchanged_declaration\":\"unchanged|changed|unclear\",\"input_complete\":true,
+\"requires_full_review\":false,\"new_evidence_required\":false,\"reason\":\"non-empty reason\"}
+The Runner derives the gate status; do not return a gate or claim that a legal review is
+complete. `input_hashes` must reproduce every role/hash in the selected manifest exactly.
+"""
 REPORT_REQUIRED_HEADINGS = (
     "## 一、结论速览",
     "## 二、审查依据和判断标准",
@@ -524,6 +551,24 @@ class CoordinatorInterruptSchema(TypedDict):
     message: str
 
 
+@with_config(ConfigDict(extra="forbid", strict=True))
+class AmendmentReviewAgentResultSchema(TypedDict):
+    schema_version: Literal[1]
+    case_id: str
+    task_key: str
+    attempt_id: str
+    reply_round_id: str
+    notice_round: int
+    input_manifest_file: str
+    input_manifest_sha256: str
+    input_hashes: dict[str, str]
+    unchanged_declaration: Literal["unchanged", "changed", "unclear"]
+    input_complete: bool
+    requires_full_review: bool
+    new_evidence_required: bool
+    reason: str
+
+
 class M2Error(BusinessRuleError):
     pass
 
@@ -654,6 +699,7 @@ def _execution_routes(profile: str, routes: Mapping[str, dict] | None) -> dict[s
             **PAPER_MODELS,
             **JUDGE_MODELS,
             **REPORT_MODELS,
+            **AMENDMENT_REVIEW_MODELS,
         }
         for role, (model, effort) in contracts.items():
             candidate = {
@@ -1461,6 +1507,468 @@ def prepare_reply_inputs(
             "manifest_path": manifest_artifact["relative_path"],
             "manifest_sha256": manifest_artifact["sha256"],
         }
+
+
+def _amendment_review_task_key(notice_round: int) -> str:
+    if (
+        isinstance(notice_round, bool)
+        or not isinstance(notice_round, int)
+        or not 2 <= notice_round <= 99
+    ):
+        raise M2Error("notice_round must be an integer from 2 through 99")
+    return f"amendment-review:oa_{notice_round:02d}"
+
+
+def _selected_reply_input_manifest(
+    database: Path, workspace: Path, case_id: str, notice_round: int,
+) -> dict:
+    task_key = f"reply-inputs:oa_{notice_round:02d}"
+    selected = _selection_json(database, workspace, case_id, task_key)
+    if selected is None:
+        raise M2Error("M7.1 requires the selected M7.0 reply input manifest")
+    selection, value = selected
+    if set(value) != {
+        "schema_version", "case_id", "reply_round_id", "notice_round", "inputs",
+    } or (
+        value.get("schema_version") != 1
+        or value.get("case_id") != case_id
+        or value.get("reply_round_id") != f"oa_{notice_round:02d}_reply"
+        or value.get("notice_round") != notice_round
+        or not isinstance(value.get("inputs"), list)
+        or len(value["inputs"]) != len(REPLY_INPUT_ROLES)
+    ):
+        raise M2Error("selected M7.0 reply input manifest is invalid")
+    manifest_artifact = _registered_artifact(
+        database, workspace, case_id,
+        selection["artifact_path"], selection["artifact_sha256"],
+    )
+    if (
+        manifest_artifact["kind"] != "reply_input_manifest"
+        or manifest_artifact["task_key"] != task_key
+        or manifest_artifact["attempt_id"] != selection["attempt_id"]
+    ):
+        raise M2Error("selected M7.0 reply input manifest binding is invalid")
+    inputs: dict[str, dict[str, str]] = {}
+    for entry in value["inputs"]:
+        if not isinstance(entry, Mapping) or set(entry) != {
+            "role", "path", "sha256", "size_bytes",
+        }:
+            raise M2Error("selected M7.0 reply input entry is invalid")
+        role = entry["role"]
+        if (
+            role not in REPLY_INPUT_ROLES
+            or role in inputs
+            or not isinstance(entry["path"], str)
+            or not isinstance(entry["sha256"], str)
+            or not isinstance(entry["size_bytes"], int)
+            or isinstance(entry["size_bytes"], bool)
+            or entry["size_bytes"] <= 0
+        ):
+            raise M2Error("selected M7.0 reply input entry is invalid")
+        artifact = _registered_artifact(
+            database, workspace, case_id, entry["path"], entry["sha256"],
+        )
+        if (
+            artifact["kind"] != "reply_input"
+            or artifact["task_key"] != task_key
+            or artifact["attempt_id"] != selection["attempt_id"]
+            or artifact["size_bytes"] != entry["size_bytes"]
+        ):
+            raise M2Error("selected M7.0 reply input binding is invalid")
+        inputs[role] = {
+            "path": entry["path"],
+            "sha256": entry["sha256"],
+        }
+    if set(inputs) != set(REPLY_INPUT_ROLES) or list(inputs) != sorted(inputs):
+        raise M2Error("selected M7.0 reply input roles are incomplete")
+    return {
+        "task_key": task_key,
+        "selection": selection,
+        "value": value,
+        "manifest_path": selection["artifact_path"],
+        "manifest_sha256": selection["artifact_sha256"],
+        "reply_round_id": value["reply_round_id"],
+        "inputs": inputs,
+    }
+
+
+def _amendment_review_model_output(value: object) -> dict:
+    try:
+        if isinstance(value, str):
+            value = _m3_structured_response(
+                {"messages": [{"type": "ai", "content": value}]},
+                AmendmentReviewAgentResultSchema,
+            )
+        elif isinstance(value, Mapping) and "structured_response" in value:
+            value = value["structured_response"]
+        elif isinstance(value, Mapping) and "messages" in value:
+            value = _m3_structured_response(value, AmendmentReviewAgentResultSchema)
+        if not isinstance(value, Mapping):
+            raise ValueError("amendment review output must be an object")
+        return dict(TypeAdapter(AmendmentReviewAgentResultSchema).validate_python(
+            value, strict=True,
+        ))
+    except (LookupError, TypeError, ValueError):
+        raise M2Error("amendment_review_structured_output_invalid") from None
+
+
+def _validate_amendment_review_model_output(
+    value: Mapping[str, object],
+    manifest: Mapping[str, object],
+    case_id: str,
+    task_key: str,
+    attempt_id: str,
+) -> dict:
+    expected_hashes = {
+        role: item["sha256"]
+        for role, item in manifest["inputs"].items()
+    }
+    expected = {
+        "schema_version": AMENDMENT_REVIEW_SCHEMA_VERSION,
+        "case_id": case_id,
+        "task_key": task_key,
+        "attempt_id": attempt_id,
+        "reply_round_id": manifest["reply_round_id"],
+        "notice_round": manifest["value"]["notice_round"]
+        if isinstance(manifest.get("value"), Mapping)
+        else None,
+        "input_manifest_file": manifest["manifest_path"],
+        "input_manifest_sha256": manifest["manifest_sha256"],
+        "input_hashes": expected_hashes,
+    }
+    for key, expected_value in expected.items():
+        if value.get(key) != expected_value:
+            raise M2Error(f"amendment review output {key} does not match selected inputs")
+    if not isinstance(value.get("reason"), str) or not value["reason"].strip():
+        raise M2Error("amendment review output reason is required")
+    return dict(value)
+
+
+def _amendment_review_gate(value: Mapping[str, object]) -> dict:
+    reason = value["reason"].strip()
+    if value["input_complete"] is not True:
+        status = "blocked_input"
+        gate_reason = f"selected reply inputs are incomplete or contradictory: {reason}"
+    elif (
+        value["unchanged_declaration"] != "unchanged"
+        or value["requires_full_review"] is True
+        or value["new_evidence_required"] is True
+    ):
+        status = "blocked_full_review"
+        gate_reason = f"the unchanged gate is not sufficient for this round: {reason}"
+    else:
+        status = "proceed"
+        gate_reason = f"all selected inputs support an unchanged declaration: {reason}"
+    return {"status": status, "reason": gate_reason}
+
+
+def _amendment_review_result_contract(
+    database: Path,
+    workspace: Path,
+    case_id: str,
+    task_key: str,
+    selection: Mapping[str, object],
+    manifest: Mapping[str, object],
+    value: Mapping[str, object],
+    execution_contract: Mapping[str, object],
+) -> dict:
+    if (
+        value.get("schema_version") != AMENDMENT_REVIEW_SCHEMA_VERSION
+        or value.get("case_id") != case_id
+        or value.get("task_key") != task_key
+        or value.get("status") != "completed"
+        or value.get("attempt_id") != selection["attempt_id"]
+        or value.get("execution_contract") != execution_contract
+    ):
+        raise M2Error("selected amendment review result is invalid")
+    packet_path = value.get("packet_path")
+    packet_sha256 = value.get("packet_sha256")
+    if not isinstance(packet_path, str) or not isinstance(packet_sha256, str):
+        raise M2Error("selected amendment review packet pointer is invalid")
+    packet_artifact = _registered_artifact(
+        database, workspace, case_id, packet_path, packet_sha256,
+    )
+    if (
+        packet_artifact["task_key"] != task_key
+        or packet_artifact["attempt_id"] != selection["attempt_id"]
+    ):
+        raise M2Error("selected amendment review packet binding is invalid")
+    model_value = _validate_amendment_review_model_output(
+        value, manifest, case_id, task_key, selection["attempt_id"],
+    )
+    gate = _amendment_review_gate(model_value)
+    if value.get("gate") != gate:
+        raise M2Error("selected amendment review gate is inconsistent")
+    return dict(value)
+
+
+def _amendment_review_response(
+    case_id: str,
+    task_key: str,
+    selection: Mapping[str, object],
+    value: Mapping[str, object],
+    *,
+    reused: bool,
+) -> dict:
+    gate = value["gate"]
+    return {
+        "case_id": case_id,
+        "task_key": task_key,
+        "status": "amendment_review_reused" if reused else "amendment_review_selected",
+        "gate_status": gate["status"],
+        "gate": gate,
+        "attempt_id": selection["attempt_id"],
+        "result_path": selection["artifact_path"],
+        "result_sha256": selection["artifact_sha256"],
+        "review_calls": 0 if reused else 1,
+    }
+
+
+def create_langchain_amendment_review_agent(
+    model: object, case_workspace: Path, prompt: str | None = None,
+) -> Callable[[dict], object]:
+    from langchain.agents import create_agent
+    import langsmith as ls
+
+    active_context: dict = {}
+    tool_lock = threading.Lock()
+    system_prompt = AMENDMENT_REVIEW_PROMPT if prompt is None else prompt
+
+    def read_file(relative_path: str) -> str:
+        """Read one Runner-approved selected M7.0 input."""
+        with tool_lock:
+            return active_context["read_file"](relative_path)
+
+    graph = create_agent(
+        model=model,
+        tools=[read_file],
+        system_prompt=system_prompt,
+        response_format=ToolStrategy(AmendmentReviewAgentResultSchema, handle_errors=False),
+        checkpointer=False,
+        store=None,
+        name="amendment-review",
+    )
+
+    def invoke(context: dict) -> object:
+        nonlocal active_context
+        active_context = context
+        message = {
+            "case_id": context["case_id"],
+            "task_key": context["task_key"],
+            "attempt_id": context["_attempt_id"],
+            "reply_round_id": context["reply_round_id"],
+            "notice_round": context["notice_round"],
+            "input_manifest_file": context["input_manifest_file"],
+            "input_manifest_sha256": context["input_manifest_sha256"],
+            "input_hashes": context["input_hashes"],
+            "input_files": list(context["allowed_inputs"]),
+        }
+        callbacks = _model_callbacks(
+            context, context["task_key"], hashlib.sha256(system_prompt.encode()).hexdigest(),
+        )
+        with ls.tracing_context(enabled=False):
+            return invoke_model(
+                lambda: graph.invoke(
+                    {"messages": [{"role": "user", "content": json.dumps(message)}]},
+                    {"callbacks": callbacks},
+                )
+            )
+
+    invoke._records_model_calls = True
+    return invoke
+
+
+def run_amendment_review(
+    workspace_root: Path,
+    identifier: str,
+    notice_round: int,
+    *,
+    amendment_agent: Callable[[dict], object] | None = None,
+    execution_profile: str = "fixture",
+    routes: Mapping[str, dict] | None = None,
+    runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None = None,
+    amendment_contract_sha256: str | None = None,
+    resume: bool = False,
+) -> dict:
+    """Run the first M7.1 unchanged-declaration gate from selected M7.0 inputs."""
+    task_key = _amendment_review_task_key(notice_round)
+    route_snapshots = _execution_routes(execution_profile, routes)
+    route = _amendment_review_route(route_snapshots)
+    if execution_profile == "fixture" and not callable(amendment_agent):
+        raise M2Error("M7.1 fixture requires an amendment-review agent")
+    if execution_profile == "formal" and amendment_agent is not None:
+        raise M2Error("formal M7.1 amendment-review agent is fixed by the runtime")
+    if execution_profile == "formal" and (
+        runtime_candidates is None or AMENDMENT_REVIEW_CONFIG_KEY not in runtime_candidates
+    ):
+        raise M2Error("M7.1 formal model candidates are not configured")
+    if execution_profile == "formal" and not _source_contract_sha256_ready(
+        amendment_contract_sha256
+    ):
+        raise M2Error("M7.1 formal amendment-review source contract is not configured")
+    execution_contract = {
+        "source_contract_sha256": amendment_contract_sha256,
+        "prompt_sha256": hashlib.sha256(AMENDMENT_REVIEW_PROMPT.encode()).hexdigest(),
+        "route_config_sha256": route["config_sha256"],
+    }
+    capacities = _m3_capacities()
+    case_id, case_workspace, database = _case_paths(workspace_root, identifier)
+    with case_lock(case_workspace):
+        manifest = _selected_reply_input_manifest(
+            database, case_workspace, case_id, notice_round,
+        )
+        if resume:
+            _interrupt_running(database, case_id, task_key)
+        selected = _selection_json(database, case_workspace, case_id, task_key)
+        if selected is not None:
+            selection, value = selected
+            if (
+                value.get("input_manifest_sha256") == manifest["manifest_sha256"]
+                and value.get("execution_contract") == execution_contract
+            ):
+                _amendment_review_result_contract(
+                    database, case_workspace, case_id, task_key,
+                    selection, manifest, value, execution_contract,
+                )
+                return _amendment_review_response(
+                    case_id, task_key, selection, value, reused=True,
+                )
+
+        packet = {
+            "schema_version": AMENDMENT_REVIEW_SCHEMA_VERSION,
+            "case_id": case_id,
+            "task_key": task_key,
+            "reply_round_id": manifest["reply_round_id"],
+            "notice_round": notice_round,
+            "execution_contract": execution_contract,
+            "selected_manifest": {
+                "path": manifest["manifest_path"],
+                "sha256": manifest["manifest_sha256"],
+            },
+            "input_hashes": {
+                role: item["sha256"] for role, item in manifest["inputs"].items()
+            },
+            "inputs": {
+                role: [item["path"], item["sha256"]]
+                for role, item in manifest["inputs"].items()
+            },
+        }
+
+        def invoke(context: dict, agent: Callable[[dict], object]) -> object:
+            packet_artifact = _register_json(
+                database, case_workspace, case_id, task_key, context["_attempt_id"],
+                context["_attempt_dir"], "input_packet.json", "amendment_review_input_packet", packet,
+            )
+            allowed = {
+                packet_artifact["relative_path"]: packet_artifact["sha256"],
+                manifest["manifest_path"]: manifest["manifest_sha256"],
+                **{
+                    item["path"]: item["sha256"]
+                    for item in manifest["inputs"].values()
+                },
+            }
+            required_reads = set(allowed) - {packet_artifact["relative_path"]}
+            reads: set[str] = set()
+            call_seq = 0
+
+            def read_file(relative_path: str) -> str:
+                nonlocal call_seq
+                if relative_path not in allowed:
+                    raise _AgentReadPathError(
+                        "amendment-review read_file path is not Runner-approved"
+                    )
+                _registered_artifact(
+                    database, case_workspace, case_id,
+                    relative_path, allowed[relative_path],
+                )
+                call_seq += 1
+                reads.add(relative_path)
+                return _read_agent_file(
+                    case_workspace, context, task_key, call_seq, relative_path,
+                )
+
+            value_context = {
+                **context,
+                "packet": packet,
+                "packet_path": packet_artifact["relative_path"],
+                "packet_sha256": packet_artifact["sha256"],
+                "reply_round_id": manifest["reply_round_id"],
+                "notice_round": notice_round,
+                "input_manifest_file": manifest["manifest_path"],
+                "input_manifest_sha256": manifest["manifest_sha256"],
+                "input_hashes": packet["input_hashes"],
+                "allowed_inputs": tuple(
+                    item["path"] for item in manifest["inputs"].values()
+                ),
+                "read_file": read_file,
+            }
+            try:
+                value = agent(value_context)
+            except M2Error:
+                raise
+            except Exception as error:
+                raise M2Error("amendment_review_agent_failed") from error
+            if not required_reads <= reads:
+                raise _M3RequiredArtifactReadError(
+                    "amendment-review required artifact reads were incomplete"
+                )
+            value = _amendment_review_model_output(value)
+            return _validate_amendment_review_model_output(
+                value, manifest, case_id, task_key, context["_attempt_id"],
+            )
+
+        value, attempt_id, attempt_dir = _m4_4_model(
+            database, case_workspace, case_id, task_key,
+            route, execution_profile, capacities["judge"], invoke,
+            amendment_agent,
+            None if runtime_candidates is None else runtime_candidates.get(AMENDMENT_REVIEW_CONFIG_KEY),
+            AMENDMENT_REVIEW_PROMPT,
+            {"reply_round_id": manifest["reply_round_id"], "notice_round": notice_round},
+            role=AMENDMENT_REVIEW_ROLE,
+            agent_factory=create_langchain_amendment_review_agent,
+        )
+        try:
+            gate = _amendment_review_gate(value)
+            packet_path = f"{attempt_dir}/input_packet.json"
+            packet_sha256 = sha256_file(case_workspace / packet_path)[0]
+            result = {
+                **value,
+                "status": "completed",
+                "execution_contract": execution_contract,
+                "packet_path": packet_path,
+                "packet_sha256": packet_sha256,
+                "gate": gate,
+            }
+            artifact = _register_json(
+                database, case_workspace, case_id, task_key, attempt_id,
+                attempt_dir, "result.json", "amendment_review_result", result,
+            )
+            terminate_attempt(database, case_id, task_key, attempt_id, "completed")
+        except Exception as error:
+            terminate_attempt(
+                database, case_id, task_key, attempt_id, "failed",
+                error_class="amendment_review_persist_failed",
+            )
+            if isinstance(error, M2Error):
+                raise
+            raise M2Error("amendment_review_persist_failed") from error
+        select_attempt(
+            database, case_workspace, case_id, task_key, attempt_id,
+            artifact["relative_path"], artifact["sha256"],
+            actor="coordinator", expected_role=AMENDMENT_REVIEW_ROLE,
+            required_task_keys=[manifest["task_key"]],
+        )
+        _update_case(database, case_id, "active", "m7_1_amendment_review_selected")
+        return _amendment_review_response(
+            case_id, task_key,
+            {
+                "attempt_id": attempt_id,
+                "artifact_path": artifact["relative_path"],
+                "artifact_sha256": artifact["sha256"],
+            },
+            result,
+            reused=False,
+        )
 
 
 def _update_case(database: Path, case_id: str, status: str, phase: str) -> None:
@@ -5899,6 +6407,18 @@ def _report_route(routes: Mapping[str, dict]) -> dict:
         for candidate in _route_candidates(route)
     ):
         raise M2Error("M5.3 route contract mismatch: report")
+    return route
+
+
+def _amendment_review_route(routes: Mapping[str, dict]) -> dict:
+    route = routes.get(AMENDMENT_REVIEW_CONFIG_KEY)
+    _model, effort = AMENDMENT_REVIEW_MODELS[AMENDMENT_REVIEW_CONFIG_KEY]
+    if route is None or any(
+        candidate["reasoning_effort_requested"] != effort
+        or candidate.get("tier") not in {"pro", "fixture"}
+        for candidate in _route_candidates(route)
+    ):
+        raise M2Error("M7.1 route contract mismatch: amendment-review")
     return route
 
 
@@ -23084,7 +23604,7 @@ def _m53_validate_markdown(value: object) -> str:
     return value
 
 
-def _m53_report_contract_ready(contract_sha256: object) -> bool:
+def _source_contract_sha256_ready(contract_sha256: object) -> bool:
     return isinstance(contract_sha256, str) and re.fullmatch(
         r"[0-9a-f]{64}", contract_sha256,
     ) is not None
@@ -23524,7 +24044,7 @@ def _run_m5_3(
     runtime_candidates: Mapping[str, Sequence[RuntimeCandidate]] | None,
     report_contract_sha256: str | None = None,
 ) -> dict:
-    if profile == "formal" and not _m53_report_contract_ready(report_contract_sha256):
+    if profile == "formal" and not _source_contract_sha256_ready(report_contract_sha256):
         raise M2Error("M5.3 formal Report source contract is not configured")
     ready, reason, coverage_status = _m51_gate(database, workspace, case_id)
     if not ready:
@@ -24365,7 +24885,7 @@ def _run_case_impl(
             raise M2Error("M5.3 fixture requires a Report agent")
         if execution_profile == "formal" and report_agent is not None:
             raise M2Error("formal M5.3 Report is fixed by the runtime")
-        if execution_profile == "formal" and not _m53_report_contract_ready(
+        if execution_profile == "formal" and not _source_contract_sha256_ready(
             report_contract_sha256,
         ):
             raise M2Error("M5.3 formal Report source contract is not configured")

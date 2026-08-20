@@ -144,7 +144,7 @@ class MigrationAndCaseTest(M1TestCase):
         with contextlib.closing(connect(database)) as connection:
             self.assertEqual(
                 connection.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall(),
-                [(1,), (2,), (3,), (4,), (5,)],
+                [(1,), (2,), (3,), (4,), (5,), (6,)],
             )
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
@@ -183,7 +183,7 @@ class MigrationAndCaseTest(M1TestCase):
         self.assertEqual(versions, [
             (1, "001_core.sql"), (2, "002_business_core.sql"),
             (3, "003_ordered_routes.sql"), (4, "004_tool_calls_immutable.sql"),
-            (5, "005_explicit_route_fields.sql"),
+            (5, "005_explicit_route_fields.sql"), (6, "006_reply_agent_roles.sql"),
         ])
         self.assertTrue({"api_profile", "request_options_json"} <= route_columns)
         self.assertEqual(
@@ -221,6 +221,7 @@ class MigrationAndCaseTest(M1TestCase):
                     (3, "003_ordered_routes.sql"),
                     (4, "004_tool_calls_immutable.sql"),
                     (5, "005_explicit_route_fields.sql"),
+                    (6, "006_reply_agent_roles.sql"),
                 ],
             )
             self.assertEqual(
