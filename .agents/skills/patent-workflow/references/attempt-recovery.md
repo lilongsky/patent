@@ -1,12 +1,15 @@
 # Attempt Recovery Contract
 
+新 profile 的 state、round 和 search/paper/screen/pscreen attempt 必须记录 `provider_calls_used`、`attempts_used`、`completed_substantive_rounds`；格式或 schema 失败只增加尝试计数，不增加业务轮。
+
 每次 agent 调用都是一个不可变 attempt。逻辑任务与物理执行分离：
 
 - `task_key`：稳定逻辑任务 ID；单篇文献任务使用下表中的文件系统安全格式。
 - `attempt_id`：同一 `task_key` 下递增的 `attempt_001`、`attempt_002`。
 - `workspace_root`：当前案件的绝对案件根路径；只在 agent invocation 中传递，不写入 state。所有相对输入/输出指针必须相对此根解析，禁止相对进程 cwd 解析。
 - `attempt_dir`：协调者分配的工作目录，固定为 `attempts/{task_key_fs}/{attempt_id}/`；agent 不得自行拼接 `task_key` 为路径。
-- `output_file`：本 attempt 的唯一结果文件；除 `report` 外必须是位于 `attempt_dir` 的 JSON。`report` 的唯一例外是 workspace 根目录的纯 Markdown `report.md`。
+- `output_file`：本 attempt 的唯一结果文件；除旧 profile 兼容记录外必须是位于 `attempt_dir` 的 JSON。新 profile 的 `report` 也必须写 attempt-local `report.md`，同目录保留 `report.json` 和 evidence manifest，校验通过后才原子发布根 `report.md`/`report.json`；根文件不是 attempt draft。
+- 新 profile 的 `report` agent 直接用一次 Write 写入上述 attempt-local `report.md`，最终只返回 compact 路径/完成状态；协调者不得从通知正文搬运 Markdown，也不得让 agent 写根 delivery 或 `report.json`。
 - `artifact_files`：本 attempt 产生的全文、检索日志或候选文件指针。
 
 ## 文献任务命名空间
@@ -63,7 +66,7 @@
 2. 每次调用只包含一个 agent 合同允许的最小任务：一个 round、一个文献或一次 judge。`fetch` / `compare` 禁止接收文献列表。
 3. 协调者必须传入绝对 `workspace_root`；agent 必须使用任务消息传入的精确输入和输出指针，并把每个相对指针解析为 `workspace_root/{relative_path}`，不得扫描目录猜测“最新”文件、相对进程 cwd 解析或回退到固定旧路径。
 4. 除 `case-document` 与回案 `amendment-review` / `reply-review-precheck` / `reply-review` / `reply` 外，agent 开始时通过 shell/exec_command 执行 `mkdir -p "{workspace_root}/{attempt_dir}"`；需要子目录时一并创建。这些受限回案任务的根 attempt 目录仅能由相应 start helper 创建，agent 在 `--verify` 后只能创建任务指定的 attempt 内子文件。shell/exec_command 只用于目录创建和合同明确允许的原子移动，不得用 `cat`、重定向或脚本写 JSON。
-5. 非 `report` 的 `output_file` 已存在时先读取：JSON 完整且 `task_key` / `attempt_id` 匹配则直接复用；无效或身份不匹配则报告 `output_collision`，不得覆盖。`report.md` 已存在时不得启动 `report` agent，先按下述中断恢复规则处理。
+5. 非 `report` 的 `output_file` 已存在时先读取：JSON 完整且 `task_key` / `attempt_id` 匹配则直接复用；无效或身份不匹配则报告 `output_collision`，不得覆盖。新 profile 的 attempt-local `report.md`/`report.json` 已存在时不得启动 `report` agent，先按下述中断恢复规则处理；根 delivery 只由通过 validator 的 draft 原子发布。
 
 ## 结果选择
 
@@ -79,7 +82,7 @@ Search 的唯一继承例外是 assembler 的 `--inherit-evidence-file`：只可
 
 恢复时逐条核对 `running_tasks`：
 
-1. 非 `report` 的 `output_file` 存在且 JSON、身份和 artifact 通过校验：标记 completed，选择该 attempt，移出 `running_tasks`，不得重跑。`report.md` 存在时，先将 attempt 标记 completed 但不 selected，再运行 task validator；全部通过后选择该 attempt 并移出 `running_tasks`，不得重跑。
+1. 非 `report` 的 `output_file` 存在且 JSON、身份和 artifact 通过校验：标记 completed，选择该 attempt，移出 `running_tasks`，不得重跑。新 profile 的 attempt-local `report.md`/`report.json` 存在时，先将 attempt 标记 completed 但不 selected，再运行 task validator；根双文件原子发布且全部通过后选择该 attempt并移出 `running_tasks`，不得重跑。
 2. 非 `report` 的 `output_file` 存在但 JSON 无效、字段缺失、validator 失败或 artifact 不完整：标记 failed，保留原文件，最多创建一个新路径的新纠错 attempt；不得修补旧结果。原 Reusable Session 可用时，以同一 task ID resume 同一 agent，传新 attempt 路径和精确错误并绑定下一 generation；否则使用新 ID 的 generation `1`。纠错 attempt 再失败即停止。task validator 报告 `report.md` 不是纯 Markdown 或仍是 JSON/JSONL 包装时，将原文件原子移动到未占用的 `{attempt_dir}/report.invalid.md` 并登记为 artifact。
 3. 检查缺失输出、`Task cancelled`、cancel 或 fallback 前，必须先用 marker 的精确 `runtime_task_id + runtime_generation` 对账运行时；只看文件缺失不构成终态。该绑定仍是 `busy`、`running`、`retry` 或同一次调用内部 fallback 时继续等待，不得重复启动。
 4. 已绑定 runtime 确认终止且没有有效结果时，才把原 attempt 标记 interrupted/failed 并创建下一 attempt；新 attempt 必须使用新 ID、目录、输出文件和新 runtime pair。同一 session 恢复时 generation 加一，新 session 从一开始；同一次agent invocation 内部 provider 模型切换不增加 generation。

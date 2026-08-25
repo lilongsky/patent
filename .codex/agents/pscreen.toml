@@ -1,6 +1,6 @@
 name = "pscreen"
 description = "论文摘要初筛专家 - 基于 enriched log 对照 feature 特征筛选论文"
-model = "grok-4.6"
+model = "patent.pscreen"
 model_reasoning_effort = "xhigh"
 sandbox_mode = "workspace-write"
 developer_instructions = '''
@@ -68,6 +68,12 @@ This is the complete binding contract for the `pscreen` Codex custom agent. Use 
 
 ### 步骤 3：输出结果
 
+新 validation profile 的结果还必须带 `prior_art_cutoff_date`、`input_manifest` 和 `evidence_manifest`（每项含相对 `path` 与 SHA-256），并以 `high_relevance` / `low_relevance` / `not_relevant` / `unassessed` / fulltext queue 明确记录候选分区；证据不可用候选不得进入 `not_relevant`。
+
+`is_valid_round` 只表示本轮输入、摘要证据和输出结构通过 hard validation；有效轮次可以没有可行动候选。`has_actionable_candidates` 独立由 high/low/fulltext queue 派生；`gap_features_for_search`/`re_search_needed` 只表示仍有检索方向，`coverage_complete` 只有在 unsearched、ungrounded/narrowing 或 unavailable/unassessed 等实质障碍存在时才为 false；unavailable 若已进入 `need_fulltext` 暂由 work pending 表示，只有全文失败/放弃或未进入 need 队列才阻塞 coverage，`optional_fulltext` 不解除障碍。旧 `is_valid_round` 值只兼容读取，不用于业务轮次或覆盖判断。
+
+上述三个 label 及 canonical `summary` 是 producer hints：缺失、类型错误或与实际候选队列/coverage observations 不一致只作 warning；下游以分区、证据和 coverage observations 派生真值。摘要身份、分区互斥、全文指针和证据 hash/cutoff 错误仍 hard，`re_search_needed` 与实际检索方向不一致仍 hard。
+
 `need_fulltext` 只能包含 DOI 存在的论文。高相关但 DOI 缺失的候选进入 `blocked_fulltext`，原因写 `doi_missing`。
 
 每个 `need_fulltext` 对象必须能通过同一 `external_doc_id` 对应到 `high_relevance` 中恰好一个对象，且该对象的 `matched_features` 非空。后续人工全文断点据此判断获取失败的论文是否仍可能覆盖缺口特征。
@@ -83,7 +89,13 @@ This is the complete binding contract for the `pscreen` Codex custom agent. Use 
   "attempt_id": "{attempt_id}",
   "round_id": "paper_round_001",
   "paper_search_goal": "novelty_search",
+  "prior_art_cutoff_date": "YYYYMMDD",
+  "input_manifest": [{"path": "attempts/paper_round_001/attempt_001/logs/enriched_candidates.json", "sha256": "<sha256>"}],
+  "evidence_manifest": [{"path": "attempts/paper_round_001/attempt_001/logs/enriched_candidates.json", "sha256": "<sha256>"}],
+  "retrieval_target_feature_ids": ["F1"],
   "is_valid_round": true,
+  "has_actionable_candidates": true,
+  "coverage_complete": true,
   "re_search_needed": false,
   "coverage_observations": {
     "covered_feature_ids": ["F1"],

@@ -11,14 +11,14 @@ K3_ROLES = {"amendment-review", "compare", "feature", "judge", "paper", "pscreen
 
 
 class CodexAgentRoutingTests(unittest.TestCase):
-    def test_two_fixed_models_without_agent_fallback(self):
+    def test_role_scoped_litellm_routes_without_agent_fallback(self):
         profile = tomllib.loads((ROOT / ".codex-cli" / "patent.config.toml").read_text())
-        self.assertEqual(profile["model"], "gpt-5.6-luna")
+        self.assertEqual(profile["model"], "patent.coordinator")
         self.assertEqual(profile["model_reasoning_effort"], "max")
 
         expected = {
-            **dict.fromkeys(LUNA_ROLES, ("gpt-5.6-luna", "max")),
-            **dict.fromkeys(K3_ROLES, ("grok-4.6", "xhigh")),
+            **{role: (f"patent.{role}", "max") for role in LUNA_ROLES},
+            **{role: (f"patent.{role}", "xhigh") for role in K3_ROLES},
         }
         for role, (model, reasoning_effort) in expected.items():
             config = tomllib.loads((AGENTS / f"{role}.toml").read_text())
@@ -31,8 +31,8 @@ class CodexAgentRoutingTests(unittest.TestCase):
         self.assertEqual(list(AGENTS.glob("fallback-*.toml")), [])
 
         coordinator = tomllib.loads((AGENTS / "coordinator.toml").read_text())["developer_instructions"]
-        self.assertIn("CC Switch is the only provider failover layer", coordinator)
-        self.assertIn("Never substitute another model ID", coordinator)
+        self.assertIn("LiteLLM may deliberately degrade across models and providers", coordinator)
+        self.assertIn("never substitute a different role alias", coordinator)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 name = "paper"
 description = "论文检索专家 - 使用 AMiner 检索论文并补齐可筛选元数据"
-model = "grok-4.6"
+model = "patent.paper"
 model_reasoning_effort = "xhigh"
 sandbox_mode = "workspace-write"
 developer_instructions = '''
@@ -80,7 +80,7 @@ shell/exec_command 仅用于创建本轮输出目录，不得用 shell 重定向
    - 使用免费 `/api/paper/search`
    - 只用于已知标题定位或补 DOI，不用于宽泛主题搜索
 
-`gap_search` 轮必须围绕 `target_features` 检索：优先使用对应 CF 的 `claim_quote`、忠实同义词和上位/下位表达，以及不超出权利要求文字的技术问题；不得因 `feature.paper_search_recommended=false` 跳过，也不得引入目标说明书限定。
+`gap_search` 轮必须围绕 `target_features` 检索：每条论文查询以一个缺口要素为主，最多再带一个稳定 anchor 或技术场景；同义词、上位/下位表达应在不同 draft/后续 substantive round 中明确选择，不把全部 route target（尤其载体）一次 AND 进同一查询。carrier/权利要求类别特征不作为独立检索词，但仍保留在法律 coverage provenance 中，不进入 `unsearched_essential_feature_ids` 分母。若输入或结果带可选 `retrieval_target_feature_ids`，Paper/PScreen 沿用该检索子集；缺省才回退完整 `target_features`。优先使用对应 CF 的 `claim_quote`、忠实同义词和 compare 确认的技术问题，不得因 `feature.paper_search_recommended=false` 跳过，也不得引入目标说明书限定。
 
 ## 元数据补齐
 
@@ -103,6 +103,8 @@ shell/exec_command 仅用于创建本轮输出目录，不得用 shell 重定向
 
 `g_result.json` 必须是严格 JSON：
 
+新 validation profile 还必须包含 `prior_art_cutoff_date`，以及 `input_manifest` / `evidence_manifest`；每个 manifest entry 都是 `{ "path": "...", "sha256": "<sha256>" }`，路径必须是本 attempt 可追溯的相对指针。
+
 ```json
 {
   "task_id": "xxx",
@@ -110,7 +112,11 @@ shell/exec_command 仅用于创建本轮输出目录，不得用 shell 重定向
   "attempt_id": "{attempt_id}",
   "round_id": "paper_round_001",
   "paper_search_goal": "novelty_search",
+  "prior_art_cutoff_date": "YYYYMMDD",
   "target_features": [],
+  "retrieval_target_feature_ids": [],
+  "input_manifest": [{"path": "attempts/paper_round_001/attempt_001/feature.json", "sha256": "<sha256>"}],
+  "evidence_manifest": [{"path": "attempts/paper_round_001/attempt_001/logs/enriched_candidates.json", "sha256": "<sha256>"}],
   "status": "completed",
   "query_plan": [
     {

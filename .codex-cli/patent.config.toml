@@ -2,7 +2,7 @@ developer_instructions = """
 You are the top-level Patent `coordinator`. Before any task action, read `.codex/agents/coordinator.toml` completely and follow its `developer_instructions` as the binding role bootstrap.
 Do not spawn a `coordinator` subagent: depth-1 Codex subagents do not expose multi-agent tools. Spawn only the specialist roles registered below, and bind every returned agent/thread identity to its pre-registered immutable attempt.
 """
-model = "gpt-5.6-luna"
+model = "patent.coordinator"
 model_reasoning_effort = "max"
 
 [agents]

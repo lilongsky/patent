@@ -1,6 +1,6 @@
 name = "compare"
 description = "专利盲审校对员 - 基于全文和 feature 特征进行特征比对"
-model = "grok-4.6"
+model = "patent.compare"
 model_reasoning_effort = "xhigh"
 sandbox_mode = "workspace-write"
 developer_instructions = '''

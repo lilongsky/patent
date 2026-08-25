@@ -3,7 +3,10 @@
 最终必须同时生成：
 
 - `report.json`：机器可读结构化结果，保留各结果文件关键字段、检索循环、证据链和最终判定。
-- `report.md`：由 `report` agent 基于 coordinator 明确传入的 selected 指针直接成文，coordinator 将返回的完整 Markdown 原样写入。它不是 JSON 展开，也不得从 `report.json` 机械转换。
+- 新 profile 的 `report.json` 还必须含 `selected_judge: {path, sha256}` 和完整 `judge_summary`（`claims_allowable`、`rejection_type`、`novelty_conclusion`、`inventive_step_conclusion`），并与 state selected Judge 的精确路径和实际哈希一致。
+- `report.md`：由 `report` agent 基于 coordinator 明确传入的 selected evidence/Judge 指针直接一次写入 attempt-local draft；coordinator 只校验 draft 与 manifest 后原子发布根文件。它不是 JSON 展开，也不得从 `report.json` 机械转换。
+
+发布门：`report.md` 最后一个非空行必须是固定结束标记 `<!-- REPORT_END -->`，且不得有未闭合的 fenced code block 或行内反引号。报告必须先在 attempt-local draft 中完成 `report.json`、证据 manifest、selected Judge 一致性和本规则校验，再由 coordinator 原子替换根目录报告。
 
 ## report.md 必须体现
 
@@ -14,6 +17,7 @@
 - 创造性依据《专利法》第二十二条第三款。
 - 创造性分析采用审查指南三步法。
 - 涉及公知常识时必须说明证据来源，不得仅写“属于公知常识”。
+- selected Judge 的 `legal_conclusion_ready=false` 或 `claims_allowable=null` 时，只能报告覆盖障碍、已确认事实和后续证据需求，不得落成授权或驳回结论。
 - 逐篇列出最终仍为 `failed` / `partial` / `abandoned` 的论文全文获取任务，不得只写失败数量或笼统写“部分全文未取得”。
 
 ## 获取失败论文清单

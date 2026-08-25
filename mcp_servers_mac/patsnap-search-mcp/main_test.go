@@ -298,6 +298,38 @@ func TestEffectiveSearchQueryUsesDayBeforeCutoff(t *testing.T) {
 	}
 }
 
+func TestPBDTUpperBoundHandlesCalendarBoundaries(t *testing.T) {
+	tests := []struct {
+		cutoff string
+		want   string
+	}{
+		{cutoff: "20240301", want: "20240229"}, // leap day
+		{cutoff: "20240101", want: "20231231"}, // year boundary
+		{cutoff: "20240331", want: "20240330"}, // month end
+	}
+	for _, test := range tests {
+		t.Run(test.cutoff, func(t *testing.T) {
+			got, err := pbdtUpperBound(test.cutoff)
+			if err != nil {
+				t.Fatalf("pbdtUpperBound(%q) returned error: %v", test.cutoff, err)
+			}
+			if got != test.want {
+				t.Fatalf("pbdtUpperBound(%q) = %q, want %q", test.cutoff, got, test.want)
+			}
+		})
+	}
+}
+
+func TestPBDTUpperBoundRejectsInvalidOrUnrepresentableCutoffs(t *testing.T) {
+	for _, cutoff := range []string{"20240230", "20241301", "2024-02-01", "19000101", "18991231"} {
+		t.Run(cutoff, func(t *testing.T) {
+			if got, err := pbdtUpperBound(cutoff); err == nil {
+				t.Fatalf("pbdtUpperBound(%q) = %q, want an error", cutoff, got)
+			}
+		})
+	}
+}
+
 func TestEffectiveSearchQueryCountsDateCutoffInLimit(t *testing.T) {
 	prefix, suffix := "TACD:(", ")"
 	query := prefix + strings.Repeat("a", maxQueryChars-len(prefix)-len(suffix)) + suffix

@@ -713,6 +713,7 @@ type parsedAbstract struct {
 	Language          string
 	Title             string
 	Date              string
+	DateUnavailable   bool
 }
 
 const abstractEvidenceSchemaVersion = 1
@@ -1288,16 +1289,20 @@ func parsePatentAbstractsXML(xmlData string, cutoff ...string) ([]parsedAbstract
 		if len(document.BibliographicData.Titles) > 0 {
 			title = strings.TrimSpace(document.BibliographicData.Titles[0])
 		}
-		results = append(results, parsedAbstract{
+		parsed := parsedAbstract{
 			PublicationNumber: publicationNumber,
 			Abstract:          abstractText,
 			Language:          language,
 			Title:             title,
 			Date:              strings.TrimSpace(docdbID.Date),
-		})
-		if err := validateAbstractPublicationDate(results[len(results)-1].Date, dateCutoff); err != nil {
-			return nil, err
 		}
+		if err := validateAbstractPublicationDate(parsed.Date, dateCutoff); err != nil {
+			if dateCutoff != "" {
+				return nil, err
+			}
+			parsed.DateUnavailable = true
+		}
+		results = append(results, parsed)
 	}
 	return results, nil
 }
@@ -1327,12 +1332,22 @@ func mergeParsedAbstract(existing, duplicate parsedAbstract) (parsedAbstract, er
 	}
 	currentDate := strings.TrimSpace(existing.Date)
 	incomingDate := strings.TrimSpace(duplicate.Date)
-	if currentDate != "" && incomingDate != "" && currentDate != incomingDate {
+	currentDateValid := !existing.DateUnavailable && currentDate != ""
+	incomingDateValid := !duplicate.DateUnavailable && incomingDate != ""
+	if currentDateValid && incomingDateValid && currentDate != incomingDate {
 		return parsedAbstract{}, fmt.Errorf("publication dates conflict")
 	}
-	merged.Date = currentDate
-	if merged.Date == "" {
-		merged.Date = incomingDate
+	switch {
+	case currentDateValid:
+		merged.Date, merged.DateUnavailable = currentDate, false
+	case incomingDateValid:
+		merged.Date, merged.DateUnavailable = incomingDate, false
+	default:
+		merged.Date = currentDate
+		if merged.Date == "" {
+			merged.Date = incomingDate
+		}
+		merged.DateUnavailable = true
 	}
 	return merged, nil
 }
@@ -1700,13 +1715,17 @@ func handleGetPatentAbstracts(ctx context.Context, client *publishedSearchClient
 		result := abstractResult{
 			RequestedPublicationNumber: requested,
 			PublicationNumber:          item.PublicationNumber,
-			Abstract:                   item.Abstract,
-			AbstractLanguage:           item.Language,
-			Title:                      item.Title,
-			PublicationDate:            item.Date,
-			Status:                     "found",
 		}
-		if strings.TrimSpace(result.Abstract) == "" {
+		if item.DateUnavailable {
+			result.Status = "publication_date_unavailable"
+		} else {
+			result.Abstract = item.Abstract
+			result.AbstractLanguage = item.Language
+			result.Title = item.Title
+			result.PublicationDate = item.Date
+			result.Status = "found"
+		}
+		if result.Status == "found" && strings.TrimSpace(result.Abstract) == "" {
 			result.Status = "abstract_unavailable"
 		}
 		evidence.Results = append(evidence.Results, result)

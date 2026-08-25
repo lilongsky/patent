@@ -84,6 +84,50 @@ class PublicationNumberHandoffTest(unittest.TestCase):
         with self.assertRaises(HANDOFF.ConversionError):
             HANDOFF.convert(self.root, self.attempt, calls, self.attempt / "handoff.json")
 
+    def test_jpwo_republication_aliases_normalize_to_wo_a1(self):
+        self.assertEqual(HANDOFF.normalize_publication_number("JPWO20211234A1"), "WO20211234A1")
+        self.assertEqual(HANDOFF.normalize_publication_number("JPWO2021161386A1"), "WO2021161386A1")
+        for value in ("JPWO2021161386A2", "JPWO2021161386B1", "JPWO202116138A1", "JPWO20211613860A1"):
+            with self.subTest(value=value), self.assertRaises(HANDOFF.ConversionError):
+                HANDOFF.normalize_publication_number(value)
+
+    def test_jpwo_and_exact_wo_aliases_with_different_ids_merge_by_publication(self):
+        occurrences = [
+            {
+                "item": {"patent_id": "jp-id", "pn": "JPWO2021161386A1"},
+                "language": "en", "query_id": "q_jp", "evidence_file": "evidence/jp.json", "result_index": 0,
+            },
+            {
+                "item": {"patent_id": "wo-id", "pn": "WO2021161386A1"},
+                "language": "en", "query_id": "q_wo", "evidence_file": "evidence/wo.json", "result_index": 1,
+            },
+        ]
+        handoff = HANDOFF.expected_candidates(occurrences)
+        self.assertEqual(len(handoff), 1)
+        self.assertEqual(handoff[0]["candidate_key"], "pn:wo2021161386a1")
+        self.assertEqual(handoff[0]["publication_number"], "WO2021161386A1")
+        self.assertEqual(
+            [handoff[0]["primary_provenance"], *handoff[0]["supplemental_provenance"]],
+            [
+                {"language": "en", "query_id": "q_jp", "evidence_file": "evidence/jp.json", "result_index": 0},
+                {"language": "en", "query_id": "q_wo", "evidence_file": "evidence/wo.json", "result_index": 1},
+            ],
+        )
+
+    def test_jpwo_alias_does_not_mask_multiple_exact_wo_ids(self):
+        def occurrence(patent_id, pn, index):
+            return {
+                "item": {"patent_id": patent_id, "pn": pn},
+                "language": "en", "query_id": f"q_{index}", "evidence_file": f"evidence/{index}.json", "result_index": index,
+            }
+
+        with self.assertRaises(HANDOFF.ConversionError):
+            HANDOFF.expected_candidates([
+                occurrence("jp-id", "JPWO2021161386A1", 0),
+                occurrence("wo-id-1", "WO2021161386A1", 1),
+                occurrence("wo-id-2", "WO2021161386A1", 2),
+            ])
+
     def test_probe_and_existing_output_are_rejected_without_overwrite(self):
         calls = [self.call("probe.json", "zh", "q_zh", [{"pn": "CN1A1"}])]
         probe = self.root / calls[0]["evidence_file"]

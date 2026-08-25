@@ -567,6 +567,19 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         self.assertEqual([candidate["publication_number"] for candidate in assembler_projection], ["CN101605048A"])
         self.assertEqual([candidate["publication_number"] for candidate in assembler_projection], [candidate["publication_number"] for candidate in validator_projection])
 
+    def test_jpwo_alias_is_consumed_as_canonical_wo_by_assembler_and_validator(self):
+        occurrences = [
+            {"item": {"patent_id": "jp-id", "pn": "JPWO2021161386A1"}, "language": "en", "query_id": "q_jp", "evidence_file": "evidence/jp.json", "result_index": 0},
+            {"item": {"patent_id": "wo-id", "pn": "WO2021161386A1"}, "language": "en", "query_id": "q_wo", "evidence_file": "evidence/wo.json", "result_index": 1},
+        ]
+        assembler_projection = ASSEMBLER.CONVERTER.expected_candidates(occurrences)
+        validator_projection = VALIDATOR.CONVERTER.expected_candidates(occurrences)
+        self.assertEqual(VALIDATOR._m4_v2_publication("JPWO2021161386A1"), "WO2021161386A1")
+        self.assertEqual(assembler_projection, validator_projection)
+        self.assertEqual(assembler_projection[0]["candidate_key"], "pn:wo2021161386a1")
+        self.assertEqual(assembler_projection[0]["publication_number"], "WO2021161386A1")
+        self.assertEqual(len(assembler_projection[0]["supplemental_provenance"]), 1)
+
     def test_accepted_bilingual_dedup_prefers_chinese_and_is_deterministic(self):
         root, attempt_dir, feature_path, query_dir, semantic_path, _, _ = self.accepted_fixture()
         first_path = self.assemble(root, attempt_dir, feature_path, query_dir, semantic_path, "result.assembled.1.json")
@@ -594,6 +607,63 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         self.assertEqual([item["candidate_key"] for item in log["candidates"]], ["pn:cn100000001a1", "pn:cn100000002a1", "pn:cn100000003a1"])
         self.assertEqual(log["candidates"][0]["primary_provenance"]["language"], "zh")
         self.assertEqual([item["language"] for item in log["candidates"][0]["supplemental_provenance"]], ["en"])
+
+    def test_epo_provider_no_record_is_canonical_and_legacy_alias_is_readable(self):
+        for status in ("provider_no_record", "publication_not_found"):
+            root, attempt_dir, feature_path, query_dir, semantic_path, _, _ = self.accepted_fixture(identity_case=True)
+            epo_path = attempt_dir / "evidence/epo_abstracts.json"
+            evidence = json.loads(epo_path.read_text(encoding="utf-8"))
+            numbers = evidence["batches"][0]["publication_numbers"]
+            abstracts = {item["requested_publication_number"]: item["abstract"] for item in evidence["results"] if item.get("abstract")}
+            evidence["batches"][0]["response"]["body"] = fixtures._abstract_xml(numbers[1:], abstracts=abstracts)
+            evidence["results"] = [{"requested_publication_number": numbers[0], "status": status}] + [
+                item for item in evidence["results"] if item.get("requested_publication_number") != numbers[0]
+            ]
+            evidence["call_receipt"] = VALIDATOR._m4_v2_receipt(evidence)
+            epo_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            result_path = self.assemble(root, attempt_dir, feature_path, query_dir, semantic_path)
+            log = json.loads((attempt_dir / "enriched_candidates.json").read_text(encoding="utf-8"))
+            first = next(item for item in log["candidates"] if item["publication_number"] == numbers[0])
+            self.assertEqual(first["epo_abstract"]["status"], "provider_no_record")
+            self.assertTrue(result_path.exists())
+
+            first["epo_abstract"]["status"] = "publication_not_found"
+            log_path = attempt_dir / "enriched_candidates.json"
+            log_path.write_text(json.dumps(log, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            self.assertEqual(VALIDATOR.validate_search_attempt_draft(root, result_path), [])
+            for field, bad_value in (("evidence_file", "wrong.json"), ("response_index", 99), ("status", "found")):
+                mutated = json.loads(log_path.read_text(encoding="utf-8"))
+                mutated_first = next(item for item in mutated["candidates"] if item["publication_number"] == numbers[0])
+                mutated_first["epo_abstract"][field] = bad_value
+                log_path.write_text(json.dumps(mutated, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                errors = VALIDATOR.validate_search_attempt_draft(root, result_path)
+                self.assertTrue(any("EPO abstract pointer is not exact" in error for error in errors), field)
+
+    def test_epo_date_unavailable_status_preserves_exact_assembler_pointer(self):
+        root, attempt_dir, feature_path, query_dir, semantic_path, _, _ = self.accepted_fixture(identity_case=True)
+        epo_path = attempt_dir / "evidence/epo_abstracts.json"
+        evidence = json.loads(epo_path.read_text(encoding="utf-8"))
+        numbers = evidence["batches"][0]["publication_numbers"]
+        first = numbers[0]
+        evidence["batches"][0]["response"]["body"] = evidence["batches"][0]["response"]["body"].replace(
+            "<date>20240101</date>", "<date>not-a-date</date>", 1
+        )
+        evidence["results"][0] = {
+            "requested_publication_number": first,
+            "status": "publication_date_unavailable",
+            "publication_number": first,
+        }
+        evidence["call_receipt"] = VALIDATOR._m4_v2_receipt(evidence)
+        epo_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        result_path = self.assemble(root, attempt_dir, feature_path, query_dir, semantic_path)
+        log = json.loads((attempt_dir / "enriched_candidates.json").read_text(encoding="utf-8"))
+        first_log = next(item for item in log["candidates"] if item["publication_number"] == first)
+        self.assertEqual(first_log["epo_abstract"], {
+            "evidence_file": "attempts/search_round_001/attempt_001/evidence/epo_abstracts.json",
+            "response_index": 0,
+            "status": "publication_date_unavailable",
+        })
+        self.assertTrue(result_path.exists())
 
     def test_raw_epo_xml_shuffle_is_normalized_but_final_results_shuffle_rejected(self):
         root, attempt_dir, feature_path, query_dir, semantic_path, _, _ = self.accepted_fixture(identity_case=True)

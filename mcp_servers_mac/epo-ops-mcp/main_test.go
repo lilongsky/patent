@@ -622,6 +622,38 @@ func TestPatentAbstractDuplicateConflictingDatesFailClosed(t *testing.T) {
 	}
 }
 
+func TestPatentAbstractDuplicateInvalidDateIsNonfatalAndValidDateWins(t *testing.T) {
+	validFirst, err := parsePatentAbstractsXML(abstractTestXMLVariants("CN1A1", []abstractTestVariant{
+		{abstract: "invalid", date: "not-a-date"},
+		{abstract: "valid", date: "20240101"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err := mergeParsedAbstract(validFirst[0], validFirst[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if merged.DateUnavailable || merged.Date != "20240101" {
+		t.Fatalf("valid duplicate date did not win: %#v", merged)
+	}
+
+	invalidOnly, err := parsePatentAbstractsXML(abstractTestXMLVariants("CN1A1", []abstractTestVariant{
+		{date: "", title: "first"},
+		{date: "not-a-date", title: "second"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err = mergeParsedAbstract(invalidOnly[0], invalidOnly[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !merged.DateUnavailable || merged.Date != "not-a-date" {
+		t.Fatalf("invalid duplicate dates were not retained deterministically: %#v", merged)
+	}
+}
+
 func TestPatentAbstractsBatchesAtMost100AndRestoresInputOrder(t *testing.T) {
 	for _, count := range []int{1, 100, 101, 201} {
 		t.Run(fmt.Sprintf("count_%d", count), func(t *testing.T) {
@@ -906,6 +938,41 @@ func TestPatentAbstractsMissingAndEmptyAbstractStatuses(t *testing.T) {
 	}
 	if evidence.Results[0].Status != "abstract_unavailable" || evidence.Results[1].Status != "publication_not_found" {
 		t.Fatalf("unexpected missing/empty statuses: %#v", evidence.Results)
+	}
+}
+
+func TestPatentAbstractsMixedInvalidDatePublishesUnavailableItem(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATENT_WORKSPACE_ROOT", root)
+	if err := os.Mkdir(filepath.Join(root, "evidence"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := abstractTestXML([]string{"CN1A1", "CN2A1"}, false)
+		body = strings.Replace(body, "<date>20240101</date>", "<date>not-a-date</date>", 1)
+		fmt.Fprint(w, body)
+	}))
+	defer server.Close()
+	client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+	if _, err := callPatentAbstracts(t, client, root, []string{"CN1A1", "CN2A1"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "evidence", "epo_abstracts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evidence abstractEvidence
+	if err := json.Unmarshal(data, &evidence); err != nil {
+		t.Fatal(err)
+	}
+	if len(evidence.Results) != 2 || evidence.Results[0].Status != "publication_date_unavailable" || evidence.Results[0].PublicationNumber != "CN1A1" || evidence.Results[0].Abstract != "" || evidence.Results[0].Title != "" || evidence.Results[0].PublicationDate != "" {
+		t.Fatalf("invalid-date item was not projected as unavailable: %#v", evidence.Results)
+	}
+	if evidence.Results[1].Status != "found" || evidence.Results[1].PublicationNumber != "CN2A1" {
+		t.Fatalf("valid item was not retained: %#v", evidence.Results)
+	}
+	if evidence.Batches[0].Response.Body == "" || !strings.Contains(evidence.Batches[0].Response.Body, "not-a-date") {
+		t.Fatal("raw XML did not retain invalid date")
 	}
 }
 

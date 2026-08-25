@@ -1,0 +1,89 @@
+[mcp_servers.DeepSeek-OCR-2]
+command = "/opt/homebrew/bin/python3"
+args = [
+  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "deepseek",
+  "--",
+  "/Users/longskyli/.local/bin/uv",
+  "run",
+  "--directory",
+  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/deepseek_ocr_lmstudio",
+  "python",
+  "main.py",
+]
+tool_timeout_sec = 1200
+env_vars = [
+  "LMSTUDIO_OCR_BASE_URL",
+  "LMSTUDIO_OCR_MAX_TOKENS",
+  "LMSTUDIO_OCR_MODEL_IDENTIFIER",
+  "LMSTUDIO_OCR_MODEL_KEY",
+  "LMSTUDIO_OCR_PROMPT",
+  "LMSTUDIO_OCR_TIMEOUT",
+  "UV_CACHE_DIR",
+  "UV_TOOL_DIR",
+]
+
+[mcp_servers.PaddleOCR-VL]
+command = "/opt/homebrew/bin/python3"
+args = [
+  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "paddleocr",
+  "--",
+  "/Users/longskyli/.local/bin/uv",
+  "run",
+  "--directory",
+  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/paddleocr_direct",
+  "python",
+  "main.py",
+]
+tool_timeout_sec = 360
+env_vars = [
+  "PADDLEOCR_ACCESS_TOKEN",
+  "PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN",
+  "PADDLEOCR_SERVER_URL",
+  "PADDLEOCR_TIMEOUT",
+  "UV_CACHE_DIR",
+  "UV_TOOL_DIR",
+]
+
+[mcp_servers.aminer_mcp]
+command = "/Users/longskyli/.local/bin/uv"
+args = [
+  "run",
+  "--directory",
+  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac",
+  "python",
+  "aminer_mcp/main.py",
+]
+env_vars = ["AMINER_API_KEY", "AMINER_TOKEN", "UV_CACHE_DIR", "UV_TOOL_DIR"]
+
+[mcp_servers.annas]
+command = "/opt/homebrew/bin/python3"
+args = [
+  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "anna",
+  "--",
+  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/annas-mcp/annas-mcp",
+  "mcp",
+]
+env_vars = ["ANNAS_BASE_URL", "ANNAS_SECRET_KEY"]
+
+[mcp_servers.epo]
+command = "/opt/homebrew/bin/python3"
+args = [
+  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "epo",
+  "--",
+  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
+]
+env_vars = ["EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"]
+
+[mcp_servers.patsnap-search-mcp]
+command = "/opt/homebrew/bin/python3"
+args = [
+  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "patsnap",
+  "--",
+  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp",
+]
+env_vars = ["PATSNAP_API_KEY"]

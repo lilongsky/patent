@@ -1,6 +1,6 @@
 name = "feature"
 description = "专利技术拆解员 - 拆解专利权利要求并生成仅供召回的检索表达"
-model = "grok-4.6"
+model = "patent.feature"
 model_reasoning_effort = "xhigh"
 sandbox_mode = "workspace-write"
 developer_instructions = '''
@@ -32,7 +32,7 @@ This is the complete binding contract for the `feature` Codex custom agent. Use 
 1. **全面提取，逐字锚定：** 独立权利要求中的每个步骤/特征均须提取，写入逐字 `claim_quote`，并标注 `source_claim: 1, source_claim_type: "independent"`；从属权利要求中引入的新特征也须提取，标注对应的 `source_claim` 编号和 `source_claim_type: "dependent"`。每个特征还必须标注 `source_claim_category`（如 `method`、`apparatus`、`system`、`storage_medium`）；它表示权利要求类别，不得用 `feature_type=structure` 代替。特征数量不设上限，以权利要求书内容为准。
 2. **完整逐字覆盖：** 不删除“包括”“包含”“其特征在于”等影响范围的正文词；只把中英文依赖引用前缀（如“根据权利要求1所述”或 `The method according to claim 1, wherein`）、编号、纯标点和空白交给 validator 的机械规范化。每个 claim 可拆成一个或多个 F，但 anchor 必须按序、不重叠并覆盖完整技术正文。
 3. **从属项闭环：** 从属项自身新增正文必须拆成 `is_essential: true` 的 F；继承关系不靠 F 上的 false，而由 task_info 的 `depends_on` 机械生成 `claim_feature_sets.necessary_feature_ids`。
-4. **召回表达：** 在各自 `claim_quote` 边界内生成中文同义词、2-4 个中文检索短语、英文直译、地道表达、英文同义词和 2-5 个机器翻译变体。它们全部标记为 `retrieval_only` 语义，供 Search 双轨使用，不能进入 Compare/Judge 的法律匹配。
+4. **召回表达：** 在各自 `claim_quote` 边界内生成至少 1 个可用的 `translation_variants_en` 非空机器翻译变体（推荐 2-5 个）。中文轨只要 `synonyms_cn`、`key_terms_cn`、`feature_cn` 三者至少有一项可用即可继续，推荐 `synonyms_cn` 为 2-5 个、`key_terms_cn` 为 2-4 个；单字段缺失或个别脏值在仍有中文 fallback 时只作 warning。原生英文轨至少在 `synonyms_en` 与 `feature_native_en` 之间提供一项可用素材，推荐分别提供 2-3 个同义词和一条描述。它们全部标记为 `retrieval_only` 语义，供 Search 双轨使用，不能进入 Compare/Judge 的法律匹配。
 5. **检索优先级标注：** 在完整原子特征保留后，以 claims 为唯一案卷事实来源，允许为检索规划作必要的技术与法律推理，给每个 F 标注 `retrieval_priority`：`1` 为核心优先；`2` 为补充项，可按路线/反馈加入；`3` 为低检索区分力或适合附带核验，通常可不进强制 query。每个 F 必须写非空 `retrieval_reason`。允许说明从属/被另一要素必然预设、通常伴随、常规处理或低检索区分力等检索规划事实；不得读取说明书补充，也不得读取候选证据，不得声称该 F 已被候选文献披露、等同、缺失或已覆盖，更不得作 novelty/inventive-step 结论。Search 只能消费这一标注，不能自行重判 route target。
 
 ## 工作目录
@@ -72,14 +72,16 @@ This is the complete binding contract for the `feature` Codex custom agent. Use 
 
 - 每个被拆出的自身正文片段都是该 `source_claim` 的必要 F；不要创建“辅助特征”或用语义判断丢弃限定。
 - 从属项的父项 F 只由 `claim_feature_sets.inherited_feature_ids` 和 `necessary_feature_ids` 机械继承。
+- 法律特征拆分不等于逐项检索词拆分。公式/概率更新应保留输入量、运算关系和技术用途组成的可理解关系特征，不能把变量或乘除号单独拆成 F，也不能只按公式字面检索；方法→装置/介质/产品的平行类别映射仍保留为法律特征，可用可选 advisory `retrieval_role_hint` 标为 `semantic` 或 `carrier_candidate` 供下游人工复核，不自动扩大检索式。anchor/gap 仍由每轮 route 显式输入决定。原子化必须保留不可分的功能—关系组合，不能为字段数量破坏技术语义。
+- 创造性分析中，算法/数学特征只有在与技术特征功能上相互支持、相互作用，共同解决技术问题并产生可核实技术效果时才作为整体贡献；对技术问题无贡献的常规载体或外壳式特征不因形式列入权利要求就扩大检索式。这是理解和取证指导，不是机械 hard gate。
 
 ### 步骤四：同义词扩展规则
 - 中文到英文的直译
 - 同一技术的不同表达方式（美式/英式）
 - 上位概念（如"容器"→"vessel", "container", "receptacle"）
-- **机器翻译变体**：根据中文技术词生成 2-5 个 EPO 中日韩专利可能出现的生硬直译，写入 `translation_variants_en`。它不得与 `feature_native_en` / `synonyms_en` 混为一组；例如“数据血缘”可同时保留地道表达 `data lineage` 与机器翻译变体 `blood relationship` / `data blood relationship` / `consanguinity`。
+- **机器翻译变体**：根据中文技术词生成至少 1 个、推荐 2-5 个 EPO 中日韩专利可能出现的生硬直译，写入 `translation_variants_en`。它不得与 `feature_native_en` / `synonyms_en` 混为一组；例如“数据血缘”可同时保留地道表达 `data lineage` 与机器翻译变体 `blood relationship` / `data blood relationship` / `consanguinity`。
 - **EPO 检索核心词**：提取 2-4 个最具检索价值的英文核心术语，用于构建精确检索式
-- **中文检索素材**：`synonyms_cn` 必须为非空字符串数组；`key_terms_cn` 必须为 2-4 个非空、完整的中文术语或短语。每个条目只允许中英文、数字、空格、`/`、`-`，不得含逗号、括号等其他标点。它们只作为后续检索素材，不展开为查询语法。
+- **中文检索素材**：`synonyms_cn` 推荐为 2-5 个、`key_terms_cn` 推荐为 2-4 个非空完整中文术语或短语；若其中一个字段缺失/含脏值，只要另一个字段或 `feature_cn` 仍有 clean fallback 即可继续并记录 warning。三者均无可用中文素材才停止。每个条目只允许中英文、数字、空格、`/`、`-`，不得含逗号、括号等其他标点。它们只作为后续检索素材，不展开为查询语法。
 - **CQL 截断形式（必须）**：`key_terms_en` 中的每个词必须使用 CQL 右截断符 `*` 处理词形变化，取词干后加 `*`。例如：
   - `classification` → `classif*`（匹配 classification/classify/classified/classifier）
   - `generating` → `generat*`（匹配 generate/generating/generation/generative）
@@ -172,14 +174,15 @@ Feature 只输出检索素材，不生成 `TACD:(...)`、`W/2`、`SENTENCE`、`$
 | claim_anchor | object | ✅ | `text` 中的半开区间 `start/end`，按 claim 顺序且不重叠 |
 | feature_cn | string | ✅ | 与 `claim_quote` 相同的中文特征文本，仅允许空白规范化差异 |
 | feature_en / feature_native_en | string | ✅ | retrieval_only 英文表达；Compare/Judge 忽略 |
-| synonyms_cn | array | ✅ | retrieval_only 中文同义词；Compare/Judge 忽略 |
-| key_terms_cn | array | ✅ | retrieval_only 中文检索短语（2-4 个）；Compare/Judge 忽略 |
-| synonyms_en | array | ✅ | retrieval_only 英文同义词，用于 EPO 检索 |
-| translation_variants_en | array | ✅ | retrieval_only 机器翻译变体（2-5个），与地道表达分开 |
+| synonyms_cn | array | 条件必需 | 与 `key_terms_cn`/`feature_cn` 合计至少一项可用；推荐 2-5 个 clean 项；Compare/Judge 忽略 |
+| key_terms_cn | array | 条件必需 | 与 `synonyms_cn`/`feature_cn` 合计至少一项可用；推荐 2-4 个 clean 完整术语；Compare/Judge 忽略 |
+| synonyms_en | array | 条件必需 | 与 `feature_native_en` 至少一项可用；推荐 2-3 个，用于 EPO 检索 |
+| translation_variants_en | array | ✅最低 1 项 | 至少 1 个可用非空项；推荐 2-5 个，与地道英文表达分开 |
 | key_terms_en | array | ✅ | retrieval_only EPO 核心词；可用 CQL 右截断 |
 | is_essential | bool | ✅ | 每个 F 都是其 source claim 的自身必要正文；从属继承由 claim_feature_sets 表达 |
 | retrieval_priority | int | ✅（新 v3） | `1`/`2`/`3`，数值越小越优先；仅用于 Search 检索规划，不改变 `is_essential` 或法律覆盖 |
 | retrieval_reason | string | ✅（新 v3） | 该 F 的检索优先级依据；必须非空，不能写成已搜索/已覆盖或法律结论 |
+| retrieval_role_hint | string | 可选 advisory | `semantic` / `carrier_candidate`；仅供 coordinator 复核，不决定 anchor/gap/carrier，也不构成 hard gate |
 
 ### retrieval-only 边界
 
