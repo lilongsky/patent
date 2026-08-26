@@ -13,6 +13,8 @@ description: Fetch and normalize exactly one patent, DOI paper, registered exter
 - `review_support_document`: read [references/review-support-document.md](references/review-support-document.md).
 - `case_document`: read [references/case-document.md](references/case-document.md).
 
+For `proactive_amended_claims`, read [references/proactive-amendment.md](references/proactive-amendment.md). This local mode consumes only the staged amended-claims copy returned by `prepare_proactive_amendment_inputs.py`; it never enters `documents`, D1/D2, NPL, or any `reply_rounds` namespace. The coordinator registers and selects the attempt through the ordinary task/state contract; the result must pass `validate_fetch_result.py`.
+
 Do not read references for other modes. The fetch agent's common hard constraints remain authoritative.
 
 For every mode:

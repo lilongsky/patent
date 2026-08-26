@@ -3923,6 +3923,14 @@ def validate_reply_task_bindings(task_dir: Path, state: dict, rounds: dict, erro
         if not isinstance(task_key, str) or not isinstance(task, dict):
             continue
         agent = task.get("agent")
+        # Proactive amendment review is an independent pre-review stage.  It
+        # intentionally has no oa_NN reply-round namespace, so the reply
+        # validator must leave its task history to the proactive contract.
+        if (
+            agent == "amendment-review"
+            and task.get("mode") == "proactive_amendment"
+        ):
+            continue
         round_id: str | None = None
         expected_agent: str | None = None
         match = re.fullmatch(r"(amendment-review|reply-review-precheck|reply-review|reply):oa_(\d{2})", task_key)

@@ -93,4 +93,14 @@ Before any protected workflow action, load `.agents/skills/patent-workflow/SKILL
 - **hard amendment gate 的 provenance**：`blocked_input` 或 `blocked_full_review` 只能清除本轮 `selected_reply_precheck` / `selected_reply_review` / `selected_reply` pointer，并停止新的下游启动；绝不得删除任何 `reply-review-precheck:oa_NN` / `reply-review:oa_NN` / `reply:oa_NN` task history 或 attempt record。既有下游记录只有 task 与全部 attempts 均为 `failed` 或 `interrupted`、且无 `selected_attempt` / running marker 时才可保留；遇到 selected、running 或 completed 记录必须作为状态完整性失败停止，不得靠删除或改写历史使 gate 通过。
 - 每次写 selected reply pointer 前，只能运行 `python3 scripts/validate_reply_candidate.py --apply --expected-revision <revision> --task "{workspace_root}" --candidate-task-key "{task_key}" --candidate-attempt-id "{attempt_id}"`（候选门必须 exit 0；不得用 `validate_reply_round.py` 或 `update_workflow_state.py` 手写 pointer/status 替代），再运行 `scripts/validate_workflow_contract.py --task "{workspace_root}"`。选中后可另行运行 `python3 scripts/validate_reply_round.py --task "{workspace_root}"` 作为事后校验。第一通、N 不明确、输入/身份/OCR 不通过、假定歧义或证据不足时停止，不得自动完整审查。
 
+## 主动补正一期（与 reply_rounds 完全独立）
+
+用户同时提供公开文本 PDF 和完整修改后权利要求时，先运行 `scripts/prepare_proactive_amendment_inputs.py` 导入成对不可变输入（target Fetch 仅接受真实 PDF 的 `local_public_pdf`）。manifest 绑定公开号或申请号、`public_text` 与 `amended_claims` 的 copy path/SHA-256；不得写入 `reply_rounds` 或覆盖旧 manifest。
+
+主动 state 只增加可选 `review_basis`：`mode: "proactive_amendment"`、manifest path/hash、身份字段、与 manifest 完全相同的两份输入指针，以及精确 `article_33: {"status":"not_reviewed"}`。按普通 `tasks`/`running_tasks`/`update_workflow_state.py` 登记一个 `fetch` task（`task_key: proactive_amended_claims`, `mode: proactive_amended_claims`），并用 selected pointer 记录其 attempt/result/normalized claims 文件及 SHA-256；不使用专用 start/select/recovery helper。
+
+目标公开文本 Fetch 必须消费 manifest 的 `public_text` copy：其 `local_public_pdf` attempt 的 source path/hash 和 state attempt `input_files` 必须逐字匹配 manifest。随后 `build_task_info.py` 只从 selected amended claims 构建 claims，只从该 target Fetch 的 selected fulltext 构建 description、著录信息和日期；Feature/Search/Compare 仍严格 claim-only。普通 task_info 与 reply 流程保持不变。
+
+主动 `amendment-review` 以普通 task/attempt 运行，只读取 task_info 的两份 source，输出 identity、completeness、scope determinacy、clarity、support、gate 和精确 `article_33: {"status":"not_reviewed"}`。身份、完整性或范围不能确定时阻断；一期不审查超范围。coordinator 生成并校验含 `claims_basis`、`description_basis`、pre-review pointer/result/hash 和 Article 33 的 `report.json`；report agent 只写 Markdown 并披露显式 basis/pre-review，不读写 `report.json`。主链仍按普通 Feature→Search→Screen→Fetch→Compare→Judge→Report 运行。
+
 '''

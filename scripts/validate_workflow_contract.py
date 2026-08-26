@@ -80,6 +80,13 @@ TASK_INFO_BUILDER_SPEC = importlib.util.spec_from_file_location(
 assert TASK_INFO_BUILDER_SPEC and TASK_INFO_BUILDER_SPEC.loader
 TASK_INFO_BUILDER = importlib.util.module_from_spec(TASK_INFO_BUILDER_SPEC)
 TASK_INFO_BUILDER_SPEC.loader.exec_module(TASK_INFO_BUILDER)
+PROACTIVE_VALIDATOR_PATH = ROOT / "scripts" / "validate_proactive_amendment.py"
+PROACTIVE_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
+    "validate_proactive_amendment", PROACTIVE_VALIDATOR_PATH
+)
+assert PROACTIVE_VALIDATOR_SPEC and PROACTIVE_VALIDATOR_SPEC.loader
+PROACTIVE_VALIDATOR = importlib.util.module_from_spec(PROACTIVE_VALIDATOR_SPEC)
+PROACTIVE_VALIDATOR_SPEC.loader.exec_module(PROACTIVE_VALIDATOR)
 FETCH_RESULT_CONTRACT = _strict_json_loads(
     (SKILLS_DIR / "fetch-document/references/result-contract.json").read_text(encoding="utf-8")
 )
@@ -156,6 +163,7 @@ TASK_INFO_FIELDS = {
     "target_fetch",
     "claims_source",
 }
+PROACTIVE_TASK_INFO_FIELDS = {"description_source", "review_basis"}
 RUNNING_TASK_FIELDS = {
     "task_key", "agent", "attempt_id", "attempt_dir", "output_file",
     "input_files", "status",
@@ -165,6 +173,8 @@ CASE_DOCUMENT_ATTEMPT_RE = re.compile(r"^attempt_\d{3}$")
 REPLY_STAGE_TASK_RE = re.compile(r"^(amendment-review|reply-review-precheck|reply-review|reply):oa_(\d{2})$")
 REPLY_STAGE_ATTEMPT_RE = re.compile(r"^attempt_\d{3}$")
 REPLY_RECHECK_TASK_RE = REPLY_VALIDATOR.RECHECK_TASK_RE
+PROACTIVE_CLAIMS_TASK_KEYS = PROACTIVE_VALIDATOR.PROACTIVE_CLAIMS_TASK_KEYS
+PROACTIVE_REVIEW_TASK_KEYS = PROACTIVE_VALIDATOR.PROACTIVE_REVIEW_TASK_KEYS
 PAPER_F_FIELDS = set(FETCH_RESULT_CONTRACT["common_required"]) | set(
     FETCH_RESULT_CONTRACT["modes"]["paper_doi"]["required"]
 )
@@ -779,6 +789,72 @@ def _is_reply_task_key(task_key: object) -> bool:
     return isinstance(task_key, str) and bool(REPLY_STAGE_TASK_RE.fullmatch(task_key) or REPLY_RECHECK_TASK_RE.fullmatch(task_key) or CASE_DOCUMENT_TASK_RE.fullmatch(task_key))
 
 
+def _is_proactive_state(state: object) -> bool:
+    return (
+        isinstance(state, dict)
+        and isinstance(state.get("review_basis"), dict)
+        and state["review_basis"].get("mode") in PROACTIVE_VALIDATOR.PROACTIVE_MODES
+    )
+
+
+def _is_proactive_claims_task(task_key: object, task: object) -> bool:
+    return (
+        isinstance(task_key, str)
+        and task_key in PROACTIVE_CLAIMS_TASK_KEYS
+        and isinstance(task, dict)
+        and task.get("agent") == "fetch"
+        and task.get("mode") in PROACTIVE_VALIDATOR.CLAIMS_MODES
+    )
+
+
+def _is_proactive_review_task(task_key: object, task: object) -> bool:
+    return (
+        isinstance(task_key, str)
+        and task_key in PROACTIVE_REVIEW_TASK_KEYS
+        and isinstance(task, dict)
+        and task.get("agent") == "amendment-review"
+        and task.get("mode") == PROACTIVE_VALIDATOR.PROACTIVE_MODE
+    )
+
+
+def validate_proactive_review_gate(
+    task_dir: Path, state: dict, tasks: dict, errors: list[str]
+) -> None:
+    """Require a passing proactive pre-review before the main chain starts."""
+    if not _is_proactive_state(state):
+        return
+    basis = state["review_basis"]
+    selected = basis.get("selected_amendment_review")
+    review_result = None
+    if isinstance(selected, dict):
+        result_path = resolve_under(
+            task_dir, selected.get("result_file"),
+            f"{task_dir}/workflow_state.json: proactive selected review", errors,
+        )
+        if result_path is not None and result_path.is_file():
+            review_result = load_json(result_path, errors)
+    gate_proceeds = (
+        isinstance(review_result, dict)
+        and isinstance(review_result.get("gate"), dict)
+        and review_result["gate"].get("status") == "proceed"
+    )
+    for task_key, task in tasks.items():
+        if not isinstance(task, dict):
+            continue
+        attempts = task.get("attempts")
+        has_attempts = isinstance(attempts, list) and bool(attempts)
+        if not has_attempts:
+            continue
+        agent = task.get("agent")
+        if agent in {"feature", "search", "screen", "paper", "pscreen", "compare", "judge"}:
+            if not isinstance(selected, dict):
+                errors.append(f"{task_dir}/workflow_state.json: proactive pre-review is required before {task_key!r}")
+            elif not gate_proceeds:
+                errors.append(f"{task_dir}/workflow_state.json: proactive pre-review gate must be proceed before {task_key!r}")
+        elif agent == "report" and not isinstance(selected, dict):
+            errors.append(f"{task_dir}/workflow_state.json: proactive report requires selected pre-review")
+
+
 def _coverage_gap_exists(state: dict, label: str, errors: list[str]) -> bool | None:
     coverage = state.get("coverage_gap_exists")
     legacy = state.get("search_gap_exists")
@@ -937,6 +1013,9 @@ def validate_report_markdown(path: Path, errors: list[str], *, state: dict | Non
         unfenced = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
         require(unfenced.count("`") % 2 == 0, f"{path}: report contains an unclosed inline code span", errors)
     manifest = path.with_name("report.json")
+    proactive_report = _is_proactive_state(state)
+    if proactive_report:
+        require(manifest.is_file(), f"{path}: proactive report.json is required", errors)
     if strict:
         require(manifest.is_file(), f"{path}: report.json is required for a published report attempt", errors)
     if not manifest.is_file():
@@ -949,6 +1028,34 @@ def validate_report_markdown(path: Path, errors: list[str], *, state: dict | Non
     require(isinstance(payload, dict), f"{manifest}: report manifest root must be an object", errors)
     if not isinstance(payload, dict):
         return
+    if _is_proactive_state(state) and isinstance(task_dir, Path):
+        task_info = load_json(task_dir / "task_info.json", errors) if isinstance(task_dir, Path) else None
+        claims_source = task_info.get("claims_source") if isinstance(task_info, dict) else None
+        description_source = task_info.get("description_source") if isinstance(task_info, dict) else None
+        review_basis = state.get("review_basis") if isinstance(state, dict) else None
+        selected_review = review_basis.get("selected_amendment_review") if isinstance(review_basis, dict) else None
+        claims_path = claims_source.get("path", claims_source.get("fulltext_file")) if isinstance(claims_source, dict) else None
+        claims_sha = claims_source.get("sha256", claims_source.get("fulltext_sha256")) if isinstance(claims_source, dict) else None
+        description_path = description_source.get("path", description_source.get("fulltext_file")) if isinstance(description_source, dict) else None
+        description_sha = description_source.get("sha256", description_source.get("fulltext_sha256")) if isinstance(description_source, dict) else None
+        errors.extend(
+            f"{manifest}: {error}"
+            for error in PROACTIVE_VALIDATOR.validate_report_manifest(
+                task_dir,
+                payload,
+                claims_path=claims_path,
+                claims_sha256=claims_sha,
+                description_path=description_path,
+                description_sha256=description_sha,
+                selected_review=selected_review if isinstance(selected_review, dict) else None,
+            )
+        )
+        active_markdown_terms = (
+            "主动补正", "当前权利要求依据", "公开文本/说明书依据",
+            "身份", "完整性", "清楚性", "支持性", "not_reviewed",
+        )
+        for term in active_markdown_terms:
+            require(term in text, f"{path}: proactive report is missing disclosure {term!r}", errors)
     require(isinstance(payload.get("failed_paper_fulltexts"), list), f"{manifest}: failed_paper_fulltexts must be an array", errors)
     for term in ("新颖性", "创造性", "检索", "最终结论"):
         require(term in text, f"{path}: report is missing required section {term!r}", errors)
@@ -1167,6 +1274,15 @@ def validate_fetch_attempt(
             f"{result_path}: manual_fulltext source_copy_path must occur exactly once in state attempt input_files",
             errors,
         )
+    if mode in PROACTIVE_VALIDATOR.CLAIMS_MODES:
+        source_copy_path = result.get("source_copy_path")
+        require(
+            isinstance(input_files, list)
+            and isinstance(source_copy_path, str)
+            and input_files.count(source_copy_path) == 1,
+            f"{result_path}: proactive amended claims source_copy_path must occur exactly once in state attempt input_files",
+            errors,
+        )
     source_path = result.get("source_path")
     source_parts = Path(source_path).parts if isinstance(source_path, str) else ()
     if (
@@ -1202,6 +1318,72 @@ def validate_fetch_attempt(
         require(
             artifact is not None and is_under(artifact, attempt_dir),
             f"{result_path}: success artifact must stay inside attempt_dir",
+            errors,
+        )
+
+
+def validate_proactive_review_attempt(
+    task_dir: Path,
+    result_path: Path,
+    task_key: str,
+    attempt_id: str,
+    attempt: dict,
+    result: dict,
+    task_info: dict | None,
+    errors: list[str],
+) -> None:
+    """Validate the independent pre-review result for an active amendment."""
+    claims_path = None
+    claims_sha256 = None
+    description_path = None
+    description_sha256 = None
+    if isinstance(task_info, dict):
+        claims_source = task_info.get("claims_source")
+        description_source = task_info.get("description_source")
+        if isinstance(claims_source, dict):
+            claims_path = claims_source.get("path", claims_source.get("fulltext_file"))
+            claims_sha256 = claims_source.get("sha256", claims_source.get("fulltext_sha256"))
+        if isinstance(description_source, dict):
+            description_path = description_source.get("path", description_source.get("fulltext_file"))
+            description_sha256 = description_source.get("sha256", description_source.get("fulltext_sha256"))
+    review_errors = PROACTIVE_VALIDATOR.validate_review_result(
+        task_dir,
+        result,
+        task_key=task_key,
+        attempt_id=attempt_id,
+        claims_path=claims_path,
+        claims_sha256=claims_sha256,
+        description_path=description_path,
+        description_sha256=description_sha256,
+        enforce_support_wording=attempt.get("status") != "superseded",
+    )
+    errors.extend(f"{result_path}: proactive review {error}" for error in review_errors)
+    input_files = attempt.get("input_files")
+    require(
+        isinstance(input_files, list),
+        f"{result_path}: proactive review input_files must be an array",
+        errors,
+    )
+    if isinstance(input_files, list):
+        expected_inputs = [claims_path, description_path]
+        require(
+            len(input_files) == 2
+            and all(isinstance(item, str) for item in input_files)
+            and set(input_files) == set(expected_inputs),
+            f"{result_path}: proactive review input_files must be exactly claims and description sources",
+            errors,
+        )
+        for expected, label in ((claims_path, "claims"), (description_path, "description")):
+            if isinstance(expected, str):
+                require(
+                    input_files.count(expected) == 1,
+                    f"{result_path}: proactive review input_files must contain selected {label} exactly once",
+                    errors,
+                )
+        forbidden = {"reply_rounds", "previous_office_action", "applicant_statement", "notice_round"}
+        require(
+            not any(isinstance(path, str) and any(token in path for token in forbidden) for path in input_files),
+            f"{result_path}: proactive review must not consume reply-round material",
             errors,
         )
 
@@ -1582,6 +1764,84 @@ def validate_target_task_info_binding(
         result_path,
     )
     errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
+    if _is_proactive_state(state):
+        # In active-amendment mode the publication Fetch remains authoritative
+        # for identity, dates, and description, but its claims must never be
+        # copied into task_info.  The selected local amended-claims artifact
+        # is the sole claims basis for every downstream stage.
+        try:
+            manifest_sources = TASK_INFO_BUILDER._proactive_manifest_sources(task_dir, state["review_basis"])
+            TASK_INFO_BUILDER._assert_proactive_public_binding(
+                task_dir,
+                state,
+                result,
+                manifest_sources["public_text"],
+            )
+            (
+                amended_result,
+                amended_fulltext_path,
+                amended_result_rel,
+                amended_fulltext_rel,
+                expected_claims,
+            ) = TASK_INFO_BUILDER._selected_proactive_claims(task_dir, state)
+        except (OSError, UnicodeError, ValueError) as exc:
+            errors.append(f"{state_path}: selected amended claims are invalid: {exc}")
+            return
+        require(task_info.get("claims") == expected_claims, f"{task_dir / 'task_info.json'}: claims are not mechanically identical to selected amended claims", errors)
+        claims_source = task_info.get("claims_source")
+        require(isinstance(claims_source, dict), f"{task_dir / 'task_info.json'}: claims_source is required", errors)
+        if isinstance(claims_source, dict):
+            amended_raw = amended_fulltext_path.read_bytes()
+            amended_sha = hashlib.sha256(amended_raw).hexdigest()
+            expected_claim_source = TASK_INFO_BUILDER.claims_source_metadata(
+                amended_raw.decode("utf-8"),
+                expected_claims,
+                str(amended_fulltext_rel),
+                amended_sha,
+                expected_claim_count=amended_result.get("claims_count"),
+            )
+            expected_claim_source.update({
+                "source_type": "amended_claims",
+                "basis": "selected_amended_claims",
+                "path": str(amended_fulltext_rel),
+                "sha256": amended_sha,
+            })
+            require(claims_source == expected_claim_source, f"{task_dir / 'task_info.json'}: claims_source evidence does not match selected amended claims", errors)
+        description_sha = hashlib.sha256(fulltext_path.read_bytes()).hexdigest()
+        expected_description = {
+            "source_type": "public_text",
+            "basis": "selected_public_text",
+            "path": str(fulltext_rel),
+            "sha256": description_sha,
+            "fulltext_file": str(fulltext_rel),
+            "fulltext_sha256": description_sha,
+            "fulltext_char_count": result.get("char_count"),
+            "extraction": "selected_target_fulltext",
+        }
+        require(task_info.get("description_source") == expected_description, f"{task_dir / 'task_info.json'}: description_source evidence does not match selected public text", errors)
+        task_review_basis = task_info.get("review_basis")
+        require(
+            isinstance(task_review_basis, dict)
+            and task_review_basis.get("article_33") == {"status": "not_reviewed"},
+            f"{task_dir / 'task_info.json'}: Article 33 must be explicitly not_reviewed",
+            errors,
+        )
+        expected_target_fetch = {
+            "task_key": result.get("task_key"),
+            "attempt_id": result.get("attempt_id"),
+            "result_file": str(result_rel),
+            "fulltext_file": str(fulltext_rel),
+            "doc_id": result.get("doc_id"),
+        }
+        require(task_info.get("target_fetch") == expected_target_fetch, f"{task_dir / 'task_info.json'}: target_fetch binding does not match selected Fetch", errors)
+        require(task_info.get("task_id") == result.get("doc_id"), f"{task_dir / 'task_info.json'}: task_id must be canonical publication identity", errors)
+        require(task_info.get("publication_number") == result.get("doc_id"), f"{task_dir / 'task_info.json'}: publication_number mismatch", errors)
+        require(
+            "prior_art_cutoff_date" in state and state.get("prior_art_cutoff_date") == task_info.get("prior_art_cutoff_date"),
+            f"{state_path}: prior_art_cutoff_date must exactly mirror task_info authoritative cutoff",
+            errors,
+        )
+        return
     try:
         raw = fulltext_path.read_bytes()
         text_value = raw.decode("utf-8")
@@ -5895,6 +6155,14 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
     root_task_info: dict | None = None
     target = state.get("target_patent")
     target_selected = isinstance(target, dict) and isinstance(target.get("selected_f_attempt"), str)
+    proactive_state = _is_proactive_state(state)
+    if proactive_state:
+        proactive_errors = PROACTIVE_VALIDATOR.validate_state(
+            task_dir,
+            state,
+            require_selected_claims=target_selected or (task_dir / "task_info.json").is_file(),
+        )
+        errors.extend(f"{state_path}: {error}" for error in proactive_errors)
     require(
         not target_selected or task_info_path.is_file(),
         f"{task_info_path}: required after selecting target Fetch; run scripts/build_task_info.py",
@@ -5933,7 +6201,8 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                             require(type(round_state.get(field)) is int and round_state[field] >= 0, f"{state_path}: {rounds_field}/{round_id} {field} is required and must be a non-negative integer", errors)
     tasks = state.get("tasks")
     require(isinstance(tasks, dict), f"{state_path}: tasks must be an object", errors)
-
+    if isinstance(tasks, dict):
+        validate_proactive_review_gate(task_dir, state, tasks, errors)
     task_attempt_ids: dict[str, set[str]] = {}
     search_validation_cache: dict[tuple[str, str, bool], object] = {}
     effective_coverage_gap = _derive_effective_coverage_gap(task_dir, state, errors)
@@ -5948,6 +6217,8 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                 continue
             is_report = task_key == "report" and task.get("agent") == "report"
             is_reply = task.get("agent") == "reply"
+            is_proactive_claims = proactive_state and _is_proactive_claims_task(task_key, task)
+            is_proactive_review = proactive_state and _is_proactive_review_task(task_key, task)
             attempts = task.get("attempts")
             require(isinstance(attempts, list) and attempts, f"{state_path}: task {task_key!r} has no attempts", errors)
             by_id: dict[str, dict] = {}
@@ -6075,7 +6346,11 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                     # A selected amendment-review attempt owns one exact
                     # immutable claim anchor.  Failed historical attempts stay
                     # untouched and are not retroactively reshaped.
-                    if task.get("agent") == "amendment-review" and task.get("selected_attempt") == attempt_id:
+                    if (
+                        task.get("agent") == "amendment-review"
+                        and task.get("selected_attempt") == attempt_id
+                        and not is_proactive_review
+                    ):
                         attempt_input_files = attempt.get("input_files", [])
                         require(
                             isinstance(attempt_input_files, list),
@@ -6181,6 +6456,17 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                         attempt_id,
                                         attempt,
                                         result,
+                                        errors,
+                                    )
+                                elif is_proactive_review:
+                                    validate_proactive_review_attempt(
+                                        task_dir,
+                                        result_path,
+                                        task_key,
+                                        attempt_id,
+                                        attempt,
+                                        result,
+                                        root_task_info,
                                         errors,
                                     )
                                 elif task.get("agent") == "feature" and not task_key.startswith("reply-"):

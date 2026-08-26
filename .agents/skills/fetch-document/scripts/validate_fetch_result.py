@@ -35,6 +35,16 @@ MANUAL_INPUT_RE = re.compile(
     r"^manual_inputs/(patent_pdf|paper_fulltext|external_document|review_support_document)/([0-9a-f]{64})(\.[a-z0-9]{1,10})$"
 )
 CASE_TASK_RE = re.compile(r"^case-document:(oa_(\d{2})):([a-z0-9_]+)$")
+PROACTIVE_CLAIMS_INPUT_RE = re.compile(
+    r"^proactive_amendments/inputs/amended_claims/([0-9a-f]{64})(\.[a-z0-9]{1,10})$"
+)
+PROACTIVE_PUBLIC_INPUT_RE = re.compile(
+    r"^proactive_amendments/inputs/public_text/([0-9a-f]{64})(\.[a-z0-9]{1,10})$"
+)
+PROACTIVE_CLAIMS_TASK_RE = re.compile(
+    r"^proactive_amended_claims$"
+)
+PROACTIVE_CLAIMS_MODES = {"proactive_amended_claims"}
 SUPPORT_DOC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 CN_A_PUBLICATION_RE = re.compile(r"^CN\d+A$")
 CN_APPLICATION_RE = re.compile(r"^\d{13}$")
@@ -65,11 +75,22 @@ def validate_staged_source(
     *,
     require_pdf: bool = False,
 ) -> Path | None:
-    match = MANUAL_INPUT_RE.fullmatch(path_value) if isinstance(path_value, str) else None
-    if match is None or match.group(1) != kind:
+    # Ordinary local inputs use the manual_inputs namespace.  Proactive
+    # amendment inputs are deliberately kept in their own immutable pair
+    # namespace, but use the same path/hash/magic checks.
+    if kind == "proactive_amended_claims":
+        match = PROACTIVE_CLAIMS_INPUT_RE.fullmatch(path_value) if isinstance(path_value, str) else None
+        digest_group = 1
+    elif kind == "proactive_public_text":
+        match = PROACTIVE_PUBLIC_INPUT_RE.fullmatch(path_value) if isinstance(path_value, str) else None
+        digest_group = 1
+    else:
+        match = MANUAL_INPUT_RE.fullmatch(path_value) if isinstance(path_value, str) else None
+        digest_group = 2
+    if match is None or (kind not in {"proactive_amended_claims", "proactive_public_text"} and match.group(1) != kind):
         errors.append(f"{label} must use a staged content-addressed {kind} path")
         return None
-    digest = match.group(2)
+    digest = match.group(digest_group)
     if digest_value is not None and digest_value != digest:
         errors.append(f"{label} source hash mismatch")
         return None
@@ -195,8 +216,12 @@ def validate_target_application_identity(result: dict, errors: list[str], worksp
             local_attempt = local_attempts[0]
             copy_path = local_attempt.get("source_copy_path")
             copy_sha256 = local_attempt.get("source_copy_sha256")
+            public_kind = "proactive_public_text" if (
+                isinstance(copy_path, str)
+                and PROACTIVE_PUBLIC_INPUT_RE.fullmatch(copy_path) is not None
+            ) else "patent_pdf"
             validate_staged_source(
-                workspace_root, copy_path, copy_sha256, "patent_pdf",
+                workspace_root, copy_path, copy_sha256, public_kind,
                 "local public PDF", errors, require_pdf=True,
             )
             if normalize_doc_id(local_attempt.get("observed_publication_number")) != normalize_doc_id(result.get("doc_id")):
@@ -587,6 +612,71 @@ def validate_result(
             errors.append("case_document allows at most one deepseek_ocr_2 fallback")
         if task_match is None:
             errors.append("case_document task_key must stay outside prior-art document namespaces")
+
+    if mode in PROACTIVE_CLAIMS_MODES:
+        task_match = PROACTIVE_CLAIMS_TASK_RE.fullmatch(task_key) if isinstance(task_key, str) else None
+        if task_match is None:
+            errors.append("proactive amended claims task_key is invalid")
+        if result.get("task_id") is not None and (not isinstance(result.get("task_id"), str) or not result.get("task_id").strip()):
+            errors.append("proactive amended claims task_id is invalid")
+        copy_path = result.get("source_copy_path")
+        copy_sha256 = result.get("source_copy_sha256")
+        copy_match = PROACTIVE_CLAIMS_INPUT_RE.fullmatch(copy_path) if isinstance(copy_path, str) else None
+        if copy_match is None:
+            errors.append("proactive amended claims source_copy_path must be a staged amended_claims path")
+        if not isinstance(copy_sha256, str) or SHA256_RE.fullmatch(copy_sha256) is None:
+            errors.append("proactive amended claims source_copy_sha256 is invalid")
+        elif copy_match is not None and copy_match.group(1) != copy_sha256:
+            errors.append("proactive amended claims source_copy hash does not match path")
+        if copy_match is not None:
+            validate_staged_source(
+                workspace_root, copy_path, copy_sha256, "proactive_amended_claims",
+                "proactive amended claims", errors,
+            )
+        if result.get("status") == "success":
+            claims_count = result.get("claims_count")
+            if type(claims_count) is not int or claims_count <= 0:
+                errors.append("proactive amended claims claims_count must be a positive integer")
+            section = result.get("claims_section")
+            if not isinstance(section, dict):
+                errors.append("proactive amended claims claims_section is required")
+            else:
+                required_section = {"status", "source", "claim_count", "claim_numbers", "section_boundary"}
+                missing_section = sorted(required_section - section.keys())
+                if missing_section:
+                    errors.append("proactive amended claims claims_section missing: " + ", ".join(missing_section))
+                if section.get("status") != "complete":
+                    errors.append("proactive amended claims claims_section.status must be complete")
+                if section.get("source") not in {"selected_amended_claims", "selected_fulltext"}:
+                    errors.append("proactive amended claims claims_section.source is invalid")
+                if section.get("claim_count") != claims_count:
+                    errors.append("proactive amended claims claims_section.claim_count must equal claims_count")
+                numbers = section.get("claim_numbers")
+                valid_numbers = (
+                    type(claims_count) is int
+                    and claims_count > 0
+                    and isinstance(numbers, list)
+                    and numbers == list(range(1, claims_count + 1))
+                )
+                if not valid_numbers:
+                    errors.append("proactive amended claims claim_numbers must be the complete 1..claims_count sequence")
+                if section.get("section_boundary") not in {"heading", "eof"}:
+                    errors.append("proactive amended claims claims_section.section_boundary is invalid")
+            if method not in {"local_text", "local_pdf_text", "local_pdf_ocr", "existing_file"}:
+                errors.append("proactive amended claims success method is invalid")
+        allowed_sources = {"local_text", "local_pdf", "pypdf", "paddleocr_vl", "deepseek_ocr_2", "existing_file"}
+        sources = [
+            str(attempt.get("source", "")).strip().casefold()
+            for attempt in (attempts if isinstance(attempts, list) else [])
+            if isinstance(attempt, dict)
+        ]
+        invalid_sources = sorted(set(sources) - allowed_sources)
+        if invalid_sources:
+            errors.append("proactive amended claims attempts must stay local: " + ", ".join(invalid_sources))
+        if sources.count("deepseek_ocr_2") > 1:
+            errors.append("proactive amended claims allows at most one deepseek_ocr_2 fallback")
+        if result.get("status") == "success" and not str(result.get("file_path", "")).endswith(".md"):
+            errors.append("proactive amended claims success requires normalized Markdown")
 
     if mode == "paper_doi" and method == "manual_fulltext_ocr":
         manual_attempts = [

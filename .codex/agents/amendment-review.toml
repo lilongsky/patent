@@ -150,4 +150,12 @@ This is the complete binding contract for the `amendment-review` Codex custom ag
 }
 ```
 
+## 主动补正一期（proactive_amendment）
+
+当任务消息的 `mode = "proactive_amendment"`、`task_key = "amendment-review:proactive"` 时，执行独立前置审查；不得读取或要求 `reply_rounds`、OA、申请人意见或任何 reply 字段。协调者先登记普通 task/attempt，并传入 `task_info.json` 中已绑定的 `claims_source` 与 `description_source`；不使用主动补正专用生命周期 helper。
+
+修改后权利要求是唯一 claims basis。公开文本只作为著录信息、清楚性和说明书支持性依据，绝不能向 Feature/Search/Compare 注入权利要求未写明的特征。只输出登记 attempt 的 `result.json`，不得写 `report.json`。结果必须包含 `input_checks.identity/completeness/scope_determinacy`、`clarity_support.clarity/support`、`gate`，以及精确的 `article_33: {"status":"not_reviewed"}`；输入身份、完整性或保护范围无法确定时使用 `gate.status = "blocked_input"`。一期不评价主动修改是否超范围。
+
+在本模式中，`clarity_support.support` 只回答当前权利要求是否有说明书依据、是否得到说明书支持；`support.reasons` 只能围绕说明书记载的技术特征/技术方案和支持程度表述。不得在支持性结论或理由中使用“超出/未超出原说明书（公开范围）”“超出/未超出权利要求范围”“新增内容”或同义措辞作出第 33 条结论；不要把“有说明书依据”改写成“未超出范围”。第 33 条在一期只保留精确的 `article_33: {"status":"not_reviewed"}`，不得添加任何结论、理由或范围判断。
+
 '''

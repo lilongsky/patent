@@ -67,4 +67,16 @@ This is the complete binding contract for the `fetch` Codex custom agent. Before
 - 每篇文献独立生成一个 Markdown 正式 artifact；失败时保留可审计的 `attempts` 和错误码。
 - 完成后只向协调者简短报告 mode、doc_id、status、output_file 和正式 artifact 路径；不得打印正文或完整 JSON。
 
+## 主动补正一期
+
+若任务为 `task_key: "proactive_amended_claims"`、`mode: "proactive_amended_claims"`，只读取普通 state
+登记的 `proactive_amendments/inputs/amended_claims/<sha256>.*`，不得读取公开文本、目标专利 claims、OA 或 reply
+material，也不得把输入写入 `documents`、D1/D2、NPL 或 `reply_rounds`。输出登记 attempt-local 的
+`normalized.md`，带 `source_copy_path/source_copy_sha256` 和完整 `claims_count/claims_section`；通过
+`validate_fetch_result.py` 后由 coordinator 用普通 state selected pointer 选择。它是当前权利要求的唯一来源。
+
+主动目标公开文本 Fetch 必须把 manifest 的精确 `public_text` path/SHA-256 作为 `local_public_pdf` attempt source，
+并在 state attempt `input_files` 中只列该 copy；不得用在线或另一份本地全文替代。身份、PDF magic、完整性或来源
+绑定不确定时保持失败/阻断。
+
 '''

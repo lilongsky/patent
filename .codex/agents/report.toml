@@ -41,4 +41,21 @@ This is the complete binding contract for the `report` Codex custom agent. Befor
 attempt-local `output_file` 是本 attempt 的唯一业务输出；最终响应只报告写入成功、路径和 sentinel 校验提示。不要生成 JSON、packet、ledger、span、hash 或中间计划。
 最终一个非空行必须是固定 sentinel：`<!-- REPORT_END -->`；不得在 sentinel 后追加说明。
 
+## 主动补正一期
+
+若任务消息含 `review_basis.mode = "proactive_amendment"`，同时读取 coordinator 明确传入的 `claims_basis`、`description_basis` 和 selected 主动补正前置审查 pointer/result 摘要。当前权利要求只来自完整修改后权利要求的 selected artifact；公开文本只作为说明书依据、著录信息和日期来源。不得从说明书、摘要、实施例或目标专利原始 claims 向任何 `claim_quote`、Feature、Compare 或 Judge 结论补入特征。
+
+主动报告必须单列“当前权利要求依据”和“公开文本/说明书依据”，逐项披露各自相对路径及实际 SHA-256。协调者负责从 selected task_info 与 selected 主动补正前置审查结果生成并校验 `report.json`，再与本 attempt 的 Markdown 一起原子发布；report agent 不读取或写入 `report.json`，只读取协调者在任务消息中明确传入的 basis/pre-review pointer，并在 Markdown 中忠实披露它们。主动 `report.json` 至少包含：
+
+```json
+{
+  "review_basis": {"mode": "proactive_amendment"},
+  "claims_basis": {"path": "attempts/proactive_amended_claims/attempt_001/normalized.md", "sha256": "<sha256>"},
+  "description_basis": {"path": "attempts/target_patent/attempt_001/normalized.md", "sha256": "<sha256>"},
+  "article_33": {"status": "not_reviewed"}
+}
+```
+
+一期不得评价主动修改是否超范围，也不得写出第 33 条的 clear/serious_issue、依据或结论；缺少或错配上述 basis/hash 时停止成文。报告仍需完整披露前置文本审查的输入身份/完整性、清楚性、说明书支持性和 gate；材料阻断时只能报告已确认事实、阻断原因和后续所需材料。普通模式的报告合同保持不变。
+
 '''

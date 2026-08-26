@@ -154,6 +154,20 @@
         "observed_notice_round",
         "evidence"
       ]
+    },
+    "proactive_amended_claims": {
+      "required": [
+        "source_copy_path",
+        "source_copy_sha256",
+        "claims_count",
+        "claims_section"
+      ],
+      "methods": [
+        "local_text",
+        "local_pdf_text",
+        "local_pdf_ocr",
+        "existing_file"
+      ]
     }
   }
 }

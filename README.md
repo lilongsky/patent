@@ -21,6 +21,7 @@
 - **CF 法律边界**：Feature 的英文翻译/同义词仅供 Search 召回；Compare 的 `feature_text` 必须逐字等于 `claim_quote`，Judge 只读取已验证 Compare 和逐项 `claim_results`，不把多文献特征并集自动等同创造性结论。
 - **轻量可读报告输出**：`report` agent 按权利要求和 necessary F 在案件级 attempt 内直接生成中文 Markdown，逐项展示结论、逐字原文、忠实概括和无可定位原文；协调者校验 attempt-local draft、`report.json`/evidence manifest 和 selected Judge 后，原子发布根 `report.md` / `report.json`，再选择该 report attempt。
 - **回案答复**：可选分支在本地不可变导入前次通知书、申请人意见和权利要求，按需复用或重审既有 D1/D2，不改变普通审查结果，也不自动启动完整审查。
+- **主动补正一期**：独立于 `reply_rounds` 接收成对公开文本 PDF 与完整修改后权利要求；公开文本提供著录信息/说明书依据，修改后 claims 是主链唯一权利要求依据。输入、attempt、selected pointer 均按 SHA-256 绑定；一期明确记录 `article_33.status = "not_reviewed"`，不作超范围判断。
 
 ## Subagent 分工
 
@@ -67,9 +68,23 @@ workspace_root/
   report.json
   report.md
   reply_rounds/oa_NN_reply/input_manifests/<sha256>.json  # 可选，回案分支的不可变版本
+  proactive_amendments/inputs/{public_text,amended_claims}/<sha256>.*  # 可选，主动补正成对输入
+  proactive_amendments/input_manifests/<sha256>.json
 ```
 
 每次 subagent 调用都是不可变 attempt；`workflow_state.json` 记录 selected attempt，重做或中断恢复必须创建新 attempt，不能覆盖旧结果。历史固定路径仅作为 legacy input。
+
+主动补正入口示例（两份文件必须同时提供）：
+
+```bash
+python3 scripts/prepare_proactive_amendment_inputs.py \
+  --workspace-root "{workspace_root}" --publication-number CN123456789012A \
+  --public-text "/absolute/public.pdf" --amended-claims "/absolute/amended.md"
+```
+
+随后按普通 `tasks`/`running_tasks`/`update_workflow_state.py` 协议登记并选择
+`proactive_amended_claims` Fetch attempt；主动 pre-review 也复用普通
+`amendment-review` task，不读取 OA 或申请人意见。普通审查和 reply 流程继续使用各自原有入口。
 
 Codex 以 `CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent` 启动。每个角色始终请求自己的 `patent.<role>` 别名；LiteLLM 在别名内部按数据库顺序执行跨模型、跨供应商降级。Codex MCP 只由仓库内 `.codex/config.toml` 管理，CC Switch 中所有 Codex MCP 开关必须保持关闭。若路由最终失败并返回 coordinator，该 attempt 终止；后续重试必须创建新 attempt，并继续使用同一角色别名。业务、validator、路径/hash/provenance 或 MCP/tool 失败不触发模型路由降级。
 
