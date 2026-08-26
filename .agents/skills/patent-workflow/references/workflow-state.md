@@ -1,6 +1,6 @@
 # Workflow State Contract
 
-`workflow_state.json` 是小型任务账本，只保存阶段、轮次、整体检索来源优先级、按实际缺口形成的 `gap_source_routes`、`coverage_gap_exists`、`search_work_pending`（旧 `search_gap_exists` 仍可读）、selected attempt 文件指针、`fetch` / `compare` 状态、running tasks、重试计数、barrier、外部输入指纹和终止原因。
+`workflow_state.json` 是小型任务账本，只保存阶段、轮次、整体检索来源优先级、按实际缺口形成的 `gap_source_routes`、`coverage_gap_exists`、`search_work_pending`（旧 `search_gap_exists` 仍可读）、selected attempt 文件指针、独立的 `review_support_documents`、`fetch` / `compare` 状态、running tasks、重试计数、barrier、外部输入指纹和终止原因。
 
 新流程必须声明 `validation_contract: {"schema_revision": "...", "build": "..."}`；同一 `contract_version` 不得静默换解释。state、round，以及真正消耗检索轮的 search/paper/screen/pscreen attempt 必须记录 `provider_calls_used`、`attempts_used`、`completed_substantive_rounds`，其中 substantive retrieval attempt 的 schema/格式失败只可记 0 业务轮。
 
@@ -25,7 +25,7 @@
 - `search_source_priority`, `gap_source_routes`, `coverage_gap_exists`, `search_work_pending`, `search_gap_exists`（兼容别名）, `search_gap_source_files`
 - `search_loops.novelty_search/gap_search/common_knowledge_evidence`
 - `paper_search_loops`
-- `rounds`, `paper_rounds`, `documents`, `tasks`, `running_tasks`, `barriers`
+- `rounds`, `paper_rounds`, `documents`, `review_support_documents`, `tasks`, `running_tasks`, `barriers`
 
 `phase` 只用于人类概览，不能作为调度依据。真实状态由 `search_loops`、`rounds`、`documents`、`running_tasks` 和 `barriers` 联合判断。
 
@@ -40,7 +40,7 @@
 - 新 profile 初始写 `coverage_gap_exists=false`、`search_work_pending=false`，并将 `search_gap_source_files` 初始化为 `[]`；旧 `search_gap_exists` 仅在迁移旧 state 时兼容读取，不作为新流程写入指令。每次选择新的 screen/pscreen/compare attempt 后重新计算；只保存支持判断的 selected 结果文件指针，不复制特征列表。
 - `search_loops.novelty_search/gap_search/common_knowledge_evidence` 均显式存在，初始 `status: "not_started"`。
 - `paper_search_loops.novelty_search/gap_search` 均显式存在，初始 `status: "not_started"`。
-- `rounds`、`paper_rounds`、`documents`、`tasks` 为 `{}`，`running_tasks` 为 `[]`。
+- `rounds`、`paper_rounds`、`documents`、`review_support_documents`、`tasks` 为 `{}`，`running_tasks` 为 `[]`。
 
 论文自动获取路径耗尽且仍需用户提供全文时，`phase` 可写 `awaiting_manual_fulltext`；真实暂停条件为 `barriers.manual_fulltext.status == "blocked"`，恢复后写 `resolved`。该 barrier 只保存待处理 `external_doc_id`、人工文件 SHA-256（如有）和结果文件指针，不复制标题、DOI、特征矩阵或长说明。
 
@@ -84,6 +84,12 @@
 ```
 
 新登记的对比专利 `fetch_{doc_id}` attempt（包括 CN/EP/US/WO，排除 `fetch_NPL_...`）必须把 `input_origin` 固定为 `screen_selected`、`user_publication_id` 或 `user_local_pdf`，登记后不得增加、删除或改写；仅旧 attempt 可继续双缺失。`screen_selected` 的 `d_result_file`、`user_local_pdf` 结果中唯一 `local_pdf.source_copy_path` 都必须在该 state attempt 的 `input_files` 恰好出现一次。论文 `manual_fulltext_ocr` 的唯一 `manual_fulltext.source_copy_path` 及 task-relative `manual_inputs/external_document/...` 的外部文献 `source_path` 同样必须恰好登记一次。
+
+## 审查辅助材料
+
+`review_support_documents` 与 prior-art `documents` 完全分离。键为协调器分配的安全 `support_doc_id`；值只保存分类、标题和 selected Fetch pointer：`classification: "review_support"`、`task_key`、`selected_attempt`、`result_file` / `result_sha256`、`fulltext_file` / `fulltext_sha256`。对应 task 固定为 `fetch_support_{support_doc_id}`，mode 固定为 `review_support_document`，不得出现 `doc_id`、`external_doc_id` 或 `NPL:`。
+
+每份用户文件先用 `scripts/prepare_manual_input.py --kind review_support_document` 导入；staged `source_path` 必须在 Fetch attempt 的 `input_files` 恰好出现一次。成功且 selected 后，由协调者按每份材料的用途和当前阶段决定哪些后续 specialist attempt 接收；消费者集合不是固定角色列表，可以为空、单个或多个。每个被选 attempt 将该 Markdown `fulltext_file` 登记到自己的 `input_files`，任务消息另传带 `support_doc_id`、`title`、`path`、`sha256` 的 `review_support_files`；未被选择的 attempt 不登记。它只在接收者职责内提供上下文，永远不计入检索覆盖、prior-art cutoff、D1/D2、Compare 或公知常识证据。若用途改变，保留本记录并按真实类别新建另一个 Fetch attempt。
 
 `running_tasks` 只是当前 running attempt 的索引，每项必须包含 `task_key`、`agent`、`attempt_id`、`attempt_dir`、`output_file`、`input_files` 和 `status`。调用agent invocation 后，协调者必须把其返回的精确任务/会话标识立即用下列专用命令同时绑定到 task attempt 与 running marker：
 

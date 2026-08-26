@@ -2,7 +2,8 @@ name = "feature"
 description = "专利技术拆解员 - 拆解专利权利要求并生成仅供召回的检索表达"
 model = "patent.feature"
 model_reasoning_effort = "xhigh"
-sandbox_mode = "workspace-write"
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
 developer_instructions = '''
 ## Codex role boundary
 

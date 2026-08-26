@@ -1,6 +1,6 @@
 ---
 name: fetch-document
-description: Fetch and normalize exactly one patent, DOI paper, or registered external evidence document for the patent-review workflow. Use only inside the fetch subagent after the coordinator has created an immutable single-document attempt with explicit input and artifact paths.
+description: Fetch and normalize exactly one patent, DOI paper, registered external evidence document, or user-provided review support document for the patent-review workflow. Use only inside the fetch subagent after the coordinator has created an immutable single-document attempt with explicit input and artifact paths.
 ---
 
 # Fetch one document
@@ -10,6 +10,7 @@ description: Fetch and normalize exactly one patent, DOI paper, or registered ex
 - `target_patent` or `comparative_docs`: read [references/patent-fulltext.md](references/patent-fulltext.md).
 - `paper_doi`: read [references/paper-doi.md](references/paper-doi.md).
 - `external_document`: read [references/external-document.md](references/external-document.md).
+- `review_support_document`: read [references/review-support-document.md](references/review-support-document.md).
 - `case_document`: read [references/case-document.md](references/case-document.md).
 
 Do not read references for other modes. The fetch agent's common hard constraints remain authoritative.

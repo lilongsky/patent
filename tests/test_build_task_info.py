@@ -103,6 +103,16 @@ Description text.
         self.assertEqual(claims[1]["depends_on"], [1])
         self.assertEqual(claims[1]["type"], "dependent")
 
+    def test_uses_declared_claim_count_before_numbered_description_text(self):
+        self.make_target("""1. 一种信息处理系统，包括处理器。
+2. 根据权利要求1所述的系统，其中所述处理器执行提取。
+说明书段落 110)，用于说明页面取向。
+""")
+
+        claims = BUILDER.build_task_info(self.root)["claims"]
+
+        self.assertEqual([claim["claim_number"] for claim in claims], [1, 2])
+
     def test_refuses_even_formatting_only_overwrite_after_downstream_started(self):
         self.make_target("## Claims\n1. 一种方法包括：步骤一。\n2. 根据权利要求1所述的方法。\n")
         payload = BUILDER.build_task_info(self.root)

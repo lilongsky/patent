@@ -158,6 +158,12 @@ def compact_date(value: str | None) -> str | None:
     return value.replace("-", "") if value else None
 
 
+def format_error(error: Exception) -> str:
+    error_type = type(error).__name__
+    message = str(error).strip()
+    return f"{error_type}: {message}" if message else error_type
+
+
 def parse_patent_html(
     html_text: str, requested_id: str, source_url: str, requested_application_number: str | None = None,
 ) -> tuple[str, dict]:
@@ -363,9 +369,9 @@ def failure_metadata(
             "source": source,
             "method": "google_patents_application_discovery" if discovery_requested else "google_patents_html",
             "status": "failed",
-            "error": type(error).__name__,
+            "error": format_error(error),
         }],
-        "error": type(error).__name__,
+        "error": format_error(error),
     }
 
 
@@ -487,7 +493,7 @@ def run(args: argparse.Namespace) -> int:
                 "method": "google_patents_html",
                 "status": "failed",
                 "source_url": f"https://patents.google.com/patent/{resolved_publication_number}/en",
-                "error": type(exc).__name__,
+                "error": format_error(exc),
             }]
         write_discovery_candidate(args.candidate_file, metadata)
         write_json(args.metadata_file, metadata)

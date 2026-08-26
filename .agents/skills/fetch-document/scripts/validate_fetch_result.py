@@ -32,9 +32,10 @@ CASE_COPY_RE = re.compile(
 )
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MANUAL_INPUT_RE = re.compile(
-    r"^manual_inputs/(patent_pdf|paper_fulltext|external_document)/([0-9a-f]{64})(\.[a-z0-9]{1,10})$"
+    r"^manual_inputs/(patent_pdf|paper_fulltext|external_document|review_support_document)/([0-9a-f]{64})(\.[a-z0-9]{1,10})$"
 )
 CASE_TASK_RE = re.compile(r"^case-document:(oa_(\d{2})):([a-z0-9_]+)$")
+SUPPORT_DOC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 CN_A_PUBLICATION_RE = re.compile(r"^CN\d+A$")
 CN_APPLICATION_RE = re.compile(r"^\d{13}$")
 TARGET_APPLICATION_STATUSES = {
@@ -614,6 +615,41 @@ def validate_result(
                 workspace_root, source_path, None, "external_document",
                 "external_document", errors,
             )
+
+    if mode == "review_support_document":
+        support_doc_id = result.get("support_doc_id")
+        source_path = result.get("source_path")
+        source_sha256 = result.get("source_sha256")
+        if not isinstance(support_doc_id, str) or SUPPORT_DOC_ID_RE.fullmatch(support_doc_id) is None:
+            errors.append("review_support_document support_doc_id must be a lowercase safe slug")
+        elif task_key != f"fetch_support_{support_doc_id}":
+            errors.append("review_support_document task_key must equal fetch_support_{support_doc_id}")
+        if not isinstance(result.get("title"), str) or not result["title"].strip():
+            errors.append("review_support_document title is required")
+        if result.get("source_type") != "user_provided":
+            errors.append("review_support_document source_type must be user_provided")
+        if result.get("classification") != "review_support":
+            errors.append("review_support_document classification must be review_support")
+        if not isinstance(source_sha256, str) or SHA256_RE.fullmatch(source_sha256) is None:
+            errors.append("review_support_document source_sha256 is invalid")
+        validate_staged_source(
+            workspace_root, source_path, source_sha256, "review_support_document",
+            "review_support_document", errors,
+        )
+        allowed_sources = {
+            "local_pdf", "local_image", "local_html", "local_text", "pypdf",
+            "paddleocr_vl", "deepseek_ocr_2", "existing_file",
+        }
+        support_sources = {
+            str(attempt.get("source", "")).strip().casefold()
+            for attempt in (attempts if isinstance(attempts, list) else [])
+            if isinstance(attempt, dict)
+        }
+        invalid_sources = sorted(support_sources - allowed_sources)
+        if invalid_sources:
+            errors.append("review_support_document attempts must stay local: " + ", ".join(invalid_sources))
+        if result.get("status") == "success" and not str(result.get("file_path", "")).endswith(".md"):
+            errors.append("review_support_document success requires normalized Markdown")
 
     if result.get("status") == "success":
         if fulltext_output_file is None:

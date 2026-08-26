@@ -4,6 +4,7 @@
 
 - `report.json`：机器可读结构化结果，保留各结果文件关键字段、检索循环、证据链和最终判定。
 - 新 profile 的 `report.json` 还必须含 `selected_judge: {path, sha256}` 和完整 `judge_summary`（`claims_allowable`、`rejection_type`、`novelty_conclusion`、`inventive_step_conclusion`），并与 state selected Judge 的精确路径和实际哈希一致。
+- 存在 selected 审查辅助材料时，`report.json` 另含 `review_support_manifest` 数组；每项为 `{support_doc_id,title,path,sha256}`，路径和哈希绑定 selected `review_support_document` Markdown。该数组与 selected evidence manifest 分离，不能赋予材料 prior-art 身份。
 - `report.md`：由 `report` agent 基于 coordinator 明确传入的 selected evidence/Judge 指针直接一次写入 attempt-local draft；coordinator 只校验 draft 与 manifest 后原子发布根文件。它不是 JSON 展开，也不得从 `report.json` 机械转换。
 
 发布门：`report.md` 最后一个非空行必须是固定结束标记 `<!-- REPORT_END -->`，且不得有未闭合的 fenced code block 或行内反引号。报告必须先在 attempt-local draft 中完成 `report.json`、证据 manifest、selected Judge 一致性和本规则校验，再由 coordinator 原子替换根目录报告。
@@ -19,6 +20,7 @@
 - 涉及公知常识时必须说明证据来源，不得仅写“属于公知常识”。
 - selected Judge 的 `legal_conclusion_ready=false` 或 `claims_allowable=null` 时，只能报告覆盖障碍、已确认事实和后续证据需求，不得落成授权或驳回结论。
 - 逐篇列出最终仍为 `failed` / `partial` / `abandoned` 的论文全文获取任务，不得只写失败数量或笼统写“部分全文未取得”。
+- `review_support_manifest` 非空时单列“用户审查辅助材料”，说明每份材料的声明用途和实际辅助作用；材料中的用户主张只作标明来源的上下文或争点提示。没有独立 selected prior-art/Compare/Judge 支持时，不得据此声称特征已公开、具备组合启示、属于公知常识或形成法律结论。
 
 ## 获取失败论文清单
 
@@ -41,7 +43,7 @@ coordinator 将同一清单作为案件级 report attempt 的显式输入；`rep
 ## 组织顺序
 
 1. 结论速览：是否建议授权、驳回类型、新颖性、创造性、最接近现有技术、主要区别特征。
-2. 权利要求基础、检索过程、获取失败论文清单、最接近现有技术。
+2. 权利要求基础、用户审查辅助材料（如有）、检索过程、获取失败论文清单、最接近现有技术。
 3. 逐项新颖性分析。
 4. 创造性三步法分析。
 5. 公知常识/技术启示分析。
@@ -50,7 +52,7 @@ coordinator 将同一清单作为案件级 report attempt 的显式输入；`rep
 
 ## 数据来源
 
-coordinator 读取 `workflow_state.json` 并生成 `report.json`。`report` agent 不读取 state 或 `report.json`，只读取任务消息明确传入的 selected `task_info_file`、`feature_result_file`、`compare_result_files` 和 `judge_result_file`；需要核对引文时，只读取对应 compare 明确记录并由 coordinator 传入的 `selected_fulltext_file`。不得扫描目录、按 mtime 或固定文件名猜测结果。
+coordinator 读取 `workflow_state.json` 并生成 `report.json`。`report` agent 不读取 state 或 `report.json`，只读取任务消息明确传入的 selected `task_info_file`、`feature_result_file`、`compare_result_files`、`judge_result_file` 和可选 `review_support_files`；需要核对引文时，只读取对应 compare 明确记录并由 coordinator 传入的 `selected_fulltext_file`。不得扫描目录、按 mtime 或固定文件名猜测结果。
 
 检索局限必须按 `search_source_priority` 说明 novelty 顺序，并按每个 `gap_source_routes` 的实际缺口特征、来源顺序、切换结果和受控终止原因说明 gap 过程。禁止把 `paper_search_recommended=false` 写成未检索论文的原因，也禁止把 `confirmed_partial=false` 写成不存在检索缺口的原因。gap 后备来源未执行时，只能说明该 route 的优先来源已完整覆盖，并引用其 `completion_reason: "covered_by_preferred_source"`。
 

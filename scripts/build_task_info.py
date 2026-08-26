@@ -75,7 +75,7 @@ def _claims_bounds(lines: list[str]) -> tuple[int, int]:
     return start, end
 
 
-def extract_claims(text: str) -> list[dict]:
+def extract_claims(text: str, expected_claim_count: int | None = None) -> list[dict]:
     lines = text.splitlines()
     start, end = _claims_bounds(lines)
     claims: list[tuple[int, str]] = []
@@ -100,6 +100,9 @@ def extract_claims(text: str) -> list[dict]:
             number = candidate
             body = [match.group(2)]
         elif match and candidate is not None and candidate > expected:
+            # Some OCR/PDF text has numbered paragraphs after the claims block.
+            if expected_claim_count is not None and number == expected_claim_count:
+                break
             raise ValueError(f"non-contiguous claim marker: expected {expected}, got {candidate}")
         elif number is not None:
             body.append(stripped)
@@ -108,6 +111,10 @@ def extract_claims(text: str) -> list[dict]:
     numbers = [item[0] for item in claims]
     if not numbers or numbers != list(range(1, len(numbers) + 1)):
         raise ValueError(f"claims must be a contiguous sequence from 1, got {numbers}")
+    if expected_claim_count is not None and len(numbers) != expected_claim_count:
+        raise ValueError(
+            f"claims count does not match source metadata: expected {expected_claim_count}, got {len(numbers)}"
+        )
     return [
         {
             "claim_number": claim_number,
@@ -268,12 +275,16 @@ def build_task_info(root: Path) -> dict:
     existing_path = root / "task_info.json"
     if existing_path.exists():
         _load_json(existing_path, "task_info.json")
-    claims = extract_claims(text)
+    declared_claim_count = result.get("claims_count")
+    claims = extract_claims(
+        text,
+        expected_claim_count=declared_claim_count if type(declared_claim_count) is int else None,
+    )
     priority_dates = [date for value in result.get("priority_dates", []) if (date := _valid_date(value))]
     filing_date = _valid_date(result.get("filing_date"))
     publication_date = _valid_date(result.get("publication_date"))
     cutoff = min(priority_dates) if priority_dates else filing_date
-    source_claim_count = result.get("claims_count")
+    source_claim_count = declared_claim_count
     claims_section = result.get("claims_section")
     if type(source_claim_count) is not int or source_claim_count <= 0:
         raise ValueError("selected target claims_count is required")

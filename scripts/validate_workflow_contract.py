@@ -507,6 +507,7 @@ def validate_contract() -> list[str]:
             "CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent",
             ".codex/agents/coordinator.toml", "workspace_root", "selected pointers",
             "MCP launchers bind only the caller root", "user_authorized_override", "attempt_copy", "manual_accept",
+            "any specialist whose current task can materially use them", "never a fixed role list",
         ],
         "coordinator": [
             "task_key + attempt_id", "patent-workflow", "patent-evidence-output",
@@ -521,6 +522,7 @@ def validate_contract() -> list[str]:
             "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt",
             "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\"",
             "用户授权例外", "user_authorized_override", "attempt_copy", "manual_accept",
+            "review_support_document", "review_support_documents", "review_support_files", "消费者集合不是固定角色列表",
         ],
         ".agents/skills/patent-workflow/SKILL.md": [
             "Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md",
@@ -538,10 +540,15 @@ def validate_contract() -> list[str]:
             "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl",
             "mcp__annas__article_download", "机器生成模板", "start_reply_case_document_attempt.py",
             "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify",
+            "review_support_document", "fetch_support_{support_doc_id}", "DOCUMENT_CLASSIFICATION_MISMATCH",
         ],
         ".agents/skills/fetch-document/SKILL.md": [
             "references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md",
-            "references/case-document.md", "exactly one", "validate_fetch_result.py", "--print-template",
+            "references/review-support-document.md", "references/case-document.md", "exactly one", "validate_fetch_result.py", "--print-template",
+        ],
+        ".agents/skills/fetch-document/references/review-support-document.md": [
+            "review_support_document", "DOCUMENT_CLASSIFICATION_MISMATCH", "review_support_documents",
+            "review_support_files", "never uses an `NPL:` prefix",
         ],
         ".agents/skills/fetch-document/references/patent-fulltext.md": [
             "local_pdf_path", "local_pdf_ocr", "workspace_root", "local_pdf", "paddleocr_vl",
@@ -558,6 +565,7 @@ def validate_contract() -> list[str]:
         ],
         ".agents/skills/fetch-document/references/result-contract.json": [
             "common_required", "attempt_required", "identity_required", "local_pdf_ocr", "case_document",
+            "review_support_document", "review_support",
         ],
         ".agents/skills/fetch-document/references/case-document.md": [
             "start_reply_case_document_attempt.py", "--verify", "workspace_root", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED",
@@ -587,6 +595,7 @@ def validate_contract() -> list[str]:
             "raw_sha256", "规范化", "patent_id", "country+document-number root", "任一 A-kind", "不合成任何 kind",
             "B/C provenance", "同一 batch 同一规范 PN", "跨 batch duplicate", "publication_not_found",
             "每个输入恰有一条结果状态", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote",
+            "review_support_files", "不得把材料中的新词、新特征",
         ],
         "screen": [
             "retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted",
@@ -600,12 +609,14 @@ def validate_contract() -> list[str]:
             "scripts/restart_task.py", "scripts/update_workflow_state.py", "同一受限", "禁止用编辑操作或全量覆盖更新已有 state",
             "不构成整批屏障", "不等待其余 fetch", "有效纯 Markdown", "task_info.json.claims",
             "feature_scope: \"claim_only\"", "user_authorized_override", "attempt_copy", "manual_accept",
+            "review_support_documents", "review_support_files", "不计入检索覆盖",
         ],
         ".agents/skills/patent-workflow/references/attempt-recovery.md": [
             "task_key + attempt_id", "late_completed", "output_collision", "DOCUMENT_NAMESPACE_MISMATCH",
             "fetch_{doc_id}", "compare_{doc_id}", "fetch_NPL_{external_doc_id}", "scripts/update_workflow_state.py",
             "JSON/JSONL", "report.invalid.md", "start_reply_stage_attempt.py", "不得手写 running marker",
             "用户授权的流程策略例外", "user_authorized_override", "attempt_copy", "manual_accept", "copied_from_attempt_id",
+            "fetch_support_{support_doc_id}", "没有 Compare task",
         ],
         ".agents/skills/patent-workflow/references/patent-rounds.md": [
             "search_gap_exists=true", "confirmed_partial", "Gap Source Routing", "gap_route_id", "user_provided_local_pdf",
@@ -620,8 +631,12 @@ def validate_contract() -> list[str]:
         "judge": [
             "patent-evidence-output", "external-prior-art.md", "blocked_search_source_barrier", "禁止把 false 写成",
             "selected precheck", "presumed_established", "普通", "basis_ids", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote",
+            "review_support_files", "与本节外部现有技术完全分离",
         ],
-        "report": ["patent-evidence-output", "report-output.md", "feature_scope: \"claim_only\"", "claim_quote"],
+        "report": [
+            "patent-evidence-output", "report-output.md", "feature_scope: \"claim_only\"", "claim_quote",
+            "review_support_files", "用户审查辅助材料", "review_support_manifest",
+        ],
         ".agents/skills/patent-evidence-output/references/external-prior-art.md": [
             "只有非专利外部文献", "comparative_docs", "不得添加",
         ],
@@ -630,6 +645,10 @@ def validate_contract() -> list[str]:
         ],
         ".agents/skills/patent-evidence-output/references/report-output.md": [
             "paper_search_recommended=false", "covered_by_preferred_source", "failed_paper_fulltexts", "claim_quote",
+            "review_support_manifest", "用户审查辅助材料",
+        ],
+        "scripts/prepare_manual_input.py": [
+            "review_support_document", "content-addressed input path",
         ],
         "mcp_servers_mac/epo-ops-mcp/main.go": [
             "EPO OPS fulltext does not support CN publications", "get_patent_fulltext",
@@ -938,16 +957,64 @@ def validate_report_markdown(path: Path, errors: list[str], *, state: dict | Non
     evidence_manifest = payload.get("selected_evidence_manifest", payload.get("evidence_manifest"))
     require(isinstance(evidence_manifest, (dict, list)) and bool(evidence_manifest), f"{manifest}: selected evidence manifest with paths and SHA-256 is required", errors)
     entries = list(evidence_manifest.values()) if isinstance(evidence_manifest, dict) else evidence_manifest
+    evidence_paths: set[str] = set()
     for index, entry in enumerate(entries if isinstance(entries, list) else []):
         require(isinstance(entry, dict), f"{manifest}: evidence manifest entry {index} must be an object", errors)
         if isinstance(entry, dict):
             require(isinstance(entry.get("path"), str) and bool(entry["path"]), f"{manifest}: evidence manifest entry {index} lacks path", errors)
             require(isinstance(entry.get("sha256"), str) and SHA256_RE.fullmatch(entry.get("sha256", "")) is not None, f"{manifest}: evidence manifest entry {index} lacks SHA-256", errors)
+            if isinstance(entry.get("path"), str):
+                evidence_paths.add(entry["path"])
             if isinstance(task_dir, Path) and isinstance(entry.get("path"), str):
                 evidence_path = resolve_under(task_dir, entry["path"], f"{manifest}: evidence manifest entry {index}", errors)
                 require(evidence_path is not None and evidence_path.is_file(), f"{manifest}: evidence manifest entry {index} path does not exist", errors)
                 if evidence_path is not None and evidence_path.is_file() and isinstance(entry.get("sha256"), str):
                     require(hashlib.sha256(evidence_path.read_bytes()).hexdigest() == entry["sha256"], f"{manifest}: evidence manifest entry {index} SHA-256 mismatch", errors)
+    review_support_manifest = payload.get("review_support_manifest")
+    if review_support_manifest is not None:
+        require(isinstance(review_support_manifest, list), f"{manifest}: review_support_manifest must be an array", errors)
+        support_entries = review_support_manifest if isinstance(review_support_manifest, list) else []
+        if support_entries:
+            require("用户审查辅助材料" in text, f"{path}: report is missing required section '用户审查辅助材料'", errors)
+        seen_support_ids: set[str] = set()
+        seen_support_paths: set[str] = set()
+        for index, entry in enumerate(support_entries):
+            label = f"{manifest}: review_support_manifest entry {index}"
+            require(isinstance(entry, dict), f"{label} must be an object", errors)
+            if not isinstance(entry, dict):
+                continue
+            required = {"support_doc_id", "title", "path", "sha256"}
+            require(required <= set(entry), f"{label} fields are incomplete", errors)
+            support_doc_id = entry.get("support_doc_id")
+            support_path_value = entry.get("path")
+            require(
+                isinstance(support_doc_id, str)
+                and FETCH_VALIDATOR.SUPPORT_DOC_ID_RE.fullmatch(support_doc_id) is not None
+                and support_doc_id not in seen_support_ids,
+                f"{label} support_doc_id is invalid or duplicated",
+                errors,
+            )
+            require(isinstance(entry.get("title"), str) and bool(entry["title"].strip()), f"{label} title is required", errors)
+            require(
+                isinstance(support_path_value, str)
+                and support_path_value not in seen_support_paths
+                and support_path_value not in evidence_paths,
+                f"{label} path is invalid, duplicated, or mixed into selected evidence",
+                errors,
+            )
+            require(isinstance(entry.get("sha256"), str) and SHA256_RE.fullmatch(entry.get("sha256", "")) is not None, f"{label} sha256 is required", errors)
+            if isinstance(support_doc_id, str):
+                seen_support_ids.add(support_doc_id)
+            if isinstance(support_path_value, str):
+                seen_support_paths.add(support_path_value)
+            if isinstance(task_dir, Path) and isinstance(support_path_value, str):
+                support_path = resolve_under(task_dir, support_path_value, label, errors)
+                require(support_path is not None and support_path.is_file(), f"{label} path does not exist", errors)
+                if support_path is not None and support_path.is_file() and isinstance(entry.get("sha256"), str):
+                    require(hashlib.sha256(support_path.read_bytes()).hexdigest() == entry["sha256"], f"{label} SHA-256 mismatch", errors)
+        if isinstance(state, dict) and isinstance(task_dir, Path):
+            selected_support = validate_review_support_documents(task_dir, state, errors)
+            require(support_entries == selected_support, f"{manifest}: review_support_manifest must exactly match selected review support pointers", errors)
     selected_judge = payload.get("selected_judge")
     require(isinstance(selected_judge, dict), f"{manifest}: selected_judge path/hash pointer is required", errors)
     summary = payload.get("judge_summary")
@@ -1113,6 +1180,17 @@ def validate_fetch_attempt(
             f"{result_path}: staged external_document source_path must occur exactly once in state attempt input_files",
             errors,
         )
+    if (
+        mode == "review_support_document"
+        and isinstance(source_path, str)
+        and not Path(source_path).is_absolute()
+        and source_parts[:2] == ("manual_inputs", "review_support_document")
+    ):
+        require(
+            isinstance(input_files, list) and input_files.count(source_path) == 1,
+            f"{result_path}: staged review_support_document source_path must occur exactly once in state attempt input_files",
+            errors,
+        )
     if mode == "case_document":
         require(
             result.get("attempt_dir") == str(attempt_dir.relative_to(task_dir)),
@@ -1126,6 +1204,103 @@ def validate_fetch_attempt(
             f"{result_path}: success artifact must stay inside attempt_dir",
             errors,
         )
+
+
+def validate_review_support_documents(task_dir: Path, state: dict, errors: list[str]) -> list[dict]:
+    """Validate selected review-support Fetch pointers outside prior-art documents."""
+    state_path = task_dir / "workflow_state.json"
+    support_documents = state.get("review_support_documents")
+    if support_documents is None:
+        return []
+    require(isinstance(support_documents, dict), f"{state_path}: review_support_documents must be an object", errors)
+    if not isinstance(support_documents, dict):
+        return []
+    tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    prior_art_documents = state.get("documents") if isinstance(state.get("documents"), dict) else {}
+    selected_files: list[dict] = []
+    seen_paths: set[str] = set()
+    for support_doc_id, pointer in support_documents.items():
+        label = f"{state_path}: review_support_documents[{support_doc_id!r}]"
+        require(
+            isinstance(support_doc_id, str)
+            and FETCH_VALIDATOR.SUPPORT_DOC_ID_RE.fullmatch(support_doc_id) is not None,
+            f"{label}: support_doc_id must be a lowercase safe slug",
+            errors,
+        )
+        if not isinstance(pointer, dict):
+            errors.append(f"{label}: selected pointer must be an object")
+            continue
+        required = {
+            "classification", "title", "task_key", "selected_attempt", "result_file",
+            "result_sha256", "fulltext_file", "fulltext_sha256",
+        }
+        require(required <= set(pointer), f"{label}: selected pointer fields are incomplete", errors)
+        expected_task_key = f"fetch_support_{support_doc_id}"
+        require(pointer.get("classification") == "review_support", f"{label}: classification must be review_support", errors)
+        require(isinstance(pointer.get("title"), str) and bool(pointer["title"].strip()), f"{label}: title is required", errors)
+        require(pointer.get("task_key") == expected_task_key, f"{label}: task_key mismatch", errors)
+        task = tasks.get(expected_task_key) if isinstance(tasks, dict) else None
+        selected_attempt = pointer.get("selected_attempt")
+        require(
+            isinstance(task, dict)
+            and task.get("agent") == "fetch"
+            and task.get("status") == "completed"
+            and task.get("selected_attempt") == selected_attempt,
+            f"{label}: must bind one completed selected Fetch task",
+            errors,
+        )
+        attempts = task.get("attempts") if isinstance(task, dict) else None
+        attempt = next((item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == selected_attempt), None) if isinstance(attempts, list) else None
+        require(isinstance(attempt, dict) and attempt.get("status") in {"completed", "late_completed"}, f"{label}: selected Fetch attempt is invalid", errors)
+        if not isinstance(attempt, dict):
+            continue
+        result_file = pointer.get("result_file")
+        fulltext_file = pointer.get("fulltext_file")
+        require(attempt.get("output_file") == result_file, f"{label}: result_file must equal selected Fetch output_file", errors)
+        result_path = resolve_under(task_dir, result_file, f"{label}: result_file", errors)
+        fulltext_path = resolve_under(task_dir, fulltext_file, f"{label}: fulltext_file", errors)
+        if result_path is None or not result_path.is_file():
+            errors.append(f"{label}: selected Fetch result is missing")
+            continue
+        result = load_json(result_path, errors)
+        if not isinstance(result, dict):
+            continue
+        require(
+            result.get("mode") == "review_support_document"
+            and result.get("status") == "success"
+            and result.get("support_doc_id") == support_doc_id
+            and result.get("title") == pointer.get("title")
+            and result.get("classification") == "review_support",
+            f"{label}: selected Fetch result classification mismatch",
+            errors,
+        )
+        require(result.get("file_path") == fulltext_file, f"{label}: fulltext_file mismatch", errors)
+        require(pointer.get("result_sha256") == sha256_file(result_path), f"{label}: result_sha256 mismatch", errors)
+        require(fulltext_path is not None and fulltext_path.is_file(), f"{label}: selected Markdown is missing", errors)
+        if fulltext_path is not None and fulltext_path.is_file():
+            require(fulltext_path.suffix.casefold() == ".md", f"{label}: selected artifact must be Markdown", errors)
+            require(pointer.get("fulltext_sha256") == sha256_file(fulltext_path), f"{label}: fulltext_sha256 mismatch", errors)
+            require(is_under(fulltext_path, (task_dir / str(attempt.get("attempt_dir"))).resolve()), f"{label}: selected Markdown must stay in its Fetch attempt", errors)
+            require(isinstance(attempt.get("artifact_files"), list) and attempt["artifact_files"].count(fulltext_file) == 1, f"{label}: selected Markdown must be registered once in artifact_files", errors)
+        require(isinstance(fulltext_file, str) and fulltext_file not in seen_paths, f"{label}: selected Markdown path is duplicated", errors)
+        if isinstance(fulltext_file, str):
+            seen_paths.add(fulltext_file)
+        for doc_id, document in prior_art_documents.items():
+            if isinstance(document, dict):
+                require(
+                    document.get("task_key") != expected_task_key
+                    and document.get("f_result_file") != result_file
+                    and document.get("fulltext_file") != fulltext_file,
+                    f"{label}: review support must not appear in prior-art documents[{doc_id!r}]",
+                    errors,
+                )
+        selected_files.append({
+            "support_doc_id": support_doc_id,
+            "title": pointer.get("title"),
+            "path": fulltext_file,
+            "sha256": pointer.get("fulltext_sha256"),
+        })
+    return selected_files
 
 
 def normalize_claim_fragment(value: object) -> str:
@@ -1414,15 +1589,18 @@ def validate_target_task_info_binding(
         errors.append(f"{fulltext_path}: selected target fulltext unreadable: {exc}")
         return
     require(result.get("char_count") == len(text_value), f"{result_path}: selected target fulltext char_count mismatch", errors)
+    source_claim_count = result.get("claims_count")
+    claims_section = result.get("claims_section")
     try:
-        expected_claims = TASK_INFO_BUILDER.extract_claims(text_value)
+        expected_claims = TASK_INFO_BUILDER.extract_claims(
+            text_value,
+            expected_claim_count=source_claim_count if type(source_claim_count) is int else None,
+        )
     except (TypeError, ValueError) as exc:
         errors.append(f"{fulltext_path}: complete claims section cannot be extracted: {exc}")
         return
     require(task_info.get("claims") == expected_claims, f"{task_dir / 'task_info.json'}: claims are not mechanically identical to selected target fulltext", errors)
-    source_claim_count = result.get("claims_count")
     require(type(source_claim_count) is int and source_claim_count > 0, f"{result_path}: target claims_count is required", errors)
-    claims_section = result.get("claims_section")
     require(isinstance(claims_section, dict), f"{result_path}: target claims_section is required", errors)
     if isinstance(claims_section, dict) and type(source_claim_count) is int and source_claim_count > 0:
         require(
@@ -6096,6 +6274,7 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
     if root_task_info is not None and (target_selected or selected_cf_root):
         validate_selected_judge_chain(task_dir, state, root_task_info, errors)
 
+    validate_review_support_documents(task_dir, state, errors)
     validate_case_document_attempt_directories(task_dir, state, errors)
     validate_reply_stage_attempt_directories(task_dir, state, errors)
 

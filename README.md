@@ -209,7 +209,7 @@ python3 scripts/restart_task.py \
 
 旧 run 位于 `workspace_root/.history/{publication_number}/run_NNN/`。不得在原 state 中新增 `restart_epoch`，也不得手工覆盖 `task_info.json` 或删除历史 attempt。
 
-若用户提供本地专利 PDF，先复制为 case 内不可变输入（论文人工全文改用 `--kind paper_fulltext`，其他外部文件用 `--kind external_document`）：
+若用户提供本地专利 PDF，先复制为 case 内不可变输入（论文人工全文改用 `--kind paper_fulltext`，外部现有技术用 `--kind external_document`，不作为现有技术的审查辅助材料用 `--kind review_support_document`）：
 
 ```bash
 python3 scripts/prepare_manual_input.py \
@@ -220,6 +220,16 @@ python3 scripts/prepare_manual_input.py \
 只把命令返回的 case-relative `input_file` / `sha256` 登记为 `local_pdf_path` / attempt input，且设置 `input_origin: "user_local_pdf"`；不得把原绝对路径交给 agent。该 attempt 只做本地文件校验和 OCR；若需改为在线获取，必须创建 `input_origin: "user_publication_id"` 且不含 `local_pdf_path` 的新 attempt。
 
 若用户只给出要直接比对的专利公开号，不需要伪造 Search/Screen 结果；以 `input_origin: "user_publication_id"` 直接执行该篇 `fetch -> compare`，`batch_id` / `d_result_file` 均为 `null`。该直接证据不替代正常检索覆盖。Search/Screen 发现的普通候选必须使用 `input_origin: "screen_selected"` 和非空的两个来源字段。
+
+若用户提供有助于理解术语、技术背景、检索重点或审查争点，但**不主张为现有技术**的补充文件，使用独立的审查辅助材料分类：
+
+```bash
+python3 scripts/prepare_manual_input.py \
+  --workspace-root "/absolute/path/to/workspace_root" \
+  --kind review_support_document --source "/absolute/path/to/supporting-file.pdf"
+```
+
+协调器为每份材料创建单篇 `review_support_document` Fetch attempt，把 PDF、图片或文本正规化为 selected Markdown，并登记在 `workflow_state.json.review_support_documents`，不得放入 `documents` 或添加 `NPL:`。随后由协调器根据材料声明用途、内容与当前阶段的相关性，决定交给零个、一个或多个专业 agent 使用；消费者不固定，也不限于 Search/Judge/Report。接收者只能在自身职责内使用该材料，并以各阶段权威 selected 输入为准。它不能证明公开日、特征公开、D1/D2、公知常识或法律结论；如用户要把某份材料作为现有技术，必须按其真实的专利或 NPL 类别另建 Fetch/Compare attempt。
 
 若要加入外部非专利或网络检索结果，把文件写入：
 

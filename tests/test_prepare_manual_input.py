@@ -58,6 +58,20 @@ class PrepareManualInputTest(unittest.TestCase):
         result = MODULE.prepare_manual_input(self.case, source.resolve(), "external_document")
         self.assertTrue(result["input_file"].endswith(".md"))
 
+    def test_review_support_document_has_its_own_non_npl_staging_kind(self):
+        source = self.root / "review-notes.pdf"
+        source.write_bytes(b"%PDF-1.7\nreview support")
+        result = MODULE.prepare_manual_input(
+            self.case, source.resolve(), "review_support_document"
+        )
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        self.assertEqual(result["kind"], "review_support_document")
+        self.assertEqual(
+            result["input_file"],
+            f"manual_inputs/review_support_document/{digest}.pdf",
+        )
+        self.assertNotIn("NPL", result["input_file"])
+
     def test_non_case_workspace_directory_is_rejected(self):
         history = self.workspace / ".history"
         history.mkdir()

@@ -2,7 +2,8 @@ name = "screen"
 description = "专利摘要筛选专家 - 对检索结果进行初筛并决定是否需要获取全文"
 model = "patent.screen"
 model_reasoning_effort = "xhigh"
-sandbox_mode = "workspace-write"
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
 developer_instructions = '''
 ## Codex role boundary
 

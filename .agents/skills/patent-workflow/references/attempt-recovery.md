@@ -22,8 +22,11 @@
 | 专利 compare | `{doc_id}` | `compare_{doc_id}` | `compare_{doc_id_fs}` |
 | 非专利文献 fetch | `NPL:{external_doc_id}` | `fetch_NPL_{external_doc_id}` | `fetch_{doc_id_fs}` |
 | 非专利文献 compare | `NPL:{external_doc_id}` | `compare_NPL_{external_doc_id}` | `compare_{doc_id_fs}` |
+| 审查辅助材料 fetch | 不使用 `doc_id`；使用 `{support_doc_id}` | `fetch_support_{support_doc_id}` | `fetch_support_{support_doc_id}` |
 
 `NPL` 只表示非专利文献。只要 `doc_type: "patent"` 或 `doc_id` 是专利公开号，`task_key`、`task_key_fs`、`attempt_dir`、`output_file` 和 artifact 路径都不得含 `NPL`。反之，非专利文献必须同时具有 `external_doc_id` 和 `NPL:{external_doc_id}` 逻辑 `doc_id`。
+
+审查辅助材料不是“另一种非专利文献”：`support_doc_id` 只能匹配 `[a-z0-9][a-z0-9-]{0,63}`，物理目录固定为 `attempts/fetch_support_{support_doc_id}/{attempt_id}`，没有 Compare task，也不得进入 `documents`。用途改变时创建正确分类的新 attempt，不原地改写已完成 support attempt。
 
 ## 回案 V1 受限例外
 

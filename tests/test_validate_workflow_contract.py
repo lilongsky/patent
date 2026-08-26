@@ -4694,6 +4694,70 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         )
         self.assertFalse(any(marker in error for error in errors))
 
+    def test_selected_review_support_is_separate_from_prior_art_documents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            support_id = "architecture-notes"
+            attempt_dir = root / f"attempts/fetch_support_{support_id}/attempt_001"
+            fulltext = attempt_dir / "artifacts/fulltext.md"
+            fulltext.parent.mkdir(parents=True)
+            fulltext.write_text("# Architecture notes\n\nUser context.", encoding="utf-8")
+            result_path = attempt_dir / "result.json"
+            result = {
+                "task_key": f"fetch_support_{support_id}",
+                "attempt_id": "attempt_001",
+                "mode": "review_support_document",
+                "status": "success",
+                "support_doc_id": support_id,
+                "title": "Architecture notes",
+                "classification": "review_support",
+                "file_path": str(fulltext.relative_to(root)),
+            }
+            result_path.write_text(json.dumps(result), encoding="utf-8")
+            attempt = {
+                "attempt_id": "attempt_001",
+                "attempt_dir": str(attempt_dir.relative_to(root)),
+                "output_file": str(result_path.relative_to(root)),
+                "status": "completed",
+                "artifact_files": [str(fulltext.relative_to(root))],
+            }
+            pointer = {
+                "classification": "review_support",
+                "title": "Architecture notes",
+                "task_key": f"fetch_support_{support_id}",
+                "selected_attempt": "attempt_001",
+                "result_file": str(result_path.relative_to(root)),
+                "result_sha256": hashlib.sha256(result_path.read_bytes()).hexdigest(),
+                "fulltext_file": str(fulltext.relative_to(root)),
+                "fulltext_sha256": hashlib.sha256(fulltext.read_bytes()).hexdigest(),
+            }
+            state = {
+                "tasks": {
+                    f"fetch_support_{support_id}": {
+                        "agent": "fetch",
+                        "status": "completed",
+                        "selected_attempt": "attempt_001",
+                        "attempts": [attempt],
+                    }
+                },
+                "documents": {},
+                "review_support_documents": {support_id: pointer},
+            }
+            errors = []
+            selected = VALIDATOR.validate_review_support_documents(root, state, errors)
+            self.assertEqual(errors, [])
+            self.assertEqual(selected, [{
+                "support_doc_id": support_id,
+                "title": "Architecture notes",
+                "path": str(fulltext.relative_to(root)),
+                "sha256": pointer["fulltext_sha256"],
+            }])
+
+            state["documents"]["D1"] = {"task_key": f"fetch_support_{support_id}"}
+            errors = []
+            VALIDATOR.validate_review_support_documents(root, state, errors)
+            self.assertTrue(any("must not appear in prior-art documents" in error for error in errors))
+
     def test_runtime_binding_is_validated_with_the_exact_running_attempt(self):
         root = self.make_task()
         state_path = root / "workflow_state.json"

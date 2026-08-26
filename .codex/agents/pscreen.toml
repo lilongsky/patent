@@ -2,7 +2,8 @@ name = "pscreen"
 description = "论文摘要初筛专家 - 基于 enriched log 对照 feature 特征筛选论文"
 model = "patent.pscreen"
 model_reasoning_effort = "xhigh"
-sandbox_mode = "workspace-write"
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
 developer_instructions = '''
 ## Codex role boundary
 

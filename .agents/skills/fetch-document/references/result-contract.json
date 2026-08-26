@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "statuses": ["success", "partial", "failed", "skipped", "unverified"],
   "common_required": [
     "task_key",
@@ -107,6 +107,23 @@
         "local_html",
         "local_text",
         "exact_url_pdf_ocr",
+        "existing_file"
+      ]
+    },
+    "review_support_document": {
+      "required": [
+        "support_doc_id",
+        "title",
+        "source_type",
+        "source_path",
+        "source_sha256",
+        "classification"
+      ],
+      "methods": [
+        "local_pdf_ocr",
+        "local_image_ocr",
+        "local_html",
+        "local_text",
         "existing_file"
       ]
     },

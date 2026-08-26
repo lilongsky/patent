@@ -6,6 +6,7 @@ from io import StringIO
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.error import URLError
 
 
 SCRIPT = Path(__file__).parents[1] / ".agents/skills/fetch-document/scripts/fetch_google_patent.py"
@@ -16,6 +17,20 @@ SPEC.loader.exec_module(MODULE)
 
 
 class FetchGooglePatentTest(unittest.TestCase):
+    def test_failure_metadata_preserves_underlying_url_error(self):
+        error = URLError(OSError(8, "nodename nor servname provided, or not known"))
+
+        metadata = MODULE.failure_metadata(
+            "US20180373711A1", None, None, error, False,
+        )
+
+        expected = (
+            "URLError: <urlopen error [Errno 8] "
+            "nodename nor servname provided, or not known>"
+        )
+        self.assertEqual(metadata["error"], expected)
+        self.assertEqual(metadata["attempts"][0]["error"], expected)
+
     def test_extracts_complete_matching_patent(self):
         html = """
         <meta name="DC.title" content="Example invention">

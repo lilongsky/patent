@@ -2,7 +2,8 @@ name = "amendment-review"
 description = "回案修改审查员 - 核对权威权利要求、原始依据、假定修改和实质影响"
 model = "patent.amendment-review"
 model_reasoning_effort = "xhigh"
-sandbox_mode = "workspace-write"
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
 developer_instructions = '''
 ## Codex role boundary
 

@@ -609,6 +609,55 @@ class WorkflowValidationV2Test(unittest.TestCase):
             VALIDATOR.validate_report_markdown(report, errors, task_dir=root, strict=True)
             self.assertTrue(any("path does not exist" in error for error in errors))
 
+    def test_report_keeps_review_support_manifest_outside_evidence(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            judge = root / "judge.json"
+            judge.write_text(json.dumps({
+                "claims_allowable": None,
+                "rejection_type": "none",
+                "novelty_conclusion": "provisional",
+                "inventive_step_conclusion": "provisional",
+            }), encoding="utf-8")
+            support = root / "attempts/fetch_support_notes/attempt_001/artifacts/fulltext.md"
+            support.parent.mkdir(parents=True)
+            support.write_text("# Notes\n\nUser context.", encoding="utf-8")
+            judge_sha = hashlib.sha256(judge.read_bytes()).hexdigest()
+            support_sha = hashlib.sha256(support.read_bytes()).hexdigest()
+            report = root / "report.md"
+            report.write_text(
+                "# 新颖性\n## 创造性\n## 用户审查辅助材料\n## 检索\n## 最终结论\n<!-- REPORT_END -->\n",
+                encoding="utf-8",
+            )
+            payload = {
+                "failed_paper_fulltexts": [],
+                "selected_judge": {"path": "judge.json", "sha256": judge_sha},
+                "judge_summary": {
+                    "claims_allowable": None,
+                    "rejection_type": "none",
+                    "novelty_conclusion": "provisional",
+                    "inventive_step_conclusion": "provisional",
+                },
+                "evidence_manifest": [{"path": "judge.json", "sha256": judge_sha}],
+                "review_support_manifest": [{
+                    "support_doc_id": "notes",
+                    "title": "Review notes",
+                    "path": str(support.relative_to(root)),
+                    "sha256": support_sha,
+                }],
+            }
+            manifest = root / "report.json"
+            manifest.write_text(json.dumps(payload), encoding="utf-8")
+            errors = []
+            VALIDATOR.validate_report_markdown(report, errors, task_dir=root, strict=True)
+            self.assertEqual(errors, [])
+
+            payload["evidence_manifest"].append(dict(payload["review_support_manifest"][0]))
+            manifest.write_text(json.dumps(payload), encoding="utf-8")
+            errors = []
+            VALIDATOR.validate_report_markdown(report, errors, task_dir=root, strict=True)
+            self.assertTrue(any("mixed into selected evidence" in error for error in errors))
+
     def test_new_profile_manifest_cutoff_matches_authoritative_task_info(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
