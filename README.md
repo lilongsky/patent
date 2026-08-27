@@ -90,13 +90,13 @@ Codex 以 `CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent`
 
 ## MCP 配置
 
-默认专利主线需要 EPO 和 PatSnap，并以 PaddleOCR-VL 为主 OCR、DeepSeek-OCR-2 为本地备用 OCR；论文分支需要 AMiner 和 Anna's Archive。这 6 个服务登记在 `.codex/config.toml`。真实凭据只放在被 Git 忽略的 `.codex/mcp.local.env`，首次配置时复制 `.codex/mcp.local.env.example` 并执行 `chmod 600 .codex/mcp.local.env`。
+默认专利主线需要 EPO 和 PatSnap，并以 PaddleOCR-VL 为主 OCR、保留历史名称 `DeepSeek-OCR-2` 的本地 PaddleOCR-VL/LM Studio 服务为备用 OCR；论文分支需要 AMiner 和 Anna's Archive。这 6 个服务登记在 `.codex/config.toml`。真实凭据只放在被 Git 忽略的 `.codex/mcp.local.env`，首次配置时复制 `.codex/mcp.local.env.example` 并执行 `chmod 600 .codex/mcp.local.env`。
 
 | MCP | 用途 | 来源/运行方式 | 环境变量 |
 | --- | --- | --- | --- |
 | EPO OPS MCP | EPO OPS 检索、摘要、权利要求和配额查询 | Go 源码在 `mcp_servers_mac/epo-ops-mcp/`，由 `scripts/mcp_launcher.py` 启动 | `EPO_CLIENT_KEY`, `EPO_CLIENT_SECRET`; 文件工具另传 `workspace_root` |
 | PaddleOCR-VL | PDF/扫描件 OCR 和布局提取 | Python 服务在 `mcp_servers_mac/paddleocr_direct/`，由 `scripts/mcp_launcher.py` 启动 | `PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN`，或 `PADDLEOCR_SERVER_URL` + `PADDLEOCR_ACCESS_TOKEN`; 工具另传 `workspace_root` |
-| DeepSeek-OCR-2 | PaddleOCR-VL 不可用时的本地 OCR | Python 服务在 `mcp_servers_mac/deepseek_ocr_lmstudio/`，调用 LM Studio 的 OpenAI 兼容接口 | `LMSTUDIO_OCR_BASE_URL`, `LMSTUDIO_OCR_MODEL_KEY` |
+| DeepSeek-OCR-2 | PaddleOCR-VL 不可用时的本地 OCR（MCP 历史名称保持不变） | Python 服务在 `mcp_servers_mac/deepseek_ocr_lmstudio/`，调用 LM Studio 的 OpenAI 兼容接口；默认模型为 `paddleocr-vl-1.6-mlx` | `LMSTUDIO_OCR_BASE_URL`, `LMSTUDIO_OCR_MODEL_KEY`, `LMSTUDIO_OCR_CONTEXT_LENGTH` |
 | AMiner MCP | 论文标题检索、DOI/摘要补齐 | Python 服务在 `mcp_servers_mac/aminer_mcp/`，论文分支条件触发 | `AMINER_API_KEY` 或 `AMINER_TOKEN` |
 | Anna's Archive MCP | 按 DOI 下载 `pscreen` 放行论文全文 | 本仓库不提交平台二进制；由 `scripts/mcp_launcher.py` 注入调用者隔离的临时路径 | `ANNAS_SECRET_KEY`, `ANNAS_BASE_URL` |
 
@@ -183,7 +183,7 @@ cd patent
 
 首次使用或切换配置后，在 Codex 会话中核对 MCP 工具清单。诊断结果不得出现缺失环境变量或用户级同名 MCP；CC Switch 的 Codex MCP 开关必须全部为关闭状态。
 
-DeepSeek-OCR-2 MCP 与 PaddleOCR-VL 暴露相同的 `paddleocr_vl` 工具输入和输出契约，二者都必须接收绝对 `workspace_root`。其输出优先保留 LaTeX 公式和 HTML 表格，不保障普通图片解析。LM Studio 本地 API 服务只需启动一次；备用 MCP 不调用可能唤醒 GUI 的 `lms` daemon，只通过本地 REST 接口按需加载固定的 8bit 模型。MCP 不在每次 OCR 后停止服务或卸载模型；空闲模型回收由 LM Studio 的 Auto Unload 设置管理，以免连续页面反复加载或中断其他会话。
+DeepSeek-OCR-2 MCP 与 PaddleOCR-VL 暴露相同的 `paddleocr_vl` 工具输入和输出契约，二者都必须接收绝对 `workspace_root`。其输出优先保留 LaTeX 公式和 HTML 表格，不保障普通图片解析。LM Studio API 不可达时，备用 MCP 先用 LM Studio 0.4.21+2 支持的 `lms server start --port ... --bind 127.0.0.1` 启动本地服务；CLI 不可用时再尝试打开已安装的 LM Studio 应用，并轮询 API 就绪。默认上下文为 16384（可用 `LMSTUDIO_OCR_CONTEXT_LENGTH` 调整），`max_tokens` 保持 4096。已加载的目标模型实例直接复用；只有本次 MCP 自己加载的实例才在整份 OCR 完成后卸载，绝不卸载预先加载的实例。
 
 构建 EPO MCP：
 
