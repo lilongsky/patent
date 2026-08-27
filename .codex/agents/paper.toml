@@ -4,6 +4,9 @@ model = "patent.paper"
 model_reasoning_effort = "xhigh"
 sandbox_mode = "danger-full-access"
 approval_policy = "never"
+web_search = "disabled"
+features = { multi_agent = false, plugins = false, apps = false, remote_plugin = false }
+
 developer_instructions = '''
 ## Codex role boundary
 

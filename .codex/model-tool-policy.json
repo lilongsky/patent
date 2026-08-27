@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "description": "Patent function/plugin tool policy for specialist aliases.",
+  "models": {
+    "patent.feature": {
+      "supports_search_tool": false,
+      "multi_agent_version": "disabled",
+      "remove_fields": ["apply_patch_tool_type", "web_search_tool_type"]
+    },
+    "patent.amendment-review": {
+      "supports_search_tool": false,
+      "multi_agent_version": "disabled",
+      "remove_fields": ["apply_patch_tool_type", "web_search_tool_type"]
+    },
+    "patent.compare": {
+      "supports_search_tool": false,
+      "multi_agent_version": "disabled",
+      "remove_fields": ["apply_patch_tool_type", "web_search_tool_type"]
+    },
+    "patent.judge": {
+      "supports_search_tool": false,
+      "multi_agent_version": "disabled",
+      "remove_fields": ["apply_patch_tool_type", "web_search_tool_type"]
+    },
+    "patent.paper": {
+      "supports_search_tool": false,
+      "multi_agent_version": "disabled",
+      "remove_fields": ["apply_patch_tool_type", "web_search_tool_type"]
+    },
+    "patent.pscreen": {
+      "supports_search_tool": false,
+      "multi_agent_version": "disabled",
+      "remove_fields": ["apply_patch_tool_type", "web_search_tool_type"]
+    },
+    "patent.reply-review": {
+      "supports_search_tool": false,
+      "multi_agent_version": "disabled",
+      "remove_fields": ["apply_patch_tool_type", "web_search_tool_type"]
+    },
+    "patent.screen": {
+      "supports_search_tool": false,
+      "multi_agent_version": "disabled",
+      "remove_fields": ["apply_patch_tool_type", "web_search_tool_type"]
+    },
+    "patent.search": {
+      "supports_search_tool": false,
+      "multi_agent_version": "disabled",
+      "remove_fields": ["apply_patch_tool_type", "web_search_tool_type"]
+    }
+  }
+}

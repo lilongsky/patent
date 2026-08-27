@@ -4,6 +4,10 @@ Do not spawn a `coordinator` subagent: depth-1 Codex subagents do not expose mul
 """
 model = "patent.coordinator"
 model_reasoning_effort = "max"
+# Patent specialist aliases do not use Codex hosted web search.  Keep the
+# profile default closed so a direct `-m patent.<role>` request cannot add a
+# `web_search` tool (and its `search_content_types`) to the provider payload.
+web_search = "disabled"
 
 [agents]
 enabled = true
