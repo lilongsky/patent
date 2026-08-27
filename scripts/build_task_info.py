@@ -399,7 +399,14 @@ def _proactive_manifest_sources(root: Path, basis: dict) -> dict[str, dict]:
             if not is_pdf:
                 raise ValueError("proactive manifest public_text copy must be a PDF because target Fetch uses local_public_pdf")
             expected_media = "application/pdf"
-        if entry.get("media_type") != expected_media or entry.get("source_kind") != "user_file":
+        allowed_source_kinds = {"user_file"}
+        if role == "public_text":
+            # A proactive pair may explicitly reuse the PDF from an already
+            # selected target Fetch.  The coordinator must still run a fresh
+            # local target attempt against the manifest copy before this
+            # binding can pass.
+            allowed_source_kinds.add("selected_target_fetch")
+        if entry.get("media_type") != expected_media or entry.get("source_kind") not in allowed_source_kinds:
             raise ValueError(f"proactive manifest {role} metadata is invalid")
         declared = basis.get(role)
         expected = {"path": copy_path, "sha256": copy_sha}
@@ -462,7 +469,181 @@ def _valid_date(value: object) -> str | None:
     return value if isinstance(value, str) and DATE_RE.fullmatch(value) else None
 
 
-def _downstream_started(state: dict) -> bool:
+def _normalize_application_identity(value: object) -> str:
+    normalized = re.sub(r"[^A-Za-z0-9]", "", value).upper() if isinstance(value, str) else ""
+    if normalized.startswith("CN"):
+        normalized = normalized[2:]
+    # Google Patents may render a CN application as CN<application>A.  The
+    # trailing A is the publication suffix, not part of the application token.
+    if normalized.endswith("A") and normalized[:-1].isdigit():
+        normalized = normalized[:-1]
+    return normalized
+
+
+def _safe_support_path(root: Path, value: object) -> Path | None:
+    """Resolve a support pointer path without allowing traversal or aliases."""
+    if not isinstance(value, str) or not value or "\\" in value:
+        return None
+    parts = value.split("/")
+    if not parts or any(not part or part in {".", ".."} for part in parts):
+        return None
+    path = (root / value).resolve()
+    try:
+        path.relative_to(root.resolve())
+    except ValueError:
+        return None
+    return path
+
+
+def _ignorable_review_support_fetch(
+    root: Path, state: dict, task_key: object, task: object
+) -> bool:
+    """Whether a selected support-only Fetch is irrelevant to claims basis."""
+    if not isinstance(task, dict) or task.get("agent") != "fetch":
+        return False
+    support_documents = state.get("review_support_documents")
+    if not isinstance(support_documents, dict):
+        return False
+    pointers = [
+        (support_doc_id, pointer)
+        for support_doc_id, pointer in support_documents.items()
+        if isinstance(pointer, dict) and pointer.get("task_key") == task_key
+    ]
+    if len(pointers) != 1:
+        return False
+    support_doc_id, pointer = pointers[0]
+    if (
+        not isinstance(support_doc_id, str)
+        or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", support_doc_id) is None
+        or task_key != f"fetch_support_{support_doc_id}"
+        or pointer.get("classification") != "review_support"
+        or not isinstance(pointer.get("title"), str)
+        or not pointer["title"].strip()
+    ):
+        return False
+    required_pointer_fields = {
+        "selected_attempt", "result_file", "result_sha256",
+        "fulltext_file", "fulltext_sha256",
+    }
+    if not required_pointer_fields <= set(pointer):
+        return False
+    selected = pointer.get("selected_attempt")
+    if (
+        task.get("status") != "completed"
+        or task.get("selected_attempt") != selected
+        or not isinstance(selected, str)
+    ):
+        return False
+    attempts = task.get("attempts")
+    if not isinstance(attempts, list) or not attempts:
+        return False
+    selected_attempts = [
+        attempt for attempt in attempts
+        if isinstance(attempt, dict) and attempt.get("attempt_id") == selected
+    ]
+    if len(selected_attempts) != 1:
+        return False
+    selected_attempt = selected_attempts[0]
+    if selected_attempt.get("status") not in {"completed", "late_completed"}:
+        return False
+    if any(
+        not isinstance(attempt, dict)
+        or attempt.get("status") not in {"completed", "late_completed", "failed", "interrupted", "superseded"}
+        for attempt in attempts
+    ):
+        return False
+    result_file = pointer.get("result_file")
+    fulltext_file = pointer.get("fulltext_file")
+    if selected_attempt.get("output_file") != result_file:
+        return False
+    attempt_dir = _safe_support_path(root, selected_attempt.get("attempt_dir"))
+    result_path = _safe_support_path(root, result_file)
+    fulltext_path = _safe_support_path(root, fulltext_file)
+    if (
+        attempt_dir is None
+        or result_path is None
+        or fulltext_path is None
+        or not attempt_dir.is_dir()
+        or not result_path.is_file()
+        or not fulltext_path.is_file()
+    ):
+        return False
+    try:
+        result_path.relative_to(attempt_dir)
+        fulltext_path.relative_to(attempt_dir)
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    if (
+        not isinstance(result, dict)
+        or result.get("task_key") != task_key
+        or result.get("attempt_id") != selected
+        or result.get("mode") != "review_support_document"
+        or result.get("status") != "success"
+        or result.get("support_doc_id") != support_doc_id
+        or result.get("title") != pointer.get("title")
+        or result.get("classification") != "review_support"
+        or result.get("file_path") != fulltext_file
+        or fulltext_path.suffix.casefold() != ".md"
+        or not isinstance(selected_attempt.get("artifact_files"), list)
+        or selected_attempt["artifact_files"].count(fulltext_file) != 1
+    ):
+        return False
+    result_hash = hashlib.sha256(result_path.read_bytes()).hexdigest()
+    fulltext_hash = hashlib.sha256(fulltext_path.read_bytes()).hexdigest()
+    if pointer.get("result_sha256") != result_hash or pointer.get("fulltext_sha256") != fulltext_hash:
+        return False
+    if not SHA256_RE.fullmatch(result_hash) or not SHA256_RE.fullmatch(fulltext_hash):
+        return False
+    registered_hash = selected_attempt.get("result_sha256")
+    return registered_hash is None or registered_hash == result_hash
+
+
+def _downstream_started(
+    state: dict,
+    *,
+    root: Path | None = None,
+    ignore_superseded_feature_history: bool = False,
+) -> bool:
+    """Return whether changing the canonical task info would be unsafe.
+
+    A Feature result is tied byte-for-byte to ``task_info.json``.  The only
+    migration exceptions are an unselected Feature history with at least one
+    explicitly superseded attempt and no active/completed attempt, plus
+    selected, state-bound review-support Fetch history that does not consume
+    claims.  Failed and interrupted attempts may remain as immutable terminal
+    history; running, completed, late-completed, or selected Feature attempts
+    remain a hard stop.
+    """
+
+    def superseded_feature_history(task_key: object, task: object) -> bool:
+        if not ignore_superseded_feature_history or not isinstance(task, dict):
+            return False
+        # The selected amended-claims Fetch is the validated input needed to
+        # rebuild task_info; it is not downstream work bound to the old claims.
+        if root is not None and _ignorable_review_support_fetch(root, state, task_key, task):
+            return True
+        if (
+            task_key == "proactive_amended_claims"
+            and task.get("agent") == "fetch"
+            and task.get("mode") == "proactive_amended_claims"
+            and task.get("selected_attempt") is not None
+        ):
+            return True
+        if task.get("agent") != "feature" or task.get("selected_attempt") is not None:
+            return False
+        attempts = task.get("attempts")
+        return (
+            isinstance(attempts, list)
+            and bool(attempts)
+            and any(isinstance(attempt, dict) and attempt.get("status") == "superseded" for attempt in attempts)
+            and all(
+                isinstance(attempt, dict)
+                and attempt.get("status") in {"failed", "interrupted", "superseded"}
+                for attempt in attempts
+            )
+        )
+
     tasks = state.get("tasks")
     return isinstance(tasks, dict) and any(
         isinstance(task, dict)
@@ -472,6 +653,7 @@ def _downstream_started(state: dict) -> bool:
         )
         and isinstance(task.get("attempts"), list)
         and bool(task["attempts"])
+        and not superseded_feature_history(task_key, task)
         for task_key, task in tasks.items()
     )
 
@@ -530,7 +712,7 @@ def build_task_info(root: Path) -> dict:
             raise ValueError("selected target publication does not match proactive manifest identity")
         expected_application = review_basis.get("application_number")
         observed_application = result.get("observed_application_number") or result.get("requested_application_number")
-        if expected_application is not None and observed_application is not None and re.sub(r"[^A-Za-z0-9]", "", str(expected_application)).upper().removeprefix("CN") != re.sub(r"[^A-Za-z0-9]", "", str(observed_application)).upper().removeprefix("CN"):
+        if expected_application is not None and observed_application is not None and _normalize_application_identity(expected_application) != _normalize_application_identity(observed_application):
             raise ValueError("selected target application does not match proactive manifest identity")
         if review_basis.get("article_33") != {"status": "not_reviewed"}:
             raise ValueError("proactive review_basis.article_33 must be exactly {'status': 'not_reviewed'}")
@@ -639,7 +821,15 @@ def build_task_info(root: Path) -> dict:
     validation_errors = validate_task_info(payload)
     if validation_errors:
         raise ValueError("task_info validation failed: " + "; ".join(validation_errors))
-    if existing_path.exists() and _downstream_started(state):
+    if existing_path.exists() and _downstream_started(
+        state,
+        # The proactive branch above has already verified the content-
+        # addressed manifest, selected amended-claims Fetch, and selected
+        # target public-text provenance.  Ordinary mode deliberately keeps
+        # the historical fail-closed behavior.
+        root=root,
+        ignore_superseded_feature_history=proactive,
+    ):
         if existing_path.read_bytes() != serialize_task_info(payload):
             raise ValueError(
                 "refusing to overwrite task_info after downstream started; "

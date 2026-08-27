@@ -229,6 +229,247 @@ class ProactiveAmendmentTest(unittest.TestCase):
         _manifest, _entries, mismatch = VALIDATOR.validate_manifest(self.case, prepared["manifest_file"], manifest_sha256=prepared["manifest_sha256"], expected_publication_number="CN000000000001A")
         self.assertTrue(any("publication_number" in error for error in mismatch))
 
+    def test_prepare_inputs_rejects_unverified_selected_target_source_kind(self) -> None:
+        with self.assertRaisesRegex(PREP.InputError, "requires verified selected-target provenance"):
+            PREP.prepare_inputs(
+                self.case,
+                "1234567890123",
+                "CN123456789012A",
+                {"public_text": self.public, "amended_claims": self.claims},
+                source_kinds={
+                    "public_text": "selected_target_fetch",
+                    "amended_claims": "user_file",
+                },
+            )
+
+    def test_claims_only_input_can_pair_with_selected_target_public_pdf(self) -> None:
+        """A claims-only PDF must be staged as amended claims when target identity is trusted."""
+        target_dir = self.case / "attempts" / "target_patent" / "attempt_001"
+        target_pdf = target_dir / "downloads" / "CN123456789012A.pdf"
+        target_pdf.parent.mkdir(parents=True)
+        target_pdf.write_bytes(b"%PDF-1.7\nverified public publication")
+        target_fulltext = target_dir / "fulltext.md"
+        target_fulltext.write_text(
+            "## Claims\n1. 一种原始装置。\n\n## Description\n公开文本。\n",
+            encoding="utf-8",
+        )
+        target_result = {
+            "task_key": "target_patent",
+            "attempt_id": "attempt_001",
+            "task_id": "CN123456789012A",
+            "mode": "target_patent",
+            "status": "success",
+            "method": "google_patents_pdf",
+            "file_path": str(target_fulltext.relative_to(self.case)),
+            "char_count": len(target_fulltext.read_text(encoding="utf-8")),
+            "attempts": [{
+                "source": "google_patents_pdf",
+                "status": "success",
+                "source_url": "https://patents.google.com/patent/CN123456789012A/en",
+            }],
+            "doc_id": "CN123456789012A",
+            "resolved_publication_number": "CN123456789012A",
+            "requested_application_number": "1234567890123",
+            "observed_application_number": "CN1234567890123A",
+            "application_identity_status": "passed",
+        }
+        target_result_path = target_dir / "result.json"
+        write_json(target_result_path, target_result)
+        state = {
+            "target_patent": {
+                "task_key": "target_patent",
+                "status": "success",
+                "selected_f_attempt": "attempt_001",
+                "selected_result_file": str(target_result_path.relative_to(self.case)),
+                "selected_fulltext_file": str(target_fulltext.relative_to(self.case)),
+            },
+            "tasks": {
+                "target_patent": {
+                    "agent": "fetch",
+                    "status": "completed",
+                    "selected_attempt": "attempt_001",
+                    "attempts": [{
+                        "attempt_id": "attempt_001",
+                        "status": "completed",
+                        "attempt_dir": str(target_dir.relative_to(self.case)),
+                        "output_file": str(target_result_path.relative_to(self.case)),
+                        "input_files": [],
+                        "artifact_files": [str(target_pdf.relative_to(self.case))],
+                    }],
+                },
+            },
+            "running_tasks": [],
+        }
+        write_json(self.case / "workflow_state.json", state)
+        claims_pdf = self.case / "claims-only.pdf"
+        claims_pdf.write_bytes(b"%PDF-1.7\namended claims only")
+        before_state = (self.case / "workflow_state.json").read_bytes()
+
+        prepared = PREP.prepare_inputs_from_selected_target(
+            self.case,
+            "1234567890123",
+            "CN123456789012A",
+            claims_pdf,
+        )
+
+        self.assertEqual((self.case / "workflow_state.json").read_bytes(), before_state)
+        self.assertEqual(prepared["review_basis"]["mode"], "proactive_amendment")
+        self.assertEqual(prepared["review_basis"]["publication_number"], "CN123456789012A")
+        self.assertEqual(prepared["public_text_source"]["task_key"], "target_patent")
+        self.assertEqual(prepared["public_text_source"]["attempt_id"], "attempt_001")
+        _manifest, entries, errors = VALIDATOR.validate_manifest(
+            self.case,
+            prepared["manifest_file"],
+            manifest_sha256=prepared["manifest_sha256"],
+            expected_application_number="1234567890123",
+            expected_publication_number="CN123456789012A",
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            entries["public_text"]["source_kind"], "selected_target_fetch"
+        )
+        self.assertEqual(
+            entries["amended_claims"]["source_kind"], "user_file"
+        )
+
+    def test_claims_only_pair_rejects_selected_target_identity_mismatch(self) -> None:
+        target_dir = self.case / "attempts" / "target_patent" / "attempt_001"
+        target_pdf = target_dir / "downloads" / "CN123456789012A.pdf"
+        target_pdf.parent.mkdir(parents=True)
+        target_pdf.write_bytes(b"%PDF-1.7\nverified public publication")
+        target_fulltext = target_dir / "fulltext.md"
+        target_fulltext.write_text("## Claims\n1. 原始装置。\n", encoding="utf-8")
+        target_result = {
+            "task_key": "target_patent",
+            "attempt_id": "attempt_001",
+            "status": "success",
+            "method": "google_patents_pdf",
+            "file_path": str(target_fulltext.relative_to(self.case)),
+            "doc_id": "CN123456789012A",
+            "resolved_publication_number": "CN123456789012A",
+            "requested_application_number": None,
+            "observed_application_number": None,
+            "application_identity_status": "not_requested",
+            "attempts": [{"source": "google_patents_pdf", "status": "success"}],
+        }
+        target_result_path = target_dir / "result.json"
+        write_json(target_result_path, target_result)
+        write_json(self.case / "workflow_state.json", {
+            "target_patent": {
+                "task_key": "target_patent",
+                "status": "success",
+                "selected_f_attempt": "attempt_001",
+                "selected_result_file": str(target_result_path.relative_to(self.case)),
+            },
+            "tasks": {
+                "target_patent": {
+                    "agent": "fetch",
+                    "status": "completed",
+                    "selected_attempt": "attempt_001",
+                    "attempts": [{
+                        "attempt_id": "attempt_001",
+                        "status": "completed",
+                        "attempt_dir": str(target_dir.relative_to(self.case)),
+                        "output_file": str(target_result_path.relative_to(self.case)),
+                        "input_files": [],
+                        "artifact_files": [str(target_pdf.relative_to(self.case))],
+                    }],
+                },
+            },
+            "running_tasks": [],
+        })
+        claims_pdf = self.case / "claims-only.pdf"
+        claims_pdf.write_bytes(b"%PDF-1.7\namended claims only")
+
+        with self.assertRaisesRegex(PREP.InputError, "does not match selected target"):
+            PREP.prepare_inputs_from_selected_target(
+                self.case,
+                None,
+                "CN999999999999A",
+                claims_pdf,
+            )
+
+    def test_claims_only_pair_rejects_unscoped_selected_target_artifact(self) -> None:
+        target_dir = self.case / "attempts" / "target_patent" / "attempt_001"
+        target_pdf = target_dir / "downloads" / "CN123456789012A.pdf"
+        target_pdf.parent.mkdir(parents=True)
+        target_pdf.write_bytes(b"%PDF-1.7\nverified public publication")
+        target_fulltext = target_dir / "fulltext.md"
+        target_fulltext.write_text("## Claims\n1. 原始装置。\n", encoding="utf-8")
+        target_result_path = target_dir / "result.json"
+        write_json(target_result_path, {
+            "task_key": "target_patent",
+            "attempt_id": "attempt_001",
+            "status": "success",
+            "method": "google_patents_pdf",
+            "file_path": str(target_fulltext.relative_to(self.case)),
+            "doc_id": "CN123456789012A",
+            "resolved_publication_number": "CN123456789012A",
+            "attempts": [{"source": "google_patents_pdf", "status": "success"}],
+        })
+        write_json(self.case / "workflow_state.json", {
+            "target_patent": {
+                "task_key": "target_patent",
+                "status": "success",
+                "selected_f_attempt": "attempt_001",
+                "selected_result_file": str(target_result_path.relative_to(self.case)),
+            },
+            "tasks": {
+                "target_patent": {
+                    "status": "completed",
+                    "selected_attempt": "attempt_001",
+                    "attempts": [{
+                        "attempt_id": "attempt_001",
+                        "status": "completed",
+                        "attempt_dir": "",
+                        "output_file": str(target_result_path.relative_to(self.case)),
+                        "input_files": [],
+                        "artifact_files": [str(target_pdf.relative_to(self.case))],
+                    }],
+                },
+            },
+            "running_tasks": [],
+        })
+        claims_pdf = self.case / "claims-only.pdf"
+        claims_pdf.write_bytes(b"%PDF-1.7\namended claims only")
+
+        with self.assertRaisesRegex(PREP.InputError, "attempt paths are invalid"):
+            PREP.prepare_inputs_from_selected_target(
+                self.case,
+                None,
+                "CN123456789012A",
+                claims_pdf,
+            )
+
+        state = json.loads((self.case / "workflow_state.json").read_text(encoding="utf-8"))
+        selected_attempt = state["tasks"]["target_patent"]["attempts"][0]
+        selected_attempt["attempt_dir"] = str(target_dir.relative_to(self.case))
+        selected_attempt["artifact_files"] = [
+            "attempts/target_patent/attempt_001/../outside.pdf"
+        ]
+        write_json(self.case / "workflow_state.json", state)
+        with self.assertRaisesRegex(PREP.InputError, "public PDF path is unsafe"):
+            PREP.prepare_inputs_from_selected_target(
+                self.case,
+                None,
+                "CN123456789012A",
+                claims_pdf,
+            )
+
+        symlink_path = target_dir / "downloads" / "linked.pdf"
+        symlink_path.symlink_to(target_pdf)
+        selected_attempt["artifact_files"] = [
+            str(symlink_path.relative_to(self.case))
+        ]
+        write_json(self.case / "workflow_state.json", state)
+        with self.assertRaisesRegex(PREP.InputError, "public PDF path is unsafe"):
+            PREP.prepare_inputs_from_selected_target(
+                self.case,
+                None,
+                "CN123456789012A",
+                claims_pdf,
+            )
+
     def test_manifest_rejects_bad_pdf_and_hash(self) -> None:
         bad_pdf = self.case / "bad.pdf"
         bad_pdf.write_bytes(b"not a pdf")
@@ -335,6 +576,116 @@ class ProactiveAmendmentTest(unittest.TestCase):
         errors = []
         WORKFLOW.validate_proactive_review_gate(self.case, state, state["tasks"], errors)
         self.assertTrue(any("gate must be proceed" in error for error in errors))
+
+    def _install_superseded_feature_history(self) -> dict:
+        """Install an old Feature result that is intentionally invalid for current claims."""
+        self._active_workspace()
+        task_info = BUILDER.build_task_info(self.case)
+        BUILDER.write_task_info(self.case, task_info)
+        state = json.loads((self.case / "workflow_state.json").read_text(encoding="utf-8"))
+
+        history_root = self.case / "attempts" / "feature"
+        failed_attempts = []
+        for attempt_id, status in (("attempt_001", "failed"), ("attempt_002", "interrupted"), ("attempt_003", "failed")):
+            failed_dir = history_root / attempt_id
+            failed_dir.mkdir(parents=True)
+            failed_result = failed_dir / "result.json"
+            write_json(failed_result, {
+                "task_key": "feature",
+                "attempt_id": attempt_id,
+                "status": status,
+                "error": "historical attempt did not complete",
+            })
+            failed_attempts.append({
+                "attempt_id": attempt_id,
+                "status": status,
+                "attempt_dir": str(failed_dir.relative_to(self.case)),
+                "output_file": str(failed_result.relative_to(self.case)),
+                "input_files": ["task_info.json"],
+                "artifact_files": [],
+            })
+
+        attempt_dir = history_root / "attempt_004"
+        attempt_dir.mkdir(parents=True)
+        # This payload represents the old 42-claim basis.  It deliberately
+        # lacks the current claim anchors, proving that superseded history is
+        # audited immutably rather than rebound to the new task_info claims.
+        result_path = attempt_dir / "result.json"
+        write_json(result_path, {
+            "task_key": "feature",
+            "attempt_id": "attempt_004",
+            "retrieval_contract_version": 3,
+            "feature_scope": "claim_only",
+            "atomic_features": [{"id": "old-claim-42"}],
+        })
+        result_hash = sha256(result_path)
+        snapshot_path = self.case / ".reply-snapshots" / f"{result_hash}.json"
+        snapshot_path.parent.mkdir(parents=True)
+        snapshot_path.write_bytes(result_path.read_bytes())
+
+        state["tasks"]["feature"] = {
+            "agent": "feature",
+            "status": "completed",
+            "selected_attempt": None,
+            "attempts": failed_attempts + [{
+                "attempt_id": "attempt_004",
+                "status": "superseded",
+                "attempt_dir": str(attempt_dir.relative_to(self.case)),
+                "output_file": str(result_path.relative_to(self.case)),
+                "input_files": ["task_info.json"],
+                "artifact_files": [],
+                "result_sha256": result_hash,
+                "result_snapshot_file": str(snapshot_path.relative_to(self.case)),
+            }],
+        }
+        write_json(self.case / "workflow_state.json", state)
+        return state
+
+    def test_superseded_feature_history_validates_without_new_claim_semantics(self) -> None:
+        self._install_superseded_feature_history()
+
+        self.assertEqual(WORKFLOW.validate_task_workspace(self.case), [])
+
+    def test_superseded_feature_history_tampered_hash_or_path_fails(self) -> None:
+        state = self._install_superseded_feature_history()
+        attempt = state["tasks"]["feature"]["attempts"][-1]
+
+        attempt["result_sha256"] = "0" * 64
+        write_json(self.case / "workflow_state.json", state)
+        hash_errors = WORKFLOW.validate_task_workspace(self.case)
+        self.assertTrue(any("result_sha256 mismatch" in error for error in hash_errors))
+
+        state = json.loads((self.case / "workflow_state.json").read_text(encoding="utf-8"))
+        attempt = state["tasks"]["feature"]["attempts"][-1]
+        result_hash = sha256(self.case / attempt["output_file"])
+        attempt["result_sha256"] = result_hash
+        attempt["result_snapshot_file"] = "attempts/feature/attempt_004/escape.json"
+        write_json(self.case / "workflow_state.json", state)
+        path_errors = WORKFLOW.validate_task_workspace(self.case)
+        self.assertTrue(any("result_snapshot_file" in error for error in path_errors))
+
+    def test_superseded_feature_history_is_ignored_only_by_proactive_gate(self) -> None:
+        state, _target_result, _amended_result, _entries = self._active_workspace()
+        state["tasks"]["feature"] = {
+            "agent": "feature",
+            "status": "completed",
+            "selected_attempt": None,
+            "attempts": [{"attempt_id": "attempt_001", "status": "superseded"}],
+        }
+        errors: list[str] = []
+        WORKFLOW.validate_proactive_review_gate(self.case, state, state["tasks"], errors)
+        self.assertEqual(errors, [])
+
+        state["tasks"]["feature"]["attempts"][0]["status"] = "completed"
+        errors = []
+        WORKFLOW.validate_proactive_review_gate(self.case, state, state["tasks"], errors)
+        self.assertTrue(any("pre-review is required" in error for error in errors))
+
+        state["tasks"]["feature"]["selected_attempt"] = "attempt_001"
+        state["tasks"]["feature"]["attempts"][0]["status"] = "superseded"
+        errors = []
+        WORKFLOW.validate_proactive_review_gate(self.case, state, state["tasks"], errors)
+        self.assertTrue(any("pre-review is required" in error for error in errors))
 
     def test_pre_review_requires_exact_article_33_and_blocks_bad_input(self) -> None:
         state, _target_result, _amended_result, _entries = self._active_workspace()

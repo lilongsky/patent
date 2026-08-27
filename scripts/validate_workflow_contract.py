@@ -217,6 +217,7 @@ V3_PATSNAP_QUERY_MAX_CHARS = V3_PATSNAP_MAX_QUERY_CHARS - len(V3_PATSNAP_CUTOFF_
 V3_RELATION_BATCH_SIZE = 3
 V3_PATSNAP_MAX_TARGETS = 5
 V3_RETRIEVAL_PRIORITIES = {1, 2, 3}
+V3_RETRIEVAL_ROLE_HINTS = {"semantic", "carrier_candidate"}
 V3_FORBIDDEN_FIELDS_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(TTL|ABST|CLMS|ICLMS|DESC|TA|TAC)\s*:")
 V3_RECORDED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$")
 M4_ROUND_ID_RE = re.compile(r"^round_(\d{3})$")
@@ -265,7 +266,7 @@ TARGET_TASK_KEYS = {"target_patent", "fetch:target"}
 RETRIEVAL_ONLY_FEATURE_KEYS = {
     "feature_en", "feature_native_en", "synonyms_cn", "synonyms_en",
     "translation_variants_en", "key_terms_cn", "key_terms_en",
-    "retrieval_priority", "retrieval_reason",
+    "retrieval_priority", "retrieval_reason", "retrieval_role_hint",
 }
 CLAIM_ONLY_FEATURE_KEYS = {
     "id", "source_claim", "source_claim_type", "source_claim_category",
@@ -817,6 +818,35 @@ def _is_proactive_review_task(task_key: object, task: object) -> bool:
     )
 
 
+def _is_superseded_feature_history(task: object) -> bool:
+    """Whether a Feature task is only immutable superseded history.
+
+    The proactive pre-review gate may ignore this history while the claims
+    basis is migrated.  Failed/interrupted attempts are retained as ordinary
+    terminal history; any completed, late-completed, running, or unknown
+    attempt status still means downstream work has not been safely retired.
+    At least one superseded attempt is required to prove that this is a basis
+    replacement rather than an ordinary Feature task with no selected result.
+    """
+
+    if not isinstance(task, dict) or task.get("agent") != "feature" or task.get("selected_attempt") is not None:
+        return False
+    attempts = task.get("attempts")
+    return (
+        isinstance(attempts, list)
+        and bool(attempts)
+        and any(
+            isinstance(attempt, dict) and attempt.get("status") == "superseded"
+            for attempt in attempts
+        )
+        and all(
+            isinstance(attempt, dict)
+            and attempt.get("status") in {"failed", "interrupted", "superseded"}
+            for attempt in attempts
+        )
+    )
+
+
 def validate_proactive_review_gate(
     task_dir: Path, state: dict, tasks: dict, errors: list[str]
 ) -> None:
@@ -846,6 +876,8 @@ def validate_proactive_review_gate(
         if not has_attempts:
             continue
         agent = task.get("agent")
+        if agent == "feature" and not task_key.startswith("reply-") and _is_superseded_feature_history(task):
+            continue
         if agent in {"feature", "search", "screen", "paper", "pscreen", "compare", "judge"}:
             if not isinstance(selected, dict):
                 errors.append(f"{task_dir}/workflow_state.json: proactive pre-review is required before {task_key!r}")
@@ -1593,6 +1625,13 @@ def validate_feature_result(
             continue
         unknown = set(feature) - CLAIM_ONLY_FEATURE_KEYS
         require(not unknown, f"{result_path}: feature {feature.get('id')!r} contains unsupported fields: {sorted(unknown)}", errors)
+        if "retrieval_role_hint" in feature:
+            role_hint = feature.get("retrieval_role_hint")
+            require(
+                isinstance(role_hint, str) and role_hint in V3_RETRIEVAL_ROLE_HINTS,
+                f"{result_path}: feature {feature.get('id')!r} retrieval_role_hint must be one of semantic or carrier_candidate",
+                errors,
+            )
         retrieval_fields = retrieval_fields_all & set(feature)
         if retrieval_annotations_present:
             require(
@@ -2470,6 +2509,99 @@ def _selected_attempt_result(
     if not multiple and len(results) > 1:
         errors.append(f"{task_dir / 'workflow_state.json'}: multiple selected root {agent} results")
     return results
+
+
+def validate_superseded_feature_attempt(
+    task_dir: Path,
+    state_path: Path,
+    task_key: str,
+    attempt_id: str,
+    attempt: dict,
+    result_path: Path | None,
+    errors: list[str],
+) -> None:
+    """Audit a historical Feature without rebinding it to current claims.
+
+    A superseded Feature may legitimately describe an older claims basis, so
+    it must not be sent through ``validate_feature_result`` with the current
+    ``task_info.json``.  Its immutable filesystem and content bindings still
+    need a full audit: the result stays in its registered attempt directory,
+    carries the registered hash, and (for root Feature results) has the
+    content-addressed selection snapshot that preserves the old bytes.
+    """
+
+    label = f"{state_path}: superseded Feature {task_key!r}/{attempt_id}"
+    output_file = attempt.get("output_file")
+    try:
+        secure_attempt_dir, secure_output = SECURITY.validate_root_selected_attempt(
+            task_dir,
+            task_key,
+            attempt_id,
+            attempt.get("attempt_dir"),
+            output_file,
+            label=label,
+        )
+    except SECURITY.SecurityError as exc:
+        errors.append(f"{label}: immutable result path is unsafe: {exc}")
+        return
+
+    if result_path is not None:
+        require(
+            result_path == secure_output,
+            f"{label}: output_file does not resolve to the registered attempt result",
+            errors,
+        )
+    require(
+        secure_attempt_dir.is_dir(),
+        f"{label}: attempt_dir is missing or not a directory",
+        errors,
+    )
+
+    result_hash = attempt.get("result_sha256")
+    require(
+        isinstance(result_hash, str) and SHA256_RE.fullmatch(result_hash) is not None,
+        f"{label}: result_sha256 must be a SHA-256",
+        errors,
+    )
+    try:
+        result_snapshot = SECURITY.read_relative(task_dir, output_file, f"{label} result")
+    except SECURITY.SecurityError as exc:
+        errors.append(f"{label}: result is not safely readable: {exc}")
+        return
+    if isinstance(result_hash, str) and SHA256_RE.fullmatch(result_hash) is not None:
+        require(
+            result_snapshot.digest == result_hash,
+            f"{label}: result_sha256 mismatch",
+            errors,
+        )
+    try:
+        payload = SECURITY.parse_json(result_snapshot, f"{label} result")
+    except SECURITY.SecurityError as exc:
+        errors.append(f"{label}: result JSON is invalid: {exc}")
+    else:
+        require(payload.get("task_key") == task_key, f"{label}: task_key mismatch", errors)
+        require(payload.get("attempt_id") == attempt_id, f"{label}: attempt_id mismatch", errors)
+
+    snapshot_file = attempt.get("result_snapshot_file")
+    expected_snapshot = (
+        f".reply-snapshots/{result_hash}.json"
+        if isinstance(result_hash, str) and SHA256_RE.fullmatch(result_hash) is not None
+        else None
+    )
+    require(
+        isinstance(snapshot_file, str) and expected_snapshot is not None and snapshot_file == expected_snapshot,
+        f"{label}: result_snapshot_file must be the content-addressed result snapshot",
+        errors,
+    )
+    if not isinstance(snapshot_file, str) or expected_snapshot is None or snapshot_file != expected_snapshot:
+        return
+    try:
+        snapshot = SECURITY.read_relative(task_dir, snapshot_file, f"{label} snapshot")
+    except SECURITY.SecurityError as exc:
+        errors.append(f"{label}: result snapshot is unsafe: {exc}")
+        return
+    require(snapshot.digest == result_hash, f"{label}: result snapshot hash mismatch", errors)
+    require(snapshot.data == result_snapshot.data, f"{label}: result snapshot bytes differ from result", errors)
 
 
 def _selected_fetch_fulltext(
@@ -6433,6 +6565,22 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                     continue
                                 require(result.get("task_key") == task_key, f"{result_path}: task_key mismatch", errors)
                                 require(result.get("attempt_id") == attempt_id, f"{result_path}: attempt_id mismatch", errors)
+                                superseded_feature = (
+                                    proactive_state
+                                    and task.get("agent") == "feature"
+                                    and attempt.get("status") == "superseded"
+                                    and not task_key.startswith("reply-")
+                                )
+                                if superseded_feature:
+                                    validate_superseded_feature_attempt(
+                                        task_dir,
+                                        state_path,
+                                        task_key,
+                                        attempt_id,
+                                        attempt,
+                                        result_path,
+                                        errors,
+                                    )
                                 if manual_accept_copy:
                                     continue
                                 if isinstance(profile, dict) and task.get("agent") in {"screen", "pscreen", "paper", "judge"}:
@@ -6469,7 +6617,7 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                         root_task_info,
                                         errors,
                                     )
-                                elif task.get("agent") == "feature" and not task_key.startswith("reply-"):
+                                elif task.get("agent") == "feature" and not task_key.startswith("reply-") and not superseded_feature:
                                     version = result.get("retrieval_contract_version")
                                     is_legacy = attempt_id == "attempt_legacy_001"
                                     require(

@@ -1063,6 +1063,24 @@ class RetrievalContractValidationTest(unittest.TestCase):
         VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, claim_task_info())
         self.assertTrue(any("all v3 atomic features" in error for error in errors))
 
+    def test_v3_feature_accepts_valid_retrieval_role_hint(self):
+        for role_hint in ("semantic", "carrier_candidate"):
+            with self.subTest(role_hint=role_hint):
+                result = valid_feature_result()
+                result["atomic_features"][0]["retrieval_role_hint"] = role_hint
+                errors = []
+                VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
+                self.assertEqual(errors, [])
+
+    def test_v3_feature_rejects_invalid_retrieval_role_hint(self):
+        for role_hint in ("", "other", None, 1, [], {"role": "semantic"}):
+            with self.subTest(role_hint=role_hint):
+                result = valid_feature_result()
+                result["atomic_features"][0]["retrieval_role_hint"] = role_hint
+                errors = []
+                VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
+                self.assertTrue(any("retrieval_role_hint must be one of semantic or carrier_candidate" in error for error in errors))
+
     def test_v2_feature_keeps_old_rules(self):
         errors = []
         VALIDATOR.validate_feature_result(Path("feature.json"), valid_feature_result(version=2), errors)

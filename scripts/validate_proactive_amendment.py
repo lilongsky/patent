@@ -120,7 +120,14 @@ def _normalize_identity(value: object) -> str:
 
 def _normalize_application(value: object) -> str:
     normalized = _normalize_identity(value)
-    return normalized[2:] if normalized.startswith("CN") else normalized
+    if normalized.startswith("CN"):
+        normalized = normalized[2:]
+    # Google Patents commonly appends the CN publication suffix ``A`` to the
+    # displayed application number (for example CN202280025952.1A).  It is
+    # not part of the application identity supplied by the user.
+    if normalized.endswith("A") and normalized[:-1].isdigit():
+        normalized = normalized[:-1]
+    return normalized
 
 
 def _hash_check(path: Path, expected: object, label: str, errors: list[str]) -> None:
@@ -210,7 +217,10 @@ def validate_manifest(
             expected_media = "application/pdf" if is_pdf else "text/plain"
             if role == "public_text":
                 expected_media = "application/pdf"
-            if entry.get("media_type") != expected_media or entry.get("source_kind") != "user_file":
+            allowed_source_kinds = {"user_file"}
+            if role == "public_text":
+                allowed_source_kinds.add("selected_target_fetch")
+            if entry.get("media_type") != expected_media or entry.get("source_kind") not in allowed_source_kinds:
                 errors.append(f"proactive {role} metadata is invalid")
         entries[role] = entry
     if set(entries) != {"public_text", "amended_claims"}:

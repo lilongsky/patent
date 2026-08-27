@@ -74,13 +74,33 @@ workspace_root/
 
 每次 subagent 调用都是不可变 attempt；`workflow_state.json` 记录 selected attempt，重做或中断恢复必须创建新 attempt，不能覆盖旧结果。历史固定路径仅作为 legacy input。
 
-主动补正入口示例（两份文件必须同时提供）：
+主动补正入口示例（公开文本 PDF 和修改后 claims 通常同时提供）：
 
 ```bash
 python3 scripts/prepare_proactive_amendment_inputs.py \
   --workspace-root "{workspace_root}" --publication-number CN123456789012A \
   --public-text "/absolute/public.pdf" --amended-claims "/absolute/amended.md"
 ```
+
+如果用户提供的是 claims-only PDF，且它本身没有公开号、申请号或标题，不能把它当作
+`target_patent` 的 public PDF 失败后丢弃，也不能从文件名猜身份。若案件已经有
+completed+selected 的目标 Fetch，且该 attempt 的 state 明确登记了唯一公开 PDF artifact/input，
+用下面的显式配对入口；它只读取 selected target、复制不可变 pair，并返回可登记的
+`review_basis`，不会自行修改 `workflow_state.json`：
+
+```bash
+python3 scripts/prepare_proactive_amendment_inputs.py \
+  --workspace-root "{workspace_root}" \
+  --application-number "{application_number}" \
+  --publication-number "{publication_number}" \
+  --reuse-selected-target-public-text \
+  --amended-claims "/absolute/claims-only.pdf"
+```
+
+若 selected target 的公开号/申请号不匹配、没有成功的 public-PDF acquisition、没有唯一
+登记的 PDF，入口 fail closed；此时必须补充同案公开文本，不能跨案配对。返回的
+`review_basis` 仍须由 coordinator 按普通 state/attempt 协议登记，并为 manifest public_text
+重新启动一次 local target Fetch，再启动 `proactive_amended_claims` Fetch。
 
 随后按普通 `tasks`/`running_tasks`/`update_workflow_state.py` 协议登记并选择
 `proactive_amended_claims` Fetch attempt；主动 pre-review 也复用普通
@@ -232,7 +252,7 @@ python3 scripts/prepare_manual_input.py \
   --kind patent_pdf --source "/absolute/path/to/document.pdf"
 ```
 
-只把命令返回的 case-relative `input_file` / `sha256` 登记为 `local_pdf_path` / attempt input，且设置 `input_origin: "user_local_pdf"`；不得把原绝对路径交给 agent。该 attempt 只做本地文件校验和 OCR；若需改为在线获取，必须创建 `input_origin: "user_publication_id"` 且不含 `local_pdf_path` 的新 attempt。
+只把命令返回的 case-relative `input_file` / `sha256` 登记为 `local_pdf_path` / attempt input，且设置 `input_origin: "user_local_pdf"`；不得把原绝对路径交给 agent。该 attempt 只做本地文件校验和 OCR；若结果是 claims-only、身份不完整但同案已有可靠 selected target，则按上面的主动补正配对入口重新登记为 `amended_claims`，不得把它继续当作 public PDF。若需改为在线获取，必须创建 `input_origin: "user_publication_id"` 且不含 `local_pdf_path` 的新 attempt。
 
 若用户只给出要直接比对的专利公开号，不需要伪造 Search/Screen 结果；以 `input_origin: "user_publication_id"` 直接执行该篇 `fetch -> compare`，`batch_id` / `d_result_file` 均为 `null`。该直接证据不替代正常检索覆盖。Search/Screen 发现的普通候选必须使用 `input_origin: "screen_selected"` 和非空的两个来源字段。
 

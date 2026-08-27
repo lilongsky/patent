@@ -163,7 +163,13 @@ def workspace_publication_number(workspace_root: Path) -> str:
 
 def normalize_application_number(value: object) -> str:
     normalized = re.sub(r"[^A-Za-z0-9]", "", value).upper() if isinstance(value, str) else ""
-    return normalized[2:] if normalized.startswith("CN") else normalized
+    if normalized.startswith("CN"):
+        normalized = normalized[2:]
+    # Google Patents often displays a CN application as CN<application>A;
+    # the trailing A is the publication suffix, not part of the application.
+    if normalized.endswith("A") and normalized[:-1].isdigit():
+        normalized = normalized[:-1]
+    return normalized
 
 
 def normalize_doc_id(value: object) -> str:

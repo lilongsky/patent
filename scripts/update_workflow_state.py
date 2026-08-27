@@ -1844,9 +1844,18 @@ def _root_selection_snapshot_operations(
                 claim_task_info,
                 task_info_path if payload.get("retrieval_contract_version") == 3 else None,
             )
-            if feature_errors:
+            # Feature validation keeps producer-label advisories in its
+            # historical list[str] API.  Root selection is governed by the
+            # machine-readable receipt contract, where those advisories are
+            # warnings (and only hard diagnostics block selection).
+            hard_feature_errors = [
+                message
+                for message in feature_errors
+                if validator._receipt_severity(message) == "hard"
+            ]
+            if hard_feature_errors:
                 raise ValueError(
-                    f"root selection {task_key!r}: Feature candidate failed validation: {feature_errors[0]}"
+                    f"root selection {task_key!r}: Feature candidate failed validation: {hard_feature_errors[0]}"
                 )
         destination = REPLY_SECURITY.snapshot_path(root, snapshot)
         relative_snapshot = str(destination.relative_to(root))
