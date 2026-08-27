@@ -14,7 +14,24 @@ If DOI is absent, write `skipped` with `error: "doi_required"`.
 2. Compare returned DOI, title, authors, year, and source filename with the selected paper metadata. Any explicit conflicting DOI or clearly different title is `failed` with `error_code: "anna_identity_mismatch"`; do not download.
 3. If no explicit conflict exists, call `article_download` using the DOI only. Record the actual downloaded local file; download success alone is not full-text success.
 4. Validate the downloaded file type. If Anna returns an HTML landing page, corrupt file, or non-paper payload, record that attempt as `partial`; then search using the exact DOI only and accept a PDF only from the publisher or an institutional/open-access repository. Do not broaden the query or accept a different DOI.
-5. Extract PDF/image content by first calling `mcp__PaddleOCR-VL__paddleocr_vl` with `workspace_root: "{workspace_root}"`, the absolute downloaded/staged path as `input_data`, the absolute `candidate_file` as `output_file`, and the matching `file_type`. Keep any OCR staging and restored candidate inside this exact case root; never use a configured global workspace or process cwd. If it is unavailable or returns an error, call `mcp__DeepSeek-OCR-2__paddleocr_vl` once with the identical arguments, including `workspace_root`. Never replace failed/unavailable OCR MCP calls with a local PaddleOCR command, package installation, or model download. Clean TXT/Markdown/HTML into the same candidate path.
+5. Extract PDF/image content only through the Fetch OCR bridge, using the task-relative staged/downloaded path and candidate path:
+
+   ```sh
+   python3 .agents/skills/fetch-document/scripts/ocr_cli_bridge.py \
+     --workspace-root "{workspace_root}" \
+     --input-file "{input_file}" \
+     --output-file "{candidate_file}" \
+     --file-type "{file_type}"
+   ```
+
+   Keep OCR staging and the candidate inside this exact case root. The bridge passes absolute
+   paths to the MCP server, invokes `mcp__PaddleOCR-VL__paddleocr_vl` first, and invokes
+   `mcp__DeepSeek-OCR-2__paddleocr_vl` at most once only after a provider/tool/protocol failure
+   or timeout with no candidate. Copy the bridge's `attempts` entries unchanged (their `source`
+   values are the exact MCP provenance); do not call either MCP directly,
+   use `tool_search`, or replace a failure with a local PaddleOCR command, package installation,
+   or model download. Never replace failed/unavailable OCR MCP calls with a local command,
+   package installation, or model download. Clean TXT/Markdown/HTML into the same candidate path.
 6. 仅读取 candidate header 中足以比较 title、body DOI、authors 和 year 的内容。明确不匹配时返回 `failed`，`error_code: "fulltext_identity_mismatch"` 且 `file_path: null`。
 7. Promote the candidate only when identity is `passed`, staging hashes/cleanup are recorded when staging was used, and the text reaches the readable threshold. Otherwise return `partial` or `failed` with identity `unverified`/`failed`.
 

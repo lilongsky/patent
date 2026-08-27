@@ -33,8 +33,26 @@ For a target without `local_pdf_path`, or a comparative task with `input_origin:
 4. Validate every downloaded payload as PDF; never pass an HTML error page to OCR.
 5. Only after Google page, direct PDF, and patentimages fail or are incomplete, use WebSearch for the exact query `"{doc_id} patent pdf full text"` and try WIPO, Espacenet, or a national patent office.
 6. Only after public sources fail, call EPO `get_patent_fulltext`. Do not use EPO early merely because the document is not a US patent. Never call EPO fulltext for a CN publication number; OPS fulltext rejects the CN country code.
-7. For PDF/image content, first call `mcp__PaddleOCR-VL__paddleocr_vl` with `workspace_root: "{workspace_root}"`, the absolute PDF path as `input_data`, the absolute `candidate_file` as `output_file`, and `file_type: "pdf"`. If that MCP is unavailable or returns an error, call `mcp__DeepSeek-OCR-2__paddleocr_vl` once with the identical arguments, including `workspace_root`. Both tools share the same input and output contract. Preserve claims, abstract, description, readable formulas, and locations of formula gaps. Validate readability and completeness, then atomically promote to `fulltext_output_file`.
-8. Never replace failed/unavailable OCR MCP calls with a local `python -m paddleocr`, package installation, or model download. Record each MCP failure; if both OCR MCPs fail, fail closed rather than retrying indefinitely.
+7. For PDF/image content, run the Fetch OCR bridge exactly once with the task-relative source and candidate paths:
+
+   ```sh
+   python3 .agents/skills/fetch-document/scripts/ocr_cli_bridge.py \
+     --workspace-root "{workspace_root}" \
+     --input-file "{input_file}" \
+     --output-file "{candidate_file}" \
+     --file-type "{file_type}"
+   ```
+
+   Set `file_type` to `pdf` for the downloaded/staged PDF and `image` for an image. The bridge
+   passes absolute paths to the configured MCP server and first invokes the
+   `mcp__PaddleOCR-VL__paddleocr_vl` backend; only a provider/tool/protocol failure or timeout
+   with no candidate invokes `mcp__DeepSeek-OCR-2__paddleocr_vl` once. Copy the bridge's `attempts`
+   entries unchanged into the result OCR attempts (`source` is the exact MCP provenance). Do not call either MCP directly or use `tool_search`.
+   Preserve claims, abstract, description, readable formulas, and locations of formula gaps.
+   Validate readability and completeness, then atomically promote to `fulltext_output_file`.
+8. Never replace a bridge/provider failure with a local `python -m paddleocr`, package installation,
+   or model download. If both OCR providers fail, including if both OCR MCPs fail, fail closed rather than
+   retrying indefinitely.
 
 Every online-acquisition result must show the actual Google Patents attempt, including failures.
 

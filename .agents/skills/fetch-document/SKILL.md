@@ -17,6 +17,33 @@ For `proactive_amended_claims`, read [references/proactive-amendment.md](referen
 
 Do not read references for other modes. The fetch agent's common hard constraints remain authoritative.
 
+## OCR bridge for PDF and image inputs
+
+所有需要 OCR 的 Fetch mode 必须调用以下受控 CLI；模型不得直接调用
+`mcp__PaddleOCR-VL__paddleocr_vl`、`mcp__DeepSeek-OCR-2__paddleocr_vl`，也不得使用
+`tool_search` 发现或调用 OCR 工具：
+
+```sh
+python3 .agents/skills/fetch-document/scripts/ocr_cli_bridge.py \
+  --workspace-root "{workspace_root}" \
+  --input-file "{input_file}" \
+  --output-file "{candidate_file}" \
+  --file-type "{file_type}"
+```
+
+`workspace_root` 必须是任务消息给出的绝对案件根；`input_file` 和 `output_file`
+必须是 task-relative 路径，且 `file_type` 必须与输入后缀匹配（`pdf` 或 `image`）。
+bridge 在启动 provider 前完成路径、workflow state、symlink 和不可变输出检查，随后
+从本仓库 `.codex/config.toml` 读取两个 OCR server 命令，以 stdio JSON-RPC 调用
+`paddleocr_vl`。它先调用 `mcp__PaddleOCR-VL__paddleocr_vl`，只有 provider/tool/protocol
+failure 或 timeout 且 candidate 尚未生成时才最多调用一次
+`mcp__DeepSeek-OCR-2__paddleocr_vl`。stdout 只有紧凑 JSON summary/provenance，绝不
+包含 OCR 正文；bridge 不写 result JSON、正式全文、workflow state 或 Compare artifact。
+
+Fetch 必须将 bridge 返回的 `attempts` 原样复制到结果合同的 OCR attempts；每项使用
+`source` 键，值为精确 MCP provenance，并继续由本 mode 完成 candidate 可读性/完整性/身份核验，再按本合同 promotion 到
+`fulltext_output_file`。bridge 成功不等于 Fetch 成功全文。
+
 For every mode:
 
 1. Process one document and one immutable attempt.

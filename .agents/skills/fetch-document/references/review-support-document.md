@@ -13,8 +13,12 @@ It is not a patent, NPL, D1/D2, common-knowledge evidence, a `prior_art_literatu
 1. Require `task_key: "fetch_support_{support_doc_id}"` and an attempt-local `candidate_file` / `fulltext_output_file`. `support_doc_id` is a lowercase slug matching `[a-z0-9][a-z0-9-]{0,63}` and never uses an `NPL:` prefix.
 2. Resolve `source_path` only from the exact `manual_inputs/review_support_document/<source_sha256>.<suffix>` path returned by `scripts/prepare_manual_input.py --kind review_support_document`. Verify the path, bytes, and SHA-256 beneath the explicit `workspace_root` before reading.
 3. Do not call WebFetch, WebSearch, EPO, or Anna and do not search for substitutes. Normalize the supplied file only:
-   - PDF: extract embedded text where reliable; otherwise use PaddleOCR-VL and at most one DeepSeek OCR fallback.
-   - Image: use the same OCR order.
+   - PDF: extract embedded text where reliable; otherwise run `python3 .agents/skills/fetch-document/scripts/ocr_cli_bridge.py --workspace-root "{workspace_root}" --input-file "{input_file}" --output-file "{candidate_file}" --file-type "pdf"`.
+   - Image: run the same bridge command with `--file-type "image"`.
+   - The bridge invokes `mcp__PaddleOCR-VL__paddleocr_vl` first and uses
+     `mcp__DeepSeek-OCR-2__paddleocr_vl` at most once only after a provider/tool/protocol failure
+     or timeout with no candidate. Copy the bridge's `attempts` entries unchanged (`source`
+     retains the exact MCP provenance). Do not call either MCP directly or use `tool_search`.
    - HTML, Markdown, or text: remove obvious navigation noise and preserve headings, tables, labels, and user-authored statements.
 4. Write normalized Markdown to `candidate_file`, check readability and source fidelity, and promote it to `fulltext_output_file` only after validation. Do not add factual claims, publication dates, prior-art status, feature matches, or legal conclusions.
 

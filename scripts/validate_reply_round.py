@@ -78,8 +78,9 @@ CASE_DOCUMENT_ATTEMPT_RE = re.compile(
 )
 CLAIM_MARKER_RE = CLAIM_ANCHOR.CLAIM_MARKER_RE
 
-RECHECK_TASK_RE = re.compile(r"^reply-(feature|compare|judge):oa_(\d{2})(?::([A-Za-z0-9._:-]+))?$")
+RECHECK_TASK_RE = re.compile(r"^reply-(feature|compare|judge):oa_(\d{2})(?::([A-Za-z0-9._:/-]+))?$")
 RECHECK_DOC_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+RECHECK_DOI_DOC_ID_RE = re.compile(r"^NPL:10\.[0-9]{4,9}/[A-Za-z0-9._:/-]+$")
 CASE_TASK_RE = re.compile(r"^case-document:oa_(\d{2}):([a-z0-9_]+)$")
 OUTCOMES = {"negative", "mixed", "overcome", "unassessable"}
 PRECHECK_ROUTES = {
@@ -393,7 +394,16 @@ def reply_task_key(kind: str, notice_round: int) -> str:
 
 def recheck_task_key_fs(doc_id: str) -> str:
     """Map a logical document id to a deterministic, collision-free key."""
-    if not isinstance(doc_id, str) or RECHECK_DOC_ID_RE.fullmatch(doc_id) is None:
+    if not isinstance(doc_id, str):
+        raise ValueError("document id is invalid for a recheck filesystem key")
+    if "/" in doc_id:
+        doi_match = RECHECK_DOI_DOC_ID_RE.fullmatch(doc_id)
+        suffix = doc_id.split("/", 1)[1] if doi_match is not None else ""
+        if doi_match is None or any(part in {"", ".", ".."} for part in suffix.split("/")):
+            raise ValueError("document id is invalid for a recheck filesystem key")
+        # A slash-bearing DOI is always encoded as one filename component.
+        return "~" + "".join(f"{ord(char):02X}" for char in doc_id)
+    if RECHECK_DOC_ID_RE.fullmatch(doc_id) is None:
         raise ValueError("document id is invalid for a recheck filesystem key")
     if re.fullmatch(r"NPL:arXiv:\d{4}\.\d{5}", doc_id):
         return doc_id.replace(":", "_").replace(".", "_")

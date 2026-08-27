@@ -12,9 +12,9 @@ Do not search for substitutes or related documents.
 
 1. Resolve the case-relative `fulltext_path` beneath `workspace_root`. A user file must first be imported with `scripts/prepare_manual_input.py --kind external_document`; any pointer not resolved beneath the explicit `workspace_root` (including project-relative, absolute, or escaping paths) is invalid for new entries.
 2. Prefer the registered local file:
-   - PDF/image: extract with PaddleOCR-VL using the explicit `workspace_root` and absolute paths under that case root; if it is unavailable or returns an error, call `mcp__DeepSeek-OCR-2__paddleocr_vl` once with identical arguments.
+   - PDF/image: run `python3 .agents/skills/fetch-document/scripts/ocr_cli_bridge.py --workspace-root "{workspace_root}" --input-file "{input_file}" --output-file "{candidate_file}" --file-type "{file_type}"`. The bridge passes absolute paths under that case root, invokes `mcp__PaddleOCR-VL__paddleocr_vl` first, and invokes `mcp__DeepSeek-OCR-2__paddleocr_vl` at most once only after a provider/tool/protocol failure or timeout with no candidate. Do not call either MCP directly or use `tool_search`.
    - Keep any hash-verified OCR staging, candidate, and restored artifact under the exact `workspace_root`; never use a global configured OCR root, process cwd, or a guessed sibling case.
-   - Record the source, staged, candidate, and cleanup hashes/status in the fetch attempt. Never pass the worktree path to the OCR MCP or change user-level MCP configuration.
+   - Copy the bridge's `attempts` entries unchanged into the fetch attempt (`source` retains the exact MCP provenance), alongside source, staged, candidate, and cleanup hashes/status. Never pass the worktree path to the OCR MCP or change user-level MCP configuration.
    - HTML: extract the document body and normalize to Markdown in `candidate_file`.
    - Markdown/TXT: remove obvious navigation noise and write the candidate.
 3. If no local file is available, try only the exact registered URL. Do not expand into keyword or title search.

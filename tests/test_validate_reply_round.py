@@ -2036,6 +2036,26 @@ class ReplyRoundValidationTest(unittest.TestCase):
         VALIDATOR.validate_reply_task_bindings(self.root, self.state, self.state["reply_rounds"], binding_errors)
         self.assertEqual(binding_errors, [])
 
+    def test_recheck_task_key_fs_hex_encodes_doi_slash_and_rejects_path_like_ids(self):
+        doi = "NPL:10.1109/ICDAR.2017.347"
+        self.assertEqual(
+            VALIDATOR.recheck_task_key_fs(doi),
+            "~4E504C3A31302E313130392F49434441522E323031372E333437",
+        )
+        self.assertIsNotNone(
+            VALIDATOR.RECHECK_TASK_RE.fullmatch(f"reply-compare:oa_03:{doi}")
+        )
+        self.assertEqual(VALIDATOR.recheck_task_key_fs("CN123A"), "CN123A")
+        for invalid_doc_id in (
+            "NPL:foo/../../bar",
+            "NPL:10.1109/foo/../../bar",
+            "NPL:10.1109//foo",
+            "NPL:10.1109/foo?bar",
+            "NPL:10.1109/foo\\bar",
+        ):
+            with self.assertRaises(ValueError):
+                VALIDATOR.recheck_task_key_fs(invalid_doc_id)
+
     def enable_unique_hypothesis_recheck(self):
         self.json_path("amendment_review").write_text(json.dumps(self.amendment()), encoding="utf-8")
         amendment_path, task_info, feature_path, compare_path, judge_path = self.enable_material_recheck()
