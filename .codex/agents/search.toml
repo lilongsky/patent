@@ -420,3 +420,104 @@ keywords="ta=机器学习 AND ta=分类"
 AMiner/论文检索已由独立的 `paper` / `pscreen` 论文分支承担。`search` 仅在 novelty/common、真实 PatSnap fallback，或当前 selected gap 的 accepted PatSnap enrichment 中执行 EPO 专利检索；accepted gap 路径在 Screen 前完成 publication-number handoff、EPO 摘要 evidence 和 v2 enrichment；不调用 AMiner 或产生 article/DOI 候选。
 
 '''
+[mcp_servers."DeepSeek-OCR-2"]
+command = "/opt/homebrew/bin/python3"
+enabled = false
+args = [
+  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "deepseek",
+  "--",
+  "/Users/longskyli/.local/bin/uv",
+  "run",
+  "--directory",
+  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/deepseek_ocr_lmstudio",
+  "python",
+  "main.py",
+]
+tool_timeout_sec = 1200
+env_vars = [
+  "LMSTUDIO_OCR_BASE_URL",
+  "LMSTUDIO_OCR_MAX_TOKENS",
+  "LMSTUDIO_OCR_MODEL_IDENTIFIER",
+  "LMSTUDIO_OCR_MODEL_KEY",
+  "LMSTUDIO_OCR_PROMPT",
+  "LMSTUDIO_OCR_TIMEOUT",
+  "UV_CACHE_DIR",
+  "UV_TOOL_DIR",
+]
+omit_tools_from = ["deferred"]
+
+[mcp_servers."PaddleOCR-VL"]
+command = "/opt/homebrew/bin/python3"
+enabled = false
+args = [
+  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "paddleocr",
+  "--",
+  "/Users/longskyli/.local/bin/uv",
+  "run",
+  "--directory",
+  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/paddleocr_direct",
+  "python",
+  "main.py",
+]
+tool_timeout_sec = 360
+env_vars = [
+  "PADDLEOCR_ACCESS_TOKEN",
+  "PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN",
+  "PADDLEOCR_SERVER_URL",
+  "PADDLEOCR_TIMEOUT",
+  "UV_CACHE_DIR",
+  "UV_TOOL_DIR",
+]
+omit_tools_from = ["deferred"]
+
+[mcp_servers.aminer_mcp]
+command = "/Users/longskyli/.local/bin/uv"
+enabled = false
+args = [
+  "run",
+  "--directory",
+  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac",
+  "python",
+  "aminer_mcp/main.py",
+]
+env_vars = ["AMINER_API_KEY", "AMINER_TOKEN", "UV_CACHE_DIR", "UV_TOOL_DIR"]
+omit_tools_from = ["deferred"]
+
+[mcp_servers.annas]
+command = "/opt/homebrew/bin/python3"
+enabled = false
+args = [
+  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "anna",
+  "--",
+  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/annas-mcp/annas-mcp",
+  "mcp",
+]
+env_vars = ["ANNAS_BASE_URL", "ANNAS_SECRET_KEY"]
+omit_tools_from = ["deferred"]
+
+[mcp_servers.epo]
+command = "/opt/homebrew/bin/python3"
+enabled = true
+args = [
+  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "epo",
+  "--",
+  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
+]
+env_vars = ["EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"]
+omit_tools_from = ["deferred"]
+
+[mcp_servers."patsnap-search-mcp"]
+command = "/opt/homebrew/bin/python3"
+enabled = true
+args = [
+  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "patsnap",
+  "--",
+  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp",
+]
+env_vars = ["PATSNAP_API_KEY"]
+omit_tools_from = ["deferred"]
