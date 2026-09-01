@@ -168,13 +168,15 @@ def authoritative_context(task_root: Path, state: dict, task_key: str, attempt_i
     if not isinstance(route, dict):
         raise AssemblyError("gap route is not registered")
     targets = route.get("target_feature_ids")
-    semantic_targets = semantic.get("target_feature_ids")
-    if semantic_targets is not None and (not isinstance(semantic_targets, list) or sorted(semantic_targets) != sorted(targets or [])):
-        raise AssemblyError("semantic gap targets do not match the authoritative route")
-    if not isinstance(targets, list) or not targets or len(set(targets)) != len(targets):
+    if not VALIDATOR.is_unique_string_list(targets):
         raise AssemblyError("gap route targets are required")
-    retrieval_targets = semantic.get("retrieval_target_feature_ids", targets)
-    if not isinstance(retrieval_targets, list) or not retrieval_targets or len(set(retrieval_targets)) != len(retrieval_targets) or not set(retrieval_targets) <= set(targets):
+    semantic_targets = semantic.get("target_feature_ids")
+    if semantic_targets is not None and (not VALIDATOR.is_unique_string_list(semantic_targets) or set(semantic_targets) != set(targets)):
+        raise AssemblyError("semantic gap targets do not match the authoritative route")
+    if "retrieval_target_feature_ids" not in semantic:
+        raise AssemblyError("semantic retrieval targets are required")
+    retrieval_targets = semantic.get("retrieval_target_feature_ids")
+    if not VALIDATOR.is_unique_string_list(retrieval_targets) or not set(retrieval_targets) <= set(targets):
         raise AssemblyError("semantic retrieval targets must be a non-empty route subset")
     retrieval_targets = sorted(retrieval_targets)
     cutoff = state.get("prior_art_cutoff_date")
@@ -1199,6 +1201,7 @@ def _assemble_with_handles(
             "search_goal": "gap_search",
             "input_feature": feature,
             "gap_route_id": route_id,
+            "retrieval_target_feature_ids": context["retrieval_targets"],
             "prior_art_cutoff_date": cutoff,
             "patsnap_queries": [query_by_id[key] for key in sorted(query_by_id, key=lambda key: _query_order(query_by_id[key]))],
             "patsnap_calls": calls,

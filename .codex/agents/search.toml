@@ -115,8 +115,8 @@ This is the complete binding contract for the `search` Codex custom agent. Use o
 
 #### Search v3 result 顶层合同（当前 selected contract-5 patent gap）
 
-- 必填 key 只能是：`retrieval_contract_version`、`task_key`、`attempt_id`、`round_id`、`search_goal`、`input_feature`、`gap_route_id`、`prior_art_cutoff_date`、`patsnap_queries`、`patsnap_calls`。
-- 可选 key 只能是：`fallback_reason`、`fallback_source_files`、`search_queries`、`query_diversity`、`query_diagnostics`、`enrichment_manifest`、`retrieval_target_feature_ids`。accepted PatSnap 必须有 `query_diagnostics` 和 `enrichment_manifest`。
+- 必填 key 只能是：`retrieval_contract_version`、`task_key`、`attempt_id`、`round_id`、`search_goal`、`input_feature`、`gap_route_id`、`retrieval_target_feature_ids`、`prior_art_cutoff_date`、`patsnap_queries`、`patsnap_calls`。
+- v3 必须显式提供 `retrieval_target_feature_ids`，且为 authoritative route 的非空唯一子集；缺失或非法直接契约失败，不得回退到完整 route。可选 key 只能是：`fallback_reason`、`fallback_source_files`、`search_queries`、`query_diversity`、`query_diagnostics`、`enrichment_manifest`。accepted PatSnap 必须有 `query_diagnostics` 和 `enrichment_manifest`。
 - 严禁写入 v2/汇报字段：`status`、`api_calls`、`base_docs`、`target_features`、`excluded_doc_ids`、`feedback_basis`、`preview`、`non_patent_search`。这些信息只能出现在给协调者的极简文本汇报，不得进入 v3 `result.json`。
 - `input_feature` 必须精确为 `{task_key, attempt_id, result_file, sha256}`，绑定本 attempt 实际读取的 selected Feature bytes。`sha256` 必须对磁盘文件的原始 bytes 计算（例如 `shasum -a 256` 的首列），不得对解析/重排/重新序列化后的 JSON 或展示文本计算；写结果前再次核对文件未变化。
 - `patsnap_queries[]` 必须精确为 `{query_id, scope, query_text, expression_source, term_groups}`，仅在合法例外时增加 `narrow_syntax_exception_reason`；`scope` 精确为 `{gap_route_id, language, purpose, target_feature_ids}`，`term_groups[]` 精确为 `{target_feature_id, terms, source}`。
@@ -125,7 +125,7 @@ This is the complete binding contract for the `search` Codex custom agent. Use o
 - 写 `result.json` 前必须先在内存中按上述 allowlist 自检；不要从下方“历史 Search v2”样例复制任何 key。
 - 正式 `output_file` 不得直接首写。先把完整结果写为 `{attempt_dir}/result.preflight.json`，从项目根目录运行 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}" --search-attempt-draft "{absolute_result_preflight_path}"`；只有输出 `workflow contract: OK` 才用一次同目录原子 `mv` 将该草稿发布为任务指定的 `output_file`。preflight 失败时只修草稿或新建正确的非 evidence artifact，不得重做已经成功的 provider 调用，也不得发布无效 result。
 - Search 结果的机械字段必须由 `python3 scripts/assemble_search_v3_draft.py` 生成：先把 route、accepted/semantic 选择写成独立 semantic handoff，再传入 canonical compiler 生成的 `query_dir`、当前 attempt evidence、selected Feature 和注册的 task/attempt。assembler 从 typed P002/EPO evidence 绑定 query 顺序、相对路径、provider hash、fallback reason、accepted 状态和唯一 `query_diagnostics`；agent 不得手填这些字段，也不得把旧 `result.preflight.json` 当模板复制。调用形状为 `python3 scripts/assemble_search_v3_draft.py --task "{workspace_root}" --attempt-dir "{absolute_attempt_dir}" --feature "{absolute_feature_result_file}" --semantic "{absolute_semantic_handoff}" --query-dir "{absolute_query_dir}" --task-key "{task_key}" --attempt-id "{attempt_id}" [--inherit-evidence-file "{task_relative_prior_probe}" ...] --output "{absolute_attempt_dir}/result.preflight.json"`，随后仍须运行上面的 result-draft preflight。
-- semantic handoff 必须保留完整 authoritative `target_feature_ids`，并增加 `retrieval_target_feature_ids`（非空子集）。assembler 只把 retrieval subset 编入 P002，route 集合本身不被缩小；省略项没有候选证据时由 Screen 的 `unsearched_essential_feature_ids` 保持未覆盖状态。
+- semantic handoff 必须保留完整 authoritative `target_feature_ids`，并增加 `retrieval_target_feature_ids`（非空子集）。assembler 只把 retrieval subset 编入 P002，route 集合本身不被缩小；未列入 retrieval subset 的法律特征（如 carrier）仍随 `input_feature`/provenance 保留，但不进入本轮 Screen 的 `unsearched_essential_feature_ids` 或 `gap_features_for_search` 分母。
 
 #### M4 enrichment handoff（当前 selected patent-gap Search）
 

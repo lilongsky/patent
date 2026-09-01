@@ -38,7 +38,7 @@
 后续 `search` 必须同时接收来源轮次 `screen` 建议和 `compare` 全文确认。两者冲突时，以 `compare` 为准。
 
 - 当前仍在 `novelty_search` 且 `search` / `screen` / `compare` 任一侧显示覆盖不足、`screen` 要求重搜、`screen` 有 `novelty_stop_blocker`、或 `compare` 仍有必要特征缺失/部分公开：创建新的 `novelty_search` round 补覆盖。
-- selected screen/compare 显示仍有检索方向时，协调者写 `search_work_pending=true`，并按本文件的 Gap Source Routing 为实际缺口解析来源顺序；accepted query 未覆盖 authoritative `retrieval_target_feature_ids`（缺省才回退完整 `target_features`）、ungrounded/narrowing 或 unavailable/unassessed/provider 缺证时才写 `coverage_gap_exists=true`。完整必要特征和 carrier 只作法律 provenance，不得把单篇未披露事实当检索失败。
+- selected screen/compare 显示仍有检索方向时，协调者写 `search_work_pending=true`，并按本文件的 Gap Source Routing 为实际缺口解析来源顺序；当前 v3 只接受 Search 明确提供且已验证的 `retrieval_target_feature_ids`，缺失或非法时契约失败，不得回退完整 `target_features`。accepted query 未覆盖该检索子集、ungrounded/narrowing 或 unavailable/unassessed/provider 缺证时才写 `coverage_gap_exists=true`。完整必要特征和 carrier 只作法律 provenance，不得把单篇未披露事实当检索失败。
 - `gap_search` 必须冻结 `gap_route_id`、`base_docs`、`target_features`、`source_round_id`、`previous_a_result_files`。
 - `novelty_search` 和 `gap_search` 可并行，但各自完整执行 `search -> screen -> fetch -> compare`；`gap_search` 不替代 `novelty_search`，也不计入 novelty 的连续无进展终止计数。
 
@@ -58,7 +58,7 @@
 - contract-5 新建 selected gap patent round 必须由 state-owned `current_patent_gap_round_id` 明确指向唯一 `round_NNN` entry；该 entry 必须是 `source: patent`、`search_goal: gap_search`、`retrieval_contract_version: 3`，并唯一反向绑定 selected v3 `search_task_key` / `screen_task_key`。validator 对每个 authoritative round 都要求 selected Search/Screen 版本匹配其 marker（marker3 为 v3，显式 legacy marker2 为 v2），非 selected attempt 保持 v2/v3 兼容；validator 只用这个 state pointer 选择当前轮，绝不按序号、dict 顺序、attempt 名或 result.round_id 推导；result.round_id 只能与权威 round 相等。历史 artifact 可读不等于当前覆盖完成，不能单独证明当前检索覆盖完成；state 只有在该 pointer 指向 marker3 并闭合 selected Search/Screen v3 时才可宣称当前 gap 已完成。
 - 当前 selected EPO fallback v3 的 accepted query 必须引用 EPO MCP 新 raw `SearchOutput`：`evidence_schema_version: 3`、`request.original_keywords`、`request.normalized_cql`、`request.cutoff`、`request.max_results`、`request.output_path`、tool-generated `query_id`/`query_sha256`/`request_sha256`、`results[*].rank`、`total_results` 和 `range`；Search 的 `log_file`/`raw_sha256` 必须与一次读取的 raw path/bytes 完全匹配，历史 v2 raw 不倒读该 schema。
 - selected `feature` 为 `retrieval_contract_version: 3`、`feature_scope: "claim_only"` 且每个 F 的 `claim_quote` 已通过 `task_info.json.claims` 锚定校验；selected `search` / `screen` 必须匹配权威 round marker。既有 Feature v2/`attempt_legacy_001` 可继续提供历史候选与证据，但不能启动新的检索链或单独证明当前检索覆盖完成。
-- `search` 的 accepted CQL 覆盖分母是 authoritative `retrieval_target_feature_ids`（未提供时才回退完整 `target_features`）；显式 carrier 不因不进入检索式而制造 `unsearched_essential_feature_ids`。完整 route 仍保留作法律 provenance，由 `claim_relations`/Judge 审查方法到装置、介质、产品的对应限制。
+- `search` 的 accepted CQL 覆盖分母是 authoritative `retrieval_target_feature_ids`；当前 v3 缺失或非法时契约失败，不得回退完整 `target_features`。显式 carrier 不因不进入检索式而制造 `unsearched_essential_feature_ids`。完整 route 仍保留作法律 provenance，由 `claim_relations`/Judge 审查方法到装置、介质、产品的对应限制。
 - `search` 的 `covered_feature_ids`、`screen` 的 `coverage_observations` 交叉检查后，不存在 accepted query 未覆盖、ungrounded/narrowing 或 unavailable/unassessed/provider 缺证等质量障碍；compare 的 `unmatched_features` / `partially_matched_features` / `feature_matrix` 仅记录单篇披露事实。它们只有在形成且预算内仍授权的检索方向时才写 `search_work_pending`，受控 stagnation/max budget 可完成并记录 termination/局限。
 - 机器翻译表达轨与地道英文表达轨均有 accepted 查询，且核心词组实质不同；novelty search 还须有 accepted 功能链查询。
 - 至少一条 accepted 召回查询不以 CPC/IPC 为必要条件；至少一条 accepted 查询保持权利要求概念的原始抽象层级，不由下位实现、实施例或推定代理词收窄。
@@ -66,7 +66,7 @@
 - `screen` 未指出仍有未检索的关键特征簇，且未要求继续 `novelty_search`。
 
 以下任一情况禁止将 `novelty_search` 写为 `completed`：
-- `search` 的 accepted query 未覆盖某个 authoritative `retrieval_target_feature_ids`（缺省时为 `target_features`）。完整法律 route 的必要特征和 carrier 不因不进入检索式而触发该门。
+- `search` 的 accepted query 未覆盖某个 authoritative `retrieval_target_feature_ids`。完整法律 route 的必要特征和 carrier 不因不进入检索式而触发该门。
 - `screen` 输出 `unsearched_essential_feature_ids` 非空、质量障碍或 `novelty_stop_blocker=true`；单独 `re_search_needed=true` 只表示 `search_work_pending`。
 - `compare` 只确认单篇文献缺失/部分公开本身，不禁止 completed；只有它同时形成仍授权的检索方向且尚未完成该方向时，才写 `search_work_pending` 并阻止确定性终止。
 

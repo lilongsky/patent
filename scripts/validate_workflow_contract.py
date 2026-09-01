@@ -199,8 +199,8 @@ EXPRESSION_PURPOSES = {
     "native_expression_proximity": "feature_native_en+synonyms_en",
 }
 _CLEAN_CN_TERM_RE = re.compile(r"^[\u3400-\u9fffA-Za-z0-9](?:[\u3400-\u9fffA-Za-z0-9 /-]*[\u3400-\u9fffA-Za-z0-9])?$")
-V3_RESULT_REQUIRED_KEYS = {"retrieval_contract_version", "task_key", "attempt_id", "round_id", "search_goal", "input_feature", "gap_route_id", "prior_art_cutoff_date", "patsnap_queries", "patsnap_calls"}
-V3_RESULT_OPTIONAL_KEYS = {"fallback_reason", "fallback_source_files", "search_queries", "query_diversity", "query_diagnostics", "enrichment_manifest", "inherited_evidence", "retrieval_target_feature_ids"}
+V3_RESULT_REQUIRED_KEYS = {"retrieval_contract_version", "task_key", "attempt_id", "round_id", "search_goal", "input_feature", "gap_route_id", "retrieval_target_feature_ids", "prior_art_cutoff_date", "patsnap_queries", "patsnap_calls"}
+V3_RESULT_OPTIONAL_KEYS = {"fallback_reason", "fallback_source_files", "search_queries", "query_diversity", "query_diagnostics", "enrichment_manifest", "inherited_evidence"}
 V3_PURPOSES = {"gap_feature_proximity", "gap_feature_proxy", "gap_technical_relation"}
 V3_EXCEPTIONS = {"single_target_feature_no_sen", "single_word_group_no_w2", "explicit_proximity_relation"}
 V3_EVIDENCE_KEYS = {"schema_version", "evidence_schema_version", "provider", "tool", "recorded_at", "query_sha256", "pub_date_before", "call_role", "call_receipt", "query_validation", "request", "response"}
@@ -3428,7 +3428,7 @@ def _v3_route_context(
     round_id: str,
     round_state: dict,
     errors: list[str],
-) -> tuple[str, set[str]] | None:
+) -> tuple[str, set[str], set[str]] | None:
     cutoff = result.get("prior_art_cutoff_date")
     valid_cutoff = _v3_date(cutoff)
     require(valid_cutoff, f"{result_path}: prior_art_cutoff_date must be a real YYYYMMDD date", errors)
@@ -3443,9 +3443,14 @@ def _v3_route_context(
     if not isinstance(route, dict) or not is_unique_string_list(targets):
         errors.append(f"{result_path}: gap_route_id/route target is invalid")
         return None
+    retrieval_targets = result.get("retrieval_target_feature_ids")
+    valid_retrieval_targets = is_unique_string_list(retrieval_targets) and set(retrieval_targets) <= set(targets)
+    require(valid_retrieval_targets, f"{result_path}: retrieval_target_feature_ids must be a non-empty unique route subset", errors)
+    if not valid_retrieval_targets:
+        return None
     require(feature_ids.issuperset(set(targets)), f"{result_path}: route target is absent from Feature", errors)
     require(round_state.get("search_goal") == "gap_search" and round_state.get("gap_route_id") == route_id and round_state.get("search_task_key") == task_key and round_state.get("source") == "patent" and round_id == result.get("round_id"), f"{result_path}: route/round pointer mismatch", errors)
-    return cutoff, set(targets)
+    return cutoff, set(targets), set(retrieval_targets)
 def _v3_validate_query(result_path: Path, query: object, feature_map: dict[str, dict], route_id: str, route_targets: set[str], errors: list[str]) -> dict | None:
     label = f"{result_path}: patsnap query"
     if not _v3_keys(query, {"query_id", "scope", "query_text", "expression_source", "term_groups"}, {"narrow_syntax_exception_reason"}, label, errors): return None
@@ -5086,19 +5091,19 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
     features = _v3_feature_context(task_dir, state, result_path, result, task, attempt_id, errors)
     route = _v3_route_context(task_dir, state, result_path, result, set(features or {}), task_key, round_id, round_state, errors) if features is not None else None
     if features is None or route is None: return None
-    cutoff, route_targets = route
+    cutoff, route_targets, retrieval_targets = route
     queries, calls = result.get("patsnap_queries"), result.get("patsnap_calls")
     require(isinstance(queries, list) and bool(queries) and isinstance(calls, list) and bool(calls), f"{label}: patsnap_queries/calls must be non-empty arrays", errors)
     if not isinstance(queries, list) or not isinstance(calls, list): return None
     by_query = {}
     for query in queries:
-        valid = _v3_validate_query(result_path, query, features, result["gap_route_id"], route_targets, errors)
+        valid = _v3_validate_query(result_path, query, features, result["gap_route_id"], retrieval_targets, errors)
         if valid is not None:
             require(valid["query_id"] not in by_query, f"{label}: query_id is duplicated", errors)
             by_query[valid["query_id"]] = valid
     target_union = set().union(*(set(query["scope"]["target_feature_ids"]) for query in by_query.values()))
-    require(bool(target_union) and target_union <= route_targets, f"{label}: query target union must be a non-empty subset of route targets", errors)
-    errors.extend(_v3_validate_relation_suite(by_query, target_union))
+    require(target_union == retrieval_targets, f"{label}: query target union must equal retrieval_target_feature_ids", errors)
+    errors.extend(_v3_validate_relation_suite(by_query, retrieval_targets))
     states = {qid: {"cap": 100, "over": 0, "last_accepted": None} for qid in by_query}
     identities, records = set(), []
     inherited = _v3_inherited_evidence_bindings(
@@ -5146,7 +5151,7 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
             _v3_probe_state(qstate, record)
     require(used_inherited == set(inherited), f"{label}: inherited evidence manifest must exactly match used calls", errors)
     errors.extend(_v3_validate_patsnap_call_order(by_query, calls))
-    errors.extend(_v3_validate_expansion_prerequisite(by_query, calls, records, states, target_union))
+    errors.extend(_v3_validate_expansion_prerequisite(by_query, calls, records, states, retrieval_targets))
     for qid, qstate in states.items():
         require(any(record.get("query_id") == qid and record.get("role") == "probe" for record in records), f"{label}: query {qid!r} has no probe call", errors)
     languages = {by_query[record["query_id"]]["scope"]["language"] for record in records if record["query_id"] in by_query}
@@ -5169,6 +5174,7 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
     diagnostics = {
         "features": features,
         "route_targets": route_targets,
+        "retrieval_targets": retrieval_targets,
         "accepted_feature_ids": accepted_feature_ids,
         **query_diagnostics,
     }
@@ -5372,6 +5378,8 @@ def _m4_validate_screen_business(
     covered_feature_ids = set(coverage.get("covered_feature_ids", [])) if isinstance(coverage.get("covered_feature_ids"), list) else set()
     if selected_feature_ids is not None:
         require(covered_feature_ids <= selected_feature_ids, f"{label}: covered_feature_ids must be selected Feature v3 IDs", errors)
+    if selected_feature_ids is not None and retrieval_feature_ids is not None:
+        require(retrieval_feature_ids <= selected_feature_ids, f"{label}: retrieval target IDs must be selected Feature v3 IDs", errors)
     if accepted_feature_ids is not None and retrieval_feature_ids is not None:
         require(covered_feature_ids <= accepted_feature_ids, f"{label}: covered_feature_ids must be covered by accepted Search query targets", errors)
     if attempted_tracks is not None and accepted_tracks is not None:
@@ -5649,7 +5657,7 @@ def validate_screen_v3_attempt(
         accepted_tracks=set(diagnostics["accepted_tracks"]),
         query_diagnostics=diagnostics,
         new_profile=new_profile,
-        retrieval_feature_ids=set(diagnostics.get("retrieval_targets", diagnostics["route_targets"])),
+        retrieval_feature_ids=set(diagnostics["retrieval_targets"]),
     )
     validate_screen_result(result_path, result, errors)
 

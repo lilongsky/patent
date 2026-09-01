@@ -97,6 +97,7 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         semantic = {
             "gap_route_id": "gap_route_001",
             "target_feature_ids": ["F1"],
+            "retrieval_target_feature_ids": ["F1"],
             "search_queries": {"epo": [
                 {
                     "purpose": purpose,
@@ -135,6 +136,7 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
         state["gap_source_routes"]["gap_route_001"]["target_feature_ids"] = ["F1", "F2"]
         semantic = json.loads(semantic_path.read_text(encoding="utf-8"))
         semantic["target_feature_ids"] = ["F1", "F2"]
+        semantic["retrieval_target_feature_ids"] = ["F1", "F2"]
         semantic_path.write_text(json.dumps(semantic, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertEqual(
             VALIDATOR.compile_patsnap_query_suite(
@@ -228,7 +230,7 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
                 provenance["query_id"] = query_ids[provenance["language"]]
         log_path.write_text(json.dumps(log, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         semantic_path = root / "semantic.json"
-        semantic_path.write_text(json.dumps({"gap_route_id": "gap_route_001", "target_feature_ids": ["F1"]}) + "\n", encoding="utf-8")
+        semantic_path.write_text(json.dumps({"gap_route_id": "gap_route_001", "target_feature_ids": ["F1"], "retrieval_target_feature_ids": ["F1"]}) + "\n", encoding="utf-8")
         attempt_dir = root / "attempts/search_round_001/attempt_001"
         (attempt_dir / "enriched_candidates.json").unlink(missing_ok=True)
         self.mark_search_running(root)
@@ -492,6 +494,23 @@ class SearchV3AssemblerBehaviorTest(unittest.TestCase):
             {"attempted_tracks", "accepted_tracks", "claim_scope_recall_query_present", "narrowing_terms_required_by_all_accepted_queries"},
         )
         self.assertEqual({target for query in result["patsnap_queries"] for target in query["scope"]["target_feature_ids"]}, {"F1"})
+        self.assertEqual(result["retrieval_target_feature_ids"], ["F1"])
+
+    def test_semantic_retrieval_subset_is_required_for_current_assembly(self):
+        root, attempt_dir, feature_path, query_dir, semantic_path = self.fixture()
+        semantic = json.loads(semantic_path.read_text(encoding="utf-8"))
+        semantic.pop("retrieval_target_feature_ids")
+        semantic_path.write_text(json.dumps(semantic, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(ASSEMBLER.AssemblyError):
+            ASSEMBLER.assemble(
+                root,
+                attempt_dir,
+                feature_path,
+                semantic_path,
+                query_dir,
+                "search:round_001",
+                "attempt_001",
+            )
 
     def test_retrieval_subset_accepts_priority_or_legacy_features(self):
         root, _, feature_path, query_dir, _ = self.fixture()

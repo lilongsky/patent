@@ -142,7 +142,7 @@ python3 scripts/update_workflow_state.py \
 | 有 selected `paper`、无 selected `pscreen` result | 启动 `pscreen` attempt |
 | `screen` 后文献无 selected F attempt | 只为该 doc 启动单篇 `fetch` attempt |
 | 任一 doc 的 selected F 成功但 selected compare 缺失 | 立即只为该 doc 启动单篇 `compare` attempt，不等待其余 fetch |
-| selected screen/pscreen/compare 显示仍有检索方向 | 写 `search_work_pending=true`，按 authoritative `retrieval_target_feature_ids`（缺省才回退完整 `target_features`）解析并登记 `gap_source_routes`，再启动该路由的优先来源；unavailable/unassessed 提升为 `need_fulltext` 时保持 work pending，全文成功 compare 后可清除，失败/放弃才明确写 `coverage_gap_exists=true`；只有 accepted query 未覆盖该检索子集、ungrounded/narrowing 或最终 unavailable/provider 缺证才写 coverage gap。完整必要特征和 carrier 保留为法律 provenance，不作自动检索分母。 |
+| selected screen/pscreen/compare 显示仍有检索方向 | 写 `search_work_pending=true`，当前 v3 按 Search 明确提供且已验证的 `retrieval_target_feature_ids` 解析并登记 `gap_source_routes`；缺失或非法字段由当前契约失败，不得静默回退完整 route。再启动该路由的优先来源；unavailable/unassessed 提升为 `need_fulltext` 时保持 work pending，全文成功 compare 后可清除，失败/放弃才明确写 `coverage_gap_exists=true`；只有 accepted query 未覆盖该检索子集、ungrounded/narrowing 或最终 unavailable/provider 缺证才写 coverage gap。完整必要特征和 carrier 保留为法律 provenance，不作自动检索分母。 |
 | 路由优先来源 `gap_search` 无候选/失败/达上限后仍有目标缺口 | 对该 route 的相同 `target_features` 启动后备来源；不得写 `not_needed` |
 | 论文自动获取失败，其他论文轮次结束后仍有相关缺口 | 按 `paper-branch.md` 设置 `manual_fulltext` barrier，提示用户提供本地全文或明确放弃 |
 | `manual_fulltext` barrier blocked 且用户提供本地文件 | 以文件 SHA-256 创建对应论文的新 manual fetch attempt；身份通过后只创建该篇新 compare attempt，再计算 barrier |

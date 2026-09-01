@@ -443,6 +443,7 @@ def canonical_v3_fixture(root, *, zh_total=10, en_total=10, search_selected="att
         "search_goal": "gap_search",
         "input_feature": {"task_key": feature_task_key, "attempt_id": "attempt_001", "result_file": feature_rel, "sha256": feature_sha},
         "gap_route_id": "gap_route_001",
+        "retrieval_target_feature_ids": ["F1"],
         "prior_art_cutoff_date": cutoff,
         "patsnap_queries": [
             {"query_id": "q_zh", "scope": {"gap_route_id": "gap_route_001", "language": "zh", "purpose": "gap_feature_proximity", "target_feature_ids": ["F1"]}, "query_text": zh_text, "expression_source": "feature_cn", "term_groups": [{"target_feature_id": "F1", "terms": ["数据聚合"], "source": "F1.feature_cn"}]},
@@ -1749,6 +1750,21 @@ class SearchV3FixtureTest(unittest.TestCase):
     def test_canonical_fixture_passes(self):
         root, _ = self.fixture()
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_current_v3_search_requires_explicit_retrieval_target_subset(self):
+        root, result_path = self.fixture()
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result.pop("retrieval_target_feature_ids")
+        result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("retrieval_target_feature_ids" in error for error in errors))
+
+        root, result_path = self.fixture()
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result["retrieval_target_feature_ids"] = ["F2"]
+        result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("retrieval_target_feature_ids" in error for error in errors))
 
     def test_empty_patsnap_data_is_zero_but_incomplete_data_is_not(self):
         root, result_path = self.fixture()
@@ -3323,6 +3339,45 @@ class M4EnrichmentValidationTest(unittest.TestCase):
             accepted_feature_ids={"F1"},
         )
         self.assertTrue(any("covered_feature_ids" in error for error in errors))
+
+    def test_screen_gap_uses_retrieval_subset_not_omitted_legal_feature(self):
+        result = valid_screen_result()
+        result.update({
+            "retrieval_contract_version": 3,
+            "task_key": "screen:round_001",
+            "attempt_id": "attempt_001",
+            "round_id": "round_001",
+            "search_goal": "gap_search",
+            "candidate_rankings": [{"candidate_key": "D1"}],
+        })
+        result["high_relevance"] = [{
+            "doc_id": "D1",
+            "doc_type": "patent",
+            "title": "Candidate",
+            "relevance_score": 0.9,
+            # F2 remains legal provenance but was intentionally not a retrieval target.
+            "matched_features": ["F2"],
+            "unmatched_features": [],
+            "technical_field_match": True,
+            "reason": "high relevance with direct evidence",
+        }]
+        result["new_candidate_doc_ids"] = ["D1"]
+        result["coverage_observations"].update({
+            "covered_feature_ids": [],
+            "unsearched_essential_feature_ids": [],
+            "gap_features_for_search": ["F1"],
+        })
+        result["re_search_needed"] = True
+        result["summary"] = "Coverage incomplete; re-search is required."
+        result["re_search_suggestion"] = {"reason": "search F1", "keyword_adjustment": "add F1"}
+        errors = []
+        VALIDATOR._m4_validate_screen_business(
+            Path("."), Path("screen.json"), result, errors,
+            selected_feature_ids={"F1", "F2"},
+            accepted_feature_ids={"F1"},
+            retrieval_feature_ids={"F1"},
+        )
+        self.assertEqual(errors, [])
 
     def test_bidirectional_pn_patent_id_alias_map_rejects_ambiguity(self):
         root, search_path, _ = self.fixture(identity_case=True)
