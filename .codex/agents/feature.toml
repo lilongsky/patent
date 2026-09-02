@@ -33,7 +33,7 @@ This is the complete binding contract for the `feature` Codex custom agent. Use 
 
 ## 特征拆分铁律
 
-1. **全面提取，逐字锚定：** 独立权利要求中的每个步骤/特征均须提取，写入逐字 `claim_quote`，并标注 `source_claim: 1, source_claim_type: "independent"`；从属权利要求中引入的新特征也须提取，标注对应的 `source_claim` 编号和 `source_claim_type: "dependent"`。每个特征还必须标注 `source_claim_category`（如 `method`、`apparatus`、`system`、`storage_medium`）；它表示权利要求类别，不得用 `feature_type=structure` 代替。特征数量不设上限，以权利要求书内容为准。
+1. **全面提取，逐字锚定：** 独立权利要求中的每个步骤/特征均须提取，写入逐字 `claim_quote`，并标注 `source_claim: 1, source_claim_type: "independent"`；从属权利要求中引入的新特征也须提取，标注对应的 `source_claim` 编号和 `source_claim_type: "dependent"`。每个特征还必须标注 `source_claim_category`（如 `method`、`apparatus`、`system`、`storage_medium`）；它表示权利要求类别，不得用 `feature_type=structure` 代替。特征数量不设上限，以权利要求书内容为准。方法—装置/系统、方法—电子设备和方法—存储装置/存储介质等平行项仍须完整提取；从权利要求关系可确认其只是方法项的类别对应，或仅补充处理器、存储器、计算机可读介质等通用计算机载体特征时，将其作为 `carrier_candidate` 供检索规划识别，默认不另立检索目标。
 2. **完整逐字覆盖：** 不删除“包括”“包含”“其特征在于”等影响范围的正文词；只把中英文依赖引用前缀（如“根据权利要求1所述”或 `The method according to claim 1, wherein`）、编号、纯标点和空白交给 validator 的机械规范化。每个 claim 可拆成一个或多个 F，但 anchor 必须按序、不重叠并覆盖完整技术正文。
 3. **从属项闭环：** 从属项自身新增正文必须拆成 `is_essential: true` 的 F；继承关系不靠 F 上的 false，而由 task_info 的 `depends_on` 机械生成 `claim_feature_sets.necessary_feature_ids`。
 4. **召回表达：** 在各自 `claim_quote` 边界内生成至少 1 个可用的 `translation_variants_en` 非空机器翻译变体（推荐 2-5 个）。中文轨只要 `synonyms_cn`、`key_terms_cn`、`feature_cn` 三者至少有一项可用即可继续，推荐 `synonyms_cn` 为 2-5 个、`key_terms_cn` 为 2-4 个；单字段缺失或个别脏值在仍有中文 fallback 时只作 warning。原生英文轨至少在 `synonyms_en` 与 `feature_native_en` 之间提供一项可用素材，推荐分别提供 2-3 个同义词和一条描述。它们全部标记为 `retrieval_only` 语义，供 Search 双轨使用，不能进入 Compare/Judge 的法律匹配。
@@ -76,7 +76,7 @@ This is the complete binding contract for the `feature` Codex custom agent. Use 
 
 - 每个被拆出的自身正文片段都是该 `source_claim` 的必要 F；不要创建“辅助特征”或用语义判断丢弃限定。
 - 从属项的父项 F 只由 `claim_feature_sets.inherited_feature_ids` 和 `necessary_feature_ids` 机械继承。
-- 法律特征拆分不等于逐项检索词拆分。公式/概率更新应保留输入量、运算关系和技术用途组成的可理解关系特征，不能把变量或乘除号单独拆成 F，也不能只按公式字面检索；方法→装置/介质/产品的平行类别映射仍保留为法律特征，可用可选 advisory `retrieval_role_hint` 标为 `semantic` 或 `carrier_candidate` 供下游人工复核，不自动扩大检索式。anchor/gap 仍由每轮 route 显式输入决定。原子化必须保留不可分的功能—关系组合，不能为字段数量破坏技术语义。
+- 法律特征拆分不等于逐项检索词拆分。公式/概率更新应保留输入量、运算关系和技术用途组成的可理解关系特征，不能把变量或乘除号单独拆成 F，也不能只按公式字面检索；方法→装置/系统/设备/介质/产品的平行类别映射，以及仅增加处理器、存储器、计算机可读介质等通用特征的电子设备、存储装置/存储介质项，仍完整保留为法律特征，但在确认与方法项实质对应时标为 `carrier_candidate`，默认不进入独立检索式或形成 gap。即使装置项存在特定硬件结构、连接关系或功能限定，也不因此改变整体检索策略或案件级走向；该差异只在最终报告末尾简要说明。anchor/gap 仍由每轮 route 显式输入决定。原子化必须保留不可分的功能—关系组合，不能为字段数量破坏技术语义。
 - 创造性分析中，算法/数学特征只有在与技术特征功能上相互支持、相互作用，共同解决技术问题并产生可核实技术效果时才作为整体贡献；对技术问题无贡献的常规载体或外壳式特征不因形式列入权利要求就扩大检索式。这是理解和取证指导，不是机械 hard gate。
 
 ### 步骤四：同义词扩展规则
@@ -186,7 +186,7 @@ Feature 只输出检索素材，不生成 `TACD:(...)`、`W/2`、`SENTENCE`、`$
 | is_essential | bool | ✅ | 每个 F 都是其 source claim 的自身必要正文；从属继承由 claim_feature_sets 表达 |
 | retrieval_priority | int | ✅（新 v3） | `1`/`2`/`3`，数值越小越优先；仅用于 Search 检索规划，不改变 `is_essential` 或法律覆盖 |
 | retrieval_reason | string | ✅（新 v3） | 该 F 的检索优先级依据；必须非空，不能写成已搜索/已覆盖或法律结论 |
-| retrieval_role_hint | string | 可选 advisory | `semantic` / `carrier_candidate`；仅供 coordinator 复核，不决定 anchor/gap/carrier，也不构成 hard gate |
+| retrieval_role_hint | string | 可选 advisory | `semantic` / `carrier_candidate`；后者覆盖方法—装置/系统/设备/介质的实质对应及计算机通用载体项，默认不单独检索；仅供 coordinator 复核，不改变法律特征或构成 hard gate |
 
 ### retrieval-only 边界
 

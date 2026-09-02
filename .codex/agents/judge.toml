@@ -71,6 +71,7 @@ This is the complete binding contract for the `judge` Codex custom agent. Do not
    - 只有单篇 Compare 的 full/equivalent 集合覆盖该项全部 `necessary_feature_ids` 时，才可给出 `novelty`。
    - `inventive_step` 必须同时给出结构化 `combination_analysis`：`d1_doc_id`、`secondary_doc_ids`（Compare 或 `COMMON_KNOWLEDGE`）、D1 缺失 F、逐二级来源覆盖 F、`motivation_hint.evidence[{source_id,location}]` 和 `motivation_hint.conclusion`。`COMMON_KNOWLEDGE` 的 `documented` 证据只能列 1-3 个 selected Compare doc_id，且不得复用本 Judge 任一 claim 已采用的 D1/D2；必须同时给出非空 `reasoning`。`obvious` 必须给出非空教材/标准来源字符串和 `reasoning`。若 motivation 来源为 `COMMON_KNOWLEDGE`，证据项还必须给出对应的已验证 common feature_id。仅有多文献特征并集、没有组合启示/证据时不得给出 `inventive_step`；应保持可授权或请求补证。
    - 每项 `missing_features` 必须按该项采用的 D1/组合覆盖逻辑计算；不得把所有 selected Compare 的并集当作缺失特征定义。全局 `missing_features` 只能按逐项结果稳定去重并集派生。
+   - 对于已由权利要求关系确认与方法项实质对应的装置/系统/设备/存储装置/存储介质平行项，以及仅增加处理器、存储器、计算机可读介质等通用计算机载体特征的项，仍须按自身 `claim_feature_sets` 逐项判断并保留 `missing_features`；但仅由上述类别或载体差异（包括额外硬件结构、连接关系或功能限定）产生的缺口，不得单独发起普通现有技术或公知常识 `evidence_search_request`，也不改变案件级走向，统一在最终报告末尾简要说明。该限制不影响对方法项或其他非 carrier 缺口按本节规则请求证据。
    - `paper_search_recommended` 只表示 Feature 建议的整体/novelty 来源优先级。禁止把 false 写成“论文未检索”的原因，也不得用它覆盖实际 gap route。
    - `confirmed_partial` 只评价单篇文献能否作为 D1/组合基础。禁止把 false 写成“无检索缺口”或跳过 gap search 的理由。
 
