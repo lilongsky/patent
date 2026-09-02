@@ -1,0 +1,130 @@
+# Patent Rounds
+
+每个专利检索轮次严格执行：`search -> screen -> fetch -> compare`。
+
+新 profile 的 round/attempt 记录应区分 `provider_calls_used`、`attempts_used` 和 `completed_substantive_rounds`。provider 调用和格式重试可以增加前两者；schema/格式失败 attempt 的 substantive round 必须为 `0`，只有通过输入、证据和结果校验后完成的业务检索才可递增 substantive round。validator 不得把失败 attempt 的存在误算为已完成业务轮。
+
+## 轮内屏障
+
+- `screen` 只做摘要筛选和建议，无权直接触发下一轮 `search`。
+- `screen.need_fulltext` 为空时，本轮 `a_confirmation_status = not_applicable_no_candidates`。
+- selected `screen.need_fulltext` 非空时，每篇文献的 selected F attempt 一到达 `success` 就立即启动该篇单文献 `compare`，不得等待同轮其余 `fetch`；到达 `abandoned` 的文献不启动 `compare`。
+- 必须等待每篇文献都有 selected compare attempt 到达 `completed` / `abandoned`，协调者才能形成 `a_confirmation`。
+- 只有当前轮达到 `a_confirmed` 或 `completed`，才能创建后续 `search` round。
+- 同轮不同文献的多个单文献 `fetch`、单文献 `compare` 可交错并发；同一文献必须保持 `fetch -> compare` 依赖，同一 attempt 不得重复启动，也不得让同一 `round_id` 的后续 search/judge 阶段抢跑。
+
+## 文献去重
+
+- 以规范化 `doc_id` 为主键；有专利族标识时保留公开文本最完整且日期合格的一件。
+- 同一文献被多个 round 命中时，只追加 `source_round_ids` / `search_goals`；已有合格 selected F/compare attempt 时复用其指针，不得重复启动或覆盖。
+- 已有 selected 全文但 selected compare 未完成，只启动单文献 compare attempt；已有合格 selected compare 则复用。
+- `optional_fulltext` 默认只登记，不阻塞 `judge`，也不能清除 unavailable/unassessed 证据障碍；只有协调者提升为 `need_fulltext` 后才进入 `fetch` / `compare`。
+- unavailable/unassessed 候选进入 `need_fulltext` 时，当前状态是 `search_work_pending`，不能直接形成永久 coverage gap；全文成功并完成 compare 后可清除该障碍，全文失败或放弃则由协调者明确写 `coverage_gap_exists=true`。仅进入 `optional_fulltext` 仍算未解决，不得解锁 Judge。
+- 目标专利、公开日等于或晚于 `prior_art_cutoff_date` 的文献、`judge` 指定排除的 D1/D2 不得进入候选队列。
+
+## 用户直接指定的对比专利
+
+- 用户只给出对比专利公开号时，直接创建单篇 `fetch -> compare`，设置 `input_origin: "user_publication_id"`，`batch_id` / `d_result_file` 均为 `null`；不得伪造 Search/Screen 产物。该文献可用于比对，但不替代正常检索覆盖。
+- Search/Screen 选中的普通候选必须设置 `input_origin: "screen_selected"`，并保留非空 `batch_id` / `d_result_file`。
+
+- 本地专利 PDF 以 `round.source: "user_provided_local_pdf"` 登记，仍走 `comparative_docs` 和 `fetch_{doc_id}` 命名空间，不得改走 `external_document` 或添加 `NPL`。
+- 协调者先用 `scripts/prepare_manual_input.py --kind patent_pdf` staging；在单篇 `doc_task` 中设置 `input_origin: "user_local_pdf"` 并传入 helper 返回的 task-relative `local_pdf_path` / SHA-256，同时将路径登记到 attempt 的 `input_files`。`batch_id`、`d_result_file` 为 `null`，但仍须传入 `doc_id`、`doc_type: "patent"`、`source_round_id` 和 `search_goal`。
+- 委派消息还必须传入合同要求的 `publication_number`、`task_id`、`candidate_file` 和 `fulltext_output_file`。协调者只传结构化输入，不得在委派消息中重排来源或指定 EPO/Google/OCR 的调用顺序。
+- `local_pdf_path` 存在时由 `fetch` 按其专利全文 reference 直接校验、OCR 和验明公开号；该 attempt 不再尝试在线全文源。
+- selected F 的 `method: "local_pdf_ocr"` 成功后，协调者启动 `compare` 时显式传 `source_result_file: null`。`compare` 先读 selected F，继承其中的 `source_round_id`、`search_goal`、`d_result_file: null`，并跳过 screen 文件。
+
+## 后续轮创建
+
+后续 `search` 必须同时接收来源轮次 `screen` 建议和 `compare` 全文确认。两者冲突时，以 `compare` 为准。
+
+- 当前仍在 `novelty_search` 且 `search` / `screen` / `compare` 任一侧显示覆盖不足、`screen` 要求重搜、`screen` 有 `novelty_stop_blocker`、或 `compare` 仍有必要特征缺失/部分公开：创建新的 `novelty_search` round 补覆盖。
+- selected screen/compare 显示仍有检索方向时，协调者写 `search_work_pending=true`，并按本文件的 Gap Source Routing 为实际缺口解析来源顺序；当前 v3 只接受 Search 明确提供且已验证的 `retrieval_target_feature_ids`，缺失或非法时契约失败，不得回退完整 `target_features`。accepted query 未覆盖该检索子集、ungrounded/narrowing 或 unavailable/unassessed/provider 缺证时才写 `coverage_gap_exists=true`。完整必要特征和 carrier 只作法律 provenance，不得把单篇未披露事实当检索失败。
+- `gap_search` 必须冻结 `gap_route_id`、`base_docs`、`target_features`、`source_round_id`、`previous_a_result_files`。
+- `novelty_search` 和 `gap_search` 可并行，但各自完整执行 `search -> screen -> fetch -> compare`；`gap_search` 不替代 `novelty_search`，也不计入 novelty 的连续无进展终止计数。
+
+## Novelty 终止
+
+任一满足可终止：
+
+1. `compare` 确认至少一篇高置信文献覆盖全部必要特征，且协调者确认检索覆盖充分。
+2. `coverage_complete = true`，`compare` / `screen` 均无可执行新方向。
+3. 连续 2 个完整专利检索轮次经 `compare` 确认后没有新增高价值文献或缺口收敛。
+4. 完整专利检索轮次达到 10。
+5. 配额或工具失败，且 state 写明 `termination_reason`。
+
+禁止用含糊的 `sufficient_evidence_collected`。受控终止原因：`full_coverage_doc_found` / `coverage_complete_no_more_direction` / `stagnation_with_incomplete_coverage` / `max_rounds_with_incomplete_coverage` / `max_rounds_with_search_direction_remaining` / `tool_failure`。其中 `max_rounds_with_search_direction_remaining` 表示必要语义已检索覆盖但预算耗尽仍有未命中的进一步方向，不等于 coverage blocker。
+
+`coverage_complete` 至少满足：
+- contract-5 新建 selected gap patent round 必须由 state-owned `current_patent_gap_round_id` 明确指向唯一 `round_NNN` entry；该 entry 必须是 `source: patent`、`search_goal: gap_search`、`retrieval_contract_version: 3`，并唯一反向绑定 selected v3 `search_task_key` / `screen_task_key`。validator 对每个 authoritative round 都要求 selected Search/Screen 版本匹配其 marker（marker3 为 v3，显式 legacy marker2 为 v2），非 selected attempt 保持 v2/v3 兼容；validator 只用这个 state pointer 选择当前轮，绝不按序号、dict 顺序、attempt 名或 result.round_id 推导；result.round_id 只能与权威 round 相等。历史 artifact 可读不等于当前覆盖完成，不能单独证明当前检索覆盖完成；state 只有在该 pointer 指向 marker3 并闭合 selected Search/Screen v3 时才可宣称当前 gap 已完成。
+- 当前 selected EPO fallback v3 的 accepted query 必须引用 EPO MCP 新 raw `SearchOutput`：`evidence_schema_version: 3`、`request.original_keywords`、`request.normalized_cql`、`request.cutoff`、`request.max_results`、`request.output_path`、tool-generated `query_id`/`query_sha256`/`request_sha256`、`results[*].rank`、`total_results` 和 `range`；Search 的 `log_file`/`raw_sha256` 必须与一次读取的 raw path/bytes 完全匹配，历史 v2 raw 不倒读该 schema。
+- selected `feature` 为 `retrieval_contract_version: 3`、`feature_scope: "claim_only"` 且每个 F 的 `claim_quote` 已通过 `task_info.json.claims` 锚定校验；selected `search` / `screen` 必须匹配权威 round marker。既有 Feature v2/`attempt_legacy_001` 可继续提供历史候选与证据，但不能启动新的检索链或单独证明当前检索覆盖完成。
+- `search` 的 accepted CQL 覆盖分母是 authoritative `retrieval_target_feature_ids`；当前 v3 缺失或非法时契约失败，不得回退完整 `target_features`。显式 carrier 不因不进入检索式而制造 `unsearched_essential_feature_ids`。完整 route 仍保留作法律 provenance，由 `claim_relations`/Judge 审查方法到装置、介质、产品的对应限制。
+- `search` 的 `covered_feature_ids`、`screen` 的 `coverage_observations` 交叉检查后，不存在 accepted query 未覆盖、ungrounded/narrowing 或 unavailable/unassessed/provider 缺证等质量障碍；compare 的 `unmatched_features` / `partially_matched_features` / `feature_matrix` 仅记录单篇披露事实。它们只有在形成且预算内仍授权的检索方向时才写 `search_work_pending`，受控 stagnation/max budget 可完成并记录 termination/局限。
+- 机器翻译表达轨与地道英文表达轨均有 accepted 查询，且核心词组实质不同；novelty search 还须有 accepted 功能链查询。
+- 至少一条 accepted 召回查询不以 CPC/IPC 为必要条件；至少一条 accepted 查询保持权利要求概念的原始抽象层级，不由下位实现、实施例或推定代理词收窄。
+- `screen.coverage_observations.ungrounded_covered_feature_ids` 为空；不能用宽泛技术主题词隐含覆盖具体特征。
+- `screen` 未指出仍有未检索的关键特征簇，且未要求继续 `novelty_search`。
+
+以下任一情况禁止将 `novelty_search` 写为 `completed`：
+- `search` 的 accepted query 未覆盖某个 authoritative `retrieval_target_feature_ids`。完整法律 route 的必要特征和 carrier 不因不进入检索式而触发该门。
+- `screen` 输出 `unsearched_essential_feature_ids` 非空、质量障碍或 `novelty_stop_blocker=true`；单独 `re_search_needed=true` 只表示 `search_work_pending`。
+- `compare` 只确认单篇文献缺失/部分公开本身，不禁止 completed；只有它同时形成仍授权的检索方向且尚未完成该方向时，才写 `search_work_pending` 并阻止确定性终止。
+
+若 `coverage_complete=false` 却停止，最终报告必须披露检索局限，不能写“已穷尽检索”。
+
+## Gap Search
+
+旧 state 的 `search_gap_exists=true` 仅兼容读取；新流程由 `search_work_pending=true` 授权 gap search。
+
+`gap_search` 不是 `novelty_search` 结束后的独立流程，也不是 `judge` 参与的普通循环。它由 `search_work_pending=true` 授权，专利来源最多 2 轮，可与后续 `novelty_search` 补覆盖 round 并行。每轮根据 selected screen/compare 的 `unsearched_essential_feature_ids`、`gap_features_for_search` 确定方向；`unmatched_features`、`partially_matched_features` 和 `feature_matrix` 仅描述单篇文献事实。上述 ID 必须存在于 selected claim-only Feature；不得把说明书内容新增为 gap 特征。`confirmed_partial` 只判断单篇文献能否作为 D1/组合基础，不控制 gap 是否存在。只有 `search_work_pending=false`，或优先论文已完整覆盖并记录 `reason: "covered_by_preferred_source"` 时，专利 gap 才可写 `not_needed`。
+
+`gap_search` 的候选准入可以基于摘要代理线索：摘要出现代理特征，且该代理特征在技术场景下合理可能导向目标缺口特征时，`screen` 可将文献放入 `optional_fulltext` 或 `need_fulltext`。是否真正公开目标缺口特征只能由 `fetch` / `compare` 在全文阶段确认，不得因摘要未明示就提前排除。
+
+### Gap Source Routing
+
+启动任何 gap round 前，协调者必须读取形成缺口的 selected screen/pscreen/compare 文件和 selected feature，只针对当前 `target_features` 判断更可能出现于论文还是专利。该判断只决定来源先后，不是公开充分性或法律结论。
+
+优先论文的信号：
+- 算法内部机理、数学模型、目标函数、优化/训练方法；
+- 实验测量规律、科学机理或定量关系。
+
+优先专利的信号：
+- 装置结构、空间/连接关系或部件配合；
+- 制造工艺、工程控制链、产品集成或具体应用流程。
+
+多个缺口特征来源倾向一致时合并为一个 route；来源倾向明显不同且可独立检索时拆分 route。信号混合、关系不可拆或置信度低时，使用整体 `search_source_priority` 作为该 route 的默认顺序。公式数量和申请人类型不得单独决定 gap route。
+
+协调者在 `workflow_state.gap_source_routes` 追加：
+
+```json
+{
+  "gap_route_001": {
+    "status": "resolved",
+    "target_feature_ids": ["F7", "F8"],
+    "source_files": ["attempts/compare_D1/attempt_001/result.json"],
+    "preferred": "paper",
+    "fallback": "patent",
+    "confidence": "high",
+    "reason_codes": ["algorithm_or_mathematical_mechanism"],
+    "source_progress": {
+      "paper": "not_started",
+      "patent": "not_started"
+    },
+    "completion_reason": null
+  }
+}
+```
+
+`confidence` 只允许 `high` / `medium` / `low`。`reason_codes` 使用以下短值：`algorithm_or_mathematical_mechanism`、`scientific_measurement_or_relation`、`device_structure_or_relationship`、`manufacturing_or_process`、`engineering_control_or_integration`、`mixed_or_uncertain_default`。
+
+route 启动后写 `status: "running"`；每个 patent/paper gap round 必须记录对应 `gap_route_id`，来源进度使用 `not_started` / `running` / `completed` / `failed` / `blocked` / `not_needed`。若优先来源完整覆盖，route 写 `status: "completed"`、`completion_reason: "covered_by_preferred_source"`，后备来源写 `not_needed`。若优先来源无候选、失败、达上限，或 `fetch` / `compare` 后仍未确认目标缺口，必须启动后备来源；两来源受控结束后写 `completion_reason: "both_sources_terminated"`。用户明确跳过时才可写 `user_instruction_skip_search`。
+
+现有预算不因 route 数量膨胀：全案专利 gap 最多 2 轮、论文 gap 最多 2 轮；协调者优先合并同来源 route。任一来源失败只终止该来源，不得阻止切换后备来源。所有 route 完成前不得启动 `judge`。
+
+### M3 PatSnap canonical boundary
+
+gap route 的专利 Search v3 只有一个 canonical schema：`input_feature` 冻结 Feature 的 `task_key`、attempt `attempt_id`、`result_file` 和单次读取 SHA-256；`gap_route_id`、真实 `prior_art_cutoff_date`、`patsnap_queries` 和有序 `patsnap_calls` 必须绑定当前 workflow round。历史 completed Search v3 按自身冻结 Feature pointer 校验，只有当前 selected Search 额外核对当前 selected Feature pointer。
+
+`patsnap_queries` 的 query scope 必须包含 route、`zh`/`en`、严格 purpose 和排序去重的目标 Feature IDs；term groups 逐值来自 Feature v3，expression source 区分中文、native English、machine translation。每个 P002 evidence 必须是 Go 已验证的 TACD query，`role=materialize` 必须对应 `request.probe=false`、同 query 最后 accepted probe 的 query/hash/cutoff，并使用独立 receipt、bytes 和 inode。
+
+`patsnap_calls` 数组位置就是唯一调用顺序；所有中文 calls 完成后才能有英文 calls。accepted、total、cap、query hash、provider success 和 cutoff 均从一次读取的真实 P002 evidence bytes 推导，不在 Search result 重复保存。无 accepted 只允许真实双语无 accepted 或真实 HTTP/transport/provider error fallback；有 accepted 的同轮不写 EPO search fallback。历史/非 selected M3 gap 保持只读兼容；当前 selected contract-5 gap 的 accepted PatSnap 按 M4 顺序完成 publication-number handoff、EPO `get_patent_abstracts` 内部分批 ≤100、v2 enriched log 后使用 Screen v3，EPO fallback 为 EPO-only v3；novelty/common knowledge 继续 EPO-only 旧功能链。

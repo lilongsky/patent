@@ -219,19 +219,31 @@ func validateCaseWorkspaceRoot(workspaceRoot string) (string, string, error) {
 	if rootPath == filepath.Dir(rootPath) || (home != "" && rootPath == home) {
 		return "", "", fmt.Errorf("workspace_root must not be / or the user home")
 	}
-	if filepath.Base(filepath.Dir(rootPath)) != "workspace" {
-		return "", "", fmt.Errorf("workspace_root must be a case directory directly under workspace")
-	}
 	relative, err := filepath.Rel(callerPath, rootPath)
 	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 		return "", "", fmt.Errorf("workspace_root must stay under MCP_CALLER_WORKSPACE_ROOT")
 	}
-	stateInfo, err := os.Lstat(filepath.Join(rootPath, "workflow_state.json"))
-	if err != nil {
-		return "", "", fmt.Errorf("workspace_root must contain workflow_state.json")
+	components := strings.Split(relative, string(filepath.Separator))
+	hasWorkspace := false
+	for _, component := range components[:len(components)-1] {
+		if component == "workspace" {
+			hasWorkspace = true
+			break
+		}
 	}
-	if stateInfo.Mode()&os.ModeSymlink != 0 || !stateInfo.Mode().IsRegular() {
-		return "", "", fmt.Errorf("workflow_state.json must be a regular file")
+	if !hasWorkspace {
+		return "", "", fmt.Errorf("workspace_root must stay under MCP_CALLER_WORKSPACE_ROOT/workspace")
+	}
+	validSentinel := false
+	for _, name := range []string{"workflow_state.json", "workflow.sqlite"} {
+		stateInfo, err := os.Lstat(filepath.Join(rootPath, name))
+		if err == nil && stateInfo.Mode()&os.ModeSymlink == 0 && stateInfo.Mode().IsRegular() {
+			validSentinel = true
+			break
+		}
+	}
+	if !validSentinel {
+		return "", "", fmt.Errorf("workspace_root must contain workflow_state.json or workflow.sqlite")
 	}
 	return configuredRoot, rootPath, nil
 }
@@ -701,6 +713,7 @@ type parsedAbstract struct {
 	Language          string
 	Title             string
 	Date              string
+	DateUnavailable   bool
 }
 
 const abstractEvidenceSchemaVersion = 1
@@ -1276,16 +1289,20 @@ func parsePatentAbstractsXML(xmlData string, cutoff ...string) ([]parsedAbstract
 		if len(document.BibliographicData.Titles) > 0 {
 			title = strings.TrimSpace(document.BibliographicData.Titles[0])
 		}
-		results = append(results, parsedAbstract{
+		parsed := parsedAbstract{
 			PublicationNumber: publicationNumber,
 			Abstract:          abstractText,
 			Language:          language,
 			Title:             title,
 			Date:              strings.TrimSpace(docdbID.Date),
-		})
-		if err := validateAbstractPublicationDate(results[len(results)-1].Date, dateCutoff); err != nil {
-			return nil, err
 		}
+		if err := validateAbstractPublicationDate(parsed.Date, dateCutoff); err != nil {
+			if dateCutoff != "" {
+				return nil, err
+			}
+			parsed.DateUnavailable = true
+		}
+		results = append(results, parsed)
 	}
 	return results, nil
 }
@@ -1315,12 +1332,22 @@ func mergeParsedAbstract(existing, duplicate parsedAbstract) (parsedAbstract, er
 	}
 	currentDate := strings.TrimSpace(existing.Date)
 	incomingDate := strings.TrimSpace(duplicate.Date)
-	if currentDate != "" && incomingDate != "" && currentDate != incomingDate {
+	currentDateValid := !existing.DateUnavailable && currentDate != ""
+	incomingDateValid := !duplicate.DateUnavailable && incomingDate != ""
+	if currentDateValid && incomingDateValid && currentDate != incomingDate {
 		return parsedAbstract{}, fmt.Errorf("publication dates conflict")
 	}
-	merged.Date = currentDate
-	if merged.Date == "" {
-		merged.Date = incomingDate
+	switch {
+	case currentDateValid:
+		merged.Date, merged.DateUnavailable = currentDate, false
+	case incomingDateValid:
+		merged.Date, merged.DateUnavailable = incomingDate, false
+	default:
+		merged.Date = currentDate
+		if merged.Date == "" {
+			merged.Date = incomingDate
+		}
+		merged.DateUnavailable = true
 	}
 	return merged, nil
 }
@@ -1688,13 +1715,17 @@ func handleGetPatentAbstracts(ctx context.Context, client *publishedSearchClient
 		result := abstractResult{
 			RequestedPublicationNumber: requested,
 			PublicationNumber:          item.PublicationNumber,
-			Abstract:                   item.Abstract,
-			AbstractLanguage:           item.Language,
-			Title:                      item.Title,
-			PublicationDate:            item.Date,
-			Status:                     "found",
 		}
-		if strings.TrimSpace(result.Abstract) == "" {
+		if item.DateUnavailable {
+			result.Status = "publication_date_unavailable"
+		} else {
+			result.Abstract = item.Abstract
+			result.AbstractLanguage = item.Language
+			result.Title = item.Title
+			result.PublicationDate = item.Date
+			result.Status = "found"
+		}
+		if result.Status == "found" && strings.TrimSpace(result.Abstract) == "" {
 			result.Status = "abstract_unavailable"
 		}
 		evidence.Results = append(evidence.Results, result)
@@ -1860,7 +1891,7 @@ func toolsListResult() interface{} {
 						},
 						"workspace_root": map[string]interface{}{
 							"type":        "string",
-							"description": "output_file 的绝对案件根；必须位于 MCP_CALLER_WORKSPACE_ROOT/workspace/<case> 并含 workflow_state.json",
+							"description": "output_file 的绝对案件根；解析后必须位于 MCP_CALLER_WORKSPACE_ROOT 下，且相对路径的末尾前组件中包含 workspace（支持 workspace/<run>/<case> 和 caller/patent/workspace/<case>），并含普通非符号链接文件 workflow_state.json 或 workflow.sqlite",
 						},
 					},
 				},
@@ -1900,7 +1931,7 @@ func toolsListResult() interface{} {
 						},
 						"workspace_root": map[string]interface{}{
 							"type":        "string",
-							"description": "绝对案件根；必须位于 MCP_CALLER_WORKSPACE_ROOT/workspace/<case> 并含 workflow_state.json。",
+							"description": "绝对案件根；解析后必须位于 MCP_CALLER_WORKSPACE_ROOT 下，且相对路径的末尾前组件中包含 workspace（支持 workspace/<run>/<case> 和 caller/patent/workspace/<case>），并含普通非符号链接文件 workflow_state.json 或 workflow.sqlite。",
 						},
 					},
 				},

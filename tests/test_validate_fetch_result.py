@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 
-SCRIPT = Path(__file__).parents[1] / ".claude/skills/fetch-document/scripts/validate_fetch_result.py"
+SCRIPT = Path(__file__).parents[1] / ".agents/skills/fetch-document/scripts/validate_fetch_result.py"
 SPEC = importlib.util.spec_from_file_location("validate_fetch_result", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader
@@ -502,6 +502,64 @@ class ValidateFetchResultTest(unittest.TestCase):
                     )
                     for error in errors
                 ))
+
+    def test_review_support_document_is_local_markdown_and_not_npl(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_bytes = b"%PDF-1.7\nuser review notes"
+            source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+            source = (
+                root / "manual_inputs" / "review_support_document"
+                / f"{source_sha256}.pdf"
+            )
+            source.parent.mkdir(parents=True)
+            source.write_bytes(source_bytes)
+            artifact = root / "attempts/fetch_support_architecture-notes/attempt_001/artifacts/fulltext.md"
+            artifact.parent.mkdir(parents=True)
+            artifact.write_text("# Architecture notes\n\nUser-provided context.", encoding="utf-8")
+            result = MODULE.template_for_mode(
+                "review_support_document", MODULE.load_contract()
+            )
+            result.update({
+                "task_key": "fetch_support_architecture-notes",
+                "attempt_id": "attempt_001",
+                "task_id": "CN1A",
+                "status": "success",
+                "method": "local_pdf_ocr",
+                "file_path": str(artifact.relative_to(root)),
+                "char_count": len(artifact.read_text(encoding="utf-8")),
+                "attempts": [
+                    {"source": "local_pdf", "status": "success"},
+                    {"source": "paddleocr_vl", "status": "success"},
+                ],
+                "error_code": None,
+                "error": None,
+                "support_doc_id": "architecture-notes",
+                "title": "Architecture notes",
+                "source_type": "user_provided",
+                "source_path": str(source.relative_to(root)),
+                "source_sha256": source_sha256,
+                "classification": "review_support",
+            })
+            self.assertEqual(MODULE.validate_result(
+                result,
+                "review_support_document",
+                "fetch_support_architecture-notes",
+                "attempt_001",
+                str(artifact.relative_to(root)),
+                root,
+            ), [])
+
+            result["task_key"] = "fetch_NPL_architecture-notes"
+            errors = MODULE.validate_result(
+                result,
+                "review_support_document",
+                "fetch_NPL_architecture-notes",
+                "attempt_001",
+                str(artifact.relative_to(root)),
+                root,
+            )
+            self.assertTrue(any("must equal fetch_support" in error for error in errors))
 
     def test_local_pdf_ocr_accepts_declared_local_sources(self):
         errors = MODULE.validate_result(

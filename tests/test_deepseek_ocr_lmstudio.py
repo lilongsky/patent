@@ -40,7 +40,7 @@ def test_output_summary_matches_paddle_contract(tmp_path):
 
     with (
         mock.patch.dict(os.environ, {"PATENT_WORKSPACE_ROOT": str(tmp_path)}),
-        mock.patch.object(deepseek, "_ensure_backend", return_value="deepseek-ocr-2"),
+        mock.patch.object(deepseek, "_ensure_backend", return_value=("paddleocr-instance", True)),
         mock.patch.object(deepseek, "_unload_backend") as unload,
         mock.patch.object(deepseek, "_iter_page_images", return_value=["one", "two"]),
         mock.patch.object(deepseek, "_chat_completion", side_effect=["first", "second"]),
@@ -53,7 +53,23 @@ def test_output_summary_matches_paddle_contract(tmp_path):
         "char_count": len("first\n\nsecond"),
     }
     assert output.read_text(encoding="utf-8") == "first\n\nsecond"
-    unload.assert_called_once_with("deepseek-ocr-2")
+    unload.assert_called_once_with("paddleocr-instance")
+
+
+def test_preloaded_instance_is_reused_without_unloading(tmp_path):
+    source = tmp_path / "page.png"
+    source.write_bytes(b"image placeholder")
+
+    with (
+        mock.patch.dict(os.environ, {"PATENT_WORKSPACE_ROOT": str(tmp_path)}),
+        mock.patch.object(deepseek, "_ensure_backend", return_value=("preloaded", False)),
+        mock.patch.object(deepseek, "_unload_backend") as unload,
+        mock.patch.object(deepseek, "_iter_page_images", return_value=["one"]),
+        mock.patch.object(deepseek, "_chat_completion", return_value="text"),
+    ):
+        assert deepseek._lmstudio_ocr(str(source), file_type="image") == "text"
+
+    unload.assert_not_called()
 
 
 def test_markdown_fence_is_removed_only_when_it_wraps_entire_response():
@@ -61,19 +77,93 @@ def test_markdown_fence_is_removed_only_when_it_wraps_entire_response():
     assert deepseek._strip_markdown_fence("text\n```\ncode\n```") == "text\n```\ncode\n```"
 
 
-def test_grounding_coordinates_are_removed_from_markdown():
-    raw = "<|ref|>text<|/ref|><|det|>[[120, 55, 333, 75]]<|/det|>\n正文"
-    assert deepseek._strip_markdown_fence(raw) == "正文"
+def test_paddle_cleanup_preserves_model_markers_and_placeholder_text():
+    raw = "<|ref|>text<|/ref|><|det|>[[120, 55, 333, 75]]<|/det|>\n\n\n请在此处输入以下内容：\n正文"
+    assert deepseek._strip_markdown_fence(raw) == (
+        "<|ref|>text<|/ref|><|det|>[[120, 55, 333, 75]]<|/det|>\n\n"
+        "请在此处输入以下内容：\n正文"
+    )
 
 
-def test_known_placeholder_hallucination_is_removed():
-    assert deepseek._strip_markdown_fence("请在此处输入以下内容：\n\n正文") == "正文"
+def _ocr_response(content, finish_reason):
+    response = mock.MagicMock()
+    response.__enter__.return_value = response
+    response.read.return_value = json.dumps(
+        {
+            "choices": [
+                {
+                    "message": {"content": content},
+                    "finish_reason": finish_reason,
+                }
+            ]
+        }
+    ).encode("utf-8")
+    return response
 
 
-def test_default_prompt_prioritizes_formulas_and_tables_not_images():
-    assert "formulas as LaTeX" in deepseek.PROMPT
-    assert "tables as HTML" in deepseek.PROMPT
-    assert "Ignore ordinary images" in deepseek.PROMPT
+def test_default_model_and_prompt_settings_are_stable():
+    assert deepseek.MODEL_KEY == "paddleocr-vl-1.6-mlx"
+    assert deepseek.MODEL_IDENTIFIER == "paddleocr-vl-1.6-mlx"
+    assert deepseek.CONTEXT_LENGTH == 16384
+    assert deepseek.MAX_TOKENS == 4096
+    assert deepseek.DEFAULT_PROMPT == (
+        "Transcribe only the visible text in the image. Do not infer, repeat, summarize, "
+        "continue, or invent text that is not visible. Output only the text that can be "
+        "read from this page in Markdown. After the final visible line, stop immediately."
+    )
+    assert deepseek.OFFICIAL_PROMPT == "OCR:"
+    assert deepseek.PROMPT == deepseek.DEFAULT_PROMPT
+
+
+def test_chat_completion_returns_content_for_normal_stop():
+    with (
+        mock.patch.object(deepseek, "_image_data_url", return_value="data:image/png;base64,abc"),
+        mock.patch.object(deepseek, "_urlopen", return_value=_ocr_response("正文", "stop")),
+    ):
+        assert deepseek._chat_completion(object()) == "正文"
+
+
+def test_chat_completion_retries_once_with_official_prompt_after_length():
+    responses = [_ocr_response("截断内容", "length"), _ocr_response("完整内容", "stop")]
+    prompts = []
+
+    def fake_urlopen(request, timeout):
+        payload = json.loads(request.data.decode("utf-8"))
+        prompts.append(payload["messages"][0]["content"][0]["text"])
+        return responses.pop(0)
+
+    with (
+        mock.patch.object(deepseek, "_image_data_url", return_value="data:image/png;base64,abc"),
+        mock.patch.object(deepseek, "_urlopen", side_effect=fake_urlopen),
+    ):
+        assert deepseek._chat_completion(object()) == "完整内容"
+
+    assert prompts == [deepseek.DEFAULT_PROMPT, deepseek.OFFICIAL_PROMPT]
+    assert responses == []
+
+
+def test_chat_completion_fails_after_two_length_responses():
+    responses = [_ocr_response("第一段截断", "length"), _ocr_response("第二段截断", "length")]
+    prompts = []
+
+    def fake_urlopen(request, timeout):
+        payload = json.loads(request.data.decode("utf-8"))
+        prompts.append(payload["messages"][0]["content"][0]["text"])
+        return responses.pop(0)
+
+    with (
+        mock.patch.object(deepseek, "_image_data_url", return_value="data:image/png;base64,abc"),
+        mock.patch.object(deepseek, "_urlopen", side_effect=fake_urlopen),
+    ):
+        try:
+            deepseek._chat_completion(object())
+        except RuntimeError as exc:
+            assert "truncated after one OCR retry" in str(exc)
+        else:
+            raise AssertionError("expected repeated length finish reason to fail")
+
+    assert prompts == [deepseek.DEFAULT_PROMPT, deepseek.OFFICIAL_PROMPT]
+    assert responses == []
 
 
 def test_lifecycle_loads_configured_model_through_rest_api():
@@ -86,23 +176,74 @@ def test_lifecycle_loads_configured_model_through_rest_api():
             return_value={"instance_id": "deepseek-ocr-2"},
         ) as request,
     ):
-        assert deepseek._ensure_backend() == "deepseek-ocr-2"
+        assert deepseek._ensure_backend() == ("deepseek-ocr-2", True)
 
     request.assert_called_once_with("models/load", {
-        "model": "deepseek-ocr-2",
-        "context_length": 8192,
+        "model": "paddleocr-vl-1.6-mlx",
+        "context_length": 16384,
         "parallel": 1,
     })
 
 
-def test_lifecycle_does_not_start_lmstudio_when_server_is_down():
-    with mock.patch.object(deepseek, "_server_ready", return_value=False):
-        try:
-            deepseek._ensure_backend()
-        except RuntimeError as exc:
-            assert "start its local server once" in str(exc)
-        else:
-            raise AssertionError("expected unavailable LM Studio API to fail closed")
+def test_lifecycle_reuses_preloaded_model_without_loading():
+    with (
+        mock.patch.object(deepseek, "_server_ready", return_value=True),
+        mock.patch.object(deepseek, "_loaded_instance_id", return_value="already-loaded"),
+        mock.patch.object(deepseek, "_management_request") as request,
+    ):
+        assert deepseek._ensure_backend() == ("already-loaded", False)
+
+    request.assert_not_called()
+
+
+def test_lifecycle_starts_supported_lms_server_when_api_is_down():
+    with (
+        mock.patch.object(deepseek, "_server_ready", return_value=False),
+        mock.patch.object(deepseek, "_start_lms_server", return_value=True) as start_lms,
+        mock.patch.object(deepseek, "_wait_for_server", return_value=True) as wait,
+        mock.patch.object(deepseek, "_start_lmstudio_app") as start_app,
+    ):
+        deepseek._ensure_server()
+
+    start_lms.assert_called_once_with()
+    wait.assert_called_once_with(10.0)
+    start_app.assert_not_called()
+
+
+def test_lifecycle_opens_lmstudio_app_if_lms_cli_cannot_start():
+    with (
+        mock.patch.object(deepseek, "_server_ready", return_value=False),
+        mock.patch.object(deepseek, "_start_lms_server", return_value=False),
+        mock.patch.object(deepseek, "_start_lmstudio_app", return_value=True) as start_app,
+        mock.patch.object(deepseek, "_wait_for_server", return_value=True) as wait,
+    ):
+        deepseek._ensure_server()
+
+    start_app.assert_called_once_with()
+    wait.assert_called_once_with(60.0)
+
+
+def test_lms_server_start_uses_supported_cli_flags():
+    process = mock.Mock()
+    process.poll.return_value = None
+    deepseek._server_process = None
+    with (
+        mock.patch.object(deepseek.shutil, "which", return_value="/usr/local/bin/lms"),
+        mock.patch.object(deepseek, "_server_port", return_value=1234),
+        mock.patch.object(deepseek.subprocess, "Popen", return_value=process) as popen,
+    ):
+        assert deepseek._start_lms_server()
+
+    assert popen.call_args.args[0] == [
+        "/usr/local/bin/lms",
+        "server",
+        "start",
+        "--port",
+        "1234",
+        "--bind",
+        "127.0.0.1",
+    ]
+    deepseek._server_process = None
 
 
 def test_ocr_paths_must_stay_within_workspace(tmp_path):

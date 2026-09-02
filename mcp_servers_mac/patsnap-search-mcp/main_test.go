@@ -298,6 +298,38 @@ func TestEffectiveSearchQueryUsesDayBeforeCutoff(t *testing.T) {
 	}
 }
 
+func TestPBDTUpperBoundHandlesCalendarBoundaries(t *testing.T) {
+	tests := []struct {
+		cutoff string
+		want   string
+	}{
+		{cutoff: "20240301", want: "20240229"}, // leap day
+		{cutoff: "20240101", want: "20231231"}, // year boundary
+		{cutoff: "20240331", want: "20240330"}, // month end
+	}
+	for _, test := range tests {
+		t.Run(test.cutoff, func(t *testing.T) {
+			got, err := pbdtUpperBound(test.cutoff)
+			if err != nil {
+				t.Fatalf("pbdtUpperBound(%q) returned error: %v", test.cutoff, err)
+			}
+			if got != test.want {
+				t.Fatalf("pbdtUpperBound(%q) = %q, want %q", test.cutoff, got, test.want)
+			}
+		})
+	}
+}
+
+func TestPBDTUpperBoundRejectsInvalidOrUnrepresentableCutoffs(t *testing.T) {
+	for _, cutoff := range []string{"20240230", "20241301", "2024-02-01", "19000101", "18991231"} {
+		t.Run(cutoff, func(t *testing.T) {
+			if got, err := pbdtUpperBound(cutoff); err == nil {
+				t.Fatalf("pbdtUpperBound(%q) = %q, want an error", cutoff, got)
+			}
+		})
+	}
+}
+
 func TestEffectiveSearchQueryCountsDateCutoffInLimit(t *testing.T) {
 	prefix, suffix := "TACD:(", ")"
 	query := prefix + strings.Repeat("a", maxQueryChars-len(prefix)-len(suffix)) + suffix
@@ -707,6 +739,18 @@ func TestExplicitWorkspaceRootBoundaryMatrix(t *testing.T) {
 	} else if err := handle.Close(); err != nil {
 		t.Fatal(err)
 	}
+	nestedCase := filepath.Join(caller, "workspace", "run-1", "CN2A1")
+	if err := os.MkdirAll(nestedCase, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedCase, "workflow.sqlite"), []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if handle, err := openWorkspaceOutputForRoot(nestedCase, filepath.Join(nestedCase, "evidence.json")); err != nil {
+		t.Fatal(err)
+	} else if err := handle.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	outside := t.TempDir()
 	link := filepath.Join(caseRoot, "escape")
@@ -736,8 +780,15 @@ func TestExplicitWorkspaceRootBoundaryMatrix(t *testing.T) {
 	if err := os.MkdirAll(missingState, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openWorkspaceOutputForRoot(missingState, filepath.Join(missingState, "evidence.json")); err == nil || !strings.Contains(err.Error(), "workflow_state.json") {
+	if _, err := openWorkspaceOutputForRoot(missingState, filepath.Join(missingState, "evidence.json")); err == nil || !strings.Contains(err.Error(), "workflow_state.json or workflow.sqlite") {
 		t.Fatalf("missing state was accepted: %v", err)
+	}
+	badSentinel := filepath.Join(caller, "patent", "workspace", "bad-sentinel")
+	if err := os.MkdirAll(filepath.Join(badSentinel, "workflow_state.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openWorkspaceOutputForRoot(badSentinel, filepath.Join(badSentinel, "evidence.json")); err == nil || !strings.Contains(err.Error(), "workflow_state.json or workflow.sqlite") {
+		t.Fatalf("bad state sentinel was accepted: %v", err)
 	}
 }
 

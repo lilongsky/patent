@@ -784,7 +784,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         self.assertEqual(json.dumps(self.state, sort_keys=True), before)
 
     def test_agent_result_payloads_do_not_self_hash(self):
-        for relative in (".opencode/oh-my-opencode-slim/amendment-review.md", ".opencode/oh-my-opencode-slim/reply-review.md"):
+        for relative in (".codex/agents/amendment-review.toml", ".codex/agents/reply-review.toml"):
             text = (ROOT / relative).read_text(encoding="utf-8")
             blocks = [part.split("```", 1)[0] for part in text.split("```json")[1:]]
             self.assertTrue(blocks)
@@ -2035,6 +2035,26 @@ class ReplyRoundValidationTest(unittest.TestCase):
         binding_errors = []
         VALIDATOR.validate_reply_task_bindings(self.root, self.state, self.state["reply_rounds"], binding_errors)
         self.assertEqual(binding_errors, [])
+
+    def test_recheck_task_key_fs_hex_encodes_doi_slash_and_rejects_path_like_ids(self):
+        doi = "NPL:10.1109/ICDAR.2017.347"
+        self.assertEqual(
+            VALIDATOR.recheck_task_key_fs(doi),
+            "~4E504C3A31302E313130392F49434441522E323031372E333437",
+        )
+        self.assertIsNotNone(
+            VALIDATOR.RECHECK_TASK_RE.fullmatch(f"reply-compare:oa_03:{doi}")
+        )
+        self.assertEqual(VALIDATOR.recheck_task_key_fs("CN123A"), "CN123A")
+        for invalid_doc_id in (
+            "NPL:foo/../../bar",
+            "NPL:10.1109/foo/../../bar",
+            "NPL:10.1109//foo",
+            "NPL:10.1109/foo?bar",
+            "NPL:10.1109/foo\\bar",
+        ):
+            with self.assertRaises(ValueError):
+                VALIDATOR.recheck_task_key_fs(invalid_doc_id)
 
     def enable_unique_hypothesis_recheck(self):
         self.json_path("amendment_review").write_text(json.dumps(self.amendment()), encoding="utf-8")

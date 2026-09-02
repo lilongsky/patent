@@ -1,6 +1,6 @@
 # {publication_number} - {patent_title} 专利审查报告
 
-> 本报告由专利审查流水线生成，依据 `report.json` 及各 subagent 中间结果整理。报告用于人工阅读、复核和归档；结构化数据以同目录 `report.json` 为准。
+> 本报告由专利审查流水线生成，依据 selected evidence、selected Judge 和各 subagent 的明确指针整理。报告用于人工阅读、复核和归档；结构化数据以同目录 `report.json` 为准。
 
 ## 一、结论速览
 
@@ -187,4 +187,6 @@
 
 ## 十二、最终结论
 
-{用简洁段落给出最终意见：建议授予专利权/建议以新颖性驳回/建议以创造性驳回/未发现足够现有技术但仍存在检索局限。必须与 `report.json` 中的 `claims_allowable` 和 `rejection_type` 保持一致。}
+{用简洁段落给出最终意见：建议授予专利权/建议以新颖性驳回/建议以创造性驳回/未发现足够现有技术但仍存在检索局限。必须与 coordinator 明确传入的 selected Judge `claims_allowable`、`rejection_type`、`novelty_conclusion` 和 `inventive_step_conclusion` 保持一致；`report.json` 的一致性由发布门校验，不要求 report agent 读取它。若 selected Judge 的 `legal_conclusion_ready=false` 或 `claims_allowable=null`，只能写因覆盖障碍暂不能形成确定结论，并列出已确认事实和所需后续证据，不得写成授权或驳回。}
+
+<!-- REPORT_END -->

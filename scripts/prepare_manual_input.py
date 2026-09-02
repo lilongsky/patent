@@ -20,7 +20,7 @@ _SPEC.loader.exec_module(SECURITY)
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = (ROOT / "workspace").resolve()
-KINDS = {"patent_pdf", "paper_fulltext", "external_document"}
+KINDS = {"patent_pdf", "paper_fulltext", "external_document", "review_support_document"}
 SAFE_SUFFIX_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
 
 

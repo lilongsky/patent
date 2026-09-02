@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""MCP-compatible OCR fallback backed by DeepSeek-OCR-2 in LM Studio."""
+"""MCP-compatible OCR fallback backed by PaddleOCR-VL in LM Studio.
+
+The module and tool keep their historical DeepSeek-OCR-2 names for MCP
+compatibility.  The configured LM Studio model is PaddleOCR-VL by default.
+"""
 
 import asyncio
 import base64
@@ -8,7 +12,10 @@ import json
 import os
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 import urllib.parse
@@ -18,16 +25,24 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from mcp_workspace import atomic_write_text, workspace_file
 
 BASE_URL = os.environ.get("LMSTUDIO_OCR_BASE_URL", "http://127.0.0.1:1234/v1").rstrip("/")
-MODEL_KEY = os.environ.get("LMSTUDIO_OCR_MODEL_KEY", "deepseek-ocr-2")
-MODEL_IDENTIFIER = os.environ.get("LMSTUDIO_OCR_MODEL_IDENTIFIER", MODEL_KEY)
+DEFAULT_MODEL_KEY = "paddleocr-vl-1.6-mlx"
+MODEL_KEY = os.environ.get("LMSTUDIO_OCR_MODEL_KEY", DEFAULT_MODEL_KEY).strip() or DEFAULT_MODEL_KEY
+MODEL_IDENTIFIER = os.environ.get("LMSTUDIO_OCR_MODEL_IDENTIFIER", MODEL_KEY).strip() or MODEL_KEY
 MAX_TOKENS = int(os.environ.get("LMSTUDIO_OCR_MAX_TOKENS", "4096"))
 TIMEOUT = int(os.environ.get("LMSTUDIO_OCR_TIMEOUT", "600"))
+CONTEXT_LENGTH = int(os.environ.get("LMSTUDIO_OCR_CONTEXT_LENGTH", "16384"))
+STARTUP_TIMEOUT = float(os.environ.get("LMSTUDIO_OCR_STARTUP_TIMEOUT", "60"))
 MAX_IMAGE_DIMENSION = int(os.environ.get("LMSTUDIO_OCR_MAX_IMAGE_DIMENSION", "1600"))
 PDF_SCALE = float(os.environ.get("LMSTUDIO_OCR_PDF_SCALE", "2"))
-PROMPT = os.environ.get(
-    "LMSTUDIO_OCR_PROMPT",
-    "<|grounding|>Convert the document to markdown. Preserve formulas as LaTeX and tables as HTML. Ignore ordinary images. Output Markdown only.",
+DEFAULT_PROMPT = (
+    "Transcribe only the visible text in the image. Do not infer, repeat, summarize, "
+    "continue, or invent text that is not visible. Output only the text that can be "
+    "read from this page in Markdown. After the final visible line, stop immediately."
 )
+OFFICIAL_PROMPT = "OCR:"
+PROMPT = os.environ.get("LMSTUDIO_OCR_PROMPT", "").strip() or DEFAULT_PROMPT
+
+_server_process: Optional[subprocess.Popen] = None
 
 
 def _workspace_path(
@@ -65,6 +80,96 @@ def _server_ready() -> bool:
         return False
 
 
+def _server_port() -> int:
+    parsed = urllib.parse.urlsplit(BASE_URL)
+    if parsed.port is not None:
+        return parsed.port
+    return 443 if parsed.scheme == "https" else 80
+
+
+def _start_lms_server() -> bool:
+    """Start the supported LM Studio local server CLI without touching models."""
+    global _server_process
+    lms = shutil.which("lms")
+    if not lms:
+        return False
+    if _server_process is not None and _server_process.poll() is None:
+        return True
+    try:
+        _server_process = subprocess.Popen(
+            [
+                lms,
+                "server",
+                "start",
+                "--port",
+                str(_server_port()),
+                "--bind",
+                "127.0.0.1",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        print(f"warning: could not start LM Studio server with lms: {exc}", file=sys.stderr)
+        _server_process = None
+        return False
+    return True
+
+
+def _start_lmstudio_app() -> bool:
+    """Open the installed Mac app when the standalone CLI cannot start the server."""
+    if sys.platform != "darwin":
+        return False
+    app_path = pathlib.Path("/Applications/LM Studio.app")
+    open_command = shutil.which("open") or "/usr/bin/open"
+    if not app_path.exists() or not pathlib.Path(open_command).exists():
+        return False
+    try:
+        subprocess.Popen(
+            [open_command, "-a", "LM Studio"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        print(f"warning: could not open LM Studio: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
+def _wait_for_server(timeout: float) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if _server_ready():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.5, remaining))
+
+
+def _ensure_server() -> None:
+    """Ensure LM Studio's local API is reachable, starting it when necessary."""
+    if _server_ready():
+        return
+
+    cli_started = _start_lms_server()
+    cli_wait = min(10.0, max(0.0, STARTUP_TIMEOUT)) if cli_started else 0.0
+    if cli_wait and _wait_for_server(cli_wait):
+        return
+
+    app_started = _start_lmstudio_app()
+    if (app_started or cli_started) and _wait_for_server(STARTUP_TIMEOUT):
+        return
+    raise RuntimeError(
+        f"LM Studio API is unavailable at {BASE_URL}; "
+        "could not start its local server or observe it becoming ready"
+    )
+
+
 def _management_url(path: str) -> str:
     parsed = urllib.parse.urlsplit(BASE_URL)
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, f"/api/v1/{path}", "", ""))
@@ -92,18 +197,24 @@ def _loaded_instance_id() -> Optional[str]:
     return None
 
 
-def _ensure_backend() -> str:
-    if not _server_ready():
-        raise RuntimeError("LM Studio API is unavailable on 127.0.0.1:1234; start its local server once")
-
+def _ensure_backend() -> tuple[str, bool]:
+    """Return ``(instance_id, owns_instance)`` for the configured OCR model."""
+    _ensure_server()
     instance_id = _loaded_instance_id()
     if instance_id:
-        return instance_id
-    return _management_request("models/load", {
-        "model": MODEL_KEY,
-        "context_length": 8192,
-        "parallel": 1,
-    })["instance_id"]
+        return instance_id, False
+    loaded = _management_request(
+        "models/load",
+        {
+            "model": MODEL_KEY,
+            "context_length": CONTEXT_LENGTH,
+            "parallel": 1,
+        },
+    )
+    instance_id = loaded.get("instance_id")
+    if not isinstance(instance_id, str) or not instance_id.strip():
+        raise RuntimeError("LM Studio did not return an OCR model instance id")
+    return instance_id, True
 
 
 def _unload_backend(instance_id: str) -> None:
@@ -149,13 +260,7 @@ def _image_data_url(image) -> str:
 
 
 def _strip_markdown_fence(text: str) -> str:
-    text = re.sub(
-        r"<\|ref\|>.*?<\|/ref\|>\s*<\|det\|>.*?<\|/det\|>",
-        "",
-        text,
-        flags=re.DOTALL,
-    ).strip()
-    text = text.replace("请在此处输入以下内容：", "").strip()
+    text = text.strip()
     lines = text.splitlines()
     if len(lines) >= 2 and lines[0].strip().lower() in {"```", "```markdown", "```md"} and lines[-1].strip() == "```":
         text = "\n".join(lines[1:-1]).strip()
@@ -163,38 +268,50 @@ def _strip_markdown_fence(text: str) -> str:
 
 
 def _chat_completion(image, prompt: Optional[str] = None) -> str:
-    payload = json.dumps(
-        {
-            "model": MODEL_IDENTIFIER,
-            "temperature": 0,
-            "max_tokens": MAX_TOKENS,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt or PROMPT},
-                        {"type": "image_url", "image_url": {"url": _image_data_url(image)}},
-                    ],
-                }
-            ],
-        }
-    ).encode("utf-8")
-    request = urllib.request.Request(
-        f"{BASE_URL}/chat/completions",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with _urlopen(request, timeout=TIMEOUT) as response:
-            result = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"LM Studio OCR request failed ({exc.code}): {detail[:500]}") from exc
-    try:
-        content = result["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise RuntimeError("LM Studio returned no OCR content") from exc
+    image_url = _image_data_url(image)
+
+    def request_once(request_prompt: str) -> tuple[str, Optional[str]]:
+        payload = json.dumps(
+            {
+                "model": MODEL_IDENTIFIER,
+                "temperature": 0,
+                "max_tokens": MAX_TOKENS,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": request_prompt},
+                            {"type": "image_url", "image_url": {"url": image_url}},
+                        ],
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            f"{BASE_URL}/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with _urlopen(request, timeout=TIMEOUT) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"LM Studio OCR request failed ({exc.code}): {detail[:500]}") from exc
+        try:
+            choice = result["choices"][0]
+            content = choice["message"]["content"]
+            finish_reason = choice.get("finish_reason")
+        except (KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError("LM Studio returned no OCR content") from exc
+        return content, finish_reason
+
+    content, finish_reason = request_once(prompt or PROMPT)
+    if finish_reason == "length":
+        content, finish_reason = request_once(OFFICIAL_PROMPT)
+        if finish_reason == "length":
+            raise RuntimeError("LM Studio OCR response remained truncated after one OCR retry")
     if not isinstance(content, str) or not content.strip():
         raise RuntimeError("LM Studio returned empty OCR content")
     return _strip_markdown_fence(content)
@@ -218,14 +335,20 @@ def _lmstudio_ocr(
         if output_file
         else None
     )
-    instance_id = _ensure_backend()
+    backend = _ensure_backend()
+    # Accept the historical string return shape for embedders that monkey-patch
+    # this internal helper; the real implementation always returns a lease tuple.
+    if isinstance(backend, tuple):
+        instance_id, owns_instance = backend
+    else:
+        instance_id, owns_instance = backend, True
     try:
         parts = []
         for image in _iter_page_images(path, file_type):
             parts.append(_chat_completion(image))
         markdown = "\n\n".join(part for part in parts if part.strip())
         if not markdown:
-            raise RuntimeError("DeepSeek OCR produced no text")
+            raise RuntimeError("Local OCR produced no text")
         if output_path is not None:
             _atomic_write(output_path, markdown)
             return json.dumps(
@@ -238,15 +361,17 @@ def _lmstudio_ocr(
             )
         return markdown
     finally:
-        _unload_backend(instance_id)
+        if owns_instance:
+            _unload_backend(instance_id)
 
 
 TOOLS = [
     {
         "name": "paddleocr_vl",
         "description": (
-            "Extract structured markdown from a local PDF or image using the local "
-            "DeepSeek-OCR-2 model in LM Studio. This fallback intentionally uses the same "
+            "Extract structured markdown from a local PDF or image using the configured "
+            "PaddleOCR-VL model in LM Studio. This fallback intentionally keeps the historical "
+            "DeepSeek-OCR-2 MCP name and uses the same "
             "tool name, input schema, output artifact, and summary contract as PaddleOCR-VL. "
             "Formulas and tables are prioritized; ordinary images are not guaranteed."
         ),

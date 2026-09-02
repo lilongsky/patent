@@ -334,12 +334,15 @@ class CFTopLevelContractTest(unittest.TestCase):
         self.result_path(root, "compare_D1").unlink()
         task.update(status="running", selected_attempt=None)
         attempt["status"] = "running"
+        attempt["input_files"] = []
+        state["tasks"].pop("judge", None)
         state["running_tasks"] = [{
             "task_key": "compare_D1",
             "agent": "compare",
             "attempt_id": "attempt_001",
             "attempt_dir": attempt["attempt_dir"],
             "output_file": attempt["output_file"],
+            "input_files": attempt["input_files"],
             "status": "running",
         }]
         write_json(state_path, state)
@@ -605,9 +608,9 @@ class CFTopLevelContractTest(unittest.TestCase):
         judge["claim_results"][0]["claims_allowable"] = True
         judge["missing_features"] = ["F1"]
         write_json(path, judge)
-        errors = self.validate(root)
-        self.assertTrue(any("conclusion is not derived" in error for error in errors))
-        self.assertTrue(any("global missing_features must derive" in error for error in errors))
+        receipt = VALIDATOR.validate_task_workspace(root, diagnostics=True)
+        self.assertTrue(any("conclusion is not derived" in issue["message"] for issue in receipt["warnings"]))
+        self.assertTrue(any("global missing_features must derive" in issue["message"] for issue in receipt["hard"]))
 
     def test_union_without_combination_evidence_cannot_be_inventive_step(self):
         root = self.make_workspace([("D1", ["full", "missing"]), ("D2", ["missing", "full"])])

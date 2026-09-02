@@ -1370,6 +1370,121 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                 )
             self.assertEqual(state_path.read_bytes(), before)
 
+    def test_generic_root_selection_allows_feature_warnings_but_rejects_hard_errors(self):
+        def build_workspace(root, *, bad_anchor=False):
+            claim = {
+                "claim_number": 1,
+                "type": "independent",
+                "category": "method",
+                "text": "数据聚合",
+            }
+            task_info = {
+                "task_id": "CN123A",
+                "publication_number": "CN123A",
+                "claims": [claim],
+            }
+            task_info_path = root / "task_info.json"
+            task_info_path.write_text(
+                json.dumps(task_info, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            output = root / "attempts/feature/attempt_001/result.json"
+            output.parent.mkdir(parents=True, exist_ok=True)
+            feature = {
+                "id": "F1",
+                "source_claim": 1,
+                "source_claim_type": "independent",
+                "source_claim_category": "method",
+                "claim_quote": claim["text"],
+                "claim_anchor": {"start": 0, "end": 3 if bad_anchor else len(claim["text"])},
+                "feature_cn": claim["text"],
+                "feature_en": "data aggregation",
+                "feature_native_en": "data aggregation",
+                "synonyms_cn": ["数据汇总"],
+                "key_terms_cn": ["数据统计"],
+                "synonyms_en": ["data aggregation"],
+                "translation_variants_en": ["data aggregation"],
+                "key_terms_en": ["data"],
+                "is_essential": True,
+            }
+            result = {
+                "retrieval_contract_version": 3,
+                "feature_scope": "claim_only",
+                "task_id": "CN123A",
+                "task_key": "feature",
+                "attempt_id": "attempt_001",
+                "publication_number": "CN123A",
+                "task_info_file": "task_info.json",
+                "task_info_sha256": hashlib.sha256(task_info_path.read_bytes()).hexdigest(),
+                "claims_sha256": hashlib.sha256(
+                    json.dumps(
+                        task_info["claims"],
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest(),
+                "atomic_features": [feature],
+                "claim_feature_sets": [{
+                    "claim_number": 1,
+                    "own_feature_ids": ["F1"],
+                    "inherited_feature_ids": [],
+                    "necessary_feature_ids": ["F1"],
+                }],
+            }
+            output.write_text(
+                json.dumps(result, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            output_hash = hashlib.sha256(output.read_bytes()).hexdigest()
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps({
+                "revision": 1,
+                "tasks": {"feature": {
+                    "agent": "feature",
+                    "status": "completed",
+                    "selected_attempt": None,
+                    "attempts": [{
+                        "attempt_id": "attempt_001",
+                        "status": "completed",
+                        "attempt_dir": "attempts/feature/attempt_001",
+                        "output_file": "attempts/feature/attempt_001/result.json",
+                        "input_files": ["task_info.json"],
+                        "artifact_files": [],
+                        "result_sha256": output_hash,
+                    }],
+                }},
+            }), encoding="utf-8")
+            return state_path
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = build_workspace(Path(directory))
+            revision = UPDATER.update_state(
+                state_path,
+                1,
+                [{"op": "add", "path": "/tasks/feature/selected_attempt", "value": "attempt_001"}],
+                protect_reply_selection=True,
+            )
+            self.assertEqual(revision, 2)
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["tasks"]["feature"]["selected_attempt"], "attempt_001")
+            self.assertIn(
+                "result_snapshot_file",
+                updated["tasks"]["feature"]["attempts"][0],
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = build_workspace(Path(directory), bad_anchor=True)
+            before = state_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "Feature candidate failed validation"):
+                UPDATER.update_state(
+                    state_path,
+                    1,
+                    [{"op": "add", "path": "/tasks/feature/selected_attempt", "value": "attempt_001"}],
+                    protect_reply_selection=True,
+                )
+            self.assertEqual(state_path.read_bytes(), before)
+
     def test_user_can_copy_and_accept_feature_past_automatic_attempt_limit(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1479,6 +1594,68 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     UPDATER.update_state(state_path, 1, operations, protect_reply_selection=True)
                 self.assertEqual(state_path.read_bytes(), before)
+
+    def test_user_can_revalidate_unchanged_search_after_validator_fix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "attempts/search_round_001/attempt_001/result.json"
+            output.parent.mkdir(parents=True)
+            query = lambda purpose, source, terms, term_source, cql: {
+                "purpose": purpose, "expression_source": source,
+                "basis_feature_ids": ["F1"],
+                "term_groups": [{"terms": terms, "source": term_source}],
+                "mandatory_terms_not_in_feature": [], "cql": cql,
+                "total_results": 1, "accepted": True,
+            }
+            result = {
+                "task_key": "search:round_001", "attempt_id": "attempt_001",
+                "round_id": "round_001", "retrieval_contract_version": 2,
+                "search_goal": "novelty_search",
+                "search_queries": {"epo": [
+                    query("machine_translation_proximity", "translation_variants_en", ["form"], "F1.translation_variants_en", "ta=form"),
+                    query("native_expression_proximity", "feature_native_en+synonyms_en", ["interface"], "F1.feature_native_en", "ta=interfac*"),
+                    query("functional_chain", "atomic_features", ["generating"], "F1.feature_native_en", "ta=generat*"),
+                ]},
+                "query_diversity": {
+                    "machine_translation_track_attempted": True,
+                    "native_expression_track_attempted": True,
+                    "functional_chain_track_attempted": True,
+                    "claim_scope_recall_query_present": True,
+                    "narrowing_terms_required_by_all_accepted_queries": [],
+                },
+            }
+            output.write_text(json.dumps(result), encoding="utf-8")
+            state_path = root / "workflow_state.json"
+            attempt = {
+                "attempt_id": "attempt_001", "status": "failed",
+                "attempt_dir": "attempts/search_round_001/attempt_001",
+                "output_file": "attempts/search_round_001/attempt_001/result.json",
+                "input_files": [], "artifact_files": [],
+                "result_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+                "reason": "workflow_contract_validation_failed_search_query_term_cql_mismatch",
+            }
+            state_path.write_text(json.dumps({
+                "revision": 1, "running_tasks": [],
+                "tasks": {"search:round_001": {
+                    "agent": "search", "status": "failed", "selected_attempt": None,
+                    "attempts": [attempt],
+                }},
+            }), encoding="utf-8")
+            override = {
+                "authorized_by": "user", "scope": ["validator_revalidation"],
+                "reason": "accept valid wildcard CQL after validator fix",
+                "executor": "coordinator",
+            }
+            revision = UPDATER.update_state(state_path, 1, [
+                {"op": "replace", "path": "/tasks/search:round_001/attempts/0/status", "value": "completed"},
+                {"op": "add", "path": "/tasks/search:round_001/attempts/0/user_authorized_override", "value": override},
+                {"op": "replace", "path": "/tasks/search:round_001/status", "value": "completed"},
+                {"op": "replace", "path": "/tasks/search:round_001/selected_attempt", "value": "attempt_001"},
+            ])
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(revision, 2)
+            self.assertEqual(updated["tasks"]["search:round_001"]["selected_attempt"], "attempt_001")
+            self.assertEqual(updated["tasks"]["search:round_001"]["attempts"][0]["status"], "completed")
 
     def test_generic_patch_cannot_revive_failed_attempt_in_two_transactions(self):
         with tempfile.TemporaryDirectory() as directory:

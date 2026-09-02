@@ -1,0 +1,173 @@
+{
+  "version": 2,
+  "statuses": ["success", "partial", "failed", "skipped", "unverified"],
+  "common_required": [
+    "task_key",
+    "attempt_id",
+    "task_id",
+    "mode",
+    "status",
+    "method",
+    "file_path",
+    "char_count",
+    "attempts",
+    "error_code",
+    "error"
+  ],
+  "attempt_required": ["source", "status"],
+  "modes": {
+    "target_patent": {
+      "required": [
+        "batch_id",
+        "doc_id",
+        "patent_title",
+        "publication_date",
+        "filing_date",
+        "priority_dates",
+        "claims_count",
+        "claims_section",
+        "has_formula",
+        "formula_count"
+      ],
+      "identity_fields": [
+        "requested_application_number",
+        "resolved_publication_number",
+        "observed_application_number",
+        "application_identity_status"
+      ],
+      "methods": [
+        "google_patents_application_discovery",
+        "google_patents_html",
+        "google_patents_pdf",
+        "public_pdf",
+        "epo_mcp",
+        "existing_file"
+      ]
+    },
+    "comparative_docs": {
+      "required": [
+        "input_origin",
+        "batch_id",
+        "doc_id",
+        "source_round_id",
+        "search_goal",
+        "d_result_file",
+        "publication_date",
+        "filing_date",
+        "priority_dates",
+        "has_formula",
+        "formula_count"
+      ],
+      "input_origins": [
+        "screen_selected",
+        "user_publication_id",
+        "user_local_pdf"
+      ],
+      "methods": [
+        "local_pdf_ocr",
+        "google_patents_html",
+        "google_patents_pdf",
+        "public_pdf",
+        "epo_mcp",
+        "existing_file"
+      ]
+    },
+    "paper_doi": {
+      "required": [
+        "doc_id",
+        "external_doc_id",
+        "source_type",
+        "doi",
+        "title",
+        "downloaded_file",
+        "identity_check"
+      ],
+      "methods": [
+        "annas_article_download_ocr",
+        "public_open_access_pdf_ocr",
+        "manual_fulltext_ocr"
+      ],
+      "identity_required": [
+        "status",
+        "expected_title",
+        "observed_title",
+        "observed_doi",
+        "evidence"
+      ]
+    },
+    "external_document": {
+      "required": [
+        "external_doc_id",
+        "source_type",
+        "source_path"
+      ],
+      "methods": [
+        "local_pdf_ocr",
+        "local_image_ocr",
+        "local_html",
+        "local_text",
+        "exact_url_pdf_ocr",
+        "existing_file"
+      ]
+    },
+    "review_support_document": {
+      "required": [
+        "support_doc_id",
+        "title",
+        "source_type",
+        "source_path",
+        "source_sha256",
+        "classification"
+      ],
+      "methods": [
+        "local_pdf_ocr",
+        "local_image_ocr",
+        "local_html",
+        "local_text",
+        "existing_file"
+      ]
+    },
+    "case_document": {
+      "required": [
+        "case_document_role",
+        "attempt_dir",
+        "source_copy_path",
+        "source_copy_sha256",
+        "application_number",
+        "reply_round_id",
+        "notice_round",
+        "identity_check",
+        "ocr_source"
+      ],
+      "methods": [
+        "local_text",
+        "local_pdf_text",
+        "local_pdf_ocr",
+        "existing_file"
+      ],
+      "identity_required": [
+        "status",
+        "expected_application_number",
+        "observed_application_number",
+        "notice_round_applicability",
+        "expected_notice_round",
+        "observed_notice_round",
+        "evidence"
+      ]
+    },
+    "proactive_amended_claims": {
+      "required": [
+        "source_copy_path",
+        "source_copy_sha256",
+        "claims_count",
+        "claims_section"
+      ],
+      "methods": [
+        "local_text",
+        "local_pdf_text",
+        "local_pdf_ocr",
+        "existing_file"
+      ]
+    }
+  }
+}

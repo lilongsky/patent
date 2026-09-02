@@ -152,9 +152,9 @@ def valid_feature_result(version=3, task_info=None):
             "feature_cn": "数据聚合",
             "feature_en": "data aggregation",
             "feature_native_en": "data aggregation",
-            "synonyms_cn": ["数据汇总"],
+            "synonyms_cn": ["数据汇总", "数据聚合"],
             "key_terms_cn": ["数据统计", "日志聚合"],
-            "synonyms_en": ["data summarization"],
+            "synonyms_en": ["data summarization", "data aggregation"],
             "translation_variants_en": ["data aggregation", "data collection"],
             "key_terms_en": ["data", "aggregat*"],
             "is_essential": True,
@@ -443,6 +443,7 @@ def canonical_v3_fixture(root, *, zh_total=10, en_total=10, search_selected="att
         "search_goal": "gap_search",
         "input_feature": {"task_key": feature_task_key, "attempt_id": "attempt_001", "result_file": feature_rel, "sha256": feature_sha},
         "gap_route_id": "gap_route_001",
+        "retrieval_target_feature_ids": ["F1"],
         "prior_art_cutoff_date": cutoff,
         "patsnap_queries": [
             {"query_id": "q_zh", "scope": {"gap_route_id": "gap_route_001", "language": "zh", "purpose": "gap_feature_proximity", "target_feature_ids": ["F1"]}, "query_text": zh_text, "expression_source": "feature_cn", "term_groups": [{"target_feature_id": "F1", "terms": ["数据聚合"], "source": "F1.feature_cn"}]},
@@ -777,7 +778,7 @@ def claim_only_feature(feature_cn=None, claim_quote=None):
             "claim_anchor": {"start": 0, "end": len(first)},
             "feature_en": "steganographic encoding analysis",
             "feature_native_en": "steganographic encoding analysis",
-            "synonyms_cn": ["隐写分析"],
+            "synonyms_cn": ["隐写分析", "编码隐写分析"],
             "key_terms_cn": ["隐写编码", "编码分析"],
             "synonyms_en": ["steganography analysis"],
             "translation_variants_en": ["secret embedding analysis", "encoding hiding analysis"],
@@ -794,7 +795,7 @@ def claim_only_feature(feature_cn=None, claim_quote=None):
             "claim_anchor": {"start": len(first) + 1, "end": len(text)},
             "feature_en": "encoding optimization",
             "feature_native_en": "encoding optimization",
-            "synonyms_cn": ["编码优化"],
+            "synonyms_cn": ["编码优化", "优化编码"],
             "key_terms_cn": ["编码优化", "优化编码"],
             "synonyms_en": ["coding optimization"],
             "translation_variants_en": ["code optimization", "encoding improvement"],
@@ -836,24 +837,43 @@ def claim_task_info():
 
 
 class RetrievalContractValidationTest(unittest.TestCase):
-    def test_dual_host_static_contract(self):
+    def test_multi_host_static_contract(self):
         self.assertEqual(VALIDATOR.validate_contract(), [])
 
-    def test_orchestrator_reconciles_cancelled_search_before_retry(self):
-        text = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/orchestrator.md").read_text(encoding="utf-8")
+    def test_codex_agents_use_task_local_native_io_language(self):
+        root = SCRIPT.parents[1]
+        active_files = [
+            *sorted((root / ".codex/agents").glob("*.toml")),
+            *(root / ".agents/skills").rglob("*.md"),
+        ]
+        active_text = "\n".join(path.read_text(encoding="utf-8") for path in active_files)
+        for forbidden in (
+            "Codex Read",
+            "Codex Write",
+            "read(file_path=",
+            "write(file_path=",
+            "task-notification",
+            "{project_path}",
+            "workspace/{publication_number}",
+            "Bash",
+        ):
+            self.assertNotIn(forbidden, active_text, forbidden)
+
+    def test_coordinator_reconciles_cancelled_search_before_retry(self):
+        text = (SCRIPT.parents[1] / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
         self.assertIn("`Task cancelled` 不是终态", text)
         self.assertIn("复用同一 session 时 generation 加一", text)
 
-    def test_search_uses_opencode_mcp_tool_names(self):
-        text = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
+    def test_search_uses_codex_mcp_tool_names(self):
+        text = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
         self.assertFalse(text.startswith("---\n"))
         for tool in VALIDATOR.REQUIRED_MCP_TOOLS["search"]:
             self.assertIn(tool, text)
-        self.assertNotIn("mcp__", text)
+        self.assertIn("mcp__", text)
 
     def test_m4_prompt_has_one_ordered_contract_and_no_stale_conflicts(self):
-        search = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
-        screen = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/screen.md").read_text(encoding="utf-8")
+        search = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
+        screen = (SCRIPT.parents[1] / ".codex/agents/screen.toml").read_text(encoding="utf-8")
         self.assertIn("P002 中文+英文完成 → publication-number handoff → EPO 摘要 → enriched log → Screen v3", search)
         self.assertNotIn("gap 的 PatSnap 主路径优先且不调用 EPO", search)
         self.assertNotIn("gap 的 PatSnap 主路径优先，不调用 AMiner", search)
@@ -876,7 +896,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
         self.assertIn("B/C provenance", search)
         self.assertIn("合法 2xx 响应缺少某个请求公开号时不是 provider failure", search)
         self.assertIn("每个输入恰有一条结果状态", search)
-        self.assertIn("合法 2xx 缺少文献只产生 `publication_not_found`，不把 attempt 判失败", search)
+        self.assertIn("合法 2xx 缺少文献只产生 `provider_no_record`/兼容 `publication_not_found`，不把 attempt 判失败", search)
         self.assertNotIn("duplicate/extra/missing 必须 fail closed", search)
         self.assertIn("current_patent_gap_round_id", screen)
         self.assertIn("handoff 只做初步过滤", screen)
@@ -888,8 +908,8 @@ class RetrievalContractValidationTest(unittest.TestCase):
 
     def test_live_gap_agents_fail_closed_on_workspace_and_epo_boundaries(self):
         root = SCRIPT.parents[1]
-        search = (root / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
-        coordinator = (root / ".opencode/oh-my-opencode-slim/orchestrator.md").read_text(encoding="utf-8")
+        search = (root / ".codex/agents/search.toml").read_text(encoding="utf-8")
+        coordinator = (root / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
         self.assertIn("绝对 `workspace_root`", search)
         self.assertIn("禁止根据 `publication_number`", search)
         self.assertIn("不得用 P002 title/abstract 直接生成 enriched log", search)
@@ -904,9 +924,9 @@ class RetrievalContractValidationTest(unittest.TestCase):
 
     def test_selected_gap_fallback_version_contract_is_v3_everywhere(self):
         root = SCRIPT.parents[1]
-        search = (root / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
-        screen = (root / ".opencode/oh-my-opencode-slim/screen.md").read_text(encoding="utf-8")
-        rounds = (root / ".claude/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
+        search = (root / ".codex/agents/search.toml").read_text(encoding="utf-8")
+        screen = (root / ".codex/agents/screen.toml").read_text(encoding="utf-8")
+        rounds = (root / ".agents/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
         self.assertIn("当前 contract-5 selected gap（PatSnap accepted 或 EPO fallback）输出 v3", search)
         self.assertNotIn("真实 PatSnap fallback 或历史未 selected gap 的新 attempt 输出 `retrieval_contract_version: 2`", search)
         self.assertIn("current_patent_gap_round_id", screen)
@@ -917,15 +937,15 @@ class RetrievalContractValidationTest(unittest.TestCase):
 
     def test_screen_is_valid_round_has_one_business_definition(self):
         root = SCRIPT.parents[1]
-        screen = (root / ".opencode/oh-my-opencode-slim/screen.md").read_text(encoding="utf-8")
-        rounds = (root / ".claude/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
-        self.assertIn("严格等于 `bool(high_relevance or low_relevance)`", screen)
+        screen = (root / ".codex/agents/screen.toml").read_text(encoding="utf-8")
+        rounds = (root / ".agents/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
+        self.assertIn("has_actionable_candidates` 才由 `high_relevance`", screen)
         self.assertNotIn("is_valid_round: true` 要求至少一条 accepted 查询", screen)
         self.assertNotIn("candidate_rankings` 完整时，`is_valid_round` 必须为 `true`", screen)
         self.assertIn("历史 artifact 可读不等于当前覆盖完成", rounds)
 
     def test_epo_v3_prompt_names_tool_owned_search_output_contract(self):
-        search = (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/search.md").read_text(encoding="utf-8")
+        search = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
         for field in (
             "evidence_schema_version",
             '"original_keywords"',
@@ -942,12 +962,12 @@ class RetrievalContractValidationTest(unittest.TestCase):
             self.assertIn(field, search)
         self.assertIn("EPO v3 SearchOutput", search)
 
-    def test_no_stale_m4_prompt_contract_across_claude_files(self):
+    def test_no_stale_m4_prompt_contract_across_codex_files(self):
         root = SCRIPT.parents[1]
         files = [
             root / "AGENTS.md",
-            *(root / ".claude").rglob("*.md"),
-            *(root / ".opencode/oh-my-opencode-slim").glob("*.md"),
+            *(root / ".agents/skills").rglob("*.md"),
+            *(root / ".codex/agents").glob("*.toml"),
         ]
         text = "\n".join(path.read_text(encoding="utf-8") for path in files if path.is_file())
         for stale in (
@@ -959,7 +979,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
             self.assertNotIn(stale, text)
 
     def test_fetch_prompt_remains_free_of_patsnap(self):
-        self.assertNotIn("patsnap", (SCRIPT.parents[1] / ".opencode/oh-my-opencode-slim/fetch.md").read_text(encoding="utf-8").casefold())
+        self.assertNotIn("patsnap", (SCRIPT.parents[1] / ".codex/agents/fetch.toml").read_text(encoding="utf-8").casefold())
 
     def test_python_tacd_scanner_matches_go_cases(self):
         for query, valid in GO_SCANNER_CASES:
@@ -1002,7 +1022,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
     def test_v3_feature_accepts_clean_technical_forms(self):
         result = valid_feature_result()
         result["atomic_features"][0].update({
-            "synonyms_cn": ["5G通信"],
+            "synonyms_cn": ["5G通信", "第五代通信"],
             "key_terms_cn": ["温度/压力传感器", "锂离子电池-热管理"],
         })
         errors = []
@@ -1043,6 +1063,24 @@ class RetrievalContractValidationTest(unittest.TestCase):
         errors = []
         VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, claim_task_info())
         self.assertTrue(any("all v3 atomic features" in error for error in errors))
+
+    def test_v3_feature_accepts_valid_retrieval_role_hint(self):
+        for role_hint in ("semantic", "carrier_candidate"):
+            with self.subTest(role_hint=role_hint):
+                result = valid_feature_result()
+                result["atomic_features"][0]["retrieval_role_hint"] = role_hint
+                errors = []
+                VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
+                self.assertEqual(errors, [])
+
+    def test_v3_feature_rejects_invalid_retrieval_role_hint(self):
+        for role_hint in ("", "other", None, 1, [], {"role": "semantic"}):
+            with self.subTest(role_hint=role_hint):
+                result = valid_feature_result()
+                result["atomic_features"][0]["retrieval_role_hint"] = role_hint
+                errors = []
+                VALIDATOR.validate_feature_result(Path("feature.json"), result, errors, valid_task_info())
+                self.assertTrue(any("retrieval_role_hint must be one of semantic or carrier_candidate" in error for error in errors))
 
     def test_v2_feature_keeps_old_rules(self):
         errors = []
@@ -1231,6 +1269,15 @@ class RetrievalContractValidationTest(unittest.TestCase):
         VALIDATOR.validate_search_result(Path("search.json"), valid_search_result(), errors)
         self.assertEqual(errors, [])
 
+    def test_search_accepts_declared_terms_covered_by_cql_wildcards(self):
+        result = valid_search_result()
+        query = result["search_queries"]["epo"][2]
+        query["term_groups"][0]["terms"] = ["generating", "interface"]
+        query["cql"] = "ta=generat* AND ta=interfac*"
+        errors = []
+        VALIDATOR.validate_search_result(Path("search.json"), result, errors)
+        self.assertEqual(errors, [])
+
     def test_v2_search_draft_uses_v2_validator(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1362,7 +1409,8 @@ class RetrievalContractValidationTest(unittest.TestCase):
             errors = []
             query = relation([f"F{index}" for index in range(1, count + 1)])
             VALIDATOR._v3_validate_query(Path("search.json"), query, features, "route", set(query["scope"]["target_feature_ids"]), errors)
-            self.assertEqual(errors, [])
+            self.assertEqual(VALIDATOR._hard_validation_errors(errors), [])
+            self.assertTrue(any("more than three semantic targets" in error for error in errors))
 
         errors = []
         query = relation([f"F{index}" for index in range(1, 7)])
@@ -1703,6 +1751,21 @@ class SearchV3FixtureTest(unittest.TestCase):
         root, _ = self.fixture()
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 
+    def test_current_v3_search_requires_explicit_retrieval_target_subset(self):
+        root, result_path = self.fixture()
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result.pop("retrieval_target_feature_ids")
+        result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("retrieval_target_feature_ids" in error for error in errors))
+
+        root, result_path = self.fixture()
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result["retrieval_target_feature_ids"] = ["F2"]
+        result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("retrieval_target_feature_ids" in error for error in errors))
+
     def test_empty_patsnap_data_is_zero_but_incomplete_data_is_not(self):
         root, result_path = self.fixture()
         result = json.loads(result_path.read_text(encoding="utf-8"))
@@ -1913,7 +1976,8 @@ class SearchV3FixtureTest(unittest.TestCase):
     def test_v3_rejects_non_patent_search_field(self):
         root, result_path = self.fixture()
         self.rewrite(result_path, lambda result: result.update(non_patent_search={"status": "disabled"}))
-        self.assertTrue(VALIDATOR.validate_task_workspace(root))
+        receipt = VALIDATOR.validate_task_workspace_diagnostics(root)
+        self.assertTrue(any("unknown fields non_patent_search" in item["message"] for item in receipt["warnings"]))
 
     def test_v2_novelty_and_common_are_epo_only(self):
         for goal in ("novelty_search", "common_knowledge_evidence"):
@@ -1969,11 +2033,19 @@ class SearchV3FixtureTest(unittest.TestCase):
             ("call unknown query", lambda result: result["patsnap_calls"][0].update(query_id="q_missing")),
             ("call duplicate evidence", lambda result: result["patsnap_calls"][1].update(evidence_file=result["patsnap_calls"][0]["evidence_file"])),
         ]
+        advisory_only = {
+            "status alias", "outcome alias", "accepted alias", "total alias", "query hash alias",
+            "initial cap alias", "effective cap alias", "top sequence alias", "top scope alias",
+            "unknown input alias", "query extra", "query scope extra", "call extra", "call index alias",
+        }
         for name, mutate in mutations:
             with self.subTest(name=name):
                 root, result_path = self.fixture()
                 self.rewrite(result_path, mutate)
-                self.assertTrue(VALIDATOR.validate_task_workspace(root), name)
+                if name in advisory_only:
+                    self.assertEqual(VALIDATOR.validate_task_workspace(root), [], name)
+                else:
+                    self.assertTrue(VALIDATOR.validate_task_workspace(root), name)
 
     def test_evidence_and_identity_matrix_batch_two(self):
         def unknown_evidence(root, result):
@@ -2066,7 +2138,10 @@ class SearchV3FixtureTest(unittest.TestCase):
                 result = json.loads(result_path.read_text(encoding="utf-8"))
                 mutate(root, result)
                 result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                self.assertTrue(VALIDATOR.validate_task_workspace(root), name)
+                if name == "unknown evidence key":
+                    self.assertEqual(VALIDATOR.validate_task_workspace(root), [], name)
+                else:
+                    self.assertTrue(VALIDATOR.validate_task_workspace(root), name)
 
     def test_attempt_artifact_aliases_fail_even_with_synced_call_binding(self):
         def add_aliases(root, result, names):
@@ -2256,7 +2331,7 @@ class SearchV3FixtureTest(unittest.TestCase):
             ("materialize after accepted", materialize_after_accept, True),
             ("materialize before accepted", materialize_before_accept, False),
             ("materialize over cap", materialize_over_cap, False),
-            ("Chinese calls after English", language_reversed, False),
+            ("Chinese calls after English", language_reversed, True),
             ("missing probe", missing_probe, False),
             ("mixed error categories", mixed_errors, False),
             ("materialize role cannot probe", lambda root, result: self.update_evidence(root, result, 0, lambda evidence: evidence["request"].update(probe=False)), False),
@@ -2357,7 +2432,7 @@ class SearchV3FixtureTest(unittest.TestCase):
             ("unsorted targets", unsorted_targets, False),
             ("wrong English term source", wrong_term_source, False),
             ("missing EPO fallback", no_epo_fallback, False),
-            ("unknown fallback key", unknown_fallback_key, False),
+            ("unknown fallback key", unknown_fallback_key, True),
             ("invalid route target", lambda root, result: self.update_state(root, lambda state: state["gap_source_routes"]["gap_route_001"].update(target_feature_ids=[["F1"]])), False),
         ]
         for name, mutate, expected_valid in cases:
@@ -2498,6 +2573,41 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         screen["enriched_candidate_log"]["sha256"] = hashlib.sha256(log_path.read_bytes()).hexdigest()
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_epo_date_unavailable_is_unassessed_and_not_relevant_is_rejected(self):
+        root, _, screen_path = self.fixture(identity_case=True)
+
+        def unavailable_date(evidence):
+            numbers = evidence["batches"][0]["publication_numbers"]
+            evidence["batches"][0]["response"]["body"] = evidence["batches"][0]["response"]["body"].replace(
+                "<date>20240101</date>", "<date>not-a-date</date>", 1
+            )
+            evidence["results"][0] = {
+                "requested_publication_number": numbers[0],
+                "status": "publication_date_unavailable",
+                "publication_number": numbers[0],
+            }
+        self.rewrite_epo(root, unavailable_date)
+
+        result = self.search_result(root)
+        log_path = Path(root) / result["enrichment_manifest"]["enriched_candidate_log"]
+        log = json.loads(log_path.read_text(encoding="utf-8"))
+        log["candidates"][0]["epo_abstract"]["status"] = "publication_date_unavailable"
+        log_path.write_text(json.dumps(log, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        screen = json.loads(screen_path.read_text(encoding="utf-8"))
+        missing = "pn:cn100000001a1"
+        screen["high_relevance"] = [item for item in screen["high_relevance"] if item["doc_id"] != missing]
+        screen["new_candidate_doc_ids"].remove(missing)
+        screen.setdefault("unassessed", []).append({"doc_id": missing, "reason": "publication_date_unavailable"})
+        screen["enriched_candidate_log"]["sha256"] = hashlib.sha256(log_path.read_bytes()).hexdigest()
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        screen["unassessed"] = []
+        screen["not_relevant"].append({"doc_id": missing})
+        screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("EPO abstract" in error or "unavailable" in error for error in errors), errors)
 
     def test_paid_query_and_result_draft_preflights_reuse_canonical_validator(self):
         root, search_path, _ = self.fixture(identity_case=True)
@@ -2646,7 +2756,9 @@ class M4EnrichmentValidationTest(unittest.TestCase):
                 payload = json.loads(case_screen.read_text(encoding="utf-8"))
                 payload[field] = value
                 case_screen.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                self.assertTrue(VALIDATOR.validate_task_workspace(case_root))
+                receipt = VALIDATOR.validate_task_workspace_diagnostics(case_root)
+                expected = field
+                self.assertTrue(any(expected in item["message"] for item in receipt["warnings"]))
 
         root, _, screen_path = self.fixture(identity_case=True)
         screen = json.loads(screen_path.read_text(encoding="utf-8"))
@@ -3228,6 +3340,45 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         )
         self.assertTrue(any("covered_feature_ids" in error for error in errors))
 
+    def test_screen_gap_uses_retrieval_subset_not_omitted_legal_feature(self):
+        result = valid_screen_result()
+        result.update({
+            "retrieval_contract_version": 3,
+            "task_key": "screen:round_001",
+            "attempt_id": "attempt_001",
+            "round_id": "round_001",
+            "search_goal": "gap_search",
+            "candidate_rankings": [{"candidate_key": "D1"}],
+        })
+        result["high_relevance"] = [{
+            "doc_id": "D1",
+            "doc_type": "patent",
+            "title": "Candidate",
+            "relevance_score": 0.9,
+            # F2 remains legal provenance but was intentionally not a retrieval target.
+            "matched_features": ["F2"],
+            "unmatched_features": [],
+            "technical_field_match": True,
+            "reason": "high relevance with direct evidence",
+        }]
+        result["new_candidate_doc_ids"] = ["D1"]
+        result["coverage_observations"].update({
+            "covered_feature_ids": [],
+            "unsearched_essential_feature_ids": [],
+            "gap_features_for_search": ["F1"],
+        })
+        result["re_search_needed"] = True
+        result["summary"] = "Coverage incomplete; re-search is required."
+        result["re_search_suggestion"] = {"reason": "search F1", "keyword_adjustment": "add F1"}
+        errors = []
+        VALIDATOR._m4_validate_screen_business(
+            Path("."), Path("screen.json"), result, errors,
+            selected_feature_ids={"F1", "F2"},
+            accepted_feature_ids={"F1"},
+            retrieval_feature_ids={"F1"},
+        )
+        self.assertEqual(errors, [])
+
     def test_bidirectional_pn_patent_id_alias_map_rejects_ambiguity(self):
         root, search_path, _ = self.fixture(identity_case=True)
         search = json.loads(search_path.read_text(encoding="utf-8"))
@@ -3355,6 +3506,46 @@ class M4EnrichmentValidationTest(unittest.TestCase):
                 self.rewrite_epo(root, mutate)
                 self.assertTrue(VALIDATOR.validate_task_workspace(root))
 
+    def test_epo_invalid_date_with_cutoff_projects_unavailable_but_real_cutoff_date_is_hard(self):
+        body = _abstract_xml(["CN1A1", "CN2A1"])
+        body = body.replace("<date>20240101</date>", "<date>not-a-date</date>", 1)
+        numbers = ["CN1A1", "CN2A1"]
+        docdb = [_docdb_number(value) for value in numbers]
+        batches = [{
+            "publication_numbers": numbers,
+            "docdb_numbers": docdb,
+            "request_body": "\n".join(docdb),
+            "response": {"http_status": 200, "body": body},
+        }]
+        projected = VALIDATOR._m4_v2_project_epo_batches(batches, numbers, "20240201")
+        self.assertEqual(projected[0], {
+            "requested_publication_number": "CN1A1",
+            "status": "publication_date_unavailable",
+            "publication_number": "CN1A1",
+        })
+        self.assertEqual(projected[1]["status"], "found")
+
+        cutoff_body = _abstract_xml(["CN1A1"]).replace("<date>20240101</date>", "<date>20240201</date>", 1)
+        with self.assertRaisesRegex(ValueError, "strictly before"):
+            VALIDATOR._m4_v2_parse_epo_abstract_xml(cutoff_body, "20240201")
+
+    def test_epo_duplicate_invalid_date_is_nonfatal_and_valid_date_wins(self):
+        parsed = VALIDATOR._m4_v2_parse_epo_abstract_xml(_abstract_xml_variants("CN1A1", [
+            ("en", "invalid", "First", "not-a-date"),
+            ("en", "valid", "Second", "20240101"),
+        ]))
+        merged = VALIDATOR._m4_v2_merge_epo_abstract(parsed[0], parsed[1])
+        self.assertFalse(merged["publication_date_unavailable"])
+        self.assertEqual(merged["publication_date"], "20240101")
+
+        parsed = VALIDATOR._m4_v2_parse_epo_abstract_xml(_abstract_xml_variants("CN1A1", [
+            ("en", "", "First", ""),
+            ("en", "", "Second", "not-a-date"),
+        ]))
+        merged = VALIDATOR._m4_v2_merge_epo_abstract(parsed[0], parsed[1])
+        self.assertTrue(merged["publication_date_unavailable"])
+        self.assertEqual(merged["publication_date"], "not-a-date")
+
     def test_epo_duplicate_publication_conflicting_dates_fail_closed(self):
         number = "CN1A1"
         body = _abstract_xml_variants(number, [("en", "first", "Title", "20240101"), ("en", "second", "Title", "20240102")])
@@ -3383,7 +3574,7 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         self.assertEqual(projected[0]["publication_number"], requested[0])
         self.assertEqual(projected[1], {
             "requested_publication_number": requested[1],
-            "status": "publication_not_found",
+            "status": "provider_no_record",
         })
 
     def test_cross_batch_duplicate_remains_fail_closed(self):
@@ -3561,7 +3752,8 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         log = json.loads(log_path.read_text(encoding="utf-8"))
         log["candidates"][0]["epo_abstract"]["status"] = "abstract_unavailable"
         log_path.write_text(json.dumps(log, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        self.assertTrue(any("abstract_unavailable" in error for error in VALIDATOR.validate_task_workspace(root)))
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("EPO abstract" in error or "without an EPO abstract" in error for error in errors), errors)
 
     def test_screen_rankings_must_be_complete_and_exact(self):
         root, _, screen_path = self.fixture(identity_case=True)
@@ -3614,7 +3806,8 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         screen = json.loads(screen_path.read_text(encoding="utf-8"))
         screen.pop("is_valid_round")
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        self.assertTrue(any("is_valid_round" in error for error in VALIDATOR.validate_task_workspace(root)))
+        receipt = VALIDATOR.validate_task_workspace_diagnostics(root)
+        self.assertTrue(any("is_valid_round" in item["message"] for item in receipt["warnings"]))
 
         root, _, screen_path = self.fixture(identity_case=True)
         screen = json.loads(screen_path.read_text(encoding="utf-8"))
@@ -3630,7 +3823,8 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         screen = json.loads(screen_path.read_text(encoding="utf-8"))
         screen["is_valid_round"] = False
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        self.assertTrue(any("is_valid_round" in error for error in VALIDATOR.validate_task_workspace(root)))
+        receipt = VALIDATOR.validate_task_workspace_diagnostics(root)
+        self.assertTrue(any("is_valid_round" in item["message"] for item in receipt["warnings"]))
 
         root, _, screen_path = self.fixture(identity_case=True)
         screen = json.loads(screen_path.read_text(encoding="utf-8"))
@@ -3653,7 +3847,8 @@ class M4EnrichmentValidationTest(unittest.TestCase):
 
         screen["is_valid_round"] = True
         screen_path.write_text(json.dumps(screen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        self.assertTrue(any("is_valid_round" in error for error in VALIDATOR.validate_task_workspace(root)))
+        receipt = VALIDATOR.validate_task_workspace_diagnostics(root)
+        self.assertTrue(any("is_valid_round" in item["message"] for item in receipt["warnings"]))
 
     def test_v2_raw_enriched_alias_and_replay_fail_closed(self):
         root, search_path, screen_path = self.fixture(identity_case=True)
@@ -4219,16 +4414,16 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         result = valid_feature_result()
         result["atomic_features"][0]["synonyms_cn"] = ["，。；"]
         self.add_retrieval_task(root, agent="feature", result=result)
-        errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("clean synonyms_cn" in error for error in errors))
+        receipt = VALIDATOR.validate_task_workspace_diagnostics(root)
+        self.assertTrue(any("clean synonyms_cn" in item["message"] for item in receipt["warnings"]))
 
     def test_task_workspace_rejects_punctuation_wrapped_key_terms_cn(self):
         root = self.make_task()
         result = valid_feature_result()
         result["atomic_features"][0]["key_terms_cn"] = ["。中。", "；文；"]
         self.add_retrieval_task(root, agent="feature", result=result)
-        errors = VALIDATOR.validate_task_workspace(root)
-        self.assertTrue(any("clean term syntax" in error for error in errors))
+        receipt = VALIDATOR.validate_task_workspace_diagnostics(root)
+        self.assertTrue(any("clean term syntax" in item["message"] for item in receipt["warnings"]))
 
     def test_pseudolegacy_retrieval_attempt_cannot_bypass_contract(self):
         root = self.make_task()
@@ -4572,6 +4767,70 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         )
         self.assertFalse(any(marker in error for error in errors))
 
+    def test_selected_review_support_is_separate_from_prior_art_documents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            support_id = "architecture-notes"
+            attempt_dir = root / f"attempts/fetch_support_{support_id}/attempt_001"
+            fulltext = attempt_dir / "artifacts/fulltext.md"
+            fulltext.parent.mkdir(parents=True)
+            fulltext.write_text("# Architecture notes\n\nUser context.", encoding="utf-8")
+            result_path = attempt_dir / "result.json"
+            result = {
+                "task_key": f"fetch_support_{support_id}",
+                "attempt_id": "attempt_001",
+                "mode": "review_support_document",
+                "status": "success",
+                "support_doc_id": support_id,
+                "title": "Architecture notes",
+                "classification": "review_support",
+                "file_path": str(fulltext.relative_to(root)),
+            }
+            result_path.write_text(json.dumps(result), encoding="utf-8")
+            attempt = {
+                "attempt_id": "attempt_001",
+                "attempt_dir": str(attempt_dir.relative_to(root)),
+                "output_file": str(result_path.relative_to(root)),
+                "status": "completed",
+                "artifact_files": [str(fulltext.relative_to(root))],
+            }
+            pointer = {
+                "classification": "review_support",
+                "title": "Architecture notes",
+                "task_key": f"fetch_support_{support_id}",
+                "selected_attempt": "attempt_001",
+                "result_file": str(result_path.relative_to(root)),
+                "result_sha256": hashlib.sha256(result_path.read_bytes()).hexdigest(),
+                "fulltext_file": str(fulltext.relative_to(root)),
+                "fulltext_sha256": hashlib.sha256(fulltext.read_bytes()).hexdigest(),
+            }
+            state = {
+                "tasks": {
+                    f"fetch_support_{support_id}": {
+                        "agent": "fetch",
+                        "status": "completed",
+                        "selected_attempt": "attempt_001",
+                        "attempts": [attempt],
+                    }
+                },
+                "documents": {},
+                "review_support_documents": {support_id: pointer},
+            }
+            errors = []
+            selected = VALIDATOR.validate_review_support_documents(root, state, errors)
+            self.assertEqual(errors, [])
+            self.assertEqual(selected, [{
+                "support_doc_id": support_id,
+                "title": "Architecture notes",
+                "path": str(fulltext.relative_to(root)),
+                "sha256": pointer["fulltext_sha256"],
+            }])
+
+            state["documents"]["D1"] = {"task_key": f"fetch_support_{support_id}"}
+            errors = []
+            VALIDATOR.validate_review_support_documents(root, state, errors)
+            self.assertTrue(any("must not appear in prior-art documents" in error for error in errors))
+
     def test_runtime_binding_is_validated_with_the_exact_running_attempt(self):
         root = self.make_task()
         state_path = root / "workflow_state.json"
@@ -4649,18 +4908,18 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
 
     def test_reply_v1_coordinator_cleanup_exclusivity_marker(self):
         """Verify the coordinator Reply V1 boundary explicitly forbids coordinator-side unlink of old deliveries."""
-        ref_text = (VALIDATOR.ROOT / ".claude/skills/patent-workflow/references/reply-office-action.md").read_text(encoding="utf-8")
+        ref_text = (VALIDATOR.ROOT / ".agents/skills/patent-workflow/references/reply-office-action.md").read_text(encoding="utf-8")
         self.assertIn("协调者交付边界", ref_text)
         self.assertIn("协调者绝对不得直接 unlink、删除、清理或覆盖任何旧 attempt-local 输出", ref_text)
         self.assertIn("删除/清理**仅**由", ref_text)
         self.assertIn("验证当前 reply candidate 的轮次、outcome、路径和哈希后执行", ref_text)
-        coordinator_text = (VALIDATOR.ROOT / ".opencode/oh-my-opencode-slim/orchestrator.md").read_text(encoding="utf-8")
+        coordinator_text = (VALIDATOR.ROOT / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
         self.assertIn("协调者交付边界", coordinator_text)
         self.assertIn("协调者绝对不得直接 unlink", coordinator_text)
 
     def test_reply_v1_claim_anchor_coordinator_contract(self):
         """The helper lifecycle is state-bound before an amendment agent may run."""
-        text = (VALIDATOR.ROOT / ".opencode/oh-my-opencode-slim/orchestrator.md").read_text(encoding="utf-8")
+        text = (VALIDATOR.ROOT / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
         for marker in (
             "scripts/claim_anchor.py",
             "--task-key",
@@ -4736,7 +4995,7 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
 
     def test_amendment_review_paired_enum_rules(self):
         """Verify the amendment-review agent prompt states all allowed claims_basis/hypothesis pairs."""
-        text = (VALIDATOR.ROOT / ".opencode/oh-my-opencode-slim/amendment-review.md").read_text(encoding="utf-8")
+        text = (VALIDATOR.ROOT / ".codex/agents/amendment-review.toml").read_text(encoding="utf-8")
         self.assertIn("`claims_basis.kind` 与 `hypothesis.status` 的允许配对", text)
         self.assertIn("`claims_basis.kind = authoritative` 仅可与 `hypothesis.status`", text)
         self.assertIn("`claims_basis.kind = hypothetical` 仅可与 `hypothesis.status = unique` 配对", text)

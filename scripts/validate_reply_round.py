@@ -28,7 +28,7 @@ _SECURITY_SPEC = importlib.util.spec_from_file_location(
 assert _SECURITY_SPEC and _SECURITY_SPEC.loader
 SECURITY = importlib.util.module_from_spec(_SECURITY_SPEC)
 _SECURITY_SPEC.loader.exec_module(SECURITY)
-FETCH_VALIDATOR_PATH = ROOT / ".claude/skills/fetch-document/scripts/validate_fetch_result.py"
+FETCH_VALIDATOR_PATH = ROOT / ".agents/skills/fetch-document/scripts/validate_fetch_result.py"
 FETCH_VALIDATOR_SPEC = importlib.util.spec_from_file_location("reply_round_fetch_validator", FETCH_VALIDATOR_PATH)
 assert FETCH_VALIDATOR_SPEC and FETCH_VALIDATOR_SPEC.loader
 FETCH_VALIDATOR = importlib.util.module_from_spec(FETCH_VALIDATOR_SPEC)
@@ -78,8 +78,9 @@ CASE_DOCUMENT_ATTEMPT_RE = re.compile(
 )
 CLAIM_MARKER_RE = CLAIM_ANCHOR.CLAIM_MARKER_RE
 
-RECHECK_TASK_RE = re.compile(r"^reply-(feature|compare|judge):oa_(\d{2})(?::([A-Za-z0-9._:-]+))?$")
+RECHECK_TASK_RE = re.compile(r"^reply-(feature|compare|judge):oa_(\d{2})(?::([A-Za-z0-9._:/-]+))?$")
 RECHECK_DOC_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+RECHECK_DOI_DOC_ID_RE = re.compile(r"^NPL:10\.[0-9]{4,9}/[A-Za-z0-9._:/-]+$")
 CASE_TASK_RE = re.compile(r"^case-document:oa_(\d{2}):([a-z0-9_]+)$")
 OUTCOMES = {"negative", "mixed", "overcome", "unassessable"}
 PRECHECK_ROUTES = {
@@ -393,7 +394,16 @@ def reply_task_key(kind: str, notice_round: int) -> str:
 
 def recheck_task_key_fs(doc_id: str) -> str:
     """Map a logical document id to a deterministic, collision-free key."""
-    if not isinstance(doc_id, str) or RECHECK_DOC_ID_RE.fullmatch(doc_id) is None:
+    if not isinstance(doc_id, str):
+        raise ValueError("document id is invalid for a recheck filesystem key")
+    if "/" in doc_id:
+        doi_match = RECHECK_DOI_DOC_ID_RE.fullmatch(doc_id)
+        suffix = doc_id.split("/", 1)[1] if doi_match is not None else ""
+        if doi_match is None or any(part in {"", ".", ".."} for part in suffix.split("/")):
+            raise ValueError("document id is invalid for a recheck filesystem key")
+        # A slash-bearing DOI is always encoded as one filename component.
+        return "~" + "".join(f"{ord(char):02X}" for char in doc_id)
+    if RECHECK_DOC_ID_RE.fullmatch(doc_id) is None:
         raise ValueError("document id is invalid for a recheck filesystem key")
     if re.fullmatch(r"NPL:arXiv:\d{4}\.\d{5}", doc_id):
         return doc_id.replace(":", "_").replace(".", "_")
@@ -3923,6 +3933,14 @@ def validate_reply_task_bindings(task_dir: Path, state: dict, rounds: dict, erro
         if not isinstance(task_key, str) or not isinstance(task, dict):
             continue
         agent = task.get("agent")
+        # Proactive amendment review is an independent pre-review stage.  It
+        # intentionally has no oa_NN reply-round namespace, so the reply
+        # validator must leave its task history to the proactive contract.
+        if (
+            agent == "amendment-review"
+            and task.get("mode") == "proactive_amendment"
+        ):
+            continue
         round_id: str | None = None
         expected_agent: str | None = None
         match = re.fullmatch(r"(amendment-review|reply-review-precheck|reply-review|reply):oa_(\d{2})", task_key)

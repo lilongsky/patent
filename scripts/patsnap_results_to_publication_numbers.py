@@ -20,6 +20,7 @@ from typing import Iterable
 
 SCHEMA_VERSION = "patsnap-publication-number-handoff-v1"
 _PUBLICATION_RE = re.compile(r"^([A-Z]{2})([0-9]{1,15})([A-Z][0-9]?)$")
+_JPWO_REPUBLICATION_RE = re.compile(r"^JP(?P<canonical>WO(?:[0-9]{8}|[0-9]{10})A1)$")
 _ID_FIELDS = ("patent_id", "patentId", "id")
 _PN_FIELDS = ("pn", "patent_number", "patentNumber", "publication_number", "publicationNumber")
 
@@ -178,11 +179,34 @@ def _read_json_fd(fd: int, label: str) -> object:
         raise ConversionError(f"cannot read JSON evidence {label}: {exc}") from exc
 
 
-def normalize_publication_number(value: object) -> str:
+def _clean_publication_number(value: object) -> str:
     if not isinstance(value, str):
         raise ConversionError("publication number must be a string")
-    normalized = unicodedata.normalize("NFKC", value).strip().upper()
-    normalized = re.sub(r"[\s.\-]+", "", normalized)
+    if any(ord(char) < 32 for char in value):
+        raise ConversionError("publication number contains control characters")
+    return re.sub(r"[\s.\-]+", "", unicodedata.normalize("NFKC", value).strip().upper())
+
+
+def is_jpwo_republication_alias(value: object) -> bool:
+    try:
+        return _JPWO_REPUBLICATION_RE.fullmatch(_clean_publication_number(value)) is not None
+    except ConversionError:
+        return False
+
+
+def _is_exact_wo_publication(value: object) -> bool:
+    try:
+        normalized = _clean_publication_number(value)
+    except ConversionError:
+        return False
+    return normalized.startswith("WO") and _PUBLICATION_RE.fullmatch(normalized) is not None
+
+
+def normalize_publication_number(value: object) -> str:
+    normalized = _clean_publication_number(value)
+    jpwo = _JPWO_REPUBLICATION_RE.fullmatch(normalized)
+    if jpwo is not None:
+        return jpwo.group("canonical")
     match = _PUBLICATION_RE.fullmatch(normalized)
     if match is None:
         raise ConversionError(f"invalid or ambiguous publication number: {value!r}")
@@ -307,6 +331,11 @@ def expected_candidates(occurrences: Iterable[dict]) -> list[dict]:
         label = str(occurrence.get("label", "P002 result"))
         publication_number = publication_number_from_result(item, label)
         patent_id = _patent_id_from_result(item, label)
+        raw_publication_numbers = [
+            item[field]
+            for field in _PN_FIELDS
+            if field in item and isinstance(item[field], str) and item[field].strip()
+        ]
         provenance = {
             "language": occurrence.get("language"),
             "query_id": occurrence.get("query_id"),
@@ -324,6 +353,10 @@ def expected_candidates(occurrences: Iterable[dict]) -> list[dict]:
         records.append({
             "publication_number": publication_number,
             "patent_id": patent_id,
+            "source_aliases": {
+                "jpwo_republication": any(is_jpwo_republication_alias(value) for value in raw_publication_numbers),
+                "exact_wo_publication": any(_is_exact_wo_publication(value) for value in raw_publication_numbers),
+            },
             "provenance": provenance,
             "label": label,
             "order": len(records),
@@ -335,7 +368,25 @@ def expected_candidates(occurrences: Iterable[dict]) -> list[dict]:
             patent_ids_by_publication.setdefault(record["publication_number"], set()).add(record["patent_id"])
     for publication_number, patent_ids in patent_ids_by_publication.items():
         if len(patent_ids) > 1:
-            raise ConversionError(f"normalized publication number {publication_number!r} maps to multiple patent_id values")
+            records_for_publication = [record for record in records if record["publication_number"] == publication_number]
+            jpwo_ids = {
+                record["patent_id"]
+                for record in records_for_publication
+                if record["source_aliases"]["jpwo_republication"] and record["patent_id"] is not None
+            }
+            exact_wo_ids = {
+                record["patent_id"]
+                for record in records_for_publication
+                if record["source_aliases"]["exact_wo_publication"] and record["patent_id"] is not None
+            }
+            classified_ids = {
+                record["patent_id"]
+                for record in records_for_publication
+                if record["patent_id"] is not None
+                and (record["source_aliases"]["jpwo_republication"] or record["source_aliases"]["exact_wo_publication"])
+            }
+            if not (len(jpwo_ids) == 1 and len(exact_wo_ids) == 1 and classified_ids == patent_ids):
+                raise ConversionError(f"normalized publication number {publication_number!r} maps to multiple patent_id values")
 
     components: list[list[dict]] = []
     component_by_identity: dict[str, int] = {}

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Fetch Document"
+  short_description: "Fetch and normalize one patent or evidence document"
+  default_prompt: "Use $fetch-document to fetch and normalize the single document described by this attempt."

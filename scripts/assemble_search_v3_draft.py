@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -37,6 +38,21 @@ class AssemblyError(ValueError):
 
 SEMANTIC_KEYS = {"gap_route_id", "target_feature_ids", "retrieval_target_feature_ids", "search_queries"}
 EPO_SEMANTIC_KEYS = {"purpose", "basis_feature_ids", "term_groups", "mandatory_terms_not_in_feature", "cql", "accepted"}
+
+
+def canonical_epo_status(status: object) -> object:
+    """Keep legacy EPO no-record artifacts readable under the v2 canonical name."""
+    return "provider_no_record" if status == "publication_not_found" else status
+
+
+def normalized_epo_projection(items: object) -> object:
+    if not isinstance(items, list):
+        return items
+    return [
+        {**item, "status": canonical_epo_status(item.get("status"))}
+        if isinstance(item, dict) and "status" in item else item
+        for item in items
+    ]
 
 
 def read_json(path: Path) -> dict:
@@ -152,13 +168,15 @@ def authoritative_context(task_root: Path, state: dict, task_key: str, attempt_i
     if not isinstance(route, dict):
         raise AssemblyError("gap route is not registered")
     targets = route.get("target_feature_ids")
-    semantic_targets = semantic.get("target_feature_ids")
-    if semantic_targets is not None and (not isinstance(semantic_targets, list) or sorted(semantic_targets) != sorted(targets or [])):
-        raise AssemblyError("semantic gap targets do not match the authoritative route")
-    if not isinstance(targets, list) or not targets or len(set(targets)) != len(targets):
+    if not VALIDATOR.is_unique_string_list(targets):
         raise AssemblyError("gap route targets are required")
-    retrieval_targets = semantic.get("retrieval_target_feature_ids", targets)
-    if not isinstance(retrieval_targets, list) or not retrieval_targets or len(set(retrieval_targets)) != len(retrieval_targets) or not set(retrieval_targets) <= set(targets):
+    semantic_targets = semantic.get("target_feature_ids")
+    if semantic_targets is not None and (not VALIDATOR.is_unique_string_list(semantic_targets) or set(semantic_targets) != set(targets)):
+        raise AssemblyError("semantic gap targets do not match the authoritative route")
+    if "retrieval_target_feature_ids" not in semantic:
+        raise AssemblyError("semantic retrieval targets are required")
+    retrieval_targets = semantic.get("retrieval_target_feature_ids")
+    if not VALIDATOR.is_unique_string_list(retrieval_targets) or not set(retrieval_targets) <= set(targets):
         raise AssemblyError("semantic retrieval targets must be a non-empty route subset")
     retrieval_targets = sorted(retrieval_targets)
     cutoff = state.get("prior_art_cutoff_date")
@@ -178,6 +196,7 @@ def authoritative_context(task_root: Path, state: dict, task_key: str, attempt_i
 def load_query_suite(query_dir: Path, feature_path: Path, route_id: str, route_targets: list[str], retrieval_targets: list[str] | None = None) -> dict[str, dict]:
     queries: dict[str, dict] = {}
     seen_query_text: set[str] = set()
+    bundle_parts: dict[str, dict[str, dict[int, frozenset[str]]]] = {}
     selected_targets = sorted(retrieval_targets if retrieval_targets is not None else route_targets)
     for path in sorted(query_dir.rglob("*.json")):
         query_errors: list[str] = []
@@ -200,7 +219,7 @@ def load_query_suite(query_dir: Path, feature_path: Path, route_id: str, route_t
             expected_name = f"{prefix}en_machine.json"
         elif language == "en" and expression_fields <= {"feature_native_en", "synonyms_en"}:
             expected_name = f"{prefix}en_native.json"
-        if expected_name is not None and not expansion and scope.get("purpose") == "gap_technical_relation" and len(selected_targets) > VALIDATOR.V3_RELATION_BATCH_SIZE:
+        if expected_name is not None and not expansion and "_part_" not in str(query.get("query_id", "")) and scope.get("purpose") == "gap_technical_relation" and len(selected_targets) > VALIDATOR.V3_RELATION_BATCH_SIZE:
             relation_batches = VALIDATOR._v3_relation_target_batches(selected_targets)
             batch = tuple(query_targets) if isinstance(query_targets, list) else ()
             try:
@@ -208,7 +227,11 @@ def load_query_suite(query_dir: Path, feature_path: Path, route_id: str, route_t
             except ValueError as exc:
                 raise AssemblyError("canonical relation query target batch is not deterministic") from exc
             expected_name = expected_name.replace(".json", f"_{batch_index:03d}.json")
-        if expected_name is None or path.name != expected_name or query.get("query_id") != Path(expected_name).stem:
+        query_id = query.get("query_id")
+        part_match = re.match(r"^(?P<base>patsnap(?:_expansion_[^_]+)?_(?:zh_feature_cn|en_machine|en_native))_part_(?P<part>\d{3})$", str(query_id))
+        if part_match is not None:
+            expected_name = f"{query_id}.json"
+        if expected_name is None or path.name != expected_name or query_id != Path(expected_name).stem:
             raise AssemblyError("canonical query file identity is invalid")
         if not isinstance(query_targets, list) or not set(query_targets) <= set(route_targets):
             if expansion:
@@ -222,14 +245,36 @@ def load_query_suite(query_dir: Path, feature_path: Path, route_id: str, route_t
         seen_query_text.add(query_text)
         query_errors = []
         VALIDATOR._v3_validate_query(path, query, _feature_map(feature_path), route_id, set(query_targets), query_errors)
-        if query_errors:
+        hard_query_errors = [item for item in query_errors if VALIDATOR._receipt_severity(item) == "hard"]
+        if hard_query_errors:
             raise AssemblyError("canonical query suite contains an invalid query")
+        track_match = re.match(r"^(?P<bundle>.+)_(?P<track>zh_feature_cn|en_machine|en_native)(?:(?:_part)?_(?P<part>\d{3}))?$", str(query_id))
+        if track_match is None:
+            raise AssemblyError("canonical query suite track identity is invalid")
+        bundle = track_match.group("bundle")
+        track = track_match.group("track")
+        part = int(track_match.group("part") or "001")
+        track_parts = bundle_parts.setdefault(bundle, {}).setdefault(track, {})
+        if part in track_parts:
+            raise AssemblyError(f"canonical query suite bundle {bundle} track {track} part {part:03d} is duplicated")
+        track_parts[part] = frozenset(query_targets)
         key = json.dumps(
             [query.get("query_text"), scope.get("language"), scope.get("purpose"), query.get("expression_source")],
             ensure_ascii=False,
             separators=(",", ":"),
         )
         queries[key] = query
+    for bundle, tracks in bundle_parts.items():
+        if set(tracks) != {"zh_feature_cn", "en_machine", "en_native"}:
+            raise AssemblyError(f"canonical query suite bundle {bundle} must contain zh/machine/native tracks")
+        part_sets = {track: set(parts) for track, parts in tracks.items()}
+        expected_parts = set(range(1, max(max(parts) for parts in part_sets.values()) + 1))
+        if any(parts != expected_parts for parts in part_sets.values()):
+            raise AssemblyError(f"canonical query suite bundle {bundle} parts must be contiguous and aligned")
+        for part in sorted(expected_parts):
+            chunks = {tracks[track][part] for track in tracks}
+            if len(chunks) != 1:
+                raise AssemblyError(f"canonical query suite bundle {bundle} part {part:03d} tracks target different chunks")
     if not queries:
         raise AssemblyError("canonical query suite is empty")
     return queries
@@ -735,7 +780,7 @@ def _build_enrichment(
         raw_projection = VALIDATOR._m4_v2_project_epo_batches(batches, expected_numbers, cutoff)
     except (TypeError, ValueError) as exc:
         raise AssemblyError(f"EPO abstract raw batch evidence is not bound: {exc}") from exc
-    if results != raw_projection:
+    if normalized_epo_projection(results) != normalized_epo_projection(raw_projection):
         raise AssemblyError("EPO abstract results are not the exact raw XML input-order projection")
     if [item.get("requested_publication_number") if isinstance(item, dict) else None for item in results] != expected_numbers:
         raise AssemblyError("EPO abstract results must follow the caller input order")
@@ -749,7 +794,7 @@ def _build_enrichment(
             raise AssemblyError(f"EPO abstract result identity is invalid: {exc}") from exc
         if number not in expected_numbers or number in by_number:
             raise AssemblyError("EPO abstract results contain duplicate or extra identities")
-        if item.get("status") not in {"found", "abstract_unavailable", "publication_not_found"}:
+        if item.get("status") not in {"found", "abstract_unavailable", "publication_date_unavailable", "provider_no_record", "publication_not_found"}:
             raise AssemblyError("EPO abstract result status is invalid")
         status = item["status"]
         if status in {"found", "abstract_unavailable"}:
@@ -763,6 +808,8 @@ def _build_enrichment(
                 raise AssemblyError("EPO abstract publication_date must be real and strictly before the cutoff")
         if status == "found" and (not isinstance(item.get("abstract"), str) or not item["abstract"].strip()):
             raise AssemblyError("EPO found result must contain a non-empty abstract")
+        if status == "publication_date_unavailable" and any(item.get(field) for field in ("abstract", "abstract_language", "title", "publication_date")):
+            raise AssemblyError("EPO date-unavailable result must not contain abstract/title/date")
         if status != "found" and isinstance(item.get("abstract"), str) and item["abstract"].strip():
             raise AssemblyError("EPO unavailable result must not contain an abstract")
         by_number[number] = (index, item)
@@ -797,8 +844,8 @@ def _build_enrichment(
         except CONVERTER.ConversionError as exc:
             raise AssemblyError(f"handoff candidate identity is not bound to P002: {exc}") from exc
         result_index, epo_result = by_number[candidate["publication_number"]]
-        status = epo_result["status"]
-        if status in {"abstract_unavailable", "publication_not_found"}:
+        status = canonical_epo_status(epo_result["status"])
+        if status in {"abstract_unavailable", "publication_date_unavailable", "provider_no_record", "publication_not_found"}:
             unavailable_keys.add(key)
         candidates.append({
             "candidate_key": key,
@@ -1154,6 +1201,7 @@ def _assemble_with_handles(
             "search_goal": "gap_search",
             "input_feature": feature,
             "gap_route_id": route_id,
+            "retrieval_target_feature_ids": context["retrieval_targets"],
             "prior_art_cutoff_date": cutoff,
             "patsnap_queries": [query_by_id[key] for key in sorted(query_by_id, key=lambda key: _query_order(query_by_id[key]))],
             "patsnap_calls": calls,
