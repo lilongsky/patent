@@ -13,6 +13,7 @@ import argparse
 from contextlib import contextmanager
 import importlib.util
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -162,6 +163,12 @@ def _resolve(root: Path, relative: object, label: str) -> Path:
         return SECURITY.lexical_path(root, relative)
     except SECURITY.SecurityError as exc:
         raise CandidateError(f"{label} is not task-relative") from exc
+
+
+def _absolute_lexical_path(root: Path, path: Path) -> Path:
+    """Make a path absolute without following its final symlink."""
+    candidate = path if path.is_absolute() else root / path
+    return candidate.parent.resolve() / candidate.name
 
 
 def _load_json(
@@ -1161,6 +1168,7 @@ def _validate_reply_judge_contract(
     *,
     reads: list[_FileRead] | None = None,
     guard_reads: list[_FileRead] | None = None,
+    dependency_overrides: dict[str, Any] | None = None,
 ) -> None:
     """Open the exception only after the selected precheck is fully validated."""
     overrides = {
@@ -1246,26 +1254,39 @@ def _validate_reply_judge_contract(
                     )
                     evidence_entries[str(root_judge_path.relative_to(task_dir))] = root_judge_hash
                 else:
-                    recheck = round_state.get("selected_evidence_recheck")
-                    compare_pointers = recheck.get("compares") if isinstance(recheck, dict) else None
-                    for pointer in compare_pointers if isinstance(compare_pointers, list) else []:
-                        relative = pointer.get("result_file") if isinstance(pointer, dict) else None
-                        expected = pointer.get("result_sha256") if isinstance(pointer, dict) else None
-                        if not isinstance(relative, str) or not VALIDATOR.valid_hash(expected):
-                            continue
-                        compare_path = _resolve(task_dir, relative, "selected reply-compare result_file")
-                        compare_read, compare = _read_file(
-                            compare_path,
-                            "selected reply-compare result",
-                            parse_json=True,
-                            reads=read_list,
-                        )
-                        if compare_read.digest != expected:
-                            errors.append("selected reply-compare result hash changed")
-                            continue
-                        evidence_entries[relative] = expected
-                        evidence_payloads[relative] = compare
-                        trusted_owner_paths.add(relative)
+                    if isinstance(dependency_overrides, dict):
+                        compare_pointers = dependency_overrides.get("compares")
+                        for pointer in compare_pointers if isinstance(compare_pointers, list) else []:
+                            relative = pointer.get("result_file") if isinstance(pointer, dict) else None
+                            expected = pointer.get("result_sha256") if isinstance(pointer, dict) else None
+                            compare = pointer.get("result") if isinstance(pointer, dict) else None
+                            if not isinstance(relative, str) or not VALIDATOR.valid_hash(expected) or not isinstance(compare, dict):
+                                errors.append("running reply-compare draft dependency is incomplete")
+                                continue
+                            evidence_entries[relative] = expected
+                            evidence_payloads[relative] = compare
+                            trusted_owner_paths.add(relative)
+                    else:
+                        recheck = round_state.get("selected_evidence_recheck")
+                        compare_pointers = recheck.get("compares") if isinstance(recheck, dict) else None
+                        for pointer in compare_pointers if isinstance(compare_pointers, list) else []:
+                            relative = pointer.get("result_file") if isinstance(pointer, dict) else None
+                            expected = pointer.get("result_sha256") if isinstance(pointer, dict) else None
+                            if not isinstance(relative, str) or not VALIDATOR.valid_hash(expected):
+                                continue
+                            compare_path = _resolve(task_dir, relative, "selected reply-compare result_file")
+                            compare_read, compare = _read_file(
+                                compare_path,
+                                "selected reply-compare result",
+                                parse_json=True,
+                                reads=read_list,
+                            )
+                            if compare_read.digest != expected:
+                                errors.append("selected reply-compare result hash changed")
+                                continue
+                            evidence_entries[relative] = expected
+                            evidence_payloads[relative] = compare
+                            trusted_owner_paths.add(relative)
                 evidence_registry = VALIDATOR.build_evidence_registry(
                     task_dir,
                     evidence_entries,
@@ -1308,6 +1329,7 @@ def _validate_reply_recheck_payload(
     *,
     reads: list[_FileRead] | None = None,
     guard_reads: list[_FileRead] | None = None,
+    dependency_overrides: dict[str, Any] | None = None,
 ) -> None:
     amendment, task_info_path, task_info_sha256, claims_sha256 = _recheck_metadata_inputs(
         task_dir, state, round_state, reads=reads, guard_reads=guard_reads
@@ -1335,8 +1357,12 @@ def _validate_reply_recheck_payload(
         )
         errors: list[str] = []
         VALIDATOR.require(result.get("doc_id") == context["doc_id"], f"{result_path}: recheck compare doc_id mismatch", errors)
-        feature = _selected_recheck_pointer(
-            task_dir, state, f"reply-feature:oa_{context['number']}", reads=reads
+        feature = (
+            dependency_overrides.get("feature")
+            if isinstance(dependency_overrides, dict) and isinstance(dependency_overrides.get("feature"), dict)
+            else _selected_recheck_pointer(
+                task_dir, state, f"reply-feature:oa_{context['number']}", reads=reads
+            )
         )
         VALIDATOR.require(result.get("feature_result_file") == feature["result_file"], f"{result_path}: feature_result_file mismatch", errors)
         VALIDATOR.require(result.get("feature_result_sha256") == feature["result_sha256"], f"{result_path}: feature_result_sha256 mismatch", errors)
@@ -1357,7 +1383,9 @@ def _validate_reply_recheck_payload(
             VALIDATOR.require(result.get("selected_fulltext_file") == fetched.get("file"), f"{result_path}: selected_fulltext_file must use selected fetch artifact", errors)
             VALIDATOR.require(result.get("selected_fulltext_sha256") == fetched.get("sha256"), f"{result_path}: selected_fulltext_sha256 mismatch", errors)
         feature_path = _resolve(task_dir, feature.get("result_file"), "selected recheck feature result_file")
-        feature_result = _load_json(feature_path, "selected recheck feature result", reads=reads)
+        feature_result = feature.get("result") if isinstance(feature, dict) else None
+        if not isinstance(feature_result, dict):
+            feature_result = _load_json(feature_path, "selected recheck feature result", reads=reads)
         VALIDATOR.validate_feature_matrix(feature_result, result.get("feature_matrix"), result_path, errors)
         if errors:
             raise CandidateError(_sanitize_error(errors[0]))
@@ -1381,15 +1409,22 @@ def _validate_reply_recheck_payload(
     if not VALIDATOR.valid_hash(result.get("feature_result_sha256")):
         errors.append(f"{result_path}: feature_result_sha256 must be SHA-256")
     if route == "rerun_feature_compare_judge":
-        feature = _selected_recheck_pointer(
-            task_dir, state, f"reply-feature:oa_{context['number']}", reads=reads
-        )
-        compare_pointers = [
-            _selected_recheck_pointer(
-                task_dir, state, f"reply-compare:oa_{context['number']}:{doc_id}", reads=reads
+        feature = (
+            dependency_overrides.get("feature")
+            if isinstance(dependency_overrides, dict) and isinstance(dependency_overrides.get("feature"), dict)
+            else _selected_recheck_pointer(
+                task_dir, state, f"reply-feature:oa_{context['number']}", reads=reads
             )
-            for doc_id in _recheck_doc_ids(task_dir, state, reads=reads)
-        ]
+        )
+        if isinstance(dependency_overrides, dict) and isinstance(dependency_overrides.get("compares"), list):
+            compare_pointers = dependency_overrides["compares"]
+        else:
+            compare_pointers = [
+                _selected_recheck_pointer(
+                    task_dir, state, f"reply-compare:oa_{context['number']}:{doc_id}", reads=reads
+                )
+                for doc_id in _recheck_doc_ids(task_dir, state, reads=reads)
+            ]
     else:
         doc_ids = _recheck_doc_ids(task_dir, state, reads=reads)
         if reads is None:
@@ -1446,9 +1481,355 @@ def _validate_reply_recheck_payload(
         result_path,
         reads=reads,
         guard_reads=guard_reads,
+        dependency_overrides=dependency_overrides,
     )
     if errors:
         raise CandidateError(_sanitize_error(errors[0]))
+
+
+def _recheck_attempt_dir(context: dict[str, str], attempt_id: str) -> str:
+    if context["recheck_kind"] == "compare":
+        return f"attempts/reply_compare_oa_{context['number']}_{context['doc_id_fs']}/{attempt_id}"
+    return f"attempts/{context['stage'].replace('-', '_')}_oa_{context['number']}/{attempt_id}"
+
+
+def _draft_recheck_attempt_context(
+    task_dir: Path,
+    state: dict[str, Any],
+    result_path: Path,
+    candidate_key: str,
+    attempt_id: str,
+    result: dict[str, Any],
+    context: dict[str, str],
+    reads: list[_FileRead],
+) -> dict[str, Any]:
+    """Bind a recheck draft to its helper-registered running attempt."""
+    context["attempt_id"] = attempt_id
+    if result.get("task_key") != candidate_key or result.get("attempt_id") != attempt_id:
+        raise CandidateError("recheck draft identity mismatch")
+    task, attempt, attempt_index = _registered_attempt(
+        state, candidate_key, attempt_id, context
+    )
+    if task.get("status") != "running" or task.get("selected_attempt") is not None:
+        raise CandidateError("recheck draft task is not pending selection")
+    if attempt.get("status") != "running":
+        raise CandidateError("recheck draft attempt is not pending selection")
+
+    expected_dir = _recheck_attempt_dir(context, attempt_id)
+    expected_output = f"{expected_dir}/result.json"
+    if attempt.get("attempt_dir") != expected_dir:
+        raise CandidateError("recheck draft attempt_dir is not exact")
+    if attempt.get("output_file") != expected_output:
+        raise CandidateError("recheck draft output_file is not exact")
+    attempt_dir = _resolve(task_dir, expected_dir, "recheck draft attempt_dir")
+    output_path = _resolve(task_dir, expected_output, "recheck draft output_file")
+    draft_path = attempt_dir / "result.preflight.json"
+    if result_path != draft_path or result_path.is_symlink() or result_path == output_path:
+        raise CandidateError("recheck draft must be the attempt-local result.preflight.json, not output_file")
+    if not attempt_dir.is_dir() or attempt_dir.is_symlink():
+        raise CandidateError("recheck draft attempt_dir is not a trusted directory")
+    if output_path.exists():
+        raise CandidateError("recheck draft output_file already exists")
+
+    running = state.get("running_tasks")
+    marker_indexes = [
+        index for index, item in enumerate(running if isinstance(running, list) else [])
+        if isinstance(item, dict)
+        and item.get("task_key") == candidate_key
+        and item.get("attempt_id") == attempt_id
+    ]
+    if len(marker_indexes) != 1:
+        raise CandidateError("recheck draft running marker is missing or duplicated")
+    marker = running[marker_indexes[0]]
+    expected_marker = {
+        "task_key": candidate_key,
+        "agent": context["agent"],
+        "attempt_id": attempt_id,
+        "attempt_dir": expected_dir,
+        "output_file": expected_output,
+        "input_files": attempt.get("input_files"),
+        "status": "running",
+    }
+    if any(marker.get(field) != value for field, value in expected_marker.items()):
+        raise CandidateError("recheck draft running marker does not match attempt")
+
+    input_files = attempt.get("input_files")
+    if not isinstance(input_files, list) or not input_files or len(input_files) != len(set(input_files)) or any(
+        not isinstance(relative, str) or not relative for relative in input_files
+    ):
+        raise CandidateError("recheck draft input_files must be a unique non-empty string array")
+    for relative in input_files:
+        path = _resolve(task_dir, relative, "recheck draft input_file")
+        if path == output_path or path == draft_path:
+            raise CandidateError("recheck draft input_files cannot contain its output")
+        _read_file(path, "recheck draft input_file", reads=reads)
+    return {
+        "task": task,
+        "attempt": attempt,
+        "attempt_index": attempt_index,
+        "attempt_dir": attempt_dir,
+        "output_path": output_path,
+        "input_files": list(input_files),
+    }
+
+
+def _draft_dependency_pointer(
+    task_dir: Path,
+    state: dict[str, Any],
+    task_key: str,
+    reads: list[_FileRead],
+    *,
+    current_key: str | None = None,
+    current_context: dict[str, Any] | None = None,
+    current_result: dict[str, Any] | None = None,
+    current_path: Path | None = None,
+) -> dict[str, Any]:
+    """Return a selected formal recheck pointer; only the current draft is readable."""
+    if task_key == current_key:
+        if current_context is None or current_result is None or current_path is None:
+            raise CandidateError("running recheck dependency is incomplete")
+        return {
+            "task_key": task_key,
+            "attempt_id": current_context["attempt_id"],
+            "result_file": str(current_path.relative_to(task_dir)),
+            "result_sha256": next(
+                read.digest for read in reads if read.path == current_path
+            ),
+            "result": current_result,
+        }
+    context = _context(task_key)
+    if context.get("kind") != "recheck":
+        raise CandidateError("recheck dependency task key is invalid")
+    tasks = state.get("tasks")
+    task = tasks.get(task_key) if isinstance(tasks, dict) else None
+    if not isinstance(task, dict):
+        raise CandidateError(f"recheck dependency {task_key} is not registered")
+    selected = task.get("selected_attempt")
+    if isinstance(selected, str) and task.get("status") == "completed":
+        pointer = _selected_recheck_pointer(task_dir, state, task_key, reads=reads)
+        path = _resolve(task_dir, pointer.get("result_file"), "selected recheck dependency result_file")
+        result = _load_json(path, "selected recheck dependency result", reads=reads)
+        pointer["result"] = result
+        return pointer
+    raise CandidateError(
+        f"recheck dependency {task_key} must be completed with a selected attempt"
+    )
+
+
+def _recheck_draft_input_files(
+    task_dir: Path,
+    state: dict[str, Any],
+    round_state: dict[str, Any],
+    context: dict[str, str],
+    reads: list[_FileRead],
+    *,
+    current_key: str,
+    current_result: dict[str, Any],
+    current_path: Path,
+) -> list[str]:
+    """Recompute the exact selected-input registration used by the start helper."""
+    _amendment, task_info_path, _task_info_hash, _claims_hash = _recheck_metadata_inputs(
+        task_dir, state, round_state, reads=reads
+    )
+    precheck_pointer = round_state.get("selected_reply_precheck")
+    precheck_path = _resolve(
+        task_dir,
+        precheck_pointer.get("result_file") if isinstance(precheck_pointer, dict) else None,
+        "selected precheck result_file",
+    )
+    kind = context["recheck_kind"]
+    if kind == "feature":
+        return [str(task_info_path.relative_to(task_dir))]
+
+    if kind == "compare":
+        feature = _draft_dependency_pointer(
+            task_dir,
+            state,
+            f"reply-feature:oa_{context['number']}",
+            reads,
+            current_key=current_key,
+            current_context=context,
+            current_result=current_result,
+            current_path=current_path,
+        )
+        fetches = _track_selected_fetch_fulltexts(
+            task_dir, state, [context["doc_id"]], reads
+        )
+        fetched = fetches.get(context["doc_id"])
+        if not isinstance(fetched, dict):
+            raise CandidateError("reply-compare selected fetch fulltext is unavailable")
+        return list(dict.fromkeys([
+            str(task_info_path.relative_to(task_dir)),
+            feature["result_file"],
+            fetched["result_file"],
+            fetched["file"],
+        ]))
+
+    route = _recheck_route(task_dir, round_state, reads=reads)
+    doc_ids = _recheck_doc_ids(task_dir, state, reads=reads)
+    feature_key = f"reply-feature:oa_{context['number']}"
+    if route == "reuse_feature_compare_rerun_judge":
+        amendment_pointer = round_state.get("selected_amendment_review")
+        amendment_path = _resolve(
+            task_dir,
+            amendment_pointer.get("result_file") if isinstance(amendment_pointer, dict) else None,
+            "selected amendment review result_file",
+        )
+        _feature, feature_path, _feature_hash = _track_selected_root_result(
+            task_dir, state, "feature", "feature", reads, require_snapshot=True
+        )
+        root_compares = _track_selected_root_compares(
+            task_dir, state, doc_ids, reads, require_snapshot=True
+        )
+        return list(dict.fromkeys([
+            str(task_info_path.relative_to(task_dir)),
+            str(amendment_path.relative_to(task_dir)),
+            str(precheck_path.relative_to(task_dir)),
+            str(feature_path.relative_to(task_dir)),
+            *(str(path.relative_to(task_dir)) for _compare, path, _hash in root_compares),
+        ]))
+
+    feature = _draft_dependency_pointer(
+        task_dir,
+        state,
+        feature_key,
+        reads,
+        current_key=current_key,
+        current_context=context,
+        current_result=current_result,
+        current_path=current_path,
+    )
+    compares = [
+        _draft_dependency_pointer(
+            task_dir,
+            state,
+            f"reply-compare:oa_{context['number']}:{doc_id}",
+            reads,
+            current_key=current_key,
+            current_context=context,
+            current_result=current_result,
+            current_path=current_path,
+        )
+        for doc_id in doc_ids
+    ]
+    return list(dict.fromkeys([
+        str(task_info_path.relative_to(task_dir)),
+        str(precheck_path.relative_to(task_dir)),
+        feature["result_file"],
+        *(pointer["result_file"] for pointer in compares),
+    ]))
+
+
+def _validate_reply_recheck_draft(
+    task_dir: Path,
+    state: dict[str, Any],
+    candidate_key: str,
+    attempt_id: str,
+    result_path: Path,
+    result: dict[str, Any],
+) -> None:
+    context = _context(candidate_key)
+    if context.get("kind") != "recheck":
+        raise CandidateError("recheck draft requires a reply-feature, reply-compare, or reply-judge task")
+    reads: list[_FileRead] = []
+    draft_read, _ = _read_file(result_path, "recheck attempt draft", reads=reads)
+    _draft_context = _draft_recheck_attempt_context(
+        task_dir, state, result_path, candidate_key, attempt_id, result, context, reads
+    )
+    round_state = _round_state(state, context["round_id"])
+    route = _recheck_route(task_dir, round_state, reads=reads)
+    if context["recheck_kind"] in {"feature", "compare"} and route != "rerun_feature_compare_judge":
+        raise CandidateError("feature/compare draft requires rerun_feature_compare_judge route")
+
+    dependency_overrides: dict[str, Any] | None = None
+    if context["recheck_kind"] == "compare":
+        feature = _draft_dependency_pointer(
+            task_dir,
+            state,
+            f"reply-feature:oa_{context['number']}",
+            reads,
+            current_key=candidate_key,
+            current_context=context,
+            current_result=result,
+            current_path=result_path,
+        )
+        dependency_overrides = {"feature": feature}
+    elif context["recheck_kind"] == "judge" and route == "rerun_feature_compare_judge":
+        doc_ids = _recheck_doc_ids(task_dir, state, reads=reads)
+        feature = _draft_dependency_pointer(
+            task_dir,
+            state,
+            f"reply-feature:oa_{context['number']}",
+            reads,
+            current_key=candidate_key,
+            current_context=context,
+            current_result=result,
+            current_path=result_path,
+        )
+        compares = [
+            _draft_dependency_pointer(
+                task_dir,
+                state,
+                f"reply-compare:oa_{context['number']}:{doc_id}",
+                reads,
+                current_key=candidate_key,
+                current_context=context,
+                current_result=result,
+                current_path=result_path,
+            )
+            for doc_id in doc_ids
+        ]
+        dependency_overrides = {"feature": feature, "compares": compares}
+
+    expected_inputs = _recheck_draft_input_files(
+        task_dir,
+        state,
+        round_state,
+        context,
+        reads,
+        current_key=candidate_key,
+        current_result=result,
+        current_path=result_path,
+    )
+    if _draft_context["input_files"] != expected_inputs:
+        raise CandidateError("recheck draft input_files are not the selected authoritative registration")
+    _validate_reply_recheck_payload(
+        task_dir,
+        state,
+        round_state,
+        context,
+        result,
+        result_path,
+        reads=reads,
+        dependency_overrides=dependency_overrides,
+    )
+
+
+def validate_reply_recheck_attempt_draft(
+    task_dir: Path,
+    result_path: Path,
+    task_key: str,
+    attempt_id: str,
+) -> list[str]:
+    """Read-only validation of one running Reply Feature/Compare/Judge draft."""
+    task_dir = Path(task_dir).resolve()
+    result_path = _absolute_lexical_path(task_dir, Path(result_path))
+    errors: list[str] = []
+    try:
+        if not result_path.is_relative_to(task_dir):
+            raise CandidateError("recheck draft must stay inside the task workspace")
+        _context(task_key)
+        state_path, state = _read_state(task_dir, recover=False)
+        del state_path
+        result = _load_json(result_path, "recheck attempt draft")
+        _validate_reply_recheck_draft(
+            task_dir, state, task_key, attempt_id, result_path, result
+        )
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError, CandidateError) as exc:
+        errors.append(f"{result_path}: {exc}")
+    return errors
+
+
 def _selected_recheck_pointer(
     task_dir: Path,
     state: dict[str, Any],
@@ -1975,14 +2356,41 @@ def _read_state(task_dir: Path, *, recover: bool) -> tuple[Path, dict[str, Any]]
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--task", required=True, type=Path, help="absolute workspace root")
-    parser.add_argument("--candidate-task-key", required=True)
-    parser.add_argument("--candidate-attempt-id", required=True)
+    parser.add_argument("--candidate-task-key")
+    parser.add_argument("--candidate-attempt-id")
+    parser.add_argument(
+        "--recheck-attempt-draft",
+        "--recheck-draft",
+        "--reply-recheck-attempt-draft",
+        type=Path,
+        dest="recheck_attempt_draft",
+        help="read-only preflight of a running Reply Feature/Compare/Judge draft",
+    )
     parser.add_argument("--expected-revision", type=int)
     parser.add_argument("--apply", "--select", dest="apply", action="store_true")
     args = parser.parse_args()
     task_dir = args.task.resolve()
     selected: dict[str, Any] = {}
     try:
+        if args.recheck_attempt_draft is not None:
+            if args.apply:
+                raise CandidateError("recheck attempt draft cannot be used with --apply")
+            if not args.candidate_task_key or not args.candidate_attempt_id:
+                raise CandidateError("recheck attempt draft requires --candidate-task-key and --candidate-attempt-id")
+            errors = validate_reply_recheck_attempt_draft(
+                task_dir,
+                args.recheck_attempt_draft,
+                args.candidate_task_key,
+                args.candidate_attempt_id,
+            )
+            if errors:
+                for error in errors:
+                    print(f"CANDIDATE GATE: {error}")
+                return 1
+            print("recheck attempt draft: OK")
+            return 0
+        if not args.candidate_task_key or not args.candidate_attempt_id:
+            raise CandidateError("--candidate-task-key and --candidate-attempt-id are required")
         state_path, state = _read_state(task_dir, recover=args.apply)
         if not args.apply:
             selection = evaluate_candidate(

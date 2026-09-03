@@ -307,6 +307,14 @@ def call_candidate_gate(root, task_key, attempt_id):
     return result
 
 
+def call_recheck_draft(root, draft_path, task_key, attempt_id="attempt_001", flag="--recheck-attempt-draft"):
+    return subprocess.run([
+        sys.executable, "scripts/validate_reply_candidate.py",
+        "--task", str(root), flag, str(draft_path),
+        "--candidate-task-key", task_key, "--candidate-attempt-id", attempt_id,
+    ], capture_output=True, text=True)
+
+
 class CandidateGateTest(unittest.TestCase):
     """Minimal candidate-gate behaviour tests reusing existing reply-round helpers."""
 
@@ -2809,6 +2817,263 @@ class CandidateGateTest(unittest.TestCase):
         before = state_path.read_bytes()
         self.assertNotEqual(self._call_candidate_apply("amendment-review:oa_03", "attempt_001"), 0)
         self.assertEqual(before, state_path.read_bytes())
+
+
+    @staticmethod
+    def _file_bytes(root):
+        return {
+            str(path.relative_to(root)): path.read_bytes()
+            for path in root.rglob("*")
+            if path.is_file()
+        }
+
+    @staticmethod
+    def _prepare_recheck_draft(fixture, task_key, selected_dependencies=()):
+        root = fixture.root
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        for dependency_key in selected_dependencies:
+            dependency = state["tasks"][dependency_key]
+            dependency.update(status="completed", selected_attempt="attempt_001")
+            dependency["attempts"][0]["status"] = "completed"
+
+        task = state["tasks"][task_key]
+        attempt = task["attempts"][0]
+        output = root / attempt["output_file"]
+        draft = output.with_name("result.preflight.json")
+        draft.write_bytes(output.read_bytes())
+        output.unlink()
+        attempt.pop("result_sha256", None)
+        attempt.pop("result_snapshot_file", None)
+        task.update(status="running", selected_attempt=None)
+        attempt["status"] = "running"
+        context = CANDIDATE._context(task_key)
+        round_state = state["reply_rounds"][fixture.round_id]
+        task_info_file = round_state["oa_task_info_file"]
+        precheck_file = round_state["selected_reply_precheck"]["result_file"]
+        number = context["number"]
+        if context["recheck_kind"] == "feature":
+            input_files = [task_info_file]
+        elif context["recheck_kind"] == "compare":
+            feature_key = f"reply-feature:oa_{number}"
+            feature_file = state["tasks"][feature_key]["attempts"][0]["output_file"]
+            fetches = CANDIDATE._track_selected_fetch_fulltexts(
+                root, state, [context["doc_id"]], []
+            )
+            fetched = fetches[context["doc_id"]]
+            input_files = [
+                task_info_file,
+                feature_file,
+                fetched["result_file"],
+                fetched["file"],
+            ]
+        else:
+            doc_ids = CANDIDATE._recheck_doc_ids(root, state)
+            route = CANDIDATE._recheck_route(root, round_state)
+            if route == "reuse_feature_compare_rerun_judge":
+                feature_file = state["tasks"]["feature"]["attempts"][0]["output_file"]
+                compare_files = [
+                    state["tasks"][f"compare_{doc_id}"]["attempts"][0]["output_file"]
+                    for doc_id in doc_ids
+                ]
+                input_files = [task_info_file, precheck_file, feature_file, *compare_files]
+                input_files.insert(1, round_state["selected_amendment_review"]["result_file"])
+            else:
+                feature_key = f"reply-feature:oa_{number}"
+                feature_file = state["tasks"][feature_key]["attempts"][0]["output_file"]
+                compare_files = [
+                    state["tasks"][f"reply-compare:oa_{number}:{doc_id}"]["attempts"][0]["output_file"]
+                    for doc_id in doc_ids
+                ]
+                input_files = [task_info_file, precheck_file, feature_file, *compare_files]
+        input_files = list(dict.fromkeys(input_files))
+        attempt["input_files"] = input_files
+        state["running_tasks"] = [{
+            "task_key": task_key,
+            "agent": task["agent"],
+            "attempt_id": attempt["attempt_id"],
+            "attempt_dir": attempt["attempt_dir"],
+            "output_file": attempt["output_file"],
+            "input_files": input_files,
+            "status": "running",
+        }]
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        return draft
+
+    def test_recheck_drafts_are_read_only_across_full_feature_compare_judge_route(self):
+        for task_key, dependencies in (
+            ("reply-feature:oa_03", ()),
+            ("reply-compare:oa_03:D1", ("reply-feature:oa_03",)),
+            ("reply-judge:oa_03", ("reply-feature:oa_03", "reply-compare:oa_03:D1")),
+        ):
+            with self.subTest(task_key=task_key):
+                fixture, _paths = make_full_recheck_fixture()
+                try:
+                    draft = self._prepare_recheck_draft(fixture, task_key, dependencies)
+                    before = self._file_bytes(fixture.root)
+                    self.assertEqual(
+                        CANDIDATE.validate_reply_recheck_attempt_draft(
+                            fixture.root, draft, task_key, "attempt_001"
+                        ),
+                        [],
+                    )
+                    self.assertEqual(self._file_bytes(fixture.root), before)
+                    cli_result = call_recheck_draft(fixture.root, draft, task_key)
+                    self.assertEqual(cli_result.returncode, 0, cli_result.stdout + cli_result.stderr)
+                    self.assertEqual(self._file_bytes(fixture.root), before)
+                finally:
+                    fixture.tearDown()
+
+    def test_recheck_draft_rejects_running_unselected_upstream_even_with_preflight(self):
+        cases = (
+            (
+                "compare",
+                "reply-feature:oa_03",
+                "reply-compare:oa_03:D1",
+                (),
+            ),
+            (
+                "judge",
+                "reply-compare:oa_03:D1",
+                "reply-judge:oa_03",
+                ("reply-feature:oa_03",),
+            ),
+        )
+        for label, upstream_key, target_key, selected_dependencies in cases:
+            with self.subTest(route=label):
+                fixture, _paths = make_full_recheck_fixture()
+                try:
+                    upstream_draft = self._prepare_recheck_draft(
+                        fixture, upstream_key, selected_dependencies
+                    )
+                    target_draft = self._prepare_recheck_draft(
+                        fixture, target_key, selected_dependencies
+                    )
+                    state_path = fixture.root / "workflow_state.json"
+                    state = json.loads(state_path.read_text(encoding="utf-8"))
+                    upstream_output = state["tasks"][upstream_key]["attempts"][0]["output_file"]
+                    upstream_draft_relative = str(Path(upstream_output).with_name("result.preflight.json"))
+                    target_attempt = state["tasks"][target_key]["attempts"][0]
+                    target_inputs = [
+                        upstream_draft_relative if relative == upstream_output else relative
+                        for relative in target_attempt["input_files"]
+                    ]
+                    target_attempt["input_files"] = target_inputs
+                    state["running_tasks"][0]["input_files"] = target_inputs
+                    state_path.write_text(json.dumps(state), encoding="utf-8")
+                    self.assertTrue((fixture.root / upstream_draft_relative).is_file())
+                    before = self._file_bytes(fixture.root)
+                    errors = CANDIDATE.validate_reply_recheck_attempt_draft(
+                        fixture.root, target_draft, target_key, "attempt_001"
+                    )
+                    self.assertTrue(
+                        any("must be completed with a selected attempt" in error for error in errors),
+                        errors,
+                    )
+                    self.assertEqual(self._file_bytes(fixture.root), before)
+                    cli_result = call_recheck_draft(fixture.root, target_draft, target_key)
+                    self.assertNotEqual(cli_result.returncode, 0)
+                    self.assertIn(
+                        "must be completed with a selected attempt",
+                        cli_result.stdout + cli_result.stderr,
+                    )
+                    self.assertEqual(self._file_bytes(fixture.root), before)
+                finally:
+                    fixture.tearDown()
+
+    def test_recheck_draft_accepts_formally_selected_upstream_results(self):
+        for target_key, selected_dependencies in (
+            ("reply-compare:oa_03:D1", ("reply-feature:oa_03",)),
+            ("reply-judge:oa_03", ("reply-feature:oa_03", "reply-compare:oa_03:D1")),
+        ):
+            with self.subTest(task_key=target_key):
+                fixture, _paths = make_full_recheck_fixture()
+                try:
+                    draft = self._prepare_recheck_draft(
+                        fixture, target_key, selected_dependencies
+                    )
+                    before = self._file_bytes(fixture.root)
+                    self.assertEqual(
+                        CANDIDATE.validate_reply_recheck_attempt_draft(
+                            fixture.root, draft, target_key, "attempt_001"
+                        ),
+                        [],
+                    )
+                    self.assertEqual(self._file_bytes(fixture.root), before)
+                finally:
+                    fixture.tearDown()
+
+    def test_recheck_judge_draft_supports_judge_only_route_without_selection(self):
+        fixture, _root_compare = make_judge_only_fixture([
+            {"feature_id": "F1", "match_status": "full"},
+            {"feature_id": "F2", "match_status": "full"},
+        ])
+        try:
+            draft = self._prepare_recheck_draft(fixture, "reply-judge:oa_03")
+            before = self._file_bytes(fixture.root)
+            self.assertEqual(
+                CANDIDATE.validate_reply_recheck_attempt_draft(
+                    fixture.root, draft, "reply-judge:oa_03", "attempt_001"
+                ),
+                [],
+            )
+            cli_result = call_recheck_draft(
+                fixture.root, draft, "reply-judge:oa_03", flag="--recheck-draft"
+            )
+            self.assertEqual(cli_result.returncode, 0, cli_result.stdout + cli_result.stderr)
+            self.assertEqual(self._file_bytes(fixture.root), before)
+        finally:
+            fixture.tearDown()
+
+    def test_recheck_draft_rejects_identity_nested_hash_path_and_marker_drift(self):
+        cases = (
+            (
+                "identity",
+                lambda result, state: result.update(attempt_id="attempt_999"),
+                "identity mismatch",
+            ),
+            (
+                "nested",
+                lambda result, state: result["atomic_features"][0].update(
+                    translation_variants_en=["one"]
+                ),
+                "translation_variants_en",
+            ),
+            (
+                "input hash",
+                lambda result, state: result.update(task_info_sha256="0" * 64),
+                "task_info_sha256",
+            ),
+            (
+                "path",
+                lambda result, state: state["tasks"]["reply-feature:oa_03"]["attempts"][0].update(
+                    attempt_dir="attempts/other/attempt_001"
+                ),
+                "attempt_dir",
+            ),
+            (
+                "marker",
+                lambda result, state: state["running_tasks"][0].update(status="completed"),
+                "running marker",
+            ),
+        )
+        for label, mutate, expected in cases:
+            with self.subTest(case=label):
+                fixture, _paths = make_full_recheck_fixture()
+                try:
+                    draft = self._prepare_recheck_draft(fixture, "reply-feature:oa_03")
+                    result = json.loads(draft.read_text(encoding="utf-8"))
+                    state_path = fixture.root / "workflow_state.json"
+                    state = json.loads(state_path.read_text(encoding="utf-8"))
+                    mutate(result, state)
+                    draft.write_text(json.dumps(result), encoding="utf-8")
+                    state_path.write_text(json.dumps(state), encoding="utf-8")
+                    errors = CANDIDATE.validate_reply_recheck_attempt_draft(
+                        fixture.root, draft, "reply-feature:oa_03", "attempt_001"
+                    )
+                    self.assertTrue(any(expected in error for error in errors), errors)
+                finally:
+                    fixture.tearDown()
 
 
 class CandidateApplyCliIntegrationTest(unittest.TestCase):

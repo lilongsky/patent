@@ -79,6 +79,32 @@ Before any protected workflow action, load `.agents/skills/patent-workflow/SKILL
 - 每个普通 `compare` task 在启动前必须在 state attempt/task 中登记 `source_fetch_task_key`，指向该文献唯一 selected 成功 `fetch` task；Compare 的全文路径和 SHA 只能由该 Fetch result 的 `file_path` 和实际字节派生，不能由 Compare 自报候选。
 - `report` agent 直接一次 Write 完整 Markdown 到 attempt-local `output_file`，最终只返回 compact 路径/完成状态；协调者不得从 Codex subagent/thread 的 completion response 搬运正文。校验 draft、manifest 与 selected Judge 通过 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}"` 后，才将 draft 和 manifest 原子发布到根 `delivery_file: report.md`/`report.json`，再选择该案件级 attempt 并完成。不得自行补写报告内容，不得调用 `scripts/report_json_to_md.py`，也不得增加 packet、哈希快照、复制或 materialize 阶段。
 
+## 统一 Agent JSON 模板与同 Attempt 预检发布
+
+本节只适用于产出 JSON 的 `feature`、`screen`、`compare`、`judge`，包括回案重审的 `reply-feature`、`reply-compare`、`reply-judge`。它不适用于 Fetch/Search/Paper/Report/Reply delivery 等非本方案 agent。
+
+- ### Root JSON specialist attempts
+
+  对 root `feature`、`screen`、`compare`、`judge`，协调者启动时仍先用既有 checked helper/原子 state 流程登记精确的 `running` task、`attempt`、`running_tasks` marker、`input_files` 和 runtime pair；`prepare_agent_result.py` 不得替代 task/attempt 登记、runtime 绑定、输入登记、状态或 selection。
+  root specialist 不运行 Reply stage 的外部 verify。agent 随后先运行：
+  `python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --init`
+  `--init` 对上述精确登记执行等价精确验证（包括 task/attempt 身份、running marker、`input_files` 和 runtime pair），并在 `workspace_root/{attempt_dir}` 尚不存在时安全创建且只允许创建该登记路径；它不创建或替换 task/attempt、marker 或 runtime 绑定，agent 不手工 `mkdir`。
+
+- ### Reply recheck JSON specialist attempts
+
+  对 `reply-feature`、`reply-compare`、`reply-judge`，`attempt_dir` 仍只能由 `start_reply_stage_attempt.py` 创建；其 `--verify` 只属于 Reply stage。`prepare_agent_result.py --init` 必须在同一 task/session、同一 `task_key` 和同一 `attempt_id` 内部复用 `verify_attempt` 验证该精确目录，不得把 Reply helper 泛化为 root 前置步骤、另造目录或由 agent 手工 `mkdir`。
+
+- ### Shared draft and publish gate
+
+  helper 按 `.codex/result-templates/catalog.json` 的 authoritative selector 选唯一模板；root 与 Reply agent 都只编辑 helper 返回/固定的同一 attempt-local `result.preflight.json`，完整替换 `__REQUIRED__` 等占位值；`result.preflight.state.json` 也只是 helper 管理的 attempt-local 可变非证据状态。不得另造 schema、不得直接写 official `output_file`，不得把任一 preflight 文件登记为 `input_files` 或 `artifact_files`。
+  Agent 用同一 task/session、同一 `task_key` 和同一 `attempt_id` 运行：
+  `python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --publish`
+  只有 `status=published` 才算发布成功；正式 `output_file` 只能在 publish 成功后出现，bytes 必须等于通过校验的草稿。agent 不调用旧业务 validator，不手工 `mv`/`cp` `result.json`。
+- `repair_required` 时维持同一 task/session + 同一 attempt，按返回 `code`/`pointer` 修复同一个 preflight draft 后再 publish；相同 SHA 重试不耗修复额度。不得自行新建 attempt 或把 preflight 失败伪装成 agent invocation retry；`repair_exhausted`/`fatal` 或 runtime 终止才按现有恢复规则停止/上报。
+- `result.preflight.json` 与 `result.preflight.state.json` 永远不得计算为 selected result、进入 `evidence_manifest`/snapshot/下游选择，或被扫描来选择结果。helper 不写 `selected_attempt`、状态、running marker 或任何 reply selected pointer/round status。
+
+发布后的选择链保持不变：root `feature`/`screen`/`compare`/`judge` 由协调者对正式 `output_file` 计算并首次登记真实 SHA，再走既有 completed/selected 流程；root 链不得因 preflight 引入另一套 selection。回案重审 publish 后，协调者先对 official output 计算并首次登记真实 SHA，再运行 `python3 scripts/validate_reply_candidate.py --apply`；该 candidate gate 继续唯一负责 selected reply pointer 和 round status，helper 不写它们。
+
 ## 回案答复支路
 
 - 在导入前次通知书、意见陈述或修改 claims 前，必须按 `patent-workflow` skill 读取 `reply-office-action.md`。该支路可选，不改正常审查、根 `task_info.json` 或 `report.md`。

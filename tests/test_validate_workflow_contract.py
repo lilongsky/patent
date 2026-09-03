@@ -3,10 +3,14 @@ import json
 import hashlib
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from xml.sax.saxutils import escape
+
+from tests import test_cf_top_level_contract as cf_top_level_contract
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "validate_workflow_contract.py"
@@ -1627,6 +1631,205 @@ class RetrievalContractValidationTest(unittest.TestCase):
         errors = []
         VALIDATOR.validate_screen_result(Path("screen.json"), result, errors)
         self.assertTrue(any("requires novelty_stop_blocker=true" in error for error in errors))
+
+
+class RunningRootAttemptDraftValidationTest(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    @staticmethod
+    def _file_bytes(root):
+        return {
+            str(path.relative_to(root)): path.read_bytes()
+            for path in root.rglob("*")
+            if path.is_file()
+        }
+
+    @staticmethod
+    def _running_draft(root, task_key, input_files):
+        root = Path(root)
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        task = state["tasks"][task_key]
+        attempt = task["attempts"][0]
+        output = root / attempt["output_file"]
+        draft = output.with_name("result.preflight.json")
+        draft.write_bytes(output.read_bytes())
+        output.unlink()
+        task.update(status="running", selected_attempt=None)
+        attempt.update(status="running", input_files=list(input_files))
+        state["running_tasks"] = [{
+            "task_key": task_key,
+            "agent": task["agent"],
+            "attempt_id": attempt["attempt_id"],
+            "attempt_dir": attempt["attempt_dir"],
+            "output_file": attempt["output_file"],
+            "input_files": list(input_files),
+            "status": "running",
+        }]
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        return draft
+
+    def test_feature_and_screen_drafts_are_read_only_and_use_business_validators(self):
+        root, _search = canonical_v3_fixture(
+            tempfile.mkdtemp(dir=self.tempdir.name), feature_selected="attempt_001"
+        )
+        draft = self._running_draft(root, "feature:round_001", ["task_info.json"])
+        before = self._file_bytes(root)
+        self.assertEqual(VALIDATOR.validate_feature_attempt_draft(root, draft), [])
+        self.assertEqual(self._file_bytes(root), before)
+
+        root, search_path, _screen = m4_fixture(
+            tempfile.mkdtemp(dir=self.tempdir.name), identity_case=True
+        )
+        draft = self._running_draft(
+            root, "screen:round_001", [str(search_path.relative_to(root))]
+        )
+        before = self._file_bytes(root)
+        self.assertEqual(VALIDATOR.validate_screen_attempt_draft(root, draft), [])
+        self.assertEqual(self._file_bytes(root), before)
+
+    def test_root_draft_rejects_identity_nested_hash_path_and_marker_drift(self):
+        cases = (
+            (
+                "identity",
+                lambda result, state: result.update(attempt_id="attempt_999"),
+                "task/attempt",
+            ),
+            (
+                "nested",
+                lambda result, state: result["atomic_features"][0].update(claim_quote="not the claim"),
+                "claim_quote",
+            ),
+            (
+                "input hash",
+                lambda result, state: result.update(task_info_sha256="0" * 64),
+                "task_info_sha256",
+            ),
+            (
+                "path",
+                lambda result, state: state["tasks"]["feature:round_001"]["attempts"][0].update(
+                    attempt_dir="attempts/other/attempt_001"
+                ),
+                "attempt_dir",
+            ),
+            (
+                "marker",
+                lambda result, state: state["running_tasks"][0].update(status="completed"),
+                "running marker",
+            ),
+        )
+        for label, mutate, expected in cases:
+            with self.subTest(case=label):
+                root, _search = canonical_v3_fixture(
+                    tempfile.mkdtemp(dir=self.tempdir.name), feature_selected="attempt_001"
+                )
+                draft = self._running_draft(root, "feature:round_001", ["task_info.json"])
+                result = json.loads(draft.read_text(encoding="utf-8"))
+                state_path = root / "workflow_state.json"
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                mutate(result, state)
+                draft.write_text(json.dumps(result), encoding="utf-8")
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+                errors = VALIDATOR.validate_feature_attempt_draft(root, draft)
+                self.assertTrue(any(expected in error for error in errors), errors)
+
+    def test_compare_draft_keeps_legacy_marker_without_input_files_compatibility(self):
+        harness = cf_top_level_contract.CFTopLevelContractTest("runTest")
+        harness.setUp()
+        try:
+            root, draft = harness.running_compare_draft()
+            state_path = root / "workflow_state.json"
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state["tasks"]["compare_D1"]["attempts"][0].pop("input_files")
+            state["running_tasks"][0].pop("input_files")
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            errors = VALIDATOR.validate_compare_attempt_draft(root, draft)
+            self.assertTrue(any("input_files" in error for error in errors), errors)
+            self.assertEqual(VALIDATOR.publish_compare_attempt_draft(root, draft), [])
+        finally:
+            harness.tearDown()
+
+    def test_compare_draft_readonly_entry_requires_exact_authoritative_inputs(self):
+        harness = cf_top_level_contract.CFTopLevelContractTest("runTest")
+        harness.setUp()
+        try:
+            root, draft = harness.running_compare_draft()
+            state_path = root / "workflow_state.json"
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            input_files = [
+                "task_info.json",
+                "attempts/feature/attempt_001/result.json",
+                "attempts/fetch_D1/attempt_001/result.json",
+                "attempts/fetch_D1/attempt_001/fulltext.md",
+            ]
+            attempt = state["tasks"]["compare_D1"]["attempts"][0]
+            attempt["input_files"] = input_files
+            state["running_tasks"][0]["input_files"] = input_files
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            self.assertEqual(VALIDATOR.validate_compare_attempt_draft(root, draft), [])
+            accepted = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--task",
+                    str(root),
+                    "--compare-attempt-draft",
+                    str(draft),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+
+            extra = [*input_files, "workflow_state.json"]
+            attempt["input_files"] = extra
+            state["running_tasks"][0]["input_files"] = extra
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            errors = VALIDATOR.validate_compare_attempt_draft(root, draft)
+            self.assertTrue(any("exactly cover selected authoritative inputs" in error for error in errors), errors)
+        finally:
+            harness.tearDown()
+
+    def test_judge_draft_binds_selected_compare_chain_without_writing(self):
+        harness = cf_top_level_contract.CFTopLevelContractTest("runTest")
+        harness.setUp()
+        try:
+            root = harness.make_workspace()
+            state_path = root / "workflow_state.json"
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            task = state["tasks"]["judge"]
+            attempt = task["attempts"][0]
+            output = root / attempt["output_file"]
+            draft = output.with_name("result.preflight.json")
+            draft.write_bytes(output.read_bytes())
+            output.unlink()
+            inputs = [
+                "task_info.json",
+                "attempts/feature/attempt_001/result.json",
+                "attempts/compare_D1/attempt_001/result.json",
+            ]
+            task.update(status="running", selected_attempt=None)
+            attempt.update(status="running", input_files=inputs)
+            state["running_tasks"] = [{
+                "task_key": "judge",
+                "agent": "judge",
+                "attempt_id": "attempt_001",
+                "attempt_dir": attempt["attempt_dir"],
+                "output_file": attempt["output_file"],
+                "input_files": inputs,
+                "status": "running",
+            }]
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            before = self._file_bytes(root)
+            self.assertEqual(VALIDATOR.validate_judge_attempt_draft(root, draft), [])
+            self.assertEqual(self._file_bytes(root), before)
+        finally:
+            harness.tearDown()
 
 
 class SearchV3FixtureTest(unittest.TestCase):

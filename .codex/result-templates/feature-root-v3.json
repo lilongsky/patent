@@ -1,0 +1,41 @@
+{
+  "retrieval_contract_version": 3,
+  "feature_scope": "claim_only",
+  "task_id": "__REQUIRED__",
+  "task_key": "__REQUIRED__",
+  "attempt_id": "__REQUIRED__",
+  "publication_number": "__REQUIRED__",
+  "task_info_file": "__REQUIRED__",
+  "task_info_sha256": "__REQUIRED__",
+  "claims_sha256": "__REQUIRED__",
+  "atomic_features": [
+    {
+      "id": "__REQUIRED__",
+      "source_claim": "__REQUIRED__",
+      "source_claim_type": "__REQUIRED__",
+      "source_claim_category": "__REQUIRED__",
+      "claim_quote": "__REQUIRED__",
+      "claim_anchor": {"start": "__REQUIRED__", "end": "__REQUIRED__"},
+      "feature_cn": "__REQUIRED__",
+      "feature_en": "__REQUIRED__",
+      "feature_native_en": "__REQUIRED__",
+      "synonyms_cn": ["__REQUIRED__"],
+      "key_terms_cn": ["__REQUIRED__"],
+      "synonyms_en": ["__REQUIRED__"],
+      "translation_variants_en": ["__REQUIRED__"],
+      "key_terms_en": ["__REQUIRED__"],
+      "is_essential": "__REQUIRED__",
+      "retrieval_priority": "__REQUIRED__",
+      "retrieval_reason": "__REQUIRED__",
+      "retrieval_role_hint": "__REQUIRED__"
+    }
+  ],
+  "claim_feature_sets": [
+    {
+      "claim_number": "__REQUIRED__",
+      "own_feature_ids": ["__REQUIRED__"],
+      "inherited_feature_ids": ["__REQUIRED__"],
+      "necessary_feature_ids": ["__REQUIRED__"]
+    }
+  ]
+}

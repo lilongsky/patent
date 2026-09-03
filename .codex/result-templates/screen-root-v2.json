@@ -1,0 +1,89 @@
+{
+  "retrieval_contract_version": 2,
+  "task_id": "__REQUIRED__",
+  "task_key": "__REQUIRED__",
+  "attempt_id": "__REQUIRED__",
+  "round_id": "__REQUIRED__",
+  "search_goal": "__REQUIRED__",
+  "target_features": ["__REQUIRED__"],
+  "is_valid_round": "__REQUIRED__",
+  "re_search_needed": "__REQUIRED__",
+  "novelty_stop_blocker": "__REQUIRED__",
+  "coverage_observations": {
+    "covered_feature_ids": ["__REQUIRED__"],
+    "unsearched_essential_feature_ids": ["__REQUIRED__"],
+    "gap_features_for_search": ["__REQUIRED__"],
+    "machine_translation_track_attempted": "__REQUIRED__",
+    "machine_translation_track_accepted": "__REQUIRED__",
+    "native_expression_track_attempted": "__REQUIRED__",
+    "native_expression_track_accepted": "__REQUIRED__",
+    "functional_chain_track_attempted": "__REQUIRED__",
+    "functional_chain_track_accepted": "__REQUIRED__",
+    "claim_scope_recall_query_present": "__REQUIRED__",
+    "narrowing_terms_required_by_all_accepted_queries": ["__REQUIRED__"],
+    "ungrounded_covered_feature_ids": ["__REQUIRED__"]
+  },
+  "re_search_suggestion": {
+    "reason": "__REQUIRED__",
+    "keyword_adjustment": "__REQUIRED__",
+    "proximity_adjustment": "__REQUIRED__",
+    "goal_specific_adjustment": "__REQUIRED__"
+  },
+  "high_relevance": [
+    {
+      "doc_id": "__REQUIRED__",
+      "doc_type": "patent",
+      "title": "__REQUIRED__",
+      "relevance_score": "__REQUIRED__",
+      "matched_features": ["__REQUIRED__"],
+      "unmatched_features": ["__REQUIRED__"],
+      "matched_target_features": ["__REQUIRED__"],
+      "technical_field_match": "__REQUIRED__",
+      "technical_problem_match": "__REQUIRED__",
+      "technical_solution_match": "__REQUIRED__",
+      "target_feature_signal": "__REQUIRED__",
+      "independent_evidence_eligible": "__REQUIRED__",
+      "reason": "__REQUIRED__"
+    }
+  ],
+  "low_relevance": [
+    {
+      "doc_id": "__REQUIRED__",
+      "doc_type": "patent",
+      "title": "__REQUIRED__",
+      "relevance_score": "__REQUIRED__",
+      "matched_features": ["__REQUIRED__"],
+      "unmatched_features": ["__REQUIRED__"],
+      "matched_target_features": ["__REQUIRED__"],
+      "technical_field_match": "__REQUIRED__",
+      "technical_problem_match": "__REQUIRED__",
+      "technical_solution_match": "__REQUIRED__",
+      "target_feature_signal": "__REQUIRED__",
+      "independent_evidence_eligible": "__REQUIRED__",
+      "reason": "__REQUIRED__"
+    }
+  ],
+  "not_relevant": [{"doc_id": "__REQUIRED__"}],
+  "duplicate_doc_ids": ["__REQUIRED__"],
+  "excluded_results": [{"doc_id": "__REQUIRED__", "reason": "__REQUIRED__"}],
+  "new_candidate_doc_ids": ["__REQUIRED__"],
+  "summary": "__REQUIRED__",
+  "need_fulltext": [
+    {
+      "doc_id": "__REQUIRED__",
+      "doc_type": "patent",
+      "source_round_id": "__REQUIRED__",
+      "search_goal": "__REQUIRED__",
+      "d_result_file": "__REQUIRED__"
+    }
+  ],
+  "optional_fulltext": [
+    {
+      "doc_id": "__REQUIRED__",
+      "doc_type": "patent",
+      "source_round_id": "__REQUIRED__",
+      "search_goal": "__REQUIRED__",
+      "d_result_file": "__REQUIRED__"
+    }
+  ]
+}

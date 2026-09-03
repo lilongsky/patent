@@ -7063,64 +7063,381 @@ def validate_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str
     return errors
 
 
+def _regular_draft_input(
+    task_dir: Path,
+    relative: object,
+    label: str,
+    errors: list[str],
+) -> Path | None:
+    """Resolve one immutable task input without changing workflow state."""
+    path = resolve_under(task_dir, relative, label, errors)
+    if path is None:
+        return None
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        errors.append(f"{label}: file does not exist")
+        return None
+    except OSError as exc:
+        errors.append(f"{label}: file identity read failed: {exc}")
+        return None
+    require(not stat.S_ISLNK(mode) and stat.S_ISREG(mode), f"{label}: input must be a regular non-symlink file", errors)
+    return path if not stat.S_ISLNK(mode) and stat.S_ISREG(mode) else None
+
+
+def _absolute_lexical_path(task_dir: Path, path: Path) -> Path:
+    """Make a path absolute without following its final symlink."""
+    candidate = path if path.is_absolute() else task_dir / path
+    return candidate.parent.resolve() / candidate.name
+
+
+def _running_attempt_context(
+    task_dir: Path,
+    state: dict,
+    result_path: Path,
+    result: dict,
+    expected_agent: str,
+    errors: list[str],
+    *,
+    label: str,
+    allow_legacy_missing_input_files: bool = False,
+) -> dict | None:
+    """Bind a draft to exactly one registered, still-running attempt.
+
+    This helper deliberately reads only the supplied state and draft.  It does
+    not repair missing metadata, register a result hash, select an attempt, or
+    create the formal output file.
+    """
+    task_key, attempt_id = result.get("task_key"), result.get("attempt_id")
+    require(
+        isinstance(task_key, str) and bool(task_key)
+        and isinstance(attempt_id, str) and bool(attempt_id),
+        f"{result_path}: {label} draft task_key and attempt_id are required",
+        errors,
+    )
+    tasks = state.get("tasks")
+    task = tasks.get(task_key) if isinstance(tasks, dict) and isinstance(task_key, str) else None
+    require(
+        isinstance(task, dict)
+        and task.get("agent") == expected_agent
+        and task.get("reply_round_id") is None
+        and not task_key.startswith("reply-"),
+        f"{result_path}: {label} task is not a registered root task",
+        errors,
+    )
+    attempts = task.get("attempts") if isinstance(task, dict) else None
+    matches = [
+        item for item in attempts
+        if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+    ] if isinstance(attempts, list) else []
+    require(
+        len(matches) == 1,
+        f"{result_path}: {label} task/attempt is not uniquely registered",
+        errors,
+    )
+    if not isinstance(task, dict) or len(matches) != 1:
+        return None
+    attempt = matches[0]
+    running_attempts = [item for item in attempts if isinstance(item, dict) and item.get("status") == "running"]
+    require(
+        len(running_attempts) == 1 and running_attempts[0] is attempt,
+        f"{result_path}: {label} requires one exact running attempt",
+        errors,
+    )
+    attempt_dir = resolve_under(task_dir, attempt.get("attempt_dir"), f"{result_path}: {label} attempt_dir", errors)
+    output_path = resolve_under(task_dir, attempt.get("output_file"), f"{result_path}: {label} output_file", errors)
+    if attempt_dir is None or output_path is None:
+        return None
+    require(
+        not attempt_dir.is_symlink() and attempt_dir.is_dir(),
+        f"{result_path}: {label} attempt_dir must be a trusted directory",
+        errors,
+    )
+    expected_draft = attempt_dir / "result.preflight.json"
+    require(
+        output_path == attempt_dir / "result.json",
+        f"{result_path}: {label} output_file must be the attempt-local result.json",
+        errors,
+    )
+    require(
+        result_path == expected_draft
+        and result_path != output_path
+        and not result_path.is_symlink(),
+        f"{result_path}: {label} draft must be the attempt-local result.preflight.json, not output_file",
+        errors,
+    )
+    require(
+        not output_path.exists(),
+        f"{result_path}: {label} output_file already exists",
+        errors,
+    )
+    require(
+        task.get("status") == "running"
+        and task.get("selected_attempt") is None
+        and attempt.get("status") == "running",
+        f"{result_path}: {label} draft requires one exact running task and attempt",
+        errors,
+    )
+
+    running = state.get("running_tasks")
+    marker_indexes = [
+        index for index, item in enumerate(running if isinstance(running, list) else [])
+        if isinstance(item, dict)
+        and item.get("task_key") == task_key
+        and item.get("attempt_id") == attempt_id
+    ]
+    require(
+        len(marker_indexes) == 1,
+        f"{result_path}: {label} running marker is missing or duplicated",
+        errors,
+    )
+    marker = running[marker_indexes[0]] if isinstance(running, list) and len(marker_indexes) == 1 else None
+    if isinstance(marker, dict):
+        expected_marker = {
+            "task_key": task_key,
+            "agent": expected_agent,
+            "attempt_id": attempt_id,
+            "attempt_dir": attempt.get("attempt_dir"),
+            "output_file": attempt.get("output_file"),
+            "status": "running",
+        }
+        require(
+            all(marker.get(field) == value for field, value in expected_marker.items()),
+            f"{result_path}: {label} running marker does not match attempt",
+            errors,
+        )
+
+    attempt_input_marker = "input_files" in attempt
+    marker_input_marker = isinstance(marker, dict) and "input_files" in marker
+    input_files_declared = attempt_input_marker or marker_input_marker
+    input_files: list[str] = []
+    if not input_files_declared and not allow_legacy_missing_input_files:
+        errors.append(f"{result_path}: {label} attempt and running marker must register input_files")
+    elif input_files_declared:
+        attempt_inputs = attempt.get("input_files")
+        marker_inputs = marker.get("input_files") if isinstance(marker, dict) else None
+        require(
+            isinstance(attempt_inputs, list) and isinstance(marker_inputs, list),
+            f"{result_path}: {label} input_files must be arrays on attempt and marker",
+            errors,
+        )
+        if isinstance(attempt_inputs, list):
+            input_files = attempt_inputs
+            require(
+                is_unique_string_list(attempt_inputs, nonempty=True),
+                f"{result_path}: {label} input_files must be unique non-empty strings",
+                errors,
+            )
+            for index, relative in enumerate(attempt_inputs):
+                _regular_draft_input(
+                    task_dir,
+                    relative,
+                    f"{result_path}: {label} input_files[{index}]",
+                    errors,
+                )
+        require(
+            marker_inputs == attempt_inputs,
+            f"{result_path}: {label} running marker input_files does not match attempt",
+            errors,
+        )
+
+    return {
+        "task_key": task_key,
+        "attempt_id": attempt_id,
+        "task": task,
+        "attempt": attempt,
+        "marker": marker,
+        "attempt_dir": attempt_dir,
+        "output_path": output_path,
+        "input_files": input_files,
+        "input_files_declared": input_files_declared,
+    }
+
+
+def _require_draft_input(
+    task_dir: Path,
+    context: dict,
+    relative: object,
+    expected_sha256: object,
+    label: str,
+    errors: list[str],
+) -> Path | None:
+    path = _regular_draft_input(task_dir, relative, label, errors)
+    if path is None:
+        return None
+    if context.get("input_files_declared"):
+        require(
+            isinstance(relative, str) and relative in context.get("input_files", []),
+            f"{label}: selected authoritative input is not registered in input_files",
+            errors,
+        )
+    if expected_sha256 is not None:
+        require(
+            isinstance(expected_sha256, str) and SHA256_RE.fullmatch(expected_sha256) is not None,
+            f"{label}: SHA-256 is invalid",
+            errors,
+        )
+        if isinstance(expected_sha256, str) and SHA256_RE.fullmatch(expected_sha256) is not None:
+            require(
+                sha256_file(path) == expected_sha256,
+                f"{label}: SHA-256 mismatch",
+                errors,
+            )
+    return path
+
+
+def _require_draft_input_registration(
+    task_dir: Path,
+    context: dict,
+    inputs: list[tuple[object, object, str]],
+    errors: list[str],
+) -> None:
+    for relative, expected_sha256, label in inputs:
+        _require_draft_input(task_dir, context, relative, expected_sha256, label, errors)
+
+
+def _validate_feature_attempt_draft(
+    task_dir: Path,
+    result_path: Path,
+    state: dict,
+    result: dict,
+) -> list[str]:
+    errors: list[str] = []
+    context = _running_attempt_context(
+        task_dir, state, result_path, result, "feature", errors,
+        label="Feature",
+    )
+    if context is None:
+        return errors
+    version = result.get("retrieval_contract_version")
+    task_info_path = task_dir / "task_info.json"
+    task_info = load_json(task_info_path, errors) if version == 3 else None
+    if version == 3:
+        _require_draft_input_registration(
+            task_dir,
+            context,
+            [("task_info.json", sha256_file(task_info_path) if task_info_path.is_file() else None, "Feature selected task_info")],
+            errors,
+        )
+    validate_feature_result(
+        result_path,
+        result,
+        errors,
+        task_info if isinstance(task_info, dict) else None,
+        task_info_path if version == 3 else None,
+    )
+    return errors
+
+
+def validate_feature_attempt_draft(task_dir: Path, result_path: Path) -> list[str]:
+    """Read-only validation of one running root Feature preflight draft."""
+    task_dir = Path(task_dir).resolve()
+    result_path = _absolute_lexical_path(task_dir, Path(result_path))
+    errors: list[str] = []
+    require(is_under(result_path, task_dir), f"{result_path}: Feature draft must stay inside the task workspace", errors)
+    if errors:
+        return errors
+    state = load_json(task_dir / "workflow_state.json", errors)
+    result = load_json(result_path, errors)
+    if not isinstance(state, dict) or not isinstance(result, dict):
+        return errors
+    try:
+        return _validate_feature_attempt_draft(task_dir, result_path, state, result)
+    except (OSError, ValueError) as exc:
+        return [f"{result_path}: Feature draft validation failed: {exc}"]
+
+
+def _validate_screen_attempt_draft(
+    task_dir: Path,
+    result_path: Path,
+    state: dict,
+    result: dict,
+) -> list[str]:
+    errors: list[str] = []
+    context = _running_attempt_context(
+        task_dir, state, result_path, result, "screen", errors,
+        label="Screen",
+    )
+    if context is None:
+        return errors
+    version = result.get("retrieval_contract_version")
+    if version == 3:
+        pointer = result.get("input_search")
+        if isinstance(pointer, dict):
+            _require_draft_input_registration(
+                task_dir,
+                context,
+                [(pointer.get("result_file"), pointer.get("sha256"), "Screen selected Search result")],
+                errors,
+            )
+        validate_screen_v3_attempt(
+            task_dir,
+            context["attempt_dir"],
+            result_path,
+            context["task_key"],
+            context["attempt_id"],
+            context["task"],
+            context["attempt"],
+            state,
+            result,
+            errors,
+            new_profile=isinstance(state.get("validation_contract"), dict),
+        )
+    elif version == 2:
+        validate_screen_result(result_path, result, errors)
+    else:
+        validate_screen_result(result_path, result, errors)
+    return errors
+
+
+def validate_screen_attempt_draft(task_dir: Path, result_path: Path) -> list[str]:
+    """Read-only validation of one running root Screen preflight draft."""
+    task_dir = Path(task_dir).resolve()
+    result_path = _absolute_lexical_path(task_dir, Path(result_path))
+    errors: list[str] = []
+    require(is_under(result_path, task_dir), f"{result_path}: Screen draft must stay inside the task workspace", errors)
+    if errors:
+        return errors
+    state = load_json(task_dir / "workflow_state.json", errors)
+    result = load_json(result_path, errors)
+    if not isinstance(state, dict) or not isinstance(result, dict):
+        return errors
+    try:
+        return _validate_screen_attempt_draft(task_dir, result_path, state, result)
+    except (OSError, ValueError) as exc:
+        return [f"{result_path}: Screen draft validation failed: {exc}"]
+
+
 def _validate_compare_attempt_draft(
     task_dir: Path,
     result_path: Path,
     state: dict,
     task_info: dict,
     result: dict,
+    *,
+    allow_legacy_missing_input_files: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     try:
         STATE_UPDATER.validate_runtime_binding_transition(state, state)
     except ValueError as exc:
         errors.append(f"{task_dir / 'workflow_state.json'}: {exc}")
-    task_key, attempt_id = result.get("task_key"), result.get("attempt_id")
-    tasks = state.get("tasks")
-    task = tasks.get(task_key) if isinstance(tasks, dict) and isinstance(task_key, str) else None
-    attempts = task.get("attempts") if isinstance(task, dict) and task.get("agent") == "compare" else None
-    matches = [
-        item for item in attempts
-        if isinstance(item, dict) and item.get("attempt_id") == attempt_id
-    ] if isinstance(attempts, list) else []
-    require(
-        isinstance(task, dict) and task.get("reply_round_id") is None and len(matches) == 1,
-        f"{result_path}: root Compare task/attempt is not uniquely registered",
+    context = _running_attempt_context(
+        task_dir,
+        state,
+        result_path,
+        result,
+        "compare",
         errors,
+        label="Compare",
+        allow_legacy_missing_input_files=allow_legacy_missing_input_files,
     )
-    if not isinstance(task, dict) or len(matches) != 1:
+    if context is None:
         return errors
-    attempt = matches[0]
-    attempt_dir = resolve_under(task_dir, attempt.get("attempt_dir"), f"{result_path}: attempt_dir", errors)
-    if attempt_dir is None:
-        return errors
-    output_path = resolve_under(task_dir, attempt.get("output_file"), f"{result_path}: output_file", errors)
-    require(
-        result_path == attempt_dir / "result.preflight.json" and result_path != output_path,
-        f"{result_path}: Compare draft must be the attempt-local result.preflight.json, not output_file",
-        errors,
-    )
-    require(output_path is not None and not output_path.exists(), f"{result_path}: Compare output_file already exists", errors)
-    markers = [
-        item for item in state.get("running_tasks", [])
-        if isinstance(item, dict)
-        and item.get("task_key") == task_key
-        and item.get("attempt_id") == attempt_id
-    ]
-    require(
-        task.get("status") == "running"
-        and task.get("selected_attempt") is None
-        and attempt.get("status") == "running"
-        and len(markers) == 1
-        and markers[0].get("status") == "running"
-        and markers[0].get("agent") == "compare"
-        and all(
-            markers[0].get(field) == attempt.get(field)
-            for field in ("attempt_dir", "output_file", "input_files")
-        ),
-        f"{result_path}: Compare preflight requires one exact running attempt and marker",
-        errors,
-    )
+    task_key = context["task_key"]
+    attempt_id = context["attempt_id"]
+    task = context["task"]
+    attempt = context["attempt"]
 
     feature_results = _selected_attempt_result(task_dir, state, "feature", errors)
     if len(feature_results) != 1:
@@ -7136,7 +7453,7 @@ def _validate_compare_attempt_draft(
     )
     if fetch_binding is None:
         return errors
-    fetched, _fetch_path, fulltext_file, fulltext_sha256, doc_id, fulltext_path = fetch_binding
+    fetched, fetch_path, fulltext_file, fulltext_sha256, doc_id, fulltext_path = fetch_binding
     expected_output = _validate_root_compare_namespace(
         task_key,
         attempt_id,
@@ -7146,6 +7463,52 @@ def _validate_compare_attempt_draft(
         str(result_path),
     )
     source = _compare_source_expectations(task_dir, state, fetched, errors)
+    task_info_path = task_dir / "task_info.json"
+    feature_relative = str(feature_path.relative_to(task_dir))
+    source_inputs: list[str] = []
+    if isinstance(source, dict):
+        source_inputs.extend(
+            value for value in (source.get("d_result_file"), source.get("h_result_file"))
+            if isinstance(value, str) and value
+        )
+    fetch_relative = str(fetch_path.relative_to(task_dir))
+    authoritative_inputs = list(dict.fromkeys([
+        "task_info.json",
+        feature_relative,
+        *source_inputs,
+        fetch_relative,
+        fulltext_file,
+    ]))
+    if context["input_files_declared"]:
+        require(
+            context["input_files"] == authoritative_inputs,
+            f"{result_path}: Compare input_files must exactly cover selected authoritative inputs",
+            errors,
+        )
+    registrations: list[tuple[object, object, str]] = [
+        ("task_info.json", sha256_file(task_info_path), "Compare selected task_info"),
+        (feature_relative, sha256_file(feature_path), "Compare selected Feature"),
+    ]
+    for relative in source_inputs:
+        source_path = _regular_draft_input(
+            task_dir,
+            relative,
+            f"{result_path}: Compare selected source {relative}",
+            errors,
+        )
+        registrations.append(
+            (relative, sha256_file(source_path) if source_path is not None else None, f"Compare selected source {relative}")
+        )
+    registrations.extend([
+        (fetch_relative, sha256_file(fetch_path), "Compare selected Fetch result"),
+        (fulltext_file, fulltext_sha256, "Compare selected Fetch fulltext"),
+    ])
+    _require_draft_input_registration(
+        task_dir,
+        context,
+        registrations,
+        errors,
+    )
     validate_compare_result(
         result_path,
         result,
@@ -7173,14 +7536,83 @@ def _validate_compare_attempt_draft(
 
 def validate_compare_attempt_draft(task_dir: Path, result_path: Path) -> list[str]:
     """Validate one running root Compare draft against selected inputs."""
-    task_dir, result_path = task_dir.resolve(), result_path.resolve()
+    task_dir = Path(task_dir).resolve()
+    result_path = _absolute_lexical_path(task_dir, Path(result_path))
     errors: list[str] = []
+    require(is_under(result_path, task_dir), f"{result_path}: Compare draft must stay inside the task workspace", errors)
+    if errors:
+        return errors
     state = load_json(task_dir / "workflow_state.json", errors)
     task_info = load_json(task_dir / "task_info.json", errors)
     result = load_json(result_path, errors)
     if not all(isinstance(value, dict) for value in (state, task_info, result)):
         return errors
     return _validate_compare_attempt_draft(task_dir, result_path, state, task_info, result)
+
+
+def _validate_judge_attempt_draft(
+    task_dir: Path,
+    result_path: Path,
+    state: dict,
+    task_info: dict,
+    result: dict,
+) -> list[str]:
+    errors: list[str] = []
+    context = _running_attempt_context(
+        task_dir, state, result_path, result, "judge", errors,
+        label="Judge",
+    )
+    if context is None:
+        return errors
+    chain = validate_selected_compare_chain(task_dir, state, task_info, errors)
+    if chain is None:
+        return errors
+    feature, feature_path, feature_hash, compare_records = chain
+    _require_draft_input_registration(
+        task_dir,
+        context,
+        [
+            ("task_info.json", sha256_file(task_dir / "task_info.json"), "Judge selected task_info"),
+            (str(feature_path.relative_to(task_dir)), feature_hash, "Judge selected Feature"),
+            *[
+                (path, result_hash, f"Judge selected Compare {compare.get('doc_id')!r}")
+                for compare, path, result_hash in compare_records
+            ],
+        ],
+        errors,
+    )
+    validate_judge_result(
+        result_path,
+        result,
+        errors,
+        task_info,
+        feature,
+        compare_records,
+        expected_task_key=context["task_key"],
+        selected_task_info_sha256=sha256_file(task_dir / "task_info.json"),
+        selected_feature_path=str(feature_path.relative_to(task_dir)),
+        selected_feature_sha256=feature_hash,
+    )
+    return errors
+
+
+def validate_judge_attempt_draft(task_dir: Path, result_path: Path) -> list[str]:
+    """Read-only validation of one running root Judge preflight draft."""
+    task_dir = Path(task_dir).resolve()
+    result_path = _absolute_lexical_path(task_dir, Path(result_path))
+    errors: list[str] = []
+    require(is_under(result_path, task_dir), f"{result_path}: Judge draft must stay inside the task workspace", errors)
+    if errors:
+        return errors
+    state = load_json(task_dir / "workflow_state.json", errors)
+    task_info = load_json(task_dir / "task_info.json", errors)
+    result = load_json(result_path, errors)
+    if not all(isinstance(value, dict) for value in (state, task_info, result)):
+        return errors
+    try:
+        return _validate_judge_attempt_draft(task_dir, result_path, state, task_info, result)
+    except (OSError, ValueError) as exc:
+        return [f"{result_path}: Judge draft validation failed: {exc}"]
 
 
 def publish_compare_attempt_draft(task_dir: Path, result_path: Path) -> list[str]:
@@ -7198,7 +7630,14 @@ def publish_compare_attempt_draft(task_dir: Path, result_path: Path) -> list[str
         task_info = load_json(task_dir / "task_info.json", errors)
         if not isinstance(state, dict) or not isinstance(result, dict) or not isinstance(task_info, dict):
             return errors or [f"{result_path}: Compare publish inputs must be JSON objects"]
-        errors.extend(_validate_compare_attempt_draft(task_dir, result_path, state, task_info, result))
+        errors.extend(_validate_compare_attempt_draft(
+            task_dir,
+            result_path,
+            state,
+            task_info,
+            result,
+            allow_legacy_missing_input_files=True,
+        ))
         if errors:
             return errors
         task = state["tasks"][result["task_key"]]
@@ -7271,7 +7710,10 @@ def main() -> int:
     parser.add_argument("--carrier-target", action="append", default=[], help="carrier/alias Feature id excluded from retrieval expressions")
     parser.add_argument("--variant-offset", type=int, default=0, help="non-negative stable Feature material offset")
     parser.add_argument("--search-attempt-draft", type=Path, help="preflight a Search draft before publishing result.json")
+    parser.add_argument("--feature-attempt-draft", type=Path, help="preflight a root Feature draft before publishing result.json")
+    parser.add_argument("--screen-attempt-draft", type=Path, help="preflight a root Screen draft before publishing result.json")
     parser.add_argument("--compare-attempt-draft", type=Path, help="preflight a root Compare draft before publishing result.json")
+    parser.add_argument("--judge-attempt-draft", type=Path, help="preflight a root Judge draft before publishing result.json")
     parser.add_argument("--publish-compare-attempt-draft", type=Path, help="validate and publish a root Compare draft without replacement")
     parser.add_argument("--compile-patsnap-suite", type=Path, help="write the canonical Chinese/machine/native PatSnap query suite")
     parser.add_argument("--expansion-target", help="append one same-attempt proximity track for a route target")
@@ -7298,14 +7740,26 @@ def main() -> int:
             for message in messages:
                 print(f"{_receipt_severity(message).upper()}: {message}")
 
-    if sum(bool(value) for value in (args.search_attempt_draft, args.compare_attempt_draft, args.publish_compare_attempt_draft)) > 1:
+    draft_actions = (
+        args.search_attempt_draft,
+        args.feature_attempt_draft,
+        args.screen_attempt_draft,
+        args.compare_attempt_draft,
+        args.judge_attempt_draft,
+        args.publish_compare_attempt_draft,
+    )
+    if sum(bool(value) for value in draft_actions) > 1:
         if args.json_receipt:
             cli_messages.append("CLI precondition: choose only one attempt draft preflight")
             action_failed = True
         else:
             parser.error("choose only one attempt draft preflight")
 
-    errors = validate_contract()
+    # Attempt-draft modes are self-contained, read-only gates over one
+    # registered workspace attempt.  Keep the historical whole-repository
+    # contract check for the normal/task paths, but do not make a draft
+    # preflight depend on unrelated agent-profile files.
+    errors = [] if any(bool(value) for value in draft_actions) else validate_contract()
     if errors:
         if args.json_receipt:
             receipt = _cli_validation_receipt(errors)
@@ -7346,11 +7800,32 @@ def main() -> int:
         else:
             collect(validate_search_attempt_draft(args.task.resolve(), args.search_attempt_draft.resolve()))
 
+    if args.feature_attempt_draft:
+        if args.task is None:
+            action_precondition("--feature-attempt-draft requires --task")
+        else:
+            collect(validate_feature_attempt_draft(args.task.resolve(), args.feature_attempt_draft))
+
+    if args.screen_attempt_draft:
+        if args.task is None:
+            action_precondition("--screen-attempt-draft requires --task")
+        else:
+            collect(validate_screen_attempt_draft(args.task.resolve(), args.screen_attempt_draft))
+
     if args.compare_attempt_draft:
         if args.task is None:
             action_precondition("--compare-attempt-draft requires --task")
         else:
-            collect(validate_compare_attempt_draft(args.task.resolve(), args.compare_attempt_draft.resolve()))
+            collect(validate_compare_attempt_draft(
+                args.task.resolve(),
+                Path(os.path.abspath(args.compare_attempt_draft)),
+            ))
+
+    if args.judge_attempt_draft:
+        if args.task is None:
+            action_precondition("--judge-attempt-draft requires --task")
+        else:
+            collect(validate_judge_attempt_draft(args.task.resolve(), args.judge_attempt_draft))
 
     if args.publish_compare_attempt_draft:
         if args.task is None:
@@ -7358,7 +7833,7 @@ def main() -> int:
         else:
             collect(publish_compare_attempt_draft(args.task.resolve(), args.publish_compare_attempt_draft.resolve()))
 
-    if args.task:
+    if args.task and not any(bool(value) for value in draft_actions):
         raw_task_errors = _validate_task_workspace_hard(args.task.resolve())
         task_receipt = validation_receipt(args.task.resolve(), hard_errors=raw_task_errors)
         if not args.json_receipt:

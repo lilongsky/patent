@@ -16,6 +16,26 @@
 
 `--ops-json` 使用 JSON Pointer，例如 `[{"op":"replace","path":"/tasks/search/status","value":"completed"},{"op":"remove","path":"/running_tasks/0"}]`；数组追加使用 `/-`。
 
+## Agent JSON 预检文件与选择边界
+
+root `feature`、`screen`、`compare`、`judge` 只能在协调者先以既有 checked helper/原子 state 流程登记的精确 `running` task、`attempt`、`running_tasks` marker、`input_files` 和 runtime pair 中运行；root 不使用 Reply stage 的外部 verify。其 `prepare_agent_result.py --init` 负责等价精确验证这些登记，并在 `workspace_root/{attempt_dir}` 缺失时安全创建且只允许创建登记路径。回案重审的 `reply-feature`、`reply-compare`、`reply-judge` 仍由 `start_reply_stage_attempt.py` 创建 `attempt_dir`；其 `--verify` 只属于 Reply stage，`prepare_agent_result.py --init` 必须在同一 task/session、`task_key` 和 `attempt_id` 内部复用 `verify_attempt`，不得由 agent 手工 `mkdir`：
+
+```sh
+python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --init
+```
+
+root 与 Reply agent 只能编辑 helper 返回/固定的同一 attempt-local `result.preflight.json`，完整替换 `__REQUIRED__` 等占位值，不得另造 schema 或直接写 official `output_file`，再以同一 task/session、同一 task key 和同一 attempt 运行：
+
+```sh
+python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --publish
+```
+
+只有 `status=published` 才成功；正式 `output_file` 只有 publish 成功后才出现，且其 bytes 等于通过校验的 draft。agent 不调用旧业务 validator，也不手工 `mv`/`cp` `result.json`。`result.preflight.state.json` 是 helper 的可变 bookkeeping 文件，不是 state 账本、证据或结果；prepare helper 不创建 task/attempt 记录、不绑定 runtime、不写 `selected_attempt`、状态、running marker、selected reply pointer 或 round status。
+
+两份 preflight 文件永远不得登记到 `input_files`/`artifact_files`，不计算为 selected result，不进入 `evidence_manifest`、snapshot 或任何下游选择，也不得扫描它们选结果；这些仍由既有 coordinator/state/candidate gate 链负责。
+
+`repair_required` 必须在同一 task/session + 同一 attempt 中按 `code`/`pointer` 修复同一 draft 后重试；相同 SHA 不耗额度，不得用新 attempt 绕过限制。首次无效发布只记 baseline SHA、不计修复；之后最多 3 个内容变化且此前未见 SHA，重复 SHA 不计；第 3 个新 SHA 仍无效即 `repair_exhausted`。`repair_exhausted`/`fatal` 立即停止/上报，不能计为 agent invocation retry。root 正式 output 发布后，协调者仍先登记真实 SHA 再完成/selected；reply 正式 output 发布后仍先登记真实 SHA，再执行 `validate_reply_candidate.py --apply` 选择 reply。
+
 ## Schema 3 必备区域
 
 - `schema_version`, `contract_version`, `revision`, `task_id`, `phase`

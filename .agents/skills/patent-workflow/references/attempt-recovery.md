@@ -12,6 +12,28 @@
 - 新 profile 的 `report` agent 直接用一次 Write 写入上述 attempt-local `report.md`，最终只返回 compact 路径/完成状态；协调者不得从通知正文搬运 Markdown，也不得让 agent 写根 delivery 或 `report.json`。
 - `artifact_files`：本 attempt 产生的全文、检索日志或候选文件指针。
 
+## Agent JSON 模板预检与发布
+
+root `feature`、`screen`、`compare`、`judge` 由协调者先用既有 checked helper/原子 state 流程登记精确的 `running` task、`attempt`、`running_tasks` marker、`input_files` 和 runtime pair；root 不使用 Reply stage 的外部 verify。agent 在该登记完成后先运行：
+
+```sh
+python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --init
+```
+
+`--init` 依据 `.codex/result-templates/catalog.json` 的 authoritative selector 选出唯一模板，并对已登记 task/attempt 身份、唯一 running marker、`input_files` 和 runtime pair 做等价精确验证；若 root `attempt_dir` 尚不存在，只安全创建 `workspace_root/{attempt_dir}` 这一登记路径，不创建或替换 task/attempt、marker 或 runtime 绑定。agent 不手工 `mkdir`，也不得用路径猜测代替 helper 返回/固定的 draft。
+
+回案重审的 `reply-feature`、`reply-compare`、`reply-judge` 仍由 `start_reply_stage_attempt.py` 创建其精确 `attempt_dir`；该 helper 的 `--verify` 只适用于 Reply stage。对这些 task，`prepare_agent_result.py --init` 必须在同一 task/session、`task_key` 和 `attempt_id` 内部复用 `verify_attempt`，不得把 Reply helper 泛化为 root 前置 helper、另造目录或由 agent 手工 `mkdir`。root 与 Reply agent 都只能编辑该 helper 返回/固定的同一 attempt-local `result.preflight.json`，必须完整替换 `__REQUIRED__` 等占位值，不得另造 schema、不得直接写 `output_file`，并随后用同一 `workspace_root`、`task_key`、`attempt_id` 运行：
+
+```sh
+python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --publish
+```
+
+只有返回 `status=published` 才算成功；正式 `output_file` 只能在 publish 成功后出现，且 bytes 必须等于通过校验的草稿。agent 不调用旧业务 validator，也不手工 `mv`/`cp`/覆盖 `result.json`。Compare 的 `python3 scripts/validate_workflow_contract.py --publish-compare-attempt-draft ...` 只作为旧 profile 兼容 CLI 保留，正常流程不得使用。
+
+`result.preflight.json` 与 `result.preflight.state.json` 是 attempt-local 可变非证据文件：永远不得登记到 `input_files` 或 `artifact_files`，不能计算为 selected result，不能进入 `evidence_manifest`、snapshot、下游选择，也不得扫描它们选结果。root selection 仍由协调者在正式 output 发布后完成；reply selection/round status 仍由 `validate_reply_candidate.py --apply` 完成，prepare helper 不写这些字段。
+
+预检返回 `repair_required` 时保持同一 task/session + 同一 attempt，按 `code`/`pointer` 修复同一个 `result.preflight.json` 后再 publish；相同 SHA 重试不耗修复额度，也不创建新 attempt。修复计数规则是：首次无效发布只记 baseline SHA、不计修复；之后最多 3 个内容变化且此前未见 SHA，重复 SHA 不计；第 3 个新 SHA 仍无效即 `repair_exhausted`。收到 `repair_exhausted` 或 `fatal` 立即停止并上报，不得新建 attempt 规避额度；只有 runtime 按现有对账规则终止时才进入中断恢复。
+
 ## 文献任务命名空间
 
 对单篇对比文献的 `fetch` / `compare`，协调者必须区分逻辑任务 ID 和物理目录名。逻辑 `doc_id` 保留 `NPL:{external_doc_id}`；物理 `doc_id_fs` 使用确定性安全映射：普通字母数字/连字符 ID 原样保留，标准 `NPL:arXiv:YYYY.NNNNN` 把 `:` 和 `.` 映射为 `_`，其他含分隔符或下划线的 ID 使用 `~` 加原字符串 ASCII 大写十六进制编码。该分支避免冒号、点号和下划线导致的碰撞；例如 `NPL:arXiv:2211.04337` 映射为 `NPL_arXiv_2211_04337`。`attempt_dir` 使用 `task_key_fs`，不得把逻辑 ID 直接拼入路径：
@@ -68,7 +90,7 @@
 1. 协调者先在 `workflow_state.json.running_tasks` 登记 `task_key`、`agent`、`attempt_id`、输入文件、`output_file`、`attempt_dir`、`status: running`，再且只调用一次 agent。`case-document:oa_NN:<role>` 必须调用 `start_reply_case_document_attempt.py --expected-revision` 完成这一步；agent 只可在 `--verify` 成功后执行。agent invocation 一返回任务/会话 ID，必须立即运行 `scripts/update_workflow_state.py --bind-runtime --task-key ... --attempt-id ... --runtime-task-id ... --expected-revision ...`，在同一原子 transaction 将该 ID 与 helper 计算的本地 generation 写入 task attempt 和 marker；agent invocation 不提供 generation。新 ID 从 `1` 开始；同一 agent 的 Reusable Session 只有前代终态后才能绑定下一代。绑定成功前不得 fallback/cancel/relaunch 或启动下游。
 2. 每次调用只包含一个 agent 合同允许的最小任务：一个 round、一个文献或一次 judge。`fetch` / `compare` 禁止接收文献列表。
 3. 协调者必须传入绝对 `workspace_root`；agent 必须使用任务消息传入的精确输入和输出指针，并把每个相对指针解析为 `workspace_root/{relative_path}`，不得扫描目录猜测“最新”文件、相对进程 cwd 解析或回退到固定旧路径。
-4. 除 `case-document` 与回案 `amendment-review` / `reply-review-precheck` / `reply-review` / `reply` 外，agent 开始时通过 shell/exec_command 执行 `mkdir -p "{workspace_root}/{attempt_dir}"`；需要子目录时一并创建。这些受限回案任务的根 attempt 目录仅能由相应 start helper 创建，agent 在 `--verify` 后只能创建任务指定的 attempt 内子文件。shell/exec_command 只用于目录创建和合同明确允许的原子移动，不得用 `cat`、重定向或脚本写 JSON。
+4. 除 root `feature` / `screen` / `compare` / `judge`（由 `prepare_agent_result.py --init` 验证登记并按登记路径安全创建 `attempt_dir`）、回案重审 `reply-feature` / `reply-compare` / `reply-judge`（由 `start_reply_stage_attempt.py` 创建，且由 `prepare_agent_result.py --init` 内部复用 `verify_attempt`）以及 `case-document` 与回案 `amendment-review` / `reply-review-precheck` / `reply-review` / `reply` 外，其他 agent 开始时才可通过 shell/exec_command 执行 `mkdir -p "{workspace_root}/{attempt_dir}"`；需要子目录时一并创建。上述例外中的 agent 均不得手工 `mkdir`。这些受限回案任务的根 attempt 目录仅能由相应 start helper 创建，agent 在 `--verify` 后只能创建任务指定的 attempt 内子文件。shell/exec_command 只用于目录创建和合同明确允许的原子移动，不得用 `cat`、重定向或脚本写 JSON。
 5. 非 `report` 的 `output_file` 已存在时先读取：JSON 完整且 `task_key` / `attempt_id` 匹配则直接复用；无效或身份不匹配则报告 `output_collision`，不得覆盖。新 profile 的 attempt-local `report.md`/`report.json` 已存在时不得启动 `report` agent，先按下述中断恢复规则处理；根 delivery 只由通过 validator 的 draft 原子发布。
 
 ## 结果选择

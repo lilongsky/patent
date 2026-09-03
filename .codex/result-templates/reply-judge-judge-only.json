@@ -1,0 +1,48 @@
+{
+  "task_key": "__REQUIRED__",
+  "attempt_id": "__REQUIRED__",
+  "task_info_file": "__REQUIRED__",
+  "task_info_sha256": "__REQUIRED__",
+  "claims_sha256": "__REQUIRED__",
+  "task_id": "__REQUIRED__",
+  "external_prior_art_sources": ["__REQUIRED__"],
+  "claims_allowable": "__REQUIRED__",
+  "rejection_type": "__REQUIRED__",
+  "closest_prior_art_id": "__REQUIRED__",
+  "secondary_prior_art_ids": ["__REQUIRED__"],
+  "missing_features": ["__REQUIRED__"],
+  "missing_features_evidence": "__REQUIRED__",
+  "common_knowledge_evidence": [
+    {"feature_id": "__REQUIRED__", "ck_type": "__REQUIRED__", "evidence": "__REQUIRED__", "reasoning": "__REQUIRED__"}
+  ],
+  "evidence_search_request": "__REQUIRED__",
+  "not_citable_documents": ["__REQUIRED__"],
+  "inventive_step_analysis": "__REQUIRED__",
+  "technical_problem_solved": "__REQUIRED__",
+  "office_action_reasoning": "__REQUIRED__",
+  "feature_result_file": "__REQUIRED__",
+  "feature_result_sha256": "__REQUIRED__",
+  "compare_result_files": ["__REQUIRED__"],
+  "compare_result_sha256s": ["__REQUIRED__"],
+  "claim_projection": [
+    {
+      "new_claim_number": "__REQUIRED__",
+      "source_claim_numbers": ["__REQUIRED__", "__REQUIRED__"],
+      "reused_feature_ids": ["__REQUIRED__"],
+      "new_or_changed_feature_exists": "__REQUIRED__",
+      "relationship_changed": "__REQUIRED__"
+    }
+  ],
+  "precheck_file": "__REQUIRED__",
+  "precheck_sha256": "__REQUIRED__",
+  "basis_ids": ["__REQUIRED__"],
+  "common_knowledge_basis_results": [
+    {
+      "basis_id": "__REQUIRED__",
+      "used_in_prior_office_action": "__REQUIRED__",
+      "challenge_status": "__REQUIRED__",
+      "evidence_status": "__REQUIRED__",
+      "evidence_files": ["__REQUIRED__"]
+    }
+  ]
+}

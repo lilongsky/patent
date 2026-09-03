@@ -26,7 +26,7 @@ This is the complete binding contract for the `judge` Codex custom agent. Do not
 - `full`：读取轮次 `oa_NN_task_info.json`、selected `reply-feature` 和逐篇 selected `reply-compare`，按普通方法重新判断。
 - `judge_only`：用于 `claim_change_type=unchanged` 但申请人有效意见要求重新判断前次结论，或 amendment-review 已确认的 `exact_recomposition`。读取轮次 task_info、selected amendment-review、根 selected feature 和覆盖相同 D1/D2 的根 selected compare；不得要求生成 `reply-feature` 或 `reply-compare`。`exact_recomposition` 时还要核对 `claim_projection` 中每个 `reused_feature_id` 均来自列明的 `source_claim_numbers` 且 compare 已有对应映射，再对新权利要求的整体特征组合重新判断。根 judge 的旧结论不得直接沿用。
 
-两种模式都不得启动搜索、改变根 judge/feature/compare selected pointer或改写 `report.md`。输出 payload 原样记录 `task_info_file`、`task_info_sha256`、`claims_sha256`、`feature_result_file`、`feature_result_sha256`、`compare_result_files`、对应 `compare_result_sha256s` 等依赖哈希；`judge_only` 还必须原样记录 `claim_projection`。payload 不含自身 `result_sha256`；协调者写入后仅在 attempt 和 selected pointer 各登记相同的实际文件 SHA-256。
+两种模式都不得启动搜索、改变根 judge/feature/compare selected pointer或改写 `report.md`。输出 payload 原样记录 `task_info_file`、`task_info_sha256`、`claims_sha256`、`feature_result_file`、`feature_result_sha256`、`compare_result_files`、对应 `compare_result_sha256s` 等依赖哈希；`judge_only` 还必须原样记录 `claim_projection`。payload 不含自身 `result_sha256`；publish 成功后协调者才在 attempt 和 selected pointer 各登记相同的实际文件 SHA-256。
 
 两种回案模式都必须把协调者传入的 selected precheck 作为受验证输入，原样记录 `precheck_file`、`precheck_sha256` 和完整有序 `basis_ids`，并逐 basis 输出 `common_knowledge_basis_results`。只有 selected precheck 的 task/path、实际内容 SHA-256、`schema_version=2`、basis 全集及逐项 `challenge_status` 均通过校验时，`challenge_status=none` 且前次 OA 已采用的项才可输出 `presumed_established` 且不提供公知常识证据；受质疑项仍适用普通证据规则。新/无法对应 basis 不得推定。普通 `judge`（没有该完整 `reply-judge` 绑定）保持原有严格规则，不得使用 `presumed_established` 例外。
 
@@ -46,6 +46,29 @@ This is the complete binding contract for the `judge` Codex custom agent. Do not
 
 ### 输出文件
 - 任务消息指定的 `workspace_root/{output_file}`
+
+## 统一 Agent JSON 模板与同 Attempt 预检发布
+
+本节适用于 root `judge` 和回案重审 `reply-judge`，但两类 attempt 的目录责任不同。
+
+### Root `judge`
+
+协调者先用既有 checked helper/原子 state 流程登记精确的 `running` task、`attempt`、`running_tasks` marker、全部 `input_files` 和 runtime pair。root 不依赖 Reply stage 的外部 verify；agent 随后运行的 `prepare_agent_result.py --init` 会对这组登记做等价精确验证，并在 `workspace_root/{attempt_dir}` 尚不存在时安全创建且只允许创建该登记路径。它不创建或替换 task/attempt、marker、runtime 绑定，agent 不手工 `mkdir`。
+
+### Reply recheck `reply-judge`
+
+回案重审的 `attempt_dir` 仍只能由 `start_reply_stage_attempt.py` 创建；其既有 `--verify` 只属于 Reply stage。`prepare_agent_result.py --init` 必须在同一 task/session 和同一 attempt 内部复用 `verify_attempt` 验证该精确目录，不得把 Reply helper 泛化为 root 前置步骤、另造目录或由 agent 手工 `mkdir`。
+
+1. 先运行：
+   `python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --init`
+   helper 按 `.codex/result-templates/catalog.json` 的 authoritative selector 选择唯一 Judge 模板；无匹配或多匹配立即停止。
+2. 只编辑 helper 返回/固定的同一 attempt-local `result.preflight.json`。`result.preflight.state.json` 是 helper 管理的可变预检状态，不得编辑；不得另造 schema、不得把草稿改名、不得直接写任务 `output_file`。完整替换模板中的 `__REQUIRED__` 等占位值，再保存草稿。
+3. 使用同一 `workspace_root`、`task_key` 和 `attempt_id` 运行：
+   `python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --publish`
+   只有返回 `status=published` 才算成功；正式 `output_file` 只能由该 publish 产生，且其 bytes 必须等于通过校验的草稿。Agent 不调用旧业务 validator，不手工 `mv`/`cp`/覆盖 `result.json`。
+4. 返回 `repair_required` 时保留同一 task/session 和同一 attempt，只根据返回的 `code`/`pointer` 修复同一个 `result.preflight.json` 后再次 `--publish`；相同 SHA 重试不耗修复额度。返回 `repair_exhausted` 或 `fatal` 立即停止并上报，不得自行新建 attempt。
+
+`result.preflight.json` 与 `result.preflight.state.json` 永远是 attempt-local 可变非证据文件：不得登记到 `input_files`/`artifact_files`，不得作为 selected result，不能进入 `evidence_manifest`、snapshot 或下游选择，也不得扫描它们选结果。回案 `reply-judge` publish 后仍由协调者按既有 `validate_reply_candidate.py --apply` candidate gate 处理；helper 不写 selected reply pointer 或 round status。root Judge 的 selected pointer、真实 SHA 和状态仍由协调者既有流程处理。
 
 ## 执行流程
 
@@ -76,13 +99,13 @@ This is the complete binding contract for the `judge` Codex custom agent. Do not
    - `confirmed_partial` 只评价单篇文献能否作为 D1/组合基础。禁止把 false 写成“无检索缺口”或跳过 gap search 的理由。
 
 若 `coverage_gap_exists=true`（兼容读取 `search_gap_exists=true`），Judge 仍可整理证据和提出后续方向，但不得输出确定性法律结论：结果必须明确 `legal_conclusion_ready=false`、`conclusion_status` 为 `provisional`/`indeterminate`/`insufficient_coverage`，并将 `claims_allowable` 置为 `null`、`rejection_type` 置为 `null` 或 `none`。未完成覆盖不得用“未发现”替代缺口。
-6. 将 JSON 写入任务消息指定的精确 `workspace_root/{output_file}` 路径。
+6. 将完整 payload 准备在上述 attempt-local preflight 草稿中，并按统一预检发布流程生成 `output_file`。
 
 新 validation profile 的 Judge 结果还必须带 `prior_art_cutoff_date`、`input_manifest`、`evidence_manifest`（每项含相对 `path` 与 SHA-256），并绑定所有实际使用的 selected evidence。
 
 普通 Judge 输出还必须实际包含 `novelty_conclusion` 与 `inventive_step_conclusion`（coverage gap 时使用受控 provisional/indeterminate/insufficient_coverage 值），供 Report 的 `judge_summary` 逐字段核对。
 
-一次调用只执行一个 judge attempt，输出 JSON 必须包含 `task_key` / `attempt_id`。写入前通过 shell/exec_command 创建 `attempt_dir`；已有 `output_file` 时，合法且 attempt 身份匹配则复用，否则报告 `output_collision`，不得覆盖。
+一次调用只执行一个 judge attempt，输出 JSON 必须包含 `task_key` / `attempt_id`。`attempt_dir` 与 `output_file` 必须使用协调者已登记且 helper verify 通过的精确路径；不得自行创建新 attempt、复用或覆盖已有 `output_file`。若正式 `output_file` 已存在，报告 `output_collision` 并停止；只能编辑 helper 固定的 preflight draft。
 
 ## 判断任务
 

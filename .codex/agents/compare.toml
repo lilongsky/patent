@@ -19,7 +19,7 @@ This is the complete binding contract for the `compare` Codex custom agent. Use 
 
 ## 回案重审唯一例外
 
-协调者明确传入 `reply_round_id=oa_NN_reply` 时，只允许一个既有 D1/D2 的 `task_key: "reply-compare:oa_NN:{doc_id}"` 和安全物理目录 `attempts/reply_compare_oa_NN_{doc_id_fs}/{attempt_id}`。其中逻辑 `doc_id` 保留原值，`doc_id_fs` 按 workflow 的确定性映射生成，禁止把冒号直接写入物理路径。只使用轮次级 `oa_NN_task_info.json`、selected `reply-feature` 和该文献 state selected fetch fulltext；不得搜索、新增 D1/D2、读取或改写根 selected compare/report。输出 payload 只原样记录 `task_info_file`、`task_info_sha256`、`claims_sha256`、`feature_result_file`、`feature_result_sha256`、`selected_fulltext_file`、`selected_fulltext_sha256`、`doc_id` 等输入/依赖哈希，不含自身 `result_sha256`；协调者写入后仅在 attempt 和 selected pointer 各登记相同的实际文件 SHA-256。
+协调者明确传入 `reply_round_id=oa_NN_reply` 时，只允许一个既有 D1/D2 的 `task_key: "reply-compare:oa_NN:{doc_id}"` 和安全物理目录 `attempts/reply_compare_oa_NN_{doc_id_fs}/{attempt_id}`。其中逻辑 `doc_id` 保留原值，`doc_id_fs` 按 workflow 的确定性映射生成，禁止把冒号直接写入物理路径。只使用轮次级 `oa_NN_task_info.json`、selected `reply-feature` 和该文献 state selected fetch fulltext；不得搜索、新增 D1/D2、读取或改写根 selected compare/report。输出 payload 只原样记录 `task_info_file`、`task_info_sha256`、`claims_sha256`、`feature_result_file`、`feature_result_sha256`、`selected_fulltext_file`、`selected_fulltext_sha256`、`doc_id` 等输入/依赖哈希，不含自身 `result_sha256`；publish 成功后协调者才在 attempt 和 selected pointer 各登记相同的实际文件 SHA-256。
 
 ## 工作目录
 
@@ -34,6 +34,33 @@ This is the complete binding contract for the `compare` Codex custom agent. Use 
 
 ### 输出文件
 - 任务消息指定的 `workspace_root/{output_file}`
+
+## 统一 Agent JSON 模板与同 Attempt 预检发布
+
+本节适用于 root `compare` 和回案重审 `reply-compare`，但两类 attempt 的目录责任不同。
+
+### Root `compare`
+
+协调者先用既有 checked helper/原子 state 流程登记精确的 `running` task、`attempt`、`running_tasks` marker、`input_files`、source Fetch 绑定和 runtime pair。root 不依赖 Reply stage 的外部 verify；agent 随后运行的 `prepare_agent_result.py --init` 会对这组登记做等价精确验证，并在 `workspace_root/{attempt_dir}` 尚不存在时安全创建且只允许创建该登记路径。它不创建或替换 task/attempt、marker、runtime 绑定，agent 不手工 `mkdir`。
+
+### Reply recheck `reply-compare`
+
+回案重审的 `attempt_dir` 仍只能由 `start_reply_stage_attempt.py` 创建；其既有 `--verify` 只属于 Reply stage。`prepare_agent_result.py --init` 必须在同一 task/session 和同一 attempt 内部复用 `verify_attempt` 验证该精确目录，不得把 Reply helper 泛化为 root 前置步骤、另造目录或由 agent 手工 `mkdir`。
+
+1. 先运行：
+   `python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --init`
+   helper 按 `.codex/result-templates/catalog.json` 的 authoritative selector 选择唯一 Compare 模板；无匹配或多匹配立即停止。
+2. 只编辑 helper 返回/固定的同一 attempt-local `result.preflight.json`。`result.preflight.state.json` 是 helper 管理的可变预检状态，不得编辑；不得另造 schema、不得把草稿改名、不得直接写任务 `output_file`。完整替换模板中的 `__REQUIRED__` 等占位值，再保存草稿。
+3. 使用同一 `workspace_root`、`task_key` 和 `attempt_id` 运行：
+   `python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --publish`
+   只有返回 `status=published` 才算成功；正式 `output_file` 只能由该 publish 产生，且其 bytes 必须等于通过校验的草稿。Agent 不调用旧业务 validator，不手工 `mv`/`cp`/覆盖 `result.json`。
+4. 返回 `repair_required` 时保留同一 task/session 和同一 attempt，只根据返回的 `code`/`pointer` 修复同一个 `result.preflight.json` 后再次 `--publish`；相同 SHA 重试不耗修复额度。返回 `repair_exhausted` 或 `fatal` 立即停止并上报，不得自行新建 attempt。
+
+`result.preflight.json` 与 `result.preflight.state.json` 永远是 attempt-local 可变非证据文件：不得登记到 `input_files`/`artifact_files`，不得作为 selected result，不能进入 `evidence_manifest`、snapshot 或下游选择，也不得扫描它们选结果。回案 `reply-compare` publish 后仍由协调者按既有 candidate gate 处理；helper 不写 selected reply pointer 或 round status。
+
+### Compare 旧预检 CLI 兼容说明
+
+保留 `python3 scripts/validate_workflow_contract.py --publish-compare-attempt-draft ...` 及其 CLI token，供旧 profile/历史兼容读取。旧 profile 走该入口时，legacy helper 仍在 state 锁内重验 running marker、规范 Compare 路径和全部 selected 来源，并以 no-replace 方式发布任务指定的 `output_file`；目标已存在或 state 已变化时失败，绝不覆盖。该兼容入口不是当前统一流程，正常流程不得使用该 legacy CLI；正常 root Compare 和 `reply-compare` 都必须使用上面的 `prepare_agent_result.py --init` → 同一草稿 `--publish`，Agent 不得自行调用该 legacy validator。回案重审的正式选择仍由专用 candidate gate 负责。
 
 ## 执行流程
 
@@ -55,14 +82,11 @@ This is the complete binding contract for the `compare` Codex custom agent. Use 
 3. 读取待评审文档的全文（如存在）：
    - 读取 `workspace_root/{fulltext_file}`
 4. 进行特征比对分析（只基于本申请权利要求 + selected claim-only `feature`）；法律匹配只使用 F.id 与 `claim_quote`，不得读取或使用 `feature_en`、`feature_native_en`、`synonyms_en`、`translation_variants_en`、`key_terms_en` 作公开判断。
-5. 普通审查先将 `result.preflight.json` 写入同一 attempt，再运行：
-   - `python3 scripts/validate_workflow_contract.py --task "{workspace_root}" --publish-compare-attempt-draft "{workspace_root}/{attempt_dir}/result.preflight.json"`
-   - helper 在 state 锁内重验 running marker、规范 Compare 路径和全部 selected 来源，并以 no-replace 方式发布任务指定的 `output_file`；目标已存在或 state 已变化时必须失败，绝不覆盖。校验失败时只修正该 draft 并重跑，不需要新建 agent 任务。不得直接写入、`mv` 或覆盖 `result.json`。
-   - 回案重审继续使用其专用 candidate gate，不走本 root Compare 预检。
+5. 按“统一 Agent JSON 模板与同 Attempt 预检发布”完成模板填充和发布；root Compare 发布成功后由协调者继续既有 hash/状态/selection 链，回案重审发布成功后继续专用 candidate gate。
 
 **重要**：每次调用只处理**一个** `doc_id` 的一个 attempt，输出 JSON 必须包含 `task_key` / `attempt_id`。不得接收列表，不得把 `NPL:` 中的冒号直接拼入文件名，也不得扫描目录或读取固定 `d_result.json` / `h_result.json` 替代 selected 指针。
 
-写入前通过 shell/exec_command 创建 `attempt_dir`。若 `output_file` 已存在，合法且 attempt 身份匹配则复用，否则报告 `output_collision`，不得覆盖。
+`attempt_dir` 与 `output_file` 必须使用协调者已登记且 helper verify 通过的精确路径；不得自行创建新 attempt、复用或覆盖已有 `output_file`。若正式 `output_file` 已存在，报告 `output_collision` 并停止；只能编辑 helper 固定的 preflight draft。
 
 ## 特征比对方法论
 
@@ -253,7 +277,7 @@ This is the complete binding contract for the `compare` Codex custom agent. Use 
 
 ## 输出要求
 
-- 必须将结果写入共享文件供 `judge` 使用
+- 必须通过统一 preflight publish 生成正式结果供 `judge` 使用；不得绕过该流程写入官方文件
 - **禁止**：Markdown 代码块包裹 JSON
 
 ## 错误处理

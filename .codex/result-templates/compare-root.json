@@ -1,0 +1,56 @@
+{
+  "task_id": "__REQUIRED__",
+  "task_key": "__REQUIRED__",
+  "attempt_id": "__REQUIRED__",
+  "task_info_file": "__REQUIRED__",
+  "task_info_sha256": "__REQUIRED__",
+  "claims_sha256": "__REQUIRED__",
+  "feature_result_file": "__REQUIRED__",
+  "feature_result_sha256": "__REQUIRED__",
+  "doc_id": "__REQUIRED__",
+  "a_result_file": "__REQUIRED__",
+  "source_round_id": "__REQUIRED__",
+  "search_goal": "__REQUIRED__",
+  "d_result_file": "__REQUIRED__",
+  "h_result_file": "__REQUIRED__",
+  "doc_type": "__REQUIRED__",
+  "external_doc_id": "__REQUIRED__",
+  "selected_fulltext_file": "__REQUIRED__",
+  "selected_fulltext_sha256": "__REQUIRED__",
+  "feature_found": "__REQUIRED__",
+  "confidence": "__REQUIRED__",
+  "quote_from_text": "__REQUIRED__",
+  "reasoning": "__REQUIRED__",
+  "matched_features": ["__REQUIRED__"],
+  "unmatched_features": ["__REQUIRED__"],
+  "equivalent_features": ["__REQUIRED__"],
+  "partially_matched_features": ["__REQUIRED__"],
+  "feature_matrix": [
+    {
+      "feature_id": "__REQUIRED__",
+      "feature_text": "__REQUIRED__",
+      "match_status": "__REQUIRED__",
+      "disclosure_location": "__REQUIRED__",
+      "evidence_type": "__REQUIRED__",
+      "evidence_quote": "__REQUIRED__",
+      "evidence_ref_feature_id": "__REQUIRED__",
+      "category_gap": "__REQUIRED__",
+      "reason": "__REQUIRED__"
+    }
+  ],
+  "claim_results": [
+    {
+      "claim_number": "__REQUIRED__",
+      "necessary_feature_ids": ["__REQUIRED__"],
+      "matched_feature_ids": ["__REQUIRED__"],
+      "equivalent_feature_ids": ["__REQUIRED__"],
+      "partially_matched_feature_ids": ["__REQUIRED__"],
+      "unmatched_feature_ids": ["__REQUIRED__"]
+    }
+  ],
+  "d1_candidate_strength": "__REQUIRED__",
+  "distinguishing_features_if_d1": ["__REQUIRED__"],
+  "novelty_destroyed": "__REQUIRED__",
+  "inventive_step_concern": "__REQUIRED__",
+  "inventive_step_reason": "__REQUIRED__"
+}
