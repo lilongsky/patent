@@ -148,5 +148,5 @@ python3 scripts/update_workflow_state.py \
 | `manual_fulltext` barrier blocked 且用户提供本地文件 | 以文件 SHA-256 创建对应论文的新 manual fetch attempt；身份通过后只创建该篇新 compare attempt，再计算 barrier |
 | `compare` 全部完成、`judge` 未开始 | 校验 `judge` 前 barrier，确认 novelty 已按受控 `termination_reason` 终止后启动 `judge` |
 | `judge` 请求公知常识证据 | 执行证据检索轮次后重启 `judge` |
-| selected `judge` 完成但缺报告 | 协调者生成 `report.json`，再启动案件级 `report` attempt 直接写 `report.md` |
+| selected `judge` 完成但缺报告 | 先登记案件级 report attempt，发现门控后准备同一 attempt-local `report.json`，再启动 report 成文并校验发布 |
 | 两个报告均存在 | 询问是否重新开始；明确确认后只用 `scripts/restart_task.py` 归档旧 run，再从空 workspace 初始化 |

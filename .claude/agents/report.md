@@ -11,11 +11,28 @@ model: haiku
 
 ## 输入与输出
 
-从任务消息获取 `workspace_root`、`publication_number`、`task_key: "report"`、`attempt_id`、`attempt_dir`、`output_file: "report.md"`，以及精确的 selected `task_info_file`、`feature_result_file`、`compare_result_files`、`judge_result_file`、`selected_fulltext_files`、检索过程摘要和 `failed_paper_fulltexts`。缺一即停止。
+从任务消息获取 `workspace_root`、`publication_number`、`task_key: "report"`、`attempt_id`、`attempt_dir`、`output_file: "<attempt_dir>/report.md"`、`delivery_file: "report.md"`，以及精确的 selected `task_info_file`、`feature_result_file`、`compare_result_files`、`judge_result_file`、`selected_fulltext_files`、检索过程摘要和 `failed_paper_fulltexts`。Coordinator 必须单独传入 `scripts/prepare_report_manifest.py` 返回的已规范化只读 `follow_up_search` payload，逐字段等于 attempt-local `report.json` 中的值；`--follow-up-context` 发现阶段的空 suggestions 不可直接发布。缺一即停止。
 
 只读取上述 selected task info、feature、compare、judge 指针。需要确认逐字引文时，只读取对应 compare 的 `selected_fulltext_file`，且它必须同时出现在任务传入的 `selected_fulltext_files`；不得读取 `workflow_state.json`、`report.json`，不得扫描目录或猜测最新结果。
 
-若 `output_file` 已存在，报告 `output_collision`，不得生成替代版本。最终响应只返回完整的中文 Markdown，不附加说明；由 coordinator 原样写入 `{workspace_root}/report.md`。不得输出 `report_plan.json`，不得调用 `scripts/report_json_to_md.py` 或任何复制、转换、物化脚本。
+若 `output_file` 已存在，报告 `output_collision`，不得生成替代版本。最终响应只返回完整的中文 Markdown，不附加说明；由 coordinator 原样写入 `{workspace_root}/{output_file}`，校验 attempt-local draft 和 manifest 后再原子发布根 `report.md` / `report.json`。最后一个非空行必须是 `<!-- REPORT_END -->`。不得输出 `report_plan.json`，不得调用 `scripts/report_json_to_md.py` 或任何复制、转换、物化脚本。
+
+`follow_up_search` 的形状固定为：
+
+```json
+{
+  "required": true,
+  "reason": "no_usable_comparison",
+  "suggestions": [{
+    "target_features": ["F2"],
+    "search_purpose": "围绕未核实的普通技术特征检索",
+    "query_zh": "...",
+    "query_en": "..."
+  }]
+}
+```
+
+只把任务消息中的该 payload 当作建议事实，不自行计算门控或补充目标 F。`reason` 在 Markdown 中使用固定中文标签（`case_level_final_rejection`=“案件级终局驳回”、`common_knowledge_only`=“仅剩公知常识证据需求”、`no_usable_comparison`=“没有可用的比对结果”、`unresolved_retrieval_gap`=“普通技术特征缺口在补充检索后仍未填补”、`no_follow_up_needed`=“无需补充检索建议”；枚举值只保留在 `report.json`）；不得翻译或改写 query expressions。`required=false` 时 `suggestions` 必须为空数组并完全省略“后续检索建议”章节；`required=true` 时在检索历史之后按 coordinator 已合并的 `search_purpose` 项逐项展示其去重后的 `target_features`，每组使用一个目的子标题，依次写 `目标特征：`（特征 ID 按 payload 顺序以 `、` 连接）、`中文检索式：` 加一个 fenced code expression、`英文检索式：` 加一个 fenced code expression；不得跨组调换或增加表达式，并保留 coordinator 传入的字符串原样。查询建议只是最终报告中的可选人工线索，不会触发任何检索或其他 agent。
 
 ## 成文合同
 

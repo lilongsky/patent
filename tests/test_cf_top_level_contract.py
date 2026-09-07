@@ -323,6 +323,74 @@ class CFTopLevelContractTest(unittest.TestCase):
     def validate(self, root: Path):
         return VALIDATOR.validate_task_workspace(root)
 
+    def test_report_preparation_and_publication_without_runtime_profile(self):
+        root = self.make_workspace()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text())
+        self.assertNotIn("validation_contract", state)
+        judge_path = self.result_path(root, "judge")
+        judge = json.loads(judge_path.read_text())
+        evidence_paths = ["task_info.json", judge["feature_result_file"], *judge["compare_result_files"]]
+        judge.update(
+            publication_number="CN123A", legal_conclusion_ready=True,
+            prior_art_cutoff_date=state["prior_art_cutoff_date"],
+            conclusion_status="complete", novelty_conclusion="not_novel",
+            inventive_step_conclusion="not_applicable",
+            input_manifest=[{"path": path, "sha256": VALIDATOR.sha256_file(root / path)} for path in evidence_paths],
+        )
+        write_json(judge_path, judge)
+        for task in state["tasks"].values():
+            task["status"] = "completed"
+            attempt = task["attempts"][0]
+            attempt["result_sha256"] = VALIDATOR.sha256_file(root / attempt["output_file"])
+        attempt_dir = "attempts/report/attempt_001"
+        report_path = root / attempt_dir / "report.md"
+        manifest_path = report_path.with_name("report.json")
+        report_path.parent.mkdir(parents=True)
+        attempt = {
+            "attempt_id": "attempt_001", "attempt_dir": attempt_dir,
+            "output_file": f"{attempt_dir}/report.md", "delivery_file": "report.md",
+            "input_files": [*evidence_paths, str(judge_path.relative_to(root))],
+            "artifact_files": [], "status": "running",
+        }
+        state["tasks"]["report"] = {
+            "agent": "report", "status": "running", "selected_attempt": None,
+            "attempts": [attempt],
+        }
+        state["running_tasks"] = [{**attempt, "task_key": "report", "agent": "report"}]
+        write_json(state_path, state)
+        command = [sys.executable, str(SCRIPT.with_name("prepare_report_manifest.py")),
+                   "--workspace-root", str(root), "--attempt-id", "attempt_001"]
+        discovered = subprocess.run([*command, "--follow-up-context"], capture_output=True, text=True)
+        self.assertEqual(discovered.returncode, 0, discovered.stderr)
+        context = json.loads(discovered.stdout)
+        self.assertEqual(context["follow_up_search"]["reason"], "case_level_final_rejection")
+        self.assertFalse(manifest_path.exists())
+        write_json(manifest_path, {"follow_up_search": context["follow_up_search"]})
+        prepared = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        report_path.write_text("# 新颖性\n## 创造性\n## 检索\n## 最终结论\n<!-- REPORT_END -->\n")
+        attempt["status"] = "completed"
+        state["tasks"]["report"]["status"] = "completed"
+        state["running_tasks"] = []
+        write_json(state_path, state)
+        self.assertEqual(self.validate(root), [])
+
+        manifest_bytes = manifest_path.read_bytes()
+        invalid = json.loads(manifest_bytes)
+        invalid.pop("follow_up_search")
+        write_json(manifest_path, invalid)
+        self.assertTrue(any("requires follow_up_search" in error for error in self.validate(root)))
+        manifest_path.write_bytes(manifest_bytes)
+
+        state["tasks"]["report"]["selected_attempt"] = "attempt_001"
+        (root / "report.md").write_bytes(report_path.read_bytes())
+        (root / "report.json").write_bytes(manifest_bytes)
+        write_json(state_path, state)
+        self.assertEqual(self.validate(root), [])
+        (root / "report.md").write_text("changed delivery")
+        self.assertTrue(any("differs from validated attempt-local draft" in error for error in self.validate(root)))
+
     def running_compare_draft(self):
         root = self.make_workspace()
         state_path = root / "workflow_state.json"
@@ -611,6 +679,24 @@ class CFTopLevelContractTest(unittest.TestCase):
         receipt = VALIDATOR.validate_task_workspace(root, diagnostics=True)
         self.assertTrue(any("conclusion is not derived" in issue["message"] for issue in receipt["warnings"]))
         self.assertTrue(any("global missing_features must derive" in issue["message"] for issue in receipt["hard"]))
+
+    def test_provisional_judge_retains_coverage_checks(self):
+        root = self.make_workspace()
+        path = self.result_path(root, "judge")
+        judge = json.loads(path.read_text(encoding="utf-8"))
+        judge.update(legal_conclusion_ready=False, conclusion_status="insufficient_coverage",
+                     claims_allowable=None, rejection_type="none")
+        write_json(path, judge)
+        self.assertEqual(self.validate(root), [])
+        for field, value, message in (
+            ("claims_allowable", True, "provisional global claims_allowable must be null"),
+            ("rejection_type", "novelty", "provisional global rejection_type"),
+            ("missing_features", ["F1"], "global missing_features must derive"),
+        ):
+            with self.subTest(field=field):
+                invalid = dict(judge, **{field: value})
+                write_json(path, invalid)
+                self.assertTrue(any(message in error for error in self.validate(root)))
 
     def test_union_without_combination_evidence_cannot_be_inventive_step(self):
         root = self.make_workspace([("D1", ["full", "missing"]), ("D2", ["missing", "full"])])

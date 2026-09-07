@@ -99,7 +99,7 @@ python3 scripts/update_workflow_state.py \
 
 `documents[doc_id]` 对全文和比对分别保存 `f_attempts` / `selected_f_attempt`、`a_attempts` / `selected_a_attempt` 及其结果文件指针。下游不得根据固定文件名或 mtime 推断当前结果。
 
-`report` 是 judge selected 后唯一的案件级 attempt。协调者先写根目录 `report.json`，再以 `task_key: "report"` 登记 report attempt；report agent 返回完整 Markdown，协调者原样写入根目录 `report.md`。该 attempt 的 `output_file` 直接是 `report.md`，是 attempt 输出必须位于 `attempt_dir` 的唯一例外；已加载 `reply-office-action.md` 时，受其校验的 `reply` 固定输出是唯一轮次级 Markdown 例外。协调者必须传入精确 selected 指针和 compact 检索/失败论文摘要；成功后选择该 attempt，其 `output_file` 即最终 Markdown 指针。不得为 report 创建 packet 或快照；generic state writer 仅在真实选择 root `feature`/`compare`/`judge` attempt 时，在锁内完成身份、SHA 和安全读取校验后绑定 `.reply-snapshots/<sha256>.json`，非 apply 或校验失败不得物化。
+`report` 是 judge selected 后唯一的案件级 attempt。协调者先以 `task_key: "report"` 登记 running attempt 与 matching marker，`output_file` 为 `<attempt_dir>/report.md`、`delivery_file` 为 `report.md`；使用 `scripts/prepare_report_manifest.py --follow-up-context` 发现门控和目标，再编写 attempt-local base `report.json` 并运行通常的 manifest 准备命令。将其返回的已规范化 `follow_up_search` 与 selected 指针、检索/失败论文摘要显式传给 report agent。report 返回完整 Markdown，协调者原样写入 attempt-local `output_file`；draft、manifest 和 selected Judge 通过 validator 后，原子发布根 `report.md` / `report.json`，再选择该 attempt。旧根输出仅兼容读取；不得用于新 attempt。不得为 report 创建 packet 或快照；generic state writer 仅在真实选择 root `feature`/`compare`/`judge` attempt 时，在锁内完成身份、SHA 和安全读取校验后绑定 `.reply-snapshots/<sha256>.json`，非 apply 或校验失败不得物化。
 
 ## 旧合同迁移
 
@@ -140,5 +140,5 @@ python3 scripts/update_workflow_state.py \
 | `manual_fulltext` barrier blocked 且用户提供本地文件 | 以文件 SHA-256 创建对应论文的新 manual fetch attempt；身份通过后只创建该篇新 compare attempt，再计算 barrier |
 | `compare` 全部完成、`judge` 未开始 | 校验 `judge` 前 barrier，确认 novelty 已按受控 `termination_reason` 终止后启动 `judge` |
 | `judge` 请求公知常识证据 | 执行证据检索轮次后重启 `judge` |
-| selected `judge` 完成但缺报告 | 协调者生成 `report.json`，再启动案件级 `report` attempt 直接写 `report.md` |
+| selected `judge` 完成但缺报告 | 先登记案件级 report attempt，发现门控后准备同一 attempt-local `report.json`，再启动 report 成文并校验发布 |
 | 两个报告均存在 | 询问是否重新开始；明确确认后只用 `scripts/restart_task.py` 归档旧 run，再从空 workspace 初始化 |

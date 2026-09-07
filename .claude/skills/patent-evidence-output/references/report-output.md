@@ -2,8 +2,8 @@
 
 最终必须同时生成：
 
-- `report.json`：机器可读结构化结果，保留各结果文件关键字段、检索循环、证据链和最终判定。
-- `report.md`：由 `report` agent 基于 coordinator 明确传入的 selected 指针直接成文，coordinator 将返回的完整 Markdown 原样写入。它不是 JSON 展开，也不得从 `report.json` 机械转换。
+- `report.json`：机器可读结构化结果，保留各结果文件关键字段、检索循环、证据链和最终判定；由 coordinator 使用 `scripts/prepare_report_manifest.py` 绑定 `selected_judge: {path, sha256}`、完整 `judge_summary`、`selected_evidence_manifest` 和 `follow_up_search`，新报告使用 `schema_version>=2`。
+- `report.md`：由 `report` agent 基于 coordinator 明确传入的 selected 指针直接成文，coordinator 将返回的完整 Markdown 原样写入 `<attempt_dir>/report.md`，校验同一 attempt-local `report.json` 后原子发布根 `report.md` / `report.json`。最后一个非空行必须为 `<!-- REPORT_END -->`。它不是 JSON 展开，也不得从 `report.json` 机械转换。
 
 ## report.md 必须体现
 
@@ -15,6 +15,43 @@
 - 创造性分析采用审查指南三步法。
 - 涉及公知常识时必须说明证据来源，不得仅写“属于公知常识”。
 - 逐篇列出最终仍为 `failed` / `partial` / `abandoned` 的论文全文获取任务，不得只写失败数量或笼统写“部分全文未取得”。
+
+## 后续检索建议（仅最终报告附加章节）
+
+`follow_up_search` 是 coordinator 准备并传给 `report` 的独立只读 payload；`report` 不读取或写入 `report.json`，也不重新判断门控。接口固定为：
+
+登记 running `report` attempt 和匹配 marker 后，coordinator 先在写入带查询式的 base manifest 前运行只读门：
+
+```bash
+python3 scripts/prepare_report_manifest.py \
+  --workspace-root "{workspace_root}" \
+  --attempt-id "{attempt_id}" \
+  --attempt-dir "{attempt_dir}" \
+  --follow-up-context
+```
+
+该门只校验 selected provenance，不读取或写入 `report.json`，也不写任何文件；返回 `status: "ready"`、`follow_up_search`（其 `suggestions` 为空）、`target_features`、`selected_judge`、`judge_summary` 等上下文。若 `required=true`，coordinator 依据返回的普通 F 目标独立构建中英文表达式并写入完整 base manifest；发现阶段的空 suggestions 不能直接发布。之后运行不带 `--follow-up-context` 的通常 manifest 准备命令完成绑定、校验和规范化，并把该次命令返回的规范化 `follow_up_search` 传给 `report`。新报告 manifest 使用 `schema_version>=2`，v2 发布必须含该字段；已完成的 schema-1 报告即使缺少该字段仍可读取。
+
+```json
+{
+  "required": true,
+  "reason": "unresolved_retrieval_gap",
+  "suggestions": [{
+    "target_features": ["F2"],
+    "search_purpose": "围绕普通技术特征缺口检索",
+    "query_zh": "...",
+    "query_en": "..."
+  }]
+}
+```
+
+允许的 `reason` 只有 `case_level_final_rejection`、`common_knowledge_only`、`no_usable_comparison`、`unresolved_retrieval_gap` 和 `no_follow_up_needed`；这些枚举只保留在 JSON，Markdown 使用对应的固定中文标签。门控按优先顺序执行：案件级终局驳回必为 `required=false`；只剩公知常识取证必为 `false`；非驳回（包括 provisional/null 结论）且没有可供最终判断使用的 selected Compare 为 `true`；已有 Compare 且普通技术 F 在补充检索路线完成后仍未填补为 `true`；其余为 `false`。`required=false` 时 `suggestions=[]`，并省略“后续检索建议”章节。单篇现有技术未覆盖全部新颖性特征不单独触发；`coverage_gap_exists` 是工作流状态，不等于普通技术缺口。普通缺口和公知常识缺口并存时只保留普通缺口。补充检索虽找到新文献但缺口仍未填补，仍可保留建议。终局驳回时既有检索历史及其中的查询式仍照常展示；门控只抑制本附加建议章节，不全局删除历史查询。
+
+coordinator 在写入接口前按 `search_purpose` 合并并去重 `target_features`；`report` 在检索历史之后按任务消息中已合并的 suggestions 逐项展示，每个目的只展示一个中文和一个英文 fenced code expression；目的数量没有固定上限。表达式和 `report.json` 中的字符串必须逐字一致，渲染不得翻译、规范化、删改或重新生成。建议只覆盖 selected Feature 已有的 retrieval scope；方法与装置/系统/设备/存储载体平行项沿用现行范围，不新增 carrier/hardware 检索目标。
+
+每个目的必须独立成一个目的标题组，依次写 `目标特征：F...、F...`（按 payload 顺序）、`中文检索式：` 及一个 fenced expression、`英文检索式：` 及一个 fenced expression；不得跨组复用、调换或增加表达式。
+
+建议式的词汇规则只适用于本附加章节：中英文专利字段词和同义词根据技术方案分别构建，不能把中文直接翻译成英文。`S` 表示同句，`AND`/`OR` 可和 `S` 混用；`P` 表示同段，`nW` 表示有序词/字符距离 n，`nD` 表示无序距离 n，复杂关系用括号。英文 `?` 匹配 0—1 个字符，`#` 匹配 1 个字符，`+` 匹配任意长度字符串；`a-b` 写成 `(a 1W b)`。邻近运算元允许 OR 组；AND 组合须展开为独立邻近关系，例如 `A S (C AND D)` 展开为 `((A S C) AND (A S D))`，对 `P`、`nW`、`nD` 同理。
 
 ## 获取失败论文清单
 
@@ -37,7 +74,7 @@ coordinator 将同一清单作为案件级 report attempt 的显式输入；`rep
 ## 组织顺序
 
 1. 结论速览：是否建议授权、驳回类型、新颖性、创造性、最接近现有技术、主要区别特征。
-2. 权利要求基础、检索过程、获取失败论文清单、最接近现有技术。
+2. 权利要求基础、检索过程、后续检索建议（如有）、获取失败论文清单、最接近现有技术。
 3. 逐项新颖性分析。
 4. 创造性三步法分析。
 5. 公知常识/技术启示分析。
@@ -46,7 +83,7 @@ coordinator 将同一清单作为案件级 report attempt 的显式输入；`rep
 
 ## 数据来源
 
-coordinator 读取 `workflow_state.json` 并生成 `report.json`。`report` agent 不读取 state 或 `report.json`，只读取任务消息明确传入的 selected `task_info_file`、`feature_result_file`、`compare_result_files` 和 `judge_result_file`；需要核对引文时，只读取对应 compare 明确记录并由 coordinator 传入的 `selected_fulltext_file`。不得扫描目录、按 mtime 或固定文件名猜测结果。
+coordinator 读取 `workflow_state.json` 并生成 `report.json`。`report` agent 不读取 state 或 `report.json`，只读取任务消息明确传入的 selected `task_info_file`、`feature_result_file`、`compare_result_files`、`judge_result_file` 和独立的只读 `follow_up_search` payload；需要核对引文时，只读取对应 compare 明确记录并由 coordinator 传入的 `selected_fulltext_file`。不得扫描目录、按 mtime 或固定文件名猜测结果。
 
 检索局限必须按 `search_source_priority` 说明 novelty 顺序，并按每个 `gap_source_routes` 的实际缺口特征、来源顺序、切换结果和受控终止原因说明 gap 过程。禁止把 `paper_search_recommended=false` 写成未检索论文的原因，也禁止把 `confirmed_partial=false` 写成不存在检索缺口的原因。gap 后备来源未执行时，只能说明该 route 的优先来源已完整覆盖，并引用其 `completion_reason: "covered_by_preferred_source"`。
 

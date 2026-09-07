@@ -6,7 +6,7 @@
 - `attempt_id`：同一 `task_key` 下递增的 `attempt_001`、`attempt_002`。
 - `workspace_root`：当前案件 `workspace/{publication_number}/` 的绝对路径；只在 agent 调用中传递，不写入 state。所有相对输入/输出指针必须相对此根解析，禁止相对进程 cwd 解析。
 - `attempt_dir`：协调者分配的工作目录，固定为 `attempts/{task_key_fs}/{attempt_id}/`；agent 不得自行拼接 `task_key` 为路径。
-- `output_file`：本 attempt 的唯一结果文件；除 `report` 外必须是位于 `attempt_dir` 的 JSON。`report` 的唯一例外是 workspace 根目录的纯 Markdown `report.md`。
+- `output_file`：本 attempt 的唯一结果文件；除 `report` 外必须是位于 `attempt_dir` 的 JSON。`report` 的新 attempt 使用 `<attempt_dir>/report.md`，同目录的 `report.json` 由 coordinator 准备；校验后发布根 `report.md` / `report.json`，并登记 `delivery_file: "report.md"`。历史根目录输出仅保留兼容读取。
 - `artifact_files`：本 attempt 产生的全文、检索日志或候选文件指针。
 
 ## 文献任务命名空间
@@ -77,8 +77,8 @@ Search 的唯一继承例外是 assembler 的 `--inherit-evidence-file`：只可
 
 恢复时逐条核对 `running_tasks`：
 
-1. 非 `report` 的 `output_file` 存在且 JSON、身份和 artifact 通过校验：标记 completed，选择该 attempt，移出 `running_tasks`，不得重跑。`report.md` 存在时，先将 attempt 标记 completed 但不 selected，再运行 task validator；全部通过后选择该 attempt 并移出 `running_tasks`，不得重跑。
-2. 非 `report` 的 `output_file` 存在但 JSON 无效、字段缺失、validator 失败或 artifact 不完整：标记 failed，保留原文件，最多创建一个新路径的新纠错 attempt；不得修补旧结果。已绑定的 Reusable Session 可用时，以同一 task ID resume 同一 agent，传新 attempt 路径和精确错误并绑定下一 generation；否则为新 attempt 启动一次新的 agent 调用。纠错 attempt 再失败即停止。task validator 报告 `report.md` 不是纯 Markdown 或仍是 JSON/JSONL 包装时，将原文件原子移动到未占用的 `{attempt_dir}/report.invalid.md` 并登记为 artifact。
+1. 非 `report` 的 `output_file` 存在且 JSON、身份和 artifact 通过校验：标记 completed，选择该 attempt，移出 `running_tasks`，不得重跑。`report` 的 attempt-local `output_file` 存在时，先将 attempt 标记 completed 但不 selected，再运行 task validator 校验 Markdown、同目录 manifest 和 selected Judge；全部通过后原子发布根报告、选择该 attempt 并移出 `running_tasks`，不得重跑。
+2. 非 `report` 的 `output_file` 存在但 JSON 无效、字段缺失、validator 失败或 artifact 不完整：标记 failed，保留原文件，最多创建一个新路径的新纠错 attempt；不得修补旧结果。已绑定的 Reusable Session 可用时，以同一 task ID resume 同一 agent，传新 attempt 路径和精确错误并绑定下一 generation；否则为新 attempt 启动一次新的 agent 调用。纠错 attempt 再失败即停止。task validator 报告 `report.md` 不是纯 Markdown 或仍是 JSON/JSONL 包装时，保留 attempt-local 原文件并标记 failed；历史根输出才原子移动到未占用的 `{attempt_dir}/report.invalid.md` 并登记为 artifact。
 3. 检查缺失输出、`Task cancelled`、cancel 或 fallback 前，已绑定 marker 必须按精确 `runtime_task_id + runtime_generation` 对账；未绑定 marker 必须查当前客户端运行时账本/通知和协调会话。只看文件缺失不构成终态；任务仍是 `busy`、`running`、`retry` 或同一次调用内部 fallback 时继续等待，不得重复启动。
 4. 运行时确认终止且没有有效结果时，才把原 attempt 标记 interrupted/failed 并创建下一 attempt；新 attempt 必须使用新 ID、目录和输出文件。OpenCode/OMO 的新调用还必须使用新 runtime pair；同一 session 恢复时 generation 加一，新 session 从一开始。同一次原生调用内部 provider 模型切换不增加 generation。
 5. 旧 running 记录若两项 runtime 字段同时缺失，先查当前客户端运行时账本/通知和协调会话；运行时能提供稳定 ID 且可唯一确认时先补绑定并继续对账，否则保持无绑定路径。确认没有存活子任务后才可 interrupt；不得因为旧字段缺失直接启动替代任务。

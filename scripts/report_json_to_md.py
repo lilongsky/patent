@@ -88,6 +88,11 @@ TITLE_MAP = {
     "unmatched_features": "未匹配特征",
     "workflow_efficiency": "流程效率",
     "workflow_summary": "流程摘要",
+    "follow_up_search": "后续检索建议",
+    "search_purpose": "检索目的",
+    "query_zh": "中文检索式",
+    "query_en": "英文检索式",
+    "target_features": "目标特征",
 }
 
 TOP_ORDER = [
@@ -136,6 +141,16 @@ META_KEYS = [
     "report_date",
     "review_status",
 ]
+
+GENERIC_APPENDIX_EXCLUDED_KEYS = {"follow_up_search"}
+
+FOLLOW_UP_REASON_LABELS = {
+    "case_level_final_rejection": "案件级终局驳回",
+    "common_knowledge_only": "仅剩公知常识证据需求",
+    "no_usable_comparison": "没有可用的比对结果",
+    "unresolved_retrieval_gap": "普通技术特征缺口在补充检索后仍未填补",
+    "no_follow_up_needed": "无需补充检索建议",
+}
 
 
 def first_present(data: dict[str, Any], *keys: str) -> Any:
@@ -263,8 +278,17 @@ def render_simple_dict(value: dict[str, Any]) -> list[str]:
 def render_any(value: Any, level: int = 2) -> list[str]:
     if isinstance(value, dict):
         lines: list[str] = []
-        ordered_keys = [key for key in TOP_ORDER if key in value]
-        ordered_keys.extend(key for key in value if key not in ordered_keys and key not in META_KEYS)
+        ordered_keys = [
+            key for key in TOP_ORDER
+            if key in value and key not in GENERIC_APPENDIX_EXCLUDED_KEYS
+        ]
+        ordered_keys.extend(
+            key
+            for key in value
+            if key not in ordered_keys
+            and key not in META_KEYS
+            and key not in GENERIC_APPENDIX_EXCLUDED_KEYS
+        )
         for key in ordered_keys:
             lines.extend(render_value(key, value[key], level))
         return lines
@@ -325,6 +349,50 @@ def render_failed_paper_fulltexts(data: dict[str, Any]) -> list[str]:
             }
         )
     return [*lines, *(render_table(rows) if rows else ["无有效记录。"]), ""]
+
+
+def render_follow_up_search(data: dict[str, Any]) -> list[str]:
+    """Render only coordinator-supplied required follow-up suggestions."""
+    follow_up = data.get("follow_up_search")
+    if not isinstance(follow_up, dict) or follow_up.get("required") is not True:
+        return []
+    suggestions = follow_up.get("suggestions")
+    heading = "## 后续检索建议"
+    if not isinstance(suggestions, list):
+        return [heading, "", "建议数据格式无效。", ""]
+    reason = FOLLOW_UP_REASON_LABELS.get(str(follow_up.get("reason")), "未说明")
+    lines = [
+        heading,
+        "",
+        f"**建议原因：** {reason}",
+        "",
+        "以下检索式仅作为人工后续检索线索，不会自动执行。",
+        "",
+    ]
+    for index, suggestion in enumerate(suggestions, 1):
+        if not isinstance(suggestion, dict):
+            continue
+        purpose = suggestion.get("search_purpose") or f"检索目的 {index}"
+        targets = suggestion.get("target_features") or []
+        lines.extend([
+            f"#### {purpose}",
+            "",
+            f"目标特征：{scalar_to_text(targets)}",
+            "",
+            "中文检索式：",
+            "",
+            "```text",
+            str(suggestion.get("query_zh", "")),
+            "```",
+            "",
+            "英文检索式：",
+            "",
+            "```text",
+            str(suggestion.get("query_en", "")),
+            "```",
+            "",
+        ])
+    return lines
 
 
 def render_law_report(data: dict[str, Any]) -> list[str]:
@@ -468,6 +536,7 @@ def render_law_report(data: dict[str, Any]) -> list[str]:
         lines.append("")
 
     lines.extend(render_failed_paper_fulltexts(data))
+    lines.extend(render_follow_up_search(data))
 
     lines.extend(["## 五、主要对比文件", ""])
     top_matches = nested_first(data, [("a_comparison_summary", "top_matches")])
