@@ -71,9 +71,11 @@ class _ExpressionNode:
 
 
 _TERM_CHARS = r"A-Za-z0-9_\u3400-\u9fff"
-_HYPHEN_RUN_RE = re.compile(
-    rf"[{_TERM_CHARS}]+(?:-[{_TERM_CHARS}]+)+"
-)
+# Wildcards may occur anywhere in a term.  Keep the complete contiguous
+# atom on each side of a hyphen so an infix/prefix wildcard cannot be left
+# outside the rewritten proximity operand.
+_TERM_ATOM_RE = rf"[{_TERM_CHARS}?#\+]+"
+_HYPHEN_RUN_RE = re.compile(rf"{_TERM_ATOM_RE}(?:-{_TERM_ATOM_RE})+")
 _FIELD_PREFIX_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9_]*)\s*:\s*(.*)$", re.DOTALL)
 _DISTANCE_RE = re.compile(r"([1-9][0-9]*)([WD])", re.IGNORECASE)
 
@@ -86,17 +88,47 @@ def _hyphen_replacement(match: re.Match[str]) -> str:
     return value
 
 
+def _rewrite_unquoted_segment(segment: str) -> str:
+    return _HYPHEN_RUN_RE.sub(_hyphen_replacement, segment)
+
+
 def rewrite_hyphenated_terms(expression: str) -> str:
     """Rewrite every unquoted ``a-b`` term as ``(a 1W b)``.
 
-    The rewrite is intentionally mechanical.  It is also applied inside a
-    field-qualified expression, while leaving field names and ordinary
-    punctuation untouched.
+    Wildcards belong to the atom they qualify, so ``lithium-ion+`` becomes
+    ``(lithium 1W ion+)``.  Quoted terms are left literal; rewriting inside a
+    quote would turn one search token into grouping syntax embedded in that
+    token.  Field prefixes and ordinary punctuation are preserved.
     """
 
     if not isinstance(expression, str):
         raise SearchExpressionError("expression must be a string")
-    return _HYPHEN_RUN_RE.sub(_hyphen_replacement, expression)
+    pieces: list[str] = []
+    segment_start = 0
+    index = 0
+    quote: str | None = None
+    while index < len(expression):
+        char = expression[index]
+        if quote is None and char in {'"', "'"}:
+            pieces.append(_rewrite_unquoted_segment(expression[segment_start:index]))
+            quote = char
+            quote_start = index
+            index += 1
+            while index < len(expression) and expression[index] != quote:
+                index += 1
+            if index >= len(expression):
+                # Leave the quote handling to the expression tokenizer, but
+                # do not rewrite the incomplete quoted token on the way.
+                pieces.append(expression[quote_start:])
+                return "".join(pieces)
+            pieces.append(expression[quote_start : index + 1])
+            index += 1
+            segment_start = index
+            quote = None
+            continue
+        index += 1
+    pieces.append(_rewrite_unquoted_segment(expression[segment_start:]))
+    return "".join(pieces)
 
 
 def _tokenize(value: str) -> list[str]:
@@ -239,6 +271,18 @@ def _contains_kind(node: _ExpressionNode, kinds: set[str]) -> bool:
     return node.kind in kinds or any(_contains_kind(child, kinds) for child in node.children)
 
 
+def _expression_terms(node: _ExpressionNode) -> list[str]:
+    if node.kind == "TERM":
+        value = node.term or ""
+        if len(value) >= 2 and value[0] in {'"', "'"} and value[-1] == value[0]:
+            value = value[1:-1]
+        return [value]
+    terms: list[str] = []
+    for child in node.children:
+        terms.extend(_expression_terms(child))
+    return terms
+
+
 def _validate_grouping(node: _ExpressionNode, *, root: bool = True) -> None:
     """Reject ambiguous proximity/boolean combinations.
 
@@ -294,9 +338,10 @@ def validate_search_expression(expression: str, language: str) -> str:
     tokens = _tokenize(body)
     tree = _ExpressionParser(tokens, language).parse()
     _validate_grouping(tree)
-    if language == "zh" and not re.search(r"[\u3400-\u9fff]", body):
+    terms = _expression_terms(tree)
+    if language == "zh" and not any(re.search(r"[\u3400-\u9fff]", term) for term in terms):
         raise SearchExpressionError("Chinese expression must contain at least one Chinese-domain term")
-    if language == "en" and not re.search(r"[A-Za-z]", body):
+    if language == "en" and not any(re.search(r"[A-Za-z]", term) for term in terms):
         raise SearchExpressionError("English expression must contain at least one Latin-domain term")
     return canonical
 

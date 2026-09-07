@@ -294,6 +294,44 @@ def prepare(
     return result["manifest"]
 
 
+def render_follow_up_markdown(suggestions: list[Mapping[str, Any]]) -> str:
+    """Render the narrow Markdown projection used by strict validation tests."""
+
+    lines = [
+        "# 报告",
+        "",
+        "## 新颖性",
+        "",
+        "## 创造性",
+        "",
+        "## 检索",
+        "",
+        "## 后续检索建议",
+        "",
+    ]
+    for suggestion in suggestions:
+        lines.extend([
+            f"#### {suggestion['search_purpose']}",
+            "",
+            f"目标特征：{'、'.join(suggestion['target_features'])}",
+            "",
+            "中文检索式：",
+            "",
+            "```text",
+            str(suggestion["query_zh"]),
+            "```",
+            "",
+            "英文检索式：",
+            "",
+            "```text",
+            str(suggestion["query_en"]),
+            "```",
+            "",
+        ])
+    lines.extend(["## 最终结论", "", "<!-- REPORT_END -->", ""])
+    return "\n".join(lines)
+
+
 class ReportFollowUpSearchAcceptanceTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
@@ -612,6 +650,253 @@ class ReportFollowUpSearchAcceptanceTest(unittest.TestCase):
         errors: list[str] = []
         VALIDATOR.validate_report_markdown(report_md, errors, state=fixture.state, task_dir=fixture.root, strict=True)
         self.assertEqual(errors, [])
+
+    def test_prepare_converter_and_validator_preserve_hyphenated_wildcard_binding(self) -> None:
+        cases = [
+            ("TACD:(lithium-ion?)", "TACD:((lithium 1W ion?))"),
+            ("TACD:(lithium-ion#)", "TACD:((lithium 1W ion#))"),
+            ("TACD:(lithium-ion+)", "TACD:((lithium 1W ion+))"),
+            ("TACD:(lithium-ion+ized)", "TACD:((lithium 1W ion+ized))"),
+            ("TACD:(li?thium-ion)", "TACD:((li?thium 1W ion))"),
+        ]
+        for index, (expression, expected) in enumerate(cases):
+            with self.subTest(expression=expression):
+                # prepare_report_manifest treats an explicit base manifest as
+                # a new immutable destination.  Give each canonicalization
+                # case its own attempt directory while keeping the fixture
+                # fully selected-pointer backed.
+                fixture = make_workspace(
+                    self.root / f"hyphen_case_{index}",
+                    compare_specs=[],
+                    judge_overrides={
+                        "rejection_type": "no_prior_art",
+                        "missing_features": ["F1"],
+                        "claim_results": [{"claim_number": 1, "compare_doc_ids": [], "missing_features": ["F1"]}],
+                    },
+                )
+                manifest = prepare(
+                    fixture,
+                    follow_up=query_payload(
+                        ["F1"],
+                        reason="no_usable_comparison",
+                        query_zh="TACD:(电池)",
+                        query_en=expression,
+                    ),
+                )
+                suggestion = manifest["follow_up_search"]["suggestions"][0]
+                self.assertEqual(suggestion["query_en"], expected)
+
+                report_json = fixture.root / "attempts/report/attempt_001/report.json"
+                report_manifest = dict(manifest)
+                report_manifest.update({
+                    "patent_title": "传感器控制方法",
+                    "final_recommendation": "需要进一步核实",
+                    "novelty_conclusion": "未确认",
+                    "inventive_step_conclusion": "未确认",
+                })
+                write_json(report_json, report_manifest)
+                report_md = CONVERTER.convert_file(report_json)
+                report_md.write_text(
+                    report_md.read_text(encoding="utf-8").rstrip() + "\n\n<!-- REPORT_END -->\n",
+                    encoding="utf-8",
+                )
+                rendered = report_md.read_text(encoding="utf-8")
+                self.assertIn(expected, rendered)
+                errors: list[str] = []
+                VALIDATOR.validate_report_markdown(
+                    report_md,
+                    errors,
+                    state=fixture.state,
+                    task_dir=fixture.root,
+                    strict=True,
+                )
+                self.assertEqual(errors, [])
+
+    def test_strict_validator_binds_each_bilingual_group_and_exact_group_count(self) -> None:
+        fixture = make_workspace(
+            self.root,
+            feature_specs=[
+                {"id": "F1", "retrieval_role_hint": "semantic", "is_essential": True},
+                {"id": "F2", "retrieval_role_hint": "semantic", "is_essential": True},
+            ],
+            compare_specs=[],
+            judge_overrides={
+                "rejection_type": "no_prior_art",
+                "missing_features": ["F1", "F2"],
+                "claim_results": [{"claim_number": 1, "compare_doc_ids": [], "missing_features": ["F1", "F2"]}],
+            },
+        )
+        follow_up = {
+            "required": True,
+            "reason": "no_usable_comparison",
+            "suggestions": [
+                {
+                    "target_features": ["F1"],
+                    "search_purpose": "purpose-1",
+                    "query_zh": "TACD:(激光)",
+                    "query_en": "TACD:(laser)",
+                },
+                {
+                    "target_features": ["F2"],
+                    "search_purpose": "purpose-2",
+                    "query_zh": "TACD:(电池)",
+                    "query_en": "TACD:(battery)",
+                },
+            ],
+        }
+        manifest = prepare(fixture, follow_up=follow_up)
+        suggestions = manifest["follow_up_search"]["suggestions"]
+        self.assertEqual(len(suggestions), 2)
+        report_json = fixture.root / "attempts/report/attempt_001/report.json"
+        write_json(report_json, manifest)
+        report_md = report_json.with_suffix(".md")
+
+        valid_text = render_follow_up_markdown(suggestions)
+        report_md.write_text(valid_text, encoding="utf-8")
+        errors: list[str] = []
+        VALIDATOR.validate_report_markdown(
+            report_md,
+            errors,
+            state=fixture.state,
+            task_dir=fixture.root,
+            strict=True,
+        )
+        self.assertEqual(errors, [])
+
+        first, second = suggestions
+        swapped_pairs = [copy.deepcopy(second), copy.deepcopy(first)]
+        swapped_targets = [
+            {**copy.deepcopy(first), "target_features": copy.deepcopy(second["target_features"])},
+            {**copy.deepcopy(second), "target_features": copy.deepcopy(first["target_features"])},
+        ]
+        swapped_bilingual_pairs = [
+            {
+                **copy.deepcopy(first),
+                "query_zh": second["query_zh"],
+                "query_en": second["query_en"],
+            },
+            {
+                **copy.deepcopy(second),
+                "query_zh": first["query_zh"],
+                "query_en": first["query_en"],
+            },
+        ]
+        swapped_language_positions = [
+            {
+                **copy.deepcopy(first),
+                "query_zh": second["query_zh"],
+            },
+            {
+                **copy.deepcopy(second),
+                "query_zh": first["query_zh"],
+            },
+        ]
+        extra_group = [
+            *copy.deepcopy(suggestions),
+            {
+                "target_features": ["F1"],
+                "search_purpose": "purpose-extra",
+                "query_zh": "TACD:(模块)",
+                "query_en": "TACD:(module)",
+            },
+        ]
+        malformed = {
+            "swapped complete groups": render_follow_up_markdown(swapped_pairs),
+            "swapped target groups": render_follow_up_markdown(swapped_targets),
+            "swapped bilingual pairs": render_follow_up_markdown(swapped_bilingual_pairs),
+            "swapped language positions": render_follow_up_markdown(swapped_language_positions),
+            "extra group": render_follow_up_markdown(extra_group),
+            "missing group": render_follow_up_markdown(suggestions[:1]),
+            "extra unassigned preamble fence": valid_text.replace(
+                "## 后续检索建议\n\n",
+                "## 后续检索建议\n\n中文检索式：\n\n```text\nTACD:(孤立)\n```\n\n",
+                1,
+            ),
+            "missing second English fence": valid_text.replace(
+                f"```text\n{second['query_en']}\n```",
+                f"```text\n{second['query_en']}\n",
+                1,
+            ),
+        }
+        for name, malformed_text in malformed.items():
+            with self.subTest(malformed=name):
+                report_md.write_text(malformed_text, encoding="utf-8")
+                errors = []
+                VALIDATOR.validate_report_markdown(
+                    report_md,
+                    errors,
+                    state=fixture.state,
+                    task_dir=fixture.root,
+                    strict=True,
+                )
+                self.assertTrue(errors, f"strict validator accepted malformed case: {name}")
+
+    def test_prepare_and_strict_validator_reject_all_chinese_english_query(self) -> None:
+        fixture = make_workspace(
+            self.root,
+            compare_specs=[],
+            judge_overrides={
+                "rejection_type": "no_prior_art",
+                "missing_features": ["F1"],
+                "claim_results": [{"claim_number": 1, "compare_doc_ids": [], "missing_features": ["F1"]}],
+            },
+        )
+        follow_up = query_payload(
+            ["F1"],
+            reason="no_usable_comparison",
+            query_zh="TACD:(激光 AND DNA+)",
+            query_en="TACD:(sensor AND 5G)",
+        )
+        manifest = prepare(fixture, follow_up=follow_up)
+        self.assertEqual(
+            manifest["follow_up_search"]["suggestions"][0]["query_en"],
+            "TACD:(sensor AND 5G)",
+        )
+        for expression, language in [
+            ("TACD:(sensor AND 100)", "en"),
+            ("TACD:(激光 AND DNA+)", "zh"),
+        ]:
+            with self.subTest(valid_expression=expression):
+                self.assertTrue(SUGGESTIONS.expression_is_valid(expression, language))
+
+        invalid_follow_up = copy.deepcopy(follow_up)
+        invalid_follow_up["suggestions"][0]["query_en"] = "TACD:(电池 AND 模块)"
+        with self.assertRaisesRegex(PREPARER.ManifestError, "English expression"):
+            prepare(fixture, follow_up=invalid_follow_up)
+
+        report_json = fixture.root / "attempts/report/attempt_001/report.json"
+        write_json(report_json, manifest)
+        report_md = CONVERTER.convert_file(report_json)
+        report_md.write_text(
+            report_md.read_text(encoding="utf-8").rstrip() + "\n\n<!-- REPORT_END -->\n",
+            encoding="utf-8",
+        )
+        errors: list[str] = []
+        VALIDATOR.validate_report_markdown(
+            report_md,
+            errors,
+            state=fixture.state,
+            task_dir=fixture.root,
+            strict=True,
+        )
+        self.assertEqual(errors, [])
+
+        invalid_manifest = copy.deepcopy(manifest)
+        invalid_manifest["follow_up_search"]["suggestions"][0]["query_en"] = "TACD:(电池 AND 模块)"
+        write_json(report_json, invalid_manifest)
+        report_md.write_text(
+            render_follow_up_markdown(invalid_manifest["follow_up_search"]["suggestions"]),
+            encoding="utf-8",
+        )
+        errors = []
+        VALIDATOR.validate_report_markdown(
+            report_md,
+            errors,
+            state=fixture.state,
+            task_dir=fixture.root,
+            strict=True,
+        )
+        self.assertTrue(any("English expression" in error for error in errors), errors)
 
     def test_legacy_manifest_without_follow_up_field_remains_readable(self) -> None:
         fixture = make_workspace(

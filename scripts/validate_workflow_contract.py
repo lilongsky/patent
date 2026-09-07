@@ -1182,6 +1182,125 @@ def _fenced_block_contents(text: str) -> list[str]:
     return contents
 
 
+def _parse_follow_up_fence(
+    lines: list[str],
+    index: int,
+    *,
+    field: str,
+    label: str,
+    errors: list[str],
+) -> tuple[str, int] | None:
+    """Parse one query fence immediately after its Markdown label.
+
+    The renderer and template use a fenced block for each expression.  Keep
+    the body byte-for-byte (apart from the delimiter line ending), so the
+    validator can bind the expression to the suggestion that owns the block.
+    """
+
+    if index >= len(lines):
+        errors.append(f"{label} {field} fenced expression is missing")
+        return None
+    opening_line = lines[index].rstrip("\r\n").lstrip(" \t")
+    opening = re.match(r"^(`{3,}|~{3,})", opening_line)
+    if opening is None:
+        errors.append(f"{label} {field} must be followed by a fenced expression")
+        return None
+    fence_char = opening.group(1)[0]
+    fence_length = len(opening.group(1))
+    index += 1
+    body: list[str] = []
+    while index < len(lines):
+        candidate = lines[index].rstrip("\r\n").lstrip(" \t")
+        if re.fullmatch(rf"{re.escape(fence_char)}{{{fence_length},}}[ \t]*", candidate):
+            value = "".join(body)
+            if value.endswith("\n"):
+                value = value[:-1]
+                if value.endswith("\r"):
+                    value = value[:-1]
+            return value, index + 1
+        body.append(lines[index])
+        index += 1
+    errors.append(f"{label} {field} fenced expression is not closed")
+    return None
+
+
+def _parse_follow_up_group(
+    text: str,
+    *,
+    expected_targets: list[str],
+    label: str,
+    errors: list[str],
+) -> tuple[str, str] | None:
+    """Parse one suggestion group and return its Chinese/English bodies.
+
+    A group is deliberately narrow: target line, Chinese label plus one
+    fence, then English label plus one fence.  This prevents a valid query
+    from another group, or an extra block, from satisfying a membership-only
+    check.
+    """
+
+    lines = text.splitlines(keepends=True)
+
+    def skip_blank(index: int) -> int:
+        while index < len(lines) and not lines[index].strip():
+            index += 1
+        return index
+
+    index = skip_blank(0)
+    if index >= len(lines):
+        errors.append(f"{label} is empty")
+        return None
+
+    target_line = lines[index].rstrip("\r\n").strip()
+    target_prefix = "目标特征："
+    if not target_line.startswith(target_prefix):
+        errors.append(f"{label} must start with {target_prefix}")
+        return None
+    rendered_targets = target_line[len(target_prefix) :]
+    expected_target_text = "、".join(expected_targets)
+    if rendered_targets != expected_target_text:
+        errors.append(
+            f"{label} target_features render as {rendered_targets!r}; "
+            f"expected {expected_target_text!r}"
+        )
+        return None
+    index = skip_blank(index + 1)
+
+    chinese_label = "中文检索式："
+    english_label = "英文检索式："
+    if index >= len(lines) or lines[index].strip() != chinese_label:
+        errors.append(f"{label} must contain one {chinese_label} label before its query")
+        return None
+    chinese = _parse_follow_up_fence(
+        lines,
+        skip_blank(index + 1),
+        field="query_zh",
+        label=label,
+        errors=errors,
+    )
+    if chinese is None:
+        return None
+    query_zh, index = chinese
+    index = skip_blank(index)
+    if index >= len(lines) or lines[index].strip() != english_label:
+        errors.append(f"{label} must contain one {english_label} label after query_zh")
+        return None
+    english = _parse_follow_up_fence(
+        lines,
+        skip_blank(index + 1),
+        field="query_en",
+        label=label,
+        errors=errors,
+    )
+    if english is None:
+        return None
+    query_en, index = english
+    if skip_blank(index) != len(lines):
+        errors.append(f"{label} contains extra content or fenced expressions")
+        return None
+    return query_zh, query_en
+
+
 def _validate_report_follow_up_search(
     manifest: Path,
     text: str,
@@ -1287,35 +1406,80 @@ def _validate_report_follow_up_search(
             f"{manifest.with_suffix('.md')}: required follow-up section is missing or duplicated",
             errors,
         )
-        if rendered_section is None:
-            rendered_section = ""
-        fenced_values = _fenced_block_contents(rendered_section)
-        for index, suggestion in enumerate(follow_up.get("suggestions", [])):
-            if not isinstance(suggestion, Mapping):
-                continue
-            label = f"{manifest}: follow_up_search.suggestions[{index}]"
-            for field in ("search_purpose", "query_zh", "query_en"):
-                value = suggestion.get(field)
-                if isinstance(value, str):
-                    if field in {"query_zh", "query_en"}:
-                        require(
-                            value in fenced_values,
-                            f"{manifest.with_suffix('.md')}: {label} {field} is not rendered as an exact fenced expression",
-                            errors,
-                        )
+        if rendered_section is not None:
+            all_headings = _markdown_all_atx_headings(text)
+            section_heading = headings[0]
+            section_start = section_heading[1]
+            section_end = section_start + len(rendered_section)
+            nested_headings = [
+                heading
+                for heading in all_headings
+                if section_start <= heading[0] < section_end
+            ]
+            suggestions = follow_up.get("suggestions", [])
+            expected_count = len(suggestions) if isinstance(suggestions, list) else 0
+            report_path = manifest.with_suffix(".md")
+            require(
+                len(_fenced_block_contents(rendered_section)) == 2 * expected_count,
+                f"{report_path}: follow-up section must contain exactly two query fences per suggestion",
+                errors,
+            )
+            require(
+                len(nested_headings) == expected_count,
+                f"{report_path}: follow-up section must render exactly {expected_count} suggestion group(s)",
+                errors,
+            )
+            if nested_headings:
+                group_level = nested_headings[0][2]
+                require(
+                    group_level > section_heading[2]
+                    and all(heading[2] == group_level for heading in nested_headings),
+                    f"{report_path}: follow-up suggestion headings must share one level below the section heading",
+                    errors,
+                )
+            if (
+                len(nested_headings) == expected_count
+                and expected_count > 0
+                and all(heading[2] == nested_headings[0][2] for heading in nested_headings)
+                and nested_headings[0][2] > section_heading[2]
+            ):
+                for index, suggestion in enumerate(suggestions):
+                    if not isinstance(suggestion, Mapping):
                         continue
+                    label = f"{report_path}: follow_up_search.suggestions[{index}]"
+                    heading = nested_headings[index]
+                    purpose = suggestion.get("search_purpose")
                     require(
-                        value in rendered_section,
-                        f"{manifest.with_suffix('.md')}: {label} {field} is not rendered in the follow-up section",
+                        isinstance(purpose, str) and heading[3] == purpose,
+                        f"{label} search_purpose is not rendered in its own group heading",
                         errors,
                     )
-            targets = suggestion.get("target_features")
-            for target in targets if isinstance(targets, list) else []:
-                if isinstance(target, str):
-                    target_re = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(target)}(?![A-Za-z0-9_])")
+                    targets = suggestion.get("target_features")
+                    if not isinstance(targets, list) or not all(isinstance(item, str) for item in targets):
+                        continue
+                    group_start = heading[1]
+                    group_end = (
+                        nested_headings[index + 1][0]
+                        if index + 1 < len(nested_headings)
+                        else section_end
+                    )
+                    parsed = _parse_follow_up_group(
+                        text[group_start:group_end],
+                        expected_targets=targets,
+                        label=label,
+                        errors=errors,
+                    )
+                    if parsed is None:
+                        continue
+                    query_zh, query_en = parsed
                     require(
-                        target_re.search(rendered_section) is not None,
-                        f"{manifest.with_suffix('.md')}: {label} target feature {target!r} is not rendered in the follow-up section",
+                        query_zh == suggestion.get("query_zh"),
+                        f"{label} query_zh is not rendered in its own group or is not exact",
+                        errors,
+                    )
+                    require(
+                        query_en == suggestion.get("query_en"),
+                        f"{label} query_en is not rendered in its own group or is not exact",
                         errors,
                     )
     else:

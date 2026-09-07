@@ -154,6 +154,29 @@ class SearchExpressionUnitTest(unittest.TestCase):
         with self.assertRaises(SUGGESTIONS.SearchExpressionError):
             SUGGESTIONS.normalize_and_validate_follow_up_search(payload)
 
+    def test_hyphenated_wildcards_stay_bound_to_their_operand(self) -> None:
+        cases = [
+            ("TACD:(lithium-ion?)", "TACD:((lithium 1W ion?))"),
+            ("TACD:(lithium-ion#)", "TACD:((lithium 1W ion#))"),
+            ("TACD:(lithium-ion+)", "TACD:((lithium 1W ion+))"),
+            ("TACD:(lithium-ion+ized)", "TACD:((lithium 1W ion+ized))"),
+            ("TACD:(li?thium-ion)", "TACD:((li?thium 1W ion))"),
+            ("TACD:(li#thium-ion?ized)", "TACD:((li#thium 1W ion?ized))"),
+        ]
+        for expression, expected in cases:
+            with self.subTest(expression=expression):
+                self.assertEqual(SUGGESTIONS.validate_search_expression(expression, "en"), expected)
+
+    def test_english_domain_check_uses_parsed_terms(self) -> None:
+        self.assertFalse(SUGGESTIONS.expression_is_valid("TACD:(电池 AND 模块)", "en"))
+        for expression, language in [
+            ("TACD:(sensor AND 5G)", "en"),
+            ("TACD:(sensor AND 100)", "en"),
+            ("TACD:(激光 AND DNA+)", "zh"),
+        ]:
+            with self.subTest(expression=expression, language=language):
+                self.assertTrue(SUGGESTIONS.expression_is_valid(expression, language))
+
 
 class MarkdownProjectionUnitTest(unittest.TestCase):
     def test_heading_scan_ignores_fences_and_accepts_plain_or_numbered_titles(self) -> None:

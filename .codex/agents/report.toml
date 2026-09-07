@@ -40,7 +40,7 @@ Coordinator 在登记 running marker 后先用 `python3 scripts/prepare_report_m
 }
 ```
 
-只把任务消息中的该 payload 当作建议事实，不自行计算门控或补充目标 F。`reason` 在 Markdown 中使用固定中文标签（`case_level_final_rejection`=“案件级终局驳回”、`common_knowledge_only`=“仅剩公知常识证据需求”、`no_usable_comparison`=“没有可用的比对结果”、`unresolved_retrieval_gap`=“普通技术特征缺口在补充检索后仍未填补”、`no_follow_up_needed`=“无需补充检索建议”；枚举值只保留在 `report.json`）；不得翻译或改写 query expressions。`required=false` 时 `suggestions` 必须为空数组并完全省略“后续检索建议”章节；`required=true` 时在检索历史之后按 coordinator 已合并的 `search_purpose` 项逐项展示其去重后的 `target_features`，每个目的只展示一个中文和一个英文 fenced code expression，并保留 coordinator 传入的字符串原样。查询建议只是最终报告中的可选人工线索，不会触发任何检索或其他 agent。
+只把任务消息中的该 payload 当作建议事实，不自行计算门控或补充目标 F。`reason` 在 Markdown 中使用固定中文标签（`case_level_final_rejection`=“案件级终局驳回”、`common_knowledge_only`=“仅剩公知常识证据需求”、`no_usable_comparison`=“没有可用的比对结果”、`unresolved_retrieval_gap`=“普通技术特征缺口在补充检索后仍未填补”、`no_follow_up_needed`=“无需补充检索建议”；枚举值只保留在 `report.json`）；不得翻译或改写 query expressions。`required=false` 时 `suggestions` 必须为空数组并完全省略“后续检索建议”章节；`required=true` 时在检索历史之后按 coordinator 已合并的 `search_purpose` 项逐项展示其去重后的 `target_features`，每组使用一个目的子标题，依次写 `目标特征：`（特征 ID 按 payload 顺序以 `、` 连接）、`中文检索式：` 加一个 fenced code expression、`英文检索式：` 加一个 fenced code expression；不得跨组调换或增加表达式，并保留 coordinator 传入的字符串原样。查询建议只是最终报告中的可选人工线索，不会触发任何检索或其他 agent。
 
 ## 成文合同
 

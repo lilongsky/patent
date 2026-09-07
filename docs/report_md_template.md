@@ -83,7 +83,7 @@
 
 ### 4.4 后续检索建议
 
-{仅当 coordinator 传入的 `follow_up_search.required` 为 `true` 时插入本节；`false` 时省略整个标题和内容。先显示 `reason`，再按 `search_purpose` 分组。每个目的合并其去重后的 `target_features`，只展示一条中文和一条英文表达式。}
+{仅当 coordinator 传入的 `follow_up_search.required` 为 `true` 时插入本节；`false` 时省略整个标题和内容。先显示 `reason`，再按 `search_purpose` 分组。每个目的合并其去重后的 `target_features`，只展示一条中文和一条英文表达式。每组依次使用目的标题、`目标特征：`（特征 ID 按 payload 顺序以 `、` 连接）、`中文检索式：` 加一个 fenced expression、`英文检索式：` 加一个 fenced expression；不得跨组调换或增加表达式。}
 
 **建议原因：** {reason_zh}
 

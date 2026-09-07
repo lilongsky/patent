@@ -55,6 +55,8 @@ python3 scripts/prepare_report_manifest.py \
 
 coordinator 在写入接口前按 `search_purpose` 合并并去重 `target_features`；`report` 在检索历史之后按任务消息中已合并的 suggestions 逐项展示，每个目的只展示一个中文和一个英文 fenced code expression；目的数量没有固定上限。表达式和 `report.json` 中的字符串必须逐字一致，渲染不得翻译、规范化、删改或重新生成。建议只覆盖 selected Feature 已有的 retrieval scope；方法与装置/系统/设备/存储载体平行项沿用现行范围，不新增 carrier/hardware 检索目标。
 
+每个目的必须独立成一个目的标题组，依次写 `目标特征：F...、F...`（按 payload 顺序）、`中文检索式：` 及一个 fenced expression、`英文检索式：` 及一个 fenced expression；不得跨组复用、调换或增加表达式。
+
 建议式的词汇规则只适用于本附加章节：中英文专利字段词和同义词根据技术方案分别构建，不能把中文直接翻译成英文。`S` 表示同句，`AND`/`OR` 可和 `S` 混用；`P` 表示同段，`nW` 表示有序词/字符距离 n，`nD` 表示无序距离 n，复杂关系用括号。英文 `?` 匹配 0—1 个字符，`#` 匹配 1 个字符，`+` 匹配任意长度字符串；`a-b` 写成 `(a 1W b)`。邻近运算元允许 OR 组；AND 组合须展开为独立邻近关系，例如 `A S (C AND D)` 展开为 `((A S C) AND (A S D))`，对 `P`、`nW`、`nD` 同理。
 
 ## 获取失败论文清单
