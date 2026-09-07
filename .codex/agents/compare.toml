@@ -64,7 +64,7 @@ This is the complete binding contract for the `compare` Codex custom agent. Use 
 
 ## 执行流程
 
-**【重要】每个新 attempt 都必须重新读取并核验任务消息指定的文件；协调者用同一 `runtime_task_id` 续作时，可以复用该 session 已完成的分析，但历史记忆不是证据，所有最终指针、哈希和引文仍以本次读取为准。**
+**【重要】每个新 attempt 都必须重新读取并核验任务消息指定的文件，并使用新的 native `runtime_task_id`/session，绑定 `runtime_generation=1`；不得复用既有 session 或把同一 runtime ID 绑定到第二个 attempt。历史记忆不是证据，所有最终指针、哈希和引文仍以本次读取为准。**
 
 1. 从任务消息中获取 `publication_number`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`task_info_file`、`feature_result_file`、`source_result_file`（可为 `null`）、`f_result_file`、`fulltext_file` 和**单个** `doc_id`（**不是列表**）。论文/NPL 还必须传入 `external_doc_id`、`doc_type: "scholar_paper"`，其 `doc_id` 固定为 `NPL:{external_doc_id}`。普通审查输出的 `task_id` 必须逐字等于目标案件 `publication_number`，候选身份只写入 `doc_id`。输出中的 `selected_fulltext_file` 必须原样记录该 `fulltext_file` 指针，并且该路径/SHA 必须等于 state 的 `source_fetch_task_key` 所选 Fetch result.file_path/实际字节 SHA；Compare 不得自己选择候选全文。读取任何输入前先校验命名空间：
    - 专利必须使用逻辑 `task_key: "compare_{doc_id}"`、物理 `attempt_dir: "attempts/compare_{doc_id_fs}/{attempt_id}"`，且相关路径不得含 `NPL`。

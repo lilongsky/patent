@@ -123,7 +123,7 @@ python3 scripts/update_workflow_state.py \
   --runtime-task-id "{native_task_or_session_id}"
 ```
 
-本机 Codex agent invocation 对外只可靠提供任务/会话 ID；`runtime_generation` 是协调器为每次本地 `task` 调用记录的代数，不得声称来自原生返回。helper 省略 `--runtime-generation` 时按该 ID 的既有最大值自动加一：新 ID 从 `1` 开始；同一 ID 只有前一代 attempt 已终态且 agent 相同才可续作，任一时刻最多一代 running。显式 generation 必须等于下一代。两处 `runtime_task_id` / `runtime_generation` 必须成对存在并完全一致；该 pair 是 immutable attempt identity，终态后也不得删除或改写。同一 `task_key + attempt_id` 仍只允许一次agent invocation；需要纠错时创建递增的新 attempt，可用 Codex Reusable Sessions 的同一 task ID 恢复同一 specialist，并绑定下一 generation。旧记录可同时缺失两字段，但不得据此直接重启；恢复时先查运行时账本。只有结果和 artifact 通过校验后才能从 `running_tasks` 移除，attempt 历史绑定永久保留。
+本机 Codex agent invocation 对外只可靠提供任务/会话 ID；`runtime_generation` 是协调器记录的本地绑定代数，不得声称来自原生返回。helper 省略 `--runtime-generation` 时仅可为尚未出现过的新 native `runtime_task_id` 记录 `1`；显式 generation 也必须为 `1`。同一 `runtime_task_id` 不得绑定到第二个 attempt，纠错或重试必须启动新的 native ID/session 和新的 attempt。两处 `runtime_task_id` / `runtime_generation` 必须成对存在并完全一致；该 pair 是 immutable attempt identity，终态后也不得删除或改写。同一 attempt 的重复绑定请求只能原样重读。历史 state 中既有的 generation>1 或已复用 ID 保持有效，仅可按不可变历史读取和更新；不得以新绑定方式延续。旧记录可同时缺失两字段，但不得据此直接重启；恢复时先查运行时账本。只有结果和 artifact 通过校验后才能从 `running_tasks` 移除，attempt 历史绑定永久保留。
 
 `documents[doc_id]` 对全文和比对分别保存 `f_attempts` / `selected_f_attempt`、`a_attempts` / `selected_a_attempt` 及其结果文件指针。下游不得根据固定文件名或 mtime 推断当前结果。
 

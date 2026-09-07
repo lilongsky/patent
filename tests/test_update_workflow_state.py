@@ -120,7 +120,7 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                 1,
             )
 
-    def test_reusable_session_advances_generation_only_after_terminal_attempt(self):
+    def test_runtime_task_id_cannot_be_reused_for_a_second_attempt(self):
         def resumed_state(previous_status):
             state = self.runtime_state(status=previous_status, bound=True)
             attempt = {
@@ -150,30 +150,132 @@ class WorkflowStateUpdateTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "workflow_state.json"
-            state_path.write_text(json.dumps(resumed_state("completed")), encoding="utf-8")
-            self.assertEqual(
+            for previous_status in ("completed", "running"):
+                with self.subTest(previous_status=previous_status):
+                    state_path.write_text(
+                        json.dumps(resumed_state(previous_status)), encoding="utf-8"
+                    )
+                    before = state_path.read_bytes()
+                    with self.assertRaisesRegex(ValueError, "already bound to another attempt"):
+                        UPDATER.bind_runtime_task(
+                            state_path, 1, "compare_D2", "attempt_001", "ses_runtime_1"
+                        )
+                    self.assertEqual(state_path.read_bytes(), before)
+
+    def test_new_runtime_binding_rejects_generation_greater_than_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps(self.runtime_state()), encoding="utf-8")
+            before = state_path.read_bytes()
+
+            with self.assertRaisesRegex(ValueError, "new runtime binding must use runtime_generation 1"):
                 UPDATER.bind_runtime_task(
-                    state_path, 1, "compare_D2", "attempt_001", "ses_runtime_1"
-                ),
+                    state_path, 1, "compare_D1", "attempt_001", "ses_runtime_2", 2
+                )
+
+            self.assertEqual(state_path.read_bytes(), before)
+
+    def test_generic_patch_cannot_bypass_fresh_runtime_binding_rules(self):
+        second_attempt = {
+            "attempt_id": "attempt_001",
+            "status": "running",
+            "attempt_dir": "attempts/compare_D2/attempt_001",
+            "output_file": "attempts/compare_D2/attempt_001/result.json",
+            "input_files": ["attempts/fetch_D2/attempt_001/result.json"],
+            "artifact_files": [],
+        }
+        second_marker = {
+            "task_key": "compare_D2",
+            "agent": "compare",
+            "attempt_id": "attempt_001",
+            "attempt_dir": second_attempt["attempt_dir"],
+            "output_file": second_attempt["output_file"],
+            "input_files": second_attempt["input_files"],
+            "status": "running",
+        }
+        state = self.runtime_state(bound=True)
+        state["tasks"]["compare_D2"] = {
+            "agent": "compare",
+            "status": "running",
+            "selected_attempt": None,
+            "attempts": [second_attempt],
+        }
+        state["running_tasks"].append(second_marker)
+
+        for label, runtime_task_id, runtime_generation in (
+            (
+                "used runtime ID",
+                "ses_runtime_1",
+                1,
+            ),
+            (
+                "generation greater than one",
+                "ses_runtime_2",
                 2,
+            ),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                state_path = Path(directory) / "workflow_state.json"
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+                operations = [
+                    {
+                        "op": "add",
+                        "path": "/tasks/compare_D2/attempts/0/runtime_task_id",
+                        "value": runtime_task_id,
+                    },
+                    {
+                        "op": "add",
+                        "path": "/tasks/compare_D2/attempts/0/runtime_generation",
+                        "value": runtime_generation,
+                    },
+                    {
+                        "op": "add",
+                        "path": "/running_tasks/1/runtime_task_id",
+                        "value": runtime_task_id,
+                    },
+                    {
+                        "op": "add",
+                        "path": "/running_tasks/1/runtime_generation",
+                        "value": runtime_generation,
+                    },
+                ]
+                before = state_path.read_bytes()
+                with self.assertRaises(ValueError):
+                    UPDATER.update_state(state_path, 1, operations)
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_unrelated_update_accepts_historical_reused_runtime_generations(self):
+        state = self.runtime_state(status="completed", bound=True)
+        state["tasks"]["compare_D1"]["attempts"].append({
+            "attempt_id": "attempt_002",
+            "status": "completed",
+            "attempt_dir": "attempts/compare_D1/attempt_002",
+            "output_file": "attempts/compare_D1/attempt_002/result.json",
+            "input_files": ["attempts/fetch_D1/attempt_002/result.json"],
+            "artifact_files": [],
+            "runtime_task_id": "ses_runtime_1",
+            "runtime_generation": 2,
+        })
+        state["checkpoint"] = "before"
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+
+            revision = UPDATER.update_state(
+                state_path,
+                1,
+                [{"op": "replace", "path": "/checkpoint", "value": "after"}],
             )
+
             updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(revision, 2)
+            self.assertEqual(updated["checkpoint"], "after")
+            attempts = updated["tasks"]["compare_D1"]["attempts"]
             self.assertEqual(
-                updated["tasks"]["compare_D2"]["attempts"][0]["runtime_generation"],
-                2,
+                [(attempt["runtime_task_id"], attempt["runtime_generation"]) for attempt in attempts],
+                [("ses_runtime_1", 1), ("ses_runtime_1", 2)],
             )
-
-            state_path.write_text(json.dumps(resumed_state("running")), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "previous runtime generation must be terminal"):
-                UPDATER.bind_runtime_task(
-                    state_path, 1, "compare_D2", "attempt_001", "ses_runtime_1"
-                )
-
-            state_path.write_text(json.dumps(resumed_state("completed")), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "next local generation 2"):
-                UPDATER.bind_runtime_task(
-                    state_path, 1, "compare_D2", "attempt_001", "ses_runtime_1", 1
-                )
 
     def test_terminal_attempt_cannot_be_relaunched_with_its_runtime(self):
         state = self.runtime_state(status="completed", bound=True)

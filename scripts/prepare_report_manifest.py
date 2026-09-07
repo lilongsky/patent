@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""Prepare a report manifest bound to the workflow's selected Judge.
+
+The coordinator owns this artifact.  The helper reads workflow state and
+selected upstream outputs, normalizes the Judge binding, and writes only the
+new report attempt's local ``report.json``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Mapping
+
+
+ATTEMPT_RE = re.compile(r"^attempt_\d{3}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SUMMARY_FIELDS = (
+    "claims_allowable",
+    "rejection_type",
+    "novelty_conclusion",
+    "inventive_step_conclusion",
+)
+PROVISIONAL_STATUSES = {"provisional", "indeterminate", "insufficient_coverage"}
+
+
+class ManifestError(ValueError):
+    """Raised when a report manifest cannot be prepared safely."""
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sha256_json(value: object) -> str:
+    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read_json(path: Path, label: str) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ManifestError(f"{label} is unreadable: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ManifestError(f"{label} must be a JSON object")
+    return value
+
+
+def _validate_workspace_root(value: Path) -> Path:
+    try:
+        root = value.resolve(strict=True)
+    except OSError as exc:
+        raise ManifestError(f"workspace_root is unreadable: {exc}") from exc
+    if not root.is_dir():
+        raise ManifestError("workspace_root must be a directory")
+    state = root / "workflow_state.json"
+    if state.is_symlink() or not state.is_file():
+        raise ManifestError("workspace_root must contain a regular workflow_state.json")
+    return root
+
+
+def _safe_path(root: Path, value: object, label: str, *, require_file: bool = False) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise ManifestError(f"{label} must be a non-empty task-relative path")
+    relative = Path(value)
+    if relative.is_absolute() or ".." in relative.parts or relative == Path("."):
+        raise ManifestError(f"{label} must stay within workspace_root")
+    current = root
+    for component in relative.parts:
+        current /= component
+        if current.is_symlink():
+            raise ManifestError(f"{label} contains an untrusted symlink")
+    try:
+        current.resolve(strict=False).relative_to(root)
+    except ValueError as exc:
+        raise ManifestError(f"{label} escapes workspace_root") from exc
+    if require_file and (current.is_symlink() or not current.is_file()):
+        raise ManifestError(f"{label} must be a regular file")
+    return current
+
+
+def _relative(root: Path, path: Path, label: str) -> str:
+    try:
+        return str(path.resolve(strict=False).relative_to(root))
+    except ValueError as exc:
+        raise ManifestError(f"{label} escapes workspace_root") from exc
+
+
+def _load_state(root: Path) -> dict[str, Any]:
+    return _read_json(root / "workflow_state.json", "workflow_state.json")
+
+
+def _attempt_by_id(task: Mapping[str, Any], attempt_id: str, label: str) -> dict[str, Any]:
+    attempts = task.get("attempts")
+    if not isinstance(attempts, list):
+        raise ManifestError(f"{label}.attempts must be an array")
+    matches = [item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id]
+    if len(matches) != 1:
+        raise ManifestError(f"{label} must contain exactly one attempt {attempt_id!r}")
+    return matches[0]
+
+
+def _validate_report_attempt(
+    state: Mapping[str, Any],
+    attempt_id: str,
+    attempt_dir: str,
+    *,
+    require_running: bool,
+) -> dict[str, Any]:
+    """Return the registered report attempt and, for writes, its live marker."""
+    if not isinstance(attempt_id, str) or not ATTEMPT_RE.fullmatch(attempt_id):
+        raise ManifestError("report attempt_id must match attempt_NNN")
+    expected_dir = f"attempts/report/{attempt_id}"
+    if attempt_dir != expected_dir:
+        raise ManifestError("report attempt_dir must match the registered attempt namespace")
+    tasks = state.get("tasks")
+    report_task = tasks.get("report") if isinstance(tasks, dict) else None
+    if not isinstance(report_task, dict) or report_task.get("agent") != "report":
+        raise ManifestError("workflow_state.tasks.report is required")
+    attempt = _attempt_by_id(report_task, attempt_id, "task 'report'")
+    if attempt.get("attempt_dir") != expected_dir:
+        raise ManifestError("report attempt_dir does not match its registered attempt")
+    if not require_running:
+        return attempt
+    if report_task.get("status") != "running" or report_task.get("selected_attempt") is not None:
+        raise ManifestError("report task must be an unselected running task")
+    if attempt.get("status") != "running":
+        raise ManifestError("report attempt must be running")
+    expected_output = f"{expected_dir}/report.md"
+    if attempt.get("output_file") != expected_output:
+        raise ManifestError("report running attempt output_file is not its attempt-local report.md")
+    input_files = attempt.get("input_files")
+    if not isinstance(input_files, list):
+        raise ManifestError("report running attempt input_files must be an array")
+    running = state.get("running_tasks")
+    if not isinstance(running, list):
+        raise ManifestError("workflow_state.running_tasks is required")
+    markers = [
+        marker for marker in running
+        if isinstance(marker, dict)
+        and marker.get("task_key") == "report"
+        and marker.get("attempt_id") == attempt_id
+    ]
+    if len(markers) != 1:
+        raise ManifestError("report running attempt requires exactly one matching running_tasks marker")
+    marker = markers[0]
+    if (
+        marker.get("status") != "running"
+        or marker.get("agent") != "report"
+        or marker.get("attempt_dir") != expected_dir
+        or marker.get("output_file") != expected_output
+        or marker.get("input_files") != input_files
+    ):
+        raise ManifestError("report running_tasks marker does not match its attempt")
+    return attempt
+
+
+def _validate_attempt_output(
+    root: Path,
+    task_key: str,
+    task: Mapping[str, Any],
+    *,
+    expected_agent: str,
+) -> tuple[dict[str, Any], Path, str, str]:
+    selected = task.get("selected_attempt")
+    if not isinstance(selected, str) or not ATTEMPT_RE.fullmatch(selected):
+        raise ManifestError(f"{task_key} selected_attempt is invalid")
+    if task.get("agent") != expected_agent:
+        raise ManifestError(f"{task_key} is not an {expected_agent} task")
+    attempt = _attempt_by_id(task, selected, f"task {task_key!r}")
+    if attempt.get("status") not in {"completed", "late_completed"}:
+        raise ManifestError(f"{task_key}/{selected} is not completed")
+    attempt_dir = attempt.get("attempt_dir")
+    expected_dir = f"attempts/{task_key}/{selected}"
+    if task_key.startswith("compare_"):
+        if not isinstance(attempt_dir, str) or not re.fullmatch(
+            rf"attempts/compare_[^/]+/{re.escape(selected)}", attempt_dir
+        ):
+            raise ManifestError(f"{task_key}/{selected} attempt_dir is not its immutable namespace")
+        expected_dir = attempt_dir
+    if attempt_dir != expected_dir or attempt.get("output_file") != f"{expected_dir}/result.json":
+        raise ManifestError(f"{task_key}/{selected} output is not its immutable attempt result.json")
+    result_hash = attempt.get("result_sha256")
+    if not isinstance(result_hash, str) or not SHA256_RE.fullmatch(result_hash):
+        raise ManifestError(f"{task_key}/{selected} result_sha256 is required")
+    output_file = attempt["output_file"]
+    output_path = _safe_path(root, output_file, f"{task_key}/{selected} output", require_file=True)
+    actual_hash = sha256_file(output_path)
+    if actual_hash != result_hash:
+        raise ManifestError(f"{task_key}/{selected} result_sha256 does not match output bytes")
+    result = _read_json(output_path, f"{task_key}/{selected} result")
+    if result.get("task_key") != task_key or result.get("attempt_id") != selected:
+        raise ManifestError(f"{task_key}/{selected} result identity does not match state")
+    return result, output_path, output_file, actual_hash
+
+
+def _selected_judge(root: Path, state: Mapping[str, Any]) -> tuple[dict[str, Any], Path, str, str, dict[str, Any]]:
+    tasks = state.get("tasks")
+    judge_task = tasks.get("judge") if isinstance(tasks, dict) else None
+    if not isinstance(judge_task, dict) or judge_task.get("status") != "completed":
+        raise ManifestError("workflow_state.tasks.judge must be a completed task")
+    judge, path, relative, digest = _validate_attempt_output(root, "judge", judge_task, expected_agent="judge")
+    return judge, path, relative, digest, judge_task
+
+
+def _validate_selected_judge_provenance(
+    root: Path,
+    state: Mapping[str, Any],
+    judge: Mapping[str, Any],
+) -> tuple[dict[str, Any], list[tuple[dict[str, Any], str, str]]]:
+    """Check the selected Judge's task-info, Feature, and Compare bindings."""
+    task_info_path = _safe_path(root, "task_info.json", "task_info", require_file=True)
+    task_info = _read_json(task_info_path, "task_info.json")
+    publication = task_info.get("publication_number")
+    if not isinstance(publication, str) or not publication:
+        raise ManifestError("task_info.publication_number is required")
+    if isinstance(state.get("task_id"), str) and state["task_id"] != publication:
+        raise ManifestError("workflow_state.task_id does not match task_info.publication_number")
+    if judge.get("task_id") != publication or judge.get("publication_number") != publication:
+        raise ManifestError("selected Judge identity does not match task_info.publication_number")
+    if (
+        judge.get("task_info_file") != "task_info.json"
+        or judge.get("task_info_sha256") != sha256_file(task_info_path)
+        or judge.get("claims_sha256") != sha256_json(task_info.get("claims"))
+    ):
+        raise ManifestError("selected Judge task_info/claims provenance does not match task_info.json")
+    if state.get("prior_art_cutoff_date") is not None and judge.get("prior_art_cutoff_date") != state["prior_art_cutoff_date"]:
+        raise ManifestError("selected Judge prior_art_cutoff_date does not match workflow state")
+
+    tasks = state.get("tasks")
+    feature_task = tasks.get("feature") if isinstance(tasks, dict) else None
+    if not isinstance(feature_task, dict):
+        raise ManifestError("workflow_state.tasks.feature is required")
+    feature, _path, feature_file, feature_hash = _validate_attempt_output(
+        root, "feature", feature_task, expected_agent="feature"
+    )
+    if (
+        judge.get("feature_result_file") != feature_file
+        or judge.get("feature_result_sha256") != feature_hash
+        or feature.get("retrieval_contract_version") != 3
+        or feature.get("feature_scope") != "claim_only"
+    ):
+        raise ManifestError("selected Judge Feature provenance is not the selected v3 claim_only result")
+
+    compares: list[tuple[dict[str, Any], str, str]] = []
+    for task_key, task in tasks.items() if isinstance(tasks, dict) else []:
+        if (
+            not isinstance(task_key, str)
+            or not isinstance(task, dict)
+            or task.get("agent") != "compare"
+            or task.get("reply_round_id") is not None
+            or task_key.startswith("reply-")
+            or task.get("selected_attempt") is None
+        ):
+            continue
+        compare, _path, compare_file, compare_hash = _validate_attempt_output(
+            root, task_key, task, expected_agent="compare"
+        )
+        compares.append((compare, compare_file, compare_hash))
+    compare_files = [item[1] for item in compares]
+    compare_hashes = [item[2] for item in compares]
+    if judge.get("compare_result_files") != compare_files or judge.get("compare_result_sha256s") != compare_hashes:
+        raise ManifestError("selected Judge Compare provenance does not match selected Compare outputs")
+    return task_info, compares
+
+
+def _validate_manifest_entries(root: Path, value: object, label: str) -> list[dict[str, str]]:
+    if not isinstance(value, list) or not value:
+        raise ManifestError(f"{label} must be a non-empty array")
+    normalized: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(value):
+        if not isinstance(entry, dict):
+            raise ManifestError(f"{label}[{index}] must be an object")
+        path_value, digest = entry.get("path"), entry.get("sha256")
+        if not isinstance(path_value, str) or not path_value:
+            raise ManifestError(f"{label}[{index}].path is required")
+        if path_value in seen:
+            raise ManifestError(f"{label}[{index}] duplicates {path_value!r}")
+        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+            raise ManifestError(f"{label}[{index}].sha256 is required")
+        path = _safe_path(root, path_value, f"{label}[{index}]", require_file=True)
+        if sha256_file(path) != digest:
+            raise ManifestError(f"{label}[{index}] SHA-256 does not match file bytes")
+        seen.add(path_value)
+        normalized.append({"path": path_value, "sha256": digest})
+    return normalized
+
+
+def _authoritative_summary(judge: Mapping[str, Any]) -> dict[str, Any]:
+    missing = [field for field in SUMMARY_FIELDS if field not in judge]
+    if missing:
+        raise ManifestError(f"selected Judge summary is missing {', '.join(missing)}")
+    for field in SUMMARY_FIELDS[1:]:
+        if not isinstance(judge[field], str) or not judge[field].strip():
+            raise ManifestError(f"selected Judge {field} must be a non-empty value")
+    claims_allowable = judge["claims_allowable"]
+    if claims_allowable is not None and type(claims_allowable) is not bool:
+        raise ManifestError("selected Judge claims_allowable must be boolean or null")
+    if claims_allowable is None and not (
+        judge.get("legal_conclusion_ready") is False
+        and judge.get("conclusion_status") in PROVISIONAL_STATUSES
+    ):
+        raise ManifestError("selected Judge null claims_allowable is not a declared provisional conclusion")
+    return {field: judge[field] for field in SUMMARY_FIELDS}
+
+
+def _merge_authoritative_binding(
+    manifest: dict[str, Any],
+    *,
+    selected_judge: dict[str, str],
+    judge_summary: dict[str, Any],
+) -> None:
+    existing_pointer = manifest.get("selected_judge")
+    if existing_pointer is not None:
+        if not isinstance(existing_pointer, dict):
+            raise ManifestError("report selected_judge must be an object")
+        for field in ("path", "sha256"):
+            if field in existing_pointer:
+                if existing_pointer[field] is None:
+                    raise ManifestError(f"report selected_judge.{field} is null")
+                if existing_pointer[field] != selected_judge[field]:
+                    raise ManifestError(f"report selected_judge.{field} is stale")
+    existing_summary = manifest.get("judge_summary")
+    if existing_summary is not None and not isinstance(existing_summary, dict):
+        raise ManifestError("report judge_summary must be an object")
+    if isinstance(existing_summary, dict):
+        for field, authoritative in judge_summary.items():
+            if field in existing_summary and existing_summary[field] is not None and existing_summary[field] != authoritative:
+                raise ManifestError(f"report judge_summary.{field} is stale")
+    manifest["selected_judge"] = dict(selected_judge)
+    manifest["judge_summary"] = dict(judge_summary)
+
+
+def build_manifest(
+    workspace_root: Path,
+    attempt_id: str,
+    *,
+    attempt_dir: str | None = None,
+    base_manifest: Mapping[str, Any] | None = None,
+    state: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a new manifest from a supplied existing report manifest."""
+    root = _validate_workspace_root(workspace_root)
+    if not isinstance(attempt_id, str) or not ATTEMPT_RE.fullmatch(attempt_id):
+        raise ManifestError("report attempt_id must match attempt_NNN")
+    expected_dir = f"attempts/report/{attempt_id}"
+    attempt_dir_value = attempt_dir or expected_dir
+    if attempt_dir_value != expected_dir:
+        raise ManifestError("report attempt_dir must be attempts/report/<attempt_id>")
+    destination_dir = _safe_path(root, attempt_dir_value, "report attempt_dir")
+    if not destination_dir.is_dir() or destination_dir.is_symlink():
+        raise ManifestError("report attempt_dir must already be an ordinary directory")
+    if base_manifest is None:
+        raise ManifestError("base report manifest is required")
+    if not isinstance(base_manifest, Mapping):
+        raise ManifestError("base report manifest must be an object")
+
+    workflow_state = state if state is not None else _load_state(root)
+    judge, _path, judge_file, judge_hash, _task = _selected_judge(root, workflow_state)
+    task_info, _compares = _validate_selected_judge_provenance(root, workflow_state, judge)
+    manifest: dict[str, Any] = copy.deepcopy(dict(base_manifest))
+    manifest.setdefault("schema_version", 1)
+    manifest.setdefault("contract_version", workflow_state.get("contract_version", 5))
+    manifest.setdefault("task_id", task_info.get("task_id", workflow_state.get("task_id")))
+    manifest.setdefault("publication_number", task_info.get("publication_number"))
+    manifest.setdefault("failed_paper_fulltexts", [])
+    if "selected_evidence_manifest" not in manifest:
+        manifest["selected_evidence_manifest"] = copy.deepcopy(judge.get("input_manifest") or judge.get("evidence_manifest"))
+    manifest["selected_evidence_manifest"] = _validate_manifest_entries(
+        root, manifest.get("selected_evidence_manifest"), "selected_evidence_manifest"
+    )
+    _merge_authoritative_binding(
+        manifest,
+        selected_judge={"path": judge_file, "sha256": judge_hash},
+        judge_summary=_authoritative_summary(judge),
+    )
+    return manifest
+
+
+def _collision(path: Path) -> ManifestError:
+    return ManifestError(f"report manifest output collision: {path}")
+
+
+def _install_immutable(path: Path, payload: bytes, *, replace_existing: bool = False) -> bool:
+    """Install bytes without clobbering a new retry destination."""
+    if path.exists() or path.is_symlink():
+        if path.is_symlink() or not path.is_file():
+            raise ManifestError(f"report manifest destination is not a regular file: {path}")
+        if path.read_bytes() == payload:
+            return False
+        if not replace_existing:
+            raise _collision(path)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("wb", dir=path.parent, prefix=".report-manifest-", delete=False) as handle:
+            temp_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            if replace_existing:
+                os.replace(temp_path, path)
+                temp_path = None
+            else:
+                os.link(temp_path, path)
+        except FileExistsError:
+            if not replace_existing and path.is_file() and not path.is_symlink() and path.read_bytes() == payload:
+                return False
+            raise _collision(path)
+        return True
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def prepare_report_manifest(
+    workspace_root: Path,
+    attempt_id: str,
+    *,
+    attempt_dir: str | None = None,
+    base_manifest: Mapping[str, Any] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    root = _validate_workspace_root(workspace_root)
+    expected_dir = f"attempts/report/{attempt_id}"
+    attempt_dir_value = attempt_dir or expected_dir
+    state = _load_state(root)
+    _validate_report_attempt(state, attempt_id, attempt_dir_value, require_running=not dry_run)
+    destination = _safe_path(root, f"{attempt_dir_value}/report.json", "report manifest output")
+    destination_exists = destination.exists() or destination.is_symlink()
+    auto_base = base_manifest is None
+    if not auto_base and destination_exists:
+        raise ManifestError("explicit base manifest requires an empty report attempt destination")
+    if auto_base:
+        if not destination_exists:
+            raise ManifestError("base report manifest is required when destination report.json is absent")
+        destination = _safe_path(root, f"{attempt_dir_value}/report.json", "base report manifest", require_file=True)
+        base_manifest = _read_json(destination, "base report manifest")
+    manifest = build_manifest(
+        root,
+        attempt_id,
+        attempt_dir=attempt_dir_value,
+        base_manifest=base_manifest,
+        state=state,
+    )
+    payload = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    installed = False if dry_run else _install_immutable(
+        destination,
+        payload,
+        replace_existing=auto_base and destination_exists,
+    )
+    return {
+        "status": "ready" if dry_run else ("prepared" if installed else "reused"),
+        "attempt_id": attempt_id,
+        "output_file": _relative(root, destination, "report manifest output"),
+        "selected_judge": manifest["selected_judge"],
+        "judge_summary": manifest["judge_summary"],
+        "manifest": manifest if dry_run else None,
+    }
+
+
+def _load_base_manifest(root: Path, value: str | None) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    path = _safe_path(root, value, "base report manifest", require_file=True)
+    relative = _relative(root, path, "base report manifest")
+    match = re.fullmatch(r"attempts/report/(attempt_\d{3})/report\.json", relative)
+    if match is None:
+        raise ManifestError("base report manifest must be a previous report attempt artifact")
+    state = _load_state(root)
+    tasks = state.get("tasks")
+    report_task = tasks.get("report") if isinstance(tasks, dict) else None
+    if not isinstance(report_task, dict):
+        raise ManifestError("workflow_state.tasks.report is required for base report manifest")
+    previous = _attempt_by_id(report_task, match.group(1), "base report task")
+    if previous.get("status") not in {"failed", "interrupted"}:
+        raise ManifestError("base report manifest must belong to a previous failed attempt")
+    if previous.get("attempt_dir") != f"attempts/report/{match.group(1)}":
+        raise ManifestError("base report manifest is outside its registered attempt")
+    return _read_json(path, "base report manifest")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace-root", required=True, type=Path)
+    parser.add_argument("--attempt-id", required=True)
+    parser.add_argument("--attempt-dir")
+    parser.add_argument(
+        "--base-manifest",
+        help="previous failed report.json for retry/recovery; omit for an existing live attempt-local report.json",
+    )
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        root = _validate_workspace_root(args.workspace_root)
+        base = _load_base_manifest(root, args.base_manifest)
+        result = prepare_report_manifest(
+            root,
+            args.attempt_id,
+            attempt_dir=args.attempt_dir,
+            base_manifest=base,
+            dry_run=args.dry_run,
+        )
+    except (ManifestError, OSError) as exc:
+        print(f"report manifest gate blocked: {exc}", file=sys.stderr)
+        return 2
+    result.pop("manifest", None)
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

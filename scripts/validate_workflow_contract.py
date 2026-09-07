@@ -2455,9 +2455,15 @@ def validate_judge_result(
         "rejection_type": global_type,
         "missing_features": global_missing,
     }
-    require(result.get("claims_allowable") == expected_global["claims_allowable"], f"{result_path}: global claims_allowable must derive from claim_results", errors)
-    require(result.get("rejection_type") == expected_global["rejection_type"], f"{result_path}: global rejection_type must derive from claim_results", errors)
-    require(result.get("missing_features") == expected_global["missing_features"], f"{result_path}: global missing_features must derive from claim_results", errors)
+    is_provisional = result.get("legal_conclusion_ready") is False and result.get("conclusion_status") in {"provisional", "indeterminate", "insufficient_coverage"}
+    if is_provisional:
+        require(result.get("claims_allowable") is None, f"{result_path}: provisional global claims_allowable must be null", errors)
+        require(result.get("rejection_type") in {None, "none"}, f"{result_path}: provisional global rejection_type must be null or none", errors)
+        require(result.get("missing_features") == expected_global["missing_features"], f"{result_path}: global missing_features must derive from claim_results", errors)
+    else:
+        require(result.get("claims_allowable") == expected_global["claims_allowable"], f"{result_path}: global claims_allowable must derive from claim_results", errors)
+        require(result.get("rejection_type") == expected_global["rejection_type"], f"{result_path}: global rejection_type must derive from claim_results", errors)
+        require(result.get("missing_features") == expected_global["missing_features"], f"{result_path}: global missing_features must derive from claim_results", errors)
     closest = result.get("closest_prior_art_id")
     if global_type == "no_prior_art":
         require(closest is None, f"{result_path}: no_prior_art cannot name a closest prior art", errors)

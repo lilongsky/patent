@@ -19,7 +19,7 @@
 - **论文证据命名空间**：论文逻辑 ID 使用 `NPL:{external_doc_id}`，文件名使用 `NPL_{external_doc_id}`，避免与专利文献冲突。
 - **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
 - **CF 法律边界**：Feature 的英文翻译/同义词仅供 Search 召回；Compare 的 `feature_text` 必须逐字等于 `claim_quote`，Judge 只读取已验证 Compare 和逐项 `claim_results`，不把多文献特征并集自动等同创造性结论。
-- **轻量可读报告输出**：`report` agent 按权利要求和 necessary F 在案件级 attempt 内直接生成中文 Markdown，逐项展示结论、逐字原文、忠实概括和无可定位原文；协调者校验 attempt-local draft、`report.json`/evidence manifest 和 selected Judge 后，原子发布根 `report.md` / `report.json`，再选择该 report attempt。
+- **轻量可读报告输出**：`report` agent 按权利要求和 necessary F 在案件级 attempt 内直接生成中文 Markdown，逐项展示结论、逐字原文、忠实概括和无可定位原文；协调者在 running attempt 已登记 marker 且 attempt-local `report.json` 已准备后，运行 `scripts/prepare_report_manifest.py` 从 state 的 selected Judge 机械规范化绑定，再校验 attempt-local draft、manifest/evidence manifest 和 selected Judge 后，原子发布根 `report.md` / `report.json`，再选择该 report attempt。
 - **回案答复**：可选分支在本地不可变导入前次通知书、申请人意见和权利要求，按需复用或重审既有 D1/D2，不改变普通审查结果，也不自动启动完整审查。
 - **主动补正一期**：独立于 `reply_rounds` 接收成对公开文本 PDF 与完整修改后权利要求；公开文本提供著录信息/说明书依据，修改后 claims 是主链唯一权利要求依据。输入、attempt、selected pointer 均按 SHA-256 绑定；一期明确记录 `article_33.status = "not_reviewed"`，不作超范围判断。
 
@@ -297,7 +297,7 @@ python3 scripts/validate_workflow_contract.py --task "/absolute/path/to/workspac
 
 ## 流程约束
 
-1. 协调者只调度、维护 `workflow_state.json` 和生成机器可读 `report.json`，不替 subagent 完成专属判断或工具调用；`report` agent 只写 attempt-local `report.md`，协调者校验 Markdown、manifest 和 selected Judge 后原子发布根 `report.md` / `report.json`。
+1. 协调者只调度、维护 `workflow_state.json` 和生成机器可读 `report.json`，不替 subagent 完成专属判断或工具调用；`report` agent 只写 attempt-local `report.md`，协调者校验 Markdown、manifest 和 selected Judge 后原子发布根 `report.md` / `report.json`。新报告 attempt 的目录由协调者登记并创建、写入完整 attempt-local `report.json`，并登记 matching `running_tasks` marker 后，运行 `python3 scripts/prepare_report_manifest.py --workspace-root "{workspace_root}" --attempt-id "{attempt_id}" --attempt-dir "attempts/report/{attempt_id}"`；helper 会从该文件和 state 的 selected Judge 机械同步 Judge 绑定并原子替换。retry/recovery 才用 `--base-manifest attempts/report/<previous-failed>/report.json`，且新目标必须为空；无 base 且目标不存在、stale 值、终态/旧 attempt 或 marker 缺失都会拒绝。
 2. `task_info.json.prior_art_cutoff_date` 是日期边界唯一权威值；builder 通过受控 state helper 写入/校验 `workflow_state.json` 的同值镜像。`search` 只能在该值已核验后启动，不能用当前日期或目标专利公开日兜底。
 3. EPO CQL 必须使用英文和 OPS 支持的语法；prox 写作 `ta=foo prox/distance<=3 ta=bar`。
 4. `screen.need_fulltext` 非空时，每篇 selected F 校验成功后立即启动对应 `compare`，不等待同轮其余 `fetch`；必须等待本轮全部 `fetch` / `compare` 汇合后才能创建下一轮。

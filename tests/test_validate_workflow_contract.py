@@ -866,7 +866,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
     def test_coordinator_reconciles_cancelled_search_before_retry(self):
         text = (SCRIPT.parents[1] / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
         self.assertIn("`Task cancelled` 不是终态", text)
-        self.assertIn("复用同一 session 时 generation 加一", text)
+        self.assertIn("再次调用必须使用新 attempt、新 native runtime ID/session 和 `runtime_generation=1`", text)
 
     def test_search_uses_codex_mcp_tool_names(self):
         text = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
@@ -907,6 +907,10 @@ class RetrievalContractValidationTest(unittest.TestCase):
         self.assertIn("`apno`/application number", screen)
         self.assertIn("不得仅凭标题相似猜 family", screen)
         self.assertIn("不得分类为 duplicate", screen)
+        self.assertIn("EPO fallback 的候选身份不得套用 PatSnap 的命名空间规则", screen)
+        self.assertIn("逐字等于对应 EPO `SearchOutput.results[*].id`", screen)
+        self.assertIn("禁止添加 `patent_id:` 或 `pn:` 前缀", screen)
+        self.assertIn("输出时必须映射回本轮 raw `candidate_key`", screen)
         self.assertNotIn("新 attempt 必须输出", screen)
         self.assertNotIn('"coverage_observations": {}', screen)
 

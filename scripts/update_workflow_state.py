@@ -1173,6 +1173,23 @@ def validate_runtime_binding_transition(
                 f"task attempt {key!r}: runtime binding is immutable; create a new attempt"
             )
 
+    original_runtime_task_ids = {binding[0] for binding in original_bindings.values()}
+    new_bindings_by_runtime_id: dict[str, list[tuple[str, str]]] = {}
+    for key, binding in projected_bindings.items():
+        if key in original_bindings:
+            continue
+        if binding[1] != 1:
+            raise ValueError(
+                f"task attempt {key!r}: new runtime binding must use runtime_generation 1"
+            )
+        new_bindings_by_runtime_id.setdefault(binding[0], []).append(key)
+    for runtime_task_id, keys in new_bindings_by_runtime_id.items():
+        if runtime_task_id in original_runtime_task_ids or len(keys) > 1:
+            raise ValueError(
+                f"runtime_task_id {runtime_task_id!r} cannot be bound to a second attempt; "
+                "use a new runtime task/session"
+            )
+
     original_running = original.get("running_tasks")
     for marker in original_running if isinstance(original_running, list) else []:
         task_key = marker.get("task_key") if isinstance(marker, dict) else None
@@ -1558,27 +1575,48 @@ def bind_runtime_task(
                 )
             return _NO_STATE_CHANGE
 
-        history: list[tuple[int, str, object]] = []
-        for prior_task in tasks.values():
+        if runtime_generation is not None and runtime_generation != 1:
+            raise ValueError("new runtime binding must use runtime_generation 1")
+
+        for prior_task_key, prior_task in tasks.items():
             if not isinstance(prior_task, dict):
                 continue
-            prior_agent = prior_task.get("agent")
             prior_attempts = prior_task.get("attempts")
             for prior_attempt in prior_attempts if isinstance(prior_attempts, list) else []:
-                binding = _runtime_binding(prior_attempt, "prior task attempt")
+                if (
+                    prior_task_key == task_key
+                    and isinstance(prior_attempt, dict)
+                    and prior_attempt.get("attempt_id") == attempt_id
+                ):
+                    continue
+                binding = _runtime_binding(
+                    prior_attempt,
+                    "prior task attempt "
+                    f"{(prior_task_key, prior_attempt.get('attempt_id') if isinstance(prior_attempt, dict) else None)!r}",
+                )
                 if binding is not None and binding[0] == runtime_task_id:
-                    history.append((binding[1], str(prior_agent), prior_attempt.get("status")))
-        if history:
-            if any(agent != task.get("agent") for _generation, agent, _status in history):
-                raise ValueError("runtime task/session may only be resumed by the same agent")
-            if any(status not in TERMINAL_ATTEMPT_STATUSES for _generation, _agent, status in history):
-                raise ValueError("previous runtime generation must be terminal before resume")
-        next_generation = max((generation for generation, _agent, _status in history), default=0) + 1
-        if runtime_generation is not None and runtime_generation != next_generation:
-            raise ValueError(
-                f"runtime_generation must equal next local generation {next_generation}"
+                    raise ValueError(
+                        "runtime task/session is already bound to another attempt; "
+                        "use a new runtime task/session"
+                    )
+
+        for prior_marker_index, prior_marker in enumerate(running):
+            if (
+                isinstance(prior_marker, dict)
+                and prior_marker.get("task_key") == task_key
+                and prior_marker.get("attempt_id") == attempt_id
+            ):
+                continue
+            binding = _runtime_binding(
+                prior_marker, f"prior running task marker #{prior_marker_index + 1}"
             )
-        requested = (runtime_task_id, next_generation)
+            if binding is not None and binding[0] == runtime_task_id:
+                raise ValueError(
+                    "runtime task/session is already bound to another attempt; "
+                    "use a new runtime task/session"
+                )
+
+        requested = (runtime_task_id, 1)
 
         task_token = json_pointer_token(task_key)
         return [

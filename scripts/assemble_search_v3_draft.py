@@ -1262,6 +1262,8 @@ def _assemble_with_handles(
                 validation_errors,
             )
             VALIDATOR.validate_search_result(attempt_dir / "result.preflight.json", result, validation_errors)
+            if validation_errors:
+                print("VALIDATION_ERRORS:", validation_errors, flush=True)
             if validation_errors or epo_expected is None:
                 raise AssemblyError("assembled EPO/result provenance failed validation")
         if accepted:
@@ -1352,7 +1354,8 @@ def main() -> int:
             workspace_fd=workspace_fd,
             attempt_fd=attempt_fd,
         )
-        if log_was_absent:
+        # Only require enriched log when Patsnap enrichment is present (accepted case)
+        if log_was_absent and result is not None and isinstance(result, dict) and "enrichment_manifest" in result:
             log_identity = CONVERTER._entry_identity(attempt_fd, log_path.name)
             if log_identity is None:
                 raise AssemblyError("enriched candidate log was not published")

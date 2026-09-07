@@ -127,6 +127,8 @@ accepted PatSnap v3 只有以下顺序完整成立时才可输出：`Search/P002
 
 Screen v3 必须为每条候选排名输出 `provider`、`query_id`、`candidate_key`、`rank`、`evidence_file`。EPO 每个 query 只允许 rank 1–80；PatSnap 每个 query 默认只允许 1–100，只有同一 `query_id` 的 M3 P002 evidence 已按有序 probe 记录两次连续 `total > 100`、再有一次 `1..150` probe 成功后才允许 101–150；`total > 150` 本身不能 accepted。不得把另一个 query 的 cap 借给当前 query。`evidence_file` 必须能回指 selected Search artifact；PatSnap 还必须与 enriched log 的同 query provenance 一致。
 
+EPO fallback 的候选身份不得套用 PatSnap 的命名空间规则：`candidate_rankings[*].candidate_key` 必须按 accepted query 及 raw result 顺序，逐字等于对应 EPO `SearchOutput.results[*].id`（例如 `US20020107727A1`），禁止添加 `patent_id:` 或 `pn:` 前缀、改写大小写或做其他规范化。`high_relevance`、`low_relevance`、`not_relevant`、`duplicate_doc_ids`、`unassessed`、`excluded_results`、`new_candidate_doc_ids` 以及全文队列中的 `doc_id` 必须复用本轮排名里的同一个 raw `candidate_key`。若输入的 `known_doc_ids` 使用带前缀形式，只可在内部规范化后判断重复，输出时必须映射回本轮 raw `candidate_key`。PatSnap 分支仍逐字继承 enriched candidate log 中带命名空间的 `candidate_key`，不得反向改成 EPO 规则。
+
 v3 结果只增加最小 pointer，不复制事实；`prior_art_cutoff_date`、`input_manifest` 和 `evidence_manifest` 仅由 state/input 绑定，禁止作为 Screen 结果字段：
 
 ```json

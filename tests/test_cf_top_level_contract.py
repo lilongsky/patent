@@ -618,6 +618,24 @@ class CFTopLevelContractTest(unittest.TestCase):
         self.assertTrue(any("conclusion is not derived" in message for message in messages))
         self.assertTrue(any("global missing_features must derive" in message for message in messages))
 
+    def test_provisional_judge_retains_coverage_checks(self):
+        root = self.make_workspace()
+        path = self.result_path(root, "judge")
+        judge = json.loads(path.read_text(encoding="utf-8"))
+        judge.update(legal_conclusion_ready=False, conclusion_status="insufficient_coverage",
+                     claims_allowable=None, rejection_type="none")
+        write_json(path, judge)
+        self.assertEqual(self.validate(root), [])
+        for field, value, message in (
+            ("claims_allowable", True, "provisional global claims_allowable must be null"),
+            ("rejection_type", "novelty", "provisional global rejection_type"),
+            ("missing_features", ["F1"], "global missing_features must derive"),
+        ):
+            with self.subTest(field=field):
+                invalid = dict(judge, **{field: value})
+                write_json(path, invalid)
+                self.assertTrue(any(message in error for error in self.validate(root)))
+
     def test_union_without_combination_evidence_cannot_be_inventive_step(self):
         root = self.make_workspace([("D1", ["full", "missing"]), ("D2", ["missing", "full"])])
         path = self.result_path(root, "judge")
