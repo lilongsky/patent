@@ -16,6 +16,7 @@ import tomllib
 import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any, Mapping
 from xml.etree import ElementTree as ET
 
 
@@ -87,6 +88,13 @@ PROACTIVE_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
 assert PROACTIVE_VALIDATOR_SPEC and PROACTIVE_VALIDATOR_SPEC.loader
 PROACTIVE_VALIDATOR = importlib.util.module_from_spec(PROACTIVE_VALIDATOR_SPEC)
 PROACTIVE_VALIDATOR_SPEC.loader.exec_module(PROACTIVE_VALIDATOR)
+SUGGESTIONS_PATH = ROOT / "scripts" / "report_search_suggestions.py"
+SUGGESTIONS_SPEC = importlib.util.spec_from_file_location(
+    "report_search_suggestions", SUGGESTIONS_PATH
+)
+assert SUGGESTIONS_SPEC and SUGGESTIONS_SPEC.loader
+SUGGESTIONS = importlib.util.module_from_spec(SUGGESTIONS_SPEC)
+SUGGESTIONS_SPEC.loader.exec_module(SUGGESTIONS)
 FETCH_RESULT_CONTRACT = _strict_json_loads(
     (SKILLS_DIR / "fetch-document/references/result-contract.json").read_text(encoding="utf-8")
 )
@@ -1025,6 +1033,298 @@ def _derive_effective_coverage_gap(task_dir: Path, state: dict, errors: list[str
         errors.append(f"{task_dir}/workflow_state.json: state coverage_gap_exists=false contradicts selected screening evidence")
     return derived
 
+
+def _report_selected_feature_ids(task_dir: Path, state: Mapping[str, Any], errors: list[str]) -> list[str]:
+    """Read the selected claim-only Feature IDs for report gate validation."""
+    tasks = state.get("tasks") if isinstance(state, Mapping) else None
+    feature_task = tasks.get("feature") if isinstance(tasks, Mapping) else None
+    if not isinstance(feature_task, Mapping):
+        return []
+    selected = feature_task.get("selected_attempt")
+    attempts = feature_task.get("attempts")
+    attempt = next(
+        (item for item in attempts if isinstance(item, Mapping) and item.get("attempt_id") == selected),
+        None,
+    ) if isinstance(attempts, list) and isinstance(selected, str) else None
+    output = resolve_under(task_dir, attempt.get("output_file"), f"{task_dir}/workflow_state.json: report Feature", errors) if isinstance(attempt, Mapping) else None
+    result = load_json(output, errors) if output is not None and output.is_file() else None
+    items = result.get("atomic_features") if isinstance(result, Mapping) else None
+    return [
+        item["id"]
+        for item in items
+        if isinstance(item, Mapping) and isinstance(item.get("id"), str) and item["id"]
+    ] if isinstance(items, list) else []
+
+
+def _report_selected_feature_records(task_dir: Path, state: Mapping[str, Any], errors: list[str]) -> list[dict[str, Any]]:
+    """Read selected Feature records for carrier/semantic target filtering."""
+    tasks = state.get("tasks") if isinstance(state, Mapping) else None
+    feature_task = tasks.get("feature") if isinstance(tasks, Mapping) else None
+    if not isinstance(feature_task, Mapping):
+        return []
+    selected = feature_task.get("selected_attempt")
+    attempts = feature_task.get("attempts")
+    attempt = next(
+        (item for item in attempts if isinstance(item, Mapping) and item.get("attempt_id") == selected),
+        None,
+    ) if isinstance(attempts, list) and isinstance(selected, str) else None
+    output = resolve_under(task_dir, attempt.get("output_file"), f"{task_dir}/workflow_state.json: report Feature", errors) if isinstance(attempt, Mapping) else None
+    result = load_json(output, errors) if output is not None and output.is_file() else None
+    items = result.get("atomic_features") if isinstance(result, Mapping) else None
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def _report_selected_compare_results(task_dir: Path, state: Mapping[str, Any], errors: list[str]) -> list[dict[str, Any]]:
+    """Read selected root Compare outputs used by the selected Judge."""
+    tasks = state.get("tasks") if isinstance(state, Mapping) else None
+    results: list[dict[str, Any]] = []
+    for task_key, task in tasks.items() if isinstance(tasks, Mapping) else []:
+        if not isinstance(task_key, str) or not isinstance(task, Mapping) or task.get("agent") != "compare":
+            continue
+        if task.get("reply_round_id") is not None or task_key.startswith("reply-"):
+            continue
+        selected = task.get("selected_attempt")
+        attempts = task.get("attempts")
+        attempt = next(
+            (item for item in attempts if isinstance(item, Mapping) and item.get("attempt_id") == selected),
+            None,
+        ) if isinstance(attempts, list) and isinstance(selected, str) else None
+        output = resolve_under(task_dir, attempt.get("output_file"), f"{task_dir}/workflow_state.json: report Compare {task_key}", errors) if isinstance(attempt, Mapping) else None
+        result = load_json(output, errors) if output is not None and output.is_file() else None
+        if isinstance(result, dict):
+            results.append(result)
+    return results
+
+
+_FOLLOW_UP_TITLE_RE = re.compile(
+    r"^(?:(?:[（(](?:[0-9]+(?:[.．][0-9]+)*|[一二三四五六七八九十百千万]+)[）)][ \t]*|(?:[0-9]+(?:[.．][0-9]+)*|[一二三四五六七八九十百千万]+)(?:[.．、)）]|[ \t]+)))[ \t]*后续检索建议$"
+)
+
+
+def _markdown_all_atx_headings(text: str) -> list[tuple[int, int, int, str]]:
+    """Return ATX headings outside fenced code blocks.
+
+    The offsets include the complete heading line, which lets the caller
+    retain nested headings and ordinary report text while finding a section's
+    end at the next heading of the same or a higher level.
+    """
+
+    headings: list[tuple[int, int, int, str]] = []
+    offset = 0
+    fence_char: str | None = None
+    fence_length = 0
+    for line in text.splitlines(keepends=True):
+        raw = line.rstrip("\r\n")
+        stripped = raw.lstrip(" \t")
+        if fence_char is not None:
+            if re.fullmatch(rf"{re.escape(fence_char)}{{{fence_length},}}[ \t]*", stripped):
+                fence_char = None
+                fence_length = 0
+            offset += len(line)
+            continue
+        fence = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence is not None:
+            fence_char = fence.group(1)[0]
+            fence_length = len(fence.group(1))
+            offset += len(line)
+            continue
+        match = re.match(r"^(#{1,6})[ \t]+(.+?)[ \t]*$", stripped)
+        if match is not None:
+            title = re.sub(r"[ \t]+#+[ \t]*$", "", match.group(2)).strip()
+            headings.append((offset, offset + len(line), len(match.group(1)), title))
+        offset += len(line)
+    return headings
+
+
+def _markdown_atx_headings(text: str) -> list[tuple[int, int, int, str]]:
+    """Return matching follow-up headings outside fenced code blocks."""
+
+    return [
+        item
+        for item in _markdown_all_atx_headings(text)
+        if _FOLLOW_UP_TITLE_RE.fullmatch(item[3]) or item[3] == "后续检索建议"
+    ]
+
+
+def _fenced_block_contents(text: str) -> list[str]:
+    """Return complete fenced block bodies, trimming only delimiter newlines."""
+
+    contents: list[str] = []
+    lines = text.splitlines(keepends=True)
+    index = 0
+    while index < len(lines):
+        stripped = lines[index].lstrip(" \t")
+        opening = re.match(r"^(`{3,}|~{3,})", stripped)
+        if opening is None:
+            index += 1
+            continue
+        fence_char = opening.group(1)[0]
+        fence_length = len(opening.group(1))
+        index += 1
+        body: list[str] = []
+        while index < len(lines):
+            candidate = lines[index].rstrip("\r\n").lstrip(" \t")
+            if re.fullmatch(rf"{re.escape(fence_char)}{{{fence_length},}}[ \t]*", candidate):
+                value = "".join(body)
+                if value.endswith("\n"):
+                    value = value[:-1]
+                    if value.endswith("\r"):
+                        value = value[:-1]
+                contents.append(value)
+                index += 1
+                break
+            body.append(lines[index])
+            index += 1
+        else:
+            # An unclosed fence is reported by the existing strict Markdown
+            # checks; it is not a candidate exact query block here.
+            break
+    return contents
+
+
+def _validate_report_follow_up_search(
+    manifest: Path,
+    text: str,
+    payload: Mapping[str, Any],
+    *,
+    state: Mapping[str, Any] | None,
+    task_dir: Path | None,
+    errors: list[str],
+) -> None:
+    """Verify the optional gate and its conditional Markdown projection."""
+    # Completed legacy manifests predate this field.  They remain readable;
+    # prepare_report_manifest is the writer that makes it mandatory for new
+    # manifests.
+    if "follow_up_search" not in payload:
+        return
+    selected_judge_result: Mapping[str, Any] | None = None
+    compares: list[dict[str, Any]] = []
+    feature_ids: list[str] = []
+    feature_records: list[dict[str, Any]] = []
+    if isinstance(state, Mapping) and isinstance(task_dir, Path):
+        tasks = state.get("tasks")
+        judge_task = tasks.get("judge") if isinstance(tasks, Mapping) else None
+        selected = judge_task.get("selected_attempt") if isinstance(judge_task, Mapping) else None
+        attempts = judge_task.get("attempts") if isinstance(judge_task, Mapping) else None
+        attempt = next(
+            (item for item in attempts if isinstance(item, Mapping) and item.get("attempt_id") == selected),
+            None,
+        ) if isinstance(attempts, list) and isinstance(selected, str) else None
+        judge_path = resolve_under(task_dir, attempt.get("output_file"), f"{manifest}: selected Judge", errors) if isinstance(attempt, Mapping) else None
+        judge_result = load_json(judge_path, errors) if judge_path is not None and judge_path.is_file() else None
+        selected_judge_result = judge_result if isinstance(judge_result, Mapping) else None
+        compares = _report_selected_compare_results(task_dir, state, errors)
+        feature_ids = _report_selected_feature_ids(task_dir, state, errors)
+        feature_records = _report_selected_feature_records(task_dir, state, errors)
+    if selected_judge_result is None:
+        # The shape is still checked when this API is used for a legacy or
+        # standalone report with no workflow state.  Gate recomputation waits
+        # for the authoritative selected Judge in the full task validator.
+        try:
+            normalized = SUGGESTIONS.normalize_and_validate_follow_up_search(
+                payload.get("follow_up_search"),
+                label=f"{manifest}: follow_up_search",
+            )
+        except SUGGESTIONS.SearchExpressionError as exc:
+            errors.append(f"{manifest}: {exc}")
+            return
+    else:
+        expected_gate = SUGGESTIONS.derive_follow_up_search_gate(
+            selected_judge_result,
+            compares,
+            state,
+            feature_records=feature_records,
+        )
+        expected_targets = SUGGESTIONS.derive_follow_up_target_features(
+            selected_judge_result,
+            feature_ids,
+            state,
+            compares,
+            feature_records=feature_records,
+        )
+        try:
+            normalized = SUGGESTIONS.normalize_and_validate_follow_up_search(
+                payload.get("follow_up_search"),
+                expected_gate=expected_gate,
+                expected_targets=expected_targets,
+                selected_feature_ids=feature_ids,
+                label=f"{manifest}: follow_up_search",
+            )
+        except SUGGESTIONS.SearchExpressionError as exc:
+            errors.append(f"{manifest}: {exc}")
+            return
+    require(
+        payload.get("follow_up_search") == normalized,
+        f"{manifest}: follow_up_search expressions must use canonical exact strings",
+        errors,
+    )
+    follow_up = normalized
+    headings = _markdown_atx_headings(text)
+
+    def section_text() -> str | None:
+        if len(headings) != 1:
+            return None
+        _heading_start, heading_end, heading_level, _title = headings[0]
+        # ``headings`` contains only follow-up title headings, so find the
+        # section boundary against every ATX heading in the same fenced-aware
+        # scan rather than treating a nested purpose heading as a boundary.
+        all_headings = _markdown_all_atx_headings(text)
+        next_heading = next(
+            (
+                heading_start
+                for heading_start, _end, level, _name in all_headings
+                if heading_start >= heading_end and level <= heading_level
+            ),
+            None,
+        )
+        end = next_heading if next_heading is not None else len(text)
+        return text[heading_end:end]
+
+    if follow_up.get("required") is True:
+        rendered_section = section_text()
+        require(
+            rendered_section is not None,
+            f"{manifest.with_suffix('.md')}: required follow-up section is missing or duplicated",
+            errors,
+        )
+        if rendered_section is None:
+            rendered_section = ""
+        fenced_values = _fenced_block_contents(rendered_section)
+        for index, suggestion in enumerate(follow_up.get("suggestions", [])):
+            if not isinstance(suggestion, Mapping):
+                continue
+            label = f"{manifest}: follow_up_search.suggestions[{index}]"
+            for field in ("search_purpose", "query_zh", "query_en"):
+                value = suggestion.get(field)
+                if isinstance(value, str):
+                    if field in {"query_zh", "query_en"}:
+                        require(
+                            value in fenced_values,
+                            f"{manifest.with_suffix('.md')}: {label} {field} is not rendered as an exact fenced expression",
+                            errors,
+                        )
+                        continue
+                    require(
+                        value in rendered_section,
+                        f"{manifest.with_suffix('.md')}: {label} {field} is not rendered in the follow-up section",
+                        errors,
+                    )
+            targets = suggestion.get("target_features")
+            for target in targets if isinstance(targets, list) else []:
+                if isinstance(target, str):
+                    target_re = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(target)}(?![A-Za-z0-9_])")
+                    require(
+                        target_re.search(rendered_section) is not None,
+                        f"{manifest.with_suffix('.md')}: {label} target feature {target!r} is not rendered in the follow-up section",
+                        errors,
+                    )
+    else:
+        require(
+            not headings,
+            f"{manifest.with_suffix('.md')}: follow-up section must be omitted when required=false",
+            errors,
+        )
+
 def validate_report_markdown(path: Path, errors: list[str], *, state: dict | None = None, task_dir: Path | None = None, strict: bool = False) -> None:
     try:
         text = path.read_text(encoding="utf-8")
@@ -1177,6 +1477,18 @@ def validate_report_markdown(path: Path, errors: list[str], *, state: dict | Non
         if isinstance(summary, dict) and isinstance(judge_result, dict):
             for field in required_summary:
                 require(summary.get(field) == judge_result.get(field), f"{manifest}: judge_summary.{field} disagrees with selected Judge", errors)
+    if strict:
+        schema_version = payload.get("schema_version")
+        if isinstance(schema_version, int) and schema_version >= 2:
+            require("follow_up_search" in payload, f"{manifest}: schema_version >= 2 requires follow_up_search", errors)
+        _validate_report_follow_up_search(
+            manifest,
+            text,
+            payload,
+            state=state,
+            task_dir=task_dir,
+            errors=errors,
+        )
 
 def resolve_under(root: Path, relative: object, label: str, errors: list[str]) -> Path | None:
     if not isinstance(relative, str) or not relative:

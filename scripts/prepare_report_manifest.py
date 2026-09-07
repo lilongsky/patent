@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -29,6 +30,13 @@ SUMMARY_FIELDS = (
     "inventive_step_conclusion",
 )
 PROVISIONAL_STATUSES = {"provisional", "indeterminate", "insufficient_coverage"}
+
+
+SUGGESTIONS_PATH = Path(__file__).with_name("report_search_suggestions.py")
+SUGGESTIONS_SPEC = importlib.util.spec_from_file_location("report_search_suggestions", SUGGESTIONS_PATH)
+assert SUGGESTIONS_SPEC and SUGGESTIONS_SPEC.loader
+SUGGESTIONS = importlib.util.module_from_spec(SUGGESTIONS_SPEC)
+SUGGESTIONS_SPEC.loader.exec_module(SUGGESTIONS)
 
 
 class ManifestError(ValueError):
@@ -304,6 +312,16 @@ def _authoritative_summary(judge: Mapping[str, Any]) -> dict[str, Any]:
     if missing:
         raise ManifestError(f"selected Judge summary is missing {', '.join(missing)}")
     for field in SUMMARY_FIELDS[1:]:
+        if field == "rejection_type" and judge[field] is None:
+            # A provisional/indeterminate Judge is allowed to leave the
+            # case-level rejection type unresolved.  Preserve that
+            # authoritative null instead of manufacturing ``none``.
+            if not (
+                judge.get("legal_conclusion_ready") is False
+                and judge.get("conclusion_status") in PROVISIONAL_STATUSES
+            ):
+                raise ManifestError("selected Judge null rejection_type is not a declared provisional conclusion")
+            continue
         if not isinstance(judge[field], str) or not judge[field].strip():
             raise ManifestError(f"selected Judge {field} must be a non-empty value")
     claims_allowable = judge["claims_allowable"]
@@ -370,9 +388,34 @@ def build_manifest(
 
     workflow_state = state if state is not None else _load_state(root)
     judge, _path, judge_file, judge_hash, _task = _selected_judge(root, workflow_state)
-    task_info, _compares = _validate_selected_judge_provenance(root, workflow_state, judge)
+    task_info, compare_records = _validate_selected_judge_provenance(root, workflow_state, judge)
+    # Re-read the already selected/validated Feature only to obtain the
+    # authoritative F-ID universe used by the follow-up target gate.  The
+    # actual Feature/Compare provenance checks remain centralized above.
+    tasks = workflow_state.get("tasks")
+    feature_task = tasks.get("feature") if isinstance(tasks, dict) else None
+    feature_ids: list[str] = []
+    feature_records: list[dict[str, Any]] = []
+    if isinstance(feature_task, dict):
+        feature, _feature_path, _feature_file, _feature_hash = _validate_attempt_output(
+            root, "feature", feature_task, expected_agent="feature"
+        )
+        feature_items = feature.get("atomic_features")
+        if isinstance(feature_items, list):
+            feature_records = [item for item in feature_items if isinstance(item, dict)]
+            feature_ids = [
+                item["id"]
+                for item in feature_items
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+            ]
     manifest: dict[str, Any] = copy.deepcopy(dict(base_manifest))
-    manifest.setdefault("schema_version", 1)
+    # Version 2 identifies manifests produced after the follow-up-search
+    # contract was introduced.  A previous schema-1 retry base is upgraded
+    # in the new attempt; historical completed artifacts remain readable.
+    manifest["schema_version"] = max(
+        manifest.get("schema_version", 1) if isinstance(manifest.get("schema_version", 1), int) else 1,
+        2,
+    )
     manifest.setdefault("contract_version", workflow_state.get("contract_version", 5))
     manifest.setdefault("task_id", task_info.get("task_id", workflow_state.get("task_id")))
     manifest.setdefault("publication_number", task_info.get("publication_number"))
@@ -387,7 +430,113 @@ def build_manifest(
         selected_judge={"path": judge_file, "sha256": judge_hash},
         judge_summary=_authoritative_summary(judge),
     )
+    expected_gate = SUGGESTIONS.derive_follow_up_search_gate(
+        judge,
+        [compare for compare, _path, _hash in compare_records],
+        workflow_state,
+        feature_records=feature_records,
+    )
+    expected_targets = SUGGESTIONS.derive_follow_up_target_features(
+        judge,
+        feature_ids,
+        workflow_state,
+        [compare for compare, _path, _hash in compare_records],
+        feature_records=feature_records,
+    )
+    supplied_follow_up = manifest.get("follow_up_search")
+    if supplied_follow_up is None:
+        if expected_gate.get("required") is True:
+            raise ManifestError(
+                "report follow_up_search is required when the recomputed gate requires suggestions"
+            )
+        supplied_follow_up = {
+            "required": False,
+            "reason": expected_gate["reason"],
+            "suggestions": [],
+        }
+    try:
+        manifest["follow_up_search"] = SUGGESTIONS.normalize_and_validate_follow_up_search(
+            supplied_follow_up,
+            expected_gate=expected_gate,
+            expected_targets=expected_targets,
+            selected_feature_ids=feature_ids,
+            label="report follow_up_search",
+        )
+    except SUGGESTIONS.SearchExpressionError as exc:
+        raise ManifestError(str(exc)) from exc
     return manifest
+
+
+def discover_follow_up_context(
+    workspace_root: Path,
+    attempt_id: str,
+    *,
+    attempt_dir: str | None = None,
+) -> dict[str, Any]:
+    """Read the selected evidence and return the coordinator's gate context.
+
+    This is a read-only discovery step.  It validates the same selected Judge,
+    Feature, and Compare provenance as manifest preparation, but it does not
+    require coordinator-authored query expressions and never writes
+    ``report.json``.  A required gate intentionally returns an empty
+    ``suggestions`` array here; that shape is discovery output, not a publishable
+    report payload.
+    """
+
+    root = _validate_workspace_root(workspace_root)
+    expected_dir = f"attempts/report/{attempt_id}"
+    attempt_dir_value = attempt_dir or expected_dir
+    state = _load_state(root)
+    _validate_report_attempt(state, attempt_id, attempt_dir_value, require_running=True)
+    judge, _path, judge_file, judge_hash, _task = _selected_judge(root, state)
+    task_info, compare_records = _validate_selected_judge_provenance(root, state, judge)
+
+    tasks = state.get("tasks")
+    feature_task = tasks.get("feature") if isinstance(tasks, dict) else None
+    feature_ids: list[str] = []
+    feature_records: list[dict[str, Any]] = []
+    if isinstance(feature_task, dict):
+        feature, _feature_path, _feature_file, _feature_hash = _validate_attempt_output(
+            root, "feature", feature_task, expected_agent="feature"
+        )
+        feature_items = feature.get("atomic_features")
+        if isinstance(feature_items, list):
+            feature_records = [item for item in feature_items if isinstance(item, dict)]
+            feature_ids = [
+                item["id"]
+                for item in feature_items
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+            ]
+
+    compare_results = [compare for compare, _path, _hash in compare_records]
+    gate = SUGGESTIONS.derive_follow_up_search_gate(
+        judge,
+        compare_results,
+        state,
+        feature_records=feature_records,
+    )
+    targets = SUGGESTIONS.derive_follow_up_target_features(
+        judge,
+        feature_ids,
+        state,
+        compare_results,
+        feature_records=feature_records,
+    )
+    return {
+        "status": "ready",
+        "attempt_id": attempt_id,
+        "output_file": f"{attempt_dir_value}/report.json",
+        "selected_judge": {"path": judge_file, "sha256": judge_hash},
+        "judge_summary": _authoritative_summary(judge),
+        "follow_up_search": {
+            "required": gate["required"],
+            "reason": gate["reason"],
+            "suggestions": [],
+        },
+        "target_features": targets,
+        "task_id": task_info.get("task_id", state.get("task_id")),
+        "publication_number": task_info.get("publication_number"),
+    }
 
 
 def _collision(path: Path) -> ManifestError:
@@ -465,12 +614,21 @@ def prepare_report_manifest(
         payload,
         replace_existing=auto_base and destination_exists,
     )
+    target_features: list[str] = []
+    for suggestion in manifest.get("follow_up_search", {}).get("suggestions", []):
+        if not isinstance(suggestion, Mapping):
+            continue
+        for feature_id in suggestion.get("target_features", []):
+            if isinstance(feature_id, str) and feature_id not in target_features:
+                target_features.append(feature_id)
     return {
         "status": "ready" if dry_run else ("prepared" if installed else "reused"),
         "attempt_id": attempt_id,
         "output_file": _relative(root, destination, "report manifest output"),
         "selected_judge": manifest["selected_judge"],
         "judge_summary": manifest["judge_summary"],
+        "follow_up_search": manifest["follow_up_search"],
+        "target_features": target_features,
         "manifest": manifest if dry_run else None,
     }
 
@@ -506,17 +664,31 @@ def main(argv: list[str] | None = None) -> int:
         help="previous failed report.json for retry/recovery; omit for an existing live attempt-local report.json",
     )
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--follow-up-context",
+        action="store_true",
+        help="read-only gate/target discovery; does not require or write report.json",
+    )
     args = parser.parse_args(argv)
     try:
         root = _validate_workspace_root(args.workspace_root)
-        base = _load_base_manifest(root, args.base_manifest)
-        result = prepare_report_manifest(
-            root,
-            args.attempt_id,
-            attempt_dir=args.attempt_dir,
-            base_manifest=base,
-            dry_run=args.dry_run,
-        )
+        if args.follow_up_context:
+            if args.base_manifest is not None or args.dry_run:
+                raise ManifestError("--follow-up-context cannot be combined with --base-manifest or --dry-run")
+            result = discover_follow_up_context(
+                root,
+                args.attempt_id,
+                attempt_dir=args.attempt_dir,
+            )
+        else:
+            base = _load_base_manifest(root, args.base_manifest)
+            result = prepare_report_manifest(
+                root,
+                args.attempt_id,
+                attempt_dir=args.attempt_dir,
+                base_manifest=base,
+                dry_run=args.dry_run,
+            )
     except (ManifestError, OSError) as exc:
         print(f"report manifest gate blocked: {exc}", file=sys.stderr)
         return 2

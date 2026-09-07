@@ -81,6 +81,34 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | {title} | {doi} | {status} | {error_code}: {failure_reason} | {identity_check_status} | {affected_feature_ids} | {manual_fulltext_status} |
 
+### 4.4 后续检索建议
+
+{仅当 coordinator 传入的 `follow_up_search.required` 为 `true` 时插入本节；`false` 时省略整个标题和内容。先显示 `reason`，再按 `search_purpose` 分组。每个目的合并其去重后的 `target_features`，只展示一条中文和一条英文表达式。}
+
+**建议原因：** {reason_zh}
+
+{`reason_zh` 由 coordinator 传入的 reason 映射为中文标签：案件级终局驳回、仅剩公知常识证据需求、没有可用的比对结果、普通技术特征缺口在补充检索后仍未填补、无需补充检索建议；报告正文不展示机器枚举值。}
+
+#### {search_purpose}
+
+目标特征：{target_features}
+
+中文检索式：
+
+```text
+{query_zh}
+```
+
+英文检索式：
+
+```text
+{query_en}
+```
+
+{上面两条表达式必须逐字取自 coordinator 在任务消息中传入的 `follow_up_search` payload（该 payload 与其写入 `report.json.follow_up_search` 的值相同）；不得翻译、规范化、改写或执行。}
+
+{本节表达式中的中英文专利词和同义词按技术方案独立构建；`S` 表示同句，`AND`/`OR` 可与 `S` 混用，`P` 表示同段，`nW`/`nD` 分别表示有序/无序距离 n。英文 `?`、`#`、`+` 分别表示 0—1 个字符、1 个字符和任意长度字符串；`a-b` 写作 `(a 1W b)`。邻近运算元可用 OR 组，AND 组合须展开为独立邻近关系（如 `A S (C AND D)` 写成 `((A S C) AND (A S D))`），`P`/`nW`/`nD` 同理。}
+
 ## 五、主要对比文件
 
 | 文献 | 角色 | 匹配率/置信度 | 可引用性 | 关键结论 |
