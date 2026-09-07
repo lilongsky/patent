@@ -20,6 +20,7 @@
 - **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
 - **CF 法律边界**：Feature 的英文翻译/同义词仅供 Search 召回；Compare 的 `feature_text` 必须逐字等于 `claim_quote`，Judge 只读取已验证 Compare 和逐项 `claim_results`，不把多文献特征并集自动等同创造性结论。
 - **轻量可读报告输出**：`report` agent 按权利要求和 necessary F 在案件级 attempt 内直接生成中文 Markdown，逐项展示结论、逐字原文、忠实概括和无可定位原文；协调者在 running attempt 已登记 marker 且 attempt-local `report.json` 已准备后，运行 `scripts/prepare_report_manifest.py` 从 state 的 selected Judge 机械规范化绑定，再校验 attempt-local draft、manifest/evidence manifest 和 selected Judge 后，原子发布根 `report.md` / `report.json`，再选择该 report attempt。
+- **最终报告后续检索建议**：协调者依据 selected claim-only Feature、Compare、Judge 和已完成的检索状态，使用固定的 `report.json.follow_up_search` 接口准备可选人工线索，再将同一 payload 传给 `report`；`report` 只在 `required=true` 时于检索历史后按目的展示中英文表达式，不自动执行建议。终局驳回或仅剩公知常识时省略；非驳回且没有可用 Compare（由 selected Judge 的 `no_prior_art`、逐项 `compare_doc_ids` 与 selected 输出共同确定，含 provisional/null 结论）时触发，普通技术缺口在补充检索后仍未填补时也触发；平行方法/装置/系统/载体项沿用现有 Feature 检索范围。
 - **回案答复**：可选分支在本地不可变导入前次通知书、申请人意见和权利要求，按需复用或重审既有 D1/D2，不改变普通审查结果，也不自动启动完整审查。
 - **主动补正一期**：独立于 `reply_rounds` 接收成对公开文本 PDF 与完整修改后权利要求；公开文本提供著录信息/说明书依据，修改后 claims 是主链唯一权利要求依据。输入、attempt、selected pointer 均按 SHA-256 绑定；一期明确记录 `article_33.status = "not_reviewed"`，不作超范围判断。
 
@@ -306,6 +307,7 @@ python3 scripts/validate_workflow_contract.py --task "/absolute/path/to/workspac
 7. `judge` 不自行 OCR 或转换全文，只读取 state 明确选择且已通过 validator 的 `fetch` 全文 artifacts 和结果指针；每个 Compare task 必须通过 `source_fetch_task_key` 绑定候选 Fetch。
 8. 最终必须同时输出 `report.json` 和有效的纯 Markdown `report.md`；每个 selected F 在 compare 中恰好出现一次，Compare 还必须按权利要求输出由必要 F 机械派生的 `claim_results`，全局匹配列表只能由其稳定去重派生；只有 `direct_quote` 可称为逐字原文，`faithful_summary` 必须标为忠实概括，报告不得改变 compare 状态或 judge 结论。
 9. 论文 `novelty_search` 最多 3 轮、论文 `gap_search` 最多 2 轮；连续 2 轮无新增价值时受控终止。
+10. 报告 attempt 登记 running marker 后，先用 `scripts/prepare_report_manifest.py --follow-up-context` 做无文件写入的门控发现，再由 coordinator 独立构建中英文建议并写入 base manifest；随后运行通常的 manifest 准备命令做校验/规范化，并把其返回的 payload 传给 `report`。发现阶段的空 suggestions 不可发布；user-instruction skip 单独不证明补充检索已运行。schema-2 报告必须含 `follow_up_search`，已完成的 schema-1 报告可继续读取。
 
 提交前可运行静态合同校验（用于检查 Codex agent 声明、关键合同标记和旧 workspace 记录，不代替真实 provider/MCP 验收）：
 
