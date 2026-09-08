@@ -503,8 +503,8 @@ def stage_context(
 ) -> dict:
     if not STAGE_RE.fullmatch(stage):
         raise ValueError("stage is invalid")
-    if type(notice_round) is not int or not 1 < notice_round < 100:
-        raise ValueError("notice_round must be 02-99")
+    if type(notice_round) is not int or not 0 < notice_round < 100:
+        raise ValueError("notice_round must be 01-99")
     if not ATTEMPT_RE.fullmatch(attempt_id):
         raise ValueError("attempt_id must be attempt_NNN")
     if stage == "reply-compare":
@@ -735,8 +735,8 @@ def bind_claim_anchor(
     state_path, _state = read_state(state_value, recover=True)
     if type(expected_revision) is not int:
         raise ValueError("expected revision must be an integer")
-    if type(notice_round) is not int or not 1 < notice_round < 100:
-        raise ValueError("notice_round must be 02-99")
+    if type(notice_round) is not int or not 0 < notice_round < 100:
+        raise ValueError("notice_round must be 01-99")
     if not ATTEMPT_RE.fullmatch(attempt_id):
         raise ValueError("attempt_id must be attempt_NNN")
     root = state_path.parent
