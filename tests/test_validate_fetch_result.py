@@ -586,27 +586,27 @@ class ValidateFetchResultTest(unittest.TestCase):
             for error in errors
         ))
 
-    def test_case_document_requires_local_identity_checked_immutable_copy(self):
+    def test_case_document_accepts_first_oa_and_rejects_round_two_identity_mismatch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "reply_rounds/oa_03_reply/inputs/previous_office_action"
+            source = root / "reply_rounds/oa_01_reply/inputs/previous_office_action"
             source.mkdir(parents=True)
-            content = b"%PDF-1.7\nlocal office action"
+            content = b"%PDF-1.7\nfirst office action"
             digest = hashlib.sha256(content).hexdigest()
             copied = source / f"{digest}.pdf"
             copied.write_bytes(content)
-            artifact = root / "attempts/case_document_oa_03_previous_office_action/attempt_001/artifacts/normalized.md"
+            artifact = root / "attempts/case_document_oa_01_previous_office_action/attempt_001/artifacts/normalized.md"
             artifact.parent.mkdir(parents=True)
-            artifact.write_text("通知书正文", encoding="utf-8")
+            artifact.write_text("第1次审查意见通知书", encoding="utf-8")
             result = MODULE.template_for_mode("case_document", MODULE.load_contract())
             result.update({
-                "task_key": "case-document:oa_03:previous_office_action",
+                "task_key": "case-document:oa_01:previous_office_action",
                 "attempt_id": "attempt_001",
                 "task_id": "CN2024000001A",
                 "status": "success",
                 "method": "local_pdf_ocr",
                 "file_path": str(artifact.relative_to(root)),
-                "char_count": len("通知书正文"),
+                "char_count": len("第1次审查意见通知书"),
                 "attempts": [
                     {"source": "local_pdf", "status": "success"},
                     {"source": "paddleocr_vl", "status": "success"},
@@ -614,20 +614,20 @@ class ValidateFetchResultTest(unittest.TestCase):
                 "error_code": None,
                 "error": None,
                 "case_document_role": "previous_office_action",
-                "attempt_dir": "attempts/case_document_oa_03_previous_office_action/attempt_001",
+                "attempt_dir": "attempts/case_document_oa_01_previous_office_action/attempt_001",
                 "source_copy_path": str(copied.relative_to(root)),
                 "source_copy_sha256": digest,
                 "application_number": "CN2024000001A",
-                "reply_round_id": "oa_03_reply",
-                "notice_round": 3,
+                "reply_round_id": "oa_01_reply",
+                "notice_round": 1,
                 "identity_check": {
                     "status": "passed",
                     "expected_application_number": "CN2024000001A",
                     "observed_application_number": "CN2024000001A",
                     "notice_round_applicability": "required",
-                    "expected_notice_round": 3,
-                    "observed_notice_round": 3,
-                    "evidence": "local notice header",
+                    "expected_notice_round": 1,
+                    "observed_notice_round": 1,
+                    "evidence": "first office action header",
                 },
                 "ocr_source": "paddleocr_vl",
             })
@@ -637,6 +637,32 @@ class ValidateFetchResultTest(unittest.TestCase):
                     result["file_path"], root,
                 ),
                 [],
+            )
+
+            second_source = root / "reply_rounds/oa_02_reply/inputs/previous_office_action"
+            second_source.mkdir(parents=True)
+            second_copy = second_source / f"{digest}.pdf"
+            second_copy.write_bytes(content)
+            second_artifact = root / "attempts/case_document_oa_02_previous_office_action/attempt_001/artifacts/normalized.md"
+            second_artifact.parent.mkdir(parents=True)
+            second_artifact.write_text("第1次审查意见通知书", encoding="utf-8")
+            result.update({
+                "task_key": "case-document:oa_02:previous_office_action",
+                "attempt_dir": "attempts/case_document_oa_02_previous_office_action/attempt_001",
+                "source_copy_path": str(second_copy.relative_to(root)),
+                "reply_round_id": "oa_02_reply",
+                "notice_round": 2,
+                "file_path": str(second_artifact.relative_to(root)),
+            })
+            result["identity_check"]["expected_notice_round"] = 2
+            result["identity_check"]["observed_notice_round"] = 1
+            errors = MODULE.validate_result(
+                result, result["mode"], result["task_key"], "attempt_001",
+                result["file_path"], root,
+            )
+            self.assertTrue(
+                any("identity_check does not match notice_round" in error for error in errors),
+                errors,
             )
 
     def test_case_document_rejects_remote_source_or_duplicate_deepseek_fallback(self):

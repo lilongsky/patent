@@ -844,6 +844,27 @@ class RetrievalContractValidationTest(unittest.TestCase):
     def test_codex_static_contract(self):
         self.assertEqual(VALIDATOR.validate_contract(), [])
 
+    def test_reply_contract_distinguishes_material_round_from_next_target_round(self):
+        root = SCRIPT.parents[1]
+        reply_reference = (
+            root / ".agents/skills/patent-workflow/references/reply-office-action.md"
+        ).read_text(encoding="utf-8")
+        case_reference = (
+            root / ".agents/skills/fetch-document/references/case-document.md"
+        ).read_text(encoding="utf-8")
+        coordinator = (root / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        combined = "\n".join((reply_reference, case_reference, coordinator, readme))
+
+        self.assertIn("notice_round` 表示已有前次 OA 的材料轮次", reply_reference)
+        self.assertIn("目标辅助轮次是下一轮", reply_reference)
+        self.assertIn("oa_01_reply", case_reference)
+        self.assertIn("目标是下一工作轮次", coordinator)
+        self.assertIn("只请求缺失或不合格角色的精确补件", reply_reference)
+        self.assertNotIn("N > 1", combined)
+        self.assertNotIn("第一通通知书没有前次申请人答复", combined)
+        self.assertNotIn("三份参考 PDF 只能", combined)
+
     def test_codex_agents_use_task_local_native_io_language(self):
         root = SCRIPT.parents[1]
         active_files = [

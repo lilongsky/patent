@@ -3724,7 +3724,7 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
     match = ROUND_RE.fullmatch(round_id)
     require(match is not None, f"{label}: round id is invalid", errors)
     notice_round = round_state.get("notice_round")
-    require(type(notice_round) is int and 1 < notice_round < 100, f"{label}: notice_round must be 02-99", errors)
+    require(type(notice_round) is int and 0 < notice_round < 100, f"{label}: notice_round must be 01-99", errors)
     if match is not None and type(notice_round) is int:
         require(int(match.group(1)) == notice_round, f"{label}: notice_round does not match round id", errors)
     require(isinstance(round_state.get("application_number"), str) and round_state["application_number"].strip(), f"{label}: application_number is required", errors)

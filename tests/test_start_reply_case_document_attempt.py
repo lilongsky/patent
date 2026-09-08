@@ -136,6 +136,62 @@ class CaseDocumentAttemptStartTest(unittest.TestCase):
         self.assertEqual(verified["attempt_dir"], self.attempt_rel())
         self.assertEqual(before, self.state_path.read_bytes())
 
+    def test_first_office_action_starts_in_oa_01_case_document_namespace(self):
+        imported = PREPARER.prepare_inputs(
+            self.root,
+            "CN2024000001A",
+            1,
+            {
+                "previous_office_action": (
+                    self.write_source("oa-first.pdf", b"%PDF-1.7\nfirst office action"),
+                    "user_file",
+                ),
+                "applicant_statement": (
+                    self.write_source("statement-first.pdf", b"%PDF-1.7\nstatement"),
+                    "user_file",
+                ),
+                "amended_claims": (
+                    self.write_source("claims-first.txt", b"1. device"),
+                    "user_file",
+                ),
+                "original_publication": (
+                    self.write_source("publication-first.txt", b"publication"),
+                    "user_file",
+                ),
+            },
+        )
+        state = self.read_state()
+        state["reply_rounds"]["oa_01_reply"] = {
+            "notice_round": 1,
+            "application_number": "CN2024000001A",
+            "status": "input_ready",
+            "input_manifest_file": imported["manifest_file"],
+            "input_manifest_sha256": imported["manifest_sha256"],
+            "selected_case_documents": {},
+        }
+        ensure_selection_snapshots(self.root, state, PREPARER.SECURITY)
+        self.write_state(state)
+
+        context = STARTER.start_attempt(
+            self.state_path, state["revision"], 1, "previous_office_action", "attempt_001"
+        )
+
+        self.assertEqual(context["task_key"], "case-document:oa_01:previous_office_action")
+        self.assertEqual(
+            context["attempt_dir"],
+            "attempts/case_document_oa_01_previous_office_action/attempt_001",
+        )
+        self.assertTrue((self.root / context["attempt_dir"]).is_dir())
+        self.assertEqual(
+            self.read_state()["running_tasks"][0]["task_key"],
+            "case-document:oa_01:previous_office_action",
+        )
+        verified = STARTER.verify_attempt(
+            self.state_path, 1, "previous_office_action", "attempt_001"
+        )
+        self.assertEqual(verified["input_file"].split("/")[1], "oa_01_reply")
+        self.assertEqual(WORKFLOW.validate_task_workspace(self.root), [])
+
     def test_agent_before_registration_and_orphan_directory_are_rejected(self):
         orphan = self.root / self.attempt_rel()
         orphan.mkdir(parents=True)

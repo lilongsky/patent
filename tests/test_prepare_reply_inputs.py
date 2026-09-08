@@ -390,6 +390,54 @@ class PrepareReplyInputsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PDF magic"):
             PREPARER.prepare_inputs(self.workspace, "CN2024000001A", 1, inputs)
 
+    def test_first_office_action_imports_for_next_round_assistance(self):
+        result = PREPARER.prepare_inputs(
+            self.workspace, "CN2024000001A", 1, self.complete_inputs()
+        )
+
+        self.assertEqual(result["status"], "imported")
+        self.assertEqual(result["reply_round_id"], "oa_01_reply")
+        self.assertEqual(result["inputs"][0]["copy_path"].split("/")[1], "oa_01_reply")
+        manifest = json.loads(
+            (self.workspace / result["manifest_file"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest["notice_round"], 1)
+        self.assertEqual(manifest["reply_round_id"], "oa_01_reply")
+        self.assertTrue(
+            all(
+                (self.workspace / entry["copy_path"]).is_file()
+                for entry in manifest["inputs"]
+            )
+        )
+
+    def test_existing_later_notice_rounds_keep_their_material_namespace(self):
+        for notice_round in (2, 3, 99):
+            with self.subTest(notice_round=notice_round):
+                result = PREPARER.prepare_inputs(
+                    self.workspace,
+                    "CN2024000001A",
+                    notice_round,
+                    self.complete_inputs(),
+                )
+                self.assertEqual(
+                    result["reply_round_id"], f"oa_{notice_round:02d}_reply"
+                )
+                manifest = json.loads(
+                    (self.workspace / result["manifest_file"]).read_text(encoding="utf-8")
+                )
+                self.assertEqual(manifest["notice_round"], notice_round)
+
+    def test_notice_round_accepts_only_01_through_99(self):
+        for notice_round in (None, 0, 100):
+            with self.subTest(notice_round=notice_round):
+                with self.assertRaisesRegex(ValueError, "notice_round"):
+                    PREPARER.prepare_inputs(
+                        self.workspace,
+                        "CN2024000001A",
+                        notice_round,
+                        self.complete_inputs(),
+                    )
+
     def test_development_style_reference_is_not_a_runtime_input_role(self):
         inputs = self.complete_inputs()
         inputs["reference_rejection_decision"] = (self.write("reference.pdf", b"%PDF-1.7\nstyle"), "user_file")
