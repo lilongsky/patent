@@ -961,7 +961,14 @@ def _validate_stage_result(agent: str, task_key: str, result: dict, path: Path, 
         return
     if new_profile and agent in {"paper", "pscreen", "judge"}:
         _validate_profile_manifest(task_dir, result, label, errors, expected_cutoff=expected_cutoff)
-    if new_profile and agent == "screen" and isinstance(task_dir, Path):
+    # Novelty/common Screen remains v2 under an explicit legacy round marker;
+    # profile manifests are required for the current v3 gap Screen contract.
+    if (
+        new_profile
+        and agent == "screen"
+        and isinstance(task_dir, Path)
+        and result.get("retrieval_contract_version") == 3
+    ):
         _validate_profile_manifest(task_dir, result, label, errors, expected_cutoff=expected_cutoff)
     if new_profile and agent == "screen":
         for field in ("is_valid_round", "has_actionable_candidates", "coverage_complete"):

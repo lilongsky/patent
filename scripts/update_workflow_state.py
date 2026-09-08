@@ -2083,7 +2083,28 @@ def reject_cli_reply_selection_operations(operations: object, state: dict[str, A
         if pointer == "/tasks":
             raise ValueError("Reply V1 task selection/status is reserved for validate_reply_candidate --apply")
         if pointer == "/reply_rounds":
-            raise ValueError("Reply V1 selection/status is reserved for validate_reply_candidate --apply")
+            # Older state files may omit this optional container entirely.
+            # Permit its one-time atomic creation with only initial rounds;
+            # later lifecycle transitions remain reserved below.
+            value = operation.get("value")
+            if (
+                isinstance(state, dict)
+                and "reply_rounds" in state
+            ) or (
+                operation.get("op") != "add"
+                or not isinstance(value, dict)
+                or not value
+                or any(
+                    not isinstance(round_id, str)
+                    or REPLY_ROUND_ROOT_RE.fullmatch(f"/reply_rounds/{round_id}") is None
+                    or not isinstance(round_state, dict)
+                    or round_state.get("status") not in REPLY_ROUND_INITIAL_STATUSES
+                    or any(field in round_state for field in REPLY_ROUND_SELECTED_POINTERS)
+                    for round_id, round_state in value.items()
+                )
+            ):
+                raise ValueError("Reply V1 selection/status is reserved for validate_reply_candidate --apply")
+            continue
         if _reply_round_identity_operation_is_protected(pointer, state):
             raise ValueError("Reply V1 round identity is immutable and reserved for dedicated lifecycle helpers")
         if _reply_task_operation_is_protected(pointer):
