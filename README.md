@@ -306,7 +306,7 @@ workspace_root/prior_art_literature.json
 
 协调者会在恢复、启动 `judge` 前和生成报告前重新计算该文件 SHA-256；内容变化会归档旧 `judge` 结果并重跑受影响的外部 `fetch`、`judge` 和报告步骤。
 
-回案答复必须由用户明确指出所答复的通知书轮次（N > 1）和申请号。先用本地导入器校验及复制输入；下面仅为格式示例，实际路径必须是用户提供的原文件：
+回案答复必须由用户明确指出已有前次通知书的材料轮次（`notice_round`，01–99）和申请号。`notice_round` 是被读取的已有 OA 轮次，不是下一目标轮次；需要一通答复后的二通辅助时，输入第一通通知书使用 `notice_round=1`，材料仍使用 `oa_01_reply` namespace，目标是下一工作轮次。先用本地导入器校验及复制输入；下面仅为格式示例，实际路径必须是用户提供的原文件：
 
 ```bash
 python3 scripts/prepare_reply_inputs.py \

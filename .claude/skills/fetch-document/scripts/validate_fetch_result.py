@@ -493,8 +493,8 @@ def validate_result(
             errors.append("case_document_role is invalid")
         if not isinstance(result.get("application_number"), str) or not result["application_number"].strip():
             errors.append("case_document requires application_number")
-        if type(notice_round) is not int or not 1 < notice_round < 100:
-            errors.append("case_document notice_round must be 02-99")
+        if type(notice_round) is not int or not 0 < notice_round < 100:
+            errors.append("case_document notice_round must be 01-99")
         expected_round_id = f"oa_{notice_round:02d}_reply" if type(notice_round) is int else None
         if result.get("reply_round_id") != expected_round_id:
             errors.append("case_document reply_round_id must match notice_round")

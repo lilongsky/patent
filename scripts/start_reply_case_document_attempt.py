@@ -131,8 +131,8 @@ def create_attempt_dir(root: Path, relative: str, created: list[Path] | None = N
 def attempt_context(
     state_path: Path, state: dict, notice_round: int, role: str, attempt_id: str
 ) -> dict:
-    if type(notice_round) is not int or not 1 < notice_round < 100:
-        raise ValueError("notice_round must be 02-99")
+    if type(notice_round) is not int or not 0 < notice_round < 100:
+        raise ValueError("notice_round must be 01-99")
     if not ROLE_RE.fullmatch(role):
         raise ValueError("role is invalid")
     if not ATTEMPT_RE.fullmatch(attempt_id):

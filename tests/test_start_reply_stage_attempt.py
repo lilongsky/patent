@@ -164,6 +164,28 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
                 WORKFLOW.validate_reply_stage_attempt_directories(self.root, state, errors)
                 self.assertEqual(errors, [])
 
+    def test_first_office_action_starts_stage_in_oa_01_namespace(self):
+        state = self.state_for("amendment-review")
+        round_state = state["reply_rounds"].pop("oa_03_reply")
+        round_state["notice_round"] = 1
+        state["reply_rounds"]["oa_01_reply"] = round_state
+        self.write_state(state)
+
+        patches = self.stage_patches()
+        with patches[0], patches[1], patches[2], patches[3], patches[4]:
+            context = STARTER.start_attempt(
+                self.state_path, 0, "amendment-review", 1, "attempt_001"
+            )
+
+        self.assertEqual(context["task_key"], "amendment-review:oa_01")
+        self.assertEqual(
+            context["attempt_dir"], "attempts/amendment_review_oa_01/attempt_001"
+        )
+        self.assertTrue((self.root / context["attempt_dir"]).is_dir())
+        marker = self.read_state()["running_tasks"][0]
+        self.assertEqual(marker["task_key"], "amendment-review:oa_01")
+        self.assertNotIn("oa_02", context["attempt_dir"])
+
     def test_amendment_stage_registers_selected_prior_review_files(self):
         prior = [self.files["d1_receipt"], self.files["d2_receipt"]]
         patches = self.stage_patches()

@@ -1,6 +1,6 @@
 # 回案答复 V1
 
-本分支仅回答已有的第 N 通审查意见；N 必须由用户明确给出，且 N > 1。第一通通知书没有前次申请人答复，不得进入本流程。正常完整审查、`report.json` 和 `report.md` 不受影响。
+本分支处理用户明确指定的已有前次审查意见通知书，并为下一工作轮次提供答复辅助。`notice_round` 表示已有前次 OA 的材料轮次，必须由用户明确给出且为 01–99；需要一通答复后的二通辅助时，输入第一通通知书使用 `notice_round=1`。材料身份和现有 namespace 仍按该已有通知书轮次保存，例如 `oa_01_reply`、`case-document:oa_01:<role>`；目标辅助轮次是下一轮，不把一通材料改写成 `oa_02`。正常完整审查、`report.json` 和 `report.md` 不受影响。
 
 ## 输入门
 
@@ -8,14 +8,14 @@
 
 `reply_rounds/oa_NN_reply/inputs/<role>/<sha256>.<ext>`。
 
-不移动、覆盖或上传原文件。每次导入生成 `reply_rounds/oa_NN_reply/input_manifests/<manifest-sha256>.json`；state 只指向选中的 manifest 与 hash。同内容幂等复用，不同补件生成新 manifest，旧副本和旧 manifest 永不删除。`workspace_root` 必须是本仓库既有 `ROOT/workspace/<case>`，不得只按目录名匹配。`--notice-round`、申请号、前次通知书、申请人意见陈述必须明确。还必须有：
+不移动、覆盖或上传原文件。每次导入生成 `reply_rounds/oa_NN_reply/input_manifests/<manifest-sha256>.json`；state 只指向选中的 manifest 与 hash。同内容幂等复用，不同补件生成新 manifest，旧副本和旧 manifest 永不删除。`workspace_root` 必须是本仓库既有 `ROOT/workspace/<case>`，不得只按目录名匹配。`--notice-round` 表示被读取的已有通知书材料轮次，不是下一目标轮次；申请号、前次通知书、申请人意见陈述必须明确。还必须有：
 
 - 修改后权利要求书；或
 - "本次未修改"声明加上 state 中已核验、明确指定的当前完整权利要求。
 
 后者只可用 `--registered-current-claims` 加 `--registered-current-claims-sha256` 复用既有 completed+selected `case-document:oa_NN:current_claims` 的同一正规化文件；任意案卷内文件或 failed/unselected 产物都不是 `case_verified`。后者缺失时停止要求上传，不能退回原始文本或从通知书重构 claims。原始申请可为公开文本，也可为原始权利要求书加说明书（附图、摘要、摘要附图可补充）；同时提供公开文本和原始分件时，以原始分件为准，实质冲突停止。
 
-三份参考 PDF 只能通过该工具的 `--dry-run` 作本地输入门验收；不得写入案件 state、数据库或现有技术集合。输入不全、错案、身份不符或不可读时只请求补件。
+正式案件的案卷材料由该工具正常导入并复制为不可变输入；`--dry-run` 只用于本地预览输入门，不替代正式导入，也不改变案件 state。输入不全、错案、身份不符或不可读时，只请求缺失或不合格角色的精确补件；通过的材料仍不得写入现有技术集合。
 
 ## 案卷与 fetch
 

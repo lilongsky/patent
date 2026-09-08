@@ -840,6 +840,38 @@ class RetrievalContractValidationTest(unittest.TestCase):
     def test_multi_host_static_contract(self):
         self.assertEqual(VALIDATOR.validate_contract(), [])
 
+    def test_reply_contract_distinguishes_material_round_across_hosts(self):
+        root = SCRIPT.parents[1]
+        references = (
+            "patent-workflow/references/reply-office-action.md",
+            "fetch-document/references/case-document.md",
+        )
+        for skills in (".agents/skills", ".claude/skills"):
+            with self.subTest(skills=skills):
+                reply_reference, case_reference = (
+                    (root / skills / relative).read_text(encoding="utf-8")
+                    for relative in references
+                )
+                self.assertIn("notice_round` 表示已有前次 OA 的材料轮次", reply_reference)
+                self.assertIn("目标辅助轮次是下一轮", reply_reference)
+                self.assertIn("oa_01_reply", case_reference)
+                self.assertIn("只请求缺失或不合格角色的精确补件", reply_reference)
+                self.assertNotIn("N > 1", reply_reference)
+                self.assertNotIn("第一通通知书没有前次申请人答复", reply_reference)
+                self.assertNotIn("三份参考 PDF 只能", reply_reference)
+        for relative in (
+            ".claude/agents/coordinator.md",
+            ".codex/agents/coordinator.toml",
+            ".opencode/oh-my-opencode-slim/orchestrator.md",
+            "README.md",
+        ):
+            with self.subTest(path=relative):
+                text = (root / relative).read_text(encoding="utf-8")
+                self.assertIn("notice_round=1", text)
+                self.assertIn("目标是下一工作轮次", text)
+                self.assertNotIn("N > 1", text)
+                self.assertNotIn("第一通、N 不明确", text)
+
     def test_codex_agents_use_task_local_native_io_language(self):
         root = SCRIPT.parents[1]
         active_files = [

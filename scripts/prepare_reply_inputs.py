@@ -79,9 +79,12 @@ def describe_file(role: str, source: Path, source_kind: str, *, content: bytes |
 def validate_roles(inputs: dict[str, tuple[Path, str]], notice_round: int | None) -> list[str]:
     errors: list[str] = []
     if notice_round is None:
-        errors.append("notice_round is required; do not guess which office action is being answered")
-    elif not 1 < notice_round < 100:
-        errors.append("notice_round must be 02-99; the first office action cannot enter reply flow")
+        errors.append(
+            "notice_round is required; specify the round of the uploaded previous office action, "
+            "not a later auxiliary target"
+        )
+    elif not 0 < notice_round < 100:
+        errors.append("notice_round must be 01-99")
     missing = sorted(BASE_ROLES - set(inputs))
     if missing:
         errors.append("missing required inputs: " + ", ".join(missing))
@@ -347,7 +350,11 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--workspace-root", required=True, type=Path)
     parser.add_argument("--application-number")
-    parser.add_argument("--notice-round", type=int)
+    parser.add_argument(
+        "--notice-round",
+        type=int,
+        help="round of the uploaded previous office action (01-99), not a later auxiliary target",
+    )
     parser.add_argument("--input", action="append", default=[], type=parse_input)
     parser.add_argument("--registered-current-claims")
     parser.add_argument("--registered-current-claims-sha256")
