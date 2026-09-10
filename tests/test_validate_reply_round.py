@@ -34,6 +34,22 @@ class ReplyRoundValidationTest(unittest.TestCase):
         super().__init__(methodName)
         self.materialize_root_snapshots = materialize_root_snapshots
 
+    def test_unselected_failed_fetches_do_not_become_reply_evidence(self):
+        for status in ("abandoned", "failed", "not_started"):
+            with self.subTest(status=status):
+                state = {"documents": {
+                    "D1": {"selected_f_attempt": "attempt_001", "f_status": "completed",
+                           "f_attempts": [{"attempt_id": "attempt_001", "fulltext_file": "attempts/fetch_D1/attempt_001/fulltext.md"}]},
+                    "D2": {"selected_f_attempt": None, "f_status": status, "f_attempts": []},
+                }}
+                errors = []
+                self.assertEqual(VALIDATOR.selected_prior_art_doc_ids(state, errors), {"D1"})
+                self.assertEqual(errors, [])
+                state["documents"]["D2"]["selected_f_attempt"] = "missing_attempt"
+                errors = []
+                VALIDATOR.selected_prior_art_doc_ids(state, errors)
+                self.assertTrue(errors)
+
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()
         self.root = (Path(self.tempdir.name) / "workspace" / "CN2024000001A").resolve()

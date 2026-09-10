@@ -34,6 +34,8 @@ python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{t
 
 预检返回 `repair_required` 时保持同一 task/session + 同一 attempt，按 `code`/`pointer` 修复同一个 `result.preflight.json` 后再 publish；相同 SHA 重试不耗修复额度，也不创建新 attempt。修复计数规则是：首次无效发布只记 baseline SHA、不计修复；之后最多 3 个内容变化且此前未见 SHA，重复 SHA 不计；第 3 个新 SHA 仍无效即 `repair_exhausted`。收到 `repair_exhausted` 或 `fatal` 立即停止并上报，不得新建 attempt 规避额度；只有 runtime 按现有对账规则终止时才进入中断恢复。
 
+runtime 已按现有对账规则确认终止后，若正式输出已存在且属于 Screen 全文队列误指向本 attempt 的 `result.preflight.json`，或 Paper 返回 `failed_mcp_unavailable`，协调者可用 `update_workflow_state.py --terminalize-runtime --terminal-status failed --allow-existing-invalid-output`，同时传入精确 state、revision、task、attempt、runtime ID 和 generation。该命令只将未选中的 running attempt 记为 failed 并清除 running marker，保留输出原始字节；不接受成功结果，不执行 manual accept，也不改变重试额度。其余已有输出仍按正常结果校验和恢复流程处理。
+
 ## 文献任务命名空间
 
 对单篇对比文献的 `fetch` / `compare`，协调者必须区分逻辑任务 ID 和物理目录名。逻辑 `doc_id` 保留 `NPL:{external_doc_id}`；物理 `doc_id_fs` 使用确定性安全映射：普通字母数字/连字符 ID 原样保留，标准 `NPL:arXiv:YYYY.NNNNN` 把 `:` 和 `.` 映射为 `_`，其他含分隔符或下划线的 ID 使用 `~` 加原字符串 ASCII 大写十六进制编码。该分支避免冒号、点号和下划线导致的碰撞；例如 `NPL:arXiv:2211.04337` 映射为 `NPL_arXiv_2211_04337`。`attempt_dir` 使用 `task_key_fs`，不得把逻辑 ID 直接拼入路径：

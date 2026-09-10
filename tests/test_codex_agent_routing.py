@@ -11,9 +11,10 @@ K3_ROLES = {"amendment-review", "compare", "feature", "judge", "paper", "pscreen
 
 
 class CodexAgentRoutingTests(unittest.TestCase):
-    def test_role_scoped_litellm_routes_without_agent_fallback(self):
+    def test_role_scoped_ccload_routes_without_agent_fallback(self):
         profile = tomllib.loads((ROOT / ".codex-cli" / "patent.config.toml").read_text())
         self.assertEqual(profile["model"], "patent.coordinator")
+        self.assertEqual(profile["model_provider"], "ccload")
         self.assertEqual(profile["model_reasoning_effort"], "max")
 
         expected = {
@@ -31,7 +32,7 @@ class CodexAgentRoutingTests(unittest.TestCase):
         self.assertEqual(list(AGENTS.glob("fallback-*.toml")), [])
 
         coordinator = tomllib.loads((AGENTS / "coordinator.toml").read_text())["developer_instructions"]
-        self.assertIn("LiteLLM may deliberately degrade across models and providers", coordinator)
+        self.assertIn("ccLoad may deliberately degrade across models and providers", coordinator)
         self.assertIn("never substitute a different role alias", coordinator)
 
     def test_coordinator_routes_pdf_through_fetch_markdown_before_reading(self):

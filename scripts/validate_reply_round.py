@@ -1949,6 +1949,11 @@ def selected_prior_art_doc_ids(state: dict, errors: list[str]) -> set[str]:
         if not isinstance(doc_id, str) or not isinstance(record, dict) or doc_id.startswith("case-document:"):
             continue
         selected_attempt_id = record.get("selected_f_attempt")
+        if (
+            selected_attempt_id is None
+            and record.get("f_status") in {"abandoned", "failed", "not_started"}
+        ):
+            continue
         attempts = record.get("f_attempts")
         attempt = unique_attempt(attempts, selected_attempt_id, f"workflow_state documents[{doc_id!r}]", errors)
         require(

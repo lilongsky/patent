@@ -2924,6 +2924,46 @@ class M4EnrichmentValidationTest(unittest.TestCase):
         (Path(root) / "workflow_state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
 
+    def test_no_round_completion_exception_requires_all_sources_failed(self):
+        route = {"status": "completed", "completion_reason": "both_sources_terminated",
+                 "source_progress": {"paper": "failed", "patent": "blocked"}}
+        state = {"rounds": {}, "search_loops": {"gap_search": {"status": "completed"}},
+                 "gap_source_routes": {"route_1": route}}
+        self.assertFalse(VALIDATOR._m4_gap_completion_claimed(state))
+        for progress in ("completed", "running", "not_started", "not_needed"):
+            with self.subTest(progress=progress):
+                route["source_progress"]["patent"] = progress
+                self.assertTrue(VALIDATOR._m4_gap_completion_claimed(state))
+        state["gap_source_routes"] = {}
+        self.assertTrue(VALIDATOR._m4_gap_completion_claimed(state))
+
+    def test_screen_draft_queue_binds_published_path_and_final_rejects_draft(self):
+        root, _, result_path = self.fixture(identity_case=True)
+        root = Path(root)
+        state = json.loads((root / "workflow_state.json").read_text())
+        result = json.loads(result_path.read_text())
+        task_key = result["task_key"]
+        task = state["tasks"][task_key]
+        attempt = task["attempts"][0]
+        result["need_fulltext"] = [{
+            "doc_id": result["high_relevance"][0]["doc_id"], "doc_type": "patent",
+            "source_round_id": result["round_id"], "search_goal": "gap_search",
+            "d_result_file": str(result_path.relative_to(root)),
+        }]
+        draft_path = result_path.with_name("result.preflight.json")
+        errors = []
+        VALIDATOR.validate_screen_v3_attempt(
+            root, result_path.parent, draft_path, task_key, attempt["attempt_id"],
+            task, attempt, state, result, errors, preflight=True)
+        self.assertEqual(errors, [])
+        result["need_fulltext"][0]["d_result_file"] = str(draft_path.relative_to(root))
+        for path, preflight in ((draft_path, True), (result_path, False)):
+            errors = []
+            VALIDATOR.validate_screen_v3_attempt(
+                root, result_path.parent, path, task_key, attempt["attempt_id"],
+                task, attempt, state, result, errors, preflight=preflight)
+            self.assertTrue(any("fulltext pointer" in error for error in errors), errors)
+
     def test_gap_completion_detector_uses_only_completion_signals(self):
         for name in ("loop", "route_progress", "route_status"):
             with self.subTest(name=name):

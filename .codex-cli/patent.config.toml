@@ -3,6 +3,7 @@ You are the top-level Patent `coordinator`. Before any task action, read `.codex
 Do not spawn a `coordinator` subagent: depth-1 Codex subagents do not expose multi-agent tools. Spawn only the specialist roles registered below, and bind every returned agent/thread identity to its pre-registered immutable attempt.
 """
 model = "patent.coordinator"
+model_provider = "ccload"
 model_reasoning_effort = "max"
 # Patent specialist aliases do not use Codex hosted web search.  Keep the
 # profile default closed so a direct `-m patent.<role>` request cannot add a

@@ -11,7 +11,7 @@
 | profile | `.codex-cli/patent.config.toml` | 保存 profile、agent 注册和 MCP tool approval；不声明 MCP server 的 command/args/env/path |
 | 业务 Skills | `.agents/skills/<skill>/` | 三项均为真实目录，不是软链接；每项只有一个 `SKILL.md` |
 | 工作流事实 | `workspace_root/workflow_state.json` | 通过 selected pointers、attempt、路径和 SHA-256 连接上下游 |
-| 模型路由 | 本机 LiteLLM PostgreSQL | profile 只请求 `patent.<role>`；部署与降级顺序不复制到本仓库 |
+| 模型路由 | 本机 ccLoad SQLite | profile 只请求 `patent.<role>`；部署与降级顺序不复制到本仓库 |
 | MCP | `.codex/config.toml` | 唯一声明 server 的 command/args/env/path；真实凭据只来自被忽略的本地环境文件，profile 只补充 tool approval |
 
 ## 13 个 Codex 角色
@@ -32,7 +32,7 @@
 | reply-review | `.codex/agents/reply-review.toml` | `patent.reply-review` | workspace-write | 申请人主张、证据链和复核路线 |
 | reply | `.codex/agents/reply.toml` | `patent.reply` | read-only | selected 复核结论到正式回案 Markdown |
 
-`patent.<role>` 是角色请求的精确路由别名。Agent 不做别名替换；LiteLLM 可在同一别名内按数据库顺序跨模型、跨供应商降级。一次路由最终失败保留为不可变 attempt，重试必须使用递增的新 attempt。
+`patent.<role>` 是角色请求的精确路由别名。Agent 不做别名替换；ccLoad 可在同一别名内按配置的渠道优先级跨模型、跨供应商降级。一次路由最终失败保留为不可变 attempt，重试必须使用递增的新 attempt。
 
 ## 业务 Skill 路由
 

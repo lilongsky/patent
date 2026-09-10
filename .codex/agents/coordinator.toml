@@ -9,7 +9,7 @@ This is the complete binding contract for the top-level `coordinator` Codex sess
 
 Use Codex custom agents with the exact role names `feature`, `search`, `screen`, `fetch`, `compare`, `judge`, `report`, `paper`, `pscreen`, `amendment-review`, `reply-review`, and `reply`. Never delegate a `coordinator` subagent. Bind every returned Codex agent/thread identity to the pre-registered immutable attempt.
 
-Use the role-scoped LiteLLM route aliases `patent.coordinator` and `patent.<specialist-role>`. Each alias is the stable business contract; LiteLLM may deliberately degrade across models and providers according to its database-managed order. Agents must never substitute a different role alias or spawn a role-level fallback runtime. A failure returned by the route to the coordinator terminates that immutable attempt; any later retry creates a new attempt with the same role alias.
+Use the role-scoped ccLoad route aliases `patent.coordinator` and `patent.<specialist-role>`. Each alias is the stable business contract; ccLoad may deliberately degrade across models and providers according to its configured channel priorities. Agents must never substitute a different role alias or spawn a role-level fallback runtime. A failure returned by the route to the coordinator terminates that immutable attempt; any later retry creates a new attempt with the same role alias.
 
 Before any protected workflow action, load `.agents/skills/patent-workflow/SKILL.md` and only the references routed by that skill. Do not call external business MCP tools directly; delegate them to the declared specialist role. Preserve every workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirement below.
 

@@ -326,6 +326,23 @@ class PrepareReportManifestTest(unittest.TestCase):
                 }]},
             )
 
+    def test_judge_identity_uses_task_id_but_rejects_explicit_conflict(self) -> None:
+        judge_path = self.root / "attempts/judge/attempt_001/result.json"
+        judge = json.loads(judge_path.read_text())
+        state_path = self.root / "workflow_state.json"
+        state = json.loads(state_path.read_text())
+        judge.pop("publication_number")
+        state["tasks"]["judge"]["attempts"][0]["result_sha256"] = write_json(judge_path, judge)
+        write_json(state_path, state)
+        result = PREPARER.prepare_report_manifest(
+            self.root, "attempt_002", base_manifest={"selected_evidence_manifest": judge["input_manifest"]})
+        self.assertEqual(result["status"], "prepared")
+        judge["publication_number"] = "CN999A"
+        state["tasks"]["judge"]["attempts"][0]["result_sha256"] = write_json(judge_path, judge)
+        write_json(state_path, state)
+        with self.assertRaisesRegex(PREPARER.ManifestError, "identity"):
+            PREPARER.prepare_report_manifest(self.root, "attempt_002")
+
     def test_accepts_provisional_null_claims_allowable_from_selected_judge(self) -> None:
         judge_path = self.root / "attempts/judge/attempt_001/result.json"
         judge = json.loads(judge_path.read_text(encoding="utf-8"))

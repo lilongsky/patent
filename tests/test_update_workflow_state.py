@@ -484,6 +484,50 @@ class WorkflowStateUpdateTest(unittest.TestCase):
 
                 self.assertEqual(state_path.read_bytes(), before)
 
+    def test_terminalize_known_invalid_outputs_preserves_bytes_and_requires_identity(self):
+        for agent in ("screen", "paper"):
+            for case in ("accepted", "wrong_identity", "unrecognized", "no_opt_in", "interrupted"):
+                with self.subTest(agent=agent, case=case), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    state = self.runtime_state(bound=True)
+                    task = state["tasks"].pop("compare_D1")
+                    task["agent"] = agent
+                    state["tasks"][agent] = task
+                    attempt = task["attempts"][0]
+                    marker = state["running_tasks"][0]
+                    marker.update(task_key=agent, agent=agent)
+                    attempt["attempt_dir"] = marker["attempt_dir"] = f"attempts/{agent}/attempt_001"
+                    attempt["output_file"] = marker["output_file"] = attempt["attempt_dir"] + "/result.json"
+                    payload = {"task_key": agent, "attempt_id": "attempt_001"}
+                    if agent == "screen":
+                        payload["need_fulltext"] = [{"d_result_file": attempt["attempt_dir"] + "/result.preflight.json"}]
+                    else:
+                        payload.update(status="failed_mcp_unavailable", error={"code": "failed_mcp_unavailable"})
+                    if case == "wrong_identity":
+                        payload["attempt_id"] = "attempt_002"
+                    elif case == "unrecognized":
+                        payload = {"task_key": agent, "attempt_id": "attempt_001"}
+                    output = root / attempt["output_file"]
+                    output.parent.mkdir(parents=True)
+                    output.write_text(json.dumps(payload))
+                    before_output = output.read_bytes()
+                    state_path = root / "workflow_state.json"
+                    state_path.write_text(json.dumps(state))
+                    before_state = state_path.read_bytes()
+                    args = (state_path, 1, agent, "attempt_001", "ses_runtime_1", 1,
+                            "interrupted" if case == "interrupted" else "failed", case != "no_opt_in")
+                    if case == "accepted":
+                        self.assertEqual(UPDATER.terminalize_runtime_task(*args), 2)
+                        updated = json.loads(state_path.read_text())
+                        self.assertEqual(updated["tasks"][agent]["attempts"][0]["status"], "failed")
+                        self.assertIsNone(updated["tasks"][agent]["selected_attempt"])
+                        self.assertEqual(updated["running_tasks"], [])
+                    else:
+                        with self.assertRaises(ValueError):
+                            UPDATER.terminalize_runtime_task(*args)
+                        self.assertEqual(state_path.read_bytes(), before_state)
+                    self.assertEqual(output.read_bytes(), before_output)
+
     def test_new_comparative_fetch_origin_is_required_and_immutable(self):
         base = {"revision": 1, "tasks": {}, "running_tasks": []}
         task = {

@@ -1,0 +1,25 @@
+#!/bin/zsh
+# Launch the Patent profile with its ccLoad credentials and project MCP env.
+set -e
+patent_root="${0:A:h:h}"
+patent_gateway_env="$HOME/.config/patent-ccload/patent.env"
+patent_mcp_env="$patent_root/.codex/mcp.local.env"
+if [[ ! -r "$patent_gateway_env" || "$(stat -f '%Lp' "$patent_gateway_env")" != "600" ]]; then
+  print -u2 "Patent ccLoad environment must exist with mode 0600: $patent_gateway_env"
+  exit 1
+fi
+if [[ ! -r "$patent_mcp_env" ]]; then
+  print -u2 "Missing Patent MCP environment: $patent_mcp_env"
+  exit 1
+fi
+set -a
+source "$patent_mcp_env"
+source "$patent_gateway_env"
+set +a
+if [[ -z "$CCLOAD_API_KEY" ]]; then
+  print -u2 "CCLOAD_API_KEY is missing from Patent ccLoad environment"
+  exit 1
+fi
+export CODEX_HOME="$HOME/.codex-patent-cli"
+cd "$patent_root"
+exec codex --profile patent "$@"

@@ -523,7 +523,7 @@ def validate_contract() -> list[str]:
 
     markers = {
         "AGENTS.md": [
-            "CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent",
+            "./scripts/start_patent_codex.sh",
             ".codex/agents/coordinator.toml", "workspace_root", "selected pointers",
             "MCP launchers bind only the caller root", "user_authorized_override", "attempt_copy", "manual_accept",
             "any specialist whose current task can materially use them", "never a fixed role list",
@@ -742,7 +742,7 @@ def validate_contract() -> list[str]:
             require(marker in text, f"{relative}: missing contract marker {marker!r}", errors)
 
     coordinator_text = active_text.get("coordinator", "")
-    require("LiteLLM may deliberately degrade across models and providers" in coordinator_text, "coordinator: LiteLLM fallback boundary missing", errors)
+    require("ccLoad may deliberately degrade across models and providers" in coordinator_text, "coordinator: ccLoad fallback boundary missing", errors)
     require("never substitute a different role alias" in coordinator_text, "coordinator: role alias boundary missing", errors)
     search_contract = active_text.get("search", "")
     require("duplicate/extra/missing 必须 fail closed" not in search_contract, "search: missing publication_not_found exception must not be restored", errors)
@@ -768,7 +768,7 @@ def validate_contract() -> list[str]:
     for relative in ("o" + "pencode.json", "o" + "pencode.jsonc"):
         require(not (ROOT / relative).exists(), f"{relative}: project-level runtime/model configuration is forbidden", errors)
     require("/回案文件/" in read(".gitignore"), ".gitignore: missing exact root-scoped 回案文件 ignore rule", errors)
-    require("CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent" in read("README.md"), "README.md: must document Codex startup", errors)
+    require("./scripts/start_patent_codex.sh" in read("README.md"), "README.md: must document Codex startup", errors)
     return errors
 def load_json(path: Path, errors: list[str]) -> dict | None:
     try:
@@ -961,15 +961,7 @@ def _validate_stage_result(agent: str, task_key: str, result: dict, path: Path, 
         return
     if new_profile and agent in {"paper", "pscreen", "judge"}:
         _validate_profile_manifest(task_dir, result, label, errors, expected_cutoff=expected_cutoff)
-    # Novelty/common Screen remains v2 under an explicit legacy round marker;
-    # profile manifests are required for the current v3 gap Screen contract.
-    if (
-        new_profile
-        and agent == "screen"
-        and isinstance(task_dir, Path)
-        and result.get("retrieval_contract_version") == 3
-    ):
-        _validate_profile_manifest(task_dir, result, label, errors, expected_cutoff=expected_cutoff)
+    # Screen v3 binds provenance through input_search and state, not duplicate manifests.
     if new_profile and agent == "screen":
         for field in ("is_valid_round", "has_actionable_candidates", "coverage_complete"):
             _advisory(type(result.get(field)) is bool, f"{label}: screen {field} must be boolean in the new validation profile", errors)
@@ -3772,6 +3764,25 @@ def _m4_gap_completion_claimed(state: dict) -> bool:
     rounds = state.get("rounds")
     current = rounds.get(pointer) if isinstance(rounds, dict) and isinstance(pointer, str) else None
     if not isinstance(current, dict):
+        # Sources can fail before any patent round is registered. Only this
+        # explicit terminal failure permits completion without a round pointer.
+        patent_gap_round_exists = isinstance(rounds, dict) and any(
+            isinstance(round_state, dict)
+            and round_state.get("source") == "patent"
+            and round_state.get("search_goal") == "gap_search"
+            for round_state in rounds.values()
+        )
+        routes = state.get("gap_source_routes")
+        if not patent_gap_round_exists and isinstance(routes, dict) and routes and all(
+            isinstance(route, dict)
+            and route.get("status") == "completed"
+            and route.get("completion_reason") == "both_sources_terminated"
+            and isinstance(route.get("source_progress"), dict)
+            and all(route["source_progress"].get(source) in {"failed", "blocked"}
+                    for source in ("paper", "patent"))
+            for route in routes.values()
+        ):
+            return False
         loops = state.get("search_loops")
         gap_loop = loops.get("gap_search") if isinstance(loops, dict) else None
         if isinstance(gap_loop, dict) and gap_loop.get("status") == "completed":
@@ -5844,6 +5855,7 @@ def _m4_validate_screen_business(
     query_diagnostics: dict[str, object] | None = None,
     new_profile: bool = False,
     retrieval_feature_ids: set[str] | None = None,
+    accepted_result_paths: set[Path] | None = None,
 ) -> None:
     label = str(result_path)
     _advisory(isinstance(result.get("is_valid_round"), bool), f"{label}: is_valid_round must be boolean", errors)
@@ -6019,6 +6031,7 @@ def _m4_validate_screen_business(
 
     fulltext_ids: list[str] = []
     queue_ids = {"need_fulltext": [], "optional_fulltext": []}
+    result_paths = accepted_result_paths or {result_path.resolve()}
     for field in ("need_fulltext", "optional_fulltext"):
         value = result.get(field)
         require(isinstance(value, list), f"{label}: {field} must be an array", errors)
@@ -6029,7 +6042,7 @@ def _m4_validate_screen_business(
                 continue
             canonical = _m4_screen_canonical_doc_id(item.get("doc_id"), candidate_aliases, item_label, errors)
             pointer = resolve_under(task_dir, item.get("d_result_file"), f"{item_label}: d_result_file", errors)
-            valid = isinstance(item.get("doc_id"), str) and item["doc_id"] and canonical is not None and item.get("doc_type") == "patent" and item.get("source_round_id") == result.get("round_id") and item.get("search_goal") == result.get("search_goal") and pointer == result_path.resolve()
+            valid = isinstance(item.get("doc_id"), str) and item["doc_id"] and canonical is not None and item.get("doc_type") == "patent" and item.get("source_round_id") == result.get("round_id") and item.get("search_goal") == result.get("search_goal") and pointer in result_paths
             require(valid, f"{item_label}: fulltext pointer is not bound to this Screen result", errors)
             if canonical is not None:
                 fulltext_ids.append(canonical)
@@ -6099,6 +6112,7 @@ def validate_screen_v3_attempt(
     search_validation_cache: dict[tuple[str, str, bool], object] | None = None,
     *,
     new_profile: bool = False,
+    preflight: bool = False,
 ) -> None:
     label = str(result_path)
     if not _v3_keys(result, M4_SCREEN_REQUIRED_KEYS, M4_SCREEN_OPTIONAL_KEYS, label, errors):
@@ -6134,6 +6148,16 @@ def validate_screen_v3_attempt(
     candidate_aliases = _m4_screen_candidate_aliases(chain["candidates"], label, errors) if isinstance(chain, dict) else None
     if isinstance(chain, dict) and candidate_aliases is None:
         return
+    accepted_result_paths = {result_path.resolve()}
+    if preflight:
+        output_path = resolve_under(
+            task_dir,
+            attempt.get("output_file"),
+            f"{label}: attempt output_file",
+            errors,
+        )
+        if output_path is not None:
+            accepted_result_paths = {output_path}
     _m4_validate_screen_business(
         task_dir,
         result_path,
@@ -6147,6 +6171,7 @@ def validate_screen_v3_attempt(
         query_diagnostics=diagnostics,
         new_profile=new_profile,
         retrieval_feature_ids=set(diagnostics["retrieval_targets"]),
+        accepted_result_paths=accepted_result_paths,
     )
     validate_screen_result(result_path, result, errors)
 
@@ -7871,6 +7896,7 @@ def _validate_screen_attempt_draft(
             result,
             errors,
             new_profile=isinstance(state.get("validation_contract"), dict),
+            preflight=True,
         )
     elif version == 2:
         validate_screen_result(result_path, result, errors)

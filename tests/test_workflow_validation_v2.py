@@ -304,6 +304,15 @@ class WorkflowValidationV2Test(unittest.TestCase):
         self.assertTrue(any("native track" in error for error in errors))
         self.assertTrue(VALIDATOR._hard_validation_errors(errors))
 
+    def test_screen_v3_profile_uses_state_provenance_without_duplicate_manifests(self):
+        errors = []
+        VALIDATOR._validate_stage_result(
+            "screen", "screen", {"retrieval_contract_version": 3,
+             "is_valid_round": True, "has_actionable_candidates": True,
+             "coverage_complete": False, "summary": "Screened selected search"},
+            Path("screen.json"), errors, new_profile=True, task_dir=Path("."))
+        self.assertEqual(errors, [])
+
     def test_new_profile_requires_independent_screen_pscreen_round_fields(self):
         screen_errors = []
         VALIDATOR._validate_stage_result("screen", "screen", {"is_valid_round": True}, Path("screen.json"), screen_errors, new_profile=True)

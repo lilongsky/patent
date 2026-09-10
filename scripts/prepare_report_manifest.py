@@ -236,7 +236,10 @@ def _validate_selected_judge_provenance(
         raise ManifestError("task_info.publication_number is required")
     if isinstance(state.get("task_id"), str) and state["task_id"] != publication:
         raise ManifestError("workflow_state.task_id does not match task_info.publication_number")
-    if judge.get("task_id") != publication or judge.get("publication_number") != publication:
+    # judge.root binds the canonical publication identity through task_id;
+    # publication_number is optional at the result layer.
+    judge_publication = judge.get("publication_number", judge.get("task_id"))
+    if judge.get("task_id") != publication or judge_publication != publication:
         raise ManifestError("selected Judge identity does not match task_info.publication_number")
     if (
         judge.get("task_info_file") != "task_info.json"

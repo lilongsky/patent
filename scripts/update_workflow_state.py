@@ -1645,6 +1645,62 @@ def bind_runtime_task(
     return update_state_checked(state_path, expected_revision, build_operations)
 
 
+def _screen_output_has_preflight_queue_pointer(
+    root: Path,
+    task_key: str,
+    attempt_id: str,
+    attempt: dict[str, Any],
+) -> bool:
+    """Recognize the pre-publish Screen pointer defect without changing output bytes."""
+    output_file = attempt.get("output_file")
+    attempt_dir = attempt.get("attempt_dir")
+    if not isinstance(output_file, str) or not isinstance(attempt_dir, str):
+        return False
+    try:
+        snapshot = REPLY_SECURITY.read_relative(root, output_file, "Screen output")
+        payload = REPLY_SECURITY.parse_json(snapshot, "Screen output")
+    except REPLY_SECURITY.SecurityError:
+        return False
+    if (
+        not isinstance(payload, dict)
+        or payload.get("task_key") != task_key
+        or payload.get("attempt_id") != attempt_id
+    ):
+        return False
+    draft_file = f"{attempt_dir}/result.preflight.json"
+    return any(
+        isinstance(item, dict) and item.get("d_result_file") == draft_file
+        for field in ("need_fulltext", "optional_fulltext")
+        for item in (payload.get(field) if isinstance(payload.get(field), list) else [])
+    )
+
+
+def _paper_output_is_terminal_failure(
+    root: Path,
+    task_key: str,
+    attempt_id: str,
+    attempt: dict[str, Any],
+) -> bool:
+    """Recognize a paper agent's attempt-bound MCP failure result."""
+    output_file = attempt.get("output_file")
+    if not isinstance(output_file, str):
+        return False
+    try:
+        snapshot = REPLY_SECURITY.read_relative(root, output_file, "Paper output")
+        payload = REPLY_SECURITY.parse_json(snapshot, "Paper output")
+    except REPLY_SECURITY.SecurityError:
+        return False
+    if (
+        not isinstance(payload, dict)
+        or payload.get("task_key") != task_key
+        or payload.get("attempt_id") != attempt_id
+        or payload.get("status") != "failed_mcp_unavailable"
+    ):
+        return False
+    error = payload.get("error")
+    return isinstance(error, dict) and error.get("code") == "failed_mcp_unavailable"
+
+
 def terminalize_runtime_task(
     state_path: Path,
     expected_revision: int,
@@ -1653,14 +1709,17 @@ def terminalize_runtime_task(
     runtime_task_id: str,
     runtime_generation: int,
     terminal_status: str,
+    allow_existing_invalid_output: bool = False,
 ) -> int:
-    """Explicitly terminalize one exact bound runtime with no result output."""
+    """Explicitly terminalize one exact bound runtime after verified termination."""
     if not all(isinstance(value, str) and value for value in (task_key, attempt_id, runtime_task_id)):
         raise ValueError("runtime terminalization identity must use non-empty strings")
     if type(runtime_generation) is not int or runtime_generation < 1:
         raise ValueError("runtime_generation must be a positive integer")
     if terminal_status not in {"failed", "interrupted"}:
         raise ValueError("terminal_status must be failed or interrupted")
+    if allow_existing_invalid_output and terminal_status != "failed":
+        raise ValueError("existing output may only be terminalized as failed")
     authorization = (
         task_key, attempt_id, runtime_task_id, runtime_generation, terminal_status,
     )
@@ -1721,9 +1780,32 @@ def terminalize_runtime_task(
                 except FileNotFoundError:
                     pass
                 else:
-                    raise ValueError(
-                        "runtime terminalization requires output_file to be absent"
-                    )
+                    if not (
+                        allow_existing_invalid_output
+                        and (
+                            (
+                                task.get("agent") == "screen"
+                                and _screen_output_has_preflight_queue_pointer(
+                                    state_path.parent,
+                                    task_key,
+                                    attempt_id,
+                                    attempt,
+                                )
+                            )
+                            or (
+                                task.get("agent") == "paper"
+                                and _paper_output_is_terminal_failure(
+                                    state_path.parent,
+                                    task_key,
+                                    attempt_id,
+                                    attempt,
+                                )
+                            )
+                        )
+                    ):
+                        raise ValueError(
+                            "runtime terminalization requires output_file to be absent"
+                        )
         except REPLY_SECURITY.SecurityError as exc:
             raise ValueError("runtime terminalization output_file is invalid") from exc
         task_token = json_pointer_token(task_key)
@@ -2198,10 +2280,14 @@ def main() -> int:
     parser.add_argument("--runtime-task-id")
     parser.add_argument("--runtime-generation", type=int)
     parser.add_argument("--terminal-status", choices=("failed", "interrupted"))
+    parser.add_argument(
+        "--allow-existing-invalid-output", action="store_true",
+        help="with --terminalize-runtime --terminal-status failed, preserve a recognized Screen preflight-pointer or Paper MCP-failure output",
+    )
     args = parser.parse_args()
     try:
         if args.bind_runtime:
-            if args.terminal_status is not None:
+            if args.terminal_status is not None or args.allow_existing_invalid_output:
                 raise ValueError("--terminal-status requires --terminalize-runtime")
             if any(value is None for value in (args.task_key, args.attempt_id, args.runtime_task_id)):
                 raise ValueError(
@@ -2244,13 +2330,14 @@ def main() -> int:
                 args.runtime_task_id,
                 args.runtime_generation,
                 args.terminal_status,
+                args.allow_existing_invalid_output,
             )
             runtime_generation = args.runtime_generation
         else:
             if any(value is not None for value in (
                 args.task_key, args.attempt_id, args.runtime_task_id,
                 args.runtime_generation, args.terminal_status,
-            )):
+            )) or args.allow_existing_invalid_output:
                 raise ValueError("runtime binding arguments require --bind-runtime")
             operations = json.loads(args.ops_json)
             revision = update_state(

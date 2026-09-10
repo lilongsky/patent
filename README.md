@@ -7,7 +7,7 @@
 ## 核心能力
 
 - **语义化 subagent**：协调者按职责调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`report`、`paper` 和 `pscreen`。
-- **按职责固定路由**：每个角色固定请求 `patent.<role>` LiteLLM 别名；别名是稳定业务合同，LiteLLM 按数据库顺序执行有意设计的跨模型、跨供应商降级。Agent 不替换角色别名，仓库不保存 provider 凭据。
+- **按职责固定路由**：每个角色固定请求 `patent.<role>` ccLoad 别名；别名是稳定业务合同，ccLoad 按配置的渠道优先级执行有意设计的跨模型、跨供应商降级。Agent 不替换角色别名，仓库不保存 provider 凭据。
 - **可执行协调者配置**：主会话使用 `.codex/agents/coordinator.toml`，其余 12 个角色使用同目录自包含 TOML；根 `AGENTS.md` 只保留所有 agent 共享的不变量。
 - **专用 Skill 隔离**：协调者按阶段加载 `patent-workflow`；`fetch` 只加载单文献 `fetch-document`，不把协调器状态机注入普通 subagent 上下文。
 - **文件驱动断点恢复**：每个任务写入任务消息提供的绝对 `workspace_root`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
@@ -26,7 +26,7 @@
 
 ## Subagent 分工
 
-| 当前 Codex 角色 | LiteLLM 路由别名 | 职责 |
+| 当前 Codex 角色 | ccLoad 路由别名 | 职责 |
 | --- | --- | --- |
 | `coordinator` | `patent.coordinator` | 调度、状态控制、断点恢复和最终报告 |
 | `feature` | `patent.feature` | 按原文锚点拆解权利要求并生成 retrieval-only 检索素材 |
@@ -107,7 +107,7 @@ python3 scripts/prepare_proactive_amendment_inputs.py \
 `proactive_amended_claims` Fetch attempt；主动 pre-review 也复用普通
 `amendment-review` task，不读取 OA 或申请人意见。普通审查和 reply 流程继续使用各自原有入口。
 
-Codex 以 `CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent` 启动。每个角色始终请求自己的 `patent.<role>` 别名；LiteLLM 在别名内部按数据库顺序执行跨模型、跨供应商降级。Codex MCP 只由仓库内 `.codex/config.toml` 管理，CC Switch 中所有 Codex MCP 开关必须保持关闭。若路由最终失败并返回 coordinator，该 attempt 终止；后续重试必须创建新 attempt，并继续使用同一角色别名。业务、validator、路径/hash/provenance 或 MCP/tool 失败不触发模型路由降级。
+桌面双击 `启动ccLoad.command` 只启动 ccLoad。需要进入 patent 时，以 `./scripts/start_patent_codex.sh` 启动 Codex；在本项目目录内直接运行 `codex` 也使用同一入口。该入口加载独立的 `~/.config/patent-ccload/patent.env`（`CCLOAD_API_KEY`，权限 `600`）和项目 MCP 环境。客户端直接连接 `http://127.0.0.1:8080/v1`，使用 Responses 协议。ccLoad 停止时先运行 `/Users/longskyli/Desktop/ccLoad/start.sh`。每个角色始终请求自己的 `patent.<role>` 别名；ccLoad 在别名内部按配置的渠道优先级执行跨模型、跨供应商降级。Codex MCP 只由仓库内 `.codex/config.toml` 管理，CC Switch 中所有 Codex MCP 开关必须保持关闭。若路由最终失败并返回 coordinator，该 attempt 终止；后续重试必须创建新 attempt，并继续使用同一角色别名。业务、validator、路径/hash/provenance 或 MCP/tool 失败不触发模型路由降级。
 
 ## MCP 配置
 
@@ -175,7 +175,7 @@ PatSnap MCP 只提供一个工具：
 
 PatSnap 调用只返回精简摘要；完整成功或失败 provider 响应和不含密钥的请求元数据写入原子证据文件。M2 测试只使用 fake HTTP，不执行真实智慧芽请求。
 
-Codex MCP 的 server command/args/env/path 只由仓库内 `.codex/config.toml` 管理，不接受 CC Switch 投影；`.codex-cli/patent.config.toml` 仅提供 profile、agent 注册和 tool approval，不重复声明 MCP server；模型路由由 `~/.codex-patent-cli/config.toml` 的本机 LiteLLM provider 管理。CC Switch 中所有 Codex MCP 开关必须保持关闭。项目配置通过 `env_vars` 只转发运行 Codex 前已加载的变量；真实值位于被 `.gitignore` 忽略且权限为 `600` 的 `.codex/mcp.local.env`。本地二进制同样保持忽略。公开示例请使用 `{publication_number}`、`{doc_id}` 等语义占位符。
+Codex MCP 的 server command/args/env/path 只由仓库内 `.codex/config.toml` 管理，不接受 CC Switch 投影；`.codex-cli/patent.config.toml` 仅提供 profile、agent 注册和 tool approval，不重复声明 MCP server；本机 `~/.codex-patent-cli/config.toml` 定义 `ccload` provider，profile 固定选择它；角色目录为 `~/.codex-patent-cli/patent-ccload-model-catalog.json`。路由和跨供应商降级由 ccLoad 的 SQLite 渠道配置管理。CC Switch 中所有 Codex MCP 开关必须保持关闭。项目配置通过 `env_vars` 只转发运行 Codex 前已加载的变量；真实值位于被 `.gitignore` 忽略且权限为 `600` 的 `.codex/mcp.local.env`。本地二进制同样保持忽略。公开示例请使用 `{publication_number}`、`{doc_id}` 等语义占位符。
 
 ### 检索边界（M5）
 
@@ -220,7 +220,7 @@ go build -o epo-ops-mcp .
 在仓库根目录启动 Codex，并使用顶层 `coordinator`：
 
 ```bash
-CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent
+./scripts/start_patent_codex.sh
 ```
 
 示例指令：

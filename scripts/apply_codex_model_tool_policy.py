@@ -22,7 +22,7 @@ POLICY_PATH = ROOT / ".codex" / "model-tool-policy.json"
 DEFAULT_CATALOG = Path(
     os.environ.get(
         "PATENT_MODEL_CATALOG",
-        str(Path(os.environ.get("CODEX_HOME", "~/.codex-patent-cli")).expanduser() / "patent-litellm-model-catalog.json"),
+        str(Path(os.environ.get("CODEX_HOME", "~/.codex-patent-cli")).expanduser() / "patent-ccload-model-catalog.json"),
     )
 )
 
