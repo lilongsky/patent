@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import sys
+import unicodedata
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlencode
@@ -141,12 +142,22 @@ def clean_section(parts: list[str]) -> str:
 
 
 def normalize_doc_id(value: str) -> str:
-    return re.sub(r"[^A-Za-z0-9]", "", value).upper()
+    return re.sub(r"[^A-Za-z0-9]", "", unicodedata.normalize("NFKC", value)).upper()
 
 
 def normalize_application_number(value: str) -> str:
     normalized = normalize_doc_id(value)
-    return normalized[2:] if normalized.startswith("CN") else normalized
+    if normalized.startswith("CN"):
+        normalized = normalized[2:]
+    if normalized.endswith("A") and normalized[:-1].isdigit():
+        normalized = normalized[:-1]
+    return normalized
+
+
+def application_numbers_equal(left: object, right: object) -> bool:
+    left_normalized = normalize_application_number(left) if isinstance(left, str) else ""
+    right_normalized = normalize_application_number(right) if isinstance(right, str) else ""
+    return bool(left_normalized and right_normalized and left_normalized == right_normalized)
 
 
 def cn_a_publication(value: object) -> str | None:
@@ -177,7 +188,7 @@ def parse_patent_html(
         application_identity_status = "not_requested"
     elif parser.application_number is None:
         application_identity_status = "missing"
-    elif normalize_application_number(parser.application_number) == normalize_application_number(requested_application_number):
+    elif application_numbers_equal(parser.application_number, requested_application_number):
         application_identity_status = "passed"
     else:
         application_identity_status = "mismatch"

@@ -202,7 +202,10 @@ class PrepareReplyInputsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "registered_current_claims"):
             PREPARER.prepare_inputs(self.workspace, "CN2024000001A", 3, inputs)
 
-    def write_selected_current_claims(self, *, round_number=2, selected=True, result_status="success"):
+    def write_selected_current_claims(
+        self, *, round_number=2, selected=True, result_status="success",
+        application_number="CN2024000001A",
+    ):
         round_id = f"oa_{round_number:02d}_reply"
         entries = []
         source_values = {
@@ -225,7 +228,7 @@ class PrepareReplyInputsTest(unittest.TestCase):
                 "media_type": "application/pdf" if suffix == ".pdf" else "application/octet-stream",
             })
         manifest = {
-            "schema_version": 1, "reply_round_id": round_id, "application_number": "CN2024000001A",
+            "schema_version": 1, "reply_round_id": round_id, "application_number": application_number,
             "notice_round": round_number, "inputs": entries,
         }
         payload = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
@@ -241,7 +244,7 @@ class PrepareReplyInputsTest(unittest.TestCase):
         result_file = f"attempts/case_document_oa_{round_number:02d}_current_claims/attempt_001/result.json"
         result = {
             "task_key": f"case-document:oa_{round_number:02d}:current_claims", "attempt_id": "attempt_001",
-            "task_id": "CN2024000001A", "mode": "case_document", "status": result_status,
+            "task_id": application_number, "mode": "case_document", "status": result_status,
             "method": "local_text", "file_path": str(artifact.relative_to(self.workspace)) if result_status == "success" else None,
             "char_count": len("1. registered claim") if result_status == "success" else None,
             "attempts": [{"source": "local_text", "status": "success" if result_status == "success" else "failed"}],
@@ -250,10 +253,10 @@ class PrepareReplyInputsTest(unittest.TestCase):
             "case_document_role": "current_claims",
             "attempt_dir": f"attempts/case_document_oa_{round_number:02d}_current_claims/attempt_001",
             "source_copy_path": current_entry["copy_path"], "source_copy_sha256": current_entry["copy_sha256"],
-            "application_number": "CN2024000001A", "reply_round_id": round_id, "notice_round": round_number,
+            "application_number": application_number, "reply_round_id": round_id, "notice_round": round_number,
             "identity_check": {
-                "status": "passed", "expected_application_number": "CN2024000001A",
-                "observed_application_number": "CN2024000001A", "notice_round_applicability": "not_applicable",
+                "status": "passed", "expected_application_number": application_number,
+                "observed_application_number": application_number, "notice_round_applicability": "not_applicable",
                 "expected_notice_round": None, "observed_notice_round": None, "evidence": "local filing header",
             } if result_status == "success" else None,
             "ocr_source": "native_text",
@@ -278,7 +281,7 @@ class PrepareReplyInputsTest(unittest.TestCase):
                 }],
             }},
             "reply_rounds": {round_id: {
-                "notice_round": round_number, "application_number": "CN2024000001A", "status": "input_ready",
+                "notice_round": round_number, "application_number": application_number, "status": "input_ready",
                 "input_manifest_file": manifest_file, "input_manifest_sha256": manifest_sha,
                 "selected_case_documents": {"current_claims": pointer} if selected else {},
             }},
@@ -326,6 +329,23 @@ class PrepareReplyInputsTest(unittest.TestCase):
                 self.workspace, "CN2024000001A", 3, self.unchanged_inputs(unregistered),
                 registered_current_claims_sha256=PREPARER.sha256_file(unregistered),
             )
+
+    def test_unchanged_accepts_equivalent_application_spelling(self):
+        """A prior selected current-claims result may use CN publication spelling."""
+        current = self.write_selected_current_claims(
+            application_number="CN202310110050.4A"
+        )
+        result = PREPARER.prepare_inputs(
+            self.workspace,
+            "202310110050.4",
+            3,
+            self.unchanged_inputs(current),
+            registered_current_claims_sha256=PREPARER.sha256_file(current),
+        )
+        manifest = json.loads((self.workspace / result["manifest_file"]).read_text(encoding="utf-8"))
+        current_entry = next(item for item in manifest["inputs"] if item["role"] == "current_claims")
+        self.assertEqual(current_entry["source_kind"], "case_verified")
+        self.assertEqual(manifest["application_number"], "202310110050.4")
 
     def test_unchanged_rejects_future_selected_current_claims(self):
         current = self.write_selected_current_claims(round_number=4)

@@ -153,6 +153,11 @@
         "expected_notice_round",
         "observed_notice_round",
         "evidence"
+      ],
+      "identity_optional": [
+        "identity_basis",
+        "application_number_observation",
+        "user_identity_assertion"
       ]
     },
     "proactive_amended_claims": {

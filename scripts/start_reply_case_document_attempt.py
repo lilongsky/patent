@@ -33,6 +33,13 @@ WORKFLOW_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
 assert WORKFLOW_VALIDATOR_SPEC and WORKFLOW_VALIDATOR_SPEC.loader
 WORKFLOW_VALIDATOR = importlib.util.module_from_spec(WORKFLOW_VALIDATOR_SPEC)
 WORKFLOW_VALIDATOR_SPEC.loader.exec_module(WORKFLOW_VALIDATOR)
+FETCH_VALIDATOR_PATH = ROOT / ".agents/skills/fetch-document/scripts/validate_fetch_result.py"
+FETCH_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
+    "reply_case_document_fetch_validator", FETCH_VALIDATOR_PATH
+)
+assert FETCH_VALIDATOR_SPEC and FETCH_VALIDATOR_SPEC.loader
+FETCH_VALIDATOR = importlib.util.module_from_spec(FETCH_VALIDATOR_SPEC)
+FETCH_VALIDATOR_SPEC.loader.exec_module(FETCH_VALIDATOR)
 
 ATTEMPT_RE = re.compile(r"^attempt_\d{3}$")
 CASE_DOCUMENT_TASK_RE = re.compile(r"^case-document:oa_\d{2}:[a-z][a-z0-9_]*$")
@@ -151,6 +158,10 @@ def attempt_context(
     manifest = json.loads(resolve_regular_file(state_path.parent, manifest_rel, "input_manifest_file").read_text(encoding="utf-8"))
     if not isinstance(manifest, dict) or manifest.get("reply_round_id") != round_id:
         raise ValueError("input manifest does not match reply round")
+    if not FETCH_VALIDATOR.application_numbers_equal(
+        manifest.get("application_number"), round_state.get("application_number")
+    ):
+        raise ValueError("input manifest application_number does not match reply round")
     manifest_sha = round_state.get("input_manifest_sha256")
     manifest_path = resolve_regular_file(state_path.parent, manifest_rel, "input_manifest_file")
     if not isinstance(manifest_sha, str) or not SHA256_RE.fullmatch(manifest_sha) or sha256_file(manifest_path) != manifest_sha:
@@ -170,6 +181,25 @@ def attempt_context(
     source_copy = resolve_regular_file(state_path.parent, copy_rel, "source_copy_path")
     if sha256_file(source_copy) != copy_sha:
         raise ValueError("source_copy_sha256 mismatch")
+    user_identity_assertion = None
+    if "user_identity_assertion" in entry:
+        if source_copy.suffix.casefold() != ".pdf":
+            raise ValueError("user_identity_assertion requires a PDF source copy")
+        try:
+            user_identity_assertion = FETCH_VALIDATOR.bind_user_identity_assertion(
+                entry.get("user_identity_assertion"),
+                source_copy_path=copy_rel,
+                source_copy_sha256=copy_sha,
+                case_document_role=role,
+                reply_round_id=round_id,
+                application_number=manifest.get("application_number"),
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"input manifest user_identity_assertion is invalid: {exc}") from exc
+        if not FETCH_VALIDATOR.application_numbers_equal(
+            manifest.get("application_number"), round_state.get("application_number")
+        ):
+            raise ValueError("input manifest application_number does not match reply round")
     selected = round_state.get("selected_case_documents")
     if selected is not None and not isinstance(selected, dict):
         raise ValueError("selected_case_documents must be an object")
@@ -186,6 +216,7 @@ def attempt_context(
         "fulltext_output_file": f"{attempt_dir}/normalized.md",
         "candidate_file": f"{attempt_dir}/normalized.candidate.md",
         "input_file": copy_rel,
+        "user_identity_assertion": user_identity_assertion,
     }
 
 
@@ -217,6 +248,18 @@ def start_attempt(state_value: Path, expected_revision: int, notice_round: int, 
             "input_files": [fresh["input_file"]],
             "artifact_files": [],
         }
+        if fresh.get("user_identity_assertion") is not None:
+            attempt["user_identity_assertion"] = FETCH_VALIDATOR.bind_user_identity_assertion(
+                fresh["user_identity_assertion"],
+                source_copy_path=fresh["input_file"],
+                source_copy_sha256=fresh["user_identity_assertion"]["source_copy_sha256"],
+                case_document_role=role,
+                reply_round_id=fresh["round_id"],
+                application_number=fresh["user_identity_assertion"]["application_number"],
+                task_key=fresh["task_key"],
+                attempt_id=attempt_id,
+                attempt_dir=fresh["attempt_dir"],
+            )
         running_record = {
             "task_key": fresh["task_key"],
             "agent": "fetch",
@@ -226,6 +269,8 @@ def start_attempt(state_value: Path, expected_revision: int, notice_round: int, 
             "input_files": [fresh["input_file"]],
             "status": "running",
         }
+        if fresh.get("user_identity_assertion") is not None:
+            running_record["user_identity_assertion"] = attempt["user_identity_assertion"]
         if task is None:
             operations = [{
                 "op": "add", "path": f"/tasks/{task_token}", "value": {
@@ -251,6 +296,11 @@ def start_attempt(state_value: Path, expected_revision: int, notice_round: int, 
         operations.append({"op": "add", "path": "/running_tasks/-", "value": running_record})
         create_attempt_dir(root, fresh["attempt_dir"], created_relatives)
         registered.update(fresh)
+        if fresh.get("user_identity_assertion") is not None:
+            # Return exactly the assertion recorded in the newly registered
+            # attempt so the fetch agent cannot accidentally echo a
+            # manifest-only provenance record.
+            registered["user_identity_assertion"] = attempt["user_identity_assertion"]
         registered["attempt_dir_path"] = str(root / fresh["attempt_dir"])
         return operations
 
@@ -351,6 +401,20 @@ def verify_attempt(state_value: Path, notice_round: int, role: str, attempt_id: 
     }
     if not isinstance(attempt, dict) or any(attempt.get(key) != value for key, value in attempt_required.items()):
         raise ValueError("case-document attempt is not registered as running")
+    if context.get("user_identity_assertion") is not None:
+        expected_assertion = FETCH_VALIDATOR.bind_user_identity_assertion(
+            context["user_identity_assertion"],
+            source_copy_path=context["input_file"],
+            source_copy_sha256=context["user_identity_assertion"]["source_copy_sha256"],
+            case_document_role=role,
+            reply_round_id=context["round_id"],
+            application_number=context["user_identity_assertion"]["application_number"],
+            task_key=context["task_key"],
+            attempt_id=attempt_id,
+            attempt_dir=context["attempt_dir"],
+        )
+        if attempt.get("user_identity_assertion") != expected_assertion:
+            raise ValueError("case-document attempt user identity assertion is not registered")
     running = state.get("running_tasks")
     marker_indexes = [
         i for i, item in enumerate(running if isinstance(running, list) else [])
@@ -362,6 +426,12 @@ def verify_attempt(state_value: Path, notice_round: int, role: str, attempt_id: 
     marker_required = {**attempt_required, "agent": "fetch"}
     if not isinstance(marker, dict) or any(marker.get(key) != value for key, value in marker_required.items()):
         raise ValueError("case-document running marker is missing")
+    if context.get("user_identity_assertion") is not None and marker.get("user_identity_assertion") != attempt.get("user_identity_assertion"):
+        raise ValueError("case-document running marker user identity assertion is inconsistent")
+    if context.get("user_identity_assertion") is not None:
+        # The context returned to the fetch agent is the immutable attempt
+        # binding, including task/attempt identifiers.
+        context["user_identity_assertion"] = attempt["user_identity_assertion"]
     path = state_path.parent
     for part in Path(context["attempt_dir"]).parts:
         path /= part

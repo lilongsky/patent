@@ -77,7 +77,7 @@ Compare artifact。
 
 缺少模式输入、同时出现多个模式输入或任一模式传入列表时，写 `SINGLE_DOCUMENT_TASK_REQUIRED` 后停止。
 
-`case_document` 只能读取已复制到 `reply_rounds/oa_NN_reply/inputs/` 的案卷副本，任务键必须为 `case-document:oa_NN:<role>`、attempt_dir 必须为 `attempts/case_document_oa_NN_<role>/<attempt_id>`，且只能由 `start_reply_case_document_attempt.py` 预先登记和创建。绝不调用 WebFetch、WebSearch、EPO 或 Anna，也不得加入 `documents`、D1/D2 或 prior-art。仅本地解析、PaddleOCR-VL 和最多一次 DeepSeek fallback；详情按 `fetch-document` Skill 的 `case-document.md` 执行。
+`case_document` 只能读取已复制到 `reply_rounds/oa_NN_reply/inputs/` 的案卷副本，任务键必须为 `case-document:oa_NN:<role>`、attempt_dir 必须为 `attempts/case_document_oa_NN_<role>/<attempt_id>`，且只能由 `start_reply_case_document_attempt.py` 预先登记和创建。若 PDF 已在本案 workspace 对应文件夹，且用户此前的重命名/说明已明确材料类型和归属，必须直接沿用该依据并由 coordinator 登记固定 `user_identity_assertion`，不得重复索要确认或要求补印申请号；只有依据不足时才一次询问缺失类型/归属。该对象固定为 `basis_type`、`document_type`、`case_association`、`statement`；start helper 将其绑定到 immutable copy/round 和新 task/attempt。PDF 申请号缺失或不可读时，结果必须逐字回写该绑定并明确 `identity_basis`、`observed_application_number: null`、`application_number_observation`；PDF 实际读到相符申请号时继续走普通 observed identity，selected pointer 不复制 assertion；实际读到不同申请号时报告冲突并失败/阻断，不能改成 `not_present`。申请号比较统一使用 Fetch validator 的共享标准化 helper。绝不调用 WebFetch、WebSearch、EPO 或 Anna，也不得加入 `documents`、D1/D2 或 prior-art。仅本地解析、PaddleOCR-VL 和最多一次 DeepSeek fallback；详情按 `fetch-document` Skill 的 `case-document.md` 执行。
 
 `review_support_document` 只能读取 `scripts/prepare_manual_input.py --kind review_support_document` 返回的 case-relative 不可变文件和 SHA-256。它只做本地解析/OCR并生成 Markdown；不得联网、检索替代来源、评估公开日、比对特征或决定证据效力。成功结果固定使用 `classification: "review_support"`，协调者只可登记到 `review_support_documents` 并通过显式 `review_support_files` 指针供下游作辅助上下文。
 

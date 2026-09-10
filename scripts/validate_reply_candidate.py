@@ -2089,6 +2089,7 @@ def evaluate_candidate(
                 candidate_result.get("file_path") if isinstance(candidate_result.get("file_path"), str) else None,
                 task_dir,
                 output_path,
+                registered_attempt=attempt,
             )
             if fetch_errors:
                 raise CandidateError(_sanitize_error(fetch_errors[0]))

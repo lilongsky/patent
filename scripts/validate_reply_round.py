@@ -39,6 +39,9 @@ assert CLAIM_ANCHOR_SPEC and CLAIM_ANCHOR_SPEC.loader
 CLAIM_ANCHOR = importlib.util.module_from_spec(CLAIM_ANCHOR_SPEC)
 CLAIM_ANCHOR_SPEC.loader.exec_module(CLAIM_ANCHOR)
 
+normalize_application_number = FETCH_VALIDATOR.normalize_application_number
+application_numbers_equal = FETCH_VALIDATOR.application_numbers_equal
+
 
 _READ_OVERRIDES: ContextVar[dict[Path, object] | None] = ContextVar(
     "reply_round_read_overrides", default=None
@@ -455,7 +458,7 @@ def validate_manifest(
     require(manifest.get("reply_round_id") == round_id, f"{path}: reply_round_id mismatch", errors)
     require(manifest.get("notice_round") == round_state.get("notice_round"), f"{path}: notice_round mismatch", errors)
     require(
-        manifest.get("application_number") == round_state.get("application_number"),
+        application_numbers_equal(manifest.get("application_number"), round_state.get("application_number")),
         f"{path}: application_number mismatch",
         errors,
     )
@@ -491,6 +494,28 @@ def validate_manifest(
                 require(copied_snapshot.digest == copy_sha, f"{path}: {role!r} immutable copy hash mismatch", errors)
                 if copied.suffix.casefold() == ".pdf":
                     require(copied_snapshot.data[:5] == b"%PDF-", f"{path}: {role!r} PDF magic mismatch", errors)
+        assertion = entry.get("user_identity_assertion")
+        if assertion is not None:
+            if copied is None or copied.suffix.casefold() != ".pdf":
+                errors.append(f"{path}: {role!r} user_identity_assertion requires a PDF copy")
+            else:
+                try:
+                    bound = FETCH_VALIDATOR.bind_user_identity_assertion(
+                        assertion,
+                        source_copy_path=copy_path,
+                        source_copy_sha256=copy_sha,
+                        case_document_role=role,
+                        reply_round_id=round_id,
+                        application_number=manifest.get("application_number"),
+                    )
+                except (TypeError, ValueError) as exc:
+                    errors.append(f"{path}: {role!r} user_identity_assertion is invalid: {exc}")
+                else:
+                    require(
+                        assertion == bound,
+                        f"{path}: {role!r} user_identity_assertion must bind the immutable copy and round",
+                        errors,
+                    )
         if isinstance(role, str) and valid_hash(copy_sha):
             hashes[role] = copy_sha
     validate_manifest_roles(path, hashes, manifest, errors)
@@ -605,7 +630,11 @@ def validate_identity(
 ) -> None:
     require(result.get("reply_round_id") == round_id, f"{path}: reply_round_id mismatch", errors)
     require(result.get("notice_round") == round_state.get("notice_round"), f"{path}: notice_round mismatch", errors)
-    require(result.get("application_number") == round_state.get("application_number"), f"{path}: application_number mismatch", errors)
+    require(
+        application_numbers_equal(result.get("application_number"), round_state.get("application_number")),
+        f"{path}: application_number mismatch",
+        errors,
+    )
     require(result.get("input_manifest_file") == round_state.get("input_manifest_file"), f"{path}: input_manifest_file mismatch", errors)
     require(result.get("input_manifest_sha256") == round_state.get("input_manifest_sha256"), f"{path}: input_manifest_sha256 mismatch", errors)
     require(result.get("input_hashes") == manifest_hashes, f"{path}: input_hashes must exactly match immutable inputs", errors)
@@ -1596,14 +1625,60 @@ def validate_selected_case_documents(
             result, "case_document", expected_key, attempt_id,
             result.get("file_path") if isinstance(result.get("file_path"), str) else None,
             task_dir, result_path,
+            registered_attempt=attempt,
         )
         errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
         require(result.get("status") == "success", f"{label}[{role!r}]: selected case document must be successful", errors)
         require(result.get("case_document_role") == role, f"{label}[{role!r}]: case_document_role mismatch", errors)
-        require(result.get("application_number") == application_number, f"{label}[{role!r}]: application_number mismatch", errors)
+        require(
+            application_numbers_equal(result.get("application_number"), application_number),
+            f"{label}[{role!r}]: application_number mismatch",
+            errors,
+        )
         require(result.get("notice_round") == notice_round and result.get("reply_round_id") == round_id, f"{label}[{role!r}]: round identity mismatch", errors)
         require(result.get("source_copy_path") == entry.get("copy_path"), f"{label}[{role!r}]: source_copy_path must match manifest", errors)
         require(result.get("source_copy_sha256") == entry.get("copy_sha256"), f"{label}[{role!r}]: source_copy_sha256 must match manifest", errors)
+        manifest_assertion = entry.get("user_identity_assertion")
+        attempt_assertion = attempt.get("user_identity_assertion")
+        result_identity = result.get("identity_check")
+        result_assertion = result_identity.get("user_identity_assertion") if isinstance(result_identity, dict) else None
+        uses_user_identity = (
+            isinstance(result_identity, dict)
+            and result_identity.get("identity_basis") == FETCH_VALIDATOR.USER_IDENTITY_BASIS
+        )
+        if uses_user_identity:
+            require(
+                manifest_assertion is not None,
+                f"{label}[{role!r}]: user identity assertion is not registered in the input manifest",
+                errors,
+            )
+            try:
+                expected_attempt_assertion = FETCH_VALIDATOR.bind_user_identity_assertion(
+                    manifest_assertion,
+                    source_copy_path=entry.get("copy_path"),
+                    source_copy_sha256=entry.get("copy_sha256"),
+                    case_document_role=role,
+                    reply_round_id=round_id,
+                    application_number=manifest.get("application_number"),
+                    task_key=expected_key,
+                    attempt_id=attempt_id,
+                    attempt_dir=expected_attempt_dir,
+                )
+            except (TypeError, ValueError) as exc:
+                errors.append(f"{label}[{role!r}]: user identity assertion is invalid: {exc}")
+            else:
+                require(
+                    attempt_assertion == expected_attempt_assertion,
+                    f"{label}[{role!r}]: selected attempt user identity assertion is not registered",
+                    errors,
+                )
+                require(
+                    result_assertion == attempt_assertion,
+                    f"{label}[{role!r}]: result user identity assertion does not match registered attempt",
+                    errors,
+                )
+        elif result_assertion is not None:
+            errors.append(f"{label}[{role!r}]: user identity assertion is not used by the selected result")
         require(
             isinstance(pointer.get("file_path"), str)
             and pointer.get("file_path") == result.get("file_path"),
@@ -1677,7 +1752,7 @@ def validate_current_claims_origin(
         origin_is_prior
         and isinstance(origin_state, dict)
         and isinstance(target_state, dict)
-        and origin_state.get("application_number") == target_state.get("application_number"),
+        and application_numbers_equal(origin_state.get("application_number"), target_state.get("application_number")),
         f"{task_dir}: current_claims origin must be a prior selected reply round",
         errors,
     )
@@ -1686,7 +1761,7 @@ def validate_current_claims_origin(
         or not isinstance(target_state, dict)
         or not isinstance(origin_round_id, str)
         or not origin_is_prior
-        or origin_state.get("application_number") != target_state.get("application_number")
+        or not application_numbers_equal(origin_state.get("application_number"), target_state.get("application_number"))
     ):
         return
     origin_errors: list[str] = []
@@ -1779,7 +1854,11 @@ def validate_material_task_info(
     if payload is not None:
         require(payload.get("reply_round_id") == round_id, f"{path}: reply_round_id mismatch", errors)
         require(payload.get("notice_round") == round_state.get("notice_round"), f"{path}: notice_round mismatch", errors)
-        require(payload.get("application_number") == round_state.get("application_number"), f"{path}: application_number mismatch", errors)
+        require(
+            application_numbers_equal(payload.get("application_number"), round_state.get("application_number")),
+            f"{path}: application_number mismatch",
+            errors,
+        )
         missing = sorted(TASK_INFO_FIELDS - payload.keys())
         require(not missing, f"{path}: oa_NN_task_info.json missing existing TASK_INFO_FIELDS {missing}", errors)
         basis = amendment.get("claims_basis")

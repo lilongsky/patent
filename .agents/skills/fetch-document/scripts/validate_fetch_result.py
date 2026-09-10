@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 
@@ -51,6 +52,14 @@ CN_APPLICATION_RE = re.compile(r"^\d{13}$")
 TARGET_APPLICATION_STATUSES = {
     "not_requested", "passed", "no_match", "ambiguous", "mismatch", "missing", "unavailable", "invalid",
 }
+CASE_DOCUMENT_APPLICATION_OBSERVATIONS = {"not_present", "unreadable"}
+USER_IDENTITY_BASIS = "user_assertion"
+USER_ASSERTION_BASIS_TYPES = {
+    "renamed_filename",
+    "prior_user_explanation",
+    "renamed_filename_and_prior_user_explanation",
+}
+USER_ASSERTION_CASE_ASSOCIATION = "same_case_workspace"
 
 
 def load_contract() -> dict:
@@ -143,7 +152,10 @@ def template_for_mode(
         template["priority_dates"] = []
     if "identity_check" in template:
         template["identity_check"] = {
-            field: None for field in mode_contract.get("identity_required", [])
+            field: None for field in (
+                mode_contract.get("identity_required", [])
+                + mode_contract.get("identity_optional", [])
+            )
         }
     return template
 
@@ -162,7 +174,10 @@ def workspace_publication_number(workspace_root: Path) -> str:
 
 
 def normalize_application_number(value: object) -> str:
-    normalized = re.sub(r"[^A-Za-z0-9]", "", value).upper() if isinstance(value, str) else ""
+    normalized = (
+        re.sub(r"[^A-Za-z0-9]", "", unicodedata.normalize("NFKC", value)).upper()
+        if isinstance(value, str) else ""
+    )
     if normalized.startswith("CN"):
         normalized = normalized[2:]
     # Google Patents often displays a CN application as CN<application>A;
@@ -170,6 +185,237 @@ def normalize_application_number(value: object) -> str:
     if normalized.endswith("A") and normalized[:-1].isdigit():
         normalized = normalized[:-1]
     return normalized
+
+
+def application_numbers_equal(left: object, right: object) -> bool:
+    """Compare application identities after formatting normalization.
+
+    Empty values never compare equal.  This prevents a missing PDF identity
+    from being treated as a successful match merely because both sides were
+    normalized to an empty string.
+    """
+    normalized_left = normalize_application_number(left)
+    normalized_right = normalize_application_number(right)
+    return bool(normalized_left and normalized_right and normalized_left == normalized_right)
+
+
+def _registered_case_document_attempt(
+    workspace_root: Path,
+    task_key: str,
+    attempt_id: str,
+    errors: list[str],
+) -> dict | None:
+    """Load the one state attempt allowed to authorize a user-assertion result."""
+    state_path = workspace_root / "workflow_state.json"
+    if state_path.is_symlink() or not state_path.is_file():
+        errors.append("case_document user assertion requires workflow_state.json with a registered attempt")
+        return None
+    try:
+        state_path.resolve(strict=True).relative_to(workspace_root)
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+        errors.append("case_document user assertion requires a readable workflow_state.json")
+        return None
+    tasks = state.get("tasks") if isinstance(state, dict) else None
+    task = tasks.get(task_key) if isinstance(tasks, dict) else None
+    if not isinstance(task, dict) or task.get("agent") != "fetch":
+        errors.append("case_document user assertion requires a registered fetch task")
+        return None
+    attempts = task.get("attempts")
+    matches = [
+        item for item in attempts
+        if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+    ] if isinstance(attempts, list) else []
+    if len(matches) != 1:
+        errors.append("case_document user assertion requires one registered attempt")
+        return None
+    attempt = matches[0]
+    if attempt.get("status") not in {"running", "completed", "late_completed"}:
+        errors.append("case_document user assertion requires a live or completed registered attempt")
+        return None
+    return attempt
+
+
+def _validate_user_identity_assertion_shape(
+    assertion: object,
+    *,
+    result: dict,
+    registered_attempt: dict | None,
+    role: object,
+    errors: list[str],
+) -> bool:
+    """Validate a user assertion's explicit case/document binding.
+
+    A user assertion is an input provenance record, not OCR evidence.  The
+    start-attempt helper adds the immutable copy and attempt bindings; this
+    validator then requires the result to echo those bindings exactly.
+    """
+    if not isinstance(assertion, dict):
+        errors.append("case_document identity_check user_identity_assertion is required")
+        return False
+    valid = True
+    basis_type = assertion.get("basis_type")
+    if basis_type not in USER_ASSERTION_BASIS_TYPES:
+        errors.append("case_document user_identity_assertion basis_type is invalid")
+        valid = False
+    document_type = assertion.get("document_type")
+    if document_type != role:
+        errors.append("case_document user_identity_assertion document type does not match role")
+        valid = False
+    if assertion.get("case_association") != USER_ASSERTION_CASE_ASSOCIATION:
+        errors.append("case_document user_identity_assertion case association is invalid")
+        valid = False
+    statement = assertion.get("statement")
+    if not isinstance(statement, str) or not statement.strip():
+        errors.append("case_document user_identity_assertion statement is required")
+        valid = False
+
+    if not isinstance(registered_attempt, dict):
+        errors.append("case_document user assertion requires the registered attempt binding")
+    binding_source = registered_attempt if isinstance(registered_attempt, dict) else result
+    expected_bindings = {
+        "source_copy_path": result.get("source_copy_path"),
+        "source_copy_sha256": result.get("source_copy_sha256"),
+        "case_document_role": role,
+        "reply_round_id": result.get("reply_round_id"),
+        "application_number": result.get("application_number"),
+        "task_key": result.get("task_key"),
+        "attempt_id": result.get("attempt_id"),
+        "attempt_dir": result.get("attempt_dir"),
+    }
+    expected_bindings.update({
+        field: binding_source[field]
+        for field in ("task_key", "attempt_id", "attempt_dir")
+        if isinstance(registered_attempt, dict) and field in binding_source
+    })
+    # Every assertion must bind to the exact staged material, case round,
+    # application and newly registered immutable attempt.
+    for field, expected in expected_bindings.items():
+        actual = assertion.get(field)
+        if field == "application_number":
+            matches = application_numbers_equal(actual, expected)
+        else:
+            matches = actual == expected
+        if not matches:
+            errors.append(f"case_document user_identity_assertion {field} does not match registered material")
+            valid = False
+    if isinstance(registered_attempt, dict):
+        registered_assertion = registered_attempt.get("user_identity_assertion")
+        if not isinstance(registered_assertion, dict):
+            errors.append("case_document user_identity_assertion is missing from the registered attempt")
+            valid = False
+        elif assertion != registered_assertion:
+            errors.append("case_document user_identity_assertion does not match the registered attempt")
+            valid = False
+    return valid
+
+
+def validate_case_document_user_identity(
+    result: dict, errors: list[str], workspace_root: Path,
+    registered_attempt: dict | None = None,
+) -> bool:
+    """Validate the PDF/no-visible-application-number user-confirmation path.
+
+    Returns ``True`` when the result uses this path.  The normal identity path
+    remains unchanged when ``identity_basis`` is absent.
+    """
+    identity = result.get("identity_check")
+    if not isinstance(identity, dict):
+        return False
+    basis = identity.get("identity_basis")
+    assertion = identity.get("user_identity_assertion")
+    observation = identity.get("application_number_observation")
+    user_path = basis is not None or assertion is not None or observation is not None
+    if not user_path:
+        return False
+    if basis != USER_IDENTITY_BASIS:
+        errors.append("case_document identity_check identity_basis must be user_assertion")
+    if identity.get("observed_application_number") is not None:
+        errors.append("case_document user assertion requires observed_application_number=null")
+    if observation not in CASE_DOCUMENT_APPLICATION_OBSERVATIONS:
+        errors.append("case_document application_number_observation is invalid")
+    role = result.get("case_document_role")
+    copy_path = result.get("source_copy_path")
+    copy_sha = result.get("source_copy_sha256")
+    copy_match = CASE_COPY_RE.fullmatch(copy_path) if isinstance(copy_path, str) else None
+    if copy_match is None or not copy_path.casefold().endswith(".pdf"):
+        errors.append("case_document user assertion requires a staged PDF source copy")
+    else:
+        try:
+            candidate = workspace_root / copy_path
+            cursor = workspace_root
+            for part in Path(copy_path).parts:
+                cursor /= part
+                if cursor.is_symlink():
+                    raise ValueError("source copy contains a symlink")
+            copy = candidate.resolve(strict=True)
+            copy.relative_to(workspace_root)
+            if not copy.is_file() or copy.read_bytes()[:5] != b"%PDF-":
+                errors.append("case_document user assertion source copy is not a readable PDF")
+        except (OSError, ValueError):
+            errors.append("case_document user assertion source copy is unsafe")
+    _validate_user_identity_assertion_shape(
+        assertion,
+        result=result,
+        registered_attempt=registered_attempt,
+        role=role,
+        errors=errors,
+    )
+    return True
+
+
+def bind_user_identity_assertion(
+    assertion: object,
+    *,
+    source_copy_path: str,
+    source_copy_sha256: str,
+    case_document_role: str,
+    reply_round_id: str,
+    application_number: str,
+    task_key: str | None = None,
+    attempt_id: str | None = None,
+    attempt_dir: str | None = None,
+) -> dict:
+    """Attach immutable material/round/attempt identity to a user assertion."""
+    if not isinstance(assertion, dict):
+        raise ValueError("user_identity_assertion must be an object")
+    required = {
+        "basis_type": assertion.get("basis_type"),
+        "document_type": assertion.get("document_type"),
+        "case_association": assertion.get("case_association"),
+        "statement": assertion.get("statement"),
+    }
+    if required["basis_type"] not in USER_ASSERTION_BASIS_TYPES:
+        raise ValueError("user_identity_assertion basis_type is invalid")
+    if required["document_type"] != case_document_role:
+        raise ValueError("user_identity_assertion document_type does not match case_document_role")
+    if required["case_association"] != USER_ASSERTION_CASE_ASSOCIATION:
+        raise ValueError("user_identity_assertion case_association is invalid")
+    if not isinstance(required["statement"], str) or not required["statement"].strip():
+        raise ValueError("user_identity_assertion statement is required")
+    existing_bindings = {
+        "source_copy_path": source_copy_path,
+        "source_copy_sha256": source_copy_sha256,
+        "case_document_role": case_document_role,
+        "reply_round_id": reply_round_id,
+        "application_number": application_number,
+    }
+    if task_key is not None:
+        existing_bindings["task_key"] = task_key
+    if attempt_id is not None:
+        existing_bindings["attempt_id"] = attempt_id
+    if attempt_dir is not None:
+        existing_bindings["attempt_dir"] = attempt_dir
+    for field, expected in existing_bindings.items():
+        if field not in assertion:
+            continue
+        actual = assertion[field]
+        matches = application_numbers_equal(actual, expected) if field == "application_number" else actual == expected
+        if not matches:
+            raise ValueError(f"user_identity_assertion {field} does not match registered material")
+    bound = dict(assertion)
+    bound.update(existing_bindings)
+    return bound
 
 
 def normalize_doc_id(value: object) -> str:
@@ -270,6 +516,7 @@ def validate_result(
     result: dict, mode: str, task_key: str, attempt_id: str,
     fulltext_output_file: str | None, workspace_root: Path, result_file: Path | None = None,
     *, allow_legacy_comparative: bool = True, expected_input_origin: str | None = None,
+    registered_attempt: dict | None = None,
 ) -> list[str]:
     errors: list[str] = []
     if not workspace_root.is_absolute():
@@ -298,6 +545,20 @@ def validate_result(
     mode_contract = contract["modes"].get(mode)
     if mode_contract is None:
         return [f"unknown mode: {mode}"]
+    if mode == "case_document" and registered_attempt is None:
+        identity = result.get("identity_check")
+        user_identity_path = (
+            isinstance(identity, dict)
+            and (
+                identity.get("identity_basis") is not None
+                or identity.get("application_number_observation") is not None
+                or identity.get("user_identity_assertion") is not None
+            )
+        )
+        if user_identity_path:
+            registered_attempt = _registered_case_document_attempt(
+                workspace_root, task_key, attempt_id, errors
+            )
     required = set(contract["common_required"]) | set(mode_contract["required"])
     legacy_comparative = mode == "comparative_docs" and "input_origin" not in result
     if legacy_comparative and allow_legacy_comparative:
@@ -573,6 +834,9 @@ def validate_result(
                     if handle.read(5) != b"%PDF-":
                         errors.append("case_document source copy PDF magic mismatch")
         identity = result.get("identity_check")
+        user_identity_path = validate_case_document_user_identity(
+            result, errors, workspace_root, registered_attempt
+        )
         if result.get("status") == "success":
             if not isinstance(identity, dict) or identity.get("status") != "passed":
                 errors.append("case_document success requires identity_check.status=passed")
@@ -584,7 +848,14 @@ def validate_result(
                 expected_app = normalize_application_number(identity.get("expected_application_number"))
                 observed_app = normalize_application_number(identity.get("observed_application_number"))
                 result_app = normalize_application_number(result.get("application_number"))
-                if not all((expected_app, observed_app, result_app)) or expected_app != result_app or observed_app != result_app:
+                if user_identity_path:
+                    # A missing application number in a PDF is a recorded
+                    # observation, not proof that the file is malformed.  The
+                    # user assertion validator above supplies the identity
+                    # basis and exact staged-material binding.
+                    if not expected_app or not result_app or expected_app != result_app:
+                        errors.append("case_document identity_check does not match application_number")
+                elif not all((expected_app, observed_app, result_app)) or expected_app != result_app or observed_app != result_app:
                     errors.append("case_document identity_check does not match application_number")
                 applicability = identity.get("notice_round_applicability")
                 allowed = {"required"} if role == "previous_office_action" else (

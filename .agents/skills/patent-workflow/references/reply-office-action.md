@@ -17,9 +17,11 @@
 
 正式案件的案卷材料由该工具正常导入并复制为不可变输入；`--dry-run` 只用于本地预览输入门，不替代正式导入，也不改变案件 state。输入不全、错案、身份不符或不可读时，只请求缺失或不合格角色的精确补件；通过的材料仍不得写入现有技术集合。
 
+若 PDF 已在本案 workspace 对应文件夹，且用户此前的重命名或说明已经明确其材料类型和案卷归属，coordinator 必须直接沿用该依据，用 `--user-identity-assertion '<role>=<JSON object>'` 登记，不得重复向用户索要确认或要求补印申请号；只有依据不足时才一次询问缺失类型/归属。对象固定包含 `basis_type`（`renamed_filename`、`prior_user_explanation` 或 `renamed_filename_and_prior_user_explanation`）、匹配角色的 `document_type`、`case_association: "same_case_workspace"` 和非空 `statement`。导入器和 start helper 会依次绑定不可变 copy/hash、角色、回案轮次、申请号以及 task/attempt；Fetch 成功结果再写 `identity_basis: "user_assertion"`、`observed_application_number: null`、`application_number_observation: "not_present"|"unreadable"` 和完整 assertion。若后来从 PDF 读到相同申请号，则按普通 observed identity 通过，已有说明仍保留为 provenance；若实际读到不同申请号，必须报告冲突并失败/阻断，不能改成 `not_present`。申请号边界比较统一使用共享 helper，原始拼写保留。
+
 ## 案卷与 fetch
 
-`case_document` 只处理已复制的案卷角色，生成 attempt 内的正规化 Markdown，并记录源副本 task-relative path、SHA-256、申请号、通知书轮次、identity_check 和 OCR source。任务键/目录必须为 `case-document:oa_NN:<role>` / `attempts/case_document_oa_NN_<role>/...`。每次调用前只能用 `scripts/start_reply_case_document_attempt.py` 原子登记并创建目录，fetch agent 必须先 `--verify`；未登记或孤儿目录必须失败，不得由 agent 自建或追认。前次 OA 必须核验申请号+轮次；含轮次的意见陈述同样核验；原始分件与 amended/current claims 的轮次字段为明确 `not_applicable`/`null`，仍核验申请号和案卷关联。只能本地文本解析、PaddleOCR-VL，最多一次 DeepSeek fallback；禁止 WebFetch、WebSearch、EPO、Anna 或向外部服务上传案卷。
+`case_document` 只处理已复制的案卷角色，生成 attempt 内的正规化 Markdown，并记录源副本 task-relative path、SHA-256、申请号、通知书轮次、identity_check 和 OCR source。任务键/目录必须为 `case-document:oa_NN:<role>` / `attempts/case_document_oa_NN_<role>/...`。每次调用前只能用 `scripts/start_reply_case_document_attempt.py` 原子登记并创建目录，fetch agent 必须先 `--verify`；未登记或孤儿目录必须失败，不得由 agent 自建或追认。前次 OA 必须核验申请号+轮次；含轮次的意见陈述同样核验；使用已有用户 assertion 时，只有 PDF 实际申请号缺失/不可读才走 `user_assertion` 身份分支，实际读到相符申请号时仍走普通 observed identity；实际读到不同申请号时报告冲突并失败/阻断，不能改成 `not_present`；原始分件与 amended/current claims 的轮次字段为明确 `not_applicable`/`null`，仍核验申请号和案卷关联。selected case-document pointer 不扩展 assertion 字段。只能本地文本解析、PaddleOCR-VL，最多一次 DeepSeek fallback；禁止 WebFetch、WebSearch、EPO、Anna 或向外部服务上传案卷。
 
 case document 绝不进入 `documents`、D1/D2、prior-art 或普通检索轮次。前次 OA 的 D1/D2 只可复用已 selected 的完整文本、由用户上传，或按精确身份走既有 `comparative_docs` fetch；普通回案不搜索新 D1/D2。
 

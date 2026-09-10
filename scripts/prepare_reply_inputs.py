@@ -32,6 +32,7 @@ REPLY_VALIDATOR_SPEC = importlib.util.spec_from_file_location("prepare_reply_val
 assert REPLY_VALIDATOR_SPEC and REPLY_VALIDATOR_SPEC.loader
 REPLY_VALIDATOR = importlib.util.module_from_spec(REPLY_VALIDATOR_SPEC)
 REPLY_VALIDATOR_SPEC.loader.exec_module(REPLY_VALIDATOR)
+FETCH_VALIDATOR = REPLY_VALIDATOR.FETCH_VALIDATOR
 
 ROLES = {
     "previous_office_action",
@@ -167,6 +168,7 @@ def prepare_inputs(
     *,
     dry_run: bool = False,
     registered_current_claims_sha256: str | None = None,
+    user_identity_assertions: dict[str, dict] | None = None,
 ) -> dict:
     workspace_root = validate_workspace_root(workspace_root)
     errors = validate_roles(inputs, notice_round)
@@ -186,6 +188,13 @@ def prepare_inputs(
         except ValueError as exc:
             errors.append(str(exc))
     records: list[dict] = []
+    assertions = user_identity_assertions or {}
+    if not isinstance(assertions, dict):
+        errors.append("user_identity_assertions must be an object")
+        assertions = {}
+    for role in assertions:
+        if role not in inputs:
+            errors.append(f"user_identity_assertions role is not an input: {role}")
     for role, (source, source_kind) in sorted(inputs.items()):
         if role not in ROLES and role != "current_claims":
             errors.append(f"unsupported input role: {role}")
@@ -220,6 +229,21 @@ def prepare_inputs(
             "copy_sha256": record["source_sha256"],
             "media_type": record["media_type"],
         }
+        assertion = assertions.get(record["role"])
+        if assertion is not None:
+            if record["suffix"] != ".pdf":
+                raise ValueError("user_identity_assertion requires a PDF input")
+            try:
+                entry["user_identity_assertion"] = FETCH_VALIDATOR.bind_user_identity_assertion(
+                    assertion,
+                    source_copy_path=str(copy_path),
+                    source_copy_sha256=record["source_sha256"],
+                    case_document_role=record["role"],
+                    reply_round_id=round_id,
+                    application_number=application_number.strip(),
+                )
+            except ValueError as exc:
+                raise ValueError(str(exc)) from exc
         if record["role"] == "current_claims":
             entry["verified_case_document"] = verified_current_claims
         entries.append(entry)
@@ -268,6 +292,21 @@ def parse_input(value: str) -> tuple[str, Path]:
     return role, Path(raw_path)
 
 
+def parse_user_identity_assertion(value: str) -> tuple[str, dict]:
+    role, separator, payload = value.partition("=")
+    if not separator or not role or not payload:
+        raise argparse.ArgumentTypeError(
+            "--user-identity-assertion must use role=<JSON object>"
+        )
+    try:
+        assertion = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError("user identity assertion must be valid JSON") from exc
+    if not isinstance(assertion, dict):
+        raise argparse.ArgumentTypeError("user identity assertion must be a JSON object")
+    return role, assertion
+
+
 def registered_claims_path(value: str, workspace_root: Path) -> Path:
     path = Path(value)
     try:
@@ -314,7 +353,9 @@ def validate_selected_current_claims(
     for round_id, round_state in rounds.items():
         if not isinstance(round_id, str) or not isinstance(round_state, dict):
             continue
-        if round_id == target_round_id or round_state.get("application_number") != application_number:
+        if round_id == target_round_id or not FETCH_VALIDATOR.application_numbers_equal(
+            round_state.get("application_number"), application_number
+        ):
             continue
         origin_match = REPLY_VALIDATOR.ROUND_RE.fullmatch(round_id)
         if (
@@ -358,6 +399,13 @@ def main() -> int:
     parser.add_argument("--input", action="append", default=[], type=parse_input)
     parser.add_argument("--registered-current-claims")
     parser.add_argument("--registered-current-claims-sha256")
+    parser.add_argument(
+        "--user-identity-assertion",
+        action="append",
+        default=[],
+        type=parse_user_identity_assertion,
+        help="record an existing user confirmation for a PDF: role=<JSON object>",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     inputs: dict[str, tuple[Path, str]] = {}
@@ -367,6 +415,11 @@ def main() -> int:
             if role in inputs:
                 raise ValueError(f"duplicate input role: {role}")
             inputs[role] = (path, "user_file")
+        user_identity_assertions: dict[str, dict] = {}
+        for role, assertion in args.user_identity_assertion:
+            if role in user_identity_assertions:
+                raise ValueError(f"duplicate user identity assertion role: {role}")
+            user_identity_assertions[role] = assertion
         if args.registered_current_claims:
             if "current_claims" in inputs:
                 raise ValueError("current_claims must use --registered-current-claims")
@@ -378,6 +431,7 @@ def main() -> int:
         result = prepare_inputs(
             root, args.application_number, args.notice_round, inputs, dry_run=args.dry_run,
             registered_current_claims_sha256=args.registered_current_claims_sha256,
+            user_identity_assertions=user_identity_assertions,
         )
     except ValueError as exc:
         print(f"input gate blocked: {exc}", file=sys.stderr)

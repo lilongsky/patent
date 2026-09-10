@@ -287,6 +287,14 @@ python3 scripts/prepare_reply_inputs.py \
   --input original_publication=/absolute/path/to/original-publication.pdf
 ```
 
+如果 PDF 已在本案 workspace 对应文件夹，且用户此前已经用文件重命名或说明文字明确指出材料类型和本案归属，coordinator 必须在同一次导入中直接记录已有说明，不得重复索要确认或要求补印申请号；只有依据不足时才一次询问缺失类型/归属：
+
+```bash
+--user-identity-assertion 'previous_office_action={"basis_type":"prior_user_explanation","document_type":"previous_office_action","case_association":"same_case_workspace","statement":"用户此前已说明该 PDF 是本案前次通知书。"}'
+```
+
+`basis_type` 只能是 `renamed_filename`、`prior_user_explanation` 或 `renamed_filename_and_prior_user_explanation`。导入器、attempt helper 和 Fetch result 会把 assertion 绑定到 staged PDF 的路径/hash、角色、回案轮次、申请号及新 attempt；缺失/不可读申请号的成功结果使用 `identity_basis: "user_assertion"`、`observed_application_number: null` 和 `application_number_observation: "not_present"` 或 `"unreadable"`。如果 PDF 实际读到相符申请号，则使用普通 observed identity，已有说明仍保留为 provenance；如果实际读到不同申请号，必须报告冲突并失败/阻断，不能改成 `not_present`。selected case-document pointer 继续只记录现有结果和 Markdown 文件绑定字段；申请号跨 manifest、round 和 result 的比较统一处理 `CN` 前缀、末尾 `A` 后缀及 Unicode/分隔符格式。
+
 “本次未修改”改为传入 `unchanged_declaration`，并以 `--registered-current-claims` 和 `--registered-current-claims-sha256` 指定已 completed+selected 的 `case_document/current_claims` 正规化 Markdown；不得把任意案卷内文件标为 case_verified，也不得从通知书或原始申请回退重构。导入后由 coordinator 按 `reply-office-action.md` 路由。生成正文前必须运行：
 
 ```bash
