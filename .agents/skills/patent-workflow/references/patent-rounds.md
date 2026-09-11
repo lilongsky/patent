@@ -55,10 +55,10 @@
 禁止用含糊的 `sufficient_evidence_collected`。受控终止原因：`full_coverage_doc_found` / `coverage_complete_no_more_direction` / `stagnation_with_incomplete_coverage` / `max_rounds_with_incomplete_coverage` / `max_rounds_with_search_direction_remaining` / `tool_failure`。其中 `max_rounds_with_search_direction_remaining` 表示必要语义已检索覆盖但预算耗尽仍有未命中的进一步方向，不等于 coverage blocker。
 
 `coverage_complete` 至少满足：
-- contract-5 新建 selected gap patent round 必须由 state-owned `current_patent_gap_round_id` 明确指向唯一 `round_NNN` entry；该 entry 必须是 `source: patent`、`search_goal: gap_search`、`retrieval_contract_version: 3`，并唯一反向绑定 selected v3 `search_task_key` / `screen_task_key`。validator 对每个 authoritative round 都要求 selected Search/Screen 版本匹配其 marker（marker3 为 v3，显式 legacy marker2 为 v2），非 selected attempt 保持 v2/v3 兼容；validator 只用这个 state pointer 选择当前轮，绝不按序号、dict 顺序、attempt 名或 result.round_id 推导；result.round_id 只能与权威 round 相等。历史 artifact 可读不等于当前覆盖完成，不能单独证明当前检索覆盖完成；state 只有在该 pointer 指向 marker3 并闭合 selected Search/Screen v3 时才可宣称当前 gap 已完成。
-- 当前 selected EPO fallback v3 的 accepted query 必须引用 EPO MCP 新 raw `SearchOutput`：`evidence_schema_version: 3`、`request.original_keywords`、`request.normalized_cql`、`request.cutoff`、`request.max_results`、`request.output_path`、tool-generated `query_id`/`query_sha256`/`request_sha256`、`results[*].rank`、`total_results` 和 `range`；Search 的 `log_file`/`raw_sha256` 必须与一次读取的 raw path/bytes 完全匹配，历史 v2 raw 不倒读该 schema。
+- contract-5 新建 selected gap patent round 必须由 state-owned `current_patent_gap_round_id` 明确指向唯一 `round_NNN` entry；当前 direct EPO entry 必须是 `source: patent`、`search_goal: gap_search`、`retrieval_contract_version: 4`，并唯一反向绑定 selected v4 `search_task_key` / `screen_task_key`。validator 对每个 authoritative round 都要求 selected Search/Screen 版本匹配其 marker（marker4 为 v4；历史 marker3 为 v3，显式 legacy marker2 为 v2），非 selected attempt 保持 v2/v3 兼容；validator 只用这个 state pointer 选择当前轮，绝不按序号、dict 顺序、attempt 名或 result.round_id 推导；result.round_id 只能与权威 round 相等。历史 artifact 可读不等于当前覆盖完成，不能单独证明当前检索覆盖完成；state 只有在该 pointer 指向 marker4 并闭合 selected Search/Screen v4 时才可宣称当前 gap 已完成。
+- 当前 selected direct EPO v4 的 accepted query 必须引用 EPO MCP 新 raw `SearchOutput`：`evidence_schema_version: 3`、`request.original_keywords`、`request.normalized_cql`、`request.cutoff`、`request.max_results`、`request.output_path`、tool-generated `query_id`/`query_sha256`/`request_sha256`、`results[*].rank`、`total_results` 和 `range`；Search 的 `evidence_file`/`raw_sha256` 必须与一次读取的 raw path/bytes 完全匹配，历史 v2 raw 不倒读该 schema。历史 EPO fallback v3 保留同一 raw evidence contract，但只读使用。
 - selected `feature` 为 `retrieval_contract_version: 3`、`feature_scope: "claim_only"` 且每个 F 的 `claim_quote` 已通过 `task_info.json.claims` 锚定校验；selected `search` / `screen` 必须匹配权威 round marker。既有 Feature v2/`attempt_legacy_001` 可继续提供历史候选与证据，但不能启动新的检索链或单独证明当前检索覆盖完成。
-- `search` 的 accepted CQL 覆盖分母是 authoritative `retrieval_target_feature_ids`；当前 v3 缺失或非法时契约失败，不得回退完整 `target_features`。显式 carrier 不因不进入检索式而制造 `unsearched_essential_feature_ids`。完整 route 仍保留作法律 provenance，由 `claim_relations`/Judge 审查方法到装置、介质、产品的对应限制。
+- `search` 的 accepted CQL 覆盖分母是 authoritative `retrieval_target_feature_ids`；当前 v4 缺失或非法时契约失败，不得回退完整 `target_features`。历史 v3 同样要求显式 retrieval subset。显式 carrier 不因不进入检索式而制造 `unsearched_essential_feature_ids`。完整 route 仍保留作法律 provenance，由 `claim_relations`/Judge 审查方法到装置、介质、产品的对应限制。
 - `search` 的 `covered_feature_ids`、`screen` 的 `coverage_observations` 交叉检查后，不存在 accepted query 未覆盖、ungrounded/narrowing 或 unavailable/unassessed/provider 缺证等质量障碍；compare 的 `unmatched_features` / `partially_matched_features` / `feature_matrix` 仅记录单篇披露事实。它们只有在形成且预算内仍授权的检索方向时才写 `search_work_pending`，受控 stagnation/max budget 可完成并记录 termination/局限。
 - 机器翻译表达轨与地道英文表达轨均有 accepted 查询，且核心词组实质不同；novelty search 还须有 accepted 功能链查询。
 - 至少一条 accepted 召回查询不以 CPC/IPC 为必要条件；至少一条 accepted 查询保持权利要求概念的原始抽象层级，不由下位实现、实施例或推定代理词收窄。
@@ -121,7 +121,21 @@ route 启动后写 `status: "running"`；每个 patent/paper gap round 必须记
 
 现有预算不因 route 数量膨胀：全案专利 gap 最多 2 轮、论文 gap 最多 2 轮；协调者优先合并同来源 route。任一来源失败只终止该来源，不得阻止切换后备来源。所有 route 完成前不得启动 `judge`。
 
-### M3 PatSnap canonical boundary
+### 当前直接 EPO gap round（Search/Screen v4）
+
+当前 contract-5 的 patent `gap_search` 使用直接 EPO v4。协调者只能在 `workflow_state.json` 中登记并选择 `retrieval_contract_version: 4` 的 round：`current_patent_gap_round_id` 必须指向唯一 `round_NNN` entry，entry 的 `source` 为 `patent`、`search_goal` 为 `gap_search`，并反向绑定本轮 selected `search_task_key` / `screen_task_key`。selected Search 必须由 `scripts/assemble_search_v4_draft.py` 从独立 semantic handoff 和当前 attempt 的 EPO raw evidence 生成；selected Screen 必须使用 `.codex/result-templates/screen-v4-epo.json`。v2/v3 结果仍可读取，但不能冒充当前 v4 round。
+
+v4 的 Search 只调用 EPO `search_patents`，每个 query 的 `output_file` 是当前 Search attempt `evidence/` 下的不可变 task-local 路径，且 `max_results` 不超过 80；最多 6 个 provider calls。Search result 的 `search_queries.epo` 和 `epo_calls` 必须逐条绑定 `evidence_schema_version: 3` 的 EPO `SearchOutput`，包括 normalized CQL、cutoff、output path、query/request/raw SHA-256、结果 rank、total 和 range。1–80 条结果为 accepted，合法 0 条为 completed/zero-result；over-limit 和 typed `provider_failure` / `transport_failure` / `service_failure` 不得贡献候选。失败 raw 必须保留空 results、`total_results: 0` 和 `range: "1-0"`，并使本轮 `business_round_completed` / `substantive_round_completed` 为 false。
+
+v4 Search 顶层不写 `patsnap_queries`、`patsnap_calls`、`enrichment_manifest` 或 `fallback_reason`。有 accepted query 才能将该业务轮计入 substantive round；无 accepted 的 EPO failure/zero-result attempt 保留 checkpoint 后由协调者按 route 规则决定是否重试或切换来源，不能伪造 fallback。
+
+Screen v4 只能从 selected Search v4 的 accepted raw evidence 建立第一 occurrence 的候选 ranking；失败和 zero-result query 不进 ranking，跨 query duplicate 只保留第一处，空摘要或 provider no record 进入 `unassessed`/unavailable exclusion。`candidate_rankings[*].candidate_key` 必须逐字复用 EPO raw `results[*].id`，全文队列 pointer 回指当前 Screen result。Screen 不调用摘要工具；`coverage_observations`、`re_search_needed` 和 canonical summary 必须由 selected Search diagnostics 与实际候选分区推导。Search/Screen 成功发布后才可进入同轮 `fetch -> compare`，再形成 `a_confirmation`。
+
+v4 Search 的草稿必须由上述 assembler 生成，并由 EPO Search 合同规定的、当前实现已核验的专用校验/发布门完成；本节不指定未经核验的 `prepare_agent_result.py --init/--publish` 命令。发布门必须继续绑定同一 `workspace_root`、`task_key`、`attempt_id` 和 `result.preflight.json`，并在正式 `result.json` 可被选择前完成 state/attempt 身份、raw evidence、round marker 和输出哈希校验。
+
+### M3 PatSnap canonical boundary（历史只读兼容）
+
+本节保留历史 PatSnap v3/P002 和历史 EPO fallback 的证据契约；PatSnap 已停用，不能作为当前 v4 的前置调用或 fallback 条件。
 
 gap route 的专利 Search v3 只有一个 canonical schema：`input_feature` 冻结 Feature 的 `task_key`、attempt `attempt_id`、`result_file` 和单次读取 SHA-256；`gap_route_id`、真实 `prior_art_cutoff_date`、`patsnap_queries` 和有序 `patsnap_calls` 必须绑定当前 workflow round。历史 completed Search v3 按自身冻结 Feature pointer 校验，只有当前 selected Search 额外核对当前 selected Feature pointer。
 

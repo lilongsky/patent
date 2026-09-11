@@ -10,6 +10,10 @@
 - 等所有登记外部 F 到达 `success` / `partial` / `failed` 后，才可启动 `judge`。
 - `judge` 不得调用 OCR 或自行转换全文。
 
+## 当前 EPO gap evidence
+
+当前 contract-5 patent `gap_search` 使用 selected Search v4 的直接 EPO evidence。`evidence_schema_version: 3` 的 EPO `SearchOutput`、Search v4 的 `evidence_file`/`raw_sha256` 和 Screen 的 candidate pointers 必须沿 selected state pointer 传递到 evidence manifest；失败、zero-result 或摘要不可用只记录为检索状态，不自动成为 prior-art 法律结论。PatSnap v3 enrichment 只作为历史 evidence 读取，不能作为新的外部文献来源或重新调用条件。
+
 ## 准入
 
 - `judge` 必须以 `task_info.json.prior_art_cutoff_date` 重新核验日期边界。

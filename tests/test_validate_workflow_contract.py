@@ -885,9 +885,19 @@ class RetrievalContractValidationTest(unittest.TestCase):
             self.assertNotIn(forbidden, active_text, forbidden)
 
     def test_coordinator_reconciles_cancelled_search_before_retry(self):
+        """Own the coordinator's cancelled-runtime recovery contract."""
         text = (SCRIPT.parents[1] / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
         self.assertIn("`Task cancelled` 不是终态", text)
-        self.assertIn("再次调用必须使用新 attempt、新 native runtime ID/session 和 `runtime_generation=1`", text)
+        self.assertIn("runtime_task_id + runtime_generation", text)
+        self.assertIn("interrupted_attempts", text)
+        self.assertIn("原 runtime tuple", text)
+        self.assertIn("原生现有会话发送继续", text)
+        self.assertIn("不得仅恢复 state 后等待或 spawn 新 agent", text)
+        self.assertIn(
+            "只有原 session 无法真实续接或该项不可恢复时，才登记新 attempt、新 native runtime ID/session 和 `runtime_generation=1`",
+            text,
+        )
+        self.assertIn("普通 `--ops-json` 不得结束该 attempt", text)
 
     def test_search_uses_codex_mcp_tool_names(self):
         text = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
@@ -896,44 +906,18 @@ class RetrievalContractValidationTest(unittest.TestCase):
             self.assertIn(tool, text)
         self.assertIn("mcp__", text)
 
-    def test_m4_prompt_has_one_ordered_contract_and_no_stale_conflicts(self):
+    def test_search_prompt_has_v4_route_and_readonly_history(self):
         search = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
         screen = (SCRIPT.parents[1] / ".codex/agents/screen.toml").read_text(encoding="utf-8")
-        self.assertIn("P002 中文+英文完成 → publication-number handoff → EPO 摘要 → enriched log → Screen v3", search)
-        self.assertNotIn("gap 的 PatSnap 主路径优先且不调用 EPO", search)
-        self.assertNotIn("gap 的 PatSnap 主路径优先，不调用 AMiner", search)
-        self.assertIn("恰好有 N-1 枚 `$SEN`", search)
-        self.assertIn("`$W2`", search)
-        self.assertIn("确定性扩池", search)
-        self.assertIn("第四个 query", search)
-        self.assertIn("Search v3 result 顶层合同", search)
-        self.assertIn("严禁写入 v2/汇报字段", search)
-        self.assertIn("`input_feature` 必须精确为", search)
-        self.assertIn("wildcard 是字面 token", search)
-        self.assertIn("assemble_search_v3_draft.py", search)
-        self.assertIn("agent 不得手填这些字段", search)
-        self.assertIn("同一 batch 同一规范 PN", search)
-        self.assertIn("跨 batch duplicate", search)
-        self.assertIn("规范化 country+document-number root", search)
-        self.assertIn("规范化 `patent_id`", search)
-        self.assertIn("任一 A-kind", search)
-        self.assertIn("不合成任何 kind", search)
-        self.assertIn("B/C provenance", search)
-        self.assertIn("合法 2xx 响应缺少某个请求公开号时不是 provider failure", search)
-        self.assertIn("每个输入恰有一条结果状态", search)
-        self.assertIn("合法 2xx 缺少文献只产生 `provider_no_record`/兼容 `publication_not_found`，不把 attempt 判失败", search)
-        self.assertNotIn("duplicate/extra/missing 必须 fail closed", search)
+        self.assertIn("当前 contract-5 的专利 `gap_search` 只走直接 EPO", search)
+        self.assertIn("历史 PatSnap 结果（只读兼容）", search)
+        self.assertIn("不得调用、编译、配置、重放", search)
+        self.assertNotIn("mcp__patsnap-search-mcp__search_patents", search)
+        self.assertNotIn("compile-patsnap-suite", search)
+        self.assertNotIn("--patsnap-query", search)
+        self.assertNotIn("P002_CALL_CAP_REACHED", search)
+        self.assertNotIn("P002 中文+英文完成", search)
         self.assertIn("current_patent_gap_round_id", screen)
-        self.assertIn("handoff 只做初步过滤", screen)
-        self.assertIn("`apno`/application number", screen)
-        self.assertIn("不得仅凭标题相似猜 family", screen)
-        self.assertIn("不得分类为 duplicate", screen)
-        self.assertIn("EPO fallback 的候选身份不得套用 PatSnap 的命名空间规则", screen)
-        self.assertIn("逐字等于对应 EPO `SearchOutput.results[*].id`", screen)
-        self.assertIn("禁止添加 `patent_id:` 或 `pn:` 前缀", screen)
-        self.assertIn("输出时必须映射回本轮 raw `candidate_key`", screen)
-        self.assertNotIn("新 attempt 必须输出", screen)
-        self.assertNotIn('"coverage_observations": {}', screen)
 
     def test_live_gap_agents_fail_closed_on_workspace_and_epo_boundaries(self):
         root = SCRIPT.parents[1]
@@ -941,28 +925,30 @@ class RetrievalContractValidationTest(unittest.TestCase):
         coordinator = (root / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
         self.assertIn("绝对 `workspace_root`", search)
         self.assertIn("禁止根据 `publication_number`", search)
-        self.assertIn("不得用 P002 title/abstract 直接生成 enriched log", search)
-        self.assertIn("patsnap_p002_call_cap", search)
-        self.assertIn("publication_number_handoff", search)
         self.assertIn("get_patent_abstracts", search)
-        self.assertIn("P002_CALL_CAP_REACHED", search)
+        self.assertNotIn("mcp__patsnap-search-mcp__search_patents", search)
+        self.assertNotIn("patsnap_p002_call_cap", search)
         self.assertIn("current_patent_gap_round_id", coordinator)
-        self.assertIn("patsnap_max_query_ids_per_language", coordinator)
         self.assertIn("validator 成功前不得启动下游 agent", coordinator)
         self.assertIn("清空 selected pointer", coordinator)
 
-    def test_selected_gap_fallback_version_contract_is_v3_everywhere(self):
+    def test_selected_gap_version_contract_is_v4_with_historical_compatibility(self):
         root = SCRIPT.parents[1]
         search = (root / ".codex/agents/search.toml").read_text(encoding="utf-8")
         screen = (root / ".codex/agents/screen.toml").read_text(encoding="utf-8")
         rounds = (root / ".agents/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
-        self.assertIn("当前 contract-5 selected gap（PatSnap accepted 或 EPO fallback）输出 v3", search)
+        self.assertIn("当前 contract-5 的专利 `gap_search` 只走直接 EPO", search)
+        self.assertIn("当前 contract-5 selected gap 输出 v4", search)
+        self.assertIn("历史 PatSnap v3/P002 attempt", search)
+        self.assertIn("历史 v3/P002 结果只由既有 validator 做只读校验", search)
+        self.assertNotIn("当前 contract-5 selected gap（PatSnap accepted 或 EPO fallback）输出 v3", search)
         self.assertNotIn("真实 PatSnap fallback 或历史未 selected gap 的新 attempt 输出 `retrieval_contract_version: 2`", search)
         self.assertIn("current_patent_gap_round_id", screen)
         self.assertIn("current_patent_gap_round_id", rounds)
+        self.assertIn("当前 direct EPO entry 必须是", rounds)
+        self.assertIn("marker4 为 v4", rounds)
         self.assertNotIn("当前 contract-5 selected gap patent `search` 必须为 `retrieval_contract_version: 3`；历史未 selected 的 Search v2 保持 immutable 兼容，Screen 仍为 v2", rounds)
         self.assertIn("unique `candidate_key`", screen)
-        self.assertIn("100/150", search)
 
     def test_screen_is_valid_round_has_one_business_definition(self):
         root = SCRIPT.parents[1]

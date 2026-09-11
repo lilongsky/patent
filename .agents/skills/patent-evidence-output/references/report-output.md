@@ -7,6 +7,8 @@
 - 存在 selected 审查辅助材料时，`report.json` 另含 `review_support_manifest` 数组；每项为 `{support_doc_id,title,path,sha256}`，路径和哈希绑定 selected `review_support_document` Markdown。该数组与 selected evidence manifest 分离，不能赋予材料 prior-art 身份。
 - `report.md`：由 `report` agent 基于 coordinator 明确传入的 selected evidence/Judge 指针直接一次写入 attempt-local draft；coordinator 只校验 draft 与 manifest 后原子发布根文件。它不是 JSON 展开，也不得从 `report.json` 机械转换。
 
+当前 patent gap 的 selected Search/Screen 若为直接 EPO v4，报告必须沿 coordinator 传入的 selected pointers 展示 EPO query 目的、accepted/zero-result/typed failure 状态、候选 ranking provenance 和必要的检索局限；raw evidence 的路径与 SHA-256 只作为 manifest provenance 使用，不能把 Search/Screen 摘要筛选升级为全文公开或法律结论。历史 v2/v3/PatSnap evidence 继续按其原合同标注。
+
 发布门：`report.md` 最后一个非空行必须是固定结束标记 `<!-- REPORT_END -->`，且不得有未闭合的 fenced code block 或行内反引号。报告必须先在 attempt-local draft 中完成 `report.json`、证据 manifest、selected Judge 一致性和本规则校验，再由 coordinator 原子替换根目录报告。
 
 ## report.md 必须体现

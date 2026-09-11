@@ -1202,7 +1202,6 @@ def _relevant_binding(state: dict[str, Any], context: dict[str, Any], entry: dic
         "output_file": context["output_rel"],
         "draft_file": context["draft_rel"],
         "attempt_index": context["attempt_index"],
-        "marker_index": context["marker_index"],
         "task_registration": _clone(context["task"]),
         "attempt_registration": _clone(context["attempt"]),
         "running_marker": _clone(context["marker"]),
@@ -1447,7 +1446,6 @@ def _compare_binding(expected: dict[str, Any], current: dict[str, Any]) -> None:
         ("output_file", "output_path_drift", "/output_file"),
         ("draft_file", "draft_path_drift", "/draft_file"),
         ("attempt_index", "attempt_binding_drift", "/attempt"),
-        ("marker_index", "running_marker_mismatch", "/running_tasks"),
     ):
         if expected.get(name) != current.get(name):
             raise FatalError(code, pointer)

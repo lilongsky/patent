@@ -85,6 +85,7 @@ env_vars = ["EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"]
 
 [mcp_servers.patsnap-search-mcp]
 command = "/opt/homebrew/bin/python3"
+enabled = false
 args = [
   "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
   "patsnap",

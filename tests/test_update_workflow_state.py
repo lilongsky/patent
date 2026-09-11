@@ -81,6 +81,179 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             )
             self.assertEqual(state_path.read_bytes(), before_retry)
 
+    def test_interrupted_attempt_can_resume_with_the_same_runtime_tuple(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = self.runtime_state(status="interrupted", bound=True)
+            attempt = state["tasks"]["compare_D1"]["attempts"][0]
+            attempt_dir = root / attempt["attempt_dir"]
+            attempt_dir.mkdir(parents=True)
+            (attempt_dir / "result.preflight.json").write_text(
+                json.dumps({"task_key": "compare_D1", "attempt_id": "attempt_001"}),
+                encoding="utf-8",
+            )
+            (attempt_dir / "result.preflight.state.json").write_text(
+                json.dumps({
+                    "schema": "codex-agent-result-preflight-state",
+                    "version": 1,
+                    "task_key": "compare_D1",
+                    "attempt_id": "attempt_001",
+                    "terminal": None,
+                    "seen_hashes": [],
+                    "repair_count": 0,
+                    "init_snapshot": {
+                        "runtime_binding": {
+                            "runtime_task_id": "ses_runtime_1",
+                            "runtime_generation": 1,
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+
+            revision = UPDATER.resume_interrupted_attempt(
+                state_path, 1, "compare_D1", "attempt_001", "ses_runtime_1", 1
+            )
+
+            self.assertEqual(revision, 2)
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            task = updated["tasks"]["compare_D1"]
+            self.assertEqual(task["status"], "running")
+            self.assertEqual(task["attempts"][0]["status"], "running")
+            self.assertEqual(
+                (task["attempts"][0]["runtime_task_id"], task["attempts"][0]["runtime_generation"]),
+                ("ses_runtime_1", 1),
+            )
+            self.assertEqual(len(updated["running_tasks"]), 1)
+            self.assertEqual(
+                (updated["running_tasks"][0]["runtime_task_id"], updated["running_tasks"][0]["runtime_generation"]),
+                ("ses_runtime_1", 1),
+            )
+
+    def test_interrupted_resume_restores_old_reply_marker_and_preserves_repair_progress(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = self.runtime_state(status="interrupted", bound=True)
+            task = state["tasks"].pop("compare_D1")
+            task["agent"] = "feature"
+            attempt = task["attempts"][0]
+            attempt.update({
+                "attempt_dir": "attempts/reply_feature_oa_03/attempt_001",
+                "output_file": "attempts/reply_feature_oa_03/attempt_001/result.json",
+                "input_files": ["task_info.json"],
+            })
+            state["tasks"]["reply-feature:oa_03"] = task
+            task["attempts"][0]["status"] = "interrupted"
+            marker = {
+                "task_key": "reply-feature:oa_03",
+                "agent": "feature",
+                "attempt_id": "attempt_001",
+                "attempt_dir": attempt["attempt_dir"],
+                "output_file": attempt["output_file"],
+                "input_files": list(attempt["input_files"]),
+                "status": "running",
+                "runtime_task_id": "ses_runtime_1",
+                "runtime_generation": 1,
+                "dispatch_nonce": "reply-feature-resume-17",
+            }
+            tracking = {
+                "schema": "codex-agent-result-preflight-state",
+                "version": 1,
+                "task_key": "reply-feature:oa_03",
+                "attempt_id": "attempt_001",
+                "terminal": None,
+                "seen_hashes": ["a" * 64, "b" * 64],
+                "repair_count": 1,
+                "init_snapshot": {
+                    "runtime_binding": {
+                        "runtime_task_id": "ses_runtime_1",
+                        "runtime_generation": 1,
+                    },
+                    "running_marker": marker,
+                },
+            }
+            attempt_dir = root / attempt["attempt_dir"]
+            attempt_dir.mkdir(parents=True)
+            draft = attempt_dir / "result.preflight.json"
+            tracking_path = attempt_dir / "result.preflight.state.json"
+            draft.write_bytes(b'{"partial": true}\n')
+            tracking_path.write_text(json.dumps(tracking), encoding="utf-8")
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            before_draft = draft.read_bytes()
+            before_tracking = tracking_path.read_bytes()
+
+            revision = UPDATER.resume_interrupted_attempt(
+                state_path, 1, "reply-feature:oa_03", "attempt_001", "ses_runtime_1", 1
+            )
+
+            self.assertEqual(revision, 2)
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            resumed_task = updated["tasks"]["reply-feature:oa_03"]
+            self.assertEqual(resumed_task["status"], "running")
+            self.assertEqual(resumed_task["attempts"][0]["status"], "running")
+            self.assertNotIn(UPDATER.RECOVERY_MARKER_FIELD, resumed_task["attempts"][0])
+            self.assertEqual(updated["running_tasks"], [marker])
+            self.assertEqual(draft.read_bytes(), before_draft)
+            self.assertEqual(tracking_path.read_bytes(), before_tracking)
+            self.assertEqual(
+                json.loads(tracking_path.read_text(encoding="utf-8"))["repair_count"], 1
+            )
+
+    def test_interrupted_resume_allows_fetch_without_preflight_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = self.runtime_state(status="interrupted", bound=True)
+            task = state["tasks"].pop("compare_D1")
+            task["agent"] = "fetch"
+            attempt = task["attempts"][0]
+            attempt.update({
+                "attempt_dir": "attempts/fetch_D1/attempt_001",
+                "output_file": "attempts/fetch_D1/attempt_001/result.json",
+                "input_files": ["task_info.json"],
+            })
+            state["tasks"]["fetch_D1"] = task
+            attempt["status"] = "interrupted"
+            (root / attempt["attempt_dir"]).mkdir(parents=True)
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+
+            revision = UPDATER.resume_interrupted_attempt(
+                state_path, 1, "fetch_D1", "attempt_001", "ses_runtime_1", 1
+            )
+
+            self.assertEqual(revision, 2)
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["tasks"]["fetch_D1"]["status"], "running")
+            self.assertEqual(len(updated["running_tasks"]), 1)
+            self.assertEqual(updated["running_tasks"][0]["task_key"], "fetch_D1")
+
+    def test_interrupted_resume_accepts_existing_output_without_registered_hash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = self.runtime_state(status="interrupted", bound=True)
+            attempt = state["tasks"]["compare_D1"]["attempts"][0]
+            attempt_dir = root / attempt["attempt_dir"]
+            attempt_dir.mkdir(parents=True)
+            output = attempt_dir / "result.json"
+            output_bytes = b'{"task_key": "compare_D1", "attempt_id": "attempt_001"}\n'
+            output.write_bytes(output_bytes)
+            attempt.pop("result_sha256", None)
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+
+            revision = UPDATER.resume_interrupted_attempt(
+                state_path, 1, "compare_D1", "attempt_001", "ses_runtime_1", 1
+            )
+
+            self.assertEqual(revision, 2)
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["tasks"]["compare_D1"]["selected_attempt"], None)
+            self.assertEqual(updated["tasks"]["compare_D1"]["status"], "running")
+            self.assertEqual(output.read_bytes(), output_bytes)
+
     def test_runtime_binding_rejects_a_second_session_or_generation(self):
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "workflow_state.json"

@@ -21,3 +21,7 @@ Keep detailed coordinator contracts out of ordinary subagent contexts. Load only
 仅在当前决策跨越边界时读取多个 reference。将这些 reference 视为 coordinator 合同：在委派消息中只传递 subagent 所需的最小 task-local 子集；不得要求 subagent 加载本 Skill 或其 coordinator reference。
 
 After changing state, preserve immutable attempt results, increment the state revision, and keep all selected pointers explicit.
+
+Before dispatching a registered agent, use `scripts/prepare_agent_dispatch.py` with the same absolute `workspace_root`, state path, `task_key`, and `attempt_id`. It derives the registered attempt paths and performs the capability gate; a `capability_unavailable` checkpoint keeps the attempt running for later recovery and must not be treated as a no-candidate result or an instruction to restart the case.
+
+Before any continue, model change, context restore, or stage-failure recovery, run the read-only checkpoint entry `python3 scripts/recovery_checkpoint.py --workspace-root "{workspace_root}" --state "{workspace_root}/workflow_state.json" --trigger <continue|model-change|stage-failure>`. Use its exact `checkpoint` and `revision` for the decision; all three triggers inspect the same state and must return the same checkpoint. A missing state, empty root, or archive mismatch returns `manual_recovery_required`; the entry never restarts or mutates a case.

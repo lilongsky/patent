@@ -104,7 +104,7 @@ WORKER_AGENTS = {
 }
 EXPECTED_AGENTS = WORKER_AGENTS | {"coordinator"}
 REQUIRED_MCP_TOOLS = {
-    "search": {"mcp__epo__search_patents", "mcp__epo__get_patent_abstracts", "mcp__epo__get_usage_stats", "mcp__patsnap-search-mcp__search_patents"},
+    "search": {"mcp__epo__search_patents", "mcp__epo__get_patent_abstracts", "mcp__epo__get_usage_stats"},
     "paper": {
         "mcp__aminer_mcp__search_papers",
         "mcp__aminer_mcp__search_papers_pro",
@@ -209,6 +209,36 @@ EXPRESSION_PURPOSES = {
 _CLEAN_CN_TERM_RE = re.compile(r"^[\u3400-\u9fffA-Za-z0-9](?:[\u3400-\u9fffA-Za-z0-9 /-]*[\u3400-\u9fffA-Za-z0-9])?$")
 V3_RESULT_REQUIRED_KEYS = {"retrieval_contract_version", "task_key", "attempt_id", "round_id", "search_goal", "input_feature", "gap_route_id", "retrieval_target_feature_ids", "prior_art_cutoff_date", "patsnap_queries", "patsnap_calls"}
 V3_RESULT_OPTIONAL_KEYS = {"fallback_reason", "fallback_source_files", "search_queries", "query_diversity", "query_diagnostics", "enrichment_manifest", "inherited_evidence"}
+V4_RESULT_REQUIRED_KEYS = {
+    "retrieval_contract_version", "task_key", "attempt_id", "round_id",
+    "search_goal", "input_feature", "gap_route_id",
+    "retrieval_target_feature_ids", "prior_art_cutoff_date",
+    "search_queries", "epo_calls",
+}
+V4_RESULT_OPTIONAL_KEYS = {
+    "task_id", "target_features", "query_diagnostics", "status", "outcome",
+    "accepted", "business_round_completed", "substantive_round_completed",
+    "provider_calls_used", "failure_reason", "failure_class", "errors",
+    "summary", "accepted_query_ids", "attempted_query_ids",
+}
+V4_QUERY_OPTIONAL_KEYS = {
+    "normalized_cql", "evidence_file", "log_file", "raw_sha256",
+    "original_keywords", "cutoff", "max_results", "total_results",
+    "status", "outcome", "error", "failure_reason", "failure_class",
+}
+V4_OUTCOMES = {
+    "accepted", "zero_results", "over_limit", "provider_failure",
+    "transport_failure", "service_failure", "partial_failure",
+    "no_actionable_results", "version_mismatch",
+}
+V4_QUERY_PURPOSES = {
+    "machine_translation_proximity", "native_expression_proximity",
+    "functional_chain", "claim_scope_recall", "gap_feature_proximity",
+    "gap_feature_proxy", "gap_technical_relation",
+}
+V4_CALL_REQUIRED_KEYS = {"query_id", "role", "evidence_file"}
+V4_CALL_OPTIONAL_KEYS = {"status", "outcome", "error"}
+V4_MAX_EPO_CALLS = 6
 V3_PURPOSES = {"gap_feature_proximity", "gap_feature_proxy", "gap_technical_relation"}
 V3_EXCEPTIONS = {"single_target_feature_no_sen", "single_word_group_no_w2", "explicit_proximity_relation"}
 V3_EVIDENCE_KEYS = {"schema_version", "evidence_schema_version", "provider", "tool", "recorded_at", "query_sha256", "pub_date_before", "call_role", "call_receipt", "query_validation", "request", "response"}
@@ -530,7 +560,7 @@ def validate_contract() -> list[str]:
         ],
         "coordinator": [
             "task_key + attempt_id", "patent-workflow", "patent-evidence-output",
-            "reply-office-action.md", "scripts/restart_task.py", "scripts/build_task_info.py",
+            "reply-office-action.md", "scripts/prepare_agent_dispatch.py", "scripts/build_task_info.py",
             "scripts/update_workflow_state.py", "禁止通过编辑操作或全量覆盖更新已有 state", "未加载对应 reference 不得写",
             "selected 结果", "不得等待同轮其余", "不得在依赖任务仍为 running 时结束本轮",
             "DOCUMENT_NAMESPACE_MISMATCH", "Codex subagent/thread", "validate_workflow_contract.py --task",
@@ -609,11 +639,9 @@ def validate_contract() -> list[str]:
         "search": [
             "retrieval_contract_version", "machine_translation_proximity", "native_expression_proximity", "functional_chain",
             "query_diversity", "GAP_ROUTE_INPUT_REQUIRED", "GAP_ROUTE_TARGET_MISMATCH", "不可扩大的权威集合",
-            "没有 compare 或 compare 中没有该 ID 的记录不得导致失败", "publication_number_handoff", "get_patent_abstracts",
-            "patsnap-enriched-candidate-log-v2", "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql",
-            "raw_sha256", "规范化", "patent_id", "country+document-number root", "任一 A-kind", "不合成任何 kind",
-            "B/C provenance", "同一 batch 同一规范 PN", "跨 batch duplicate", "publication_not_found",
-            "每个输入恰有一条结果状态", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote",
+            "没有 compare 或 compare 中没有该 ID 的记录不得导致失败", "get_patent_abstracts",
+            "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql", "raw_sha256",
+            "历史 PatSnap 结果（只读兼容）", "不得调用、编译、配置、重放", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote",
             "review_support_files", "不得把材料中的新词、新特征",
         ],
         "screen": [
@@ -745,9 +773,10 @@ def validate_contract() -> list[str]:
     require("ccLoad may deliberately degrade across models and providers" in coordinator_text, "coordinator: ccLoad fallback boundary missing", errors)
     require("never substitute a different role alias" in coordinator_text, "coordinator: role alias boundary missing", errors)
     search_contract = active_text.get("search", "")
-    require("duplicate/extra/missing 必须 fail closed" not in search_contract, "search: missing publication_not_found exception must not be restored", errors)
-    require("合法 2xx 响应缺少某个请求公开号时不是 provider failure" in search_contract, "search: missing publication must remain a valid publication_not_found status", errors)
-    require("合法 2xx 缺少文献只产生" in search_contract and "不把 attempt 判失败" in search_contract, "search: Screen boundary for publication_not_found is missing", errors)
+    require("mcp__patsnap-search-mcp__search_patents" not in search_contract, "search: retired PatSnap tool must not be in the live prompt", errors)
+    require("compile-patsnap-suite" not in search_contract, "search: retired PatSnap compiler must not be in the live prompt", errors)
+    require("--patsnap-query" not in search_contract, "search: retired PatSnap preflight must not be in the live prompt", errors)
+    require("历史 v3/P002 结果只由既有 validator 做只读校验" in search_contract, "search: historical read-only boundary is missing", errors)
     require("patsnap" not in active_text.get("fetch", "").casefold(), "fetch: Fetch must remain free of PatSnap", errors)
 
     for name in declared:
@@ -3750,6 +3779,46 @@ def _m4_authoritative_round(
     return round_id, round_state
 
 
+def _m4_validate_v4_state_counters(
+    result_path: Path,
+    result: dict,
+    attempt: dict,
+    round_state: dict,
+    provider_calls_used: int,
+    substantive_completed: bool,
+    errors: list[str],
+) -> None:
+    """Bind any recorded v4 ledger counters to the validated Search evidence."""
+    expected = {
+        "provider_calls_used": provider_calls_used,
+        "completed_substantive_rounds": 1 if substantive_completed else 0,
+    }
+    for label, owner in (("attempt", attempt), ("round", round_state)):
+        if not isinstance(owner, dict):
+            continue
+        for field, value in expected.items():
+            if field in owner:
+                require(
+                    type(owner.get(field)) is int and owner.get(field) == value,
+                    f"{result_path}: v4 {label} {field} must equal validated Search evidence ({value})",
+                    errors,
+                )
+    if not substantive_completed and isinstance(round_state, dict):
+        # A failed/zero Search cannot be turned into a completed business round
+        # by editing the state flags or terminal status.
+        for field in ("business_round_completed", "substantive_round_completed"):
+            if field in round_state:
+                require(
+                    round_state.get(field) is False,
+                    f"{result_path}: v4 round {field} must be false for failed/zero Search evidence",
+                    errors,
+                )
+        if round_state.get("status") == "completed":
+            errors.append(
+                f"{result_path}: v4 round status cannot be completed for failed/zero Search evidence"
+            )
+
+
 def _m4_round_task_registered(state: dict, task_key: str, agent: str) -> bool:
     field = "search_task_key" if agent == "search" else "screen_task_key" if agent == "screen" else None
     rounds = state.get("rounds")
@@ -3796,6 +3865,13 @@ def _m4_gap_completion_claimed(state: dict) -> bool:
             )
             for route in routes.values()
         )
+    if current.get("retrieval_contract_version") == 4 and (
+        current.get("business_round_completed") is False
+        or current.get("substantive_round_completed") is False
+    ):
+        # A valid EPO execution with zero/failed/no-actionable output is a
+        # checkpoint, never a completed business round.
+        return False
     if current.get("status") in {"completed", "abandoned"}:
         return True
     routes = state.get("gap_source_routes")
@@ -3822,7 +3898,7 @@ def _m4_current_gap_pointer(
     if not isinstance(current, dict):
         errors.append(f"{result_path}: current_patent_gap_round_id must point to one state.rounds entry")
         return None
-    require(current.get("source") == "patent" and current.get("search_goal") == "gap_search" and current.get("retrieval_contract_version") == 3 and isinstance(current.get("gap_route_id"), str) and bool(current.get("gap_route_id")), f"{result_path}: current patent gap pointer targets an invalid round entry", errors)
+    require(current.get("source") == "patent" and current.get("search_goal") == "gap_search" and current.get("retrieval_contract_version") in {3, 4} and isinstance(current.get("gap_route_id"), str) and bool(current.get("gap_route_id")), f"{result_path}: current patent gap pointer targets an invalid round entry (v3/v4 required)", errors)
     tasks = state.get("tasks")
     for agent, field in (("search", "search_task_key"), ("screen", "screen_task_key")):
         task_key = current.get(field)
@@ -3837,7 +3913,8 @@ def _m4_current_gap_pointer(
         loaded = load_json(output, errors) if output is not None else None
         require(isinstance(task, dict) and task.get("agent") == agent, f"{result_path}: current {agent} task must be registered", errors)
         if require_closed or selected is not None:
-            require(isinstance(selected, str) and isinstance(attempt, dict) and attempt.get("status") in {"completed", "late_completed"} and isinstance(loaded, dict) and loaded.get("retrieval_contract_version") == 3 and loaded.get("task_key") == task_key and loaded.get("attempt_id") == selected and loaded.get("round_id") == pointer and loaded.get("search_goal") == "gap_search", f"{result_path}: current {agent} task must be selected and v3-bound to the state pointer", errors)
+            expected_version = current.get("retrieval_contract_version") if isinstance(current, dict) else None
+            require(isinstance(selected, str) and isinstance(attempt, dict) and attempt.get("status") in {"completed", "late_completed"} and isinstance(loaded, dict) and loaded.get("retrieval_contract_version") == expected_version and loaded.get("task_key") == task_key and loaded.get("attempt_id") == selected and loaded.get("round_id") == pointer and loaded.get("search_goal") == "gap_search", f"{result_path}: current {agent} task must be selected and bound to the state v3/v4 pointer", errors)
     return pointer, current
 
 
@@ -5715,6 +5792,458 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
         if epo_expected is None:
             return [], None, caps, diagnostics
     return epo_expected, None, caps, diagnostics
+
+
+def _v4_epo_failure_class(value: object) -> str | None:
+    """Classify an EPO provider failure without treating zero results as one."""
+    if not isinstance(value, dict):
+        return None
+    explicit = value.get("failure_class")
+    if isinstance(explicit, str) and explicit in {"provider_failure", "transport_failure", "service_failure"}:
+        return explicit
+    marker = value.get("error_type")
+    marker_text = marker.casefold() if isinstance(marker, str) else ""
+    error = value.get("error")
+    if isinstance(error, dict):
+        nested = error.get("type") or error.get("kind") or error.get("class")
+        if isinstance(nested, str):
+            marker_text = f"{marker_text} {nested.casefold()}"
+        if isinstance(error.get("message"), str):
+            marker_text = f"{marker_text} {error['message'].casefold()}"
+    elif isinstance(error, str):
+        marker_text = f"{marker_text} {error.casefold()}"
+    status = value.get("http_status")
+    if isinstance(status, int) and (status < 200 or status >= 300):
+        return "service_failure"
+    if any(token in marker_text for token in ("transport", "timeout", "connection", "network")):
+        return "transport_failure"
+    if any(token in marker_text for token in ("service", "http", "gateway", "rate_limit")):
+        return "service_failure"
+    if any(token in marker_text for token in ("provider", "payload", "schema", "decode", "error")):
+        return "provider_failure"
+    status_value = value.get("status")
+    if isinstance(status_value, str) and status_value in {
+        "provider_failure", "transport_failure", "service_failure",
+    }:
+        return status_value
+    return None
+
+
+def _v4_epo_query_track(query: dict) -> str | None:
+    purpose = query.get("purpose")
+    return _m4_epo_track(purpose)
+
+
+def _v4_epo_raw_call(
+    task_dir: Path,
+    attempt_dir: Path,
+    attempt: dict,
+    result_path: Path,
+    call: dict,
+    query: dict,
+    cutoff: str,
+    identities: set,
+    errors: list[str],
+) -> dict | None:
+    """Validate one immutable EPO SearchOutput and return derived call facts."""
+    label = f"{result_path}: EPO call {call.get('evidence_file')!r}"
+    relative = call.get("evidence_file")
+    require(
+        isinstance(relative, str) and bool(relative)
+        and isinstance(attempt.get("artifact_files"), list)
+        and relative in attempt["artifact_files"],
+        f"{label}: evidence_file is not a registered artifact",
+        errors,
+    )
+    path = resolve_under(task_dir, relative, label, errors)
+    if path is None or not is_under(path, attempt_dir / "evidence"):
+        errors.append(f"{label}: evidence must stay under the current Search attempt/evidence")
+        return None
+    loaded = _m4_load_artifact(path, label, identities, errors)
+    if loaded is None:
+        return None
+    raw, output = loaded
+    if not isinstance(output, dict):
+        errors.append(f"{label}: SearchOutput must be an object")
+        return None
+    schema = output.get("evidence_schema_version")
+    require(
+        type(schema) is int and schema == M4_EPO_SCHEMA_VERSION,
+        f"{label}: EPO evidence version mismatch; expected evidence_schema_version 3",
+        errors,
+    )
+    if type(schema) is not int or schema != M4_EPO_SCHEMA_VERSION:
+        return None
+    request = output.get("request")
+    require(isinstance(request, dict), f"{label}: EPO SearchOutput.request must be an object", errors)
+    if not isinstance(request, dict):
+        return None
+    request_fields = ("original_keywords", "normalized_cql", "cutoff", "max_results", "output_path")
+    require(
+        all(isinstance(request.get(field), str) for field in request_fields[:2] + request_fields[2:3] + request_fields[4:])
+        and type(request.get("max_results")) is int,
+        f"{label}: EPO request metadata types are invalid",
+        errors,
+    )
+    if not (
+        isinstance(request.get("original_keywords"), str)
+        and isinstance(request.get("normalized_cql"), str)
+        and isinstance(request.get("cutoff"), str)
+        and isinstance(request.get("output_path"), str)
+        and type(request.get("max_results")) is int
+    ):
+        return None
+    max_results = request["max_results"]
+    normalized_cql = request["normalized_cql"]
+    original_keywords = request["original_keywords"]
+    require(
+        request["cutoff"] == cutoff and _v3_date(request["cutoff"])
+        and 1 <= max_results <= 80
+        and request["output_path"] == str(path),
+        f"{label}: EPO request cutoff/limit/output binding is invalid",
+        errors,
+    )
+    query_id = output.get("query_id")
+    query_hash = _m4_framed_sha256("epo-search-query-v1", normalized_cql)
+    request_hash = _m4_framed_sha256(
+        "epo-search-request-v1", original_keywords, normalized_cql,
+        request["cutoff"], str(max_results), request["output_path"],
+    )
+    require(
+        isinstance(query_id, str) and query_id == query_hash
+        and output.get("query_sha256") == query_hash
+        and output.get("request_sha256") == request_hash
+        and hashlib.sha256(raw).hexdigest() == query.get("raw_sha256"),
+        f"{label}: EPO query/request/raw hash binding is invalid",
+        errors,
+    )
+    require(
+        query.get("query_id") == query_id
+        and query.get("cql") == normalized_cql
+        and query.get("original_keywords") == original_keywords
+        and query.get("cutoff") == cutoff
+        and query.get("max_results") == max_results
+        and query.get("evidence_file") == relative,
+        f"{label}: canonical query is not bound to the EPO request",
+        errors,
+    )
+    if not (
+        isinstance(query_id, str) and query_id == query_hash
+        and output.get("query_sha256") == query_hash
+        and output.get("request_sha256") == request_hash
+        and hashlib.sha256(raw).hexdigest() == query.get("raw_sha256")
+    ):
+        return None
+
+    failure_class = _v4_epo_failure_class(output)
+    if failure_class is not None:
+        outcome = failure_class
+        require(
+            isinstance(output.get("results"), list)
+            and output.get("results") == []
+            and output.get("total_results") == 0
+            and output.get("range") == "1-0"
+            and query.get("total_results") == 0,
+            f"{label}: failed EPO SearchOutput must carry the typed empty result shape",
+            errors,
+        )
+        require(query.get("accepted") is False, f"{label}: failed EPO call cannot be accepted", errors)
+        if query.get("status") is not None:
+            require(query.get("status") == "failed", f"{label}: failed EPO query status must be failed", errors)
+        if query.get("outcome") is not None:
+            require(query.get("outcome") == outcome, f"{label}: failed EPO query outcome is inconsistent", errors)
+        return {
+            "query_id": query_id,
+            "evidence_file": relative,
+            "accepted": False,
+            "outcome": outcome,
+            "status": "failed",
+            "total_results": 0,
+            "candidate_ids": [],
+            "unavailable_candidate_ids": [],
+            "failure_class": failure_class,
+        }
+
+    required_output = {"evidence_schema_version", "query_id", "request", "query_sha256", "request_sha256", "results", "total_results", "range"}
+    require(required_output <= set(output), f"{label}: successful EPO SearchOutput is incomplete", errors)
+    results = output.get("results")
+    total_results = output.get("total_results")
+    range_value = output.get("range")
+    require(
+        isinstance(results, list) and type(total_results) is int and total_results >= 0,
+        f"{label}: EPO SearchOutput result fields are invalid",
+        errors,
+    )
+    if not isinstance(results, list) or type(total_results) is not int or total_results < 0:
+        return None
+    expected_range = f"1-{len(results)}" if results else "1-0"
+    require(range_value == expected_range, f"{label}: EPO SearchOutput.range is invalid", errors)
+    candidate_ids: list[str] = []
+    unavailable_ids: list[str] = []
+    for index, item in enumerate(results):
+        item_label = f"{label}: results[{index}]"
+        require(isinstance(item, dict), f"{item_label}: result must be an object", errors)
+        if not isinstance(item, dict):
+            continue
+        candidate_id = item.get("id")
+        require(
+            isinstance(candidate_id, str) and bool(candidate_id.strip())
+            and isinstance(item.get("title"), str)
+            and ("abstract" not in item or isinstance(item.get("abstract"), str))
+            and type(item.get("rank")) is int and item.get("rank") == index + 1,
+            f"{item_label}: EPO result identity/title/abstract/rank is invalid",
+            errors,
+        )
+        if not isinstance(candidate_id, str) or not candidate_id.strip() or type(item.get("rank")) is not int:
+            continue
+        if candidate_id in candidate_ids:
+            errors.append(f"{item_label}: duplicate EPO candidate id")
+            continue
+        candidate_ids.append(candidate_id)
+        if not isinstance(item.get("abstract"), str) or not item.get("abstract", "").strip():
+            unavailable_ids.append(candidate_id)
+    valid_total = (
+        len(results) <= total_results
+        and (total_results == 0 and not results or 1 <= total_results <= 80 and bool(results))
+        and len(results) <= 80
+    )
+    outcome = "zero_results" if total_results == 0 and not results else "accepted" if valid_total else "over_limit"
+    accepted = outcome == "accepted"
+    require(query.get("accepted") is accepted, f"{label}: query.accepted does not match EPO result count", errors)
+    if query.get("status") is not None:
+        require(query.get("status") == "completed", f"{label}: successful EPO query status must be completed", errors)
+    if query.get("outcome") is not None:
+        require(query.get("outcome") == outcome, f"{label}: EPO query outcome is inconsistent", errors)
+    require(query.get("total_results") == total_results, f"{label}: query.total_results is not bound to SearchOutput", errors)
+    return {
+        "query_id": query_id,
+        "evidence_file": relative,
+        "accepted": accepted,
+        "outcome": outcome,
+        "status": "completed",
+        "total_results": total_results,
+        "candidate_ids": candidate_ids,
+        "unavailable_candidate_ids": unavailable_ids,
+        "failure_class": None,
+    }
+
+
+def validate_search_v4_attempt(
+    task_dir: Path,
+    attempt_dir: Path,
+    result_path: Path,
+    task_key: str,
+    attempt_id: str,
+    task: dict,
+    attempt: dict,
+    state: dict,
+    result: dict,
+    errors: list[str],
+) -> tuple[list[tuple[str, str, str, int, str]], None, dict[str, int], dict[str, object]] | None:
+    """Validate the EPO-only v4 gap Search contract."""
+    label = str(result_path)
+    if not _v3_keys(result, V4_RESULT_REQUIRED_KEYS, V4_RESULT_OPTIONAL_KEYS, label, errors):
+        return None
+    require(
+        type(result.get("retrieval_contract_version")) is int
+        and result.get("retrieval_contract_version") == 4
+        and result.get("task_key") == task_key
+        and result.get("attempt_id") == attempt_id
+        and result.get("search_goal") == "gap_search",
+        f"{label}: Search v4 identity/goal is invalid (version mismatch)",
+        errors,
+    )
+    binding = _m4_authoritative_round(state, task_key, "search", result_path, result, errors) if state.get("contract_version") == 5 else None
+    if state.get("contract_version") == 5 and binding is None:
+        return None
+    round_id, round_state = binding if binding is not None else (result.get("round_id"), {})
+    require(
+        isinstance(round_state, dict) and type(round_state.get("retrieval_contract_version")) is int
+        and round_state.get("retrieval_contract_version") == 4,
+        f"{label}: Search v4 requires the explicit round migration marker 4",
+        errors,
+    )
+    if not isinstance(round_state, dict) or round_state.get("retrieval_contract_version") != 4:
+        return None
+    if not isinstance(result.get("round_id"), str) or not isinstance(result.get("gap_route_id"), str):
+        errors.append(f"{label}: round_id/gap_route_id must be strings")
+        return None
+    features = _v3_feature_context(task_dir, state, result_path, result, task, attempt_id, errors)
+    if features is None:
+        return None
+    feature_ref = result.get("input_feature")
+    feature_path = resolve_under(task_dir, feature_ref.get("result_file"), f"{label}: input_feature.result_file", errors) if isinstance(feature_ref, dict) else None
+    loaded_feature = _v3_read_json(feature_path, f"{label}: input_feature", errors) if feature_path else None
+    if loaded_feature is None or not isinstance(loaded_feature[1], dict):
+        return None
+    feature_result = loaded_feature[1]
+    require(
+        feature_result.get("retrieval_contract_version") == 3
+        and feature_result.get("feature_scope") == "claim_only",
+        f"{label}: v4 Search requires a selected claim-only Feature v3 result",
+        errors,
+    )
+    route = _v3_route_context(task_dir, state, result_path, result, set(features), task_key, round_id, round_state, errors)
+    if route is None:
+        return None
+    cutoff, route_targets, retrieval_targets = route
+    search_queries = result.get("search_queries")
+    epo_queries = search_queries.get("epo") if isinstance(search_queries, dict) else None
+    require(isinstance(epo_queries, list) and bool(epo_queries), f"{label}: search_queries.epo must be a non-empty array", errors)
+    calls = result.get("epo_calls")
+    require(isinstance(calls, list) and bool(calls), f"{label}: epo_calls must be a non-empty array", errors)
+    if not isinstance(epo_queries, list) or not isinstance(calls, list):
+        return None
+    require(len(calls) <= V4_MAX_EPO_CALLS, f"{label}: EPO call budget cannot exceed 6 calls", errors)
+    if len(calls) > V4_MAX_EPO_CALLS:
+        return None
+    query_by_id: dict[str, dict] = {}
+    # The direct EPO schema keeps the provider-independent semantic handoff
+    # small: track provenance is carried by ``purpose`` and term-group
+    # sources rather than by a second expression label.  The historical
+    # Search result validator still checks the expression-track invariants,
+    # so add its derived compatibility label only to this in-memory
+    # projection.  It must never be written back into the canonical v4
+    # result or accepted from the semantic handoff.
+    semantic_projection_queries = []
+    for item in epo_queries:
+        if not isinstance(item, dict):
+            semantic_projection_queries.append(item)
+            continue
+        purpose = item.get("purpose")
+        expression_source = {
+            "machine_translation_proximity": "translation_variants_en",
+            "native_expression_proximity": "feature_native_en+synonyms_en",
+            "functional_chain": "atomic_features",
+        }.get(purpose, "gap_semantic")
+        projection = dict(item)
+        projection["expression_source"] = expression_source
+        semantic_projection_queries.append(projection)
+    semantic_projection = {
+        "search_goal": "gap_search",
+        "search_queries": {"epo": semantic_projection_queries},
+        "query_diversity": {
+            "machine_translation_track_attempted": any(isinstance(item, dict) and item.get("purpose") == "machine_translation_proximity" for item in epo_queries),
+            "native_expression_track_attempted": any(isinstance(item, dict) and item.get("purpose") == "native_expression_proximity" for item in epo_queries),
+            "functional_chain_track_attempted": any(isinstance(item, dict) and item.get("purpose") == "functional_chain" for item in epo_queries),
+            "claim_scope_recall_query_present": any(isinstance(item, dict) and item.get("purpose") == "claim_scope_recall" and item.get("accepted") is True for item in epo_queries),
+            "narrowing_terms_required_by_all_accepted_queries": [],
+        },
+    }
+    semantic_errors: list[str] = []
+    validate_search_result(result_path, semantic_projection, semantic_errors)
+    errors.extend(semantic_errors)
+    for index, query in enumerate(epo_queries):
+        qlabel = f"{label}: search_queries.epo[{index}]"
+        if not isinstance(query, dict):
+            continue
+        require(
+            _v3_keys(
+                query,
+                {"query_id", "purpose", "basis_feature_ids", "term_groups", "mandatory_terms_not_in_feature", "cql", "accepted", "original_keywords", "cutoff", "max_results", "total_results", "evidence_file", "raw_sha256", "status", "outcome"},
+                set(),
+                qlabel,
+                errors,
+            ),
+            f"{qlabel}: canonical v4 EPO query fields are incomplete",
+            errors,
+        )
+        query_id = query.get("query_id")
+        require(isinstance(query_id, str) and bool(query_id) and query_id not in query_by_id, f"{qlabel}: query_id must be unique and non-empty", errors)
+        basis = query.get("basis_feature_ids")
+        require(is_unique_string_list(basis) and set(basis) <= set(retrieval_targets), f"{qlabel}: basis_feature_ids must stay inside retrieval targets", errors)
+        require(query.get("purpose") in V4_QUERY_PURPOSES, f"{qlabel}: query purpose is invalid", errors)
+        if isinstance(query_id, str) and query_id and query_id not in query_by_id:
+            query_by_id[query_id] = query
+    require(set(query_by_id) == {call.get("query_id") for call in calls if isinstance(call, dict)}, f"{label}: epo_calls must cover each canonical EPO query exactly", errors)
+    if len(query_by_id) != len(calls):
+        errors.append(f"{label}: epo_calls must not repeat a query")
+    identities: set = set()
+    records: list[dict] = []
+    for index, call in enumerate(calls):
+        clabel = f"{label}: epo_calls[{index}]"
+        if not _v3_keys(call, V4_CALL_REQUIRED_KEYS, V4_CALL_OPTIONAL_KEYS, clabel, errors):
+            continue
+        require(call.get("role") == "search", f"{clabel}: v4 EPO call role must be search", errors)
+        qid = call.get("query_id")
+        query = query_by_id.get(qid) if isinstance(qid, str) else None
+        require(isinstance(query, dict), f"{clabel}: call query_id is not a canonical query", errors)
+        if not isinstance(query, dict):
+            continue
+        record = _v4_epo_raw_call(task_dir, attempt_dir, attempt, result_path, call, query, cutoff, identities, errors)
+        if record is not None:
+            records.append(record)
+    require(len(records) == len(calls), f"{label}: every EPO call must have one valid SearchOutput", errors)
+    if len(records) != len(calls):
+        return None
+    record_by_id = {record["query_id"]: record for record in records}
+    accepted_records = [record for record in records if record["accepted"]]
+    failure_records = [record for record in records if record["failure_class"] is not None]
+    zero_records = [record for record in records if record["outcome"] == "zero_results"]
+    top_accepted = bool(accepted_records)
+    if failure_records and accepted_records:
+        top_outcome = "accepted"
+        top_status = "partial"
+    elif accepted_records:
+        top_outcome = "accepted"
+        top_status = "completed"
+    elif failure_records:
+        classes = {record["failure_class"] for record in failure_records}
+        top_outcome = next(iter(classes)) if len(classes) == 1 else "partial_failure"
+        top_status = "failed"
+    elif zero_records and len(zero_records) == len(records):
+        top_outcome = "zero_results"
+        top_status = "completed"
+    else:
+        top_outcome = "over_limit"
+        top_status = "completed"
+    require(result.get("accepted") is top_accepted, f"{label}: top-level accepted is inconsistent with EPO calls", errors)
+    require(result.get("status") == top_status, f"{label}: top-level status is inconsistent with EPO calls", errors)
+    require(result.get("outcome") == top_outcome, f"{label}: top-level outcome is inconsistent with EPO calls", errors)
+    require(result.get("provider_calls_used") == len(calls), f"{label}: provider_calls_used must equal EPO call count", errors)
+    require(result.get("business_round_completed") is top_accepted, f"{label}: business_round_completed must be false without accepted results", errors)
+    require(result.get("substantive_round_completed") is top_accepted, f"{label}: substantive_round_completed must be false without accepted results", errors)
+    _m4_validate_v4_state_counters(
+        result_path,
+        result,
+        attempt,
+        round_state,
+        len(calls),
+        top_accepted,
+        errors,
+    )
+    diagnostics = _m4_query_diagnostics(query_by_id, {qid: {"last_accepted": record_by_id[qid] if record_by_id[qid]["accepted"] else None} for qid in query_by_id}, result)
+    _m4_validate_query_diagnostics(result_path, result, diagnostics, errors)
+    candidate_seen: set[tuple[str, str]] = set()
+    screen_candidate_seen: set[str] = set()
+    expected: list[tuple[str, str, str, int, str]] = []
+    unavailable_ids: set[str] = set()
+    for record in records:
+        # A document may be returned by more than one accepted query.  Keep
+        # each (query, candidate) occurrence bound to its raw evidence, then
+        # expose the first occurrence to Screen's business-level partition.
+        if record["accepted"]:
+            for rank, candidate_id in enumerate(record["candidate_ids"], start=1):
+                occurrence = (record["query_id"], candidate_id)
+                require(occurrence not in candidate_seen, f"{label}: duplicate EPO candidate occurrence", errors)
+                candidate_seen.add(occurrence)
+                if candidate_id not in screen_candidate_seen:
+                    screen_candidate_seen.add(candidate_id)
+                    expected.append(("epo", record["query_id"], candidate_id, rank, record["evidence_file"]))
+                    # Screen consumes the first deterministic occurrence.  A
+                    # later duplicate with a missing abstract must not erase
+                    # the complete evidence attached to that first ranking;
+                    # if the first occurrence is unavailable, the candidate
+                    # remains unavailable even when a later duplicate has
+                    # text, because the ranking is still bound to the first
+                    # raw occurrence.
+                    if candidate_id in record["unavailable_candidate_ids"]:
+                        unavailable_ids.add(candidate_id)
+    diagnostics["route_targets"] = sorted(route_targets)
+    diagnostics["retrieval_targets"] = sorted(retrieval_targets)
+    diagnostics["accepted_feature_ids"] = sorted({feature_id for query in epo_queries if isinstance(query, dict) and query.get("accepted") is True for feature_id in query.get("basis_feature_ids", []) if isinstance(feature_id, str)})
+    diagnostics["unavailable_candidate_ids"] = sorted(unavailable_ids)
+    return expected, None, {record["query_id"]: 80 for record in records}, diagnostics
 def query_terms(query: dict) -> set[str]:
     terms: set[str] = set()
     for group in query.get("term_groups") if isinstance(query.get("term_groups"), list) else []:
@@ -5959,7 +6488,7 @@ def _m4_validate_screen_business(
     classified = set(high_ids) | set(low_ids) | set(not_ids)
     require(len(classified) == len(high_ids) + len(low_ids) + len(not_ids), f"{label}: classification arrays must be mutually exclusive", errors)
     actionable = bool(high_ids or low_ids or result.get("need_fulltext") or result.get("optional_fulltext"))
-    if result.get("retrieval_contract_version") == 3:
+    if result.get("retrieval_contract_version") in {3, 4}:
         _advisory(result.get("is_valid_round") is bool(high_ids or low_ids), f"{label}: is_valid_round is independent of actionable candidates; use has_actionable_candidates", errors)
         if "has_actionable_candidates" in result:
             _advisory(result.get("has_actionable_candidates") is actionable, f"{label}: has_actionable_candidates must be derived from ranked candidates", errors)
@@ -6093,8 +6622,10 @@ def _m4_search_context(task_dir: Path, state: dict, result_path: Path, result: d
     raw, search_result = loaded
     require(hashlib.sha256(raw).hexdigest() == pointer["sha256"], f"{result_path}: input_search.sha256 mismatch", errors)
     round_id, round_state = search_binding if search_binding is not None else (result.get("round_id"), {})
-    require(isinstance(search_result, dict) and search_result.get("retrieval_contract_version") == 3 and search_result.get("search_goal") == "gap_search" and search_result.get("round_id") == round_id, f"{result_path}: input_search must be current Search v3 gap result", errors)
-    require(isinstance(round_state, dict) and type(round_state.get("retrieval_contract_version")) is int and round_state.get("retrieval_contract_version") == 3 and round_state.get("search_task_key") == pointer["task_key"] and round_state.get("screen_task_key") == result.get("task_key"), f"{result_path}: input_search round marker/search/screen task pointers are invalid", errors)
+    expected_version = result.get("retrieval_contract_version")
+    require(expected_version in {3, 4}, f"{result_path}: Screen input_search retrieval version is invalid", errors)
+    require(isinstance(search_result, dict) and search_result.get("retrieval_contract_version") == expected_version and search_result.get("search_goal") == "gap_search" and search_result.get("round_id") == round_id, f"{result_path}: input_search must be the current Search v3/v4 gap result", errors)
+    require(isinstance(round_state, dict) and type(round_state.get("retrieval_contract_version")) is int and round_state.get("retrieval_contract_version") == expected_version and round_state.get("search_task_key") == pointer["task_key"] and round_state.get("screen_task_key") == result.get("task_key"), f"{result_path}: input_search round marker/search/screen task pointers are invalid", errors)
     return search_path, search_attempt_dir, search_result, search_attempt, search_task, pointer["task_key"]
 
 
@@ -6273,6 +6804,139 @@ def validate_screen_v3_attempt(
         if valid:
             actual.append(("epo", query_id, candidate_key, rank, evidence_file))
     require(epo_expected is not None and actual == epo_expected, f"{label}: EPO rankings must exactly cover accepted raw SearchOutput results in order", errors)
+
+
+def validate_screen_v4_attempt(
+    task_dir: Path,
+    attempt_dir: Path,
+    result_path: Path,
+    task_key: str,
+    attempt_id: str,
+    task: dict,
+    attempt: dict,
+    state: dict,
+    result: dict,
+    errors: list[str],
+    search_validation_cache: dict[tuple[str, str, bool], object] | None = None,
+    *,
+    new_profile: bool = False,
+    preflight: bool = False,
+) -> None:
+    """Validate Screen v4, which consumes only the EPO Search v4 contract."""
+    label = str(result_path)
+    if not _v3_keys(result, M4_SCREEN_REQUIRED_KEYS, M4_SCREEN_OPTIONAL_KEYS, label, errors):
+        return
+    require(
+        type(result.get("retrieval_contract_version")) is int
+        and result.get("retrieval_contract_version") == 4
+        and result.get("task_key") == task_key
+        and result.get("attempt_id") == attempt_id
+        and result.get("search_goal") == "gap_search",
+        f"{label}: Screen v4 identity/goal is invalid (version mismatch)",
+        errors,
+    )
+    context = _m4_search_context(task_dir, state, result_path, result, errors)
+    if context is None:
+        return
+    search_path, search_attempt_dir, search_result, search_attempt, search_task, search_task_key = context
+    cache_key = (search_task_key, search_attempt["attempt_id"], True)
+    if search_validation_cache is not None and cache_key in search_validation_cache:
+        search_validation = search_validation_cache[cache_key]
+    else:
+        search_errors = len(errors)
+        search_validation = validate_search_v4_attempt(
+            task_dir,
+            search_attempt_dir,
+            search_path,
+            search_task_key,
+            search_attempt["attempt_id"],
+            search_task,
+            search_attempt,
+            state,
+            search_result,
+            errors,
+        )
+        if search_validation_cache is not None:
+            search_validation_cache[cache_key] = search_validation if len(errors) == search_errors else None
+    if search_validation is None:
+        return
+    epo_expected, _chain, caps, diagnostics = search_validation
+    candidate_aliases = {
+        candidate_key: candidate_key
+        for _provider, _query_id, candidate_key, _rank, _evidence in epo_expected
+    }
+    accepted_result_paths = {result_path.resolve()}
+    if preflight:
+        output_path = resolve_under(task_dir, attempt.get("output_file"), f"{label}: attempt output_file", errors)
+        if output_path is not None:
+            accepted_result_paths = {output_path}
+    _m4_validate_screen_business(
+        task_dir,
+        result_path,
+        result,
+        errors,
+        candidate_aliases=candidate_aliases,
+        selected_feature_ids=set(diagnostics["route_targets"]),
+        accepted_feature_ids=set(diagnostics["accepted_feature_ids"]),
+        attempted_tracks=set(diagnostics["attempted_tracks"]),
+        accepted_tracks=set(diagnostics["accepted_tracks"]),
+        query_diagnostics=diagnostics,
+        new_profile=new_profile,
+        retrieval_feature_ids=set(diagnostics["retrieval_targets"]),
+        accepted_result_paths=accepted_result_paths,
+    )
+    validate_screen_result(result_path, result, errors)
+
+    rankings = result.get("candidate_rankings")
+    registered = set(search_attempt.get("artifact_files", [])) if isinstance(search_attempt.get("artifact_files"), list) else set()
+    actual: list[tuple[str, str, str, int, str]] = []
+    for index, ranking in enumerate(rankings if isinstance(rankings, list) else []):
+        item_label = f"{label}: candidate_rankings[{index}]"
+        if not _v3_keys(ranking, M4_RANKING_KEYS, set(), item_label, errors):
+            continue
+        provider = ranking.get("provider")
+        query_id = ranking.get("query_id")
+        candidate_key = ranking.get("candidate_key")
+        rank = ranking.get("rank")
+        evidence_file = ranking.get("evidence_file")
+        valid = (
+            provider == "epo"
+            and isinstance(query_id, str)
+            and isinstance(candidate_key, str)
+            and type(rank) is int
+            and 1 <= rank <= 80
+            and isinstance(evidence_file, str)
+            and evidence_file in registered
+        )
+        require(valid, f"{item_label}: EPO v4 ranking must use registered Search evidence and rank 1..80", errors)
+        if valid:
+            actual.append(("epo", query_id, candidate_key, rank, evidence_file))
+    require(actual == epo_expected, f"{label}: EPO v4 rankings must exactly cover accepted raw SearchOutput results in order", errors)
+
+    unavailable = set(diagnostics.get("unavailable_candidate_ids", []))
+    unavailable_excluded = {
+        canonical
+        for index, item in enumerate(result.get("excluded_results", []))
+        if isinstance(item, dict)
+        and item.get("reason") in {"evidence_unavailable", "abstract_unavailable", "publication_date_unavailable", "provider_no_record"}
+        and (canonical := _m4_screen_canonical_doc_id(item.get("doc_id"), candidate_aliases, f"{label}: excluded_results[{index}]", errors)) is not None
+    }
+    explicit_unassessed = {
+        canonical
+        for index, item in enumerate(result.get("unassessed", []))
+        if isinstance(item, dict)
+        and item.get("reason") in UNAVAILABLE_EVIDENCE_REASONS
+        and (canonical := _m4_screen_canonical_doc_id(item.get("doc_id"), candidate_aliases, f"{label}: unassessed[{index}]", errors)) is not None
+    }
+    classified = set()
+    for field in ("high_relevance", "low_relevance", "not_relevant"):
+        for index, item in enumerate(result.get(field, [])):
+            if isinstance(item, dict):
+                canonical = _m4_screen_canonical_doc_id(item.get("doc_id"), candidate_aliases, f"{label}: {field}[{index}]", errors)
+                if canonical is not None:
+                    classified.add(canonical)
+    require(not unavailable & classified, f"{label}: candidates without an EPO abstract cannot be classified as high/low/not_relevant", errors)
+    require(unavailable <= unavailable_excluded | explicit_unassessed, f"{label}: missing EPO abstracts require unassessed or unavailable exclusion", errors)
 
 
 def selected_result_paths(state: dict) -> set[str]:
@@ -7163,13 +7827,13 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                         marker = 2
                                     selected_attempt = task.get("selected_attempt") == attempt_id
                                     if binding_required:
-                                        require(marker in {2, 3}, f"{result_path}: authoritative round marker must be 2 or 3", errors)
+                                        require(marker in {2, 3, 4}, f"{result_path}: authoritative round marker must be 2, 3, or 4", errors)
                                         if round_is_current_gap:
-                                            require(marker == 3, f"{result_path}: current contract-5 patent gap round requires migration marker 3", errors)
-                                        required_versions = {marker} if selected_attempt and marker in {2, 3} else {2, 3}
+                                            require(marker in {3, 4}, f"{result_path}: current contract-5 patent gap round requires migration marker 3 or 4", errors)
+                                        required_versions = {marker} if selected_attempt and marker in {2, 3, 4} else {2, 3, 4}
                                     else:
-                                        required_versions = {2} if task.get("agent") == "screen" else {2, 3}
-                                    selected_gap = round_is_current_gap and selected_attempt and marker == 3 and task.get("agent") == "search" and isinstance(current_round, dict)
+                                        required_versions = {2} if task.get("agent") == "screen" else {2, 3, 4}
+                                    selected_gap = round_is_current_gap and selected_attempt and marker in {3, 4} and task.get("agent") == "search" and isinstance(current_round, dict)
                                     require(version in required_versions, f"{result_path}: selected Search/Screen retrieval_contract_version must match the authoritative round marker", errors)
                                     if task.get("agent") == "search" and version == 3 and attempt_dir is not None:
                                         cache_key = (task_key, attempt_id, selected_gap)
@@ -7178,8 +7842,30 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                             search_validation_cache[cache_key] = validate_search_v3_attempt(task_dir, attempt_dir, result_path, task_key, attempt_id, task, attempt, state, result, errors, require_enrichment=selected_gap)
                                             if len(errors) != search_errors:
                                                 search_validation_cache[cache_key] = None
+                                    elif task.get("agent") == "search" and version == 4 and attempt_dir is not None:
+                                        cache_key = (task_key, attempt_id, selected_gap)
+                                        if cache_key not in search_validation_cache:
+                                            search_errors = len(errors)
+                                            search_validation_cache[cache_key] = validate_search_v4_attempt(task_dir, attempt_dir, result_path, task_key, attempt_id, task, attempt, state, result, errors)
+                                            if len(errors) != search_errors:
+                                                search_validation_cache[cache_key] = None
                                     elif task.get("agent") == "screen" and version == 3 and attempt_dir is not None:
                                         validate_screen_v3_attempt(
+                                            task_dir,
+                                            attempt_dir,
+                                            result_path,
+                                            task_key,
+                                            attempt_id,
+                                            task,
+                                            attempt,
+                                            state,
+                                            result,
+                                            errors,
+                                            search_validation_cache,
+                                            new_profile=isinstance(profile, dict),
+                                        )
+                                    elif task.get("agent") == "screen" and version == 4 and attempt_dir is not None:
+                                        validate_screen_v4_attempt(
                                             task_dir,
                                             attempt_dir,
                                             result_path,
@@ -7533,12 +8219,20 @@ def compile_patsnap_query_suite(
     return errors
 
 
-def validate_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str]:
+def _validate_search_attempt_draft_loaded(
+    task_dir: Path,
+    result_path: Path,
+    state: dict,
+    result: dict,
+) -> list[str]:
+    """Validate a Search draft against an already loaded state snapshot.
+
+    The normal read-only entry point loads state itself.  The formal Search
+    publisher invokes this helper while holding the workflow-state lock, so it
+    must not reopen ``workflow_state.json`` and try to acquire a nested shared
+    lock on the same directory.
+    """
     errors: list[str] = []
-    state = load_json(task_dir / "workflow_state.json", errors)
-    result = load_json(result_path, errors)
-    if not isinstance(state, dict) or not isinstance(result, dict):
-        return errors
     task_key, attempt_id = result.get("task_key"), result.get("attempt_id")
     tasks = state.get("tasks")
     task = tasks.get(task_key) if isinstance(tasks, dict) and isinstance(task_key, str) else None
@@ -7561,20 +8255,44 @@ def validate_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str
     ]
     checked_attempt = dict(attempt, status="completed", artifact_files=artifact_files)
     checked_task = dict(task, selected_attempt=attempt_id)
-    validate_search_v3_attempt(
-        task_dir,
-        attempt_dir,
-        result_path,
-        task_key,
-        attempt_id,
-        checked_task,
-        checked_attempt,
-        state,
-        result,
-        errors,
-        require_enrichment=True,
-    )
+    validator = validate_search_v4_attempt if result.get("retrieval_contract_version") == 4 else validate_search_v3_attempt
+    if validator is validate_search_v3_attempt:
+        validator(
+            task_dir,
+            attempt_dir,
+            result_path,
+            task_key,
+            attempt_id,
+            checked_task,
+            checked_attempt,
+            state,
+            result,
+            errors,
+            require_enrichment=True,
+        )
+    else:
+        validator(
+            task_dir,
+            attempt_dir,
+            result_path,
+            task_key,
+            attempt_id,
+            checked_task,
+            checked_attempt,
+            state,
+            result,
+            errors,
+        )
     return errors
+
+
+def validate_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str]:
+    errors: list[str] = []
+    state = load_json(task_dir / "workflow_state.json", errors)
+    result = load_json(result_path, errors)
+    if not isinstance(state, dict) or not isinstance(result, dict):
+        return errors
+    return _validate_search_attempt_draft_loaded(task_dir, result_path, state, result)
 
 
 def _regular_draft_input(
@@ -7898,6 +8616,21 @@ def _validate_screen_attempt_draft(
             new_profile=isinstance(state.get("validation_contract"), dict),
             preflight=True,
         )
+    elif version == 4:
+        validate_screen_v4_attempt(
+            task_dir,
+            context["attempt_dir"],
+            result_path,
+            context["task_key"],
+            context["attempt_id"],
+            context["task"],
+            context["attempt"],
+            state,
+            result,
+            errors,
+            new_profile=isinstance(state.get("validation_contract"), dict),
+            preflight=True,
+        )
     elif version == 2:
         validate_screen_result(result_path, result, errors)
     else:
@@ -8170,6 +8903,78 @@ def publish_compare_attempt_draft(task_dir: Path, result_path: Path) -> list[str
         return [f"{task_dir / 'workflow_state.json'}: Compare publish failed: {exc}"]
 
 
+def publish_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str]:
+    """Validate and publish one registered Search v4 draft without clobbering output."""
+    task_dir, result_path = task_dir.resolve(), _absolute_lexical_path(task_dir.resolve(), result_path)
+
+    def publish(state_payload: bytes, _mode: int) -> list[str]:
+        errors: list[str] = []
+        try:
+            state = _strict_json_loads(state_payload.decode("utf-8"))
+            draft = SECURITY.read_path(result_path, "Search draft")
+            result = _strict_json_loads(draft.data.decode("utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError, _DuplicateJSONKey, SECURITY.SecurityError) as exc:
+            return [f"{result_path}: unreadable Search publish input: {exc}"]
+        if not isinstance(state, dict) or not isinstance(result, dict):
+            return [f"{result_path}: Search publish inputs must be JSON objects"]
+        task_key, attempt_id = result.get("task_key"), result.get("attempt_id")
+        tasks = state.get("tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) and isinstance(task_key, str) else None
+        attempts = task.get("attempts") if isinstance(task, dict) else None
+        matches = [
+            item for item in attempts
+            if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+        ] if isinstance(attempts, list) and isinstance(attempt_id, str) else []
+        if not isinstance(task, dict) or task.get("agent") != "search" or len(matches) != 1:
+            return [f"{result_path}: Search task/attempt is not uniquely registered"]
+        attempt = matches[0]
+        if task.get("status") != "running" or task.get("selected_attempt") is not None or attempt.get("status") != "running":
+            return [f"{result_path}: Search publish requires one exact running unselected attempt"]
+        running = state.get("running_tasks")
+        markers = [
+            item for item in running
+            if isinstance(item, dict)
+            and item.get("task_key") == task_key
+            and item.get("attempt_id") == attempt_id
+        ] if isinstance(running, list) else []
+        expected_marker = {
+            "task_key": task_key,
+            "agent": "search",
+            "attempt_id": attempt_id,
+            "attempt_dir": attempt.get("attempt_dir"),
+            "output_file": attempt.get("output_file"),
+            "status": "running",
+        }
+        if len(markers) != 1 or any(markers[0].get(key) != value for key, value in expected_marker.items()):
+            return [f"{result_path}: Search running marker does not match attempt"]
+        attempt_dir = resolve_under(task_dir, attempt.get("attempt_dir"), f"{result_path}: Search attempt_dir", errors)
+        output_path = resolve_under(task_dir, attempt.get("output_file"), f"{result_path}: Search output_file", errors)
+        if attempt_dir is None or output_path is None:
+            return errors
+        expected_draft = attempt_dir / "result.preflight.json"
+        if result_path != expected_draft:
+            errors.append(f"{result_path}: Search draft must be the attempt-local result.preflight.json")
+        if output_path != attempt_dir / "result.json":
+            errors.append(f"{result_path}: Search output_file must be the attempt-local result.json")
+        if not attempt_dir.is_dir() or output_path.exists():
+            errors.append(f"{result_path}: Search output_file already exists or attempt_dir is missing")
+        if errors:
+            return errors
+        errors.extend(_validate_search_attempt_draft_loaded(task_dir, result_path, state, result))
+        if errors:
+            return errors
+        try:
+            SECURITY.install_bytes(output_path, draft.data, allow_existing_same=False, label="Search result")
+        except (OSError, SECURITY.SecurityError) as exc:
+            return [f"{output_path}: Search publish refused: {exc}"]
+        return []
+
+    try:
+        return STATE_UPDATER.with_recovered_state(task_dir / "workflow_state.json", publish)
+    except (OSError, ValueError) as exc:
+        return [f"{task_dir / 'workflow_state.json'}: Search publish failed: {exc}"]
+
+
 def inspect_workspace(workspace: Path) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -8227,6 +9032,7 @@ def main() -> int:
     parser.add_argument("--search-attempt-draft", type=Path, help="preflight a Search draft before publishing result.json")
     parser.add_argument("--feature-attempt-draft", type=Path, help="preflight a root Feature draft before publishing result.json")
     parser.add_argument("--screen-attempt-draft", type=Path, help="preflight a root Screen draft before publishing result.json")
+    parser.add_argument("--publish-search-attempt-draft", type=Path, help="validate and publish a Search draft without replacement")
     parser.add_argument("--compare-attempt-draft", type=Path, help="preflight a root Compare draft before publishing result.json")
     parser.add_argument("--judge-attempt-draft", type=Path, help="preflight a root Judge draft before publishing result.json")
     parser.add_argument("--publish-compare-attempt-draft", type=Path, help="validate and publish a root Compare draft without replacement")
@@ -8257,6 +9063,7 @@ def main() -> int:
 
     draft_actions = (
         args.search_attempt_draft,
+        args.publish_search_attempt_draft,
         args.feature_attempt_draft,
         args.screen_attempt_draft,
         args.compare_attempt_draft,
@@ -8314,6 +9121,12 @@ def main() -> int:
             action_precondition("--search-attempt-draft requires --task")
         else:
             collect(validate_search_attempt_draft(args.task.resolve(), args.search_attempt_draft.resolve()))
+
+    if args.publish_search_attempt_draft:
+        if args.task is None:
+            action_precondition("--publish-search-attempt-draft requires --task")
+        else:
+            collect(publish_search_attempt_draft(args.task.resolve(), args.publish_search_attempt_draft.resolve()))
 
     if args.feature_attempt_draft:
         if args.task is None:

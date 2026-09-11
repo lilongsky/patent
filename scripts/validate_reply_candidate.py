@@ -429,6 +429,7 @@ def _track_selected_round_dependencies(
                     seen,
                 )
     _track_round_dependency(task_dir, round_state.get("oa_task_info_file"), "OA task info", reads, seen, parse_json=True) if round_state.get("oa_task_info_file") is not None else None
+    _track_round_dependency(task_dir, round_state.get("oa_citations_file"), "OA citations", reads, seen, parse_json=True) if round_state.get("oa_citations_file") is not None else None
 
     pointers: list[dict[str, Any]] = []
     selected_docs = round_state.get("selected_case_documents")
@@ -466,6 +467,7 @@ def _track_selected_round_dependencies(
 _ROUND_SNAPSHOT_FIELDS = (
     ("input_manifest_file", "input_manifest_snapshot_file", "input_manifest_sha256"),
     ("oa_task_info_file", "oa_task_info_snapshot_file", "oa_task_info_sha256"),
+    ("oa_citations_file", "oa_citations_snapshot_file", "oa_citations_sha256"),
 )
 _POINTER_SNAPSHOT_FIELDS = (
     ("result_file", "result_snapshot_file", "result_sha256"),
@@ -638,6 +640,7 @@ def _bind_round_snapshot_fields(selection: dict[str, Any]) -> None:
     source_fields = (
         ("input_manifest_file", "input_manifest_snapshot_file"),
         ("oa_task_info_file", "oa_task_info_snapshot_file"),
+        ("oa_citations_file", "oa_citations_snapshot_file"),
         ("result_file", "result_snapshot_file"),
         ("output_file", "output_snapshot_file"),
         ("attempt_output_file", "attempt_output_snapshot_file"),
@@ -802,6 +805,38 @@ def _recheck_route(
 def _recheck_doc_ids(
     task_dir: Path, state: dict[str, Any], *, reads: list[_FileRead] | None = None
 ) -> list[str]:
+    rounds = state.get("reply_rounds")
+    citation_rounds = [
+        (round_id, round_state)
+        for round_id, round_state in (rounds.items() if isinstance(rounds, dict) else [])
+        if isinstance(round_id, str)
+        and isinstance(round_state, dict)
+        and any(round_state.get(field) is not None for field in (
+            "oa_citations_file", "oa_citations_sha256", "oa_citations_snapshot_file"
+        ))
+    ]
+    if len(citation_rounds) == 1:
+        round_id, round_state = citation_rounds[0]
+        if reads is None:
+            errors: list[str] = []
+            doc_ids = VALIDATOR.selected_reply_prior_art_doc_ids(
+                task_dir, state, round_id, round_state, errors
+            )
+            if errors:
+                raise CandidateError(_sanitize_error(errors[0]))
+            if not doc_ids:
+                raise CandidateError("evidence recheck requires selected OA citations")
+            return sorted(doc_ids)
+        with _validator_read_overrides({"file_reads": reads}):
+            errors = []
+            doc_ids = VALIDATOR.selected_reply_prior_art_doc_ids(
+                task_dir, state, round_id, round_state, errors
+            )
+        if errors:
+            raise CandidateError(_sanitize_error(errors[0]))
+        if not doc_ids:
+            raise CandidateError("evidence recheck requires selected OA citations")
+        return sorted(doc_ids)
     if reads is not None:
         result, _path, _result_sha256 = _track_selected_root_result(
             task_dir, state, "judge", "judge", reads, require_snapshot=True
@@ -1079,17 +1114,48 @@ def _root_judge_doc_ids(result: dict[str, Any]) -> list[str]:
 def _track_recheck_dependencies(
     task_dir: Path, state: dict[str, Any], doc_ids: list[str], reads: list[_FileRead]
 ) -> None:
-    if isinstance(state.get("tasks"), dict) and "feature" in state["tasks"]:
+    rounds = state.get("reply_rounds")
+    citation_bound = any(
+        isinstance(round_state, dict)
+        and any(round_state.get(field) is not None for field in (
+            "oa_citations_file", "oa_citations_sha256", "oa_citations_snapshot_file"
+        ))
+        for round_state in (rounds.values() if isinstance(rounds, dict) else [])
+    )
+    if not citation_bound:
+        if isinstance(state.get("tasks"), dict) and "feature" in state["tasks"]:
+            _track_selected_root_result(
+                task_dir, state, "feature", "feature", reads, require_snapshot=True
+            )
         _track_selected_root_result(
-            task_dir, state, "feature", "feature", reads, require_snapshot=True
+            task_dir, state, "judge", "judge", reads, require_snapshot=True
         )
-    _track_selected_root_result(
-        task_dir, state, "judge", "judge", reads, require_snapshot=True
+        _track_selected_root_compares(
+            task_dir, state, doc_ids, reads, require_snapshot=True
+        )
+        _track_selected_fetch_fulltexts(task_dir, state, doc_ids, reads)
+        return
+    # Citation-bound rounds do not depend on the ordinary root Judge.  A
+    # judge-only route still reuses the selected root Feature/Compare chain;
+    # a full route consumes the selected reply Feature/Compare inputs and
+    # exact-publication Fetch artifacts.
+    round_id, round_state = next(
+        (item for item in (rounds.items() if isinstance(rounds, dict) else [])
+         if isinstance(item[1], dict) and any(item[1].get(field) is not None for field in (
+             "oa_citations_file", "oa_citations_sha256", "oa_citations_snapshot_file"
+         ))),
+        (None, None),
     )
-    _track_selected_root_compares(
-        task_dir, state, doc_ids, reads, require_snapshot=True
-    )
-    _track_selected_fetch_fulltexts(task_dir, state, doc_ids, reads)
+    route = _recheck_route(task_dir, round_state, reads=reads) if isinstance(round_state, dict) else None
+    if route == "reuse_feature_compare_rerun_judge":
+        _track_selected_root_result(task_dir, state, "feature", "feature", reads, require_snapshot=True)
+        _track_selected_root_compares(task_dir, state, doc_ids, reads, require_snapshot=True)
+    else:
+        if isinstance(round_id, str):
+            _selected_recheck_pointer(
+                task_dir, state, f"reply-feature:oa_{round_id[3:5]}", reads=reads
+            )
+        _track_selected_fetch_fulltexts(task_dir, state, doc_ids, reads)
 
 
 def _recheck_metadata_inputs(
@@ -1244,15 +1310,6 @@ def _validate_reply_judge_contract(
                         evidence_entries[relative] = compare_hash
                         evidence_payloads[relative] = compare
                         trusted_owner_paths.add(relative)
-                    _root_judge, root_judge_path, root_judge_hash = _track_selected_root_result(
-                        task_dir,
-                        state,
-                        "judge",
-                        "judge",
-                        reads or [],
-                        require_snapshot=True,
-                    )
-                    evidence_entries[str(root_judge_path.relative_to(task_dir))] = root_judge_hash
                 else:
                     if isinstance(dependency_overrides, dict):
                         compare_pointers = dependency_overrides.get("compares")
@@ -1469,8 +1526,43 @@ def _validate_reply_recheck_payload(
     VALIDATOR.require(result.get("feature_result_sha256") == feature.get("result_sha256"), f"{result_path}: feature_result_sha256 mismatch", errors)
     expected_files = [item.get("result_file") for item in compare_pointers]
     expected_hashes = [item.get("result_sha256") for item in compare_pointers]
-    VALIDATOR.require(result.get("compare_result_files") == expected_files, f"{result_path}: compare_result_files mismatch", errors)
-    VALIDATOR.require(result.get("compare_result_sha256s") == expected_hashes, f"{result_path}: compare_result_sha256s mismatch", errors)
+    actual_files = result.get("compare_result_files")
+    actual_hashes = result.get("compare_result_sha256s")
+    VALIDATOR.require(
+        isinstance(actual_files, list) and isinstance(actual_hashes, list)
+        and len(actual_files) == len(actual_hashes)
+        and set(expected_files) <= set(actual_files),
+        f"{result_path}: compare_result_files must cover all registered inputs",
+        errors,
+    )
+    # Preserve the complete trace while ensuring every referenced file is a
+    # selected, hash-bound Compare result.  In the full route this includes
+    # any additional validated inputs beyond the documents actually adopted
+    # by the Judge.
+    if route == "rerun_feature_compare_judge":
+        citation_bound = any(
+            round_state.get(field) is not None
+            for field in ("oa_citations_file", "oa_citations_sha256", "oa_citations_snapshot_file")
+        )
+        available = (
+            VALIDATOR.selected_reply_round_compares(
+                task_dir, state, f"oa_{context['number']}_reply", errors
+            )
+            if citation_bound else dict(zip(expected_files, expected_hashes))
+        )
+    else:
+        all_root = VALIDATOR.selected_root_all_compares(task_dir, state, errors, require_snapshot=True)
+        available = {
+            str(path.relative_to(task_dir)): digest
+            for _compare, path, digest in all_root
+        }
+    if isinstance(actual_files, list) and isinstance(actual_hashes, list):
+        for relative, digest in zip(actual_files, actual_hashes):
+            VALIDATOR.require(
+                isinstance(relative, str) and relative in available and digest == available.get(relative),
+                f"{result_path}: compare trace contains an unselected or changed result",
+                errors,
+            )
     if route == "reuse_feature_compare_rerun_judge":
         VALIDATOR.require(result.get("claim_projection") == amendment.get("claim_projection"), f"{result_path}: claim_projection mismatch", errors)
     _validate_reply_judge_contract(

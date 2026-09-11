@@ -165,6 +165,52 @@ func TestSearchOutputCarriesVersionedToolRequestEvidence(t *testing.T) {
 	}
 }
 
+func TestSearchFailurePublishesTypedEvidence(t *testing.T) {
+	caller := t.TempDir()
+	caseRoot := strictCaseRoot(t, caller, "CN1A1")
+	t.Setenv("MCP_CALLER_WORKSPACE_ROOT", caller)
+	evidenceDir := filepath.Join(caseRoot, "evidence")
+	if err := os.Mkdir(evidenceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "provider is unavailable", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+	output := filepath.Join(evidenceDir, "epo-search.json")
+	raw, err := json.Marshal(SearchArgs{
+		Keywords:      "ta=battery",
+		MaxResults:    80,
+		PubDateBefore: "20240201",
+		OutputFile:    output,
+		WorkspaceRoot: caseRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handleSearchPatents(context.Background(), client, raw); err == nil {
+		t.Fatal("expected EPO service failure")
+	}
+	payload, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatalf("typed failure evidence was not published: %v", err)
+	}
+	var evidence SearchOutput
+	if err := json.Unmarshal(payload, &evidence); err != nil {
+		t.Fatal(err)
+	}
+	if evidence.EvidenceSchemaVersion != searchOutputEvidenceSchemaVersion || evidence.Status != "failed" || evidence.FailureClass != "service_failure" {
+		t.Fatalf("unexpected typed failure evidence: %#v", evidence)
+	}
+	if evidence.TotalResults != 0 || evidence.Range != "1-0" || len(evidence.Results) != 0 || !strings.Contains(evidence.Error, "EPO HTTP 500") {
+		t.Fatalf("failure evidence did not preserve the provider error shape: %#v", evidence)
+	}
+	if evidence.Request.NormalizedCQL == evidence.Request.OriginalKeywords || evidence.QueryID != evidence.QuerySHA256 || evidence.RequestSHA256 == evidence.QuerySHA256 {
+		t.Fatalf("failure evidence lost deterministic request binding: %#v", evidence)
+	}
+}
+
 func TestWriteSearchOutputDoesNotReplaceSealedTarget(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "epo-search.json")
 	t.Setenv("PATENT_WORKSPACE_ROOT", filepath.Dir(path))

@@ -19,6 +19,18 @@ SPEC = importlib.util.spec_from_file_location("prepare_agent_result_test_module"
 assert SPEC and SPEC.loader
 PREPARE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PREPARE)
+CF_SPEC = importlib.util.spec_from_file_location(
+    "prepare_agent_result_cf_fixture", ROOT / "tests" / "test_cf_top_level_contract.py"
+)
+assert CF_SPEC and CF_SPEC.loader
+CF_FIXTURE = importlib.util.module_from_spec(CF_SPEC)
+CF_SPEC.loader.exec_module(CF_FIXTURE)
+WF_SPEC = importlib.util.spec_from_file_location(
+    "prepare_agent_result_workflow_fixture", ROOT / "tests" / "test_validate_workflow_contract.py"
+)
+assert WF_SPEC and WF_SPEC.loader
+WF_FIXTURE = importlib.util.module_from_spec(WF_SPEC)
+WF_SPEC.loader.exec_module(WF_FIXTURE)
 
 
 def digest(data: bytes) -> str:
@@ -176,6 +188,154 @@ class PrepareAgentResultTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertEqual(receipt["issues"][0], {"code": "runtime_binding_mismatch", "pointer": "/runtime_binding"})
 
+    def test_compare_binding_survives_unrelated_running_marker_index_shift(self):
+        """A sibling task may finish while this attempt is preparing output."""
+        valid = b'{"task_key":"feature","attempt_id":"attempt_001","value":"ok"}\n'
+        with self.minimal_contract(), mock.patch.object(
+            PREPARE.WORKFLOW, "validate_feature_attempt_draft", return_value=[]
+        ):
+            self.assertEqual(self.call("--init")[1]["status"], "initialized")
+            (self.attempt_dir / "result.preflight.json").write_bytes(valid)
+
+            sibling_attempt = {
+                "attempt_id": "attempt_001",
+                "status": "running",
+                "attempt_dir": "attempts/sibling/attempt_001",
+                "output_file": "attempts/sibling/attempt_001/result.json",
+                "input_files": ["task_info.json"],
+                "artifact_files": [],
+                "runtime_task_id": "runtime-sibling-001",
+                "runtime_generation": 1,
+            }
+            sibling_task = {
+                "agent": "screen",
+                "status": "running",
+                "selected_attempt": None,
+                "attempts": [sibling_attempt],
+            }
+            sibling_marker = {
+                "task_key": "sibling",
+                "agent": "screen",
+                **{
+                    field: sibling_attempt[field]
+                    for field in (
+                        "attempt_id", "attempt_dir", "output_file", "input_files",
+                    )
+                },
+                "runtime_task_id": "runtime-sibling-001",
+                "runtime_generation": 1,
+                "status": "running",
+            }
+            self.state["tasks"]["sibling"] = sibling_task
+            # Insert the sibling ahead of the target, which changes the target
+            # marker's array index while leaving its identity untouched.
+            self.state["running_tasks"].insert(0, sibling_marker)
+            self.state_path.write_text(json.dumps(self.state, indent=2) + "\n", encoding="utf-8")
+
+            code, receipt = self.call("--publish")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(receipt["status"], "published")
+        self.assertEqual((self.attempt_dir / "result.json").read_bytes(), valid)
+
+    def test_real_compare_sibling_exit_publishes_and_identity_drift_rejects(self):
+        """The Compare path binds marker identity, not its array position."""
+
+        def prepare_compare(harness):
+            root, draft_path = harness.running_compare_draft()
+            payload = json.loads(draft_path.read_text(encoding="utf-8"))
+            payload.update({
+                "feature_found": True,
+                "confidence": 0.9,
+                "quote_from_text": "第一步骤；第二步骤。",
+                "reasoning": "fixture compare",
+                "d1_candidate_strength": "high",
+                "distinguishing_features_if_d1": [],
+                "novelty_destroyed": True,
+                "inventive_step_concern": False,
+                "inventive_step_reason": "fixture compare",
+            })
+            draft_bytes = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            draft_path.unlink()
+            state_path = root / "workflow_state.json"
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            attempt = state["tasks"]["compare_D1"]["attempts"][0]
+            marker = state["running_tasks"][0]
+            attempt["runtime_task_id"] = marker["runtime_task_id"] = "runtime-compare-001"
+            attempt["runtime_generation"] = marker["runtime_generation"] = 1
+
+            sibling_attempt = {
+                "attempt_id": "attempt_001",
+                "status": "running",
+                "attempt_dir": "attempts/sibling/attempt_001",
+                "output_file": "attempts/sibling/attempt_001/result.json",
+                "input_files": ["task_info.json"],
+                "artifact_files": [],
+                "runtime_task_id": "runtime-sibling-001",
+                "runtime_generation": 1,
+            }
+            state["tasks"]["sibling"] = {
+                "agent": "screen",
+                "status": "running",
+                "selected_attempt": None,
+                "attempts": [sibling_attempt],
+            }
+            state["running_tasks"].insert(0, {
+                "task_key": "sibling",
+                "agent": "screen",
+                **{field: sibling_attempt[field] for field in ("attempt_id", "attempt_dir", "output_file", "input_files")},
+                "runtime_task_id": "runtime-sibling-001",
+                "runtime_generation": 1,
+                "status": "running",
+            })
+            state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+            self.assertEqual(PREPARE._init(root, "compare_D1", "attempt_001")["status"], "initialized")
+            (root / attempt["attempt_dir"] / "result.preflight.json").write_bytes(draft_bytes)
+            return root, state_path, attempt, draft_bytes
+
+        harness = CF_FIXTURE.CFTopLevelContractTest("runTest")
+        harness.setUp()
+        try:
+            root, state_path, attempt, _draft_bytes = prepare_compare(harness)
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state["tasks"]["sibling"]["status"] = "completed"
+            state["tasks"]["sibling"]["attempts"][0]["status"] = "completed"
+            state["running_tasks"] = [marker for marker in state["running_tasks"] if marker["task_key"] != "sibling"]
+            state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+            published = PREPARE._publish(root, "compare_D1", "attempt_001")
+            self.assertEqual(published["status"], "published")
+            self.assertTrue((root / attempt["output_file"]).is_file())
+        finally:
+            harness.tearDown()
+
+        harness = CF_FIXTURE.CFTopLevelContractTest("runTest")
+        harness.setUp()
+        try:
+            root, _state_path, attempt, _draft_bytes = prepare_compare(harness)
+            original = PREPARE._business_validator
+            swapped = False
+
+            def validate_then_swap(*args, **kwargs):
+                nonlocal swapped
+                errors = original(*args, **kwargs)
+                if not errors and not swapped:
+                    swapped = True
+                    current = root / attempt["attempt_dir"]
+                    parked = current.with_name("attempt_001.parked")
+                    os.rename(current, parked)
+                    current.mkdir()
+                    for leaf in ("result.preflight.json", "result.preflight.state.json"):
+                        shutil.copy2(parked / leaf, current / leaf)
+                return errors
+
+            with mock.patch.object(PREPARE, "_business_validator", side_effect=validate_then_swap):
+                with self.assertRaises(PREPARE.FatalError) as caught:
+                    PREPARE._publish(root, "compare_D1", "attempt_001")
+            self.assertEqual(caught.exception.code, "attempt_dir_drift")
+            self.assertFalse((root / attempt["output_file"]).exists())
+        finally:
+            harness.tearDown()
+
     def test_nested_global_preflight_filenames_are_rejected(self):
         cases = (
             ({"evidence": {"records": [{"path": "other/result.preflight.json"}]}}, "/evidence/records/0/path"),
@@ -215,13 +375,14 @@ class PrepareAgentResultTests(unittest.TestCase):
         projection = {"task": context["task"], "state": {"reply_round_id": None}, "input": {"retrieval_contract_version": 3, "feature_scope": "claim_only"}}
         self.assertEqual(PREPARE._select_template(catalog, projection)["id"], "feature.root.v3")
 
-    def test_all_ten_catalog_routes_select_uniquely(self):
+    def test_all_catalog_routes_select_uniquely(self):
         catalog = json.loads((ROOT / ".codex/result-templates/catalog.json").read_text(encoding="utf-8"))
         contexts = [
             ("feature.root.v3", {"task": {"agent": "feature", "task_key": "feature"}, "state": {"reply_round_id": None}, "input": {"retrieval_contract_version": 3, "feature_scope": "claim_only"}}),
             ("screen.root.v2", {"task": {"agent": "screen", "task_key": "screen:round_001"}, "state": {"round_entry": {"retrieval_contract_version": 2}}, "input": {"search_result": {"retrieval_contract_version": 2}}}),
             ("screen.v3.patsnap", {"task": {"agent": "screen", "task_key": "screen:round_001"}, "state": {"current_patent_gap_round_id": "round_001", "round_entry": {"source": "patent", "retrieval_contract_version": 3, "search_goal": "gap_search"}}, "input": {"search_result": {"retrieval_contract_version": 3, "search_goal": "gap_search", "enrichment_manifest": {}}}}),
             ("screen.v3.epo-fallback", {"task": {"agent": "screen", "task_key": "screen:round_001"}, "state": {"current_patent_gap_round_id": "round_001", "round_entry": {"source": "patent", "retrieval_contract_version": 3, "search_goal": "gap_search"}}, "input": {"search_result": {"retrieval_contract_version": 3, "search_goal": "gap_search", "fallback_reason": "provider_unavailable"}}}),
+            ("screen.v4.epo", {"task": {"agent": "screen", "task_key": "screen:round_001"}, "state": {"current_patent_gap_round_id": "round_001", "round_entry": {"source": "patent", "retrieval_contract_version": 4, "search_goal": "gap_search"}}, "input": {"search_result": {"retrieval_contract_version": 4, "search_goal": "gap_search"}}}),
             ("compare.root", {"task": {"agent": "compare", "task_key": "compare_D1"}, "state": {"reply_round_id": None}, "input": {"feature_result": {"retrieval_contract_version": 3, "feature_scope": "claim_only"}}}),
             ("judge.root", {"task": {"agent": "judge", "task_key": "judge"}, "state": {"reply_round_id": None}, "input": {"feature_result": {"retrieval_contract_version": 3, "feature_scope": "claim_only"}}}),
             ("reply.feature.v2", {"task": {"agent": "feature", "task_key": "reply-feature:oa_03"}, "state": {"reply_round_id": "oa_03_reply"}, "input": {"reply_precheck": {"route": "rerun_feature_compare_judge"}, "recheck_mode": "full"}}),
@@ -496,15 +657,17 @@ class PrepareAgentResultTests(unittest.TestCase):
         state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
         return root, attempt_dir, state_path
 
-    def make_screen_case(self, name="screen-case"):
+    def make_screen_case(self, name="screen-case", *, version=3):
         root = self.root / name
         root.mkdir()
         search = root / "search.json"
-        search.write_text(json.dumps({
-            "retrieval_contract_version": 3,
+        search_payload = {
+            "retrieval_contract_version": version,
             "search_goal": "gap_search",
-            "enrichment_manifest": {},
-        }) + "\n", encoding="utf-8")
+        }
+        if version == 3:
+            search_payload["enrichment_manifest"] = {}
+        search.write_text(json.dumps(search_payload) + "\n", encoding="utf-8")
         task_key = "screen:round_001"
         attempt_dir = root / "attempts" / "screen_round_001" / "attempt_001"
         attempt = {
@@ -524,7 +687,7 @@ class PrepareAgentResultTests(unittest.TestCase):
             "current_patent_gap_round_id": "round_001",
             "rounds": {"round_001": {
                 "source": "patent",
-                "retrieval_contract_version": 3,
+                "retrieval_contract_version": version,
                 "search_goal": "gap_search",
             }},
             "tasks": {task_key: {
@@ -538,6 +701,44 @@ class PrepareAgentResultTests(unittest.TestCase):
         state_path = root / "workflow_state.json"
         state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
         return root, attempt_dir, state_path
+
+    def test_real_cli_selects_v4_and_keeps_historical_v3_selectable(self):
+        v3_root, _v3_attempt_dir, _v3_state_path = self.make_screen_case("screen-v3-history", version=3)
+        v3_code, v3_receipt = self.call_for(v3_root, "screen:round_001", "attempt_001", "--init")
+        self.assertEqual(v3_code, 0)
+        self.assertEqual(v3_receipt["status"], "initialized")
+        self.assertEqual(v3_receipt["template_id"], "screen.v3.patsnap")
+
+        v4_root, v4_attempt_dir, _v4_state_path = self.make_screen_case("screen-v4-direct-epo", version=4)
+        with mock.patch.object(PREPARE.WORKFLOW, "validate_screen_attempt_draft", return_value=[]):
+            code, receipt = self.call_for(v4_root, "screen:round_001", "attempt_001", "--init")
+            self.assertEqual(code, 0)
+            self.assertEqual(receipt["status"], "initialized")
+            self.assertEqual(receipt["template_id"], "screen.v4.epo")
+
+            payload = WF_FIXTURE.valid_screen_result()
+            payload.update({
+                "retrieval_contract_version": 4,
+                "task_key": "screen:round_001",
+                "attempt_id": "attempt_001",
+                "round_id": "round_001",
+                "search_goal": "gap_search",
+                "input_search": {
+                    "task_key": "search:round_001",
+                    "attempt_id": "attempt_001",
+                    "result_file": "search.json",
+                    "sha256": "0" * 64,
+                },
+                "candidate_rankings": [],
+                "unassessed": [],
+            })
+            draft_bytes = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            (v4_attempt_dir / "result.preflight.json").write_bytes(draft_bytes)
+            publish_code, publish_receipt = self.call_for(v4_root, "screen:round_001", "attempt_001", "--publish")
+
+        self.assertEqual(publish_code, 0, publish_receipt)
+        self.assertEqual(publish_receipt["status"], "published")
+        self.assertEqual((v4_attempt_dir / "result.json").read_bytes(), draft_bytes)
 
     def test_reply_publish_no_deadlock_and_dispatches_exact_identity(self):
         root, attempt_dir, state_path = self.make_reply_case()

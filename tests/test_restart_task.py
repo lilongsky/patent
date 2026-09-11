@@ -39,6 +39,18 @@ class RestartTaskTest(unittest.TestCase):
                 RESTART.restart_task(root, workspace=workspace)
             self.assertTrue((root / "workflow_state.json").is_file())
 
+    def test_empty_root_with_archive_requires_manual_recovery(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            workspace = Path(tempdir) / "workspace"
+            root = workspace / "CN999A"
+            root.mkdir(parents=True)
+            archive = workspace / ".history" / "CN999A" / "run_001"
+            archive.mkdir(parents=True)
+            with self.assertRaisesRegex(RESTART.ManualRecoveryRequired, "manual recovery"):
+                RESTART.restart_task(root, workspace=workspace)
+            self.assertTrue(root.is_dir())
+            self.assertTrue(archive.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

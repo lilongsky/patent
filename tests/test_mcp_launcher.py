@@ -5,7 +5,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import tomllib
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,6 +73,20 @@ def test_launcher_rejects_root_home_and_missing_directory(tmp_path):
 
 
 class McpLauncherContractTest(unittest.TestCase):
+    def test_retired_patsnap_never_starts_child(self):
+        with patch.object(LAUNCHER.subprocess, "run") as run:
+            with patch("sys.stderr"):
+                self.assertEqual(LAUNCHER.main(["patsnap", "--", "unused-provider-binary"]), 2)
+            run.assert_not_called()
+
+    def test_all_patsnap_registrations_remain_disabled(self):
+        configs = [ROOT / ".codex/config.toml", *sorted((ROOT / ".codex/agents").glob("*.toml"))]
+        for path in configs:
+            config = tomllib.loads(path.read_text())
+            server = config.get("mcp_servers", {}).get("patsnap-search-mcp")
+            if server is not None:
+                self.assertIs(server.get("enabled"), False, str(path))
+
     def test_explicit_root_wins_over_cwd_but_not_claude_project(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

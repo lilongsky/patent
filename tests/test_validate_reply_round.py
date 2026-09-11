@@ -1384,6 +1384,78 @@ class ReplyRoundValidationTest(unittest.TestCase):
         self.save_state()
         return amendment_path, task_info, feature_path, compare_path, judge_path
 
+    def bind_selected_oa_citations(self):
+        """Register a real OA citation table for the rootless recheck case."""
+        publication = "CN112527848A"
+        round_state = self.state["reply_rounds"][self.round_id]
+        pointer = round_state["selected_case_documents"]["previous_office_action"]
+        source_path = self.root / pointer["file_path"]
+        source_text = "Office action\nD1: CN112527848A\n"
+        source_path.write_text(source_text, encoding="utf-8")
+        result_path = self.root / pointer["result_file"]
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result["char_count"] = len(source_text)
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        pointer["file_sha256"] = hashlib.sha256(source_path.read_bytes()).hexdigest()
+
+        # The citation table resolves OA labels to publication identifiers.
+        # Rebind this fixture's one-document recheck to that identifier so
+        # selected Fetch/Compare/Judge validation follows the same contract.
+        fetch_path = self.json_path("fetch_D1")
+        fetch_result = json.loads(fetch_path.read_text(encoding="utf-8"))
+        fetch_result["doc_id"] = publication
+        fetch_path.write_text(json.dumps(fetch_result), encoding="utf-8")
+        root_compare_path = self.json_path("compare_D1")
+        root_compare = json.loads(root_compare_path.read_text(encoding="utf-8"))
+        root_compare["doc_id"] = publication
+        root_compare_path.write_text(json.dumps(root_compare), encoding="utf-8")
+        old_recheck_compare_path = self.root / "attempts/reply_compare_oa_03_D1/attempt_001/result.json"
+        recheck_compare = json.loads(old_recheck_compare_path.read_text(encoding="utf-8"))
+        recheck_compare_path = self.root / "attempts/reply_compare_oa_03_CN112527848A/attempt_001/result.json"
+        recheck_compare_path.parent.mkdir(parents=True, exist_ok=True)
+        reply_compare_key = f"reply-compare:oa_03:{publication}"
+        recheck_compare["task_key"] = reply_compare_key
+        recheck_compare["doc_id"] = publication
+        recheck_compare_path.write_text(json.dumps(recheck_compare), encoding="utf-8")
+        recheck_compare_rel = str(recheck_compare_path.relative_to(self.root))
+        recheck_compare_sha = hashlib.sha256(recheck_compare_path.read_bytes()).hexdigest()
+        recheck_judge_path = self.root / "attempts/reply_judge_oa_03/attempt_001/result.json"
+        recheck_judge = json.loads(recheck_judge_path.read_text(encoding="utf-8"))
+        recheck_judge["compare_result_files"] = [recheck_compare_rel]
+        recheck_judge["compare_result_sha256s"] = [recheck_compare_sha]
+        recheck_judge_path.write_text(json.dumps(recheck_judge), encoding="utf-8")
+        review_path = self.json_path("reply_review")
+        review = json.loads(review_path.read_text(encoding="utf-8"))
+        review["reply_plan"][0]["evidence_files"] = [recheck_compare_rel]
+        review_path.write_text(json.dumps(review), encoding="utf-8")
+        root_judge_path = self.root / "attempts/judge/attempt_001/result.json"
+        root_judge = json.loads(root_judge_path.read_text(encoding="utf-8"))
+        root_judge["closest_prior_art_id"] = publication
+        root_judge_path.write_text(json.dumps(root_judge), encoding="utf-8")
+        self.state["documents"][publication] = self.state["documents"].pop("D1")
+        recheck_task = self.state["tasks"].pop("reply-compare:oa_03:D1")
+        self.state["tasks"][reply_compare_key] = recheck_task
+        recheck_task["attempts"][0]["attempt_dir"] = str(recheck_compare_path.parent.relative_to(self.root))
+        recheck_task["attempts"][0]["output_file"] = str(recheck_compare_path.relative_to(self.root))
+        recheck = round_state["selected_evidence_recheck"]
+        recheck["existing_doc_ids"] = [publication]
+        recheck["compares"][0]["task_key"] = reply_compare_key
+        recheck["compares"][0]["result_file"] = recheck_compare_rel
+
+        # Citation registration is an input-stage transaction.  Restore the
+        # completed checkpoint in memory after the transaction so the fixture
+        # can validate the already-built material recheck.
+        self.state["revision"] = 0
+        round_state["status"] = "input_ready"
+        self.save_state()
+        VALIDATOR.REPLY_EVIDENCE.register_citations(
+            self.root, notice_round=3, expected_revision=0
+        )
+        self.state = json.loads((self.root / "workflow_state.json").read_text(encoding="utf-8"))
+        self.state["reply_rounds"][self.round_id]["status"] = "completed"
+        compare_pointer = self.state["reply_rounds"][self.round_id]["selected_evidence_recheck"]["compares"][0]
+        self.state["tasks"][reply_compare_key]["attempts"][0]["result_snapshot_file"] = compare_pointer["result_snapshot_file"]
+
     def refresh_reply_precheck_binding(self):
         precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
         precheck = json.loads(precheck_path.read_text(encoding="utf-8"))
@@ -2337,13 +2409,17 @@ class ReplyRoundValidationTest(unittest.TestCase):
         self.assertTrue(any("selected fetch artifact" in error for error in errors))
         self.assertTrue(any("selected compare/judge outputs" in error for error in errors))
 
-    def test_material_recheck_requires_all_selected_round_pointers(self):
+    def test_material_recheck_full_route_uses_selected_round_pointers_without_root_compare(self):
         self.enable_material_recheck()
         self.state["reply_rounds"][self.round_id].pop("selected_evidence_recheck")
         self.assertTrue(any("requires selected_evidence_recheck" in error for error in self.errors()))
         self.enable_material_recheck()
+        self.bind_selected_oa_citations()
         self.state["tasks"].pop("compare_D1")
-        self.assertTrue(any("not an existing selected compare" in error for error in self.errors()))
+        self.state["tasks"].pop("judge")
+        # Full rechecks establish each document from the selected OA Fetch and
+        # selected reply Compare.  They do not require a baseline root chain.
+        self.assertEqual(self.errors(), [])
 
     def test_material_recheck_covers_all_selected_root_judge_d1_d2(self):
         self.enable_material_recheck()

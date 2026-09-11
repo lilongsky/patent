@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""Preflight one registered agent attempt before dispatch.
+
+The coordinator is deliberately given a small, checked hand-off object rather
+than accepting paths from a task message at face value.  This module reads the
+current workflow state, finds the one registered running attempt, and derives
+the case root, attempt directory, output path and input list from that record.
+It does not create attempts, bind runtimes, or write result files.
+
+When a required tool is absent, the optional capability checkpoint is written
+through :mod:`update_workflow_state`.  The attempt remains running and its
+marker remains in place; callers must not turn this condition into a no-result
+search or a case restart.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PREFLIGHT_PREFIX = "result.preflight."
+ATTEMPT_ID_RE = re.compile(r"^attempt_[0-9]{3}$")
+_STATE_SPEC = importlib.util.spec_from_file_location(
+    "prepare_agent_dispatch_workflow_state", ROOT / "scripts" / "update_workflow_state.py"
+)
+assert _STATE_SPEC and _STATE_SPEC.loader
+STATE = importlib.util.module_from_spec(_STATE_SPEC)
+_STATE_SPEC.loader.exec_module(STATE)
+
+
+class DispatchError(ValueError):
+    """The requested dispatch does not match a registered attempt."""
+
+
+def _clean_nonempty(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise DispatchError(f"{label} must be a non-empty string")
+    return value.strip()
+
+
+def _normalise_tools(values: Iterable[str] | None, label: str) -> list[str] | None:
+    if values is None:
+        return None
+    if isinstance(values, (str, bytes)):
+        raise DispatchError(f"{label} must be a collection of tool names")
+    result: set[str] = set()
+    for value in values:
+        if not isinstance(value, str) or not value.strip():
+            raise DispatchError(f"{label} must contain non-empty tool names")
+        result.add(value.strip())
+    return sorted(result)
+
+
+def _assert_regular_file(path: Path, label: str) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError as exc:
+        raise DispatchError(f"{label} does not exist") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise DispatchError(f"{label} must be a unique regular file")
+
+
+def _assert_case_root(path: Path, *, state_path: Path) -> Path:
+    """Validate the explicit case root and reject repository roots."""
+    if not path.is_absolute():
+        raise DispatchError("workspace_root must be absolute")
+    if path.is_symlink():
+        raise DispatchError("workspace_root must not be a symlink")
+    try:
+        root = path.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise DispatchError("workspace_root does not exist") from exc
+    if root.is_symlink() or not root.is_dir():
+        raise DispatchError("workspace_root must be a regular directory")
+    try:
+        state_resolved = state_path.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise DispatchError("workflow state does not exist") from exc
+    if root != state_resolved.parent:
+        raise DispatchError("workspace_root does not match workflow_state.json parent")
+
+    # A case directory may live below the repository's workspace directory,
+    # but the repository itself is never a valid agent workspace.  The marker
+    # checks also cover a checkout passed through a temporary symlink.
+    repo_root = ROOT.resolve()
+    if root in {repo_root, repo_root / "workspace"}:
+        raise DispatchError("workspace_root must be a case directory, not the repository root")
+    if (root / ".git").exists() or ((root / "scripts").is_dir() and (root / ".codex").is_dir()):
+        raise DispatchError("workspace_root must be a case directory, not the repository root")
+    return root
+
+
+def _assert_state_path(state_path: Path) -> Path:
+    if not state_path.is_absolute() or state_path.name != "workflow_state.json":
+        raise DispatchError("state must be an absolute workflow_state.json path")
+    _assert_regular_file(state_path, "workflow state")
+    return state_path
+
+
+def _relative_path(root: Path, value: object, label: str) -> tuple[str, Path]:
+    """Return the registered relative spelling and its safe absolute path."""
+    relative = _clean_nonempty(value, label)
+    candidate = Path(relative)
+    if candidate.is_absolute() or "\\" in relative:
+        raise DispatchError(f"{label} must be a workspace-relative path")
+    if not candidate.parts or any(part in {"", ".", ".."} for part in candidate.parts):
+        raise DispatchError(f"{label} must not contain path traversal")
+    # Resolve existing symlinks and make sure the target remains in this case.
+    absolute = (root / candidate).resolve(strict=False)
+    try:
+        absolute.relative_to(root)
+    except ValueError as exc:
+        raise DispatchError(f"{label} escapes workspace_root") from exc
+    return relative, absolute
+
+
+def _is_preflight_path(relative: str) -> bool:
+    return any(part.startswith(PREFLIGHT_PREFIX) for part in Path(relative).parts)
+
+
+def _registration_context(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    task_key: str,
+    attempt_id: str,
+    supplied_agent: str | None,
+    supplied_attempt_dir: str | None,
+    supplied_output_file: str | None,
+    supplied_input_files: Sequence[str] | None,
+) -> dict[str, Any]:
+    task_key = _clean_nonempty(task_key, "task_key")
+    if "/" in task_key or "\\" in task_key or task_key in {".", ".."}:
+        raise DispatchError("task_key must be a logical key, not a path")
+    attempt_id = _clean_nonempty(attempt_id, "attempt_id")
+    if ATTEMPT_ID_RE.fullmatch(attempt_id) is None:
+        raise DispatchError("attempt_id must match attempt_NNN")
+
+    tasks = state.get("tasks")
+    running = state.get("running_tasks")
+    if not isinstance(tasks, dict) or not isinstance(running, list):
+        raise DispatchError("workflow state must contain tasks and running_tasks")
+    task = tasks.get(task_key)
+    if not isinstance(task, dict):
+        raise DispatchError("task is not registered")
+    agent = _clean_nonempty(task.get("agent"), "registered agent")
+    if supplied_agent is not None and _clean_nonempty(supplied_agent, "agent") != agent:
+        raise DispatchError("agent does not match registered task")
+    if task.get("status") != "running":
+        raise DispatchError("task is not running")
+    if task.get("selected_attempt") is not None:
+        raise DispatchError("task already has a selected attempt")
+
+    attempts = task.get("attempts")
+    if not isinstance(attempts, list):
+        raise DispatchError("registered task attempts must be an array")
+    attempt_matches = [
+        (index, item)
+        for index, item in enumerate(attempts)
+        if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+    ]
+    if len(attempt_matches) != 1:
+        raise DispatchError("attempt is not uniquely registered")
+    attempt_index, attempt = attempt_matches[0]
+    if attempt.get("status") != "running":
+        raise DispatchError("attempt is not running")
+    running_attempts = [item for item in attempts if isinstance(item, dict) and item.get("status") == "running"]
+    if len(running_attempts) != 1 or running_attempts[0] is not attempt:
+        raise DispatchError("task must have exactly one running attempt")
+    if "agent" in attempt and attempt.get("agent") != agent:
+        raise DispatchError("attempt agent does not match registered task")
+
+    marker_matches = [
+        (index, item)
+        for index, item in enumerate(running)
+        if isinstance(item, dict)
+        and item.get("task_key") == task_key
+        and item.get("attempt_id") == attempt_id
+    ]
+    if len(marker_matches) != 1:
+        raise DispatchError("running marker is not unique")
+    marker_index, marker = marker_matches[0]
+    if marker.get("status") != "running":
+        raise DispatchError("running marker is not running")
+    for field in ("agent", "attempt_dir", "output_file", "input_files"):
+        expected = agent if field == "agent" else attempt.get(field)
+        if marker.get(field) != expected:
+            raise DispatchError(f"running marker {field} does not match attempt")
+
+    inputs = attempt.get("input_files")
+    if not isinstance(inputs, list) or any(not isinstance(item, str) or not item for item in inputs):
+        raise DispatchError("registered input_files must be an array of paths")
+    if len(inputs) != len(set(inputs)):
+        raise DispatchError("registered input_files must be unique")
+    if supplied_input_files is not None and list(supplied_input_files) != inputs:
+        raise DispatchError("input_files do not match the registered attempt")
+
+    attempt_dir_rel, attempt_dir = _relative_path(root, attempt.get("attempt_dir"), "attempt_dir")
+    output_rel, output_path = _relative_path(root, attempt.get("output_file"), "output_file")
+    if Path(attempt_dir_rel).parts[0] != "attempts" or Path(attempt_dir_rel).name != attempt_id:
+        raise DispatchError("attempt_dir is not the registered attempts/{task}/{attempt} directory")
+    try:
+        output_path.relative_to(attempt_dir)
+    except ValueError as exc:
+        raise DispatchError("output_file belongs to a different attempt") from exc
+    if output_path.parent != attempt_dir:
+        raise DispatchError("output_file must be directly inside attempt_dir")
+    if _is_preflight_path(output_rel):
+        raise DispatchError("preflight file cannot be the official output_file")
+    if _is_preflight_path(attempt_dir_rel):
+        raise DispatchError("attempt_dir cannot be a preflight directory")
+    if output_rel in inputs:
+        raise DispatchError("output_file cannot also be an input")
+
+    input_paths: list[Path] = []
+    for index, relative in enumerate(inputs):
+        input_rel, input_path = _relative_path(root, relative, f"input_files[{index}]")
+        if _is_preflight_path(input_rel):
+            raise DispatchError("preflight file cannot be registered as input")
+        input_paths.append(input_path)
+    artifacts = attempt.get("artifact_files", [])
+    if artifacts is None:
+        artifacts = []
+    if not isinstance(artifacts, list) or any(not isinstance(item, str) or not item for item in artifacts):
+        raise DispatchError("registered artifact_files must be an array of paths")
+    artifact_paths: list[Path] = []
+    for index, relative in enumerate(artifacts):
+        artifact_rel, artifact_path = _relative_path(root, relative, f"artifact_files[{index}]")
+        if _is_preflight_path(artifact_rel):
+            raise DispatchError("preflight file cannot be registered as artifact")
+        artifact_paths.append(artifact_path)
+
+    bindings: dict[str, Any] = {}
+    for label, record in (("attempt", attempt), ("running marker", marker)):
+        present = [field in record for field in ("runtime_task_id", "runtime_generation")]
+        if any(present) and not all(present):
+            raise DispatchError(f"{label} runtime binding is incomplete")
+        if all(present):
+            runtime_id = record.get("runtime_task_id")
+            generation = record.get("runtime_generation")
+            if not isinstance(runtime_id, str) or not runtime_id.strip() or type(generation) is not int or generation < 1:
+                raise DispatchError(f"{label} runtime binding is invalid")
+            bindings[label] = (runtime_id, generation)
+    if bindings.get("attempt") != bindings.get("running marker"):
+        raise DispatchError("attempt and running marker runtime bindings differ")
+
+    return {
+        "task": task,
+        "attempt": attempt,
+        "marker": marker,
+        "task_index": None,
+        "attempt_index": attempt_index,
+        "marker_index": marker_index,
+        "task_key": task_key,
+        "attempt_id": attempt_id,
+        "agent": agent,
+        "attempt_dir": attempt_dir_rel,
+        "attempt_dir_path": str(attempt_dir),
+        "output_file": output_rel,
+        "output_file_path": str(output_path),
+        "input_files": list(inputs),
+        "input_file_paths": [str(path) for path in input_paths],
+        "artifact_files": list(artifacts),
+        "artifact_file_paths": [str(path) for path in artifact_paths],
+        "runtime_task_id": next(iter(bindings.values()))[0] if bindings else None,
+        "runtime_generation": next(iter(bindings.values()))[1] if bindings else None,
+    }
+
+
+def prepare_dispatch(
+    state_path: Path,
+    *,
+    workspace_root: Path,
+    task_key: str,
+    attempt_id: str,
+    agent: str | None = None,
+    attempt_dir: str | None = None,
+    output_file: str | None = None,
+    input_files: Sequence[str] | None = None,
+    required_tools: Iterable[str] | None = None,
+    available_tools: Iterable[str] | None = None,
+    branch: str | None = None,
+    record_capability: bool = True,
+) -> dict[str, Any]:
+    """Return a checked dispatch envelope for one registered attempt.
+
+    With no required tools, ``available_tools=None`` means that no capability
+    check is needed.  Once a required tool is named, the caller must provide
+    an explicit available-tool collection; omitting it leaves the capability
+    unverified and therefore blocks dispatch.  Supplying an empty collection
+    is meaningful and reports every required tool as missing.  On a capability
+    miss, a barrier is recorded by default and the returned status is
+    ``capability_unavailable``.
+    """
+    state_path = _assert_state_path(Path(state_path))
+    root = _assert_case_root(Path(workspace_root), state_path=state_path)
+    payload, _mode = STATE.read_state_readonly(state_path)
+    try:
+        state = json.loads(payload.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise DispatchError("workflow state is not valid UTF-8 JSON") from exc
+    if not isinstance(state, dict):
+        raise DispatchError("workflow state must be a JSON object")
+    context = _registration_context(
+        root,
+        state,
+        task_key=task_key,
+        attempt_id=attempt_id,
+        supplied_agent=agent,
+        supplied_attempt_dir=attempt_dir,
+        supplied_output_file=output_file,
+        supplied_input_files=input_files,
+    )
+    # Optional path arguments are assertions only.  Never use them to derive
+    # the envelope; that data comes from the immutable registration record.
+    if attempt_dir is not None and attempt_dir != context["attempt_dir"]:
+        raise DispatchError("attempt_dir does not match the registered attempt")
+    if output_file is not None and output_file != context["output_file"]:
+        raise DispatchError("output_file does not match the registered attempt")
+
+    required = _normalise_tools(required_tools, "required_tools") or []
+    available = _normalise_tools(available_tools, "available_tools")
+    missing = (
+        sorted(set(required) - set(available))
+        if available is not None
+        else list(required)
+    )
+    result: dict[str, Any] = {
+        "status": "ready" if not missing else "capability_unavailable",
+        "revision": state.get("revision"),
+        "workspace_root": str(root),
+        "state_file": str(state_path),
+        "task_key": context["task_key"],
+        "attempt_id": context["attempt_id"],
+        "agent": context["agent"],
+        "attempt_dir": context["attempt_dir"],
+        "attempt_dir_path": context["attempt_dir_path"],
+        "output_file": context["output_file"],
+        "output_file_path": context["output_file_path"],
+        "input_files": context["input_files"],
+        "input_file_paths": context["input_file_paths"],
+        "artifact_files": context["artifact_files"],
+        "runtime_task_id": context["runtime_task_id"],
+        "runtime_generation": context["runtime_generation"],
+        "required_tools": required,
+        "available_tools": available,
+        "missing_tools": missing,
+    }
+    if missing and record_capability:
+        revision = STATE.record_capability_unavailable(
+            state_path,
+            state.get("revision"),
+            context["task_key"],
+            context["attempt_id"],
+            missing,
+            branch=branch,
+        )
+        result["revision"] = revision
+        result["checkpoint"] = {
+            "status": "blocked",
+            "reason": "capability_unavailable",
+            "task_key": context["task_key"],
+            "attempt_id": context["attempt_id"],
+            "branch": branch,
+            "missing_tools": missing,
+        }
+    elif required and available is not None and record_capability:
+        # A previously blocked attempt may be retried in place once the same
+        # required tools are visible again.  Remove only its exact checkpoint;
+        # task/attempt/marker identity is revalidated by the state helper.
+        revision = STATE.clear_capability_unavailable(
+            state_path,
+            state.get("revision"),
+            context["task_key"],
+            context["attempt_id"],
+        )
+        result["revision"] = revision
+        result["capability_checkpoint_cleared"] = revision != state.get("revision")
+    return result
+
+
+# Names used by callers that describe this step as a preflight rather than a
+# preparation operation.  Keeping both avoids reimplementing the state checks.
+preflight_dispatch = prepare_dispatch
+build_dispatch = prepare_dispatch
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", required=True, type=Path)
+    parser.add_argument("--workspace-root", required=True, type=Path)
+    parser.add_argument("--task-key", required=True)
+    parser.add_argument("--attempt-id", required=True)
+    parser.add_argument("--agent")
+    parser.add_argument("--attempt-dir")
+    parser.add_argument("--output-file")
+    parser.add_argument("--input-file", action="append", dest="input_files")
+    parser.add_argument("--required-tool", action="append", dest="required_tools")
+    parser.add_argument("--available-tool", action="append", dest="available_tools")
+    parser.add_argument("--branch")
+    parser.add_argument(
+        "--no-record-capability",
+        action="store_true",
+        help="report missing tools without writing the capability checkpoint",
+    )
+    try:
+        args = parser.parse_args(argv)
+        result = prepare_dispatch(
+            args.state,
+            workspace_root=args.workspace_root,
+            task_key=args.task_key,
+            attempt_id=args.attempt_id,
+            agent=args.agent,
+            attempt_dir=args.attempt_dir,
+            output_file=args.output_file,
+            input_files=args.input_files,
+            required_tools=args.required_tools,
+            available_tools=args.available_tools,
+            branch=args.branch,
+            record_capability=not args.no_record_capability,
+        )
+    except (DispatchError, OSError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

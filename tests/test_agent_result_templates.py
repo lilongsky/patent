@@ -134,7 +134,7 @@ class ResultTemplateCatalogTests(unittest.TestCase):
         self.assertEqual(self.catalog["selection_policy"]["no_match"], "fatal")
         self.assertEqual(self.catalog["selection_policy"]["ambiguous_match"], "fatal")
         self.assertEqual(self.catalog["excluded_agents"], ["fetch", "search"])
-        self.assertEqual(len(self.entries), 10)
+        self.assertEqual(len(self.entries), 11)
         self.assertEqual(len(self.by_id), len(self.entries))
 
         referenced = {entry["path"] for entry in self.entries}
@@ -196,6 +196,7 @@ class ResultTemplateCatalogTests(unittest.TestCase):
         screen_v2 = json.loads((TEMPLATE_DIR / "screen-root-v2.json").read_text(encoding="utf-8"))
         screen_v3 = json.loads((TEMPLATE_DIR / "screen-v3-patsnap.json").read_text(encoding="utf-8"))
         epo = json.loads((TEMPLATE_DIR / "screen-v3-epo-fallback.json").read_text(encoding="utf-8"))
+        screen_v4 = json.loads((TEMPLATE_DIR / "screen-v4-epo.json").read_text(encoding="utf-8"))
         coverage_keys = {"covered_feature_ids", "unsearched_essential_feature_ids", "gap_features_for_search", "machine_translation_track_attempted", "machine_translation_track_accepted", "native_expression_track_attempted", "native_expression_track_accepted", "functional_chain_track_attempted", "functional_chain_track_accepted", "claim_scope_recall_query_present", "narrowing_terms_required_by_all_accepted_queries", "ungrounded_covered_feature_ids"}
         self.assertEqual(set(screen_v2["coverage_observations"]), coverage_keys)
         self.assertEqual(set(screen_v3["candidate_rankings"][0]), {"provider", "query_id", "candidate_key", "rank", "evidence_file"})
@@ -203,6 +204,10 @@ class ResultTemplateCatalogTests(unittest.TestCase):
         self.assertIn("enriched_candidate_log", screen_v3)
         self.assertEqual(epo["candidate_rankings"][0]["provider"], "epo")
         self.assertNotIn("enriched_candidate_log", epo)
+        self.assertEqual(screen_v4["retrieval_contract_version"], 4)
+        self.assertEqual(screen_v4["search_goal"], "gap_search")
+        self.assertEqual(screen_v4["candidate_rankings"][0]["provider"], "epo")
+        self.assertNotIn("enriched_candidate_log", screen_v4)
         self.assertEqual(set(screen_v3["high_relevance"][0]), {"doc_id", "doc_type", "title", "relevance_score", "matched_features", "unmatched_features", "technical_field_match", "target_feature_signal", "reason"})
         self.assertEqual(set(screen_v3["need_fulltext"][0]), {"doc_id", "doc_type", "source_round_id", "search_goal", "d_result_file"})
 
@@ -234,6 +239,7 @@ class ResultTemplateCatalogTests(unittest.TestCase):
             ("screen.root.v2", self._context("screen", "screen:round_001", {"round_entry": {"retrieval_contract_version": 2}}, {"search_result": {"retrieval_contract_version": 2}})),
             ("screen.v3.patsnap", self._context("screen", "screen:round_001", {"current_patent_gap_round_id": "round_001", "round_entry": {"source": "patent", "retrieval_contract_version": 3, "search_goal": "gap_search"}}, {"search_result": {"retrieval_contract_version": 3, "search_goal": "gap_search", "enrichment_manifest": {}}})),
             ("screen.v3.epo-fallback", self._context("screen", "screen:round_001", {"current_patent_gap_round_id": "round_001", "round_entry": {"source": "patent", "retrieval_contract_version": 3, "search_goal": "gap_search"}}, {"search_result": {"retrieval_contract_version": 3, "search_goal": "gap_search", "fallback_reason": "provider_unavailable"}})),
+            ("screen.v4.epo", self._context("screen", "screen:round_001", {"current_patent_gap_round_id": "round_001", "round_entry": {"source": "patent", "retrieval_contract_version": 4, "search_goal": "gap_search"}}, {"search_result": {"retrieval_contract_version": 4, "search_goal": "gap_search"}})),
             ("compare.root", self._context("compare", "compare_D1", {"reply_round_id": None}, {"feature_result": {"retrieval_contract_version": 3, "feature_scope": "claim_only"}})),
             ("judge.root", self._context("judge", "judge", {"reply_round_id": None}, {"feature_result": {"retrieval_contract_version": 3, "feature_scope": "claim_only"}})),
             ("reply.feature.v2", self._context("feature", "reply-feature:oa_03", {"reply_round_id": "oa_03_reply"}, {"reply_precheck": {"route": "rerun_feature_compare_judge"}, "recheck_mode": "full"})),
@@ -246,8 +252,10 @@ class ResultTemplateCatalogTests(unittest.TestCase):
             self.assertEqual(matches, [expected], context)
 
         no_enrichment = self._context("screen", "screen:round_001", {"current_patent_gap_round_id": "round_001", "round_entry": {"source": "patent", "retrieval_contract_version": 3, "search_goal": "gap_search"}}, {"search_result": {"retrieval_contract_version": 3, "search_goal": "gap_search"}})
+        v4_with_fallback = self._context("screen", "screen:round_001", {"current_patent_gap_round_id": "round_001", "round_entry": {"source": "patent", "retrieval_contract_version": 4, "search_goal": "gap_search"}}, {"search_result": {"retrieval_contract_version": 4, "search_goal": "gap_search", "fallback_reason": "provider_unavailable"}})
         bad_reply_route = self._context("judge", "reply-judge:oa_03", {"reply_round_id": "oa_03_reply"}, {"reply_precheck": {"route": "full_review_required"}, "recheck_mode": "full"})
         self.assertEqual([entry["id"] for entry in self.entries if self._selected(entry, no_enrichment)], [])
+        self.assertEqual([entry["id"] for entry in self.entries if self._selected(entry, v4_with_fallback)], [])
         self.assertEqual([entry["id"] for entry in self.entries if self._selected(entry, bad_reply_route)], [])
         self.assertEqual(self.catalog["selection_policy"]["no_match"], "fatal")
         self.assertEqual(self.catalog["selection_policy"]["ambiguous_match"], "fatal")

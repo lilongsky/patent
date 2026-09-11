@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
+import importlib.util
 import json
 import os
 import re
@@ -15,6 +15,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = (ROOT / "workspace").resolve()
 PUBLICATION_RE = re.compile(r"CN\d+A")
+_UPDATER_SPEC = importlib.util.spec_from_file_location(
+    "restart_task_workflow_state", ROOT / "scripts" / "update_workflow_state.py"
+)
+assert _UPDATER_SPEC and _UPDATER_SPEC.loader
+UPDATER = importlib.util.module_from_spec(_UPDATER_SPEC)
+_UPDATER_SPEC.loader.exec_module(UPDATER)
+
+
+class ManualRecoveryRequired(ValueError):
+    """The current case root cannot be interpreted as a fresh run."""
 
 
 def _load_object(path: Path, label: str) -> dict:
@@ -44,6 +54,17 @@ def _validate_workspace(root: Path, workspace: Path) -> Path:
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError("workspace_root must be a directory")
     if next(root.iterdir(), None) is None:
+        history = workspace / ".history" / root.name
+        if history.is_symlink():
+            raise ValueError("workspace history must not be a symlink")
+        has_archive = history.is_dir() and any(
+            item.name.startswith("run_") and item.is_dir() and not item.is_symlink()
+            for item in history.iterdir()
+        )
+        if has_archive:
+            raise ManualRecoveryRequired(
+                "workspace_root is empty while archived runs exist; manual recovery is required"
+            )
         raise ValueError("workspace_root is already empty")
 
     state_path = root / "workflow_state.json"
@@ -68,28 +89,20 @@ def _validate_workspace(root: Path, workspace: Path) -> Path:
 
 def restart_task(root: Path, *, workspace: Path = WORKSPACE) -> Path:
     workspace = workspace.resolve()
-    root = _validate_workspace(root, workspace)
-    history_root = workspace / ".history"
-    if history_root.is_symlink():
-        raise ValueError("workspace history must not be a symlink")
-    history_root.mkdir(mode=0o700, exist_ok=True)
-    history = history_root / root.name
-    history.mkdir(mode=0o700, exist_ok=True)
-    if history.is_symlink():
-        raise ValueError("workspace history must not be a symlink")
+    requested_root = Path(os.path.abspath(str(root)))
 
-    lock_path = workspace / ".restart-task.lock"
-    lock_fd = os.open(
-        lock_path,
-        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-        0o600,
-    )
-    with os.fdopen(lock_fd, "a+b") as lock:
-        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
-            raise ValueError("restart lock must be a regular file")
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        root = _validate_workspace(root, workspace)
-        if history_root.is_symlink() or history.is_symlink():
+    def archive_locked(_root_fd: int) -> Path:
+        # ``update_workflow_state.py`` locks the case-root directory itself.
+        # Reuse that lock for the check and rename so no state update can add a
+        # running task after this check but before the old run is archived.
+        root = _validate_workspace(requested_root, workspace)
+        history_root = workspace / ".history"
+        if history_root.is_symlink():
+            raise ValueError("workspace history must not be a symlink")
+        history_root.mkdir(mode=0o700, exist_ok=True)
+        history = history_root / root.name
+        history.mkdir(mode=0o700, exist_ok=True)
+        if history.is_symlink():
             raise ValueError("workspace history must not be a symlink")
         sequence = 1
         archived = history / f"run_{sequence:03d}"
@@ -102,7 +115,9 @@ def restart_task(root: Path, *, workspace: Path = WORKSPACE) -> Path:
         except Exception:
             os.rename(archived, root)
             raise
-    return archived
+        return archived
+
+    return UPDATER.with_workflow_root_lock(requested_root, archive_locked)
 
 
 def main() -> int:
@@ -115,6 +130,9 @@ def main() -> int:
         return 1
     try:
         archived = restart_task(args.workspace_root)
+    except ManualRecoveryRequired as exc:
+        print(f"TASK_RESTART_MANUAL_RECOVERY_REQUIRED: {exc}")
+        return 2
     except (OSError, UnicodeError, ValueError) as exc:
         print(f"TASK_RESTART_FAILED: {exc}")
         return 1

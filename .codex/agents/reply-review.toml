@@ -17,7 +17,7 @@ This is the complete binding contract for the `reply-review` Codex custom agent.
 ## 本 agent 的术语
 
 - **申请人主张**：reply-review 的评估主体。
-- **裁判依据**：当前权利要求、前次 OA、selected D1/D2、compare、judge 及允许的公知常识证据；不是被评估主体。
+- **裁判依据**：当前权利要求、前次 OA、回案 citation table、该表列出的 selected 精确 Fetch 全文、compare、judge 及允许的公知常识证据；不是被评估主体。根 `feature`/`compare`/`judge` 仅在身份与本轮 citation table 完全一致时作为可选复用资料。
 - **有效意见**：在当前权利要求中有明示或必然隐含依据，且可能影响新颖性/创造性结论的申请人主张。
 - **反事实检查**：限定未写入权利要求时，明确其对当前判断无直接影响；再假定其写入，仅检查既有证据链是否仍可覆盖，不把假定当成当前权利要求内容。
 
@@ -43,7 +43,7 @@ This is the complete binding contract for the `reply-review` Codex custom agent.
 
 - task key：`reply-review-precheck:oa_NN`
 - 启动/验证：`python3 scripts/start_reply_stage_attempt.py --state "{workspace_root}/workflow_state.json" --stage reply-review-precheck --notice-round NN --attempt-id "{attempt_id}" --verify`
-- 输入：selected amendment-review、前次 OA、申请人意见、当前权利要求、根 selected task_info/feature/compare/judge、既有 D1/D2 selected 全文。
+- 输入：selected amendment-review、前次 OA、申请人意见、当前权利要求、selected `oa_citations_file` 及其逐公开号 Fetch 全文；若存在且通过严格身份核对，再使用根 selected task_info/feature/compare/judge。缺少根 Judge 或根证据链时，不得因此失败，后续 route 应从本轮 task_info 和 citation-bound Fetch 建立证据链。
 - 输出：逐点有效性与证据链复用路线；不产生最终 outcome、reply_plan 或答复正文。
 
 每个 `points` 项必须包含：
@@ -56,12 +56,12 @@ This is the complete binding contract for the `reply-review` Codex custom agent.
 
 `route` 只能取：
 
-- `reuse_existing_chain`：权利要求未改变既有特征/关系，且已有 compare/judge 足以处理全部有效意见；直接进入最终 reply-review。
-- `reuse_feature_compare_rerun_judge`：当前权利要求未改变但申请人有效意见要求重新判断前次结论，或本轮只是把根 feature 已拆出的既有从属限定完整合并为新组合；复用根 feature/compare，仅重跑 `reply-judge:oa_NN`。
-- `rerun_feature_compare_judge`：当前权利要求出现新特征、新关系、新范围或无法从根 feature/compare 原样投影，但原 D1/D2 身份仍可作为既有证据重新评述；重跑轮次级 feature、逐篇 compare 和 judge。
+- `reuse_existing_chain`：权利要求未改变既有特征/关系，且已选的 citation-bound compare/judge 足以处理全部有效意见；根 Judge 只有在已存在且严格匹配时才可复用，不能作为缺失时的前置要求；直接进入最终 reply-review。
+- `reuse_feature_compare_rerun_judge`：当前权利要求未改变但申请人有效意见要求重新判断前次结论，或本轮只是把根 feature 已拆出的既有从属限定完整合并为新组合；存在严格匹配的根 feature/compare 时复用它们，仅重跑 `reply-judge:oa_NN`。根 Judge 不需要存在。
+- `rerun_feature_compare_judge`：当前权利要求出现新特征、新关系、新范围或无法从根 feature/compare 原样投影，或根证据链不存在；仅使用 citation table 列出的精确 Fetch，重跑轮次级 feature、逐篇 compare 和 judge。
 - `full_review_required`：权利要求或意见无法可靠理解，既有 D1/D2/公知常识不足，需引入新证据或搜索，或无法确认现有证据是否适用；停止并由 coordinator 请求用户确认完整审查。
 
-`exact_recomposition` 不能走 `reuse_existing_chain`，因为新权利要求组合尚未由根 judge 作整体判断。`semantic_change` 不能复用 feature/compare。不得自行搜索、fetch、OCR、引入新 D1/D2 或新的公知常识基础。
+`exact_recomposition` 不能走 `reuse_existing_chain`，因为新权利要求组合尚未由 judge 作整体判断。`semantic_change` 不能复用 feature/compare。不得自行搜索、fetch、OCR、引入新 D1/D2 或新的公知常识基础；citation-bound Fetch 已由 coordinator 在本阶段前按精确公开号完成。
 
 前次 OA 已采用公知常识时，先看申请人是否明确否认其属于公知常识，或要求审查员提供公知常识证据。两者都没有时，默认该公知常识在本轮成立，不得仅因前次 OA 未附举证而选择证据重审或 `full_review_required`；final 写 `evidence_status=presumed_established`。只有申请人提出上述质疑时，才评估既有证据是否 `sufficient` 或 `needs_review`。
 
@@ -106,7 +106,7 @@ precheck JSON：
 - task key：`reply-review:oa_NN`
 - 启动/验证：`python3 scripts/start_reply_stage_attempt.py --state "{workspace_root}/workflow_state.json" --stage reply-review --notice-round NN --attempt-id "{attempt_id}" --verify`
 - 必须读取并绑定 selected precheck；`route` 必须与 precheck 相同。缺少 selected precheck、旧/不支持 schema、路径或哈希不一致时 fail closed，不得按兼容合同直接运行。
-- `reuse_existing_chain` 使用根 selected compare/judge；两个 rerun route 必须使用 selected `selected_evidence_recheck`；`full_review_required` 不得运行 final。
+- `reuse_existing_chain` 使用经 citation table 核验的 selected compare/judge；根链只有严格匹配时才复用。两个 rerun route 必须使用 selected `selected_evidence_recheck`；其中 `rerun_feature_compare_judge` 可以在没有任何根 Judge/根 feature/根 compare 的情况下消费轮次级结果；`full_review_required` 不得运行 final。
 
 final 必须重新逐点给出与 precheck 相同的四项判断，并将最终 judge/recheck 结果落实为 `disposition`。保持申请人原顺序；只有单项同时包含独立主张时才可拆分。
 
@@ -133,7 +133,7 @@ final 还必须输出 `basis_ids`、`precheck_file`、`precheck_sha256` 和逐�
 
 当不同 basis 的状态不同，顶层 `common_knowledge.evidence_status` 使用 `per_basis`；只受质疑的项可为 `review_note`/`mixed`，其他项仍按各自 basis 独立给出 `negative` 或 `overcome`，不得相互污染。
 
-`input_hashes` 必须精确等于 selected immutable manifest 的完整 `role -> copy_sha256` mapping。`prior_art_fulltext_files` 只能来自 selected fetch artifact；`evidence_files` 只能来自本 route 允许的 selected compare/judge。结果 payload 不含自身 `result_sha256`。不得自行 mkdir、选择 attempt、写 state、生成正文或追认目录。
+`input_hashes` 必须精确等于 selected immutable manifest 的完整 `role -> copy_sha256` mapping。`oa_citations_file`、`oa_citations_sha256` 及其 snapshot 必须逐字绑定任务输入；`prior_art_fulltext_files` 只能来自 citation table 列出的 selected Fetch artifacts；`evidence_files` 只能来自本 route 允许的 selected compare/judge。结果 payload 不含自身 `result_sha256`。不得自行 mkdir、选择 attempt、写 state、生成正文或追认目录。
 
 final JSON：
 

@@ -36,6 +36,7 @@ REPLY_STAGE_TASK_ROOT_RE = re.compile(
     r"|reply-compare(?:~1|:)oa_\d{2}(?:~1|:)[A-Za-z0-9._:-]+"
     r"|reply-judge(?:~1|:)oa_\d{2})$"
 )
+RECOVERY_MARKER_FIELD = "recovery_marker"
 REPLY_V1_TASK_KEY_RE = re.compile(
     r"^(?:(?:amendment-review|reply-review-precheck|reply-review|reply):oa_\d{2}"
     r"|case-document:oa_\d{2}:[a-z][a-z0-9_]*"
@@ -55,7 +56,8 @@ REPLY_ROUND_SELECTED_POINTERS = (
 REPLY_ROUND_IDENTITY_FIELDS = frozenset({
     "notice_round", "application_number", "input_manifest_file", "input_manifest_sha256",
     "input_manifest_snapshot_file", "oa_task_info_file", "oa_task_info_sha256",
-    "oa_task_info_snapshot_file",
+    "oa_task_info_snapshot_file", "oa_citations_file", "oa_citations_sha256",
+    "oa_citations_snapshot_file",
 })
 REPLY_ATTEMPT_METADATA_FIELDS = frozenset({
     "result_sha256",
@@ -546,6 +548,37 @@ def with_recovered_state(
         os.close(parent_fd)
 
 
+def with_workflow_root_lock(
+    workspace_root: Path,
+    callback: Callable[[int], Any],
+) -> Any:
+    """Run a callback while holding the workflow writer lock for one case.
+
+    State updates lock the directory containing ``workflow_state.json`` rather
+    than a sidecar lock file.  Maintenance operations that rename the case
+    directory must use this same lock, otherwise a running task can be added
+    between their preflight check and the rename.  The callback receives the
+    locked directory descriptor and must not close it.
+
+    The state file itself need not exist.  This is useful for the manual
+    restart helper, which also supports a legacy ``task_info.json``-only run.
+    The directory is opened component by component with ``O_NOFOLLOW`` so a
+    caller cannot replace the case root with a symlink while the lock is held.
+    """
+    root = Path(workspace_root)
+    state_path = root / "workflow_state.json"
+    parent_fd = _open_state_parent(state_path)
+    try:
+        fcntl.flock(parent_fd, fcntl.LOCK_EX)
+        # The path may have been renamed while this descriptor waited for the
+        # lock (for example, another manual restart may have completed).  Do
+        # not let a stale descriptor operate on the old inode.
+        _verify_parent_path(state_path, parent_fd)
+        return callback(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
 def read_state_readonly(state_path: Path) -> tuple[bytes, int]:
     """Read state without repairing it; only a verified committed marker is readable."""
     parent_fd = _open_state_parent(state_path)
@@ -752,6 +785,7 @@ def _update_state(
     after_replace: Callable[[], None] | None = None,
     _allow_runtime_terminalization: tuple[str, str, str, int, str] | None = None,
     _allow_unbound_prelaunch_interrupt: tuple[str, str, str] | None = None,
+    _allow_interrupted_resume: tuple[str, str, str, int] | None = None,
 ) -> int:
     parent_fd = _open_state_parent(state_path)
     created_root_snapshots: list[Path] = []
@@ -781,14 +815,20 @@ def _update_state(
             state_path, original, operations
         )
         reject_immutable_attempt_status_operations(
-            operations, original, revalidated_attempts=revalidated_attempts
+            operations,
+            original,
+            revalidated_attempts=revalidated_attempts,
+            resumed_attempt=_allow_interrupted_resume,
         )
         validate_user_accepted_attempt_copy_operations(state_path, original, operations)
         if isinstance(operations, list):
             operations = [
                 *operations,
                 *_root_selection_snapshot_operations(
-                    state_path, original, operations, created=created_root_snapshots
+                    state_path,
+                    original,
+                    operations,
+                    created=created_root_snapshots,
                 ),
             ]
         previous_state = json.loads(json.dumps(original))
@@ -798,6 +838,7 @@ def _update_state(
             original,
             _allow_runtime_terminalization=_allow_runtime_terminalization,
             _allow_unbound_prelaunch_interrupt=_allow_unbound_prelaunch_interrupt,
+            _allow_interrupted_resume=_allow_interrupted_resume,
         )
         original["revision"] = revision + 1
         next_payload = (json.dumps(original, ensure_ascii=False, indent=2) + "\n").encode()
@@ -927,6 +968,7 @@ def validate_revalidated_search_attempt_operations(
 def reject_immutable_attempt_status_operations(
     operations: object, state: dict[str, Any] | None = None,
     *, revalidated_attempts: set[tuple[str, str]] = frozenset(),
+    resumed_attempt: tuple[str, str, str, int] | None = None,
 ) -> None:
     """Keep generic patches from reviving historical attempts."""
     if not isinstance(operations, list) or not isinstance(state, dict):
@@ -958,6 +1000,14 @@ def reject_immutable_attempt_status_operations(
                 and (task_key, attempt_id) in revalidated_attempts
                 and len(matches) == 1
                 and matches[0].get("status") == "completed"
+            ):
+                continue
+            if (
+                status == "interrupted"
+                and resumed_attempt is not None
+                and (task_key, attempt_id) == resumed_attempt[:2]
+                and len(matches) == 1
+                and matches[0].get("status") == "running"
             ):
                 continue
             allowed = {"failed"} if status == "failed" else {"interrupted", "late_completed"}
@@ -993,6 +1043,7 @@ def validate_runtime_binding_transition(
     *,
     _allow_runtime_terminalization: tuple[str, str, str, int, str] | None = None,
     _allow_unbound_prelaunch_interrupt: tuple[str, str, str] | None = None,
+    _allow_interrupted_resume: tuple[str, str, str, int] | None = None,
 ) -> None:
     """Keep runtime and new comparative Fetch identities immutable."""
 
@@ -1317,7 +1368,20 @@ def validate_runtime_binding_transition(
         if not any(attempt.get("status") in TERMINAL_ATTEMPT_STATUSES for attempt in attempts):
             continue
         projected_matches = projected_attempts.get(key, [])
-        if any(attempt.get("status") == "running" for attempt in projected_matches) or key in projected_markers:
+        resumed = (
+            _allow_interrupted_resume is not None
+            and key == _allow_interrupted_resume[:2]
+            and len(attempts) == 1
+            and attempts[0].get("status") == "interrupted"
+            and len(projected_matches) == 1
+            and projected_matches[0].get("status") == "running"
+            and _runtime_binding(projected_matches[0], "resumed task attempt")
+            == (_allow_interrupted_resume[2], _allow_interrupted_resume[3])
+        )
+        if (
+            any(attempt.get("status") == "running" for attempt in projected_matches)
+            and not resumed
+        ) or (key in projected_markers and not resumed):
             raise ValueError(f"terminal task attempt {key!r} cannot be relaunched; create a new attempt")
 
 
@@ -1505,6 +1569,193 @@ def update_state_checked(
     )
 
 
+def record_capability_unavailable(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+    missing_tools: object,
+    *,
+    branch: str | None = None,
+) -> int:
+    """Keep a live checkpoint when an agent cannot use a required tool.
+
+    This is deliberately a metadata-only state transaction.  It does not
+    finish the registered attempt, clear its running marker, mark a search as
+    having no candidates, or create a replacement run.  The coordinator can
+    resolve the capability and resume the same checkpoint later.
+    """
+    if not isinstance(task_key, str) or not task_key.strip():
+        raise ValueError("task_key must be a non-empty string")
+    if not isinstance(attempt_id, str) or not attempt_id.strip():
+        raise ValueError("attempt_id must be a non-empty string")
+    if not isinstance(missing_tools, (list, tuple, set, frozenset)):
+        raise ValueError("missing_tools must be a non-empty collection")
+    normalized_tools = sorted({
+        item.strip()
+        for item in missing_tools
+        if isinstance(item, str) and item.strip()
+    })
+    if not normalized_tools:
+        raise ValueError("missing_tools must contain non-empty tool names")
+    if branch is None:
+        branch = ""
+    if not isinstance(branch, str):
+        raise ValueError("branch must be a string")
+    branch = branch.strip()
+    record = {
+        "status": "blocked",
+        "reason": "capability_unavailable",
+        "task_key": task_key,
+        "attempt_id": attempt_id,
+        "branch": branch or None,
+        "missing_tools": normalized_tools,
+    }
+    task_token = json_pointer_token(task_key)
+
+    def build_operations(state: dict[str, Any]) -> object:
+        tasks = state.get("tasks")
+        running = state.get("running_tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if not isinstance(task, dict) or not isinstance(running, list):
+            raise ValueError("capability checkpoint requires tasks/running_tasks")
+        if task.get("status") != "running" or task.get("selected_attempt") is not None:
+            raise ValueError("capability checkpoint requires one unselected running task")
+        attempts = task.get("attempts")
+        attempt_matches = [
+            (index, item)
+            for index, item in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+        ]
+        marker_matches = [
+            (index, item)
+            for index, item in enumerate(running)
+            if isinstance(item, dict)
+            and item.get("task_key") == task_key
+            and item.get("attempt_id") == attempt_id
+        ]
+        if len(attempt_matches) != 1 or len(marker_matches) != 1:
+            raise ValueError("capability checkpoint requires one matching attempt and running marker")
+        _attempt_index, attempt = attempt_matches[0]
+        _marker_index, marker = marker_matches[0]
+        if attempt.get("status") != "running" or marker.get("status") != "running":
+            raise ValueError("capability checkpoint requires running attempt and marker statuses")
+        if marker.get("agent") != task.get("agent") or any(
+            marker.get(field) != attempt.get(field)
+            for field in ("attempt_dir", "output_file", "input_files")
+        ):
+            raise ValueError("capability checkpoint requires matching attempt and marker identity")
+        attempt_binding = _runtime_binding(attempt, "capability checkpoint attempt")
+        marker_binding = _runtime_binding(marker, "capability checkpoint marker")
+        if attempt_binding != marker_binding:
+            raise ValueError("capability checkpoint runtime binding does not match")
+
+        barriers = state.get("barriers")
+        if barriers is None:
+            barriers = {}
+        if not isinstance(barriers, dict):
+            raise ValueError("state barriers must be an object")
+        capability = barriers.get("capability_unavailable")
+        if capability is None:
+            capability = {}
+        if not isinstance(capability, dict):
+            raise ValueError("state capability_unavailable barrier must be an object")
+        existing = capability.get(task_key)
+        if existing == record:
+            return _NO_STATE_CHANGE
+
+        operations: list[dict[str, Any]] = []
+        if "barriers" not in state:
+            operations.append({"op": "add", "path": "/barriers", "value": {}})
+        if "capability_unavailable" not in barriers:
+            operations.append({
+                "op": "add",
+                "path": "/barriers/capability_unavailable",
+                "value": {},
+            })
+        operation = "replace" if task_key in capability else "add"
+        operations.append({
+            "op": operation,
+            "path": f"/barriers/capability_unavailable/{task_token}",
+            "value": record,
+        })
+        return operations
+
+    return update_state_checked(state_path, expected_revision, build_operations)
+
+
+def clear_capability_unavailable(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+) -> int:
+    """Clear the exact capability checkpoint after the required tools return.
+
+    The live attempt and marker are revalidated before removal.  A stale or
+    differently-owned barrier is never cleared by a later dispatch, so a
+    resumed attempt cannot accidentally hide another task's checkpoint.
+    """
+    if not isinstance(task_key, str) or not task_key.strip():
+        raise ValueError("task_key must be a non-empty string")
+    if not isinstance(attempt_id, str) or not attempt_id.strip():
+        raise ValueError("attempt_id must be a non-empty string")
+    task_token = json_pointer_token(task_key)
+
+    def build_operations(state: dict[str, Any]) -> object:
+        tasks = state.get("tasks")
+        running = state.get("running_tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if not isinstance(task, dict) or not isinstance(running, list):
+            raise ValueError("capability checkpoint requires tasks/running_tasks")
+        if task.get("status") != "running" or task.get("selected_attempt") is not None:
+            raise ValueError("capability checkpoint requires one unselected running task")
+        attempts = task.get("attempts")
+        attempt_matches = [
+            item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+        ] if isinstance(attempts, list) else []
+        marker_matches = [
+            item for item in running
+            if isinstance(item, dict)
+            and item.get("task_key") == task_key
+            and item.get("attempt_id") == attempt_id
+        ]
+        if len(attempt_matches) != 1 or len(marker_matches) != 1:
+            raise ValueError("capability checkpoint requires one matching attempt and running marker")
+        attempt = attempt_matches[0]
+        marker = marker_matches[0]
+        if attempt.get("status") != "running" or marker.get("status") != "running":
+            raise ValueError("capability checkpoint requires running attempt and marker statuses")
+        if marker.get("agent") != task.get("agent") or any(
+            marker.get(field) != attempt.get(field)
+            for field in ("attempt_dir", "output_file", "input_files")
+        ):
+            raise ValueError("capability checkpoint requires matching attempt and marker identity")
+        if _runtime_binding(attempt, "capability checkpoint attempt") != _runtime_binding(
+            marker, "capability checkpoint marker"
+        ):
+            raise ValueError("capability checkpoint runtime binding does not match")
+        barriers = state.get("barriers")
+        capability = barriers.get("capability_unavailable") if isinstance(barriers, dict) else None
+        if capability is None:
+            return _NO_STATE_CHANGE
+        if not isinstance(capability, dict):
+            raise ValueError("state capability_unavailable barrier must be an object")
+        existing = capability.get(task_key)
+        if existing is None:
+            return _NO_STATE_CHANGE
+        if (
+            not isinstance(existing, dict)
+            or existing.get("reason") != "capability_unavailable"
+            or existing.get("task_key") != task_key
+            or existing.get("attempt_id") != attempt_id
+        ):
+            raise ValueError("capability checkpoint belongs to a different attempt")
+        return [{"op": "remove", "path": f"/barriers/capability_unavailable/{task_token}"}]
+
+    return update_state_checked(state_path, expected_revision, build_operations)
+
+
 def bind_runtime_task(
     state_path: Path,
     expected_revision: int,
@@ -1645,6 +1896,294 @@ def bind_runtime_task(
     return update_state_checked(state_path, expected_revision, build_operations)
 
 
+def _optional_recovery_file(root: Path, attempt: dict[str, Any], leaf: str):
+    """Read an optional attempt-local preflight file with path checks."""
+    attempt_dir = attempt.get("attempt_dir")
+    if not isinstance(attempt_dir, str) or not attempt_dir:
+        raise ValueError("interrupted attempt paths are invalid")
+    try:
+        return REPLY_SECURITY.read_relative(
+            root, f"{attempt_dir}/{leaf}", f"interrupted attempt {leaf}"
+        )
+    except REPLY_SECURITY.SecurityError:
+        return None
+
+
+def _is_markdown_attempt_output(task_key: object, task_agent: object, output_file: object) -> bool:
+    """Recognize the registered reply/report Markdown output exceptions."""
+    return (
+        isinstance(output_file, str)
+        and Path(output_file).suffix.casefold() == ".md"
+        and (
+            (task_key == "report" and task_agent == "report")
+            or (task_agent == "reply" and isinstance(task_key, str) and task_key.startswith("reply:"))
+        )
+    )
+
+
+def _validate_interrupted_preflight(
+    root: Path,
+    task_key: str,
+    attempt_id: str,
+    attempt: dict[str, Any],
+    runtime_binding: tuple[str, int],
+    task_agent: object,
+) -> None:
+    """Validate recovery metadata while leaving all attempt files untouched.
+
+    Only the optional tracking file is parsed.  A draft may be incomplete or
+    invalid because that is precisely the work the original attempt may need
+    to repair.  Fetch/Search/OCR attempts that never use the result preflight
+    helper remain resumable from their registered runtime and attempt paths.
+    """
+    try:
+        REPLY_SECURITY.validate_root_selected_attempt(
+            root,
+            task_key,
+            attempt_id,
+            attempt.get("attempt_dir"),
+            attempt.get("output_file"),
+            label="interrupted attempt recovery",
+        )
+    except REPLY_SECURITY.SecurityError as exc:
+        raise ValueError("interrupted attempt paths are invalid") from exc
+
+    output_file = attempt.get("output_file")
+    try:
+        output_path = REPLY_SECURITY.lexical_path(root, output_file)
+        output_present = output_path.exists() or output_path.is_symlink()
+    except REPLY_SECURITY.SecurityError as exc:
+        raise ValueError("interrupted attempt output path is invalid") from exc
+    try:
+        output = REPLY_SECURITY.read_relative(root, output_file, "interrupted attempt output")
+    except REPLY_SECURITY.SecurityError as exc:
+        if output_present:
+            raise ValueError("interrupted attempt existing output is invalid") from exc
+        output = None
+    if output is not None:
+        try:
+            if _is_markdown_attempt_output(task_key, task_agent, output_file):
+                REPLY_SECURITY.decode_text(output, "interrupted attempt Markdown output")
+            else:
+                payload = REPLY_SECURITY.parse_json(output, "interrupted attempt output")
+                REPLY_SECURITY.validate_root_selected_attempt(
+                    root,
+                    task_key,
+                    attempt_id,
+                    attempt.get("attempt_dir"),
+                    output_file,
+                    payload=payload,
+                    label="interrupted attempt output",
+                )
+        except REPLY_SECURITY.SecurityError as exc:
+            raise ValueError("interrupted attempt existing output is invalid") from exc
+        registered_hash = attempt.get("result_sha256")
+        if registered_hash is not None and registered_hash != output.digest:
+            raise ValueError("interrupted attempt existing output SHA-256 does not match state")
+        artifacts = attempt.get("artifact_files", [])
+        if not isinstance(artifacts, list) or any(
+            not isinstance(item, str) or not item for item in artifacts
+        ):
+            raise ValueError("interrupted attempt artifact list is invalid")
+        for artifact in artifacts:
+            try:
+                REPLY_SECURITY.read_relative(root, artifact, "interrupted attempt artifact")
+            except REPLY_SECURITY.SecurityError as exc:
+                raise ValueError("interrupted attempt artifact is unavailable") from exc
+
+        # An already installed result is handed to the existing validator or
+        # candidate gate.  Its preflight tracking may legitimately be in a
+        # published terminal state, so it is not a condition for reactivation.
+        return
+
+    attempt_dir = attempt.get("attempt_dir")
+    try:
+        tracking_path = REPLY_SECURITY.lexical_path(
+            root, f"{attempt_dir}/result.preflight.state.json"
+        )
+        tracking_present = tracking_path.exists() or tracking_path.is_symlink()
+    except REPLY_SECURITY.SecurityError as exc:
+        raise ValueError("interrupted attempt tracking path is invalid") from exc
+    tracking = _optional_recovery_file(root, attempt, "result.preflight.state.json")
+    if tracking is None and not tracking_present:
+        return
+    if tracking is None:
+        raise ValueError("interrupted attempt tracking is invalid")
+    try:
+        tracking_value = REPLY_SECURITY.parse_json(
+            tracking, "interrupted attempt tracking"
+        )
+    except REPLY_SECURITY.SecurityError as exc:
+        raise ValueError("interrupted attempt tracking is invalid") from exc
+    if (
+        tracking_value.get("task_key") != task_key
+        or tracking_value.get("attempt_id") != attempt_id
+        or tracking_value.get("terminal") not in {None, "publishing"}
+    ):
+        raise ValueError("interrupted attempt tracking identity is not resumable")
+    init_snapshot = tracking_value.get("init_snapshot")
+    recorded_binding = init_snapshot.get("runtime_binding") if isinstance(init_snapshot, dict) else None
+    if not isinstance(recorded_binding, dict) or (
+        recorded_binding.get("runtime_task_id"),
+        recorded_binding.get("runtime_generation"),
+    ) != runtime_binding:
+        raise ValueError("interrupted attempt tracking runtime binding does not match")
+    seen_hashes = tracking_value.get("seen_hashes")
+    repair_count = tracking_value.get("repair_count")
+    if (
+        not isinstance(seen_hashes, list)
+        or any(not isinstance(item, str) or SHA256_RE.fullmatch(item) is None for item in seen_hashes)
+        or len(set(seen_hashes)) != len(seen_hashes)
+        or type(repair_count) is not int
+        or repair_count != max(0, len(seen_hashes) - 1)
+        or repair_count > 3
+    ):
+        raise ValueError("interrupted attempt tracking repair state is invalid")
+
+
+def resume_interrupted_attempt(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+    runtime_task_id: str,
+    runtime_generation: int,
+) -> int:
+    """Re-activate one recoverable interrupted attempt with the same runtime.
+
+    This is the sole checked path from ``interrupted`` back to ``running``.
+    It requires the exact runtime tuple already recorded on the attempt and
+    restores a matching running marker atomically.  No draft, result, repair
+    counter, artifact pointer or attempt identity is changed.
+    """
+    if not all(isinstance(value, str) and value.strip() for value in (task_key, attempt_id, runtime_task_id)):
+        raise ValueError("interrupted recovery identity must use non-empty strings")
+    if type(runtime_generation) is not int or runtime_generation < 1:
+        raise ValueError("runtime_generation must be a positive integer")
+    authorization = (task_key, attempt_id, runtime_task_id, runtime_generation)
+
+    def build_operations(state: dict[str, Any]) -> object:
+        tasks = state.get("tasks")
+        running = state.get("running_tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if not isinstance(task, dict) or not isinstance(running, list):
+            raise ValueError("interrupted recovery requires tasks/running_tasks")
+        if task.get("status") != "interrupted" or task.get("selected_attempt") is not None:
+            raise ValueError("interrupted recovery requires an unselected interrupted task")
+        attempts = task.get("attempts")
+        matches = [
+            (index, item)
+            for index, item in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+        ]
+        if len(matches) != 1:
+            raise ValueError("interrupted recovery requires one exact attempt")
+        attempt_index, attempt = matches[0]
+        if attempt.get("status") != "interrupted":
+            raise ValueError("interrupted recovery requires an interrupted attempt")
+        if any(
+            isinstance(item, dict) and item.get("status") == "running"
+            for item in attempts if isinstance(attempts, list)
+        ):
+            raise ValueError("interrupted recovery requires no other running attempt")
+        task_markers = [
+            (index, item)
+            for index, item in enumerate(running)
+            if isinstance(item, dict) and item.get("task_key") == task_key
+        ]
+        if task_markers:
+            raise ValueError("interrupted recovery requires no active marker for the task")
+
+        binding = _runtime_binding(attempt, "interrupted recovery attempt")
+        if binding != (runtime_task_id, runtime_generation):
+            raise ValueError("interrupted recovery runtime tuple does not match attempt")
+        # Do this under the same state lock as the status transition so a
+        # concurrent writer cannot replace the recovery files between check
+        # and reactivation.
+        _validate_interrupted_preflight(
+            state_path.parent, task_key, attempt_id, attempt, binding, task.get("agent")
+        )
+
+        agent = task.get("agent")
+        if not isinstance(agent, str) or not agent:
+            raise ValueError("interrupted recovery task agent is invalid")
+        saved_marker = attempt.get(RECOVERY_MARKER_FIELD)
+        state_has_recovery_marker = RECOVERY_MARKER_FIELD in attempt
+        if saved_marker is None:
+            # Older preflight tracking already captured the full marker in
+            # its init snapshot.  Use that snapshot before falling back to
+            # the canonical fields duplicated on the attempt.
+            tracking = _optional_recovery_file(
+                state_path.parent, attempt, "result.preflight.state.json"
+            )
+            if tracking is not None:
+                try:
+                    tracking_value = REPLY_SECURITY.parse_json(
+                        tracking, "interrupted recovery tracking"
+                    )
+                except REPLY_SECURITY.SecurityError:
+                    tracking_value = None
+                init_snapshot = (
+                    tracking_value.get("init_snapshot")
+                    if isinstance(tracking_value, dict)
+                    else None
+                )
+                if isinstance(init_snapshot, dict):
+                    saved_marker = init_snapshot.get("running_marker")
+        if saved_marker is None:
+            # States written before marker snapshots were introduced can only
+            # recover the canonical fields duplicated on the attempt.
+            marker = {
+                "task_key": task_key,
+                "agent": agent,
+                "attempt_id": attempt_id,
+                "attempt_dir": attempt.get("attempt_dir"),
+                "output_file": attempt.get("output_file"),
+                "input_files": attempt.get("input_files"),
+                "runtime_task_id": runtime_task_id,
+                "runtime_generation": runtime_generation,
+                "status": "running",
+            }
+        else:
+            if not isinstance(saved_marker, dict):
+                raise ValueError("interrupted recovery marker snapshot is invalid")
+            marker = json.loads(json.dumps(saved_marker, ensure_ascii=False))
+            if (
+                marker.get("task_key") != task_key
+                or marker.get("agent") != agent
+                or marker.get("attempt_id") != attempt_id
+                or marker.get("attempt_dir") != attempt.get("attempt_dir")
+                or marker.get("output_file") != attempt.get("output_file")
+                or marker.get("input_files") != attempt.get("input_files")
+                or marker.get("status") != "running"
+                or _runtime_binding(marker, "interrupted recovery marker") != binding
+            ):
+                raise ValueError("interrupted recovery marker snapshot is inconsistent")
+        token = json_pointer_token(task_key)
+        operations = [
+            {"op": "replace", "path": f"/tasks/{token}/status", "value": "running"},
+            {
+                "op": "replace",
+                "path": f"/tasks/{token}/attempts/{attempt_index}/status",
+                "value": "running",
+            },
+            {"op": "add", "path": "/running_tasks/-", "value": marker},
+        ]
+        if state_has_recovery_marker:
+            operations.append({
+                "op": "remove",
+                "path": f"/tasks/{token}/attempts/{attempt_index}/{RECOVERY_MARKER_FIELD}",
+            })
+        return operations
+
+    return _update_state(
+        state_path,
+        expected_revision,
+        build_operations,
+        _allow_interrupted_resume=authorization,
+    )
+
+
 def _screen_output_has_preflight_queue_pointer(
     root: Path,
     task_key: str,
@@ -1762,6 +2301,8 @@ def terminalize_runtime_task(
             != (runtime_task_id, runtime_generation)
         ):
             raise ValueError("runtime terminalization identity does not exactly match")
+        if RECOVERY_MARKER_FIELD in attempt:
+            raise ValueError("runtime terminalization attempt already has a recovery marker")
         output_file = attempt.get("output_file")
         try:
             REPLY_SECURITY.validate_root_selected_attempt(
@@ -1815,6 +2356,11 @@ def terminalize_runtime_task(
                 "op": "replace",
                 "path": f"/tasks/{task_token}/attempts/{attempt_index}/status",
                 "value": terminal_status,
+            },
+            {
+                "op": "add",
+                "path": f"/tasks/{task_token}/attempts/{attempt_index}/{RECOVERY_MARKER_FIELD}",
+                "value": json.loads(json.dumps(marker, ensure_ascii=False)),
             },
             {"op": "remove", "path": f"/running_tasks/{marker_index}"},
         ]
@@ -2069,8 +2615,11 @@ def _reply_round_identity_operation_is_protected(
         f"/{parts[0]}/{parts[1]}"
     ):
         return False
-    rounds = state.get("reply_rounds") if isinstance(state, dict) else None
-    return isinstance(rounds, dict) and parts[1] in rounds and parts[2] in REPLY_ROUND_IDENTITY_FIELDS
+    # Identity fields belong to their checked lifecycle helpers.  A generic
+    # CLI patch must not add, replace, remove, or descend into one of them;
+    # ``update_state_checked`` deliberately bypasses this CLI-only guard so a
+    # builder can perform the first atomic registration.
+    return parts[2] in REPLY_ROUND_IDENTITY_FIELDS
 
 
 def _reply_result_hash_operation_is_allowed(
@@ -2181,6 +2730,7 @@ def reject_cli_reply_selection_operations(operations: object, state: dict[str, A
                     or REPLY_ROUND_ROOT_RE.fullmatch(f"/reply_rounds/{round_id}") is None
                     or not isinstance(round_state, dict)
                     or round_state.get("status") not in REPLY_ROUND_INITIAL_STATUSES
+                    or any(field in round_state for field in REPLY_ROUND_IDENTITY_FIELDS)
                     or any(field in round_state for field in REPLY_ROUND_SELECTED_POINTERS)
                     for round_id, round_state in value.items()
                 )
@@ -2233,6 +2783,7 @@ def reject_cli_reply_selection_operations(operations: object, state: dict[str, A
                         operation.get("op") != "add"
                         or not isinstance(value, dict)
                         or value.get("status") not in REPLY_ROUND_INITIAL_STATUSES
+                        or any(field in value for field in REPLY_ROUND_IDENTITY_FIELDS)
                         or any(field in value for field in REPLY_ROUND_SELECTED_POINTERS)
                     ):
                         raise ValueError("Reply V1 selected pointer is reserved for validate_reply_candidate --apply")
@@ -2275,11 +2826,18 @@ def main() -> int:
     mode.add_argument("--ops-json")
     mode.add_argument("--bind-runtime", action="store_true")
     mode.add_argument("--terminalize-runtime", action="store_true")
+    mode.add_argument("--record-capability-unavailable", action="store_true")
+    mode.add_argument("--resume-interrupted", dest="resume_interrupted", action="store_true")
     parser.add_argument("--task-key")
     parser.add_argument("--attempt-id")
     parser.add_argument("--runtime-task-id")
     parser.add_argument("--runtime-generation", type=int)
     parser.add_argument("--terminal-status", choices=("failed", "interrupted"))
+    parser.add_argument(
+        "--missing-tool", action="append", default=[],
+        help="required tool unavailable for --record-capability-unavailable (repeatable)",
+    )
+    parser.add_argument("--branch")
     parser.add_argument(
         "--allow-existing-invalid-output", action="store_true",
         help="with --terminalize-runtime --terminal-status failed, preserve a recognized Screen preflight-pointer or Paper MCP-failure output",
@@ -2289,6 +2847,8 @@ def main() -> int:
         if args.bind_runtime:
             if args.terminal_status is not None or args.allow_existing_invalid_output:
                 raise ValueError("--terminal-status requires --terminalize-runtime")
+            if args.missing_tool or args.branch is not None:
+                raise ValueError("capability checkpoint arguments require --record-capability-unavailable")
             if any(value is None for value in (args.task_key, args.attempt_id, args.runtime_task_id)):
                 raise ValueError(
                     "--bind-runtime requires --task-key, --attempt-id, "
@@ -2313,6 +2873,49 @@ def main() -> int:
             if len(bound_matches) != 1:
                 raise ValueError("bound runtime attempt could not be reread")
             runtime_generation = bound_matches[0].get("runtime_generation")
+        elif args.resume_interrupted:
+            if any(value is None for value in (
+                args.task_key,
+                args.attempt_id,
+                args.runtime_task_id,
+                args.runtime_generation,
+            )):
+                raise ValueError(
+                    "--resume-interrupted requires --task-key, --attempt-id, "
+                    "--runtime-task-id, and --runtime-generation"
+                )
+            if args.terminal_status is not None or args.allow_existing_invalid_output:
+                raise ValueError("terminalization arguments require --terminalize-runtime")
+            if args.missing_tool or args.branch is not None:
+                raise ValueError("capability checkpoint arguments require --record-capability-unavailable")
+            revision = resume_interrupted_attempt(
+                args.state,
+                args.expected_revision,
+                args.task_key,
+                args.attempt_id,
+                args.runtime_task_id,
+                args.runtime_generation,
+            )
+            runtime_generation = args.runtime_generation
+        elif args.record_capability_unavailable:
+            if any(value is None for value in (
+                args.task_key, args.attempt_id,
+            )):
+                raise ValueError(
+                    "--record-capability-unavailable requires --task-key and --attempt-id"
+                )
+            if args.runtime_task_id is not None or args.runtime_generation is not None:
+                raise ValueError(
+                    "runtime binding arguments require --bind-runtime or --terminalize-runtime"
+                )
+            revision = record_capability_unavailable(
+                args.state,
+                args.expected_revision,
+                args.task_key,
+                args.attempt_id,
+                args.missing_tool,
+                branch=args.branch,
+            )
         elif args.terminalize_runtime:
             if any(value is None for value in (
                 args.task_key, args.attempt_id, args.runtime_task_id,
@@ -2337,7 +2940,7 @@ def main() -> int:
             if any(value is not None for value in (
                 args.task_key, args.attempt_id, args.runtime_task_id,
                 args.runtime_generation, args.terminal_status,
-            )) or args.allow_existing_invalid_output:
+            )) or args.allow_existing_invalid_output or args.missing_tool or args.branch is not None:
                 raise ValueError("runtime binding arguments require --bind-runtime")
             operations = json.loads(args.ops_json)
             revision = update_state(
@@ -2347,10 +2950,13 @@ def main() -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     result = {"state": str(args.state), "revision": revision}
-    if args.bind_runtime or args.terminalize_runtime:
+    if args.bind_runtime or args.terminalize_runtime or args.record_capability_unavailable or args.resume_interrupted:
         result.update({
             "task_key": args.task_key,
             "attempt_id": args.attempt_id,
+        })
+    if args.bind_runtime or args.terminalize_runtime or args.resume_interrupted:
+        result.update({
             "runtime_task_id": args.runtime_task_id,
             "runtime_generation": runtime_generation,
         })

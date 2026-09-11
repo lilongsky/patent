@@ -160,6 +160,212 @@ def write_immutable(path: Path, payload: bytes, workspace_root: Path) -> bool:
         raise ValueError(f"reply round already has a different immutable manifest: {path}") from exc
 
 
+def _manifest_relative(root: Path, value: object) -> Path:
+    """Resolve a manifest pointer while enforcing the content-addressed name."""
+    if not isinstance(value, str):
+        raise ValueError("manifest_file must be a task-relative path")
+    try:
+        path = SECURITY.lexical_path(root, value)
+    except SECURITY.SecurityError as exc:
+        raise ValueError(f"manifest_file is not safely task-relative: {exc}") from exc
+    match = REPLY_VALIDATOR.MANIFEST_RE.fullmatch(value)
+    if match is None or not match.group(2):
+        raise ValueError("manifest_file must be a content-addressed reply manifest")
+    return path
+
+
+def register_input_manifest(
+    workspace_root: Path,
+    manifest_file: str | Path | dict,
+    manifest_sha256: str | None = None,
+    expected_revision: int | None = None,
+    *,
+    application_number: str | None = None,
+    notice_round: int | None = None,
+    status: str = "input_ready",
+) -> dict:
+    """Atomically register a first or early supplemental reply manifest.
+
+    ``manifest_file`` may be the result dictionary returned by
+    :func:`prepare_inputs`, which is convenient for callers that want the
+    immutable copy and state registration in one flow.  Only an
+    ``awaiting_input``/``input_ready`` round can be changed; all prior
+    manifests and attempt records remain on disk.  A changed input role
+    invalidates the selected case-document and downstream reply pointers,
+    while pointers for unchanged roles are retained.
+    """
+    root = validate_workspace_root(Path(workspace_root))
+    result = manifest_file if isinstance(manifest_file, dict) else None
+    if result is not None:
+        manifest_file = result.get("manifest_file")
+        manifest_sha256 = result.get("manifest_sha256")
+        application_number = application_number or result.get("application_number")
+        notice_round = notice_round if notice_round is not None else result.get("notice_round")
+    if type(notice_round) is not int or not 0 < notice_round < 100:
+        raise ValueError("notice_round must be 01-99")
+    if type(expected_revision) is not int or expected_revision < 0:
+        raise ValueError("expected_revision must be a non-negative integer")
+    if status not in {"awaiting_input", "input_ready"}:
+        raise ValueError("registered input status must be awaiting_input or input_ready")
+    if not isinstance(application_number, str) or not application_number.strip():
+        raise ValueError("application_number is required")
+    if not isinstance(manifest_sha256, str) or REPLY_VALIDATOR.valid_hash(manifest_sha256) is False:
+        raise ValueError("manifest_sha256 must be a SHA-256 digest")
+    round_id = f"oa_{notice_round:02d}_reply"
+    manifest_path = _manifest_relative(root, manifest_file)
+    snapshot = SECURITY.read_path(manifest_path, "reply input manifest")
+    if snapshot.digest != manifest_sha256:
+        raise ValueError("manifest SHA-256 does not match immutable file")
+    manifest = SECURITY.parse_json(snapshot, "reply input manifest")
+    if manifest.get("reply_round_id") != round_id:
+        raise ValueError("manifest reply_round_id does not match notice_round")
+    if manifest.get("application_number") != application_number.strip():
+        raise ValueError("manifest application_number does not match registration")
+    entries = {
+        item.get("role"): item
+        for item in manifest.get("inputs", [])
+        if isinstance(item, dict) and isinstance(item.get("role"), str)
+    }
+    if not entries:
+        raise ValueError("manifest inputs are empty")
+    snapshot_rel = f".reply-snapshots/{manifest_sha256}.json"
+    state_path = root / "workflow_state.json"
+    registration: dict = {}
+
+    def build_operations(state: dict):
+        nonlocal registration
+        rounds = state.get("reply_rounds")
+        current = rounds.get(round_id) if isinstance(rounds, dict) else None
+        if current is not None and not isinstance(current, dict):
+            raise ValueError("existing reply round is malformed")
+        if isinstance(current, dict):
+            current_status = current.get("status")
+            if current_status not in {"awaiting_input", "input_ready"}:
+                raise ValueError("cannot replace inputs after substantive reply work has started")
+            if current.get("application_number") != application_number.strip():
+                raise ValueError("application_number conflicts with existing reply round")
+            consumed_fields = {
+                "selected_amendment_review", "selected_reply_precheck",
+                "selected_reply_review", "selected_reply", "selected_evidence_recheck",
+                "oa_task_info_file", "oa_task_info_sha256", "oa_task_info_snapshot_file",
+            }
+            if any(field in current for field in consumed_fields):
+                raise ValueError("cannot replace inputs after substantive reply work has started")
+            tasks = state.get("tasks")
+            if isinstance(tasks, dict):
+                prefixes = (
+                    "amendment-review:", "reply-review-precheck:",
+                    "reply-review:", "reply:", "reply-feature:",
+                    "reply-compare:", "reply-judge:",
+                )
+                for task_key, task in tasks.items():
+                    if not isinstance(task_key, str) or not task_key.startswith(prefixes):
+                        continue
+                    if not isinstance(task, dict) or task.get("reply_round_id") != round_id:
+                        continue
+                    attempts = task.get("attempts")
+                    if isinstance(attempts, list) and any(isinstance(item, dict) for item in attempts):
+                        raise ValueError("cannot replace inputs after substantive reply work has started")
+        old_manifest = None
+        old_entries: dict[str, dict] = {}
+        if isinstance(current, dict) and isinstance(current.get("input_manifest_file"), str):
+            old_path = _manifest_relative(root, current["input_manifest_file"])
+            old_sha = current.get("input_manifest_sha256")
+            if not REPLY_VALIDATOR.valid_hash(old_sha):
+                raise ValueError("existing input manifest hash is invalid")
+            old_snapshot = SECURITY.read_path(old_path, "existing reply input manifest")
+            if old_snapshot.digest != old_sha:
+                raise ValueError("existing input manifest hash changed")
+            old_manifest = SECURITY.parse_json(old_snapshot, "existing reply input manifest")
+            old_entries = {
+                item.get("role"): item
+                for item in old_manifest.get("inputs", [])
+                if isinstance(item, dict) and isinstance(item.get("role"), str)
+            }
+        # Compare the complete immutable role entry.  The source digest is
+        # the usual change, but identity metadata (for example a newly
+        # supplied user_identity_assertion for the same PDF bytes) is also a
+        # material input change and must invalidate that role's selection.
+        changed_roles = set(old_entries) ^ set(entries)
+        changed_roles |= {
+            role for role in set(old_entries) & set(entries)
+            if old_entries[role] != entries[role]
+        }
+        registration = {
+            "round_id": round_id,
+            "manifest_file": str(manifest_file),
+            "manifest_sha256": manifest_sha256,
+            "snapshot_file": snapshot_rel,
+            "changed_roles": sorted(changed_roles),
+        }
+        if current is None:
+            round_value = {
+                "notice_round": notice_round,
+                "application_number": application_number.strip(),
+                "status": status,
+                "input_manifest_file": str(manifest_file),
+                "input_manifest_sha256": manifest_sha256,
+                "input_manifest_snapshot_file": snapshot_rel,
+            }
+            if isinstance(rounds, dict):
+                return [{"op": "add", "path": f"/reply_rounds/{round_id}", "value": round_value}]
+            return [{"op": "add", "path": "/reply_rounds", "value": {round_id: round_value}}]
+
+        operations: list[dict] = []
+        if current.get("input_manifest_file") != str(manifest_file):
+            operations.append({"op": "replace", "path": f"/reply_rounds/{round_id}/input_manifest_file", "value": str(manifest_file)})
+        if current.get("input_manifest_sha256") != manifest_sha256:
+            operations.append({"op": "replace", "path": f"/reply_rounds/{round_id}/input_manifest_sha256", "value": manifest_sha256})
+        if current.get("input_manifest_snapshot_file") != snapshot_rel:
+            action = "replace" if "input_manifest_snapshot_file" in current else "add"
+            operations.append({"op": action, "path": f"/reply_rounds/{round_id}/input_manifest_snapshot_file", "value": snapshot_rel})
+        if current.get("status") != status:
+            operations.append({"op": "replace", "path": f"/reply_rounds/{round_id}/status", "value": status})
+        selected_docs = current.get("selected_case_documents")
+        if changed_roles:
+            if isinstance(selected_docs, dict):
+                for role in sorted(changed_roles):
+                    if role in selected_docs:
+                        operations.append({"op": "remove", "path": f"/reply_rounds/{round_id}/selected_case_documents/{role}"})
+            # A material input replacement invalidates every downstream
+            # selection.  The immutable attempts remain available for audit.
+            for field in (
+                "selected_amendment_review", "selected_reply_precheck",
+                "selected_reply_review", "selected_reply", "selected_evidence_recheck",
+            ):
+                if field in current:
+                    operations.append({"op": "remove", "path": f"/reply_rounds/{round_id}/{field}"})
+            # OA citations derive from the selected office action.  Keep them
+            # when a different role is supplemented, but force a fresh table
+            # if the selected OA itself changed.
+            if "previous_office_action" in changed_roles:
+                for field in (
+                    "oa_citations_file", "oa_citations_sha256",
+                    "oa_citations_snapshot_file",
+                ):
+                    if field in current:
+                        operations.append({"op": "remove", "path": f"/reply_rounds/{round_id}/{field}"})
+        if not operations:
+            return STATE_UPDATER._NO_STATE_CHANGE
+        return operations
+
+    def before_replace() -> None:
+        SECURITY.install_bytes(
+            root / snapshot_rel, snapshot.data, allow_existing_same=True,
+            label="reply input manifest snapshot",
+        )
+
+    revision = STATE_UPDATER.update_state_checked(
+        state_path, expected_revision, build_operations, before_replace=before_replace
+    )
+    registration["revision"] = revision
+    registration["status"] = "reused" if revision == expected_revision else "registered"
+    registration["input_manifest_file"] = str(manifest_file)
+    registration["input_manifest_sha256"] = manifest_sha256
+    registration["input_manifest_snapshot_file"] = snapshot_rel
+    return registration
+
+
 def prepare_inputs(
     workspace_root: Path,
     application_number: str | None,
@@ -169,8 +375,12 @@ def prepare_inputs(
     dry_run: bool = False,
     registered_current_claims_sha256: str | None = None,
     user_identity_assertions: dict[str, dict] | None = None,
+    register_state: bool = False,
+    expected_revision: int | None = None,
 ) -> dict:
     workspace_root = validate_workspace_root(workspace_root)
+    if register_state and (type(expected_revision) is not int or expected_revision < 0):
+        raise ValueError("register_state requires a non-negative expected_revision")
     errors = validate_roles(inputs, notice_round)
     if not isinstance(application_number, str) or not application_number.strip():
         errors.append("application_number is required")
@@ -276,13 +486,22 @@ def prepare_inputs(
             source_data=record.get("_content"),
         )
     created = write_immutable(manifest_path, payload, workspace_root)
-    return {
+    result = {
         "status": "imported" if created else "reused",
         "reply_round_id": round_id,
         "manifest_file": str(manifest_path.relative_to(workspace_root)),
         "manifest_sha256": manifest_sha256,
         "inputs": entries,
     }
+    if register_state:
+        result["registration"] = register_input_manifest(
+            workspace_root,
+            result,
+            expected_revision=expected_revision,
+            application_number=application_number,
+            notice_round=notice_round,
+        )
+    return result
 
 
 def parse_input(value: str) -> tuple[str, Path]:
@@ -407,6 +626,11 @@ def main() -> int:
         help="record an existing user confirmation for a PDF: role=<JSON object>",
     )
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--register-state", action="store_true",
+        help="atomically register the immutable manifest in workflow_state.json",
+    )
+    parser.add_argument("--expected-revision", type=int)
     args = parser.parse_args()
     inputs: dict[str, tuple[Path, str]] = {}
     try:
@@ -432,6 +656,8 @@ def main() -> int:
             root, args.application_number, args.notice_round, inputs, dry_run=args.dry_run,
             registered_current_claims_sha256=args.registered_current_claims_sha256,
             user_identity_assertions=user_identity_assertions,
+            register_state=args.register_state,
+            expected_revision=args.expected_revision,
         )
     except ValueError as exc:
         print(f"input gate blocked: {exc}", file=sys.stderr)

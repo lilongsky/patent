@@ -57,6 +57,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     server, command = args[0], args[2:]
+    if server == "patsnap":
+        print("PATSNAP_RETIRED: live PatSnap calls are disabled by project policy", file=sys.stderr)
+        return 2
     try:
         caller_root = resolve_caller_root(
             startup_cwd,

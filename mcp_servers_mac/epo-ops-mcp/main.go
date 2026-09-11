@@ -96,6 +96,9 @@ type SearchOutput struct {
 	Results               []SearchResultItem    `json:"results"`
 	TotalResults          int                   `json:"total_results"`
 	Range                 string                `json:"range"`
+	Status                string                `json:"status,omitempty"`
+	FailureClass          string                `json:"failure_class,omitempty"`
+	Error                 string                `json:"error,omitempty"`
 }
 
 type SearchSummary struct {
@@ -135,6 +138,20 @@ func buildSearchMetadata(args SearchArgs, normalizedQuery, outputFile string) (S
 		request.OutputPath,
 	)
 	return request, querySHA256, requestSHA256, querySHA256
+}
+
+func classifySearchFailure(err error) string {
+	if err == nil {
+		return "provider_failure"
+	}
+	message := strings.ToLower(err.Error())
+	if strings.Contains(message, "epo http") || strings.Contains(message, "status code") || strings.Contains(message, "rate limit") {
+		return "service_failure"
+	}
+	if strings.Contains(message, "timeout") || strings.Contains(message, "deadline") || strings.Contains(message, "connection") || strings.Contains(message, "network") {
+		return "transport_failure"
+	}
+	return "provider_failure"
 }
 
 func publicationQuery(keywords, cutoff string) (string, error) {
@@ -1542,6 +1559,29 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 	// such as prox/distance<=3 as field names before the request reaches EPO.
 	xmlData, err := client.search(ctx, "biblio", query, rangeStr)
 	if err != nil {
+		// A v4 gap Search attempt must retain a typed provider/service failure
+		// artifact even when the MCP call itself returns an error.  The request
+		// metadata and hashes use the same sealed output path as a success.
+		if outputHandle != nil {
+			normalizedQuery := strings.TrimSpace(query)
+			request, querySHA256, requestSHA256, queryID := buildSearchMetadata(args, normalizedQuery, outputFile)
+			failure := SearchOutput{
+				EvidenceSchemaVersion: searchOutputEvidenceSchemaVersion,
+				QueryID:               queryID,
+				Request:               request,
+				QuerySHA256:           querySHA256,
+				RequestSHA256:         requestSHA256,
+				Results:               []SearchResultItem{},
+				TotalResults:          0,
+				Range:                 "1-0",
+				Status:                "failed",
+				FailureClass:          classifySearchFailure(err),
+				Error:                 err.Error(),
+			}
+			if publishErr := outputHandle.publish(failure); publishErr != nil {
+				return "", fmt.Errorf("search failed: %w; failure evidence write failed: %v", err, publishErr)
+			}
+		}
 		return "", fmt.Errorf("search failed: %w", err)
 	}
 

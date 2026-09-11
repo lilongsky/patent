@@ -2,6 +2,8 @@
 
 当前版本：v2.4.0（2026-08-12）
 
+运行策略更新（2026-09-10）：**PatSnap 持续停用，后续不再调用。** 项目和角色 MCP 开关保持关闭，统一启动入口拒绝启动 PatSnap；下文 PatSnap 集成说明仅作历史记录。当前 contract-5 专利 gap 已迁移为直接 EPO Search/Screen v4：state round marker 为 `4`，Search 使用 `scripts/assemble_search_v4_draft.py`，raw evidence 使用 EPO `evidence_schema_version: 3`。历史 v2/v3 结果仍可只读验证，但不能作为当前 gap 选择；新请求到达历史 PatSnap 路径时在 checkpoint 报 `PATSNAP_RETIRED`，不得伪造 provider error、重试或重启。EPO novelty/common-knowledge、按公开号获取全文、回案既有文献复核不依赖 PatSnap。详见 [CN116127932A 链路排查](docs/CN116127932A-workflow-investigation.md)。
+
 本项目是一个基于 **Codex custom agents** 的多 subagent 专利审查流水线，支持专利与论文检索、全文获取、特征比对、新颖性/创造性判断、正式报告，以及对既有审查意见的回案答复。流程以不可变 attempt、selected pointer 和机器校验支持断点恢复，案卷材料可限定为仅本地处理。
 
 ## 核心能力
@@ -13,6 +15,7 @@
 - **文件驱动断点恢复**：每个任务写入任务消息提供的绝对 `workspace_root`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
 - **明确初始化合同**：`fetch` 生成并选中目标正文和著录结果后，协调者运行 `python3 scripts/build_task_info.py --workspace-root "{workspace_root}"`，从 selected 全文原子创建含完整 claims、来源 SHA-256、`YYYYMMDD` 日期边界和 target Fetch 绑定的 `task_info.json`；helper/合同校验失败或 cutoff 未确认时停止检索。
 - **严格 CDFA 轮次**：专利检索按 `search -> screen -> fetch -> compare` 完成；单篇 `fetch` 校验成功后立即启动该篇 `compare`，同轮任务可交错并发，全部汇合后再决定是否补检。
+- **直接 EPO gap v4**：当前 contract-5 patent gap 使用 state-owned `current_patent_gap_round_id` 和 marker `4`，Search 只调用 EPO 并将每条 `SearchOutput` 以 query/request/raw hash 绑定到 Search v4；Screen 只消费 selected EPO evidence，历史 v2/v3/PatSnap enrichment 继续保留为兼容读取。
 - **受约束的全文获取**：`fetch` 每个 attempt 只处理一篇文献；用户提供的本地 PDF 只走 PaddleOCR-VL 和一次 DeepSeek-OCR-2 备用，在线文献按 Google Patents、其他公开来源、EPO fallback 的顺序获取，永不调用 PatSnap，CN 公开号不调用 EPO 全文。结果由机器生成模板并在选中前校验，所有路径都必须定位于绝对 `workspace_root` 内。
 - **按缺口动态选择来源**：Feature 的整体建议控制 novelty/default 顺序；gap search 根据当时实际缺失特征判断更可能出现于论文还是专利，首选来源仍有缺口时自动切换后备来源。
 - **claim-only 检索输入**：Search 只把 Feature 的英文翻译、同义词和机器翻译变体作为 retrieval-only 召回素材；Compare/Judge 不把这些扩展当法律特征。
@@ -30,7 +33,7 @@
 | --- | --- | --- |
 | `coordinator` | `patent.coordinator` | 调度、状态控制、断点恢复和最终报告 |
 | `feature` | `patent.feature` | 按原文锚点拆解权利要求并生成 retrieval-only 检索素材 |
-| `search` | `patent.search` | 设计并执行 EPO CQL 或 selected patent-gap 的 PatSnap 检索，输出检索结果 |
+| `search` | `patent.search` | 设计并执行直接 EPO Search v4（历史 v2/v3 PatSnap evidence 只读兼容），输出检索结果 |
 | `screen` | `patent.screen` | 摘要初筛，判断 `need_fulltext` / `optional_fulltext` / `not_relevant` |
 | `fetch` | `patent.fetch` | 获取目标专利、候选专利、论文 DOI 或外部文献全文 |
 | `compare` | `patent.compare` | 基于全文做逐特征比对和 A 确认 |
@@ -111,7 +114,7 @@ python3 scripts/prepare_proactive_amendment_inputs.py \
 
 ## MCP 配置
 
-默认专利主线需要 EPO 和 PatSnap，并以 PaddleOCR-VL 为主 OCR、保留历史名称 `DeepSeek-OCR-2` 的本地 PaddleOCR-VL/LM Studio 服务为备用 OCR；论文分支需要 AMiner 和 Anna's Archive。这 6 个服务登记在 `.codex/config.toml`。真实凭据只放在被 Git 忽略的 `.codex/mcp.local.env`，首次配置时复制 `.codex/mcp.local.env.example` 并执行 `chmod 600 .codex/mcp.local.env`。
+默认专利主线使用 EPO；PatSnap MCP 保持禁用且只保留历史合同说明。OCR 以 PaddleOCR-VL 为主、保留历史名称 `DeepSeek-OCR-2` 的本地 PaddleOCR-VL/LM Studio 服务为备用 OCR；论文分支需要 AMiner 和 Anna's Archive。这些服务登记在 `.codex/config.toml`。真实凭据只放在被 Git 忽略的 `.codex/mcp.local.env`，首次配置时复制 `.codex/mcp.local.env.example` 并执行 `chmod 600 .codex/mcp.local.env`。
 
 | MCP | 用途 | 来源/运行方式 | 环境变量 |
 | --- | --- | --- | --- |
@@ -121,7 +124,28 @@ python3 scripts/prepare_proactive_amendment_inputs.py \
 | AMiner MCP | 论文标题检索、DOI/摘要补齐 | Python 服务在 `mcp_servers_mac/aminer_mcp/`，论文分支条件触发 | `AMINER_API_KEY` 或 `AMINER_TOKEN` |
 | Anna's Archive MCP | 按 DOI 下载 `pscreen` 放行论文全文 | 本仓库不提交平台二进制；由 `scripts/mcp_launcher.py` 注入调用者隔离的临时路径 | `ANNAS_SECRET_KEY`, `ANNAS_BASE_URL` |
 
-### PatSnap Gap Search MCP（M2）
+### 直接 EPO Gap Search v4
+
+当前 contract-5 patent `gap_search` 由 EPO Search v4 执行。round entry 必须由 `current_patent_gap_round_id` 指向并标记 `source: "patent"`、`search_goal: "gap_search"`、`retrieval_contract_version: 4`，同时绑定 selected Search/Screen task。Search agent 先在当前 attempt `evidence/` 中调用 `mcp__epo__search_patents` 写入工具生成的 `SearchOutput`，再运行：
+
+```bash
+python3 scripts/assemble_search_v4_draft.py \
+  --task "{workspace_root}" \
+  --attempt-dir "{absolute_attempt_dir}" \
+  --feature "{absolute_feature_result_file}" \
+  --semantic "{absolute_semantic_handoff}" \
+  --task-key "{task_key}" \
+  --attempt-id "{attempt_id}" \
+  --output "{absolute_attempt_dir}/result.preflight.json"
+python3 scripts/validate_workflow_contract.py --task "{workspace_root}" --search-attempt-draft "{absolute_attempt_dir}/result.preflight.json"
+python3 scripts/validate_workflow_contract.py --task "{workspace_root}" --publish-search-attempt-draft "{absolute_attempt_dir}/result.preflight.json"
+```
+
+assembler 只接受 selected claim-only Feature v3、route 的非空 retrieval subset 和最多 6 个 EPO calls；它把 semantic `cql` 与工具 `request.normalized_cql` 一一绑定，写入 `search_queries.epo`、`epo_calls`、diagnostics 和 raw SHA-256。`evidence_schema_version: 3`、cutoff、output path、query/request hash、结果 rank/total/range 都来自工具 evidence。1–80 条结果才 accepted，合法 0 条或 typed provider/transport/service failure 不贡献候选；Screen v4 只保留 accepted raw results 的第一处 occurrence，并将空摘要候选放入 `unassessed`/unavailable exclusion。v4 不写 `patsnap_*`、`enrichment_manifest` 或 `fallback_reason`。
+
+### 历史 PatSnap Gap Search MCP（M2）
+
+PatSnap 已停用。本节只保留旧 evidence 的读取和离线测试说明；不得构建、启动、调用或重新启用该服务。
 
 构建独立 Go stdio MCP：
 
@@ -179,9 +203,9 @@ Codex MCP 的 server command/args/env/path 只由仓库内 `.codex/config.toml` 
 
 ### 检索边界（M5）
 
-- 首轮、`novelty_search` 和 `common_knowledge_evidence` 固定使用 EPO；只有 `gap_search` 的 patent branch 才按中文 PatSnap → 英文 PatSnap → EPO fallback，论文优先 route 仍先走论文。
+- 首轮、`novelty_search` 和 `common_knowledge_evidence` 固定使用 EPO；当前 patent `gap_search` 直接使用 EPO v4，论文优先 route 仍先走论文。历史 selected v3 才按中文 PatSnap → 英文 PatSnap → EPO fallback 读取既有 evidence。
 - PatSnap 技术内容只能使用 `TACD`；CPC/IPC 等分类和日期只能作辅助过滤。P002 live API 使用 `$W2` 连接声明的多词术语、使用 `$SEN` 连接特征组；多 feature query 的每组单独括号化，中文先行，中文查询不使用 wildcard。
-- accepted PatSnap 路径才是：P002 的两种语言 calls 全部完成 → 独立 stdlib publication-number handoff → EPO `get_patent_abstracts` 内部分批 ≤100 → immutable v2 enriched log → Screen v3 → validator；无 accepted 或 error fallback 不生成 enriched log，改走 EPO v3。PatSnap 只保留 `search_patents`。
+- 历史 accepted PatSnap 路径是：P002 的两种语言 calls 全部完成 → 独立 stdlib publication-number handoff → EPO `get_patent_abstracts` 内部分批 ≤100 → immutable v2 enriched log → Screen v3 → validator；无 accepted 或 error fallback 不生成 enriched log，改走历史 EPO v3。当前 v4 不生成 enriched log 或 fallback 字段，PatSnap 只保留离线历史说明。
 - 每个 `query_id` 默认上限 100；连续两次有效 `total > 100` probe 后才解锁 150。错误不计数也不 reset，`total=0` reset 为 100。
 
 ## 安装

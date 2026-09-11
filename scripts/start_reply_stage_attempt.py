@@ -306,10 +306,22 @@ def _selected_precheck_input(
     return result, str(path.relative_to(root))
 
 
-def _selected_prior_art_inputs(root: Path, state: dict) -> tuple[list[str], list[str]]:
+def _selected_prior_art_inputs(
+    root: Path,
+    state: dict,
+    round_id: str | None = None,
+    round_state: dict | None = None,
+) -> tuple[list[str], list[str]]:
     errors: list[str] = []
-    doc_ids = REPLY_VALIDATOR.selected_prior_art_doc_ids(state, errors)
+    if isinstance(round_id, str) and isinstance(round_state, dict):
+        doc_ids = REPLY_VALIDATOR.selected_reply_prior_art_doc_ids(
+            root, state, round_id, round_state, errors
+        )
+    else:
+        doc_ids = REPLY_VALIDATOR.selected_prior_art_doc_ids(state, errors)
     selected = REPLY_VALIDATOR.selected_fetch_fulltexts(root, state, errors)
+    if doc_ids:
+        selected = {doc_id: value for doc_id, value in selected.items() if doc_id in doc_ids}
     _first_error(errors, "selected evidence prerequisites")
     if not doc_ids or set(selected) != doc_ids:
         raise ValueError("selected evidence prerequisites: selected D1/D2 fulltexts are incomplete")
@@ -407,10 +419,25 @@ def _recheck_context(
         root, state, round_id, round_state, round_state["notice_round"]
     )
     errors: list[str] = []
-    root_doc_ids = REPLY_VALIDATOR.selected_root_judge_doc_ids(root, state, errors)
-    _first_error(errors, "selected root judge prerequisite")
+    citation_binding = any(
+        round_state.get(field) is not None
+        for field in ("oa_citations_file", "oa_citations_sha256", "oa_citations_snapshot_file")
+    )
+    if citation_binding:
+        citation_ids = REPLY_VALIDATOR.selected_reply_prior_art_doc_ids(
+            root, state, round_id, round_state, errors
+        )
+        root_doc_ids = [
+            item for item in (round_state.get("selected_evidence_recheck", {}).get("existing_doc_ids", []) if isinstance(round_state.get("selected_evidence_recheck"), dict) else [])
+            if isinstance(item, str)
+        ] or sorted(citation_ids)
+        if set(root_doc_ids) != citation_ids:
+            root_doc_ids = sorted(citation_ids)
+    else:
+        root_doc_ids = REPLY_VALIDATOR.selected_root_judge_doc_ids(root, state, errors)
+        _first_error(errors, "selected root judge prerequisite")
     if not isinstance(root_doc_ids, list) or not root_doc_ids:
-        raise ValueError("selected root judge prerequisite has no literature")
+        raise ValueError("selected reply literature prerequisite has no literature")
     if stage in {"reply-feature", "reply-compare"} and route != "rerun_feature_compare_judge":
         raise ValueError(f"{stage} requires rerun_feature_compare_judge route")
     if stage == "reply-feature":
@@ -559,7 +586,9 @@ def stage_context(
         gate = amendment.get("gate") if isinstance(amendment.get("gate"), dict) else {}
         if gate.get("status") not in {"proceed", "draft_only", "rerun_existing_evidence"}:
             raise ValueError("reply-review requires an actionable amendment gate")
-        evidence_files, evidence_doc_ids = _selected_prior_art_inputs(root, state)
+        evidence_files, evidence_doc_ids = _selected_prior_art_inputs(
+            root, state, round_id, round_state
+        )
         case_files = list(_selected_case_document_inputs(root, state, round_id, round_state))
         root_review_files = _selected_root_review_inputs(root, state)
         precheck_file: str | None = None
@@ -908,10 +937,17 @@ def mark_interrupted(state_path: Path, expected_revision: int, task_key: str, at
             for field in UPDATER.RUNTIME_BINDING_FIELDS
         ):
             raise ValueError("bound runtime must use update_workflow_state.py --terminalize-runtime")
+        if UPDATER.RECOVERY_MARKER_FIELD in attempt:
+            raise ValueError("registered running stage attempt already has a recovery marker")
         token = json_pointer_token(task_key)
         return [
             {"op": "replace", "path": f"/tasks/{token}/attempts/{indexes[0]}/status", "value": "interrupted"},
             {"op": "replace", "path": f"/tasks/{token}/status", "value": "interrupted"},
+            {
+                "op": "add",
+                "path": f"/tasks/{token}/attempts/{indexes[0]}/{UPDATER.RECOVERY_MARKER_FIELD}",
+                "value": json.loads(json.dumps(marker, ensure_ascii=False)),
+            },
             {"op": "remove", "path": f"/running_tasks/{marker_indexes[0]}"},
         ]
 

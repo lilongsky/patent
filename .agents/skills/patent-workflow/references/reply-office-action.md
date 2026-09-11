@@ -4,7 +4,24 @@
 
 ## 输入门
 
-协调者先在本地运行 `scripts/prepare_reply_inputs.py`。它只接受普通文件；PDF 必须有 `%PDF-` magic，并按 SHA-256 复制到：
+协调者先在本地运行 `scripts/prepare_reply_inputs.py`，把本次收到的材料登记成不可变 manifest。示例（修改了权利要求时）如下；每个 `--input` 都是 `role=/absolute/path`，只能传本次案件的明确材料：
+
+```sh
+python3 scripts/prepare_reply_inputs.py \
+  --workspace-root "<workspace_root>" \
+  --application-number "<application_number>" \
+  --notice-round <notice_round> \
+  --input "previous_office_action=<absolute_previous_office_action>" \
+  --input "applicant_statement=<absolute_applicant_statement>" \
+  --input "amended_claims=<absolute_amended_claims>" \
+  --input "original_publication=<absolute_original_publication>" \
+  --register-state \
+  --expected-revision <revision>
+```
+
+命令返回的 `manifest` 和新 `revision` 是后续 `case-document` 登记的唯一输入。首次导入必须带齐必需角色；补件或替换材料时，用相同案件、回案轮次和完整角色参数再次运行，命令会为新内容生成新 manifest，并以返回的最新 `revision` 继续。只补充缺失角色时可保留已通过的角色，但仍须传入该轮已确定的 manifest 输入集合；不得复用旧 revision。若声明本次未修改权利要求，使用 `--input "unchanged_declaration=<absolute_unchanged_declaration>"`，并同时传入 `--registered-current-claims <absolute_selected_current_claims> --registered-current-claims-sha256 <sha256>`；该文件必须是 state 中已核验的 selected current-claims 正规化文件。
+
+它只接受普通文件；PDF 必须有 `%PDF-` magic，并按 SHA-256 复制到：
 
 `reply_rounds/oa_NN_reply/inputs/<role>/<sha256>.<ext>`。
 
@@ -24,6 +41,36 @@
 `case_document` 只处理已复制的案卷角色，生成 attempt 内的正规化 Markdown，并记录源副本 task-relative path、SHA-256、申请号、通知书轮次、identity_check 和 OCR source。任务键/目录必须为 `case-document:oa_NN:<role>` / `attempts/case_document_oa_NN_<role>/...`。每次调用前只能用 `scripts/start_reply_case_document_attempt.py` 原子登记并创建目录，fetch agent 必须先 `--verify`；未登记或孤儿目录必须失败，不得由 agent 自建或追认。前次 OA 必须核验申请号+轮次；含轮次的意见陈述同样核验；使用已有用户 assertion 时，只有 PDF 实际申请号缺失/不可读才走 `user_assertion` 身份分支，实际读到相符申请号时仍走普通 observed identity；实际读到不同申请号时报告冲突并失败/阻断，不能改成 `not_present`；原始分件与 amended/current claims 的轮次字段为明确 `not_applicable`/`null`，仍核验申请号和案卷关联。selected case-document pointer 不扩展 assertion 字段。只能本地文本解析、PaddleOCR-VL，最多一次 DeepSeek fallback；禁止 WebFetch、WebSearch、EPO、Anna 或向外部服务上传案卷。
 
 case document 绝不进入 `documents`、D1/D2、prior-art 或普通检索轮次。前次 OA 的 D1/D2 只可复用已 selected 的完整文本、由用户上传，或按精确身份走既有 `comparative_docs` fetch；普通回案不搜索新 D1/D2。
+
+## 固定调用顺序与 revision 游标
+
+协调者只按下面的占位符顺序执行；`<workspace_root>`、`<notice_round>`、`<role>`、`<doc_id>`、`<attempt_id>` 和 `<revision>` 代表当前任务值，不应在 skill reference 中写入正式案件值。每个会改变 `workflow_state.json` 的 helper 都返回新的 `revision`；协调者必须立即读取并把它作为下一步的 `--expected-revision`。`--verify` 只读，不能使旧 revision 继续有效。
+
+1. 为 manifest 的每个角色完成 `case-document` 登记、Fetch、校验和选择，直到 `selected_case_documents` 中的正规化 Markdown 齐全。
+2. 在 `previous_office_action` 已 selected 后运行：
+
+   ```text
+   python3 scripts/register_reply_citations.py \
+     --workspace-root "<workspace_root>" \
+     --round-id "oa_<notice_round>_reply" \
+     --expected-revision <revision>
+   ```
+
+   只接受该命令返回的 `oa_citations_file`、`oa_citations_sha256`、快照和有序引用行。对每一行公开号登记一个独立的 `comparative_docs` Fetch attempt，传入 `input_origin: "user_publication_id"`、`batch_id: null`、`d_result_file: null`；每个 Fetch 只能选中成功且完整的 Markdown result/fulltext pointer。Fetch 的登记、runtime bind、结果选择和后续状态写入都必须使用上一步返回的最新 revision。所有引用 Fetch 完成并 selected 后才可进入下一步。
+3. 启动并选择 `amendment-review:oa_<notice_round>`，随后启动并选择 `reply-review-precheck:oa_<notice_round>`。两阶段沿用各自的 `start_reply_stage_attempt.py`、`--verify`、claim anchor 和候选门；每次状态变更都刷新 revision。
+4. precheck selected 且 route 需要证据重审时，运行：
+
+   ```text
+   python3 scripts/build_reply_task_info.py \
+     --workspace-root "<workspace_root>" \
+     --round-id "oa_<notice_round>_reply" \
+     --expected-revision <revision>
+   ```
+
+   轮次 task_info 只能由该 helper 从 selected claims、claim anchor 和 amendment-review 结果构建并登记；不要覆盖根 `task_info.json`。使用返回的新 revision 后，按 route 依次启动 `reply-feature`、每个 citation-bound `reply-compare` 和 `reply-judge`，或仅启动 `reply-judge`；不得在 task_info 登记前启动 recheck。
+5. recheck 完成并 selected 后启动并选择 `reply-review:oa_<notice_round>` final，最后启动并选择 `reply:oa_<notice_round>`。reply 只读取 selected 结构化结果；候选门通过后再运行工作流校验。每一步都把上一状态事务返回的 revision 传入下一步。
+
+根 `feature`、根 `compare` 和根 `judge` 是可选复用资料，不是回案的启动前置条件。存在根 selected feature/compare 时，只有在 task、attempt、身份、路径、SHA-256 与本轮 citation table 完全相符时才可严格复用；缺少根 Judge 或根链不完整时，precheck 直接选择从轮次 task_info 和上述精确 Fetch artifacts 建立 `reply-feature → reply-compare → reply-judge` 的 route。不得运行新的根 Judge 来生成 OA 的 D1/D2，也不得用其他根检索文献替换或扩大 citation table 的集合。
 
 ## 可选状态分支
 

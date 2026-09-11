@@ -38,6 +38,11 @@ CLAIM_ANCHOR_SPEC = importlib.util.spec_from_file_location("claim_anchor", CLAIM
 assert CLAIM_ANCHOR_SPEC and CLAIM_ANCHOR_SPEC.loader
 CLAIM_ANCHOR = importlib.util.module_from_spec(CLAIM_ANCHOR_SPEC)
 CLAIM_ANCHOR_SPEC.loader.exec_module(CLAIM_ANCHOR)
+REPLY_EVIDENCE_PATH = ROOT / "scripts" / "reply_evidence.py"
+REPLY_EVIDENCE_SPEC = importlib.util.spec_from_file_location("reply_evidence", REPLY_EVIDENCE_PATH)
+assert REPLY_EVIDENCE_SPEC and REPLY_EVIDENCE_SPEC.loader
+REPLY_EVIDENCE = importlib.util.module_from_spec(REPLY_EVIDENCE_SPEC)
+REPLY_EVIDENCE_SPEC.loader.exec_module(REPLY_EVIDENCE)
 
 normalize_application_number = FETCH_VALIDATOR.normalize_application_number
 application_numbers_equal = FETCH_VALIDATOR.application_numbers_equal
@@ -114,6 +119,7 @@ ROUND_FIELDS = {
     "selected_case_documents",
     "selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply",
     "oa_task_info_file", "oa_task_info_sha256", "oa_task_info_snapshot_file",
+    "oa_citations_file", "oa_citations_sha256", "oa_citations_snapshot_file",
     "selected_evidence_recheck",
 }
 TASK_INFO_FIELDS = {
@@ -249,6 +255,7 @@ def _selected_snapshot(
     snapshot_field = {
         "input_manifest_file": "input_manifest_snapshot_file",
         "oa_task_info_file": "oa_task_info_snapshot_file",
+        "oa_citations_file": "oa_citations_snapshot_file",
         "result_file": "result_snapshot_file",
         "file_path": "file_snapshot_file",
         "claim_anchor_file": "claim_anchor_snapshot_file",
@@ -1214,6 +1221,79 @@ def selected_root_compares(
     return [by_doc[doc_id] for doc_id in doc_ids if doc_id in by_doc]
 
 
+def selected_root_all_compares(
+    task_dir: Path,
+    state: dict,
+    errors: list[str],
+    *,
+    require_snapshot: bool = False,
+) -> list[tuple[dict, Path, str]]:
+    """Resolve every selected root Compare result in state order.
+
+    A Judge keeps its complete Compare input trace.  Consumers may adopt only
+    a subset of those documents, so callers that validate the trace need this
+    complete set separately from the literature actually cited in the reply.
+    """
+    tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    results: list[tuple[dict, Path, str]] = []
+    for task_key, task in tasks.items():
+        if (
+            not isinstance(task_key, str)
+            or not isinstance(task, dict)
+            or task.get("agent") != "compare"
+            or task.get("reply_round_id") is not None
+            or not isinstance(task.get("selected_attempt"), str)
+        ):
+            continue
+        result, path, result_hash = selected_root_result(
+            task_dir, state, task_key, "compare", errors,
+            require_snapshot=require_snapshot,
+        )
+        if isinstance(result, dict) and path is not None and valid_hash(result_hash):
+            results.append((result, path, result_hash))
+    return results
+
+
+def selected_reply_round_compares(
+    task_dir: Path,
+    state: dict,
+    round_id: str,
+    errors: list[str],
+) -> dict[str, str]:
+    """Return selected reply Compare result paths and hashes for a round."""
+    tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+    result: dict[str, str] = {}
+    number = round_id[3:5] if ROUND_RE.fullmatch(round_id) else ""
+    for task_key, task in tasks.items():
+        if (
+            not isinstance(task_key, str)
+            or not isinstance(task, dict)
+            or task.get("agent") != "compare"
+            or task.get("reply_round_id") != round_id
+            or not task_key.startswith(f"reply-compare:oa_{number}:")
+            or not isinstance(task.get("selected_attempt"), str)
+        ):
+            continue
+        attempt_id = task.get("selected_attempt")
+        attempts = task.get("attempts")
+        attempt = unique_attempt(attempts, attempt_id, f"selected reply compare {task_key}", errors)
+        if not isinstance(attempt, dict) or attempt.get("status") not in {"completed", "late_completed"}:
+            continue
+        pointer = {
+            "task_key": task_key,
+            "attempt_id": attempt_id,
+            "result_file": attempt.get("output_file"),
+            "result_sha256": attempt.get("result_sha256"),
+            "result_snapshot_file": attempt.get("result_snapshot_file"),
+        }
+        payload, path = selected_named_json(
+            task_dir, state, {"selected": pointer}, "selected", "compare", task_key, round_id, errors
+        )
+        if isinstance(payload, dict) and path is not None and valid_hash(attempt.get("result_sha256")):
+            result[str(path.relative_to(task_dir))] = attempt["result_sha256"]
+    return result
+
+
 def validate_claim_reuse(
     task_dir: Path, state: dict | None, result: dict, path: Path, material_status: object,
     errors: list[str],
@@ -1973,6 +2053,114 @@ def selected_prior_art_doc_ids(state: dict, errors: list[str]) -> set[str]:
     return selected
 
 
+def selected_reply_prior_art_doc_ids(
+    task_dir: Path,
+    state: dict,
+    round_id: str,
+    round_state: dict,
+    errors: list[str],
+) -> set[str]:
+    """Return the literature explicitly cited by this reply's selected OA.
+
+    New reply rounds register ``oa_NN_citations.json``.  The table is checked
+    against the selected normalized OA and its immutable snapshot before its
+    publication numbers are admitted to Fetch/Compare/Judge.  Historical
+    fixtures without this optional binding retain the original selected-root
+    document fallback so they can still be read and validated.
+    """
+    citation_fields = (
+        round_state.get("oa_citations_file"),
+        round_state.get("oa_citations_sha256"),
+        round_state.get("oa_citations_snapshot_file"),
+    )
+    if all(value is None for value in citation_fields):
+        return selected_prior_art_doc_ids(state, errors)
+    label = f"reply_rounds[{round_id!r}]: OA citations"
+    path_field, hash_field, snapshot_field = citation_fields
+    expected_path = f"reply_rounds/{round_id}/oa_{round_id[3:5]}_citations.json"
+    require(path_field == expected_path, f"{label}: oa_citations_file must be {expected_path}", errors)
+    require(valid_hash(hash_field), f"{label}: oa_citations_sha256 must be SHA-256", errors)
+    require(
+        snapshot_field == f".reply-snapshots/{hash_field}.json" if valid_hash(hash_field) else False,
+        f"{label}: oa_citations_snapshot_file must be content-addressed",
+        errors,
+    )
+    if not valid_hash(hash_field):
+        return set()
+    table_read = _selected_snapshot(
+        task_dir,
+        round_state,
+        "oa_citations_file",
+        hash_field,
+        label,
+        errors,
+    )
+    if table_read is None:
+        return set()
+    table_snapshot, table_path = table_read
+    try:
+        table = SECURITY.parse_json(table_snapshot, str(table_path))
+    except SECURITY.SecurityError as exc:
+        errors.append(f"{label}: unreadable JSON: {exc}")
+        return set()
+    require(
+        table.get("schema_version") == REPLY_EVIDENCE.SCHEMA_VERSION,
+        f"{label}: schema_version is invalid",
+        errors,
+    )
+    selected_docs = round_state.get("selected_case_documents")
+    oa_pointer = selected_docs.get("previous_office_action") if isinstance(selected_docs, dict) else None
+    source_file = table.get("source_file")
+    source_sha = table.get("source_sha256")
+    require(
+        isinstance(oa_pointer, dict)
+        and source_file == oa_pointer.get("file_path")
+        and source_sha == oa_pointer.get("file_sha256"),
+        f"{label}: source must bind selected previous_office_action",
+        errors,
+    )
+    source_path = resolve_under(task_dir, source_file, f"{label}: source_file", errors)
+    if source_path is None or not valid_hash(source_sha):
+        return set()
+    try:
+        source_snapshot = _read_path(source_path, f"{label}: source")
+        source_text = SECURITY.decode_text(source_snapshot, f"{label}: source")
+    except SECURITY.SecurityError as exc:
+        errors.append(f"{label}: source is unreadable: {exc}")
+        return set()
+    require(source_snapshot.digest == source_sha, f"{label}: source SHA-256 mismatch", errors)
+    citations = table.get("citations")
+    require(isinstance(citations, list) and bool(citations), f"{label}: citations must be non-empty", errors)
+    result: set[str] = set()
+    expected_number = 1
+    for citation in citations if isinstance(citations, list) else []:
+        if not isinstance(citation, dict):
+            errors.append(f"{label}: citation must be an object")
+            continue
+        label_value = citation.get("label")
+        publication = citation.get("publication_number")
+        line_number = citation.get("source_line")
+        source_text_line = citation.get("source_text")
+        require(label_value == f"D{expected_number}", f"{label}: citation labels must be D1..Dn", errors)
+        require(
+            isinstance(publication, str) and bool(publication) and re.fullmatch(r"(?:CN|EP|US|WO|JP|KR|DE|GB|FR|ES)[A-Z]?\d{5,14}(?:[A-Z]\d?)?", publication, re.IGNORECASE),
+            f"{label}: publication_number is invalid",
+            errors,
+        )
+        lines = source_text.splitlines()
+        observed_line = lines[line_number - 1] if type(line_number) is int and 0 < line_number <= len(lines) else None
+        require(
+            isinstance(observed_line, str) and " ".join(observed_line.split()) == source_text_line,
+            f"{label}: citation source_text does not match source_line",
+            errors,
+        )
+        if isinstance(publication, str) and publication:
+            result.add(publication.upper())
+        expected_number += 1
+    require(len(result) == len(citations) if isinstance(citations, list) else False, f"{label}: citation publications must be unique", errors)
+    return result
+
+
 def _skip_unselected_reply_recheck_task(
     task_key: object, task: dict, round_id: str | None
 ) -> bool:
@@ -2228,8 +2416,8 @@ def selected_evidence_files(
                 expected_refs = [compare_files.get(doc_id) for doc_id in doc_ids]
                 require(
                     all(isinstance(item, str) for item in expected_refs)
-                    and set(compare_refs) == set(expected_refs),
-                    f"{result_path}: selected judge compare results do not match its literature",
+                    and set(expected_refs) <= set(compare_refs),
+                    f"{result_path}: selected judge compare results do not cover its literature",
                     errors,
                 )
         if task_key.startswith("reply-judge:"):
@@ -2597,9 +2785,35 @@ def validate_evidence_recheck(
             f"reply_rounds[{round_id!r}]: recheck mode must match selected precheck route",
             errors,
         )
-    root_judge_doc_ids = selected_root_judge_doc_ids(task_dir, state, errors)
-    if root_judge_doc_ids is not None:
-        require(doc_ids == root_judge_doc_ids, f"reply_rounds[{round_id!r}]: recheck must cover every selected root-judge D1/D2", errors)
+    citation_binding = any(
+        round_state.get(field) is not None
+        for field in ("oa_citations_file", "oa_citations_sha256", "oa_citations_snapshot_file")
+    )
+    if citation_binding:
+        allowed_citations = selected_reply_prior_art_doc_ids(
+            task_dir, state, round_id, round_state, errors
+        )
+        require(
+            isinstance(doc_ids, list) and set(doc_ids) == allowed_citations,
+            f"reply_rounds[{round_id!r}]: recheck must cover exactly selected OA citations",
+            errors,
+        )
+    else:
+        # A full reply recheck may establish its evidence entirely from the
+        # selected OA Fetch and reply Compare results.  Preserve validation of
+        # a baseline chain when any root Compare/Judge task is still present,
+        # but do not require an unrelated root chain after it was retired.
+        tasks = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
+        root_chain_present = any(
+            isinstance(task, dict)
+            and task.get("reply_round_id") is None
+            and task.get("agent") in {"compare", "judge"}
+            for task in tasks.values()
+        )
+        if mode == "judge_only" or root_chain_present:
+            root_judge_doc_ids = selected_root_judge_doc_ids(task_dir, state, errors)
+            if root_judge_doc_ids is not None:
+                require(doc_ids == root_judge_doc_ids, f"reply_rounds[{round_id!r}]: recheck must cover every selected root-judge D1/D2", errors)
     if mode == "judge_only":
         require(
             amendment.get("schema_version") == 3
@@ -2624,6 +2838,13 @@ def validate_evidence_recheck(
         )
         compare_files = [str(path.relative_to(task_dir)) for _result, path, _result_hash in compares]
         compare_hashes = [result_hash for _result, _path, result_hash in compares]
+        all_root_compares = selected_root_all_compares(
+            task_dir, state, errors, require_snapshot=True
+        )
+        all_root_compare_by_file = {
+            str(path.relative_to(task_dir)): result_hash
+            for _result, path, result_hash in all_root_compares
+        }
         for compare, compare_path, _compare_hash in compares:
             matrix = compare.get("feature_matrix")
             validate_feature_matrix(feature, matrix, compare_path, errors)
@@ -2663,8 +2884,24 @@ def validate_evidence_recheck(
                 )
             require(feature_path is not None and judge.get("feature_result_file") == str(feature_path.relative_to(task_dir)), f"{judge_path}: feature_result_file must reuse selected root feature", errors)
             require(valid_hash(feature_hash) and judge.get("feature_result_sha256") == feature_hash, f"{judge_path}: feature_result_sha256 mismatch", errors)
-            require(judge.get("compare_result_files") == compare_files, f"{judge_path}: compare_result_files must reuse selected root compares", errors)
-            require(judge.get("compare_result_sha256s") == compare_hashes, f"{judge_path}: compare_result_sha256s mismatch", errors)
+            judge_files = judge.get("compare_result_files")
+            judge_hashes = judge.get("compare_result_sha256s")
+            require(
+                isinstance(judge_files, list) and isinstance(judge_hashes, list)
+                and len(judge_files) == len(judge_hashes)
+                and set(compare_files) <= set(judge_files),
+                f"{judge_path}: compare_result_files must cover selected root compares",
+                errors,
+            )
+            if isinstance(judge_files, list) and isinstance(judge_hashes, list):
+                for relative, digest in zip(judge_files, judge_hashes):
+                    require(
+                        isinstance(relative, str)
+                        and relative in all_root_compare_by_file
+                        and digest == all_root_compare_by_file.get(relative),
+                        f"{judge_path}: compare trace contains an unselected root compare",
+                        errors,
+                    )
             require(judge.get("claim_projection") == amendment.get("claim_projection"), f"{judge_path}: claim_projection mismatch", errors)
         files = set(compare_files)
         if judge_path is not None:
@@ -2690,28 +2927,6 @@ def validate_evidence_recheck(
         result, path = selected_named_json(
             task_dir, state, nested, "compare", "compare", f"reply-compare:oa_{notice_round:02d}:{doc_id}", round_id, errors
         )
-        base_task = state.get("tasks", {}).get(f"compare_{doc_id}") if isinstance(state.get("tasks"), dict) else None
-        require(isinstance(base_task, dict) and base_task.get("agent") == "compare" and base_task.get("selected_attempt"), f"reply_rounds[{round_id!r}]: {doc_id} is not an existing selected compare", errors)
-        if isinstance(base_task, dict):
-            base_result, base_path, _base_hash = selected_root_result(
-                task_dir,
-                state,
-                f"compare_{doc_id}",
-                "compare",
-                errors,
-            )
-            require(
-                isinstance(base_result, dict) and base_path is not None and base_path.is_file(),
-                f"reply_rounds[{round_id!r}]: {doc_id} selected compare attempt is invalid",
-                errors,
-            )
-            if base_path is not None:
-                base_label = f"reply_rounds[{round_id!r}]: {doc_id} selected compare"
-                require(
-                    base_result.get("doc_id") == doc_id,
-                    f"{base_path}: selected compare output mismatch",
-                    errors,
-                )
         fetched = fetches.get(doc_id)
         require(fetched is not None, f"reply_rounds[{round_id!r}]: {doc_id} has no selected fetch fulltext", errors)
         if result is None or path is None or fetched is None:
@@ -2759,8 +2974,32 @@ def validate_evidence_recheck(
             )
         require(judge.get("feature_result_file") == str(feature_path.relative_to(task_dir)) if feature_path else False, f"{judge_path}: feature_result_file mismatch", errors)
         require(valid_hash(feature_hash) and judge.get("feature_result_sha256") == feature_hash, f"{judge_path}: feature_result_sha256 mismatch", errors)
-        require(judge.get("compare_result_files") == compare_files, f"{judge_path}: compare_result_files mismatch", errors)
-        require(judge.get("compare_result_sha256s") == compare_hashes, f"{judge_path}: compare_result_sha256s mismatch", errors)
+        judge_files = judge.get("compare_result_files")
+        judge_hashes = judge.get("compare_result_sha256s")
+        require(
+            isinstance(judge_files, list) and isinstance(judge_hashes, list)
+            and len(judge_files) == len(judge_hashes)
+            and set(compare_files) <= set(judge_files),
+            f"{judge_path}: compare_result_files must cover recheck compares",
+            errors,
+        )
+        if isinstance(judge_files, list) and isinstance(judge_hashes, list):
+            expected_by_file = dict(zip(compare_files, compare_hashes))
+            if any(
+                round_state.get(field) is not None
+                for field in ("oa_citations_file", "oa_citations_sha256", "oa_citations_snapshot_file")
+            ):
+                trace_by_file = selected_reply_round_compares(task_dir, state, round_id, errors)
+            else:
+                trace_by_file = expected_by_file
+            for relative, digest in zip(judge_files, judge_hashes):
+                require(
+                    isinstance(relative, str)
+                    and relative in trace_by_file
+                    and trace_by_file.get(relative) == digest,
+                    f"{judge_path}: compare trace contains an invalid recheck compare",
+                    errors,
+                )
     files = set(compare_files)
     if judge_path is not None:
         files.add(str(judge_path.relative_to(task_dir)))
@@ -3936,7 +4175,9 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
             )
             require(pointer.get("mode", "full") == expected_mode, f"{label}: recheck mode must match precheck route", errors)
         existing_doc_ids = pointer.get("existing_doc_ids") if isinstance(pointer, dict) else None
-        selected_prior_art = selected_prior_art_doc_ids(state, errors)
+        selected_prior_art = selected_reply_prior_art_doc_ids(
+            task_dir, state, round_id, round_state, errors
+        )
         recheck_doc_ids = {item for item in existing_doc_ids if isinstance(item, str)} if isinstance(existing_doc_ids, list) else set()
         require(
             recheck_doc_ids <= selected_prior_art,
@@ -3945,7 +4186,9 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
         )
         allowed_doc_ids = recheck_doc_ids & selected_prior_art
     else:
-        allowed_doc_ids = selected_prior_art_doc_ids(state, errors)
+        allowed_doc_ids = selected_reply_prior_art_doc_ids(
+            task_dir, state, round_id, round_state, errors
+        )
     evidence_payloads: dict[str, dict] = {}
     evidence_owner_paths: set[str] = set()
     selected_evidence = selected_evidence_files(

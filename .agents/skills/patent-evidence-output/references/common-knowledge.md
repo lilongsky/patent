@@ -18,6 +18,8 @@
 - `compare` 仍按普通全文特征比对契约运行，不新增“证据模式”。
 - selected `b_evidence` attempt 必须通过指针累计引用 `evidence_cycles`、`round_ids`、`evidence_doc_ids`、`excluded_doc_ids`、selected `a_result_files`；新循环创建新 attempt，不得覆盖前一轮证据。
 
+公知常识循环的 `search_goal` 仍为 `common_knowledge_evidence`，不把当前 patent gap 的直接 EPO Search v4 当作公知常识结论。若循环使用 EPO 检索，沿对应 selected Search/Screen evidence pointer 记录 raw `SearchOutput` 的路径和 SHA-256；v4 gap 的失败/未评估状态只能作为检索局限，不能绕过独立全文证据和 D1/D2 排除规则。
+
 ## 重启 B
 
 重启 `judge` 时创建新的 judge attempt；旧 B attempt 自动保留，不再通过复制或覆盖固定 `b_result.json` 归档。

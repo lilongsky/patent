@@ -2,7 +2,7 @@
 
 新 profile 的 state、round 和 search/paper/screen/pscreen attempt 必须记录 `provider_calls_used`、`attempts_used`、`completed_substantive_rounds`；格式或 schema 失败只增加尝试计数，不增加业务轮。
 
-每次 agent 调用都是一个不可变 attempt。逻辑任务与物理执行分离：
+每个新的 agent invocation 只创建并绑定一个不可变 attempt。唯一的恢复例外是 runtime 已确认终止、checkpoint 指示可恢复且 attempt 状态为 `interrupted`：协调者用原 runtime tuple 原子恢复同一 attempt；恢复 marker 后，若尚无正式 output，才通过原生现有会话发送继续/续接指令，让原 session 继续执行；已有正式 output 时直接交原 validator/candidate gate，不唤醒 agent；不新启动第二个 agent，也不创建替代 attempt。逻辑任务与物理执行分离：
 
 - `task_key`：稳定逻辑任务 ID；单篇文献任务使用下表中的文件系统安全格式。
 - `attempt_id`：同一 `task_key` 下递增的 `attempt_001`、`attempt_002`。
@@ -35,6 +35,21 @@ python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{t
 预检返回 `repair_required` 时保持同一 task/session + 同一 attempt，按 `code`/`pointer` 修复同一个 `result.preflight.json` 后再 publish；相同 SHA 重试不耗修复额度，也不创建新 attempt。修复计数规则是：首次无效发布只记 baseline SHA、不计修复；之后最多 3 个内容变化且此前未见 SHA，重复 SHA 不计；第 3 个新 SHA 仍无效即 `repair_exhausted`。收到 `repair_exhausted` 或 `fatal` 立即停止并上报，不得新建 attempt 规避额度；只有 runtime 按现有对账规则终止时才进入中断恢复。
 
 runtime 已按现有对账规则确认终止后，若正式输出已存在且属于 Screen 全文队列误指向本 attempt 的 `result.preflight.json`，或 Paper 返回 `failed_mcp_unavailable`，协调者可用 `update_workflow_state.py --terminalize-runtime --terminal-status failed --allow-existing-invalid-output`，同时传入精确 state、revision、task、attempt、runtime ID 和 generation。该命令只将未选中的 running attempt 记为 failed 并清除 running marker，保留输出原始字节；不接受成功结果，不执行 manual accept，也不改变重试额度。其余已有输出仍按正常结果校验和恢复流程处理。
+
+确认 runtime 终止且需要保留当前 attempt 时，终止 transaction 会把被移除的完整 running marker 原样写入 attempt 的 `recovery_marker`。`recovery_checkpoint.py` 返回的 `interrupted_attempts` 是后续动作指示；恢复入口对其中的 interrupted candidate 只依据 task/attempt 身份、原 runtime pair、受信路径和可选 tracking 判定。协调者必须用原 tuple 原子调用：
+
+```sh
+python3 scripts/update_workflow_state.py \
+  --state "{workspace_root}/workflow_state.json" \
+  --expected-revision <revision> \
+  --resume-interrupted \
+  --task-key "{task_key}" \
+  --attempt-id "{attempt_id}" \
+  --runtime-task-id "{runtime_task_id}" \
+  --runtime-generation <runtime_generation>
+```
+
+该 helper 将 `interrupted` 恢复为 `running` 并恢复原 marker；不改变 attempt identity、draft、`repair_count`、已见 SHA、artifact 或其他 tracking。恢复 marker 后，若尚无正式 output，协调器必须通过原生现有会话发送继续/续接消息，让原 session 继续执行，不得仅恢复 state 后等待或 spawn 新 agent；已有正式 output 时直接交原 validator/candidate gate，不唤醒 agent。不存在 `result.preflight.state.json` 的 Search/Fetch/OCR attempt 也可继续，存在的 preflight draft 即使尚未完整或仍无效也保留给原 helper 修复。不能直接写 completed 或 selected，也不再调用新的 agent。真实 `failed` 或已有 selected pointer 的 attempt 不走 `--resume-interrupted`。上下文 compact、模型切换或会话重开本身不等于 runtime 终止，也不触发 terminalization。若没有 `recovery_marker`，先复用已保存的 marker 或受检旧记录（包括经核对的 tracking `init_snapshot.running_marker`），必要时才按 canonical 字段兼容重建；无法真实续接原 session 时保留原文件并创建明确的新 attempt，不能用新 runtime 冒充同 attempt 的恢复。
 
 ## 文献任务命名空间
 
@@ -89,7 +104,30 @@ runtime 已按现有对账规则确认终止后，若正式输出已存在且属
 
 ## 启动协议
 
-1. 协调者先在 `workflow_state.json.running_tasks` 登记 `task_key`、`agent`、`attempt_id`、输入文件、`output_file`、`attempt_dir`、`status: running`，再且只调用一次 agent。`case-document:oa_NN:<role>` 必须调用 `start_reply_case_document_attempt.py --expected-revision` 完成这一步；agent 只可在 `--verify` 成功后执行。agent invocation 一返回任务/会话 ID，必须立即运行 `scripts/update_workflow_state.py --bind-runtime --task-key ... --attempt-id ... --runtime-task-id ... --expected-revision ...`，在同一原子 transaction 将该 ID 与 `runtime_generation=1` 写入 task attempt 和 marker；agent invocation 不提供 generation。每个新 attempt 必须使用新的 native ID/session；同一 `runtime_task_id` 不得绑定到第二个 attempt。绑定成功前不得 fallback/cancel/relaunch 或启动下游。
+每次“继续”、换模型、上下文恢复或阶段失败都必须先运行只读恢复入口：
+
+```sh
+python3 scripts/recovery_checkpoint.py \
+  --workspace-root "{workspace_root}" \
+  --state "{workspace_root}/workflow_state.json" \
+  --trigger <continue|model-change|stage-failure>
+```
+
+入口只读取当前 root、state、running marker 和 selected pointers；三个 trigger 返回相同的 `checkpoint`。其 `status` 为 `manual_recovery_required` 时停止，不能初始化另一轮、调用 `restart_task.py` 或修改 state；若 `checkpoint.interrupted_attempts` 含可恢复项，先按原 runtime tuple 恢复并向原生现有会话发送继续指令；完成这些动作或确认不可恢复后，正常 `decision` 才表示对账 running、沿 selected 下游继续，或在同一 root 登记下一个 attempt。
+
+启动任何已登记 agent 前，协调者先运行一次派发入口校验：
+
+```sh
+python3 scripts/prepare_agent_dispatch.py \
+  --state "{workspace_root}/workflow_state.json" \
+  --workspace-root "{workspace_root}" \
+  --task-key "{task_key}" \
+  --attempt-id "{attempt_id}"
+```
+
+该 helper 从当前 state 的唯一 running task/attempt/marker 派生 `workspace_root`、`attempt_dir`、`output_file` 和 `input_files`，并拒绝仓库根、跨 attempt 或绝对/逃逸路径，以及将 `result.preflight.json` / `result.preflight.state.json` 当作正式输出或输入。协调者只能把返回的精确路径传给 agent，不能从任务消息或进程 cwd 重新拼接路径。需要检索工具的任务还要传入重复的 `--required-tool` 与 `--available-tool`；缺少能力时 helper 返回 `status: "capability_unavailable"` 并在 `barriers.capability_unavailable[task_key]` 建立 checkpoint，原 task/attempt/marker 保持 `running`。此状态不得标记为无候选、失败或触发 `restart_task.py`；能力恢复后从同一 attempt 继续。只有返回 `status: "ready"` 才可执行下一条 invocation。
+
+1. 协调者先在 `workflow_state.json.running_tasks` 登记 `task_key`、`agent`、`attempt_id`、输入文件、`output_file`、`attempt_dir`、`status: running`，再且只调用一次 agent；已按 `--resume-interrupted` 原子恢复的同一 attempt 不新启动第二个 agent，但恢复 running marker 后必须向原生现有会话发送继续指令。`case-document:oa_NN:<role>` 必须调用 `start_reply_case_document_attempt.py --expected-revision` 完成这一步；agent 只可在 `--verify` 成功后执行。agent invocation 一返回任务/会话 ID，必须立即运行 `scripts/update_workflow_state.py --bind-runtime --task-key ... --attempt-id ... --runtime-task-id ... --expected-revision ...`，在同一原子 transaction 将该 ID 与 `runtime_generation=1` 写入 task attempt 和 marker；agent invocation 不提供 generation。每个新 attempt 必须使用新的 native ID/session；同一 `runtime_task_id` 不得绑定到第二个 attempt。绑定成功前不得 fallback/cancel/relaunch 或启动下游。
 2. 每次调用只包含一个 agent 合同允许的最小任务：一个 round、一个文献或一次 judge。`fetch` / `compare` 禁止接收文献列表。
 3. 协调者必须传入绝对 `workspace_root`；agent 必须使用任务消息传入的精确输入和输出指针，并把每个相对指针解析为 `workspace_root/{relative_path}`，不得扫描目录猜测“最新”文件、相对进程 cwd 解析或回退到固定旧路径。
 4. 除 root `feature` / `screen` / `compare` / `judge`（由 `prepare_agent_result.py --init` 验证登记并按登记路径安全创建 `attempt_dir`）、回案重审 `reply-feature` / `reply-compare` / `reply-judge`（由 `start_reply_stage_attempt.py` 创建，且由 `prepare_agent_result.py --init` 内部复用 `verify_attempt`）以及 `case-document` 与回案 `amendment-review` / `reply-review-precheck` / `reply-review` / `reply` 外，其他 agent 开始时才可通过 shell/exec_command 执行 `mkdir -p "{workspace_root}/{attempt_dir}"`；需要子目录时一并创建。上述例外中的 agent 均不得手工 `mkdir`。这些受限回案任务的根 attempt 目录仅能由相应 start helper 创建，agent 在 `--verify` 后只能创建任务指定的 attempt 内子文件。shell/exec_command 只用于目录创建和合同明确允许的原子移动，不得用 `cat`、重定向或脚本写 JSON。
@@ -101,7 +139,7 @@ attempt 结果不可覆盖。结果 payload 不含自身 `result_sha256`；协�
 
 Search 的唯一继承例外是 assembler 的 `--inherit-evidence-file`：只可显式选择同一 task 更早终态 attempt 已登记的 P002 probe；每个旧 evidence path 必须先纳入当前 attempt 的 `input_files`，assembler 再自动计算 hash 并把 typed manifest 写入当前结果。不得手填 hash，materialize 仍必须发生在当前 attempt。
 
-第一个通过校验并被协调者选中的 attempt 保持有效。较早的中断 attempt 延迟完成时只登记为 `late_completed`；较晚的重复结果登记为 `superseded`，二者均不得自动替换 `selected_attempt`。
+第一个通过校验并被协调者选中的 attempt 保持有效。可恢复的 `interrupted` attempt 经原 runtime tuple 恢复、并由协调器向原生现有会话发送继续指令后继续走原验收；只有在另一个 attempt 已先完成/selected 后才把其迟到完成登记为 `late_completed`。较晚的重复结果登记为 `superseded`，二者均不得自动替换 `selected_attempt`。
 
 若 Search 仅因后来确认有误的 workflow validator 被登记为 `failed`，用户可明确授权 `scope: ["validator_revalidation"]`：受控 state helper 必须在锁内确认结果与 SHA-256 未变、artifact 安全可读且修复后的 Search preflight 通过，才可将同一 attempt 原子改为 `completed` 并 selected。保留原失败 `reason` 和 runtime identity；不得借此修补结果、跳过真实语义错误或复活其他 failed attempt。
 
@@ -109,12 +147,12 @@ Search 的唯一继承例外是 assembler 的 `--inherit-evidence-file`：只可
 
 恢复时逐条核对 `running_tasks`：
 
-1. 非 `report` 的 `output_file` 存在且 JSON、身份和 artifact 通过校验：标记 completed，选择该 attempt，移出 `running_tasks`，不得重跑。新 profile 的 attempt-local `report.md`/`report.json` 存在时，先将 attempt 标记 completed 但不 selected，再运行 task validator；根双文件原子发布且全部通过后选择该 attempt并移出 `running_tasks`，不得重跑。
+1. 非 `report` 的 `output_file` 存在且 JSON、身份和 artifact 通过校验：交给原业务 validator/candidate gate；只有通过后才标记 completed、选择该 attempt并移出 `running_tasks`，不得重跑。新 profile 的 attempt-local `report.md`/`report.json` 存在时，先将 attempt 标记 completed 但不 selected，再运行 task validator；根双文件原子发布且全部通过后选择该 attempt并移出 `running_tasks`，不得重跑。
 2. 非 `report` 的 `output_file` 存在但 JSON 无效、字段缺失、validator 失败或 artifact 不完整：标记 failed，保留原文件，最多创建一个新路径的新纠错 attempt；不得修补旧结果。纠错 attempt 必须使用新的 native ID/session 并绑定 `runtime_generation=1`，不得 resume 原 session 或复用其 runtime ID。纠错 attempt 再失败即停止。task validator 报告 `report.md` 不是纯 Markdown 或仍是 JSON/JSONL 包装时，将原文件原子移动到未占用的 `{attempt_dir}/report.invalid.md` 并登记为 artifact。
 3. 检查缺失输出、`Task cancelled`、cancel 或 fallback 前，必须先用 marker 的精确 `runtime_task_id + runtime_generation` 对账运行时；只看文件缺失不构成终态。该绑定仍是 `busy`、`running`、`retry` 或同一次调用内部 fallback 时继续等待，不得重复启动。
-4. 已绑定 runtime 确认终止且没有有效结果时，才把原 attempt 标记 interrupted/failed 并创建下一 attempt；新 attempt 必须使用新的 native ID/session、目录、输出文件和 `runtime_generation=1` 的新 runtime pair。同一次agent invocation 内部 provider 模型切换不增加 generation；该次调用结束后不得以同一 session 或 runtime ID 启动新 attempt。
+4. 已绑定 runtime 确认终止且没有有效结果时，先按 `interrupted_attempts` 判断：可恢复项保留原 attempt，使用原 runtime tuple 恢复为 `running`；只有原 session 无法真实续接、候选不可恢复，或真实 route failure 需要重试时，才把原 attempt 标记 `interrupted`/`failed` 并创建下一 attempt。新 attempt 必须使用新的 native ID/session、目录、输出文件和 `runtime_generation=1` 的新 runtime pair。同一次 agent invocation 内部 provider 模型切换不增加 generation；该次调用结束后不得以同一 session 或 runtime ID 启动新 attempt。
 5. 旧 running 记录若两项 runtime 字段同时缺失，先查当前运行时账本和协调会话；能唯一确认既有 runtime 时先补绑定并继续对账，确认没有存活子任务后才可 interrupt。不得因为旧字段缺失直接启动替代任务。
-6. 同一 `task_key + attempt_id` 永远不得启动两次；attempt 达到 `completed`、`failed`、`interrupted`、`late_completed` 或 `superseded` 后，任何重跑都必须创建下一 attempt。
+6. 同一 `task_key + attempt_id` 永远不得启动两次；`completed`、`failed`、`late_completed`、`superseded` 或已有 selected pointer 的 attempt 不得 resume，任何重跑都必须创建下一 attempt。`interrupted` 仅在 `interrupted_attempts` 明确可恢复且原 runtime tuple 通过 `--resume-interrupted` 时沿同一 attempt 继续；否则创建下一 attempt。
 
 除上述用户授权的 identity-only attempt copy 外，协调者不得替 agent 生成、修补或覆盖 G/H/F/A/B 结果，也不得通过 shell/exec_command 绕过受控写入的并发保护；`scripts/update_workflow_state.py` 是更新已有 state 的唯一例外。
 

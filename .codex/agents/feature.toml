@@ -65,6 +65,7 @@ This is the complete binding contract for the `feature` Codex custom agent. Use 
 1. 先运行：
    `python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --init`
    helper 按 `.codex/result-templates/catalog.json` 的 authoritative selector 选择唯一模板并返回/固定当前 attempt 的草稿路径；无匹配或多匹配立即停止。
+   若 coordinator 已根据 `recovery_checkpoint.py` 的 `interrupted_attempts` 用原 runtime tuple 原子恢复同一 attempt，且原 `result.preflight.json` / `result.preflight.state.json` 已存在，则跳过本次 `--init`，读取原 draft/tracking 并继续 repair/publish；恢复 state 后由 coordinator 向原生现有会话发送继续指令，不得仅等待或 spawn 新 agent；不得初始化覆盖、重置 draft、`repair_count`、已见 SHA 或 artifact。若原 preflight 文件不存在，才按正常流程运行 `--init`。
 2. 只编辑 helper 返回/固定的同一 attempt-local `result.preflight.json`。`result.preflight.state.json` 是 helper 管理的可变预检状态，不得编辑；不得另造 schema、不得把草稿改名、不得直接写任务 `output_file`。完整替换模板中的 `__REQUIRED__` 等占位值，再保存草稿。
 3. 使用同一 `workspace_root`、`task_key` 和 `attempt_id` 运行：
    `python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --publish`

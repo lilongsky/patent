@@ -8,10 +8,10 @@
 
 ## 写入协议
 
-1. 启动 agent 前，协调者按 `attempt-recovery.md` 分配 `task_key` / `attempt_id` / `attempt_dir` / `output_file`，先登记任务并写为 `running`。需要该结果才能推进时，等待完成或显式记录失败/中断，不能仅因后台任务已启动就结束当前流程。
+1. 启动新的 agent invocation 前，协调者按 `attempt-recovery.md` 分配 `task_key` / `attempt_id` / `attempt_dir` / `output_file`，先登记任务并写为 `running`。需要该结果才能推进时，等待完成或显式记录失败/中断，不能仅因后台任务已启动就结束当前流程；可恢复的 `interrupted` attempt 由专用恢复交易沿同一 attempt 重新置为 `running`，恢复 marker 后向原生现有会话发送继续指令，不新启动第二个 agent。
 2. agent 结果文件和 artifact 生成且通过该 agent 的最小字段校验后，再写为 `completed` 并设置 `selected_attempt`。
-3. 结果缺失、非 `report` JSON 无效或必填字段缺失、或 `report.md` 不是有效纯 Markdown 时写为 `failed`，按重试上限重试或 `abandoned`；报告恢复细节遵守 `attempt-recovery.md`。
-4. 首次创建用受控写入写同目录临时文件后原子替换。已有 state 的每次状态转换必须一次调用 `python3 scripts/update_workflow_state.py --state ... --expected-revision ... --ops-json ...`，在同一受限 `add` / `replace` / `remove` patch 数组中包含全部业务字段；helper 在逐级安全打开并固定的 state 父目录 fd 上持有 `fcntl.flock`，覆盖读取、旧 `revision` 校验、patch、临时写入和原子替换全过程，并自动递增 `revision`。禁止用编辑操作或全量覆盖更新已有 state。**回案 Reply V1 的 stage task status、selected pointer 和终局 round status 是例外：generic CLI 明确拒绝它们，必须由 `validate_reply_candidate.py --apply --expected-revision ...` 在锁内重验并一次选择。**
+3. 结果缺失、非 `report` JSON 无效或必填字段缺失、或 `report.md` 不是有效纯 Markdown 时写为 `failed`，按重试上限重试或 `abandoned`；已确认 runtime 终止但由 checkpoint 指示可恢复的 attempt 先保留为 `interrupted` 并按 `attempt-recovery.md` 恢复，报告恢复细节同样遵守该文档。
+4. 首次创建用受控写入写同目录临时文件后原子替换。已有 state 的每次状态转换必须一次调用 `python3 scripts/update_workflow_state.py --state ... --expected-revision ... --ops-json ...`，在同一受限 `add` / `replace` / `remove` patch 数组中包含全部业务字段；helper 在逐级安全打开并固定的 state 父目录 fd 上持有 `fcntl.flock`，覆盖读取、旧 `revision` 校验、patch、临时写入和原子替换全过程，并自动递增 `revision`。禁止用编辑操作或全量覆盖更新已有 state。中断恢复只允许 checkpoint 指示的专用 `--resume-interrupted`，用原 `task_key`、`attempt_id`、`runtime_task_id`、`runtime_generation` 和 `expected_revision` 原子恢复 marker；不得用普通 patch 伪造。**回案 Reply V1 的 stage task status、selected pointer 和终局 round status 是例外：generic CLI 明确拒绝它们，必须由 `validate_reply_candidate.py --apply --expected-revision ...` 在锁内重验并一次选择。**
 5. 恢复时，state 与不可变 attempt 结果冲突时，以已存在且校验通过的结果文件为事实来源，并修复 state；不得原地修改 agent 结果。
 
 `--ops-json` 使用 JSON Pointer，例如 `[{"op":"replace","path":"/tasks/search/status","value":"completed"},{"op":"remove","path":"/running_tasks/0"}]`；数组追加使用 `/-`。
@@ -69,7 +69,7 @@ python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{t
 - search loop: `not_started` / `running` / `completed` / `not_needed` / `blocked`
 - round: `registered -> c_running -> c_completed -> d_running -> d_completed -> f_running -> f_completed -> a_running -> a_confirmed -> completed`
 - round 的 `f_running` / `a_running` 是汇总状态，不构成整批屏障；单篇调度以 `documents[doc_id].f_status` / `a_status` 和 selected attempt 为准，允许其他文献仍在 fetch 时启动已就绪文献的 compare。
-- 异常状态：`failed` / `abandoned`
+- 异常状态：`failed` / `interrupted` / `abandoned`
 - document `f_status`: `not_started` / `running` / `success` / `partial` / `failed` / `awaiting_manual` / `abandoned`
 - document `a_status`: `not_started` / `running` / `completed` / `failed` / `abandoned`
 - `search`、`screen`、`fetch`、`compare` 各最多 2 次自动尝试；仍失败则 abandoned。用户明确授权 `retry_limit + attempt_copy + manual_accept` 时，复制出的下一个人工验收 attempt 不计入且不受该自动上限阻挡。
@@ -125,6 +125,8 @@ python3 scripts/update_workflow_state.py \
 
 本机 Codex agent invocation 对外只可靠提供任务/会话 ID；`runtime_generation` 是协调器记录的本地绑定代数，不得声称来自原生返回。helper 省略 `--runtime-generation` 时仅可为尚未出现过的新 native `runtime_task_id` 记录 `1`；显式 generation 也必须为 `1`。同一 `runtime_task_id` 不得绑定到第二个 attempt，纠错或重试必须启动新的 native ID/session 和新的 attempt。两处 `runtime_task_id` / `runtime_generation` 必须成对存在并完全一致；该 pair 是 immutable attempt identity，终态后也不得删除或改写。同一 attempt 的重复绑定请求只能原样重读。历史 state 中既有的 generation>1 或已复用 ID 保持有效，仅可按不可变历史读取和更新；不得以新绑定方式延续。旧记录可同时缺失两字段，但不得据此直接重启；恢复时先查运行时账本。只有结果和 artifact 通过校验后才能从 `running_tasks` 移除，attempt 历史绑定永久保留。
 
+绑定 runtime 的 attempt 因确认终止而进入 `interrupted` 时，受检终止 helper 会把被移除的完整 `running_tasks` marker 原样暂存为该 attempt 的 `recovery_marker`，`recovery_checkpoint.py` 在 `checkpoint.interrupted_attempts` 中指示可恢复项及动作。恢复同一 attempt 必须使用原 `runtime_task_id` 与 `runtime_generation` 调用 `update_workflow_state.py --resume-interrupted`；helper 在锁内重新核对 attempt、runtime、路径和可选 preflight tracking，原子恢复 `interrupted -> running` marker 后移除该暂存字段。恢复 marker 后，协调器必须通过原生现有会话发送继续/续接消息，让原 session 继续执行，不得仅恢复 state 后等待或 spawn 新 agent。恢复只重新打开业务校验入口：已有 official output 交给原 validator/candidate gate，draft、repair counter、已见 SHA 和 artifact 继续由原 helper 管理；helper 不直接完成或 selected attempt。不存在统一 preflight tracking 的 Fetch/Search 仍可按同一 runtime tuple 续接。真实 `failed` 或已有 selected pointer 的 attempt 不走 resume；若旧 state 没有 `recovery_marker`，先复用已保存的 marker 或受检旧记录（包括经核对的 tracking `init_snapshot.running_marker`），必要时才按 canonical 字段兼容重建；无法真实续接原 session 时保留文件并明确登记后续新 attempt，不得伪造 runtime。上下文 compact、模型切换或会话重开本身不 terminalize。
+
 `documents[doc_id]` 对全文和比对分别保存 `f_attempts` / `selected_f_attempt`、`a_attempts` / `selected_a_attempt` 及其结果文件指针。下游不得根据固定文件名或 mtime 推断当前结果。
 
 `report` 是 judge selected 后唯一的案件级 attempt。新 profile 下，协调者以 `task_key: "report"` 登记 report attempt；report agent 的 attempt-local `output_file: "<attempt_dir>/report.md"` 与同目录 `report.json`/evidence manifest 先通过 validator，再将 Markdown 和 manifest 原子发布为根 `report.md` 与根 `report.json`，并登记 `delivery_file: "report.md"`。旧 profile 的根 Markdown 例外仅为兼容读取，不得用于新流程。协调者必须传入精确 selected 指针和 compact 检索/失败论文摘要；成功后选择该案件级 attempt。不得为 report 创建 packet 或快照；generic state writer 仅在真实选择 root `feature`/`compare`/`judge` attempt 时，在锁内完成身份、SHA 和安全读取校验后绑定 `.reply-snapshots/<sha256>.json`，非 apply 或校验失败不得物化。
@@ -147,7 +149,7 @@ python3 scripts/update_workflow_state.py \
 
 ## 中断恢复入口
 
-每次恢复先执行 `attempt-recovery.md` 的 running task 对账，再使用下表决定业务继续点。未完成 running task 对账前不得启动任何新 agent 或 `judge`。
+每次恢复先执行 `attempt-recovery.md` 的 running task 对账，并读取 `recovery_checkpoint.py` 返回的 `interrupted_attempts` 动作指示，再使用下表决定业务继续点。可恢复项未按原 runtime tuple resume 前不得启动任何新 agent 或 `judge`；上下文 compact 或会话重开本身不 terminalize。
 
 已有非空 `workspace_root` 默认恢复当前 run。只有用户明确确认完整重新开始、且 `running_tasks` 为空时，协调者才可在登记新 attempt 前运行 `scripts/restart_task.py --workspace-root ... --confirm-publication-number ...`；helper 将旧目录整体原样归档到 `{workspace_root}/.history/{publication_number}/run_NNN/` 并重建空 workspace。不得在同一 state 中增加 `restart_epoch`、重跑 target Fetch 或覆盖旧 `task_info.json` 来模拟新 run。
 
@@ -162,7 +164,7 @@ python3 scripts/update_workflow_state.py \
 | 有 selected `paper`、无 selected `pscreen` result | 启动 `pscreen` attempt |
 | `screen` 后文献无 selected F attempt | 只为该 doc 启动单篇 `fetch` attempt |
 | 任一 doc 的 selected F 成功但 selected compare 缺失 | 立即只为该 doc 启动单篇 `compare` attempt，不等待其余 fetch |
-| selected screen/pscreen/compare 显示仍有检索方向 | 写 `search_work_pending=true`，当前 v3 按 Search 明确提供且已验证的 `retrieval_target_feature_ids` 解析并登记 `gap_source_routes`；缺失或非法字段由当前契约失败，不得静默回退完整 route。再启动该路由的优先来源；unavailable/unassessed 提升为 `need_fulltext` 时保持 work pending，全文成功 compare 后可清除，失败/放弃才明确写 `coverage_gap_exists=true`；只有 accepted query 未覆盖该检索子集、ungrounded/narrowing 或最终 unavailable/provider 缺证才写 coverage gap。完整必要特征和 carrier 保留为法律 provenance，不作自动检索分母。 |
+| selected screen/pscreen/compare 显示仍有检索方向 | 写 `search_work_pending=true`，当前 direct EPO v4（历史 v3 同样）按 Search 明确提供且已验证的 `retrieval_target_feature_ids` 解析并登记 `gap_source_routes`；缺失或非法字段由当前契约失败，不得静默回退完整 route。再启动该路由的优先来源；unavailable/unassessed 提升为 `need_fulltext` 时保持 work pending，全文成功 compare 后可清除，失败/放弃才明确写 `coverage_gap_exists=true`；只有 accepted query 未覆盖该检索子集、ungrounded/narrowing 或最终 unavailable/provider 缺证才写 coverage gap。完整必要特征和 carrier 保留为法律 provenance，不作自动检索分母。当前 round marker `4` 必须闭合 selected Search/Screen v4；marker `3` 仅用于历史 v3 兼容。 |
 | 路由优先来源 `gap_search` 无候选/失败/达上限后仍有目标缺口 | 对该 route 的相同 `target_features` 启动后备来源；不得写 `not_needed` |
 | 论文自动获取失败，其他论文轮次结束后仍有相关缺口 | 按 `paper-branch.md` 设置 `manual_fulltext` barrier，提示用户提供本地全文或明确放弃 |
 | `manual_fulltext` barrier blocked 且用户提供本地文件 | 以文件 SHA-256 创建对应论文的新 manual fetch attempt；身份通过后只创建该篇新 compare attempt，再计算 barrier |
