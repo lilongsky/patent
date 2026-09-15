@@ -9,6 +9,20 @@
 
 当前 patent gap 的 selected Search/Screen 若为直接 EPO v4，报告必须沿 coordinator 传入的 selected pointers 展示 EPO query 目的、accepted/zero-result/typed failure 状态、候选 ranking provenance 和必要的检索局限；raw evidence 的路径与 SHA-256 只作为 manifest provenance 使用，不能把 Search/Screen 摘要筛选升级为全文公开或法律结论。历史 v2/v3/PatSnap evidence 继续按其原合同标注。
 
+## Contract-6 MiniMax WebSearch 候选
+
+若案件含 contract-6 WebSearch loop 或 gap route，报告必须沿 coordinator 传入的
+selected result/receipt pointer 披露其 `provider_status`、`outcome`、查询数量和终止
+原因；`accepted`、`zero_results`、`provider_failure`、`transport_failure` 和
+`service_failure` 必须分别保留语义，失败不得写成无结果。网页 title、URL、snippet、
+`published_at` 和 `provider_raw` 只属于候选来源 provenance，不能直接进入 coverage、
+NPL/D1/D2、Compare 或法律结论。
+
+只有通过现有 exact URL `external_document` Fetch、身份/公开日/完整文本校验并被
+selected 的结果，才能由 Compare 逐特征引用。Judge/Report 必须等所有已启动网页
+候选的 Fetch/Compare 和其他相关 Fetch/Compare 都到达终态；详细 state、receipt 和
+绑定字段见 [web-search-fallback.md](../../patent-workflow/references/web-search-fallback.md)。
+
 发布门：`report.md` 最后一个非空行必须是固定结束标记 `<!-- REPORT_END -->`，且不得有未闭合的 fenced code block 或行内反引号。报告必须先在 attempt-local draft 中完成 `report.json`、证据 manifest、selected Judge 一致性和本规则校验，再由 coordinator 原子替换根目录报告。
 
 ## report.md 必须体现
@@ -93,7 +107,7 @@ coordinator 将同一清单作为案件级 report attempt 的显式输入；`rep
 
 coordinator 读取 `workflow_state.json` 并生成 `report.json`。`report` agent 不读取 state 或 `report.json`，只读取任务消息明确传入的 selected `task_info_file`、`feature_result_file`、`compare_result_files`、`judge_result_file`、独立传入的 `follow_up_search` payload 和可选 `review_support_files`；需要核对引文时，只读取对应 compare 明确记录并由 coordinator 传入的 `selected_fulltext_file`。不得扫描目录、按 mtime 或固定文件名猜测结果。
 
-检索局限必须按 `search_source_priority` 说明 novelty 顺序，并按每个 `gap_source_routes` 的实际缺口特征、来源顺序、切换结果和受控终止原因说明 gap 过程。禁止把 `paper_search_recommended=false` 写成未检索论文的原因，也禁止把 `confirmed_partial=false` 写成不存在检索缺口的原因。gap 后备来源未执行时，只能说明该 route 的优先来源已完整覆盖，并引用其 `completion_reason: "covered_by_preferred_source"`。
+检索局限必须按 `search_source_priority` 说明 novelty 顺序，并按每个 `gap_source_routes` 的实际缺口特征、来源顺序、切换结果和受控终止原因说明 gap 过程。Contract-6 route 还要说明 `source_progress.web`、WebSearch result/receipt 的 typed outcome 以及候选是否完成 exact Fetch/Compare；不得把 `zero_results` 或 provider/transport/service failure 合并为同一“未找到”。禁止把 `paper_search_recommended=false` 写成未检索论文的原因，也禁止把 `confirmed_partial=false` 写成不存在检索缺口的原因。gap 后备来源未执行时，只能说明该 route 的优先来源已完整覆盖，并引用其 `completion_reason: "covered_by_preferred_source"`。
 
 ## 写作要求
 

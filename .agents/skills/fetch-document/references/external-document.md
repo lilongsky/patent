@@ -18,7 +18,21 @@ Do not search for substitutes or related documents.
    - HTML: extract the document body and normalize to Markdown in `candidate_file`.
    - Markdown/TXT: remove obvious navigation noise and write the candidate.
 3. If no local file is available, try only the exact registered URL. Do not expand into keyword or title search.
+   For a contract-6 WebSearch candidate, the coordinator supplies the exact URL
+   and a `web_search_binding`; use that URL byte-for-byte. HTTP and HTTPS are
+   both valid for this explicit WebSearch path. The binding must contain exactly
+   `result_file`, `result_sha256`, `round_id`, `candidate_id`, and `url`, and must
+   point to the selected accepted WebSearch result.
 4. Verify that the candidate is readable and corresponds to the registered object, then promote it to `fulltext_output_file` only after the staged-output hash check.
+   A Web-bound success must also record `identity_check` with exactly
+   `status`, `expected_title`, `observed_title`, `title_match`,
+   `evidence_location`, and `evidence_quote`; the quote must contain the
+   observed title and occur in the fetched fulltext. Record `publication_date`
+   as `YYYYMMDD` and `publication_date_evidence` with exactly `source`,
+   `location`, and `quote`; use `source: "selected_fulltext"`, require the date
+   to precede the case cutoff, and require the quote containing that date to
+   occur verbatim in the fetched fulltext. Candidate snippet/title/date fields
+   do not prove identity or publication date.
 5. If acquisition, parsing, identity, or readability cannot be established, return `partial` or `failed`; never fabricate content.
 
 ## Output
@@ -26,3 +40,14 @@ Do not search for substitutes or related documents.
 Use only the generated result template from the parent Skill. For a local source, set `source_path` to the exact `manual_inputs/external_document/<sha256>.<suffix>` path returned by staging and keep it in the state attempt's `input_files`; for a URL source, record the exact HTTPS URL used.
 
 Do not decide date admissibility, evidence strength, D1/D2 status, or legal effect.
+
+## Contract-6 WebSearch candidate path
+
+The WebSearch result remains a candidate-only provenance record. The only legal
+workflow bridge is an exact URL `external_document` Fetch bound to the selected
+Web result. Use `source_type: "web_search"`, `external_doc_id: "web_<slug>"`,
+`doc_id: "NPL:web_<slug>"`, and task key `fetch_NPL_web_<slug>`. After the
+identity, publication-date, and complete-text checks above pass, coordinator may
+select this Fetch for root Compare, which uses `doc_type: "external_document"`
+and the existing NPL namespace. Never promote a snippet or candidate metadata
+directly to Compare or evidence.

@@ -82,3 +82,6 @@ attempt-local `output_file` 是本 attempt 的唯一业务输出；最终响应�
 一期不得评价主动修改是否超范围，也不得写出第 33 条的 clear/serious_issue、依据或结论；缺少或错配上述 basis/hash 时停止成文。报告仍需完整披露前置文本审查的输入身份/完整性、清楚性、说明书支持性和 gate；材料阻断时只能报告已确认事实、阻断原因和后续所需材料。普通模式的报告合同保持不变。
 
 '''
+
+[mcp_servers.minimax]
+enabled = false
