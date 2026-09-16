@@ -128,6 +128,30 @@ not be added to the project or global config; Codex does not allow combining
 it with `--sandbox`. A default non-interactive run that keeps
 `approval_policy = "never"` can reject an MCP call before the service sees it.
 
+The parent invocation remains the authority for approval and sandbox settings.
+In Codex 0.154.0, the role overlay projects only its bounded role fields; the
+`approval_policy = "never"` and `sandbox_mode = "danger-full-access"` lines in
+the Fetch, Search, and other role TOMLs do not override a parent launched with
+`--approve-for-me`. That parent setting is propagated to the child as
+`approval_policy = "on-request"`, automatic review, and
+`sandbox_mode = "workspace-write"`. The role prose and dispatch contract still
+decide which role may call `web_history`; this is only the machine approval and
+sandbox inheritance rule. The source order is recorded in the pinned Codex
+role implementation and in the child-spawn and CLI flag sources
+[`child_config.rs`](https://github.com/openai/codex/blob/50d77959bf927293c4b5ddcca81d05331ae582ea/codex-rs/core/src/agent/child_config.rs)
+and
+[`shared_options.rs`](https://github.com/openai/codex/blob/50d77959bf927293c4b5ddcca81d05331ae582ea/codex-rs/utils/cli/src/shared_options.rs),
+all pinned to the commit cited above.
+
+`--ephemeral` disables session persistence. If automatic review starts
+Guardian in that mode, a warning such as `failed to refresh guardian trunk
+rollout snapshot: Session persistence is disabled` is non-fatal: the current
+review outcome is returned, but the completed review cannot be committed for
+later persistent Guardian trunk or fork-history reuse. Long case runs that may
+need repeated approvals should omit `--ephemeral` so that review history can be
+persisted. The short invalid-URL smoke command above may keep `--ephemeral` to
+avoid persisting a smoke session.
+
 ## Fetch result contract
 
 The existing `web_search_binding` remains exact and unchanged:
