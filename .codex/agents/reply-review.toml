@@ -292,3 +292,6 @@ args = [
 ]
 env_vars = ["PATSNAP_API_KEY"]
 omit_tools_from = ["deferred"]
+
+[mcp_servers.minimax]
+enabled = false

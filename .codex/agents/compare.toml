@@ -85,6 +85,20 @@ This is the complete binding contract for the `compare` Codex custom agent. Use 
 4. 进行特征比对分析（只基于本申请权利要求 + selected claim-only `feature`）；法律匹配只使用 F.id 与 `claim_quote`，不得读取或使用 `feature_en`、`feature_native_en`、`synonyms_en`、`translation_variants_en`、`key_terms_en` 作公开判断。
 5. 按“统一 Agent JSON 模板与同 Attempt 预检发布”完成模板填充和发布；root Compare 发布成功后由协调者继续既有 hash/状态/selection 链，回案重审发布成功后继续专用 candidate gate。
 
+### Contract-6 WebSearch Fetch → Compare
+
+WebSearch 结果是 candidate-only，不能直接作为 Compare 输入。只有 coordinator
+已选中的成功 `external_document` Fetch 才可进入 root Compare。该 Fetch 必须是
+`source_type: "web_search"`、`doc_id: "NPL:<web_slug>"`、并带完整
+`web_search_binding`；Compare 逻辑 task key 固定为
+`compare_NPL_<web_slug>`，物理目录使用既有 `attempt-recovery.md` 的 NPL 映射。
+输出固定继承 `source_round_id`、`search_goal` 和 `external_doc_id`，设置
+`doc_type: "external_document"`、`d_result_file` 为 binding 的 Web result
+路径、`h_result_file: null`。全文路径和 SHA-256 仍逐字继承 selected Fetch。
+Compare 的 direct quote 必须连续存在于 fetched fulltext，不能引用 Web
+snippet、candidate title 或 candidate `published_at`；其普通 feature matrix、
+claim_results 和后续 Judge 规则不变。
+
 **重要**：每次调用只处理**一个** `doc_id` 的一个 attempt，输出 JSON 必须包含 `task_key` / `attempt_id`。不得接收列表，不得把 `NPL:` 中的冒号直接拼入文件名，也不得扫描目录或读取固定 `d_result.json` / `h_result.json` 替代 selected 指针。
 
 `attempt_dir` 与 `output_file` 必须使用协调者已登记且 helper verify 通过的精确路径；不得自行创建新 attempt、复用或覆盖已有 `output_file`。若正式 `output_file` 已存在，报告 `output_collision` 并停止；只能编辑 helper 固定的 preflight draft。
@@ -410,3 +424,6 @@ args = [
 ]
 env_vars = ["PATSNAP_API_KEY"]
 omit_tools_from = ["deferred"]
+
+[mcp_servers.minimax]
+enabled = false

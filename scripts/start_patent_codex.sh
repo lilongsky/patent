@@ -22,4 +22,16 @@ if [[ -z "$CCLOAD_API_KEY" ]]; then
 fi
 export CODEX_HOME="$HOME/.codex-patent-cli"
 cd "$patent_root"
-exec codex --profile patent "$@"
+# The installed profile historically points every specialist at the original
+# checkout. Keep the profile/model selection in CODEX_HOME, but override only
+# the role config paths for this checkout on the CLI invocation. This avoids
+# mutating the global profile or copying a second role registry.
+typeset -a role_config_overrides
+role_config_overrides=(--profile patent)
+for role in feature search screen fetch compare judge report paper pscreen amendment-review reply-review reply; do
+  role_config_overrides+=(
+    -c
+    "agents.${role}.config_file=${patent_root}/.codex/agents/${role}.toml"
+  )
+done
+exec codex "${role_config_overrides[@]}" "$@"

@@ -81,6 +81,44 @@ Compare artifact。
 
 `review_support_document` 只能读取 `scripts/prepare_manual_input.py --kind review_support_document` 返回的 case-relative 不可变文件和 SHA-256。它只做本地解析/OCR并生成 Markdown；不得联网、检索替代来源、评估公开日、比对特征或决定证据效力。成功结果固定使用 `classification: "review_support"`，协调者只可登记到 `review_support_documents` 并通过显式 `review_support_files` 指针供下游作辅助上下文。
 
+### Contract-6 WebSearch candidate Fetch
+
+当 coordinator 指定 `source_type: "web_search"` 和唯一 `web_search_binding` 时，
+这是一个从已接受 WebSearch candidate 派生的 `external_document` Fetch。只允许
+使用 binding 中的 exact HTTP/HTTPS URL；不得改 URL、扩展搜索或把 snippet 当全文。
+逻辑 task key 固定为 `fetch_NPL_{external_doc_id}`，其中
+`external_doc_id` 是 `web_<lowercase_safe_slug>`，`doc_id` 固定为
+`NPL:{external_doc_id}`，method 为 `exact_url` 或 `exact_url_pdf_ocr`。
+binding 必须逐字包含 `result_file`、`result_sha256`、`round_id`、`candidate_id`、
+`url` 五个字段，并指向 state selected 且 `outcome: "accepted"` 的 Web result。
+
+成功结果除既有 external_document 字段外，必须写入并从正式全文核验：
+
+```json
+"identity_check": {
+  "status": "passed",
+  "expected_title": "<selected candidate title>",
+  "observed_title": "<title in fetched text>",
+  "title_match": true,
+  "evidence_location": "document title",
+  "evidence_quote": "<verbatim title quote>"
+},
+"publication_date": "YYYYMMDD",
+"publication_date_evidence": {
+  "source": "selected_fulltext",
+  "location": "publication metadata",
+  "quote": "<verbatim quote containing YYYYMMDD>"
+}
+```
+
+`publication_date` must precede the selected case cutoff. Both evidence quotes must
+occur verbatim in the fetched fulltext. The normalized `publication_date` uses
+`YYYYMMDD`; the date quote may preserve the page's explicit `YYYY-MM-DD`,
+`YYYY/MM/DD`, or compact `YYYYMMDD` spelling and must denote the same real date.
+Candidate `published_at`, title, or snippet does not establish either check. Publish
+only complete readable text, then let the existing Compare validator consume that
+selected fulltext.
+
 目标专利模式必须输出 `"mode": "target_patent"`。申请号入口必须先由 helper 返回唯一 CN A，并打开该候选 Google Patents 页核验标准化 `applicationNumber`；已知公开号且另有预期申请号时，使用 `--publication-number` 和 `--expected-application-number` 直接打开该页并同样硬核验，不能省略该页校验。仅当任务明确给出 task-relative `local_pdf_path` 时，按 `fetch-document` 的本地精确公开件分支从该 PDF 核验公开号、申请号和标题，且不得联网。零命中、歧义或不符时保留 failed/partial attempt、`file_path: null`，不得调用其他来源或把申请号当 `doc_id`。成功目标结果的 `task_id` 与 `doc_id` 都必须是解析出的 CN A 公开号（申请号只留在 identity 字段），还必须写入 `claims_count` 和 `claims_section`：`status: "complete"`、`source: "selected_fulltext"`、完整 `claim_numbers: [1..claims_count]`、`section_boundary: "heading"|"eof"`。这只是来源声明，协调者仍须从 selected 全文机械提取并核对；本地无法证明外部来源本身没有漏尾时不得声称已独立证明。`fetch` 只返回可核验著录数据；`task_info.json` 由协调者读取 selected F/fulltext 后创建，`fetch` 不决定 `prior_art_cutoff_date`。
 
 ## 完成条件
@@ -102,3 +140,6 @@ material，也不得把输入写入 `documents`、D1/D2、NPL 或 `reply_rounds`
 绑定不确定时保持失败/阻断。
 
 '''
+
+[mcp_servers.minimax]
+enabled = false

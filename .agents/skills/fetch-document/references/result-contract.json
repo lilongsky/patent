@@ -106,6 +106,7 @@
         "local_image_ocr",
         "local_html",
         "local_text",
+        "exact_url",
         "exact_url_pdf_ocr",
         "existing_file"
       ]

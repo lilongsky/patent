@@ -83,6 +83,19 @@ args = [
 ]
 env_vars = ["EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"]
 
+[mcp_servers.minimax]
+command = "/opt/homebrew/bin/python3"
+args = [
+  "scripts/mcp_launcher.py",
+  "minimax",
+  "--",
+  "/opt/homebrew/bin/python3",
+  "mcp_servers_mac/minimax_websearch/main.py",
+]
+tool_timeout_sec = 120
+enabled_tools = ["web_search"]
+env_vars = ["MINIMAX_API_KEY", "MINIMAX_API_HOST", "MINIMAX_WEBSEARCH_TIMEOUT"]
+
 [mcp_servers.patsnap-search-mcp]
 command = "/opt/homebrew/bin/python3"
 enabled = false

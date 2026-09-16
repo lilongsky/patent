@@ -52,6 +52,7 @@
 | `AGENTS.md` | 所有 agent 共享的 workspace、attempt 与 selected-pointer 不变量 |
 | `.codex/agents/` | coordinator 与 12 个专业 Codex custom agent 的自包含业务合同 |
 | `.agents/skills/patent-workflow/` | 协调者按需加载的 state、attempt、专利轮次和论文分支合同；普通 subagent 不继承 |
+| `.agents/skills/patent-workflow/references/web-search-fallback.md` | contract-6 MiniMax WebSearch 最后来源、receipt、Fetch/Compare 绑定和迁移规则 |
 | `.agents/skills/fetch-document/` | `fetch` 按文献类型加载的单文献获取合同、结果模板和校验器 |
 | `.agents/skills/patent-evidence-output/` | 外部现有技术、公知常识与最终报告的显式 reference 路由 |
 | `.agents/skills/patent-evidence-output/references/external-prior-art.md` | 外部 `prior_art_literature.json` 接入和过期处理 |
@@ -123,6 +124,35 @@ python3 scripts/prepare_proactive_amendment_inputs.py \
 | DeepSeek-OCR-2 | PaddleOCR-VL 不可用时的本地 OCR（MCP 历史名称保持不变） | Python 服务在 `mcp_servers_mac/deepseek_ocr_lmstudio/`，调用 LM Studio 的 OpenAI 兼容接口；默认模型为 `paddleocr-vl-1.6-mlx` | `LMSTUDIO_OCR_BASE_URL`, `LMSTUDIO_OCR_MODEL_KEY`, `LMSTUDIO_OCR_CONTEXT_LENGTH` |
 | AMiner MCP | 论文标题检索、DOI/摘要补齐 | Python 服务在 `mcp_servers_mac/aminer_mcp/`，论文分支条件触发 | `AMINER_API_KEY` 或 `AMINER_TOKEN` |
 | Anna's Archive MCP | 按 DOI 下载 `pscreen` 放行论文全文 | 本仓库不提交平台二进制；由 `scripts/mcp_launcher.py` 注入调用者隔离的临时路径 | `ANNAS_SECRET_KEY`, `ANNAS_BASE_URL` |
+
+### MiniMax WebSearch 最后来源
+
+当前 checkout 内置了 repo-local MiniMax Token Plan WebSearch MCP adapter。它只向
+`search` 角色开放 `mcp__minimax__web_search`；其他角色保持禁用，hosted
+`web_search` 也保持禁用。MiniMax 是专利和论文来源都完成、仍需公开网页线索时的最后检索来源，
+不会替代 EPO 或论文检索，也不会自动把网页摘要当作现有技术证据。
+
+从当前 checkout 根目录启动：
+
+```bash
+./scripts/start_patent_codex.sh
+```
+
+首次配置时，在当前 checkout 使用被 Git 忽略的本地环境文件：
+
+```bash
+cp .codex/mcp.local.env.example .codex/mcp.local.env
+chmod 600 .codex/mcp.local.env
+```
+
+在该文件中填写 `MINIMAX_API_KEY`；`MINIMAX_API_HOST` 默认使用
+`https://api.minimax.cn`，`MINIMAX_WEBSEARCH_TIMEOUT` 可按需调整。真实值只放在这个
+权限为 `600` 的本地文件中，不要提交它。
+
+MiniMax 返回的是网页候选线索。需要纳入证据链时，必须把候选的精确 URL 交给既有
+`Fetch` 流程重新获取和核对，再由 `Compare` 进行逐特征比对；标题、snippet 或网页摘要本身
+不能直接作为 Fetch、Compare 或最终报告的证据。状态、receipt、失败类型和迁移规则见
+[WebSearch 最后来源流程合同](.agents/skills/patent-workflow/references/web-search-fallback.md)。
 
 ### 直接 EPO Gap Search v4
 
@@ -340,6 +370,7 @@ python3 scripts/validate_workflow_contract.py --task "/absolute/path/to/workspac
 8. 最终必须同时输出 `report.json` 和有效的纯 Markdown `report.md`；每个 selected F 在 compare 中恰好出现一次，Compare 还必须按权利要求输出由必要 F 机械派生的 `claim_results`，全局匹配列表只能由其稳定去重派生；只有 `direct_quote` 可称为逐字原文，`faithful_summary` 必须标为忠实概括，报告不得改变 compare 状态或 judge 结论。
 9. 论文 `novelty_search` 最多 3 轮、论文 `gap_search` 最多 2 轮；连续 2 轮无新增价值时受控终止。
 10. 报告 attempt 登记 running marker 后，先用 `scripts/prepare_report_manifest.py --follow-up-context` 做无文件写入的门控发现，再由 coordinator 独立构建中英文建议并写入 base manifest；随后运行通常的 manifest 准备命令做校验/规范化，并把其返回的 payload 传给 `report`。发现阶段的空 suggestions 不可发布；user-instruction skip 单独不证明补充检索已运行。schema-2 报告必须含 `follow_up_search`，已完成的 schema-1 报告可继续读取。
+11. 新案件使用 contract 6；专利和论文都终止后仍有实际目标时，只有 `search` 角色可启动一次 MiniMax 最后来源。网页候选必须经过 exact URL Fetch 和 Compare，失败类型与 zero result 分开记录。旧 contract 4/5 完成案件继续可读，只有恢复新的检索工作时才迁移；详见 [WebSearch 最后来源流程合同](.agents/skills/patent-workflow/references/web-search-fallback.md)。
 
 提交前可运行静态合同校验（用于检查 Codex agent 声明、关键合同标记和旧 workspace 记录，不代替真实 provider/MCP 验收）：
 

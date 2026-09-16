@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+START = ROOT / "scripts" / "start_patent_codex.sh"
+ORIGINAL_ROOT = ROOT.parent / "patent"
+
+
+class MiniMaxWorktreeStartupTest(unittest.TestCase):
+    """Exercise the launcher boundary with a fake Codex executable.
+
+    The test deliberately observes the child process rather than grepping the
+    launcher.  A stale profile can still contain valid TOML while loading the
+    original checkout at runtime, which would make this integration silently
+    ignore the MiniMax/service changes in the new worktree.
+    """
+
+    def test_launcher_executes_codex_from_this_checkout_with_role_overrides(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="minimax-startup-") as raw:
+            sandbox = Path(raw)
+            checkout = sandbox / "checkout"
+            fake_home = sandbox / "home"
+            fake_bin = sandbox / "bin"
+            capture = sandbox / "capture"
+            gateway_env = fake_home / ".config" / "patent-ccload" / "patent.env"
+            fake_codex = fake_bin / "codex"
+            fake_start = checkout / "scripts" / "start_patent_codex.sh"
+            fake_local_env = checkout / ".codex" / "mcp.local.env"
+            fake_agents = checkout / ".codex" / "agents"
+            roles = {
+                "amendment-review",
+                "compare",
+                "feature",
+                "fetch",
+                "judge",
+                "paper",
+                "pscreen",
+                "reply",
+                "reply-review",
+                "report",
+                "screen",
+                "search",
+            }
+            gateway_env.parent.mkdir(parents=True)
+            fake_bin.mkdir()
+            fake_start.parent.mkdir(parents=True)
+            fake_agents.mkdir(parents=True)
+            shutil.copy2(START, fake_start)
+            for role in roles:
+                (fake_agents / f"{role}.toml").write_text(
+                    f"# dummy role config for {role}\n", encoding="utf-8"
+                )
+            fake_local_env.write_text(
+                "MINIMAX_API_KEY=unit-test-placeholder\n", encoding="utf-8"
+            )
+            gateway_env.write_text("CCLOAD_API_KEY=unit-test-placeholder\n", encoding="utf-8")
+            gateway_env.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            fake_codex.write_text(
+                "#!/bin/sh\n"
+                "printf '%s\\n' \"$PWD\" > \"$CAPTURE_FILE.cwd\"\n"
+                ": > \"$CAPTURE_FILE.argv\"\n"
+                "for arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"$CAPTURE_FILE.argv\"; done\n"
+                "printf '%s\\n' \"$CODEX_HOME\" > \"$CAPTURE_FILE.codex_home\"\n",
+                encoding="utf-8",
+            )
+            fake_codex.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "HOME": str(fake_home),
+                    "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "CAPTURE_FILE": str(capture),
+                }
+            )
+            completed = subprocess.run(
+                [str(fake_start), "--acceptance-sentinel", "value"],
+                cwd=sandbox,
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            child_cwd = (sandbox / "capture.cwd").read_text(encoding="utf-8").strip()
+            argv = (sandbox / "capture.argv").read_text(encoding="utf-8").splitlines()
+            codex_home = (sandbox / "capture.codex_home").read_text(encoding="utf-8").strip()
+
+            self.assertEqual(Path(child_cwd).resolve(), checkout.resolve())
+            self.assertEqual(Path(codex_home).resolve(), (fake_home / ".codex-patent-cli").resolve())
+            self.assertIn("--profile", argv)
+            self.assertIn("patent", argv)
+            self.assertEqual(argv[-2:], ["--acceptance-sentinel", "value"])
+
+            joined = "\n".join(argv)
+            self.assertIn(str(checkout), joined)
+            self.assertIn(str(checkout / ".codex" / "agents"), joined)
+            self.assertNotIn(str(ORIGINAL_ROOT) + "/", joined)
+            self.assertNotIn("unit-test-placeholder", joined)
+
+            role_paths = {
+                Path(value.split("=", 1)[1]).resolve()
+                for index, value in enumerate(argv)
+                if index
+                and argv[index - 1] == "-c"
+                and "config_file=" in value
+                and "=" in value
+            }
+            self.assertEqual(
+                role_paths,
+                {
+                    (checkout / ".codex" / "agents" / f"{role}.toml").resolve()
+                    for role in roles
+                },
+            )
+
+    def test_repo_config_registers_local_minimax_adapter_and_keeps_patsnap_disabled(self) -> None:
+        config = tomllib.loads((ROOT / ".codex" / "config.toml").read_text(encoding="utf-8"))
+        servers = config.get("mcp_servers", {})
+        patsnap = servers.get("patsnap-search-mcp")
+        self.assertIsInstance(patsnap, dict)
+        self.assertIs(patsnap.get("enabled"), False)
+
+        minimax = next(
+            value
+            for name, value in servers.items()
+            if str(name).casefold() in {"minimax", "minimax-websearch"}
+        )
+        self.assertEqual(minimax.get("command"), "/opt/homebrew/bin/python3")
+        args = minimax.get("args")
+        self.assertIsInstance(args, list)
+        self.assertIn("minimax", args)
+        joined_args = " ".join(str(item) for item in args)
+        self.assertIn("mcp_servers_mac/minimax_websearch/main.py", joined_args)
+        self.assertIn("scripts/mcp_launcher.py", joined_args)
+        self.assertNotIn(str(ORIGINAL_ROOT), joined_args)
+        self.assertEqual(minimax.get("enabled_tools"), ["web_search"])
+        self.assertIn("MINIMAX_API_KEY", minimax.get("env_vars", []))
+
+
+if __name__ == "__main__":
+    unittest.main()

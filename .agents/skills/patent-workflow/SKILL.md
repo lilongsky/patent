@@ -15,8 +15,9 @@ Keep detailed coordinator contracts out of ordinary subagent contexts. Load only
 2. Before registering, launching, retrying, selecting, or abandoning any attempt, read [attempt-recovery.md](references/attempt-recovery.md).
 3. Before advancing a patent `search -> screen -> fetch -> compare` round, recomputing a patent gap, deduplicating documents, or evaluating the novelty/judge barrier, read [patent-rounds.md](references/patent-rounds.md).
 4. Before advancing `paper -> pscreen -> fetch -> compare`, switching paper/patent source order, or handling a manual-paper-fulltext barrier, read [paper-branch.md](references/paper-branch.md).
-5. Before importing a prior office action, amended claims, applicant statement, or routing a reply branch, read [reply-office-action.md](references/reply-office-action.md).
-6. Before starting an independent active-amendment review from public text plus amended claims, read [proactive-amendment.md](references/proactive-amendment.md).
+5. Before registering, launching, resuming, or terminalizing a contract-6 WebSearch goal or binding a WebSearch candidate to `external_document`, read [web-search-fallback.md](references/web-search-fallback.md).
+6. Before importing a prior office action, amended claims, applicant statement, or routing a reply branch, read [reply-office-action.md](references/reply-office-action.md).
+7. Before starting an independent active-amendment review from public text plus amended claims, read [proactive-amendment.md](references/proactive-amendment.md).
 
 仅在当前决策跨越边界时读取多个 reference。将这些 reference 视为 coordinator 合同：在委派消息中只传递 subagent 所需的最小 task-local 子集；不得要求 subagent 加载本 Skill 或其 coordinator reference。
 
