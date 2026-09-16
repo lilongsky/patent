@@ -14,6 +14,7 @@ this module never reads a global client configuration or searches a workspace.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import socket
@@ -175,6 +176,10 @@ def _provider_request(
         status = exc.code
         try:
             raw_body = exc.read()
+        except http.client.HTTPException as read_exc:
+            raise MiniMaxTransportError(
+                f"MiniMax transport failure: {_safe_text(read_exc, api_key)}"
+            ) from read_exc
         except OSError:
             raw_body = b""
         body = _decode_public_body(raw_body, api_key)
@@ -182,7 +187,7 @@ def _provider_request(
             f"MiniMax HTTP error {status}: {_safe_text(body, api_key)}",
             {"http_status": status, "body": body},
         ) from exc
-    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+    except (http.client.HTTPException, urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
         raise MiniMaxTransportError(
             f"MiniMax transport failure: {_safe_text(exc, api_key)}"
         ) from exc

@@ -94,6 +94,17 @@ uv run --cache-dir /private/tmp/patent-minimax-uv-cache \
 - 原目录 `/Users/longskyli/Desktop/Codex/patent` 的 Git 状态仍干净；本次分支为 `codex/minimax-websearch-fallback`。
 - `.codex/mcp.local.env` 权限为 `600`，并确认被 Git 忽略；临时检查记录同样未进入交付内容。
 
+### PR #10 审查修复与回归
+
+- PR：[#10](https://github.com/lilongsky/patent/pull/10)，目标分支 `runtime/codex`。
+- 按用户要求由 Astra high 独立审查，主 agent 分配修复并复核结果；生产修复和回归测试继续由 Luna Max 执行。
+- 修复已覆盖目标仍可启动 WebSearch、`not_needed` 跳过未解决目标、失败结果绕过回执校验，以及截断 HTTP 响应导致 MCP 退出四类问题。
+- WebSearch 的结束轮次现在必须绑定唯一、已登记且状态一致的 terminal attempt；未知结果指针、仍在运行或已中断的 attempt 不能关闭检索。未被结束轮次引用的历史 runtime failure 保持可读。
+- 使用真实本地 HTTP 服务验证响应截断后的 typed failure、immutable receipt，以及同一 MCP 进程后续调用成功。
+- 新增负例已在旧提交的独立副本上验证能发现缺陷；合法失败 draft 的正式 preflight/publish、能力缺失检查点、历史失败恢复和已有全文比对路径继续通过。
+- 最终完整 pytest：**914 passed，688 subtests passed，33.51 秒**；Web fallback 定向验收 **44 passed，29 subtests passed**；适配器定向测试 **13 passed**。
+- `python3 scripts/validate_workflow_contract.py` 返回 `workflow contract: OK`；`git diff --check` 通过。
+
 ### 官方接口依据
 
 - [MiniMax 文档索引](https://platform.minimaxi.com/docs/llms.txt)：用户提供的官方入口，当前重定向至 `platform.minimax.cn`。

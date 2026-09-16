@@ -7250,6 +7250,12 @@ def validate_gap_source_routes(
                         f"{label} covered_by_preferred_source requires web not_needed",
                         errors,
                     )
+                    if "remaining_feature_ids" in route:
+                        require(
+                            route.get("remaining_feature_ids") == [],
+                            f"{label} covered_by_preferred_source requires an empty remaining_feature_ids projection",
+                            errors,
+                        )
             elif completion_reason == "both_sources_terminated":
                 require(
                     preferred_progress in GAP_SOURCE_TERMINAL_STATUSES
@@ -7880,7 +7886,42 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                     f"{state_path}: amendment-review attempt {task_key!r}/{attempt_id} claim_anchor_sha256 must be SHA-256",
                                     errors,
                                 )
-                    if attempt.get("status") in {"completed", "late_completed", "superseded"}:
+                    # A real provider/transport/service failure is still a
+                    # terminal WebSearch result and must carry the same
+                    # immutable result/receipt provenance as a successful
+                    # round.  Capability-unavailable checkpoints deliberately
+                    # remain ``running`` with their marker, so they do not
+                    # enter this branch and retain the existing recovery path.
+                    terminal_web_failure = (
+                        task.get("agent") == "search"
+                        and WEB_FALLBACK.web_task_is_candidate_source(task)
+                        and attempt.get("status") in {"failed", "blocked"}
+                        and WEB_FALLBACK.web_terminal_attempt_is_round_closure(state, task_key, attempt)
+                    )
+                    if terminal_web_failure:
+                        require(
+                            isinstance(output_file, str),
+                            f"{state_path}: terminal WebSearch attempt {task_key!r}/{attempt_id} lacks output_file",
+                            errors,
+                        )
+                        if result_path is not None:
+                            result = load_json(result_path, errors)
+                            if result is not None and attempt_dir is not None:
+                                require(result.get("task_key") == task_key, f"{result_path}: task_key mismatch", errors)
+                                require(result.get("attempt_id") == attempt_id, f"{result_path}: attempt_id mismatch", errors)
+                                WEB_FALLBACK.validate_web_search_result(
+                                    task_dir,
+                                    attempt_dir,
+                                    result_path,
+                                    task_key,
+                                    attempt_id,
+                                    task,
+                                    attempt,
+                                    state,
+                                    result,
+                                    errors,
+                                )
+                    elif attempt.get("status") in {"completed", "late_completed", "superseded"}:
                         require(isinstance(output_file, str), f"{state_path}: completed attempt {task_key!r}/{attempt_id} lacks output_file", errors)
                         if result_path is not None:
                             if is_report or is_reply:

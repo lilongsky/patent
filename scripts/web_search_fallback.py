@@ -267,7 +267,12 @@ def _novelty_web_eligible(state: Mapping[str, Any]) -> bool:
         return False
     if not (_source_terminal(patent.get("status")) and _source_terminal(paper.get("status"))):
         return False
-    if web.get("status") in {"completed", "failed", "blocked", "not_needed"}:
+    # A terminal Web loop is immutable.  ``not_needed`` remains eligible for
+    # this calculation because the state may have mislabeled an unsatisfied
+    # target; the coverage and pending-work checks below decide whether that
+    # label is actually justified.  Completed/failed/blocked rounds cannot be
+    # started again.
+    if web.get("status") in {"completed", "failed", "blocked"}:
         return False
     # A completed source advertises an incomplete novelty search by its
     # controlled termination reason or explicit coverage flag.  A pending
@@ -345,11 +350,92 @@ def _gap_web_eligible(
     progress = route.get("source_progress")
     if not isinstance(progress, Mapping):
         return False
-    if progress.get("web") in {"completed", "failed", "blocked", "not_needed"}:
+    # As with novelty, a bare ``not_needed`` marker cannot hide a remaining
+    # target.  Explicit user skip is handled below; an actually terminal Web
+    # round remains immutable and is never started again.
+    if progress.get("web") in {"completed", "failed", "blocked"}:
         return False
     if route.get("completion_reason") in {"covered_by_preferred_source", "user_instruction_skip_search"}:
         return False
     return _source_terminal(progress.get("paper")) and _source_terminal(progress.get("patent"))
+
+
+def _web_start_eligible(
+    state: Mapping[str, Any],
+    goal: object,
+    route_id: object,
+    *,
+    task_dir: Path | None = None,
+) -> bool:
+    """Return whether a new Web round still has an actual target.
+
+    ``_validate_source_barrier`` only answers the ordering question (whether
+    the two preferred sources are terminal).  This second gate is deliberately
+    applied only while a round is being started or preflighted.  A terminal
+    Web result may remain valid after its downstream Fetch/Compare updates the
+    current coverage projection.
+    """
+
+    if goal == "novelty_search":
+        return _novelty_web_eligible(state)
+    if goal != "gap_search" or not isinstance(route_id, str):
+        return False
+    routes = state.get("gap_source_routes")
+    route = routes.get(route_id) if isinstance(routes, Mapping) else None
+    return isinstance(route, Mapping) and _gap_web_eligible(route, state, task_dir=task_dir)
+
+
+def web_terminal_attempt_is_round_closure(
+    state: Mapping[str, Any],
+    task_key: object,
+    attempt: Mapping[str, Any],
+) -> bool:
+    """Identify the failed attempt that closes the current Web round.
+
+    A task can retain failed historical attempts while a later attempt is
+    running or selected.  Only the attempt named by the current terminal
+    round's immutable ``result_file`` is required to carry a terminal Web
+    result and receipts; unrelated runtime failures keep their existing
+    recovery semantics.
+    """
+
+    if not isinstance(task_key, str) or attempt.get("status") not in {"failed", "blocked"}:
+        return False
+    output_file = attempt.get("output_file")
+    if not _nonempty_string(output_file):
+        return False
+    rounds = state.get("web_search_rounds")
+    if not isinstance(rounds, Mapping):
+        return False
+
+    def matching_round(round_id: object) -> bool:
+        if not isinstance(round_id, str):
+            return False
+        round_state = rounds.get(round_id)
+        return (
+            isinstance(round_state, Mapping)
+            and round_state.get("source") == "web"
+            and round_state.get("web_search_task_key") == task_key
+            and round_state.get("status") in {"completed", "failed", "blocked"}
+            and round_state.get("result_file") == output_file
+        )
+
+    loops = state.get("web_search_loops")
+    novelty = loops.get("novelty_search") if isinstance(loops, Mapping) else None
+    if isinstance(novelty, Mapping) and matching_round(novelty.get("round_id")):
+        return True
+
+    routes = state.get("gap_source_routes")
+    if isinstance(routes, Mapping):
+        for route in routes.values():
+            if not isinstance(route, Mapping):
+                continue
+            progress = route.get("source_progress")
+            if not isinstance(progress, Mapping):
+                continue
+            if matching_round(route.get("web_round_id")):
+                return True
+    return False
 
 
 def validate_web_search_state(
@@ -420,10 +506,10 @@ def validate_web_search_state(
             if (
                 route.get("status") == "completed"
                 and route.get("completion_reason") == "both_sources_terminated"
-                and web_progress == "not_started"
+                and web_progress in {"not_started", "not_needed"}
                 and _gap_web_eligible(route, state, task_dir=state_path.parent)
             ):
-                _error(errors, route_label, "completed gap route with remaining targets must run WebSearch or use covered_by_preferred_source")
+                _error(errors, route_label, "completed gap route with remaining targets must run WebSearch or record a valid coverage/skip basis")
             pointer = _route_web_pointer(route)
             if web_progress in {"running", "completed", "failed", "blocked"}:
                 _require(pointer is not None, errors, route_label, "terminal/running web progress requires web_round_id")
@@ -492,6 +578,13 @@ def _validate_loop(
         _require(outcome in FAILURE_OUTCOMES or status == "blocked", errors, loop_label, "failed loop requires a typed provider failure outcome")
         if status == "failed":
             _require(loop.get("provider_status") in {"error", "failed"}, errors, loop_label, "failed loop provider_status must be error")
+    if status == "not_needed":
+        _require(
+            not _novelty_web_eligible(state),
+            errors,
+            loop_label,
+            "novelty WebSearch cannot be not_needed while an actual target remains",
+        )
     if status == "running":
         source_loops = []
         patent_loops = state.get("search_loops")
@@ -505,6 +598,12 @@ def _validate_loop(
             errors,
             loop_label,
             "WebSearch started before patent and paper sources were terminal",
+        )
+        _require(
+            _web_start_eligible(state, goal, None),
+            errors,
+            loop_label,
+            "WebSearch started without an actual unsatisfied target",
         )
 
 
@@ -531,6 +630,16 @@ def _validate_round(
             label,
             errors,
         )
+        _require(
+            _web_start_eligible(
+                state,
+                round_state.get("search_goal"),
+                round_state.get("gap_route_id"),
+            ),
+            errors,
+            label,
+            "WebSearch started without an actual unsatisfied target",
+        )
     result_file = _round_result_file(round_state)
     if status in {"completed", "failed", "blocked"}:
         _require(result_file is not None, errors, label, "terminal web round requires result_file")
@@ -538,7 +647,42 @@ def _validate_round(
         tasks = state.get("tasks")
         task_key = _round_task_key(round_state)
         task = tasks.get(task_key) if isinstance(tasks, Mapping) and isinstance(task_key, str) else None
-        _require(isinstance(task, Mapping) and task.get("agent") == "search", errors, label, "web round task must use the registered search role")
+        _require(
+            isinstance(task, Mapping)
+            and task.get("agent") == "search"
+            and task.get("search_source") in {"web", "web_search"},
+            errors,
+            label,
+            "web round task must use the registered WebSearch search role",
+        )
+        if status in {"completed", "failed", "blocked"} and isinstance(task, Mapping):
+            attempts = task.get("attempts")
+            matching_attempts = [
+                item
+                for item in attempts
+                if isinstance(item, Mapping) and item.get("output_file") == result_file
+            ] if isinstance(attempts, list) else []
+            _require(
+                isinstance(attempts, list),
+                errors,
+                label,
+                "terminal web round task attempts must be a registered array",
+            )
+            _require(
+                len(matching_attempts) == 1,
+                errors,
+                label,
+                "terminal web round result_file must identify exactly one registered attempt",
+            )
+            if len(matching_attempts) == 1:
+                attempt_status = matching_attempts[0].get("status")
+                compatible_statuses = {"completed", "late_completed"} if status == "completed" else {status}
+                _require(
+                    attempt_status in compatible_statuses,
+                    errors,
+                    label,
+                    "terminal web round result_file must identify an attempt with a compatible terminal status",
+                )
     if round_state.get("search_goal") == "gap_search":
         _require(_nonempty_string(round_state.get("gap_route_id")), errors, label, "gap web round requires gap_route_id")
     # A round pointer is a single-use state transition.  Its status must be
@@ -766,17 +910,29 @@ def validate_web_search_result(
     _require(status in {"completed", "failed", "blocked"}, errors, label, "WebSearch status is invalid")
     _require(outcome in OUTCOMES, errors, label, "WebSearch outcome is invalid")
     _require(task.get("agent") == "search" and task.get("search_source") in {"web", "web_search"}, errors, label, "WebSearch task must be a registered search task with search_source=web")
-    _require(attempt.get("attempt_id") == attempt_id and attempt.get("status") in {"completed", "late_completed", "failed", "blocked"}, errors, label, "WebSearch attempt is not a registered terminal attempt")
+    attempt_status = attempt.get("status")
+    _require(attempt.get("attempt_id") == attempt_id and attempt_status in {"completed", "late_completed", "failed", "blocked"}, errors, label, "WebSearch attempt is not a registered terminal attempt")
     state_tasks = state.get("tasks")
     state_task = state_tasks.get(task_key) if isinstance(state_tasks, Mapping) else None
     _require(isinstance(state_task, Mapping) and state_task.get("agent") == "search" and state_task.get("search_source") in {"web", "web_search"}, errors, label, "WebSearch task is not registered in workflow state")
     if isinstance(state_task, Mapping):
+        if attempt_status in {"failed", "blocked"}:
+            # A typed provider/transport/service failure is a terminal state
+            # transition, not a successful result whose task happened to be
+            # marked failed later.  Capability-unavailable checkpoints stay
+            # running and therefore never enter this terminal alignment gate.
+            _require(status == attempt_status, errors, label, "terminal WebSearch result status must match failed/blocked attempt status")
+            if state_task.get("status") is not None:
+                _require(state_task.get("status") == attempt_status, errors, label, "terminal WebSearch task status must match failed/blocked attempt status")
+            _require(state_task.get("selected_attempt") is None, errors, label, "failed/blocked WebSearch task must not select an attempt")
         state_attempts = state_task.get("attempts")
         state_attempt = next(
             (item for item in state_attempts if isinstance(item, Mapping) and item.get("attempt_id") == attempt_id),
             None,
         ) if isinstance(state_attempts, list) else None
         _require(isinstance(state_attempt, Mapping), errors, label, "WebSearch attempt is not registered in workflow state")
+        if attempt_status in {"failed", "blocked"} and isinstance(state_attempt, Mapping):
+            _require(state_attempt.get("status") == attempt_status, errors, label, "workflow state WebSearch attempt status does not match terminal failure")
         if preflight:
             _require(state_task.get("status") == "running", errors, label, "WebSearch preflight requires a running registered task")
             _require(state_task.get("selected_attempt") is None, errors, label, "WebSearch preflight task must not already be selected")
@@ -856,6 +1012,19 @@ def validate_web_search_result(
             _require(round_state.get("status") == status, errors, label, "result status does not match terminal web round status")
         if preflight:
             _require(round_state.get("status") == "running", errors, label, "WebSearch preflight requires a running state-owned web round")
+        if (
+            not preflight
+            and round_state.get("status") in {"completed", "failed", "blocked"}
+            and goal == "novelty_search"
+            and status in {"completed", "failed", "blocked"}
+        ):
+            loops = state.get("web_search_loops")
+            loop = loops.get("novelty_search") if isinstance(loops, Mapping) else None
+            if isinstance(loop, Mapping):
+                if loop.get("provider_status") is not None:
+                    _require(loop.get("provider_status") == provider_status, errors, label, "result provider_status does not match novelty WebSearch loop")
+                if status in {"failed", "blocked"}:
+                    _require(loop.get("outcome") == outcome, errors, label, "result failure outcome does not match novelty WebSearch loop")
     # The state-level gate covers loop source ordering.  Recheck it at the
     # immutable result boundary so a hand-edited state cannot make a web
     # result look eligible after the fact.
@@ -864,6 +1033,12 @@ def validate_web_search_result(
     # the existing exact external_document fetch and compare chain.
     if preflight or status == "running":
         _validate_source_barrier(state, goal, route_id, label, errors)
+        _require(
+            _web_start_eligible(state, goal, route_id, task_dir=task_dir),
+            errors,
+            label,
+            "WebSearch start requires an actual unsatisfied target; completed preferred-source coverage or a closed gap cannot start WebSearch",
+        )
     feature_ids = _selected_feature_ids(task_dir, state, errors)
     if _unique_strings(target_ids):
         _require(set(target_ids) <= feature_ids, errors, label, "WebSearch targets are not selected Feature ids")
