@@ -1240,6 +1240,54 @@ class WebFallbackAcceptanceTest(unittest.TestCase):
         WEB.validate_web_search_state(Path("workflow_state.json"), state, errors)
         self.assertTrue(any("gap" in error.lower() and "terminal" in error.lower() for error in errors), errors)
 
+    def test_gap_web_round_uses_route_sources_when_case_gap_loops_are_unstarted(self) -> None:
+        """A contract-6 gap route owns its source barrier.
+
+        The aggregate gap loop slots can still be ``not_started`` when this
+        route has exhausted both preferred sources.  WebSearch must be
+        accepted because the route is the unit that establishes eligibility.
+        """
+        state = self._state(web_status="running", web_goal="gap_search", web_progress="running")
+        state["search_loops"]["gap_search"] = {"status": "not_started"}
+        state["paper_search_loops"]["gap_search"] = {"status": "not_started"}
+        errors: list[str] = []
+        WEB.validate_web_search_state(Path("workflow_state.json"), state, errors)
+        self.assertEqual(errors, [], errors)
+
+    def test_gap_web_round_rejects_a_nonterminal_route_source_even_when_aggregate_loops_are_terminal(self) -> None:
+        state = self._state(web_status="running", web_goal="gap_search", web_progress="running")
+        state["search_loops"]["gap_search"] = {"status": "failed", "provider_status": "error", "outcome": "transport_failure"}
+        state["paper_search_loops"]["gap_search"] = {"status": "failed", "provider_status": "error", "outcome": "transport_failure"}
+        state["gap_source_routes"]["gap_route_001"]["source_progress"]["paper"] = "running"
+        errors: list[str] = []
+        WEB.validate_web_search_state(Path("workflow_state.json"), state, errors)
+        self.assertTrue(
+            any("terminal paper and patent route progress" in error for error in errors),
+            errors,
+        )
+
+    def test_novelty_web_round_still_uses_case_source_loops(self) -> None:
+        state = self._state(web_status="running", web_goal="novelty_search")
+        state["search_loops"]["novelty_search"] = {"status": "running"}
+        errors: list[str] = []
+        WEB.validate_web_search_state(Path("workflow_state.json"), state, errors)
+        self.assertTrue(
+            any("started before patent and paper sources were terminal" in error for error in errors),
+            errors,
+        )
+
+    def test_gap_web_round_rejects_missing_or_unknown_route_identity(self) -> None:
+        for route_id in (None, "gap_route_missing"):
+            with self.subTest(route_id=route_id):
+                state = self._state(web_status="running", web_goal="gap_search", web_progress="running")
+                state["web_search_rounds"]["web_round_001"]["gap_route_id"] = route_id
+                errors: list[str] = []
+                WEB.validate_web_search_state(Path("workflow_state.json"), state, errors)
+                self.assertTrue(
+                    any("gap" in error.lower() and "route" in error.lower() for error in errors),
+                    errors,
+                )
+
     def test_gap_final_gate_rejects_unstarted_and_in_flight_web_rounds(self) -> None:
         for status, progress in (("not_started", "not_started"), ("running", "running")):
             with self.subTest(status=status):

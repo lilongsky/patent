@@ -755,18 +755,39 @@ def _validate_source_barrier(
 ) -> None:
     """Reject WebSearch while source or downstream document work is active."""
 
-    source_loops: list[Mapping[str, Any]] = []
-    for field in ("search_loops", "paper_search_loops"):
-        loops = state.get(field)
-        loop = loops.get(goal) if isinstance(loops, Mapping) and isinstance(goal, str) else None
-        if isinstance(loop, Mapping):
-            source_loops.append(loop)
-    _require(
-        len(source_loops) == 2 and all(_source_terminal(loop.get("status")) for loop in source_loops),
-        errors,
-        label,
-        "WebSearch requires terminal patent and paper source loops",
-    )
+    if goal == "gap_search":
+        # Contract-6 gap routes own their paper/patent progress.  The case
+        # level gap loops are legacy/aggregate slots and may remain
+        # ``not_started`` while a specific route has already exhausted both
+        # sources.  Keep route identity strict so a missing or unknown route
+        # cannot bypass the ordering barrier.
+        if not isinstance(route_id, str) or not route_id:
+            _error(errors, label, "gap WebSearch requires a valid gap_route_id")
+        else:
+            routes = state.get("gap_source_routes")
+            route = routes.get(route_id) if isinstance(routes, Mapping) else None
+            progress = route.get("source_progress") if isinstance(route, Mapping) else None
+            _require(
+                isinstance(progress, Mapping)
+                and _source_terminal(progress.get("paper"))
+                and _source_terminal(progress.get("patent")),
+                errors,
+                label,
+                "gap WebSearch requires terminal paper and patent route progress",
+            )
+    else:
+        source_loops: list[Mapping[str, Any]] = []
+        for field in ("search_loops", "paper_search_loops"):
+            loops = state.get(field)
+            loop = loops.get(goal) if isinstance(loops, Mapping) and isinstance(goal, str) else None
+            if isinstance(loop, Mapping):
+                source_loops.append(loop)
+        _require(
+            len(source_loops) == 2 and all(_source_terminal(loop.get("status")) for loop in source_loops),
+            errors,
+            label,
+            "WebSearch requires terminal patent and paper source loops",
+        )
     barriers = state.get("barriers")
     manual = barriers.get("manual_fulltext") if isinstance(barriers, Mapping) else None
     if isinstance(manual, Mapping) and manual.get("status") == "blocked":
@@ -782,18 +803,6 @@ def _validate_source_barrier(
             attempts = task.get("attempts")
             if isinstance(attempts, list) and any(isinstance(item, Mapping) and item.get("status") == "running" for item in attempts):
                 _error(errors, label, f"WebSearch cannot start while {task_key!r} has a running attempt")
-    if goal == "gap_search" and isinstance(route_id, str):
-        routes = state.get("gap_source_routes")
-        route = routes.get(route_id) if isinstance(routes, Mapping) else None
-        progress = route.get("source_progress") if isinstance(route, Mapping) else None
-        _require(
-            isinstance(progress, Mapping)
-            and _source_terminal(progress.get("paper"))
-            and _source_terminal(progress.get("patent")),
-            errors,
-            label,
-            "gap WebSearch requires terminal paper and patent route progress",
-        )
 
 
 def _validate_receipt(
