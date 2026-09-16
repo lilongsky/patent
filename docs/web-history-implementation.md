@@ -52,7 +52,7 @@ Cover both user scenarios, before/same/after cutoff including UTC crossing, sour
 
 The starting reference is [Mearman/mcp-wayback-machine](https://github.com/Mearman/mcp-wayback-machine). This implementation uses date-bounded CDX queries and verifies the actual replay timestamp and source identity, because a closest-snapshot response alone does not establish that the page predates the selected cutoff. Common Crawl supplies a second source when Wayback provides no usable body. Both providers feed the same immutable receipt contract for the existing Fetch/Compare/Judge workflow.
 
-## Acceptance results
+## Initial acceptance results (superseded by closure verification below)
 
 - The full repository test run passed: **929 tests and 669 subtests**, including 30 new history service and workflow acceptance tests. The full log is retained locally at `workspace/web-history-development/attempts/history_tests/attempt_001/full_pytest.log`.
 - The actual registered launcher completed MCP initialization and exposed only `check_web_history` with the declared isolated dependencies.
@@ -63,7 +63,7 @@ The starting reference is [Mearman/mcp-wayback-machine](https://github.com/Mearm
 
 The new checkout starts with `./scripts/start_patent_codex.sh`. Its local runtime environment file is ignored and has mode `0600`; no global client configuration was changed.
 
-## Closure follow-up (in progress)
+## Closure follow-up (implementation verified; native integration blocked)
 
 The user authorized closing the gaps found in the subsequent integration audit. The starting commit is `44fb52e`, including MiniMax PR #10 and its review fixes; that baseline passed 944 tests and 688 subtests.
 
@@ -88,8 +88,24 @@ Required negative cases include omitted new dispatch decisions, a missing or for
 
 ### Closure verification
 
-- Final regression: **956 tests and 688 subtests passed**. The retained log is `workspace/web-history-development/attempts/history_closure_tests/attempt_001/full_pytest_final.log` (SHA-256 `ee845f6a610db573958580760e85f0a85bf4766785fdbd2d48b9cb6ea025e965`). Earlier failed runs remain available in that attempt directory.
-- Focused acceptance: **21 tests passed**, including actual Compare and Judge initialization/publication, Report manifest generation and Markdown validation, altered or missing history metadata, and an ordinary Judge with an empty history collection.
+- Latest full regression after the route-barrier fix: **960 tests passed**. The retained log is `workspace/web-history-development/attempts/history_closure_web_dispatch_tests/attempt_001/full-tests.log` (SHA-256 `d82927be9dd74d3a59c94e3fee8d0125ef361cf444fb3824cb211f025d314e36`). The preceding closure run passed 956 tests and 688 subtests; its log and earlier failed runs remain preserved under `attempts/history_closure_tests/attempt_001` in the development workspace.
+- Latest focused Web/history/dispatch acceptance: **103 tests passed**. This includes the 21 history acceptance tests covering actual Compare and Judge initialization/publication, Report manifest generation and Markdown validation, altered or missing history metadata, and an ordinary Judge with an empty history collection.
 - MiniMax/history/fallback specialization: **78 tests and 29 subtests passed**. Static workflow checks: **227 tests and 247 subtests passed**. The standalone workflow validator also returned `workflow contract: OK`.
-- The runtime probe reached the native service using invocation-local `--approve-for-me`. The default non-interactive `approval_policy = "never"` rejected the call before service execution. Project-level MCP visibility is shared; Fetch-only use is a workflow rule, not runtime tool isolation.
+- The top-level runtime probe reached the native service's early URL validation using invocation-local `--approve-for-me`; this does not establish Fetch specialist usability. The default non-interactive `approval_policy = "never"` rejected the call before service execution. Project-level MCP registration is shared; Fetch-only use is a workflow rule, not runtime tool isolation.
 - A separate real-input run for `CN110192206A` uses `workspace/web-history-live-acceptance-CN110192206A`; its runtime logs and final acceptance status are recorded separately under `workspace/web-history-development/attempts/history_closure_livecase/attempt_001`. A deterministic test pass does not establish that this real case completed.
+
+### Real-case runtime findings
+
+- The native case completed target Fetch, Feature, paper Search/Screen, one paper Compare, and two ordinary patent Search/Screen rounds. A comparative patent PDF was acquired, but OCR did not yield a selected fulltext. The case subsequently reached EPO v4 gap Search and MiniMax WebSearch dispatch. Neither gap Search produced an accepted official result, and this case has not yet exercised the history MCP or reached Judge/Report.
+- A separate, bounded OCR diagnostic reused the acquired PDF without altering the case. PaddleOCR returned a valid JSON-RPC tool error stating that its submission queue was full. DeepSeek did not return within the diagnostic's 145-second bound, which is shorter than its configured production timeout; that observation does not establish a production timeout. The earlier generic protocol errors remain distinct observations. Evidence is in `attempts/history_closure_ocr_call_diagnostic/attempt_001/result.json` beneath the development workspace.
+- The EPO registration pointed to an older binary in the original checkout. Commit `e62f3d6` switches the project registration to this worktree's launcher and rebuilt binary. Independent validation passed 189 tests and 237 subtests, the Go tests, and the standalone workflow validator. The already-running case retains its original startup registration; its results do not validate the replacement binary's native model-call path.
+- Native EPO and MiniMax calls were rejected by the Codex tool router. Specialists then used direct service/adapter paths; these are preserved as attempted workarounds and do not count as native MCP acceptance. A subsequent persistent Search session recorded a flat `function_call.name` of `mcp__minimax.web_search` with no namespace field, followed by `unsupported call`. Fetch emitted no tool call and reported no MCP handle; that report is not a registry dump. An invocation-only `mcp_optional_startup_grace_ms=0` comparison reproduced both observations, so no such production setting was added.
+- WebSearch dispatch preflight returned ready, but publication rejected the source-loop state. Offline diagnosis confirmed that the validator incorrectly required global gap loops to terminate even when the current route's sources were terminal. Commit `cd35c7e` makes gap WebSearch use its own route progress; novelty retains global loop checks, and manual-fulltext/in-flight-document barriers remain intact. Independent regression passed as recorded above. No unaccepted draft or workaround receipt is promoted to case evidence by the development supervisor.
+- The first real case ended at revision 49 with no active specialist and a recorded MiniMax `capability_unavailable` barrier. The supervisor verified all 13 selected result hashes against state. No history MCP, Web Fetch/Compare, Judge, or Report ran, and no final report exists. `attempts/history_closure_livecase/attempt_001/supervisor-review.json` records this review beneath the development workspace.
+- A bounded read-only ccLoad audit identified deployed revision `1a35c5ad4781f02a25852e9aa1587b4e8e5180bc`, but its matching source/object was unavailable locally. The binary contains namespace mapping symbols; this does not prove which conversion path handled the calls. The gateway's role in the failure remains unknown. Existing dirty gateway source and the running deployment were not changed.
+
+### Supervisor disposition
+
+The implementation and deterministic integration checks passed. Native end-to-end acceptance remains blocked. The current supervisor record is `workspace/web-history-development/supervisor-closure-acceptance.json` (SHA-256 `c2e8dc2bfd22ed0ab37aa07b1a733ba1b3771526a6028fcea7f122cc967601d3`); all 19 selected development result hashes were verified. Earlier acceptance and failed diagnostic artifacts remain preserved.
+
+Remaining work requires matching deployed source or a bounded request/response trace to locate the child MCP registration/call failure, followed by successful native Search/Fetch probes and a new immutable real-case attempt through historical Fetch, Compare, Judge and Report. The present test results must not be presented as proof that the whole system is operational.

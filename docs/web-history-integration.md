@@ -104,17 +104,19 @@ registration, including `enabled`, command, and arguments. A role TOML's
 `mcp_servers` table cannot enable, disable, or retarget that server; the same
 rule applies to the EPO registration used by Search. Keep project-level MCP
 paths checkout-relative so a worktree does not silently launch a sibling
-checkout's binary. The registered tool is therefore visible to every role in
-the same runtime. This
-is a native runtime visibility limit, not a coordinator-disabled state and not
-an invitation to add a bridge or global CLI override. The Fetch role's prose
-contract and dispatch validation remain the enforcement boundary: only Fetch
-may execute a coordinator-supplied history trigger, while Search/coordinator
-may provide the trigger and request parameters but must not call the history
-MCP. OCR continues through the existing `ocr_cli_bridge.py`; the history
-service only returns immutable archive artifacts and provenance.
+checkout's binary. Project registration is shared across roles in one runtime
+and cannot be isolated by a role TOML. That shared registration does not prove
+that every child actually receives a usable MCP handle; child capability must
+be observed at runtime. This is a native runtime visibility limit, not a
+coordinator-disabled state and not an invitation to add a bridge or global CLI
+override. The Fetch role's prose contract and dispatch validation remain the
+enforcement boundary: only Fetch may execute a coordinator-supplied history
+trigger, while Search/coordinator may provide the trigger and request
+parameters but must not call the history MCP. OCR continues through the
+existing `ocr_cli_bridge.py`; the history service only returns immutable
+archive artifacts and provenance.
 
-The limitation is recorded against the local CLI source at commit
+The limitation is recorded against the pinned public CLI source at commit
 `50d77959bf927293c4b5ddcca81d05331ae582ea`:
 [`role.rs`](https://github.com/openai/codex/blob/50d77959bf927293c4b5ddcca81d05331ae582ea/codex-rs/core/src/agent/role.rs)
 and
@@ -157,6 +159,33 @@ later persistent Guardian trunk or fork-history reuse. Long case runs that may
 need repeated approvals should omit `--ephemeral` so that review history can be
 persisted. The short invalid-URL smoke command above may keep `--ephemeral` to
 avoid persisting a smoke session.
+
+## Runtime acceptance status
+
+The bounded runtime checks below are recorded by immutable local artifacts
+(paths are relative to the repository root; SHA-256 values identify the files):
+
+- The top-level `web_history` smoke reached the service's early URL validation
+  and returned the expected invalid-URL failure before provider work:
+  `workspace/web-history-development/attempts/history_closure_runtime/attempt_001/fetch-permission-probe4.jsonl`
+  (`907b08fd183d6f3813534d93d44c16dbc153a9648453fe138109f6428d27fc62`).
+- The full CN110192206A case stopped at revision 49 on the MiniMax capability
+  blocker. No native Fetch history acquisition or downstream Judge/Report
+  completion is claimed:
+  `workspace/web-history-development/attempts/history_closure_livecase/attempt_001/last-message.md`
+  (`9306a105d325f3f96ec6bac460b177e288e891f94229f9bd33bf01c7b5e83656`).
+- In the persistent Search child, the raw `function_call.name` was
+  `mcp__minimax.web_search` (the dot form, without the configured double-
+  underscore namespace spelling) and the router returned `unsupported call`.
+  The Fetch child emitted no function call; its model-reported tool list had no
+  MCP handle, which is not a registry dump:
+  `workspace/web-history-development/attempts/history_closure_native_routing_probe/attempt_001/raw-session-audit.json`
+  (`4b65433f1aafc1530c331e2b4640ebcd9ce6e5fc1d4a40a5e3bbc568fba3ebf8`).
+- The persistent `mcp_optional_startup_grace_ms=0` comparison produced the
+  same Search rejection and Fetch capability absence, with no startup timeout
+  and no production configuration write:
+  `workspace/web-history-development/attempts/history_closure_native_routing_probe/attempt_002/result.json`
+  (`85fcf18f437b78d45a7db4105183755bce2c95bd5cf09733e6c78fc0df7a484f`).
 
 ## Fetch result contract
 
