@@ -62,3 +62,34 @@ The starting reference is [Mearman/mcp-wayback-machine](https://github.com/Mearm
 - Live receipts, raw artifacts and hashes remain under `workspace/web-history-development/attempts/history_service/attempt_001/`. These development outputs are ignored by Git.
 
 The new checkout starts with `./scripts/start_patent_codex.sh`. Its local runtime environment file is ignored and has mode `0600`; no global client configuration was changed.
+
+## Closure follow-up (in progress)
+
+The user authorized closing the gaps found in the subsequent integration audit. The starting commit is `44fb52e`, including MiniMax PR #10 and its review fixes; that baseline passed 944 tests and 688 subtests.
+
+Required outcomes:
+
+1. New Web candidate Fetch dispatches carry a machine-checked historical-query decision. Required queries and their URL/cutoff/mode cannot disappear through omitted optional result fields. Existing completed cases remain readable.
+2. Compare, Judge and Report consume history metadata derived from selected Fetch receipts. Their formal validation/publication paths reject missing or altered required evidence and temporal/coverage disclosures.
+3. The generic Fetch validator reuses the history validator when validating a history-enabled result; missing required context fails explicitly.
+4. Keep the native history MCP available to Fetch in the actual runtime. Codex 0.154 does not apply role-level MCP overrides: two specialist probes and the role-loader source established that a project-disabled server cannot be enabled by Fetch. Use project-level registration and Fetch-only workflow instructions/dispatch validation. MCP visibility is shared; do not claim runtime isolation of the coordinator or other specialists. Do not add an independent bridge or modify Codex to simulate unsupported role isolation.
+5. Remove conflicting instructions about nullable publication dates on archived bodies. Keep page publication dates, archive capture timestamps and retrieval times separate.
+6. Run focused positive/negative acceptance through the real dispatch/Fetch/Compare/Judge/Report scripts, then the full regression suite. Perform an isolated real-input acceptance run after selecting the public patent or user-supplied case; distinguish real provider/model execution from deterministic fixture tests.
+
+Ownership: `history_closure_core` owns shared business contracts and validators; `history_closure_runtime` owns runtime configuration and role/skill prose; `history_closure_tests` owns independent tests. The coordinator owns this plan, interface decisions, supervision, acceptance and git delivery. Development results use new immutable attempt directories beneath `workspace/web-history-development`.
+
+Closure acceptance distinguishes three types of evidence:
+
+- Deterministic integration: real project helpers and MCP service with controlled provider responses, including `prepare_agent_result.py --init/--publish` and Report publication. This verifies interfaces and rejection behavior; it is not a model-run patent review.
+- Runtime capability: the actual patent launcher and a real Fetch specialist must expose the intended tool. TOML parsing or an MCP handshake alone is insufficient.
+- Independent case: provisionally use public patent `CN110192206A` (priority `20170523`) in a new case root. Keep provider requests, actual model sessions, selected attempts and any runtime blockers explicit. Never represent fixture-written conclusions as actual specialist output.
+
+Required negative cases include omitted new dispatch decisions, a missing or forged receipt, altered URL/cutoff/mode, altered raw/body hashes, removed or changed Compare/Judge metadata, and omitted Report temporal/coverage disclosure. Compatibility cases include an unknown current-page date before Fetch, an explicit low-relevance decision, ordinary paper Fetch, completed legacy contract-6 attempts, and a verified early current page with no archive body.
+
+### Closure verification
+
+- Final regression: **956 tests and 688 subtests passed**. The retained log is `workspace/web-history-development/attempts/history_closure_tests/attempt_001/full_pytest_final.log` (SHA-256 `ee845f6a610db573958580760e85f0a85bf4766785fdbd2d48b9cb6ea025e965`). Earlier failed runs remain available in that attempt directory.
+- Focused acceptance: **21 tests passed**, including actual Compare and Judge initialization/publication, Report manifest generation and Markdown validation, altered or missing history metadata, and an ordinary Judge with an empty history collection.
+- MiniMax/history/fallback specialization: **78 tests and 29 subtests passed**. Static workflow checks: **227 tests and 247 subtests passed**. The standalone workflow validator also returned `workflow contract: OK`.
+- The runtime probe reached the native service using invocation-local `--approve-for-me`. The default non-interactive `approval_policy = "never"` rejected the call before service execution. Project-level MCP visibility is shared; Fetch-only use is a workflow rule, not runtime tool isolation.
+- A separate real-input run for `CN110192206A` uses `workspace/web-history-live-acceptance-CN110192206A`; its runtime logs and final acceptance status are recorded separately under `workspace/web-history-development/attempts/history_closure_livecase/attempt_001`. A deterministic test pass does not establish that this real case completed.

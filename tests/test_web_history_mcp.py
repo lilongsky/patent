@@ -26,16 +26,17 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE_PATH = ROOT / "mcp_servers_mac" / "web_history" / "main.py"
 if not SERVICE_PATH.is_file():
-    pytest.skip("web_history service is not present until the service worker lands", allow_module_level=True)
+    raise AssertionError(f"web_history service is missing: {SERVICE_PATH}")
 
 # ``main.py`` intentionally supports direct launcher execution, where the
 # sibling ``mcp_workspace.py`` is on ``sys.path``.  Mirror that launcher path
 # for package imports in the tests.
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "mcp_servers_mac"))
 try:
     SERVICE = importlib.import_module("mcp_servers_mac.web_history.main")
-except (ImportError, RuntimeError):
-    pytest.skip("web_history service is still being assembled", allow_module_level=True)
+except (ImportError, RuntimeError) as exc:
+    raise AssertionError("web_history service import failed") from exc
 
 
 class FakeResponse:

@@ -39,6 +39,18 @@ Do not search for substitutes or related documents.
    })
    ```
 
+   New dispatches carry `history_dispatch_version: 1`; the trigger is
+   machine-checked and includes `page_claim_before_cutoff` (boolean or null),
+   `high_relevance` (boolean), nullable claimed-date fields, and the exact
+   `relevance_basis` object. Preserve it as supplied. If the current-page
+   publication observation is not known at dispatch, leave the trigger's
+   page-claim/date fields null and let the checked post-Fetch projection
+   decide whether corroboration applies. That observation is separate from
+   selected archive publication metadata, archive capture time, and retrieval
+   time. An early verified current-page observation upgrades the trigger
+   regardless of `high_relevance`; `high_relevance: true` still selects the
+   wider pre-cutoff query.
+
    A page claim before cutoff requires `corroborate_claimed_date`; a
    `high_relevance: true` Search/coordinator trigger requires
    `find_pre_cutoff_version`, including when the current page claims a later
@@ -62,16 +74,23 @@ Do not search for substitutes or related documents.
    attempts in the Fetch artifact chain; the validator computes and checks the
    corresponding file hashes from the registered artifacts.
 
-5. Verify that the candidate is readable and corresponds to the registered object, then promote it to `fulltext_output_file` only after the staged-output hash check. A historical body may have a different title or no publication metadata; preserve `publication_date: null` and let Judge assess temporal admissibility from the page claim and the timestamp when the archive service captured the page. That archive timestamp must not be copied into `publication_date`.
-   A Web-bound success must also record `identity_check` with exactly
-   `status`, `expected_title`, `observed_title`, `title_match`,
-   `evidence_location`, and `evidence_quote`; the quote must contain the
-   observed title and occur in the fetched fulltext. Record `publication_date`
-   as `YYYYMMDD` and `publication_date_evidence` with exactly `source`,
-   `location`, and `quote`; use `source: "selected_fulltext"`, require the date
-   to precede the case cutoff, and require the quote containing that date to
-   occur verbatim in the fetched fulltext. Candidate snippet/title/date fields
-   do not prove identity or publication date.
+5. Verify that the candidate is readable and corresponds to the registered object, then promote it to `fulltext_output_file` only after the staged-output hash check. Every Web-bound success must record `identity_check` with exactly `status`, `expected_title`, `observed_title`, `title_match`, `evidence_location`, and `evidence_quote`; the quote must contain the observed title and occur in the fetched fulltext. Candidate snippet/title/date fields do not prove identity or publication date. Every new history dispatch must also explicitly record `current_page_publication_date` and `current_page_publication_date_evidence`; use a verified `YYYYMMDD` plus the exact `{source, location, quote}` evidence for the current-page observation, or `null`/`null` when no verifiable current-page date was obtained. `source: "selected_fulltext"` is valid when the selected fulltext is also the current page; an archive observation should identify the current-page source instead of pointing at selected archive text.
+   For a current exact-URL method (`exact_url` or `exact_url_pdf_ocr`), also
+   record `publication_date` as `YYYYMMDD` and `publication_date_evidence`
+   with exactly `source`, `location`, and `quote`; use
+   `source: "selected_fulltext"`, require the date to precede the case cutoff,
+   and require the quote containing that date to occur verbatim in the fetched
+   fulltext. The `current_page_*` pair describes only the current page read in
+   this acquisition. A historical archive method (`archive_snapshot` or
+   `archive_snapshot_pdf_ocr`) may carry that verified current-page pair when
+   the acquisition also read the current page; if it did not, use
+   `null`/`null`. The selected body's `publication_date` and
+   `publication_date_evidence` may be different or both `null`. Archive
+   capture timestamp is separate temporal evidence and must never be copied
+   into either publication-date field. A historical body may have a different
+   title or no publication metadata; preserve those nullable fields and let
+   Judge assess temporal admissibility from the page observation and archive
+   capture evidence.
 6. If acquisition, parsing, identity, or readability cannot be established, return `partial` or `failed`; never fabricate content.
 
 ## Output

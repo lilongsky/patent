@@ -98,6 +98,62 @@ OCR_PROVENANCE = {
     "mcp__DeepSeek-OCR-2__paddleocr_vl",
 }
 
+# A history request is a workflow decision made before the Fetch agent runs.
+# Keep this decision separate from the MCP receipt (whose v1 shape is frozen)
+# and from the Fetch result's nullable history fields.  The case contract
+# enables the new workflow, while the attempt marker below identifies the
+# attempts that must carry this decision; old completed artifacts remain
+# readable without a fabricated trigger.
+HISTORY_WORKFLOW_MIN_VERSION = 6
+HISTORY_DISPATCH_VERSION = 1
+HISTORY_TRIGGER_REQUIRED_KEYS = {
+    "page_claim_before_cutoff",
+    "high_relevance",
+    "claimed_publication_date",
+    "claimed_date_evidence",
+    "relevance_basis",
+}
+HISTORY_TRIGGER_OPTIONAL_KEYS = {
+    # These are handoff assertions, not independent evidence.  When present
+    # they are checked against the exact WebSearch binding/candidate.
+    "candidate_id",
+    "url",
+    "target_feature_ids",
+}
+HISTORY_TRIGGER_KEYS = HISTORY_TRIGGER_REQUIRED_KEYS | HISTORY_TRIGGER_OPTIONAL_KEYS
+HISTORY_RELEVANCE_BASIS_KEYS = {
+    "source",
+    "reason",
+    "result_file",
+    "result_sha256",
+    "candidate_id",
+    "feature_ids",
+}
+HISTORY_CLAIM_EVIDENCE_KEYS = {"source", "location", "quote"}
+HISTORY_METADATA_KEYS = {
+    "web_history_contract_version",
+    "archive_evidence",
+    "historical_query",
+    "historical_snapshot",
+    "historical_coverage",
+    "archive_status",
+    "selected_body_publication_date",
+    "current_page_publication_date",
+    "current_page_publication_date_evidence",
+}
+
+# These fields identify the query itself.  ``derived_utc_bounds`` may also
+# carry service-generated local display fields; those are checked for validity
+# by ``_validate_query`` but are deliberately excluded from the binding key.
+HISTORY_QUERY_BINDING_KEYS = {
+    "url",
+    "prior_art_cutoff_date",
+    "mode",
+    "cutoff_timezone",
+    "claimed_publication_date",
+    "claimed_date_evidence",
+}
+
 
 def _error(errors: list[str], label: str, message: str) -> None:
     errors.append(f"{label}: {message}")
@@ -222,6 +278,614 @@ def _parse_day(value: object, label: str, errors: list[str]) -> date | None:
     except ValueError:
         _error(errors, label, "date is not a real calendar date")
         return None
+
+
+def history_workflow_enabled(state: Mapping[str, Any] | None) -> bool:
+    """Return whether the explicit contract-6 history dispatch applies.
+
+    The check intentionally uses an authoritative case marker rather than
+    looking at result fields.  A result may be a legacy artifact, and a
+    nullable ``archive_evidence`` slot must never opt an old case into a new
+    dispatch contract.
+    """
+
+    return (
+        isinstance(state, Mapping)
+        and type(state.get("contract_version")) is int
+        and state.get("contract_version") >= HISTORY_WORKFLOW_MIN_VERSION
+    )
+
+
+def web_fetch_registration(
+    task: Mapping[str, Any] | None,
+    attempt: Mapping[str, Any] | None = None,
+) -> bool:
+    """Identify a Fetch registration whose source is a WebSearch candidate.
+
+    This reads registration metadata only.  It does not infer a Web source
+    from an optional result field, which is important for the new dispatch
+    gate and for legacy result compatibility.
+    """
+
+    values = [value for value in (task, attempt) if isinstance(value, Mapping)]
+    for value in values:
+        if value.get("source_web_search_task_key") is not None:
+            return True
+        if value.get("source_type") == "web_search":
+            return True
+        if isinstance(value.get("web_search_binding"), Mapping):
+            return True
+    return False
+
+
+def history_dispatch_required(
+    state: Mapping[str, Any] | None,
+    task: Mapping[str, Any] | None,
+    attempt: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether a running Fetch must carry the history dispatch decision."""
+
+    return (
+        history_workflow_enabled(state)
+        and web_fetch_registration(task, attempt)
+        and isinstance(attempt, Mapping)
+        and attempt.get("status") == "running"
+    )
+
+
+def _validate_claim_evidence(
+    value: object,
+    *,
+    label: str,
+    errors: list[str],
+    required: bool,
+) -> Mapping[str, Any] | None:
+    if value is None:
+        _require(not required, errors, label, "claimed-date evidence is required")
+        return None
+    _require(isinstance(value, Mapping), errors, label, "claimed-date evidence must be an object")
+    if not isinstance(value, Mapping):
+        return None
+    _require(set(value) == HISTORY_CLAIM_EVIDENCE_KEYS, errors, label, "claimed-date evidence fields are non-canonical")
+    for field in ("source", "location", "quote"):
+        _require(_nonempty(value.get(field)), errors, label, f"claimed-date evidence {field} is required")
+    return value
+
+
+def validate_current_page_observation(
+    result: Mapping[str, Any],
+    *,
+    label: str,
+    errors: list[str],
+    required: bool,
+) -> tuple[str | None, Mapping[str, Any] | None]:
+    """Validate the separately recorded date observation from the live page.
+
+    ``publication_date`` describes whichever body the Fetch returns and may
+    therefore be absent or historical.  The two ``current_page_*`` fields
+    identify the page read before an archive lookup and are the only fields
+    post-Fetch trigger derivation may use.
+    """
+
+    if required:
+        _require("current_page_publication_date" in result, errors, label, "current_page_publication_date is required")
+        _require(
+            "current_page_publication_date_evidence" in result,
+            errors,
+            label,
+            "current_page_publication_date_evidence is required",
+        )
+    publication = result.get("current_page_publication_date")
+    evidence = result.get("current_page_publication_date_evidence")
+    if publication is not None:
+        _parse_day(publication, f"{label}.publication_date", errors)
+        normalized_evidence = _validate_claim_evidence(
+            evidence,
+            label=f"{label}.publication_date_evidence",
+            errors=errors,
+            required=True,
+        )
+    else:
+        _require(evidence is None, errors, label, "null current page publication date requires null evidence")
+        normalized_evidence = None
+
+    method = result.get("method")
+    if method in {"exact_url", "exact_url_pdf_ocr"}:
+        _require(
+            publication == result.get("publication_date"),
+            errors,
+            label,
+            "current page publication date must equal exact-URL publication_date",
+        )
+        _require(
+            evidence == result.get("publication_date_evidence"),
+            errors,
+            label,
+            "current page publication-date evidence must equal exact-URL publication_date_evidence",
+        )
+    return publication if isinstance(publication, str) else None, normalized_evidence
+
+
+def _validate_relevance_basis(
+    value: object,
+    *,
+    label: str,
+    errors: list[str],
+    required: bool,
+) -> Mapping[str, Any] | None:
+    if value is None:
+        _require(not required, errors, label, "high_relevance requires relevance_basis")
+        return None
+    _require(isinstance(value, Mapping), errors, label, "relevance_basis must be an object")
+    if not isinstance(value, Mapping):
+        return None
+    _require(set(value) == HISTORY_RELEVANCE_BASIS_KEYS, errors, label, "relevance_basis fields are non-canonical")
+    _require(value.get("source") in {"search", "coordinator"}, errors, label, "relevance_basis.source must be search or coordinator")
+    _require(_nonempty(value.get("reason")), errors, label, "relevance_basis.reason is required")
+    _require(_nonempty(value.get("result_file")), errors, label, "relevance_basis.result_file is required")
+    result_sha = value.get("result_sha256")
+    _require(isinstance(result_sha, str) and SHA256_RE.fullmatch(result_sha) is not None, errors, label, "relevance_basis.result_sha256 must be SHA-256")
+    _require(_nonempty(value.get("candidate_id")), errors, label, "relevance_basis.candidate_id is required")
+    features = value.get("feature_ids")
+    _require(isinstance(features, list) and bool(features), errors, label, "relevance_basis.feature_ids must be a non-empty array")
+    if isinstance(features, list):
+        _require(all(_nonempty(item) for item in features), errors, label, "relevance_basis.feature_ids must contain non-empty strings")
+        _require(len(features) == len(set(features)), errors, label, "relevance_basis.feature_ids must not contain duplicates")
+    return value
+
+
+def validate_historical_trigger(
+    trigger: object,
+    *,
+    expected_cutoff: str | None,
+    label: str,
+    errors: list[str],
+) -> dict[str, Any] | None:
+    """Validate and normalize the coordinator's pre-Fetch history decision."""
+
+    _require(isinstance(trigger, Mapping), errors, label, "historical_trigger must be an object")
+    if not isinstance(trigger, Mapping):
+        return None
+    _require(
+        set(trigger) <= HISTORY_TRIGGER_KEYS and HISTORY_TRIGGER_REQUIRED_KEYS <= set(trigger),
+        errors,
+        label,
+        "historical_trigger fields are incomplete or non-canonical",
+    )
+    page_claim = trigger.get("page_claim_before_cutoff")
+    high_relevance = trigger.get("high_relevance")
+    _require(page_claim is None or type(page_claim) is bool, errors, label, "page_claim_before_cutoff must be boolean or null")
+    _require(type(high_relevance) is bool, errors, label, "high_relevance must be boolean")
+    if (page_claim is not None and type(page_claim) is not bool) or type(high_relevance) is not bool:
+        return None
+
+    cutoff_day = _parse_day(expected_cutoff, f"{label}.prior_art_cutoff_date", errors) if expected_cutoff is not None else None
+    claimed = trigger.get("claimed_publication_date")
+    claimed_day: date | None = None
+    if claimed is not None:
+        claimed_day = _parse_day(claimed, f"{label}.claimed_publication_date", errors)
+    if page_claim is True:
+        _require(claimed_day is not None, errors, label, "page_claim_before_cutoff requires claimed_publication_date")
+        _require(cutoff_day is not None, errors, label, "page_claim_before_cutoff requires a valid prior-art cutoff")
+        if claimed_day is not None and cutoff_day is not None:
+            _require(claimed_day < cutoff_day, errors, label, "claimed_publication_date must precede prior-art cutoff")
+    _validate_claim_evidence(
+        trigger.get("claimed_date_evidence"),
+        label=f"{label}.claimed_date_evidence",
+        errors=errors,
+        required=page_claim is True,
+    )
+    _validate_relevance_basis(
+        trigger.get("relevance_basis"),
+        label=f"{label}.relevance_basis",
+        errors=errors,
+        # Every new Web candidate records a Search/coordinator source and
+        # reason, including the explicit high_relevance=false decision.
+        required=True,
+    )
+
+    if "candidate_id" in trigger:
+        _require(_nonempty(trigger.get("candidate_id")), errors, label, "historical_trigger.candidate_id must be non-empty")
+    if "url" in trigger:
+        parsed = urllib.parse.urlsplit(trigger.get("url")) if isinstance(trigger.get("url"), str) else None
+        _require(
+            isinstance(trigger.get("url"), str)
+            and parsed is not None
+            and parsed.scheme.lower() in {"http", "https"}
+            and bool(parsed.netloc),
+            errors,
+            label,
+            "historical_trigger.url must be an absolute HTTP(S) URL",
+        )
+    if "target_feature_ids" in trigger:
+        features = trigger.get("target_feature_ids")
+        _require(isinstance(features, list), errors, label, "historical_trigger.target_feature_ids must be an array")
+        if isinstance(features, list):
+            _require(all(_nonempty(item) for item in features), errors, label, "historical_trigger.target_feature_ids must contain non-empty strings")
+            _require(len(features) == len(set(features)), errors, label, "historical_trigger.target_feature_ids must not contain duplicates")
+    return dict(trigger)
+
+
+def history_mode_for_trigger(trigger: Mapping[str, Any]) -> str:
+    """Derive the sole MCP mode from a validated trigger."""
+
+    if trigger.get("high_relevance") is True:
+        return "find_pre_cutoff_version"
+    if trigger.get("page_claim_before_cutoff") is True:
+        return "corroborate_claimed_date"
+    raise ValueError("historical_trigger must enable page claim or high relevance")
+
+
+def derive_history_query(
+    trigger: Mapping[str, Any],
+    *,
+    url: str,
+    prior_art_cutoff_date: str,
+    cutoff_timezone: str = DEFAULT_TIMEZONE,
+) -> dict[str, Any]:
+    """Build the exact service query shape from a validated trigger."""
+
+    mode = history_mode_for_trigger(trigger)
+    cutoff_errors: list[str] = []
+    cutoff_day = _parse_day(
+        prior_art_cutoff_date,
+        "historical_query.prior_art_cutoff_date",
+        cutoff_errors,
+    )
+    try:
+        zone = ZoneInfo(cutoff_timezone)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError("historical_query.cutoff_timezone must be a valid IANA timezone") from exc
+    if cutoff_day is None:
+        raise ValueError("historical_query.prior_art_cutoff_date must use YYYYMMDD")
+    end_utc = datetime.combine(cutoff_day, datetime.min.time(), tzinfo=zone).astimezone(timezone.utc)
+    start_utc = None
+    if trigger.get("high_relevance") is not True:
+        claimed_value = trigger.get("claimed_publication_date")
+        if not isinstance(claimed_value, str):
+            raise ValueError("corroboration requires claimed_publication_date")
+        claimed_date = datetime.strptime(claimed_value, "%Y%m%d").date()
+        start_utc = datetime.combine(claimed_date, datetime.min.time(), tzinfo=zone).astimezone(timezone.utc)
+    query: dict[str, Any] = {
+        "url": url,
+        "prior_art_cutoff_date": prior_art_cutoff_date,
+        "mode": mode,
+        "cutoff_timezone": cutoff_timezone,
+        "claimed_publication_date": trigger.get("claimed_publication_date"),
+        "claimed_date_evidence": trigger.get("claimed_date_evidence"),
+        "derived_utc_bounds": {
+            "start_utc": start_utc.strftime("%Y-%m-%dT%H:%M:%SZ") if start_utc is not None else None,
+            "end_utc_exclusive": end_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+    }
+    check_errors: list[str] = []
+    _validate_query(
+        query,
+        expected_url=url,
+        expected_cutoff=prior_art_cutoff_date,
+        label="historical_query",
+        errors=check_errors,
+    )
+    if check_errors:
+        raise ValueError("; ".join(check_errors))
+    return query
+
+
+def validate_history_query_dispatch(
+    query: object,
+    trigger: Mapping[str, Any],
+    *,
+    expected_url: str,
+    expected_cutoff: str,
+    label: str,
+    errors: list[str],
+) -> dict[str, Any] | None:
+    """Check a registered/returned query against its trigger and binding."""
+
+    mode, _start, _end = _validate_query(
+        query,
+        expected_url=expected_url,
+        expected_cutoff=expected_cutoff,
+        label=label,
+        errors=errors,
+    )
+    expected_mode = None
+    try:
+        expected_mode = history_mode_for_trigger(trigger)
+    except ValueError as exc:
+        _error(errors, label, str(exc))
+    if expected_mode is not None:
+        _require(mode == expected_mode, errors, label, "query mode does not match historical_trigger")
+    if isinstance(query, Mapping):
+        _require(query.get("claimed_publication_date") == trigger.get("claimed_publication_date"), errors, label, "query claimed_publication_date does not match historical_trigger")
+        _require(query.get("claimed_date_evidence") == trigger.get("claimed_date_evidence"), errors, label, "query claimed_date_evidence does not match historical_trigger")
+        try:
+            expected_query = derive_history_query(
+                trigger,
+                url=expected_url,
+                prior_art_cutoff_date=expected_cutoff,
+            )
+        except (TypeError, ValueError) as exc:
+            _error(errors, label, f"cannot derive canonical history query: {exc}")
+        else:
+            history_query_binding_matches(
+                query,
+                expected_query,
+                label=label,
+                errors=errors,
+            )
+        return dict(query)
+    return None
+
+
+def derive_post_fetch_history_dispatch(
+    projection: Mapping[str, Any] | None,
+    result: Mapping[str, Any],
+    *,
+    prior_art_cutoff_date: str,
+    label: str,
+    errors: list[str],
+) -> dict[str, Any] | None:
+    """Apply the one post-Fetch history upgrade allowed by the dispatch.
+
+    A coordinator may leave ``page_claim_before_cutoff`` unknown while the
+    Fetch agent reads the current page.  If that body supplies a canonical
+    publication date before the cutoff, the same dispatch becomes a claimed
+    date corroboration query.  All callers use this helper so the Fetch,
+    Compare, and Report paths cannot derive different receipts.
+    """
+
+    if not isinstance(projection, Mapping):
+        return None
+    current_date, current_evidence = validate_current_page_observation(
+        result,
+        label=f"{label}.current_page",
+        errors=errors,
+        required=True,
+    )
+    trigger = projection.get("historical_trigger")
+    if not isinstance(trigger, Mapping):
+        return dict(projection)
+    effective_projection = dict(projection)
+    effective_projection["historical_trigger"] = dict(trigger)
+    if trigger.get("page_claim_before_cutoff") is True:
+        _require(
+            current_date == trigger.get("claimed_publication_date"),
+            errors,
+            label,
+            "current page publication date does not match the pre-registered early claim",
+        )
+        _require(
+            current_evidence == trigger.get("claimed_date_evidence"),
+            errors,
+            label,
+            "current page publication evidence does not match the pre-registered early claim",
+        )
+        return effective_projection
+
+    cutoff_errors: list[str] = []
+    cutoff_day = _parse_day(prior_art_cutoff_date, f"{label}.prior_art_cutoff_date", cutoff_errors)
+    publication_day = _parse_day(current_date, f"{label}.current_page_publication_date", cutoff_errors) if current_date is not None else None
+    if cutoff_errors:
+        errors.extend(cutoff_errors)
+        return effective_projection
+    effective = dict(trigger)
+    effective["page_claim_before_cutoff"] = (
+        None
+        if publication_day is None or cutoff_day is None
+        else publication_day < cutoff_day
+    )
+    if current_date is not None:
+        effective["claimed_publication_date"] = current_date
+        effective["claimed_date_evidence"] = current_evidence
+    normalized_errors: list[str] = []
+    normalized = validate_historical_trigger(
+        effective,
+        expected_cutoff=prior_art_cutoff_date,
+        label=f"{label}.historical_trigger",
+        errors=normalized_errors,
+    )
+    if normalized is None or normalized_errors:
+        errors.extend(normalized_errors)
+        return effective_projection
+    candidate = projection.get("candidate")
+    candidate_url = candidate.get("url") if isinstance(candidate, Mapping) else None
+    if not _nonempty(candidate_url):
+        _error(errors, label, "post-Fetch early page claim has no exact candidate URL")
+        return effective_projection
+    effective_projection["historical_trigger"] = normalized
+    if normalized.get("high_relevance") is True or normalized.get("page_claim_before_cutoff") is True:
+        try:
+            effective_projection["historical_query"] = derive_history_query(
+                normalized,
+                url=str(candidate_url),
+                prior_art_cutoff_date=prior_art_cutoff_date,
+            )
+        except (TypeError, ValueError) as exc:
+            _error(errors, label, f"cannot derive post-Fetch history query: {exc}")
+    else:
+        effective_projection["historical_query"] = None
+    return effective_projection
+
+
+def _validate_relevance_basis_binding(
+    task_dir: Path,
+    state: Mapping[str, Any],
+    basis: Mapping[str, Any],
+    *,
+    expected_url: str | None,
+    trigger: Mapping[str, Any],
+    label: str,
+    errors: list[str],
+) -> Mapping[str, Any] | None:
+    """Bind Search/coordinator relevance evidence to one selected Web result."""
+
+    result_file = basis.get("result_file")
+    result_path = _safe_relative(task_dir, result_file, f"{label}.result_file", errors)
+    if result_path is None or not _regular_file(result_path, f"{label}.result_file", errors):
+        return None
+    result_sha = basis.get("result_sha256")
+    _require(_sha256(result_path) == result_sha, errors, label, "relevance_basis.result_sha256 does not match result bytes")
+    web_result = _load_json(result_path, errors, f"{label}.result_file")
+    if web_result is None:
+        return None
+    _require(web_result.get("source") == "web", errors, label, "relevance_basis must point to a WebSearch result")
+    _require(web_result.get("provider_status") == "success" and web_result.get("outcome") == "accepted", errors, label, "relevance_basis must point to an accepted WebSearch result")
+    task_key = web_result.get("task_key")
+    tasks = state.get("tasks")
+    web_task = tasks.get(task_key) if isinstance(tasks, Mapping) and isinstance(task_key, str) else None
+    _require(isinstance(web_task, Mapping) and web_task.get("agent") == "search", errors, label, "relevance_basis WebSearch task is not registered")
+    if isinstance(web_task, Mapping):
+        _require(web_task.get("selected_attempt") == web_result.get("attempt_id"), errors, label, "relevance_basis must point to the selected WebSearch attempt")
+        attempts = web_task.get("attempts")
+        selected_attempt = next((item for item in attempts if isinstance(item, Mapping) and item.get("attempt_id") == web_result.get("attempt_id")), None) if isinstance(attempts, list) else None
+        _require(isinstance(selected_attempt, Mapping), errors, label, "relevance_basis selected WebSearch attempt is missing")
+        if isinstance(selected_attempt, Mapping):
+            _require(selected_attempt.get("output_file") == str(result_path.relative_to(task_dir.resolve())), errors, label, "relevance_basis result_file does not match selected WebSearch attempt")
+
+    candidate_id = basis.get("candidate_id")
+    candidates: list[Mapping[str, Any]] = []
+    queries = web_result.get("queries")
+    for query in queries if isinstance(queries, list) else []:
+        if not isinstance(query, Mapping):
+            continue
+        for candidate in query.get("candidates", []) if isinstance(query.get("candidates"), list) else []:
+            if isinstance(candidate, Mapping) and candidate.get("candidate_id") == candidate_id:
+                candidates.append(candidate)
+    _require(len(candidates) == 1, errors, label, "relevance_basis must identify exactly one WebSearch candidate")
+    if len(candidates) != 1:
+        return None
+    candidate = candidates[0]
+    if expected_url is not None:
+        _require(candidate.get("url") == expected_url, errors, label, "relevance_basis candidate URL does not match the Fetch candidate")
+    trigger_candidate = trigger.get("candidate_id")
+    if trigger_candidate is not None:
+        _require(trigger_candidate == candidate_id, errors, label, "historical_trigger.candidate_id does not match relevance_basis")
+    trigger_url = trigger.get("url")
+    if trigger_url is not None:
+        _require(candidate.get("url") == trigger_url, errors, label, "historical_trigger.url does not match relevance_basis candidate")
+    target_features = trigger.get("target_feature_ids")
+    basis_features = basis.get("feature_ids")
+    if isinstance(target_features, list):
+        _require(basis_features == target_features, errors, label, "relevance_basis.feature_ids does not match historical_trigger.target_feature_ids")
+    return candidate
+
+
+def validate_history_dispatch(
+    task_dir: Path,
+    state: Mapping[str, Any],
+    task: Mapping[str, Any] | None,
+    attempt: Mapping[str, Any] | None,
+    *,
+    result: Mapping[str, Any] | None = None,
+    errors: list[str],
+) -> dict[str, Any] | None:
+    """Validate one contract-6 Fetch history dispatch and return its projection.
+
+    The projection is suitable for a dispatch envelope or downstream
+    metadata.  It is derived from the registered trigger and selected
+    WebSearch candidate; no result-only marker can satisfy this gate.
+    """
+
+    label = str(task_dir / "historical_dispatch")
+    if not isinstance(attempt, Mapping):
+        _error(errors, label, "new Web Fetch requires a registered attempt")
+        return None
+    _require(
+        attempt.get("history_dispatch_version") == HISTORY_DISPATCH_VERSION,
+        errors,
+        label,
+        "new Web Fetch requires history_dispatch_version=1",
+    )
+    _require(
+        "historical_trigger" in attempt,
+        errors,
+        label,
+        "new Web Fetch attempt must register historical_trigger",
+    )
+    # The attempt is the immutable unit.  A task-level copy may describe an
+    # earlier attempt and must not freeze the decision for a later retry.
+    source_values = [attempt] if "historical_trigger" in attempt else []
+    _require(bool(source_values), errors, label, "new Web Fetch requires a registered historical_trigger")
+    if not source_values:
+        return None
+    trigger = validate_historical_trigger(
+        source_values[0].get("historical_trigger"),
+        expected_cutoff=state.get("prior_art_cutoff_date") if isinstance(state.get("prior_art_cutoff_date"), str) else None,
+        label=f"{label}.historical_trigger",
+        errors=errors,
+    )
+    if trigger is None:
+        return None
+    cutoff = state.get("prior_art_cutoff_date")
+    _require(isinstance(cutoff, str), errors, label, "history dispatch requires prior_art_cutoff_date")
+    if not isinstance(cutoff, str):
+        return None
+    bindings = [value.get("web_search_binding") for value in (task, attempt, result) if isinstance(value, Mapping) and isinstance(value.get("web_search_binding"), Mapping)]
+    urls = [binding.get("url") for binding in bindings if isinstance(binding, Mapping) and _nonempty(binding.get("url"))]
+    trigger_url = trigger.get("url")
+    expected_url = str(urls[0]) if urls else (str(trigger_url) if _nonempty(trigger_url) else None)
+    if urls:
+        _require(len(set(urls)) == 1, errors, label, "registered WebSearch binding URLs differ")
+    basis = trigger.get("relevance_basis")
+    candidate = None
+    if isinstance(basis, Mapping):
+        candidate = _validate_relevance_basis_binding(
+            task_dir,
+            state,
+            basis,
+            expected_url=expected_url,
+            trigger=trigger,
+            label=f"{label}.relevance_basis",
+            errors=errors,
+        )
+        if candidate is not None and expected_url is None:
+            expected_url = candidate.get("url") if isinstance(candidate.get("url"), str) else None
+    _require(_nonempty(expected_url), errors, label, "history dispatch requires an exact WebSearch candidate URL")
+    if not _nonempty(expected_url):
+        return None
+    if trigger_url is not None:
+        _require(trigger_url == expected_url, errors, label, "historical_trigger.url does not match the selected candidate URL")
+    query: dict[str, Any] | None = None
+    if trigger.get("page_claim_before_cutoff") is True or trigger.get("high_relevance") is True:
+        try:
+            query = derive_history_query(
+                trigger,
+                url=str(expected_url),
+                prior_art_cutoff_date=cutoff,
+            )
+        except (TypeError, ValueError) as exc:
+            _error(errors, label, str(exc))
+            return None
+    _require("historical_query" in attempt, errors, label, "new Web Fetch attempt must register historical_query")
+    if "historical_query" in attempt:
+        registered_query = attempt.get("historical_query")
+        if isinstance(query, Mapping) and isinstance(registered_query, Mapping):
+            validate_history_query_dispatch(
+                registered_query,
+                trigger,
+                expected_url=str(expected_url),
+                expected_cutoff=cutoff,
+                label=f"{label}.historical_query",
+                errors=errors,
+            )
+        else:
+            _require(registered_query == query, errors, label, "registered historical_query is not the machine-derived query")
+    if isinstance(result, Mapping) and trigger.get("page_claim_before_cutoff") is True:
+        _require(
+            result.get("current_page_publication_date") == trigger.get("claimed_publication_date"),
+            errors,
+            label,
+            "Fetch current page publication date does not match the registered early page claim",
+        )
+    return {
+        "historical_trigger": trigger,
+        "historical_query": query,
+        "candidate": {
+            "candidate_id": candidate.get("candidate_id") if isinstance(candidate, Mapping) else trigger.get("candidate_id"),
+            "url": str(expected_url),
+        },
+    }
 
 
 def _parse_utc_iso(value: object, label: str, errors: list[str]) -> datetime | None:
@@ -351,6 +1015,42 @@ def _validate_query(
         _require(bounds.get("exclusive_end") is True, errors, label, "derived UTC bounds must mark the end as exclusive")
     _require(expected_start is None or expected_start < expected_end, errors, label, "derived UTC bounds must be an increasing interval")
     return mode, expected_start, expected_end
+
+
+def history_query_binding_matches(
+    actual: object,
+    expected: Mapping[str, Any],
+    *,
+    label: str,
+    errors: list[str],
+) -> bool:
+    """Compare a receipt query with a machine-derived dispatch query.
+
+    The history service may add local display values under
+    ``derived_utc_bounds``.  The binding therefore compares the fixed query
+    fields and the two authoritative UTC bounds only; callers still run
+    ``_validate_query`` first so any supplied display values are checked.
+    """
+
+    _require(isinstance(actual, Mapping), errors, label, "query binding must be an object")
+    if not isinstance(actual, Mapping):
+        return False
+    valid = True
+    for key in HISTORY_QUERY_BINDING_KEYS:
+        matches = actual.get(key) == expected.get(key)
+        _require(matches, errors, label, f"query {key} does not match the machine-derived dispatch")
+        valid = valid and matches
+    actual_bounds = actual.get("derived_utc_bounds")
+    expected_bounds = expected.get("derived_utc_bounds")
+    _require(isinstance(actual_bounds, Mapping), errors, label, "query derived_utc_bounds must be an object")
+    _require(isinstance(expected_bounds, Mapping), errors, label, "machine-derived query bounds are missing")
+    if not isinstance(actual_bounds, Mapping) or not isinstance(expected_bounds, Mapping):
+        return False
+    for key in ("start_utc", "end_utc_exclusive"):
+        matches = actual_bounds.get(key) == expected_bounds.get(key)
+        _require(matches, errors, label, f"query derived_utc_bounds.{key} does not match the machine-derived dispatch")
+        valid = valid and matches
+    return valid
 
 
 def _validate_snapshot(
@@ -878,6 +1578,9 @@ def validate_history_fetch(
     state: Mapping[str, Any],
     *,
     attempt: Mapping[str, Any] | None = None,
+    expected_query: Mapping[str, Any] | None = None,
+    require_receipt: bool = False,
+    require_selected: bool = False,
     errors: list[str],
 ) -> Mapping[str, Any] | None:
     """Validate history fields on one Fetch result.
@@ -888,6 +1591,8 @@ def validate_history_fetch(
 
     label = str(result_path)
     if not history_enabled(result):
+        if require_receipt:
+            _error(errors, label, "history dispatch requires a validated archive receipt")
         return None
     _require(result.get("web_history_contract_version") == CONTRACT_VERSION, errors, label, "web_history_contract_version must be 1")
     evidence = result.get("archive_evidence")
@@ -917,12 +1622,31 @@ def validate_history_fetch(
         attempt=attempt,
         errors=errors,
     )
+    if expected_query is not None:
+        receipt_path = _safe_relative(
+            task_dir,
+            evidence.get("result_file"),
+            f"{label}.archive_evidence.result_file",
+            errors,
+        )
+        receipt = _load_json(receipt_path, errors, f"{label}.archive_evidence.result_file") if receipt_path is not None else None
+        if isinstance(receipt, Mapping):
+            history_query_binding_matches(
+                receipt.get("query"),
+                expected_query,
+                label=f"{label}.archive receipt query",
+                errors=errors,
+            )
+        else:
+            _error(errors, label, "archive receipt query cannot be bound to the registered history dispatch")
     selected_id = evidence.get("selected_snapshot_id")
     if selected_id is not None:
         _require(method in HISTORY_METHODS, errors, label, "a selected archive snapshot requires an archive Fetch method")
         _require(result.get("status") == "success", errors, label, "a selected archive snapshot requires successful Fetch")
     elif method in HISTORY_METHODS:
         _error(errors, label, "archive Fetch method requires selected historical content")
+    if require_selected:
+        _require(selected_id is not None and selected is not None, errors, label, "history dispatch requires selected historical content")
     # `find_pre_cutoff_version` with no body is a lead.  It may carry no
     # formal body, while corroboration can keep the exact current-page body.
     return selected
@@ -944,3 +1668,273 @@ def history_compare_metadata(fetch_result: Mapping[str, Any]) -> dict[str, Any] 
             "selected_snapshot_id": evidence.get("selected_snapshot_id"),
         },
     }
+
+
+def history_downstream_metadata(
+    task_dir: Path,
+    attempt_dir: Path,
+    result_path: Path,
+    fetch_result: Mapping[str, Any],
+    state: Mapping[str, Any],
+    *,
+    attempt: Mapping[str, Any] | None,
+    errors: list[str],
+) -> dict[str, Any] | None:
+    """Return the canonical selected Fetch history facts for downstream roles.
+
+    The receipt is validated before any fields are returned.  Compare, Judge,
+    and Report callers can therefore copy this object into their own payloads
+    and validators can compare it byte-for-byte with the selected Fetch chain.
+    """
+
+    if not history_enabled(fetch_result):
+        return None
+    before = len(errors)
+    selected = validate_history_fetch(
+        task_dir,
+        attempt_dir,
+        result_path,
+        fetch_result,
+        state,
+        attempt=attempt,
+        errors=errors,
+    )
+    if len(errors) != before:
+        return None
+    evidence = fetch_result.get("archive_evidence")
+    if not isinstance(evidence, Mapping):
+        return None
+    receipt_path = _safe_relative(
+        task_dir,
+        evidence.get("result_file"),
+        f"{result_path}.archive_evidence.result_file",
+        errors,
+    )
+    receipt = _load_json(receipt_path, errors, f"{result_path}.archive_evidence.result_file") if receipt_path is not None else None
+    if receipt is None:
+        return None
+    return {
+        "web_history_contract_version": fetch_result.get("web_history_contract_version"),
+        "archive_evidence": {
+            "result_file": evidence.get("result_file"),
+            "result_sha256": evidence.get("result_sha256"),
+            "selected_snapshot_id": evidence.get("selected_snapshot_id"),
+        },
+        "historical_query": receipt.get("query"),
+        "historical_snapshot": dict(selected) if isinstance(selected, Mapping) else None,
+        "historical_coverage": receipt.get("coverage"),
+        "archive_status": receipt.get("archive_status"),
+        "selected_body_publication_date": fetch_result.get("publication_date"),
+        "current_page_publication_date": fetch_result.get("current_page_publication_date"),
+        "current_page_publication_date_evidence": fetch_result.get("current_page_publication_date_evidence"),
+    }
+
+
+def history_metadata_equal(
+    value: object,
+    expected: Mapping[str, Any] | None,
+    *,
+    label: str,
+    errors: list[str],
+) -> None:
+    """Require a downstream payload to carry exactly the selected history facts."""
+
+    if expected is None:
+        return
+    _require(isinstance(value, Mapping), errors, label, "selected history metadata is required")
+    if not isinstance(value, Mapping):
+        return
+    for key in HISTORY_METADATA_KEYS:
+        _require(key in value, errors, label, f"selected history metadata is missing {key}")
+        if key in value:
+            _require(value.get(key) == expected.get(key), errors, label, f"selected history metadata {key} does not match Fetch")
+
+
+def collect_history_evidence(
+    task_dir: Path,
+    state: Mapping[str, Any],
+    *,
+    errors: list[str],
+) -> list[dict[str, Any]]:
+    """Derive report history entries from registered terminal Fetch attempts.
+
+    This is a read-only projection of state and selected receipt artifacts. It
+    includes failed or finite-coverage archive attempts so a report cannot
+    silently describe only the successful Compare inputs.
+    """
+
+    entries: list[dict[str, Any]] = []
+    tasks = state.get("tasks") if isinstance(state, Mapping) else None
+    if not isinstance(tasks, Mapping):
+        return entries
+    terminal = {"completed", "failed", "interrupted", "late_completed", "superseded"}
+    for task_key in sorted(tasks):
+        task = tasks.get(task_key)
+        if not isinstance(task_key, str) or not isinstance(task, Mapping) or task.get("agent") != "fetch":
+            continue
+        attempts = task.get("attempts")
+        if not isinstance(attempts, list):
+            continue
+        for attempt in attempts:
+            if not isinstance(attempt, Mapping) or attempt.get("status") not in terminal:
+                continue
+            marker = attempt.get("history_dispatch_version") == HISTORY_DISPATCH_VERSION
+            output_label = f"{task_key}/{attempt.get('attempt_id')}.output_file"
+            # Only an explicit v1 dispatch marker opts a new attempt into the
+            # strict report projection.  A completed legacy Fetch may carry
+            # nullable/older history fields, but it must not silently create a
+            # new Report obligation.
+            if not marker:
+                continue
+            result_path = _safe_relative(task_dir, attempt.get("output_file"), output_label, errors)
+            result = _load_json(result_path, errors, f"{task_key}/{attempt.get('attempt_id')}.result") if result_path is not None and _regular_file(result_path, f"{task_key}/{attempt.get('attempt_id')}.result", errors) else None
+            if result_path is None or result is None:
+                _error(errors, f"{task_key}/{attempt.get('attempt_id')}", "history Fetch terminal attempt has no readable result")
+                continue
+            result_sha = _sha256(result_path)
+            registered_sha = attempt.get("result_sha256")
+            _require(registered_sha == result_sha, errors, f"{task_key}/{attempt.get('attempt_id')}", "result_sha256 does not match terminal result")
+            attempt_dir = _safe_relative(
+                task_dir,
+                attempt.get("attempt_dir"),
+                f"{task_key}/{attempt.get('attempt_id')}.attempt_dir",
+                errors,
+            )
+            if attempt_dir is None:
+                continue
+            before = len(errors)
+            projection: dict[str, Any] | None = None
+            if marker:
+                projection = validate_history_dispatch(
+                    task_dir,
+                    state,
+                    task,
+                    attempt,
+                    result=result,
+                    errors=errors,
+                )
+                if isinstance(projection, Mapping) and isinstance(state.get("prior_art_cutoff_date"), str):
+                    projection = derive_post_fetch_history_dispatch(
+                        projection,
+                        result,
+                        prior_art_cutoff_date=state["prior_art_cutoff_date"],
+                        label=f"{task_key}/{attempt.get('attempt_id')}.postFetch",
+                        errors=errors,
+                    )
+                expected_query = projection.get("historical_query") if isinstance(projection, Mapping) else None
+                trigger = projection.get("historical_trigger") if isinstance(projection, Mapping) else None
+                high_only = (
+                    isinstance(trigger, Mapping)
+                    and trigger.get("high_relevance") is True
+                    and trigger.get("page_claim_before_cutoff") is not True
+                )
+                validate_history_fetch(
+                    task_dir,
+                    attempt_dir,
+                    result_path,
+                    result,
+                    state,
+                    attempt=attempt,
+                    expected_query=expected_query if isinstance(expected_query, Mapping) else None,
+                    require_receipt=isinstance(expected_query, Mapping),
+                    require_selected=high_only and result.get("status") == "success",
+                    errors=errors,
+                )
+            metadata = history_downstream_metadata(
+                task_dir,
+                attempt_dir,
+                result_path,
+                result,
+                state,
+                attempt=attempt,
+                errors=errors,
+            )
+            if len(errors) != before:
+                continue
+            entry: dict[str, Any] = {
+                "task_key": task_key,
+                "attempt_id": attempt.get("attempt_id"),
+                "status": attempt.get("status"),
+                "result_file": str(result_path.relative_to(task_dir.resolve())),
+                "result_sha256": result_sha,
+                "history_metadata": metadata,
+            }
+            if isinstance(projection, Mapping):
+                entry["historical_trigger"] = projection.get("historical_trigger")
+                entry["historical_query"] = projection.get("historical_query")
+                candidate = projection.get("candidate")
+                if isinstance(candidate, Mapping) and _nonempty(candidate.get("url")):
+                    entry["candidate_url"] = candidate.get("url")
+            entries.append(entry)
+    return entries
+
+
+def history_markdown_disclosure(entries: list[Mapping[str, Any]]) -> str:
+    """Render the short, stable history table required in a published Report."""
+
+    def cell(value: object, fallback: str) -> str:
+        if value is None or value == "":
+            value = fallback
+        return str(value).replace("|", "\\|").replace("\n", " ").strip()
+
+    lines = [
+        "### Web history evidence",
+        "",
+        "| Fetch attempt | Candidate URL | Query mode | Cutoff | Current page publication date | Selected body publication date | Archive status | Archive capture time | Coverage complete | Coverage stop reason |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for entry in entries:
+        metadata = entry.get("history_metadata") if isinstance(entry, Mapping) else None
+        metadata = metadata if isinstance(metadata, Mapping) else {}
+        query = metadata.get("historical_query")
+        if not isinstance(query, Mapping):
+            query = entry.get("historical_query") if isinstance(entry, Mapping) else None
+        query = query if isinstance(query, Mapping) else {}
+        trigger = entry.get("historical_trigger") if isinstance(entry, Mapping) else None
+        trigger = trigger if isinstance(trigger, Mapping) else {}
+        snapshot = metadata.get("historical_snapshot")
+        snapshot = snapshot if isinstance(snapshot, Mapping) else {}
+        coverage = metadata.get("historical_coverage")
+        coverage = coverage if isinstance(coverage, Mapping) else {}
+        url = query.get("url") or trigger.get("url") or entry.get("candidate_url")
+        mode = query.get("mode")
+        cutoff = query.get("prior_art_cutoff_date")
+        current_date = metadata.get("current_page_publication_date")
+        selected_date = metadata.get("selected_body_publication_date")
+        archive_status = metadata.get("archive_status")
+        capture_time = snapshot.get("captured_at") or snapshot.get("timestamp")
+        complete = coverage.get("complete")
+        stop_reason = coverage.get("stop_reason")
+        if not query:
+            mode, cutoff, archive_status, complete, stop_reason = (
+                "not_requested",
+                "not_applicable",
+                "not_requested",
+                "not_applicable",
+                "not_applicable",
+            )
+        lines.append(
+            "| "
+            + " | ".join(
+                (
+                    cell(f"{entry.get('task_key')}/{entry.get('attempt_id')}", "unknown"),
+                    cell(url, "unknown"),
+                    cell(mode, "unknown"),
+                    cell(cutoff, "unknown"),
+                    cell(current_date, "unknown"),
+                    cell(selected_date, "unknown"),
+                    cell(archive_status, "unknown"),
+                    cell(capture_time, "none"),
+                    cell(complete, "unknown"),
+                    cell(stop_reason, "unknown"),
+                )
+            )
+            + " |"
+        )
+    lines.extend(
+        (
+            "",
+            "Archive coverage note: `no_match` means no match in the searched scope; `incomplete` means the archive search was limited and does not prove that no historical version exists.",
+        )
+    )
+    return "\n".join(lines)

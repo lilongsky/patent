@@ -23,19 +23,47 @@ Fetch must execute the sole registered history tool,
 `mcp__web_history__check_web_history`, when either trigger applies; these are
 mandatory workflow instructions, not optional result fields:
 
+- A new dispatch carries `history_dispatch_version: 1` and the exact trigger
+  fields `page_claim_before_cutoff` (boolean or null), `high_relevance`
+  (boolean), `claimed_publication_date`, `claimed_date_evidence`, and
+  `relevance_basis`. The basis must contain `source`, `reason`,
+  `result_file`, `result_sha256`, `candidate_id`, and non-empty `feature_ids`.
+  Preserve this checked envelope; do not derive it from a snippet or replace
+  it with a model assertion.
+
 - a page claim before the cutoff selects
   `corroborate_claimed_date` over `[claimed_publication_date, cutoff)`;
 - a Search/coordinator `high_relevance: true` decision selects
   `find_pre_cutoff_version` over all dates before the cutoff, even when the
   current page claims a later date.
 
-If both apply, use the wider historical mode while retaining the early page
-claim as a valid current-page fallback when no archive body is found. A late
-or unknown page claim without a selected historical body remains a lead. Fetch
-does not decide relevance. Pass the task's absolute `workspace_root`, the
+If the page claim is null at dispatch, Fetch may activate the corroboration
+branch only from its checked current-page date observation. Keep that
+observation separate from selected archive publication metadata, archive
+capture time, and retrieval time. If both apply, use the wider mode while
+retaining the early page observation as a valid current-page fallback when no
+archive body is found. A late or unknown page claim without a selected
+historical body remains a lead. Fetch does not decide relevance. Pass the task's absolute `workspace_root`, the
 registered attempt-local absolute `output_file` and `artifact_dir`, the exact
 candidate URL, cutoff, mode, and claimed-date evidence to the tool. Do not
 call any other archive or web-history tool.
+
+For every new history dispatch, the Fetch result must explicitly contain
+`current_page_publication_date` and
+`current_page_publication_date_evidence`: a verified `YYYYMMDD` plus its
+`{source, location, quote}` evidence object, or `null`/`null` when no
+verifiable date was obtained. The evidence source must identify the current
+page observation (for example `current_page`); `selected_fulltext` is valid
+when the selected fulltext is also the current page. They describe only the
+current page read in this acquisition.
+The existing `publication_date` and `publication_date_evidence` describe the
+selected body; an archive body may have different or null values. Exact-URL
+success requires the two date pairs to agree and precede the cutoff. An
+archive method may carry a verified current-page pair when this acquisition
+also read the current page; otherwise it carries `null`/`null`. Retain
+archive capture evidence separately. A null observation is ordinary evidence
+absence; use the existing attempt status for acquisition failure rather than
+inventing a new status.
 
 Do not read references for other modes. The fetch agent's common hard constraints remain authoritative.
 

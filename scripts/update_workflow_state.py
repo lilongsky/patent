@@ -68,6 +68,11 @@ MANUAL_ACCEPT_COPY_SCOPES = frozenset({"retry_limit", "attempt_copy", "manual_ac
 VALIDATOR_REVALIDATION_SCOPE = frozenset({"validator_revalidation"})
 RECOVERY_VERSION = 1
 RUNTIME_BINDING_FIELDS = ("runtime_task_id", "runtime_generation")
+HISTORY_DISPATCH_FIELDS = (
+    "history_dispatch_version",
+    "historical_trigger",
+    "historical_query",
+)
 COMPARATIVE_FETCH_TASK_RE = re.compile(r"^fetch_(?!NPL_).+$")
 FETCH_INPUT_ORIGINS = frozenset({
     "screen_selected", "user_publication_id", "user_local_pdf",
@@ -1123,6 +1128,9 @@ def validate_runtime_binding_transition(
                 raise ValueError(f"task attempt {key!r}: input_origin is immutable")
             continue
         before, after = attempts[0], projected_matches[0]
+        for field in HISTORY_DISPATCH_FIELDS:
+            if field in before and after.get(field) != before.get(field):
+                raise ValueError(f"task attempt {key!r}: {field} is immutable")
         if ("input_origin" in before) != ("input_origin" in after):
             raise ValueError(f"task attempt {key!r}: input_origin is immutable")
         if "input_origin" not in before:

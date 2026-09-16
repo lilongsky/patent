@@ -1978,7 +1978,19 @@ class WebFallbackAcceptanceTest(unittest.TestCase):
 
     def test_pat_snap_registration_is_disabled_and_web_roles_are_tool_closed(self) -> None:
         config = tomllib.loads((ROOT / ".codex/config.toml").read_text(encoding="utf-8"))
-        self.assertIs(config.get("mcp_servers", {}).get("patsnap-search-mcp", {}).get("enabled"), False)
+        servers = config.get("mcp_servers", {})
+        self.assertIs(servers.get("patsnap-search-mcp", {}).get("enabled"), False)
+        # Codex applies the project MCP registry to every role.  Keep the
+        # provider registrations closed there and express per-role usage in
+        # the role contract instead of relying on ignored role-level stanzas.
+        minimax = servers.get("minimax", {})
+        self.assertIsInstance(minimax, dict)
+        self.assertIs(minimax.get("enabled", True), True)
+        self.assertEqual(minimax.get("enabled_tools"), ["web_search"])
+        history = servers.get("web_history", {})
+        self.assertIsInstance(history, dict)
+        self.assertIs(history.get("enabled", True), True)
+        self.assertEqual(history.get("enabled_tools"), ["check_web_history"])
         worker_roles = {
             "amendment-review", "compare", "feature", "fetch", "judge", "paper",
             "pscreen", "reply", "reply-review", "report", "screen", "search",
@@ -1987,16 +1999,16 @@ class WebFallbackAcceptanceTest(unittest.TestCase):
             path = ROOT / ".codex/agents" / f"{role}.toml"
             parsed = tomllib.loads(path.read_text(encoding="utf-8"))
             servers = parsed.get("mcp_servers", {})
-            minimax = next(
-                (value for name, value in servers.items() if str(name).casefold() in {"minimax", "minimax-websearch"}),
-                None,
-            ) if isinstance(servers, dict) else None
-            self.assertIsInstance(minimax, dict, str(path))
-            self.assertIs(
-                minimax.get("enabled"),
-                role == "search",
-                f"{path}: MiniMax must be enabled only for search",
+            self.assertIsInstance(servers, dict, str(path))
+            self.assertFalse(
+                any(str(name).casefold() in {"minimax", "minimax-websearch", "web_history"} for name in servers),
+                f"{path}: provider MCP overrides are not applied per role",
             )
+
+        search_contract = (ROOT / ".codex/agents/search.toml").read_text(encoding="utf-8")
+        fetch_contract = (ROOT / ".codex/agents/fetch.toml").read_text(encoding="utf-8")
+        self.assertIn("mcp__minimax__web_search", search_contract)
+        self.assertIn("mcp__web_history__check_web_history", fetch_contract)
 
 
 if __name__ == "__main__":

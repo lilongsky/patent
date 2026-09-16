@@ -111,9 +111,15 @@ HTML capture, Compare's Markdown hash binds to the receipt's
 `archive_snapshot_pdf_ocr` PDF
 capture, the archived PDF hash is tied to the Fetch OCR input/staged copy and
 the Compare body is the resulting Markdown, so the two hashes are expected to
-differ. A historical snapshot may have no `publication_date` and may use a
-different title from the current page. Preserve the selected body and archive
-pointer for Judge; do not decide temporal admissibility in Compare.
+differ. Compare initialization supplies validator-derived `history_metadata`,
+including `archive_status`; do not reconstruct or restate it. A new history
+Fetch also carries `current_page_publication_date` and
+`current_page_publication_date_evidence` for the date observed on the current
+page, while the selected body's `publication_date` and
+`publication_date_evidence` may be different or null. A historical snapshot
+may use a different title from the current page. Preserve the selected body
+and archive pointer for Judge; do not decide temporal admissibility in
+Compare.
 
 **重要**：每次调用只处理**一个** `doc_id` 的一个 attempt，输出 JSON 必须包含 `task_key` / `attempt_id`。不得接收列表，不得把 `NPL:` 中的冒号直接拼入文件名，也不得扫描目录或读取固定 `d_result.json` / `h_result.json` 替代 selected 指针。
 
@@ -440,9 +446,3 @@ args = [
 ]
 env_vars = ["PATSNAP_API_KEY"]
 omit_tools_from = ["deferred"]
-
-[mcp_servers.minimax]
-enabled = false
-
-[mcp_servers.web_history]
-enabled = false

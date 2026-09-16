@@ -37,6 +37,13 @@ SUGGESTIONS_SPEC = importlib.util.spec_from_file_location("report_search_suggest
 assert SUGGESTIONS_SPEC and SUGGESTIONS_SPEC.loader
 SUGGESTIONS = importlib.util.module_from_spec(SUGGESTIONS_SPEC)
 SUGGESTIONS_SPEC.loader.exec_module(SUGGESTIONS)
+ROOT = Path(__file__).resolve().parents[1]
+HISTORY_SPEC = importlib.util.spec_from_file_location(
+    "prepare_report_manifest_web_history", ROOT / "scripts" / "web_history_contract.py"
+)
+assert HISTORY_SPEC and HISTORY_SPEC.loader
+WEB_HISTORY = importlib.util.module_from_spec(HISTORY_SPEC)
+HISTORY_SPEC.loader.exec_module(WEB_HISTORY)
 
 
 class ManifestError(ValueError):
@@ -433,6 +440,18 @@ def build_manifest(
         selected_judge={"path": judge_file, "sha256": judge_hash},
         judge_summary=_authoritative_summary(judge),
     )
+    history_errors: list[str] = []
+    historical_evidence = WEB_HISTORY.collect_history_evidence(
+        root,
+        workflow_state,
+        errors=history_errors,
+    )
+    if history_errors:
+        raise ManifestError("historical evidence chain is invalid: " + "; ".join(history_errors))
+    if historical_evidence:
+        manifest["historical_evidence"] = historical_evidence
+    elif "historical_evidence" in manifest:
+        raise ManifestError("historical_evidence is present but no registered history Fetch supports it")
     expected_gate = SUGGESTIONS.derive_follow_up_search_gate(
         judge,
         [compare for compare, _path, _hash in compare_records],
@@ -660,7 +679,10 @@ def _load_base_manifest(root: Path, value: str | None) -> dict[str, Any] | None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace-root", required=True, type=Path)
-    parser.add_argument("--attempt-id", required=True)
+    parser.add_argument(
+        "--attempt-id",
+        help="registered report attempt; omit only with --print-history-disclosure",
+    )
     parser.add_argument("--attempt-dir")
     parser.add_argument(
         "--base-manifest",
@@ -672,9 +694,39 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="read-only gate/target discovery; does not require or write report.json",
     )
+    parser.add_argument(
+        "--print-history-disclosure",
+        action="store_true",
+        help="read-only rendering of machine-derived Web history evidence for Report prose",
+    )
     args = parser.parse_args(argv)
     try:
         root = _validate_workspace_root(args.workspace_root)
+        if args.print_history_disclosure:
+            if any(
+                (
+                    args.attempt_id is not None,
+                    args.attempt_dir is not None,
+                    args.base_manifest is not None,
+                    args.dry_run,
+                    args.follow_up_context,
+                )
+            ):
+                raise ManifestError(
+                    "--print-history-disclosure cannot be combined with report attempt or preparation options"
+                )
+            history_errors: list[str] = []
+            entries = WEB_HISTORY.collect_history_evidence(
+                root,
+                _load_state(root),
+                errors=history_errors,
+            )
+            if history_errors:
+                raise ManifestError("historical evidence chain is invalid: " + "; ".join(history_errors))
+            print(WEB_HISTORY.history_markdown_disclosure(entries))
+            return 0
+        if args.attempt_id is None:
+            raise ManifestError("--attempt-id is required unless --print-history-disclosure is used")
         if args.follow_up_context:
             if args.base_manifest is not None or args.dry_run:
                 raise ManifestError("--follow-up-context cannot be combined with --base-manifest or --dry-run")

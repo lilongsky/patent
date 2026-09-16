@@ -1123,6 +1123,81 @@ def _validate_template(catalog: dict[str, Any], entry: dict[str, Any]) -> bytes:
     return snapshot.data
 
 
+def _history_template_prefill(
+    task_dir: Path,
+    state: dict[str, Any],
+    context: dict[str, Any],
+    template_data: bytes,
+) -> bytes:
+    """Inject validator-derived history facts into Compare/Judge drafts.
+
+    The fields are added only for the explicit attempt marker.  This keeps
+    ordinary and legacy templates unchanged while preventing a model from
+    inventing a second receipt summary for a new history-backed chain.
+    """
+
+    if context.get("agent") not in {"compare", "judge"} or context.get("reply_context") is not None:
+        return template_data
+    try:
+        payload = strict_json(template_data, require_object=True)
+    except Exception as exc:
+        raise FatalError("catalog_template_invalid", "") from exc
+    if not isinstance(payload, dict):
+        return template_data
+    diagnostics: list[str] = []
+    if context.get("agent") == "compare":
+        source_key = context.get("task", {}).get("source_fetch_task_key")
+        binding = WORKFLOW._selected_fetch_fulltext(
+            task_dir,
+            state,
+            source_key,
+            diagnostics,
+            include_history=True,
+        )
+        if diagnostics:
+            raise FatalError("history_prefill_invalid", "")
+        metadata = binding[6] if binding is not None and len(binding) > 6 else None
+        fetched = binding[0] if binding is not None else None
+        strict = False
+        if isinstance(fetched, dict):
+            fetched_task = state.get("tasks", {}).get(fetched.get("task_key")) if isinstance(state.get("tasks"), dict) else None
+            if isinstance(fetched_task, dict) and isinstance(fetched_task.get("attempts"), list):
+                selected_attempt = next(
+                    (
+                        item for item in fetched_task["attempts"]
+                        if isinstance(item, dict) and item.get("attempt_id") == fetched.get("attempt_id")
+                    ),
+                    None,
+                )
+                strict = isinstance(selected_attempt, dict) and selected_attempt.get("history_dispatch_version") == 1
+        if strict and isinstance(metadata, dict):
+            payload["history_metadata"] = _clone(metadata)
+            payload["web_history_contract_version"] = metadata.get("web_history_contract_version")
+            payload["archive_evidence"] = _clone(metadata.get("archive_evidence"))
+    else:
+        task_info = _parse_json_file(task_dir / "task_info.json", "task_info")
+        chain = WORKFLOW.validate_selected_compare_chain(
+            task_dir,
+            state,
+            task_info if isinstance(task_info, dict) else {},
+            diagnostics,
+        )
+        if diagnostics:
+            raise FatalError("history_prefill_invalid", "")
+        records = chain[3] if chain is not None else []
+        evidence: list[dict[str, Any]] = []
+        for compare, compare_path, _compare_sha in records:
+            metadata = compare.get("history_metadata") if isinstance(compare, dict) else None
+            if isinstance(metadata, dict):
+                evidence.append({
+                    "compare_result_file": compare_path,
+                    "history_metadata": _clone(metadata),
+                })
+        if evidence:
+            payload["historical_evidence"] = evidence
+    return _json_bytes(payload)
+
+
 def _clone(value: object) -> object:
     return json.loads(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
@@ -1554,6 +1629,12 @@ def _init(task_dir: Path, task_key: str, attempt_id: str) -> dict[str, Any]:
         projection = _projection(task_dir, state_value, context)
         entry = _select_template(catalog, projection)
         template_data = _validate_template(catalog, entry)
+        template_data = _history_template_prefill(
+            task_dir,
+            state_value,
+            context,
+            template_data,
+        )
         initial_binding = _relevant_binding(state_value, context, entry, projection)
 
         def commit(payload: bytes, _mode: int) -> None:

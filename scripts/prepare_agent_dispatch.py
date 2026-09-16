@@ -35,6 +35,12 @@ _STATE_SPEC = importlib.util.spec_from_file_location(
 assert _STATE_SPEC and _STATE_SPEC.loader
 STATE = importlib.util.module_from_spec(_STATE_SPEC)
 _STATE_SPEC.loader.exec_module(STATE)
+_HISTORY_SPEC = importlib.util.spec_from_file_location(
+    "prepare_agent_dispatch_web_history", ROOT / "scripts" / "web_history_contract.py"
+)
+assert _HISTORY_SPEC and _HISTORY_SPEC.loader
+WEB_HISTORY = importlib.util.module_from_spec(_HISTORY_SPEC)
+_HISTORY_SPEC.loader.exec_module(WEB_HISTORY)
 
 
 class DispatchError(ValueError):
@@ -328,6 +334,26 @@ def prepare_dispatch(
         raise DispatchError("output_file does not match the registered attempt")
 
     required = _normalise_tools(required_tools, "required_tools") or []
+    history_projection: dict[str, Any] | None = None
+    if WEB_HISTORY.history_dispatch_required(
+        state,
+        context["task"],
+        context["attempt"],
+    ):
+        history_errors: list[str] = []
+        history_projection = WEB_HISTORY.validate_history_dispatch(
+            root,
+            state,
+            context["task"],
+            context["attempt"],
+            errors=history_errors,
+        )
+        if history_errors or history_projection is None:
+            details = "; ".join(history_errors) or "history dispatch decision is invalid"
+            raise DispatchError(details)
+        if history_projection.get("historical_query") is not None:
+            required.append(WEB_HISTORY.TOOL)
+        required = sorted(set(required))
     available = _normalise_tools(available_tools, "available_tools")
     missing = (
         sorted(set(required) - set(available))
@@ -355,6 +381,13 @@ def prepare_dispatch(
         "available_tools": available,
         "missing_tools": missing,
     }
+    if history_projection is not None:
+        result.update({
+            "history_dispatch_version": WEB_HISTORY.HISTORY_DISPATCH_VERSION,
+            "historical_trigger": history_projection["historical_trigger"],
+            "historical_query": history_projection["historical_query"],
+            "historical_candidate": history_projection["candidate"],
+        })
     if missing and record_capability:
         revision = STATE.record_capability_unavailable(
             state_path,

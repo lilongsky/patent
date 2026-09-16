@@ -49,5 +49,6 @@
     }
   ],
   "evidence_search_request": "__REQUIRED__",
-  "not_citable_documents": ["__REQUIRED__"]
+  "not_citable_documents": ["__REQUIRED__"],
+  "historical_evidence": []
 }

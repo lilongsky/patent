@@ -99,18 +99,31 @@ For an `external_document` task, the coordinator may pass a
 `mcp__web_history__check_web_history` tool whenever a trigger applies. The
 trigger is an execution instruction, not an optional schema hint:
 
+- New Web Fetch dispatches carry `history_dispatch_version: 1` and a machine
+  checked trigger with exactly `page_claim_before_cutoff` (boolean or null),
+  `high_relevance` (boolean), `claimed_publication_date` (nullable),
+  `claimed_date_evidence` (nullable), and `relevance_basis`. The latter is
+  the exact object with `source`, `reason`, `result_file`, `result_sha256`,
+  `candidate_id`, and non-empty `feature_ids`; preserve it without inventing
+  or rewriting facts.
+
 - `page_claim_before_cutoff: true` requires `mode:
   "corroborate_claimed_date"` and the claimed-date through cutoff interval;
 - `high_relevance: true` from Search/coordinator requires `mode:
   "find_pre_cutoff_version"`, with no claimed-date lower bound, even if the
   current page claims a later publication date.
 
-If both are true, call the wider historical mode and preserve the early page
-claim in the query. A missing archive still allows the current page to reach
-Compare/citation when its verified page claim is before cutoff; a late or
-unknown claim with no selected historical body remains a lead. Fetch never
-decides `high_relevance` and never calls an archive tool for an unregistered
-candidate.
+If the page claim is unknown at dispatch, preserve the null trigger fields;
+after Fetch verifies the current page, the checked post-Fetch projection may
+activate date corroboration. Keep that current-page date observation separate
+from any publication metadata in the selected archive body and from archive
+capture time. An early observation upgrades the trigger regardless of
+`high_relevance`; if both triggers are true, call the wider historical mode and
+preserve the verified early page observation in the query. A missing archive
+still allows the current page to reach Compare/citation when its verified page
+claim is before cutoff; a late or unknown claim with no selected historical
+body remains a lead. Fetch never decides `high_relevance` and never calls an
+archive tool for an unregistered candidate.
 
 Pass the exact binding URL, `task_info.json.prior_art_cutoff_date`, the selected
 mode and claimed-date evidence, plus the absolute case `workspace_root`,
@@ -160,18 +173,31 @@ provider artifacts and the validator chain.
   "source": "selected_fulltext",
   "location": "publication metadata",
   "quote": "<verbatim quote containing YYYYMMDD>"
+},
+"current_page_publication_date": "YYYYMMDD",
+"current_page_publication_date_evidence": {
+  "source": "selected_fulltext",
+  "location": "publication metadata",
+  "quote": "<verbatim current-page date quote containing YYYYMMDD>"
 }
 ```
 
-For the current exact-URL fallback, `publication_date` must precede the selected
-case cutoff. A selected historical body may set `publication_date: null` and
-`publication_date_evidence: null`; its archive capture evidence remains
-separate. When present, both evidence quotes must occur verbatim in the fetched
-fulltext. The normalized `publication_date` uses
-`YYYYMMDD`; the date quote may preserve the page's explicit `YYYY-MM-DD`,
-`YYYY/MM/DD`, or compact `YYYYMMDD` spelling and must denote the same real date.
-Candidate `published_at`, title, or snippet does not establish either check. Publish
-only complete readable text, then let the existing Compare validator consume that
+For every new history dispatch, explicitly include
+`current_page_publication_date` and
+`current_page_publication_date_evidence`, either as a verified `YYYYMMDD` plus
+the exact `{source, location, quote}` evidence for the current-page
+observation or as `null`/`null` when no verifiable date was obtained. These
+fields describe only the current page read during this Fetch. The evidence
+source can be `current_page`; `selected_fulltext` is valid when the selected
+fulltext is also the current page. The existing `publication_date` and
+`publication_date_evidence` describe the selected body; an archive body may
+have different or null values. For the current exact-URL fallback, the two
+date pairs must be equal and the date must precede the case cutoff. For an
+archive method, keep a verified current-page pair when this Fetch also read
+the current page, otherwise use `null`/`null`; preserve any selected body
+publication metadata and separate archive capture evidence. Candidate
+`published_at`, title, or snippet does not establish either check. Publish only
+complete readable text, then let the existing Compare validator consume that
 selected fulltext.
 
 目标专利模式必须输出 `"mode": "target_patent"`。申请号入口必须先由 helper 返回唯一 CN A，并打开该候选 Google Patents 页核验标准化 `applicationNumber`；已知公开号且另有预期申请号时，使用 `--publication-number` 和 `--expected-application-number` 直接打开该页并同样硬核验，不能省略该页校验。仅当任务明确给出 task-relative `local_pdf_path` 时，按 `fetch-document` 的本地精确公开件分支从该 PDF 核验公开号、申请号和标题，且不得联网。零命中、歧义或不符时保留 failed/partial attempt、`file_path: null`，不得调用其他来源或把申请号当 `doc_id`。成功目标结果的 `task_id` 与 `doc_id` 都必须是解析出的 CN A 公开号（申请号只留在 identity 字段），还必须写入 `claims_count` 和 `claims_section`：`status: "complete"`、`source: "selected_fulltext"`、完整 `claim_numbers: [1..claims_count]`、`section_boundary: "heading"|"eof"`。这只是来源声明，协调者仍须从 selected 全文机械提取并核对；本地无法证明外部来源本身没有漏尾时不得声称已独立证明。`fetch` 只返回可核验著录数据；`task_info.json` 由协调者读取 selected F/fulltext 后创建，`fetch` 不决定 `prior_art_cutoff_date`。
@@ -195,6 +221,3 @@ material，也不得把输入写入 `documents`、D1/D2、NPL 或 `reply_rounds`
 绑定不确定时保持失败/阻断。
 
 '''
-
-[mcp_servers.minimax]
-enabled = false

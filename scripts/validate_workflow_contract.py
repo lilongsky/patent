@@ -1749,6 +1749,31 @@ def validate_report_markdown(path: Path, errors: list[str], *, state: dict | Non
         if isinstance(summary, dict) and isinstance(judge_result, dict):
             for field in required_summary:
                 require(summary.get(field) == judge_result.get(field), f"{manifest}: judge_summary.{field} disagrees with selected Judge", errors)
+        history_errors: list[str] = []
+        expected_history = WEB_HISTORY.collect_history_evidence(
+            task_dir,
+            state,
+            errors=history_errors,
+        )
+        errors.extend(f"{manifest}: {error}" for error in history_errors)
+        if expected_history:
+            require(
+                payload.get("historical_evidence") == expected_history,
+                f"{manifest}: historical_evidence must derive from all terminal Web Fetch attempts",
+                errors,
+            )
+            disclosure = WEB_HISTORY.history_markdown_disclosure(expected_history)
+            require(
+                disclosure in text,
+                f"{path}: Report must include the machine-derived Web history disclosure table",
+                errors,
+            )
+        elif "historical_evidence" in payload:
+            require(
+                payload.get("historical_evidence") == [],
+                f"{manifest}: historical_evidence must be empty when no history Fetch is registered",
+                errors,
+            )
     if strict:
         schema_version = payload.get("schema_version")
         if isinstance(schema_version, int) and schema_version >= 2:
@@ -1844,8 +1869,62 @@ def validate_fetch_attempt(
         result_path,
         allow_legacy_comparative="input_origin" not in attempt,
         expected_input_origin=attempt.get("input_origin") if "input_origin" in attempt else None,
+        registered_attempt=attempt,
+        workflow_state=state if isinstance(state, dict) else None,
     )
     errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
+    registered_task = (
+        state.get("tasks", {}).get(task_key)
+        if isinstance(state, dict) and isinstance(state.get("tasks"), dict)
+        else None
+    )
+    history_projection: dict[str, Any] | None = None
+    strict_history_dispatch = (
+        mode == "external_document"
+        and isinstance(state, dict)
+        and attempt.get("history_dispatch_version") == WEB_HISTORY.HISTORY_DISPATCH_VERSION
+    )
+    if strict_history_dispatch:
+        history_projection = WEB_HISTORY.validate_history_dispatch(
+            task_dir,
+            state,
+            registered_task if isinstance(registered_task, dict) else None,
+            attempt,
+            result=result,
+            errors=errors,
+        )
+        if isinstance(history_projection, dict) and isinstance(state.get("prior_art_cutoff_date"), str):
+            history_projection = WEB_HISTORY.derive_post_fetch_history_dispatch(
+                history_projection,
+                result,
+                prior_art_cutoff_date=state["prior_art_cutoff_date"],
+                label=f"{result_path}: postFetch",
+                errors=errors,
+            )
+    if (
+        mode == "external_document"
+        and isinstance(state, dict)
+        and attempt.get("history_dispatch_version") == WEB_HISTORY.HISTORY_DISPATCH_VERSION
+    ):
+        trigger = history_projection.get("historical_trigger") if isinstance(history_projection, dict) else None
+        expected_query = history_projection.get("historical_query") if isinstance(history_projection, dict) else None
+        high_only = (
+            isinstance(trigger, Mapping)
+            and trigger.get("high_relevance") is True
+            and trigger.get("page_claim_before_cutoff") is not True
+        )
+        WEB_HISTORY.validate_history_fetch(
+            task_dir,
+            attempt_dir,
+            result_path,
+            result,
+            state,
+            attempt=attempt,
+            expected_query=expected_query if isinstance(expected_query, Mapping) else None,
+            require_receipt=isinstance(expected_query, Mapping),
+            require_selected=high_only and result.get("status") == "success",
+            errors=errors,
+        )
     if mode == "external_document" and "web_search_binding" in result:
         WEB_FALLBACK.validate_web_bound_fetch(
             task_dir,
@@ -1854,16 +1933,6 @@ def validate_fetch_attempt(
             task_key,
             result,
             errors,
-        )
-    if mode == "external_document" and WEB_HISTORY.history_enabled(result):
-        WEB_HISTORY.validate_history_fetch(
-            task_dir,
-            attempt_dir,
-            result_path,
-            result,
-            state if isinstance(state, dict) else {},
-            attempt=attempt,
-            errors=errors,
         )
     input_files = attempt.get("input_files")
     result_attempts = result.get("attempts")
@@ -2573,10 +2642,28 @@ def validate_compare_result(
     expected_h_result_file: object = None,
     expected_doc_type: str | None = None,
     expected_external_doc_id: object = None,
+    expected_history_metadata: Mapping[str, Any] | None = None,
 ) -> None:
     """Validate one Compare result against the selected claim-only Feature."""
     require(isinstance(task_info, dict), f"{result_path}: Compare requires selected task_info", errors)
     require(isinstance(feature, dict), f"{result_path}: Compare requires selected Feature", errors)
+    if expected_history_metadata is not None:
+        WEB_HISTORY.history_metadata_equal(
+            result.get("history_metadata"),
+            expected_history_metadata,
+            label=f"{result_path}: Compare history_metadata",
+            errors=errors,
+        )
+        require(
+            result.get("web_history_contract_version") == expected_history_metadata.get("web_history_contract_version"),
+            f"{result_path}: Compare web_history_contract_version must bind selected Fetch",
+            errors,
+        )
+        require(
+            result.get("archive_evidence") == expected_history_metadata.get("archive_evidence"),
+            f"{result_path}: Compare archive_evidence must bind selected Fetch",
+            errors,
+        )
     if expected_task_key is not None:
         require(result.get("task_key") == expected_task_key, f"{result_path}: Compare task_key mismatch", errors)
     if isinstance(task_info, dict):
@@ -2784,6 +2871,7 @@ def validate_judge_result(
     selected_task_info_sha256: str | None = None,
     selected_feature_path: str | None = None,
     selected_feature_sha256: str | None = None,
+    expected_history_evidence: list[dict[str, Any]] | None = None,
 ) -> None:
     """Validate Judge references and per-claim conclusions without inventing them."""
     require(isinstance(task_info, dict), f"{result_path}: Judge requires selected task_info", errors)
@@ -2803,6 +2891,19 @@ def validate_judge_result(
     compare_paths = [path for _compare, path, _sha256 in compares]
     require(result.get("compare_result_files") == compare_paths, f"{result_path}: Judge compare_result_files must equal selected validated Compare paths", errors)
     require(result.get("compare_result_sha256s") == [sha256 for _compare, _path, sha256 in compares], f"{result_path}: Judge compare_result_sha256s must bind Compare file bytes", errors)
+    if expected_history_evidence is not None:
+        if expected_history_evidence:
+            require(
+                result.get("historical_evidence") == expected_history_evidence,
+                f"{result_path}: Judge historical_evidence must derive from selected Compare history metadata",
+                errors,
+            )
+        elif "historical_evidence" in result:
+            require(
+                result.get("historical_evidence") == [],
+                f"{result_path}: Judge historical_evidence must be empty when selected Compare has no history",
+                errors,
+            )
 
     feature_items = feature.get("atomic_features") if isinstance(feature, dict) else []
     feature_ids = [item.get("id") for item in feature_items if isinstance(item, dict)] if isinstance(feature_items, list) else []
@@ -3219,7 +3320,9 @@ def _selected_fetch_fulltext(
     state: dict,
     fetch_task_key: object,
     errors: list[str],
-) -> tuple[dict, Path, str, str, str, Path] | None:
+    *,
+    include_history: bool = False,
+) -> tuple[dict, Path, str, str, str, Path] | tuple[dict, Path, str, str, str, Path, dict | None] | None:
     state_path = task_dir / "workflow_state.json"
     tasks = state.get("tasks")
     task = tasks.get(fetch_task_key) if isinstance(tasks, dict) and isinstance(fetch_task_key, str) else None
@@ -3265,7 +3368,12 @@ def _selected_fetch_fulltext(
         )
         if len(errors) != before:
             return None
-    if fetched.get("mode") == "external_document" and WEB_HISTORY.history_enabled(fetched):
+    history_metadata: dict | None = None
+    strict_history_dispatch = (
+        fetched.get("mode") == "external_document"
+        and attempt.get("history_dispatch_version") == WEB_HISTORY.HISTORY_DISPATCH_VERSION
+    )
+    if fetched.get("mode") == "external_document" and (WEB_HISTORY.history_enabled(fetched) or strict_history_dispatch):
         selected_attempt_dir = resolve_under(
             task_dir,
             attempt.get("attempt_dir"),
@@ -3275,18 +3383,59 @@ def _selected_fetch_fulltext(
         if selected_attempt_dir is None:
             return None
         before = len(errors)
-        WEB_HISTORY.validate_history_fetch(
-            task_dir,
-            selected_attempt_dir,
-            result_path,
-            fetched,
-            state,
-            attempt=attempt,
-            errors=errors,
+        history_projection: dict[str, Any] | None = None
+        if strict_history_dispatch:
+            history_projection = WEB_HISTORY.validate_history_dispatch(
+                task_dir,
+                state,
+                task,
+                attempt,
+                result=fetched,
+                errors=errors,
+            )
+            if isinstance(history_projection, dict) and isinstance(state.get("prior_art_cutoff_date"), str):
+                history_projection = WEB_HISTORY.derive_post_fetch_history_dispatch(
+                    history_projection,
+                    fetched,
+                    prior_art_cutoff_date=state["prior_art_cutoff_date"],
+                    label=f"{result_path}: postFetch",
+                    errors=errors,
+                )
+        expected_query = history_projection.get("historical_query") if isinstance(history_projection, dict) else None
+        trigger = history_projection.get("historical_trigger") if isinstance(history_projection, dict) else None
+        high_only = (
+            strict_history_dispatch
+            and isinstance(trigger, Mapping)
+            and trigger.get("high_relevance") is True
+            and trigger.get("page_claim_before_cutoff") is not True
         )
+        if strict_history_dispatch or WEB_HISTORY.history_enabled(fetched):
+            WEB_HISTORY.validate_history_fetch(
+                task_dir,
+                selected_attempt_dir,
+                result_path,
+                fetched,
+                state,
+                attempt=attempt,
+                expected_query=expected_query if isinstance(expected_query, Mapping) else None,
+                require_receipt=isinstance(expected_query, Mapping),
+                require_selected=high_only and fetched.get("status") == "success",
+                errors=errors,
+            )
+        if WEB_HISTORY.history_enabled(fetched):
+            history_metadata = WEB_HISTORY.history_downstream_metadata(
+                task_dir,
+                selected_attempt_dir,
+                result_path,
+                fetched,
+                state,
+                attempt=attempt,
+                errors=errors,
+            )
         if len(errors) != before:
             return None
-    return fetched, result_path, fulltext_file, sha256_file(fulltext), doc_id, fulltext
+    base = fetched, result_path, fulltext_file, sha256_file(fulltext), doc_id, fulltext
+    return (*base, history_metadata) if include_history else base
 
 
 def _compare_source_expectations(
@@ -3444,9 +3593,29 @@ def validate_selected_compare_chain(
             state,
             compare_task.get("source_fetch_task_key") if isinstance(compare_task, dict) else None,
             errors,
+            include_history=True,
         )
         fetched, _fetch_path, expected_fulltext_file, expected_fulltext_hash, expected_doc_id, expected_fulltext_path = (
-            fetch_binding if fetch_binding is not None else (None, None, None, None, None, None)
+            fetch_binding[:6] if fetch_binding is not None else (None, None, None, None, None, None)
+        )
+        selected_fetch_attempt = None
+        if isinstance(fetched, dict):
+            fetched_task = state.get("tasks", {}).get(fetched.get("task_key")) if isinstance(state.get("tasks"), dict) else None
+            if isinstance(fetched_task, dict) and isinstance(fetched_task.get("attempts"), list):
+                selected_fetch_attempt = next(
+                    (
+                        item for item in fetched_task["attempts"]
+                        if isinstance(item, dict) and item.get("attempt_id") == fetched.get("attempt_id")
+                    ),
+                    None,
+                )
+        expected_history_metadata = (
+            fetch_binding[6]
+            if fetch_binding is not None
+            and len(fetch_binding) > 6
+            and isinstance(selected_fetch_attempt, dict)
+            and selected_fetch_attempt.get("history_dispatch_version") == WEB_HISTORY.HISTORY_DISPATCH_VERSION
+            else None
         )
         attempt = None
         if isinstance(compare_task, dict) and isinstance(compare_task.get("attempts"), list):
@@ -3484,6 +3653,7 @@ def validate_selected_compare_chain(
             expected_h_result_file=source.get("h_result_file") if isinstance(source, dict) else None,
             expected_doc_type=source.get("doc_type") if isinstance(source, dict) else None,
             expected_external_doc_id=source.get("external_doc_id") if isinstance(source, dict) else None,
+            expected_history_metadata=expected_history_metadata,
         )
         if len(errors) == before:
             compare_records.append((compare, str(compare_path.relative_to(task_dir)), sha256_file(compare_path)))
@@ -3512,6 +3682,14 @@ def validate_selected_judge_chain(
         return
     feature, feature_path, feature_hash, compare_records = chain
     _judge_key, judge, judge_path = judge_results[0]
+    expected_history_evidence: list[dict[str, Any]] = []
+    for compare, compare_path, _compare_sha in compare_records:
+        metadata = compare.get("history_metadata")
+        if isinstance(metadata, dict):
+            expected_history_evidence.append({
+                "compare_result_file": compare_path,
+                "history_metadata": metadata,
+            })
     validate_judge_result(
         judge_path,
         judge,
@@ -3523,6 +3701,7 @@ def validate_selected_judge_chain(
         selected_task_info_sha256=sha256_file(task_dir / "task_info.json"),
         selected_feature_path=str(feature_path.relative_to(task_dir)),
         selected_feature_sha256=feature_hash,
+        expected_history_evidence=expected_history_evidence,
     )
 
 

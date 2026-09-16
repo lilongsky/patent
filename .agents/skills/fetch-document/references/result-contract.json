@@ -115,7 +115,9 @@
       "optional": [
         "web_history_contract_version",
         "archive_evidence",
-        "ocr_bridge"
+        "ocr_bridge",
+        "current_page_publication_date",
+        "current_page_publication_date_evidence"
       ]
     },
     "review_support_document": {

@@ -97,6 +97,7 @@ enabled_tools = ["web_search"]
 env_vars = ["MINIMAX_API_KEY", "MINIMAX_API_HOST", "MINIMAX_WEBSEARCH_TIMEOUT"]
 
 [mcp_servers.web_history]
+enabled = true
 command = "/opt/homebrew/bin/python3"
 args = [
   "scripts/mcp_launcher.py",

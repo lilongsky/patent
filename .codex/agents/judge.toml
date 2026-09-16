@@ -115,10 +115,15 @@ This is the complete binding contract for the `judge` Codex custom agent. Do not
 SHA-256、selected snapshot ID、provider、capture timestamp 和归一化全文
 链。receipt 通过验证才是历史 body 的事实来源；Fetch 或候选自报的 archive
 成功不能替代 raw/index/replay/WARC/PDF-OCR artifacts。archive capture time
-是档案服务当时抓取网页的时间，不是 page 的 publication date。
+是档案服务当时抓取网页的时间，不是 page 的 publication date。Compare/Judge
+初始化会从 selected chain 得到 `history_metadata`/`historical_evidence`，
+其中的 `archive_status` 必须原样保留，不得靠模型重述。
 
-分别记录并判断三种事实：页面声称的公开日、archive snapshot 的 UTC capture
-timestamp，以及当前 Fetch 的 retrieval time。`corroborate_claimed_date`
+分别记录并判断四种事实：`current_page_publication_date` 及其
+`current_page_publication_date_evidence`（只表示本次获取的当前页观察）、
+selected body 的 `publication_date`/`publication_date_evidence`、archive
+snapshot 的 UTC capture timestamp，以及当前 Fetch 的 retrieval time。
+`corroborate_claimed_date`
 若页面已核验声称 cutoff 前日期，即使没有 archive body，仍可评价当前页面的
 Compare/citation，并由本角色决定日期基础；不要把缺档案改写成无页面证据。
 `find_pre_cutoff_version` 在高相关候选上覆盖全部 cutoff 前日期；若没有
@@ -474,9 +479,3 @@ args = [
 ]
 env_vars = ["PATSNAP_API_KEY"]
 omit_tools_from = ["deferred"]
-
-[mcp_servers.minimax]
-enabled = false
-
-[mcp_servers.web_history]
-enabled = false

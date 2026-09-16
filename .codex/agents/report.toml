@@ -17,9 +17,20 @@ This is the complete binding contract for the `report` Codex custom agent. Befor
 
 ## 输入与输出
 
-从任务消息获取 `workspace_root`、`publication_number`、`task_key: "report"`、`attempt_id`、`attempt_dir`、`output_file: "<attempt_dir>/report.md"`、`delivery_file: "report.md"`，以及精确的 selected `task_info_file`、`feature_result_file`、`compare_result_files`、`judge_result_file`、`selected_fulltext_files`、可选 `review_support_files`、检索过程摘要和 `failed_paper_fulltexts`。Coordinator 还必须单独传入只读的 `follow_up_search` payload；它与 coordinator 写入 `report.json` 的值逐字段相同。缺少必需输入即停止。
+从任务消息获取 `workspace_root`、`publication_number`、`task_key: "report"`、`attempt_id`、`attempt_dir`、`output_file: "<attempt_dir>/report.md"`、`delivery_file: "report.md"`，以及精确的 selected `task_info_file`、`feature_result_file`、`compare_result_files`、`judge_result_file`、`selected_fulltext_files`、可选 `review_support_files`、检索过程摘要和 `failed_paper_fulltexts`。若 `prepare_report_manifest.py` 返回 `historical_evidence`，Coordinator 必须原样传入其机器生成的 normalized 数组（包含已登记的 terminal history Fetch，即使失败或未被 Compare 选中）；该键缺失时按空数组处理。Coordinator 还必须单独传入只读的 `follow_up_search` payload；它与 coordinator 写入 `report.json` 的值逐字段相同。缺少必需输入即停止。
 
 Coordinator 在登记 running marker 后先用 `python3 scripts/prepare_report_manifest.py --workspace-root "{workspace_root}" --attempt-id "{attempt_id}" --attempt-dir "{attempt_dir}" --follow-up-context` 做只读门控发现，再写入 base manifest，随后运行不带该 flag 的通常准备命令；本 agent 收到的是后一次命令返回的已规范化 payload。发现阶段的空 `suggestions` 不可直接发布。
+
+若 Coordinator 传入的 normalized `historical_evidence` 数组非空，在读取任务消息提供的
+selected 指针后、执行唯一一次 Markdown Write 前，必须运行只读命令
+`python3 scripts/prepare_report_manifest.py --workspace-root "{workspace_root}" --print-history-disclosure`。
+该模式不接收 report attempt 参数、不写文件，从已校验的 workflow history
+entries（包括失败或未选中的 terminal history Fetch）输出机器派生的 Web history
+disclosure Markdown；将其作为成文事实来源，保留
+`selected_body_publication_date` 与 `current_page_publication_date` 及 evidence
+的分列，不从模型记忆或自行读取 `workflow_state.json` 重建日期，并将该 disclosure
+原样纳入报告。normalized 数组为空时不要运行该命令，也不要添加 Web history
+段落。然后再一次性写入完整 attempt-local Markdown。
 
 只读取上述 selected task info、feature、compare、judge 指针及显式 `review_support_files`。需要确认逐字引文时，只读取对应 compare 的 `selected_fulltext_file`，且它必须同时出现在任务传入的 `selected_fulltext_files`；每份审查辅助材料必须核对 `{support_doc_id,title,path,sha256}` 后读取。不得读取 `workflow_state.json`、`report.json`，不得扫描目录或猜测最新结果。
 
@@ -45,11 +56,14 @@ Coordinator 在登记 running marker 后先用 `python3 scripts/prepare_report_m
 ## 成文合同
 
 1. 使用清晰中文 Markdown，包含结论速览、权利要求基础、检索与失败全文、逐项新颖性、创造性三步法、公知常识、从属权利要求、风险和数据来源。
-   若 selected Fetch 含 `web_history_contract_version: 1`，沿 coordinator 传入的
-   `archive_evidence` 指针披露 receipt/result SHA-256、selected snapshot ID、
-   provider、capture timestamp、coverage 及失败状态；把页面声称公开日、档案服务当时
-   抓取网页的时间和 Fetch retrieval time 分列。历史 body 的 title/publication_date
-   可以缺失或与当前页面不同，不得把档案抓取时间填入 publication_date。HTML 使用
+   若 Coordinator 传入的 normalized `historical_evidence` 数组非空，沿其每个
+   `history_metadata.archive_evidence` 指针披露 receipt/result SHA-256、selected
+   snapshot ID、provider、capture timestamp、coverage 及失败状态；把
+   `current_page_publication_date`/evidence、metadata 中
+   `selected_body_publication_date`（receipt 的 selected body
+   `publication_date`）/evidence、档案服务当时抓取网页的时间和 `Fetch retrieval time`
+   分列。历史 body 的 title/publication_date 可以缺失或与当前页面不同，不得把档案
+   抓取时间填入任何 publication-date 字段。HTML 使用
    selected Markdown/hash，PDF 披露 archive PDF 到 OCR bridge input/staged copy
    再到 Markdown output 的完整链路，不能把 PDF hash 当作 Markdown hash。
    corroboration 中没有 archive body 时，若页面公开日已核验早于 cutoff，仍按当前
@@ -92,9 +106,3 @@ attempt-local `output_file` 是本 attempt 的唯一业务输出；最终响应�
 一期不得评价主动修改是否超范围，也不得写出第 33 条的 clear/serious_issue、依据或结论；缺少或错配上述 basis/hash 时停止成文。报告仍需完整披露前置文本审查的输入身份/完整性、清楚性、说明书支持性和 gate；材料阻断时只能报告已确认事实、阻断原因和后续所需材料。普通模式的报告合同保持不变。
 
 '''
-
-[mcp_servers.minimax]
-enabled = false
-
-[mcp_servers.web_history]
-enabled = false
