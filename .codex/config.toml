@@ -76,10 +76,10 @@ env_vars = ["ANNAS_BASE_URL", "ANNAS_SECRET_KEY"]
 [mcp_servers.epo]
 command = "/opt/homebrew/bin/python3"
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "epo",
   "--",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
+  "mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
 ]
 env_vars = ["EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"]
 

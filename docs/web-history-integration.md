@@ -99,7 +99,13 @@ The project-level `web_history` server is enabled so a native Codex runtime can
 start the service. Codex 0.154.0 parses role MCP tables, but its role overlay
 does not apply `mcp_servers` overrides; the role loader's typed overrides omit
 that table and its tests require the base MCP map to remain unchanged. The
-registered tool is therefore visible to every role in the same runtime. This
+project-level `.codex/config.toml` is therefore authoritative for MCP server
+registration, including `enabled`, command, and arguments. A role TOML's
+`mcp_servers` table cannot enable, disable, or retarget that server; the same
+rule applies to the EPO registration used by Search. Keep project-level MCP
+paths checkout-relative so a worktree does not silently launch a sibling
+checkout's binary. The registered tool is therefore visible to every role in
+the same runtime. This
 is a native runtime visibility limit, not a coordinator-disabled state and not
 an invitation to add a bridge or global CLI override. The Fetch role's prose
 contract and dispatch validation remain the enforcement boundary: only Fetch
