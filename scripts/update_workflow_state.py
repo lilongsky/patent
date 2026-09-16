@@ -2126,6 +2126,193 @@ def state_path(value: str) -> Path:
     return path
 
 
+def record_capability_unavailable(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+    missing_tools: object,
+    *,
+    branch: str | None = None,
+) -> int:
+    """Keep a live checkpoint when an agent cannot use a required tool.
+
+    This is deliberately a metadata-only state transaction.  It does not
+    finish the registered attempt, clear its running marker, mark a search as
+    having no candidates, or create a replacement run.  The coordinator can
+    resolve the capability and resume the same checkpoint later.
+    """
+    if not isinstance(task_key, str) or not task_key.strip():
+        raise ValueError("task_key must be a non-empty string")
+    if not isinstance(attempt_id, str) or not attempt_id.strip():
+        raise ValueError("attempt_id must be a non-empty string")
+    if not isinstance(missing_tools, (list, tuple, set, frozenset)):
+        raise ValueError("missing_tools must be a non-empty collection")
+    normalized_tools = sorted({
+        item.strip()
+        for item in missing_tools
+        if isinstance(item, str) and item.strip()
+    })
+    if not normalized_tools:
+        raise ValueError("missing_tools must contain non-empty tool names")
+    if branch is None:
+        branch = ""
+    if not isinstance(branch, str):
+        raise ValueError("branch must be a string")
+    branch = branch.strip()
+    record = {
+        "status": "blocked",
+        "reason": "capability_unavailable",
+        "task_key": task_key,
+        "attempt_id": attempt_id,
+        "branch": branch or None,
+        "missing_tools": normalized_tools,
+    }
+    task_token = json_pointer_token(task_key)
+
+    def build_operations(state: dict[str, Any]) -> object:
+        tasks = state.get("tasks")
+        running = state.get("running_tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if not isinstance(task, dict) or not isinstance(running, list):
+            raise ValueError("capability checkpoint requires tasks/running_tasks")
+        if task.get("status") != "running" or task.get("selected_attempt") is not None:
+            raise ValueError("capability checkpoint requires one unselected running task")
+        attempts = task.get("attempts")
+        attempt_matches = [
+            (index, item)
+            for index, item in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+        ]
+        marker_matches = [
+            (index, item)
+            for index, item in enumerate(running)
+            if isinstance(item, dict)
+            and item.get("task_key") == task_key
+            and item.get("attempt_id") == attempt_id
+        ]
+        if len(attempt_matches) != 1 or len(marker_matches) != 1:
+            raise ValueError("capability checkpoint requires one matching attempt and running marker")
+        _attempt_index, attempt = attempt_matches[0]
+        _marker_index, marker = marker_matches[0]
+        if attempt.get("status") != "running" or marker.get("status") != "running":
+            raise ValueError("capability checkpoint requires running attempt and marker statuses")
+        if marker.get("agent") != task.get("agent") or any(
+            marker.get(field) != attempt.get(field)
+            for field in ("attempt_dir", "output_file", "input_files")
+        ):
+            raise ValueError("capability checkpoint requires matching attempt and marker identity")
+        attempt_binding = _runtime_binding(attempt, "capability checkpoint attempt")
+        marker_binding = _runtime_binding(marker, "capability checkpoint marker")
+        if attempt_binding != marker_binding:
+            raise ValueError("capability checkpoint runtime binding does not match")
+
+        barriers = state.get("barriers")
+        if barriers is None:
+            barriers = {}
+        if not isinstance(barriers, dict):
+            raise ValueError("state barriers must be an object")
+        capability = barriers.get("capability_unavailable")
+        if capability is None:
+            capability = {}
+        if not isinstance(capability, dict):
+            raise ValueError("state capability_unavailable barrier must be an object")
+        existing = capability.get(task_key)
+        if existing == record:
+            return _NO_STATE_CHANGE
+
+        operations: list[dict[str, Any]] = []
+        if "barriers" not in state:
+            operations.append({"op": "add", "path": "/barriers", "value": {}})
+        if "capability_unavailable" not in barriers:
+            operations.append({
+                "op": "add",
+                "path": "/barriers/capability_unavailable",
+                "value": {},
+            })
+        operation = "replace" if task_key in capability else "add"
+        operations.append({
+            "op": operation,
+            "path": f"/barriers/capability_unavailable/{task_token}",
+            "value": record,
+        })
+        return operations
+
+    return update_state_checked(state_path, expected_revision, build_operations)
+
+
+def clear_capability_unavailable(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+) -> int:
+    """Clear the exact capability checkpoint after the required tools return.
+
+    The live attempt and marker are revalidated before removal.  A stale or
+    differently-owned barrier is never cleared by a later dispatch, so a
+    resumed attempt cannot accidentally hide another task's checkpoint.
+    """
+    if not isinstance(task_key, str) or not task_key.strip():
+        raise ValueError("task_key must be a non-empty string")
+    if not isinstance(attempt_id, str) or not attempt_id.strip():
+        raise ValueError("attempt_id must be a non-empty string")
+    task_token = json_pointer_token(task_key)
+
+    def build_operations(state: dict[str, Any]) -> object:
+        tasks = state.get("tasks")
+        running = state.get("running_tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if not isinstance(task, dict) or not isinstance(running, list):
+            raise ValueError("capability checkpoint requires tasks/running_tasks")
+        if task.get("status") != "running" or task.get("selected_attempt") is not None:
+            raise ValueError("capability checkpoint requires one unselected running task")
+        attempts = task.get("attempts")
+        attempt_matches = [
+            item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+        ] if isinstance(attempts, list) else []
+        marker_matches = [
+            item for item in running
+            if isinstance(item, dict)
+            and item.get("task_key") == task_key
+            and item.get("attempt_id") == attempt_id
+        ]
+        if len(attempt_matches) != 1 or len(marker_matches) != 1:
+            raise ValueError("capability checkpoint requires one matching attempt and running marker")
+        attempt = attempt_matches[0]
+        marker = marker_matches[0]
+        if attempt.get("status") != "running" or marker.get("status") != "running":
+            raise ValueError("capability checkpoint requires running attempt and marker statuses")
+        if marker.get("agent") != task.get("agent") or any(
+            marker.get(field) != attempt.get(field)
+            for field in ("attempt_dir", "output_file", "input_files")
+        ):
+            raise ValueError("capability checkpoint requires matching attempt and marker identity")
+        if _runtime_binding(attempt, "capability checkpoint attempt") != _runtime_binding(
+            marker, "capability checkpoint marker"
+        ):
+            raise ValueError("capability checkpoint runtime binding does not match")
+        barriers = state.get("barriers")
+        capability = barriers.get("capability_unavailable") if isinstance(barriers, dict) else None
+        if capability is None:
+            return _NO_STATE_CHANGE
+        if not isinstance(capability, dict):
+            raise ValueError("state capability_unavailable barrier must be an object")
+        existing = capability.get(task_key)
+        if existing is None:
+            return _NO_STATE_CHANGE
+        if (
+            not isinstance(existing, dict)
+            or existing.get("reason") != "capability_unavailable"
+            or existing.get("task_key") != task_key
+            or existing.get("attempt_id") != attempt_id
+        ):
+            raise ValueError("capability checkpoint belongs to a different attempt")
+        return [{"op": "remove", "path": f"/barriers/capability_unavailable/{task_token}"}]
+
+    return update_state_checked(state_path, expected_revision, build_operations)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--state", required=True, type=state_path)

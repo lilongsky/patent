@@ -2,6 +2,11 @@
 
 每个专利检索轮次严格执行：`search -> screen -> fetch -> compare`。
 
+MiniMax WebSearch 不属于专利 round，也不改变该顺序。它只在本文件规定的
+patent/paper gap 来源都已受控终止、仍有明确目标时作为 contract-6 的最后网页来源；
+其状态、receipt、候选到 Fetch 的绑定和最终门控见
+[web-search-fallback.md](web-search-fallback.md)。
+
 新 profile 的 round/attempt 记录应区分 `provider_calls_used`、`attempts_used` 和 `completed_substantive_rounds`。provider 调用和格式重试可以增加前两者；schema/格式失败 attempt 的 substantive round 必须为 `0`，只有通过输入、证据和结果校验后完成的业务检索才可递增 substantive round。validator 不得把失败 attempt 的存在误算为已完成业务轮。
 
 ## 轮内屏障
@@ -94,7 +99,9 @@
 
 多个缺口特征来源倾向一致时合并为一个 route；来源倾向明显不同且可独立检索时拆分 route。信号混合、关系不可拆或置信度低时，使用整体 `search_source_priority` 作为该 route 的默认顺序。公式数量和申请人类型不得单独决定 gap route。
 
-协调者在 `workflow_state.gap_source_routes` 追加：
+协调者在 contract-6 的 `workflow_state.gap_source_routes` 追加以下三来源 route；旧
+contract-5 state 的两来源 route 仍按其历史合同读取，只有迁移到 contract 6 时才补入
+`web`：
 
 ```json
 {
@@ -108,8 +115,10 @@
     "reason_codes": ["algorithm_or_mathematical_mechanism"],
     "source_progress": {
       "paper": "not_started",
-      "patent": "not_started"
+      "patent": "not_started",
+      "web": "not_started"
     },
+    "remaining_feature_ids": ["F7", "F8"],
     "completion_reason": null
   }
 }
@@ -117,9 +126,24 @@
 
 `confidence` 只允许 `high` / `medium` / `low`。`reason_codes` 使用以下短值：`algorithm_or_mathematical_mechanism`、`scientific_measurement_or_relation`、`device_structure_or_relationship`、`manufacturing_or_process`、`engineering_control_or_integration`、`mixed_or_uncertain_default`。
 
-route 启动后写 `status: "running"`；每个 patent/paper gap round 必须记录对应 `gap_route_id`，来源进度使用 `not_started` / `running` / `completed` / `failed` / `blocked` / `not_needed`。若优先来源完整覆盖，route 写 `status: "completed"`、`completion_reason: "covered_by_preferred_source"`，后备来源写 `not_needed`。若优先来源无候选、失败、达上限，或 `fetch` / `compare` 后仍未确认目标缺口，必须启动后备来源；两来源受控结束后写 `completion_reason: "both_sources_terminated"`。用户明确跳过时才可写 `user_instruction_skip_search`。
+route 启动后写 `status: "running"`；每个 patent/paper gap round 必须记录对应 `gap_route_id`，
+contract-6 的来源进度使用 `not_started` / `running` / `completed` / `failed` / `blocked` /
+`not_needed`，并额外包含 `web`。`remaining_feature_ids` 由协调者在已完成 Fetch/Compare
+后维护，只表示当前冻结 `target_feature_ids` 的明确剩余子集；缺失时保持原目标，不从
+Search/Screen 泛推已覆盖。
 
-现有预算不因 route 数量膨胀：全案专利 gap 最多 2 轮、论文 gap 最多 2 轮；协调者优先合并同来源 route。任一来源失败只终止该来源，不得阻止切换后备来源。所有 route 完成前不得启动 `judge`。
+若优先来源完整覆盖，route 写 `status: "completed"`、
+`completion_reason: "covered_by_preferred_source"`，后备来源和 web 写 `not_needed`，
+并将剩余集合清空。若优先来源无候选、失败、达上限，或 Fetch/Compare 后仍未确认目标
+缺口，必须启动后备来源。两来源受控结束后，若 `remaining_feature_ids` 非空，按
+[web-search-fallback.md](web-search-fallback.md) 启动一次最后 WebSearch；不能以
+`completion_reason: "both_sources_terminated"` 跳过它。若第二来源已覆盖全部目标，
+可写 `completion_reason: "both_sources_terminated"`、`web: "not_needed"`、
+`remaining_feature_ids: []`。WebSearch 终止后 route 才能写
+`completion_reason: "all_sources_terminated"`；用户明确跳过时才可写
+`user_instruction_skip_search`。
+
+现有预算不因 route 数量膨胀：全案专利 gap 最多 2 轮、论文 gap 最多 2 轮；协调者优先合并同来源 route。任一来源失败只终止该来源，不得阻止切换后备来源。每个 novelty goal 或 gap route 最多一个 WebSearch round；WebSearch 的 typed failure 也必须进入 route 终态并在报告中披露。所有 route 及其已启动候选的 Fetch/Compare 完成前不得启动 `judge`。
 
 ### M3 PatSnap canonical boundary
 

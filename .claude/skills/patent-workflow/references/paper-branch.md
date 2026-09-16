@@ -20,6 +20,13 @@
 
 `search_gap_exists=true` 且当前 route 的 `preferred="paper"` 时，协调者必须先创建 `paper_search_goal: "gap_search"` 的论文轮；`fallback="paper"` 时，则在该 route 的专利 gap 完成、失败、达到上限或受控终止后仍有缺口时创建。任务消息和 `paper_rounds` 记录必须包含 `gap_route_id`，并传入该 route 冻结的 `base_docs`、`target_features`、`previous_a_result_files`、`known_paper_ids` 和 `known_dois`。不得以 `confirmed_partial=false`、`paper_search_recommended=false` 或整体 `search_source_priority` 跳过。
 
+论文来源必须先按本分支合同到达终态，才能进入 contract-6 的最后 WebSearch；WebSearch
+不得替代 `paper -> pscreen -> fetch -> compare`，也不得绕过被阻断的
+`manual_fulltext` barrier。论文和专利来源都终止后，若协调者维护的 gap
+`remaining_feature_ids` 仍非空，才按 [web-search-fallback.md](web-search-fallback.md)
+为该 route 登记独立的 web progress/round。论文的 DOI identity chain 保持不变；网页
+候选仍须走 exact URL Fetch 和 Compare。
+
 ## 全文确认循环
 
 `paper -> pscreen -> fetch -> compare -> paper_a_confirmation -> 下一轮 paper`

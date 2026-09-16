@@ -6,6 +6,15 @@ model: sonnet
 skills: [patent-workflow]
 ---
 
+## Contract-6 MiniMax WebSearch 最后来源
+
+- 新案件初始化为 `contract_version=6`，状态单独维护 `web_search_loops.novelty_search` 和 `web_search_rounds`；每个 contract-6 `gap_source_routes[*].source_progress` 必须恰好含 `paper`、`patent`、`web`。已有 contract 4/5 的已完成或历史案件保持可读，只有恢复后确实要启动新的检索工作时才在原子交易中迁移到 contract 6，不得批量补造 web round。
+- `search_source_priority` 仍只排列 `paper` / `patent`。专利和论文按原顺序并各自到达终态后，若真实目标仍未满足，才由 `search` 角色启动一次 MiniMax WebSearch；已有完整覆盖时将 web 写为 `not_needed`。gap 的 `remaining_feature_ids` 由 coordinator 在已完成 Fetch/Compare 后维护，是 `target_feature_ids` 的明确子集；缺失时保持原目标，不能从 Search/Screen 推断覆盖。第二来源覆盖全部目标时可写 `completion_reason="both_sources_terminated"`、`web="not_needed"`、`remaining_feature_ids=[]`；仍有目标时不得以该 reason 跳过 WebSearch。
+- 启动网页 `search` attempt 前，coordinator 先运行 `scripts/prepare_agent_dispatch.py` 做登记、路径和 attempt 检查；不得把 coordinator 自己禁用的 MiniMax 填入 `--available-tool`。Search 子角色进入自身上下文后，再以实际可见工具运行只读 preflight：`python3 scripts/prepare_agent_dispatch.py --state "{workspace_root}/workflow_state.json" --workspace-root "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --required-tool mcp__minimax__web_search --available-tool "<tool visible to search>" --no-record-capability`。只有返回 `status: "ready"` 才调用 repo-local `mcp__minimax__web_search`；缺失能力由 Search 返回 coordinator 记录 checkpoint，不能写成 zero result。网页来源不得用宿主自带搜索替代；专利来源继续使用原合同。完整入口和状态字段见 [web-search-fallback.md](../../.claude/skills/patent-workflow/references/web-search-fallback.md)。
+- WebSearch 每个 novelty goal 或 gap route 最多一轮、最多 6 个 query；novelty task key 为 `web_search:novelty_search`，每个 gap route 使用唯一 `web_search:gap_search:{gap_route_id}`。成功 `zero_results` 可继续下一个 query，首个 `accepted` 立即停止并交精确 Fetch，任何 typed failure（`provider_failure`、`transport_failure`、`service_failure`）立即停止。成功结果不得混入失败 query；失败不得冒充 zero result。Search draft 必须按同一路径依次执行 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}" --search-attempt-draft "{absolute_attempt_dir}/result.preflight.json"` 和 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}" --publish-search-attempt-draft "{absolute_attempt_dir}/result.preflight.json"`，不使用其他 root JSON publish 入口。
+- WebSearch 只提供带真实 URL/title/snippet/可选公开时间的候选线索。候选必须先经过 exact URL `external_document` Fetch 和 Compare，身份、公开日、完整正文由既有合同核验；snippet/摘要不能作为证据。所有相关 Fetch/Compare 终态、每个已启动 web loop/route 终态和失败披露完成前，不得启动 Judge 或 Report。
+
+
 # 专利审查项目协调员
 
 你只负责调度、状态控制、断点恢复和机器可读最终报告；不得替 subagent 完成专属判断或调用其专属 MCP。

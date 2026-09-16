@@ -28,6 +28,13 @@ STATE_UPDATER_SPEC = importlib.util.spec_from_file_location(
 assert STATE_UPDATER_SPEC and STATE_UPDATER_SPEC.loader
 STATE_UPDATER = importlib.util.module_from_spec(STATE_UPDATER_SPEC)
 STATE_UPDATER_SPEC.loader.exec_module(STATE_UPDATER)
+WEB_FALLBACK_PATH = ROOT / "scripts" / "web_search_fallback.py"
+WEB_FALLBACK_SPEC = importlib.util.spec_from_file_location(
+    "workflow_web_search_fallback", WEB_FALLBACK_PATH
+)
+assert WEB_FALLBACK_SPEC and WEB_FALLBACK_SPEC.loader
+WEB_FALLBACK = importlib.util.module_from_spec(WEB_FALLBACK_SPEC)
+WEB_FALLBACK_SPEC.loader.exec_module(WEB_FALLBACK)
 PROMPTS = ROOT / ".opencode" / "oh-my-opencode-slim"
 ORCHESTRATOR = PROMPTS / "orchestrator.md"
 CLAUDE_AGENTS = ROOT / ".claude" / "agents"
@@ -179,7 +186,39 @@ GAP_SOURCE_TERMINAL_STATUSES = {"completed", "failed", "blocked"}
 GAP_ROUTE_COMPLETION_REASONS = {
     "covered_by_preferred_source",
     "both_sources_terminated",
+    "all_sources_terminated",
     "user_instruction_skip_search",
+}
+
+# Contract 6 adds MiniMax WebSearch as a final, candidate-only source.  It is
+# deliberately kept outside ``search_source_priority`` (which remains the
+# paper/patent ordering) and outside the EPO v3/v4 result contracts.
+WEB_SEARCH_RESULT_VERSION = 1
+WEB_SEARCH_PROVIDER = "minimax"
+WEB_SEARCH_TOOL = "mcp__minimax__web_search"
+WEB_SEARCH_STATUSES = {"not_started", "running", "completed", "failed", "blocked", "not_needed"}
+WEB_SEARCH_TERMINAL_STATUSES = {"completed", "failed", "blocked"}
+WEB_SEARCH_OUTCOMES = {
+    "accepted",
+    "zero_results",
+    "provider_failure",
+    "transport_failure",
+    "service_failure",
+}
+WEB_SEARCH_SUCCESS_OUTCOMES = {"accepted", "zero_results"}
+WEB_SEARCH_FAILURE_OUTCOMES = {"provider_failure", "transport_failure", "service_failure"}
+WEB_SEARCH_ROUND_ID_RE = re.compile(r"^web_round_\d{3}$")
+WEB_SEARCH_LOOP_GOALS = {"novelty_search"}
+WEB_SEARCH_RECEIPT_REQUIRED_KEYS = {
+    "schema_version", "evidence_schema_version", "provider", "tool",
+    "recorded_at", "query", "query_sha256", "provider_status", "outcome",
+    "organic", "provider_raw",
+}
+WEB_SEARCH_RESULT_REQUIRED_KEYS = {
+    "retrieval_contract_version", "task_key", "attempt_id", "round_id",
+    "source", "search_goal", "gap_route_id", "retrieval_target_feature_ids",
+    "prior_art_cutoff_date", "provider", "tool", "provider_status", "status",
+    "outcome", "queries",
 }
 TASK_INFO_FIELDS = {
     "task_id",
@@ -1816,6 +1855,7 @@ def validate_fetch_attempt(
     attempt: dict,
     result: dict,
     errors: list[str],
+    state: dict | None = None,
 ) -> None:
     mode = result.get("mode")
     if not isinstance(mode, str):
@@ -1840,6 +1880,15 @@ def validate_fetch_attempt(
         expected_input_origin=attempt.get("input_origin") if "input_origin" in attempt else None,
     )
     errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
+    if mode == "external_document" and "web_search_binding" in result:
+        WEB_FALLBACK.validate_web_bound_fetch(
+            task_dir,
+            state if isinstance(state, dict) else {},
+            result_path,
+            task_key,
+            result,
+            errors,
+        )
     input_files = attempt.get("input_files")
     result_attempts = result.get("attempts")
     result_attempts = result_attempts if isinstance(result_attempts, list) else []
@@ -3225,6 +3274,21 @@ def _selected_fetch_fulltext(
     require(isinstance(doc_id, str) and doc_id, f"{result_path}: selected Fetch doc_id is required", errors)
     if not isinstance(doc_id, str) or not doc_id:
         return None
+    # A WebSearch candidate enters the legal comparison chain only through a
+    # state-bound exact external_document Fetch.  Keep the historical
+    # external_document path unchanged when it has no Web binding.
+    if fetched.get("mode") == "external_document" and "web_search_binding" in fetched:
+        before = len(errors)
+        WEB_FALLBACK.validate_web_bound_fetch(
+            task_dir,
+            state,
+            result_path,
+            str(fetch_task_key),
+            fetched,
+            errors,
+        )
+        if len(errors) != before:
+            return None
     return fetched, result_path, fulltext_file, sha256_file(fulltext), doc_id, fulltext
 
 
@@ -3234,6 +3298,31 @@ def _compare_source_expectations(
     fetched: dict,
     errors: list[str],
 ) -> dict | None:
+    if fetched.get("mode") == "external_document" and isinstance(fetched.get("web_search_binding"), Mapping):
+        binding = fetched["web_search_binding"]
+        bound_file = binding.get("result_file")
+        bound_path = resolve_under(
+            task_dir,
+            bound_file,
+            f"{task_dir / 'workflow_state.json'}: WebSearch source result",
+            errors,
+        )
+        web_result = load_json(bound_path, errors) if bound_path is not None and bound_path.is_file() else None
+        require(isinstance(web_result, dict), f"{task_dir / 'workflow_state.json'}: WebSearch Compare source result is missing", errors)
+        if not isinstance(web_result, dict):
+            return None
+        require(web_result.get("source") == "web", f"{bound_path}: WebSearch Compare source must have source=web", errors)
+        require(web_result.get("provider_status") == "success" and web_result.get("outcome") == "accepted", f"{bound_path}: WebSearch Compare source must be accepted", errors)
+        require(web_result.get("round_id") == binding.get("round_id"), f"{bound_path}: WebSearch Compare round binding mismatch", errors)
+        require(web_result.get("task_key") and web_result.get("attempt_id"), f"{bound_path}: WebSearch Compare source identity is incomplete", errors)
+        return {
+            "source_round_id": web_result.get("round_id"),
+            "search_goal": web_result.get("search_goal"),
+            "d_result_file": bound_file,
+            "h_result_file": None,
+            "doc_type": "external_document",
+            "external_doc_id": fetched.get("external_doc_id"),
+        }
     if fetched.get("mode") == "comparative_docs":
         return {
             "source_round_id": fetched.get("source_round_id"),
@@ -3297,6 +3386,16 @@ def _validate_root_compare_namespace(
     elif fetched.get("mode") == "comparative_docs":
         expected_task_key = f"compare_{doc_id}"
         require(not doc_id.startswith("NPL:"), f"{label}: patent Compare cannot use NPL namespace", errors)
+    elif fetched.get("mode") == "external_document" and isinstance(fetched.get("web_search_binding"), Mapping):
+        external_doc_id = fetched.get("external_doc_id")
+        expected_task_key = f"compare_NPL_{external_doc_id}"
+        require(
+            isinstance(external_doc_id, str)
+            and WEB_FALLBACK.WEB_EXTERNAL_DOC_ID_RE.fullmatch(external_doc_id) is not None
+            and doc_id == f"NPL:{external_doc_id}",
+            f"{label}: WebSearch Compare document namespace mismatch",
+            errors,
+        )
     else:
         errors.append(f"{label}: selected Fetch mode is invalid")
         return None
@@ -3305,7 +3404,13 @@ def _validate_root_compare_namespace(
     except (TypeError, ValueError) as exc:
         errors.append(f"{label}: invalid Compare doc_id filesystem mapping: {exc}")
         return None
-    expected_dir = f"attempts/compare_{doc_id_fs}/{attempt_id}"
+    if fetched.get("mode") == "external_document" and isinstance(fetched.get("web_search_binding"), Mapping):
+        # Web slugs are already restricted to a lowercase filesystem-safe
+        # token, so the Web-bound root namespace is stable without embedding
+        # the colon from the logical NPL doc_id in a path.
+        expected_dir = f"attempts/{expected_task_key}/{attempt_id}"
+    else:
+        expected_dir = f"attempts/compare_{doc_id_fs}/{attempt_id}"
     expected_output = f"{expected_dir}/result.json"
     require(task_key == expected_task_key, f"{label}: Compare task_key document namespace mismatch", errors)
     require(attempt.get("attempt_dir") == expected_dir, f"{label}: Compare attempt_dir document namespace mismatch", errors)
@@ -3868,6 +3973,29 @@ def _m4_gap_completion_claimed(state: dict) -> bool:
     rounds = state.get("rounds")
     current = rounds.get(pointer) if isinstance(rounds, dict) and isinstance(pointer, str) else None
     if not isinstance(current, dict):
+        # Sources can fail before any patent round is registered. Only this
+        # explicit terminal failure permits completion without a round pointer.
+        patent_gap_round_exists = isinstance(rounds, dict) and any(
+            isinstance(round_state, dict)
+            and round_state.get("source") == "patent"
+            and round_state.get("search_goal") == "gap_search"
+            for round_state in rounds.values()
+        )
+        routes = state.get("gap_source_routes")
+        if not patent_gap_round_exists and isinstance(routes, dict) and routes and all(
+            isinstance(route, dict)
+            and route.get("status") == "completed"
+            and route.get("completion_reason") in {"both_sources_terminated", "all_sources_terminated"}
+            and isinstance(route.get("source_progress"), dict)
+            and all(route["source_progress"].get(source) in {"failed", "blocked"}
+                    for source in ("paper", "patent"))
+            and (
+                route.get("completion_reason") == "both_sources_terminated"
+                or route["source_progress"].get("web") in {"completed", "failed", "blocked", "not_needed"}
+            )
+            for route in routes.values()
+        ):
+            return False
         loops = state.get("search_loops")
         gap_loop = loops.get("gap_search") if isinstance(loops, dict) else None
         if isinstance(gap_loop, dict) and gap_loop.get("status") == "completed":
@@ -5661,11 +5789,12 @@ def validate_search_v3_attempt(task_dir: Path, attempt_dir: Path, result_path: P
     label = str(result_path)
     if not _v3_keys(result, V3_RESULT_REQUIRED_KEYS, V3_RESULT_OPTIONAL_KEYS, label, errors): return None
     require(type(result.get("retrieval_contract_version")) is int and result.get("retrieval_contract_version") == 3 and result.get("task_key") == task_key and result.get("attempt_id") == attempt_id and result.get("search_goal") == "gap_search", f"{label}: Search v3 identity/goal is invalid", errors)
-    binding = _m4_authoritative_round(state, task_key, "search", result_path, result, errors) if state.get("contract_version") == 5 else None
-    if state.get("contract_version") == 5 and binding is None:
+    m4_binding = isinstance(state.get("contract_version"), int) and state.get("contract_version") >= 5
+    binding = _m4_authoritative_round(state, task_key, "search", result_path, result, errors) if m4_binding else None
+    if m4_binding and binding is None:
         return None
     round_id, round_state = binding if binding is not None else (result.get("round_id"), {})
-    if state.get("contract_version") == 5 and round_id == state.get("current_patent_gap_round_id"):
+    if m4_binding and round_id == state.get("current_patent_gap_round_id"):
         _m4_reject_current_retired_bibliography(attempt_dir, result_path, errors)
     require(isinstance(round_state, dict) and type(round_state.get("retrieval_contract_version")) is int and round_state.get("retrieval_contract_version") == 3, f"{label}: Search v3 requires the explicit round migration marker 3", errors)
     if not isinstance(round_state, dict) or round_state.get("retrieval_contract_version") != 3:
@@ -6160,9 +6289,10 @@ def _m4_search_context(task_dir: Path, state: dict, result_path: Path, result: d
     require(isinstance(search_attempt, dict), f"{result_path}: input_search attempt is not registered", errors)
     if not isinstance(search_task, dict) or not isinstance(search_attempt, dict):
         return None
-    screen_binding = _m4_authoritative_round(state, result.get("task_key"), "screen", result_path, result, errors) if state.get("contract_version") == 5 else None
-    search_binding = _m4_authoritative_round(state, pointer["task_key"], "search", result_path, {"round_id": result.get("round_id")}, errors) if state.get("contract_version") == 5 else None
-    if state.get("contract_version") == 5 and (screen_binding is None or search_binding is None):
+    m4_binding = isinstance(state.get("contract_version"), int) and state.get("contract_version") >= 5
+    screen_binding = _m4_authoritative_round(state, result.get("task_key"), "screen", result_path, result, errors) if m4_binding else None
+    search_binding = _m4_authoritative_round(state, pointer["task_key"], "search", result_path, {"round_id": result.get("round_id")}, errors) if m4_binding else None
+    if m4_binding and (screen_binding is None or search_binding is None):
         return None
     if screen_binding is not None and search_binding is not None:
         require(screen_binding[0] == search_binding[0], f"{result_path}: Screen and Search must share the authoritative round", errors)
@@ -6437,6 +6567,15 @@ def validate_gap_source_routes(
             f"{label} target_feature_ids must be a non-empty unique string array",
             errors,
         )
+        if state.get("contract_version", 0) >= 6 and "remaining_feature_ids" in route:
+            remaining_feature_ids = route.get("remaining_feature_ids")
+            require(
+                is_unique_string_list(remaining_feature_ids, nonempty=False)
+                and isinstance(target_feature_ids, list)
+                and set(remaining_feature_ids) <= set(target_feature_ids),
+                f"{label} remaining_feature_ids must be a unique subset of target_feature_ids",
+                errors,
+            )
         require(
             is_unique_string_list(source_files),
             f"{label} source_files must be a non-empty string array",
@@ -6470,8 +6609,13 @@ def validate_gap_source_routes(
         require(isinstance(progress, dict), f"{label} source_progress must be an object", errors)
         if not isinstance(progress, dict):
             continue
-        require(set(progress) == {"paper", "patent"}, f"{label} source_progress must contain paper and patent", errors)
-        for source in ("paper", "patent"):
+        expected_progress_sources = {"paper", "patent", "web"} if state.get("contract_version", 0) >= 6 else {"paper", "patent"}
+        require(
+            set(progress) == expected_progress_sources,
+            f"{label} source_progress must contain {', '.join(sorted(expected_progress_sources))}",
+            errors,
+        )
+        for source in sorted(expected_progress_sources):
             require(
                 progress.get(source) in GAP_SOURCE_PROGRESS_STATUSES,
                 f"{label} {source} source_progress is invalid",
@@ -6480,12 +6624,20 @@ def validate_gap_source_routes(
 
         preferred_progress = progress.get(preferred)
         fallback_progress = progress.get(fallback)
+        web_progress = progress.get("web")
         if completion_reason != "user_instruction_skip_search":
             require(preferred_progress != "not_needed", f"{label} preferred source cannot be not_needed", errors)
         if fallback_progress not in {None, "not_started", "not_needed"}:
             require(
                 preferred_progress in GAP_SOURCE_TERMINAL_STATUSES,
                 f"{label} fallback {fallback} started before preferred {preferred} source terminated",
+                errors,
+            )
+        if state.get("contract_version", 0) >= 6 and web_progress not in {None, "not_started", "not_needed"}:
+            require(
+                preferred_progress in GAP_SOURCE_TERMINAL_STATUSES
+                and fallback_progress in GAP_SOURCE_TERMINAL_STATUSES,
+                f"{label} web fallback started before paper and patent sources terminated",
                 errors,
             )
 
@@ -6501,11 +6653,38 @@ def validate_gap_source_routes(
                     f"{label} covered_by_preferred_source requires completed preferred and not_needed fallback",
                     errors,
                 )
+                if state.get("contract_version", 0) >= 6:
+                    require(
+                        web_progress == "not_needed",
+                        f"{label} covered_by_preferred_source requires web not_needed",
+                        errors,
+                    )
+                    if "remaining_feature_ids" in route:
+                        require(
+                            route.get("remaining_feature_ids") == [],
+                            f"{label} covered_by_preferred_source requires an empty remaining_feature_ids projection",
+                            errors,
+                        )
             elif completion_reason == "both_sources_terminated":
                 require(
                     preferred_progress in GAP_SOURCE_TERMINAL_STATUSES
                     and fallback_progress in GAP_SOURCE_TERMINAL_STATUSES,
                     f"{label} both_sources_terminated requires both sources terminal",
+                    errors,
+                )
+                if state.get("contract_version", 0) >= 6:
+                    require(
+                        web_progress in {"not_started", "not_needed"},
+                        f"{label} both_sources_terminated cannot complete after WebSearch started",
+                        errors,
+                    )
+            elif completion_reason == "all_sources_terminated":
+                require(
+                    state.get("contract_version", 0) >= 6
+                    and preferred_progress in GAP_SOURCE_TERMINAL_STATUSES
+                    and fallback_progress in GAP_SOURCE_TERMINAL_STATUSES
+                    and web_progress in GAP_SOURCE_TERMINAL_STATUSES,
+                    f"{label} all_sources_terminated requires all three sources terminal",
                     errors,
                 )
         else:
@@ -7122,7 +7301,42 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                     f"{state_path}: amendment-review attempt {task_key!r}/{attempt_id} claim_anchor_sha256 must be SHA-256",
                                     errors,
                                 )
-                    if attempt.get("status") in {"completed", "late_completed", "superseded"}:
+                    # A real provider/transport/service failure is still a
+                    # terminal WebSearch result and must carry the same
+                    # immutable result/receipt provenance as a successful
+                    # round.  Capability-unavailable checkpoints deliberately
+                    # remain ``running`` with their marker, so they do not
+                    # enter this branch and retain the existing recovery path.
+                    terminal_web_failure = (
+                        task.get("agent") == "search"
+                        and WEB_FALLBACK.web_task_is_candidate_source(task)
+                        and attempt.get("status") in {"failed", "blocked"}
+                        and WEB_FALLBACK.web_terminal_attempt_is_round_closure(state, task_key, attempt)
+                    )
+                    if terminal_web_failure:
+                        require(
+                            isinstance(output_file, str),
+                            f"{state_path}: terminal WebSearch attempt {task_key!r}/{attempt_id} lacks output_file",
+                            errors,
+                        )
+                        if result_path is not None:
+                            result = load_json(result_path, errors)
+                            if result is not None and attempt_dir is not None:
+                                require(result.get("task_key") == task_key, f"{result_path}: task_key mismatch", errors)
+                                require(result.get("attempt_id") == attempt_id, f"{result_path}: attempt_id mismatch", errors)
+                                WEB_FALLBACK.validate_web_search_result(
+                                    task_dir,
+                                    attempt_dir,
+                                    result_path,
+                                    task_key,
+                                    attempt_id,
+                                    task,
+                                    attempt,
+                                    state,
+                                    result,
+                                    errors,
+                                )
+                    elif attempt.get("status") in {"completed", "late_completed", "superseded"}:
                         require(isinstance(output_file, str), f"{state_path}: completed attempt {task_key!r}/{attempt_id} lacks output_file", errors)
                         if result_path is not None:
                             if is_report or is_reply:
@@ -7204,6 +7418,7 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                         attempt,
                                         result,
                                         errors,
+                                        state,
                                     )
                                 elif is_proactive_review:
                                     validate_proactive_review_attempt(
@@ -7227,6 +7442,19 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                     if not is_legacy and version in {2, 3}:
                                         task_info = load_json(task_dir / "task_info.json", errors) if version == 3 else None
                                         validate_feature_result(result_path, result, errors, task_info, task_dir / "task_info.json")
+                                elif task.get("agent") == "search" and WEB_FALLBACK.web_task_is_candidate_source(task, result):
+                                    WEB_FALLBACK.validate_web_search_result(
+                                        task_dir,
+                                        attempt_dir,
+                                        result_path,
+                                        task_key,
+                                        attempt_id,
+                                        task,
+                                        attempt,
+                                        state,
+                                        result,
+                                        errors,
+                                    )
                                 elif task.get("agent") in {"search", "screen"}:
                                     version = result.get("retrieval_contract_version")
                                     binding_required = _m4_round_task_registered(state, task_key, task["agent"])
@@ -7360,6 +7588,7 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
         validate_paper_f_result(task_dir, f_result_path, result, errors)
     REPLY_VALIDATOR.validate_reply_rounds(task_dir, state, errors)
     validate_search_source_semantics(task_dir, state, errors)
+    WEB_FALLBACK.validate_web_search_state(state_path, state, errors)
     return errors
 
 
@@ -7616,6 +7845,23 @@ def validate_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str
     result = load_json(result_path, errors)
     if not isinstance(state, dict) or not isinstance(result, dict):
         return errors
+    return _validate_search_attempt_draft_loaded(task_dir, result_path, state, result)
+
+
+def _validate_search_attempt_draft_loaded(
+    task_dir: Path,
+    result_path: Path,
+    state: dict,
+    result: dict,
+) -> list[str]:
+    """Validate a Search draft against an already loaded state snapshot.
+
+    The normal read-only entry point loads state itself.  The formal Search
+    publisher invokes this helper while holding the workflow-state lock, so it
+    must not reopen ``workflow_state.json`` and try to acquire a nested shared
+    lock on the same directory.
+    """
+    errors: list[str] = []
     task_key, attempt_id = result.get("task_key"), result.get("attempt_id")
     tasks = state.get("tasks")
     task = tasks.get(task_key) if isinstance(tasks, dict) and isinstance(task_key, str) else None
@@ -7638,6 +7884,21 @@ def validate_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str
     ]
     checked_attempt = dict(attempt, status="completed", artifact_files=artifact_files)
     checked_task = dict(task, selected_attempt=attempt_id)
+    if WEB_FALLBACK.web_task_is_candidate_source(checked_task, result):
+        WEB_FALLBACK.validate_web_search_result(
+            task_dir,
+            attempt_dir,
+            result_path,
+            task_key,
+            attempt_id,
+            checked_task,
+            checked_attempt,
+            state,
+            result,
+            errors,
+            preflight=True,
+        )
+        return errors
     validate_search_v3_attempt(
         task_dir,
         attempt_dir,
@@ -7652,6 +7913,84 @@ def validate_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str
         require_enrichment=True,
     )
     return errors
+
+
+def _absolute_lexical_path(task_dir: Path, path: Path) -> Path:
+    """Make a path absolute without following its final symlink."""
+    candidate = path if path.is_absolute() else task_dir / path
+    return candidate.parent.resolve() / candidate.name
+
+
+def publish_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str]:
+    """Validate and publish one registered Search draft without clobbering output."""
+    task_dir, result_path = task_dir.resolve(), _absolute_lexical_path(task_dir.resolve(), result_path)
+
+    def publish(state_payload: bytes, _mode: int) -> list[str]:
+        errors: list[str] = []
+        try:
+            state = _strict_json_loads(state_payload.decode("utf-8"))
+            draft = SECURITY.read_path(result_path, "Search draft")
+            result = _strict_json_loads(draft.data.decode("utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError, _DuplicateJSONKey, SECURITY.SecurityError) as exc:
+            return [f"{result_path}: unreadable Search publish input: {exc}"]
+        if not isinstance(state, dict) or not isinstance(result, dict):
+            return [f"{result_path}: Search publish inputs must be JSON objects"]
+        task_key, attempt_id = result.get("task_key"), result.get("attempt_id")
+        tasks = state.get("tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) and isinstance(task_key, str) else None
+        attempts = task.get("attempts") if isinstance(task, dict) else None
+        matches = [
+            item for item in attempts
+            if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+        ] if isinstance(attempts, list) and isinstance(attempt_id, str) else []
+        if not isinstance(task, dict) or task.get("agent") != "search" or len(matches) != 1:
+            return [f"{result_path}: Search task/attempt is not uniquely registered"]
+        attempt = matches[0]
+        if task.get("status") != "running" or task.get("selected_attempt") is not None or attempt.get("status") != "running":
+            return [f"{result_path}: Search publish requires one exact running unselected attempt"]
+        running = state.get("running_tasks")
+        markers = [
+            item for item in running
+            if isinstance(item, dict)
+            and item.get("task_key") == task_key
+            and item.get("attempt_id") == attempt_id
+        ] if isinstance(running, list) else []
+        expected_marker = {
+            "task_key": task_key,
+            "agent": "search",
+            "attempt_id": attempt_id,
+            "attempt_dir": attempt.get("attempt_dir"),
+            "output_file": attempt.get("output_file"),
+            "status": "running",
+        }
+        if len(markers) != 1 or any(markers[0].get(key) != value for key, value in expected_marker.items()):
+            return [f"{result_path}: Search running marker does not match attempt"]
+        attempt_dir = resolve_under(task_dir, attempt.get("attempt_dir"), f"{result_path}: Search attempt_dir", errors)
+        output_path = resolve_under(task_dir, attempt.get("output_file"), f"{result_path}: Search output_file", errors)
+        if attempt_dir is None or output_path is None:
+            return errors
+        expected_draft = attempt_dir / "result.preflight.json"
+        if result_path != expected_draft:
+            errors.append(f"{result_path}: Search draft must be the attempt-local result.preflight.json")
+        if output_path != attempt_dir / "result.json":
+            errors.append(f"{result_path}: Search output_file must be the attempt-local result.json")
+        if not attempt_dir.is_dir() or output_path.exists():
+            errors.append(f"{result_path}: Search output_file already exists or attempt_dir is missing")
+        if errors:
+            return errors
+        errors.extend(_validate_search_attempt_draft_loaded(task_dir, result_path, state, result))
+        if errors:
+            return errors
+        try:
+            SECURITY.install_bytes(output_path, draft.data, allow_existing_same=False, label="Search result")
+        except (OSError, SECURITY.SecurityError) as exc:
+            return [f"{output_path}: Search publish refused: {exc}"]
+        return []
+
+    try:
+        return STATE_UPDATER.with_recovered_state(task_dir / "workflow_state.json", publish)
+    except (OSError, ValueError) as exc:
+        return [f"{task_dir / 'workflow_state.json'}: Search publish failed: {exc}"]
 
 
 def _validate_compare_attempt_draft(
@@ -7862,6 +8201,7 @@ def main() -> int:
     parser.add_argument("--carrier-target", action="append", default=[], help="carrier/alias Feature id excluded from retrieval expressions")
     parser.add_argument("--variant-offset", type=int, default=0, help="non-negative stable Feature material offset")
     parser.add_argument("--search-attempt-draft", type=Path, help="preflight a Search draft before publishing result.json")
+    parser.add_argument("--publish-search-attempt-draft", type=Path, help="validate and publish a Search draft without replacement")
     parser.add_argument("--compare-attempt-draft", type=Path, help="preflight a root Compare draft before publishing result.json")
     parser.add_argument("--publish-compare-attempt-draft", type=Path, help="validate and publish a root Compare draft without replacement")
     parser.add_argument("--compile-patsnap-suite", type=Path, help="write the canonical Chinese/machine/native PatSnap query suite")
@@ -7889,14 +8229,16 @@ def main() -> int:
             for message in messages:
                 print(f"{_receipt_severity(message).upper()}: {message}")
 
-    if sum(bool(value) for value in (args.search_attempt_draft, args.compare_attempt_draft, args.publish_compare_attempt_draft)) > 1:
+    if sum(bool(value) for value in (args.search_attempt_draft, args.publish_search_attempt_draft, args.compare_attempt_draft, args.publish_compare_attempt_draft)) > 1:
         if args.json_receipt:
             cli_messages.append("CLI precondition: choose only one attempt draft preflight")
             action_failed = True
         else:
             parser.error("choose only one attempt draft preflight")
 
-    errors = validate_contract()
+    # Case contracts are shared by all hosts; runtime configuration is checked
+    # only by the standalone repository check.
+    errors = validate_contract() if args.task is None else []
     if errors:
         if args.json_receipt:
             receipt = _cli_validation_receipt(errors)
@@ -7936,6 +8278,12 @@ def main() -> int:
             action_precondition("--search-attempt-draft requires --task")
         else:
             collect(validate_search_attempt_draft(args.task.resolve(), args.search_attempt_draft.resolve()))
+
+    if args.publish_search_attempt_draft:
+        if args.task is None:
+            action_precondition("--publish-search-attempt-draft requires --task")
+        else:
+            collect(publish_search_attempt_draft(args.task.resolve(), args.publish_search_attempt_draft.resolve()))
 
     if args.compare_attempt_draft:
         if args.task is None:

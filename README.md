@@ -25,6 +25,12 @@
 - **回案答复**：可选分支在本地不可变导入前次通知书、申请人意见和权利要求，按需复用或重审既有 D1/D2，不改变普通审查结果，也不自动启动完整审查。
 - **主动补正一期**：独立于 `reply_rounds` 接收成对公开文本 PDF 与完整修改后权利要求；公开文本提供著录信息/说明书依据，修改后 claims 是主链唯一权利要求依据。输入、attempt、selected pointer 均按 SHA-256 绑定；一期明确记录 `article_33.status = "not_reviewed"`，不作超范围判断。
 
+## 网页候选兜底（contract 6）
+
+专利与论文均已结束、全文获取和比对已汇合且仍有实际目标时，Search 才运行一次 MiniMax 网页候选检索。网页摘要只作线索；经过精确 URL Fetch、身份/公开日/完整正文核验后才能进入 Compare。成功零结果与 provider/transport/service failure 分别记录，历史 contract 4/5 保持可读。
+
+Claude Code、Codex 和 OpenCode 共用适配器、状态合同与验证器；各宿主自行注册 MCP 并允许 Search 调用，接入方法见 [MiniMax 跨宿主说明](docs/minimax-websearch-integration.md)。本次不改宿主模型、启动配置或 PatSnap 策略。
+
 ## Subagent 分工
 
 | 当前 Codex 角色 | LiteLLM 路由别名 | 职责 |

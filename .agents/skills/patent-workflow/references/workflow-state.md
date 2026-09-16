@@ -1,6 +1,6 @@
 # Workflow State Contract
 
-`workflow_state.json` 是小型任务账本，只保存阶段、轮次、整体检索来源优先级、按实际缺口形成的 `gap_source_routes`、`coverage_gap_exists`、`search_work_pending`（旧 `search_gap_exists` 仍可读）、selected attempt 文件指针、独立的 `review_support_documents`、`fetch` / `compare` 状态、running tasks、重试计数、barrier、外部输入指纹和终止原因。
+`workflow_state.json` 是小型任务账本，只保存阶段、轮次、整体检索来源优先级、按实际缺口形成的 `gap_source_routes`、contract 6 的独立 `web_search_loops` / `web_search_rounds`、`coverage_gap_exists`、`search_work_pending`（旧 `search_gap_exists` 仍可读）、selected attempt 文件指针、独立的 `review_support_documents`、`fetch` / `compare` 状态、running tasks、重试计数、barrier、外部输入指纹和终止原因。
 
 新流程必须声明 `validation_contract: {"schema_revision": "...", "build": "..."}`；同一 `contract_version` 不得静默换解释。state、round，以及真正消耗检索轮的 search/paper/screen/pscreen attempt 必须记录 `provider_calls_used`、`attempts_used`、`completed_substantive_rounds`，其中 substantive retrieval attempt 的 schema/格式失败只可记 0 业务轮。
 
@@ -25,9 +25,10 @@
 - `search_source_priority`, `gap_source_routes`, `coverage_gap_exists`, `search_work_pending`, `search_gap_exists`（兼容别名）, `search_gap_source_files`
 - `search_loops.novelty_search/gap_search/common_knowledge_evidence`
 - `paper_search_loops`
+- contract 6 additionally requires `web_search_loops.novelty_search` and `web_search_rounds`; each contract-6 gap route also requires `source_progress.web`
 - `rounds`, `paper_rounds`, `documents`, `review_support_documents`, `tasks`, `running_tasks`, `barriers`
 
-`phase` 只用于人类概览，不能作为调度依据。真实状态由 `search_loops`、`rounds`、`documents`、`running_tasks` 和 `barriers` 联合判断。
+`phase` 只用于人类概览，不能作为调度依据。真实状态由来源 loops、web rounds、`rounds`、`documents`、`running_tasks` 和 `barriers` 联合判断。
 
 ## 最小初始值
 
@@ -36,10 +37,11 @@
 - `target_patent` 使用 `status`、`selected_f_attempt`、selected `result_file`、selected `fulltext_file`，不得另造 `f_status` / `f_result_file` 同义字段。
 - `external_inputs.prior_art_literature` 初始为 `{ "status": "absent" }`。
 - `search_source_priority` 初始为 `{ "status": "pending", "preferred": null, "fallback": null, "basis": null }`；selected `feature` 校验通过后，用户未指定时按 `paper_search_recommended` 解析为 paper/patent 或 patent/paper，并写 `status: "resolved"`。它控制 novelty search，并作为低置信 gap 路由的默认顺序；未 resolved 前不得启动检索。
-- contract 5 的 `gap_source_routes` 初始为 `{}`。每当 selected screen/pscreen/compare 形成一组实际 `target_feature_ids`，协调者按 `patent-rounds.md` 追加一个路由；已 resolved 的旧路由不得覆盖。路由只保存特征 ID、selected 依据指针、短 reason code、来源顺序和两来源进度，不复制特征文本、矩阵或长 reasoning。
+- 新 profile 的 `contract_version` 为 `6`，`gap_source_routes` 初始为 `{}`。每当 selected screen/pscreen/compare 形成一组实际 `target_feature_ids`，协调者按 `patent-rounds.md` 追加一个路由；contract 6 路由的 `source_progress` 必须同时含 `paper`、`patent`、`web`，旧 contract 5 路由只按历史合同读取。已 resolved 的旧路由不得覆盖。路由只保存特征 ID、selected 依据指针、短 reason code、来源顺序和来源进度，不复制特征文本、矩阵或长 reasoning；网页来源的详细状态见 [web-search-fallback.md](web-search-fallback.md)。
 - 新 profile 初始写 `coverage_gap_exists=false`、`search_work_pending=false`，并将 `search_gap_source_files` 初始化为 `[]`；旧 `search_gap_exists` 仅在迁移旧 state 时兼容读取，不作为新流程写入指令。每次选择新的 screen/pscreen/compare attempt 后重新计算；只保存支持判断的 selected 结果文件指针，不复制特征列表。
 - `search_loops.novelty_search/gap_search/common_knowledge_evidence` 均显式存在，初始 `status: "not_started"`。
 - `paper_search_loops.novelty_search/gap_search` 均显式存在，初始 `status: "not_started"`。
+- contract 6 的 `web_search_loops.novelty_search` 显式初始为 `status: "not_started"`、`round_id: null`、`provider_status: null`、`provider_error: null`、`outcome: null`、`termination_reason: null`；`web_search_rounds` 初始为 `{}`。Novelty loop 与每个 gap route 的 web progress 独立记录。
 - `rounds`、`paper_rounds`、`documents`、`review_support_documents`、`tasks` 为 `{}`，`running_tasks` 为 `[]`。
 
 论文自动获取路径耗尽且仍需用户提供全文时，`phase` 可写 `awaiting_manual_fulltext`；真实暂停条件为 `barriers.manual_fulltext.status == "blocked"`，恢复后写 `resolved`。该 barrier 只保存待处理 `external_doc_id`、人工文件 SHA-256（如有）和结果文件指针，不复制标题、DOI、特征矩阵或长说明。
@@ -47,6 +49,7 @@
 ## 状态和重试
 
 - search loop: `not_started` / `running` / `completed` / `not_needed` / `blocked`
+- contract 6 WebSearch loop/route progress additionally uses `failed`; typed `provider_failure`、`transport_failure`、`service_failure` must remain distinguishable from successful `zero_results`，具体 result/receipt 枚举见 [web-search-fallback.md](web-search-fallback.md)。
 - round: `registered -> c_running -> c_completed -> d_running -> d_completed -> f_running -> f_completed -> a_running -> a_confirmed -> completed`
 - round 的 `f_running` / `a_running` 是汇总状态，不构成整批屏障；单篇调度以 `documents[doc_id].f_status` / `a_status` 和 selected attempt 为准，允许其他文献仍在 fetch 时启动已就绪文献的 compare。
 - 异常状态：`failed` / `abandoned`
@@ -111,9 +114,9 @@ python3 scripts/update_workflow_state.py \
 
 ## 旧合同迁移
 
-无 state 时按现有文件推断一次并创建 schema 3 / contract 5。迁移旧 state 时重建 round/doc/task 状态，不复制业务详情，不移动、不拆分、不覆盖历史结果文件。
+无 state 时按现有文件推断一次并创建 schema 3 / contract 6，并按本文件初始化 web loop/round 区域。迁移旧 state 时重建 round/doc/task 状态，不复制业务详情，不移动、不拆分、不覆盖历史结果文件。
 
-已有 `schema_version: 3` 仍必须执行一次语义兼容检查。contract 4 的已完成、已跳过或仅供历史读取的案件不得仅因本次升级被重开或批量改写；只有案件恢复后确实要启动新的 gap round 时，才升级为 contract 5、初始化 `gap_source_routes` 并为当前缺口解析路由。缺失或小于 4 时仍先完成原 contract 4 迁移：
+已有 `schema_version: 3` 仍必须执行一次语义兼容检查。contract 4/5 的已完成、已跳过或仅供历史读取案件继续按其记录读取，不得仅因本次升级被重开或批量改写；只有案件恢复后确实要启动新的检索工作（包括新的 WebSearch round）时，才升级为 contract 6，初始化 web loop/round 区域，并为当前缺口把每个 route 的 `source_progress.web` 补入同一原子交易。没有新的检索工作时不得为历史案件补造 web round。缺失或小于 4 时仍先完成原 contract 4 迁移：
 
 - 重新读取 C/D/A 文件计算 novelty coverage，不直接继承旧终止结论。
 - `sufficient_evidence_collected` 和 `coverage_assessment_complete` 不得映射为 completed；只有满足 `patent-rounds.md` 的条件时，改写为对应受控 `termination_reason`。否则将 novelty loop 恢复为 `running`；无法自动判定时写 `status: "blocked"`、`reason: "revalidation_required"`，不得伪造终止原因。
@@ -123,7 +126,7 @@ python3 scripts/update_workflow_state.py \
 - 固定路径旧结果逐个执行完整 agent schema 校验；通过者登记为 `attempt_legacy_001` 并设置 selected pointer，未通过者只登记 failed legacy attempt，创建新 attempt，不得补写旧文件。
 - 从 selected feature 或用户明确指示解析 `search_source_priority`；无法解析时写 `status: "blocked"`、`reason: "source_priority_revalidation_required"`。
 - 从 selected screen/pscreen/compare 结果分别重算 `coverage_gap_exists`、`search_work_pending` 和 `search_gap_source_files`。compare 单篇未披露是新颖性事实，不是检索覆盖失败；不得用 `confirmed_partial=false` 推导 coverage gap。
-- contract 4 案件升级到 contract 5 时，不得为已经终止或用户明确跳过的历史 gap loop 伪造路由；只为下一次实际要调度的 gap 创建新路由。
+- contract 4/5 案件升级到 contract 6 时，不得为已经终止或用户明确跳过的历史 gap loop 伪造路由；只为下一次实际要调度的检索创建新路由。contract 6 新 route 的 `source_progress` 必须含 `paper`、`patent`、`web`，而旧 route 在未迁移前保持两来源历史形状。`remaining_feature_ids` 只能由协调者在已完成 Fetch/Compare 后写成冻结 `target_feature_ids` 的明确子集；缺失时保持原目标集合，不能从 Search/Screen 推断覆盖。
 
 ## 中断恢复入口
 
@@ -143,10 +146,11 @@ python3 scripts/update_workflow_state.py \
 | `screen` 后文献无 selected F attempt | 只为该 doc 启动单篇 `fetch` attempt |
 | 任一 doc 的 selected F 成功但 selected compare 缺失 | 立即只为该 doc 启动单篇 `compare` attempt，不等待其余 fetch |
 | selected screen/pscreen/compare 显示仍有检索方向 | 写 `search_work_pending=true`，当前 v3 按 Search 明确提供且已验证的 `retrieval_target_feature_ids` 解析并登记 `gap_source_routes`；缺失或非法字段由当前契约失败，不得静默回退完整 route。再启动该路由的优先来源；unavailable/unassessed 提升为 `need_fulltext` 时保持 work pending，全文成功 compare 后可清除，失败/放弃才明确写 `coverage_gap_exists=true`；只有 accepted query 未覆盖该检索子集、ungrounded/narrowing 或最终 unavailable/provider 缺证才写 coverage gap。完整必要特征和 carrier 保留为法律 provenance，不作自动检索分母。 |
-| 路由优先来源 `gap_search` 无候选/失败/达上限后仍有目标缺口 | 对该 route 的相同 `target_features` 启动后备来源；不得写 `not_needed` |
+| 路由优先来源 `gap_search` 无候选/失败/达上限后仍有目标缺口 | 对该 route 的相同 `target_features` 启动后备来源；不得写 `not_needed`。两类来源都终止后，若 coordinator 维护的 `remaining_feature_ids` 仍非空，按 [web-search-fallback.md](web-search-fallback.md) 启动一次 WebSearch；若为空则写 `web: "not_needed"` |
+| contract 6 的 patent/paper novelty loop 或 gap route 两来源均终止且仍有实际目标 | 读取 [web-search-fallback.md](web-search-fallback.md)，完成 MiniMax capability gate，登记独立 web loop/round；首次 `accepted` 后转精确 Fetch，typed failure 以失败终止，不得当作 `zero_results` |
 | 论文自动获取失败，其他论文轮次结束后仍有相关缺口 | 按 `paper-branch.md` 设置 `manual_fulltext` barrier，提示用户提供本地全文或明确放弃 |
 | `manual_fulltext` barrier blocked 且用户提供本地文件 | 以文件 SHA-256 创建对应论文的新 manual fetch attempt；身份通过后只创建该篇新 compare attempt，再计算 barrier |
-| `compare` 全部完成、`judge` 未开始 | 校验 `judge` 前 barrier，确认 novelty 已按受控 `termination_reason` 终止后启动 `judge` |
+| `compare` 全部完成、`judge` 未开始 | 校验 `judge` 前 barrier，确认 patent/paper 及已启动 WebSearch 均已按受控终态结束，且所有 WebSearch 候选的精确 Fetch/Compare 已终止；再确认 novelty 已按受控 `termination_reason` 终止后启动 `judge` |
 | `judge` 请求公知常识证据 | 执行证据检索轮次后重启 `judge` |
 | selected `judge` 完成但缺报告 | 先登记案件级 report attempt，发现门控后准备同一 attempt-local `report.json`，再启动 report 成文并校验发布 |
 | 两个报告均存在 | 询问是否重新开始；明确确认后只用 `scripts/restart_task.py` 归档旧 run，再从空 workspace 初始化 |

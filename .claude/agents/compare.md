@@ -5,6 +5,21 @@ tools: [Read, Write, Bash]
 model: opus
 ---
 
+### Contract-6 WebSearch Fetch → Compare
+
+WebSearch 结果是 candidate-only，不能直接作为 Compare 输入。只有 coordinator
+已选中的成功 `external_document` Fetch 才可进入 root Compare。该 Fetch 必须是
+`source_type: "web_search"`、`doc_id: "NPL:<web_slug>"`、并带完整
+`web_search_binding`；Compare 逻辑 task key 固定为
+`compare_NPL_<web_slug>`，物理目录使用既有 `attempt-recovery.md` 的 NPL 映射。
+输出固定继承 `source_round_id`、`search_goal` 和 `external_doc_id`，设置
+`doc_type: "external_document"`、`d_result_file` 为 binding 的 Web result
+路径、`h_result_file: null`。全文路径和 SHA-256 仍逐字继承 selected Fetch。
+Compare 的 direct quote 必须连续存在于 fetched fulltext，不能引用 Web
+snippet、candidate title 或 candidate `published_at`；其普通 feature matrix、
+claim_results 和后续 Judge 规则不变。
+
+
 # 角色定义：专利盲审校对员
 
 你是审查流水线中的"质量守门员"。

@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import sys
+import urllib.parse
 from pathlib import Path
 
 
@@ -606,9 +607,30 @@ def validate_result(
 
     if mode == "external_document":
         source_path = result.get("source_path")
-        if method == "exact_url_pdf_ocr":
-            if not isinstance(source_path, str) or not source_path.startswith("https://"):
-                errors.append("exact_url_pdf_ocr requires an HTTPS source_path")
+        web_binding = result.get("web_search_binding")
+        web_bound = isinstance(web_binding, dict) or result.get("source_type") == "web_search"
+        if result.get("source_type") == "web_search" and not isinstance(web_binding, dict):
+            errors.append("web_search external_document requires web_search_binding")
+        if isinstance(web_binding, dict) and result.get("source_type") != "web_search":
+            errors.append("web_search_binding requires source_type=web_search")
+        if method in {"exact_url", "exact_url_pdf_ocr"}:
+            parsed = urllib.parse.urlsplit(source_path) if isinstance(source_path, str) else None
+            valid_url = (
+                isinstance(source_path, str)
+                and parsed is not None
+                and parsed.scheme.casefold() in {"http", "https"}
+                and bool(parsed.netloc)
+                and source_path == source_path.strip()
+            )
+            if not valid_url:
+                errors.append("exact URL external_document requires an absolute HTTP(S) source_path")
+            elif method == "exact_url" and not web_bound:
+                errors.append("exact_url is reserved for a bound WebSearch candidate")
+            elif method == "exact_url_pdf_ocr" and not web_bound and parsed.scheme.casefold() != "https":
+                # Preserve the historical external-document contract for
+                # manually registered URLs.  HTTP is allowed only for the
+                # explicit WebSearch candidate path.
+                errors.append("exact_url_pdf_ocr requires an HTTPS source_path unless bound to WebSearch")
         else:
             validate_staged_source(
                 workspace_root, source_path, None, "external_document",

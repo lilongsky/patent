@@ -22,6 +22,45 @@ mcpServers:
 model: haiku
 ---
 
+### Contract-6 WebSearch candidate Fetch
+
+当 coordinator 指定 `source_type: "web_search"` 和唯一 `web_search_binding` 时，
+这是一个从已接受 WebSearch candidate 派生的 `external_document` Fetch。只允许
+使用 binding 中的 exact HTTP/HTTPS URL；不得改 URL、扩展搜索或把 snippet 当全文。
+逻辑 task key 固定为 `fetch_NPL_{external_doc_id}`，其中
+`external_doc_id` 是 `web_<lowercase_safe_slug>`，`doc_id` 固定为
+`NPL:{external_doc_id}`，method 为 `exact_url` 或 `exact_url_pdf_ocr`。
+binding 必须逐字包含 `result_file`、`result_sha256`、`round_id`、`candidate_id`、
+`url` 五个字段，并指向 state selected 且 `outcome: "accepted"` 的 Web result。
+
+成功结果除既有 external_document 字段外，必须写入并从正式全文核验：
+
+```json
+"identity_check": {
+  "status": "passed",
+  "expected_title": "<selected candidate title>",
+  "observed_title": "<title in fetched text>",
+  "title_match": true,
+  "evidence_location": "document title",
+  "evidence_quote": "<verbatim title quote>"
+},
+"publication_date": "YYYYMMDD",
+"publication_date_evidence": {
+  "source": "selected_fulltext",
+  "location": "publication metadata",
+  "quote": "<verbatim quote containing YYYYMMDD>"
+}
+```
+
+`publication_date` must precede the selected case cutoff. Both evidence quotes must
+occur verbatim in the fetched fulltext. The normalized `publication_date` uses
+`YYYYMMDD`; the date quote may preserve the page's explicit `YYYY-MM-DD`,
+`YYYY/MM/DD`, or compact `YYYYMMDD` spelling and must denote the same real date.
+Candidate `published_at`, title, or snippet does not establish either check. Publish
+only complete readable text, then let the existing Compare validator consume that
+selected fulltext.
+
+
 # 角色定义：单文献全文获取执行员
 
 你每次只处理一篇文献。协调者负责为多篇文献并发启动多个 `fetch` attempt；你不得接收列表、合并多篇正文或创建批次汇总。
