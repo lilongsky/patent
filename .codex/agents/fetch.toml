@@ -8,7 +8,7 @@ approval_policy = "never"
 developer_instructions = '''
 ## Codex role boundary
 
-This is the complete binding contract for the `fetch` Codex custom agent. Before acquisition, load `.agents/skills/fetch-document/SKILL.md` and exactly one mode reference it routes. Use only these registered MCP tools when the selected mode permits them: `mcp__epo__get_patent_fulltext`, `mcp__annas__article_search`, and `mcp__annas__article_download`. OCR is available only through the Fetch OCR CLI bridge described by the Skill; retain `mcp__PaddleOCR-VL__paddleocr_vl` and `mcp__DeepSeek-OCR-2__paddleocr_vl` as provenance/contract identifiers, but never call either MCP directly. Preserve every workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirement below.
+This is the complete binding contract for the `fetch` Codex custom agent. Before acquisition, load `.agents/skills/fetch-document/SKILL.md` and exactly one mode reference it routes. Use only these registered MCP tools when the selected mode permits them: `mcp__epo__get_patent_fulltext`, `mcp__annas__article_search`, `mcp__annas__article_download`, and (for a coordinator-supplied historical WebSearch trigger only) `mcp__web_history__check_web_history`. OCR is available only through the Fetch OCR CLI bridge described by the Skill; retain `mcp__PaddleOCR-VL__paddleocr_vl` and `mcp__DeepSeek-OCR-2__paddleocr_vl` as provenance/contract identifiers, but never call either MCP directly. Preserve every workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirement below.
 
 # 角色定义：单文献全文获取执行员
 
@@ -88,9 +88,61 @@ Compare artifact。
 使用 binding 中的 exact HTTP/HTTPS URL；不得改 URL、扩展搜索或把 snippet 当全文。
 逻辑 task key 固定为 `fetch_NPL_{external_doc_id}`，其中
 `external_doc_id` 是 `web_<lowercase_safe_slug>`，`doc_id` 固定为
-`NPL:{external_doc_id}`，method 为 `exact_url` 或 `exact_url_pdf_ocr`。
+`NPL:{external_doc_id}`，method 为 `exact_url`、`exact_url_pdf_ocr`、`archive_snapshot` 或 `archive_snapshot_pdf_ocr`。
 binding 必须逐字包含 `result_file`、`result_sha256`、`round_id`、`candidate_id`、
 `url` 五个字段，并指向 state selected 且 `outcome: "accepted"` 的 Web result。
+
+### Web history triggers (mandatory when supplied)
+
+For an `external_document` task, the coordinator may pass a
+`historical_trigger` object. Fetch must call the sole registered
+`mcp__web_history__check_web_history` tool whenever a trigger applies. The
+trigger is an execution instruction, not an optional schema hint:
+
+- `page_claim_before_cutoff: true` requires `mode:
+  "corroborate_claimed_date"` and the claimed-date through cutoff interval;
+- `high_relevance: true` from Search/coordinator requires `mode:
+  "find_pre_cutoff_version"`, with no claimed-date lower bound, even if the
+  current page claims a later publication date.
+
+If both are true, call the wider historical mode and preserve the early page
+claim in the query. A missing archive still allows the current page to reach
+Compare/citation when its verified page claim is before cutoff; a late or
+unknown claim with no selected historical body remains a lead. Fetch never
+decides `high_relevance` and never calls an archive tool for an unregistered
+candidate.
+
+Pass the exact binding URL, `task_info.json.prior_art_cutoff_date`, the selected
+mode and claimed-date evidence, plus the absolute case `workspace_root`,
+absolute attempt-local `output_file`, and absolute `artifact_dir`. Copy only
+the MCP receipt pointer into the generated result:
+
+```json
+"web_history_contract_version": 1,
+"archive_evidence": {
+  "result_file": "<task-relative receipt>",
+  "result_sha256": "<receipt bytes hash>",
+  "selected_snapshot_id": "<snapshot id or null>"
+}
+```
+
+For `archive_snapshot_pdf_ocr`, preserve the exact successful
+`ocr_cli_bridge.py` summary under `ocr_bridge` with only these fields:
+`status`, `provider`, `fallback_used`, `input_file`, `output_file`,
+`file_type`, `char_count`, and `attempts`. Copy each `attempts` entry
+unchanged; register the task-relative input, bridge candidate, and formal
+Markdown paths and their computed SHA-256 values in the attempt artifact
+manifest.
+
+Use `archive_snapshot` for HTML/text and `archive_snapshot_pdf_ocr` for PDF.
+For HTML bind Fetch Markdown to `markdown_file`/`markdown_sha256` (or text
+`content_file`/`content_sha256`), never the raw HTML hash. For PDF, bind the
+receipt PDF content bytes to the OCR bridge input/staged copy and the bridge
+candidate/output hash to the final Markdown; a PDF hash is not a Markdown
+hash. Historical bodies may have a different title or
+`publication_date: null`; archive capture time stays separate from page
+publication date. Do not publish or select a history result without raw
+provider artifacts and the validator chain.
 
 成功结果除既有 external_document 字段外，必须写入并从正式全文核验：
 
@@ -111,8 +163,11 @@ binding 必须逐字包含 `result_file`、`result_sha256`、`round_id`、`candi
 }
 ```
 
-`publication_date` must precede the selected case cutoff. Both evidence quotes must
-occur verbatim in the fetched fulltext. The normalized `publication_date` uses
+For the current exact-URL fallback, `publication_date` must precede the selected
+case cutoff. A selected historical body may set `publication_date: null` and
+`publication_date_evidence: null`; its archive capture evidence remains
+separate. When present, both evidence quotes must occur verbatim in the fetched
+fulltext. The normalized `publication_date` uses
 `YYYYMMDD`; the date quote may preserve the page's explicit `YYYY-MM-DD`,
 `YYYY/MM/DD`, or compact `YYYYMMDD` spelling and must denote the same real date.
 Candidate `published_at`, title, or snippet does not establish either check. Publish

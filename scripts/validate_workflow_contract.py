@@ -35,6 +35,13 @@ WEB_FALLBACK_SPEC = importlib.util.spec_from_file_location(
 assert WEB_FALLBACK_SPEC and WEB_FALLBACK_SPEC.loader
 WEB_FALLBACK = importlib.util.module_from_spec(WEB_FALLBACK_SPEC)
 WEB_FALLBACK_SPEC.loader.exec_module(WEB_FALLBACK)
+WEB_HISTORY_PATH = ROOT / "scripts" / "web_history_contract.py"
+WEB_HISTORY_SPEC = importlib.util.spec_from_file_location(
+    "workflow_web_history_contract", WEB_HISTORY_PATH
+)
+assert WEB_HISTORY_SPEC and WEB_HISTORY_SPEC.loader
+WEB_HISTORY = importlib.util.module_from_spec(WEB_HISTORY_SPEC)
+WEB_HISTORY_SPEC.loader.exec_module(WEB_HISTORY)
 AGENTS_DIR = ROOT / ".codex" / "agents"
 COORDINATOR = AGENTS_DIR / "coordinator.toml"
 SKILLS_DIR = ROOT / ".agents" / "skills"
@@ -129,6 +136,7 @@ REQUIRED_MCP_TOOLS = {
         "mcp__annas__article_download",
         "mcp__PaddleOCR-VL__paddleocr_vl",
         "mcp__DeepSeek-OCR-2__paddleocr_vl",
+        "mcp__web_history__check_web_history",
     },
 }
 OUTPUT_IDENTITY_AGENTS = {
@@ -645,10 +653,14 @@ def validate_contract() -> list[str]:
             "mcp__annas__article_download", "机器生成模板", "start_reply_case_document_attempt.py",
             "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify",
             "review_support_document", "fetch_support_{support_doc_id}", "DOCUMENT_CLASSIFICATION_MISMATCH",
+            "mcp__web_history__check_web_history", "historical_trigger", "archive_snapshot",
+            "archive_snapshot_pdf_ocr", "archive_evidence", "ocr_bridge",
         ],
         ".agents/skills/fetch-document/SKILL.md": [
             "references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md",
             "references/review-support-document.md", "references/case-document.md", "exactly one", "validate_fetch_result.py", "--print-template",
+            "mcp__web_history__check_web_history", "historical_trigger", "corroborate_claimed_date",
+            "find_pre_cutoff_version",
         ],
         ".agents/skills/fetch-document/references/review-support-document.md": [
             "review_support_document", "DOCUMENT_CLASSIFICATION_MISMATCH", "review_support_documents",
@@ -669,7 +681,8 @@ def validate_contract() -> list[str]:
         ],
         ".agents/skills/fetch-document/references/result-contract.json": [
             "common_required", "attempt_required", "identity_required", "local_pdf_ocr", "case_document",
-            "review_support_document", "review_support",
+            "review_support_document", "review_support", "archive_snapshot", "archive_evidence",
+            "ocr_bridge",
         ],
         ".agents/skills/fetch-document/references/case-document.md": [
             "start_reply_case_document_attempt.py", "--verify", "workspace_root", "CASE_DOCUMENT_ATTEMPT_UNREGISTERED",
@@ -679,12 +692,21 @@ def validate_contract() -> list[str]:
             "local_pdf_ocr attempts must use only local PDF or OCR sources",
             "case_document source_copy_path must be an immutable reply input path",
         ],
+        "scripts/web_history_contract.py": [
+            "mcp__web_history__check_web_history", "derived_utc_bounds", "captured_at",
+            "archive_snapshot_pdf_ocr", "ocr_bridge", "history_enabled",
+        ],
+        "docs/web-history-integration.md": [
+            "mcp__web_history__check_web_history", "corroborate_claimed_date",
+            "find_pre_cutoff_version", "ocr_bridge", "current-page comparison and citation",
+        ],
         "pscreen": ["NPL:paper_001", "不预先指定后续 F/A 物理路径", "CLAIM_ONLY_FEATURE_REQUIRED"],
         "paper": ["CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
         "compare": [
             "selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null",
             "每次调用只处理", "doc_id", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}",
             "compare_NPL_{external_doc_id}", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote", "--publish-compare-attempt-draft",
+            "Historical body provenance", "markdown_sha256", "archive_snapshot_pdf_ocr",
         ],
         "feature": [
             "retrieval_contract_version", "retrieval_contract_version\": 3", "translation_variants_en", "机器翻译变体",
@@ -698,6 +720,7 @@ def validate_contract() -> list[str]:
             "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql", "raw_sha256",
             "历史 PatSnap 结果（只读兼容）", "不得调用、编译、配置、重放", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote",
             "review_support_files", "不得把材料中的新词、新特征",
+            "high_relevance", "trigger", "mcp__web_history__check_web_history",
         ],
         "screen": [
             "retrieval_contract_version", "ungrounded_covered_feature_ids", "machine_translation_track_accepted",
@@ -733,11 +756,13 @@ def validate_contract() -> list[str]:
         "judge": [
             "patent-evidence-output", "external-prior-art.md", "blocked_search_source_barrier", "禁止把 false 写成",
             "selected precheck", "presumed_established", "普通", "basis_ids", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote",
-            "review_support_files", "与本节外部现有技术完全分离",
+            "review_support_files", "与本节外部现有技术完全分离", "web_history_contract_version",
+            "档案服务当时抓取网页的时间", "MCP 不判断技术相关性", "既有 Compare/Judge",
         ],
         "report": [
             "patent-evidence-output", "report-output.md", "feature_scope: \"claim_only\"", "claim_quote",
-            "review_support_files", "用户审查辅助材料", "review_support_manifest",
+            "review_support_files", "用户审查辅助材料", "review_support_manifest", "archive_evidence",
+            "OCR bridge", "Fetch retrieval time",
         ],
         ".agents/skills/patent-evidence-output/references/external-prior-art.md": [
             "只有非专利外部文献", "comparative_docs", "不得添加",
@@ -1829,6 +1854,16 @@ def validate_fetch_attempt(
             task_key,
             result,
             errors,
+        )
+    if mode == "external_document" and WEB_HISTORY.history_enabled(result):
+        WEB_HISTORY.validate_history_fetch(
+            task_dir,
+            attempt_dir,
+            result_path,
+            result,
+            state if isinstance(state, dict) else {},
+            attempt=attempt,
+            errors=errors,
         )
     input_files = attempt.get("input_files")
     result_attempts = result.get("attempts")
@@ -3227,6 +3262,27 @@ def _selected_fetch_fulltext(
             str(fetch_task_key),
             fetched,
             errors,
+        )
+        if len(errors) != before:
+            return None
+    if fetched.get("mode") == "external_document" and WEB_HISTORY.history_enabled(fetched):
+        selected_attempt_dir = resolve_under(
+            task_dir,
+            attempt.get("attempt_dir"),
+            f"{state_path}: selected Fetch attempt directory",
+            errors,
+        )
+        if selected_attempt_dir is None:
+            return None
+        before = len(errors)
+        WEB_HISTORY.validate_history_fetch(
+            task_dir,
+            selected_attempt_dir,
+            result_path,
+            fetched,
+            state,
+            attempt=attempt,
+            errors=errors,
         )
         if len(errors) != before:
             return None

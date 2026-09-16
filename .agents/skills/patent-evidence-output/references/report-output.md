@@ -23,6 +23,18 @@ selected 的结果，才能由 Compare 逐特征引用。Judge/Report 必须等�
 候选的 Fetch/Compare 和其他相关 Fetch/Compare 都到达终态；详细 state、receipt 和
 绑定字段见 [web-search-fallback.md](../../patent-workflow/references/web-search-fallback.md)。
 
+### 历史网页证据
+
+若 selected Fetch 含 `web_history_contract_version: 1`，报告沿 coordinator
+传入的 `archive_evidence` 指针披露 receipt/result SHA-256、selected snapshot
+ID、provider、capture timestamp 和覆盖/失败状态。页面自己声称的公开日与档案服务
+当时抓取网页的时间分列；历史 snapshot 没有页面公开日或标题不同不应被
+补写成当前页面元数据。HTML 引用 Fetch 的 Markdown 证据及其 hash，raw HTML
+hash 只作 provenance；PDF 披露 archive PDF 与 OCR bridge input/output 的
+链路，不能把 PDF bytes hash 当作 Markdown hash。corroboration 无 archive body
+时，若 Fetch 已核验页面公开日在 cutoff 前，报告可沿当前页面 Compare 引用并
+交由 Judge 评价日期基础；late/unknown 页面没有历史 body 时只能作为 lead。
+
 发布门：`report.md` 最后一个非空行必须是固定结束标记 `<!-- REPORT_END -->`，且不得有未闭合的 fenced code block 或行内反引号。报告必须先在 attempt-local draft 中完成 `report.json`、证据 manifest、selected Judge 一致性和本规则校验，再由 coordinator 原子替换根目录报告。
 
 ## report.md 必须体现

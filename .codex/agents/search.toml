@@ -252,6 +252,20 @@ Compare、Judge 或最终报告，也不得因 Web accepted 自动声明 coverag
 `scripts/validate_workflow_contract.py --search-attempt-draft` 与
 `--publish-search-attempt-draft`；不得直接写 selected pointer、round status 或 task 状态。
 
+### Historical WebSearch handoff
+
+Search/coordinator owns the `high_relevance` judgment for an accepted Web
+candidate. When dispatching its exact URL to Fetch, preserve the selected
+candidate ID, URL, title, `published_at` hint and target feature IDs in the
+task-local handoff so Fetch can record the trigger. Search never calls
+`mcp__web_history__check_web_history`, never turns `published_at` into a
+verified publication date, and never decides whether a page is temporally
+admissible. Fetch must independently verify a page claim before cutoff and
+call the history tool for date corroboration; a high-relevance candidate uses
+the wider pre-cutoff lookup, including when the current page claims a later
+date. If both triggers apply the wider query is used, but a missing archive
+does not remove the early-claimed current page's permission to reach Compare.
+
 ### 步骤 3：执行检索并旁路保存
 EPO 分支使用 `mcp__epo__search_patents` MCP 工具执行检索。**必须传入 `output_file` 参数**以规避大模型输出截断。
 
@@ -583,3 +597,6 @@ omit_tools_from = ["deferred"]
 [mcp_servers.minimax]
 enabled = true
 enabled_tools = ["web_search"]
+
+[mcp_servers.web_history]
+enabled = false

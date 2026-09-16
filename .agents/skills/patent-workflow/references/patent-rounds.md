@@ -7,6 +7,16 @@ patent/paper gap 来源都已受控终止、仍有明确目标时作为 contract
 其状态、receipt、候选到 Fetch 的绑定和最终门控见
 [web-search-fallback.md](web-search-fallback.md)。
 
+WebSearch candidate history is a Fetch concern after Search/coordinator
+selection. When the current page proves a publication claim before the cutoff,
+Fetch must run archive corroboration and may retain the current page for
+Compare even when no archive body is found. A `high_relevance` candidate uses
+the all-pre-cutoff historical lookup even if its current page is late; missing
+historical content remains a lead. If both triggers apply, use the wider query
+while preserving the early-claim fallback. The sole history receipt and its
+selected normalized body must pass the Fetch/workflow validators before this
+candidate can contribute to a Compare/Judge chain.
+
 新 profile 的 round/attempt 记录应区分 `provider_calls_used`、`attempts_used` 和 `completed_substantive_rounds`。provider 调用和格式重试可以增加前两者；schema/格式失败 attempt 的 substantive round 必须为 `0`，只有通过输入、证据和结果校验后完成的业务检索才可递增 substantive round。validator 不得把失败 attempt 的存在误算为已完成业务轮。
 
 ## 轮内屏障

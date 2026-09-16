@@ -138,6 +138,28 @@ python3 scripts/validate_workflow_contract.py \
 - WebSearch 每个 novelty goal 或 gap route 最多一轮、最多 6 个 query；novelty task key 为 `web_search:novelty_search`，每个 gap route 使用唯一 `web_search:gap_search:{gap_route_id}`。成功 `zero_results` 可继续下一个 query，首个 `accepted` 立即停止并交精确 Fetch，任何 typed failure（`provider_failure`、`transport_failure`、`service_failure`）立即停止。成功结果不得混入失败 query；失败不得冒充 zero result。Search draft 必须按同一路径依次执行 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}" --search-attempt-draft "{absolute_attempt_dir}/result.preflight.json"` 和 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}" --publish-search-attempt-draft "{absolute_attempt_dir}/result.preflight.json"`，不使用其他 root JSON publish 入口。
 - WebSearch 只提供带真实 URL/title/snippet/可选公开时间的候选线索。候选必须先经过 exact URL `external_document` Fetch 和 Compare，身份、公开日、完整正文由既有合同核验；snippet/摘要不能作为证据。所有相关 Fetch/Compare 终态、每个已启动 web loop/route 终态和失败披露完成前，不得启动 Judge 或 Report。
 
+### Web history dispatch and selection
+
+Contract-6 accepted WebSearch candidates remain candidate-only until one exact
+URL `external_document` Fetch succeeds. Search/coordinator owns the
+`high_relevance` decision and passes that decision, any target feature IDs and
+the exact candidate URL to Fetch. Fetch alone verifies whether the fetched page
+actually claims a publication date before the cutoff; that verification can
+activate date corroboration even when the relevance trigger selected the wider
+lookup. A page claim before cutoff permits current-page Compare/citation when
+the archive returns no body.
+
+When either trigger applies, the Fetch dispatch must require the sole
+`mcp__web_history__check_web_history` call: use
+`corroborate_claimed_date` for a verified early page claim and
+`find_pre_cutoff_version` for `high_relevance`, including a late current-page
+claim. If both apply, use the wider mode and preserve the claimed-date hint;
+missing historical content leaves a late/unknown page as a lead, while an
+early verified page remains eligible for current-page evaluation. Coordinator
+must carry the immutable receipt pointer and selected snapshot ID through
+Fetch preflight/publish, Compare and Judge/Report; no self-declared archive
+success or guessed capture date may enter a selected chain.
+
 发布后的选择链保持不变：root `feature`/`screen`/`compare`/`judge` 由协调者对正式 `output_file` 计算并首次登记真实 SHA，再走既有 completed/selected 流程；root 链不得因 preflight 引入另一套 selection。回案重审 publish 后，协调者先对 official output 计算并首次登记真实 SHA，再运行 `python3 scripts/validate_reply_candidate.py --apply`；该 candidate gate 继续唯一负责 selected reply pointer 和 round status，helper 不写它们。
 
 ## 回案答复支路
@@ -172,4 +194,7 @@ python3 scripts/validate_workflow_contract.py \
 '''
 
 [mcp_servers.minimax]
+enabled = false
+
+[mcp_servers.web_history]
 enabled = false

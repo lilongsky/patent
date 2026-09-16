@@ -45,6 +45,16 @@ Coordinator 在登记 running marker 后先用 `python3 scripts/prepare_report_m
 ## 成文合同
 
 1. 使用清晰中文 Markdown，包含结论速览、权利要求基础、检索与失败全文、逐项新颖性、创造性三步法、公知常识、从属权利要求、风险和数据来源。
+   若 selected Fetch 含 `web_history_contract_version: 1`，沿 coordinator 传入的
+   `archive_evidence` 指针披露 receipt/result SHA-256、selected snapshot ID、
+   provider、capture timestamp、coverage 及失败状态；把页面声称公开日、档案服务当时
+   抓取网页的时间和 Fetch retrieval time 分列。历史 body 的 title/publication_date
+   可以缺失或与当前页面不同，不得把档案抓取时间填入 publication_date。HTML 使用
+   selected Markdown/hash，PDF 披露 archive PDF 到 OCR bridge input/staged copy
+   再到 Markdown output 的完整链路，不能把 PDF hash 当作 Markdown hash。
+   corroboration 中没有 archive body 时，若页面公开日已核验早于 cutoff，仍按当前
+   页面 Compare 事实成文并说明 Judge 的日期评价；late/unknown 页面没有历史 body
+   时只写 lead。
 2. 普通审查只接受 `retrieval_contract_version: 3`、`feature_scope: "claim_only"` 的 selected Feature。以 `claim_feature_sets` 的 claim、necessary F 和 `source_claim_category` 分组，逐个逐字展示每个 F 的 `claim_quote`，再列 Compare 的 `claim_results`、对比文件、证据文本、位置、`full` / `partial` / `missing` 结论。不得漏掉装置、系统、存储介质等平行权利要求的 F；已确认与方法项实质对应或仅增加计算机通用载体特征的装置/设备/存储项，说明其默认不单独检索且不改变案件级走向；若仍有特定硬件、连接或功能限定，只在报告末尾简要说明。
 3. `evidence_type=direct_quote` 才能标为“对比文件逐字原文”。如使用 `evidence_ref_feature_id`，明确指出共享哪一行原文，同时保留当前 F 自己的 `match_status` 和 `category_gap`。
 4. `evidence_type=faithful_summary` 必须标为“忠实概括”，不得称为原文；`evidence_type=none` 或无法定位时写“compare 未提供可定位原文”，不得编造。
@@ -84,4 +94,7 @@ attempt-local `output_file` 是本 attempt 的唯一业务输出；最终响应�
 '''
 
 [mcp_servers.minimax]
+enabled = false
+
+[mcp_servers.web_history]
 enabled = false

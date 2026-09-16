@@ -141,7 +141,12 @@ def template_for_mode(
     origins = mode_contract.get("input_origins", [])
     if input_origin is not None and input_origin not in origins:
         raise ValueError(f"invalid input_origin for {mode}: {input_origin}")
-    fields = contract["common_required"] + mode_contract["required"] + mode_contract.get("identity_fields", [])
+    fields = (
+        contract["common_required"]
+        + mode_contract["required"]
+        + mode_contract.get("identity_fields", [])
+        + mode_contract.get("optional", [])
+    )
     template = {field: None for field in fields}
     template["mode"] = mode
     if "input_origin" in template:
@@ -981,7 +986,7 @@ def validate_result(
             errors.append("web_search external_document requires web_search_binding")
         if isinstance(web_binding, dict) and result.get("source_type") != "web_search":
             errors.append("web_search_binding requires source_type=web_search")
-        if method in {"exact_url", "exact_url_pdf_ocr"}:
+        if method in {"exact_url", "exact_url_pdf_ocr", "archive_snapshot", "archive_snapshot_pdf_ocr"}:
             parsed = urllib.parse.urlsplit(source_path) if isinstance(source_path, str) else None
             valid_url = (
                 isinstance(source_path, str)
@@ -992,7 +997,7 @@ def validate_result(
             )
             if not valid_url:
                 errors.append("exact URL external_document requires an absolute HTTP(S) source_path")
-            elif method == "exact_url" and not web_bound:
+            elif method in {"exact_url", "archive_snapshot", "archive_snapshot_pdf_ocr"} and not web_bound:
                 errors.append("exact_url is reserved for a bound WebSearch candidate")
             elif method == "exact_url_pdf_ocr" and not web_bound and parsed.scheme.casefold() != "https":
                 # Preserve the historical external-document contract for

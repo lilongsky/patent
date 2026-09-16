@@ -14,7 +14,7 @@ Do not search for substitutes or related documents.
 2. Prefer the registered local file:
    - PDF/image: run `python3 .agents/skills/fetch-document/scripts/ocr_cli_bridge.py --workspace-root "{workspace_root}" --input-file "{input_file}" --output-file "{candidate_file}" --file-type "{file_type}"`. The bridge passes absolute paths under that case root, invokes `mcp__PaddleOCR-VL__paddleocr_vl` first, and invokes `mcp__DeepSeek-OCR-2__paddleocr_vl` at most once only after a provider/tool/protocol failure or timeout with no candidate. Do not call either MCP directly or use `tool_search`.
    - Keep any hash-verified OCR staging, candidate, and restored artifact under the exact `workspace_root`; never use a global configured OCR root, process cwd, or a guessed sibling case.
-   - Copy the bridge's `attempts` entries unchanged into the fetch attempt (`source` retains the exact MCP provenance), alongside source, staged, candidate, and cleanup hashes/status. Never pass the worktree path to the OCR MCP or change user-level MCP configuration.
+   - Preserve the bridge's exact success summary as `ocr_bridge` in the Fetch result: its canonical fields are `status`, `provider`, `fallback_used`, `input_file`, `output_file`, `file_type`, `char_count`, and `attempts`. Copy the `attempts` entries unchanged (`source` retains the exact MCP provenance), and record computed SHA-256 values for the archived input, bridge candidate, and formal Markdown in the attempt artifact manifest. Never pass the worktree path to the OCR MCP or change user-level MCP configuration.
    - HTML: extract the document body and normalize to Markdown in `candidate_file`.
    - Markdown/TXT: remove obvious navigation noise and write the candidate.
 3. If no local file is available, try only the exact registered URL. Do not expand into keyword or title search.
@@ -23,7 +23,46 @@ Do not search for substitutes or related documents.
    both valid for this explicit WebSearch path. The binding must contain exactly
    `result_file`, `result_sha256`, `round_id`, `candidate_id`, and `url`, and must
    point to the selected accepted WebSearch result.
-4. Verify that the candidate is readable and corresponds to the registered object, then promote it to `fulltext_output_file` only after the staged-output hash check.
+4. When the coordinator supplies `historical_trigger`, call the only registered
+   archive tool exactly once for this attempt:
+
+   ```text
+   mcp__web_history__check_web_history({
+     "url": "<web_search_binding.url>",
+     "prior_art_cutoff_date": "<task_info.json.prior_art_cutoff_date>",
+     "mode": "corroborate_claimed_date" | "find_pre_cutoff_version",
+     "claimed_publication_date": "<YYYYMMDD or null>",
+     "claimed_date_evidence": <coordinator hint or null>,
+     "workspace_root": "<absolute case workspace>",
+     "output_file": "<absolute attempt-local web_history/result.json>",
+     "artifact_dir": "<absolute attempt-local web_history directory>"
+   })
+   ```
+
+   A page claim before cutoff requires `corroborate_claimed_date`; a
+   `high_relevance: true` Search/coordinator trigger requires
+   `find_pre_cutoff_version`, including when the current page claims a later
+   date. If both apply, use the wider mode. Missing archives still permit the
+   exact current page to be evaluated and cited when its verified page claim
+   is before cutoff; only a late/unknown claim with no historical body stays a
+   lead. Never treat a self-declared archive status as success without the
+   returned receipt and raw/content artifacts.
+
+   On the receipt, copy exactly `web_history_contract_version: 1` and
+   `archive_evidence: {result_file, result_sha256, selected_snapshot_id}`
+   into the generated Fetch template. For `archive_snapshot_pdf_ocr`, also
+   preserve the exact `ocr_bridge` summary described above. Use
+   `archive_snapshot` for an HTML/text
+   body and `archive_snapshot_pdf_ocr` for a PDF body. For HTML, the formal
+   Fetch Markdown must hash to the receipt's `markdown_sha256` (a text
+   `content_sha256` is allowed for a text capture); never equate it to raw
+   HTML bytes. For PDF, keep the archived PDF content hash bound to the OCR
+   bridge input/staged copy and the bridge candidate/output hash bound to the
+   formal Markdown. Preserve the bridge's task-relative input/output paths and
+   attempts in the Fetch artifact chain; the validator computes and checks the
+   corresponding file hashes from the registered artifacts.
+
+5. Verify that the candidate is readable and corresponds to the registered object, then promote it to `fulltext_output_file` only after the staged-output hash check. A historical body may have a different title or no publication metadata; preserve `publication_date: null` and let Judge assess temporal admissibility from the page claim and the timestamp when the archive service captured the page. That archive timestamp must not be copied into `publication_date`.
    A Web-bound success must also record `identity_check` with exactly
    `status`, `expected_title`, `observed_title`, `title_match`,
    `evidence_location`, and `evidence_quote`; the quote must contain the
@@ -33,7 +72,7 @@ Do not search for substitutes or related documents.
    to precede the case cutoff, and require the quote containing that date to
    occur verbatim in the fetched fulltext. Candidate snippet/title/date fields
    do not prove identity or publication date.
-5. If acquisition, parsing, identity, or readability cannot be established, return `partial` or `failed`; never fabricate content.
+6. If acquisition, parsing, identity, or readability cannot be established, return `partial` or `failed`; never fabricate content.
 
 ## Output
 

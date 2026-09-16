@@ -1,0 +1,152 @@
+# Web history workflow integration
+
+This document describes the production integration of the v1 `web_history`
+MCP into the patent workflow. It is intentionally separate from the provider
+implementation in `mcp_servers_mac/web_history/` and from the frozen protocol
+in `docs/web-history-implementation.md`.
+
+## Trigger and ownership
+
+Search/coordinator owns the decision that a candidate is highly relevant and
+the target feature references. Fetch and the MCP only execute the archive
+request they receive; they never infer technical relevance.
+
+For each accepted WebSearch candidate, coordinator dispatches one immutable
+Fetch attempt with the exact candidate URL and `web_search_binding`.
+
+Two archive triggers are supported:
+
+1. If the current page claims publication before the selected cutoff, use
+   `mode: "corroborate_claimed_date"` and the half-open interval
+   `[claimed publication date, cutoff)`. A missing archive is still a valid
+   Fetch outcome for current-page comparison and citation. Judge decides the
+   temporal weight from the recorded page date and archive result.
+2. If Search/coordinator marks the page highly relevant, use
+   `mode: "find_pre_cutoff_version"` over all dates before the cutoff. This
+   applies even when the current page claims a later publication date. A
+   missing pre-cutoff body leaves a late or unknown-date page as a lead and
+   cannot enter the selected Compare chain. If the page also has a verified
+   early publication claim, the wider query still preserves trigger 1's
+   permission to evaluate and cite the current page when no archive body is
+   found.
+
+When both triggers apply, the wider historical lookup is used. The cutoff is
+`task_info.json.prior_art_cutoff_date`; the default timezone is
+`Asia/Shanghai`, and the exclusive local-midnight boundary is converted to
+UTC. The page-claimed date, the timestamp when the archive service captured
+the page, and the Fetch retrieval time remain separate fields.
+
+## Launcher and runtime paths
+
+Register one server named `web_history` in `.codex/config.toml` and expose only
+`mcp__web_history__check_web_history`. Route it through the repository launcher
+so the child receives `MCP_CALLER_WORKSPACE_ROOT`; the caller passes the case's
+absolute `workspace_root`, `output_file`, and `artifact_dir` explicitly. The
+launcher must reject a root outside its caller root and the service must reject
+roots that are not under the case workspace area. The registered command uses
+the service project's isolated runtime: `uv run --directory
+mcp_servers_mac/web_history python main.py`. This keeps `httpx`, `markdownify`,
+and `warcio` available without assuming they are installed in the Codex
+profile's system Python, and the direct `main.py` entrypoint matches the
+checkout's flat service layout.
+
+`scripts/start_patent_codex.sh` supplies role config paths from the current
+checkout at launch time. `.codex-cli/patent.config.toml` uses checkout-relative
+role paths so a worktree cannot accidentally run another checkout's role
+instructions. No global client config is scanned or rewritten.
+
+The Fetch role alone receives the history tool allowlist. Search/coordinator
+may provide a trigger payload and archive request parameters, but they do not
+call the history MCP. OCR continues through the existing `ocr_cli_bridge.py`;
+the history service only returns immutable archive artifacts and provenance.
+
+## Fetch result contract
+
+The existing `web_search_binding` remains exact and unchanged:
+
+```json
+{
+  "result_file": "attempts/web_search_gap_f7/attempt_001/result.json",
+  "result_sha256": "<sha256>",
+  "round_id": "web_round_001",
+  "candidate_id": "candidate_001",
+  "url": "https://example.test/page"
+}
+```
+
+A history-enabled Fetch adds:
+
+```json
+{
+  "web_history_contract_version": 1,
+  "archive_evidence": {
+    "result_file": "attempts/fetch_NPL_web_page/attempt_001/web_history/result.json",
+    "result_sha256": "<sha256>",
+    "selected_snapshot_id": "wayback:20200101000000:https://example.test/page"
+  }
+}
+```
+
+`selected_snapshot_id` is nullable for `no_match`, `index_only`, or other
+outcomes with no validated historical body. The result pointer and hash must
+refer to the immutable receipt returned by the sole history MCP call. A
+successful archive claim without a readable receipt, raw provider artifact,
+and selected snapshot artifact is rejected by both Fetch preflight and the
+workflow validator.
+
+History-backed Fetch methods are `archive_snapshot` for HTML/text and
+`archive_snapshot_pdf_ocr` for direct PDF. Current-page exact URL fallback
+continues to use the existing exact URL methods. Historical publication
+metadata may be null; an archive timestamp and verified snapshot identity are
+the temporal basis. Archive capture time must never be copied into
+`publication_date`.
+
+## Validator and selected chain
+
+The Fetch validator checks all of the following before publish:
+
+- the candidate URL, `web_search_binding`, and NPL identity are exact;
+- the history receipt query URL matches the selected candidate URL, its mode is
+  one of the two registered modes, its cutoff matches the selected
+  `task_info.json` cutoff, and its timezone plus derived UTC bounds are valid
+  and recompute exactly; selecting that mode from the coordinator trigger is a
+  dispatch instruction;
+- receipt and every selected/raw/content/normalized artifact path is inside
+  the registered Fetch attempt and its SHA-256 matches;
+- `selected_snapshot_id` is present only when the receipt contains a validated
+  body. For HTML, the Fetch Markdown body binds to the selected snapshot's
+  `markdown_file`/`markdown_sha256` (or its validated text `content_file` when
+  the service returned text); the raw HTML hash remains separate. For PDF,
+  Fetch preserves the exact `ocr_cli_bridge.py` success summary under
+  `ocr_bridge` (`status`, `provider`, `fallback_used`, `input_file`,
+  `output_file`, `file_type`, `char_count`, `attempts`). The archived PDF bytes
+  bind to the bridge input/staged copy and the resulting Markdown body hash
+  binds to the bridge candidate/output, so a PDF payload hash is never
+  compared directly with Markdown;
+- an archive receipt cannot turn `index_only`, `no_match`, `incomplete`, or
+  `error` into a successful historical body;
+- the selected Fetch result and body are immutable before Compare consumes
+  them.
+
+The workflow validator repeats the chain from the selected pointers rather
+than trusting fields declared by Fetch: WebSearch candidate → exact Fetch
+attempt → history receipt/raw artifacts → selected body → Compare. Compare
+uses the selected historical body text and records its actual body hash.
+Judge receives the archive pointer and distinguishes page-claimed date,
+archive capture evidence, and unconfirmed temporal basis. Report preserves
+those distinctions. A historical title difference alone is not a mismatch if
+the receipt's captured identity and URL are verified.
+
+The same checks run for attempt preflight and final publish. A malformed,
+tampered, missing, or self-declared archive result cannot pass preflight and
+therefore cannot become a selected Compare, Judge, or Report input.
+
+## Compatibility
+
+Legacy Fetch results without `web_history_contract_version` remain readable.
+Legacy `web_search_binding` and NPL identity rules remain unchanged. Existing
+completed cases and retired PatSnap status are not migrated or rewritten.
+The requirement that a new dispatch record its trigger and selected cutoff in
+workflow state is a coordinator dispatch instruction; the validator enforces
+the selected cutoff and the receipt fields above. All attempt directories,
+input pointers, and artifacts remain case-only and immutable.

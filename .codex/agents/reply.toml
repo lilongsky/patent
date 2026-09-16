@@ -37,3 +37,6 @@ This is the complete binding contract for the `reply` Codex custom agent. Use on
 
 [mcp_servers.minimax]
 enabled = false
+
+[mcp_servers.web_history]
+enabled = false

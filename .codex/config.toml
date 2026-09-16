@@ -96,6 +96,23 @@ tool_timeout_sec = 120
 enabled_tools = ["web_search"]
 env_vars = ["MINIMAX_API_KEY", "MINIMAX_API_HOST", "MINIMAX_WEBSEARCH_TIMEOUT"]
 
+[mcp_servers.web_history]
+command = "/opt/homebrew/bin/python3"
+args = [
+  "scripts/mcp_launcher.py",
+  "web_history",
+  "--",
+  "/Users/longskyli/.local/bin/uv",
+  "run",
+  "--directory",
+  "mcp_servers_mac/web_history",
+  "python",
+  "main.py",
+]
+tool_timeout_sec = 1200
+enabled_tools = ["check_web_history"]
+env_vars = ["WEB_HISTORY_TIMEOUT_SECONDS", "WEB_HISTORY_TIME_SLICE_SECONDS", "WEB_HISTORY_CC_MIN_INTERVAL_SECONDS"]
+
 [mcp_servers.patsnap-search-mcp]
 command = "/opt/homebrew/bin/python3"
 enabled = false

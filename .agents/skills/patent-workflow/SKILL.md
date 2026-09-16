@@ -18,10 +18,22 @@ Keep detailed coordinator contracts out of ordinary subagent contexts. Load only
 5. Before registering, launching, resuming, or terminalizing a contract-6 WebSearch goal or binding a WebSearch candidate to `external_document`, read [web-search-fallback.md](references/web-search-fallback.md).
 6. Before importing a prior office action, amended claims, applicant statement, or routing a reply branch, read [reply-office-action.md](references/reply-office-action.md).
 7. Before starting an independent active-amendment review from public text plus amended claims, read [proactive-amendment.md](references/proactive-amendment.md).
+8. Before selecting a WebSearch candidate for historical verification, or before
+   passing a history-enabled Fetch into Compare/Judge/Report, read the
+   repository integration contract [web-history-integration.md](../../../docs/web-history-integration.md).
 
 仅在当前决策跨越边界时读取多个 reference。将这些 reference 视为 coordinator 合同：在委派消息中只传递 subagent 所需的最小 task-local 子集；不得要求 subagent 加载本 Skill 或其 coordinator reference。
 
 After changing state, preserve immutable attempt results, increment the state revision, and keep all selected pointers explicit.
+
+History-enabled WebSearch candidates keep the normal case-only attempt chain.
+Search/coordinator owns `high_relevance`; Fetch verifies any page-claimed early
+date and, when either trigger applies, must call the sole
+`mcp__web_history__check_web_history` tool with absolute case paths. A wider
+lookup when both triggers apply does not remove the early-page current-content
+fallback. The receipt, selected snapshot and normalized body must be validated
+before Compare/Judge/Report consume them; missing historical body leaves a
+late or unknown page as a lead.
 
 Before dispatching a registered agent, use `scripts/prepare_agent_dispatch.py` with the same absolute `workspace_root`, state path, `task_key`, and `attempt_id`. It derives the registered attempt paths and performs the capability gate; a `capability_unavailable` checkpoint keeps the attempt running for later recovery and must not be treated as a no-candidate result or an instruction to restart the case.
 

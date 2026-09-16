@@ -15,6 +15,28 @@ description: Fetch and normalize exactly one patent, DOI paper, registered exter
 
 For `proactive_amended_claims`, read [references/proactive-amendment.md](references/proactive-amendment.md). This local mode consumes only the staged amended-claims copy returned by `prepare_proactive_amendment_inputs.py`; it never enters `documents`, D1/D2, NPL, or any `reply_rounds` namespace. The coordinator registers and selects the attempt through the ordinary task/state contract; the result must pass `validate_fetch_result.py`.
 
+## Historical WebSearch candidate integration
+
+For an `external_document` task, the coordinator may supply a verified
+`historical_trigger` alongside the exact contract-6 `web_search_binding`.
+Fetch must execute the sole registered history tool,
+`mcp__web_history__check_web_history`, when either trigger applies; these are
+mandatory workflow instructions, not optional result fields:
+
+- a page claim before the cutoff selects
+  `corroborate_claimed_date` over `[claimed_publication_date, cutoff)`;
+- a Search/coordinator `high_relevance: true` decision selects
+  `find_pre_cutoff_version` over all dates before the cutoff, even when the
+  current page claims a later date.
+
+If both apply, use the wider historical mode while retaining the early page
+claim as a valid current-page fallback when no archive body is found. A late
+or unknown page claim without a selected historical body remains a lead. Fetch
+does not decide relevance. Pass the task's absolute `workspace_root`, the
+registered attempt-local absolute `output_file` and `artifact_dir`, the exact
+candidate URL, cutoff, mode, and claimed-date evidence to the tool. Do not
+call any other archive or web-history tool.
+
 Do not read references for other modes. The fetch agent's common hard constraints remain authoritative.
 
 ## OCR bridge for PDF and image inputs

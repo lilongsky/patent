@@ -108,7 +108,14 @@
         "local_text",
         "exact_url",
         "exact_url_pdf_ocr",
+        "archive_snapshot",
+        "archive_snapshot_pdf_ocr",
         "existing_file"
+      ],
+      "optional": [
+        "web_history_contract_version",
+        "archive_evidence",
+        "ocr_bridge"
       ]
     },
     "review_support_document": {

@@ -99,6 +99,22 @@ Compare 的 direct quote 必须连续存在于 fetched fulltext，不能引用 W
 snippet、candidate title 或 candidate `published_at`；其普通 feature matrix、
 claim_results 和后续 Judge 规则不变。
 
+### Historical body provenance
+
+When the selected Fetch carries `web_history_contract_version: 1`, consume
+only its validator-approved `archive_evidence` chain and selected fulltext.
+The history receipt's URL, cutoff, selected snapshot ID, raw artifact hashes
+and normalized body hash have already been checked by the workflow validator;
+do not reconstruct a snapshot from a title, snippet or archive URL. For an
+HTML capture, Compare's Markdown hash binds to the receipt's
+`markdown_sha256`; for text it binds to the receipt content hash. For an
+`archive_snapshot_pdf_ocr` PDF
+capture, the archived PDF hash is tied to the Fetch OCR input/staged copy and
+the Compare body is the resulting Markdown, so the two hashes are expected to
+differ. A historical snapshot may have no `publication_date` and may use a
+different title from the current page. Preserve the selected body and archive
+pointer for Judge; do not decide temporal admissibility in Compare.
+
 **重要**：每次调用只处理**一个** `doc_id` 的一个 attempt，输出 JSON 必须包含 `task_key` / `attempt_id`。不得接收列表，不得把 `NPL:` 中的冒号直接拼入文件名，也不得扫描目录或读取固定 `d_result.json` / `h_result.json` 替代 selected 指针。
 
 `attempt_dir` 与 `output_file` 必须使用协调者已登记且 helper verify 通过的精确路径；不得自行创建新 attempt、复用或覆盖已有 `output_file`。若正式 `output_file` 已存在，报告 `output_collision` 并停止；只能编辑 helper 固定的 preflight draft。
@@ -426,4 +442,7 @@ env_vars = ["PATSNAP_API_KEY"]
 omit_tools_from = ["deferred"]
 
 [mcp_servers.minimax]
+enabled = false
+
+[mcp_servers.web_history]
 enabled = false

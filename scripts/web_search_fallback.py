@@ -1042,7 +1042,18 @@ def validate_web_bound_fetch(
     if isinstance(external_doc_id, str):
         _require(result.get("doc_id") == f"NPL:{external_doc_id}", errors, label, "web-bound Fetch doc_id must use the NPL namespace")
         _require(task_key == f"fetch_NPL_{external_doc_id}", errors, label, "web-bound Fetch task_key must use fetch_NPL namespace")
-    _require(result.get("method") in {"exact_url", "exact_url_pdf_ocr"}, errors, label, "web-bound Fetch must use an exact URL method")
+    history_evidence = result.get("archive_evidence")
+    history_selected = (
+        result.get("web_history_contract_version") == 1
+        and isinstance(history_evidence, Mapping)
+        and history_evidence.get("selected_snapshot_id") is not None
+    )
+    _require(
+        result.get("method") in {"exact_url", "exact_url_pdf_ocr", "archive_snapshot", "archive_snapshot_pdf_ocr"},
+        errors,
+        label,
+        "web-bound Fetch must use an exact URL or archive method",
+    )
     _require(result.get("source_path") == url, errors, label, "web-bound Fetch source_path must equal the candidate URL")
 
     if binding_path is None or not binding_path.is_file():
@@ -1122,7 +1133,12 @@ def validate_web_bound_fetch(
             _require(identity.get("status") == "passed", errors, label, "web-bound Fetch identity_check.status must be passed")
             _require(_nonempty_string(expected_title) and identity.get("expected_title") == expected_title, errors, label, "web-bound Fetch identity_check.expected_title must match the selected Web candidate title")
             _require(_nonempty_string(identity.get("observed_title")), errors, label, "web-bound Fetch identity_check.observed_title is required")
-            _require(identity.get("title_match") is True, errors, label, "web-bound Fetch identity_check.title_match must be true")
+            _require(
+                identity.get("title_match") is True or (history_selected and identity.get("title_match") is False),
+                errors,
+                label,
+                "web-bound Fetch identity_check.title_match must be true unless the selected archive title differs",
+            )
             _require(_nonempty_string(identity.get("evidence_location")), errors, label, "web-bound Fetch identity evidence_location is required")
             evidence_quote = identity.get("evidence_quote")
             _require(_nonempty_string(evidence_quote), errors, label, "web-bound Fetch identity evidence_quote is required")
@@ -1132,6 +1148,13 @@ def validate_web_bound_fetch(
                     _require(identity.get("observed_title") in evidence_quote, errors, label, "web-bound Fetch identity evidence_quote must contain observed_title")
 
         publication_date = result.get("publication_date")
+        if history_selected and publication_date is None:
+            # A historical body can legitimately omit page publication
+            # metadata.  The archived timestamp remains separate evidence;
+            # Judge decides its temporal admissibility.
+            date_evidence = result.get("publication_date_evidence")
+            _require(date_evidence is None, errors, label, "missing historical publication_date requires null publication_date_evidence")
+            return
         _require(isinstance(publication_date, str) and DATE_RE.fullmatch(publication_date) is not None, errors, label, "web-bound Fetch publication_date must use YYYYMMDD")
         cutoff = state.get("prior_art_cutoff_date")
         if isinstance(publication_date, str) and DATE_RE.fullmatch(publication_date) is not None:
@@ -1146,7 +1169,7 @@ def validate_web_bound_fetch(
                 except ValueError:
                     cutoff_day = None
                 _require(cutoff_day is not None, errors, label, "web-bound Fetch prior_art_cutoff_date is not a real calendar date")
-                if cutoff_day is not None:
+                if cutoff_day is not None and not history_selected:
                     _require(publication_day < cutoff_day, errors, label, "web-bound Fetch publication_date must be earlier than prior_art_cutoff_date")
         date_evidence = result.get("publication_date_evidence")
         _require(isinstance(date_evidence, Mapping), errors, label, "web-bound Fetch publication_date_evidence is required")
