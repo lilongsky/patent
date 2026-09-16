@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import io
+import http.server
 import json
 import os
 import socket
+import subprocess
+import sys
+import threading
 import urllib.error
 from pathlib import Path
 
@@ -238,3 +242,142 @@ def test_stdio_tools_call_returns_mcp_tool_error_for_provider_failure(monkeypatc
     payload = json.loads(response["result"]["content"][0]["text"])
     assert payload["outcome"] == "provider_failure"
     minimax._OPEN_URL = minimax.urllib.request.urlopen
+
+
+def test_stdio_survives_truncated_http_response_and_writes_typed_receipts(tmp_path):
+    """Exercise the real urllib + stdio path across a truncated response.
+
+    Before the HTTPException handling fix, the first call escaped with
+    ``http.client.IncompleteRead`` and terminated the adapter process.  The
+    server deliberately sends a shorter body than Content-Length for call one;
+    call two must still reach the same process and return a normal result.
+    """
+
+    class TruncatingHandler(http.server.BaseHTTPRequestHandler):
+        request_count = 0
+
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            type(self).request_count += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            if type(self).request_count == 1:
+                partial = b'{"base_resp":'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(partial)
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            body = json.dumps(
+                {
+                    "base_resp": {"status_code": 0, "status_msg": "success"},
+                    "organic": [{
+                        "title": "Local recovery result",
+                        "link": "https://example.test/recovered",
+                        "snippet": "A result after a truncated response.",
+                        "date": "2026-09-01",
+                    }],
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TruncatingHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    caller = tmp_path / "caller"
+    case = caller / "workspace" / "case"
+    case.mkdir(parents=True)
+    (case / "workflow_state.json").write_text("{}", encoding="utf-8")
+    q1 = case / "attempts" / "web_search" / "attempt_001" / "evidence" / "q1.json"
+    q2 = case / "attempts" / "web_search" / "attempt_001" / "evidence" / "q2.json"
+    q1.parent.mkdir(parents=True)
+    secret = "local-regression-secret"
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "MINIMAX_API_KEY": secret,
+            "MINIMAX_API_HOST": f"http://127.0.0.1:{server.server_port}",
+            "MINIMAX_WEBSEARCH_TIMEOUT": "5",
+            "MCP_CALLER_WORKSPACE_ROOT": str(caller),
+        }
+    )
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "web_search",
+                "arguments": {"query": "truncated response", "workspace_root": str(case), "output_file": str(q1)},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "web_search",
+                "arguments": {"query": "recovery response", "workspace_root": str(case), "output_file": str(q2)},
+            },
+        },
+    ]
+    process = subprocess.Popen(
+        [
+            os.fspath(sys.executable),
+            os.fspath(Path(__file__).parents[1] / "mcp_servers_mac/minimax_websearch/main.py"),
+        ],
+        cwd=Path(__file__).parents[1],
+        env=environment,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        stdout, stderr = process.communicate(
+            "\n".join(json.dumps(item, ensure_ascii=False) for item in requests) + "\n",
+            timeout=10,
+        )
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert process.returncode == 0
+    assert TruncatingHandler.request_count == 2
+    assert secret not in stdout
+    assert secret not in stderr
+    responses = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+    assert [response["id"] for response in responses] == [1, 2, 3, 4]
+    first_payload = json.loads(responses[2]["result"]["content"][0]["text"])
+    second_payload = json.loads(responses[3]["result"]["content"][0]["text"])
+    assert responses[2]["result"]["isError"] is True
+    assert first_payload["provider_status"] == "error"
+    assert first_payload["status"] == "failed"
+    assert first_payload["outcome"] == "transport_failure"
+    assert second_payload["provider_status"] == "success"
+    assert second_payload["status"] == "completed"
+    assert second_payload["outcome"] == "accepted"
+    first_receipt = json.loads(q1.read_text(encoding="utf-8"))
+    second_receipt = json.loads(q2.read_text(encoding="utf-8"))
+    assert secret not in q1.read_text(encoding="utf-8")
+    assert secret not in q2.read_text(encoding="utf-8")
+    assert first_receipt["outcome"] == "transport_failure"
+    assert first_receipt["organic"] == []
+    assert second_receipt["outcome"] == "accepted"
+    assert second_receipt["organic"][0]["url"] == "https://example.test/recovered"
