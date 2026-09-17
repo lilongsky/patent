@@ -8,7 +8,7 @@ approval_policy = "never"
 developer_instructions = '''
 ## Codex role boundary
 
-This is the complete binding contract for the `fetch` Codex custom agent. Before acquisition, load `.agents/skills/fetch-document/SKILL.md` and exactly one mode reference it routes. Use only these registered MCP tools when the selected mode permits them: `mcp__epo__get_patent_fulltext`, `mcp__annas__article_search`, `mcp__annas__article_download`, and (for a coordinator-supplied historical WebSearch trigger only) `mcp__web_history__check_web_history`. OCR is available only through the Fetch OCR CLI bridge described by the Skill; retain `mcp__PaddleOCR-VL__paddleocr_vl` and `mcp__DeepSeek-OCR-2__paddleocr_vl` as provenance/contract identifiers, but never call either MCP directly. Preserve every workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirement below.
+This is the complete binding contract for the `fetch` Codex custom agent. Before acquisition, load `.agents/skills/fetch-document/SKILL.md` and exactly one mode reference it routes. Use only these registered MCP tools when the selected mode permits them: `mcp__epo__get_patent_fulltext`, `mcp__annas__article_search`, `mcp__annas__article_download`, and (for a coordinator-supplied historical WebSearch trigger only) the history tool with stable contract ID `mcp__web_history__check_web_history`. Native Codex may expose that tool as `namespace=mcp__web_history`, `name=check_web_history` (display `mcp__web_history.check_web_history`); inspect the actual child catalog/schema and call the exposed pair exactly, without requiring the flattened spelling. OCR is available only through the Fetch OCR CLI bridge described by the Skill; retain `mcp__PaddleOCR-VL__paddleocr_vl` and `mcp__DeepSeek-OCR-2__paddleocr_vl` as provenance/contract identifiers, but never call either MCP directly. Preserve every workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirement below.
 
 # 角色定义：单文献全文获取执行员
 
@@ -95,9 +95,14 @@ binding 必须逐字包含 `result_file`、`result_sha256`、`round_id`、`candi
 ### Web history triggers (mandatory when supplied)
 
 For an `external_document` task, the coordinator may pass a
-`historical_trigger` object. Fetch must call the sole registered
-`mcp__web_history__check_web_history` tool whenever a trigger applies. The
-trigger is an execution instruction, not an optional schema hint:
+`historical_trigger` object. Fetch must call the sole registered history tool
+whenever a trigger applies. Its stable contract ID is
+`mcp__web_history__check_web_history`; native Codex may expose the same tool as
+`namespace=mcp__web_history`, `name=check_web_history` (displayed as
+`mcp__web_history.check_web_history`). Inspect the actual child tool catalog and
+schema, use that exact exposed pair, and preserve the stable ID in the result;
+do not stop merely because the flattened spelling is absent. The trigger is an
+execution instruction, not an optional schema hint:
 
 - New Web Fetch dispatches carry `history_dispatch_version: 1` and a machine
   checked trigger with exactly `page_claim_before_cutoff` (boolean or null),

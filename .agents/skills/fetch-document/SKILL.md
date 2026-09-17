@@ -19,9 +19,15 @@ For `proactive_amended_claims`, read [references/proactive-amendment.md](referen
 
 For an `external_document` task, the coordinator may supply a verified
 `historical_trigger` alongside the exact contract-6 `web_search_binding`.
-Fetch must execute the sole registered history tool,
-`mcp__web_history__check_web_history`, when either trigger applies; these are
-mandatory workflow instructions, not optional result fields:
+Fetch must execute the sole registered history tool when either trigger applies;
+the stable workflow contract ID is
+`mcp__web_history__check_web_history`. Native Codex may expose that same tool as
+the pair `namespace=mcp__web_history`, `name=check_web_history` (displayed as
+`mcp__web_history.check_web_history`). Inspect the actual child tool catalog and
+schema, use the exposed namespace/name exactly, and preserve the stable ID in
+receipts/results. Do not require the flattened spelling or infer a tool from
+configuration; these are mandatory workflow instructions, not optional result
+fields:
 
 - A new dispatch carries `history_dispatch_version: 1` and the exact trigger
   fields `page_claim_before_cutoff` (boolean or null), `high_relevance`
