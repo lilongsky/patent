@@ -82,7 +82,12 @@ Register one server named `web_history` in `.codex/config.toml` and expose only
 `mcp__web_history__check_web_history`. Route it through the repository launcher
 so the child receives `MCP_CALLER_WORKSPACE_ROOT`; the caller passes the case's
 absolute `workspace_root`, `output_file`, and `artifact_dir` explicitly. The
-launcher must reject a root outside its caller root and the service must reject
+runtime capability gate also accepts the explicitly known display spelling
+`mcp__web_history.check_web_history` and maps it to that canonical contract ID;
+the raw display name remains in the dispatch envelope for audit, while
+`required_tools` and `missing_tools` stay canonical. Other dotted names are not
+split generically or treated as this tool. The launcher must reject a root
+outside its caller root and the service must reject
 roots that are not under the case workspace area. The registered command uses
 the service project's isolated runtime: `uv run --directory
 mcp_servers_mac/web_history python main.py`. This keeps `httpx`, `markdownify`,

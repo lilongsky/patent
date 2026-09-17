@@ -93,8 +93,11 @@ python3 scripts/prepare_agent_dispatch.py \
 ```
 
 `<search role context tool>` 必须替换为该 Search 实例真实看到的工具名，不能凭配置
-猜测，也不能由 coordinator 冒充可用能力。`--no-record-capability` 保证该只读门不
-修改 state；返回 `status: "ready"` 才可调用 MCP。缺失工具时 Search 将
+猜测，也不能由 coordinator 冒充可用能力。运行时若把 MiniMax 显示为
+`mcp__minimax.web_search`，dispatch helper 只将这个明确登记的显示名映射到合同 ID
+`mcp__minimax__web_search`；其他 dotted 名称不会被通用拆分或视为可用。返回 envelope
+保留原始 `available_tools` 显示名，`required_tools` 和 `missing_tools` 始终使用合同 ID。
+`--no-record-capability` 保证该只读门不修改 state；返回 `status: "ready"` 才可调用 MCP。缺失工具时 Search 将
 `capability_unavailable` 和缺失工具返回 coordinator，由 coordinator 按现有 state
 helper 记录 `barriers.capability_unavailable` 并保留 running checkpoint，不能改成
 zero result、虚构 provider error 或重开案件。只有 `search` 角色打开 repo-local

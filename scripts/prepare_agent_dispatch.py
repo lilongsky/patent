@@ -29,6 +29,14 @@ from typing import Any, Iterable, Sequence
 ROOT = Path(__file__).resolve().parents[1]
 PREFLIGHT_PREFIX = "result.preflight."
 ATTEMPT_ID_RE = re.compile(r"^attempt_[0-9]{3}$")
+# Codex can expose an MCP server/tool as ``namespace.tool`` at runtime while
+# workflow contracts use the stable ``namespace__tool`` identifier.  Keep this
+# compatibility surface deliberately finite: accepting every dotted name would
+# let an unrelated or misspelled tool satisfy a capability gate.
+VISIBLE_TOOL_CONTRACT_IDS = {
+    "mcp__minimax.web_search": "mcp__minimax__web_search",
+    "mcp__web_history.check_web_history": "mcp__web_history__check_web_history",
+}
 _STATE_SPEC = importlib.util.spec_from_file_location(
     "prepare_agent_dispatch_workflow_state", ROOT / "scripts" / "update_workflow_state.py"
 )
@@ -64,6 +72,20 @@ def _normalise_tools(values: Iterable[str] | None, label: str) -> list[str] | No
             raise DispatchError(f"{label} must contain non-empty tool names")
         result.add(value.strip())
     return sorted(result)
+
+
+def _canonical_available_tools(values: Iterable[str] | None) -> set[str] | None:
+    """Return contract IDs for raw runtime-visible tool names.
+
+    ``available_tools`` itself remains the stripped runtime spelling so the
+    dispatch envelope preserves what the agent actually saw.  Only the two
+    known MCP display spellings above are translated for capability matching;
+    all other names remain unchanged and therefore cannot pass a different
+    contract by merely containing a dot.
+    """
+    if values is None:
+        return None
+    return {VISIBLE_TOOL_CONTRACT_IDS.get(value, value) for value in values}
 
 
 def _assert_regular_file(path: Path, label: str) -> None:
@@ -355,9 +377,10 @@ def prepare_dispatch(
             required.append(WEB_HISTORY.TOOL)
         required = sorted(set(required))
     available = _normalise_tools(available_tools, "available_tools")
+    available_contract_ids = _canonical_available_tools(available)
     missing = (
-        sorted(set(required) - set(available))
-        if available is not None
+        sorted(set(required) - available_contract_ids)
+        if available_contract_ids is not None
         else list(required)
     )
     result: dict[str, Any] = {
