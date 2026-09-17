@@ -32,6 +32,20 @@ def test_same_static_launcher_binds_two_callers_without_mutating_parent(tmp_path
     assert os.environ.get("MCP_CALLER_WORKSPACE_ROOT") == old
 
 
+def test_ocr_children_use_caller_local_uv_paths(tmp_path):
+    caller = tmp_path / "ocr-workspace"
+    caller.mkdir()
+    with patch.dict(
+        os.environ,
+        {"UV_CACHE_DIR": "/old/uv-cache", "UV_TOOL_DIR": "/old/uv-tools"},
+        clear=False,
+    ):
+        for server in ("paddleocr", "deepseek"):
+            environment = LAUNCHER.child_environment(server, caller)
+            assert environment["UV_CACHE_DIR"] == str(caller / ".tmp/uv-cache")
+            assert environment["UV_TOOL_DIR"] == str(caller / ".tmp/uv-tools")
+
+
 def test_claude_project_dir_wins_and_anna_path_is_lazy(tmp_path):
     cwd = tmp_path / "opencode-caller"
     project = tmp_path / "claude-project"

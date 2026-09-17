@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import os
+import re
 import selectors
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from pathlib import Path
@@ -106,6 +109,8 @@ class ProviderOutcome:
     error_code: str | None = None
     summary: dict[str, Any] | None = None
     rpc_code: int | str | None = None
+    phase: str | None = None
+    diagnostic: dict[str, Any] | None = None
 
 
 def _require_absolute_root(value: str) -> Path:
@@ -520,8 +525,72 @@ def _summary_from_result(result: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _redact_provider_text(value: str) -> str:
+    value = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1<redacted>", value)
+    return re.sub(
+        r"(?i)((?:\"(?:api[_-]?key|access[_-]?token|client[_-]?secret|authorization|token|secret|password)\"|(?:api[_-]?key|access[_-]?token|client[_-]?secret|authorization|token|secret|password))\s*[=:]\s*)(?:\"[^\"]*\"|[^\s,;}]+)",
+        r"\1<redacted>",
+        value,
+    )
+
+
+def _provider_stderr_diagnostic(stream: Any) -> dict[str, Any]:
+    try:
+        stream.seek(0)
+        raw = stream.read(64 * 1024 + 1)
+    except (OSError, ValueError):
+        return {"readable": False}
+    if not isinstance(raw, bytes):
+        raw = bytes(raw)
+    diagnostic: dict[str, Any] = {
+        "bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "truncated": len(raw) > 64 * 1024,
+    }
+    excerpt = _redact_provider_text(raw[: 64 * 1024].decode("utf-8", errors="replace")).strip()
+    if excerpt:
+        diagnostic["excerpt"] = excerpt[:2000]
+    return diagnostic
+
+
+def _finish_provider_outcome(
+    outcome: ProviderOutcome, stderr_capture: Any, returncode: int | None = None
+) -> None:
+    if outcome.kind != "success":
+        if isinstance(outcome.diagnostic, dict):
+            outcome.diagnostic["stderr"] = _provider_stderr_diagnostic(stderr_capture)
+            outcome.diagnostic["returncode"] = returncode
+    try:
+        stderr_capture.close()
+    except OSError:
+        pass
+
+
 def _invoke_provider(provider: ProviderConfig, spec: Preflight) -> ProviderOutcome:
-    """Run one configured MCP server and return only protocol metadata."""
+    """Run one configured MCP server and return protocol metadata plus diagnostics."""
+    stderr_capture = tempfile.TemporaryFile(mode="w+b")
+    phase = "launch"
+    outcome: ProviderOutcome | None = None
+
+    def make_outcome(
+        kind: str,
+        error_code: str | None = None,
+        summary: dict[str, Any] | None = None,
+        rpc_code: int | str | None = None,
+        diagnostic: dict[str, Any] | None = None,
+    ) -> ProviderOutcome:
+        nonlocal outcome
+        outcome = ProviderOutcome(
+            provider,
+            kind,
+            error_code,
+            summary,
+            rpc_code,
+            phase,
+            diagnostic if diagnostic is not None else {},
+        )
+        return outcome
+
     try:
         process = subprocess.Popen(
             list(provider.command),
@@ -529,16 +598,19 @@ def _invoke_provider(provider: ProviderConfig, spec: Preflight) -> ProviderOutco
             env=_provider_environment(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=stderr_capture,
             bufsize=0,
         )
     except (OSError, ValueError):
-        return ProviderOutcome(provider, "unavailable", "provider_unavailable")
+        failed = make_outcome("unavailable", "provider_unavailable")
+        _finish_provider_outcome(failed, stderr_capture)
+        return failed
 
     pending = bytearray()
     try:
         if process.stdin is None or process.stdout is None:
-            return ProviderOutcome(provider, "unavailable", "provider_unavailable")
+            return make_outcome("unavailable", "provider_unavailable")
+        phase = "initialize"
         _write_rpc(
             process.stdin,
             {
@@ -555,8 +627,7 @@ def _invoke_provider(provider: ProviderConfig, spec: Preflight) -> ProviderOutco
         initialize = _read_rpc(process.stdout, provider.timeout_seconds, pending)
         _validate_response(initialize, 1)
         if "error" in initialize:
-            return ProviderOutcome(
-                provider,
+            return make_outcome(
                 "provider_error",
                 "jsonrpc_initialize_error",
                 rpc_code=_rpc_error_code(initialize),
@@ -564,10 +635,12 @@ def _invoke_provider(provider: ProviderConfig, spec: Preflight) -> ProviderOutco
         if not isinstance(initialize.get("result"), dict):
             raise ProtocolFailure("provider returned an invalid initialize result")
 
+        phase = "notifications/initialized"
         _write_rpc(
             process.stdin,
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
         )
+        phase = "tools/call"
         _write_rpc(
             process.stdin,
             {
@@ -588,8 +661,7 @@ def _invoke_provider(provider: ProviderConfig, spec: Preflight) -> ProviderOutco
         response = _read_rpc(process.stdout, provider.timeout_seconds, pending)
         _validate_response(response, 2)
         if "error" in response:
-            return ProviderOutcome(
-                provider,
+            return make_outcome(
                 "provider_error",
                 "jsonrpc_error",
                 rpc_code=_rpc_error_code(response),
@@ -599,22 +671,50 @@ def _invoke_provider(provider: ProviderConfig, spec: Preflight) -> ProviderOutco
             raise ProtocolFailure("provider returned an invalid tools/call result")
         summary = _summary_from_result(result)
         if result.get("isError") is True:
-            return ProviderOutcome(provider, "provider_error", "provider_error", summary=summary)
+            return make_outcome(
+                "provider_error",
+                "provider_error",
+                summary=summary,
+            )
         if summary is None:
             raise ProtocolFailure("provider returned no OCR summary")
         if summary.get("status") == "success":
-            return ProviderOutcome(provider, "success", summary=summary)
+            return make_outcome("success", summary=summary)
         if summary.get("status") in {"error", "unavailable"}:
-            return ProviderOutcome(provider, "provider_error", "provider_error", summary=summary)
+            return make_outcome(
+                "provider_error",
+                "provider_error",
+                summary=summary,
+            )
         raise ProtocolFailure("provider returned an invalid OCR summary status")
     except ProviderTimeout:
-        return ProviderOutcome(provider, "timeout", "provider_timeout")
-    except ProtocolFailure:
-        return ProviderOutcome(provider, "protocol", "jsonrpc_protocol_error")
-    except (BrokenPipeError, OSError, ValueError):
-        return ProviderOutcome(provider, "unavailable", "provider_unavailable")
+        return make_outcome("timeout", "provider_timeout")
+    except ProtocolFailure as exc:
+        message = str(exc)[:2000]
+        return make_outcome(
+            "protocol",
+            "jsonrpc_protocol_error",
+            diagnostic={
+                "protocol_error": message,
+                "stdout_eof": message == "provider closed stdout before a complete response",
+            },
+        )
+    except (BrokenPipeError, OSError, ValueError) as exc:
+        return make_outcome(
+            "unavailable",
+            "provider_unavailable",
+            diagnostic={"transport_error": type(exc).__name__},
+        )
     finally:
+        returncode = process.poll()
         _close_process(process)
+        if outcome is not None:
+            _finish_provider_outcome(outcome, stderr_capture, returncode)
+        else:
+            try:
+                stderr_capture.close()
+            except OSError:
+                pass
 
 
 def _close_process(process: Any) -> None:
@@ -646,6 +746,11 @@ def _attempt_record(outcome: ProviderOutcome) -> dict[str, Any]:
         record["error_code"] = outcome.error_code
     if outcome.rpc_code is not None:
         record["rpc_code"] = outcome.rpc_code
+    if outcome.kind != "success" and outcome.phase:
+        record["phase"] = outcome.phase
+    if outcome.kind != "success":
+        if outcome.diagnostic:
+            record["diagnostic"] = outcome.diagnostic
     return record
 
 

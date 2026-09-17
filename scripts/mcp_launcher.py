@@ -39,6 +39,10 @@ def child_environment(server: str, caller_root: Path, *, pid: int | None = None)
     environment.pop("PATENT_WORKSPACE_ROOT", None)
     environment.pop("ANNAS_DOWNLOAD_PATH", None)
     environment["MCP_CALLER_WORKSPACE_ROOT"] = str(caller_root)
+    if server in {"deepseek", "paddleocr"}:
+        uv_root = caller_root / ".tmp"
+        environment["UV_CACHE_DIR"] = str(uv_root / "uv-cache")
+        environment["UV_TOOL_DIR"] = str(uv_root / "uv-tools")
     if server == "anna":
         environment["ANNAS_DOWNLOAD_PATH"] = str(
             caller_root / ".tmp" / "annas-mcp" / str(pid or os.getpid())
