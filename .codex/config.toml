@@ -113,6 +113,7 @@ args = [
 tool_timeout_sec = 1200
 enabled_tools = ["check_web_history"]
 env_vars = ["WEB_HISTORY_TIMEOUT_SECONDS", "WEB_HISTORY_TIME_SLICE_SECONDS", "WEB_HISTORY_CC_MIN_INTERVAL_SECONDS"]
+omit_tools_from = ["deferred"]
 
 [mcp_servers.patsnap-search-mcp]
 command = "/opt/homebrew/bin/python3"

@@ -321,6 +321,23 @@ The same checks run for attempt preflight and final publish. A malformed,
 tampered, missing, or self-declared archive result cannot pass preflight and
 therefore cannot become a selected Compare, Judge, or Report input.
 
+## Native Codex MCP exposure
+
+In the tested patent runtime with Codex CLI 0.154.0, Web History was exposed
+only through deferred discovery. The project-level `[mcp_servers.web_history]`
+entry therefore includes `omit_tools_from = ["deferred"]`, which keeps the
+server's direct `mcp__web_history` namespace and `check_web_history` schema
+available to `patent.fetch`. The removed `tool_search` feature flags are not a
+replacement for this server setting, and role-local duplicate server blocks
+are unnecessary.
+
+The bounded native verification is recorded under
+`workspace/web-history-development/attempts/repair_native_history_probe/attempt_005/`:
+`observer-metadata.jsonl` proves the direct namespace/schema on the Fetch wire,
+and `web_history_receipt.json` records the raw service result and artifact
+hashes. This diagnostic receipt is capability evidence, not formal case
+evidence.
+
 ## Compatibility
 
 Legacy Fetch results without `web_history_contract_version` remain readable.
