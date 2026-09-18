@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import textwrap
 from dataclasses import dataclass
@@ -168,13 +169,32 @@ def _configured_aminer_command(config_path: Path, probe_path: Path) -> list[str]
     config = tomllib.loads(config_path.read_text(encoding="utf-8"))
     server = config["mcp_servers"]["aminer_mcp"]
     args = list(server["args"])
-    assert Path(args[0]) == ROOT / "scripts" / "mcp_launcher.py"
+    assert args[0] == "scripts/mcp_launcher.py"
     assert args[1:3] == ["aminer", "--"]
     assert args[-2:] == ["python", "aminer_mcp/main.py"]
     # Keep the real configured launcher and uv --directory, replacing only the
     # server entry point with an offline probe that patches the provider.
     args[-1] = str(probe_path)
     return [str(server["command"]), *args]
+
+
+def _copy_aminer_checkout(caller: Path) -> Path:
+    """Copy the runnable AMiner project into an isolated caller checkout."""
+
+    checkout = caller.resolve()
+    scripts = checkout / "scripts"
+    project = checkout / "mcp_servers_mac"
+    scripts.mkdir(parents=True)
+    project.mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "mcp_launcher.py", scripts / "mcp_launcher.py")
+    for name in ("mcp_workspace.py", "pyproject.toml", "uv.lock"):
+        shutil.copy2(ROOT / "mcp_servers_mac" / name, project / name)
+    ignore = shutil.ignore_patterns("__pycache__", ".venv", ".env", "*.pyc")
+    for package in ("aminer_mcp", "mcp_epo_patent"):
+        shutil.copytree(ROOT / "mcp_servers_mac" / package, project / package, ignore=ignore)
+    assert not (scripts / "mcp_launcher.py").is_symlink()
+    assert not (project / "aminer_mcp" / "main.py").is_symlink()
+    return checkout
 
 
 def _write_launcher_capture_probe(path: Path) -> None:
@@ -191,6 +211,12 @@ def _write_launcher_capture_probe(path: Path) -> None:
             import importlib
 
             aminer = importlib.import_module("aminer_mcp.main")
+            project_root = Path.cwd().resolve()
+            aminer_source = Path(aminer.__file__).resolve()
+            if aminer_source.parent.parent != project_root:
+                raise AssertionError(
+                    f"AMiner source escaped project: {aminer_source} != {project_root}"
+                )
 
             caller = Path(os.environ["MCP_CALLER_WORKSPACE_ROOT"]).resolve()
             expected_caller = Path(sys.argv[1]).resolve()
@@ -239,6 +265,7 @@ def _write_launcher_capture_probe(path: Path) -> None:
             record = json.loads(raw_file.read_text(encoding="utf-8"))
             print(json.dumps({
                 "cwd": os.getcwd(),
+                "aminer_source": str(aminer_source),
                 "caller_root": str(caller),
                 "patent_workspace_root": os.environ.get("PATENT_WORKSPACE_ROOT"),
                 "receipt": receipt,
@@ -728,7 +755,8 @@ def test_configured_launcher_child_binds_capture_to_caller_with_uv_directory(
 
     caller = tmp_path / "caller-repository"
     caller.mkdir()
-    probe = tmp_path / "launcher_capture_probe.py"
+    _copy_aminer_checkout(caller)
+    probe = caller / "mcp_servers_mac" / "launcher_capture_probe.py"
     _write_launcher_capture_probe(probe)
 
     before = {
@@ -742,6 +770,7 @@ def test_configured_launcher_child_binds_capture_to_caller_with_uv_directory(
     child_env.pop("MCP_CALLER_WORKSPACE_ROOT", None)
     child_env.pop("CLAUDE_PROJECT_DIR", None)
     child_env["PATENT_WORKSPACE_ROOT"] = str(tmp_path / "must-not-cross-boundary")
+    child_env["UV_OFFLINE"] = "true"
 
     completed = subprocess.run(
         _configured_aminer_command(config_path, probe) + [str(caller)],
@@ -755,7 +784,9 @@ def test_configured_launcher_child_binds_capture_to_caller_with_uv_directory(
     assert completed.returncode == 0, completed.stderr
     assert "Traceback" not in completed.stderr
     result = json.loads(completed.stdout)
-    assert result["cwd"] == str(ROOT / "mcp_servers_mac")
+    project_root = caller / "mcp_servers_mac"
+    assert result["cwd"] == str(project_root.resolve())
+    assert result["aminer_source"] == str((project_root / "aminer_mcp" / "main.py").resolve())
     assert result["caller_root"] == str(caller.resolve())
     assert result["patent_workspace_root"] is None
     assert result["raw_exists"] is True
