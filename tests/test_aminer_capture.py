@@ -11,10 +11,13 @@ import hashlib
 import importlib.util
 import json
 import os
+import subprocess
+import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from unittest import mock
+import tomllib
 
 import httpx
 import pytest
@@ -52,6 +55,11 @@ RECEIPT_FIELDS = {
     "request_sha256",
     "response_sha256",
 }
+
+AMINER_CONFIGS = (
+    ROOT / ".codex" / "config.toml",
+    ROOT / ".codex" / "agents" / "paper.toml",
+)
 
 
 @dataclass(frozen=True)
@@ -154,6 +162,93 @@ def _content_payload(response: dict[str, Any]) -> dict[str, Any]:
 def _provider_response(payload: dict[str, Any], *, status: int = 200, method: str = "POST") -> httpx.Response:
     request = httpx.Request(method, "https://aminer.example.test/provider")
     return httpx.Response(status, json=payload, request=request)
+
+
+def _configured_aminer_command(config_path: Path, probe_path: Path) -> list[str]:
+    config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    server = config["mcp_servers"]["aminer_mcp"]
+    args = list(server["args"])
+    assert Path(args[0]) == ROOT / "scripts" / "mcp_launcher.py"
+    assert args[1:3] == ["aminer", "--"]
+    assert args[-2:] == ["python", "aminer_mcp/main.py"]
+    # Keep the real configured launcher and uv --directory, replacing only the
+    # server entry point with an offline probe that patches the provider.
+    args[-1] = str(probe_path)
+    return [str(server["command"]), *args]
+
+
+def _write_launcher_capture_probe(path: Path) -> None:
+    path.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import os
+            import sys
+            from pathlib import Path
+            from unittest.mock import patch
+
+            import httpx
+            import importlib
+
+            aminer = importlib.import_module("aminer_mcp.main")
+
+            caller = Path(os.environ["MCP_CALLER_WORKSPACE_ROOT"]).resolve()
+            expected_caller = Path(sys.argv[1]).resolve()
+            if caller != expected_caller:
+                raise AssertionError(f"caller root mismatch: {caller} != {expected_caller}")
+
+            case = caller / "workspace" / "CN-LAUNCHER-INTEGRATION"
+            attempt = case / "attempts" / "paper_round_001" / "attempt_001"
+            (attempt / "logs").mkdir(parents=True)
+            (case / "workflow_state.json").write_text("{}\\n", encoding="utf-8")
+            raw_file = attempt / "logs" / "call-001.json"
+            capture = {
+                "workspace_root": str(case),
+                "attempt_dir": str(attempt),
+                "raw_file": str(raw_file),
+                "task_key": "paper:round_001",
+                "attempt_id": "attempt_001",
+                "ordinal": 1,
+                "local_call_id": "launcher-child-call-001",
+            }
+            payload = {
+                "papers": [{"id": "CHILD-SENTINEL", "unknown": {"kept": True}}],
+                "unknown_top_level": {"child": "preserved"},
+            }
+            response = httpx.Response(
+                200,
+                json=payload,
+                request=httpx.Request("POST", aminer.API_URL),
+            )
+            os.environ["AMINER_API_KEY"] = "child-only-token"
+            request = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_papers",
+                    "arguments": {"query": "child sentinel", "capture": capture},
+                },
+            }
+            with patch.object(aminer.httpx, "post", return_value=response) as provider:
+                mcp_response = aminer.handle_request(request)
+            if provider.call_count != 1:
+                raise AssertionError(f"provider call count: {provider.call_count}")
+            text = mcp_response["result"]["content"][0]["text"]
+            receipt = json.loads(text)
+            record = json.loads(raw_file.read_text(encoding="utf-8"))
+            print(json.dumps({
+                "cwd": os.getcwd(),
+                "caller_root": str(caller),
+                "patent_workspace_root": os.environ.get("PATENT_WORKSPACE_ROOT"),
+                "receipt": receipt,
+                "record": record,
+                "raw_exists": raw_file.is_file(),
+            }, ensure_ascii=False, sort_keys=True))
+            """
+        ),
+        encoding="utf-8",
+    )
 
 
 def _success_payload() -> dict[str, Any]:
@@ -623,3 +718,52 @@ def test_real_capture_receipts_feed_mechanical_ledger_builder_without_rescanning
         )
     assert ledger_file.read_bytes() == ledger_bytes
     assert summary_file.read_bytes() == summary_bytes
+
+
+@pytest.mark.parametrize("config_path", AMINER_CONFIGS, ids=lambda path: path.stem)
+def test_configured_launcher_child_binds_capture_to_caller_with_uv_directory(
+    tmp_path: Path, config_path: Path
+) -> None:
+    """Exercise each real AMiner TOML chain without contacting the provider."""
+
+    caller = tmp_path / "caller-repository"
+    caller.mkdir()
+    probe = tmp_path / "launcher_capture_probe.py"
+    _write_launcher_capture_probe(probe)
+
+    before = {
+        name: os.environ.get(name)
+        for name in ("MCP_CALLER_WORKSPACE_ROOT", "PATENT_WORKSPACE_ROOT", "CLAUDE_PROJECT_DIR")
+    }
+    child_env = os.environ.copy()
+    # The launcher must derive the child binding from its startup cwd.  Keep
+    # any ambient project/root variables out of the child without mutating the
+    # test process, then verify the parent values are unchanged below.
+    child_env.pop("MCP_CALLER_WORKSPACE_ROOT", None)
+    child_env.pop("CLAUDE_PROJECT_DIR", None)
+    child_env["PATENT_WORKSPACE_ROOT"] = str(tmp_path / "must-not-cross-boundary")
+
+    completed = subprocess.run(
+        _configured_aminer_command(config_path, probe) + [str(caller)],
+        cwd=caller,
+        env=child_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "Traceback" not in completed.stderr
+    result = json.loads(completed.stdout)
+    assert result["cwd"] == str(ROOT / "mcp_servers_mac")
+    assert result["caller_root"] == str(caller.resolve())
+    assert result["patent_workspace_root"] is None
+    assert result["raw_exists"] is True
+    assert result["receipt"]["schema_version"] == RECEIPT_SCHEMA
+    assert result["receipt"]["status"] == "success"
+    assert result["receipt"]["task_key"] == "paper:round_001"
+    assert result["receipt"]["local_call_id"] == "launcher-child-call-001"
+    assert result["record"]["schema_version"] == RECORD_SCHEMA
+    assert result["record"]["response"]["unknown_top_level"] == {"child": "preserved"}
+    assert result["record"]["response"]["papers"][0]["id"] == "CHILD-SENTINEL"
+    assert all(os.environ.get(name) == value for name, value in before.items())

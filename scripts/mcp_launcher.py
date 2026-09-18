@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 
-SERVERS = {"deepseek", "paddleocr", "epo", "patsnap", "anna", "minimax", "web_history"}
+SERVERS = {"deepseek", "paddleocr", "epo", "patsnap", "anna", "minimax", "web_history", "aminer"}
 
 
 def resolve_caller_root(
@@ -56,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) < 3 or args[0] not in SERVERS or args[1] != "--":
         print(
-            "usage: mcp_launcher.py {deepseek|paddleocr|epo|patsnap|anna|minimax|web_history} -- command [args...]",
+            "usage: mcp_launcher.py {deepseek|paddleocr|epo|patsnap|anna|minimax|web_history|aminer} -- command [args...]",
             file=sys.stderr,
         )
         return 2

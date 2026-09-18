@@ -52,8 +52,12 @@ env_vars = [
 ]
 
 [mcp_servers.aminer_mcp]
-command = "/Users/longskyli/.local/bin/uv"
+command = "/opt/homebrew/bin/python3"
 args = [
+  "/Users/longskyli/Desktop/Codex/patent-web-history/scripts/mcp_launcher.py",
+  "aminer",
+  "--",
+  "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
   "/Users/longskyli/Desktop/Codex/patent-web-history/mcp_servers_mac",

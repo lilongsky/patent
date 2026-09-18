@@ -16,6 +16,36 @@ LAUNCHER = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader
 SPEC.loader.exec_module(LAUNCHER)
 
+AMINER_CONFIGS = (
+    ROOT / ".codex" / "config.toml",
+    ROOT / ".codex" / "agents" / "paper.toml",
+)
+
+
+def _configured_aminer(path: Path) -> dict:
+    config = tomllib.loads(path.read_text(encoding="utf-8"))
+    server = config.get("mcp_servers", {}).get("aminer_mcp")
+    assert isinstance(server, dict), path
+    return server
+
+
+def test_active_aminer_configs_use_root_bound_launcher_and_uv_directory():
+    """Both actual AMiner registrations must cross the caller-root boundary."""
+
+    expected_launcher = str(ROOT / "scripts" / "mcp_launcher.py")
+    expected_directory = str(ROOT / "mcp_servers_mac")
+    for path in AMINER_CONFIGS:
+        server = _configured_aminer(path)
+        command = str(server["command"])
+        args = list(server["args"])
+        assert Path(command).name != "uv", path
+        assert len(args) >= 9, path
+        assert Path(args[0]) == Path(expected_launcher), path
+        assert args[1:3] == ["aminer", "--"], path
+        assert Path(args[3]).name == "uv", path
+        assert args[4:7] == ["run", "--directory", expected_directory], path
+        assert args[7:] == ["python", "aminer_mcp/main.py"], path
+
 
 def test_same_static_launcher_binds_two_callers_without_mutating_parent(tmp_path):
     caller_a = tmp_path / "caller-a"

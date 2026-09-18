@@ -66,6 +66,11 @@ ledger 或结果。JSON 结果仍写入任务指定路径；call ledger 只能�
 attempt 若没有该 marker 保持历史 ledger 合同和可读性。带 capture marker 的 attempt 每次
 AMiner 调用都必须使用下面的 `arguments.capture`，不能只在最后补写本地 raw 文件。
 
+若带 capture marker 的任何一次调用返回 `MCP_CALLER_WORKSPACE_ROOT is required`、capture 参数错误或
+其他没有有效 receipt/raw record 的服务错误，Paper 必须停止并如实报告 capability/capture failure，
+保留已有失败记录或 checkpoint。不得省略 capture 重试探测、回退到旧 ledger/legacy 路径、直接 HTTP
+请求或伪造 raw、ledger、receipt、候选和 completed 结果。
+
 写入前先读取 `output_file` 和 `log_dir/enriched_candidates.json`：
 - 两者均存在、JSON 有效且 `task_key` / `attempt_id` 匹配：直接向协调者报告现有结果，不重复检索或覆盖。
 - 仅一个文件存在且 JSON 有效：复用该文件，只补写缺失文件。
@@ -350,9 +355,13 @@ env_vars = [
 omit_tools_from = ["deferred"]
 
 [mcp_servers.aminer_mcp]
-command = "/Users/longskyli/.local/bin/uv"
+command = "/opt/homebrew/bin/python3"
 enabled = true
 args = [
+  "/Users/longskyli/Desktop/Codex/patent-web-history/scripts/mcp_launcher.py",
+  "aminer",
+  "--",
+  "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
   "/Users/longskyli/Desktop/Codex/patent-web-history/mcp_servers_mac",
