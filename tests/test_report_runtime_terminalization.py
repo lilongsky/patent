@@ -138,6 +138,175 @@ class ReportRuntimeTerminalizationTest(unittest.TestCase):
         if state["revision"] != 2 or state["tasks"]["report"]["attempts"][0].get("result_sha256") != report_sha:
             raise AssertionError("unexpected hash-registration state")
 
+    def _interrupted_report_case(self):
+        root, state_path, report_path, _report_sha = self._case()
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        task = state["tasks"]["report"]
+        attempt = task["attempts"][0]
+        saved_marker = json.loads(json.dumps(state["running_tasks"][0]))
+        task["status"] = "interrupted"
+        attempt["status"] = "interrupted"
+        attempt.pop("result_sha256", None)
+        attempt[UPDATER.RECOVERY_MARKER_FIELD] = saved_marker
+        state["running_tasks"] = []
+        state_path.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        manifest_path = root / attempt["artifact_files"][0]
+        manifest_bytes = manifest_path.read_bytes()
+        report_path.unlink()
+        return root, state_path, report_path, manifest_path, saved_marker, manifest_bytes
+
+    def test_terminalize_interrupted_report_role_failure_preserves_marker_and_artifact(self):
+        (
+            root,
+            state_path,
+            report_path,
+            manifest_path,
+            saved_marker,
+            manifest_bytes,
+        ) = self._interrupted_report_case()
+
+        revision = UPDATER.terminalize_interrupted_report_failure(
+            state_path,
+            1,
+            "report",
+            "attempt_001",
+            "runtime-report-1",
+            1,
+            UPDATER.REPORT_ROLE_RECOVERY_REASON,
+        )
+
+        self.assertEqual(revision, 2)
+        updated = json.loads(state_path.read_text(encoding="utf-8"))
+        task = updated["tasks"]["report"]
+        attempt = task["attempts"][0]
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual(attempt["status"], "failed")
+        self.assertIsNone(task["selected_attempt"])
+        self.assertEqual(updated["running_tasks"], [])
+        self.assertEqual(attempt[UPDATER.RECOVERY_MARKER_FIELD], saved_marker)
+        self.assertEqual(
+            attempt[UPDATER.REPORT_ROLE_RECOVERY_FAILURE_FIELD],
+            {
+                "reason_code": UPDATER.REPORT_ROLE_RECOVERY_REASON,
+                "coordinator_assertion": "native_runtime_terminated_role_not_recoverable",
+            },
+        )
+        self.assertIsNone(attempt.get("result_sha256"))
+        self.assertFalse(report_path.exists())
+        self.assertEqual(manifest_path.read_bytes(), manifest_bytes)
+
+    def test_cli_terminalize_interrupted_report_role_failure_route(self):
+        _root, state_path, _report_path, _manifest_path, _marker, _manifest_bytes = (
+            self._interrupted_report_case()
+        )
+        argv = [
+            "update_workflow_state.py",
+            "--state",
+            str(state_path),
+            "--expected-revision",
+            "1",
+            "--terminalize-interrupted-report",
+            "--task-key",
+            "report",
+            "--attempt-id",
+            "attempt_001",
+            "--runtime-task-id",
+            "runtime-report-1",
+            "--runtime-generation",
+            "1",
+            "--report-role-failure-reason",
+            UPDATER.REPORT_ROLE_RECOVERY_REASON,
+        ]
+        with (
+            mock.patch.object(UPDATER, "state_path", side_effect=Path),
+            mock.patch.object(UPDATER.sys, "argv", argv),
+            mock.patch("builtins.print"),
+        ):
+            self.assertEqual(UPDATER.main(), 0)
+        updated = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(updated["tasks"]["report"]["status"], "failed")
+        self.assertEqual(updated["tasks"]["report"]["attempts"][0]["status"], "failed")
+
+    def test_terminalize_interrupted_report_role_failure_rejects_unsafe_states(self):
+        cases = (
+            "selected",
+            "running_marker",
+            "marker_runtime",
+            "marker_output",
+            "marker_status",
+            "attempt_runtime",
+            "argument_runtime",
+            "registered_hash",
+            "existing_output",
+            "missing_marker",
+            "wrong_reason",
+            "wrong_revision",
+            "non_report",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                (
+                    _root,
+                    state_path,
+                    report_path,
+                    manifest_path,
+                    _saved_marker,
+                    _manifest_bytes,
+                ) = self._interrupted_report_case()
+                state_before = state_path.read_bytes()
+                manifest_before = manifest_path.read_bytes()
+                state = json.loads(state_before)
+                task = state["tasks"]["report"]
+                attempt = task["attempts"][0]
+                if case == "selected":
+                    task["selected_attempt"] = "attempt_001"
+                elif case == "running_marker":
+                    state["running_tasks"].append(attempt[UPDATER.RECOVERY_MARKER_FIELD])
+                elif case == "marker_runtime":
+                    attempt[UPDATER.RECOVERY_MARKER_FIELD]["runtime_task_id"] = "other-runtime"
+                elif case == "marker_output":
+                    attempt[UPDATER.RECOVERY_MARKER_FIELD]["output_file"] = (
+                        "attempts/report/attempt_001/other.md"
+                    )
+                elif case == "marker_status":
+                    attempt[UPDATER.RECOVERY_MARKER_FIELD]["status"] = "interrupted"
+                elif case == "attempt_runtime":
+                    attempt["runtime_task_id"] = "other-runtime"
+                elif case == "registered_hash":
+                    attempt["result_sha256"] = "0" * 64
+                elif case == "existing_output":
+                    report_path.write_text("draft\n", encoding="utf-8")
+                elif case == "missing_marker":
+                    attempt.pop(UPDATER.RECOVERY_MARKER_FIELD)
+                elif case == "wrong_reason":
+                    pass
+                elif case == "wrong_revision":
+                    pass
+                elif case == "non_report":
+                    task["agent"] = "paper"
+                    attempt[UPDATER.RECOVERY_MARKER_FIELD]["agent"] = "paper"
+                state_path.write_text(
+                    json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+                state_before_call = state_path.read_bytes()
+                expected_revision = 2 if case == "wrong_revision" else 1
+                reason = "wrong" if case == "wrong_reason" else UPDATER.REPORT_ROLE_RECOVERY_REASON
+                runtime_id = "other-runtime" if case == "argument_runtime" else "runtime-report-1"
+                with self.assertRaises(ValueError):
+                    UPDATER.terminalize_interrupted_report_failure(
+                        state_path,
+                        expected_revision,
+                        "report",
+                        "attempt_001",
+                        runtime_id,
+                        1,
+                        reason,
+                    )
+                self.assertEqual(state_path.read_bytes(), state_before_call)
+                self.assertEqual(manifest_path.read_bytes(), manifest_before)
+
     def test_two_step_hash_registration_then_report_rejection_preserves_bytes(self):
         root, state_path, report_path, report_sha = self._case()
         self._register_hash(state_path, report_sha)
