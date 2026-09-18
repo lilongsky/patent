@@ -52,6 +52,38 @@ class WorkflowStateUpdateTest(unittest.TestCase):
         }
 
     @staticmethod
+    def fetch_history_failure_state():
+        """Build the narrow existing-output case emitted by a failed Web History call."""
+        state = WorkflowStateUpdateTest.runtime_state(bound=True)
+        task = state["tasks"].pop("compare_D1")
+        task_key = "fetch_NPL_web_q1"
+        task["agent"] = "fetch"
+        state["tasks"][task_key] = task
+        attempt = task["attempts"][0]
+        marker = state["running_tasks"][0]
+        attempt_dir = f"attempts/{task_key}/attempt_001"
+        output_file = f"{attempt_dir}/result.json"
+        attempt.update({"attempt_dir": attempt_dir, "output_file": output_file})
+        marker.update({"task_key": task_key, "agent": "fetch", "attempt_dir": attempt_dir, "output_file": output_file})
+        payload = {
+            "task_key": task_key,
+            "task_id": "fetch_task_001",
+            "attempt_id": "attempt_001",
+            "status": "failed",
+            "error_code": "web_history_service_failure",
+            "error": "mcp__web_history__check_web_history failed before receipt creation",
+            "method": "archive_snapshot",
+            "mode": "external_document",
+            "source_type": "web_search",
+            "source_path": "redacted/source.json",
+            "file_path": None,
+            "char_count": None,
+            "archive_evidence": None,
+            "web_history_contract_version": None,
+        }
+        return state, task_key, payload
+
+    @staticmethod
     def gap_route_state(*, contract_version=5, pending=False, routes=None):
         return {
             "revision": 1,
@@ -875,6 +907,125 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                             UPDATER.terminalize_runtime_task(*args)
                         self.assertEqual(state_path.read_bytes(), before_state)
                     self.assertEqual(output.read_bytes(), before_output)
+
+    def test_terminalize_fetch_history_failure_preserves_result_and_clears_runtime(self):
+        state, task_key, payload = self.fetch_history_failure_state()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            output = root / state["tasks"][task_key]["attempts"][0]["output_file"]
+            output.parent.mkdir(parents=True)
+            output_bytes = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+            output.write_bytes(output_bytes)
+            result_hash = hashlib.sha256(output_bytes).hexdigest()
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            before_output = output.read_bytes()
+
+            revision = UPDATER.terminalize_runtime_task(
+                state_path,
+                1,
+                task_key,
+                "attempt_001",
+                "ses_runtime_1",
+                1,
+                "failed",
+                True,
+            )
+
+            self.assertEqual(revision, 2)
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            task = updated["tasks"][task_key]
+            self.assertEqual(task["status"], "failed")
+            self.assertEqual(task["attempts"][0]["status"], "failed")
+            self.assertIsNone(task["selected_attempt"])
+            self.assertEqual(updated["running_tasks"], [])
+            marker = task["attempts"][0]["recovery_marker"]
+            self.assertEqual(marker["task_key"], task_key)
+            self.assertEqual(marker["attempt_id"], "attempt_001")
+            self.assertEqual(marker["runtime_task_id"], "ses_runtime_1")
+            self.assertEqual(marker["runtime_generation"], 1)
+            self.assertEqual(task["attempts"][0]["result_sha256"], result_hash)
+            self.assertEqual(output.read_bytes(), before_output)
+            self.assertEqual(hashlib.sha256(output.read_bytes()).hexdigest(), result_hash)
+
+    def test_terminalize_fetch_history_failure_accepts_matching_registered_hash(self):
+        state, task_key, payload = self.fetch_history_failure_state()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_path = root / "workflow_state.json"
+            output = root / state["tasks"][task_key]["attempts"][0]["output_file"]
+            output.parent.mkdir(parents=True)
+            output_bytes = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+            output.write_bytes(output_bytes)
+            result_hash = hashlib.sha256(output_bytes).hexdigest()
+            state["tasks"][task_key]["attempts"][0]["result_sha256"] = result_hash
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+
+            self.assertEqual(
+                UPDATER.terminalize_runtime_task(
+                    state_path,
+                    1,
+                    task_key,
+                    "attempt_001",
+                    "ses_runtime_1",
+                    1,
+                    "failed",
+                    True,
+                ),
+                2,
+            )
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["tasks"][task_key]["attempts"][0]["result_sha256"], result_hash)
+            self.assertEqual(output.read_bytes(), output_bytes)
+
+    def test_terminalize_fetch_existing_output_requires_unselected_typed_failure_and_binding(self):
+        cases = {
+            "selected": {"selected": True},
+            "successful_result": {"status": "completed", "error_code": None},
+            "arbitrary_failure": {"error_code": "other_fetch_failure"},
+            "wrong_registered_hash": {"result_sha256": "0" * 64},
+            "wrong_runtime": {"runtime_task_id": "other_runtime"},
+            "wrong_attempt": {"attempt_id": "attempt_002"},
+            "wrong_task": {"task_key": "fetch_other"},
+        }
+        for label, changes in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                state, task_key, payload = self.fetch_history_failure_state()
+                if "status" in changes:
+                    payload["status"] = changes["status"]
+                if "error_code" in changes:
+                    payload["error_code"] = changes["error_code"]
+                if changes.get("selected"):
+                    state["tasks"][task_key]["selected_attempt"] = "attempt_001"
+                if "result_sha256" in changes:
+                    state["tasks"][task_key]["attempts"][0]["result_sha256"] = changes["result_sha256"]
+                state_path = root / "workflow_state.json"
+                output = root / state["tasks"][task_key]["attempts"][0]["output_file"]
+                output.parent.mkdir(parents=True)
+                output.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+                before_state = state_path.read_bytes()
+                before_output = output.read_bytes()
+                runtime_id = changes.get("runtime_task_id", "ses_runtime_1")
+                call_attempt_id = changes.get("attempt_id", "attempt_001")
+                call_task_key = changes.get("task_key", task_key)
+
+                with self.assertRaises(ValueError):
+                    UPDATER.terminalize_runtime_task(
+                        state_path,
+                        1,
+                        call_task_key,
+                        call_attempt_id,
+                        runtime_id,
+                        1,
+                        "failed",
+                        True,
+                    )
+
+                self.assertEqual(state_path.read_bytes(), before_state)
+                self.assertEqual(output.read_bytes(), before_output)
 
     def test_new_comparative_fetch_origin_is_required_and_immutable(self):
         base = {"revision": 1, "tasks": {}, "running_tasks": []}

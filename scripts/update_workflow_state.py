@@ -2272,6 +2272,93 @@ def _paper_output_is_terminal_failure(
     return isinstance(error, dict) and error.get("code") == "failed_mcp_unavailable"
 
 
+def _fetch_output_web_history_service_failure_snapshot(
+    root: Path,
+    task_key: str,
+    attempt_id: str,
+    attempt: dict[str, Any],
+    task: dict[str, Any] | None = None,
+) -> Any | None:
+    """Recognize one attempt-bound Fetch failure with no successful evidence.
+
+    This is deliberately narrower than a generic failed Fetch result.  The
+    output already exists, so terminalization may only preserve it when the
+    result identifies the exact attempt and reports the observed Web History
+    service failure before any body or receipt was produced.
+    """
+    if task is not None and task.get("agent") != "fetch":
+        return None
+    output_file = attempt.get("output_file")
+    if not isinstance(output_file, str):
+        return None
+    try:
+        snapshot = REPLY_SECURITY.read_relative(root, output_file, "Fetch output")
+        payload = REPLY_SECURITY.parse_json(snapshot, "Fetch output")
+    except REPLY_SECURITY.SecurityError:
+        return None
+    if (
+        not isinstance(payload, dict)
+        or payload.get("task_key") != task_key
+        or payload.get("attempt_id") != attempt_id
+        or payload.get("status") != "failed"
+        or payload.get("error_code") != "web_history_service_failure"
+        or payload.get("mode") != "external_document"
+        or payload.get("source_type") != "web_search"
+    ):
+        return None
+
+    # When state carries the corresponding identity fields, bind them too;
+    # older fixtures may omit these optional task metadata fields.
+    if task is not None:
+        for result_field, task_field in (
+            ("task_id", "doc_id"),
+            ("external_doc_id", "external_doc_id"),
+            ("mode", "mode"),
+            ("source_type", "source_type"),
+        ):
+            expected = task.get(task_field)
+            if expected is not None and payload.get(result_field) != expected:
+                return None
+
+    # A typed service failure is preservable only before a successful body or
+    # archive receipt exists.  Null/absent fields are acceptable; any pointer
+    # or hash for a successful body/receipt makes the result ineligible.
+    for field in (
+        "file_path",
+        "char_count",
+        "content_sha256",
+        "fulltext_file",
+        "fulltext_sha256",
+        "selected_fulltext_file",
+        "selected_fulltext_sha256",
+        "ocr_bridge",
+        "archive_evidence",
+        "receipt_file",
+        "receipt_sha256",
+        "receipt_path",
+        "receipt_hash",
+        "result_file",
+        "result_sha256",
+        "selected_snapshot_id",
+        "selected_snapshot",
+    ):
+        if payload.get(field) is not None:
+            return None
+    return snapshot
+
+
+def _fetch_output_is_web_history_service_failure(
+    root: Path,
+    task_key: str,
+    attempt_id: str,
+    attempt: dict[str, Any],
+    task: dict[str, Any] | None = None,
+) -> bool:
+    return _fetch_output_web_history_service_failure_snapshot(
+        root, task_key, attempt_id, attempt, task
+    ) is not None
+
+
 def terminalize_runtime_task(
     state_path: Path,
     expected_revision: int,
@@ -2336,6 +2423,7 @@ def terminalize_runtime_task(
         if RECOVERY_MARKER_FIELD in attempt:
             raise ValueError("runtime terminalization attempt already has a recovery marker")
         output_file = attempt.get("output_file")
+        fetch_output_snapshot = None
         try:
             REPLY_SECURITY.validate_root_selected_attempt(
                 state_path.parent,
@@ -2358,36 +2446,60 @@ def terminalize_runtime_task(
                 except FileNotFoundError:
                     pass
                 else:
+                    screen_output_valid = (
+                        task.get("agent") == "screen"
+                        and _screen_output_has_preflight_queue_pointer(
+                            state_path.parent,
+                            task_key,
+                            attempt_id,
+                            attempt,
+                        )
+                    )
+                    paper_output_valid = (
+                        task.get("agent") == "paper"
+                        and _paper_output_is_terminal_failure(
+                            state_path.parent,
+                            task_key,
+                            attempt_id,
+                            attempt,
+                        )
+                    )
+                    if task.get("agent") == "fetch":
+                        fetch_output_snapshot = _fetch_output_web_history_service_failure_snapshot(
+                            state_path.parent,
+                            task_key,
+                            attempt_id,
+                            attempt,
+                            task,
+                        )
                     if not (
                         allow_existing_invalid_output
                         and (
-                            (
-                                task.get("agent") == "screen"
-                                and _screen_output_has_preflight_queue_pointer(
-                                    state_path.parent,
-                                    task_key,
-                                    attempt_id,
-                                    attempt,
-                                )
-                            )
-                            or (
-                                task.get("agent") == "paper"
-                                and _paper_output_is_terminal_failure(
-                                    state_path.parent,
-                                    task_key,
-                                    attempt_id,
-                                    attempt,
-                                )
-                            )
+                            screen_output_valid
+                            or paper_output_valid
+                            or fetch_output_snapshot is not None
                         )
                     ):
                         raise ValueError(
                             "runtime terminalization requires output_file to be absent"
                         )
+                    if fetch_output_snapshot is not None:
+                        registered_hash = attempt.get("result_sha256")
+                        if registered_hash is not None and registered_hash != fetch_output_snapshot.digest:
+                            raise ValueError(
+                                "Fetch Web History failure output SHA-256 does not match state"
+                            )
         except REPLY_SECURITY.SecurityError as exc:
             raise ValueError("runtime terminalization output_file is invalid") from exc
         task_token = json_pointer_token(task_key)
-        return [
+        operations = []
+        if fetch_output_snapshot is not None and attempt.get("result_sha256") is None:
+            operations.append({
+                "op": "add",
+                "path": f"/tasks/{task_token}/attempts/{attempt_index}/result_sha256",
+                "value": fetch_output_snapshot.digest,
+            })
+        operations.extend([
             {"op": "replace", "path": f"/tasks/{task_token}/status", "value": terminal_status},
             {
                 "op": "replace",
@@ -2400,7 +2512,8 @@ def terminalize_runtime_task(
                 "value": json.loads(json.dumps(marker, ensure_ascii=False)),
             },
             {"op": "remove", "path": f"/running_tasks/{marker_index}"},
-        ]
+        ])
+        return operations
 
     return _update_state(
         state_path,
@@ -2877,7 +2990,7 @@ def main() -> int:
     parser.add_argument("--branch")
     parser.add_argument(
         "--allow-existing-invalid-output", action="store_true",
-        help="with --terminalize-runtime --terminal-status failed, preserve a recognized Screen preflight-pointer or Paper MCP-failure output",
+        help="with --terminalize-runtime --terminal-status failed, preserve a recognized Screen preflight-pointer, Paper MCP-failure, or Fetch Web History service-failure output",
     )
     args = parser.parse_args()
     try:
