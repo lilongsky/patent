@@ -2168,7 +2168,12 @@ def _archive_status(
 
 
 def _query_date_compact(value: str | None) -> str | None:
-    if value is None:
+    # ``claimed_publication_date`` is optional for the wider lookup.  Keep
+    # compatibility with callers that serialized an unknown date as an empty
+    # string, while leaving non-empty values on the strict date parser.  The
+    # corroboration-mode requirement is enforced by ``_build_bounds`` after
+    # this normalization, so an empty string cannot authorize that query.
+    if value is None or (isinstance(value, str) and not value.strip()):
         return None
     return _parse_date(value, "claimed_publication_date").strftime("%Y%m%d")
 
@@ -2481,7 +2486,14 @@ def _tool_list() -> dict[str, Any]:
                         "output_file": {"type": "string", "description": "Absolute new result receipt path under the workspace."},
                         "artifact_dir": {"type": "string", "description": "Absolute artifact directory beside output_file under the same attempt."},
                         "cutoff_timezone": {"type": "string", "default": DEFAULT_TIMEZONE},
-                        "claimed_publication_date": {"type": "string", "description": "Page-claimed publication date; required in corroboration mode."},
+                        "claimed_publication_date": {
+                            "type": "string",
+                            "description": (
+                                "Optional page-claimed date (YYYYMMDD or YYYY-MM-DD); omit when unknown. "
+                                "An empty string is treated as omitted only in find_pre_cutoff_version; "
+                                "corroborate_claimed_date requires a non-empty valid date."
+                            ),
+                        },
                         "claimed_date_evidence": {"description": "Caller supplied quote or source pointer retained as a hint."},
                         "resume_from": {"type": "object", "description": "Prior task-relative result_file plus result_sha256."},
                     },

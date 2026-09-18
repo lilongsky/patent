@@ -31,13 +31,19 @@ Do not search for substitutes or related documents.
      "url": "<web_search_binding.url>",
      "prior_art_cutoff_date": "<task_info.json.prior_art_cutoff_date>",
      "mode": "corroborate_claimed_date" | "find_pre_cutoff_version",
-     "claimed_publication_date": "<YYYYMMDD or null>",
+     "claimed_publication_date": "<YYYYMMDD or YYYY-MM-DD; omit when unknown>",
      "claimed_date_evidence": <coordinator hint or null>,
      "workspace_root": "<absolute case workspace>",
      "output_file": "<absolute attempt-local web_history/result.json>",
      "artifact_dir": "<absolute attempt-local web_history directory>"
    })
    ```
+
+   The MCP schema exposes `claimed_publication_date` as an optional string.
+   When the checked trigger has no date, omit this key rather than sending an
+   empty string; the service keeps empty-string compatibility only for the
+   wider `find_pre_cutoff_version` mode, while corroboration still requires a
+   valid non-empty date.
 
    New dispatches carry `history_dispatch_version: 1`; the trigger is
    machine-checked and includes `page_claim_before_cutoff` (boolean or null),

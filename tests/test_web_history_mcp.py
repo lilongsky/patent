@@ -328,6 +328,134 @@ def test_claimed_date_range_uses_local_midnights_and_excludes_cutoff(tmp_path: P
     assert "20240201" in cdx_url or "to=20240131" in cdx_url
 
 
+def test_find_pre_cutoff_blank_claimed_date_is_equivalent_to_omitted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unknown page date is represented consistently in the wider lookup."""
+
+    def route(request: Any, log: RequestLog) -> FakeResponse:
+        request_url = log.add(request)
+        if "web.archive.org/cdx" in request_url:
+            return FakeResponse(b"[]")
+        if request_url.endswith("collinfo.json"):
+            return _response_json([])
+        if "index.commoncrawl.org" in request_url:
+            return FakeResponse(b"")
+        pytest.fail(f"unexpected archive request: {request_url}")
+
+    _patch_httpx_client(monkeypatch, route)
+    _caller, omitted_case, omitted_output, omitted_artifacts = _case(tmp_path / "omitted")
+    omitted = _check(
+        omitted_case,
+        omitted_output,
+        omitted_artifacts,
+        mode="find_pre_cutoff_version",
+    )
+    _caller, blank_case, blank_output, blank_artifacts = _case(tmp_path / "blank")
+    blank = _check(
+        blank_case,
+        blank_output,
+        blank_artifacts,
+        mode="find_pre_cutoff_version",
+        claimed_publication_date="",
+    )
+
+    for field in ("status", "archive_status", "selected_snapshot", "coverage", "next_cursor"):
+        assert blank.get(field) == omitted.get(field), field
+    assert blank["query"]["claimed_publication_date"] is None
+    assert omitted["query"]["claimed_publication_date"] is None
+    assert blank["query"]["derived_utc_bounds"] == omitted["query"]["derived_utc_bounds"]
+
+
+def test_corroborate_blank_claimed_date_is_rejected_before_network(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _caller, case, output, artifacts = _case(tmp_path)
+
+    def no_network(request: Any, log: RequestLog) -> FakeResponse:
+        pytest.fail(f"invalid corroboration date reached provider: {log.add(request)}")
+
+    log = _patch_httpx_client(monkeypatch, no_network)
+    result = _check(
+        case,
+        output,
+        artifacts,
+        mode="corroborate_claimed_date",
+        claimed_publication_date="",
+    )
+    assert result["status"] == "failed"
+    assert "claimed_publication_date" in _all_text(result)
+    assert log.items == []
+
+
+@pytest.mark.parametrize("claimed_date", ["20241301", "not-a-date"])
+def test_nonempty_invalid_claimed_date_is_rejected_before_network(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    claimed_date: str,
+) -> None:
+    _caller, case, output, artifacts = _case(tmp_path)
+
+    def no_network(request: Any, log: RequestLog) -> FakeResponse:
+        pytest.fail(f"invalid claimed date reached provider: {log.add(request)}")
+
+    log = _patch_httpx_client(monkeypatch, no_network)
+    result = _check(
+        case,
+        output,
+        artifacts,
+        mode="find_pre_cutoff_version",
+        claimed_publication_date=claimed_date,
+    )
+    assert result["status"] == "failed"
+    assert "claimed_publication_date" in _all_text(result)
+    assert log.items == []
+
+
+def test_blank_claimed_date_does_not_relax_local_midnight_cutoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _caller, case, output, artifacts = _case(tmp_path)
+    url = "https://example.test/page"
+    body = b"<html><title>Before cutoff</title><p>historical body</p></html>"
+    rows = [
+        {"timestamp": "20240131155959", "original": url, "digest": "before"},
+        {"timestamp": "20240131160000", "original": url, "digest": "at-cutoff"},
+        {"timestamp": "20240131160001", "original": url, "digest": "after"},
+    ]
+
+    def route(request: Any, log: RequestLog) -> FakeResponse:
+        request_url = log.add(request)
+        if "web.archive.org/cdx" in request_url:
+            return FakeResponse(_wayback_cdx(rows))
+        return FakeResponse(
+            body,
+            content_type="text/html; charset=utf-8",
+            url=f"https://web.archive.org/web/20240131155959id_/{url}",
+            headers={
+                "X-Archive-Orig-URL": url,
+                "X-Archive-Wayback-Timestamp": "20240131155959",
+            },
+        )
+
+    _patch_httpx_client(monkeypatch, route)
+    result = _check(
+        case,
+        output,
+        artifacts,
+        cutoff="20240201",
+        mode="find_pre_cutoff_version",
+        claimed_publication_date="",
+    )
+    selected = _selected(result)
+    assert selected and selected["timestamp"] == "20240131155959"
+    assert selected["captured_at"] == "2024-01-31T15:59:59Z"
+    assert result["query"]["derived_utc_bounds"]["end_utc_exclusive"] == "2024-01-31T16:00:00Z"
+
+
 @pytest.mark.parametrize(
     ("mode", "claimed_date"),
     [
