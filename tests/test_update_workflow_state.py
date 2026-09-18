@@ -51,6 +51,145 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             "running_tasks": [marker] if status == "running" else [],
         }
 
+    @staticmethod
+    def gap_route_state(*, contract_version=5, pending=False, routes=None):
+        return {
+            "revision": 1,
+            "contract_version": contract_version,
+            "prior_art_cutoff_date": "20240201",
+            "search_source_priority": {
+                "status": "resolved",
+                "preferred": "patent",
+                "fallback": "paper",
+                "basis": "feature_recommendation",
+            },
+            "search_gap_exists": True,
+            "search_gap_source_files": ["gap-source.json"],
+            "search_work_pending": pending,
+            "gap_source_routes": (
+                {} if routes is None else routes
+            ),
+            "checkpoint": "before",
+        }
+
+    @staticmethod
+    def gap_route(*, contract_version=5):
+        route = {
+            "status": "running",
+            "target_feature_ids": ["F1"],
+            "source_files": ["gap-source.json"],
+            "preferred": "patent",
+            "fallback": "paper",
+            "confidence": "high",
+            "reason_codes": ["device_structure_or_relationship"],
+            "source_progress": {"patent": "completed", "paper": "not_started"},
+            "completion_reason": None,
+        }
+        if contract_version >= 6:
+            route["remaining_feature_ids"] = ["F1"]
+            route["source_progress"]["web"] = "not_started"
+        return {"gap_route_001": route}
+
+    def test_contract5_pending_without_route_is_rejected_before_publish(self):
+        cases = {
+            "new_pending_with_empty_routes": (
+                self.gap_route_state(),
+                [
+                    {"op": "replace", "path": "/search_work_pending", "value": True},
+                ],
+            ),
+            "existing_invalid_pending_state": (
+                self.gap_route_state(pending=True),
+                [
+                    {"op": "replace", "path": "/checkpoint", "value": "after"},
+                ],
+            ),
+            "missing_routes": (
+                self.gap_route_state(),
+                [
+                    {"op": "remove", "path": "/gap_source_routes"},
+                    {"op": "replace", "path": "/search_work_pending", "value": True},
+                ],
+            ),
+            "wrong_route_type": (
+                self.gap_route_state(),
+                [
+                    {"op": "replace", "path": "/gap_source_routes", "value": []},
+                    {"op": "replace", "path": "/search_work_pending", "value": True},
+                ],
+            ),
+            "contract6_clears_existing_route": (
+                self.gap_route_state(
+                    contract_version=6,
+                    pending=True,
+                    routes=self.gap_route(contract_version=6),
+                ),
+                [
+                    {"op": "replace", "path": "/gap_source_routes", "value": {}},
+                ],
+            ),
+        }
+        for label, (state, operations) in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                state_path = Path(directory) / "workflow_state.json"
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+                before = state_path.read_bytes()
+
+                with self.assertRaisesRegex(ValueError, r"^GAP_SOURCE_ROUTE_REQUIRED:"):
+                    UPDATER.update_state(state_path, 1, operations)
+
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_contract5_route_registration_and_pending_flag_commit_as_one_projection(self):
+        state = self.gap_route_state()
+        operations = [
+            {"op": "replace", "path": "/search_work_pending", "value": True},
+            {"op": "replace", "path": "/gap_source_routes", "value": self.gap_route()},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+
+            self.assertEqual(UPDATER.update_state(state_path, 1, operations), 2)
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertTrue(updated["search_work_pending"])
+            self.assertEqual(updated["gap_source_routes"], self.gap_route())
+
+    def test_contract5_invalid_pending_checkpoint_can_be_repaired_atomically(self):
+        state = self.gap_route_state(pending=True)
+        operations = [
+            {"op": "replace", "path": "/gap_source_routes", "value": self.gap_route()},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+
+            self.assertEqual(UPDATER.update_state(state_path, 1, operations), 2)
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertTrue(updated["search_work_pending"])
+            self.assertEqual(updated["gap_source_routes"], self.gap_route())
+
+    def test_legacy_contract_or_non_pending_state_remains_compatible(self):
+        cases = {
+            "legacy_contract": self.gap_route_state(contract_version=4, pending=True),
+            "new_contract_not_pending": self.gap_route_state(contract_version=5, pending=False),
+        }
+        for label, state in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                state_path = Path(directory) / "workflow_state.json"
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+
+                self.assertEqual(
+                    UPDATER.update_state(
+                        state_path,
+                        1,
+                        [{"op": "replace", "path": "/checkpoint", "value": "after"}],
+                    ),
+                    2,
+                )
+                updated = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(updated["checkpoint"], "after")
+
     def test_runtime_binding_is_persisted_on_attempt_and_running_marker(self):
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "workflow_state.json"

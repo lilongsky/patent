@@ -164,6 +164,29 @@ def apply_operations(state: dict[str, Any], operations: object) -> None:
             raise ValueError(f"path is not a container: {pointer!r}")
 
 
+def _validate_pending_gap_route_projection(state: dict[str, Any]) -> None:
+    """Reject a new-profile pending-search state without a source route.
+
+    This is deliberately narrower than the workflow validator.  It only
+    prevents the state transition that made ``search_work_pending=true``
+    persist with no route at all; route shape and source semantics remain the
+    validator's responsibility.  Checking the projected state allows one
+    patch transaction to add a route and set the pending flag, and also lets
+    an existing invalid checkpoint be repaired atomically.
+    """
+    contract_version = state.get("contract_version")
+    if type(contract_version) is not int or contract_version < 5:
+        return
+    if state.get("search_work_pending") is not True:
+        return
+    routes = state.get("gap_source_routes")
+    if not isinstance(routes, dict) or not routes:
+        raise ValueError(
+            "GAP_SOURCE_ROUTE_REQUIRED: contract>=5 projected "
+            "search_work_pending=true requires a non-empty gap_source_routes object"
+        )
+
+
 def json_pointer_token(value: str) -> str:
     return value.replace("~", "~0").replace("/", "~1")
 
@@ -838,6 +861,7 @@ def _update_state(
             ]
         previous_state = json.loads(json.dumps(original))
         apply_operations(original, operations)
+        _validate_pending_gap_route_projection(original)
         validate_runtime_binding_transition(
             previous_state,
             original,

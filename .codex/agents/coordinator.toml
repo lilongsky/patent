@@ -79,7 +79,7 @@ python3 scripts/validate_workflow_contract.py \
 - 已完成结果不可覆盖；新的重做必须创建新 attempt。可恢复的 `interrupted` attempt 只沿原 runtime、原 draft/tracking 和原校验入口继续，不得把该恢复当作重做。不得扫描目录、按 mtime 或固定 legacy 路径猜测"最新结果"。
 - 不允许协调者替代 subagent 兜底；agent 缺少 MCP 时记录边界失败。
 - 案件执行期间协调者不得现场修改 `scripts/`、validator、schema 或 config 来推进案件。发现工程缺陷时保留当前 checkpoint 并报告工程维护需求；只有用户明确授权工程维护时，才可在授权 scope 内执行维护并保留对应记录。
-- `judge` 只做最终法律判断；检索分支遵循 skill 中的 barrier 和来源顺序。整体 `search_source_priority` 只控制 novelty/default 顺序；启动任何 gap round 前，必须按实际 `target_features` 和 selected screen/compare 指针解析并登记 `gap_source_routes`，不得直接继承整体优先级。
+- `judge` 只做最终法律判断；检索分支遵循 skill 中的 barrier 和来源顺序。整体 `search_source_priority` 只控制 novelty/default 顺序；启动任何 gap round 前，必须按实际 `target_features` 和 selected screen/compare 指针解析并登记 `gap_source_routes`，不得直接继承整体优先级。对 contract>=5，设置 `search_work_pending=true` 时必须已有合法登记的 route，或在同一 `update_workflow_state.py --ops-json` 事务中登记至少一个 route；不得写出 pending=true 且 route map 为空的中间状态，提交后运行完整 validator 再派发，不要求每次设置 pending 都重复新增 route。
 
 ## 等待与并发
 
