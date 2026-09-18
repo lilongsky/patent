@@ -29,6 +29,13 @@ _SECURITY_SPEC = importlib.util.spec_from_file_location(
 assert _SECURITY_SPEC and _SECURITY_SPEC.loader
 REPLY_SECURITY = importlib.util.module_from_spec(_SECURITY_SPEC)
 _SECURITY_SPEC.loader.exec_module(REPLY_SECURITY)
+_PROVENANCE_SPEC = importlib.util.spec_from_file_location(
+    "workflow_paper_provenance_rejection",
+    ROOT / "scripts" / "paper_provenance_rejection.py",
+)
+assert _PROVENANCE_SPEC and _PROVENANCE_SPEC.loader
+PAPER_PROVENANCE = importlib.util.module_from_spec(_PROVENANCE_SPEC)
+_PROVENANCE_SPEC.loader.exec_module(PAPER_PROVENANCE)
 REPLY_STAGE_TASK_ROOT_RE = re.compile(
     r"^/tasks/(?:(?:amendment-review|reply-review-precheck|reply-review|reply)(?:~1|:)oa_\d{2}"
     r"|case-document(?:~1|:)oa_\d{2}(?:~1|:)[a-z][a-z0-9_]*"
@@ -2524,6 +2531,87 @@ def terminalize_runtime_task(
     )
 
 
+def reject_paper_provenance(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+    runtime_task_id: str,
+    runtime_generation: int,
+    expected_result_sha256: str,
+    native_session: str,
+    expected_native_sha256: str,
+) -> int:
+    """Atomically reject one old-ledger Paper result after native proof.
+
+    This is intentionally separate from ``terminalize_runtime_task``.  The
+    latter keeps its historical output whitelist; this mode has its own
+    Paper-only proof and never accepts a caller-supplied failure reason.
+    """
+    authorization = (
+        task_key, attempt_id, runtime_task_id, runtime_generation, "failed",
+    )
+
+    def build_operations(state: dict[str, Any]) -> object:
+        tasks = state.get("tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if not isinstance(task, dict):
+            raise ValueError("Paper provenance rejection requires an exact task")
+        attempts = task.get("attempts")
+        matches = [
+            (index, item)
+            for index, item in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+        ]
+        running = state.get("running_tasks")
+        marker_matches = [
+            (index, item)
+            for index, item in enumerate(running if isinstance(running, list) else [])
+            if isinstance(item, dict)
+            and item.get("task_key") == task_key
+            and item.get("attempt_id") == attempt_id
+        ]
+        if len(matches) != 1 or len(marker_matches) != 1:
+            raise ValueError("Paper provenance rejection requires one exact attempt and marker")
+        attempt_index, attempt = matches[0]
+        marker_index, marker = marker_matches[0]
+        if RECOVERY_MARKER_FIELD in attempt:
+            raise ValueError("Paper provenance rejection attempt already has a recovery marker")
+        if "paper_provenance_rejection" in attempt:
+            raise ValueError("Paper provenance rejection metadata already exists")
+        evidence = PAPER_PROVENANCE.verify_paper_provenance(
+            state_root=state_path.parent,
+            state=state,
+            task_key=task_key,
+            attempt_id=attempt_id,
+            runtime_task_id=runtime_task_id,
+            runtime_generation=runtime_generation,
+            expected_result_sha256=expected_result_sha256,
+            native_session=native_session,
+            expected_native_sha256=expected_native_sha256,
+        )
+        task_token = json_pointer_token(task_key)
+        attempt_path = f"/tasks/{task_token}/attempts/{attempt_index}"
+        selected_path = f"/tasks/{task_token}/selected_attempt"
+        selected_operation = "replace" if "selected_attempt" in task else "add"
+        operations: list[dict[str, Any]] = [
+            {"op": "replace", "path": f"/tasks/{task_token}/status", "value": "failed"},
+            {"op": "replace", "path": f"{attempt_path}/status", "value": "failed"},
+            {"op": "add", "path": f"{attempt_path}/{RECOVERY_MARKER_FIELD}", "value": json.loads(json.dumps(marker, ensure_ascii=False))},
+            {"op": "add", "path": f"{attempt_path}/paper_provenance_rejection", "value": evidence},
+            {"op": selected_operation, "path": selected_path, "value": None},
+            {"op": "remove", "path": f"/running_tasks/{marker_index}"},
+        ]
+        return operations
+
+    return _update_state(
+        state_path,
+        expected_revision,
+        build_operations,
+        _allow_runtime_terminalization=authorization,
+    )
+
+
 def _path_overlaps(path: str, protected: str) -> bool:
     return (
         path == protected
@@ -3043,6 +3131,7 @@ def main() -> int:
     mode.add_argument("--ops-json")
     mode.add_argument("--bind-runtime", action="store_true")
     mode.add_argument("--terminalize-runtime", action="store_true")
+    mode.add_argument("--reject-paper-provenance", action="store_true")
     mode.add_argument("--record-capability-unavailable", action="store_true")
     mode.add_argument("--resume-interrupted", dest="resume_interrupted", action="store_true")
     parser.add_argument("--task-key")
@@ -3050,6 +3139,9 @@ def main() -> int:
     parser.add_argument("--runtime-task-id")
     parser.add_argument("--runtime-generation", type=int)
     parser.add_argument("--terminal-status", choices=("failed", "interrupted"))
+    parser.add_argument("--expected-result-sha256")
+    parser.add_argument("--native-session")
+    parser.add_argument("--expected-native-sha256")
     parser.add_argument(
         "--missing-tool", action="append", default=[],
         help="required tool unavailable for --record-capability-unavailable (repeatable)",
@@ -3064,6 +3156,10 @@ def main() -> int:
         if args.bind_runtime:
             if args.terminal_status is not None or args.allow_existing_invalid_output:
                 raise ValueError("--terminal-status requires --terminalize-runtime")
+            if any(value is not None for value in (
+                args.expected_result_sha256, args.native_session, args.expected_native_sha256,
+            )):
+                raise ValueError("Paper provenance arguments require --reject-paper-provenance")
             if args.missing_tool or args.branch is not None:
                 raise ValueError("capability checkpoint arguments require --record-capability-unavailable")
             if any(value is None for value in (args.task_key, args.attempt_id, args.runtime_task_id)):
@@ -3103,6 +3199,10 @@ def main() -> int:
                 )
             if args.terminal_status is not None or args.allow_existing_invalid_output:
                 raise ValueError("terminalization arguments require --terminalize-runtime")
+            if any(value is not None for value in (
+                args.expected_result_sha256, args.native_session, args.expected_native_sha256,
+            )):
+                raise ValueError("Paper provenance arguments require --reject-paper-provenance")
             if args.missing_tool or args.branch is not None:
                 raise ValueError("capability checkpoint arguments require --record-capability-unavailable")
             revision = resume_interrupted_attempt(
@@ -3125,6 +3225,10 @@ def main() -> int:
                 raise ValueError(
                     "runtime binding arguments require --bind-runtime or --terminalize-runtime"
                 )
+            if any(value is not None for value in (
+                args.expected_result_sha256, args.native_session, args.expected_native_sha256,
+            )):
+                raise ValueError("Paper provenance arguments require --reject-paper-provenance")
             revision = record_capability_unavailable(
                 args.state,
                 args.expected_revision,
@@ -3142,6 +3246,10 @@ def main() -> int:
                     "--terminalize-runtime requires --task-key, --attempt-id, "
                     "--runtime-task-id, --runtime-generation, and --terminal-status"
                 )
+            if any(value is not None for value in (
+                args.expected_result_sha256, args.native_session, args.expected_native_sha256,
+            )):
+                raise ValueError("Paper provenance arguments require --reject-paper-provenance")
             revision = terminalize_runtime_task(
                 args.state,
                 args.expected_revision,
@@ -3153,10 +3261,43 @@ def main() -> int:
                 args.allow_existing_invalid_output,
             )
             runtime_generation = args.runtime_generation
+        elif args.reject_paper_provenance:
+            if any(value is None for value in (
+                args.task_key,
+                args.attempt_id,
+                args.runtime_task_id,
+                args.runtime_generation,
+                args.expected_result_sha256,
+                args.native_session,
+                args.expected_native_sha256,
+            )):
+                raise ValueError(
+                    "--reject-paper-provenance requires --task-key, --attempt-id, "
+                    "--runtime-task-id, --runtime-generation, --expected-result-sha256, "
+                    "--native-session, and --expected-native-sha256"
+                )
+            if args.terminal_status is not None or args.allow_existing_invalid_output:
+                raise ValueError("--reject-paper-provenance cannot use terminalization arguments")
+            if args.missing_tool or args.branch is not None:
+                raise ValueError("--reject-paper-provenance cannot use capability arguments")
+            revision = reject_paper_provenance(
+                args.state,
+                args.expected_revision,
+                args.task_key,
+                args.attempt_id,
+                args.runtime_task_id,
+                args.runtime_generation,
+                args.expected_result_sha256,
+                args.native_session,
+                args.expected_native_sha256,
+            )
+            runtime_generation = args.runtime_generation
         else:
             if any(value is not None for value in (
                 args.task_key, args.attempt_id, args.runtime_task_id,
                 args.runtime_generation, args.terminal_status,
+            )) or any(value is not None for value in (
+                args.expected_result_sha256, args.native_session, args.expected_native_sha256,
             )) or args.allow_existing_invalid_output or args.missing_tool or args.branch is not None:
                 raise ValueError("runtime binding arguments require --bind-runtime")
             operations = json.loads(args.ops_json)
@@ -3167,18 +3308,20 @@ def main() -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     result = {"state": str(args.state), "revision": revision}
-    if args.bind_runtime or args.terminalize_runtime or args.record_capability_unavailable or args.resume_interrupted:
+    if args.bind_runtime or args.terminalize_runtime or args.reject_paper_provenance or args.record_capability_unavailable or args.resume_interrupted:
         result.update({
             "task_key": args.task_key,
             "attempt_id": args.attempt_id,
         })
-    if args.bind_runtime or args.terminalize_runtime or args.resume_interrupted:
+    if args.bind_runtime or args.terminalize_runtime or args.reject_paper_provenance or args.resume_interrupted:
         result.update({
             "runtime_task_id": args.runtime_task_id,
             "runtime_generation": runtime_generation,
         })
     if args.terminalize_runtime:
         result["terminal_status"] = args.terminal_status
+    if args.reject_paper_provenance:
+        result["terminal_status"] = "failed"
     print(json.dumps(result))
     return 0
 

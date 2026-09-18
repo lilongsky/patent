@@ -36,6 +36,10 @@ python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{t
 
 runtime 已按现有对账规则确认终止后，若正式输出已存在且属于 Screen 全文队列误指向本 attempt 的 `result.preflight.json`、Paper 返回 `failed_mcp_unavailable`，或 Fetch 已返回与本 task/attempt 精确绑定的 `web_history_service_failure`（`external_document`/`web_search` 且没有成功全文或归档回执），协调者可用 `update_workflow_state.py --terminalize-runtime --terminal-status failed --allow-existing-invalid-output`，同时传入精确 state、revision、task、attempt、runtime ID 和 generation。该命令只将未选中的 running attempt 记为 failed 并清除 running marker，保留输出原始字节；不接受成功结果，不执行 manual accept，也不改变重试额度。其余已有输出仍按正常结果校验和恢复流程处理。
 
+Paper 旧 ledger 的原生响应 provenance 缺陷使用独立的窄入口，不扩展上面的终态白名单：只有 native coordinator 可调用 `update_workflow_state.py --reject-paper-provenance`，并且必须显式传入同一 `state` revision、`task_key`、`attempt_id`、`runtime_task_id`、`runtime_generation`、预期 result SHA-256、绝对 native session JSONL 路径及其预期 SHA-256。入口只接受没有 `paper_call_capture_version` 的历史 `paper_call_ledger_version=1` Paper attempt；在锁内核对精确的 unselected running binding、completed result/ledger/raw 身份与哈希，然后只按该显式 session 的唯一 `session_meta.id`、`task_complete`、AMiner namespace/tool 顺序、canonical arguments hash 与 raw request 配对。至少一个完整可解析 provider JSON 必须和 raw record response 出现真实字段/值差异；缺 output、无法配对、审计叙述或只有截断输出都不能授权，唯一已配对的截断 call 可以被忽略而不阻断其他完整差异。
+
+成功时该入口原子地将 task/attempt 置为 `failed`、保持 `selected_attempt=null`、把完整 running marker 保存为 `recovery_marker` 并移除精确 marker，同时在 attempt 内保存 `paper_provenance_rejection`（reason code、结果/native SHA、差异 call id/ordinal 与值哈希路径）。它保留原 result、ledger、raw 字节，不增加 provider/substantive 计数、不 retry、不选择或接受结果；旧 `--terminalize-runtime` 规则保持不变。
+
 确认 runtime 终止且需要保留当前 attempt 时，终止 transaction 会把被移除的完整 running marker 原样写入 attempt 的 `recovery_marker`。`recovery_checkpoint.py` 返回的 `interrupted_attempts` 是后续动作指示；恢复入口对其中的 interrupted candidate 只依据 task/attempt 身份、原 runtime pair、受信路径和可选 tracking 判定。协调者必须用原 tuple 原子调用：
 
 ```sh
