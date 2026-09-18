@@ -65,7 +65,9 @@ def _run_main(args):
     return code, json.loads(line), line
 
 
-def _fake_provider_process_command(response, *, malformed=False, sleep_seconds=None):
+def _fake_provider_process_command(
+    response, *, malformed=False, sleep_seconds=None, stderr_text=None
+):
     init = {"jsonrpc": "2.0", "id": 1, "result": {"capabilities": {}}}
     init_line = json.dumps(init, separators=(",", ":"))
     if malformed:
@@ -82,12 +84,18 @@ def _fake_provider_process_command(response, *, malformed=False, sleep_seconds=N
             f"        time.sleep({sleep_seconds!r})\n"
         )
     else:
+        stderr_line = ""
+        if stderr_text is not None:
+            stderr_line = (
+                f"        sys.stderr.write({stderr_text!r} + '\\n'); sys.stderr.flush()\n"
+            )
         script = (
             "import sys\n"
             "for index, line in enumerate(sys.stdin):\n"
             "    if index == 0:\n"
             f"        print({init_line!r}, flush=True)\n"
             "    elif index == 2:\n"
+            f"{stderr_line}"
             f"        print({call_line!r}, flush=True)\n"
         )
     return (sys.executable, "-u", "-c", script)
@@ -293,6 +301,41 @@ def test_json_rpc_error_is_reported_without_provider_text(tmp_path):
     assert outcome.kind == "provider_error"
     assert outcome.error_code == "jsonrpc_error"
     assert outcome.rpc_code == -32001
+
+
+def test_provider_failure_records_phase_and_redacts_stderr(tmp_path):
+    root = _workspace(tmp_path)
+    spec = BRIDGE.validate_preflight(str(root), "input.pdf", "attempt/candidate.md", "pdf")
+    response = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+            "isError": True,
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {"status": "error", "error": "queue full"},
+                        separators=(",", ":"),
+                    ),
+                }
+            ],
+        },
+    }
+    provider = _provider(
+        command=_fake_provider_process_command(
+            response, stderr_text='provider {"api_key":"secret"} queue=full'
+        )
+    )
+    outcome = BRIDGE._invoke_provider(provider, spec)
+    record = BRIDGE._attempt_record(outcome)
+
+    assert record["phase"] == "tools/call"
+    assert "returncode" in record["diagnostic"]
+    stderr = record["diagnostic"]["stderr"]
+    assert stderr["bytes"] > 0
+    assert '"api_key":<redacted>' in stderr["excerpt"]
+    assert "secret" not in stderr["excerpt"]
 
 
 def test_malformed_json_rpc_is_protocol_failure(tmp_path):

@@ -2,6 +2,16 @@
 
 `workflow_state.json` 是小型任务账本，只保存阶段、轮次、整体检索来源优先级、按实际缺口形成的 `gap_source_routes`、contract 6 的独立 `web_search_loops` / `web_search_rounds`、`coverage_gap_exists`、`search_work_pending`（旧 `search_gap_exists` 仍可读）、selected attempt 文件指针、独立的 `review_support_documents`、`fetch` / `compare` 状态、running tasks、重试计数、barrier、外部输入指纹和终止原因。
 
+Contract-6 WebSearch candidates may add history trigger metadata to the new
+Fetch attempt registration: the exact candidate URL remains in
+`web_search_binding`, `high_relevance` and target feature IDs remain Search /
+coordinator inputs, and a verified early page claim is a Fetch fact. The
+history receipt pointer is recorded only after the sole MCP call and immutable
+artifact checks succeed. A selected historical body is then carried by the
+Fetch result/fulltext pointer into Compare and Judge; a missing archive body
+does not erase the current-page fallback permission created by a verified
+early claim. Legacy attempts may omit all history fields and remain readable.
+
 新流程必须声明 `validation_contract: {"schema_revision": "...", "build": "..."}`；同一 `contract_version` 不得静默换解释。state、round，以及真正消耗检索轮的 search/paper/screen/pscreen attempt 必须记录 `provider_calls_used`、`attempts_used`、`completed_substantive_rounds`，其中 substantive retrieval attempt 的 schema/格式失败只可记 0 业务轮。
 
 禁止复制全文、摘要、完整检索式列表、`coverage_observations`、特征矩阵、长 reasoning 或最终报告摘要。需要业务细节时读取 state 指向的结果文件。

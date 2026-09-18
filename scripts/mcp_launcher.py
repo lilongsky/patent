@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 
-SERVERS = {"deepseek", "paddleocr", "epo", "patsnap", "anna", "minimax"}
+SERVERS = {"deepseek", "paddleocr", "epo", "patsnap", "anna", "minimax", "web_history", "aminer"}
 
 
 def resolve_caller_root(
@@ -39,6 +39,10 @@ def child_environment(server: str, caller_root: Path, *, pid: int | None = None)
     environment.pop("PATENT_WORKSPACE_ROOT", None)
     environment.pop("ANNAS_DOWNLOAD_PATH", None)
     environment["MCP_CALLER_WORKSPACE_ROOT"] = str(caller_root)
+    if server in {"deepseek", "paddleocr"}:
+        uv_root = caller_root / ".tmp"
+        environment["UV_CACHE_DIR"] = str(uv_root / "uv-cache")
+        environment["UV_TOOL_DIR"] = str(uv_root / "uv-tools")
     if server == "anna":
         environment["ANNAS_DOWNLOAD_PATH"] = str(
             caller_root / ".tmp" / "annas-mcp" / str(pid or os.getpid())
@@ -52,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) < 3 or args[0] not in SERVERS or args[1] != "--":
         print(
-            "usage: mcp_launcher.py {deepseek|paddleocr|epo|patsnap|anna|minimax} -- command [args...]",
+            "usage: mcp_launcher.py {deepseek|paddleocr|epo|patsnap|anna|minimax|web_history|aminer} -- command [args...]",
             file=sys.stderr,
         )
         return 2

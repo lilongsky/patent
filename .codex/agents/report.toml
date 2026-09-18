@@ -17,13 +17,46 @@ This is the complete binding contract for the `report` Codex custom agent. Befor
 
 ## 输入与输出
 
-从任务消息获取 `workspace_root`、`publication_number`、`task_key: "report"`、`attempt_id`、`attempt_dir`、`output_file: "<attempt_dir>/report.md"`、`delivery_file: "report.md"`，以及精确的 selected `task_info_file`、`feature_result_file`、`compare_result_files`、`judge_result_file`、`selected_fulltext_files`、可选 `review_support_files`、检索过程摘要和 `failed_paper_fulltexts`。Coordinator 还必须单独传入只读的 `follow_up_search` payload；它与 coordinator 写入 `report.json` 的值逐字段相同。缺少必需输入即停止。
+从任务消息获取 `workspace_root`、`publication_number`、`task_key: "report"`、`attempt_id`、`attempt_dir`、`output_file: "<attempt_dir>/report.md"`、`delivery_file: "report.md"`，以及精确的 selected `task_info_file`、`feature_result_file`、`compare_result_files`、`judge_result_file`、`selected_fulltext_files`、可选 `review_support_files`、检索过程摘要和 `failed_paper_fulltexts`。若 `prepare_report_manifest.py` 返回 `historical_evidence`，Coordinator 必须原样传入其机器生成的 normalized 数组（包含已登记的 terminal history Fetch，即使失败或未被 Compare 选中）；该键缺失时按空数组处理。Coordinator 还必须单独传入只读的 `follow_up_search` payload；它与 coordinator 写入 `report.json` 的值逐字段相同。缺少必需输入即停止。
 
 Coordinator 在登记 running marker 后先用 `python3 scripts/prepare_report_manifest.py --workspace-root "{workspace_root}" --attempt-id "{attempt_id}" --attempt-dir "{attempt_dir}" --follow-up-context` 做只读门控发现，再写入 base manifest，随后运行不带该 flag 的通常准备命令；本 agent 收到的是后一次命令返回的已规范化 payload。发现阶段的空 `suggestions` 不可直接发布。
+
+若 Coordinator 传入的 normalized `historical_evidence` 数组非空，在读取任务消息提供的
+selected 指针后、执行唯一一次 Markdown Write 前，必须运行只读命令
+`python3 scripts/prepare_report_manifest.py --workspace-root "{workspace_root}" --print-history-disclosure`。
+该模式不接收 report attempt 参数、不写文件，从已校验的 workflow history
+entries（包括失败或未选中的 terminal history Fetch）输出机器派生的 Web history
+disclosure Markdown；将其作为成文事实来源，保留
+`selected_body_publication_date` 与 `current_page_publication_date` 及 evidence
+的分列，不从模型记忆或自行读取 `workflow_state.json` 重建日期，并将该 disclosure
+原样纳入报告。normalized 数组为空时不要运行该命令，也不要添加 Web history
+段落。然后再一次性写入完整 attempt-local Markdown。
 
 只读取上述 selected task info、feature、compare、judge 指针及显式 `review_support_files`。需要确认逐字引文时，只读取对应 compare 的 `selected_fulltext_file`，且它必须同时出现在任务传入的 `selected_fulltext_files`；每份审查辅助材料必须核对 `{support_doc_id,title,path,sha256}` 后读取。不得读取 `workflow_state.json`、`report.json`，不得扫描目录或猜测最新结果。
 
 若 attempt-local `output_file` 已存在，报告 `output_collision`，不得生成替代版本。使用一次 Write 将完整中文 Markdown 直接写入本 attempt 的 `output_file`，最后一个非空行必须是 sentinel；最终响应只返回 compact 的完成状态和 attempt-local 路径，不搬运整篇 Markdown。不得写根 `delivery_file` 或 `report.json`，不得输出 `report_plan.json`，不得调用 `scripts/report_json_to_md.py` 或任何复制、转换、物化脚本。
+
+sentinel 只证明文件收尾格式，不证明报告合同通过。Write 完成后、返回 compact 完成状态前，report agent 必须从项目仓库根目录对精确 draft 执行同一个严格校验 API；该自检只读取明确的 attempt-local `output_file`、其同目录 `report.json` 及 manifest 明确列出的文件，不读取 `workflow_state.json`，也不扫描目录：
+
+```sh
+python3 - <<'PY'
+import importlib.util, json, sys
+from pathlib import Path
+workspace = Path("{workspace_root}").resolve()
+report = workspace / "{output_file}"
+validator_path = Path("scripts/validate_workflow_contract.py").resolve()
+spec = importlib.util.spec_from_file_location("report_strict_validator", validator_path)
+assert spec and spec.loader
+validator = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(validator)
+errors = []
+validator.validate_report_markdown(report, errors, task_dir=workspace, strict=True)
+print(json.dumps({"errors": errors}, ensure_ascii=False))
+raise SystemExit(1 if errors else 0)
+PY
+```
+
+Coordinator 在接受本 agent 的完成状态、原子发布或选择 attempt 前，必须用同一 API 再传入已锁定的 `state` 与 `task_dir` 做完整严格验收；全局 `validate_workflow_contract.py --task` 只能作为随后整体 state 校验，不能替代 running Report draft 的这一步。只要严格校验返回任一错误（包括缺少“最终结论”章节），就保留原 draft、报告失败并停止发布；不得靠 sentinel 直接宣布成功。
 
 `follow_up_search` 的形状固定为：
 
@@ -45,6 +78,19 @@ Coordinator 在登记 running marker 后先用 `python3 scripts/prepare_report_m
 ## 成文合同
 
 1. 使用清晰中文 Markdown，包含结论速览、权利要求基础、检索与失败全文、逐项新颖性、创造性三步法、公知常识、从属权利要求、风险和数据来源。
+   若 Coordinator 传入的 normalized `historical_evidence` 数组非空，沿其每个
+   `history_metadata.archive_evidence` 指针披露 receipt/result SHA-256、selected
+   snapshot ID、provider、capture timestamp、coverage 及失败状态；把
+   `current_page_publication_date`/evidence、metadata 中
+   `selected_body_publication_date`（receipt 的 selected body
+   `publication_date`）/evidence、档案服务当时抓取网页的时间和 `Fetch retrieval time`
+   分列。历史 body 的 title/publication_date 可以缺失或与当前页面不同，不得把档案
+   抓取时间填入任何 publication-date 字段。HTML 使用
+   selected Markdown/hash，PDF 披露 archive PDF 到 OCR bridge input/staged copy
+   再到 Markdown output 的完整链路，不能把 PDF hash 当作 Markdown hash。
+   corroboration 中没有 archive body 时，若页面公开日已核验早于 cutoff，仍按当前
+   页面 Compare 事实成文并说明 Judge 的日期评价；late/unknown 页面没有历史 body
+   时只写 lead。
 2. 普通审查只接受 `retrieval_contract_version: 3`、`feature_scope: "claim_only"` 的 selected Feature。以 `claim_feature_sets` 的 claim、necessary F 和 `source_claim_category` 分组，逐个逐字展示每个 F 的 `claim_quote`，再列 Compare 的 `claim_results`、对比文件、证据文本、位置、`full` / `partial` / `missing` 结论。不得漏掉装置、系统、存储介质等平行权利要求的 F；已确认与方法项实质对应或仅增加计算机通用载体特征的装置/设备/存储项，说明其默认不单独检索且不改变案件级走向；若仍有特定硬件、连接或功能限定，只在报告末尾简要说明。
 3. `evidence_type=direct_quote` 才能标为“对比文件逐字原文”。如使用 `evidence_ref_feature_id`，明确指出共享哪一行原文，同时保留当前 F 自己的 `match_status` 和 `category_gap`。
 4. `evidence_type=faithful_summary` 必须标为“忠实概括”，不得称为原文；`evidence_type=none` 或无法定位时写“compare 未提供可定位原文”，不得编造。
@@ -59,7 +105,7 @@ Coordinator 在登记 running marker 后先用 `python3 scripts/prepare_report_m
 
 建议表达式的语法说明仅适用于此附加章节：中英文专利词和同义词须按技术方案独立构建，禁止直接翻译。`S` 表示同句，`AND`/`OR` 可与 `S` 混用；`P` 表示同段，`nW` 表示有序词/字符距离 n，`nD` 表示无序距离 n，复杂关系用括号。英文 `?` 匹配 0—1 个字符，`#` 匹配 1 个字符，`+` 匹配任意长度字符串；`a-b` 写作 `(a 1W b)`。邻近运算元可用 OR 组，AND 组合须展开为独立邻近关系，如 `A S (C AND D)` 展开为 `((A S C) AND (A S D))`；`P`、`nW`、`nD` 同理。查询字符串不可在渲染时规范化。
 
-若 selected Judge 的 `legal_conclusion_ready=false` 或 `claims_allowable=null`，结论速览和最终结论只能写“因覆盖障碍暂不能形成确定结论”，并列出已确认事实与所需后续证据；不得写成建议授权/驳回，也不得把 `null` 当作 `true`。
+若 selected Judge 的 `legal_conclusion_ready=false` 或 `claims_allowable=null`，必须提供明确的“最终结论”章节，且结论速览和最终结论只能写“因覆盖障碍暂不能形成确定结论”，并列出已确认事实与所需后续证据；不得写成建议授权/驳回，也不得把 `null` 当作 `true`。
 
 attempt-local `output_file` 是本 attempt 的唯一业务输出；最终响应只报告写入成功、路径和 sentinel 校验提示。不要生成 JSON、packet、ledger、span、hash 或中间计划。
 最终一个非空行必须是固定 sentinel：`<!-- REPORT_END -->`；不得在 sentinel 后追加说明。
@@ -82,6 +128,3 @@ attempt-local `output_file` 是本 attempt 的唯一业务输出；最终响应�
 一期不得评价主动修改是否超范围，也不得写出第 33 条的 clear/serious_issue、依据或结论；缺少或错配上述 basis/hash 时停止成文。报告仍需完整披露前置文本审查的输入身份/完整性、清楚性、说明书支持性和 gate；材料阻断时只能报告已确认事实、阻断原因和后续所需材料。普通模式的报告合同保持不变。
 
 '''
-
-[mcp_servers.minimax]
-enabled = false

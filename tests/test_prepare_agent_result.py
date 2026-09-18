@@ -104,6 +104,22 @@ class PrepareAgentResultTests(unittest.TestCase):
         return value
 
     @contextlib.contextmanager
+    def instant_binding_timeout(self):
+        """Exercise the bounded missing-binding wait without wall-clock sleep."""
+        clock = [0.0]
+
+        def monotonic():
+            return clock[0]
+
+        def sleep(_seconds):
+            clock[0] = PREPARE.INIT_BINDING_WAIT_SECONDS
+
+        with mock.patch.object(PREPARE.time, "monotonic", side_effect=monotonic), mock.patch.object(
+            PREPARE.time, "sleep", side_effect=sleep
+        ):
+            yield
+
+    @contextlib.contextmanager
     def minimal_contract(self, *, agent="feature", task_regex="^feature$", authoritative=None, template_id="test.minimal"):
         entry = {
             "id": template_id,
@@ -160,22 +176,84 @@ class PrepareAgentResultTests(unittest.TestCase):
         def mismatched_marker(state):
             state["running_tasks"][0]["runtime_task_id"] = "runtime-other"
 
+        def task_not_running(state):
+            state["tasks"]["feature"]["status"] = "completed"
+
         cases = (
             (missing_attempt, "runtime_binding_missing", "/tasks/feature/attempts/0/runtime_task_id"),
             (missing_marker, "runtime_binding_missing", "/running_tasks/0/runtime_generation"),
             (invalid_attempt, "runtime_binding_invalid", "/tasks/feature/attempts/0/runtime_task_id"),
             (invalid_marker, "runtime_binding_invalid", "/running_tasks/0/runtime_generation"),
             (mismatched_marker, "runtime_binding_mismatch", "/running_tasks/0/runtime_task_id"),
+            (task_not_running, "task_not_running", "/tasks/feature/status"),
         )
         for mutate, expected_code, expected_pointer in cases:
             with self.subTest(expected_code=expected_code, expected_pointer=expected_pointer):
                 state = json.loads(json.dumps(base))
                 mutate(state)
                 self.state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-                code, receipt = self.call("--init")
+                wait_context = (
+                    self.instant_binding_timeout()
+                    if expected_code == "runtime_binding_missing"
+                    else mock.patch.object(PREPARE.time, "sleep", side_effect=AssertionError("unexpected retry"))
+                )
+                with wait_context:
+                    code, receipt = self.call("--init")
                 self.assertNotEqual(code, 0)
                 self.assertEqual(receipt["issues"][0], {"code": expected_code, "pointer": expected_pointer})
                 self.assertFalse((self.attempt_dir / "result.preflight.json").exists())
+
+    def test_init_reloads_state_for_delayed_runtime_binding_before_creating_preflight(self):
+        missing = json.loads(json.dumps(self.state))
+        missing["tasks"]["feature"]["attempts"][0].pop("runtime_task_id")
+        missing["tasks"]["feature"]["attempts"][0].pop("runtime_generation")
+        missing["running_tasks"][0].pop("runtime_task_id")
+        missing["running_tasks"][0].pop("runtime_generation")
+        self.state_path.write_text(json.dumps(missing, indent=2) + "\n", encoding="utf-8")
+        self.assertFalse(self.attempt_dir.exists())
+
+        clock = [0.0]
+        sleeps = []
+
+        def monotonic():
+            return clock[0]
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            self.assertFalse(self.attempt_dir.exists())
+            self.assertFalse((self.attempt_dir / PREPARE.DRAFT_NAME).exists())
+            self.state_path.write_text(json.dumps(self.state, indent=2) + "\n", encoding="utf-8")
+            clock[0] += seconds
+
+        with mock.patch.object(PREPARE.time, "monotonic", side_effect=monotonic), mock.patch.object(
+            PREPARE.time, "sleep", side_effect=sleep
+        ):
+            code, receipt = self.call("--init")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(receipt["status"], "initialized")
+        self.assertEqual(len(sleeps), 1)
+        self.assertTrue(self.attempt_dir.is_dir())
+        self.assertTrue((self.attempt_dir / PREPARE.DRAFT_NAME).is_file())
+
+    def test_init_missing_runtime_binding_times_out_with_typed_error(self):
+        missing = json.loads(json.dumps(self.state))
+        missing["tasks"]["feature"]["attempts"][0].pop("runtime_task_id")
+        missing["tasks"]["feature"]["attempts"][0].pop("runtime_generation")
+        missing["running_tasks"][0].pop("runtime_task_id")
+        missing["running_tasks"][0].pop("runtime_generation")
+        self.state_path.write_text(json.dumps(missing, indent=2) + "\n", encoding="utf-8")
+
+        with self.instant_binding_timeout():
+            code, receipt = self.call("--init")
+
+        self.assertNotEqual(code, 0)
+        self.assertEqual(receipt["status"], "fatal")
+        self.assertEqual(
+            receipt["issues"],
+            [{"code": "runtime_binding_missing", "pointer": "/tasks/feature/attempts/0/runtime_task_id"}],
+        )
+        self.assertFalse(self.attempt_dir.exists())
 
     def test_runtime_binding_is_persisted_and_rechecked(self):
         self.assertEqual(self.call("--init")[1]["status"], "initialized")

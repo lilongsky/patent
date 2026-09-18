@@ -755,18 +755,39 @@ def _validate_source_barrier(
 ) -> None:
     """Reject WebSearch while source or downstream document work is active."""
 
-    source_loops: list[Mapping[str, Any]] = []
-    for field in ("search_loops", "paper_search_loops"):
-        loops = state.get(field)
-        loop = loops.get(goal) if isinstance(loops, Mapping) and isinstance(goal, str) else None
-        if isinstance(loop, Mapping):
-            source_loops.append(loop)
-    _require(
-        len(source_loops) == 2 and all(_source_terminal(loop.get("status")) for loop in source_loops),
-        errors,
-        label,
-        "WebSearch requires terminal patent and paper source loops",
-    )
+    if goal == "gap_search":
+        # Contract-6 gap routes own their paper/patent progress.  The case
+        # level gap loops are legacy/aggregate slots and may remain
+        # ``not_started`` while a specific route has already exhausted both
+        # sources.  Keep route identity strict so a missing or unknown route
+        # cannot bypass the ordering barrier.
+        if not isinstance(route_id, str) or not route_id:
+            _error(errors, label, "gap WebSearch requires a valid gap_route_id")
+        else:
+            routes = state.get("gap_source_routes")
+            route = routes.get(route_id) if isinstance(routes, Mapping) else None
+            progress = route.get("source_progress") if isinstance(route, Mapping) else None
+            _require(
+                isinstance(progress, Mapping)
+                and _source_terminal(progress.get("paper"))
+                and _source_terminal(progress.get("patent")),
+                errors,
+                label,
+                "gap WebSearch requires terminal paper and patent route progress",
+            )
+    else:
+        source_loops: list[Mapping[str, Any]] = []
+        for field in ("search_loops", "paper_search_loops"):
+            loops = state.get(field)
+            loop = loops.get(goal) if isinstance(loops, Mapping) and isinstance(goal, str) else None
+            if isinstance(loop, Mapping):
+                source_loops.append(loop)
+        _require(
+            len(source_loops) == 2 and all(_source_terminal(loop.get("status")) for loop in source_loops),
+            errors,
+            label,
+            "WebSearch requires terminal patent and paper source loops",
+        )
     barriers = state.get("barriers")
     manual = barriers.get("manual_fulltext") if isinstance(barriers, Mapping) else None
     if isinstance(manual, Mapping) and manual.get("status") == "blocked":
@@ -782,18 +803,6 @@ def _validate_source_barrier(
             attempts = task.get("attempts")
             if isinstance(attempts, list) and any(isinstance(item, Mapping) and item.get("status") == "running" for item in attempts):
                 _error(errors, label, f"WebSearch cannot start while {task_key!r} has a running attempt")
-    if goal == "gap_search" and isinstance(route_id, str):
-        routes = state.get("gap_source_routes")
-        route = routes.get(route_id) if isinstance(routes, Mapping) else None
-        progress = route.get("source_progress") if isinstance(route, Mapping) else None
-        _require(
-            isinstance(progress, Mapping)
-            and _source_terminal(progress.get("paper"))
-            and _source_terminal(progress.get("patent")),
-            errors,
-            label,
-            "gap WebSearch requires terminal paper and patent route progress",
-        )
 
 
 def _validate_receipt(
@@ -1217,7 +1226,18 @@ def validate_web_bound_fetch(
     if isinstance(external_doc_id, str):
         _require(result.get("doc_id") == f"NPL:{external_doc_id}", errors, label, "web-bound Fetch doc_id must use the NPL namespace")
         _require(task_key == f"fetch_NPL_{external_doc_id}", errors, label, "web-bound Fetch task_key must use fetch_NPL namespace")
-    _require(result.get("method") in {"exact_url", "exact_url_pdf_ocr"}, errors, label, "web-bound Fetch must use an exact URL method")
+    history_evidence = result.get("archive_evidence")
+    history_selected = (
+        result.get("web_history_contract_version") == 1
+        and isinstance(history_evidence, Mapping)
+        and history_evidence.get("selected_snapshot_id") is not None
+    )
+    _require(
+        result.get("method") in {"exact_url", "exact_url_pdf_ocr", "archive_snapshot", "archive_snapshot_pdf_ocr"},
+        errors,
+        label,
+        "web-bound Fetch must use an exact URL or archive method",
+    )
     _require(result.get("source_path") == url, errors, label, "web-bound Fetch source_path must equal the candidate URL")
 
     if binding_path is None or not binding_path.is_file():
@@ -1297,7 +1317,12 @@ def validate_web_bound_fetch(
             _require(identity.get("status") == "passed", errors, label, "web-bound Fetch identity_check.status must be passed")
             _require(_nonempty_string(expected_title) and identity.get("expected_title") == expected_title, errors, label, "web-bound Fetch identity_check.expected_title must match the selected Web candidate title")
             _require(_nonempty_string(identity.get("observed_title")), errors, label, "web-bound Fetch identity_check.observed_title is required")
-            _require(identity.get("title_match") is True, errors, label, "web-bound Fetch identity_check.title_match must be true")
+            _require(
+                identity.get("title_match") is True or (history_selected and identity.get("title_match") is False),
+                errors,
+                label,
+                "web-bound Fetch identity_check.title_match must be true unless the selected archive title differs",
+            )
             _require(_nonempty_string(identity.get("evidence_location")), errors, label, "web-bound Fetch identity evidence_location is required")
             evidence_quote = identity.get("evidence_quote")
             _require(_nonempty_string(evidence_quote), errors, label, "web-bound Fetch identity evidence_quote is required")
@@ -1307,6 +1332,13 @@ def validate_web_bound_fetch(
                     _require(identity.get("observed_title") in evidence_quote, errors, label, "web-bound Fetch identity evidence_quote must contain observed_title")
 
         publication_date = result.get("publication_date")
+        if history_selected and publication_date is None:
+            # A historical body can legitimately omit page publication
+            # metadata.  The archived timestamp remains separate evidence;
+            # Judge decides its temporal admissibility.
+            date_evidence = result.get("publication_date_evidence")
+            _require(date_evidence is None, errors, label, "missing historical publication_date requires null publication_date_evidence")
+            return
         _require(isinstance(publication_date, str) and DATE_RE.fullmatch(publication_date) is not None, errors, label, "web-bound Fetch publication_date must use YYYYMMDD")
         cutoff = state.get("prior_art_cutoff_date")
         if isinstance(publication_date, str) and DATE_RE.fullmatch(publication_date) is not None:
@@ -1321,7 +1353,7 @@ def validate_web_bound_fetch(
                 except ValueError:
                     cutoff_day = None
                 _require(cutoff_day is not None, errors, label, "web-bound Fetch prior_art_cutoff_date is not a real calendar date")
-                if cutoff_day is not None:
+                if cutoff_day is not None and not history_selected:
                     _require(publication_day < cutoff_day, errors, label, "web-bound Fetch publication_date must be earlier than prior_art_cutoff_date")
         date_evidence = result.get("publication_date_evidence")
         _require(isinstance(date_evidence, Mapping), errors, label, "web-bound Fetch publication_date_evidence is required")

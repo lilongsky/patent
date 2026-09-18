@@ -9,6 +9,7 @@
 `paper -> pscreen -> 协调者判断是否下一轮 paper`
 
 - `paper` 调 AMiner，输出任务指定的 `output_file` 和 attempt-specific enriched candidate log。
+- 协调者必须在启动新的 Paper attempt 前，于该 state attempt 登记 `paper_call_ledger_version: 1`；该 marker 才启用逐调用 AMiner ledger。每次 MCP 调用（包括 no-data、error 和重复 query）都必须有独立有序 raw call record，使用本地 `local_call_id`，旧的已完成 attempt 无该 marker 时保持历史可读兼容。若 AMiner 在第一次调用前不可用并以 `failed_mcp_unavailable` 终止，可登记空 ledger、空 `logs.raw` 和全零 `api_calls`；其他现代终态仍需至少一条记录。该 ledger 不能证明遗漏的原生调用，完整性仍由独立 runtime transcript 对账。
 - 协调者启动 `paper` 前必须先在 `paper_rounds`、`tasks` 和 `running_tasks` 登记该轮 attempt；相同 `task_key + attempt_id` 不得重复启动。
 - `paper` 通过 shell/exec_command 执行 `mkdir -p` 创建任务指定的 `log_dir`，结果 JSON 仍写入任务指定路径；恢复规则统一遵守 `attempt-recovery.md`。
 - 搜索结果缺摘要时，`paper` 可用免费 `/api/paper/info` 补 `abstract_slice`。

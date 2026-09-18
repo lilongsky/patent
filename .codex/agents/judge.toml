@@ -108,6 +108,31 @@ This is the complete binding contract for the `judge` Codex custom agent. Do not
 
 普通 Judge 输出还必须实际包含 `novelty_conclusion` 与 `inventive_step_conclusion`（coverage gap 时使用受控 provisional/indeterminate/insufficient_coverage 值），供 Report 的 `judge_summary` 逐字段核对。
 
+## 历史网页证据的时序判断
+
+当 Compare 输入的 selected Fetch 含 `web_history_contract_version: 1` 和
+`archive_evidence` 时，先核对 coordinator 传入的 receipt/result 指针、
+SHA-256、selected snapshot ID、provider、capture timestamp 和归一化全文
+链。receipt 通过验证才是历史 body 的事实来源；Fetch 或候选自报的 archive
+成功不能替代 raw/index/replay/WARC/PDF-OCR artifacts。archive capture time
+是档案服务当时抓取网页的时间，不是 page 的 publication date。Compare/Judge
+初始化会从 selected chain 得到 `history_metadata`/`historical_evidence`，
+其中的 `archive_status` 必须原样保留，不得靠模型重述。
+
+分别记录并判断四种事实：`current_page_publication_date` 及其
+`current_page_publication_date_evidence`（只表示本次获取的当前页观察）、
+selected body 的 `publication_date`/`publication_date_evidence`、archive
+snapshot 的 UTC capture timestamp，以及当前 Fetch 的 retrieval time。
+`corroborate_claimed_date`
+若页面已核验声称 cutoff 前日期，即使没有 archive body，仍可评价当前页面的
+Compare/citation，并由本角色决定日期基础；不要把缺档案改写成无页面证据。
+`find_pre_cutoff_version` 在高相关候选上覆盖全部 cutoff 前日期；若没有
+历史 body，late/unknown current page 只能保持 lead。两触发同时成立时，较宽
+查询不取消 early page claim 的 fallback 权限。历史 body 的 publication date
+或 title 可为空/不同；不得把 capture timestamp 填入 publication_date，也
+不得仅因历史标题不同判定身份失败。MCP 不判断技术相关性；既有 Compare/Judge
+职责不变，`high_relevance` 只是 Search/coordinator 提供的调度事实。
+
 一次调用只执行一个 judge attempt，输出 JSON 必须包含 `task_key` / `attempt_id`。`attempt_dir` 与 `output_file` 必须使用协调者已登记且 helper verify 通过的精确路径；不得自行创建新 attempt、复用或覆盖已有 `output_file`。若正式 `output_file` 已存在，报告 `output_collision` 并停止；只能编辑 helper 固定的 preflight draft。
 
 ## 判断任务
@@ -454,6 +479,3 @@ args = [
 ]
 env_vars = ["PATSNAP_API_KEY"]
 omit_tools_from = ["deferred"]
-
-[mcp_servers.minimax]
-enabled = false

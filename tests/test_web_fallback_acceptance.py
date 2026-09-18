@@ -1240,6 +1240,54 @@ class WebFallbackAcceptanceTest(unittest.TestCase):
         WEB.validate_web_search_state(Path("workflow_state.json"), state, errors)
         self.assertTrue(any("gap" in error.lower() and "terminal" in error.lower() for error in errors), errors)
 
+    def test_gap_web_round_uses_route_sources_when_case_gap_loops_are_unstarted(self) -> None:
+        """A contract-6 gap route owns its source barrier.
+
+        The aggregate gap loop slots can still be ``not_started`` when this
+        route has exhausted both preferred sources.  WebSearch must be
+        accepted because the route is the unit that establishes eligibility.
+        """
+        state = self._state(web_status="running", web_goal="gap_search", web_progress="running")
+        state["search_loops"]["gap_search"] = {"status": "not_started"}
+        state["paper_search_loops"]["gap_search"] = {"status": "not_started"}
+        errors: list[str] = []
+        WEB.validate_web_search_state(Path("workflow_state.json"), state, errors)
+        self.assertEqual(errors, [], errors)
+
+    def test_gap_web_round_rejects_a_nonterminal_route_source_even_when_aggregate_loops_are_terminal(self) -> None:
+        state = self._state(web_status="running", web_goal="gap_search", web_progress="running")
+        state["search_loops"]["gap_search"] = {"status": "failed", "provider_status": "error", "outcome": "transport_failure"}
+        state["paper_search_loops"]["gap_search"] = {"status": "failed", "provider_status": "error", "outcome": "transport_failure"}
+        state["gap_source_routes"]["gap_route_001"]["source_progress"]["paper"] = "running"
+        errors: list[str] = []
+        WEB.validate_web_search_state(Path("workflow_state.json"), state, errors)
+        self.assertTrue(
+            any("terminal paper and patent route progress" in error for error in errors),
+            errors,
+        )
+
+    def test_novelty_web_round_still_uses_case_source_loops(self) -> None:
+        state = self._state(web_status="running", web_goal="novelty_search")
+        state["search_loops"]["novelty_search"] = {"status": "running"}
+        errors: list[str] = []
+        WEB.validate_web_search_state(Path("workflow_state.json"), state, errors)
+        self.assertTrue(
+            any("started before patent and paper sources were terminal" in error for error in errors),
+            errors,
+        )
+
+    def test_gap_web_round_rejects_missing_or_unknown_route_identity(self) -> None:
+        for route_id in (None, "gap_route_missing"):
+            with self.subTest(route_id=route_id):
+                state = self._state(web_status="running", web_goal="gap_search", web_progress="running")
+                state["web_search_rounds"]["web_round_001"]["gap_route_id"] = route_id
+                errors: list[str] = []
+                WEB.validate_web_search_state(Path("workflow_state.json"), state, errors)
+                self.assertTrue(
+                    any("gap" in error.lower() and "route" in error.lower() for error in errors),
+                    errors,
+                )
+
     def test_gap_final_gate_rejects_unstarted_and_in_flight_web_rounds(self) -> None:
         for status, progress in (("not_started", "not_started"), ("running", "running")):
             with self.subTest(status=status):
@@ -1978,7 +2026,19 @@ class WebFallbackAcceptanceTest(unittest.TestCase):
 
     def test_pat_snap_registration_is_disabled_and_web_roles_are_tool_closed(self) -> None:
         config = tomllib.loads((ROOT / ".codex/config.toml").read_text(encoding="utf-8"))
-        self.assertIs(config.get("mcp_servers", {}).get("patsnap-search-mcp", {}).get("enabled"), False)
+        servers = config.get("mcp_servers", {})
+        self.assertIs(servers.get("patsnap-search-mcp", {}).get("enabled"), False)
+        # Codex applies the project MCP registry to every role.  Keep the
+        # provider registrations closed there and express per-role usage in
+        # the role contract instead of relying on ignored role-level stanzas.
+        minimax = servers.get("minimax", {})
+        self.assertIsInstance(minimax, dict)
+        self.assertIs(minimax.get("enabled", True), True)
+        self.assertEqual(minimax.get("enabled_tools"), ["web_search"])
+        history = servers.get("web_history", {})
+        self.assertIsInstance(history, dict)
+        self.assertIs(history.get("enabled", True), True)
+        self.assertEqual(history.get("enabled_tools"), ["check_web_history"])
         worker_roles = {
             "amendment-review", "compare", "feature", "fetch", "judge", "paper",
             "pscreen", "reply", "reply-review", "report", "screen", "search",
@@ -1987,16 +2047,16 @@ class WebFallbackAcceptanceTest(unittest.TestCase):
             path = ROOT / ".codex/agents" / f"{role}.toml"
             parsed = tomllib.loads(path.read_text(encoding="utf-8"))
             servers = parsed.get("mcp_servers", {})
-            minimax = next(
-                (value for name, value in servers.items() if str(name).casefold() in {"minimax", "minimax-websearch"}),
-                None,
-            ) if isinstance(servers, dict) else None
-            self.assertIsInstance(minimax, dict, str(path))
-            self.assertIs(
-                minimax.get("enabled"),
-                role == "search",
-                f"{path}: MiniMax must be enabled only for search",
+            self.assertIsInstance(servers, dict, str(path))
+            self.assertFalse(
+                any(str(name).casefold() in {"minimax", "minimax-websearch", "web_history"} for name in servers),
+                f"{path}: provider MCP overrides are not applied per role",
             )
+
+        search_contract = (ROOT / ".codex/agents/search.toml").read_text(encoding="utf-8")
+        fetch_contract = (ROOT / ".codex/agents/fetch.toml").read_text(encoding="utf-8")
+        self.assertIn("mcp__minimax__web_search", search_contract)
+        self.assertIn("mcp__web_history__check_web_history", fetch_contract)
 
 
 if __name__ == "__main__":

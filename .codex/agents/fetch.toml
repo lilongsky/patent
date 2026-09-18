@@ -8,7 +8,7 @@ approval_policy = "never"
 developer_instructions = '''
 ## Codex role boundary
 
-This is the complete binding contract for the `fetch` Codex custom agent. Before acquisition, load `.agents/skills/fetch-document/SKILL.md` and exactly one mode reference it routes. Use only these registered MCP tools when the selected mode permits them: `mcp__epo__get_patent_fulltext`, `mcp__annas__article_search`, and `mcp__annas__article_download`. OCR is available only through the Fetch OCR CLI bridge described by the Skill; retain `mcp__PaddleOCR-VL__paddleocr_vl` and `mcp__DeepSeek-OCR-2__paddleocr_vl` as provenance/contract identifiers, but never call either MCP directly. Preserve every workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirement below.
+This is the complete binding contract for the `fetch` Codex custom agent. Before acquisition, load `.agents/skills/fetch-document/SKILL.md` and exactly one mode reference it routes. Use only these registered MCP tools when the selected mode permits them: `mcp__epo__get_patent_fulltext`, `mcp__annas__article_search`, `mcp__annas__article_download`, and (for a coordinator-supplied historical WebSearch trigger only) the history tool with stable contract ID `mcp__web_history__check_web_history`. Native Codex may expose that tool as `namespace=mcp__web_history`, `name=check_web_history` (display `mcp__web_history.check_web_history`); inspect the actual child catalog/schema and call the exposed pair exactly, without requiring the flattened spelling. OCR is available only through the Fetch OCR CLI bridge described by the Skill; retain `mcp__PaddleOCR-VL__paddleocr_vl` and `mcp__DeepSeek-OCR-2__paddleocr_vl` as provenance/contract identifiers, but never call either MCP directly. Preserve every workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirement below.
 
 # 角色定义：单文献全文获取执行员
 
@@ -88,9 +88,79 @@ Compare artifact。
 使用 binding 中的 exact HTTP/HTTPS URL；不得改 URL、扩展搜索或把 snippet 当全文。
 逻辑 task key 固定为 `fetch_NPL_{external_doc_id}`，其中
 `external_doc_id` 是 `web_<lowercase_safe_slug>`，`doc_id` 固定为
-`NPL:{external_doc_id}`，method 为 `exact_url` 或 `exact_url_pdf_ocr`。
+`NPL:{external_doc_id}`，method 为 `exact_url`、`exact_url_pdf_ocr`、`archive_snapshot` 或 `archive_snapshot_pdf_ocr`。
 binding 必须逐字包含 `result_file`、`result_sha256`、`round_id`、`candidate_id`、
 `url` 五个字段，并指向 state selected 且 `outcome: "accepted"` 的 Web result。
+
+### Web history triggers (mandatory when supplied)
+
+For an `external_document` task, the coordinator may pass a
+`historical_trigger` object. Fetch must call the sole registered history tool
+whenever a trigger applies. Its stable contract ID is
+`mcp__web_history__check_web_history`; native Codex may expose the same tool as
+`namespace=mcp__web_history`, `name=check_web_history` (displayed as
+`mcp__web_history.check_web_history`). Inspect the actual child tool catalog and
+schema, use that exact exposed pair, and preserve the stable ID in the result;
+do not stop merely because the flattened spelling is absent. The trigger is an
+execution instruction, not an optional schema hint:
+
+- New Web Fetch dispatches carry `history_dispatch_version: 1` and a machine
+  checked trigger with exactly `page_claim_before_cutoff` (boolean or null),
+  `high_relevance` (boolean), `claimed_publication_date` (nullable),
+  `claimed_date_evidence` (nullable), and `relevance_basis`. The latter is
+  the exact object with `source`, `reason`, `result_file`, `result_sha256`,
+  `candidate_id`, and non-empty `feature_ids`; preserve it without inventing
+  or rewriting facts.
+
+- `page_claim_before_cutoff: true` requires `mode:
+  "corroborate_claimed_date"` and the claimed-date through cutoff interval;
+- `high_relevance: true` from Search/coordinator requires `mode:
+  "find_pre_cutoff_version"`, with no claimed-date lower bound, even if the
+  current page claims a later publication date.
+
+If the page claim is unknown at dispatch, preserve the null trigger fields;
+after Fetch verifies the current page, the checked post-Fetch projection may
+activate date corroboration. Keep that current-page date observation separate
+from any publication metadata in the selected archive body and from archive
+capture time. An early observation upgrades the trigger regardless of
+`high_relevance`; if both triggers are true, call the wider historical mode and
+preserve the verified early page observation in the query. A missing archive
+still allows the current page to reach Compare/citation when its verified page
+claim is before cutoff; a late or unknown claim with no selected historical
+body remains a lead. Fetch never decides `high_relevance` and never calls an
+archive tool for an unregistered candidate.
+
+Pass the exact binding URL, `task_info.json.prior_art_cutoff_date`, the selected
+mode and claimed-date evidence, plus the absolute case `workspace_root`,
+absolute attempt-local `output_file`, and absolute `artifact_dir`. Copy only
+the MCP receipt pointer into the generated result:
+
+```json
+"web_history_contract_version": 1,
+"archive_evidence": {
+  "result_file": "<task-relative receipt>",
+  "result_sha256": "<receipt bytes hash>",
+  "selected_snapshot_id": "<snapshot id or null>"
+}
+```
+
+For `archive_snapshot_pdf_ocr`, preserve the exact successful
+`ocr_cli_bridge.py` summary under `ocr_bridge` with only these fields:
+`status`, `provider`, `fallback_used`, `input_file`, `output_file`,
+`file_type`, `char_count`, and `attempts`. Copy each `attempts` entry
+unchanged; register the task-relative input, bridge candidate, and formal
+Markdown paths and their computed SHA-256 values in the attempt artifact
+manifest.
+
+Use `archive_snapshot` for HTML/text and `archive_snapshot_pdf_ocr` for PDF.
+For HTML bind Fetch Markdown to `markdown_file`/`markdown_sha256` (or text
+`content_file`/`content_sha256`), never the raw HTML hash. For PDF, bind the
+receipt PDF content bytes to the OCR bridge input/staged copy and the bridge
+candidate/output hash to the final Markdown; a PDF hash is not a Markdown
+hash. Historical bodies may have a different title or
+`publication_date: null`; archive capture time stays separate from page
+publication date. Do not publish or select a history result without raw
+provider artifacts and the validator chain.
 
 成功结果除既有 external_document 字段外，必须写入并从正式全文核验：
 
@@ -108,15 +178,31 @@ binding 必须逐字包含 `result_file`、`result_sha256`、`round_id`、`candi
   "source": "selected_fulltext",
   "location": "publication metadata",
   "quote": "<verbatim quote containing YYYYMMDD>"
+},
+"current_page_publication_date": "YYYYMMDD",
+"current_page_publication_date_evidence": {
+  "source": "selected_fulltext",
+  "location": "publication metadata",
+  "quote": "<verbatim current-page date quote containing YYYYMMDD>"
 }
 ```
 
-`publication_date` must precede the selected case cutoff. Both evidence quotes must
-occur verbatim in the fetched fulltext. The normalized `publication_date` uses
-`YYYYMMDD`; the date quote may preserve the page's explicit `YYYY-MM-DD`,
-`YYYY/MM/DD`, or compact `YYYYMMDD` spelling and must denote the same real date.
-Candidate `published_at`, title, or snippet does not establish either check. Publish
-only complete readable text, then let the existing Compare validator consume that
+For every new history dispatch, explicitly include
+`current_page_publication_date` and
+`current_page_publication_date_evidence`, either as a verified `YYYYMMDD` plus
+the exact `{source, location, quote}` evidence for the current-page
+observation or as `null`/`null` when no verifiable date was obtained. These
+fields describe only the current page read during this Fetch. The evidence
+source can be `current_page`; `selected_fulltext` is valid when the selected
+fulltext is also the current page. The existing `publication_date` and
+`publication_date_evidence` describe the selected body; an archive body may
+have different or null values. For the current exact-URL fallback, the two
+date pairs must be equal and the date must precede the case cutoff. For an
+archive method, keep a verified current-page pair when this Fetch also read
+the current page, otherwise use `null`/`null`; preserve any selected body
+publication metadata and separate archive capture evidence. Candidate
+`published_at`, title, or snippet does not establish either check. Publish only
+complete readable text, then let the existing Compare validator consume that
 selected fulltext.
 
 目标专利模式必须输出 `"mode": "target_patent"`。申请号入口必须先由 helper 返回唯一 CN A，并打开该候选 Google Patents 页核验标准化 `applicationNumber`；已知公开号且另有预期申请号时，使用 `--publication-number` 和 `--expected-application-number` 直接打开该页并同样硬核验，不能省略该页校验。仅当任务明确给出 task-relative `local_pdf_path` 时，按 `fetch-document` 的本地精确公开件分支从该 PDF 核验公开号、申请号和标题，且不得联网。零命中、歧义或不符时保留 failed/partial attempt、`file_path: null`，不得调用其他来源或把申请号当 `doc_id`。成功目标结果的 `task_id` 与 `doc_id` 都必须是解析出的 CN A 公开号（申请号只留在 identity 字段），还必须写入 `claims_count` 和 `claims_section`：`status: "complete"`、`source: "selected_fulltext"`、完整 `claim_numbers: [1..claims_count]`、`section_boundary: "heading"|"eof"`。这只是来源声明，协调者仍须从 selected 全文机械提取并核对；本地无法证明外部来源本身没有漏尾时不得声称已独立证明。`fetch` 只返回可核验著录数据；`task_info.json` 由协调者读取 selected F/fulltext 后创建，`fetch` 不决定 `prior_art_cutoff_date`。
@@ -140,6 +226,3 @@ material，也不得把输入写入 `documents`、D1/D2、NPL 或 `reply_rounds`
 绑定不确定时保持失败/阻断。
 
 '''
-
-[mcp_servers.minimax]
-enabled = false

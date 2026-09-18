@@ -4,13 +4,13 @@ approval_policy = "never"
 [mcp_servers.DeepSeek-OCR-2]
 command = "/opt/homebrew/bin/python3"
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "deepseek",
   "--",
   "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/deepseek_ocr_lmstudio",
+  "mcp_servers_mac/deepseek_ocr_lmstudio",
   "python",
   "main.py",
 ]
@@ -31,13 +31,13 @@ env_vars = [
 [mcp_servers.PaddleOCR-VL]
 command = "/opt/homebrew/bin/python3"
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "paddleocr",
   "--",
   "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/paddleocr_direct",
+  "mcp_servers_mac/paddleocr_direct",
   "python",
   "main.py",
 ]
@@ -52,11 +52,15 @@ env_vars = [
 ]
 
 [mcp_servers.aminer_mcp]
-command = "/Users/longskyli/.local/bin/uv"
+command = "/opt/homebrew/bin/python3"
 args = [
+  "scripts/mcp_launcher.py",
+  "aminer",
+  "--",
+  "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac",
+  "mcp_servers_mac",
   "python",
   "aminer_mcp/main.py",
 ]
@@ -76,10 +80,10 @@ env_vars = ["ANNAS_BASE_URL", "ANNAS_SECRET_KEY"]
 [mcp_servers.epo]
 command = "/opt/homebrew/bin/python3"
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "epo",
   "--",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
+  "mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
 ]
 env_vars = ["EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"]
 
@@ -95,6 +99,25 @@ args = [
 tool_timeout_sec = 120
 enabled_tools = ["web_search"]
 env_vars = ["MINIMAX_API_KEY", "MINIMAX_API_HOST", "MINIMAX_WEBSEARCH_TIMEOUT"]
+
+[mcp_servers.web_history]
+enabled = true
+command = "/opt/homebrew/bin/python3"
+args = [
+  "scripts/mcp_launcher.py",
+  "web_history",
+  "--",
+  "/Users/longskyli/.local/bin/uv",
+  "run",
+  "--directory",
+  "mcp_servers_mac/web_history",
+  "python",
+  "main.py",
+]
+tool_timeout_sec = 1200
+enabled_tools = ["check_web_history"]
+env_vars = ["WEB_HISTORY_TIMEOUT_SECONDS", "WEB_HISTORY_TIME_SLICE_SECONDS", "WEB_HISTORY_CC_MIN_INTERVAL_SECONDS"]
+omit_tools_from = ["deferred"]
 
 [mcp_servers.patsnap-search-mcp]
 command = "/opt/homebrew/bin/python3"

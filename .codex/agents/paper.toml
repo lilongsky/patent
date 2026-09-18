@@ -38,7 +38,9 @@ This is the complete binding contract for the `paper` Codex custom agent. Use on
 mkdir -p "{workspace_root}/{log_dir}"
 ```
 
-shell/exec_command 仅用于创建本轮输出目录，不得用 shell 重定向、`cat` 或脚本写结果文件；JSON 仍写入任务指定路径。
+shell/exec_command 可创建本轮输出目录，也可在收到 receipt 后对任务指定的
+`raw_file` 做只读 JSON 读取；不得用 shell 重定向、`cat` 或脚本重建/覆盖 raw record、
+ledger 或结果。JSON 结果仍写入任务指定路径；call ledger 只能由下面的机械 builder 发布。
 
 ## 调用要求
 
@@ -57,10 +59,97 @@ shell/exec_command 仅用于创建本轮输出目录，不得用 shell 重定向
 
 同一轮的本 attempt 所有输出必须写入任务指定的 `attempt_dir`。一次调用只执行一个论文 round 的一个 attempt，不得覆盖历史轮次或其他 attempt。
 
+现代 Paper attempt 由协调者在 state 的该 attempt 上登记 `paper_call_ledger_version: 1` 后才可启动；旧的已完成 attempt 若没有这个登记继续按历史合同读取。带有该登记的 attempt 不得省略逐调用账本或把同一 query hash 当作调用身份。
+
+新建的现代 Paper attempt 还由协调者在同一 state transaction 登记
+`paper_call_capture_version: 1`。这个可选 marker 将本轮绑定到 AMiner 服务端 capture；旧的
+attempt 若没有该 marker 保持历史 ledger 合同和可读性。带 capture marker 的 attempt 每次
+AMiner 调用都必须使用下面的 `arguments.capture`，不能只在最后补写本地 raw 文件。
+
+若带 capture marker 的任何一次调用返回 `MCP_CALLER_WORKSPACE_ROOT is required`、capture 参数错误或
+其他没有有效 receipt/raw record 的服务错误，Paper 必须停止并如实报告 capability/capture failure，
+保留已有失败记录或 checkpoint。不得省略 capture 重试探测、回退到旧 ledger/legacy 路径、直接 HTTP
+请求或伪造 raw、ledger、receipt、候选和 completed 结果。
+
 写入前先读取 `output_file` 和 `log_dir/enriched_candidates.json`：
 - 两者均存在、JSON 有效且 `task_key` / `attempt_id` 匹配：直接向协调者报告现有结果，不重复检索或覆盖。
 - 仅一个文件存在且 JSON 有效：复用该文件，只补写缺失文件。
 - 已有文件无效或 attempt 身份不匹配：停止并报告 `output_collision`，不得自行覆盖。
+
+## AMiner 服务端 capture
+
+带 `paper_call_capture_version: 1` 的 attempt 对四个已注册 AMiner 工具
+`search_papers`、`search_papers_pro`、`search_papers_by_title`、`get_paper_info` 都传入
+一个名为 `capture` 的嵌套对象；不要增加顶层 `workspace_root` / `output_file` 参数，也不要
+改变业务参数。服务端 capture API 对四个工具使用各自既有的 `tool` / `api` 映射：
+
+```json
+{
+  "capture": {
+    "workspace_root": "/absolute/case/workspace",
+    "attempt_dir": "/absolute/case/workspace/attempts/paper_round_001/attempt_001",
+    "raw_file": "/absolute/case/workspace/attempts/paper_round_001/attempt_001/logs/call-001.json",
+    "task_key": "paper:round_001",
+    "attempt_id": "attempt_001",
+    "ordinal": 1,
+    "local_call_id": "paper-call-001"
+  }
+}
+```
+
+`ordinal` 从 1 连续递增，`local_call_id` 只在本 attempt 唯一。`raw_file` 的父目录必须
+已存在且不能覆盖已有文件；路径必须位于该 attempt。服务会在 provider JSON 返回后、模型
+可见响应生成前发布不可变 `paper-aminer-call-record-v1`，并返回紧凑的
+`paper-aminer-call-receipt-v1`。receipt 的 `raw_file` 是相对 `workspace_root` 的指针，且
+带 `raw_sha256`、request/response hash、tool/api/status。不要把 provider response 复制到
+ledger 或另一个 agent 生成的 raw 文件；需要候选数据时，只读取 receipt 指向的 raw record
+中的 `response`，并把语义候选写入 `enriched_candidates.json`。
+
+按调用顺序把服务原样返回的 receipt 对象写成一次性的
+`{workspace_root}/{log_dir}/capture_receipts.json`：
+
+```json
+{
+  "schema_version": "paper-aminer-receipt-manifest-v1",
+  "task_key": "paper:round_001",
+  "attempt_id": "attempt_001",
+  "receipts": ["<the exact receipt objects returned by AMiner, in call order>"]
+}
+```
+
+不得扫描 `attempt_dir` 猜测调用、按 query hash 合并 receipt，或手填 receipt hash。完成
+调用后只运行一次以下机械 builder；它只读取这个显式 manifest 和其中列出的 raw files，
+验证服务 hash/identity，然后一次性创建 `call_ledger.json` 和
+`call_ledger_summary.json`，不会覆盖任何已有文件：
+
+```sh
+python3 scripts/build_paper_call_ledger.py \
+  --workspace-root "{workspace_root}" \
+  --attempt-dir "{attempt_dir}" \
+  --task-key "{task_key}" \
+  --attempt-id "{attempt_id}" \
+  --receipts-file "{workspace_root}/{log_dir}/capture_receipts.json" \
+  --ledger-file "{workspace_root}/{log_dir}/call_ledger.json" \
+  --summary-file "{workspace_root}/{log_dir}/call_ledger_summary.json"
+```
+
+结果中的 `call_ledger`、`logs.raw` 和 `api_calls` 必须逐字采用 builder summary 的值；
+不要重新枚举调用或重算 payload。capture marker 结果还必须提供：
+
+```json
+{
+  "paper_call_capture_version": 1,
+  "capture_manifest": {
+    "result_file": "attempts/paper_round_001/attempt_001/logs/call_ledger_summary.json",
+    "sha256": "<builder summary bytes SHA-256>"
+  }
+}
+```
+
+`capture_receipts.json`、`call_ledger_summary.json`、`call_ledger.json` 和所有服务端
+raw files 都必须列入当前 attempt 的 `artifact_files` 与结果 `evidence_manifest`。
+capture 只证明本地文件由服务端 receipt 绑定；原生 transcript 是否遗漏调用仍由独立
+runtime audit 对账，不能把 Paper agent 的结果称为原生完整性证明。
 
 ## 检索模式
 
@@ -171,6 +260,45 @@ shell/exec_command 仅用于创建本轮输出目录，不得用 shell 重定向
 }
 ```
 
+### Modern AMiner call ledger (version 1)
+
+登记了 `paper_call_ledger_version: 1` 的 attempt 必须在结果顶层提供：
+
+```json
+{
+  "paper_call_ledger_version": 1,
+  "call_ledger": {
+    "result_file": "attempts/paper_round_001/attempt_001/logs/call_ledger.json",
+    "sha256": "<sha256>"
+  }
+}
+```
+
+`call_ledger.json` 必须是 `schema_version: "paper-aminer-call-ledger-v1"`，含同一
+`task_key` / `attempt_id` 和按执行顺序从 1 开始的 `entries`。每个 entry 必须有唯一
+`ordinal`、本地生成且仅用于本 attempt 的 `local_call_id`、完整 MCP `tool`、对应 `api`、
+独立 `raw_file`、`raw_sha256`、`request_sha256`、`response_sha256` 和 `status`。运行时
+确实暴露原生调用 ID 时可增加 `native_call_id`；未暴露时必须省略，禁止编造。允许的 status
+是 `success`、`no_data`、`error`；三者都必须有自己的 raw call record，重复请求也必须各占一
+条 entry，不能按 query hash 去重。
+
+若第一次 MCP 调用之前就无法启动 AMiner，结果 `status` 为 `failed_mcp_unavailable` 时可以有
+空 `entries`；此时 `logs.raw` 必须为空且所有 `api_calls` 必须为 0。其他现代终态仍必须有
+至少一条 entry。
+
+每个 `raw_file` 都必须是服务端发布的 `schema_version: "paper-aminer-call-record-v1"` 的
+JSON，保存 AMiner 实际业务 request、原始 JSON `response`、同一 local call identity、
+`request_sha256` / `response_sha256` 和 status；若 ledger 有 `native_call_id`，raw record
+必须有同值。Paper 不得自行生成或改写 raw record。`request_sha256` 与 `response_sha256`
+按稳定 JSON（UTF-8、排序 key、无空白）计算；`raw_file` 和 `call_ledger.json` 必须列入
+当前 attempt 的 `artifact_files` 与结果 `evidence_manifest`。结果的 `logs.raw` 必须逐字
+按 ledger 顺序列出每个 call record，`api_calls` 必须由 ledger entries 按 api 计数（包括
+no-data/error 和重复调用），不能手填或按 query hash 合并。
+
+该 ledger 只验证本地服务 receipt、路径、hash、身份和计数之间的一致绑定，不能证明 agent
+没有把某次原生 MCP 调用同时遗漏在所有本地文件中；原生 CLI transcript 的调用完整性必须
+由独立运行时审计对账，不能把 agent 写出的 ledger 称为原生完整性证明。
+
 输出 JSON 必须包含 `task_key` / `attempt_id`。完成后只向协调者简短汇报：论文检索完成，候选数量、DOI 数量、任务指定的结果和日志路径。
 
 '''
@@ -227,12 +355,16 @@ env_vars = [
 omit_tools_from = ["deferred"]
 
 [mcp_servers.aminer_mcp]
-command = "/Users/longskyli/.local/bin/uv"
+command = "/opt/homebrew/bin/python3"
 enabled = true
 args = [
+  "scripts/mcp_launcher.py",
+  "aminer",
+  "--",
+  "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac",
+  "mcp_servers_mac",
   "python",
   "aminer_mcp/main.py",
 ]
@@ -275,6 +407,3 @@ args = [
 ]
 env_vars = ["PATSNAP_API_KEY"]
 omit_tools_from = ["deferred"]
-
-[mcp_servers.minimax]
-enabled = false

@@ -51,6 +51,177 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             "running_tasks": [marker] if status == "running" else [],
         }
 
+    @staticmethod
+    def fetch_history_failure_state():
+        """Build the narrow existing-output case emitted by a failed Web History call."""
+        state = WorkflowStateUpdateTest.runtime_state(bound=True)
+        task = state["tasks"].pop("compare_D1")
+        task_key = "fetch_NPL_web_q1"
+        task["agent"] = "fetch"
+        state["tasks"][task_key] = task
+        attempt = task["attempts"][0]
+        marker = state["running_tasks"][0]
+        attempt_dir = f"attempts/{task_key}/attempt_001"
+        output_file = f"{attempt_dir}/result.json"
+        attempt.update({"attempt_dir": attempt_dir, "output_file": output_file})
+        marker.update({"task_key": task_key, "agent": "fetch", "attempt_dir": attempt_dir, "output_file": output_file})
+        payload = {
+            "task_key": task_key,
+            "task_id": "fetch_task_001",
+            "attempt_id": "attempt_001",
+            "status": "failed",
+            "error_code": "web_history_service_failure",
+            "error": "mcp__web_history__check_web_history failed before receipt creation",
+            "method": "archive_snapshot",
+            "mode": "external_document",
+            "source_type": "web_search",
+            "source_path": "redacted/source.json",
+            "file_path": None,
+            "char_count": None,
+            "archive_evidence": None,
+            "web_history_contract_version": None,
+        }
+        return state, task_key, payload
+
+    @staticmethod
+    def gap_route_state(*, contract_version=5, pending=False, routes=None):
+        return {
+            "revision": 1,
+            "contract_version": contract_version,
+            "prior_art_cutoff_date": "20240201",
+            "search_source_priority": {
+                "status": "resolved",
+                "preferred": "patent",
+                "fallback": "paper",
+                "basis": "feature_recommendation",
+            },
+            "search_gap_exists": True,
+            "search_gap_source_files": ["gap-source.json"],
+            "search_work_pending": pending,
+            "gap_source_routes": (
+                {} if routes is None else routes
+            ),
+            "checkpoint": "before",
+        }
+
+    @staticmethod
+    def gap_route(*, contract_version=5):
+        route = {
+            "status": "running",
+            "target_feature_ids": ["F1"],
+            "source_files": ["gap-source.json"],
+            "preferred": "patent",
+            "fallback": "paper",
+            "confidence": "high",
+            "reason_codes": ["device_structure_or_relationship"],
+            "source_progress": {"patent": "completed", "paper": "not_started"},
+            "completion_reason": None,
+        }
+        if contract_version >= 6:
+            route["remaining_feature_ids"] = ["F1"]
+            route["source_progress"]["web"] = "not_started"
+        return {"gap_route_001": route}
+
+    def test_contract5_pending_without_route_is_rejected_before_publish(self):
+        cases = {
+            "new_pending_with_empty_routes": (
+                self.gap_route_state(),
+                [
+                    {"op": "replace", "path": "/search_work_pending", "value": True},
+                ],
+            ),
+            "existing_invalid_pending_state": (
+                self.gap_route_state(pending=True),
+                [
+                    {"op": "replace", "path": "/checkpoint", "value": "after"},
+                ],
+            ),
+            "missing_routes": (
+                self.gap_route_state(),
+                [
+                    {"op": "remove", "path": "/gap_source_routes"},
+                    {"op": "replace", "path": "/search_work_pending", "value": True},
+                ],
+            ),
+            "wrong_route_type": (
+                self.gap_route_state(),
+                [
+                    {"op": "replace", "path": "/gap_source_routes", "value": []},
+                    {"op": "replace", "path": "/search_work_pending", "value": True},
+                ],
+            ),
+            "contract6_clears_existing_route": (
+                self.gap_route_state(
+                    contract_version=6,
+                    pending=True,
+                    routes=self.gap_route(contract_version=6),
+                ),
+                [
+                    {"op": "replace", "path": "/gap_source_routes", "value": {}},
+                ],
+            ),
+        }
+        for label, (state, operations) in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                state_path = Path(directory) / "workflow_state.json"
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+                before = state_path.read_bytes()
+
+                with self.assertRaisesRegex(ValueError, r"^GAP_SOURCE_ROUTE_REQUIRED:"):
+                    UPDATER.update_state(state_path, 1, operations)
+
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_contract5_route_registration_and_pending_flag_commit_as_one_projection(self):
+        state = self.gap_route_state()
+        operations = [
+            {"op": "replace", "path": "/search_work_pending", "value": True},
+            {"op": "replace", "path": "/gap_source_routes", "value": self.gap_route()},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+
+            self.assertEqual(UPDATER.update_state(state_path, 1, operations), 2)
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertTrue(updated["search_work_pending"])
+            self.assertEqual(updated["gap_source_routes"], self.gap_route())
+
+    def test_contract5_invalid_pending_checkpoint_can_be_repaired_atomically(self):
+        state = self.gap_route_state(pending=True)
+        operations = [
+            {"op": "replace", "path": "/gap_source_routes", "value": self.gap_route()},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "workflow_state.json"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+
+            self.assertEqual(UPDATER.update_state(state_path, 1, operations), 2)
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertTrue(updated["search_work_pending"])
+            self.assertEqual(updated["gap_source_routes"], self.gap_route())
+
+    def test_legacy_contract_or_non_pending_state_remains_compatible(self):
+        cases = {
+            "legacy_contract": self.gap_route_state(contract_version=4, pending=True),
+            "new_contract_not_pending": self.gap_route_state(contract_version=5, pending=False),
+        }
+        for label, state in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                state_path = Path(directory) / "workflow_state.json"
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+
+                self.assertEqual(
+                    UPDATER.update_state(
+                        state_path,
+                        1,
+                        [{"op": "replace", "path": "/checkpoint", "value": "after"}],
+                    ),
+                    2,
+                )
+                updated = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(updated["checkpoint"], "after")
+
     def test_runtime_binding_is_persisted_on_attempt_and_running_marker(self):
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "workflow_state.json"
@@ -626,6 +797,42 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             )
             self.assertEqual(updated["running_tasks"], [])
 
+    def test_terminalize_runtime_accepts_missing_attempt_dir_without_output(self):
+        for terminal_status in ("failed", "interrupted"):
+            with self.subTest(terminal_status=terminal_status), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                state_path = root / "workflow_state.json"
+                state_path.write_text(json.dumps(self.runtime_state(bound=True)), encoding="utf-8")
+                attempt = self.runtime_state(bound=True)["tasks"]["compare_D1"]["attempts"][0]
+                attempt_dir = root / attempt["attempt_dir"]
+                output = root / attempt["output_file"]
+                self.assertFalse(attempt_dir.exists())
+                self.assertFalse(output.exists())
+
+                revision = UPDATER.terminalize_runtime_task(
+                    state_path,
+                    1,
+                    "compare_D1",
+                    "attempt_001",
+                    "ses_runtime_1",
+                    1,
+                    terminal_status,
+                )
+
+                self.assertEqual(revision, 2)
+                updated = json.loads(state_path.read_text(encoding="utf-8"))
+                task = updated["tasks"]["compare_D1"]
+                self.assertEqual(task["status"], terminal_status)
+                self.assertEqual(task["attempts"][0]["status"], terminal_status)
+                self.assertEqual(updated["running_tasks"], [])
+                recovery_marker = task["attempts"][0].get("recovery_marker")
+                self.assertIsInstance(recovery_marker, dict)
+                self.assertEqual(recovery_marker["runtime_task_id"], "ses_runtime_1")
+                self.assertEqual(recovery_marker["runtime_generation"], 1)
+                self.assertFalse(output.exists())
+                self.assertFalse((attempt_dir / "result.preflight.json").exists())
+                self.assertFalse((attempt_dir / "result.preflight.state.json").exists())
+
     def test_terminalize_runtime_rejects_existing_or_unsafe_output(self):
         for case in ("existing", "escape", "symlink_parent"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
@@ -700,6 +907,125 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                             UPDATER.terminalize_runtime_task(*args)
                         self.assertEqual(state_path.read_bytes(), before_state)
                     self.assertEqual(output.read_bytes(), before_output)
+
+    def test_terminalize_fetch_history_failure_preserves_result_and_clears_runtime(self):
+        state, task_key, payload = self.fetch_history_failure_state()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            output = root / state["tasks"][task_key]["attempts"][0]["output_file"]
+            output.parent.mkdir(parents=True)
+            output_bytes = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+            output.write_bytes(output_bytes)
+            result_hash = hashlib.sha256(output_bytes).hexdigest()
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            before_output = output.read_bytes()
+
+            revision = UPDATER.terminalize_runtime_task(
+                state_path,
+                1,
+                task_key,
+                "attempt_001",
+                "ses_runtime_1",
+                1,
+                "failed",
+                True,
+            )
+
+            self.assertEqual(revision, 2)
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            task = updated["tasks"][task_key]
+            self.assertEqual(task["status"], "failed")
+            self.assertEqual(task["attempts"][0]["status"], "failed")
+            self.assertIsNone(task["selected_attempt"])
+            self.assertEqual(updated["running_tasks"], [])
+            marker = task["attempts"][0]["recovery_marker"]
+            self.assertEqual(marker["task_key"], task_key)
+            self.assertEqual(marker["attempt_id"], "attempt_001")
+            self.assertEqual(marker["runtime_task_id"], "ses_runtime_1")
+            self.assertEqual(marker["runtime_generation"], 1)
+            self.assertEqual(task["attempts"][0]["result_sha256"], result_hash)
+            self.assertEqual(output.read_bytes(), before_output)
+            self.assertEqual(hashlib.sha256(output.read_bytes()).hexdigest(), result_hash)
+
+    def test_terminalize_fetch_history_failure_accepts_matching_registered_hash(self):
+        state, task_key, payload = self.fetch_history_failure_state()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_path = root / "workflow_state.json"
+            output = root / state["tasks"][task_key]["attempts"][0]["output_file"]
+            output.parent.mkdir(parents=True)
+            output_bytes = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+            output.write_bytes(output_bytes)
+            result_hash = hashlib.sha256(output_bytes).hexdigest()
+            state["tasks"][task_key]["attempts"][0]["result_sha256"] = result_hash
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+
+            self.assertEqual(
+                UPDATER.terminalize_runtime_task(
+                    state_path,
+                    1,
+                    task_key,
+                    "attempt_001",
+                    "ses_runtime_1",
+                    1,
+                    "failed",
+                    True,
+                ),
+                2,
+            )
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["tasks"][task_key]["attempts"][0]["result_sha256"], result_hash)
+            self.assertEqual(output.read_bytes(), output_bytes)
+
+    def test_terminalize_fetch_existing_output_requires_unselected_typed_failure_and_binding(self):
+        cases = {
+            "selected": {"selected": True},
+            "successful_result": {"status": "completed", "error_code": None},
+            "arbitrary_failure": {"error_code": "other_fetch_failure"},
+            "wrong_registered_hash": {"result_sha256": "0" * 64},
+            "wrong_runtime": {"runtime_task_id": "other_runtime"},
+            "wrong_attempt": {"attempt_id": "attempt_002"},
+            "wrong_task": {"task_key": "fetch_other"},
+        }
+        for label, changes in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                state, task_key, payload = self.fetch_history_failure_state()
+                if "status" in changes:
+                    payload["status"] = changes["status"]
+                if "error_code" in changes:
+                    payload["error_code"] = changes["error_code"]
+                if changes.get("selected"):
+                    state["tasks"][task_key]["selected_attempt"] = "attempt_001"
+                if "result_sha256" in changes:
+                    state["tasks"][task_key]["attempts"][0]["result_sha256"] = changes["result_sha256"]
+                state_path = root / "workflow_state.json"
+                output = root / state["tasks"][task_key]["attempts"][0]["output_file"]
+                output.parent.mkdir(parents=True)
+                output.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+                before_state = state_path.read_bytes()
+                before_output = output.read_bytes()
+                runtime_id = changes.get("runtime_task_id", "ses_runtime_1")
+                call_attempt_id = changes.get("attempt_id", "attempt_001")
+                call_task_key = changes.get("task_key", task_key)
+
+                with self.assertRaises(ValueError):
+                    UPDATER.terminalize_runtime_task(
+                        state_path,
+                        1,
+                        call_task_key,
+                        call_attempt_id,
+                        runtime_id,
+                        1,
+                        "failed",
+                        True,
+                    )
+
+                self.assertEqual(state_path.read_bytes(), before_state)
+                self.assertEqual(output.read_bytes(), before_output)
 
     def test_new_comparative_fetch_origin_is_required_and_immutable(self):
         base = {"revision": 1, "tasks": {}, "running_tasks": []}

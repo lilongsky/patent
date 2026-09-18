@@ -196,6 +196,47 @@ class PrepareAgentDispatchTest(unittest.TestCase):
         self.assertEqual(updated["tasks"]["search"]["status"], "running")
         self.assertEqual(len(updated["running_tasks"]), 1)
 
+    def test_known_native_display_names_match_contract_ids_and_remain_auditable(self):
+        for required, visible in (
+            ("mcp__minimax__web_search", "mcp__minimax.web_search"),
+            ("mcp__web_history__check_web_history", "mcp__web_history.check_web_history"),
+        ):
+            with self.subTest(required=required):
+                result = DISPATCH.prepare_dispatch(
+                    self.state_path,
+                    workspace_root=self.root,
+                    task_key="search",
+                    attempt_id="attempt_001",
+                    required_tools=[required],
+                    available_tools=[visible],
+                    record_capability=False,
+                )
+                self.assertEqual(result["status"], "ready")
+                self.assertEqual(result["required_tools"], [required])
+                self.assertEqual(result["available_tools"], [visible])
+                self.assertEqual(result["missing_tools"], [])
+
+    def test_unknown_or_unrelated_dotted_display_name_cannot_satisfy_contract(self):
+        for required, visible in (
+            ("mcp__minimax__web_search", "mcp__minimax.other_tool"),
+            ("mcp__web_history__check_web_history", "mcp__web_history.other_tool"),
+            ("mcp__epo__search_patents", "mcp__epo.search_patents"),
+        ):
+            with self.subTest(required=required):
+                result = DISPATCH.prepare_dispatch(
+                    self.state_path,
+                    workspace_root=self.root,
+                    task_key="search",
+                    attempt_id="attempt_001",
+                    required_tools=[required],
+                    available_tools=[visible],
+                    record_capability=False,
+                )
+                self.assertEqual(result["status"], "capability_unavailable")
+                self.assertEqual(result["required_tools"], [required])
+                self.assertEqual(result["available_tools"], [visible])
+                self.assertEqual(result["missing_tools"], [required])
+
 
 if __name__ == "__main__":
     unittest.main()

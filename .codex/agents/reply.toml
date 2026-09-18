@@ -34,6 +34,3 @@ This is the complete binding contract for the `reply` Codex custom agent. Use on
 - `unassessable`：不返回 Markdown；由 coordinator 请求用户确认完整审查。
 
 '''
-
-[mcp_servers.minimax]
-enabled = false

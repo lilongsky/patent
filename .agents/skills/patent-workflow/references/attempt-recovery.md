@@ -34,7 +34,29 @@ python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{t
 
 预检返回 `repair_required` 时保持同一 task/session + 同一 attempt，按 `code`/`pointer` 修复同一个 `result.preflight.json` 后再 publish；相同 SHA 重试不耗修复额度，也不创建新 attempt。修复计数规则是：首次无效发布只记 baseline SHA、不计修复；之后最多 3 个内容变化且此前未见 SHA，重复 SHA 不计；第 3 个新 SHA 仍无效即 `repair_exhausted`。收到 `repair_exhausted` 或 `fatal` 立即停止并上报，不得新建 attempt 规避额度；只有 runtime 按现有对账规则终止时才进入中断恢复。
 
-runtime 已按现有对账规则确认终止后，若正式输出已存在且属于 Screen 全文队列误指向本 attempt 的 `result.preflight.json`，或 Paper 返回 `failed_mcp_unavailable`，协调者可用 `update_workflow_state.py --terminalize-runtime --terminal-status failed --allow-existing-invalid-output`，同时传入精确 state、revision、task、attempt、runtime ID 和 generation。该命令只将未选中的 running attempt 记为 failed 并清除 running marker，保留输出原始字节；不接受成功结果，不执行 manual accept，也不改变重试额度。其余已有输出仍按正常结果校验和恢复流程处理。
+runtime 已按现有对账规则确认终止后，若正式输出已存在且属于 Screen 全文队列误指向本 attempt 的 `result.preflight.json`、Paper 返回 `failed_mcp_unavailable`，或 Fetch 已返回与本 task/attempt 精确绑定的 `web_history_service_failure`（`external_document`/`web_search` 且没有成功全文或归档回执），协调者可用 `update_workflow_state.py --terminalize-runtime --terminal-status failed --allow-existing-invalid-output`，同时传入精确 state、revision、task、attempt、runtime ID 和 generation。该命令也支持一个窄的 Report 失败草稿例外：只接受 `task_key=report`、`agent=report`、未选中的 bound running attempt；attempt 必须已经登记 `result_sha256`，实际 attempt-local `report.md` 字节必须匹配，且现有 `validate_report_markdown(..., strict=True)` 必须重现至少一个错误。若该 running Report attempt 尚无 hash，协调者可先用现有 `--ops-json` 只添加实际 `report.md` SHA；该前置事务不得改变 status、selected_attempt 或 running marker。终止命令只将未选中的 running attempt 记为 failed、保存完整 `recovery_marker` 并清除 running marker，保留输出原始字节；不接受成功结果，不执行 manual accept，也不改变重试额度。其余已有输出仍按正常结果校验和恢复流程处理。
+
+Report 失败草稿不能通过 `--resume-interrupted` 或同一 session 继续验收。原生 resume 复用 runtime tuple 只证明执行连续性；若 resumed turn 继承 parent 的 `patent.coordinator` 等非 `patent.report` 模型别名，不能证明 Report 角色正确。旧 attempt 按上一段窄入口失败后，协调者保留旧 `report.md`/`report.json`，以旧 attempt 的 `report.json` 作为 `prepare_report_manifest.py --base-manifest` 的只读来源，创建下一个 attempt，使用 `patent.report` 原角色和新的 native runtime/session；新 draft 必须先通过同一个 `validate_report_markdown(..., strict=True)` API（包括“最终结论”和 `<!-- REPORT_END -->`）后，才可发布或选择。
+
+若一个已中断的 `report` attempt 没有正式 `report.md`、没有登记 `result_sha256`，但协调者已经独立确认原生 runtime 已终止且无法安全保持 `patent.report` 角色，协调者可使用仅限 Report 的受检收束入口，而不先伪造 `running` 再终止：
+
+```sh
+python3 scripts/update_workflow_state.py \
+  --state "{workspace_root}/workflow_state.json" \
+  --expected-revision <revision> \
+  --terminalize-interrupted-report \
+  --task-key report \
+  --attempt-id "{attempt_id}" \
+  --runtime-task-id "{runtime_task_id}" \
+  --runtime-generation <runtime_generation> \
+  --report-role-failure-reason role_alias_unrecoverable
+```
+
+该入口只接受未选中的 `interrupted` Report task、精确原 runtime pair、完整且一致的 `recovery_marker`、无该 task 的 running marker、无正式输出和无登记结果 SHA。它原子地把 task/attempt 置为 `failed`，保留原 `recovery_marker`、`report.json` 和其他 artifact，并记录 `report_role_recovery_failure`。其中 `coordinator_assertion` 只是协调者提供的 runtime/角色判断记录；helper 不连接、不查询也不声称验证 native runtime。其他 task、已有输出、已有 hash 或 marker/tuple 不一致都必须拒绝；收束后才可用新 native runtime/session 和 `agent_type=report` 登记下一 attempt。
+
+Paper 旧 ledger 的原生响应 provenance 缺陷使用独立的窄入口，不扩展上面的终态白名单：只有 native coordinator 可调用 `update_workflow_state.py --reject-paper-provenance`，并且必须显式传入同一 `state` revision、`task_key`、`attempt_id`、`runtime_task_id`、`runtime_generation`、预期 result SHA-256、绝对 native session JSONL 路径及其预期 SHA-256。入口只接受没有 `paper_call_capture_version` 的历史 `paper_call_ledger_version=1` Paper attempt；在锁内核对精确的 unselected running binding、completed result/ledger/raw 身份与哈希，然后只按该显式 session 的唯一 `session_meta.id`、`task_complete`、AMiner namespace/tool 顺序、canonical arguments hash 与 raw request 配对。至少一个完整可解析 provider JSON 必须和 raw record response 出现真实字段/值差异；缺 output、无法配对、审计叙述或只有截断输出都不能授权，唯一已配对的截断 call 可以被忽略而不阻断其他完整差异。
+
+成功时该入口原子地将 task/attempt 置为 `failed`、保持 `selected_attempt=null`、把完整 running marker 保存为 `recovery_marker` 并移除精确 marker，同时在 attempt 内保存 `paper_provenance_rejection`（reason code、结果/native SHA、差异 call id/ordinal 与值哈希路径）。它保留原 result、ledger、raw 字节，不增加 provider/substantive 计数、不 retry、不选择或接受结果；旧 `--terminalize-runtime` 规则保持不变。
 
 确认 runtime 终止且需要保留当前 attempt 时，终止 transaction 会把被移除的完整 running marker 原样写入 attempt 的 `recovery_marker`。`recovery_checkpoint.py` 返回的 `interrupted_attempts` 是后续动作指示；恢复入口对其中的 interrupted candidate 只依据 task/attempt 身份、原 runtime pair、受信路径和可选 tracking 判定。协调者必须用原 tuple 原子调用：
 

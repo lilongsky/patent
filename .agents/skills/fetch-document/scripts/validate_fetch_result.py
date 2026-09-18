@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import re
+import stat
 import sys
 import unicodedata
 import urllib.parse
@@ -61,6 +63,42 @@ USER_ASSERTION_BASIS_TYPES = {
     "renamed_filename_and_prior_user_explanation",
 }
 USER_ASSERTION_CASE_ASSOCIATION = "same_case_workspace"
+
+
+def _load_history_contract():
+    """Load the pure workflow history validator without service dependencies."""
+
+    contract_path = Path(__file__).resolve().parents[4] / "scripts" / "web_history_contract.py"
+    spec = importlib.util.spec_from_file_location("fetch_result_web_history_contract", contract_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("workflow web history contract is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _registered_history_attempt_dir(workspace_root: Path, value: object) -> Path | None:
+    if not isinstance(value, str) or not value or Path(value).is_absolute() or "\\" in value:
+        return None
+    relative = Path(value)
+    if any(part in {"", ".", ".."} for part in relative.parts):
+        return None
+    candidate = workspace_root / relative
+    try:
+        resolved = candidate.resolve(strict=True)
+        resolved.relative_to(workspace_root.resolve(strict=True))
+    except (OSError, ValueError):
+        return None
+    cursor = workspace_root
+    for part in relative.parts:
+        cursor = cursor / part
+        try:
+            info = cursor.lstat()
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            return None
+    return resolved
 
 
 def load_contract() -> dict:
@@ -141,7 +179,12 @@ def template_for_mode(
     origins = mode_contract.get("input_origins", [])
     if input_origin is not None and input_origin not in origins:
         raise ValueError(f"invalid input_origin for {mode}: {input_origin}")
-    fields = contract["common_required"] + mode_contract["required"] + mode_contract.get("identity_fields", [])
+    fields = (
+        contract["common_required"]
+        + mode_contract["required"]
+        + mode_contract.get("identity_fields", [])
+        + mode_contract.get("optional", [])
+    )
     template = {field: None for field in fields}
     template["mode"] = mode
     if "input_origin" in template:
@@ -518,6 +561,7 @@ def validate_result(
     fulltext_output_file: str | None, workspace_root: Path, result_file: Path | None = None,
     *, allow_legacy_comparative: bool = True, expected_input_origin: str | None = None,
     registered_attempt: dict | None = None,
+    workflow_state: dict | None = None,
 ) -> list[str]:
     errors: list[str] = []
     if not workspace_root.is_absolute():
@@ -981,7 +1025,7 @@ def validate_result(
             errors.append("web_search external_document requires web_search_binding")
         if isinstance(web_binding, dict) and result.get("source_type") != "web_search":
             errors.append("web_search_binding requires source_type=web_search")
-        if method in {"exact_url", "exact_url_pdf_ocr"}:
+        if method in {"exact_url", "exact_url_pdf_ocr", "archive_snapshot", "archive_snapshot_pdf_ocr"}:
             parsed = urllib.parse.urlsplit(source_path) if isinstance(source_path, str) else None
             valid_url = (
                 isinstance(source_path, str)
@@ -992,7 +1036,7 @@ def validate_result(
             )
             if not valid_url:
                 errors.append("exact URL external_document requires an absolute HTTP(S) source_path")
-            elif method == "exact_url" and not web_bound:
+            elif method in {"exact_url", "archive_snapshot", "archive_snapshot_pdf_ocr"} and not web_bound:
                 errors.append("exact_url is reserved for a bound WebSearch candidate")
             elif method == "exact_url_pdf_ocr" and not web_bound and parsed.scheme.casefold() != "https":
                 # Preserve the historical external-document contract for
@@ -1063,6 +1107,86 @@ def validate_result(
                 errors.append(f"identity_check missing: {', '.join(missing_identity)}")
     elif result.get("file_path") is not None:
         errors.append("non-success result requires null file_path")
+
+    # History-enabled external documents are validated by the same pure
+    # receipt contract used by the workflow validator.  A standalone call has
+    # no authoritative case cutoff/attempt binding, so it must fail clearly
+    # instead of treating the optional result fields as a complete check.
+    if mode == "external_document":
+        try:
+            history = _load_history_contract()
+        except Exception as exc:
+            if history_enabled := (
+                result.get("web_history_contract_version") is not None
+                or result.get("archive_evidence") is not None
+                or result.get("method") in {"archive_snapshot", "archive_snapshot_pdf_ocr"}
+            ):
+                errors.append(f"history-enabled Fetch cannot load workflow history contract: {exc}")
+        else:
+            strict_history_dispatch = (
+                isinstance(registered_attempt, dict)
+                and registered_attempt.get("history_dispatch_version") == history.HISTORY_DISPATCH_VERSION
+            )
+            if history.history_enabled(result) or strict_history_dispatch:
+                if not isinstance(workflow_state, dict) or not isinstance(registered_attempt, dict):
+                    errors.append(
+                        "history-enabled Fetch requires workflow_state and registered attempt context"
+                    )
+                else:
+                    attempt_dir = _registered_history_attempt_dir(
+                        workspace_root,
+                        registered_attempt.get("attempt_dir"),
+                    )
+                    if attempt_dir is None:
+                        errors.append(
+                            "history-enabled Fetch requires a safe registered attempt_dir"
+                        )
+                    elif result_file is None:
+                        errors.append(
+                            "history-enabled Fetch requires its registered result_file"
+                        )
+                    else:
+                        projection = None
+                        if strict_history_dispatch:
+                            tasks = workflow_state.get("tasks")
+                            registered_task = tasks.get(task_key) if isinstance(tasks, dict) else None
+                            projection = history.validate_history_dispatch(
+                                workspace_root,
+                                workflow_state,
+                                registered_task if isinstance(registered_task, dict) else None,
+                                registered_attempt,
+                                result=result,
+                                errors=errors,
+                            )
+                            cutoff = workflow_state.get("prior_art_cutoff_date")
+                            if isinstance(projection, dict) and isinstance(cutoff, str):
+                                projection = history.derive_post_fetch_history_dispatch(
+                                    projection,
+                                    result,
+                                    prior_art_cutoff_date=cutoff,
+                                    label=f"{result_file}: postFetch",
+                                    errors=errors,
+                                )
+                        expected_query = projection.get("historical_query") if isinstance(projection, dict) else None
+                        trigger = projection.get("historical_trigger") if isinstance(projection, dict) else None
+                        high_only = (
+                            strict_history_dispatch
+                            and isinstance(trigger, dict)
+                            and trigger.get("high_relevance") is True
+                            and trigger.get("page_claim_before_cutoff") is not True
+                        )
+                        history.validate_history_fetch(
+                            workspace_root,
+                            attempt_dir,
+                            result_file,
+                            result,
+                            workflow_state,
+                            attempt=registered_attempt,
+                            expected_query=expected_query if isinstance(expected_query, dict) else None,
+                            require_receipt=isinstance(expected_query, dict),
+                            require_selected=high_only and result.get("status") == "success",
+                            errors=errors,
+                        )
     return errors
 
 
@@ -1102,10 +1226,30 @@ def main() -> int:
     except (OSError, json.JSONDecodeError) as exc:
         print(f"invalid result JSON: {exc}", file=sys.stderr)
         return 1
+    workflow_state = None
+    registered_attempt = None
+    state_path = args.workspace_root / "workflow_state.json"
+    try:
+        state_value = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        state_value = None
+    if isinstance(state_value, dict):
+        workflow_state = state_value
+        tasks = state_value.get("tasks")
+        task = tasks.get(args.task_key) if isinstance(tasks, dict) else None
+        attempts = task.get("attempts") if isinstance(task, dict) else None
+        matches = [
+            item for item in attempts
+            if isinstance(item, dict) and item.get("attempt_id") == args.attempt_id
+        ] if isinstance(attempts, list) else []
+        if len(matches) == 1:
+            registered_attempt = matches[0]
     errors = validate_result(
         result, args.mode, args.task_key, args.attempt_id,
         args.fulltext_output_file, args.workspace_root, args.result_file,
         allow_legacy_comparative=False, expected_input_origin=args.input_origin,
+        registered_attempt=registered_attempt,
+        workflow_state=workflow_state,
     )
     if errors:
         print("\n".join(errors), file=sys.stderr)

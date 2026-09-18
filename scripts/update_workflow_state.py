@@ -29,6 +29,13 @@ _SECURITY_SPEC = importlib.util.spec_from_file_location(
 assert _SECURITY_SPEC and _SECURITY_SPEC.loader
 REPLY_SECURITY = importlib.util.module_from_spec(_SECURITY_SPEC)
 _SECURITY_SPEC.loader.exec_module(REPLY_SECURITY)
+_PROVENANCE_SPEC = importlib.util.spec_from_file_location(
+    "workflow_paper_provenance_rejection",
+    ROOT / "scripts" / "paper_provenance_rejection.py",
+)
+assert _PROVENANCE_SPEC and _PROVENANCE_SPEC.loader
+PAPER_PROVENANCE = importlib.util.module_from_spec(_PROVENANCE_SPEC)
+_PROVENANCE_SPEC.loader.exec_module(PAPER_PROVENANCE)
 REPLY_STAGE_TASK_ROOT_RE = re.compile(
     r"^/tasks/(?:(?:amendment-review|reply-review-precheck|reply-review|reply)(?:~1|:)oa_\d{2}"
     r"|case-document(?:~1|:)oa_\d{2}(?:~1|:)[a-z][a-z0-9_]*"
@@ -37,6 +44,8 @@ REPLY_STAGE_TASK_ROOT_RE = re.compile(
     r"|reply-judge(?:~1|:)oa_\d{2})$"
 )
 RECOVERY_MARKER_FIELD = "recovery_marker"
+REPORT_ROLE_RECOVERY_FAILURE_FIELD = "report_role_recovery_failure"
+REPORT_ROLE_RECOVERY_REASON = "role_alias_unrecoverable"
 REPLY_V1_TASK_KEY_RE = re.compile(
     r"^(?:(?:amendment-review|reply-review-precheck|reply-review|reply):oa_\d{2}"
     r"|case-document:oa_\d{2}:[a-z][a-z0-9_]*"
@@ -68,6 +77,11 @@ MANUAL_ACCEPT_COPY_SCOPES = frozenset({"retry_limit", "attempt_copy", "manual_ac
 VALIDATOR_REVALIDATION_SCOPE = frozenset({"validator_revalidation"})
 RECOVERY_VERSION = 1
 RUNTIME_BINDING_FIELDS = ("runtime_task_id", "runtime_generation")
+HISTORY_DISPATCH_FIELDS = (
+    "history_dispatch_version",
+    "historical_trigger",
+    "historical_query",
+)
 COMPARATIVE_FETCH_TASK_RE = re.compile(r"^fetch_(?!NPL_).+$")
 FETCH_INPUT_ORIGINS = frozenset({
     "screen_selected", "user_publication_id", "user_local_pdf",
@@ -157,6 +171,29 @@ def apply_operations(state: dict[str, Any], operations: object) -> None:
                 del parent[index]
         else:
             raise ValueError(f"path is not a container: {pointer!r}")
+
+
+def _validate_pending_gap_route_projection(state: dict[str, Any]) -> None:
+    """Reject a new-profile pending-search state without a source route.
+
+    This is deliberately narrower than the workflow validator.  It only
+    prevents the state transition that made ``search_work_pending=true``
+    persist with no route at all; route shape and source semantics remain the
+    validator's responsibility.  Checking the projected state allows one
+    patch transaction to add a route and set the pending flag, and also lets
+    an existing invalid checkpoint be repaired atomically.
+    """
+    contract_version = state.get("contract_version")
+    if type(contract_version) is not int or contract_version < 5:
+        return
+    if state.get("search_work_pending") is not True:
+        return
+    routes = state.get("gap_source_routes")
+    if not isinstance(routes, dict) or not routes:
+        raise ValueError(
+            "GAP_SOURCE_ROUTE_REQUIRED: contract>=5 projected "
+            "search_work_pending=true requires a non-empty gap_source_routes object"
+        )
 
 
 def json_pointer_token(value: str) -> str:
@@ -786,6 +823,7 @@ def _update_state(
     _allow_runtime_terminalization: tuple[str, str, str, int, str] | None = None,
     _allow_unbound_prelaunch_interrupt: tuple[str, str, str] | None = None,
     _allow_interrupted_resume: tuple[str, str, str, int] | None = None,
+    _allow_interrupted_report_failure: tuple[str, str, str, int, str] | None = None,
 ) -> int:
     parent_fd = _open_state_parent(state_path)
     created_root_snapshots: list[Path] = []
@@ -819,6 +857,7 @@ def _update_state(
             original,
             revalidated_attempts=revalidated_attempts,
             resumed_attempt=_allow_interrupted_resume,
+            interrupted_report_failure=_allow_interrupted_report_failure,
         )
         validate_user_accepted_attempt_copy_operations(state_path, original, operations)
         if isinstance(operations, list):
@@ -833,6 +872,8 @@ def _update_state(
             ]
         previous_state = json.loads(json.dumps(original))
         apply_operations(original, operations)
+        _validate_fetch_selection_projection(state_path, previous_state, original)
+        _validate_pending_gap_route_projection(original)
         validate_runtime_binding_transition(
             previous_state,
             original,
@@ -969,6 +1010,7 @@ def reject_immutable_attempt_status_operations(
     operations: object, state: dict[str, Any] | None = None,
     *, revalidated_attempts: set[tuple[str, str]] = frozenset(),
     resumed_attempt: tuple[str, str, str, int] | None = None,
+    interrupted_report_failure: tuple[str, str, str, int, str] | None = None,
 ) -> None:
     """Keep generic patches from reviving historical attempts."""
     if not isinstance(operations, list) or not isinstance(state, dict):
@@ -1008,6 +1050,14 @@ def reject_immutable_attempt_status_operations(
                 and (task_key, attempt_id) == resumed_attempt[:2]
                 and len(matches) == 1
                 and matches[0].get("status") == "running"
+            ):
+                continue
+            if (
+                status == "interrupted"
+                and interrupted_report_failure is not None
+                and (task_key, attempt_id) == interrupted_report_failure[:2]
+                and len(matches) == 1
+                and matches[0].get("status") == "failed"
             ):
                 continue
             allowed = {"failed"} if status == "failed" else {"interrupted", "late_completed"}
@@ -1123,6 +1173,9 @@ def validate_runtime_binding_transition(
                 raise ValueError(f"task attempt {key!r}: input_origin is immutable")
             continue
         before, after = attempts[0], projected_matches[0]
+        for field in HISTORY_DISPATCH_FIELDS:
+            if field in before and after.get(field) != before.get(field):
+                raise ValueError(f"task attempt {key!r}: {field} is immutable")
         if ("input_origin" in before) != ("input_origin" in after):
             raise ValueError(f"task attempt {key!r}: input_origin is immutable")
         if "input_origin" not in before:
@@ -2184,6 +2237,161 @@ def resume_interrupted_attempt(
     )
 
 
+def terminalize_interrupted_report_failure(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+    runtime_task_id: str,
+    runtime_generation: int,
+    reason_code: str,
+) -> int:
+    """Close one interrupted Report attempt after coordinator role-recovery failure.
+
+    The coordinator must have independently confirmed that the native runtime
+    is terminated and that the original Report role cannot be resumed safely.
+    This helper does not inspect or verify the native runtime; it only checks
+    the immutable state tuple and records the coordinator's bounded reason.
+    It deliberately does not reactivate the attempt, remove its recovery
+    marker, or accept any output.
+    """
+    if task_key != "report":
+        raise ValueError("interrupted Report failure requires task_key=report")
+    if reason_code != REPORT_ROLE_RECOVERY_REASON:
+        raise ValueError(
+            f"interrupted Report failure requires reason_code={REPORT_ROLE_RECOVERY_REASON!r}"
+        )
+    if not all(
+        isinstance(value, str) and value.strip()
+        for value in (task_key, attempt_id, runtime_task_id)
+    ):
+        raise ValueError("interrupted Report failure identity must use non-empty strings")
+    if type(runtime_generation) is not int or runtime_generation < 1:
+        raise ValueError("runtime_generation must be a positive integer")
+    authorization = (
+        task_key,
+        attempt_id,
+        runtime_task_id,
+        runtime_generation,
+        reason_code,
+    )
+
+    def build_operations(state: dict[str, Any]) -> object:
+        tasks = state.get("tasks")
+        running = state.get("running_tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if not isinstance(task, dict) or not isinstance(running, list):
+            raise ValueError("interrupted Report failure requires tasks/running_tasks")
+        if task.get("agent") != "report":
+            raise ValueError("interrupted Report failure requires agent=report")
+        if task.get("status") != "interrupted" or task.get("selected_attempt") is not None:
+            raise ValueError(
+                "interrupted Report failure requires an unselected interrupted task"
+            )
+
+        attempts = task.get("attempts")
+        matches = [
+            (index, item)
+            for index, item in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+        ]
+        if len(matches) != 1:
+            raise ValueError("interrupted Report failure requires one exact attempt")
+        attempt_index, attempt = matches[0]
+        if attempt.get("status") != "interrupted":
+            raise ValueError("interrupted Report failure requires an interrupted attempt")
+        if any(
+            isinstance(item, dict) and item.get("status") == "running"
+            for item in attempts if isinstance(attempts, list)
+        ):
+            raise ValueError("interrupted Report failure requires no running Report attempt")
+        if any(
+            isinstance(item, dict) and item.get("task_key") == task_key
+            for item in running
+        ):
+            raise ValueError("interrupted Report failure requires no running Report marker")
+
+        binding = _runtime_binding(attempt, "interrupted Report failure attempt")
+        if binding != (runtime_task_id, runtime_generation):
+            raise ValueError("interrupted Report failure runtime tuple does not match attempt")
+        marker = attempt.get(RECOVERY_MARKER_FIELD)
+        if not isinstance(marker, dict):
+            raise ValueError("interrupted Report failure requires the saved recovery marker")
+        for field, expected in (
+            ("task_key", task_key),
+            ("agent", "report"),
+            ("attempt_id", attempt_id),
+            ("attempt_dir", attempt.get("attempt_dir")),
+            ("output_file", attempt.get("output_file")),
+            ("input_files", attempt.get("input_files")),
+            ("status", "running"),
+        ):
+            if marker.get(field) != expected:
+                raise ValueError(
+                    "interrupted Report failure recovery marker does not exactly match attempt"
+                )
+        if _runtime_binding(marker, "interrupted Report failure recovery marker") != binding:
+            raise ValueError(
+                "interrupted Report failure recovery marker runtime tuple does not match"
+            )
+        if REPORT_ROLE_RECOVERY_FAILURE_FIELD in attempt:
+            raise ValueError("interrupted Report failure reason is already recorded")
+        if attempt.get("result_sha256") is not None:
+            raise ValueError(
+                "interrupted Report failure requires no registered result SHA-256"
+            )
+
+        output_file = attempt.get("output_file")
+        if not isinstance(output_file, str) or Path(output_file).suffix.casefold() != ".md":
+            raise ValueError("interrupted Report failure requires an attempt-local Markdown output")
+        try:
+            REPLY_SECURITY.validate_root_selected_attempt(
+                state_path.parent,
+                task_key,
+                attempt_id,
+                attempt.get("attempt_dir"),
+                output_file,
+                label="interrupted Report failure",
+            )
+            # Opening the parent through the existing descriptor-bound helper
+            # protects the absent-output check from untrusted parent links.
+            with REPLY_SECURITY.open_parent(
+                state_path.parent, output_file, create=False
+            ) as (parent_fd, leaf):
+                try:
+                    os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise ValueError(
+                        "interrupted Report failure requires output_file to be absent"
+                    )
+        except REPLY_SECURITY.SecurityError as exc:
+            raise ValueError("interrupted Report failure output_file is invalid") from exc
+
+        task_token = json_pointer_token(task_key)
+        attempt_path = f"/tasks/{task_token}/attempts/{attempt_index}"
+        return [
+            {"op": "replace", "path": f"/tasks/{task_token}/status", "value": "failed"},
+            {"op": "replace", "path": f"{attempt_path}/status", "value": "failed"},
+            {
+                "op": "add",
+                "path": f"{attempt_path}/{REPORT_ROLE_RECOVERY_FAILURE_FIELD}",
+                "value": {
+                    "reason_code": reason_code,
+                    "coordinator_assertion": "native_runtime_terminated_role_not_recoverable",
+                },
+            },
+        ]
+
+    return _update_state(
+        state_path,
+        expected_revision,
+        build_operations,
+        _allow_interrupted_report_failure=authorization,
+    )
+
+
 def _screen_output_has_preflight_queue_pointer(
     root: Path,
     task_key: str,
@@ -2238,6 +2446,166 @@ def _paper_output_is_terminal_failure(
         return False
     error = payload.get("error")
     return isinstance(error, dict) and error.get("code") == "failed_mcp_unavailable"
+
+
+_REPORT_VALIDATOR: Any | None = None
+
+
+def _load_report_validator() -> Any:
+    """Load the existing strict Report validator only when this gate is used."""
+    global _REPORT_VALIDATOR
+    if _REPORT_VALIDATOR is None:
+        validator_spec = importlib.util.spec_from_file_location(
+            "workflow_report_validator_for_terminalization",
+            ROOT / "scripts" / "validate_workflow_contract.py",
+        )
+        if validator_spec is None or validator_spec.loader is None:
+            raise ValueError("Report validator is unavailable")
+        validator = importlib.util.module_from_spec(validator_spec)
+        validator_spec.loader.exec_module(validator)
+        _REPORT_VALIDATOR = validator
+    return _REPORT_VALIDATOR
+
+
+def _report_output_is_invalid_draft(
+    root: Path,
+    task_key: str,
+    attempt_id: str,
+    task: dict[str, Any],
+    attempt: dict[str, Any],
+    state: dict[str, Any],
+) -> bool:
+    """Recognize one bound Report draft that the strict validator rejects.
+
+    This is deliberately narrower than a generic existing-output exception:
+    only the root Report task is eligible, its registered output hash must
+    match the immutable Markdown bytes, and the existing strict Report
+    validator must reproduce at least one error.  A valid report therefore
+    cannot be terminalized through this path.
+    """
+    if task_key != "report" or task.get("agent") != "report":
+        return False
+    output_file = attempt.get("output_file")
+    registered_hash = attempt.get("result_sha256")
+    if (
+        not isinstance(output_file, str)
+        or Path(output_file).suffix.casefold() != ".md"
+        or not isinstance(registered_hash, str)
+        or SHA256_RE.fullmatch(registered_hash) is None
+    ):
+        return False
+    try:
+        _attempt_dir, output_path = REPLY_SECURITY.validate_root_selected_attempt(
+            root,
+            task_key,
+            attempt_id,
+            attempt.get("attempt_dir"),
+            output_file,
+            label="Report terminalization output",
+        )
+        before = REPLY_SECURITY.read_relative(root, output_file, "Report terminalization output")
+        if before.digest != registered_hash:
+            return False
+        validator = _load_report_validator()
+        errors: list[str] = []
+        validator.validate_report_markdown(
+            output_path,
+            errors,
+            state=state,
+            task_dir=root,
+            strict=True,
+        )
+        after = REPLY_SECURITY.read_relative(root, output_file, "Report terminalization output")
+        return before.digest == after.digest and bool(errors)
+    except (OSError, ValueError, REPLY_SECURITY.SecurityError):
+        return False
+
+
+def _fetch_output_web_history_service_failure_snapshot(
+    root: Path,
+    task_key: str,
+    attempt_id: str,
+    attempt: dict[str, Any],
+    task: dict[str, Any] | None = None,
+) -> Any | None:
+    """Recognize one attempt-bound Fetch failure with no successful evidence.
+
+    This is deliberately narrower than a generic failed Fetch result.  The
+    output already exists, so terminalization may only preserve it when the
+    result identifies the exact attempt and reports the observed Web History
+    service failure before any body or receipt was produced.
+    """
+    if task is not None and task.get("agent") != "fetch":
+        return None
+    output_file = attempt.get("output_file")
+    if not isinstance(output_file, str):
+        return None
+    try:
+        snapshot = REPLY_SECURITY.read_relative(root, output_file, "Fetch output")
+        payload = REPLY_SECURITY.parse_json(snapshot, "Fetch output")
+    except REPLY_SECURITY.SecurityError:
+        return None
+    if (
+        not isinstance(payload, dict)
+        or payload.get("task_key") != task_key
+        or payload.get("attempt_id") != attempt_id
+        or payload.get("status") != "failed"
+        or payload.get("error_code") != "web_history_service_failure"
+        or payload.get("mode") != "external_document"
+        or payload.get("source_type") != "web_search"
+    ):
+        return None
+
+    # When state carries the corresponding identity fields, bind them too;
+    # older fixtures may omit these optional task metadata fields.
+    if task is not None:
+        for result_field, task_field in (
+            ("task_id", "doc_id"),
+            ("external_doc_id", "external_doc_id"),
+            ("mode", "mode"),
+            ("source_type", "source_type"),
+        ):
+            expected = task.get(task_field)
+            if expected is not None and payload.get(result_field) != expected:
+                return None
+
+    # A typed service failure is preservable only before a successful body or
+    # archive receipt exists.  Null/absent fields are acceptable; any pointer
+    # or hash for a successful body/receipt makes the result ineligible.
+    for field in (
+        "file_path",
+        "char_count",
+        "content_sha256",
+        "fulltext_file",
+        "fulltext_sha256",
+        "selected_fulltext_file",
+        "selected_fulltext_sha256",
+        "ocr_bridge",
+        "archive_evidence",
+        "receipt_file",
+        "receipt_sha256",
+        "receipt_path",
+        "receipt_hash",
+        "result_file",
+        "result_sha256",
+        "selected_snapshot_id",
+        "selected_snapshot",
+    ):
+        if payload.get(field) is not None:
+            return None
+    return snapshot
+
+
+def _fetch_output_is_web_history_service_failure(
+    root: Path,
+    task_key: str,
+    attempt_id: str,
+    attempt: dict[str, Any],
+    task: dict[str, Any] | None = None,
+) -> bool:
+    return _fetch_output_web_history_service_failure_snapshot(
+        root, task_key, attempt_id, attempt, task
+    ) is not None
 
 
 def terminalize_runtime_task(
@@ -2304,6 +2672,7 @@ def terminalize_runtime_task(
         if RECOVERY_MARKER_FIELD in attempt:
             raise ValueError("runtime terminalization attempt already has a recovery marker")
         output_file = attempt.get("output_file")
+        fetch_output_snapshot = None
         try:
             REPLY_SECURITY.validate_root_selected_attempt(
                 state_path.parent,
@@ -2313,6 +2682,11 @@ def terminalize_runtime_task(
                 output_file,
                 label="runtime terminalization",
             )
+            REPLY_SECURITY.make_directory(
+                state_path.parent,
+                attempt.get("attempt_dir"),
+                exist_ok=True,
+            )
             with REPLY_SECURITY.open_parent(
                 state_path.parent, output_file, create=False
             ) as (parent_fd, leaf):
@@ -2321,36 +2695,72 @@ def terminalize_runtime_task(
                 except FileNotFoundError:
                     pass
                 else:
+                    screen_output_valid = (
+                        task.get("agent") == "screen"
+                        and _screen_output_has_preflight_queue_pointer(
+                            state_path.parent,
+                            task_key,
+                            attempt_id,
+                            attempt,
+                        )
+                    )
+                    paper_output_valid = (
+                        task.get("agent") == "paper"
+                        and _paper_output_is_terminal_failure(
+                            state_path.parent,
+                            task_key,
+                            attempt_id,
+                            attempt,
+                        )
+                    )
+                    report_output_invalid = (
+                        allow_existing_invalid_output
+                        and _report_output_is_invalid_draft(
+                            state_path.parent,
+                            task_key,
+                            attempt_id,
+                            task,
+                            attempt,
+                            state,
+                        )
+                    )
+                    if task.get("agent") == "fetch":
+                        fetch_output_snapshot = _fetch_output_web_history_service_failure_snapshot(
+                            state_path.parent,
+                            task_key,
+                            attempt_id,
+                            attempt,
+                            task,
+                        )
                     if not (
                         allow_existing_invalid_output
                         and (
-                            (
-                                task.get("agent") == "screen"
-                                and _screen_output_has_preflight_queue_pointer(
-                                    state_path.parent,
-                                    task_key,
-                                    attempt_id,
-                                    attempt,
-                                )
-                            )
-                            or (
-                                task.get("agent") == "paper"
-                                and _paper_output_is_terminal_failure(
-                                    state_path.parent,
-                                    task_key,
-                                    attempt_id,
-                                    attempt,
-                                )
-                            )
+                            screen_output_valid
+                            or paper_output_valid
+                            or report_output_invalid
+                            or fetch_output_snapshot is not None
                         )
                     ):
                         raise ValueError(
                             "runtime terminalization requires output_file to be absent"
                         )
+                    if fetch_output_snapshot is not None:
+                        registered_hash = attempt.get("result_sha256")
+                        if registered_hash is not None and registered_hash != fetch_output_snapshot.digest:
+                            raise ValueError(
+                                "Fetch Web History failure output SHA-256 does not match state"
+                            )
         except REPLY_SECURITY.SecurityError as exc:
             raise ValueError("runtime terminalization output_file is invalid") from exc
         task_token = json_pointer_token(task_key)
-        return [
+        operations = []
+        if fetch_output_snapshot is not None and attempt.get("result_sha256") is None:
+            operations.append({
+                "op": "add",
+                "path": f"/tasks/{task_token}/attempts/{attempt_index}/result_sha256",
+                "value": fetch_output_snapshot.digest,
+            })
+        operations.extend([
             {"op": "replace", "path": f"/tasks/{task_token}/status", "value": terminal_status},
             {
                 "op": "replace",
@@ -2363,7 +2773,89 @@ def terminalize_runtime_task(
                 "value": json.loads(json.dumps(marker, ensure_ascii=False)),
             },
             {"op": "remove", "path": f"/running_tasks/{marker_index}"},
+        ])
+        return operations
+
+    return _update_state(
+        state_path,
+        expected_revision,
+        build_operations,
+        _allow_runtime_terminalization=authorization,
+    )
+
+
+def reject_paper_provenance(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+    runtime_task_id: str,
+    runtime_generation: int,
+    expected_result_sha256: str,
+    native_session: str,
+    expected_native_sha256: str,
+) -> int:
+    """Atomically reject one old-ledger Paper result after native proof.
+
+    This is intentionally separate from ``terminalize_runtime_task``.  The
+    latter keeps its historical output whitelist; this mode has its own
+    Paper-only proof and never accepts a caller-supplied failure reason.
+    """
+    authorization = (
+        task_key, attempt_id, runtime_task_id, runtime_generation, "failed",
+    )
+
+    def build_operations(state: dict[str, Any]) -> object:
+        tasks = state.get("tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if not isinstance(task, dict):
+            raise ValueError("Paper provenance rejection requires an exact task")
+        attempts = task.get("attempts")
+        matches = [
+            (index, item)
+            for index, item in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(item, dict) and item.get("attempt_id") == attempt_id
         ]
+        running = state.get("running_tasks")
+        marker_matches = [
+            (index, item)
+            for index, item in enumerate(running if isinstance(running, list) else [])
+            if isinstance(item, dict)
+            and item.get("task_key") == task_key
+            and item.get("attempt_id") == attempt_id
+        ]
+        if len(matches) != 1 or len(marker_matches) != 1:
+            raise ValueError("Paper provenance rejection requires one exact attempt and marker")
+        attempt_index, attempt = matches[0]
+        marker_index, marker = marker_matches[0]
+        if RECOVERY_MARKER_FIELD in attempt:
+            raise ValueError("Paper provenance rejection attempt already has a recovery marker")
+        if "paper_provenance_rejection" in attempt:
+            raise ValueError("Paper provenance rejection metadata already exists")
+        evidence = PAPER_PROVENANCE.verify_paper_provenance(
+            state_root=state_path.parent,
+            state=state,
+            task_key=task_key,
+            attempt_id=attempt_id,
+            runtime_task_id=runtime_task_id,
+            runtime_generation=runtime_generation,
+            expected_result_sha256=expected_result_sha256,
+            native_session=native_session,
+            expected_native_sha256=expected_native_sha256,
+        )
+        task_token = json_pointer_token(task_key)
+        attempt_path = f"/tasks/{task_token}/attempts/{attempt_index}"
+        selected_path = f"/tasks/{task_token}/selected_attempt"
+        selected_operation = "replace" if "selected_attempt" in task else "add"
+        operations: list[dict[str, Any]] = [
+            {"op": "replace", "path": f"/tasks/{task_token}/status", "value": "failed"},
+            {"op": "replace", "path": f"{attempt_path}/status", "value": "failed"},
+            {"op": "add", "path": f"{attempt_path}/{RECOVERY_MARKER_FIELD}", "value": json.loads(json.dumps(marker, ensure_ascii=False))},
+            {"op": "add", "path": f"{attempt_path}/paper_provenance_rejection", "value": evidence},
+            {"op": selected_operation, "path": selected_path, "value": None},
+            {"op": "remove", "path": f"/running_tasks/{marker_index}"},
+        ]
+        return operations
 
     return _update_state(
         state_path,
@@ -2550,6 +3042,72 @@ def _root_selection_snapshot_operations(
         if created is not None:
             created.extend(created_paths)
     return extra
+
+
+def _validate_fetch_selection_projection(
+    state_path: Path,
+    previous_state: dict[str, Any],
+    projected_state: dict[str, Any],
+) -> None:
+    """Reject a new Fetch selected pointer unless its result is successful.
+
+    The full workflow validator performs the same semantic gate after a
+    state has been written.  The generic JSON-patch path must enforce the
+    narrow selection invariant while the transaction is still locked so a
+    partial archive result cannot be published as selected first.
+    """
+    previous_tasks = previous_state.get("tasks") if isinstance(previous_state.get("tasks"), dict) else {}
+    projected_tasks = projected_state.get("tasks") if isinstance(projected_state.get("tasks"), dict) else {}
+    root = state_path.parent
+    for task_key, task in projected_tasks.items():
+        if not isinstance(task_key, str) or not isinstance(task, dict) or task.get("agent") != "fetch":
+            continue
+        selected = task.get("selected_attempt")
+        previous_task = previous_tasks.get(task_key) if isinstance(previous_tasks, dict) else None
+        previous_selected = previous_task.get("selected_attempt") if isinstance(previous_task, dict) else None
+        if selected is None or selected == previous_selected:
+            continue
+        if not isinstance(selected, str) or not selected:
+            raise ValueError(f"Fetch selection {task_key!r}: selected attempt must be a non-empty string")
+        attempts = task.get("attempts")
+        matches = [
+            (index, attempt)
+            for index, attempt in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(attempt, dict) and attempt.get("attempt_id") == selected
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"Fetch selection {task_key!r}: selected attempt is not unique")
+        _index, attempt = matches[0]
+        if attempt.get("status") not in {"completed", "late_completed"}:
+            raise ValueError(f"Fetch selection {task_key!r}: selected attempt is incomplete")
+        output_file = attempt.get("output_file")
+        try:
+            REPLY_SECURITY.validate_root_selected_attempt(
+                root,
+                task_key,
+                selected,
+                attempt.get("attempt_dir"),
+                output_file,
+                label=f"Fetch selection {task_key}",
+            )
+            snapshot = REPLY_SECURITY.read_relative(root, output_file, f"Fetch selection {task_key}")
+            payload = REPLY_SECURITY.parse_json(snapshot, f"Fetch selection {task_key}")
+            REPLY_SECURITY.validate_root_selected_attempt(
+                root,
+                task_key,
+                selected,
+                attempt.get("attempt_dir"),
+                output_file,
+                payload=payload,
+                label=f"Fetch selection {task_key}",
+            )
+        except REPLY_SECURITY.SecurityError as exc:
+            raise ValueError(f"Fetch selection {task_key!r}: result is not safely readable") from exc
+        expected_hash = attempt.get("result_sha256")
+        if expected_hash is not None and snapshot.digest != expected_hash:
+            raise ValueError(f"Fetch selection {task_key!r}: result SHA-256 mismatch")
+        if payload.get("status") != "success":
+            raise ValueError(f"Fetch selection {task_key!r}: selected result status must be success")
 
 
 def _running_marker_is_protected(
@@ -2826,6 +3384,12 @@ def main() -> int:
     mode.add_argument("--ops-json")
     mode.add_argument("--bind-runtime", action="store_true")
     mode.add_argument("--terminalize-runtime", action="store_true")
+    mode.add_argument(
+        "--terminalize-interrupted-report",
+        dest="terminalize_interrupted_report",
+        action="store_true",
+    )
+    mode.add_argument("--reject-paper-provenance", action="store_true")
     mode.add_argument("--record-capability-unavailable", action="store_true")
     mode.add_argument("--resume-interrupted", dest="resume_interrupted", action="store_true")
     parser.add_argument("--task-key")
@@ -2834,19 +3398,34 @@ def main() -> int:
     parser.add_argument("--runtime-generation", type=int)
     parser.add_argument("--terminal-status", choices=("failed", "interrupted"))
     parser.add_argument(
+        "--report-role-failure-reason",
+        choices=(REPORT_ROLE_RECOVERY_REASON,),
+    )
+    parser.add_argument("--expected-result-sha256")
+    parser.add_argument("--native-session")
+    parser.add_argument("--expected-native-sha256")
+    parser.add_argument(
         "--missing-tool", action="append", default=[],
         help="required tool unavailable for --record-capability-unavailable (repeatable)",
     )
     parser.add_argument("--branch")
     parser.add_argument(
         "--allow-existing-invalid-output", action="store_true",
-        help="with --terminalize-runtime --terminal-status failed, preserve a recognized Screen preflight-pointer or Paper MCP-failure output",
+        help="with --terminalize-runtime --terminal-status failed, preserve a recognized Screen preflight-pointer, Paper MCP-failure, Fetch Web History service-failure, or strictly validator-failed Report draft",
     )
     args = parser.parse_args()
     try:
         if args.bind_runtime:
-            if args.terminal_status is not None or args.allow_existing_invalid_output:
+            if (
+                args.terminal_status is not None
+                or args.allow_existing_invalid_output
+                or args.report_role_failure_reason is not None
+            ):
                 raise ValueError("--terminal-status requires --terminalize-runtime")
+            if any(value is not None for value in (
+                args.expected_result_sha256, args.native_session, args.expected_native_sha256,
+            )):
+                raise ValueError("Paper provenance arguments require --reject-paper-provenance")
             if args.missing_tool or args.branch is not None:
                 raise ValueError("capability checkpoint arguments require --record-capability-unavailable")
             if any(value is None for value in (args.task_key, args.attempt_id, args.runtime_task_id)):
@@ -2884,8 +3463,16 @@ def main() -> int:
                     "--resume-interrupted requires --task-key, --attempt-id, "
                     "--runtime-task-id, and --runtime-generation"
                 )
-            if args.terminal_status is not None or args.allow_existing_invalid_output:
+            if (
+                args.terminal_status is not None
+                or args.allow_existing_invalid_output
+                or args.report_role_failure_reason is not None
+            ):
                 raise ValueError("terminalization arguments require --terminalize-runtime")
+            if any(value is not None for value in (
+                args.expected_result_sha256, args.native_session, args.expected_native_sha256,
+            )):
+                raise ValueError("Paper provenance arguments require --reject-paper-provenance")
             if args.missing_tool or args.branch is not None:
                 raise ValueError("capability checkpoint arguments require --record-capability-unavailable")
             revision = resume_interrupted_attempt(
@@ -2895,6 +3482,38 @@ def main() -> int:
                 args.attempt_id,
                 args.runtime_task_id,
                 args.runtime_generation,
+            )
+            runtime_generation = args.runtime_generation
+        elif args.terminalize_interrupted_report:
+            if any(value is None for value in (
+                args.task_key,
+                args.attempt_id,
+                args.runtime_task_id,
+                args.runtime_generation,
+                args.report_role_failure_reason,
+            )):
+                raise ValueError(
+                    "--terminalize-interrupted-report requires --task-key, --attempt-id, "
+                    "--runtime-task-id, --runtime-generation, and --report-role-failure-reason"
+                )
+            if args.terminal_status is not None or args.allow_existing_invalid_output:
+                raise ValueError(
+                    "--terminalize-interrupted-report has its own fixed failed status"
+                )
+            if any(value is not None for value in (
+                args.expected_result_sha256, args.native_session, args.expected_native_sha256,
+            )):
+                raise ValueError("Paper provenance arguments require --reject-paper-provenance")
+            if args.missing_tool or args.branch is not None:
+                raise ValueError("capability checkpoint arguments require --record-capability-unavailable")
+            revision = terminalize_interrupted_report_failure(
+                args.state,
+                args.expected_revision,
+                args.task_key,
+                args.attempt_id,
+                args.runtime_task_id,
+                args.runtime_generation,
+                args.report_role_failure_reason,
             )
             runtime_generation = args.runtime_generation
         elif args.record_capability_unavailable:
@@ -2907,6 +3526,14 @@ def main() -> int:
             if args.runtime_task_id is not None or args.runtime_generation is not None:
                 raise ValueError(
                     "runtime binding arguments require --bind-runtime or --terminalize-runtime"
+                )
+            if any(value is not None for value in (
+                args.expected_result_sha256, args.native_session, args.expected_native_sha256,
+            )):
+                raise ValueError("Paper provenance arguments require --reject-paper-provenance")
+            if args.report_role_failure_reason is not None:
+                raise ValueError(
+                    "Report role failure arguments require --terminalize-interrupted-report"
                 )
             revision = record_capability_unavailable(
                 args.state,
@@ -2925,6 +3552,14 @@ def main() -> int:
                     "--terminalize-runtime requires --task-key, --attempt-id, "
                     "--runtime-task-id, --runtime-generation, and --terminal-status"
                 )
+            if any(value is not None for value in (
+                args.expected_result_sha256, args.native_session, args.expected_native_sha256,
+            )):
+                raise ValueError("Paper provenance arguments require --reject-paper-provenance")
+            if args.report_role_failure_reason is not None:
+                raise ValueError(
+                    "Report role failure arguments require --terminalize-interrupted-report"
+                )
             revision = terminalize_runtime_task(
                 args.state,
                 args.expected_revision,
@@ -2936,11 +3571,48 @@ def main() -> int:
                 args.allow_existing_invalid_output,
             )
             runtime_generation = args.runtime_generation
+        elif args.reject_paper_provenance:
+            if any(value is None for value in (
+                args.task_key,
+                args.attempt_id,
+                args.runtime_task_id,
+                args.runtime_generation,
+                args.expected_result_sha256,
+                args.native_session,
+                args.expected_native_sha256,
+            )):
+                raise ValueError(
+                    "--reject-paper-provenance requires --task-key, --attempt-id, "
+                    "--runtime-task-id, --runtime-generation, --expected-result-sha256, "
+                    "--native-session, and --expected-native-sha256"
+                )
+            if args.terminal_status is not None or args.allow_existing_invalid_output:
+                raise ValueError("--reject-paper-provenance cannot use terminalization arguments")
+            if args.report_role_failure_reason is not None:
+                raise ValueError(
+                    "Report role failure arguments require --terminalize-interrupted-report"
+                )
+            if args.missing_tool or args.branch is not None:
+                raise ValueError("--reject-paper-provenance cannot use capability arguments")
+            revision = reject_paper_provenance(
+                args.state,
+                args.expected_revision,
+                args.task_key,
+                args.attempt_id,
+                args.runtime_task_id,
+                args.runtime_generation,
+                args.expected_result_sha256,
+                args.native_session,
+                args.expected_native_sha256,
+            )
+            runtime_generation = args.runtime_generation
         else:
             if any(value is not None for value in (
                 args.task_key, args.attempt_id, args.runtime_task_id,
                 args.runtime_generation, args.terminal_status,
-            )) or args.allow_existing_invalid_output or args.missing_tool or args.branch is not None:
+            )) or any(value is not None for value in (
+                args.expected_result_sha256, args.native_session, args.expected_native_sha256,
+            )) or args.allow_existing_invalid_output or args.missing_tool or args.branch is not None or args.report_role_failure_reason is not None:
                 raise ValueError("runtime binding arguments require --bind-runtime")
             operations = json.loads(args.ops_json)
             revision = update_state(
@@ -2950,18 +3622,23 @@ def main() -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     result = {"state": str(args.state), "revision": revision}
-    if args.bind_runtime or args.terminalize_runtime or args.record_capability_unavailable or args.resume_interrupted:
+    if args.bind_runtime or args.terminalize_runtime or args.terminalize_interrupted_report or args.reject_paper_provenance or args.record_capability_unavailable or args.resume_interrupted:
         result.update({
             "task_key": args.task_key,
             "attempt_id": args.attempt_id,
         })
-    if args.bind_runtime or args.terminalize_runtime or args.resume_interrupted:
+    if args.bind_runtime or args.terminalize_runtime or args.terminalize_interrupted_report or args.reject_paper_provenance or args.resume_interrupted:
         result.update({
             "runtime_task_id": args.runtime_task_id,
             "runtime_generation": runtime_generation,
         })
     if args.terminalize_runtime:
         result["terminal_status"] = args.terminal_status
+    if args.terminalize_interrupted_report:
+        result["terminal_status"] = "failed"
+        result["report_role_failure_reason"] = args.report_role_failure_reason
+    if args.reject_paper_provenance:
+        result["terminal_status"] = "failed"
     print(json.dumps(result))
     return 0
 
