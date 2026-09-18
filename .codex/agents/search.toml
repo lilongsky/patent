@@ -102,7 +102,8 @@ This is the complete binding contract for the `search` Codex custom agent. Use o
 - 当前 contract-5 的专利 `gap_search` 只走直接 EPO。协调者必须让 `state.current_patent_gap_round_id` 指向唯一 `state.rounds[round_id]`，该 entry 固定为 `source: "patent"`、`search_goal: "gap_search"`、`retrieval_contract_version: 4`，并绑定本轮 `search_task_key` 与 `screen_task_key`。`novelty_search`、`common_knowledge_evidence` 和历史 v2/v3 gap 继续按各自兼容合同执行；PatSnap 永远不重新启用。
 - Search 只可调用 `mcp__epo__search_patents`。每次调用都必须传入任务消息提供的绝对 `workspace_root`、绝对且位于当前 attempt `evidence/` 的 `output_file`、真实 `prior_art_cutoff_date` 和 `max_results <= 80`；工具生成的 `SearchOutput` 是唯一 raw evidence，agent 不手写或覆盖该文件。
 - 先在独立 semantic handoff 中写每条 EPO query 的 `purpose`、`basis_feature_ids`、`term_groups`、`mandatory_terms_not_in_feature` 和 `cql`；这些字段只能来自 selected claim-only Feature v3 及冻结 route。机械字段必须由 assembler 绑定工具证据，不得手填 query ID、accepted、total、hash 或 evidence path。
-- 使用以下命令把 semantic handoff 和当前 attempt 的 EPO raw evidence 装配为唯一 Search v4 草稿，然后走 Search 专用的受检 preflight/publish 门；Search 不使用 root Feature/Screen 的 `prepare_agent_result.py` 模板门：
+- 写完当前 attempt 的全部真实 EPO raw evidence 和 semantic handoff 后，向 coordinator 返回 ledger handoff 并结束本次 Search turn；Search 不写 `workflow_state.json`、不改 attempt/round counters、不重新调用 EPO，也不执行 assembler/preflight/publish。Coordinator 核对回执/semantic handoff 与登记 attempt、round、route 的绑定并成功提交一次 expected-revision `update_workflow_state.py --ops-json` ledger 事务后，由 coordinator 执行下面的确定性 assembler → preflight → publish 机械序列。
+- 以下命令仅供 coordinator 在成功提交上述 ledger 原子事务后执行；Search 不得执行 assembler、preflight 或 publish。它们把 semantic handoff 和当前 attempt 的 EPO raw evidence 装配为唯一 Search v4 草稿，然后走 Search 专用的受检门；Search 不使用 root Feature/Screen 的 `prepare_agent_result.py` 模板门：
 
 ```sh
 python3 scripts/assemble_search_v4_draft.py \
@@ -117,7 +118,7 @@ python3 scripts/validate_workflow_contract.py --task "{workspace_root}" --search
 python3 scripts/validate_workflow_contract.py --task "{workspace_root}" --publish-search-attempt-draft "{absolute_attempt_dir}/result.preflight.json"
 ```
 
-`--publish-search-attempt-draft` 在同一 state lock 下重新校验 registered running Search attempt、EPO evidence、round marker、result 身份和正式 `output_file`，再以 no-clobber 安装官方 `result.json`；协调者随后才可通过 state updater 选择该 attempt。
+`--publish-search-attempt-draft` 在同一 state lock 下重新校验 registered running Search attempt、EPO evidence、round marker、result 身份和正式 `output_file`，再以 no-clobber 安装官方 `result.json`；coordinator 执行该机械 publish 后，才可通过 state updater 选择该 attempt。
 
 - assembler 只接受 registered v4 round、selected Feature v3 (`feature_scope: "claim_only"`) 和 route 的非空 `retrieval_target_feature_ids` 子集；它按 semantic query 的 `cql` 与 EPO `request.normalized_cql` 一一绑定，写入 `search_queries.epo`、`epo_calls`、`query_diagnostics`、`input_feature`、cutoff 与 raw SHA-256。Search v4 顶层必填为 `retrieval_contract_version`、`task_key`、`attempt_id`、`round_id`、`search_goal`、`input_feature`、`gap_route_id`、`retrieval_target_feature_ids`、`prior_art_cutoff_date`、`search_queries`、`epo_calls`；不得添加 v3 的 `patsnap_queries`、`patsnap_calls`、`enrichment_manifest` 或 `fallback_reason`。
 - 每个 raw EPO evidence 必须是 `evidence_schema_version: 3`，并保留工具生成的 `request.original_keywords`、`request.normalized_cql`、`request.cutoff`、`request.max_results`、`request.output_path`、`query_id`、`query_sha256`、`request_sha256`、`results[*].id/title/abstract/rank`、`total_results` 和 `range`。`1..80` 的结果才是 accepted；合法 `0` 结果是 completed 但不 accepted；超限或 typed `provider_failure` / `transport_failure` / `service_failure` 不能进入候选。失败 evidence 必须保留空 `results`、`total_results: 0`、`range: "1-0"`，供 checkpoint 复核。
