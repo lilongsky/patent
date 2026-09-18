@@ -24,6 +24,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+WEB_HISTORY_TOOL = "mcp__web_history__check_web_history"
 sys.path.insert(0, str(ROOT / "tests"))
 
 import test_web_history_mcp as mcp_fixture
@@ -227,6 +228,19 @@ def _fetch_result(
     receipt_hash = _sha(output)
     external_id = external_doc_id
     identity_observed = observed_title or title
+    attempt_record_payload: dict[str, Any] = {
+        "source": (
+            WEB_HISTORY_TOOL
+            if method in {"archive_snapshot", "archive_snapshot_pdf_ocr"}
+            else attempt_source
+        ),
+        "status": "success",
+        "source_url": url,
+        "identity_match": True,
+        "complete": True,
+    }
+    if method in {"archive_snapshot", "archive_snapshot_pdf_ocr"}:
+        attempt_record_payload["archive_status"] = receipt.get("archive_status")
     fetch: dict[str, Any] = {
         "task_key": fetch_key,
         "attempt_id": "attempt_001",
@@ -236,13 +250,7 @@ def _fetch_result(
         "method": method,
         "file_path": body_file,
         "char_count": len(body_text),
-        "attempts": [{
-            "source": attempt_source,
-            "status": "success",
-            "source_url": url,
-            "identity_match": True,
-            "complete": True,
-        }],
+        "attempts": [attempt_record_payload],
         "error_code": None,
         "error": None,
         "external_doc_id": external_id,
@@ -542,6 +550,19 @@ def _actual_history_fetch(
     else:
         body_path.write_text(body_text, encoding="utf-8")
 
+    attempt_record_payload: dict[str, Any] = {
+        "source": (
+            WEB_HISTORY_TOOL
+            if method in {"archive_snapshot", "archive_snapshot_pdf_ocr"}
+            else method
+        ),
+        "status": "success",
+        "source_url": web_result["queries"][0]["candidates"][0]["url"],
+        "identity_match": True,
+        "complete": True,
+    }
+    if method in {"archive_snapshot", "archive_snapshot_pdf_ocr"}:
+        attempt_record_payload["archive_status"] = receipt.get("archive_status")
     fetch = VALIDATOR.FETCH_VALIDATOR.template_for_mode(
         "external_document",
         VALIDATOR.FETCH_VALIDATOR.load_contract(),
@@ -554,13 +575,7 @@ def _actual_history_fetch(
         "method": method,
         "file_path": body_file,
         "char_count": len(body_text),
-        "attempts": [{
-            "source": method,
-            "status": "success",
-            "source_url": web_result["queries"][0]["candidates"][0]["url"],
-            "identity_match": True,
-            "complete": True,
-        }],
+        "attempts": [attempt_record_payload],
         "error_code": None,
         "error": None,
         "external_doc_id": external_doc_id,

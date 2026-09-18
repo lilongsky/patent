@@ -861,6 +861,7 @@ def _update_state(
             ]
         previous_state = json.loads(json.dumps(original))
         apply_operations(original, operations)
+        _validate_fetch_selection_projection(state_path, previous_state, original)
         _validate_pending_gap_route_projection(original)
         validate_runtime_binding_transition(
             previous_state,
@@ -2700,6 +2701,72 @@ def _root_selection_snapshot_operations(
         if created is not None:
             created.extend(created_paths)
     return extra
+
+
+def _validate_fetch_selection_projection(
+    state_path: Path,
+    previous_state: dict[str, Any],
+    projected_state: dict[str, Any],
+) -> None:
+    """Reject a new Fetch selected pointer unless its result is successful.
+
+    The full workflow validator performs the same semantic gate after a
+    state has been written.  The generic JSON-patch path must enforce the
+    narrow selection invariant while the transaction is still locked so a
+    partial archive result cannot be published as selected first.
+    """
+    previous_tasks = previous_state.get("tasks") if isinstance(previous_state.get("tasks"), dict) else {}
+    projected_tasks = projected_state.get("tasks") if isinstance(projected_state.get("tasks"), dict) else {}
+    root = state_path.parent
+    for task_key, task in projected_tasks.items():
+        if not isinstance(task_key, str) or not isinstance(task, dict) or task.get("agent") != "fetch":
+            continue
+        selected = task.get("selected_attempt")
+        previous_task = previous_tasks.get(task_key) if isinstance(previous_tasks, dict) else None
+        previous_selected = previous_task.get("selected_attempt") if isinstance(previous_task, dict) else None
+        if selected is None or selected == previous_selected:
+            continue
+        if not isinstance(selected, str) or not selected:
+            raise ValueError(f"Fetch selection {task_key!r}: selected attempt must be a non-empty string")
+        attempts = task.get("attempts")
+        matches = [
+            (index, attempt)
+            for index, attempt in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(attempt, dict) and attempt.get("attempt_id") == selected
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"Fetch selection {task_key!r}: selected attempt is not unique")
+        _index, attempt = matches[0]
+        if attempt.get("status") not in {"completed", "late_completed"}:
+            raise ValueError(f"Fetch selection {task_key!r}: selected attempt is incomplete")
+        output_file = attempt.get("output_file")
+        try:
+            REPLY_SECURITY.validate_root_selected_attempt(
+                root,
+                task_key,
+                selected,
+                attempt.get("attempt_dir"),
+                output_file,
+                label=f"Fetch selection {task_key}",
+            )
+            snapshot = REPLY_SECURITY.read_relative(root, output_file, f"Fetch selection {task_key}")
+            payload = REPLY_SECURITY.parse_json(snapshot, f"Fetch selection {task_key}")
+            REPLY_SECURITY.validate_root_selected_attempt(
+                root,
+                task_key,
+                selected,
+                attempt.get("attempt_dir"),
+                output_file,
+                payload=payload,
+                label=f"Fetch selection {task_key}",
+            )
+        except REPLY_SECURITY.SecurityError as exc:
+            raise ValueError(f"Fetch selection {task_key!r}: result is not safely readable") from exc
+        expected_hash = attempt.get("result_sha256")
+        if expected_hash is not None and snapshot.digest != expected_hash:
+            raise ValueError(f"Fetch selection {task_key!r}: result SHA-256 mismatch")
+        if payload.get("status") != "success":
+            raise ValueError(f"Fetch selection {task_key!r}: selected result status must be success")
 
 
 def _running_marker_is_protected(

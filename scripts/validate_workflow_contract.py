@@ -8609,6 +8609,20 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                         f"{state_path}: task {task_key!r} selects non-completed attempt {selected!r}",
                         errors,
                     )
+                    if task.get("agent") == "fetch":
+                        selected_result_path = resolve_under(
+                            task_dir,
+                            by_id[selected].get("output_file"),
+                            f"{state_path}: selected Fetch result",
+                            errors,
+                        )
+                        selected_result = load_json(selected_result_path, errors) if selected_result_path is not None else None
+                        if selected_result is not None:
+                            require(
+                                selected_result.get("status") == "success",
+                                f"{state_path}: selected Fetch attempt {selected!r} must have result status=success",
+                                errors,
+                            )
             reply_v1_agents = {"amendment-review", "reply-review", "reply"}
             if task.get("agent") in reply_v1_agents and task.get("status") == "completed":
                 require(

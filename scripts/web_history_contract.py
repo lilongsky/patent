@@ -1441,6 +1441,39 @@ def validate_archive_receipt(
     _require(receipt.get("tool") == TOOL, errors, label, "archive receipt tool must be mcp__web_history__check_web_history")
     archive_status = receipt.get("archive_status")
     _require(archive_status in ARCHIVE_STATUSES, errors, label, "archive_status is invalid")
+    if isinstance(result, Mapping) and method in HISTORY_METHODS:
+        result_attempts = result.get("attempts")
+        history_attempts = [
+            item
+            for item in result_attempts
+            if isinstance(item, Mapping) and item.get("source") == TOOL
+        ] if isinstance(result_attempts, list) else []
+        _require(
+            len(history_attempts) == 1,
+            errors,
+            label,
+            "archive Fetch must record exactly one web-history attempt",
+        )
+        if len(history_attempts) == 1:
+            history_attempt = history_attempts[0]
+            _require(
+                history_attempt.get("status") == result.get("status"),
+                errors,
+                label,
+                "archive attempt status must match Fetch result status",
+            )
+            _require(
+                history_attempt.get("archive_status") == archive_status,
+                errors,
+                label,
+                "archive attempt archive_status must match receipt archive_status",
+            )
+            _require(
+                history_attempt.get("error_code") == result.get("error_code"),
+                errors,
+                label,
+                "archive attempt error_code must match Fetch result error_code",
+            )
     mode, start_utc, end_utc = _validate_query(
         receipt.get("query"),
         expected_url=expected_url,
@@ -1600,7 +1633,12 @@ def validate_history_fetch(
     method = result.get("method")
     if method in HISTORY_METHODS:
         _require(result.get("source_type") == "web_search", errors, label, "archive Fetch must use source_type=web_search")
-        _require(result.get("status") == "success", errors, label, "selected archive Fetch must be successful")
+        _require(
+            result.get("status") in {"success", "partial", "failed"},
+            errors,
+            label,
+            "archive Fetch must be success, partial, or failed",
+        )
     if not isinstance(evidence, Mapping):
         return None
     binding = result.get("web_search_binding")
@@ -1644,7 +1682,12 @@ def validate_history_fetch(
         _require(method in HISTORY_METHODS, errors, label, "a selected archive snapshot requires an archive Fetch method")
         _require(result.get("status") == "success", errors, label, "a selected archive snapshot requires successful Fetch")
     elif method in HISTORY_METHODS:
-        _error(errors, label, "archive Fetch method requires selected historical content")
+        _require(
+            result.get("status") in {"partial", "failed"},
+            errors,
+            label,
+            "archive Fetch without selected historical content must be partial or failed",
+        )
     if require_selected:
         _require(selected_id is not None and selected is not None, errors, label, "history dispatch requires selected historical content")
     # `find_pre_cutoff_version` with no body is a lead.  It may carry no
