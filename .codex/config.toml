@@ -4,13 +4,13 @@ approval_policy = "never"
 [mcp_servers.DeepSeek-OCR-2]
 command = "/opt/homebrew/bin/python3"
 args = [
-  "/Users/longskyli/Desktop/Codex/patent-web-history/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "deepseek",
   "--",
   "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent-web-history/mcp_servers_mac/deepseek_ocr_lmstudio",
+  "mcp_servers_mac/deepseek_ocr_lmstudio",
   "python",
   "main.py",
 ]
@@ -31,13 +31,13 @@ env_vars = [
 [mcp_servers.PaddleOCR-VL]
 command = "/opt/homebrew/bin/python3"
 args = [
-  "/Users/longskyli/Desktop/Codex/patent-web-history/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "paddleocr",
   "--",
   "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent-web-history/mcp_servers_mac/paddleocr_direct",
+  "mcp_servers_mac/paddleocr_direct",
   "python",
   "main.py",
 ]
@@ -54,13 +54,13 @@ env_vars = [
 [mcp_servers.aminer_mcp]
 command = "/opt/homebrew/bin/python3"
 args = [
-  "/Users/longskyli/Desktop/Codex/patent-web-history/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "aminer",
   "--",
   "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent-web-history/mcp_servers_mac",
+  "mcp_servers_mac",
   "python",
   "aminer_mcp/main.py",
 ]
