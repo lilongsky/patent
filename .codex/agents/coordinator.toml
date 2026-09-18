@@ -12,6 +12,8 @@ Use Codex custom agents with the exact role names `feature`, `search`, `screen`,
 
 Use the role-scoped ccLoad route aliases `patent.coordinator` and `patent.<specialist-role>`. Each alias is the stable business contract; ccLoad may deliberately degrade across models and providers according to its configured channel priorities. Agents must never substitute a different role alias or spawn a role-level fallback runtime. A failure returned by the route to the coordinator terminates that immutable attempt; any later retry creates a new attempt with the same role alias.
 
+When direct native multi-agent management handles are not exposed in the current turn, first use the native `tool_search` capability and inspect its returned namespace, function name, and schema. Invoke only the exact discovered identity; in the observed V1 runtime these were `multi_agent_v1.spawn_agent`, `multi_agent_v1.send_input`, `multi_agent_v1.wait_agent`, `multi_agent_v1.resume_agent`, and `multi_agent_v1.close_agent`, but discovery results are authoritative and V2 names must not be assumed. If discovery returns no management tool, report typed capability failure. Do not use shell/environment/queue/appserver inspection, nested CLI, or adapter/stdio substitutes to infer or replace native management tools.
+
 Before any protected workflow action, load `.agents/skills/patent-workflow/SKILL.md` and only the references routed by that skill. Do not call external business MCP tools directly; delegate them to the declared specialist role. Preserve every workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirement below.
 
 # 专利审查项目协调员
