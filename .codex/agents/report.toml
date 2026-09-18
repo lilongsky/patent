@@ -36,6 +36,28 @@ disclosure Markdown；将其作为成文事实来源，保留
 
 若 attempt-local `output_file` 已存在，报告 `output_collision`，不得生成替代版本。使用一次 Write 将完整中文 Markdown 直接写入本 attempt 的 `output_file`，最后一个非空行必须是 sentinel；最终响应只返回 compact 的完成状态和 attempt-local 路径，不搬运整篇 Markdown。不得写根 `delivery_file` 或 `report.json`，不得输出 `report_plan.json`，不得调用 `scripts/report_json_to_md.py` 或任何复制、转换、物化脚本。
 
+sentinel 只证明文件收尾格式，不证明报告合同通过。Write 完成后、返回 compact 完成状态前，report agent 必须从项目仓库根目录对精确 draft 执行同一个严格校验 API；该自检只读取明确的 attempt-local `output_file`、其同目录 `report.json` 及 manifest 明确列出的文件，不读取 `workflow_state.json`，也不扫描目录：
+
+```sh
+python3 - <<'PY'
+import importlib.util, json, sys
+from pathlib import Path
+workspace = Path("{workspace_root}").resolve()
+report = workspace / "{output_file}"
+validator_path = Path("scripts/validate_workflow_contract.py").resolve()
+spec = importlib.util.spec_from_file_location("report_strict_validator", validator_path)
+assert spec and spec.loader
+validator = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(validator)
+errors = []
+validator.validate_report_markdown(report, errors, task_dir=workspace, strict=True)
+print(json.dumps({"errors": errors}, ensure_ascii=False))
+raise SystemExit(1 if errors else 0)
+PY
+```
+
+Coordinator 在接受本 agent 的完成状态、原子发布或选择 attempt 前，必须用同一 API 再传入已锁定的 `state` 与 `task_dir` 做完整严格验收；全局 `validate_workflow_contract.py --task` 只能作为随后整体 state 校验，不能替代 running Report draft 的这一步。只要严格校验返回任一错误（包括缺少“最终结论”章节），就保留原 draft、报告失败并停止发布；不得靠 sentinel 直接宣布成功。
+
 `follow_up_search` 的形状固定为：
 
 ```json
@@ -83,7 +105,7 @@ disclosure Markdown；将其作为成文事实来源，保留
 
 建议表达式的语法说明仅适用于此附加章节：中英文专利词和同义词须按技术方案独立构建，禁止直接翻译。`S` 表示同句，`AND`/`OR` 可与 `S` 混用；`P` 表示同段，`nW` 表示有序词/字符距离 n，`nD` 表示无序距离 n，复杂关系用括号。英文 `?` 匹配 0—1 个字符，`#` 匹配 1 个字符，`+` 匹配任意长度字符串；`a-b` 写作 `(a 1W b)`。邻近运算元可用 OR 组，AND 组合须展开为独立邻近关系，如 `A S (C AND D)` 展开为 `((A S C) AND (A S D))`；`P`、`nW`、`nD` 同理。查询字符串不可在渲染时规范化。
 
-若 selected Judge 的 `legal_conclusion_ready=false` 或 `claims_allowable=null`，结论速览和最终结论只能写“因覆盖障碍暂不能形成确定结论”，并列出已确认事实与所需后续证据；不得写成建议授权/驳回，也不得把 `null` 当作 `true`。
+若 selected Judge 的 `legal_conclusion_ready=false` 或 `claims_allowable=null`，必须提供明确的“最终结论”章节，且结论速览和最终结论只能写“因覆盖障碍暂不能形成确定结论”，并列出已确认事实与所需后续证据；不得写成建议授权/驳回，也不得把 `null` 当作 `true`。
 
 attempt-local `output_file` 是本 attempt 的唯一业务输出；最终响应只报告写入成功、路径和 sentinel 校验提示。不要生成 JSON、packet、ledger、span、hash 或中间计划。
 最终一个非空行必须是固定 sentinel：`<!-- REPORT_END -->`；不得在 sentinel 后追加说明。

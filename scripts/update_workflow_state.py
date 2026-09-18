@@ -2280,6 +2280,79 @@ def _paper_output_is_terminal_failure(
     return isinstance(error, dict) and error.get("code") == "failed_mcp_unavailable"
 
 
+_REPORT_VALIDATOR: Any | None = None
+
+
+def _load_report_validator() -> Any:
+    """Load the existing strict Report validator only when this gate is used."""
+    global _REPORT_VALIDATOR
+    if _REPORT_VALIDATOR is None:
+        validator_spec = importlib.util.spec_from_file_location(
+            "workflow_report_validator_for_terminalization",
+            ROOT / "scripts" / "validate_workflow_contract.py",
+        )
+        if validator_spec is None or validator_spec.loader is None:
+            raise ValueError("Report validator is unavailable")
+        validator = importlib.util.module_from_spec(validator_spec)
+        validator_spec.loader.exec_module(validator)
+        _REPORT_VALIDATOR = validator
+    return _REPORT_VALIDATOR
+
+
+def _report_output_is_invalid_draft(
+    root: Path,
+    task_key: str,
+    attempt_id: str,
+    task: dict[str, Any],
+    attempt: dict[str, Any],
+    state: dict[str, Any],
+) -> bool:
+    """Recognize one bound Report draft that the strict validator rejects.
+
+    This is deliberately narrower than a generic existing-output exception:
+    only the root Report task is eligible, its registered output hash must
+    match the immutable Markdown bytes, and the existing strict Report
+    validator must reproduce at least one error.  A valid report therefore
+    cannot be terminalized through this path.
+    """
+    if task_key != "report" or task.get("agent") != "report":
+        return False
+    output_file = attempt.get("output_file")
+    registered_hash = attempt.get("result_sha256")
+    if (
+        not isinstance(output_file, str)
+        or Path(output_file).suffix.casefold() != ".md"
+        or not isinstance(registered_hash, str)
+        or SHA256_RE.fullmatch(registered_hash) is None
+    ):
+        return False
+    try:
+        _attempt_dir, output_path = REPLY_SECURITY.validate_root_selected_attempt(
+            root,
+            task_key,
+            attempt_id,
+            attempt.get("attempt_dir"),
+            output_file,
+            label="Report terminalization output",
+        )
+        before = REPLY_SECURITY.read_relative(root, output_file, "Report terminalization output")
+        if before.digest != registered_hash:
+            return False
+        validator = _load_report_validator()
+        errors: list[str] = []
+        validator.validate_report_markdown(
+            output_path,
+            errors,
+            state=state,
+            task_dir=root,
+            strict=True,
+        )
+        after = REPLY_SECURITY.read_relative(root, output_file, "Report terminalization output")
+        return before.digest == after.digest and bool(errors)
+    except (OSError, ValueError, REPLY_SECURITY.SecurityError):
+        return False
+
+
 def _fetch_output_web_history_service_failure_snapshot(
     root: Path,
     task_key: str,
@@ -2472,6 +2545,17 @@ def terminalize_runtime_task(
                             attempt,
                         )
                     )
+                    report_output_invalid = (
+                        allow_existing_invalid_output
+                        and _report_output_is_invalid_draft(
+                            state_path.parent,
+                            task_key,
+                            attempt_id,
+                            task,
+                            attempt,
+                            state,
+                        )
+                    )
                     if task.get("agent") == "fetch":
                         fetch_output_snapshot = _fetch_output_web_history_service_failure_snapshot(
                             state_path.parent,
@@ -2485,6 +2569,7 @@ def terminalize_runtime_task(
                         and (
                             screen_output_valid
                             or paper_output_valid
+                            or report_output_invalid
                             or fetch_output_snapshot is not None
                         )
                     ):
@@ -3149,7 +3234,7 @@ def main() -> int:
     parser.add_argument("--branch")
     parser.add_argument(
         "--allow-existing-invalid-output", action="store_true",
-        help="with --terminalize-runtime --terminal-status failed, preserve a recognized Screen preflight-pointer, Paper MCP-failure, or Fetch Web History service-failure output",
+        help="with --terminalize-runtime --terminal-status failed, preserve a recognized Screen preflight-pointer, Paper MCP-failure, Fetch Web History service-failure, or strictly validator-failed Report draft",
     )
     args = parser.parse_args()
     try:
