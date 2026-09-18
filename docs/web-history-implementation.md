@@ -63,7 +63,7 @@ The starting reference is [Mearman/mcp-wayback-machine](https://github.com/Mearm
 
 The new checkout starts with `./scripts/start_patent_codex.sh`. Its local runtime environment file is ignored and has mode `0600`; no global client configuration was changed.
 
-## Closure follow-up (implementation verified; native integration blocked)
+## Closure follow-up (historical audit snapshot; current acceptance below)
 
 The user authorized closing the gaps found in the subsequent integration audit. The starting commit is `44fb52e`, including MiniMax PR #10 and its review fixes; that baseline passed 944 tests and 688 subtests.
 
@@ -104,8 +104,15 @@ Required negative cases include omitted new dispatch decisions, a missing or for
 - The first real case ended at revision 49 with no active specialist and a recorded MiniMax `capability_unavailable` barrier. The supervisor verified all 13 selected result hashes against state. No history MCP, Web Fetch/Compare, Judge, or Report ran, and no final report exists. `attempts/history_closure_livecase/attempt_001/supervisor-review.json` records this review beneath the development workspace.
 - A bounded read-only ccLoad audit identified deployed revision `1a35c5ad4781f02a25852e9aa1587b4e8e5180bc`, but its matching source/object was unavailable locally. The binary contains namespace mapping symbols; this does not prove which conversion path handled the calls. The gateway's role in the failure remains unknown. Existing dirty gateway source and the running deployment were not changed.
 
-### Supervisor disposition
+### Historical supervisor disposition (superseded)
 
-The implementation and deterministic integration checks passed. Native end-to-end acceptance remains blocked. The current supervisor record is `workspace/web-history-development/supervisor-closure-acceptance.json` (SHA-256 `c2e8dc2bfd22ed0ab37aa07b1a733ba1b3771526a6028fcea7f122cc967601d3`); all 19 selected development result hashes were verified. Earlier acceptance and failed diagnostic artifacts remain preserved.
+The implementation and deterministic integration checks passed. At this earlier checkpoint, native end-to-end acceptance remained blocked. The supervisor record was `workspace/web-history-development/supervisor-closure-acceptance.json` (SHA-256 `c2e8dc2bfd22ed0ab37aa07b1a733ba1b3771526a6028fcea7f122cc967601d3`); all 19 selected development result hashes were verified. Earlier acceptance and failed diagnostic artifacts remain preserved as a historical snapshot and do not describe the current acceptance state.
 
-Remaining work requires matching deployed source or a bounded request/response trace to locate the child MCP registration/call failure, followed by successful native Search/Fetch probes and a new immutable real-case attempt through historical Fetch, Compare, Judge and Report. The present test results must not be presented as proof that the whole system is operational.
+The following remaining-work note belongs to that earlier snapshot: matching deployed source or a bounded request/response trace was then needed to locate the child MCP registration/call failure, followed by successful native Search/Fetch probes and a new immutable real-case attempt through historical Fetch, Compare, Judge and Report. It must not be read as a current blocker.
+
+### 2026-09-19 current acceptance
+
+- The native continuation022 replay completed on the repair case at revision 95. A fresh `agent_type=report` runtime retained the `patent.report` alias, Report003 passed strict Markdown validation, and the coordinator selected Report003 and atomically delivered the root `report.md`/`report.json`. No replacement attempt004 was created.
+- The final native observer recorded 66 complete HTTP 200 requests: 51 coordinator requests and 15 Report requests, with zero failed or incomplete responses and no read/write errors. The invocation allowed one native stream retry, but no stream retry was triggered.
+- Strict Report validation returned zero errors. The full workflow validator returned zero hard errors and six existing upstream advisory warnings. The accepted report continues to disclose the historical evidence limits: Common Crawl queried 11 of 93 collections with no selected historical body, and nine paper candidates lacked assessed abstracts; these are evidence boundaries, not a current runtime blocker.
+- The local `~/.codex-patent-cli` retry setting used for this replay and any external ccLoad deployment change are runtime dependencies outside this repository and outside this PR. Development runtime logs and case artifacts remain local ignored outputs.
