@@ -23,6 +23,7 @@ import secrets
 import stat
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -35,6 +36,8 @@ TRACKING_NAME = "result.preflight.state.json"
 DRAFT_NAME = "result.preflight.json"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 DATE_RE = re.compile(r"^[0-9]{8}$")
+INIT_BINDING_WAIT_SECONDS = 15.0
+INIT_BINDING_POLL_SECONDS = 0.1
 
 
 class DuplicateJSONKey(ValueError):
@@ -728,6 +731,38 @@ def _binding(
         "draft_rel": draft_rel,
         "tracking_rel": tracking_rel,
     }
+
+
+def _init_binding(
+    task_dir: Path,
+    task_key: str,
+    attempt_id: str,
+) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+    """Read the init binding, tolerating only a short post-spawn bind race.
+
+    Native agent launch returns a runtime id before the coordinator can commit
+    that id to both the task attempt and its running marker.  The specialist
+    may therefore reach ``--init`` during that small window.  Re-read the
+    state only while the binding is specifically missing; every other state,
+    path, identity, or validation error remains immediate.  The helper never
+    writes or infers a runtime binding.
+    """
+    deadline = time.monotonic() + INIT_BINDING_WAIT_SECONDS
+    first_missing: FatalError | None = None
+    while True:
+        state_path, _state_meta, state_value = _state_snapshot(task_dir)
+        try:
+            context = _binding(task_dir, state_value, task_key, attempt_id, phase="init")
+            return state_path, state_value, context
+        except FatalError as exc:
+            if exc.code != "runtime_binding_missing":
+                raise
+            if first_missing is None:
+                first_missing = exc
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise first_missing
+            time.sleep(min(INIT_BINDING_POLL_SECONDS, remaining))
 
 
 def _close_context(context: dict[str, Any] | None) -> None:
@@ -1614,10 +1649,8 @@ def _publish_validation(catalog: dict[str, Any], entry: dict[str, Any], task_dir
 
 
 def _init(task_dir: Path, task_key: str, attempt_id: str) -> dict[str, Any]:
-    state_path, _state_meta, state_value = _state_snapshot(task_dir)
-    context: dict[str, Any] | None = None
+    state_path, state_value, context = _init_binding(task_dir, task_key, attempt_id)
     try:
-        context = _binding(task_dir, state_value, task_key, attempt_id, phase="init")
         if context["reply_context"] is not None:
             stage, notice_round, doc_id = context["reply_context"]
             try:
