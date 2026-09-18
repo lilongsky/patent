@@ -459,7 +459,7 @@ def test_blank_claimed_date_does_not_relax_local_midnight_cutoff(
 @pytest.mark.parametrize(
     ("mode", "claimed_date"),
     [
-        ("corroborate_claimed_date", "20240201"),
+        ("corroborate_claimed_date", "20240101"),
         ("find_pre_cutoff_version", None),
     ],
 )
@@ -484,10 +484,111 @@ def test_same_and_after_cutoff_captures_never_become_selected(
             return _response_json([])
         pytest.fail(f"a capture at or after the cutoff was replayed: {request_url}")
 
-    _patch_httpx_client(monkeypatch, route)
+    log = _patch_httpx_client(monkeypatch, route)
     result = _check(case, output, artifacts, mode=mode, claimed_date=claimed_date)
     assert _selected(result) is None
     assert result["archive_status"] in {"no_match", "index_only", "incomplete"}
+    assert any(url.endswith("collinfo.json") for url, _headers in log.items)
+
+
+def test_wayback_only_out_of_range_capture_falls_back_to_common_crawl_content(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _caller, case, output, artifacts = _case(tmp_path)
+    url = "https://example.test/page"
+    body = b"<html><title>Common Crawl history</title><p>Older body</p></html>"
+    record = gzip.compress(_warc_record(url, body))
+    wayback_rows = [
+        {"timestamp": "20240131160000", "original": url, "digest": "same-cutoff"},
+        {"timestamp": "20240131160001", "original": url, "digest": "after-cutoff"},
+    ]
+    cc_row = {
+        "urlkey": "test",
+        "timestamp": "20240115120000",
+        "url": url,
+        "mime": "text/html",
+        "status": "200",
+        "digest": "CC-OLDER",
+        "length": str(len(record)),
+        "offset": "10",
+        "filename": "crawl-data/CC-MAIN-2024-10/segment.warc.gz",
+    }
+
+    def route(request: Any, log: RequestLog) -> FakeResponse:
+        request_url = log.add(request)
+        if "web.archive.org/cdx" in request_url:
+            return FakeResponse(_wayback_cdx(wayback_rows))
+        if "web.archive.org/web/" in request_url:
+            pytest.fail(f"an out-of-range Wayback capture was replayed: {request_url}")
+        if "index.commoncrawl.org" in request_url:
+            if request_url.endswith("collinfo.json"):
+                return _response_json([{
+                    "id": "CC-MAIN-2024-10",
+                    "from": "2024-01-01",
+                    "to": "2024-02-01",
+                }])
+            return FakeResponse(_cc_index([cc_row]))
+        return FakeResponse(
+            record,
+            status=206,
+            content_type="application/warc",
+            headers={"Content-Range": f"bytes 10-{10 + len(record) - 1}/*"},
+        )
+
+    log = _patch_httpx_client(monkeypatch, route)
+    result = _check(case, output, artifacts)
+    selected = _selected(result)
+    assert selected and selected["provider"] == "common_crawl"
+    assert selected["timestamp"] == "20240115120000"
+    assert result["archive_status"] == "found_content"
+    wayback = next(item for item in result["provider_results"] if item["provider"] == "wayback")
+    assert wayback["captures_out_of_range"] == 2
+    assert any(url.endswith("collinfo.json") for url, _headers in log.items)
+
+
+@pytest.mark.parametrize("cc_outcome", ["empty", "failure"])
+def test_wayback_only_out_of_range_discloses_common_crawl_empty_or_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cc_outcome: str,
+) -> None:
+    _caller, case, output, artifacts = _case(tmp_path)
+    url = "https://example.test/page"
+    wayback_rows = [{"timestamp": "20240131160000", "original": url, "digest": "same-cutoff"}]
+
+    def route(request: Any, log: RequestLog) -> FakeResponse:
+        request_url = log.add(request)
+        if "web.archive.org/cdx" in request_url:
+            return FakeResponse(_wayback_cdx(wayback_rows))
+        if "web.archive.org/web/" in request_url:
+            pytest.fail(f"an out-of-range Wayback capture was replayed: {request_url}")
+        if request_url.endswith("collinfo.json"):
+            return _response_json([{
+                "id": "CC-MAIN-2024-10",
+                "from": "2024-01-01",
+                "to": "2024-02-01",
+            }])
+        if "index.commoncrawl.org" in request_url:
+            if cc_outcome == "failure":
+                return FakeResponse(b"upstream unavailable", status=503, content_type="text/plain")
+            return FakeResponse(b"")
+        pytest.fail(f"unexpected archive request: {request_url}")
+
+    log = _patch_httpx_client(monkeypatch, route)
+    result = _check(case, output, artifacts)
+    assert _selected(result) is None
+    assert any(url.endswith("collinfo.json") for url, _headers in log.items)
+    wayback = next(item for item in result["provider_results"] if item["provider"] == "wayback")
+    common_crawl = next(item for item in result["provider_results"] if item["provider"] == "common_crawl")
+    assert wayback["captures_out_of_range"] == 1
+    if cc_outcome == "empty":
+        assert common_crawl["status"] in {"no_match", "index_only"}
+        assert result["coverage"]["complete"] is True
+    else:
+        assert common_crawl["status"] == "error"
+        assert result["archive_status"] == "error"
+        assert result["coverage"]["complete"] is False
 
 
 def test_replay_time_drift_and_original_identity_are_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -740,6 +841,137 @@ def test_wayback_time_slice_resume_exhausts_then_falls_back_to_common_crawl(
     assert second["selected_snapshot"] is None
     assert second["next_cursor"] is None
     assert second["coverage"]["common_crawl_capture_attempts"] == 0
+
+
+@pytest.mark.parametrize("time_slice_stage", ["after_index", "before_range"])
+@pytest.mark.parametrize("collection_count", [1, 2])
+def test_common_crawl_pending_candidate_resume_reuses_index_and_selects_content(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    time_slice_stage: str,
+    collection_count: int,
+) -> None:
+    _caller, case, output, artifacts = _case(tmp_path)
+    url = "https://example.test/pending"
+    body = b"<html><title>Pending history</title><p>Older body</p></html>"
+    record = gzip.compress(_warc_record(url, body))
+    collection_ids = [f"CC-MAIN-2024-{10 + index:02d}" for index in range(collection_count)]
+    candidate_collection_id = max(collection_ids)
+    cc_row = {
+        "urlkey": "test",
+        "timestamp": "20240115120000",
+        "url": url,
+        "mime": "text/html",
+        "status": "200",
+        "digest": "PENDING-CONTENT",
+        "length": str(len(record)),
+        "offset": "10",
+        "filename": "crawl-data/CC-MAIN-2024-10/segment.warc.gz",
+    }
+
+    class ControlledDeadline:
+        stopped = False
+
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        def expired(self) -> bool:
+            return self.stopped
+
+    if time_slice_stage == "after_index":
+        monkeypatch.setattr(SERVICE, "Deadline", ControlledDeadline)
+
+    def route(request: Any, log: RequestLog) -> FakeResponse:
+        request_url = log.add(request)
+        if "web.archive.org/cdx" in request_url:
+            return FakeResponse(b"[]")
+        if request_url.endswith("collinfo.json"):
+            return _response_json([
+                {"id": collection_id, "from": "2024-01-01", "to": "2024-02-01"}
+                for collection_id in collection_ids
+            ])
+        if "index.commoncrawl.org" in request_url:
+            if candidate_collection_id in request_url:
+                if time_slice_stage == "after_index" and not ControlledDeadline.stopped:
+                    response = FakeResponse(_cc_index([cc_row]))
+                    ControlledDeadline.stopped = True
+                    return response
+                return FakeResponse(_cc_index([cc_row]))
+            return FakeResponse(b"")
+        if "data.commoncrawl.org" in request_url:
+            return FakeResponse(
+                record,
+                status=206,
+                content_type="application/warc",
+                headers={"Content-Range": f"bytes 10-{10 + len(record) - 1}/*"},
+            )
+        pytest.fail(f"unexpected archive request: {request_url}")
+
+    log = _patch_httpx_client(monkeypatch, route)
+    original_http_get = SERVICE._http_get
+    range_expired = False
+    if time_slice_stage == "before_range":
+        def expire_before_range(client: Any, request_url: str, **kwargs: Any) -> Any:
+            nonlocal range_expired
+            if "data.commoncrawl.org" in request_url and not range_expired:
+                range_expired = True
+                raise SERVICE.TimeSliceExpired("time_slice")
+            return original_http_get(client, request_url, **kwargs)
+
+        monkeypatch.setattr(SERVICE, "_http_get", expire_before_range)
+
+    first = _check(case, output, artifacts, url=url)
+    first_request_count = len(log.items)
+    assert first["archive_status"] == "incomplete"
+    assert first["coverage"]["complete"] is False
+    cursor = first["next_cursor"]
+    assert cursor["cc_pending_collection_index"] == 0
+    assert cursor["cc_pending_candidate_index"] == 0
+    assert cursor["cc_pending_candidates"]
+    assert len(cursor["cc_collections"]) == collection_count
+    first_provider = next(item for item in first["provider_results"] if item["provider"] == "common_crawl")
+    assert first_provider["cc_batches_queried"] == 1
+    assert first_provider["capture_attempts"] == 0
+    first_index_files = [
+        item for item in first["artifacts"]
+        if item.get("provider") == "common_crawl" and item.get("kind") == "raw_index"
+    ]
+    assert len(first_index_files) == 2  # collection index plus the one queried collection index
+
+    if time_slice_stage == "before_range":
+        monkeypatch.setattr(SERVICE, "_http_get", original_http_get)
+    ControlledDeadline.stopped = False
+    resumed = _check(
+        case,
+        artifacts / "continued.json",
+        artifacts,
+        url=url,
+        resume_from={
+            "result_file": str(output.relative_to(case)),
+            "result_sha256": _sha(output),
+        },
+    )
+    resumed_urls = [url_value for url_value, _headers in log.items[first_request_count:]]
+    selected = _selected(resumed)
+    assert selected and selected["provider"] == "common_crawl"
+    assert resumed["archive_status"] == "found_content"
+    assert resumed["coverage"]["complete"] is True
+    resumed_provider = next(item for item in resumed["provider_results"] if item["provider"] == "common_crawl")
+    assert resumed_provider["cc_batches_queried"] == 1
+    assert resumed_provider["capture_attempts"] == 1
+    assert resumed_provider["distinct_content_attempts"] == 1
+    resumed_collection = next(
+        item for item in resumed_provider["collections"]
+        if item["id"] == candidate_collection_id
+    )
+    assert resumed_collection["status"] == "success"
+    assert not any("index.commoncrawl.org" in url_value for url_value in resumed_urls)
+    assert sum("data.commoncrawl.org" in url_value for url_value in resumed_urls) == 1
+    resumed_index_files = [
+        item for item in resumed["artifacts"]
+        if item.get("provider") == "common_crawl" and item.get("kind") == "raw_index"
+    ]
+    assert resumed_index_files == first_index_files
 
 
 def test_resume_rejects_changed_claimed_publication_date_before_network(

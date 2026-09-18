@@ -1796,128 +1796,200 @@ def _cc_provider(
         if isinstance(item, Mapping)
     ]
 
-    while next_collection < len(collections):
-        if deadline.expired():
-            cursor = {
-                "cc_collections": collections,
-                "cc_collections_loaded": True,
-                "cc_collection_total": collection_total,
-                "cc_collection_scope_truncated": collection_scope_truncated,
-                "cc_next_collection_index": next_collection,
-                "cc_batches_queried": batches_queried,
-                "cc_capture_attempts": capture_attempts,
-                "cc_distinct_content_attempts": distinct_attempts,
-                "cc_content_keys": sorted(seen_keys),
-            }
-            provider = {
-                "provider": "common_crawl",
-                "status": "incomplete",
-                "cc_batch_limit": CC_BATCH_LIMIT,
-                "cc_batches_queried": batches_queried,
-                "capture_attempts": capture_attempts,
-                "distinct_content_attempts": distinct_attempts,
-                "usable_snapshots": len(snapshots),
-                "collection_index_file": collection_index_file,
-                "collection_index_sha256": collection_index_sha,
-                "index_file": collection_index_file,
-                "index_sha256": collection_index_sha,
-                "collections": collection_details,
-                "cc_collections_total": collection_total,
-                "cc_collection_scope_truncated": collection_scope_truncated,
-                "errors": errors + ["time_slice"],
-            }
-            return provider, snapshots, cursor, errors + ["time_slice"]
-        collection = collections[next_collection]
-        next_collection += 1
-        collection_id = _as_str(collection.get("id")) or f"collection_{next_collection}"
-        index_url = _cc_collection_index_url(collection)
-        detail: dict[str, Any] = {"id": collection_id, "index_url": index_url, "status": "unknown"}
-        batches_queried += 1
-        try:
-            response = _http_get(
-                client,
-                index_url,
-                params={
-                    "url": lookup_url,
-                    "output": "json",
-                    "matchType": "exact",
-                    "filter": "status:200",
-                    "collapse": "digest",
-                    "sort": "reverse",
-                },
-                headers=_HTTP_HEADERS,
-                timeout=timeout,
-                deadline=deadline,
-                limiter=limiter,
-            )
-        except TimeSliceExpired:
-            next_collection -= 1
-            batches_queried -= 1
-            cursor = {
-                "cc_collections": collections,
-                "cc_collections_loaded": True,
-                "cc_collection_total": collection_total,
-                "cc_collection_scope_truncated": collection_scope_truncated,
-                "cc_next_collection_index": next_collection,
-                "cc_batches_queried": batches_queried,
-                "cc_capture_attempts": capture_attempts,
-                "cc_distinct_content_attempts": distinct_attempts,
-                "cc_content_keys": sorted(seen_keys),
-            }
-            provider = {
-                "provider": "common_crawl",
-                "status": "incomplete",
-                "cc_batch_limit": CC_BATCH_LIMIT,
-                "cc_batches_queried": batches_queried,
-                "capture_attempts": capture_attempts,
-                "distinct_content_attempts": distinct_attempts,
-                "usable_snapshots": len(snapshots),
-                "collection_index_file": collection_index_file,
-                "collection_index_sha256": collection_index_sha,
-                "index_file": collection_index_file,
-                "index_sha256": collection_index_sha,
-                "collections": collection_details,
-                "cc_collections_total": collection_total,
-                "cc_collection_scope_truncated": collection_scope_truncated,
-                "errors": errors + ["time_slice"],
-            }
-            return provider, snapshots, cursor, errors + ["time_slice"]
-        except ProviderTransportError as exc:
-            detail["status"] = "error"
-            detail["error"] = f"transport_failure:{_safe_error(exc)}"
-            errors.append(f"{collection_id}:transport_failure:{_safe_error(exc)}")
-            collection_details.append(detail)
-            continue
-        raw = _response_content(response)
-        prefix = _artifact_name("cc-index", f"{collection_id}-{lookup_url}", ".raw")
-        path = artifact_dir / prefix
-        index_hash = _write_immutable_bytes(path, raw)
-        index_file = _relative(path, root)
-        artifacts.append(_artifact_record(root=root, path=path, digest=index_hash, kind="raw_index", provider="common_crawl", source_url=index_url))
-        _write_http_metadata_artifact(root=root, artifact_dir=artifact_dir, prefix=prefix.removesuffix(".raw"), metadata=_response_http_metadata(response, index_url, _utc_now()), provider="common_crawl", source_url=index_url, artifact_sink=artifacts)
-        detail.update({"status": "success" if _response_status(response) == 200 else "error", "http_status": _response_status(response), "index_file": index_file, "index_sha256": index_hash})
-        if _response_status(response) != 200:
-            detail["error"] = f"index_http_status:{_response_status(response)}"
-            errors.append(f"{collection_id}:index_http_status:{_response_status(response)}")
-            collection_details.append(detail)
-            continue
-        try:
-            candidates = _parse_cc_index(raw, lookup_url, collection_id, index_url)
-        except ProviderResponseError as exc:
-            detail["status"] = "error"
-            detail["error"] = f"index_parse_failure:{_safe_error(exc)}"
-            errors.append(f"{collection_id}:index_parse_failure:{_safe_error(exc)}")
-            collection_details.append(detail)
-            continue
-        candidates = [item for item in candidates if bounds.includes(item.timestamp)]
-        detail["captures_indexed"] = len(candidates)
-        detail["capture_attempts"] = 0
-        detail["distinct_content_attempts"] = 0
-        for candidate in candidates:
+    pending_collection_index = _as_int(prior_cursor.get("cc_pending_collection_index")) if isinstance(prior_cursor, Mapping) else None
+    pending_candidate_values = prior_cursor.get("cc_pending_candidates") if isinstance(prior_cursor, Mapping) else None
+    pending_candidate_index = _as_int(prior_cursor.get("cc_pending_candidate_index")) if isinstance(prior_cursor, Mapping) else 0
+    pending_candidate_index = pending_candidate_index if pending_candidate_index is not None else 0
+    pending_detail_value = prior_cursor.get("cc_pending_collection_detail") if isinstance(prior_cursor, Mapping) else None
+    pending_candidates: list[CaptureCandidate] | None = None
+    pending_detail: dict[str, Any] | None = None
+    if (
+        pending_collection_index is not None
+        and 0 <= pending_collection_index < len(collections)
+        and isinstance(pending_candidate_values, list)
+    ):
+        pending_candidates = [
+            _candidate_from_dict(item)
+            for item in pending_candidate_values
+            if isinstance(item, Mapping)
+        ]
+        if pending_candidates:
+            pending_candidate_index = max(0, min(pending_candidate_index, len(pending_candidates)))
+            if isinstance(pending_detail_value, Mapping):
+                pending_detail = dict(pending_detail_value)
+        else:
+            pending_collection_index = None
+
+    def _upsert_collection_detail(detail: Mapping[str, Any]) -> None:
+        collection_id = detail.get("id")
+        for index, existing in enumerate(collection_details):
+            if collection_id and existing.get("id") == collection_id:
+                collection_details[index] = dict(detail)
+                return
+        collection_details.append(dict(detail))
+
+    def _pending_cursor(
+        *,
+        collection_index: int,
+        candidates: Sequence[CaptureCandidate],
+        candidate_index: int,
+        detail: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        return {
+            "cc_collections": collections,
+            "cc_collections_loaded": True,
+            "cc_collection_total": collection_total,
+            "cc_collection_scope_truncated": collection_scope_truncated,
+            "cc_next_collection_index": collection_index,
+            "cc_pending_collection_index": collection_index,
+            "cc_pending_candidates": [_candidate_to_dict(item) for item in candidates],
+            "cc_pending_candidate_index": candidate_index,
+            "cc_pending_collection_detail": dict(detail),
+            "cc_batches_queried": batches_queried,
+            "cc_capture_attempts": capture_attempts,
+            "cc_distinct_content_attempts": distinct_attempts,
+            "cc_content_keys": sorted(seen_keys),
+        }
+
+    def _time_slice_errors() -> list[str]:
+        return errors if "time_slice" in errors else [*errors, "time_slice"]
+
+    def _incomplete_provider() -> dict[str, Any]:
+        return {
+            "provider": "common_crawl",
+            "status": "incomplete",
+            "cc_batch_limit": CC_BATCH_LIMIT,
+            "cc_batches_queried": batches_queried,
+            "capture_attempts": capture_attempts,
+            "distinct_content_attempts": distinct_attempts,
+            "usable_snapshots": len(snapshots),
+            "collection_index_file": collection_index_file,
+            "collection_index_sha256": collection_index_sha,
+            "index_file": collection_index_file,
+            "index_sha256": collection_index_sha,
+            "collections": collection_details,
+            "cc_collections_total": collection_total,
+            "cc_collection_scope_truncated": collection_scope_truncated,
+            "errors": _time_slice_errors(),
+        }
+
+    while pending_candidates is not None or next_collection < len(collections):
+        if pending_candidates is not None:
+            collection_index = pending_collection_index
+            if collection_index is None or not 0 <= collection_index < len(collections):
+                pending_candidates = None
+                pending_detail = None
+                pending_collection_index = None
+                continue
+            collection = collections[collection_index]
+            collection_id = _as_str(collection.get("id")) or f"collection_{collection_index + 1}"
+            index_url = _as_str((pending_detail or {}).get("index_url")) or _cc_collection_index_url(collection)
+            detail = dict(pending_detail or {"id": collection_id, "index_url": index_url, "status": "success"})
+            detail["status"] = "success"
+            candidates = pending_candidates
+            candidate_start = pending_candidate_index
+            pending_candidates = None
+            pending_detail = None
+            pending_collection_index = None
+            next_collection = max(next_collection, collection_index + 1)
+        else:
+            if deadline.expired():
+                cursor = {
+                    "cc_collections": collections,
+                    "cc_collections_loaded": True,
+                    "cc_collection_total": collection_total,
+                    "cc_collection_scope_truncated": collection_scope_truncated,
+                    "cc_next_collection_index": next_collection,
+                    "cc_batches_queried": batches_queried,
+                    "cc_capture_attempts": capture_attempts,
+                    "cc_distinct_content_attempts": distinct_attempts,
+                    "cc_content_keys": sorted(seen_keys),
+                }
+                return _incomplete_provider(), snapshots, cursor, _time_slice_errors()
+            collection_index = next_collection
+            collection = collections[collection_index]
+            next_collection += 1
+            collection_id = _as_str(collection.get("id")) or f"collection_{collection_index + 1}"
+            index_url = _cc_collection_index_url(collection)
+            detail = {"id": collection_id, "index_url": index_url, "status": "unknown"}
+            batches_queried += 1
+            try:
+                response = _http_get(
+                    client,
+                    index_url,
+                    params={
+                        "url": lookup_url,
+                        "output": "json",
+                        "matchType": "exact",
+                        "filter": "status:200",
+                        "collapse": "digest",
+                        "sort": "reverse",
+                    },
+                    headers=_HTTP_HEADERS,
+                    timeout=timeout,
+                    deadline=deadline,
+                    limiter=limiter,
+                )
+            except TimeSliceExpired:
+                next_collection = collection_index
+                batches_queried -= 1
+                cursor = {
+                    "cc_collections": collections,
+                    "cc_collections_loaded": True,
+                    "cc_collection_total": collection_total,
+                    "cc_collection_scope_truncated": collection_scope_truncated,
+                    "cc_next_collection_index": next_collection,
+                    "cc_batches_queried": batches_queried,
+                    "cc_capture_attempts": capture_attempts,
+                    "cc_distinct_content_attempts": distinct_attempts,
+                    "cc_content_keys": sorted(seen_keys),
+                }
+                return _incomplete_provider(), snapshots, cursor, _time_slice_errors()
+            except ProviderTransportError as exc:
+                detail["status"] = "error"
+                detail["error"] = f"transport_failure:{_safe_error(exc)}"
+                errors.append(f"{collection_id}:transport_failure:{_safe_error(exc)}")
+                _upsert_collection_detail(detail)
+                continue
+            raw = _response_content(response)
+            prefix = _artifact_name("cc-index", f"{collection_id}-{lookup_url}", ".raw")
+            path = artifact_dir / prefix
+            index_hash = _write_immutable_bytes(path, raw)
+            index_file = _relative(path, root)
+            artifacts.append(_artifact_record(root=root, path=path, digest=index_hash, kind="raw_index", provider="common_crawl", source_url=index_url))
+            _write_http_metadata_artifact(root=root, artifact_dir=artifact_dir, prefix=prefix.removesuffix(".raw"), metadata=_response_http_metadata(response, index_url, _utc_now()), provider="common_crawl", source_url=index_url, artifact_sink=artifacts)
+            detail.update({"status": "success" if _response_status(response) == 200 else "error", "http_status": _response_status(response), "index_file": index_file, "index_sha256": index_hash})
+            if _response_status(response) != 200:
+                detail["error"] = f"index_http_status:{_response_status(response)}"
+                errors.append(f"{collection_id}:index_http_status:{_response_status(response)}")
+                _upsert_collection_detail(detail)
+                continue
+            try:
+                candidates = _parse_cc_index(raw, lookup_url, collection_id, index_url)
+            except ProviderResponseError as exc:
+                detail["status"] = "error"
+                detail["error"] = f"index_parse_failure:{_safe_error(exc)}"
+                errors.append(f"{collection_id}:index_parse_failure:{_safe_error(exc)}")
+                _upsert_collection_detail(detail)
+                continue
+            candidates = [item for item in candidates if bounds.includes(item.timestamp)]
+            detail["captures_indexed"] = len(candidates)
+            detail["capture_attempts"] = 0
+            detail["distinct_content_attempts"] = 0
+            candidate_start = 0
+
+        for candidate_index in range(candidate_start, len(candidates)):
+            candidate = candidates[candidate_index]
             if deadline.expired():
                 detail["status"] = "incomplete"
-                errors.append("time_slice")
-                break
+                _upsert_collection_detail(detail)
+                cursor = _pending_cursor(
+                    collection_index=collection_index,
+                    candidates=candidates,
+                    candidate_index=candidate_index,
+                    detail=detail,
+                )
+                return _incomplete_provider(), snapshots, cursor, _time_slice_errors()
             key = candidate.identity_key
             if key in seen_keys:
                 detail.setdefault("duplicate_content", 0)
@@ -1954,8 +2026,15 @@ def _cc_provider(
                 seen_keys.discard(key)
                 detail["distinct_content_attempts"] -= 1
                 detail["capture_attempts"] -= 1
-                errors.append("time_slice")
-                break
+                detail["status"] = "incomplete"
+                _upsert_collection_detail(detail)
+                cursor = _pending_cursor(
+                    collection_index=collection_index,
+                    candidates=candidates,
+                    candidate_index=candidate_index,
+                    detail=detail,
+                )
+                return _incomplete_provider(), snapshots, cursor, _time_slice_errors()
             except ProviderTransportError as exc:
                 errors.append(f"{collection_id}:range_transport_failure:{_safe_error(exc)}")
                 continue
@@ -2029,7 +2108,7 @@ def _cc_provider(
                 continue
             snapshots.append(snapshot)
             break
-        collection_details.append(detail)
+        _upsert_collection_detail(detail)
         if snapshots:
             break
         if distinct_attempts >= CC_CAPTURE_LIMIT:
@@ -2360,12 +2439,10 @@ def check_web_history(
                 elif wayback_cursor is not None:
                     cursor = wayback_cursor
                     archive_status, stop_reason = "incomplete", "time_slice"
-                elif (_as_int(wayback_provider.get("captures_out_of_range")) or 0) > 0 and (_as_int(wayback_provider.get("captures_indexed")) or 0) == 0:
-                    # CDX returned captures, but every one is at/after the
-                    # exclusive UTC cutoff.  Querying another provider cannot
-                    # turn an out-of-range capture into pre-cutoff evidence.
-                    archive_status, stop_reason = _archive_status(snapshots, _merge_provider_results([], provider_updates), None)
                 else:
+                    # Wayback candidates at or after the exclusive cutoff
+                    # were filtered before replay; continue with Common Crawl
+                    # without ever replaying those out-of-range captures.
                     cc_provider, cc_snapshots, cc_cursor, cc_errors = _cc_provider(
                         client=http_client,
                         requested_url=requested_url,
