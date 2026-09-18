@@ -57,6 +57,8 @@ shell/exec_command 仅用于创建本轮输出目录，不得用 shell 重定向
 
 同一轮的本 attempt 所有输出必须写入任务指定的 `attempt_dir`。一次调用只执行一个论文 round 的一个 attempt，不得覆盖历史轮次或其他 attempt。
 
+现代 Paper attempt 由协调者在 state 的该 attempt 上登记 `paper_call_ledger_version: 1` 后才可启动；旧的已完成 attempt 若没有这个登记继续按历史合同读取。带有该登记的 attempt 不得省略逐调用账本或把同一 query hash 当作调用身份。
+
 写入前先读取 `output_file` 和 `log_dir/enriched_candidates.json`：
 - 两者均存在、JSON 有效且 `task_key` / `attempt_id` 匹配：直接向协调者报告现有结果，不重复检索或覆盖。
 - 仅一个文件存在且 JSON 有效：复用该文件，只补写缺失文件。
@@ -170,6 +172,45 @@ shell/exec_command 仅用于创建本轮输出目录，不得用 shell 重定向
   ]
 }
 ```
+
+### Modern AMiner call ledger (version 1)
+
+登记了 `paper_call_ledger_version: 1` 的 attempt 必须在结果顶层提供：
+
+```json
+{
+  "paper_call_ledger_version": 1,
+  "call_ledger": {
+    "result_file": "attempts/paper_round_001/attempt_001/logs/call_ledger.json",
+    "sha256": "<sha256>"
+  }
+}
+```
+
+`call_ledger.json` 必须是 `schema_version: "paper-aminer-call-ledger-v1"`，含同一
+`task_key` / `attempt_id` 和按执行顺序从 1 开始的 `entries`。每个 entry 必须有唯一
+`ordinal`、本地生成且仅用于本 attempt 的 `local_call_id`、完整 MCP `tool`、对应 `api`、
+独立 `raw_file`、`raw_sha256`、`request_sha256`、`response_sha256` 和 `status`。运行时
+确实暴露原生调用 ID 时可增加 `native_call_id`；未暴露时必须省略，禁止编造。允许的 status
+是 `success`、`no_data`、`error`；三者都必须有自己的 raw call record，重复请求也必须各占一
+条 entry，不能按 query hash 去重。
+
+若第一次 MCP 调用之前就无法启动 AMiner，结果 `status` 为 `failed_mcp_unavailable` 时可以有
+空 `entries`；此时 `logs.raw` 必须为空且所有 `api_calls` 必须为 0。其他现代终态仍必须有
+至少一条 entry。
+
+每个 `raw_file` 都必须是 `schema_version: "paper-aminer-call-record-v1"` 的 JSON，
+保存该次原始 MCP argument object `request`、原始 JSON `response`、同一 local call identity、
+`request_sha256` / `response_sha256` 和 status；若 ledger 有 `native_call_id`，raw record
+必须有同值。`request_sha256` 与 `response_sha256`
+按稳定 JSON（UTF-8、排序 key、无空白）计算；`raw_file` 和 `call_ledger.json` 必须列入
+当前 attempt 的 `artifact_files` 与结果 `evidence_manifest`。结果的 `logs.raw` 必须逐字
+按 ledger 顺序列出每个 call record，`api_calls` 必须由 ledger entries 按 api 计数（包括
+no-data/error 和重复调用），不能手填或按 query hash 合并。
+
+该 ledger 只验证本地记录、路径、hash、身份和计数之间的一致绑定，不能证明 agent 没有把
+某次原生 MCP 调用同时遗漏在所有本地文件中；原生 CLI transcript 的调用完整性必须由独立
+运行时审计对账，不能把 agent 写出的 call record 称为 MCP 服务生成的 canonical receipt。
 
 输出 JSON 必须包含 `task_key` / `attempt_id`。完成后只向协调者简短汇报：论文检索完成，候选数量、DOI 数量、任务指定的结果和日志路径。
 

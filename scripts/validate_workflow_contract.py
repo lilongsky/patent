@@ -352,6 +352,17 @@ M4_EPO_OUTPUT_KEYS = {"evidence_schema_version", "query_id", "request", "query_s
 M4_EPO_REQUEST_KEYS = {"original_keywords", "normalized_cql", "cutoff", "max_results", "output_path"}
 M4_EPO_RESULT_KEYS = {"id", "title", "abstract", "rank"}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+PAPER_CALL_LEDGER_VERSION = 1
+PAPER_CALL_LEDGER_SCHEMA = "paper-aminer-call-ledger-v1"
+PAPER_CALL_RECORD_SCHEMA = "paper-aminer-call-record-v1"
+PAPER_CALL_STATUSES = {"success", "no_data", "error"}
+PAPER_CALL_TOOL_TO_API = {
+    "mcp__aminer_mcp__search_papers": "paper_qa_search",
+    "mcp__aminer_mcp__search_papers_pro": "paper_search_pro",
+    "mcp__aminer_mcp__search_papers_by_title": "paper_search_free",
+    "mcp__aminer_mcp__get_paper_info": "paper_info",
+}
+PAPER_CALL_API_KEYS = set(PAPER_CALL_TOOL_TO_API.values()) | {"paper_detail"}
 TARGET_TASK_KEYS = {"target_patent", "fetch:target"}
 RETRIEVAL_ONLY_FEATURE_KEYS = {
     "feature_en", "feature_native_en", "synonyms_cn", "synonyms_en",
@@ -1063,6 +1074,239 @@ def _validate_profile_manifest(task_dir: Path | None, result: dict, label: str, 
                 if artifact is not None and artifact.is_file() and isinstance(entry.get("sha256"), str):
                     require(hashlib.sha256(artifact.read_bytes()).hexdigest() == entry["sha256"], f"{item_label}.sha256 mismatch", errors)
 
+
+def _validate_paper_call_ledger(
+    task_dir: Path,
+    attempt_dir: Path,
+    result_path: Path,
+    task_key: str,
+    attempt_id: str,
+    attempt: dict,
+    result: dict,
+    errors: list[str],
+) -> None:
+    """Validate the opt-in per-call AMiner ledger for modern Paper attempts.
+
+    Historical Paper results predate this ledger and remain readable when both
+    the state attempt and result omit ``paper_call_ledger_version``.  A marker
+    on either side activates the contract and therefore requires the other
+    side, the immutable ledger, and one call record per invocation represented
+    by the attempt.  This is a structural binding check; it cannot prove that
+    an agent did not omit a native invocation from every local artifact.  Native
+    transcript completeness is an independent runtime audit.
+    """
+    attempt_version = attempt.get("paper_call_ledger_version")
+    result_version = result.get("paper_call_ledger_version")
+    if attempt_version is None and result_version is None:
+        return
+
+    label = str(result_path)
+    require(
+        type(attempt_version) is int and attempt_version == PAPER_CALL_LEDGER_VERSION,
+        f"{label}: state attempt must register paper_call_ledger_version=1",
+        errors,
+    )
+    require(
+        type(result_version) is int and result_version == PAPER_CALL_LEDGER_VERSION,
+        f"{label}: Paper result must declare paper_call_ledger_version=1",
+        errors,
+    )
+    if type(attempt_version) is not int or attempt_version != PAPER_CALL_LEDGER_VERSION or type(result_version) is not int or result_version != PAPER_CALL_LEDGER_VERSION:
+        return
+
+    pointer = result.get("call_ledger")
+    if not _v3_keys(pointer, {"result_file", "sha256"}, set(), f"{label}: call_ledger", errors):
+        return
+    ledger_relative = pointer.get("result_file")
+    ledger_sha256 = pointer.get("sha256")
+    require(
+        isinstance(ledger_sha256, str) and SHA256_RE.fullmatch(ledger_sha256) is not None,
+        f"{label}: call_ledger.sha256 must be a SHA-256",
+        errors,
+    )
+    ledger_path = resolve_under(task_dir, ledger_relative, f"{label}: call_ledger.result_file", errors)
+    if ledger_path is None:
+        return
+    require(
+        is_under(ledger_path, attempt_dir) and not is_under(attempt_dir, ledger_path),
+        f"{label}: call_ledger must stay inside the registered attempt directory",
+        errors,
+    )
+    registered = attempt.get("artifact_files")
+    require(
+        isinstance(registered, list) and ledger_relative in registered,
+        f"{label}: call_ledger must be registered in attempt artifact_files",
+        errors,
+    )
+    loaded_ledger = _v3_read_json(ledger_path, f"{label}: call_ledger", errors)
+    if loaded_ledger is None:
+        return
+    ledger_raw, ledger = loaded_ledger
+    if isinstance(ledger_sha256, str):
+        require(
+            hashlib.sha256(ledger_raw).hexdigest() == ledger_sha256,
+            f"{label}: call_ledger.sha256 does not match its bytes",
+            errors,
+        )
+    if not _v3_keys(
+        ledger,
+        {"schema_version", "task_key", "attempt_id", "entries"},
+        set(),
+        f"{label}: call_ledger",
+        errors,
+    ):
+        return
+    require(
+        ledger.get("schema_version") == PAPER_CALL_LEDGER_SCHEMA,
+        f"{label}: call_ledger schema_version is invalid",
+        errors,
+    )
+    require(ledger.get("task_key") == task_key, f"{label}: call_ledger task_key mismatch", errors)
+    require(ledger.get("attempt_id") == attempt_id, f"{label}: call_ledger attempt_id mismatch", errors)
+    entries = ledger.get("entries")
+    if not isinstance(entries, list):
+        errors.append(f"{label}: call_ledger entries must be an array")
+        return
+    empty_failure = result.get("status") == "failed_mcp_unavailable"
+    require(bool(entries) or empty_failure, f"{label}: call_ledger entries must be non-empty unless status is failed_mcp_unavailable", errors)
+    if not entries and not empty_failure:
+        return
+
+    entry_required = {
+        "ordinal", "local_call_id", "tool", "api", "raw_file", "raw_sha256",
+        "request_sha256", "response_sha256", "status",
+    }
+    entry_optional = {"native_call_id"}
+    record_required = {
+        "schema_version", "local_call_id", "ordinal", "tool", "api", "request",
+        "response", "request_sha256", "response_sha256", "status",
+    }
+    record_optional = {"native_call_id"}
+    ordinals: list[int] = []
+    local_call_ids: list[str] = []
+    raw_paths: list[str] = []
+    api_counts = {key: 0 for key in PAPER_CALL_API_KEYS}
+    for index, entry in enumerate(entries):
+        entry_label = f"{label}: call_ledger.entries[{index}]"
+        if not _v3_keys(entry, entry_required, entry_optional, entry_label, errors):
+            continue
+        ordinal = entry.get("ordinal")
+        local_call_id = entry.get("local_call_id")
+        native_call_id = entry.get("native_call_id")
+        tool = entry.get("tool")
+        api = entry.get("api")
+        status = entry.get("status")
+        raw_relative = entry.get("raw_file")
+        for value, field in ((ordinal, "ordinal"), (local_call_id, "local_call_id"), (tool, "tool"), (api, "api"), (raw_relative, "raw_file"), (status, "status")):
+            require(value is not None, f"{entry_label}.{field} is required", errors)
+        require(type(ordinal) is int and ordinal >= 1, f"{entry_label}.ordinal must be a positive integer", errors)
+        require(isinstance(local_call_id, str) and bool(local_call_id), f"{entry_label}.local_call_id must be non-empty", errors)
+        if native_call_id is not None:
+            require(isinstance(native_call_id, str) and bool(native_call_id), f"{entry_label}.native_call_id must be non-empty when present", errors)
+        tool_valid = isinstance(tool, str) and tool in PAPER_CALL_TOOL_TO_API
+        require(tool_valid, f"{entry_label}.tool is not an allowed AMiner tool", errors)
+        expected_api = PAPER_CALL_TOOL_TO_API.get(tool) if tool_valid else None
+        require(api == expected_api, f"{entry_label}.api does not match tool", errors)
+        require(isinstance(status, str) and status in PAPER_CALL_STATUSES, f"{entry_label}.status is invalid", errors)
+        require(isinstance(raw_relative, str) and bool(raw_relative), f"{entry_label}.raw_file must be a path", errors)
+        for field in ("raw_sha256", "request_sha256", "response_sha256"):
+            require(
+                isinstance(entry.get(field), str) and SHA256_RE.fullmatch(entry.get(field, "")) is not None,
+                f"{entry_label}.{field} must be a SHA-256",
+                errors,
+            )
+        if type(ordinal) is int and ordinal >= 1:
+            ordinals.append(ordinal)
+        if isinstance(local_call_id, str) and local_call_id:
+            local_call_ids.append(local_call_id)
+        if isinstance(raw_relative, str) and raw_relative:
+            raw_paths.append(raw_relative)
+        if expected_api is not None:
+            api_counts[expected_api] += 1
+
+        raw_path = resolve_under(task_dir, raw_relative, f"{entry_label}.raw_file", errors)
+        if raw_path is None:
+            continue
+        require(
+            is_under(raw_path, attempt_dir) and not is_under(attempt_dir, raw_path),
+            f"{entry_label}.raw_file must stay inside the registered attempt directory",
+            errors,
+        )
+        require(
+            isinstance(registered, list) and raw_relative in registered,
+            f"{entry_label}.raw_file must be registered in attempt artifact_files",
+            errors,
+        )
+        loaded_record = _v3_read_json(raw_path, f"{entry_label}.raw_file", errors)
+        if loaded_record is None:
+            continue
+        record_raw, record = loaded_record
+        raw_sha256 = entry.get("raw_sha256")
+        if isinstance(raw_sha256, str):
+            require(
+                hashlib.sha256(record_raw).hexdigest() == raw_sha256,
+                f"{entry_label}.raw_sha256 does not match raw call record bytes",
+                errors,
+            )
+        if not _v3_keys(record, record_required, record_optional, f"{entry_label}.raw_file", errors):
+            continue
+        require(record.get("schema_version") == PAPER_CALL_RECORD_SCHEMA, f"{entry_label}.raw_file schema_version is invalid", errors)
+        for field in ("local_call_id", "ordinal", "tool", "api", "status"):
+            require(record.get(field) == entry.get(field), f"{entry_label}.raw_file {field} is not bound to ledger", errors)
+        if "native_call_id" in entry or "native_call_id" in record:
+            require(record.get("native_call_id") == entry.get("native_call_id"), f"{entry_label}.raw_file native_call_id is not bound to ledger", errors)
+        request = record.get("request")
+        require(isinstance(request, dict), f"{entry_label}.raw_file request must be the original argument object", errors)
+        request_sha256 = sha256_json(request)
+        response_sha256 = sha256_json(record.get("response"))
+        require(record.get("request_sha256") == request_sha256, f"{entry_label}.raw_file request_sha256 is not derived from request", errors)
+        require(record.get("response_sha256") == response_sha256, f"{entry_label}.raw_file response_sha256 is not derived from response", errors)
+        require(record.get("request_sha256") == entry.get("request_sha256"), f"{entry_label}.request_sha256 is not bound to raw call record", errors)
+        require(record.get("response_sha256") == entry.get("response_sha256"), f"{entry_label}.response_sha256 is not bound to raw call record", errors)
+
+    require(ordinals == list(range(1, len(entries) + 1)), f"{label}: call_ledger ordinals must be contiguous and ordered", errors)
+    require(len(local_call_ids) == len(set(local_call_ids)), f"{label}: call_ledger local_call_id values must be unique", errors)
+    require(len(raw_paths) == len(set(raw_paths)), f"{label}: call_ledger raw_file values must be unique", errors)
+
+    logs = result.get("logs")
+    require(isinstance(logs, dict), f"{label}: modern Paper result logs object is required", errors)
+    raw_logs = logs.get("raw") if isinstance(logs, dict) else None
+    require(raw_logs == raw_paths, f"{label}: logs.raw must list every call record once in ledger order", errors)
+
+    api_calls = result.get("api_calls")
+    require(isinstance(api_calls, dict), f"{label}: modern Paper result api_calls object is required", errors)
+    if isinstance(api_calls, dict):
+        unknown = sorted(set(api_calls) - PAPER_CALL_API_KEYS)
+        require(not unknown, f"{label}: api_calls has unknown keys {', '.join(unknown)}", errors)
+        for key in sorted(PAPER_CALL_API_KEYS):
+            require(type(api_calls.get(key)) is int and api_calls[key] >= 0, f"{label}: api_calls.{key} must be a non-negative integer", errors)
+            require(api_calls.get(key) == api_counts[key], f"{label}: api_calls.{key} must equal the call ledger count", errors)
+
+    manifest = result.get("evidence_manifest")
+    manifest_entries = list(manifest.values()) if isinstance(manifest, dict) else manifest if isinstance(manifest, list) else None
+    manifest_by_path: dict[str, str] = {}
+    if manifest_entries is None:
+        errors.append(f"{label}: modern Paper evidence_manifest is required")
+    else:
+        for index, item in enumerate(manifest_entries):
+            item_label = f"{label}: evidence_manifest[{index}]"
+            if not isinstance(item, dict):
+                errors.append(f"{item_label} must be an object")
+                continue
+            path = item.get("path")
+            sha256 = item.get("sha256")
+            require(isinstance(path, str) and bool(path), f"{item_label}.path is required", errors)
+            require(isinstance(sha256, str) and SHA256_RE.fullmatch(sha256 or "") is not None, f"{item_label}.sha256 is required", errors)
+            if isinstance(path, str) and path:
+                require(path not in manifest_by_path, f"{item_label}.path is duplicated", errors)
+                manifest_by_path[path] = sha256 if isinstance(sha256, str) else ""
+        required_manifest = [ledger_relative, *raw_paths]
+        for path in required_manifest:
+            require(path in manifest_by_path, f"{label}: evidence_manifest must include {path!r}", errors)
+            if path in manifest_by_path:
+                evidence_path = resolve_under(task_dir, path, f"{label}: evidence_manifest path", errors)
+                if evidence_path is not None and evidence_path.is_file():
+                    require(hashlib.sha256(evidence_path.read_bytes()).hexdigest() == manifest_by_path[path], f"{label}: evidence_manifest hash mismatch for {path!r}", errors)
 
 def _validate_stage_result(agent: str, task_key: str, result: dict, path: Path, errors: list[str], *, coverage_gap: bool = False, new_profile: bool = False, task_dir: Path | None = None, expected_cutoff: str | None = None) -> None:
     label = str(path)
@@ -8227,6 +8471,17 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                         new_profile=True,
                                         task_dir=task_dir,
                                         expected_cutoff=state.get("prior_art_cutoff_date") if isinstance(state.get("prior_art_cutoff_date"), str) else None,
+                                    )
+                                if task.get("agent") == "paper" and attempt_dir is not None:
+                                    _validate_paper_call_ledger(
+                                        task_dir,
+                                        attempt_dir,
+                                        result_path,
+                                        task_key,
+                                        attempt_id,
+                                        attempt,
+                                        result,
+                                        errors,
                                     )
                                 if task.get("agent") == "fetch" and attempt_dir is not None:
                                     validate_fetch_attempt(
