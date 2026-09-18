@@ -22,6 +22,14 @@ VALIDATOR = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(VALIDATOR)
 
+BUILDER_SPEC = importlib.util.spec_from_file_location(
+    "build_paper_call_ledger_capture_validation",
+    ROOT / "scripts" / "build_paper_call_ledger.py",
+)
+BUILDER = importlib.util.module_from_spec(BUILDER_SPEC)
+assert BUILDER_SPEC.loader is not None
+BUILDER_SPEC.loader.exec_module(BUILDER)
+
 
 _MISSING = object()
 
@@ -145,6 +153,101 @@ class PaperCallLedgerTest(unittest.TestCase):
             "ledger_relative": ledger_relative,
             "raw_paths": raw_paths,
         }
+
+    def _build_capture(self, calls=None):
+        """Build a capture-marked attempt from the real mechanical builder."""
+        context = self._build(calls or [{}], attempt_marker=1, result_marker=1)
+        old_ledger_path = self.root / context["ledger_relative"]
+        old_ledger_path.unlink()
+
+        receipts_relative = (
+            f"attempts/paper_round_001/{self.attempt_id}/logs/capture_receipts.json"
+        )
+        receipts_path = self._write_json(
+            receipts_relative,
+            {
+                "schema_version": BUILDER.RECEIPT_MANIFEST_SCHEMA,
+                "task_key": self.task_key,
+                "attempt_id": self.attempt_id,
+                "receipts": [
+                    {
+                        "schema_version": BUILDER.RECEIPT_SCHEMA,
+                        "task_key": self.task_key,
+                        "attempt_id": self.attempt_id,
+                        "ordinal": entry["ordinal"],
+                        "local_call_id": entry["local_call_id"],
+                        "tool": entry["tool"],
+                        "api": entry["api"],
+                        "status": entry["status"],
+                        "raw_file": entry["raw_file"],
+                        "raw_sha256": entry["raw_sha256"],
+                        "request_sha256": entry["request_sha256"],
+                        "response_sha256": entry["response_sha256"],
+                    }
+                    for entry in context["ledger"]["entries"]
+                ],
+            },
+        )
+        ledger_path = self.root / context["ledger_relative"]
+        summary_path = self.attempt_dir / "logs" / "call_ledger_summary.json"
+        built = BUILDER.build(
+            workspace_root=str(self.root),
+            attempt_dir=str(self.attempt_dir),
+            task_key=self.task_key,
+            attempt_id=self.attempt_id,
+            receipts_file=str(receipts_path),
+            ledger_file=str(ledger_path),
+            summary_file=str(summary_path),
+        )
+
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        summary_relative = str(summary_path.resolve().relative_to(self.root.resolve()))
+        context["ledger"] = ledger
+        context["result"]["call_ledger"] = summary["call_ledger"]
+        context["result"]["logs"] = summary["logs"]
+        context["result"]["api_calls"] = summary["api_calls"]
+        context["result"]["paper_call_capture_version"] = 1
+        context["result"]["capture_manifest"] = {
+            "result_file": summary_relative,
+            "sha256": built["summary_sha256"],
+        }
+        context["attempt"]["paper_call_capture_version"] = 1
+        artifact_paths = [
+            receipts_relative,
+            summary_relative,
+            context["ledger_relative"],
+            *context["raw_paths"],
+        ]
+        context["attempt"]["artifact_files"] = artifact_paths
+        context["result"]["evidence_manifest"] = [
+            {
+                "path": relative,
+                "sha256": self._sha_file(self.root / relative),
+            }
+            for relative in artifact_paths
+        ]
+        context.update(
+            {
+                "receipts_relative": receipts_relative,
+                "receipts_path": receipts_path,
+                "summary_relative": summary_relative,
+                "summary_path": summary_path,
+            }
+        )
+        return context
+
+    def _refresh_capture_hash_bindings(self, context):
+        """Refresh only derived capture hashes after an intentional mutation."""
+        receipts_path = context["receipts_path"]
+        summary_path = context["summary_path"]
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        summary["receipts_file"]["sha256"] = self._sha_file(receipts_path)
+        summary_path.write_bytes(self._bytes(summary))
+        context["result"]["capture_manifest"]["sha256"] = self._sha_file(summary_path)
+        for item in context["result"]["evidence_manifest"]:
+            path = item["path"]
+            item["sha256"] = self._sha_file(self.root / path)
 
     def _errors(self, context):
         errors = []
@@ -298,6 +401,81 @@ class PaperCallLedgerTest(unittest.TestCase):
                 self.assertTrue(
                     any("Paper result must declare paper_call_ledger_version=1" in error for error in errors)
                 )
+
+    def test_complete_capture_manifest_from_builder_is_accepted(self):
+        context = self._build_capture()
+
+        self.assertEqual(self._errors(context), [])
+        self.assertEqual(context["result"]["paper_call_capture_version"], 1)
+        self.assertIn(context["summary_relative"], context["attempt"]["artifact_files"])
+        self.assertIn(context["receipts_relative"], context["attempt"]["artifact_files"])
+
+    def test_missing_capture_summary_is_rejected(self):
+        context = self._build_capture()
+        context["result"].pop("capture_manifest")
+
+        errors = self._errors(context)
+
+        self.assertTrue(any("capture_manifest" in error and "must be an object" in error for error in errors))
+
+    def test_capture_receipt_tamper_is_rejected_by_bound_summary_hash(self):
+        context = self._build_capture()
+        receipts = json.loads(context["receipts_path"].read_text(encoding="utf-8"))
+        receipts["receipts"][0]["status"] = "error"
+        context["receipts_path"].write_bytes(self._bytes(receipts))
+
+        errors = self._errors(context)
+
+        self.assertTrue(any("receipts_file.sha256 does not match bytes" in error for error in errors))
+
+    def test_capture_summary_hash_mismatch_is_rejected(self):
+        context = self._build_capture()
+        context["result"]["capture_manifest"]["sha256"] = "0" * 64
+
+        errors = self._errors(context)
+
+        self.assertTrue(any("capture_manifest.sha256 does not match summary bytes" in error for error in errors))
+
+    def test_capture_marker_without_ledger_marker_is_rejected(self):
+        context = self._build_capture()
+        context["attempt"].pop("paper_call_ledger_version")
+        context["result"].pop("paper_call_ledger_version")
+
+        errors = self._errors(context)
+
+        self.assertTrue(any("with the capture marker" in error for error in errors))
+
+    def test_capture_receipt_schema_is_rejected(self):
+        context = self._build_capture()
+        original_receipts = context["receipts_path"].read_bytes()
+        original_summary = context["summary_path"].read_bytes()
+        original_capture_manifest = dict(context["result"]["capture_manifest"])
+        original_evidence_manifest = [
+            dict(item) for item in context["result"]["evidence_manifest"]
+        ]
+        for layer in ("manifest", "receipt"):
+            with self.subTest(layer=layer):
+                context["receipts_path"].write_bytes(original_receipts)
+                context["summary_path"].write_bytes(original_summary)
+                context["result"]["capture_manifest"] = dict(original_capture_manifest)
+                context["result"]["evidence_manifest"] = [
+                    dict(item) for item in original_evidence_manifest
+                ]
+                receipts = json.loads(context["receipts_path"].read_text(encoding="utf-8"))
+                if layer == "manifest":
+                    receipts["schema_version"] = "paper-aminer-receipt-manifest-invalid"
+                    expected = "receipts_file.schema_version is invalid"
+                else:
+                    receipts["receipts"][0]["schema_version"] = "paper-aminer-receipt-invalid"
+                    expected = "receipts_file.receipts[0].schema_version is invalid"
+                context["receipts_path"].write_bytes(self._bytes(receipts))
+                # Keep all outer bindings valid so the validator reaches the
+                # intentionally malformed schema at the selected layer.
+                self._refresh_capture_hash_bindings(context)
+
+                errors = self._errors(context)
+
+                self.assertTrue(any(expected in error for error in errors))
 
 
 if __name__ == "__main__":

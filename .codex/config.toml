@@ -56,7 +56,7 @@ command = "/Users/longskyli/.local/bin/uv"
 args = [
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac",
+  "/Users/longskyli/Desktop/Codex/patent-web-history/mcp_servers_mac",
   "python",
   "aminer_mcp/main.py",
 ]

@@ -2,10 +2,24 @@
 """OpenClaw MCP Server for AMiner Paper Search"""
 
 import json
+import hashlib
 import os
+import stat
 import sys
 import httpx
-from typing import Optional, List, Any
+from pathlib import Path
+from typing import Optional, List, Any, Mapping
+
+
+# Make direct ``python aminer_mcp/main.py`` execution resolve the shared
+# workspace guard from the checkout that owns this MCP copy.
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+try:
+    from mcp_workspace import WorkspaceError, atomic_write_text, validate_workspace_root, workspace_file
+except ModuleNotFoundError as exc:  # pragma: no cover - broken local checkout
+    raise RuntimeError("mcp_workspace.py is required for the AMiner service") from exc
 
 API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/paper/qa/search"
 PAPER_SEARCH_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/paper/search"
@@ -13,6 +27,274 @@ SEARCH_PRO_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/pap
 DETAIL_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/paper/detail"
 INFO_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/paper/info"
 PERSON_SEARCH_API_URL = "https://datacenter.aminer.cn/gateway/open_platform/api/person/search"
+
+CAPTURE_SCHEMA_VERSION = "paper-aminer-call-record-v1"
+CAPTURE_RECEIPT_SCHEMA_VERSION = "paper-aminer-call-receipt-v1"
+CAPTURE_TOOL_API = {
+    "search_papers": ("mcp__aminer_mcp__search_papers", "paper_qa_search"),
+    "search_papers_pro": ("mcp__aminer_mcp__search_papers_pro", "paper_search_pro"),
+    "search_papers_by_title": ("mcp__aminer_mcp__search_papers_by_title", "paper_search_free"),
+    "get_paper_info": ("mcp__aminer_mcp__get_paper_info", "paper_info"),
+}
+CAPTURE_FIELDS = {
+    "workspace_root",
+    "attempt_dir",
+    "raw_file",
+    "task_key",
+    "attempt_id",
+    "ordinal",
+    "local_call_id",
+}
+
+
+def _capture_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "description": "Opt-in immutable Paper call capture; provider payload is written to raw_file and only a compact receipt is returned.",
+        "additionalProperties": False,
+        "required": sorted(CAPTURE_FIELDS),
+        "properties": {
+            "workspace_root": {"type": "string", "description": "Absolute case workspace root."},
+            "attempt_dir": {"type": "string", "description": "Absolute registered Paper attempt directory."},
+            "raw_file": {"type": "string", "description": "Absolute new JSON call-record path below attempt_dir."},
+            "task_key": {"type": "string", "description": "Paper task identity."},
+            "attempt_id": {"type": "string", "description": "Paper attempt identity."},
+            "ordinal": {"type": "integer", "minimum": 1, "description": "One-based call ordinal within the attempt."},
+            "local_call_id": {"type": "string", "description": "Unique local call identity within the attempt."},
+        },
+    }
+
+
+class CaptureError(ValueError):
+    """Raised when an opt-in Paper capture cannot be safely prepared."""
+
+
+def _stable_json_bytes(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _json_sha256(value: Any) -> str:
+    return hashlib.sha256(_stable_json_bytes(value)).hexdigest()
+
+
+def _regular_directory(path: Path, label: str) -> Path:
+    try:
+        info = path.lstat()
+    except FileNotFoundError as exc:
+        raise CaptureError(f"{label} must be an existing directory") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise CaptureError(f"{label} must be a real directory")
+    return path.resolve(strict=True)
+
+
+def _reject_symlink_components(path: Path, root: Path, label: str) -> None:
+    """Reject a capture path whose existing components include a symlink."""
+
+    resolved = path.resolve(strict=True)
+    try:
+        relative = resolved.relative_to(root)
+    except ValueError as exc:
+        raise CaptureError(f"{label} must stay inside workspace_root") from exc
+    current = root
+    for part in relative.parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError as exc:
+            raise CaptureError(f"{label} has a missing path component") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise CaptureError(f"{label} cannot contain a symlink")
+
+
+def _capture_context(value: Any, tool_name: str) -> dict[str, Any] | None:
+    """Validate one caller-supplied attempt capture without touching a provider."""
+
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise CaptureError("capture must be an object")
+    unknown = sorted(set(value) - CAPTURE_FIELDS)
+    if unknown:
+        raise CaptureError(f"capture has unknown fields: {', '.join(unknown)}")
+    missing = sorted(CAPTURE_FIELDS - set(value))
+    if missing:
+        raise CaptureError(f"capture is missing: {', '.join(missing)}")
+
+    workspace_root = value.get("workspace_root")
+    attempt_dir = value.get("attempt_dir")
+    raw_file = value.get("raw_file")
+    for field in ("workspace_root", "attempt_dir", "raw_file"):
+        item = value.get(field)
+        if not isinstance(item, str) or not item.strip() or not Path(item).is_absolute():
+            raise CaptureError(f"capture.{field} must be an absolute path")
+    for field in ("task_key", "attempt_id", "local_call_id"):
+        item = value.get(field)
+        if not isinstance(item, str) or not item.strip():
+            raise CaptureError(f"capture.{field} must be a non-empty string")
+    ordinal = value.get("ordinal")
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 1:
+        raise CaptureError("capture.ordinal must be a positive integer")
+
+    try:
+        root = validate_workspace_root(workspace_root)
+        attempt = _regular_directory(Path(attempt_dir), "capture.attempt_dir")
+        raw_path = workspace_file(raw_file, workspace_root, "capture.raw_file", must_exist=False)
+    except (WorkspaceError, OSError, ValueError) as exc:
+        raise CaptureError(str(exc)) from exc
+
+    try:
+        attempt.relative_to(root)
+    except ValueError as exc:
+        raise CaptureError("capture.attempt_dir must stay inside workspace_root") from exc
+    _reject_symlink_components(attempt, root, "capture.attempt_dir")
+    _reject_symlink_components(raw_path.parent, root, "capture.raw_file")
+    try:
+        raw_path.parent.resolve(strict=True).relative_to(attempt)
+    except (FileNotFoundError, ValueError) as exc:
+        raise CaptureError("capture.raw_file must stay inside capture.attempt_dir") from exc
+    if raw_path.parent.resolve(strict=True) == attempt:
+        # Keep call records in the attempt's existing logs directory so the
+        # resulting pointer is directly usable by the Paper ledger contract.
+        raise CaptureError("capture.raw_file must be inside a child directory of capture.attempt_dir")
+    if raw_path.suffix.lower() != ".json":
+        raise CaptureError("capture.raw_file must be a JSON file")
+
+    public_tool, api = CAPTURE_TOOL_API[tool_name]
+    return {
+        "workspace_root": root,
+        "attempt_dir": attempt,
+        "raw_path": raw_path,
+        "raw_file": raw_path.relative_to(root).as_posix(),
+        "task_key": value["task_key"],
+        "attempt_id": value["attempt_id"],
+        "ordinal": ordinal,
+        "local_call_id": value["local_call_id"],
+        "tool": public_tool,
+        "api": api,
+    }
+
+
+def _capture_status(provider_payload: Any, *, http_status: int | None, provider_error: bool = False) -> str:
+    if provider_error or (http_status is not None and not 200 <= http_status < 300):
+        return "error"
+    if provider_payload is None or provider_payload == [] or provider_payload == {}:
+        return "no_data"
+    if isinstance(provider_payload, Mapping):
+        if provider_payload.get("error") or provider_payload.get("success") is False or provider_payload.get("status") is False:
+            return "error"
+        error_code = provider_payload.get("error_code")
+        if error_code not in (None, 0, "0", ""):
+            return "error"
+        code = provider_payload.get("code")
+        if code not in (None, 0, 200, "0", "200", ""):
+            return "error"
+        if provider_payload.get("data") is None and "data" in provider_payload:
+            return "no_data"
+        for key in ("results", "papers", "items", "records", "hits"):
+            value = provider_payload.get(key)
+            if isinstance(value, list) and not value:
+                return "no_data"
+        data = provider_payload.get("data")
+        if isinstance(data, list) and not data:
+            return "no_data"
+        if isinstance(data, Mapping):
+            for key in ("results", "papers", "items", "records", "hits"):
+                value = data.get(key)
+                if isinstance(value, list) and not value:
+                    return "no_data"
+            for key in ("total", "count", "result_count", "total_count"):
+                value = data.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0:
+                    return "no_data"
+    return "success"
+
+
+def _provider_json(response: Any) -> tuple[Any, str | None]:
+    try:
+        return response.json(), None
+    except (ValueError, json.JSONDecodeError):
+        text = getattr(response, "text", "")
+        return {"error": "provider response was not JSON", "raw_text": text}, "provider response was not JSON"
+
+
+def _capture_record(
+    capture: dict[str, Any],
+    request_payload: Any,
+    provider_payload: Any,
+    *,
+    status: str,
+    error: str | None = None,
+) -> dict[str, Any]:
+    request_sha256 = _json_sha256(request_payload)
+    response_sha256 = _json_sha256(provider_payload)
+    record = {
+        "schema_version": CAPTURE_SCHEMA_VERSION,
+        "local_call_id": capture["local_call_id"],
+        "ordinal": capture["ordinal"],
+        "tool": capture["tool"],
+        "api": capture["api"],
+        "request": request_payload,
+        "response": provider_payload,
+        "request_sha256": request_sha256,
+        "response_sha256": response_sha256,
+        "status": status,
+    }
+    text = json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    try:
+        atomic_write_text(capture["raw_path"], text, prefix=".aminer-call-")
+    except (WorkspaceError, OSError, ValueError) as exc:
+        raise CaptureError(str(exc)) from exc
+    receipt = {
+        "schema_version": CAPTURE_RECEIPT_SCHEMA_VERSION,
+        "task_key": capture["task_key"],
+        "attempt_id": capture["attempt_id"],
+        "ordinal": capture["ordinal"],
+        "local_call_id": capture["local_call_id"],
+        "tool": capture["tool"],
+        "api": capture["api"],
+        "status": status,
+        "raw_file": capture["raw_file"],
+        "raw_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "request_sha256": request_sha256,
+        "response_sha256": response_sha256,
+    }
+    if error:
+        receipt["error"] = error
+    return receipt
+
+
+def _captured_http_result(
+    response: Any,
+    capture: dict[str, Any],
+    request_payload: Any,
+) -> dict[str, Any]:
+    provider_payload, decode_error = _provider_json(response)
+    status_code = getattr(response, "status_code", None)
+    provider_error = bool(decode_error)
+    if isinstance(provider_payload, Mapping):
+        provider_error = provider_error or bool(provider_payload.get("error")) or provider_payload.get("success") is False or provider_payload.get("status") is False
+    status = _capture_status(provider_payload, http_status=status_code, provider_error=provider_error)
+    error = decode_error
+    if status_code is not None and not 200 <= status_code < 300:
+        error = f"HTTP error: {status_code}"
+    elif status == "error" and not error:
+        error = "AMiner provider returned an error payload"
+    return _capture_record(capture, request_payload, provider_payload, status=status, error=error)
+
+
+def _captured_transport_error(
+    capture: dict[str, Any],
+    request_payload: Any,
+    error: Exception,
+) -> dict[str, Any]:
+    provider_payload = None
+    return _capture_record(
+        capture,
+        request_payload,
+        provider_payload,
+        status="error",
+        error="AMiner transport failure before provider JSON was available",
+    )
 
 
 def get_token() -> Optional[str]:
@@ -28,6 +310,99 @@ def tool_response(req_id: Any, result: dict) -> dict:
     if result.get("error"):
         payload["isError"] = True
     return {"jsonrpc": "2.0", "id": req_id, "result": payload}
+
+
+def _build_search_papers_payload(
+    query: Optional[str] = None,
+    topic_high: Optional[List[str]] = None,
+    topic_middle: Optional[List[str]] = None,
+    topic_low: Optional[List[str]] = None,
+    title: Optional[List[str]] = None,
+    doi: Optional[str] = None,
+    year: Optional[List[int]] = None,
+    sci_flag: Optional[bool] = None,
+    n_citation_flag: Optional[bool] = None,
+    size: int = 20,
+    offset: int = 0,
+    force_citation_sort: bool = False,
+    force_year_sort: bool = False,
+    author_terms: Optional[List[str]] = None,
+    org_terms: Optional[List[str]] = None,
+    author_id: Optional[List[str]] = None,
+    org_id: Optional[List[str]] = None,
+    venue_ids: Optional[List[str]] = None,
+) -> dict[str, Any]:
+    use_query = bool(query)
+    payload: dict[str, Any] = {"use_topic": bool(use_query or topic_high or topic_middle or topic_low)}
+    if use_query:
+        payload["query"] = query
+    elif topic_high:
+        payload["topic_high"] = json.dumps([topic_high])
+        if topic_middle:
+            payload["topic_middle"] = json.dumps([topic_middle])
+        if topic_low:
+            payload["topic_low"] = json.dumps([topic_low])
+    if title:
+        payload["title"] = title
+        payload["use_topic"] = False
+    if doi:
+        payload["doi"] = doi
+    if year:
+        payload["year"] = year
+    if sci_flag is not None:
+        payload["sci_flag"] = sci_flag
+    if n_citation_flag is not None:
+        payload["n_citation_flag"] = n_citation_flag
+    payload["size"] = min(size, 100)
+    payload["offset"] = offset
+    if force_citation_sort:
+        payload["force_citation_sort"] = True
+    if force_year_sort:
+        payload["force_year_sort"] = True
+    if author_terms:
+        payload["author_terms"] = author_terms
+    if org_terms:
+        payload["org_terms"] = org_terms
+    if author_id:
+        payload["author_id"] = author_id
+    if org_id:
+        payload["org_id"] = org_id
+    if venue_ids:
+        payload["venue_ids"] = venue_ids
+    return payload
+
+
+def _build_search_papers_pro_params(
+    title: Optional[str] = None,
+    keyword: Optional[str] = None,
+    abstract: Optional[str] = None,
+    author: Optional[str] = None,
+    org: Optional[str] = None,
+    venue: Optional[str] = None,
+    order: Optional[str] = None,
+    page: int = 0,
+    size: int = 10,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"page": page, "size": min(size, 100)}
+    for key, value in (
+        ("title", title),
+        ("keyword", keyword),
+        ("abstract", abstract),
+        ("author", author),
+        ("org", org),
+        ("venue", venue),
+        ("order", order),
+    ):
+        if value:
+            params[key] = value
+    return params
+
+
+def _capture_or_error(value: Any, tool_name: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    try:
+        return _capture_context(value, tool_name), None
+    except CaptureError as exc:
+        return None, {"error": str(exc)}
 
 
 def search_papers(
@@ -49,6 +424,7 @@ def search_papers(
     author_id: Optional[List[str]] = None,
     org_id: Optional[List[str]] = None,
     venue_ids: Optional[List[str]] = None,
+    capture: Any = None,
 ) -> dict:
     """Search papers via AMiner API.
 
@@ -57,67 +433,34 @@ def search_papers(
     - topic_high/middle/low: 关键词列表搜索，高/中/低优先级关键词（AND 关系）。
     """
 
+    capture_context, capture_error = _capture_or_error(capture, "search_papers")
+    if capture_error:
+        return capture_error
+
     token = get_token()
     if not token:
         return {"error": "AMINER_API_KEY or AMINER_TOKEN environment variable not set"}
 
-    # Build request payload
-    # query 参数优先：如果使用 query，则忽略 topic_* 参数
-    use_query = bool(query)
-
-    payload = {"use_topic": bool(use_query or topic_high or topic_middle or topic_low)}
-
-    if use_query:
-        # query 自然语言搜索，会被拆分为关键词
-        payload["query"] = query
-    elif topic_high:
-        # Convert list of keywords to nested array format
-        # [['keyword1', 'keyword2'], ['keyword3']] -> inner array is OR, outer is AND
-        payload["topic_high"] = json.dumps([topic_high])
-        if topic_middle:
-            payload["topic_middle"] = json.dumps([topic_middle])
-        if topic_low:
-            payload["topic_low"] = json.dumps([topic_low])
-
-    if title:
-        payload["title"] = title
-        payload["use_topic"] = False
-
-    if doi:
-        payload["doi"] = doi
-
-    if year:
-        payload["year"] = year
-
-    if sci_flag is not None:
-        payload["sci_flag"] = sci_flag
-
-    if n_citation_flag is not None:
-        payload["n_citation_flag"] = n_citation_flag
-
-    payload["size"] = min(size, 100)  # Max 100
-    payload["offset"] = offset
-
-    if force_citation_sort:
-        payload["force_citation_sort"] = True
-
-    if force_year_sort:
-        payload["force_year_sort"] = True
-
-    if author_terms:
-        payload["author_terms"] = author_terms
-
-    if org_terms:
-        payload["org_terms"] = org_terms
-
-    if author_id:
-        payload["author_id"] = author_id
-
-    if org_id:
-        payload["org_id"] = org_id
-
-    if venue_ids:
-        payload["venue_ids"] = venue_ids
+    payload = _build_search_papers_payload(
+        query=query,
+        topic_high=topic_high,
+        topic_middle=topic_middle,
+        topic_low=topic_low,
+        title=title,
+        doi=doi,
+        year=year,
+        sci_flag=sci_flag,
+        n_citation_flag=n_citation_flag,
+        size=size,
+        offset=offset,
+        force_citation_sort=force_citation_sort,
+        force_year_sort=force_year_sort,
+        author_terms=author_terms,
+        org_terms=org_terms,
+        author_id=author_id,
+        org_id=org_id,
+        venue_ids=venue_ids,
+    )
 
     headers = {
         "Content-Type": "application/json;charset=utf-8",
@@ -127,11 +470,29 @@ def search_papers(
 
     try:
         response = httpx.post(API_URL, json=payload, headers=headers, timeout=30.0)
+        if capture_context is not None:
+            return _captured_http_result(response, capture_context, payload)
         response.raise_for_status()
         return response.json()
     except httpx.HTTPStatusError as e:
+        if capture_context is not None:
+            return _captured_http_result(e.response, capture_context, payload)
         return {"error": f"HTTP error: {e.response.status_code}", "detail": e.response.text}
+    except (httpx.RequestError, TimeoutError, OSError) as e:
+        if capture_context is not None:
+            try:
+                return _captured_transport_error(capture_context, payload, e)
+            except CaptureError as capture_exc:
+                return {"error": str(capture_exc)}
+        return {"error": str(e)}
+    except CaptureError as e:
+        return {"error": str(e)}
     except Exception as e:
+        if capture_context is not None:
+            try:
+                return _captured_transport_error(capture_context, payload, e)
+            except CaptureError as capture_exc:
+                return {"error": str(capture_exc)}
         return {"error": str(e)}
 
 
@@ -145,6 +506,7 @@ def search_papers_pro(
     order: Optional[str] = None,
     page: int = 0,
     size: int = 10,
+    capture: Any = None,
 ) -> dict:
     """Search papers via AMiner Pro API (GET request, cheaper and faster).
 
@@ -163,6 +525,10 @@ def search_papers_pro(
     - size: Number of results per page (max 100)
     """
 
+    capture_context, capture_error = _capture_or_error(capture, "search_papers_pro")
+    if capture_error:
+        return capture_error
+
     token = get_token()
     if not token:
         return {"error": "AMINER_API_KEY or AMINER_TOKEN environment variable not set"}
@@ -172,30 +538,43 @@ def search_papers_pro(
         "X-Platform": "openclaw",
     }
 
-    params = {"page": page, "size": min(size, 100)}
-
-    if title:
-        params["title"] = title
-    if keyword:
-        params["keyword"] = keyword
-    if abstract:
-        params["abstract"] = abstract
-    if author:
-        params["author"] = author
-    if org:
-        params["org"] = org
-    if venue:
-        params["venue"] = venue
-    if order:
-        params["order"] = order
+    params = _build_search_papers_pro_params(
+        title=title,
+        keyword=keyword,
+        abstract=abstract,
+        author=author,
+        org=org,
+        venue=venue,
+        order=order,
+        page=page,
+        size=size,
+    )
 
     try:
         response = httpx.get(SEARCH_PRO_API_URL, params=params, headers=headers, timeout=30.0)
+        if capture_context is not None:
+            return _captured_http_result(response, capture_context, params)
         response.raise_for_status()
         return response.json()
     except httpx.HTTPStatusError as e:
+        if capture_context is not None:
+            return _captured_http_result(e.response, capture_context, params)
         return {"error": f"HTTP error: {e.response.status_code}", "detail": e.response.text}
+    except (httpx.RequestError, TimeoutError, OSError) as e:
+        if capture_context is not None:
+            try:
+                return _captured_transport_error(capture_context, params, e)
+            except CaptureError as capture_exc:
+                return {"error": str(capture_exc)}
+        return {"error": str(e)}
+    except CaptureError as e:
+        return {"error": str(e)}
     except Exception as e:
+        if capture_context is not None:
+            try:
+                return _captured_transport_error(capture_context, params, e)
+            except CaptureError as capture_exc:
+                return {"error": str(capture_exc)}
         return {"error": str(e)}
 
 
@@ -203,12 +582,17 @@ def search_papers_by_title(
     title: str,
     page: int = 1,
     size: int = 10,
+    capture: Any = None,
 ) -> dict:
     """Free title search.
 
     Use this for known-title lookup or one-shot DOI supplementation. This is
     not a broad topic search API.
     """
+
+    capture_context, capture_error = _capture_or_error(capture, "search_papers_by_title")
+    if capture_error:
+        return capture_error
 
     token = get_token()
     if not token:
@@ -226,20 +610,42 @@ def search_papers_by_title(
 
     try:
         response = httpx.get(PAPER_SEARCH_API_URL, params=params, headers=headers, timeout=30.0)
+        if capture_context is not None:
+            return _captured_http_result(response, capture_context, params)
         response.raise_for_status()
         return response.json()
     except httpx.HTTPStatusError as e:
+        if capture_context is not None:
+            return _captured_http_result(e.response, capture_context, params)
         return {"error": f"HTTP error: {e.response.status_code}", "detail": e.response.text}
+    except (httpx.RequestError, TimeoutError, OSError) as e:
+        if capture_context is not None:
+            try:
+                return _captured_transport_error(capture_context, params, e)
+            except CaptureError as capture_exc:
+                return {"error": str(capture_exc)}
+        return {"error": str(e)}
+    except CaptureError as e:
+        return {"error": str(e)}
     except Exception as e:
+        if capture_context is not None:
+            try:
+                return _captured_transport_error(capture_context, params, e)
+            except CaptureError as capture_exc:
+                return {"error": str(capture_exc)}
         return {"error": str(e)}
 
 
-def get_paper_info(paper_ids: List[str]) -> dict:
+def get_paper_info(paper_ids: List[str], capture: Any = None) -> dict:
     """Get paper information via AMiner API.
 
     Returns title, volume, journal name, authors, year, etc.
     Takes up to 100 paper IDs at a time.
     """
+
+    capture_context, capture_error = _capture_or_error(capture, "get_paper_info")
+    if capture_error:
+        return capture_error
 
     token = get_token()
     if not token:
@@ -261,11 +667,29 @@ def get_paper_info(paper_ids: List[str]) -> dict:
 
     try:
         response = httpx.post(INFO_API_URL, json=payload, headers=headers, timeout=30.0)
+        if capture_context is not None:
+            return _captured_http_result(response, capture_context, payload)
         response.raise_for_status()
         return response.json()
     except httpx.HTTPStatusError as e:
+        if capture_context is not None:
+            return _captured_http_result(e.response, capture_context, payload)
         return {"error": f"HTTP error: {e.response.status_code}", "detail": e.response.text}
+    except (httpx.RequestError, TimeoutError, OSError) as e:
+        if capture_context is not None:
+            try:
+                return _captured_transport_error(capture_context, payload, e)
+            except CaptureError as capture_exc:
+                return {"error": str(capture_exc)}
+        return {"error": str(e)}
+    except CaptureError as e:
+        return {"error": str(e)}
     except Exception as e:
+        if capture_context is not None:
+            try:
+                return _captured_transport_error(capture_context, payload, e)
+            except CaptureError as capture_exc:
+                return {"error": str(capture_exc)}
         return {"error": str(e)}
 
 
@@ -388,7 +812,9 @@ def _handle_request(request: dict) -> Optional[dict]:
                                 "org_terms": {"type": "array", "items": {"type": "string"}, "description": "Organization search"},
                                 "force_citation_sort": {"type": "boolean", "default": False, "description": "Sort by citation count"},
                                 "force_year_sort": {"type": "boolean", "default": False, "description": "Sort by year"},
+                                "capture": {"$ref": "#/$defs/paperCapture"},
                             },
+                            "$defs": {"paperCapture": _capture_schema()},
                         }
                     },
                     {
@@ -400,8 +826,10 @@ def _handle_request(request: dict) -> Optional[dict]:
                                 "title": {"type": "string", "description": "Known or near-exact paper title"},
                                 "page": {"type": "integer", "default": 1, "description": "Page number (starting from 1)"},
                                 "size": {"type": "integer", "default": 10, "description": "Number of results per page (max 20)"},
+                                "capture": {"$ref": "#/$defs/paperCapture"},
                             },
                             "required": ["title"],
+                            "$defs": {"paperCapture": _capture_schema()},
                         }
                     },
                     {
@@ -419,7 +847,9 @@ def _handle_request(request: dict) -> Optional[dict]:
                                 "order": {"type": "string", "description": "Sort by 'year' or 'n_citation' (descending)"},
                                 "page": {"type": "integer", "default": 0, "description": "Page number (starting from 0)"},
                                 "size": {"type": "integer", "default": 10, "description": "Number of results per page (max 100)"},
+                                "capture": {"$ref": "#/$defs/paperCapture"},
                             },
+                            "$defs": {"paperCapture": _capture_schema()},
                         }
                     },
                     {
@@ -429,8 +859,10 @@ def _handle_request(request: dict) -> Optional[dict]:
                             "type": "object",
                             "properties": {
                                 "ids": {"type": "array", "items": {"type": "string"}, "description": "List of paper IDs (max 100)"},
+                                "capture": {"$ref": "#/$defs/paperCapture"},
                             },
                             "required": ["ids"],
+                            "$defs": {"paperCapture": _capture_schema()},
                         }
                     },
                     {
@@ -482,6 +914,7 @@ def _handle_request(request: dict) -> Optional[dict]:
                 org_terms=arguments.get("org_terms"),
                 force_citation_sort=arguments.get("force_citation_sort", False),
                 force_year_sort=arguments.get("force_year_sort", False),
+                capture=arguments.get("capture"),
             )
 
             return {
@@ -503,6 +936,7 @@ def _handle_request(request: dict) -> Optional[dict]:
                 order=arguments.get("order"),
                 page=arguments.get("page", 0),
                 size=arguments.get("size", 10),
+                capture=arguments.get("capture"),
             )
 
             return {
@@ -518,6 +952,7 @@ def _handle_request(request: dict) -> Optional[dict]:
                 title=arguments.get("title", ""),
                 page=arguments.get("page", 1),
                 size=arguments.get("size", 10),
+                capture=arguments.get("capture"),
             )
 
             return {
@@ -531,6 +966,7 @@ def _handle_request(request: dict) -> Optional[dict]:
         if tool_name == "get_paper_info":
             result = get_paper_info(
                 paper_ids=arguments.get("ids", []),
+                capture=arguments.get("capture"),
             )
 
             return {

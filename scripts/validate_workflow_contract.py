@@ -355,6 +355,10 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 PAPER_CALL_LEDGER_VERSION = 1
 PAPER_CALL_LEDGER_SCHEMA = "paper-aminer-call-ledger-v1"
 PAPER_CALL_RECORD_SCHEMA = "paper-aminer-call-record-v1"
+PAPER_CALL_CAPTURE_VERSION = 1
+PAPER_CALL_RECEIPT_SCHEMA = "paper-aminer-call-receipt-v1"
+PAPER_CALL_RECEIPT_MANIFEST_SCHEMA = "paper-aminer-receipt-manifest-v1"
+PAPER_CALL_SUMMARY_SCHEMA = "paper-aminer-call-summary-v1"
 PAPER_CALL_STATUSES = {"success", "no_data", "error"}
 PAPER_CALL_TOOL_TO_API = {
     "mcp__aminer_mcp__search_papers": "paper_qa_search",
@@ -1075,6 +1079,183 @@ def _validate_profile_manifest(task_dir: Path | None, result: dict, label: str, 
                     require(hashlib.sha256(artifact.read_bytes()).hexdigest() == entry["sha256"], f"{item_label}.sha256 mismatch", errors)
 
 
+def _validate_paper_call_capture(
+    task_dir: Path,
+    attempt_dir: Path,
+    result_path: Path,
+    task_key: str,
+    attempt_id: str,
+    attempt: dict,
+    result: dict,
+    entries: list[dict],
+    raw_paths: list[str],
+    api_counts: dict[str, int],
+    capture_pointer: object,
+    manifest_by_path: dict[str, str],
+    errors: list[str],
+) -> None:
+    """Bind a capture marker to service-issued receipts and derived summary.
+
+    The check is deliberately opt-in.  Historical Paper attempts keep the
+    v1 local-ledger contract; a capture marker requires the immutable receipt
+    manifest and summary emitted by the mechanical builder.  This still does
+    not establish native transcript completeness, which remains a runtime
+    audit concern.
+    """
+
+    label = f"{result_path}: capture_manifest"
+    if not _v3_keys(capture_pointer, {"result_file", "sha256"}, set(), label, errors):
+        return
+    summary_relative = capture_pointer.get("result_file")
+    summary_sha256 = capture_pointer.get("sha256")
+    summary_path = resolve_under(task_dir, summary_relative, f"{label}.result_file", errors)
+    if summary_path is None:
+        return
+    require(
+        is_under(summary_path, attempt_dir) and not is_under(attempt_dir, summary_path),
+        f"{label} must stay inside the registered attempt directory",
+        errors,
+    )
+    require(
+        isinstance(attempt.get("artifact_files"), list) and summary_relative in attempt.get("artifact_files", []),
+        f"{label} must be registered in attempt artifact_files",
+        errors,
+    )
+    if isinstance(summary_relative, str):
+        require(
+            summary_relative in manifest_by_path,
+            f"{label} must be registered in evidence_manifest",
+            errors,
+        )
+    loaded_summary = _v3_read_json(summary_path, label, errors)
+    if loaded_summary is None:
+        return
+    summary_raw, summary = loaded_summary
+    require(
+        isinstance(summary_sha256, str) and SHA256_RE.fullmatch(summary_sha256) is not None,
+        f"{label}.sha256 must be a SHA-256",
+        errors,
+    )
+    require(
+        isinstance(summary_sha256, str) and hashlib.sha256(summary_raw).hexdigest() == summary_sha256,
+        f"{label}.sha256 does not match summary bytes",
+        errors,
+    )
+    if isinstance(summary_relative, str) and summary_relative in manifest_by_path:
+        require(
+            hashlib.sha256(summary_raw).hexdigest() == manifest_by_path[summary_relative],
+            f"{label} evidence_manifest hash does not match summary bytes",
+            errors,
+        )
+    if not isinstance(summary, dict):
+        errors.append(f"{label}: summary must be an object")
+        return
+    if not _v3_keys(
+        summary,
+        {"schema_version", "task_key", "attempt_id", "receipts_file", "call_ledger", "logs", "api_calls"},
+        set(),
+        label,
+        errors,
+    ):
+        return
+    require(summary.get("schema_version") == PAPER_CALL_SUMMARY_SCHEMA, f"{label}.schema_version is invalid", errors)
+    require(summary.get("task_key") == task_key, f"{label}.task_key mismatch", errors)
+    require(summary.get("attempt_id") == attempt_id, f"{label}.attempt_id mismatch", errors)
+    require(summary.get("call_ledger") == result.get("call_ledger"), f"{label}.call_ledger is not bound to result", errors)
+    summary_logs = summary.get("logs")
+    result_logs = result.get("logs")
+    require(
+        isinstance(summary_logs, dict) and isinstance(result_logs, dict) and summary_logs.get("raw") == result_logs.get("raw"),
+        f"{label}.logs.raw is not bound to result",
+        errors,
+    )
+    require(summary.get("api_calls") == result.get("api_calls"), f"{label}.api_calls is not bound to result", errors)
+    if not _v3_keys(summary.get("receipts_file"), {"result_file", "sha256"}, set(), f"{label}.receipts_file", errors):
+        return
+    receipts_relative = summary["receipts_file"]["result_file"]
+    receipts_sha256 = summary["receipts_file"]["sha256"]
+    receipts_path = resolve_under(task_dir, receipts_relative, f"{label}.receipts_file.result_file", errors)
+    if receipts_path is None:
+        return
+    require(
+        is_under(receipts_path, attempt_dir) and not is_under(attempt_dir, receipts_path),
+        f"{label}.receipts_file must stay inside the registered attempt directory",
+        errors,
+    )
+    require(
+        isinstance(attempt.get("artifact_files"), list) and receipts_relative in attempt.get("artifact_files", []),
+        f"{label}.receipts_file must be registered in attempt artifact_files",
+        errors,
+    )
+    require(receipts_relative in manifest_by_path, f"{label}.receipts_file must be registered in evidence_manifest", errors)
+    loaded_receipts = _v3_read_json(receipts_path, f"{label}.receipts_file", errors)
+    if loaded_receipts is None:
+        return
+    receipts_raw, receipts_manifest = loaded_receipts
+    require(
+        isinstance(receipts_sha256, str) and SHA256_RE.fullmatch(receipts_sha256) is not None,
+        f"{label}.receipts_file.sha256 must be a SHA-256",
+        errors,
+    )
+    receipts_digest = hashlib.sha256(receipts_raw).hexdigest()
+    require(receipts_digest == receipts_sha256, f"{label}.receipts_file.sha256 does not match bytes", errors)
+    if receipts_relative in manifest_by_path:
+        require(receipts_digest == manifest_by_path[receipts_relative], f"{label}.receipts_file evidence hash mismatch", errors)
+    if not isinstance(receipts_manifest, dict):
+        errors.append(f"{label}.receipts_file must contain an object")
+        return
+    if not _v3_keys(
+        receipts_manifest,
+        {"schema_version", "task_key", "attempt_id", "receipts"},
+        set(),
+        f"{label}.receipts_file",
+        errors,
+    ):
+        return
+    require(
+        receipts_manifest.get("schema_version") == PAPER_CALL_RECEIPT_MANIFEST_SCHEMA,
+        f"{label}.receipts_file.schema_version is invalid",
+        errors,
+    )
+    require(receipts_manifest.get("task_key") == task_key, f"{label}.receipts_file.task_key mismatch", errors)
+    require(receipts_manifest.get("attempt_id") == attempt_id, f"{label}.receipts_file.attempt_id mismatch", errors)
+    receipts = receipts_manifest.get("receipts")
+    require(isinstance(receipts, list), f"{label}.receipts_file.receipts must be an array", errors)
+    if not isinstance(receipts, list):
+        return
+    require(len(receipts) == len(entries), f"{label}.receipts_file count must equal ledger entries", errors)
+    receipt_required = {
+        "schema_version", "task_key", "attempt_id", "ordinal", "local_call_id", "tool", "api",
+        "status", "raw_file", "raw_sha256", "request_sha256", "response_sha256",
+    }
+    for index, receipt in enumerate(receipts):
+        receipt_label = f"{label}.receipts_file.receipts[{index}]"
+        if not _v3_keys(receipt, receipt_required, {"error"}, receipt_label, errors):
+            continue
+        if index >= len(entries) or not isinstance(receipt, dict) or not isinstance(entries[index], dict):
+            continue
+        entry = entries[index]
+        require(
+            receipt.get("schema_version") == PAPER_CALL_RECEIPT_SCHEMA,
+            f"{receipt_label}.schema_version is invalid",
+            errors,
+        )
+        for field in ("task_key", "attempt_id", "ordinal", "local_call_id", "tool", "api", "status", "raw_file", "raw_sha256", "request_sha256", "response_sha256"):
+            require(receipt.get(field) == (task_key if field == "task_key" else attempt_id if field == "attempt_id" else entry.get(field)), f"{receipt_label}.{field} is not bound to ledger", errors)
+        if "error" in receipt:
+            require(isinstance(receipt.get("error"), str), f"{receipt_label}.error must be text", errors)
+    require(
+        isinstance(summary_logs, dict) and summary_logs.get("raw") == raw_paths,
+        f"{label}.logs.raw must equal receipt order",
+        errors,
+    )
+    require(
+        isinstance(summary.get("api_calls"), dict) and summary.get("api_calls") == api_counts,
+        f"{label}.api_calls must equal receipt-derived counts",
+        errors,
+    )
+
+
 def _validate_paper_call_ledger(
     task_dir: Path,
     attempt_dir: Path,
@@ -1091,13 +1272,41 @@ def _validate_paper_call_ledger(
     the state attempt and result omit ``paper_call_ledger_version``.  A marker
     on either side activates the contract and therefore requires the other
     side, the immutable ledger, and one call record per invocation represented
-    by the attempt.  This is a structural binding check; it cannot prove that
-    an agent did not omit a native invocation from every local artifact.  Native
-    transcript completeness is an independent runtime audit.
+    by the attempt.  ``paper_call_capture_version`` is a second opt-in marker
+    for service-issued receipts; it is required on both sides when present and
+    does not change the historical no-marker path.  These are structural
+    binding checks; they cannot prove that an agent did not omit a native
+    invocation from every local artifact.  Native transcript completeness is
+    an independent runtime audit.
     """
     attempt_version = attempt.get("paper_call_ledger_version")
     result_version = result.get("paper_call_ledger_version")
+    capture_attempt_version = attempt.get("paper_call_capture_version")
+    capture_result_version = result.get("paper_call_capture_version")
+    capture_marked = capture_attempt_version is not None or capture_result_version is not None
     if attempt_version is None and result_version is None:
+        if capture_marked:
+            label = str(result_path)
+            require(
+                type(attempt_version) is int and attempt_version == PAPER_CALL_LEDGER_VERSION,
+                f"{label}: state attempt must register paper_call_ledger_version=1 with the capture marker",
+                errors,
+            )
+            require(
+                type(result_version) is int and result_version == PAPER_CALL_LEDGER_VERSION,
+                f"{label}: Paper result must declare paper_call_ledger_version=1 with the capture marker",
+                errors,
+            )
+            require(
+                type(capture_attempt_version) is int and capture_attempt_version == PAPER_CALL_CAPTURE_VERSION,
+                f"{label}: state attempt must register paper_call_capture_version=1 with the ledger marker",
+                errors,
+            )
+            require(
+                type(capture_result_version) is int and capture_result_version == PAPER_CALL_CAPTURE_VERSION,
+                f"{label}: Paper result must declare paper_call_capture_version=1 with the ledger marker",
+                errors,
+            )
         return
 
     label = str(result_path)
@@ -1113,6 +1322,17 @@ def _validate_paper_call_ledger(
     )
     if type(attempt_version) is not int or attempt_version != PAPER_CALL_LEDGER_VERSION or type(result_version) is not int or result_version != PAPER_CALL_LEDGER_VERSION:
         return
+    if capture_marked:
+        require(
+            type(capture_attempt_version) is int and capture_attempt_version == PAPER_CALL_CAPTURE_VERSION,
+            f"{label}: state attempt must register paper_call_capture_version=1",
+            errors,
+        )
+        require(
+            type(capture_result_version) is int and capture_result_version == PAPER_CALL_CAPTURE_VERSION,
+            f"{label}: Paper result must declare paper_call_capture_version=1",
+            errors,
+        )
 
     pointer = result.get("call_ledger")
     if not _v3_keys(pointer, {"result_file", "sha256"}, set(), f"{label}: call_ledger", errors):
@@ -1256,7 +1476,7 @@ def _validate_paper_call_ledger(
         if "native_call_id" in entry or "native_call_id" in record:
             require(record.get("native_call_id") == entry.get("native_call_id"), f"{entry_label}.raw_file native_call_id is not bound to ledger", errors)
         request = record.get("request")
-        require(isinstance(request, dict), f"{entry_label}.raw_file request must be the original argument object", errors)
+        require(isinstance(request, dict), f"{entry_label}.raw_file request must be the captured business payload object", errors)
         request_sha256 = sha256_json(request)
         response_sha256 = sha256_json(record.get("response"))
         require(record.get("request_sha256") == request_sha256, f"{entry_label}.raw_file request_sha256 is not derived from request", errors)
@@ -1307,6 +1527,22 @@ def _validate_paper_call_ledger(
                 evidence_path = resolve_under(task_dir, path, f"{label}: evidence_manifest path", errors)
                 if evidence_path is not None and evidence_path.is_file():
                     require(hashlib.sha256(evidence_path.read_bytes()).hexdigest() == manifest_by_path[path], f"{label}: evidence_manifest hash mismatch for {path!r}", errors)
+    if capture_marked and capture_attempt_version == PAPER_CALL_CAPTURE_VERSION and capture_result_version == PAPER_CALL_CAPTURE_VERSION:
+        _validate_paper_call_capture(
+            task_dir,
+            attempt_dir,
+            result_path,
+            task_key,
+            attempt_id,
+            attempt,
+            result,
+            entries,
+            raw_paths,
+            api_counts,
+            result.get("capture_manifest"),
+            manifest_by_path,
+            errors,
+        )
 
 def _validate_stage_result(agent: str, task_key: str, result: dict, path: Path, errors: list[str], *, coverage_gap: bool = False, new_profile: bool = False, task_dir: Path | None = None, expected_cutoff: str | None = None) -> None:
     label = str(path)

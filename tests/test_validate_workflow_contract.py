@@ -930,7 +930,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
         self.assertNotIn("patsnap_p002_call_cap", search)
         self.assertIn("current_patent_gap_round_id", coordinator)
         self.assertIn("validator 成功前不得启动下游 agent", coordinator)
-        self.assertIn("清空 selected pointer", coordinator)
+        self.assertIn("保持 `selected_attempt=null`", coordinator)
 
     def test_selected_gap_version_contract_is_v4_with_historical_compatibility(self):
         root = SCRIPT.parents[1]
