@@ -2321,6 +2321,11 @@ def terminalize_runtime_task(
                 output_file,
                 label="runtime terminalization",
             )
+            REPLY_SECURITY.make_directory(
+                state_path.parent,
+                attempt.get("attempt_dir"),
+                exist_ok=True,
+            )
             with REPLY_SECURITY.open_parent(
                 state_path.parent, output_file, create=False
             ) as (parent_fd, leaf):

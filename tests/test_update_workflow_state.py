@@ -626,6 +626,42 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             )
             self.assertEqual(updated["running_tasks"], [])
 
+    def test_terminalize_runtime_accepts_missing_attempt_dir_without_output(self):
+        for terminal_status in ("failed", "interrupted"):
+            with self.subTest(terminal_status=terminal_status), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                state_path = root / "workflow_state.json"
+                state_path.write_text(json.dumps(self.runtime_state(bound=True)), encoding="utf-8")
+                attempt = self.runtime_state(bound=True)["tasks"]["compare_D1"]["attempts"][0]
+                attempt_dir = root / attempt["attempt_dir"]
+                output = root / attempt["output_file"]
+                self.assertFalse(attempt_dir.exists())
+                self.assertFalse(output.exists())
+
+                revision = UPDATER.terminalize_runtime_task(
+                    state_path,
+                    1,
+                    "compare_D1",
+                    "attempt_001",
+                    "ses_runtime_1",
+                    1,
+                    terminal_status,
+                )
+
+                self.assertEqual(revision, 2)
+                updated = json.loads(state_path.read_text(encoding="utf-8"))
+                task = updated["tasks"]["compare_D1"]
+                self.assertEqual(task["status"], terminal_status)
+                self.assertEqual(task["attempts"][0]["status"], terminal_status)
+                self.assertEqual(updated["running_tasks"], [])
+                recovery_marker = task["attempts"][0].get("recovery_marker")
+                self.assertIsInstance(recovery_marker, dict)
+                self.assertEqual(recovery_marker["runtime_task_id"], "ses_runtime_1")
+                self.assertEqual(recovery_marker["runtime_generation"], 1)
+                self.assertFalse(output.exists())
+                self.assertFalse((attempt_dir / "result.preflight.json").exists())
+                self.assertFalse((attempt_dir / "result.preflight.state.json").exists())
+
     def test_terminalize_runtime_rejects_existing_or_unsafe_output(self):
         for case in ("existing", "escape", "symlink_parent"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
