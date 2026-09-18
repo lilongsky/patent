@@ -2464,6 +2464,187 @@ def test_generic_fetch_validator_rejects_history_pointer_without_verified_receip
     ), errors
 
 
+def test_report_manifest_discloses_legacy_history_failure_and_keeps_partial_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A terminal pre-receipt failure is disclosed beside a valid partial retry."""
+
+    case = _complete_workflow_case(tmp_path)
+    url = "https://example.test/legacy-report"
+    state_path, state, _registered = _register_running_web_fetch(case, url=url)
+    fetch_key = "fetch_NPL_web_q1_0"
+    web_result, web_result_path, web_result_sha = _write_web_search_source(
+        case,
+        url=url,
+        title="Legacy report candidate",
+    )
+    state, trigger, historical_query = _attach_history_dispatch(
+        case,
+        task_key=fetch_key,
+        url=url,
+        web_result=web_result,
+        web_result_path=web_result_path,
+        high_relevance=True,
+        page_claim_before_cutoff=None,
+        claimed_publication_date=None,
+        cutoff=state["prior_art_cutoff_date"],
+    )
+    cutoff = state["prior_art_cutoff_date"]
+    task = state["tasks"][fetch_key]
+    old_attempt = task["attempts"][0]
+    old_attempt.update({
+        "task_key": fetch_key,
+        "method": "archive_snapshot",
+        "source_type": "web_search",
+        "status": "failed",
+    })
+    old_result_path = case / old_attempt["output_file"]
+    old_result = {
+        "task_key": fetch_key,
+        "attempt_id": "attempt_001",
+        "task_id": "CN123A",
+        "mode": "external_document",
+        "status": "failed",
+        "method": "archive_snapshot",
+        "file_path": None,
+        "char_count": 0,
+        "attempts": [{
+            "source": WEB_HISTORY_TOOL,
+            "status": "failed",
+            "archive_status": "error",
+            "error_code": "web_history_service_failure",
+        }],
+        "error_code": "web_history_service_failure",
+        "error": "history service failure",
+        "external_doc_id": "legacy-report",
+        "source_type": "web_search",
+        "source_path": url,
+        "doc_id": "NPL:legacy-report",
+        "current_page_publication_date": None,
+        "current_page_publication_date_evidence": None,
+        "web_search_binding": {
+            "result_file": str(web_result_path.relative_to(case)),
+            "result_sha256": web_result_sha,
+            "round_id": web_result["round_id"],
+            "candidate_id": "web:q1:0",
+            "url": url,
+        },
+    }
+    old_result_path.parent.mkdir(parents=True, exist_ok=True)
+    old_result_path.write_text(json.dumps(old_result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    old_attempt["result_sha256"] = _sha(old_result_path)
+
+    # Produce a real v1 receipt in the second immutable attempt using only the
+    # deterministic HTTP fixture; this is a partial archive result with no
+    # selected body.
+    second_dir = case / "attempts" / fetch_key / "attempt_002"
+    second_artifact_dir = second_dir / "web_history"
+    second_artifact_dir.mkdir(parents=True, exist_ok=True)
+    second_receipt_path = second_artifact_dir / "result.json"
+    mcp_fixture._patch_httpx_client(monkeypatch, _empty_archive_route(collections=0))
+    service_result = HISTORY.check_web_history(
+        url=url,
+        prior_art_cutoff_date=cutoff,
+        mode="find_pre_cutoff_version",
+        workspace_root=str(case),
+        output_file=str(second_receipt_path),
+        artifact_dir=str(second_artifact_dir),
+    )
+    assert isinstance(service_result, dict)
+    receipt = json.loads(second_receipt_path.read_text(encoding="utf-8"))
+    second_attempt_id = "attempt_002"
+    second_result_path = second_dir / "result.json"
+    archive_status = receipt["archive_status"]
+    partial_result = {
+        "task_key": fetch_key,
+        "attempt_id": second_attempt_id,
+        "task_id": "CN123A",
+        "mode": "external_document",
+        "status": "partial",
+        "method": "archive_snapshot",
+        "file_path": None,
+        "char_count": 0,
+        "attempts": [{
+            "source": WEB_HISTORY_TOOL,
+            "status": "partial",
+            "archive_status": archive_status,
+            "error_code": "web_history_archive_incomplete",
+        }],
+        "error_code": "web_history_archive_incomplete",
+        "error": "archive search incomplete",
+        "external_doc_id": "legacy-report",
+        "source_type": "web_search",
+        "source_path": url,
+        "doc_id": "NPL:legacy-report",
+        "current_page_publication_date": None,
+        "current_page_publication_date_evidence": None,
+        "web_search_binding": old_result["web_search_binding"],
+        "web_history_contract_version": 1,
+        "archive_evidence": {
+            "result_file": str(second_receipt_path.relative_to(case)),
+            "result_sha256": _sha(second_receipt_path),
+            "selected_snapshot_id": None,
+        },
+    }
+    second_result_path.write_text(json.dumps(partial_result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    second_attempt = json.loads(json.dumps(old_attempt))
+    second_attempt.pop("recovery_marker", None)
+    second_attempt.update({
+        "attempt_id": second_attempt_id,
+        "status": "completed",
+        "attempt_dir": f"attempts/{fetch_key}/{second_attempt_id}",
+        "output_file": str(second_result_path.relative_to(case)),
+        "artifact_files": _registered_receipt_files(case, second_receipt_path, receipt),
+        "result_sha256": _sha(second_result_path),
+    })
+    task.update({"status": "completed", "selected_attempt": None, "attempts": [old_attempt, second_attempt]})
+    state["running_tasks"] = [
+        marker for marker in state.get("running_tasks", [])
+        if not (isinstance(marker, dict) and marker.get("task_key") == fetch_key)
+    ]
+    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    errors: list[str] = []
+    entries = CONTRACT.collect_history_evidence(case, state, errors=errors)
+    assert errors == [], errors
+    assert [entry["attempt_id"] for entry in entries] == ["attempt_001", "attempt_002"]
+    legacy, partial = entries
+    assert legacy["history_failure"] == {
+        "source": WEB_HISTORY_TOOL,
+        "status": "failed",
+        "error_code": "web_history_service_failure",
+        "receipt_created": False,
+    }
+    assert legacy["history_metadata"]["selected_body_publication_date"] is None
+    assert "history_failure" not in partial
+    assert partial["history_metadata"]["archive_status"] == archive_status
+    disclosure = CONTRACT.history_markdown_disclosure(entries)
+    assert "Failure disclosures:" in disclosure
+    assert WEB_HISTORY_TOOL in disclosure
+    assert "web_history_service_failure" in disclosure
+
+    # A selected legacy failure or a failure carrying body/selection facts is
+    # never accepted by the compatibility branch.
+    old_result["file_path"] = f"attempts/{fetch_key}/attempt_001/fulltext.md"
+    old_result_path.write_text(json.dumps(old_result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    old_attempt["result_sha256"] = _sha(old_result_path)
+    state["tasks"][fetch_key]["selected_attempt"] = None
+    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    errors = []
+    CONTRACT.collect_history_evidence(case, state, errors=errors)
+    assert errors and any("archive_evidence" in error or "contract_version" in error for error in errors)
+
+    old_result.pop("file_path")
+    old_result_path.write_text(json.dumps(old_result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    old_attempt["result_sha256"] = _sha(old_result_path)
+    state["tasks"][fetch_key]["selected_attempt"] = "attempt_001"
+    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    errors = []
+    CONTRACT.collect_history_evidence(case, state, errors=errors)
+    assert errors and any("archive_evidence" in error or "contract_version" in error for error in errors)
+
+
 def test_project_history_mcp_and_role_responsibilities_are_explicit() -> None:
     """The native server is project-visible; workflow contracts gate its use."""
 

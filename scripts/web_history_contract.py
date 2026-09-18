@@ -1603,6 +1603,88 @@ def history_enabled(result: Mapping[str, Any] | None) -> bool:
     )
 
 
+def _is_legacy_failed_history_result(
+    task_key: str,
+    attempt_id: str,
+    task: Mapping[str, Any],
+    attempt: Mapping[str, Any],
+    result: Mapping[str, Any],
+    *,
+    result_sha256: str,
+) -> bool:
+    """Recognize the one pre-receipt failure shape kept readable for Reports.
+
+    A failed Web-history Fetch that predates the receipt fields cannot be
+    upgraded into a receipt.  It may still be disclosed when the immutable
+    state registration and result identify the same terminal attempt.  This
+    predicate is deliberately exact so missing fields on a successful or
+    partial Fetch never become a legacy escape hatch.
+    """
+
+    if attempt.get("status") != "failed" or result.get("status") != "failed":
+        return False
+    if task.get("selected_attempt") == attempt_id:
+        return False
+    if attempt.get("task_key") != task_key:
+        return False
+    if result.get("task_key") != task_key or result.get("attempt_id") != attempt_id:
+        return False
+    if attempt.get("attempt_id") != attempt_id:
+        return False
+    if attempt.get("result_sha256") != result_sha256:
+        return False
+    if attempt.get("method") not in HISTORY_METHODS or result.get("method") != attempt.get("method"):
+        return False
+    if attempt.get("source_type") != "web_search" or result.get("source_type") != "web_search":
+        return False
+    if result.get("error_code") != "web_history_service_failure":
+        return False
+    # This compatibility branch is only for the old service-failure payload;
+    # a malformed v1 receipt must continue through strict receipt validation.
+    if result.get("web_history_contract_version") is not None or result.get("archive_evidence") is not None:
+        return False
+    if result.get("file_path") is not None or result.get("publication_date") is not None:
+        return False
+    if any(result.get(field) is not None for field in ("selected_snapshot", "selected_snapshot_id", "content_file", "content_sha256")):
+        return False
+    attempts = result.get("attempts")
+    if not isinstance(attempts, list) or len(attempts) != 1:
+        return False
+    history_attempt = attempts[0]
+    return (
+        isinstance(history_attempt, Mapping)
+        and history_attempt.get("source") == TOOL
+        and history_attempt.get("status") == "failed"
+        and history_attempt.get("archive_status") == "error"
+        and history_attempt.get("error_code") == "web_history_service_failure"
+    )
+
+
+def _legacy_failed_history_metadata(
+    result: Mapping[str, Any],
+    projection: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Return safe report metadata for a failed Fetch with no receipt."""
+
+    query = projection.get("historical_query") if isinstance(projection, Mapping) else None
+    if not isinstance(query, Mapping):
+        query = result.get("historical_query") if isinstance(result.get("historical_query"), Mapping) else None
+    return {
+        "web_history_contract_version": None,
+        "archive_evidence": None,
+        "historical_query": dict(query) if isinstance(query, Mapping) else None,
+        "historical_snapshot": None,
+        "historical_coverage": {
+            "complete": False,
+            "stop_reason": "web_history_service_failure",
+        },
+        "archive_status": "error",
+        "selected_body_publication_date": None,
+        "current_page_publication_date": result.get("current_page_publication_date"),
+        "current_page_publication_date_evidence": result.get("current_page_publication_date_evidence"),
+    }
+
+
 def validate_history_fetch(
     task_dir: Path,
     attempt_dir: Path,
@@ -1847,6 +1929,7 @@ def collect_history_evidence(
                 continue
             before = len(errors)
             projection: dict[str, Any] | None = None
+            legacy_failure = False
             if marker:
                 projection = validate_history_dispatch(
                     task_dir,
@@ -1871,26 +1954,39 @@ def collect_history_evidence(
                     and trigger.get("high_relevance") is True
                     and trigger.get("page_claim_before_cutoff") is not True
                 )
-                validate_history_fetch(
+                legacy_failure = _is_legacy_failed_history_result(
+                    task_key,
+                    str(attempt.get("attempt_id")),
+                    task,
+                    attempt,
+                    result,
+                    result_sha256=result_sha,
+                )
+                if not legacy_failure:
+                    validate_history_fetch(
+                        task_dir,
+                        attempt_dir,
+                        result_path,
+                        result,
+                        state,
+                        attempt=attempt,
+                        expected_query=expected_query if isinstance(expected_query, Mapping) else None,
+                        require_receipt=isinstance(expected_query, Mapping),
+                        require_selected=high_only and result.get("status") == "success",
+                        errors=errors,
+                    )
+            metadata = (
+                _legacy_failed_history_metadata(result, projection)
+                if legacy_failure
+                else history_downstream_metadata(
                     task_dir,
                     attempt_dir,
                     result_path,
                     result,
                     state,
                     attempt=attempt,
-                    expected_query=expected_query if isinstance(expected_query, Mapping) else None,
-                    require_receipt=isinstance(expected_query, Mapping),
-                    require_selected=high_only and result.get("status") == "success",
                     errors=errors,
                 )
-            metadata = history_downstream_metadata(
-                task_dir,
-                attempt_dir,
-                result_path,
-                result,
-                state,
-                attempt=attempt,
-                errors=errors,
             )
             if len(errors) != before:
                 continue
@@ -1902,6 +1998,13 @@ def collect_history_evidence(
                 "result_sha256": result_sha,
                 "history_metadata": metadata,
             }
+            if legacy_failure:
+                entry["history_failure"] = {
+                    "source": TOOL,
+                    "status": "failed",
+                    "error_code": "web_history_service_failure",
+                    "receipt_created": False,
+                }
             if isinstance(projection, Mapping):
                 entry["historical_trigger"] = projection.get("historical_trigger")
                 entry["historical_query"] = projection.get("historical_query")
@@ -1926,6 +2029,7 @@ def history_markdown_disclosure(entries: list[Mapping[str, Any]]) -> str:
         "| Fetch attempt | Candidate URL | Query mode | Cutoff | Current page publication date | Selected body publication date | Archive status | Archive capture time | Coverage complete | Coverage stop reason |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
+    failure_disclosures: list[str] = []
     for entry in entries:
         metadata = entry.get("history_metadata") if isinstance(entry, Mapping) else None
         metadata = metadata if isinstance(metadata, Mapping) else {}
@@ -1974,10 +2078,25 @@ def history_markdown_disclosure(entries: list[Mapping[str, Any]]) -> str:
             )
             + " |"
         )
+        failure = entry.get("history_failure") if isinstance(entry, Mapping) else None
+        if isinstance(failure, Mapping):
+            source = failure.get("source")
+            error_code = failure.get("error_code")
+            failure_disclosures.append(
+                "- `"
+                + cell(f"{entry.get('task_key')}/{entry.get('attempt_id')}", "unknown")
+                + "`: failed before a verified archive receipt was created (`"
+                + cell(source, "unknown")
+                + "`, `"
+                + cell(error_code, "unknown")
+                + "`)."
+            )
     lines.extend(
         (
             "",
             "Archive coverage note: `no_match` means no match in the searched scope; `incomplete` means the archive search was limited and does not prove that no historical version exists.",
         )
     )
+    if failure_disclosures:
+        lines.extend(("", "Failure disclosures:", *failure_disclosures))
     return "\n".join(lines)
