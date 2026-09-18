@@ -35,6 +35,8 @@ assert hasattr(HISTORY, "check_web_history")
 CONTRACT = importlib.import_module("scripts.web_history_contract")
 VALIDATOR = importlib.import_module("scripts.validate_workflow_contract")
 DISPATCH = importlib.import_module("scripts.prepare_agent_dispatch")
+STATE = importlib.import_module("scripts.update_workflow_state")
+PREPARER = importlib.import_module("scripts.prepare_report_manifest")
 
 
 def _run_prepare_agent_result(
@@ -346,6 +348,27 @@ def _complete_workflow_case(tmp_path: Path) -> Path:
     harness.setUp()
     try:
         source = Path(harness.make_workspace())
+        caller = tmp_path / "caller"
+        case = caller / "workspace" / "CN123A"
+        shutil.copytree(source, case)
+    finally:
+        harness.tearDown()
+    os.environ["MCP_CALLER_WORKSPACE_ROOT"] = str(caller)
+    return case
+
+
+def _report_manifest_fixture_case(tmp_path: Path) -> Path:
+    """Copy the focused report-manifest fixture into an isolated case root."""
+
+    fixture_path = ROOT / "tests" / "test_prepare_report_manifest.py"
+    spec = importlib.util.spec_from_file_location("report_manifest_fixture", fixture_path)
+    assert spec and spec.loader
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    harness = fixture.PrepareReportManifestTest("runTest")
+    harness.setUp()
+    try:
+        source = Path(harness.root)
         caller = tmp_path / "caller"
         case = caller / "workspace" / "CN123A"
         shutil.copytree(source, case)
@@ -2643,6 +2666,322 @@ def test_report_manifest_discloses_legacy_history_failure_and_keeps_partial_retr
     errors = []
     CONTRACT.collect_history_evidence(case, state, errors=errors)
     assert errors and any("archive_evidence" in error or "contract_version" in error for error in errors)
+
+
+def test_state_runtime_failure_retry_manifest_and_strict_report_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A checked no-output Fetch failure remains disclosed beside a retry."""
+
+    case = _report_manifest_fixture_case(tmp_path).resolve()
+    state_path, state, _attempt = _register_running_web_fetch(
+        case,
+        url="https://example.test/state-runtime-failure",
+    )
+    fetch_key = "fetch_NPL_web_q1_0"
+    url = "https://example.test/state-runtime-failure"
+    web_result, web_result_path, _web_sha = _write_web_search_source(
+        case,
+        url=url,
+        title="State runtime candidate",
+    )
+    state, _trigger, _query = _attach_history_dispatch(
+        case,
+        task_key=fetch_key,
+        url=url,
+        web_result=web_result,
+        web_result_path=web_result_path,
+        high_relevance=True,
+        page_claim_before_cutoff=None,
+        claimed_publication_date=None,
+        cutoff=state["prior_art_cutoff_date"],
+    )
+
+    # Bind and close the first attempt through the production state APIs.  The
+    # runtime marker is therefore the exact checked recovery record consumed
+    # by the state-only disclosure branch.
+    if "revision" not in state:
+        state["revision"] = 0
+        state_path.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    revision = STATE.bind_runtime_task(
+        state_path,
+        state["revision"],
+        fetch_key,
+        "attempt_001",
+        "state-only-runtime",
+    )
+    revision = STATE.terminalize_runtime_task(
+        state_path,
+        revision,
+        fetch_key,
+        "attempt_001",
+        "state-only-runtime",
+        1,
+        "failed",
+    )
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    old_attempt = state["tasks"][fetch_key]["attempts"][0]
+    assert old_attempt.get("status") == "failed"
+    assert old_attempt.get("result_sha256") is None
+    assert not (case / old_attempt["output_file"]).exists()
+    assert old_attempt.get("recovery_marker", {}).get("runtime_task_id") == "state-only-runtime"
+    raw_rel = f"attempts/{fetch_key}/attempt_001/raw-provider-capture.bin"
+    (case / raw_rel).write_bytes(b"preserved but not promoted")
+    old_attempt["artifact_files"] = [raw_rel]
+
+    # The retry is a completed partial archive lookup with a real immutable
+    # receipt.  It has no selected body, but it is still a valid completed
+    # Fetch result and must remain on the strict receipt branch.
+    second_id = "attempt_002"
+    second_dir = case / "attempts" / fetch_key / second_id
+    artifact_dir = second_dir / "web_history"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    receipt_path = artifact_dir / "result.json"
+    mcp_fixture._patch_httpx_client(monkeypatch, _empty_archive_route(collections=0))
+    service_result = HISTORY.check_web_history(
+        url=url,
+        prior_art_cutoff_date=state["prior_art_cutoff_date"],
+        mode="find_pre_cutoff_version",
+        workspace_root=str(case),
+        output_file=str(receipt_path),
+        artifact_dir=str(artifact_dir),
+    )
+    assert isinstance(service_result, dict)
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    second_result_path = second_dir / "result.json"
+    archive_status = receipt["archive_status"]
+    second_result = {
+        "task_key": fetch_key,
+        "attempt_id": second_id,
+        "task_id": "CN123A",
+        "mode": "external_document",
+        "status": "partial",
+        "method": "archive_snapshot",
+        "file_path": None,
+        "char_count": 0,
+        "attempts": [{
+            "source": WEB_HISTORY_TOOL,
+            "status": "partial",
+            "archive_status": archive_status,
+            "error_code": "web_history_archive_incomplete",
+        }],
+        "error_code": "web_history_archive_incomplete",
+        "error": "archive search incomplete",
+        "external_doc_id": "state-runtime-failure",
+        "source_type": "web_search",
+        "source_path": url,
+        "doc_id": "NPL:state-runtime-failure",
+        "current_page_publication_date": None,
+        "current_page_publication_date_evidence": None,
+        "web_search_binding": {
+            "result_file": str(web_result_path.relative_to(case)),
+            "result_sha256": _sha(web_result_path),
+            "round_id": web_result["round_id"],
+            "candidate_id": "web:q1:0",
+            "url": url,
+        },
+        "web_history_contract_version": 1,
+        "archive_evidence": {
+            "result_file": str(receipt_path.relative_to(case)),
+            "result_sha256": _sha(receipt_path),
+            "selected_snapshot_id": None,
+        },
+    }
+    second_result_path.write_text(
+        json.dumps(second_result, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    second_attempt = json.loads(json.dumps(old_attempt))
+    second_attempt.pop("recovery_marker", None)
+    second_attempt.update({
+        "attempt_id": second_id,
+        "attempt_dir": f"attempts/{fetch_key}/{second_id}",
+        "output_file": str(second_result_path.relative_to(case)),
+        "artifact_files": _registered_receipt_files(case, receipt_path, receipt),
+        "status": "completed",
+        "runtime_task_id": "state-only-retry",
+        "runtime_generation": 1,
+        "result_sha256": _sha(second_result_path),
+    })
+    state["tasks"][fetch_key].update({
+        "status": "completed",
+        "selected_attempt": second_id,
+        "attempts": [old_attempt, second_attempt],
+    })
+    state["running_tasks"] = [
+        marker
+        for marker in state.get("running_tasks", [])
+        if not (
+            isinstance(marker, dict)
+            and marker.get("task_key") == fetch_key
+        )
+    ]
+    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+
+    errors: list[str] = []
+    entries = CONTRACT.collect_history_evidence(case.resolve(), state, errors=errors)
+    assert errors == [], errors
+    assert [entry["attempt_id"] for entry in entries] == ["attempt_001", second_id]
+    failure, retry = entries
+    assert "result_file" not in failure and "result_sha256" not in failure
+    assert failure["history_failure"] == {
+        "source": CONTRACT.STATE_RUNTIME_FAILURE_SOURCE,
+        "status": "failed",
+        "reason_code": CONTRACT.STATE_RUNTIME_FAILURE_REASON,
+        "result_available": False,
+        "receipt_verified": False,
+        "body_selected": False,
+    }
+    assert failure["historical_query"]["url"] == url
+    assert retry["result_sha256"] == _sha(second_result_path)
+    disclosure = CONTRACT.history_markdown_disclosure(entries)
+    assert CONTRACT.STATE_RUNTIME_FAILURE_SOURCE in disclosure
+    assert CONTRACT.STATE_RUNTIME_FAILURE_REASON in disclosure
+    assert "web_history_service_failure" not in disclosure
+    assert "receipt_verified=false" in disclosure
+
+    # Build the next report manifest from the selected Judge and then run the
+    # strict Markdown validator against the same state-derived evidence.
+    report_attempt_id = "attempt_002"
+    report_dir = case / "attempts/report" / report_attempt_id
+    report_dir.mkdir(parents=True, exist_ok=True)
+    base_manifest = json.loads(
+        (case / "attempts/report/attempt_001/report.json").read_text(encoding="utf-8")
+    )
+    manifest_receipt = PREPARER.prepare_report_manifest(
+        case.resolve(),
+        report_attempt_id,
+        attempt_dir=f"attempts/report/{report_attempt_id}",
+        base_manifest=base_manifest,
+    )
+    assert manifest_receipt["status"] == "prepared"
+    manifest = json.loads(
+        (report_dir / "report.json").read_text(encoding="utf-8")
+    )
+    assert manifest["historical_evidence"] == entries
+    report_path = report_dir / "report.md"
+    report_path.write_text(
+        "# 报告\n\n"
+        "## 检索\n\n已披露历史检索运行状态。\n\n"
+        + disclosure
+        + "\n## 新颖性\n\n当前证据已按状态披露。\n\n"
+        "## 创造性\n\n未形成超出已披露材料的结论。\n\n"
+        "## 最终结论\n\n报告保留待审状态。\n\n"
+        "<!-- REPORT_END -->\n",
+        encoding="utf-8",
+    )
+    report_errors: list[str] = []
+    VALIDATOR.validate_report_markdown(
+        report_path,
+        report_errors,
+        state=state,
+        task_dir=case.resolve(),
+        strict=True,
+    )
+    assert report_errors == [], report_errors
+
+
+def test_state_runtime_failure_requires_exact_checked_record_and_result_presence(
+    tmp_path: Path,
+) -> None:
+    """Missing checked bindings, hashes, and successful outputs stay rejected."""
+
+    case = _complete_workflow_case(tmp_path).resolve()
+    state_path, state, _attempt = _register_running_web_fetch(
+        case,
+        url="https://example.test/state-runtime-negative",
+    )
+    fetch_key = "fetch_NPL_web_q1_0"
+    url = "https://example.test/state-runtime-negative"
+    web_result, web_result_path, _web_sha = _write_web_search_source(
+        case,
+        url=url,
+        title="State runtime negative candidate",
+    )
+    state, _trigger, _query = _attach_history_dispatch(
+        case,
+        task_key=fetch_key,
+        url=url,
+        web_result=web_result,
+        web_result_path=web_result_path,
+        high_relevance=True,
+        page_claim_before_cutoff=None,
+        claimed_publication_date=None,
+        cutoff=state["prior_art_cutoff_date"],
+    )
+    revision = STATE.bind_runtime_task(
+        state_path,
+        state["revision"],
+        fetch_key,
+        "attempt_001",
+        "state-negative-runtime",
+    )
+    STATE.terminalize_runtime_task(
+        state_path,
+        revision,
+        fetch_key,
+        "attempt_001",
+        "state-negative-runtime",
+        1,
+        "failed",
+    )
+    base = json.loads(state_path.read_text(encoding="utf-8"))
+    old_attempt = base["tasks"][fetch_key]["attempts"][0]
+
+    omitted_artifacts = json.loads(json.dumps(base))
+    omitted_artifacts["tasks"][fetch_key]["attempts"][0].pop("artifact_files", None)
+    omitted_errors: list[str] = []
+    omitted_entries = CONTRACT.collect_history_evidence(
+        case,
+        omitted_artifacts,
+        errors=omitted_errors,
+    )
+    assert omitted_errors == [], omitted_errors
+    assert omitted_entries[0]["history_failure"]["source"] == CONTRACT.STATE_RUNTIME_FAILURE_SOURCE
+
+    mutations = {
+        "missing recovery marker": lambda attempt: attempt.pop("recovery_marker"),
+        "mismatched recovery marker": lambda attempt: attempt["recovery_marker"].update(
+            {"output_file": "attempts/fetch_NPL_web_q1_0/attempt_001/other.json"}
+        ),
+        "registered hash without result": lambda attempt: attempt.update(
+            {"result_sha256": "0" * 64}
+        ),
+    }
+    for label, mutate in mutations.items():
+        trial = json.loads(json.dumps(base))
+        mutate(trial["tasks"][fetch_key]["attempts"][0])
+        errors: list[str] = []
+        entries = CONTRACT.collect_history_evidence(case, trial, errors=errors)
+        assert entries == [], (label, entries)
+        assert errors and any("no readable result" in error for error in errors), (label, errors)
+
+    # A completed v1 attempt with no result must not be mistaken for the
+    # state-only terminalization branch, even when an old failed attempt is
+    # also present and remains validly disclosed.
+    trial = json.loads(json.dumps(base))
+    second = json.loads(json.dumps(old_attempt))
+    second.pop("recovery_marker", None)
+    second.update({
+        "attempt_id": "attempt_002",
+        "attempt_dir": f"attempts/{fetch_key}/attempt_002",
+        "output_file": f"attempts/{fetch_key}/attempt_002/result.json",
+        "status": "completed",
+    })
+    trial["tasks"][fetch_key].update({
+        "status": "completed",
+        "selected_attempt": "attempt_002",
+        "attempts": [trial["tasks"][fetch_key]["attempts"][0], second],
+    })
+    errors = []
+    entries = CONTRACT.collect_history_evidence(case, trial, errors=errors)
+    assert [entry["attempt_id"] for entry in entries] == ["attempt_001"], entries
+    assert errors and any("no readable result" in error for error in errors), errors
 
 
 def test_project_history_mcp_and_role_responsibilities_are_explicit() -> None:

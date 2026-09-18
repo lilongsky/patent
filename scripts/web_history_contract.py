@@ -142,6 +142,13 @@ HISTORY_METADATA_KEYS = {
     "current_page_publication_date_evidence",
 }
 
+# A checked runtime terminalization can leave a history-dispatched Fetch with
+# no result bytes at all.  This is a state disclosure, not a provider/service
+# failure claim: no registered result hash is available, and no receipt or
+# body is verified/selected by this projection.
+STATE_RUNTIME_FAILURE_SOURCE = "workflow_state/runtime_record"
+STATE_RUNTIME_FAILURE_REASON = "runtime_terminated_without_result"
+
 # These fields identify the query itself.  ``derived_utc_bounds`` may also
 # carry service-generated local display fields; those are checked for validity
 # by ``_validate_query`` but are deliberately excluded from the binding key.
@@ -1685,6 +1692,122 @@ def _legacy_failed_history_metadata(
     }
 
 
+def _checked_runtime_no_output_history_failure(
+    task_dir: Path,
+    task_key: str,
+    attempt_id: str,
+    task: Mapping[str, Any],
+    attempt: Mapping[str, Any],
+    attempt_dir: Path,
+    result_path: Path,
+    state: Mapping[str, Any],
+) -> bool:
+    """Recognize one checked terminal Fetch with no output bytes.
+
+    This branch is intentionally derived from the registered workflow-state
+    runtime record.  It requires the exact runtime binding and recovery marker
+    preserved by checked terminalization, and it never treats the missing
+    result as a readable Fetch or archive receipt.  A malformed or partially
+    registered state falls through to the ordinary result/receipt errors.
+    """
+
+    if task.get("agent") != "fetch":
+        return False
+    if attempt.get("status") not in {"failed", "interrupted"}:
+        return False
+    if attempt.get("history_dispatch_version") != HISTORY_DISPATCH_VERSION:
+        return False
+    if not web_fetch_registration(task, attempt):
+        return False
+    if task.get("selected_attempt") == attempt_id:
+        return False
+    if attempt.get("attempt_id") != attempt_id:
+        return False
+    # A checked no-output terminalization must not carry a result hash.  Any
+    # pre-existing artifact registration is preserved in state but is never
+    # promoted to evidence by this projection.
+    if attempt.get("result_sha256") is not None:
+        return False
+
+    marker = attempt.get("recovery_marker")
+    if not isinstance(marker, Mapping):
+        return False
+    runtime_id = attempt.get("runtime_task_id")
+    runtime_generation = attempt.get("runtime_generation")
+    if (
+        not isinstance(runtime_id, str)
+        or not runtime_id.strip()
+        or type(runtime_generation) is not int
+        or runtime_generation < 1
+    ):
+        return False
+    if (
+        marker.get("task_key") != task_key
+        or marker.get("agent") != "fetch"
+        or marker.get("attempt_id") != attempt_id
+        or marker.get("attempt_dir") != attempt.get("attempt_dir")
+        or marker.get("output_file") != attempt.get("output_file")
+        or marker.get("input_files") != attempt.get("input_files")
+        or marker.get("status") != "running"
+        or marker.get("runtime_task_id") != runtime_id
+        or marker.get("runtime_generation") != runtime_generation
+    ):
+        return False
+
+    running = state.get("running_tasks")
+    if not isinstance(running, list):
+        return False
+    if any(
+        isinstance(item, Mapping)
+        and item.get("task_key") == task_key
+        and item.get("attempt_id") == attempt_id
+        for item in running
+    ):
+        return False
+
+    # The registered output pointer must be a valid attempt-local path whose
+    # leaf is genuinely absent.  Existing files, symlinks, directories, and
+    # unreadable paths are handled by the ordinary strict result branch.
+    try:
+        attempt_dir_info = attempt_dir.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISDIR(attempt_dir_info.st_mode) or stat.S_ISLNK(attempt_dir_info.st_mode):
+        return False
+    try:
+        result_path.relative_to(task_dir.resolve())
+        attempt_dir.resolve().relative_to(task_dir.resolve())
+        result_path.relative_to(attempt_dir.resolve())
+        result_path.lstat()
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _state_runtime_failure_metadata(
+    projection: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Return report metadata without inventing a Fetch result or receipt."""
+
+    query = projection.get("historical_query") if isinstance(projection, Mapping) else None
+    return {
+        "web_history_contract_version": None,
+        "archive_evidence": None,
+        "historical_query": dict(query) if isinstance(query, Mapping) else None,
+        "historical_snapshot": None,
+        "historical_coverage": {
+            "complete": False,
+            "stop_reason": STATE_RUNTIME_FAILURE_REASON,
+        },
+        "archive_status": "runtime_no_result",
+        "selected_body_publication_date": None,
+        "current_page_publication_date": None,
+        "current_page_publication_date_evidence": None,
+    }
+
+
 def validate_history_fetch(
     task_dir: Path,
     attempt_dir: Path,
@@ -1912,6 +2035,61 @@ def collect_history_evidence(
             if not marker:
                 continue
             result_path = _safe_relative(task_dir, attempt.get("output_file"), output_label, errors)
+            attempt_dir = _safe_relative(
+                task_dir,
+                attempt.get("attempt_dir"),
+                f"{task_key}/{attempt.get('attempt_id')}.attempt_dir",
+                errors,
+            )
+
+            # A checked runtime terminalization may have no result bytes.  It
+            # is disclosed from the registered workflow state only; no result
+            # path/hash is emitted and no receipt validator reads a file.
+            state_only_before = len(errors)
+            if (
+                result_path is not None
+                and attempt_dir is not None
+                and _checked_runtime_no_output_history_failure(
+                    task_dir,
+                    task_key,
+                    str(attempt.get("attempt_id")),
+                    task,
+                    attempt,
+                    attempt_dir,
+                    result_path,
+                    state,
+                )
+            ):
+                projection = validate_history_dispatch(
+                    task_dir,
+                    state,
+                    task,
+                    attempt,
+                    result=None,
+                    errors=errors,
+                )
+                if len(errors) != state_only_before:
+                    continue
+                entries.append({
+                    "task_key": task_key,
+                    "attempt_id": attempt.get("attempt_id"),
+                    "status": attempt.get("status"),
+                    "history_metadata": _state_runtime_failure_metadata(projection),
+                    "history_failure": {
+                        "source": STATE_RUNTIME_FAILURE_SOURCE,
+                        "status": attempt.get("status"),
+                        "reason_code": STATE_RUNTIME_FAILURE_REASON,
+                        "result_available": False,
+                        "receipt_verified": False,
+                        "body_selected": False,
+                    },
+                    **({
+                        "historical_trigger": projection.get("historical_trigger"),
+                        "historical_query": projection.get("historical_query"),
+                    } if isinstance(projection, Mapping) else {}),
+                })
+                continue
+
             result = _load_json(result_path, errors, f"{task_key}/{attempt.get('attempt_id')}.result") if result_path is not None and _regular_file(result_path, f"{task_key}/{attempt.get('attempt_id')}.result", errors) else None
             if result_path is None or result is None:
                 _error(errors, f"{task_key}/{attempt.get('attempt_id')}", "history Fetch terminal attempt has no readable result")
@@ -1919,12 +2097,6 @@ def collect_history_evidence(
             result_sha = _sha256(result_path)
             registered_sha = attempt.get("result_sha256")
             _require(registered_sha == result_sha, errors, f"{task_key}/{attempt.get('attempt_id')}", "result_sha256 does not match terminal result")
-            attempt_dir = _safe_relative(
-                task_dir,
-                attempt.get("attempt_dir"),
-                f"{task_key}/{attempt.get('attempt_id')}.attempt_dir",
-                errors,
-            )
             if attempt_dir is None:
                 continue
             before = len(errors)
@@ -2081,16 +2253,27 @@ def history_markdown_disclosure(entries: list[Mapping[str, Any]]) -> str:
         failure = entry.get("history_failure") if isinstance(entry, Mapping) else None
         if isinstance(failure, Mapping):
             source = failure.get("source")
-            error_code = failure.get("error_code")
-            failure_disclosures.append(
-                "- `"
-                + cell(f"{entry.get('task_key')}/{entry.get('attempt_id')}", "unknown")
-                + "`: failed before a verified archive receipt was created (`"
-                + cell(source, "unknown")
-                + "`, `"
-                + cell(error_code, "unknown")
-                + "`)."
-            )
+            reason = failure.get("reason_code") or failure.get("error_code")
+            if source == STATE_RUNTIME_FAILURE_SOURCE:
+                failure_disclosures.append(
+                    "- `"
+                    + cell(f"{entry.get('task_key')}/{entry.get('attempt_id')}", "unknown")
+                    + "`: workflow state records a terminal runtime with no Fetch result or verified archive receipt (`"
+                    + cell(source, "unknown")
+                    + "`, `"
+                    + cell(reason, "unknown")
+                    + "`; result_available=false, receipt_verified=false, body_selected=false)."
+                )
+            else:
+                failure_disclosures.append(
+                    "- `"
+                    + cell(f"{entry.get('task_key')}/{entry.get('attempt_id')}", "unknown")
+                    + "`: failed before a verified archive receipt was created (`"
+                    + cell(source, "unknown")
+                    + "`, `"
+                    + cell(reason, "unknown")
+                    + "`)."
+                )
     lines.extend(
         (
             "",
