@@ -16,6 +16,10 @@ early claim. Legacy attempts may omit all history fields and remain readable.
 
 禁止复制全文、摘要、完整检索式列表、`coverage_observations`、特征矩阵、长 reasoning 或最终报告摘要。需要业务细节时读取 state 指向的结果文件。
 
+`screen_batches_320_v1` 的 round 使用有序 `screen_task_keys` 保存批次任务指针。下一轮 Search 的任务消息用 `previous_d_result_files` 传递上一轮每个 selected Screen 的 output pointer，并把这些路径逐个登记在新 Search attempt 的 `input_files`；不得只选一个批次或把反馈正文复制进 state。历史单 `screen_task_key` 可转为单元素数组，合法无候选且未启动 Screen 时为空数组。原 `previous_a_result_files` / `previous_a_confirmation` 的全文确认屏障保持不变。
+
+整轮最多 2 篇的探索性全文选择由 coordinator 收齐 Screen 后从 `optional_fulltext` 中作出。选中的文献使用既有 Fetch/Compare task 和来源 `d_result_file` 留痕并计入本轮等待范围；不改写 selected Screen 的队列，不新增合并 Screen 结果。未选中的 optional 候选仍是未处理线索。
+
 ## 写入协议
 
 1. 启动新的 agent invocation 前，协调者按 `attempt-recovery.md` 分配 `task_key` / `attempt_id` / `attempt_dir` / `output_file`，先登记任务并写为 `running`。需要该结果才能推进时，等待完成或显式记录失败/中断，不能仅因后台任务已启动就结束当前流程；可恢复的 `interrupted` attempt 由专用恢复交易沿同一 attempt 重新置为 `running`，恢复 marker 后向原生现有会话发送继续指令，不新启动第二个 agent。

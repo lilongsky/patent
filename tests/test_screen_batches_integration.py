@@ -507,6 +507,12 @@ class ScreenBatchIntegrationTest(unittest.TestCase):
         self.assertTrue(any("fixed Search slice" in error or "exactly cover" in error for error in errors), errors)
 
     def test_two_selected_screen_sources_bind_independent_fetch_and_compare_results(self):
+        self._check_two_screen_fulltext_sources("need_fulltext")
+
+    def test_optional_candidate_keeps_original_screen_through_fetch_and_compare(self):
+        self._check_two_screen_fulltext_sources("optional_fulltext")
+
+    def _check_two_screen_fulltext_sources(self, source_queue):
         workspace = EPO_ACCEPTANCE.EPOV4Workspace()
         try:
             workspace.assemble_and_publish_search()
@@ -525,15 +531,17 @@ class ScreenBatchIntegrationTest(unittest.TestCase):
                 for item in second_screen[field]:
                     item["doc_id"] = "EP789A1"
             second_screen["new_candidate_doc_ids"] = ["EP789A1"]
-            second_screen["need_fulltext"] = [{
+            second_screen["need_fulltext"] = []
+            second_screen["optional_fulltext"] = []
+            second_screen[source_queue] = [{
                 "doc_id": "EP789A1",
                 "doc_type": "patent",
                 "source_round_id": "round_001",
                 "search_goal": "gap_search",
                 "d_result_file": second_screen_rel,
             }]
-            second_screen["optional_fulltext"] = []
             write_json(second_screen_path, second_screen)
+            original_screen_bytes = second_screen_path.read_bytes()
             state["tasks"]["screen:round_001:2"] = {
                 "agent": "screen",
                 "status": "completed",
@@ -655,6 +663,7 @@ class ScreenBatchIntegrationTest(unittest.TestCase):
             self.assertEqual(first_compare["d_result_file"], workspace.screen_rel)
             self.assertEqual(second_fetch["d_result_file"], second_screen_rel)
             self.assertEqual(second_compare["d_result_file"], second_screen_rel)
+            self.assertEqual(second_screen_path.read_bytes(), original_screen_bytes)
         finally:
             workspace.close()
 

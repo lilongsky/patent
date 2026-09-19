@@ -24,10 +24,11 @@ candidate can contribute to a Compare/Judge chain.
 ## 轮内屏障
 
 - `screen` 只做摘要筛选和建议，无权直接触发下一轮 `search`。
-- 所有 Screen 批次都已完成、通过校验并 selected，且汇总后的 `screen.need_fulltext` 为空时，本轮 `a_confirmation_status = not_applicable_no_candidates`；不能用先返回的一个空批次代表全轮。
-- selected `screen.need_fulltext` 非空时，每篇文献的 selected F attempt 一到达 `success` 就立即启动该篇单文献 `compare`，不得等待同轮其余 `fetch`；到达 `abandoned` 的文献不启动 `compare`。
+- 所有 Screen 批次都已完成、通过校验并 selected，汇总后的 `screen.need_fulltext` 为空，且 coordinator 未选中任何 `optional_fulltext` 候选派发或复用 Fetch/Compare 时，本轮才可写 `a_confirmation_status = not_applicable_no_candidates`；不能用先返回的一个空批次代表全轮。
+- 本轮应处理的全文队列包括所有 selected `screen.need_fulltext`，以及 coordinator 已选中的 `optional_fulltext` 候选。每篇文献的 selected F attempt 一到达 `success` 就立即启动该篇单文献 `compare`，不得等待同轮其余 `fetch`；到达 `abandoned` 的文献不启动 `compare`。
 - 必须等待每篇文献都有 selected compare attempt 到达 `completed` / `abandoned`，协调者才能形成 `a_confirmation`。
 - 只有当前轮达到 `a_confirmed` 或 `completed`，才能创建后续 `search` round。
+- 下一轮 Search 的 `previous_d_result_files` 必须按上一轮有序 `screen_task_keys` 包含全部 selected Screen 结果路径，并逐个登记在新 Search attempt 的 `input_files`。历史单 `screen_task_key` 转为单元素数组；上一轮合法零结果、没有 Screen 时传空数组。Search 用脚本逐项提取 `re_search_suggestion`、`re_search_needed`、`coverage_observations`、`summary`，不读取全部候选摘要；可以去重相同方向，不能漏掉某个批次的不同建议。`previous_a_result_files` 和 `previous_a_confirmation` 保持必需，Compare 全文确认优先于 Screen 摘要建议，不新增汇总 agent 或伪造合并 Screen artifact。
 - 同轮不同文献的多个单文献 `fetch`、单文献 `compare` 可交错并发；同一文献必须保持 `fetch -> compare` 依赖，同一 attempt 不得重复启动，也不得让同一 `round_id` 的后续 search/judge 阶段抢跑。
 
 ## 文献去重
@@ -35,9 +36,9 @@ candidate can contribute to a Compare/Judge chain.
 - 以规范化 `doc_id` 为主键；有专利族标识时保留公开文本最完整且日期合格的一件。
 - 同一文献被多个 round 命中时，只追加 `source_round_ids` / `search_goals`；已有合格 selected F/compare attempt 时复用其指针，不得重复启动或覆盖。
 - 已有 selected 全文但 selected compare 未完成，只启动单文献 compare attempt；已有合格 selected compare 则复用。
-- `optional_fulltext` 默认只登记，不阻塞 `judge`，也不能清除 unavailable/unassessed 证据障碍；它不表示已全文审查，也不替代实际的 `need_fulltext` 队列。
-- 若没有明确强候选但有值得探索的线索，每个 Screen 任务最多直接选择 2 篇来自不同技术线索且写明理由的 `need_fulltext`，协调者汇总后按既有全文预算、日期门和跨轮去重规则派发 `fetch → compare`；没有合理线索时可以为 0 篇，较弱线索留在 `optional_fulltext`。未实际完成全文/Compare 的候选保持未处理。
-- unavailable/unassessed 候选进入 `need_fulltext` 时，当前状态是 `search_work_pending`，不能直接形成永久 coverage gap；全文成功并完成 compare 后可清除该障碍，全文失败或放弃则由协调者明确写 `coverage_gap_exists=true`。仅进入 `optional_fulltext` 仍算未解决，不得解锁 Judge。
+- 未选中的 `optional_fulltext` 默认只登记，不阻塞 `judge`，也不能清除 unavailable/unassessed 证据障碍；它不表示已全文审查。coordinator 一旦选择其中的文献派发或复用 Fetch/Compare，该文献即纳入本轮全文屏障，不能仍按“可选、不等待”处理。
+- 新 `screen_batches_320_v1` 中，Screen 将探索线索写入 `optional_fulltext`，具体理由写在对应相关性条目的 `reason` 中，不向全文队列指针增加字段，也不自行占用探索名额。coordinator 收齐全部 selected Screen 后，若全轮没有明确强候选，从不同技术线索中合计选择最多 2 篇，按既有全文预算、日期门和跨轮去重规则派发 `fetch → compare`。这是整轮额度，不是每个 Screen 的额度，也不限制强候选的正常 `need_fulltext` 队列。选择通过正常 Fetch task 登记留痕，仍使用来源 Screen 的 `d_result_file`，不修改不可变 Screen 结果。历史单 Screen 策略保留每轮最多 2 篇探索性 `need_fulltext`。没有合理线索时可以为 0 篇；未选择或未实际完成全文/Compare 的候选保持未处理。
+- unavailable/unassessed 候选进入 `need_fulltext` 时，当前状态是 `search_work_pending`，不能直接形成永久 coverage gap；全文成功并完成 compare 后可清除该障碍，全文失败或放弃则由协调者明确写 `coverage_gap_exists=true`。仅列入 `optional_fulltext` 而未完成 Fetch/Compare 仍算未解决，不得解锁 Judge；已被 coordinator 选中并实际完成全文确认的候选按其 Fetch/Compare 事实处理。
 - 目标专利、公开日等于或晚于 `prior_art_cutoff_date` 的文献、`judge` 指定排除的 D1/D2 不得进入候选队列。
 
 ## 用户直接指定的对比专利
@@ -96,7 +97,7 @@ candidate can contribute to a Compare/Judge chain.
 
 `gap_search` 不是 `novelty_search` 结束后的独立流程，也不是 `judge` 参与的普通循环。它由 `search_work_pending=true` 授权，专利来源最多 2 轮，可与后续 `novelty_search` 补覆盖 round 并行。每轮根据 selected screen/compare 的 `unsearched_essential_feature_ids`、`gap_features_for_search` 确定方向；`unmatched_features`、`partially_matched_features` 和 `feature_matrix` 仅描述单篇文献事实。上述 ID 必须存在于 selected claim-only Feature；不得把说明书内容新增为 gap 特征。`confirmed_partial` 只判断单篇文献能否作为 D1/组合基础，不控制 gap 是否存在。只有 `search_work_pending=false`，或优先论文已完整覆盖并记录 `reason: "covered_by_preferred_source"` 时，专利 gap 才可写 `not_needed`。
 
-`gap_search` 的候选准入可以基于摘要代理线索：摘要出现代理特征，且该代理特征在技术场景下合理可能导向目标缺口特征时，`screen` 可将文献放入 `optional_fulltext` 或 `need_fulltext`。是否真正公开目标缺口特征只能由 `fetch` / `compare` 在全文阶段确认，不得因摘要未明示就提前排除。
+`gap_search` 的候选准入可以基于摘要代理线索：摘要出现代理特征，且该代理特征在技术场景下合理可能导向目标缺口特征时，`screen` 可按相关强度将文献放入 `optional_fulltext` 或 `need_fulltext`；新策略中仅有探索线索的候选进入 `optional_fulltext`，统一适用上述整轮最多 2 篇的选择规则。是否真正公开目标缺口特征只能由 `fetch` / `compare` 在全文阶段确认，不得因摘要未明示就提前排除。
 
 ### Gap Source Routing
 
@@ -166,7 +167,7 @@ v4 的 Search 只调用 EPO `search_patents`，每个窗口的 `output_file` 是
 
 v4 Search 顶层不写 `patsnap_queries`、`patsnap_calls`、`enrichment_manifest` 或 `fallback_reason`。有 accepted query 才能将该业务轮计入 substantive round；无 accepted 的 EPO failure/zero-result attempt 保留 checkpoint 后由协调者按 route 规则决定是否重试或切换来源，不能伪造 fallback。
 
-Screen v4 的候选由 `scripts/prepare_screen_batch.py` 从 selected Search 的 accepted raw 顺序提取、按公开号稳定去重并分割。协调者先运行 `--task {workspace_root} --round-id {round_id} --plan`，按输出登记有序 `screen_task_keys` 和各 attempt，再逐批运行 `--task {workspace_root} --task-key {screen_task_key} --attempt-id {attempt_id}`，将返回的 `candidate_input_file` 加入对应 attempt 的 `input_files` 后并行启动。每批最多 80，整轮最多四批，最后一批处理余数；每个 Screen 只读取本批完整摘要及必要 Feature/规则，不用连续读多个小批次来假装重置上下文。候选 `candidate_key` 逐字复用 EPO raw ID，空摘要或 provider no record 进入 `unassessed`/unavailable exclusion，不能省略。所有批次合起来必须恰好覆盖候选并集。每批独立保留结果与 Fetch/Compare 的 `d_result_file`，协调者只汇总精简判断/队列，不再阅读全文摘要，不新增汇总 Screen agent。Screen 不调用摘要工具；`coverage_observations`、`re_search_needed` 和 canonical summary 由 Search diagnostics 与本批实际分区推导。兄弟批次未全部 selected 时不得关闭轮次；各批按原 Fetch/Compare 屏障完成后形成 `a_confirmation`。
+Screen v4 的候选由 `scripts/prepare_screen_batch.py` 从 selected Search 的 accepted raw 顺序提取、按公开号稳定去重并分割。协调者先运行 `--task {workspace_root} --round-id {round_id} --plan`，按输出登记有序 `screen_task_keys` 和各 attempt，再逐批运行 `--task {workspace_root} --task-key {screen_task_key} --attempt-id {attempt_id}`，将返回的 `candidate_input_file` 加入对应 attempt 的 `input_files` 后并行启动。每批最多 80，整轮最多四批，最后一批处理余数；每个 Screen 的候选摘要只读取本批输入，另用脚本提取 selected Search 的身份、目标、查询来源及 diagnostics，并读取指定 Feature/task info/previous Compare；不得把整轮 raw 或其他批次摘要载入上下文。候选 `candidate_key` 逐字复用 EPO raw ID，空摘要或 provider no record 进入 `unassessed`/unavailable exclusion，不能省略。所有批次合起来必须恰好覆盖候选并集。每批独立保留结果与 Fetch/Compare 的 `d_result_file`，协调者只汇总精简判断/队列，不再阅读全文摘要，不新增汇总 Screen agent。Screen 不调用摘要工具；`coverage_observations`、`re_search_needed` 和 canonical summary 由 Search diagnostics 与本批实际分区推导。兄弟批次未全部 selected 时不得关闭轮次；各批按原 Fetch/Compare 屏障完成后形成 `a_confirmation`。
 
 v4 Search 的草稿必须由上述 assembler 生成，并由 EPO Search 合同规定的、当前实现已核验的专用校验/发布门完成；本节不指定未经核验的 `prepare_agent_result.py --init/--publish` 命令。发布门必须继续绑定同一 `workspace_root`、`task_key`、`attempt_id` 和 `result.preflight.json`，并在正式 `result.json` 可被选择前完成 state/attempt 身份、raw evidence、round marker 和输出哈希校验。
 

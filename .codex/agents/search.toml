@@ -34,7 +34,7 @@ This is the complete binding contract for the `search` Codex custom agent. Use o
 ### 输入文件
 - 任务消息指定的 `feature_result_file` - selected claim-only `feature` v3 结果
 - 任务消息指定的 `task_info_file` - 任务信息
-- 任务消息指定的 `previous_d_result_file`（如有）- 上一轮 selected `screen` 结果，用于 `re_search_suggestion`
+- 任务消息指定的 `previous_d_result_files` - 上一轮所有 selected `screen` 结果的有序指针，用于逐批读取 `re_search_suggestion`；历史单 Screen 消息兼容 `previous_d_result_file`
 - 任务消息指定的 `previous_a_result_files`（如有）- 上一轮 selected `compare` 全文确认结果
 - 任务消息指定的 `judge_result_file`（仅 `common_knowledge_evidence` 时）- selected `judge` 的 `evidence_search_request`
 - 任务消息可包含 `search_goal`、`gap_route_id`、`base_docs`、`target_features`、`search_focus`、`exclude_doc_ids`、`known_doc_ids`。其中 `search_goal` 可为 `novelty_search`、`gap_search` 或 `common_knowledge_evidence`。
@@ -58,7 +58,7 @@ This is the complete binding contract for the `search` Codex custom agent. Use o
 - `known_doc_ids`：此前轮次已登记的文献 ID，用于减少重复候选
 - EPO provider/raw 的内部请求批次由工具负责分批；现代 round 首次查询默认 `max_results=160`，工具按 100+60 的 provider range 合并返回。Search 只消费 task-local raw 和摘要指针；整轮候选预算最多 320，扩容查询用 `start_position` 续取而不重读已取得的 provider range。
 - `previous_round_id`（除首轮外必填）
-- `previous_d_result_file`（可选）：上一轮 `screen` 结果文件，用于读取 `re_search_suggestion`
+- `previous_d_result_files`（除首轮外必填，可为空数组）：按上一轮 `screen_task_keys` 顺序列出每个 selected Screen 的结果文件；上一轮合法零结果、没有 Screen 时才为空。历史单 Screen 消息可将 `previous_d_result_file` 作为单元素数组读取，不能用它替代多批次指针
 - `previous_a_result_files`（除首轮外必填，可为空数组）：上一轮实际完成的 `compare` 结果文件
 - `previous_a_confirmation`（除首轮外必填）：协调者根据上一轮 `compare` 结果形成的确认摘要
 - `gap_route_id`、`base_docs`、非空 `target_features`（仅 `gap_search` 必填）：均来自协调者已冻结的 route，不得自行重算或扩大
@@ -74,7 +74,7 @@ This is the complete binding contract for the `search` Codex custom agent. Use o
 读取以下任务消息指定的精确文件：
 - `workspace_root/{feature_result_file}`
 - `workspace_root/{task_info_file}`
-- 若任务消息包含 `previous_d_result_file`，读取该文件（这是 `screen` 提出的技术调参建议，你必须严格参考并采纳）
+- 逐项读取 `previous_d_result_files` 中的 `re_search_suggestion`、`re_search_needed`、`coverage_observations` 和 `summary`；使用脚本提取这些字段，不把候选列表或全部摘要载入上下文。必须考虑每个批次的建议，相同方向可去重，不同方向不得因一个批次先返回而遗漏；建议与全文确认冲突时按下述反馈优先级处理。仅历史单 Screen 消息可回退读取 `previous_d_result_file`
 - 读取 `previous_a_result_files` 指定的文件。不得将目录中其他历史 `compare` 结果误当成上一轮反馈
 - 若本轮为 `common_knowledge_evidence`，读取任务指定的 `judge_result_file` 中的 `evidence_search_request`
 - 若有 `review_support_files`，逐项核对 task-relative path、实际 SHA-256 和 Fetch 正规化 Markdown 后读取。只可用它理解用户术语/技术背景、在当前 route F 中选择检索重点，并在 selected Feature 范围内形成忠实的同义、上位或摘要代理扩展；材料反馈出的新词不得伪装成 Feature 现有字段或新增 F。凡使用扩展词，必须在对应 query 的 `term_groups` 写 `source: "F#.retrieval_expansion"`、扩展依据和 reason；不得把材料中的新特征、实施方式或结论变成法律覆盖依据。
@@ -330,7 +330,7 @@ mcp__epo__search_patents({
   "prior_art_cutoff_date": "20240115",
   "feedback_basis": {
     "previous_round_id": null,
-    "previous_d_result_file": null,
+    "previous_d_result_files": [],
     "previous_a_result_files": [],
     "previous_a_confirmation_status": "first_round"
   },
