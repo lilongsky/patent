@@ -135,6 +135,14 @@ def authoritative_context(task_root: Path, state: dict, task_key: str, attempt_i
     round_id, round_state = matches[0]
     if round_state.get("retrieval_contract_version") != 4:
         raise AssemblyError("Search v4 assembly requires round migration marker 4")
+    attempt_policy = attempt.get("epo_candidate_policy")
+    round_policy = round_state.get("epo_candidate_policy")
+    if attempt_policy is None and round_policy is None:
+        candidate_policy = None
+    elif attempt_policy == VALIDATOR.EPO_CANDIDATE_POLICY_BOUNDED_WINDOW and round_policy == attempt_policy:
+        candidate_policy = VALIDATOR.EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
+    else:
+        raise AssemblyError("epo_candidate_policy must match bounded_window_v1 on the authoritative attempt and round")
     route_id = round_state.get("gap_route_id")
     if semantic.get("gap_route_id") != route_id:
         raise AssemblyError("semantic gap route does not match the authoritative round")
@@ -159,6 +167,7 @@ def authoritative_context(task_root: Path, state: dict, task_key: str, attempt_i
         "round": round_state,
         "targets": sorted(targets),
         "retrieval_targets": sorted(retrieval_targets),
+        "epo_candidate_policy": candidate_policy,
     }
 
 
@@ -177,7 +186,7 @@ def _raw_outputs(attempt_dir: Path) -> list[tuple[Path, dict]]:
     return outputs
 
 
-def _canonical_query(task_root: Path, semantic: dict, raw_path: Path, raw: dict) -> dict:
+def _canonical_query(task_root: Path, semantic: dict, raw_path: Path, raw: dict, candidate_policy: str | None = None) -> dict:
     if set(semantic) - SEMANTIC_QUERY_KEYS:
         raise AssemblyError("semantic EPO query contains mechanical fields")
     required = SEMANTIC_QUERY_KEYS
@@ -203,14 +212,31 @@ def _canonical_query(task_root: Path, semantic: dict, raw_path: Path, raw: dict)
         "raw_sha256": hashlib.sha256(raw_path.read_bytes()).hexdigest(),
     })
     failure_class = VALIDATOR._v4_epo_failure_class(raw)
+    total = raw.get("total_results")
+    results = raw.get("results")
+    if candidate_policy == VALIDATOR.EPO_CANDIDATE_POLICY_BOUNDED_WINDOW:
+        output.update({
+            "returned_results": len(results) if isinstance(results, list) else 0,
+            "truncated": isinstance(total, int) and isinstance(results, list) and total > len(results),
+        })
     if failure_class is not None:
         outcome, status, accepted = failure_class, "failed", False
     else:
-        total = raw.get("total_results")
-        results = raw.get("results")
         if isinstance(total, int) and total == 0 and isinstance(results, list) and not results:
             outcome, status, accepted = "zero_results", "completed", False
-        elif isinstance(total, int) and 1 <= total <= 80 and isinstance(results, list) and results:
+        elif (
+            candidate_policy == VALIDATOR.EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
+            and isinstance(total, int)
+            and isinstance(results, list)
+            and 1 <= len(results) <= request.get("max_results", 0) <= 80
+            and total >= len(results)
+        ) or (
+            candidate_policy != VALIDATOR.EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
+            and isinstance(total, int)
+            and 1 <= total <= 80
+            and isinstance(results, list)
+            and results
+        ):
             outcome, status, accepted = "accepted", "completed", True
         else:
             outcome, status, accepted = "over_limit", "completed", False
@@ -290,11 +316,21 @@ def assemble(
         if raw_path in used_paths:
             raise AssemblyError("one EPO SearchOutput cannot serve two canonical queries")
         used_paths.add(raw_path)
-        query = _canonical_query(task_root, semantic_query, raw_path, raw)
+        query = _canonical_query(task_root, semantic_query, raw_path, raw, context["epo_candidate_policy"])
         queries.append(query)
         calls.append({"query_id": query["query_id"], "role": "search", "evidence_file": query["evidence_file"]})
     if len(calls) == 0 or len(calls) > VALIDATOR.V4_MAX_EPO_CALLS:
         raise AssemblyError("EPO call count must be between one and six")
+    if context["epo_candidate_policy"] == VALIDATOR.EPO_CANDIDATE_POLICY_BOUNDED_WINDOW:
+        accepted_candidate_ids = {
+            item.get("id")
+            for query in queries
+            if query.get("accepted") is True
+            for item in read_json(task_root / query["evidence_file"]).get("results", [])
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
+        if len(accepted_candidate_ids) > 80:
+            raise AssemblyError("bounded-window accepted EPO candidate union exceeds the 80-document round budget")
     accepted = [query for query in queries if query["accepted"]]
     failures = [query for query in queries if query["status"] == "failed"]
     if accepted and failures:
@@ -311,7 +347,10 @@ def assemble(
     diagnostics = VALIDATOR._m4_query_diagnostics(
         {query["query_id"]: query for query in queries},
         {query["query_id"]: {"last_accepted": query if query["accepted"] else None} for query in queries},
-        {"search_queries": {"epo": queries}},
+        {
+            "search_queries": {"epo": queries},
+            **({"epo_candidate_policy": context["epo_candidate_policy"]} if context["epo_candidate_policy"] else {}),
+        },
     )
     result = {
         "retrieval_contract_version": 4,
@@ -333,13 +372,20 @@ def assemble(
         "business_round_completed": bool(accepted),
         "substantive_round_completed": bool(accepted),
     }
+    if context["epo_candidate_policy"]:
+        result["epo_candidate_policy"] = context["epo_candidate_policy"]
     checked_attempt = dict(context["attempt"], artifact_files=attempt_artifact_files(task_root, attempt_dir))
     validation_errors: list[str] = []
     VALIDATOR.validate_search_v4_attempt(
         task_root, attempt_dir, attempt_dir / "result.preflight.json", task_key, attempt_id,
         context["task"], checked_attempt, state, result, validation_errors,
     )
-    if validation_errors:
+    blocking_errors = (
+        VALIDATOR._hard_validation_errors(validation_errors)
+        if context["epo_candidate_policy"] == VALIDATOR.EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
+        else validation_errors
+    )
+    if blocking_errors:
         raise AssemblyError("assembled EPO Search v4 provenance failed validation: " + "; ".join(validation_errors))
     return result
 

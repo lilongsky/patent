@@ -271,12 +271,13 @@ V4_RESULT_OPTIONAL_KEYS = {
     "task_id", "target_features", "query_diagnostics", "status", "outcome",
     "accepted", "business_round_completed", "substantive_round_completed",
     "provider_calls_used", "failure_reason", "failure_class", "errors",
-    "summary", "accepted_query_ids", "attempted_query_ids",
+    "summary", "accepted_query_ids", "attempted_query_ids", "epo_candidate_policy",
 }
 V4_QUERY_OPTIONAL_KEYS = {
     "normalized_cql", "evidence_file", "log_file", "raw_sha256",
     "original_keywords", "cutoff", "max_results", "total_results",
     "status", "outcome", "error", "failure_reason", "failure_class",
+    "returned_results", "truncated",
 }
 V4_OUTCOMES = {
     "accepted", "zero_results", "over_limit", "provider_failure",
@@ -291,6 +292,7 @@ V4_QUERY_PURPOSES = {
 V4_CALL_REQUIRED_KEYS = {"query_id", "role", "evidence_file"}
 V4_CALL_OPTIONAL_KEYS = {"status", "outcome", "error"}
 V4_MAX_EPO_CALLS = 6
+EPO_CANDIDATE_POLICY_BOUNDED_WINDOW = "bounded_window_v1"
 V3_PURPOSES = {"gap_feature_proximity", "gap_feature_proxy", "gap_technical_relation"}
 V3_EXCEPTIONS = {"single_target_feature_no_sen", "single_word_group_no_w2", "explicit_proximity_relation"}
 V3_EVIDENCE_KEYS = {"schema_version", "evidence_schema_version", "provider", "tool", "recorded_at", "query_sha256", "pub_date_before", "call_role", "call_receipt", "query_validation", "request", "response"}
@@ -349,6 +351,7 @@ M4_LOG_IDENTITY_KEYS = {"patent_id", "pn"}
 M4_EPO_POINTER_FIELDS = ("log_file", "evidence_file")
 M4_EPO_SCHEMA_VERSION = 3
 M4_EPO_OUTPUT_KEYS = {"evidence_schema_version", "query_id", "request", "query_sha256", "request_sha256", "results", "total_results", "range"}
+M4_EPO_OUTPUT_OPTIONAL_KEYS = {"provider_response"}
 M4_EPO_REQUEST_KEYS = {"original_keywords", "normalized_cql", "cutoff", "max_results", "output_path"}
 M4_EPO_RESULT_KEYS = {"id", "title", "abstract", "rank"}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -734,7 +737,7 @@ def validate_contract() -> list[str]:
             "没有 compare 或 compare 中没有该 ID 的记录不得导致失败", "get_patent_abstracts",
             "EPO v3 SearchOutput", "evidence_schema_version", "normalized_cql", "raw_sha256",
             "历史 PatSnap 结果（只读兼容）", "不得调用、编译、配置、重放", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote",
-            "review_support_files", "不得把材料中的新词、新特征",
+            "review_support_files", "F#.retrieval_expansion",
             "high_relevance", "trigger", "mcp__web_history__check_web_history",
         ],
         "screen": [
@@ -4615,6 +4618,32 @@ def _m4_authoritative_round(
     return round_id, round_state
 
 
+def _m4_candidate_policy(
+    attempt: dict,
+    round_state: dict,
+    result: dict,
+    result_path: Path,
+    errors: list[str],
+) -> str | None:
+    """Derive the explicit bounded-window policy from state-owned markers."""
+    attempt_policy = attempt.get("epo_candidate_policy") if isinstance(attempt, dict) else None
+    round_policy = round_state.get("epo_candidate_policy") if isinstance(round_state, dict) else None
+    result_policy = result.get("epo_candidate_policy") if isinstance(result, dict) else None
+    if attempt_policy is None and round_policy is None and result_policy is None:
+        return None
+    valid = (
+        attempt_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
+        and round_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
+        and result_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
+    )
+    require(
+        valid,
+        f"{result_path}: epo_candidate_policy must be bounded_window_v1 on the authoritative Search attempt, round, and result",
+        errors,
+    )
+    return EPO_CANDIDATE_POLICY_BOUNDED_WINDOW if valid else None
+
+
 def _m4_validate_v4_state_counters(
     result_path: Path,
     result: dict,
@@ -4819,12 +4848,25 @@ def _m4_query_diagnostics(
         for query in accepted_queries
     ]
     narrowing = sorted(set.intersection(*narrowing_sets)) if narrowing_sets else []
-    return {
+    diagnostics = {
         "attempted_tracks": sorted(attempted),
         "accepted_tracks": sorted(accepted),
         "claim_scope_recall_query_present": claim_scope,
         "narrowing_terms_required_by_all_accepted_queries": narrowing,
     }
+    if result.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW:
+        truncated_query_ids = sorted(
+            query.get("query_id")
+            for query in epo_queries
+            if isinstance(query, dict)
+            and query.get("truncated") is True
+            and isinstance(query.get("query_id"), str)
+        )
+        diagnostics.update({
+            "truncated_query_ids": truncated_query_ids,
+            "truncated": bool(truncated_query_ids),
+        })
+    return diagnostics
 
 
 def _m4_validate_query_diagnostics(result_path: Path, result: dict, expected: dict[str, object], errors: list[str]) -> None:
@@ -6248,7 +6290,7 @@ def _m4_validate_epo_fallback(
             valid = False
             continue
         raw_bytes, output = loaded
-        if not _v3_keys(output, M4_EPO_OUTPUT_KEYS, set(), f"{label}: SearchOutput", errors):
+        if not _v3_keys(output, M4_EPO_OUTPUT_KEYS, M4_EPO_OUTPUT_OPTIONAL_KEYS, f"{label}: SearchOutput", errors):
             valid = False
             continue
         request = output.get("request")
@@ -6333,6 +6375,299 @@ def _m4_validate_epo_fallback(
             seen_candidates.add(candidate_key)
             expected.append(("epo", query_id, candidate_key, result_index + 1, relative))
     return expected if valid else None
+
+
+def _m4_validate_v2_bounded_window(
+    task_dir: Path,
+    attempt_dir: Path,
+    attempt: dict,
+    round_state: dict,
+    result_path: Path,
+    result: dict,
+    errors: list[str],
+    expected_cutoff: str | None = None,
+) -> set[str] | None:
+    """Validate an opt-in bounded EPO window carried by a legacy-shaped v2 result."""
+    marker_present = any(
+        isinstance(owner, dict) and owner.get("epo_candidate_policy") is not None
+        for owner in (attempt, round_state, result)
+    )
+    if not marker_present:
+        return None
+    policy = _m4_candidate_policy(attempt, round_state, result, result_path, errors)
+    if policy != EPO_CANDIDATE_POLICY_BOUNDED_WINDOW:
+        return None
+
+    search_queries = result.get("search_queries")
+    epo_queries = search_queries.get("epo") if isinstance(search_queries, dict) else None
+    require(isinstance(epo_queries, list) and bool(epo_queries), f"{result_path}: bounded v2 EPO policy requires search_queries.epo", errors)
+    if not isinstance(epo_queries, list):
+        return None
+    require(len(epo_queries) <= V4_MAX_EPO_CALLS, f"{result_path}: bounded v2 EPO call budget cannot exceed 6 calls", errors)
+    api_calls = result.get("api_calls")
+    require(
+        isinstance(api_calls, dict)
+        and type(api_calls.get("epo_search")) is int
+        and api_calls.get("epo_search") == len(epo_queries),
+        f"{result_path}: bounded v2 api_calls.epo_search must equal the EPO query count",
+        errors,
+    )
+    require(
+        isinstance(expected_cutoff, str) and _v3_date(expected_cutoff),
+        f"{result_path}: bounded v2 policy requires an authoritative prior-art cutoff",
+        errors,
+    )
+    cutoff = result.get("prior_art_cutoff_date")
+    require(
+        isinstance(cutoff, str)
+        and isinstance(expected_cutoff, str)
+        and cutoff == expected_cutoff,
+        f"{result_path}: bounded v2 result cutoff must equal the authoritative prior-art cutoff",
+        errors,
+    )
+
+    identities: set = set()
+    accepted_candidate_ids: set[str] = set()
+    truncated_query_ids: list[str] = []
+    for index, query in enumerate(epo_queries):
+        label = f"{result_path}: bounded v2 EPO query[{index}]"
+        if not isinstance(query, dict):
+            errors.append(f"{label}: query must be an object")
+            continue
+        pointers = [field for field in M4_EPO_POINTER_FIELDS if isinstance(query.get(field), str) and query[field]]
+        require(len(pointers) == 1, f"{label}: bounded v2 query needs exactly one log_file/evidence_file pointer", errors)
+        if len(pointers) != 1:
+            continue
+        relative = query[pointers[0]]
+        require(
+            isinstance(attempt.get("artifact_files"), list) and relative in attempt["artifact_files"],
+            f"{label}: raw EPO output is not registered in Search attempt",
+            errors,
+        )
+        path = resolve_under(task_dir, relative, label, errors)
+        if path is None or not is_under(path, attempt_dir / "evidence"):
+            errors.append(f"{label}: raw EPO output must stay under the Search attempt/evidence directory")
+            continue
+
+        canonical_query = dict(query)
+        canonical_query["evidence_file"] = relative
+        call = {"evidence_file": relative}
+        record = _v4_epo_raw_call(
+            task_dir,
+            attempt_dir,
+            attempt,
+            result_path,
+            call,
+            canonical_query,
+            expected_cutoff if isinstance(expected_cutoff, str) else "",
+            identities,
+            errors,
+            policy,
+        )
+        if record is None:
+            continue
+        if record["accepted"]:
+            accepted_candidate_ids.update(record["candidate_ids"])
+        if record["truncated"]:
+            truncated_query_ids.append(record["query_id"])
+
+    truncated_query_ids.sort()
+    require(
+        len(accepted_candidate_ids) <= 80,
+        f"{result_path}: bounded v2 accepted EPO candidate union exceeds the 80-document round budget",
+        errors,
+    )
+    diagnostics = result.get("query_diagnostics")
+    if isinstance(diagnostics, dict):
+        require(
+            diagnostics.get("truncated_query_ids") == truncated_query_ids
+            and diagnostics.get("truncated") is bool(truncated_query_ids),
+            f"{result_path}: bounded v2 query_diagnostics must record the returned-window truncation",
+            errors,
+        )
+    else:
+        summary = result.get("summary")
+        summary_valid = (
+            isinstance(summary, dict)
+            and summary.get("truncated") is bool(truncated_query_ids)
+        )
+        require(summary_valid, f"{result_path}: bounded v2 result must record truncation in query_diagnostics or summary", errors)
+    return accepted_candidate_ids
+
+
+def _m4_validate_v2_screen_candidates(
+    task_dir: Path,
+    result_path: Path,
+    state: dict,
+    screen_attempt: dict,
+    result: dict,
+    errors: list[str],
+    *,
+    round_state: dict | None = None,
+) -> None:
+    """Bind a bounded v2 Screen's business partitions to selected Search raw IDs.
+
+    v2 keeps its historical output shape and therefore has no v4 ranking list.
+    For the opt-in bounded policy, the selected Search evidence is the sole
+    candidate universe: every accepted raw EPO ID must occur exactly once in
+    one of the six v2 business partitions, and full-text queues may only refer
+    to that universe.  Markerless historical v2 results intentionally bypass
+    this check.
+    """
+    rounds = state.get("rounds") if isinstance(state, dict) else None
+    if round_state is None:
+        round_id = result.get("round_id")
+        screen_task_key = result.get("task_key")
+        matches = [
+            value
+            for value in (rounds.values() if isinstance(rounds, dict) else [])
+            if isinstance(value, dict)
+            and value.get("screen_task_key") == screen_task_key
+        ]
+        if len(matches) == 1:
+            round_state = matches[0]
+        elif isinstance(rounds, dict) and isinstance(round_id, str) and isinstance(rounds.get(round_id), dict):
+            round_state = rounds[round_id]
+        else:
+            round_state = {}
+
+    round_marker = round_state.get("epo_candidate_policy") if isinstance(round_state, dict) else None
+    screen_marker = screen_attempt.get("epo_candidate_policy") if isinstance(screen_attempt, dict) else None
+    result_marker = result.get("epo_candidate_policy") if isinstance(result, dict) else None
+    marker_present = any(value is not None for value in (round_marker, screen_marker, result_marker))
+
+    tasks = state.get("tasks") if isinstance(state, dict) else None
+    search_task_key = round_state.get("search_task_key") if isinstance(round_state, dict) else None
+    search_task = tasks.get(search_task_key) if isinstance(tasks, dict) and isinstance(search_task_key, str) else None
+    selected_search_attempt_id = search_task.get("selected_attempt") if isinstance(search_task, dict) else None
+    search_attempts = search_task.get("attempts") if isinstance(search_task, dict) else None
+    search_attempt_matches = [
+        item
+        for item in (search_attempts if isinstance(search_attempts, list) else [])
+        if isinstance(item, dict) and item.get("attempt_id") == selected_search_attempt_id
+    ]
+    search_attempt = search_attempt_matches[0] if len(search_attempt_matches) == 1 else None
+    search_marker = search_attempt.get("epo_candidate_policy") if isinstance(search_attempt, dict) else None
+
+    if not marker_present and search_marker is None:
+        return
+    require(
+        isinstance(round_state, dict) and bool(round_state),
+        f"{result_path}: bounded v2 Screen requires an authoritative Search/Screen round",
+        errors,
+    )
+    require(
+        isinstance(round_state, dict) and round_state.get("screen_task_key") == result.get("task_key"),
+        f"{result_path}: bounded v2 Screen task is not the round's authoritative screen task",
+        errors,
+    )
+    require(
+        isinstance(search_task_key, str) and isinstance(search_task, dict) and search_task.get("agent") == "search",
+        f"{result_path}: bounded v2 Screen cannot resolve the authoritative Search task",
+        errors,
+    )
+    require(
+        len(search_attempt_matches) == 1 and isinstance(search_attempt, dict)
+        and search_attempt.get("status") in {"completed", "late_completed"},
+        f"{result_path}: bounded v2 Screen selected Search attempt is not completed",
+        errors,
+    )
+    if not isinstance(search_attempt, dict) or len(search_attempt_matches) != 1:
+        return
+
+    search_output_file = search_attempt.get("output_file")
+    search_path = resolve_under(task_dir, search_output_file, f"{result_path}: selected Search output", errors)
+    search_attempt_dir = resolve_under(task_dir, search_attempt.get("attempt_dir"), f"{result_path}: selected Search attempt_dir", errors)
+    search_result = load_json(search_path, errors) if search_path is not None else None
+    if search_path is None or search_attempt_dir is None or not isinstance(search_result, dict):
+        return
+    require(
+        search_result.get("retrieval_contract_version") == 2
+        and search_result.get("task_key") == search_task_key
+        and search_result.get("attempt_id") == selected_search_attempt_id
+        and search_result.get("round_id") == result.get("round_id")
+        and search_result.get("search_goal") in {"novelty_search", "common_knowledge_evidence"},
+        f"{result_path}: bounded v2 Screen selected Search result identity/goal is invalid",
+        errors,
+    )
+    accepted_candidate_ids = _m4_validate_v2_bounded_window(
+        task_dir,
+        search_attempt_dir,
+        search_attempt,
+        round_state if isinstance(round_state, dict) else {},
+        search_path,
+        search_result,
+        errors,
+        state.get("prior_art_cutoff_date") if isinstance(state.get("prior_art_cutoff_date"), str) else None,
+    )
+    if accepted_candidate_ids is None:
+        return
+
+    def partition_ids(field: str) -> list[str]:
+        value = result.get(field)
+        require(isinstance(value, list), f"{result_path}: bounded v2 Screen {field} must be an array", errors)
+        values: list[str] = []
+        for index, item in enumerate(value if isinstance(value, list) else []):
+            label = f"{result_path}: {field}[{index}]"
+            if field == "duplicate_doc_ids":
+                candidate_id = item
+            else:
+                candidate_id = item.get("doc_id") if isinstance(item, dict) else None
+            require(
+                isinstance(candidate_id, str) and bool(candidate_id),
+                f"{label}: bounded v2 Screen partition item must carry a non-empty doc_id",
+                errors,
+            )
+            if isinstance(candidate_id, str) and candidate_id:
+                values.append(candidate_id)
+        require(
+            len(values) == len(set(values)),
+            f"{result_path}: bounded v2 Screen {field} contains duplicate candidate IDs",
+            errors,
+        )
+        return values
+
+    partition_fields = (
+        "high_relevance",
+        "low_relevance",
+        "not_relevant",
+        "duplicate_doc_ids",
+        "unassessed",
+        "excluded_results",
+    )
+    partition_values = {field: partition_ids(field) for field in partition_fields}
+    all_partition_ids = [candidate_id for values in partition_values.values() for candidate_id in values]
+    require(
+        len(all_partition_ids) == len(set(all_partition_ids)),
+        f"{result_path}: bounded v2 Screen candidate partitions must be mutually exclusive",
+        errors,
+    )
+    actual_candidate_ids = set(all_partition_ids)
+    require(
+        actual_candidate_ids == accepted_candidate_ids,
+        f"{result_path}: bounded v2 Screen partitions must exactly cover selected Search accepted raw candidates",
+        errors,
+    )
+
+    fulltext_ids: list[str] = []
+    for field in ("need_fulltext", "optional_fulltext"):
+        value = result.get(field)
+        require(isinstance(value, list), f"{result_path}: bounded v2 Screen {field} must be an array", errors)
+        for index, item in enumerate(value if isinstance(value, list) else []):
+            label = f"{result_path}: {field}[{index}]"
+            candidate_id = item.get("doc_id") if isinstance(item, dict) else None
+            require(
+                isinstance(candidate_id, str) and candidate_id in accepted_candidate_ids,
+                f"{label}: bounded v2 Screen fulltext candidate is outside the selected Search raw candidate set",
+                errors,
+            )
+            if isinstance(candidate_id, str):
+                fulltext_ids.append(candidate_id)
+    require(
+        len(fulltext_ids) == len(set(fulltext_ids)),
+        f"{result_path}: bounded v2 Screen fulltext queues contain duplicate candidate IDs",
+        errors,
+    )
 
 
 def _v3_probe_state(state: dict, record: dict) -> None:
@@ -6685,6 +7020,7 @@ def _v4_epo_raw_call(
     cutoff: str,
     identities: set,
     errors: list[str],
+    candidate_policy: str | None = None,
 ) -> dict | None:
     """Validate one immutable EPO SearchOutput and return derived call facts."""
     label = f"{result_path}: EPO call {call.get('evidence_file')!r}"
@@ -6789,6 +7125,12 @@ def _v4_epo_raw_call(
             errors,
         )
         require(query.get("accepted") is False, f"{label}: failed EPO call cannot be accepted", errors)
+        if candidate_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW:
+            require(
+                query.get("returned_results") == 0 and query.get("truncated") is False,
+                f"{label}: bounded-window failure must derive returned_results=0 and truncated=false",
+                errors,
+            )
         if query.get("status") is not None:
             require(query.get("status") == "failed", f"{label}: failed EPO query status must be failed", errors)
         if query.get("outcome") is not None:
@@ -6803,6 +7145,8 @@ def _v4_epo_raw_call(
             "candidate_ids": [],
             "unavailable_candidate_ids": [],
             "failure_class": failure_class,
+            "returned_results": 0,
+            "truncated": False,
         }
 
     required_output = {"evidence_schema_version", "query_id", "request", "query_sha256", "request_sha256", "results", "total_results", "range"}
@@ -6845,11 +7189,27 @@ def _v4_epo_raw_call(
             unavailable_ids.append(candidate_id)
     valid_total = (
         len(results) <= total_results
-        and (total_results == 0 and not results or 1 <= total_results <= 80 and bool(results))
+        and (
+            total_results == 0 and not results
+            or candidate_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
+            and 1 <= len(results) <= max_results <= 80
+            or candidate_policy != EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
+            and 1 <= total_results <= 80
+            and bool(results)
+        )
         and len(results) <= 80
     )
     outcome = "zero_results" if total_results == 0 and not results else "accepted" if valid_total else "over_limit"
     accepted = outcome == "accepted"
+    returned_results = len(results)
+    truncated = total_results > returned_results
+    if candidate_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW:
+        require(
+            query.get("returned_results") == returned_results
+            and query.get("truncated") is truncated,
+            f"{label}: bounded-window returned_results/truncated must be mechanically derived from raw SearchOutput",
+            errors,
+        )
     require(query.get("accepted") is accepted, f"{label}: query.accepted does not match EPO result count", errors)
     if query.get("status") is not None:
         require(query.get("status") == "completed", f"{label}: successful EPO query status must be completed", errors)
@@ -6866,6 +7226,8 @@ def _v4_epo_raw_call(
         "candidate_ids": candidate_ids,
         "unavailable_candidate_ids": unavailable_ids,
         "failure_class": None,
+        "returned_results": returned_results,
+        "truncated": truncated,
     }
 
 
@@ -6906,6 +7268,13 @@ def validate_search_v4_attempt(
         errors,
     )
     if not isinstance(round_state, dict) or round_state.get("retrieval_contract_version") != 4:
+        return None
+    has_candidate_policy_marker = any(
+        isinstance(owner, dict) and owner.get("epo_candidate_policy") is not None
+        for owner in (attempt, round_state, result)
+    )
+    candidate_policy = _m4_candidate_policy(attempt, round_state, result, result_path, errors)
+    if has_candidate_policy_marker and candidate_policy is None:
         return None
     if not isinstance(result.get("round_id"), str) or not isinstance(result.get("gap_route_id"), str):
         errors.append(f"{label}: round_id/gap_route_id must be strings")
@@ -6972,6 +7341,8 @@ def validate_search_v4_attempt(
             "narrowing_terms_required_by_all_accepted_queries": [],
         },
     }
+    if candidate_policy is not None:
+        semantic_projection["epo_candidate_policy"] = candidate_policy
     semantic_errors: list[str] = []
     validate_search_result(result_path, semantic_projection, semantic_errors)
     errors.extend(semantic_errors)
@@ -6979,10 +7350,18 @@ def validate_search_v4_attempt(
         qlabel = f"{label}: search_queries.epo[{index}]"
         if not isinstance(query, dict):
             continue
+        query_required_keys = {
+            "query_id", "purpose", "basis_feature_ids", "term_groups",
+            "mandatory_terms_not_in_feature", "cql", "accepted", "original_keywords",
+            "cutoff", "max_results", "total_results", "evidence_file", "raw_sha256",
+            "status", "outcome",
+        }
+        if candidate_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW:
+            query_required_keys.update({"returned_results", "truncated"})
         require(
             _v3_keys(
                 query,
-                {"query_id", "purpose", "basis_feature_ids", "term_groups", "mandatory_terms_not_in_feature", "cql", "accepted", "original_keywords", "cutoff", "max_results", "total_results", "evidence_file", "raw_sha256", "status", "outcome"},
+                query_required_keys,
                 set(),
                 qlabel,
                 errors,
@@ -7012,7 +7391,7 @@ def validate_search_v4_attempt(
         require(isinstance(query, dict), f"{clabel}: call query_id is not a canonical query", errors)
         if not isinstance(query, dict):
             continue
-        record = _v4_epo_raw_call(task_dir, attempt_dir, attempt, result_path, call, query, cutoff, identities, errors)
+        record = _v4_epo_raw_call(task_dir, attempt_dir, attempt, result_path, call, query, cutoff, identities, errors, candidate_policy)
         if record is not None:
             records.append(record)
     require(len(records) == len(calls), f"{label}: every EPO call must have one valid SearchOutput", errors)
@@ -7020,6 +7399,17 @@ def validate_search_v4_attempt(
         return None
     record_by_id = {record["query_id"]: record for record in records}
     accepted_records = [record for record in records if record["accepted"]]
+    if candidate_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW:
+        accepted_candidate_ids = {
+            candidate_id
+            for record in accepted_records
+            for candidate_id in record["candidate_ids"]
+        }
+        require(
+            len(accepted_candidate_ids) <= 80,
+            f"{label}: bounded-window accepted EPO candidate union exceeds the 80-document round budget",
+            errors,
+        )
     failure_records = [record for record in records if record["failure_class"] is not None]
     zero_records = [record for record in records if record["outcome"] == "zero_results"]
     top_accepted = bool(accepted_records)
@@ -7163,9 +7553,10 @@ def validate_search_result(result_path: Path, result: dict, errors: list[str]) -
     machine_terms = set().union(*(query_terms(q) for q in by_purpose.get("machine_translation_proximity", [])))
     native_terms = set().union(*(query_terms(q) for q in by_purpose.get("native_expression_proximity", [])))
     if machine_terms and native_terms:
-        require(machine_terms != native_terms, f"{result_path}: machine and native tracks use identical core terms", errors)
-        require(bool(machine_terms - native_terms), f"{result_path}: machine track lacks distinct translation terms", errors)
-        require(bool(native_terms - machine_terms), f"{result_path}: native track lacks distinct native terms", errors)
+        distinct_check = _advisory if result.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW else require
+        distinct_check(machine_terms != native_terms, f"{result_path}: machine and native tracks use identical core terms", errors)
+        distinct_check(bool(machine_terms - native_terms), f"{result_path}: machine track lacks distinct translation terms", errors)
+        distinct_check(bool(native_terms - machine_terms), f"{result_path}: native track lacks distinct native terms", errors)
 
     diversity = result.get("query_diversity")
     require(isinstance(diversity, dict), f"{result_path}: query_diversity must be an object", errors)
@@ -7686,7 +8077,8 @@ def validate_screen_v4_attempt(
     if search_validation_cache is not None and cache_key in search_validation_cache:
         search_validation = search_validation_cache[cache_key]
     else:
-        search_errors = len(errors)
+        modern_bounded_window = search_result.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
+        search_error_count = len(_hard_validation_errors(errors)) if modern_bounded_window else len(errors)
         search_validation = validate_search_v4_attempt(
             task_dir,
             search_attempt_dir,
@@ -7700,7 +8092,8 @@ def validate_screen_v4_attempt(
             errors,
         )
         if search_validation_cache is not None:
-            search_validation_cache[cache_key] = search_validation if len(errors) == search_errors else None
+            current_error_count = len(_hard_validation_errors(errors)) if modern_bounded_window else len(errors)
+            search_validation_cache[cache_key] = search_validation if current_error_count == search_error_count else None
     if search_validation is None:
         return
     epo_expected, _chain, caps, diagnostics = search_validation
@@ -8797,9 +9190,11 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                     elif task.get("agent") == "search" and version == 4 and attempt_dir is not None:
                                         cache_key = (task_key, attempt_id, selected_gap)
                                         if cache_key not in search_validation_cache:
-                                            search_errors = len(errors)
+                                            modern_bounded_window = result.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
+                                            search_error_count = len(_hard_validation_errors(errors)) if modern_bounded_window else len(errors)
                                             search_validation_cache[cache_key] = validate_search_v4_attempt(task_dir, attempt_dir, result_path, task_key, attempt_id, task, attempt, state, result, errors)
-                                            if len(errors) != search_errors:
+                                            current_error_count = len(_hard_validation_errors(errors)) if modern_bounded_window else len(errors)
+                                            if current_error_count != search_error_count:
                                                 search_validation_cache[cache_key] = None
                                     elif task.get("agent") == "screen" and version == 3 and attempt_dir is not None:
                                         validate_screen_v3_attempt(
@@ -8834,6 +9229,22 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                     elif version == 2:
                                         if task["agent"] == "search" and result.get("search_goal") in {"novelty_search", "common_knowledge_evidence"}:
                                             require("patsnap" not in json.dumps(result, ensure_ascii=False).casefold(), f"{result_path}: novelty/common Search v2 is EPO-only", errors)
+                                            if attempt_dir is not None:
+                                                _m4_validate_v2_bounded_window(
+                                                    task_dir, attempt_dir, attempt, current_round,
+                                                    result_path, result, errors,
+                                                    state.get("prior_art_cutoff_date") if isinstance(state.get("prior_art_cutoff_date"), str) else None,
+                                                )
+                                        elif task["agent"] == "screen" and attempt_dir is not None:
+                                            _m4_validate_v2_screen_candidates(
+                                                task_dir,
+                                                result_path,
+                                                state,
+                                                attempt,
+                                                result,
+                                                errors,
+                                                round_state=current_round,
+                                            )
                                         (validate_search_result if task["agent"] == "search" else validate_screen_result)(result_path, result, errors)
             selected = task.get("selected_attempt")
             task_attempt_ids[task_key] = set(by_id)
@@ -9213,6 +9624,19 @@ def _validate_search_attempt_draft_loaded(
     if type(result.get("retrieval_contract_version")) is int and result.get("retrieval_contract_version") == 2:
         if result.get("search_goal") in {"novelty_search", "common_knowledge_evidence"}:
             require("patsnap" not in json.dumps(result, ensure_ascii=False).casefold(), f"{result_path}: novelty/common Search v2 is EPO-only", errors)
+            marker_present = any(
+                isinstance(owner, dict) and owner.get("epo_candidate_policy") is not None
+                for owner in (attempt, result)
+            )
+            round_state: dict = {}
+            if marker_present or _m4_round_task_registered(state, task_key, "search"):
+                binding = _m4_authoritative_round(state, task_key, "search", result_path, result, errors)
+                if binding is not None:
+                    _round_id, round_state = binding
+            _m4_validate_v2_bounded_window(
+                task_dir, attempt_dir, attempt, round_state, result_path, result, errors,
+                state.get("prior_art_cutoff_date") if isinstance(state.get("prior_art_cutoff_date"), str) else None,
+            )
         validate_search_result(result_path, result, errors)
         return errors
     artifact_files = [
@@ -9614,6 +10038,14 @@ def _validate_screen_attempt_draft(
             preflight=True,
         )
     elif version == 2:
+        _m4_validate_v2_screen_candidates(
+            task_dir,
+            result_path,
+            state,
+            context["attempt"],
+            result,
+            errors,
+        )
         validate_screen_result(result_path, result, errors)
     else:
         validate_screen_result(result_path, result, errors)
@@ -9943,7 +10375,9 @@ def publish_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str]
         if errors:
             return errors
         errors.extend(_validate_search_attempt_draft_loaded(task_dir, result_path, state, result))
-        if errors:
+        modern_bounded_window = result.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
+        blocking_errors = _hard_validation_errors(errors) if modern_bounded_window else errors
+        if blocking_errors:
             return errors
         try:
             SECURITY.install_bytes(output_path, draft.data, allow_existing_same=False, label="Search result")

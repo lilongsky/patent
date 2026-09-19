@@ -41,6 +41,7 @@ bug/
 workspace/
 /回案文件/
 .tmp/
+.local/
 attempts/
 outputs/
 

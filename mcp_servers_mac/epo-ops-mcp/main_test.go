@@ -86,6 +86,17 @@ func TestPublicationQueryUsesStrictlyEarlierCutoff(t *testing.T) {
 	}
 }
 
+func TestPublicationQueryScopesCutoffOverTopLevelOr(t *testing.T) {
+	query, err := publicationQuery("ta=report* OR ta=source*", "20230210")
+	if err != nil {
+		t.Fatalf("publicationQuery returned unexpected error: %v", err)
+	}
+	want := `(ta=report* OR ta=source*) AND pd within "19000101 20230209"`
+	if query != want {
+		t.Fatalf("publicationQuery returned %q, want %q", query, want)
+	}
+}
+
 func TestSearchOutputMetadataUsesDeterministicRequestBinding(t *testing.T) {
 	args := SearchArgs{Keywords: "ta=battery", MaxResults: 80, PubDateBefore: "20240201"}
 	request, queryHash, requestHash, queryID := buildSearchMetadata(args, `ta=battery AND pd within "19000101 20240131"`, "/workspace/evidence/epo.json")
@@ -208,6 +219,65 @@ func TestSearchFailurePublishesTypedEvidence(t *testing.T) {
 	}
 	if evidence.Request.NormalizedCQL == evidence.Request.OriginalKeywords || evidence.QueryID != evidence.QuerySHA256 || evidence.RequestSHA256 == evidence.QuerySHA256 {
 		t.Fatalf("failure evidence lost deterministic request binding: %#v", evidence)
+	}
+}
+
+func TestSearchEntityNotFoundFaultIsTypedZeroResult(t *testing.T) {
+	caller := t.TempDir()
+	caseRoot := strictCaseRoot(t, caller, "CN1A1")
+	t.Setenv("MCP_CALLER_WORKSPACE_ROOT", caller)
+	if err := os.MkdirAll(filepath.Join(caseRoot, "evidence"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `<fault xmlns="http://ops.epo.org"><code>SERVER.EntityNotFound</code><message>No results found</message></fault>`)
+	}))
+	defer server.Close()
+	client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+	output := filepath.Join(caseRoot, "evidence", "epo-search.json")
+	raw, err := json.Marshal(SearchArgs{
+		Keywords:      "ta=definitely_missing",
+		MaxResults:    80,
+		PubDateBefore: "20240201",
+		OutputFile:    output,
+		WorkspaceRoot: caseRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handleSearchPatents(context.Background(), client, raw); err != nil {
+		t.Fatalf("recognized no-results fault returned an error: %v", err)
+	}
+	payload, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evidence SearchOutput
+	if err := json.Unmarshal(payload, &evidence); err != nil {
+		t.Fatal(err)
+	}
+	if evidence.Status != "" || evidence.FailureClass != "" || evidence.Error != "" {
+		t.Fatalf("no-results fault was recorded as a failure: %#v", evidence)
+	}
+	if evidence.TotalResults != 0 || evidence.Range != "1-0" || len(evidence.Results) != 0 {
+		t.Fatalf("unexpected typed zero-result shape: %#v", evidence)
+	}
+	if !strings.Contains(evidence.ProviderResponse, "SERVER.EntityNotFound") {
+		t.Fatalf("recognized provider fault was not retained for diagnostics: %#v", evidence)
+	}
+}
+
+func TestSearchOtherNotFoundResponseRemainsFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"code":"SERVER.Other","message":"missing endpoint"}`, http.StatusNotFound)
+	}))
+	defer server.Close()
+	client := abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"})
+	_, err := client.search(context.Background(), "biblio", "ta=missing", "1-80")
+	if err == nil || !strings.Contains(err.Error(), "EPO HTTP 404") {
+		t.Fatalf("other 404 was not retained as a failure: %v", err)
 	}
 }
 

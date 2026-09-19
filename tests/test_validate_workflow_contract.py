@@ -1315,6 +1315,175 @@ class RetrievalContractValidationTest(unittest.TestCase):
             errors = VALIDATOR.validate_search_attempt_draft(root, draft_path)
             self.assertTrue(any("native track term_groups" in error for error in errors))
 
+    def test_bounded_v2_novelty_draft_binds_each_query_to_raw_window(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        canonical_v3_fixture(root, search_selected=None)
+        draft_path = root / "attempts/search_round_001/attempt_001/result.preflight.json"
+        result = valid_search_result()
+        result.update(
+            task_key="search:round_001",
+            attempt_id="attempt_001",
+            round_id="round_001",
+            retrieval_contract_version=2,
+            search_goal="novelty_search",
+            prior_art_cutoff_date="20240201",
+            api_calls={"epo_search": 3},
+            epo_candidate_policy="bounded_window_v1",
+            query_diagnostics={
+                "truncated_query_ids": [],
+                "truncated": False,
+            },
+        )
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["rounds"]["round_001"].update(
+            search_goal="novelty_search",
+            epo_candidate_policy="bounded_window_v1",
+        )
+        attempt = state["tasks"]["search:round_001"]["attempts"][0]
+        attempt.update(status="running", epo_candidate_policy="bounded_window_v1", artifact_files=[])
+        evidence_dir = root / "attempts/search_round_001/attempt_001/evidence"
+        truncated_ids = []
+        for index, query in enumerate(result["search_queries"]["epo"], start=1):
+            ids = [f"EP{index}A1"] if index != 2 else []
+            total = 109 if ids else 0
+            path = evidence_dir / f"bounded-v2-{index}.json"
+            raw = write_epo_search_output(
+                path,
+                ids,
+                total_results=total,
+                keywords=query["cql"],
+                normalized_query=query["cql"],
+                cutoff="20240201",
+                max_results=20,
+            )
+            relative = str(path.relative_to(root))
+            attempt["artifact_files"].append(relative)
+            query.update({
+                "query_id": raw["query_id"],
+                "original_keywords": query["cql"],
+                "cutoff": "20240201",
+                "max_results": 20,
+                "total_results": total,
+                "log_file": relative,
+                "raw_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "returned_results": len(ids),
+                "truncated": bool(ids),
+                "accepted": bool(ids),
+                "outcome": "accepted" if ids else "zero_results",
+            })
+            if ids:
+                truncated_ids.append(raw["query_id"])
+        result["query_diagnostics"] = {
+            "truncated_query_ids": sorted(truncated_ids),
+            "truncated": True,
+        }
+        state["tasks"]["search:round_001"]["attempts"][0] = attempt
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        draft_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_search_attempt_draft(root, draft_path), [])
+
+        selected_result_path = root / "attempts/search_round_001/attempt_001/result.json"
+        selected_result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["rounds"]["round_001"]["retrieval_contract_version"] = 2
+        state["tasks"]["search:round_001"].update(selected_attempt="attempt_001", status="completed")
+        state["tasks"]["search:round_001"]["attempts"][0].update(status="completed")
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_bounded_v2_rejects_window_tampering_cutoff_mismatch_and_seven_epo_calls(self):
+        def bounded_v2_draft(evidence_cutoff="20240201"):
+            root = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+            canonical_v3_fixture(root, search_selected=None)
+            draft_path = root / "attempts/search_round_001/attempt_001/result.preflight.json"
+            result = valid_search_result()
+            result.update(
+                task_key="search:round_001",
+                attempt_id="attempt_001",
+                round_id="round_001",
+                retrieval_contract_version=2,
+                search_goal="novelty_search",
+                prior_art_cutoff_date="20240201",
+                api_calls={"epo_search": 3},
+                epo_candidate_policy="bounded_window_v1",
+                query_diagnostics={"truncated_query_ids": [], "truncated": False},
+            )
+            state_path = root / "workflow_state.json"
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state["rounds"]["round_001"].update(
+                search_goal="novelty_search",
+                epo_candidate_policy="bounded_window_v1",
+            )
+            attempt = state["tasks"]["search:round_001"]["attempts"][0]
+            attempt.update(status="running", epo_candidate_policy="bounded_window_v1", artifact_files=[])
+            evidence_dir = root / "attempts/search_round_001/attempt_001/evidence"
+            truncated_ids = []
+            for index, query in enumerate(result["search_queries"]["epo"], start=1):
+                ids = [f"EP{index}A1"] if index != 2 else []
+                total = 109 if ids else 0
+                path = evidence_dir / f"negative-v2-{index}.json"
+                raw = write_epo_search_output(
+                    path,
+                    ids,
+                    total_results=total,
+                    keywords=query["cql"],
+                    normalized_query=query["cql"],
+                    cutoff=evidence_cutoff,
+                    max_results=20,
+                )
+                relative = str(path.relative_to(root))
+                attempt["artifact_files"].append(relative)
+                query.update({
+                    "query_id": raw["query_id"],
+                    "original_keywords": query["cql"],
+                    "cutoff": evidence_cutoff,
+                    "max_results": 20,
+                    "total_results": total,
+                    "log_file": relative,
+                    "raw_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    "returned_results": len(ids),
+                    "truncated": bool(ids),
+                    "accepted": bool(ids),
+                    "outcome": "accepted" if ids else "zero_results",
+                })
+                if ids:
+                    truncated_ids.append(raw["query_id"])
+            result["query_diagnostics"] = {
+                "truncated_query_ids": sorted(truncated_ids),
+                "truncated": True,
+            }
+            state["tasks"]["search:round_001"]["attempts"][0] = attempt
+            state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            draft_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return root, draft_path, result
+
+        with self.subTest(reason="query and raw cutoff differ from state"):
+            root, draft_path, _result = bounded_v2_draft(evidence_cutoff="20240131")
+            errors = VALIDATOR.validate_search_attempt_draft(root, draft_path)
+            self.assertTrue(any("cutoff" in error.casefold() for error in errors), errors)
+
+        for field in ("returned_results", "truncated"):
+            with self.subTest(reason=f"tampered {field}"):
+                root, draft_path, result = bounded_v2_draft()
+                query = result["search_queries"]["epo"][0]
+                query[field] = query[field] + 1 if field == "returned_results" else not query[field]
+                draft_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                errors = VALIDATOR.validate_search_attempt_draft(root, draft_path)
+                self.assertTrue(any(field in error for error in errors), errors)
+
+        with self.subTest(reason="seven EPO calls"):
+            root, draft_path, result = bounded_v2_draft()
+            result["search_queries"]["epo"].extend(
+                dict(result["search_queries"]["epo"][0]) for _ in range(4)
+            )
+            result["api_calls"]["epo_search"] = 7
+            draft_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            errors = VALIDATOR.validate_search_attempt_draft(root, draft_path)
+            self.assertTrue(any("call budget cannot exceed 6 calls" in error for error in errors), errors)
+
     def test_patsnap_relation_can_contribute_machine_or_native_and_functional(self):
         features = {
             "F1": {"translation_variants_en": ["data aggregation"], "feature_native_en": "data aggregation", "synonyms_en": ["data summarization"]},
@@ -1601,9 +1770,22 @@ class RetrievalContractValidationTest(unittest.TestCase):
 
     def test_search_rejects_identical_machine_and_native_terms(self):
         result = valid_search_result()
-        result["search_queries"]["epo"][1]["term_groups"][0]["terms"] = ["blood relationship", "grammar"]
+        native_query = result["search_queries"]["epo"][1]
+        native_query["term_groups"][0]["terms"] = ["blood relationship", "grammar"]
+        native_query["cql"] = 'ta="blood relationship" AND ta="grammar"'
         errors = []
         VALIDATOR.validate_search_result(Path("search.json"), result, errors)
+        self.assertTrue(any("identical core terms" in error for error in errors))
+
+    def test_search_allows_overlapping_tracks_for_modern_bounded_window(self):
+        result = valid_search_result()
+        result["epo_candidate_policy"] = VALIDATOR.EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
+        native_query = result["search_queries"]["epo"][1]
+        native_query["term_groups"][0]["terms"] = ["blood relationship", "grammar"]
+        native_query["cql"] = 'ta="blood relationship" AND ta="grammar"'
+        errors = []
+        VALIDATOR.validate_search_result(Path("search.json"), result, errors)
+        self.assertEqual(VALIDATOR._hard_validation_errors(errors), [], errors)
         self.assertTrue(any("identical core terms" in error for error in errors))
 
     def test_search_rejects_machine_track_with_native_source(self):

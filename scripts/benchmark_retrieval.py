@@ -11,9 +11,9 @@ Plan format::
     {"case_id": "demo", "cutoff": "20260101",
      "query": "(ti=machine learning AND ab=neural network)",
      "known_relevant_publication_ids": ["US20200123456A1"],
-     "max_results": 25}
+     "max_results": 20}
 
-``cutoff`` may be null. ``max_results`` defaults to 25 and is capped at 100.
+``cutoff`` may be null. ``max_results`` defaults to 20 and is capped at 80.
 """
 
 from __future__ import annotations
@@ -35,8 +35,8 @@ from typing import Any
 
 SCHEMA = "epo-retrieval-benchmark-v1"
 PLAN_KEYS = {"case_id", "cutoff", "query", "known_relevant_publication_ids", "max_results"}
-DEFAULT_MAX_RESULTS = 25
-MAX_RESULTS = 100
+DEFAULT_MAX_RESULTS = 20
+MAX_RESULTS = 80
 
 
 class BenchmarkError(ValueError):

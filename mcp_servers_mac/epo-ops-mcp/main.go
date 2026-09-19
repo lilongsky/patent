@@ -99,6 +99,9 @@ type SearchOutput struct {
 	Status                string                `json:"status,omitempty"`
 	FailureClass          string                `json:"failure_class,omitempty"`
 	Error                 string                `json:"error,omitempty"`
+	// ProviderResponse retains a recognized no-results fault body for
+	// diagnostics while keeping the typed SearchOutput result shape successful.
+	ProviderResponse string `json:"provider_response,omitempty"`
 }
 
 type SearchSummary struct {
@@ -166,7 +169,9 @@ func publicationQuery(keywords, cutoff string) (string, error) {
 	if upper.Format("20060102") < "19000101" {
 		return "", fmt.Errorf("pub_date_before must be after 19000101")
 	}
-	return fmt.Sprintf(`%s AND pd within "19000101 %s"`, keywords, upper.Format("20060102")), nil
+	// Keep the date restriction outside the caller's boolean expression so the
+	// request explicitly scopes the cutoff to the entire keyword expression.
+	return fmt.Sprintf(`(%s) AND pd within "19000101 %s"`, strings.TrimSpace(keywords), upper.Format("20060102")), nil
 }
 
 type workspaceOutputHandle struct {
@@ -593,11 +598,29 @@ func (c *publishedSearchClient) search(ctx context.Context, constituent, query, 
 	params.Set("q", query)
 	params.Set("Range", rangeStr)
 	endpoint.RawQuery = params.Encode()
-	body, err := c.request(ctx, http.MethodGet, endpoint.String(), "application/ops+xml", "", nil)
+	status, body, err := c.requestWithStatus(ctx, http.MethodGet, endpoint.String(), "application/ops+xml", "", nil)
 	if err != nil {
+		if status == http.StatusNotFound && isNoResultsSearchFault(body) {
+			return body, nil
+		}
 		return "", fmt.Errorf("EPO search request failed: %w", err)
 	}
 	return body, nil
+}
+
+func isNoResultsSearchFault(body string) bool {
+	var fault struct {
+		XMLName xml.Name `xml:"fault"`
+		Code    string   `xml:"code"`
+		Message string   `xml:"message"`
+	}
+	if err := xml.Unmarshal([]byte(body), &fault); err != nil {
+		return false
+	}
+	return fault.XMLName.Space == "http://ops.epo.org" &&
+		strings.TrimSpace(fault.XMLName.Local) == "fault" &&
+		strings.TrimSpace(fault.Code) == "SERVER.EntityNotFound" &&
+		strings.TrimSpace(fault.Message) == "No results found"
 }
 
 func (c *publishedSearchClient) request(ctx context.Context, method, endpoint, accept, contentType string, body []byte) (string, error) {
@@ -612,6 +635,8 @@ func (c *publishedSearchClient) requestWithStatus(ctx context.Context, method, e
 	}
 
 	var lastErr error
+	lastStatus := 0
+	lastBody := ""
 	refreshed := false
 	for attempt := 1; attempt <= 3; attempt++ {
 		req, reqErr := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
@@ -638,6 +663,8 @@ func (c *publishedSearchClient) requestWithStatus(ctx context.Context, method, e
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				return resp.StatusCode, string(body), nil
 			}
+			lastStatus = resp.StatusCode
+			lastBody = string(body)
 			if !refreshed && (resp.StatusCode == http.StatusUnauthorized ||
 				resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "invalid_access_token")) {
 				c.authenticator.ClearToken()
@@ -650,7 +677,7 @@ func (c *publishedSearchClient) requestWithStatus(ctx context.Context, method, e
 			}
 			lastErr = fmt.Errorf("EPO HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
-				return 0, "", lastErr
+				return resp.StatusCode, string(body), lastErr
 			}
 		}
 
@@ -662,7 +689,7 @@ func (c *publishedSearchClient) requestWithStatus(ctx context.Context, method, e
 			}
 		}
 	}
-	return 0, "", lastErr
+	return lastStatus, lastBody, lastErr
 }
 
 // ─── Usage stats tool types ──────────────────────────────────────────────────
@@ -1586,6 +1613,7 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 	}
 
 	parsed, totalCount := parseSearchBiblioXMLFull(xmlData)
+	noResultsFault := isNoResultsSearchFault(xmlData)
 
 	items := make([]SearchResultItem, 0, len(parsed))
 	for _, r := range parsed {
@@ -1610,6 +1638,9 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		Results:               items,
 		TotalResults:          totalCount,
 		Range:                 fmt.Sprintf("1-%d", n),
+	}
+	if noResultsFault {
+		output.ProviderResponse = xmlData
 	}
 
 	if outputHandle != nil {

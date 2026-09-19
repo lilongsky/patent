@@ -17,6 +17,8 @@
 - `pscreen` 不调用 AMiner，只读 enriched log 做摘要筛选。
 - 元数据筛选循环只消耗搜索和元数据，不启动 Anna、`fetch` 或 `compare`。
 
+AMiner 检索词合同：`search_papers_pro` 的每次查询围绕一个稳定术语或短概念；不要把 2--5 个彼此独立的概念直接拼成一个空格字符串，因为官方没有定义其短语、AND 或 OR 语义，且实测拼接查询可能返回 no data。多个概念需要同时命中时，优先用 QA `search_papers` 的 nested `topic_high`（内层 OR、组间 AND）；若 PRO 查询失败或过窄，可转为带关系描述的 QA query，或分别检索稳定短语后按 `paper_id`、DOI、标题去重合并。该调整只改变检索线索，不改变 Feature 或法律覆盖结论。
+
 ## Gap 触发
 
 `search_work_pending=true` 且当前 route 的 `preferred="paper"` 时，协调者必须先创建 `paper_search_goal: "gap_search"` 的论文轮；旧 `search_gap_exists=true` 仅兼容读取。`fallback="paper"` 时，则在该 route 的专利 gap 完成、失败、达到上限或受控终止后仍有检索方向时创建。任务消息和 `paper_rounds` 记录必须包含 `gap_route_id`，并传入该 route 冻结的 `base_docs`、`target_features`、`previous_a_result_files`、`known_paper_ids` 和 `known_dois`。不得以 `confirmed_partial=false`、`paper_search_recommended=false` 或整体 `search_source_priority` 跳过。

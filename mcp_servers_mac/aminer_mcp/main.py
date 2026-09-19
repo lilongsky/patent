@@ -312,11 +312,34 @@ def tool_response(req_id: Any, result: dict) -> dict:
     return {"jsonrpc": "2.0", "id": req_id, "result": payload}
 
 
+def _encode_topic_groups(value: Optional[List[str] | List[List[str]]]) -> Optional[str]:
+    """Encode QA topic groups while preserving the legacy flat-list contract.
+
+    AMiner expects a JSON string containing an array of groups.  Terms within
+    one group are alternatives (OR); groups are combined by the provider
+    (AND).  The original MCP contract accepted a flat list and wrapped it in
+    one group, so keep that behavior for existing callers and accept nested
+    lists when callers need multiple required concepts.
+    """
+
+    if not value:
+        return None
+    if all(isinstance(item, str) for item in value):
+        groups: List[List[str]] = [value]  # legacy: one OR group
+    elif all(isinstance(item, list) for item in value):
+        groups = value
+        if not all(all(isinstance(term, str) for term in group) for group in groups):
+            raise ValueError("topic groups must contain only strings")
+    else:
+        raise ValueError("topic input must be a flat string list or nested string lists")
+    return json.dumps(groups)
+
+
 def _build_search_papers_payload(
     query: Optional[str] = None,
-    topic_high: Optional[List[str]] = None,
-    topic_middle: Optional[List[str]] = None,
-    topic_low: Optional[List[str]] = None,
+    topic_high: Optional[List[str] | List[List[str]]] = None,
+    topic_middle: Optional[List[str] | List[List[str]]] = None,
+    topic_low: Optional[List[str] | List[List[str]]] = None,
     title: Optional[List[str]] = None,
     doi: Optional[str] = None,
     year: Optional[List[int]] = None,
@@ -336,12 +359,15 @@ def _build_search_papers_payload(
     payload: dict[str, Any] = {"use_topic": bool(use_query or topic_high or topic_middle or topic_low)}
     if use_query:
         payload["query"] = query
-    elif topic_high:
-        payload["topic_high"] = json.dumps([topic_high])
-        if topic_middle:
-            payload["topic_middle"] = json.dumps([topic_middle])
-        if topic_low:
-            payload["topic_low"] = json.dumps([topic_low])
+    else:
+        for field, value in (
+            ("topic_high", topic_high),
+            ("topic_middle", topic_middle),
+            ("topic_low", topic_low),
+        ):
+            encoded = _encode_topic_groups(value)
+            if encoded is not None:
+                payload[field] = encoded
     if title:
         payload["title"] = title
         payload["use_topic"] = False
@@ -407,9 +433,9 @@ def _capture_or_error(value: Any, tool_name: str) -> tuple[dict[str, Any] | None
 
 def search_papers(
     query: Optional[str] = None,
-    topic_high: Optional[List[str]] = None,
-    topic_middle: Optional[List[str]] = None,
-    topic_low: Optional[List[str]] = None,
+    topic_high: Optional[List[str] | List[List[str]]] = None,
+    topic_middle: Optional[List[str] | List[List[str]]] = None,
+    topic_low: Optional[List[str] | List[List[str]]] = None,
     title: Optional[List[str]] = None,
     doi: Optional[str] = None,
     year: Optional[List[int]] = None,
@@ -428,9 +454,9 @@ def search_papers(
 ) -> dict:
     """Search papers via AMiner API.
 
-    Priority: query > topic_high > topic_middle > topic_low
     - query: 自然语言搜索（较慢），会将问题拆分关键词后查找论文。传入此参数时，topic_high/middle/low 会被忽略。
-    - topic_high/middle/low: 关键词列表搜索，高/中/低优先级关键词（AND 关系）。
+    - topic_high/middle/low: 主题词分组。为兼容历史调用，平面字符串列表会编码为一个
+      OR 组；嵌套列表表示内层 OR、组之间 AND。middle/low 会独立透传，即使 high 缺失。
     """
 
     capture_context, capture_error = _capture_or_error(capture, "search_papers")
@@ -795,16 +821,16 @@ def _handle_request(request: dict) -> Optional[dict]:
                 "tools": [
                     {
                         "name": "search_papers",
-                        "description": "Search academic papers via AMiner Paper QA Search API (/api/paper/qa/search, natural-language or topic mode). Use concise natural-language queries (about 50-100 Chinese chars or equivalent) or topic_* arrays. Priority: query > topic_high > topic_middle > topic_low. Returns paper id/title/doi when available; not abstracts.",
+                        "description": "Search academic papers via AMiner Paper QA Search API (/api/paper/qa/search, natural-language or topic mode). Use concise natural-language queries (about 50-100 Chinese chars or equivalent) or topic_* arrays. A query takes precedence over topic_* fields. For topic_* values, a flat list remains one legacy OR group; nested groups use inner OR and outer AND. Returns paper id/title/doi when available; not abstracts.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "query": {"type": "string", "description": "Concise natural-language search query. Takes priority over topic_* params. The backend splits it into metadata keywords."},
-                                "topic_high": {"type": "array", "items": {"type": "string"}, "description": "High priority keywords (AND relation). Ignored if query is provided."},
-                                "topic_middle": {"type": "array", "items": {"type": "string"}, "description": "Medium priority keywords. Ignored if query is provided."},
-                                "topic_low": {"type": "array", "items": {"type": "string"}, "description": "Low priority keywords. Ignored if query is provided."},
+                                "topic_high": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}], "description": "High-priority topic groups. A flat list is kept as one legacy OR group; nested groups use inner OR and outer AND. Ignored if query is provided."},
+                                "topic_middle": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}], "description": "Medium-priority topic groups. A flat list is one legacy OR group; nested groups use inner OR and outer AND. Ignored if query is provided."},
+                                "topic_low": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}], "description": "Low-priority topic groups. A flat list is one legacy OR group; nested groups use inner OR and outer AND. Ignored if query is provided."},
                                 "title": {"type": "array", "items": {"type": "string"}, "description": "Title keywords search"},
-                                "year": {"type": "array", "items": {"type": "number"}, "description": "Year range, e.g. [2020, 2024]"},
+                                "year": {"type": "array", "items": {"type": "number"}, "description": "Provider year array. AMiner's interpretation is provider-defined; do not treat this as the final prior-art cutoff."},
                                 "sci_flag": {"type": "boolean", "description": "Filter SCI papers only"},
                                 "size": {"type": "integer", "default": 20, "description": "Number of results (max 100)"},
                                 "offset": {"type": "integer", "default": 0, "description": "Result offset"},
