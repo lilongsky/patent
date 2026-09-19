@@ -66,6 +66,7 @@ type ToolResult struct {
 type SearchArgs struct {
 	Keywords      string `json:"keywords"`
 	MaxResults    int    `json:"max_results"`
+	StartPosition int    `json:"start_position"`
 	PubDateBefore string `json:"pub_date_before"`
 	OutputFile    string `json:"output_file"`
 	WorkspaceRoot string `json:"workspace_root"`
@@ -84,6 +85,7 @@ type SearchRequestMetadata struct {
 	NormalizedCQL    string `json:"normalized_cql"`
 	Cutoff           string `json:"cutoff"`
 	MaxResults       int    `json:"max_results"`
+	StartPosition    int    `json:"start_position,omitempty"`
 	OutputPath       string `json:"output_path"`
 }
 
@@ -99,18 +101,31 @@ type SearchOutput struct {
 	Status                string                `json:"status,omitempty"`
 	FailureClass          string                `json:"failure_class,omitempty"`
 	Error                 string                `json:"error,omitempty"`
+	ProviderCallsUsed     int                   `json:"provider_calls_used,omitempty"`
+	ContinuationError     string                `json:"continuation_error,omitempty"`
+	RetrievedThrough      *int                  `json:"retrieved_through,omitempty"`
 	// ProviderResponse retains a recognized no-results fault body for
 	// diagnostics while keeping the typed SearchOutput result shape successful.
 	ProviderResponse string `json:"provider_response,omitempty"`
 }
 
 type SearchSummary struct {
-	TotalResults int                `json:"total_results"`
-	SavedTo      string             `json:"saved_to"`
-	Preview      []SearchResultItem `json:"preview"`
+	TotalResults      int                `json:"total_results"`
+	SavedTo           string             `json:"saved_to"`
+	Preview           []SearchResultItem `json:"preview"`
+	Status            string             `json:"status,omitempty"`
+	ContinuationError string             `json:"continuation_error,omitempty"`
+	ProviderCallsUsed int                `json:"provider_calls_used,omitempty"`
+	RetrievedThrough  *int               `json:"retrieved_through,omitempty"`
 }
 
-const searchOutputEvidenceSchemaVersion = 3
+const (
+	searchOutputEvidenceSchemaVersion = 3
+	defaultSearchMaxResults           = 100
+	maxSearchMaxResults               = 160
+	searchFirstRangeMax               = 100
+	searchContinuationMax             = 60
+)
 
 func framedSHA256(parts ...string) string {
 	hash := sha256.New()
@@ -129,6 +144,7 @@ func buildSearchMetadata(args SearchArgs, normalizedQuery, outputFile string) (S
 		NormalizedCQL:    normalizedQuery,
 		Cutoff:           args.PubDateBefore,
 		MaxResults:       args.MaxResults,
+		StartPosition:    args.StartPosition,
 		OutputPath:       outputFile,
 	}
 	querySHA256 := framedSHA256("epo-search-query-v1", request.NormalizedCQL)
@@ -140,7 +156,11 @@ func buildSearchMetadata(args SearchArgs, normalizedQuery, outputFile string) (S
 		strconv.Itoa(request.MaxResults),
 		request.OutputPath,
 	)
-	return request, querySHA256, requestSHA256, querySHA256
+	queryID := querySHA256
+	if request.StartPosition > 1 {
+		queryID = fmt.Sprintf("%s:%d", queryID, request.StartPosition)
+	}
+	return request, querySHA256, requestSHA256, queryID
 }
 
 func classifySearchFailure(err error) string {
@@ -1544,10 +1564,13 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		return "", fmt.Errorf("invalid arguments: %w", err)
 	}
 	if args.MaxResults <= 0 {
-		args.MaxResults = 100
+		args.MaxResults = defaultSearchMaxResults
 	}
-	if args.MaxResults > 100 {
-		args.MaxResults = 100
+	if args.MaxResults > maxSearchMaxResults {
+		args.MaxResults = maxSearchMaxResults
+	}
+	if args.StartPosition <= 0 {
+		args.StartPosition = 1
 	}
 	outputFile := ""
 	var outputHandle *workspaceOutputHandle
@@ -1579,11 +1602,19 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		return "", err
 	}
 
-	rangeStr := fmt.Sprintf("1-%d", args.MaxResults)
+	firstRangeSize := args.MaxResults
+	if firstRangeSize > searchFirstRangeMax {
+		firstRangeSize = searchFirstRangeMax
+	}
+	firstRangeEnd := args.StartPosition + firstRangeSize - 1
+	rangeStr := fmt.Sprintf("%d-%d", args.StartPosition, firstRangeEnd)
 
 	// Use a direct Published-data request after local validation. The upstream
 	// library's simplified CQL tokenizer misclassifies qualified prox operators
 	// such as prox/distance<=3 as field names before the request reaches EPO.
+	providerCallsUsed := 1
+	retrievedThrough := 0
+	windowMetadata := args.MaxResults > searchFirstRangeMax || args.StartPosition > 1
 	xmlData, err := client.search(ctx, "biblio", query, rangeStr)
 	if err != nil {
 		// A v4 gap Search attempt must retain a typed provider/service failure
@@ -1605,6 +1636,10 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 				FailureClass:          classifySearchFailure(err),
 				Error:                 err.Error(),
 			}
+			if windowMetadata {
+				failure.ProviderCallsUsed = providerCallsUsed
+				failure.RetrievedThrough = &retrievedThrough
+			}
 			if publishErr := outputHandle.publish(failure); publishErr != nil {
 				return "", fmt.Errorf("search failed: %w; failure evidence write failed: %v", err, publishErr)
 			}
@@ -1616,14 +1651,56 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 	noResultsFault := isNoResultsSearchFault(xmlData)
 
 	items := make([]SearchResultItem, 0, len(parsed))
-	for _, r := range parsed {
-		items = append(items, SearchResultItem{
-			ID:              r.PubNumber,
-			Title:           r.Title,
-			Abstract:        r.Abstract,
-			Rank:            len(items) + 1,
-			PublicationDate: r.Date,
-		})
+	seenPublicationNumbers := make(map[string]struct{}, len(parsed))
+	appendParsed := func(results []parsedSearchResult) {
+		for _, r := range results {
+			if _, seen := seenPublicationNumbers[r.PubNumber]; seen {
+				continue
+			}
+			seenPublicationNumbers[r.PubNumber] = struct{}{}
+			items = append(items, SearchResultItem{
+				ID:              r.PubNumber,
+				Title:           r.Title,
+				Abstract:        r.Abstract,
+				Rank:            len(items) + 1,
+				PublicationDate: r.Date,
+			})
+		}
+	}
+	appendParsed(parsed)
+	if windowMetadata && totalCount > 0 {
+		retrievedThrough = totalCount
+		if retrievedThrough >= args.StartPosition {
+			retrievedThrough = firstRangeEnd
+			if totalCount < retrievedThrough {
+				retrievedThrough = totalCount
+			}
+		}
+	}
+
+	status := ""
+	continuationError := ""
+	if args.MaxResults > searchFirstRangeMax && totalCount > firstRangeEnd {
+		continuationEnd := args.StartPosition + args.MaxResults - 1
+		if totalCount < continuationEnd {
+			continuationEnd = totalCount
+		}
+		if continuationEnd > firstRangeEnd+searchContinuationMax {
+			continuationEnd = firstRangeEnd + searchContinuationMax
+		}
+		if continuationEnd > firstRangeEnd {
+			providerCallsUsed++
+			continuationRange := fmt.Sprintf("%d-%d", firstRangeEnd+1, continuationEnd)
+			continuationXML, continuationErr := client.search(ctx, "biblio", query, continuationRange)
+			if continuationErr != nil {
+				status = "partial"
+				continuationError = continuationErr.Error()
+			} else {
+				continuationParsed, _ := parseSearchBiblioXMLFull(continuationXML)
+				appendParsed(continuationParsed)
+				retrievedThrough = continuationEnd
+			}
+		}
 	}
 
 	n := len(items)
@@ -1638,6 +1715,12 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		Results:               items,
 		TotalResults:          totalCount,
 		Range:                 fmt.Sprintf("1-%d", n),
+		Status:                status,
+		ContinuationError:     continuationError,
+	}
+	if windowMetadata {
+		output.ProviderCallsUsed = providerCallsUsed
+		output.RetrievedThrough = &retrievedThrough
 	}
 	if noResultsFault {
 		output.ProviderResponse = xmlData
@@ -1652,9 +1735,15 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 			preview = preview[:3]
 		}
 		summary := SearchSummary{
-			TotalResults: totalCount,
-			SavedTo:      outputFile,
-			Preview:      preview,
+			TotalResults:      totalCount,
+			SavedTo:           outputFile,
+			Preview:           preview,
+			Status:            status,
+			ContinuationError: continuationError,
+		}
+		if windowMetadata {
+			summary.ProviderCallsUsed = providerCallsUsed
+			summary.RetrievedThrough = &retrievedThrough
 		}
 		b, _ := json.MarshalIndent(summary, "", "  ")
 		return string(b), nil
@@ -1949,8 +2038,13 @@ func toolsListResult() interface{} {
 						},
 						"max_results": map[string]interface{}{
 							"type":        "integer",
-							"description": "最大返回条数（默认100，范围1-100）",
+							"description": "最大返回条数（默认100，范围1-160；超过100时工具自动请求100+最多60）",
 							"default":     100,
+						},
+						"start_position": map[string]interface{}{
+							"type":        "integer",
+							"description": "可选的 EPO 续取起点（从1开始，默认1）；续取使用独立 raw，不重复读取此前位置",
+							"default":     1,
 						},
 						"pub_date_before": map[string]interface{}{
 							"type":        "string",

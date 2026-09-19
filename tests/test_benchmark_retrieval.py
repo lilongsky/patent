@@ -65,6 +65,12 @@ for line in sys.stdin:
             "total_results": 42,
             "range": "1-2",
         }
+        if "start_position" in arguments:
+            evidence["request"]["start_position"] = arguments["start_position"]
+            evidence["retrieved_through"] = 42
+            evidence["provider_calls_used"] = 1
+        if arguments["max_results"] > 100:
+            evidence["provider_calls_used"] = 2
         output.write_text(json.dumps(evidence), encoding="utf-8")
         response = {
             "jsonrpc": "2.0",
@@ -93,14 +99,15 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     return repo, probe, fake, count_path
 
 
-def _plan(path: Path, *, query: str = "(ti=known AND ab=abstract)", known=None) -> Path:
+def _plan(path: Path, *, query: str = "(ti=known AND ab=abstract)", known=None, max_results: int = 3, start_position: int = 1) -> Path:
     path.write_text(
         json.dumps({
             "case_id": "case-one",
             "cutoff": "20260101",
             "query": query,
             "known_relevant_publication_ids": ["US123456789A1"] if known is None else known,
-            "max_results": 3,
+            "max_results": max_results,
+            "start_position": start_position,
         }),
         encoding="utf-8",
     )
@@ -129,6 +136,17 @@ def test_plan_validation_requires_explicit_semantic_fields(tmp_path):
     with pytest.raises(BENCHMARK.BenchmarkError, match="unknown field"):
         BENCHMARK.load_plan(plan_path)
 
+    plan_path.write_text(
+        json.dumps({
+            "case_id": "x",
+            "cutoff": None,
+            "query": "ti=x",
+            "known_relevant_publication_ids": [],
+        }),
+        encoding="utf-8",
+    )
+    assert BENCHMARK.load_plan(plan_path)["max_results"] == 160
+
 
 def test_real_protocol_result_distinguishes_total_window_and_known_hit(tmp_path, monkeypatch):
     repo, probe, fake, count_path = _fixture(tmp_path)
@@ -150,10 +168,71 @@ def test_real_protocol_result_distinguishes_total_window_and_known_hit(tmp_path,
     assert summary["known_relevant_hit_count"] == 1
     assert summary["known_relevant_hits"][0]["publication_id"] == "US123456789A1"
     assert summary["search_call_count"] == 1
+    assert summary["provider_calls_used"] == 1
     assert summary["evidence_reused"] is False
     assert int(count_path.read_text()) == 1
     assert Path(summary["evidence_file"]).is_file()
     assert Path(summary["raw_response_file"]).read_text(encoding="utf-8").strip()
+
+
+def test_summary_uses_raw_provider_call_count_separately_from_mcp_call_count(tmp_path, monkeypatch):
+    repo, probe, fake, count_path = _fixture(tmp_path)
+    monkeypatch.setenv("FAKE_EPO_COUNT", str(count_path))
+    plan = BENCHMARK.load_plan(_plan(tmp_path / "plan.json", max_results=160))
+    summary = BENCHMARK.run_benchmark(
+        plan,
+        repo_root=repo,
+        probe_root=probe,
+        launcher=repo / "scripts" / "mcp_launcher.py",
+        server_command=fake,
+        timeout_seconds=10,
+    )
+
+    assert summary["status"] == "ok"
+    assert summary["provider_calls_used"] == 2
+    assert summary["search_call_count"] == 1
+    assert int(count_path.read_text()) == 1
+
+
+def test_incremental_plan_binds_start_position_without_reusing_initial_request(tmp_path, monkeypatch):
+    repo, probe, fake, count_path = _fixture(tmp_path)
+    monkeypatch.setenv("FAKE_EPO_COUNT", str(count_path))
+    plan = BENCHMARK.load_plan(_plan(tmp_path / "plan.json", max_results=160, start_position=161))
+    summary = BENCHMARK.run_benchmark(
+        plan,
+        repo_root=repo,
+        probe_root=probe,
+        launcher=repo / "scripts" / "mcp_launcher.py",
+        server_command=fake,
+        timeout_seconds=10,
+    )
+
+    assert summary["status"] == "ok"
+    assert summary["request"]["start_position"] == 161
+    assert summary["provider_calls_used"] == 2
+    assert summary["search_call_count"] == 1
+    assert int(count_path.read_text()) == 1
+
+
+def test_incremental_single_range_records_absolute_window_metadata(tmp_path, monkeypatch):
+    repo, probe, fake, count_path = _fixture(tmp_path)
+    monkeypatch.setenv("FAKE_EPO_COUNT", str(count_path))
+    plan = BENCHMARK.load_plan(_plan(tmp_path / "plan.json", max_results=80, start_position=161))
+    summary = BENCHMARK.run_benchmark(
+        plan,
+        repo_root=repo,
+        probe_root=probe,
+        launcher=repo / "scripts" / "mcp_launcher.py",
+        server_command=fake,
+        timeout_seconds=10,
+    )
+
+    assert summary["status"] == "ok"
+    assert summary["request"]["start_position"] == 161
+    assert summary["provider_calls_used"] == 1
+    assert summary["retrieved_through"] == 42
+    assert summary["search_call_count"] == 1
+    assert int(count_path.read_text()) == 1
 
 
 def test_identical_request_reuses_evidence_but_new_query_calls_provider(tmp_path, monkeypatch):

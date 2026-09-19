@@ -30,6 +30,7 @@
     "balanced_window": {
       "known_hit_count": 4,
       "max_results_per_query": 20,
+      "policy_status": "superseded: observations only, not the current default",
       "query_count": 4,
       "query_ids": [
         "balanced_oa_graph_partition_relation",
@@ -70,6 +71,13 @@
     },
     "rows_emitted": 22,
     "summary_files_read": 22
+  },
+  "current_candidate_policy": {
+    "initial_candidate_budget": 160,
+    "max_screen_batches": 4,
+    "name": "screen_batches_320_v1",
+    "round_unique_cap": 320,
+    "screen_batch_size": 80
   },
   "experiments": [
     {
@@ -774,6 +782,107 @@
     }
   },
   "hash_note": "raw_sha256/evidence_sha256 are SHA-256 of the referenced evidence_file; no absolute local paths or credential material are included.",
+  "parallel_screen_continuation": {
+    "actual_script_batch_sizes": [
+      80,
+      80,
+      80,
+      57
+    ],
+    "aggregate_pending_query_ids": [],
+    "continuation_returned": 137,
+    "expected_screen_batch_sizes": [
+      80,
+      80,
+      80,
+      57
+    ],
+    "initial_returned": 160,
+    "note": "Provider retrieval verified live; script extraction and raw/canonical validation replayed locally on those actual responses. No production Screen agent run is claimed.",
+    "overlapping_publication_ids": 0,
+    "provider_calls_used": 4,
+    "raw_validator_errors": 0,
+    "unique_candidates": 297
+  },
+  "parallel_screen_probes": [
+    {
+      "case_id": "parallel160_report_sources",
+      "cutoff": "20230210",
+      "known_relevant_hits": [
+        {
+          "publication_id": "CN112527848A",
+          "rank": 80,
+          "requested_publication_id": "CN112527848A",
+          "title": "Report data query method, device and system based on multiple data sources and storage medium"
+        }
+      ],
+      "max_results": 160,
+      "provider_calls_used": 2,
+      "provider_status": "ok",
+      "query": "ta=report* AND ta=source* AND ta=task*",
+      "raw_file": ".local/epo-probe/workspace/parallel160_report_sources/evidence/e48ef3c4fb51de5af18f47d51b2def5aca74e49b0d583d195a9d316040664eef.json",
+      "retrieved_through": 160,
+      "returned_results": 160,
+      "start_position": 1,
+      "total_results": 297
+    },
+    {
+      "case_id": "parallel160_ui_relation",
+      "cutoff": "20221024",
+      "known_relevant_hits": [
+        {
+          "publication_id": "CN112395840A",
+          "rank": 2,
+          "requested_publication_id": "CN112395840A",
+          "title": "Engineering data management system"
+        }
+      ],
+      "max_results": 160,
+      "provider_calls_used": 1,
+      "provider_status": "ok",
+      "query": "(ta=main prox/distance<=3 ta=interfac*) AND (ta=edit* prox/distance<=3 ta=interfac*) AND ta=table",
+      "raw_file": ".local/epo-probe/workspace/parallel160_ui_relation/evidence/c326b4025a3aa2baaacc13b752166b404a7387a091fcdf0b6a9304ac91d59c77.json",
+      "retrieved_through": 3,
+      "returned_results": 3,
+      "start_position": 1,
+      "total_results": 3
+    },
+    {
+      "case_id": "parallel160_xml_proxy",
+      "cutoff": "20220816",
+      "known_relevant_hits": [
+        {
+          "publication_id": "CN112632943A",
+          "rank": 18,
+          "requested_publication_id": "CN112632943A",
+          "title": "Intelligent bid evaluation method and system, storage medium and electronic equipment"
+        }
+      ],
+      "max_results": 160,
+      "provider_calls_used": 2,
+      "provider_status": "ok",
+      "query": "ta=template* AND ta=rule* AND (ta=PDF OR ta=Word) AND (ta=extract* OR ta=structur*)",
+      "raw_file": ".local/epo-probe/workspace/parallel160_xml_proxy/evidence/df5a7873d34e9b321ccfbac719773ba37cc2a07012569ed13995d90fbc313e0d.json",
+      "retrieved_through": 109,
+      "returned_results": 109,
+      "start_position": 1,
+      "total_results": 109
+    },
+    {
+      "case_id": "parallel320_report_sources_continuation",
+      "cutoff": "20230210",
+      "known_relevant_hits": [],
+      "max_results": 160,
+      "provider_calls_used": 2,
+      "provider_status": "ok",
+      "query": "ta=report* AND ta=source* AND ta=task*",
+      "raw_file": ".local/epo-probe/workspace/parallel320_report_sources_continuation/evidence/44fd4e5a9ea9a5bef77ac91cb5efd0a5aba87996b40a2927f6cbf02dad33d7f6.json",
+      "retrieved_through": 297,
+      "returned_results": 137,
+      "start_position": 161,
+      "total_results": 297
+    }
+  ],
   "schema_version": "retrieval-recall-results-v1",
   "scope": {
     "blind_test": false,

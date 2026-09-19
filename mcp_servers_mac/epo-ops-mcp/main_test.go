@@ -281,6 +281,324 @@ func TestSearchOtherNotFoundResponseRemainsFailure(t *testing.T) {
 	}
 }
 
+func searchTestPublications(start, count int) []string {
+	publications := make([]string, count)
+	for index := range publications {
+		publications[index] = fmt.Sprintf("EP%dA1", start+index)
+	}
+	return publications
+}
+
+func searchTestXML(total int, publications []string) string {
+	var documents strings.Builder
+	for _, publication := range publications {
+		docdb, err := abstractDocDB(publication)
+		if err != nil {
+			panic(err)
+		}
+		parts := strings.Split(docdb, ".")
+		documents.WriteString(fmt.Sprintf(
+			`<exchange-document xmlns="http://www.epo.org/exchange"><bibliographic-data><publication-reference><document-id document-id-type="docdb"><country>%s</country><doc-number>%s</doc-number><kind>%s</kind><date>20240101</date></document-id></publication-reference><invention-title>Title %s</invention-title></bibliographic-data><abstract><p>Abstract %s</p></abstract></exchange-document>`,
+			parts[0], parts[1], parts[2], publication, publication,
+		))
+	}
+	return fmt.Sprintf(
+		`<world-patent-data xmlns="http://www.epo.org/exchange"><biblio-search total-result-count="%d"><exchange-documents>%s</exchange-documents></biblio-search></world-patent-data>`,
+		total, documents.String(),
+	)
+}
+
+func decodeSearchOutput(t *testing.T, client *publishedSearchClient, args SearchArgs) SearchOutput {
+	t.Helper()
+	raw, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := handleSearchPatents(context.Background(), client, raw)
+	if err != nil {
+		t.Fatalf("search handler failed: %v", err)
+	}
+	var output SearchOutput
+	if err := json.Unmarshal([]byte(response), &output); err != nil {
+		t.Fatalf("search handler returned invalid SearchOutput: %v\n%s", err, response)
+	}
+	return output
+}
+
+func sameStrings(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestSearchResultWindowsAndProviderCallMetadata(t *testing.T) {
+	tests := []struct {
+		name        string
+		maxResults  int
+		total       int
+		wantResults int
+		wantMax     int
+		wantCalls   int
+		wantRanges  []string
+		wantThrough *int
+	}{
+		{name: "zero defaults to one hundred", maxResults: 0, total: 0, wantResults: 0, wantMax: 100, wantRanges: []string{"1-100"}},
+		{name: "eighty", maxResults: 80, total: 80, wantResults: 80, wantMax: 80, wantRanges: []string{"1-80"}},
+		{name: "one hundred", maxResults: 100, total: 100, wantResults: 100, wantMax: 100, wantRanges: []string{"1-100"}},
+		{name: "one hundred one", maxResults: 101, total: 101, wantResults: 101, wantMax: 101, wantCalls: 2, wantRanges: []string{"1-100", "101-101"}, wantThrough: intPointer(101)},
+		{name: "one hundred thirty", maxResults: 130, total: 130, wantResults: 130, wantMax: 130, wantCalls: 2, wantRanges: []string{"1-100", "101-130"}, wantThrough: intPointer(130)},
+		{name: "one hundred sixty with sixty continuation", maxResults: 160, total: 200, wantResults: 160, wantMax: 160, wantCalls: 2, wantRanges: []string{"1-100", "101-160"}, wantThrough: intPointer(160)},
+		{name: "one hundred sixty zero results", maxResults: 160, total: 0, wantResults: 0, wantMax: 160, wantCalls: 1, wantRanges: []string{"1-100"}, wantThrough: intPointer(0)},
+		{name: "over one hundred sixty is capped", maxResults: 200, total: 200, wantResults: 160, wantMax: 160, wantCalls: 2, wantRanges: []string{"1-100", "101-160"}, wantThrough: intPointer(160)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			firstCount := test.wantResults
+			if firstCount > searchFirstRangeMax {
+				firstCount = searchFirstRangeMax
+			}
+			first := searchTestPublications(1, firstCount)
+			secondCount := test.wantResults - len(first)
+			second := searchTestPublications(searchFirstRangeMax+1, secondCount)
+			calls := []string{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				rangeValue := r.URL.Query().Get("Range")
+				calls = append(calls, rangeValue)
+				switch rangeValue {
+				case "1-80", "1-100":
+					fmt.Fprint(w, searchTestXML(test.total, first))
+				default:
+					fmt.Fprint(w, searchTestXML(test.total, second))
+				}
+			}))
+			defer server.Close()
+
+			output := decodeSearchOutput(t, abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"}), SearchArgs{
+				Keywords:   "ta=fixture",
+				MaxResults: test.maxResults,
+			})
+			if len(calls) != len(test.wantRanges) || !sameStrings(calls, test.wantRanges) {
+				t.Fatalf("provider ranges = %v, want %v", calls, test.wantRanges)
+			}
+			if output.Request.MaxResults != test.wantMax || output.TotalResults != test.total || len(output.Results) != test.wantResults {
+				t.Fatalf("unexpected output metadata/results: request=%#v total=%d result_count=%d", output.Request, output.TotalResults, len(output.Results))
+			}
+			if output.Range != fmt.Sprintf("1-%d", test.wantResults) {
+				t.Fatalf("output range = %q, want 1-%d", output.Range, test.wantResults)
+			}
+			for index, item := range output.Results {
+				if item.Rank != index+1 {
+					t.Fatalf("result %d has rank %d", index, item.Rank)
+				}
+			}
+			if test.wantCalls == 0 {
+				if output.ProviderCallsUsed != 0 {
+					t.Fatalf("legacy search unexpectedly exposed provider_calls_used=%d", output.ProviderCallsUsed)
+				}
+				if output.RetrievedThrough != nil {
+					t.Fatalf("legacy search unexpectedly exposed retrieved_through=%v", *output.RetrievedThrough)
+				}
+			} else if output.ProviderCallsUsed != test.wantCalls {
+				t.Fatalf("provider_calls_used=%d, want %d", output.ProviderCallsUsed, test.wantCalls)
+			}
+			if test.wantThrough == nil {
+				if output.RetrievedThrough != nil {
+					t.Fatalf("retrieved_through = %d, want omitted", *output.RetrievedThrough)
+				}
+			} else if output.RetrievedThrough == nil || *output.RetrievedThrough != *test.wantThrough {
+				got := "<nil>"
+				if output.RetrievedThrough != nil {
+					got = fmt.Sprint(*output.RetrievedThrough)
+				}
+				t.Fatalf("retrieved_through = %s, want %d", got, *test.wantThrough)
+			}
+		})
+	}
+}
+
+func intPointer(value int) *int {
+	return &value
+}
+
+func TestSearchContinuationWindowAtMostOneProviderRange(t *testing.T) {
+	ranges := []string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rangeValue := r.URL.Query().Get("Range")
+		ranges = append(ranges, rangeValue)
+		if rangeValue != "161-240" {
+			http.Error(w, "unexpected range", http.StatusBadRequest)
+			return
+		}
+		fmt.Fprint(w, searchTestXML(240, searchTestPublications(161, 80)))
+	}))
+	defer server.Close()
+
+	output := decodeSearchOutput(t, abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"}), SearchArgs{
+		Keywords:      "ta=fixture",
+		MaxResults:    80,
+		StartPosition: 161,
+	})
+	if !sameStrings(ranges, []string{"161-240"}) {
+		t.Fatalf("provider ranges = %v", ranges)
+	}
+	if output.Request.StartPosition != 161 || output.Request.MaxResults != 80 {
+		t.Fatalf("continuation request metadata = %#v", output.Request)
+	}
+	if output.ProviderCallsUsed != 1 || output.RetrievedThrough == nil || *output.RetrievedThrough != 240 {
+		t.Fatalf("continuation window metadata = calls %d, through %v", output.ProviderCallsUsed, output.RetrievedThrough)
+	}
+	if output.TotalResults != 240 || len(output.Results) != 80 || output.Range != "1-80" {
+		t.Fatalf("unexpected continuation output: %#v", output)
+	}
+}
+
+func TestSearchContinuationDeduplicatesRanksAndRetainsPartialSummary(t *testing.T) {
+	caller := t.TempDir()
+	caseRoot := strictCaseRoot(t, caller, "CN1A1")
+	t.Setenv("MCP_CALLER_WORKSPACE_ROOT", caller)
+	evidenceDir := filepath.Join(caseRoot, "evidence")
+	if err := os.Mkdir(evidenceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	first := searchTestPublications(1, 100)
+	first = append(first, first[0])
+	ranges := []string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rangeValue := r.URL.Query().Get("Range")
+		ranges = append(ranges, rangeValue)
+		if rangeValue == "1-100" {
+			fmt.Fprint(w, searchTestXML(130, first))
+			return
+		}
+		http.Error(w, "continuation provider unavailable", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	outputPath := filepath.Join(evidenceDir, "epo-search.json")
+	raw, err := json.Marshal(SearchArgs{
+		Keywords:      "ta=fixture",
+		MaxResults:    130,
+		OutputFile:    outputPath,
+		WorkspaceRoot: caseRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := handleSearchPatents(context.Background(), abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"}), raw)
+	if err != nil {
+		t.Fatalf("partial search returned an error: %v", err)
+	}
+	if !sameStrings(ranges, []string{"1-100", "101-130"}) {
+		t.Fatalf("provider ranges = %v", ranges)
+	}
+	var summary SearchSummary
+	if err := json.Unmarshal([]byte(response), &summary); err != nil {
+		t.Fatalf("invalid partial SearchSummary: %v\n%s", err, response)
+	}
+	if summary.ProviderCallsUsed != 2 || summary.RetrievedThrough == nil || *summary.RetrievedThrough != 100 || summary.Status != "partial" || !strings.Contains(summary.ContinuationError, "EPO HTTP 500") {
+		t.Fatalf("unexpected partial summary: %#v", summary)
+	}
+	payload, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output SearchOutput
+	if err := json.Unmarshal(payload, &output); err != nil {
+		t.Fatal(err)
+	}
+	if output.Status != "partial" || output.ProviderCallsUsed != 2 || output.RetrievedThrough == nil || *output.RetrievedThrough != 100 || output.TotalResults != 130 || output.Range != "1-100" || len(output.Results) != 100 {
+		t.Fatalf("unexpected partial output: %#v", output)
+	}
+	for index, item := range output.Results {
+		if item.Rank != index+1 {
+			t.Fatalf("partial result %d has rank %d", index, item.Rank)
+		}
+	}
+}
+
+func TestSearchContinuationStartsAtExplicitProviderPosition(t *testing.T) {
+	ranges := []string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rangeValue := r.URL.Query().Get("Range")
+		ranges = append(ranges, rangeValue)
+		switch rangeValue {
+		case "161-260":
+			fmt.Fprint(w, searchTestXML(320, searchTestPublications(161, 100)))
+		case "261-320":
+			fmt.Fprint(w, searchTestXML(320, searchTestPublications(261, 60)))
+		default:
+			http.Error(w, "unexpected range", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	authenticator := &abstractTestAuthenticator{token: "test-token"}
+	output := decodeSearchOutput(t, abstractTestClient(server, authenticator), SearchArgs{
+		Keywords:      "ta=fixture",
+		MaxResults:    160,
+		StartPosition: 161,
+	})
+	if !sameStrings(ranges, []string{"161-260", "261-320"}) {
+		t.Fatalf("provider ranges = %v", ranges)
+	}
+	if output.Request.StartPosition != 161 || output.Request.MaxResults != 160 {
+		t.Fatalf("continuation request metadata = %#v", output.Request)
+	}
+	if output.QueryID != output.QuerySHA256+":161" {
+		t.Fatalf("continuation query id = %q, want %q", output.QueryID, output.QuerySHA256+":161")
+	}
+	if output.TotalResults != 320 || output.Range != "1-160" || len(output.Results) != 160 || output.ProviderCallsUsed != 2 || output.RetrievedThrough == nil || *output.RetrievedThrough != 320 {
+		t.Fatalf("unexpected continuation output: %#v", output)
+	}
+	for index, item := range output.Results {
+		if item.Rank != index+1 {
+			t.Fatalf("continuation result %d has local rank %d", index, item.Rank)
+		}
+	}
+}
+
+func TestSearchFirstSegmentFailureRemainsTyped(t *testing.T) {
+	caller := t.TempDir()
+	caseRoot := strictCaseRoot(t, caller, "CN1A1")
+	t.Setenv("MCP_CALLER_WORKSPACE_ROOT", caller)
+	evidenceDir := filepath.Join(caseRoot, "evidence")
+	if err := os.Mkdir(evidenceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "first provider failure", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	outputPath := filepath.Join(evidenceDir, "epo-search.json")
+	raw, err := json.Marshal(SearchArgs{
+		Keywords:      "ta=fixture",
+		MaxResults:    160,
+		OutputFile:    outputPath,
+		WorkspaceRoot: caseRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handleSearchPatents(context.Background(), abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"}), raw); err == nil {
+		t.Fatal("first segment failure was accepted")
+	}
+	payload, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output SearchOutput
+	if err := json.Unmarshal(payload, &output); err != nil {
+		t.Fatal(err)
+	}
+	if output.Status != "failed" || output.FailureClass != "service_failure" || output.ProviderCallsUsed != 1 || output.RetrievedThrough == nil || *output.RetrievedThrough != 0 || len(output.Results) != 0 || output.Range != "1-0" {
+		t.Fatalf("unexpected first-segment failure output: %#v", output)
+	}
+}
+
 func TestWriteSearchOutputDoesNotReplaceSealedTarget(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "epo-search.json")
 	t.Setenv("PATENT_WORKSPACE_ROOT", filepath.Dir(path))

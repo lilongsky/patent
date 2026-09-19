@@ -277,7 +277,7 @@ V4_QUERY_OPTIONAL_KEYS = {
     "normalized_cql", "evidence_file", "log_file", "raw_sha256",
     "original_keywords", "cutoff", "max_results", "total_results",
     "status", "outcome", "error", "failure_reason", "failure_class",
-    "returned_results", "truncated",
+    "returned_results", "truncated", "provider_calls_used", "continuation_error", "retrieved_through", "start_position",
 }
 V4_OUTCOMES = {
     "accepted", "zero_results", "over_limit", "provider_failure",
@@ -293,6 +293,17 @@ V4_CALL_REQUIRED_KEYS = {"query_id", "role", "evidence_file"}
 V4_CALL_OPTIONAL_KEYS = {"status", "outcome", "error"}
 V4_MAX_EPO_CALLS = 6
 EPO_CANDIDATE_POLICY_BOUNDED_WINDOW = "bounded_window_v1"
+EPO_CANDIDATE_POLICY_SCREEN_BATCHES = "screen_batches_320_v1"
+M4_SCREEN_BATCH_SIZE = 80
+M4_SCREEN_BATCH_MAX = 320
+M4_SCREEN_QUERY_MAX = 160
+# Search v4/v2 policy used by the two-stage Screen batching flow.  Keep this
+# separate from bounded_window_v1: the latter is a historical 80-result
+# contract and its hash/one-provider-call requirements remain unchanged.
+EPO_CANDIDATE_POLICIES = frozenset({
+    EPO_CANDIDATE_POLICY_BOUNDED_WINDOW,
+    EPO_CANDIDATE_POLICY_SCREEN_BATCHES,
+})
 V3_PURPOSES = {"gap_feature_proximity", "gap_feature_proxy", "gap_technical_relation"}
 V3_EXCEPTIONS = {"single_target_feature_no_sen", "single_word_group_no_w2", "explicit_proximity_relation"}
 V3_EVIDENCE_KEYS = {"schema_version", "evidence_schema_version", "provider", "tool", "recorded_at", "query_sha256", "pub_date_before", "call_role", "call_receipt", "query_validation", "request", "response"}
@@ -351,8 +362,12 @@ M4_LOG_IDENTITY_KEYS = {"patent_id", "pn"}
 M4_EPO_POINTER_FIELDS = ("log_file", "evidence_file")
 M4_EPO_SCHEMA_VERSION = 3
 M4_EPO_OUTPUT_KEYS = {"evidence_schema_version", "query_id", "request", "query_sha256", "request_sha256", "results", "total_results", "range"}
-M4_EPO_OUTPUT_OPTIONAL_KEYS = {"provider_response"}
+# New screen_batches_320_v1 raw files may omit the legacy hash fields.  They
+# remain required by the legacy/ bounded validators, so they are optional only
+# at the common shape gate and are checked conditionally below.
+M4_EPO_OUTPUT_OPTIONAL_KEYS = {"provider_response", "query_sha256", "request_sha256", "provider_calls_used", "continuation_error", "retrieved_through", "status", "failure_class", "error", "http_status", "error_type"}
 M4_EPO_REQUEST_KEYS = {"original_keywords", "normalized_cql", "cutoff", "max_results", "output_path"}
+M4_EPO_REQUEST_OPTIONAL_KEYS = {"start_position"}
 M4_EPO_RESULT_KEYS = {"id", "title", "abstract", "rank"}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 PAPER_CALL_LEDGER_VERSION = 1
@@ -4592,6 +4607,48 @@ def _v3_feature_context(task_dir: Path, state: dict, result_path: Path, result: 
     return by_id
 
 
+def _m4_round_task_keys(round_state: object, agent: str) -> list[str]:
+    """Return the state-owned task keys for one round and agent.
+
+    Historical rounds keep their scalar ``screen_task_key``.  The bounded
+    parallel Screen policy owns an ordered list instead; keeping this lookup
+    in one place prevents callers from silently treating the second batch as
+    an unrelated round.
+    """
+    if not isinstance(round_state, dict):
+        return []
+    if agent == "screen" and round_state.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
+        keys = round_state.get("screen_task_keys")
+        return list(keys) if isinstance(keys, list) and all(isinstance(item, str) and item for item in keys) else []
+    field = "search_task_key" if agent == "search" else "screen_task_key" if agent == "screen" else None
+    value = round_state.get(field) if field is not None else None
+    return [value] if isinstance(value, str) and value else []
+
+
+def _m4_screen_batch_index(
+    round_state: object,
+    task_key: object,
+    result_path: Path,
+    errors: list[str],
+) -> tuple[int, list[str]] | None:
+    """Validate and resolve a parallel Screen task's deterministic slice."""
+    if not isinstance(round_state, dict) or round_state.get("epo_candidate_policy") != EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
+        return None
+    keys = round_state.get("screen_task_keys")
+    valid = (
+        isinstance(keys, list)
+        and 1 <= len(keys) <= 4
+        and all(isinstance(item, str) and item for item in keys)
+        and len(keys) == len(set(keys))
+        and isinstance(task_key, str)
+        and task_key in keys
+    )
+    require(valid, f"{result_path}: screen_batches_320_v1 requires one to four unique screen_task_keys including this task", errors)
+    if not valid:
+        return None
+    return keys.index(task_key), list(keys)
+
+
 def _m4_authoritative_round(
     state: dict,
     task_key: str,
@@ -4608,7 +4665,7 @@ def _m4_authoritative_round(
     matches = [
         (round_id, round_state)
         for round_id, round_state in rounds.items()
-        if isinstance(round_state, dict) and round_state.get(field) == task_key
+        if isinstance(round_state, dict) and task_key in _m4_round_task_keys(round_state, agent)
     ]
     require(len(matches) == 1, f"{result_path}: {task_key!r} must have exactly one authoritative round task mapping", errors)
     if len(matches) != 1:
@@ -4625,23 +4682,20 @@ def _m4_candidate_policy(
     result_path: Path,
     errors: list[str],
 ) -> str | None:
-    """Derive the explicit bounded-window policy from state-owned markers."""
+    """Derive the explicit Search candidate-window policy from state markers."""
     attempt_policy = attempt.get("epo_candidate_policy") if isinstance(attempt, dict) else None
     round_policy = round_state.get("epo_candidate_policy") if isinstance(round_state, dict) else None
     result_policy = result.get("epo_candidate_policy") if isinstance(result, dict) else None
     if attempt_policy is None and round_policy is None and result_policy is None:
         return None
-    valid = (
-        attempt_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
-        and round_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
-        and result_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
-    )
+    policies = (attempt_policy, round_policy, result_policy)
+    valid = all(policy in EPO_CANDIDATE_POLICIES for policy in policies) and len(set(policies)) == 1
     require(
         valid,
-        f"{result_path}: epo_candidate_policy must be bounded_window_v1 on the authoritative Search attempt, round, and result",
+        f"{result_path}: epo_candidate_policy must be one recognized policy and identical on the authoritative Search attempt, round, and result",
         errors,
     )
-    return EPO_CANDIDATE_POLICY_BOUNDED_WINDOW if valid else None
+    return attempt_policy if valid else None
 
 
 def _m4_validate_v4_state_counters(
@@ -4688,7 +4742,7 @@ def _m4_round_task_registered(state: dict, task_key: str, agent: str) -> bool:
     field = "search_task_key" if agent == "search" else "screen_task_key" if agent == "screen" else None
     rounds = state.get("rounds")
     return field is not None and isinstance(rounds, dict) and any(
-        isinstance(round_state, dict) and round_state.get(field) == task_key
+        isinstance(round_state, dict) and task_key in _m4_round_task_keys(round_state, agent)
         for round_state in rounds.values()
     )
 
@@ -4770,20 +4824,44 @@ def _m4_current_gap_pointer(
     require(current.get("source") == "patent" and current.get("search_goal") == "gap_search" and current.get("retrieval_contract_version") in {3, 4} and isinstance(current.get("gap_route_id"), str) and bool(current.get("gap_route_id")), f"{result_path}: current patent gap pointer targets an invalid round entry (v3/v4 required)", errors)
     tasks = state.get("tasks")
     for agent, field in (("search", "search_task_key"), ("screen", "screen_task_key")):
-        task_key = current.get(field)
-        if agent == "screen" and not require_closed and task_key is None:
-            continue
-        matches = [round_id for round_id, value in rounds.items() if isinstance(value, dict) and value.get(field) == task_key]
-        require(isinstance(task_key, str) and len(matches) == 1 and matches[0] == pointer, f"{result_path}: current round {field} must have one authoritative reverse binding", errors)
-        task = tasks.get(task_key) if isinstance(tasks, dict) and isinstance(task_key, str) else None
-        selected = task.get("selected_attempt") if isinstance(task, dict) else None
-        attempt = next((item for item in task.get("attempts", []) if isinstance(item, dict) and item.get("attempt_id") == selected), None) if isinstance(task, dict) and isinstance(selected, str) else None
-        output = resolve_under(task_dir, attempt.get("output_file"), f"{result_path}: current {agent} selected output", errors) if isinstance(attempt, dict) else None
-        loaded = load_json(output, errors) if output is not None else None
-        require(isinstance(task, dict) and task.get("agent") == agent, f"{result_path}: current {agent} task must be registered", errors)
-        if require_closed or selected is not None:
-            expected_version = current.get("retrieval_contract_version") if isinstance(current, dict) else None
-            require(isinstance(selected, str) and isinstance(attempt, dict) and attempt.get("status") in {"completed", "late_completed"} and isinstance(loaded, dict) and loaded.get("retrieval_contract_version") == expected_version and loaded.get("task_key") == task_key and loaded.get("attempt_id") == selected and loaded.get("round_id") == pointer and loaded.get("search_goal") == "gap_search", f"{result_path}: current {agent} task must be selected and bound to the state v3/v4 pointer", errors)
+        if agent == "screen" and current.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
+            task_keys = _m4_round_task_keys(current, agent)
+            require(
+                1 <= len(task_keys) <= 4 and len(task_keys) == len(set(task_keys)),
+                f"{result_path}: screen_batches_320_v1 current round requires one to four unique screen_task_keys",
+                errors,
+            )
+        else:
+            scalar_key = current.get(field)
+            if agent == "screen" and not require_closed and scalar_key is None:
+                continue
+            if agent == "screen" and require_closed:
+                require(
+                    isinstance(scalar_key, str) and bool(scalar_key),
+                    f"{result_path}: current round screen_task_key is required when the patent gap round is closed",
+                    errors,
+                )
+            task_keys = [scalar_key] if isinstance(scalar_key, str) and scalar_key else []
+        for task_key in task_keys:
+            matches = [
+                round_id
+                for round_id, value in rounds.items()
+                if isinstance(value, dict) and task_key in _m4_round_task_keys(value, agent)
+            ]
+            require(
+                isinstance(task_key, str) and len(matches) == 1 and matches[0] == pointer,
+                f"{result_path}: current round {field} must have one authoritative reverse binding",
+                errors,
+            )
+            task = tasks.get(task_key) if isinstance(tasks, dict) and isinstance(task_key, str) else None
+            selected = task.get("selected_attempt") if isinstance(task, dict) else None
+            attempt = next((item for item in task.get("attempts", []) if isinstance(item, dict) and item.get("attempt_id") == selected), None) if isinstance(task, dict) and isinstance(selected, str) else None
+            output = resolve_under(task_dir, attempt.get("output_file"), f"{result_path}: current {agent} selected output", errors) if isinstance(attempt, dict) else None
+            loaded = load_json(output, errors) if output is not None else None
+            require(isinstance(task, dict) and task.get("agent") == agent, f"{result_path}: current {agent} task must be registered", errors)
+            if require_closed or selected is not None:
+                expected_version = current.get("retrieval_contract_version") if isinstance(current, dict) else None
+                require(isinstance(selected, str) and isinstance(attempt, dict) and attempt.get("status") in {"completed", "late_completed"} and isinstance(loaded, dict) and loaded.get("retrieval_contract_version") == expected_version and loaded.get("task_key") == task_key and loaded.get("attempt_id") == selected and loaded.get("round_id") == pointer and loaded.get("search_goal") == "gap_search", f"{result_path}: current {agent} task must be selected and bound to the state v3/v4 pointer", errors)
     return pointer, current
 
 
@@ -4813,6 +4891,56 @@ def _m4_patsnap_tracks(query: dict) -> set[str]:
 
 def _m4_epo_track(purpose: object) -> str | None:
     return next((track for track, expected in M4_TRACK_PURPOSES.items() if purpose == expected), None)
+
+
+def _m4_effective_truncated_query_ids(queries: object, policy: str | None) -> list[str]:
+    """Return query IDs whose provider coverage still leaves results unread.
+
+    A later ``start_position`` raw may finish a CQL that an earlier raw
+    reported as truncated.  For the 320-document batching policy, evaluate
+    contiguous provider-position coverage per CQL before exposing diagnostic
+    truncation.  Historical bounded-window diagnostics retain their exact
+    per-query behavior.
+    """
+    values = [item for item in queries if isinstance(item, dict)] if isinstance(queries, list) else []
+    if policy != EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
+        return sorted(
+            item.get("query_id")
+            for item in values
+            if item.get("truncated") is True and isinstance(item.get("query_id"), str)
+        )
+    groups: dict[tuple[object, object], list[dict]] = {}
+    for item in values:
+        groups.setdefault((item.get("cql"), item.get("cutoff")), []).append(item)
+    pending: set[str] = set()
+    for group in groups.values():
+        intervals: list[tuple[int, int, dict]] = []
+        total_values: list[int] = []
+        for item in group:
+            start = item.get("start_position", 1)
+            end = item.get("retrieved_through")
+            total = item.get("total_results")
+            if type(start) is int and start >= 1 and type(end) is int and end >= start - 1:
+                intervals.append((start, end, item))
+            if type(total) is int and total >= 0:
+                total_values.append(total)
+        intervals.sort(key=lambda value: (value[0], value[1]))
+        covered_to = 0
+        for start, end, _item in intervals:
+            if start > covered_to + 1:
+                break
+            covered_to = max(covered_to, end)
+        total = max(total_values, default=0)
+        complete = bool(intervals) and intervals[0][0] <= 1 and covered_to >= total
+        if complete:
+            continue
+        for item in group:
+            query_id = item.get("query_id")
+            if not isinstance(query_id, str):
+                continue
+            if item.get("truncated") is True or item.get("start_position", 1) > 1:
+                pending.add(query_id)
+    return sorted(pending)
 
 
 def _m4_query_diagnostics(
@@ -4854,14 +4982,11 @@ def _m4_query_diagnostics(
         "claim_scope_recall_query_present": claim_scope,
         "narrowing_terms_required_by_all_accepted_queries": narrowing,
     }
-    if result.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW:
-        truncated_query_ids = sorted(
-            query.get("query_id")
-            for query in epo_queries
-            if isinstance(query, dict)
-            and query.get("truncated") is True
-            and isinstance(query.get("query_id"), str)
-        )
+    if result.get("epo_candidate_policy") in {
+        EPO_CANDIDATE_POLICY_BOUNDED_WINDOW,
+        EPO_CANDIDATE_POLICY_SCREEN_BATCHES,
+    }:
+        truncated_query_ids = _m4_effective_truncated_query_ids(epo_queries, result.get("epo_candidate_policy"))
         diagnostics.update({
             "truncated_query_ids": truncated_query_ids,
             "truncated": bool(truncated_query_ids),
@@ -6290,11 +6415,11 @@ def _m4_validate_epo_fallback(
             valid = False
             continue
         raw_bytes, output = loaded
-        if not _v3_keys(output, M4_EPO_OUTPUT_KEYS, M4_EPO_OUTPUT_OPTIONAL_KEYS, f"{label}: SearchOutput", errors):
+        if not _v3_keys(output, M4_EPO_OUTPUT_KEYS, {"provider_response"}, f"{label}: SearchOutput", errors):
             valid = False
             continue
         request = output.get("request")
-        if not _v3_keys(request, M4_EPO_REQUEST_KEYS, set(), f"{label}: SearchOutput.request", errors):
+        if not _v3_keys(request, M4_EPO_REQUEST_KEYS, M4_EPO_REQUEST_OPTIONAL_KEYS, f"{label}: SearchOutput.request", errors):
             valid = False
             continue
         cql = query.get("cql")
@@ -6387,7 +6512,13 @@ def _m4_validate_v2_bounded_window(
     errors: list[str],
     expected_cutoff: str | None = None,
 ) -> set[str] | None:
-    """Validate an opt-in bounded EPO window carried by a legacy-shaped v2 result."""
+    """Validate an opt-in EPO candidate window carried by a legacy-shaped v2 result.
+
+    ``bounded_window_v1`` keeps the original 80-result/hash contract.  The
+    newer ``screen_batches_320_v1`` policy uses the same v2 output shape but
+    derives provider-call usage from each raw output and permits a 320-result
+    accepted union.
+    """
     marker_present = any(
         isinstance(owner, dict) and owner.get("epo_candidate_policy") is not None
         for owner in (attempt, round_state, result)
@@ -6395,8 +6526,9 @@ def _m4_validate_v2_bounded_window(
     if not marker_present:
         return None
     policy = _m4_candidate_policy(attempt, round_state, result, result_path, errors)
-    if policy != EPO_CANDIDATE_POLICY_BOUNDED_WINDOW:
+    if policy not in EPO_CANDIDATE_POLICIES:
         return None
+    screen_batches = policy == EPO_CANDIDATE_POLICY_SCREEN_BATCHES
 
     search_queries = result.get("search_queries")
     epo_queries = search_queries.get("epo") if isinstance(search_queries, dict) else None
@@ -6406,10 +6538,8 @@ def _m4_validate_v2_bounded_window(
     require(len(epo_queries) <= V4_MAX_EPO_CALLS, f"{result_path}: bounded v2 EPO call budget cannot exceed 6 calls", errors)
     api_calls = result.get("api_calls")
     require(
-        isinstance(api_calls, dict)
-        and type(api_calls.get("epo_search")) is int
-        and api_calls.get("epo_search") == len(epo_queries),
-        f"{result_path}: bounded v2 api_calls.epo_search must equal the EPO query count",
+        isinstance(api_calls, dict) and type(api_calls.get("epo_search")) is int,
+        f"{result_path}: {policy} v2 api_calls.epo_search must be an integer",
         errors,
     )
     require(
@@ -6428,7 +6558,8 @@ def _m4_validate_v2_bounded_window(
 
     identities: set = set()
     accepted_candidate_ids: set[str] = set()
-    truncated_query_ids: list[str] = []
+    truncated_records: list[dict] = []
+    provider_calls_used = 0
     for index, query in enumerate(epo_queries):
         label = f"{result_path}: bounded v2 EPO query[{index}]"
         if not isinstance(query, dict):
@@ -6466,15 +6597,29 @@ def _m4_validate_v2_bounded_window(
         )
         if record is None:
             continue
+        provider_calls_used += record["provider_calls_used"]
         if record["accepted"]:
             accepted_candidate_ids.update(record["candidate_ids"])
-        if record["truncated"]:
-            truncated_query_ids.append(record["query_id"])
+        truncated_records.append(record)
 
-    truncated_query_ids.sort()
+    truncated_query_ids = _m4_effective_truncated_query_ids(truncated_records, policy)
+    if screen_batches:
+        require(
+            isinstance(api_calls, dict)
+            and api_calls.get("epo_search") == provider_calls_used
+            and provider_calls_used <= V4_MAX_EPO_CALLS,
+            f"{result_path}: {policy} v2 api_calls.epo_search must equal raw provider_calls_used and stay within 6",
+            errors,
+        )
+    else:
+        require(
+            isinstance(api_calls, dict) and api_calls.get("epo_search") == len(epo_queries),
+            f"{result_path}: bounded v2 api_calls.epo_search must equal the EPO query count",
+            errors,
+        )
     require(
-        len(accepted_candidate_ids) <= 80,
-        f"{result_path}: bounded v2 accepted EPO candidate union exceeds the 80-document round budget",
+        len(accepted_candidate_ids) <= (M4_SCREEN_BATCH_MAX if screen_batches else 80),
+        f"{result_path}: {policy} accepted EPO candidate union exceeds the {(M4_SCREEN_BATCH_MAX if screen_batches else 80)}-document round budget",
         errors,
     )
     diagnostics = result.get("query_diagnostics")
@@ -6493,6 +6638,46 @@ def _m4_validate_v2_bounded_window(
         )
         require(summary_valid, f"{result_path}: bounded v2 result must record truncation in query_diagnostics or summary", errors)
     return accepted_candidate_ids
+
+
+def _m4_v2_ordered_candidate_ids(
+    task_dir: Path,
+    attempt_dir: Path,
+    search_attempt: dict,
+    search_result: dict,
+    result_path: Path,
+    errors: list[str],
+) -> list[str]:
+    """Read the frozen ordered PN sequence used to assign Screen batches."""
+    raw_order = search_result.get("orderedPN")
+    if not isinstance(raw_order, list):
+        raw_order = search_result.get("ordered_pn")
+    ordered: list[str] = []
+    if isinstance(raw_order, list):
+        for index, item in enumerate(raw_order):
+            candidate_id = item if isinstance(item, str) else None
+            if isinstance(item, dict):
+                candidate_id = item.get("candidate_key") or item.get("id") or item.get("doc_id") or item.get("publication_number") or item.get("pn")
+            require(isinstance(candidate_id, str) and candidate_id, f"{result_path}: orderedPN[{index}] must carry a publication number", errors)
+            if isinstance(candidate_id, str) and candidate_id and candidate_id not in ordered:
+                ordered.append(candidate_id)
+        return ordered
+
+    search_queries = search_result.get("search_queries")
+    epo_queries = search_queries.get("epo") if isinstance(search_queries, dict) else None
+    for query in epo_queries if isinstance(epo_queries, list) else []:
+        if not isinstance(query, dict) or query.get("accepted") is not True:
+            continue
+        pointer = next((query.get(field) for field in M4_EPO_POINTER_FIELDS if isinstance(query.get(field), str) and query.get(field)), None)
+        path = resolve_under(task_dir, pointer, f"{result_path}: ordered EPO candidate evidence", errors) if pointer else None
+        if path is None or not is_under(path, attempt_dir / "evidence"):
+            continue
+        raw = load_json(path, errors)
+        for item in raw.get("results", []) if isinstance(raw, dict) else []:
+            candidate_id = item.get("id") if isinstance(item, dict) else None
+            if isinstance(candidate_id, str) and candidate_id and candidate_id not in ordered:
+                ordered.append(candidate_id)
+    return ordered
 
 
 def _m4_validate_v2_screen_candidates(
@@ -6557,8 +6742,8 @@ def _m4_validate_v2_screen_candidates(
         errors,
     )
     require(
-        isinstance(round_state, dict) and round_state.get("screen_task_key") == result.get("task_key"),
-        f"{result_path}: bounded v2 Screen task is not the round's authoritative screen task",
+        isinstance(round_state, dict) and result.get("task_key") in _m4_round_task_keys(round_state, "screen"),
+        f"{result_path}: bounded v2 Screen task is not an authoritative task for this round",
         errors,
     )
     require(
@@ -6602,6 +6787,34 @@ def _m4_validate_v2_screen_candidates(
     )
     if accepted_candidate_ids is None:
         return
+    if round_state.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
+        ordered_ids = _m4_v2_ordered_candidate_ids(
+            task_dir,
+            search_attempt_dir,
+            search_attempt,
+            search_result,
+            result_path,
+            errors,
+        )
+        batch_index = _m4_validate_screen_batch_input(
+            task_dir,
+            result_path,
+            state,
+            screen_attempt,
+            round_state,
+            result.get("round_id"),
+            result.get("task_key"),
+            expected_ids=ordered_ids,
+            attempt_dir=(
+                resolve_under(task_dir, screen_attempt.get("attempt_dir"), f"{result_path}: Screen attempt_dir", errors)
+                if isinstance(screen_attempt, dict) else None
+            ),
+            errors=errors,
+        )
+        if batch_index is None:
+            return
+        start = batch_index * M4_SCREEN_BATCH_SIZE
+        accepted_candidate_ids = set(ordered_ids[start:start + M4_SCREEN_BATCH_SIZE])
 
     def partition_ids(field: str) -> list[str]:
         value = result.get(field)
@@ -7024,6 +7237,7 @@ def _v4_epo_raw_call(
 ) -> dict | None:
     """Validate one immutable EPO SearchOutput and return derived call facts."""
     label = f"{result_path}: EPO call {call.get('evidence_file')!r}"
+    screen_batches = candidate_policy == EPO_CANDIDATE_POLICY_SCREEN_BATCHES
     relative = call.get("evidence_file")
     require(
         isinstance(relative, str) and bool(relative)
@@ -7073,43 +7287,101 @@ def _v4_epo_raw_call(
     max_results = request["max_results"]
     normalized_cql = request["normalized_cql"]
     original_keywords = request["original_keywords"]
+    start_position = request.get("start_position", 1)
+    if screen_batches:
+        require(
+            type(start_position) is int and start_position >= 1,
+            f"{label}: screen_batches_320_v1 start_position must be a positive integer",
+            errors,
+        )
+        if type(start_position) is not int or start_position < 1:
+            start_position = 1
+    elif "start_position" in request:
+        require(
+            type(start_position) is int and start_position == 1,
+            f"{label}: legacy EPO evidence cannot use a non-default start_position",
+            errors,
+        )
     require(
         request["cutoff"] == cutoff and _v3_date(request["cutoff"])
-        and 1 <= max_results <= 80
+        and 1 <= max_results <= (M4_SCREEN_QUERY_MAX if screen_batches else 80)
         and request["output_path"] == str(path),
         f"{label}: EPO request cutoff/limit/output binding is invalid",
         errors,
     )
     query_id = output.get("query_id")
+    provider_calls_used = output.get("provider_calls_used", 1)
+    continuation_error = output.get("continuation_error")
+    retrieved_through = output.get("retrieved_through")
+    if screen_batches:
+        # The first 100-result provider request is always present.  A
+        # continuation contributes the second provider call; old one-call
+        # evidence may omit the field and defaults to one for compatibility.
+        require(
+            type(provider_calls_used) is int and 1 <= provider_calls_used <= 2,
+            f"{label}: screen_batches_320_v1 provider_calls_used must be 1 or 2",
+            errors,
+        )
+        require(
+            continuation_error is None or (isinstance(continuation_error, str) and bool(continuation_error.strip())),
+            f"{label}: continuation_error must be a non-empty string when present",
+            errors,
+        )
+        if provider_calls_used == 1:
+            require(
+                continuation_error is None,
+                f"{label}: provider_calls_used=1 cannot carry continuation_error",
+                errors,
+            )
+        if continuation_error is not None:
+            require(
+                output.get("status") == "partial" and provider_calls_used == 2,
+                f"{label}: continuation_error requires status=partial and provider_calls_used=2",
+                errors,
+            )
+        elif output.get("status") == "partial":
+            require(
+                False,
+                f"{label}: status=partial requires continuation_error",
+                errors,
+            )
+    elif type(provider_calls_used) is not int or provider_calls_used < 1:
+        provider_calls_used = 1
+    else:
+        # Legacy raw files do not carry this field; the historical contract
+        # counts one provider call per raw output.
+        provider_calls_used = 1
     query_hash = _m4_framed_sha256("epo-search-query-v1", normalized_cql)
     request_hash = _m4_framed_sha256(
         "epo-search-request-v1", original_keywords, normalized_cql,
         request["cutoff"], str(max_results), request["output_path"],
     )
-    require(
-        isinstance(query_id, str) and query_id == query_hash
-        and output.get("query_sha256") == query_hash
-        and output.get("request_sha256") == request_hash
-        and hashlib.sha256(raw).hexdigest() == query.get("raw_sha256"),
-        f"{label}: EPO query/request/raw hash binding is invalid",
-        errors,
-    )
+    if screen_batches:
+        # This policy intentionally binds identity to the explicit query/raw
+        # paths and normalized CQL.  Provider-generated hashes are retained
+        # when present but are not a gate, because the merged continuation raw
+        # is the authoritative evidence object.
+        hash_binding_valid = isinstance(query_id, str) and bool(query_id)
+    else:
+        hash_binding_valid = (
+            isinstance(query_id, str) and query_id == query_hash
+            and output.get("query_sha256") == query_hash
+            and output.get("request_sha256") == request_hash
+            and hashlib.sha256(raw).hexdigest() == query.get("raw_sha256")
+        )
+    require(hash_binding_valid, f"{label}: EPO query/request/raw hash binding is invalid", errors)
     require(
         query.get("query_id") == query_id
         and query.get("cql") == normalized_cql
         and query.get("original_keywords") == original_keywords
         and query.get("cutoff") == cutoff
         and query.get("max_results") == max_results
+        and (not screen_batches or query.get("start_position", 1) == start_position)
         and query.get("evidence_file") == relative,
         f"{label}: canonical query is not bound to the EPO request",
         errors,
     )
-    if not (
-        isinstance(query_id, str) and query_id == query_hash
-        and output.get("query_sha256") == query_hash
-        and output.get("request_sha256") == request_hash
-        and hashlib.sha256(raw).hexdigest() == query.get("raw_sha256")
-    ):
+    if not hash_binding_valid:
         return None
 
     failure_class = _v4_epo_failure_class(output)
@@ -7125,18 +7397,37 @@ def _v4_epo_raw_call(
             errors,
         )
         require(query.get("accepted") is False, f"{label}: failed EPO call cannot be accepted", errors)
-        if candidate_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW:
+        if candidate_policy in {
+            EPO_CANDIDATE_POLICY_BOUNDED_WINDOW,
+            EPO_CANDIDATE_POLICY_SCREEN_BATCHES,
+        }:
             require(
                 query.get("returned_results") == 0 and query.get("truncated") is False,
-                f"{label}: bounded-window failure must derive returned_results=0 and truncated=false",
+                f"{label}: candidate-window failure must derive returned_results=0 and truncated=false",
+                errors,
+            )
+        if screen_batches:
+            require(
+                query.get("provider_calls_used") == provider_calls_used
+                and query.get("retrieved_through") == (retrieved_through if isinstance(retrieved_through, int) else 0),
+                f"{label}: failed EPO query must bind provider_calls_used/retrieved_through",
                 errors,
             )
         if query.get("status") is not None:
             require(query.get("status") == "failed", f"{label}: failed EPO query status must be failed", errors)
         if query.get("outcome") is not None:
             require(query.get("outcome") == outcome, f"{label}: failed EPO query outcome is inconsistent", errors)
+        if screen_batches and max_results > 100:
+            require(
+                type(retrieved_through) is int and retrieved_through == 0,
+                f"{label}: failed screen-batches EPO call must record retrieved_through=0",
+                errors,
+            )
         return {
             "query_id": query_id,
+            "cql": normalized_cql,
+            "cutoff": request["cutoff"],
+            "start_position": start_position if screen_batches else 1,
             "evidence_file": relative,
             "accepted": False,
             "outcome": outcome,
@@ -7147,9 +7438,14 @@ def _v4_epo_raw_call(
             "failure_class": failure_class,
             "returned_results": 0,
             "truncated": False,
+            "provider_calls_used": provider_calls_used,
+            "continuation_error": continuation_error,
+            "retrieved_through": retrieved_through if isinstance(retrieved_through, int) else 0,
         }
 
-    required_output = {"evidence_schema_version", "query_id", "request", "query_sha256", "request_sha256", "results", "total_results", "range"}
+    required_output = {"evidence_schema_version", "query_id", "request", "results", "total_results", "range"}
+    if not screen_batches:
+        required_output.update({"query_sha256", "request_sha256"})
     require(required_output <= set(output), f"{label}: successful EPO SearchOutput is incomplete", errors)
     results = output.get("results")
     total_results = output.get("total_results")
@@ -7161,6 +7457,40 @@ def _v4_epo_raw_call(
     )
     if not isinstance(results, list) or type(total_results) is not int or total_results < 0:
         return None
+    if screen_batches:
+        require(
+            len(results) <= max_results <= M4_SCREEN_QUERY_MAX
+            and total_results >= len(results),
+            f"{label}: screen_batches_320_v1 returned count must be <= request.max_results <= 160 and total_results must cover it",
+            errors,
+        )
+    if screen_batches:
+        if max_results > 100:
+            require(
+                type(retrieved_through) is int,
+                f"{label}: screen_batches_320_v1 raw output must record retrieved_through when max_results exceeds 100",
+                errors,
+            )
+        if type(retrieved_through) is not int:
+            retrieved_through = min(
+                total_results,
+                (start_position - 1) + max_results if start_position > 1 else max_results,
+            )
+        position_floor = (start_position - 1) + len(results)
+        if not results:
+            position_floor = min(start_position - 1, total_results)
+        require(
+            0 <= retrieved_through <= total_results
+            and retrieved_through >= position_floor,
+            f"{label}: retrieved_through must cover the returned candidates and stay within total_results",
+            errors,
+        )
+        if continuation_error is not None:
+            require(
+                retrieved_through == start_position - 1 + 100,
+                f"{label}: continuation_error must preserve the first 100 provider positions for this start_position",
+                errors,
+            )
     expected_range = f"1-{len(results)}" if results else "1-0"
     require(range_value == expected_range, f"{label}: EPO SearchOutput.range is invalid", errors)
     candidate_ids: list[str] = []
@@ -7181,6 +7511,10 @@ def _v4_epo_raw_call(
         )
         if not isinstance(candidate_id, str) or not candidate_id.strip() or type(item.get("rank")) is not int:
             continue
+        if screen_batches:
+            # Candidate identity is the publication number only.  Title,
+            # abstract, and provider metadata never participate in dedup.
+            candidate_id = candidate_id.strip()
         if candidate_id in candidate_ids:
             errors.append(f"{item_label}: duplicate EPO candidate id")
             continue
@@ -7191,43 +7525,76 @@ def _v4_epo_raw_call(
         len(results) <= total_results
         and (
             total_results == 0 and not results
-            or candidate_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
-            and 1 <= len(results) <= max_results <= 80
-            or candidate_policy != EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
+            or candidate_policy in {
+                EPO_CANDIDATE_POLICY_BOUNDED_WINDOW,
+                EPO_CANDIDATE_POLICY_SCREEN_BATCHES,
+            }
+            and 1 <= len(results) <= max_results <= (M4_SCREEN_QUERY_MAX if screen_batches else 80)
+            or candidate_policy not in {
+                EPO_CANDIDATE_POLICY_BOUNDED_WINDOW,
+                EPO_CANDIDATE_POLICY_SCREEN_BATCHES,
+            }
             and 1 <= total_results <= 80
             and bool(results)
         )
-        and len(results) <= 80
+        and len(results) <= (M4_SCREEN_QUERY_MAX if screen_batches else 80)
     )
     outcome = "zero_results" if total_results == 0 and not results else "accepted" if valid_total else "over_limit"
     accepted = outcome == "accepted"
     returned_results = len(results)
-    truncated = total_results > returned_results
-    if candidate_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW:
+    truncated = total_results > (retrieved_through if screen_batches else returned_results)
+    if candidate_policy in {
+        EPO_CANDIDATE_POLICY_BOUNDED_WINDOW,
+        EPO_CANDIDATE_POLICY_SCREEN_BATCHES,
+    }:
         require(
             query.get("returned_results") == returned_results
             and query.get("truncated") is truncated,
-            f"{label}: bounded-window returned_results/truncated must be mechanically derived from raw SearchOutput",
+            f"{label}: candidate-window returned_results/truncated must be mechanically derived from raw SearchOutput",
             errors,
         )
+    if screen_batches:
+        require(
+            query.get("provider_calls_used") == provider_calls_used,
+            f"{label}: canonical query provider_calls_used must equal raw SearchOutput",
+            errors,
+        )
+        require(
+            query.get("retrieved_through") == retrieved_through,
+            f"{label}: canonical query retrieved_through must equal raw SearchOutput",
+            errors,
+        )
+        if continuation_error is not None:
+            require(
+                query.get("continuation_error") == continuation_error,
+                f"{label}: canonical query continuation_error must equal raw SearchOutput",
+                errors,
+            )
     require(query.get("accepted") is accepted, f"{label}: query.accepted does not match EPO result count", errors)
     if query.get("status") is not None:
-        require(query.get("status") == "completed", f"{label}: successful EPO query status must be completed", errors)
+        expected_status = "partial" if continuation_error is not None else "completed"
+        require(query.get("status") == expected_status, f"{label}: successful EPO query status must be {expected_status}", errors)
     if query.get("outcome") is not None:
         require(query.get("outcome") == outcome, f"{label}: EPO query outcome is inconsistent", errors)
     require(query.get("total_results") == total_results, f"{label}: query.total_results is not bound to SearchOutput", errors)
     return {
         "query_id": query_id,
+        "cql": normalized_cql,
+        "cutoff": request["cutoff"],
+        "start_position": start_position if screen_batches else 1,
         "evidence_file": relative,
         "accepted": accepted,
         "outcome": outcome,
-        "status": "completed",
+        "status": "partial" if continuation_error is not None else "completed",
         "total_results": total_results,
         "candidate_ids": candidate_ids,
         "unavailable_candidate_ids": unavailable_ids,
         "failure_class": None,
         "returned_results": returned_results,
         "truncated": truncated,
+        "provider_calls_used": provider_calls_used,
+        "continuation_error": continuation_error,
+        "retrieved_through": retrieved_through if screen_batches else returned_results,
     }
 
 
@@ -7356,13 +7723,24 @@ def validate_search_v4_attempt(
             "cutoff", "max_results", "total_results", "evidence_file", "raw_sha256",
             "status", "outcome",
         }
-        if candidate_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW:
+        if candidate_policy in {
+            EPO_CANDIDATE_POLICY_BOUNDED_WINDOW,
+            EPO_CANDIDATE_POLICY_SCREEN_BATCHES,
+        }:
             query_required_keys.update({"returned_results", "truncated"})
+        if candidate_policy == EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
+            query_required_keys.discard("raw_sha256")
+            query_required_keys.update({"provider_calls_used", "retrieved_through", "start_position"})
+        query_optional_keys = set()
+        if candidate_policy == EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
+            # Go may retain legacy hash fields for diagnostics, but the new
+            # policy deliberately does not make them a validation gate.
+            query_optional_keys.update({"raw_sha256", "continuation_error"})
         require(
             _v3_keys(
                 query,
                 query_required_keys,
-                set(),
+                query_optional_keys,
                 qlabel,
                 errors,
             ),
@@ -7399,30 +7777,38 @@ def validate_search_v4_attempt(
         return None
     record_by_id = {record["query_id"]: record for record in records}
     accepted_records = [record for record in records if record["accepted"]]
-    if candidate_policy == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW:
+    if candidate_policy in {
+        EPO_CANDIDATE_POLICY_BOUNDED_WINDOW,
+        EPO_CANDIDATE_POLICY_SCREEN_BATCHES,
+    }:
         accepted_candidate_ids = {
             candidate_id
             for record in accepted_records
             for candidate_id in record["candidate_ids"]
         }
         require(
-            len(accepted_candidate_ids) <= 80,
-            f"{label}: bounded-window accepted EPO candidate union exceeds the 80-document round budget",
+            len(accepted_candidate_ids) <= (M4_SCREEN_BATCH_MAX if candidate_policy == EPO_CANDIDATE_POLICY_SCREEN_BATCHES else 80),
+            f"{label}: {candidate_policy} accepted EPO candidate union exceeds the {(M4_SCREEN_BATCH_MAX if candidate_policy == EPO_CANDIDATE_POLICY_SCREEN_BATCHES else 80)}-document round budget",
             errors,
         )
     failure_records = [record for record in records if record["failure_class"] is not None]
     zero_records = [record for record in records if record["outcome"] == "zero_results"]
+    continuation_records = [record for record in records if record.get("continuation_error") is not None]
     top_accepted = bool(accepted_records)
-    if failure_records and accepted_records:
+    if (failure_records or continuation_records) and accepted_records:
         top_outcome = "accepted"
         top_status = "partial"
     elif accepted_records:
         top_outcome = "accepted"
         top_status = "completed"
-    elif failure_records:
-        classes = {record["failure_class"] for record in failure_records}
-        top_outcome = next(iter(classes)) if len(classes) == 1 else "partial_failure"
-        top_status = "failed"
+    elif failure_records or continuation_records:
+        if continuation_records:
+            top_outcome = "partial_failure"
+            top_status = "partial"
+        else:
+            classes = {record["failure_class"] for record in failure_records}
+            top_outcome = next(iter(classes)) if len(classes) == 1 else "partial_failure"
+            top_status = "failed"
     elif zero_records and len(zero_records) == len(records):
         top_outcome = "zero_results"
         top_status = "completed"
@@ -7432,7 +7818,10 @@ def validate_search_v4_attempt(
     require(result.get("accepted") is top_accepted, f"{label}: top-level accepted is inconsistent with EPO calls", errors)
     require(result.get("status") == top_status, f"{label}: top-level status is inconsistent with EPO calls", errors)
     require(result.get("outcome") == top_outcome, f"{label}: top-level outcome is inconsistent with EPO calls", errors)
-    require(result.get("provider_calls_used") == len(calls), f"{label}: provider_calls_used must equal EPO call count", errors)
+    expected_provider_calls = sum(record["provider_calls_used"] for record in records) if candidate_policy == EPO_CANDIDATE_POLICY_SCREEN_BATCHES else len(calls)
+    if candidate_policy == EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
+        require(expected_provider_calls <= V4_MAX_EPO_CALLS, f"{label}: screen_batches_320_v1 provider call budget cannot exceed 6", errors)
+    require(result.get("provider_calls_used") == expected_provider_calls, f"{label}: provider_calls_used must equal validated EPO provider calls", errors)
     require(result.get("business_round_completed") is top_accepted, f"{label}: business_round_completed must be false without accepted results", errors)
     require(result.get("substantive_round_completed") is top_accepted, f"{label}: substantive_round_completed must be false without accepted results", errors)
     _m4_validate_v4_state_counters(
@@ -7440,7 +7829,7 @@ def validate_search_v4_attempt(
         result,
         attempt,
         round_state,
-        len(calls),
+        expected_provider_calls,
         top_accepted,
         errors,
     )
@@ -7520,8 +7909,13 @@ def validate_search_result(result_path: Path, result: dict, errors: list[str]) -
                         errors,
                     )
 
+    modern_window_policy = result.get("epo_candidate_policy") in {
+        EPO_CANDIDATE_POLICY_BOUNDED_WINDOW,
+        EPO_CANDIDATE_POLICY_SCREEN_BATCHES,
+    }
+    track_presence_check = _advisory if result.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_SCREEN_BATCHES else require
     for purpose, source in EXPRESSION_PURPOSES.items():
-        require(purpose in by_purpose, f"{result_path}: missing {purpose} query", errors)
+        track_presence_check(purpose in by_purpose, f"{result_path}: missing {purpose} query", errors)
         for query in by_purpose.get(purpose, []):
             _advisory(query.get("expression_source") == source, f"{result_path}: {purpose} expression_source must use {source}", errors)
             group_sources = {
@@ -7541,19 +7935,19 @@ def validate_search_result(result_path: Path, result: dict, errors: list[str]) -
                     errors,
                 )
     for query in by_purpose.get("functional_chain", []):
-        require(
+        track_presence_check(
             query.get("expression_source") == "atomic_features",
             f"{result_path}: functional_chain must use claim-bound atomic_features, not technical_problem",
             errors,
         )
 
     if result.get("search_goal") == "novelty_search":
-        require("functional_chain" in by_purpose, f"{result_path}: novelty_search missing functional_chain query", errors)
+        track_presence_check("functional_chain" in by_purpose, f"{result_path}: novelty_search missing functional_chain query", errors)
 
     machine_terms = set().union(*(query_terms(q) for q in by_purpose.get("machine_translation_proximity", [])))
     native_terms = set().union(*(query_terms(q) for q in by_purpose.get("native_expression_proximity", [])))
     if machine_terms and native_terms:
-        distinct_check = _advisory if result.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW else require
+        distinct_check = _advisory if modern_window_policy else require
         distinct_check(machine_terms != native_terms, f"{result_path}: machine and native tracks use identical core terms", errors)
         distinct_check(bool(machine_terms - native_terms), f"{result_path}: machine track lacks distinct translation terms", errors)
         distinct_check(bool(native_terms - machine_terms), f"{result_path}: native track lacks distinct native terms", errors)
@@ -7859,8 +8253,150 @@ def _m4_search_context(task_dir: Path, state: dict, result_path: Path, result: d
     expected_version = result.get("retrieval_contract_version")
     require(expected_version in {3, 4}, f"{result_path}: Screen input_search retrieval version is invalid", errors)
     require(isinstance(search_result, dict) and search_result.get("retrieval_contract_version") == expected_version and search_result.get("search_goal") == "gap_search" and search_result.get("round_id") == round_id, f"{result_path}: input_search must be the current Search v3/v4 gap result", errors)
-    require(isinstance(round_state, dict) and type(round_state.get("retrieval_contract_version")) is int and round_state.get("retrieval_contract_version") == expected_version and round_state.get("search_task_key") == pointer["task_key"] and round_state.get("screen_task_key") == result.get("task_key"), f"{result_path}: input_search round marker/search/screen task pointers are invalid", errors)
+    require(
+        isinstance(round_state, dict)
+        and type(round_state.get("retrieval_contract_version")) is int
+        and round_state.get("retrieval_contract_version") == expected_version
+        and round_state.get("search_task_key") == pointer["task_key"]
+        and result.get("task_key") in _m4_round_task_keys(round_state, "screen"),
+        f"{result_path}: input_search round marker/search/screen task pointers are invalid",
+        errors,
+    )
     return search_path, search_attempt_dir, search_result, search_attempt, search_task, pointer["task_key"]
+
+
+def _m4_validate_screen_batch_input(
+    task_dir: Path,
+    result_path: Path,
+    state: dict,
+    screen_attempt: dict,
+    round_state: dict,
+    round_id: str,
+    task_key: str,
+    *,
+    expected_rankings: list[tuple[str, str, str, int, str]] | None = None,
+    expected_ids: list[str] | None = None,
+    attempt_dir: Path | None = None,
+    errors: list[str],
+) -> int | None:
+    """Bind a new-policy Screen attempt to its deterministic <=80 input slice."""
+    batch_info = _m4_screen_batch_index(round_state, task_key, result_path, errors)
+    if batch_info is None:
+        return None
+    batch_index, screen_task_keys = batch_info
+    if expected_rankings is not None:
+        full_ids = [item[2] for item in expected_rankings]
+    else:
+        full_ids = list(expected_ids or [])
+    require(
+        bool(full_ids) and len(full_ids) <= M4_SCREEN_BATCH_MAX and len(full_ids) == len(set(full_ids)),
+        f"{result_path}: screen_batches_320_v1 Search sequence must contain 1..320 unique candidates",
+        errors,
+    )
+    batch_count = (len(full_ids) + M4_SCREEN_BATCH_SIZE - 1) // M4_SCREEN_BATCH_SIZE if full_ids else 0
+    require(
+        len(screen_task_keys) == batch_count,
+        f"{result_path}: screen_batches_320_v1 must register exactly ceil(unique_candidates/80) Screen tasks",
+        errors,
+    )
+    start = batch_index * M4_SCREEN_BATCH_SIZE
+    expected_end = min(start + M4_SCREEN_BATCH_SIZE, len(full_ids))
+    expected_batch_ids = full_ids[start:expected_end]
+
+    input_files = screen_attempt.get("input_files") if isinstance(screen_attempt, dict) else None
+    candidate_files = [
+        relative for relative in (input_files if isinstance(input_files, list) else [])
+        if isinstance(relative, str) and Path(relative).name == "candidate_input.json"
+    ]
+    require(
+        len(candidate_files) == 1,
+        f"{result_path}: screen_batches_320_v1 Screen attempt must register exactly one candidate_input.json",
+        errors,
+    )
+    if len(candidate_files) != 1:
+        return None
+    candidate_path = resolve_under(task_dir, candidate_files[0], f"{result_path}: candidate_input", errors)
+    if candidate_path is None:
+        return None
+    if attempt_dir is not None:
+        require(
+            is_under(candidate_path, attempt_dir),
+            f"{result_path}: candidate_input.json must be inside the Screen attempt directory",
+            errors,
+        )
+    candidate_input = load_json(candidate_path, errors)
+    if not isinstance(candidate_input, dict):
+        return None
+    require(
+        candidate_input.get("schema_version") == "screen-candidate-input-v1"
+        and candidate_input.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_SCREEN_BATCHES
+        and candidate_input.get("round_id") == round_id
+        and candidate_input.get("screen_task_key") == task_key
+        and candidate_input.get("batch_index") == batch_index
+        and candidate_input.get("batch_count") == batch_count
+        and candidate_input.get("total_candidate_count") == len(full_ids)
+        and candidate_input.get("candidate_count") == len(expected_batch_ids),
+        f"{result_path}: candidate_input metadata is not bound to the authoritative Screen batch",
+        errors,
+    )
+    candidate_rankings = candidate_input.get("candidate_rankings")
+    candidates = candidate_input.get("candidates")
+    require(
+        isinstance(candidate_rankings, list) and isinstance(candidates, list)
+        and len(candidate_rankings) == len(expected_batch_ids)
+        and len(candidates) == len(expected_batch_ids),
+        f"{result_path}: candidate_input must contain the complete assigned candidate slice",
+        errors,
+    )
+    if not isinstance(candidate_rankings, list) or not isinstance(candidates, list):
+        return None
+
+    actual_ids: list[str] = []
+    for index, item in enumerate(candidate_rankings):
+        label = f"{result_path}: candidate_input.candidate_rankings[{index}]"
+        require(isinstance(item, dict), f"{label} must be an object", errors)
+        candidate_id = item.get("candidate_key") if isinstance(item, dict) else None
+        require(isinstance(candidate_id, str) and candidate_id, f"{label}.candidate_key is required", errors)
+        if isinstance(candidate_id, str) and candidate_id:
+            actual_ids.append(candidate_id)
+    require(actual_ids == expected_batch_ids, f"{result_path}: candidate_input ranking IDs do not match the fixed Search slice", errors)
+
+    if expected_rankings is not None:
+        expected_batch = expected_rankings[start:expected_end]
+        actual_rankings: list[tuple[str, str, str, int, str]] = []
+        for index, item in enumerate(candidate_rankings):
+            label = f"{result_path}: candidate_input.candidate_rankings[{index}]"
+            if not isinstance(item, dict):
+                continue
+            actual_rankings.append((item.get("provider"), item.get("query_id"), item.get("candidate_key"), item.get("rank"), item.get("evidence_file")))
+            require(
+                actual_rankings[-1] == expected_batch[index],
+                f"{label}: ranking provenance/rank is not bound to the ordered Search sequence",
+                errors,
+            )
+
+    candidate_ids: list[str] = []
+    for index, item in enumerate(candidates):
+        label = f"{result_path}: candidate_input.candidates[{index}]"
+        require(isinstance(item, dict), f"{label} must be an object", errors)
+        candidate_id = item.get("candidate_key") if isinstance(item, dict) else None
+        if not isinstance(candidate_id, str) and isinstance(item, dict):
+            candidate_id = item.get("id") or item.get("doc_id")
+        require(
+            isinstance(candidate_id, str) and candidate_id == expected_batch_ids[index]
+            if index < len(expected_batch_ids) else False,
+            f"{label}: candidate identity is not bound to the fixed Search slice",
+            errors,
+        )
+        require(
+            isinstance(item, dict) and isinstance(item.get("title"), str) and isinstance(item.get("abstract"), str),
+            f"{label}: candidate title and complete abstract are required",
+            errors,
+        )
+        if isinstance(candidate_id, str):
+            candidate_ids.append(candidate_id)
+    require(candidate_ids == expected_batch_ids, f"{result_path}: candidate_input candidates do not match candidate_rankings", errors)
+    return batch_index
 
 
 def validate_screen_v3_attempt(
@@ -8097,9 +8633,39 @@ def validate_screen_v4_attempt(
     if search_validation is None:
         return
     epo_expected, _chain, caps, diagnostics = search_validation
+    screen_expected = epo_expected
+    screen_diagnostics = diagnostics
+    screen_round_state = {}
+    rounds = state.get("rounds") if isinstance(state, dict) else None
+    if isinstance(rounds, dict) and isinstance(result.get("round_id"), str) and isinstance(rounds.get(result["round_id"]), dict):
+        screen_round_state = rounds[result["round_id"]]
+    if screen_round_state.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
+        batch_index = _m4_validate_screen_batch_input(
+            task_dir,
+            result_path,
+            state,
+            attempt,
+            screen_round_state,
+            result.get("round_id"),
+            task_key,
+            expected_rankings=epo_expected,
+            attempt_dir=attempt_dir,
+            errors=errors,
+        )
+        if batch_index is None:
+            return
+        start = batch_index * M4_SCREEN_BATCH_SIZE
+        screen_expected = epo_expected[start:start + M4_SCREEN_BATCH_SIZE]
+        screen_ids = {item[2] for item in screen_expected}
+        screen_diagnostics = dict(diagnostics)
+        screen_diagnostics["unavailable_candidate_ids"] = [
+            candidate_id
+            for candidate_id in diagnostics.get("unavailable_candidate_ids", [])
+            if candidate_id in screen_ids
+        ]
     candidate_aliases = {
         candidate_key: candidate_key
-        for _provider, _query_id, candidate_key, _rank, _evidence in epo_expected
+        for _provider, _query_id, candidate_key, _rank, _evidence in screen_expected
     }
     accepted_result_paths = {result_path.resolve()}
     if preflight:
@@ -8112,13 +8678,13 @@ def validate_screen_v4_attempt(
         result,
         errors,
         candidate_aliases=candidate_aliases,
-        selected_feature_ids=set(diagnostics["route_targets"]),
-        accepted_feature_ids=set(diagnostics["accepted_feature_ids"]),
-        attempted_tracks=set(diagnostics["attempted_tracks"]),
-        accepted_tracks=set(diagnostics["accepted_tracks"]),
-        query_diagnostics=diagnostics,
+        selected_feature_ids=set(screen_diagnostics["route_targets"]),
+        accepted_feature_ids=set(screen_diagnostics["accepted_feature_ids"]),
+        attempted_tracks=set(screen_diagnostics["attempted_tracks"]),
+        accepted_tracks=set(screen_diagnostics["accepted_tracks"]),
+        query_diagnostics=screen_diagnostics,
         new_profile=new_profile,
-        retrieval_feature_ids=set(diagnostics["retrieval_targets"]),
+        retrieval_feature_ids=set(screen_diagnostics["retrieval_targets"]),
         accepted_result_paths=accepted_result_paths,
     )
     validate_screen_result(result_path, result, errors)
@@ -8135,21 +8701,22 @@ def validate_screen_v4_attempt(
         candidate_key = ranking.get("candidate_key")
         rank = ranking.get("rank")
         evidence_file = ranking.get("evidence_file")
+        rank_limit = M4_SCREEN_BATCH_MAX if screen_round_state.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_SCREEN_BATCHES else 80
         valid = (
             provider == "epo"
             and isinstance(query_id, str)
             and isinstance(candidate_key, str)
             and type(rank) is int
-            and 1 <= rank <= 80
+            and 1 <= rank <= rank_limit
             and isinstance(evidence_file, str)
             and evidence_file in registered
         )
-        require(valid, f"{item_label}: EPO v4 ranking must use registered Search evidence and rank 1..80", errors)
+        require(valid, f"{item_label}: EPO v4 ranking must use registered Search evidence and rank 1..{rank_limit}", errors)
         if valid:
             actual.append(("epo", query_id, candidate_key, rank, evidence_file))
-    require(actual == epo_expected, f"{label}: EPO v4 rankings must exactly cover accepted raw SearchOutput results in order", errors)
+    require(actual == screen_expected, f"{label}: EPO v4 rankings must exactly cover the assigned Search candidate slice in order", errors)
 
-    unavailable = set(diagnostics.get("unavailable_candidate_ids", []))
+    unavailable = set(screen_diagnostics.get("unavailable_candidate_ids", []))
     unavailable_excluded = {
         canonical
         for index, item in enumerate(result.get("excluded_results", []))

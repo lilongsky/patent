@@ -1,0 +1,663 @@
+"""Production-entry coverage for parallel Screen candidate batches."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import importlib.util
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+FIXTURES = load_module(
+    "screen_batches_integration_fixtures",
+    ROOT / "tests/test_validate_workflow_contract.py",
+)
+VALIDATOR = load_module(
+    "screen_batches_integration_validator",
+    ROOT / "scripts/validate_workflow_contract.py",
+)
+BATCH = load_module(
+    "screen_batches_integration_batch_helper",
+    ROOT / "scripts/prepare_screen_batch.py",
+)
+SEARCH_FIXTURES = load_module(
+    "screen_batches_integration_search_fixtures",
+    ROOT / "tests/test_assemble_search_v4_draft.py",
+)
+EPO_ACCEPTANCE = load_module(
+    "screen_batches_integration_epo_acceptance",
+    ROOT / "tests/test_epo_v4_repair_acceptance.py",
+)
+
+
+POLICY = VALIDATOR.EPO_CANDIDATE_POLICY_SCREEN_BATCHES
+
+
+def write_json(path: Path, value: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def hard_errors(errors: list[str]) -> list[str]:
+    return VALIDATOR._hard_validation_errors(errors)
+
+
+class V4BatchWorkspace:
+    """Adapt the existing Search v4 assembler fixture to two Screen tasks."""
+
+    def __init__(self, count: int):
+        self.fixture = SEARCH_FIXTURES.SearchV4Fixture([
+            {
+                "purpose": "machine_translation_proximity",
+                "term": "data aggregation",
+                "source": "F1.translation_variants_en",
+                "cql": 'ta="data aggregation"',
+                "ids": [f"EP{index:04d}A1" for index in range(count)],
+                "total": count,
+            },
+            {
+                "purpose": "native_expression_proximity",
+                "term": "data summarization",
+                "source": "F1.synonyms_en",
+                "cql": 'ta="data summarization"',
+                "ids": [],
+                "total": 0,
+            },
+        ])
+        self.root = self.fixture.root
+        self.search_key = "search:round_001"
+        self.search_attempt_id = "attempt_001"
+        self.search_rel = "attempts/search_round_001/attempt_001/result.json"
+        self.count = count
+        self._enable_policy()
+        self.search = self._assemble_search()
+        self._register_search_and_screens()
+
+    def _enable_policy(self) -> None:
+        state = self.fixture.state
+        state["rounds"]["round_001"]["epo_candidate_policy"] = POLICY
+        self.fixture.attempt["epo_candidate_policy"] = POLICY
+        for raw_path in self.fixture.raw_paths:
+            raw = json.loads(raw_path.read_text(encoding="utf-8"))
+            raw["request"]["max_results"] = 160
+            raw["request"]["start_position"] = 1
+            raw["provider_calls_used"] = 2 if len(raw.get("results", [])) > 100 else 1
+            raw["retrieved_through"] = len(raw.get("results", []))
+            write_json(raw_path, raw)
+        write_json(self.fixture.state_path, state)
+
+    def _assemble_search(self) -> dict:
+        result = self.fixture.assemble()
+        errors = VALIDATOR.validate_search_attempt_draft(self.root, self.fixture.preflight_path)
+        self.assert_no_hard(errors)
+        search_path = self.root / self.search_rel
+        write_json(search_path, result)
+        state = json.loads(self.fixture.state_path.read_text(encoding="utf-8"))
+        search_task = state["tasks"][self.search_key]
+        search_task["selected_attempt"] = self.search_attempt_id
+        search_task["status"] = "completed"
+        search_attempt = search_task["attempts"][0]
+        search_attempt["status"] = "completed"
+        search_attempt["result_sha256"] = sha(search_path)
+        self.fixture.state = state
+        return result
+
+    def _register_search_and_screens(self) -> None:
+        state = self.fixture.state
+        batch_count = (self.count + 79) // 80
+        keys = [f"screen:round_001:{index + 1}" for index in range(batch_count)]
+        round_state = state["rounds"]["round_001"]
+        round_state["screen_task_keys"] = keys
+        round_state.pop("screen_task_key", None)
+        for index, key in enumerate(keys):
+            attempt_dir = self.root / f"attempts/screen_round_001/batch_{index + 1}/attempt_001"
+            attempt_dir.mkdir(parents=True, exist_ok=True)
+            output_file = str((attempt_dir / "result.json").relative_to(self.root))
+            state["tasks"][key] = {
+                "agent": "screen",
+                "selected_attempt": None,
+                "status": "running",
+                "attempts": [{
+                    "attempt_id": "attempt_001",
+                    "status": "running",
+                    "attempt_dir": str(attempt_dir.relative_to(self.root)),
+                    "output_file": output_file,
+                    "input_files": [],
+                    "artifact_files": [],
+                }],
+            }
+        write_json(self.fixture.state_path, state)
+
+    @staticmethod
+    def assert_no_hard(errors: list[str]) -> None:
+        if hard_errors(errors):
+            raise AssertionError("; ".join(errors))
+
+    def _screen_result(self, key: str, candidate_input: dict) -> dict:
+        search_path = self.root / self.search_rel
+        candidate_ids = [item["candidate_key"] for item in candidate_input["candidates"]]
+        search = self.search
+        accepted_purposes = {
+            item["purpose"]
+            for item in search["search_queries"]["epo"]
+            if item.get("accepted") is True
+        }
+        result = FIXTURES.valid_screen_result()
+        result.update({
+            "retrieval_contract_version": 4,
+            "task_id": "CN123A",
+            "task_key": key,
+            "attempt_id": "attempt_001",
+            "round_id": "round_001",
+            "search_goal": "gap_search",
+            "target_features": ["F1"],
+            "input_search": {
+                "task_key": self.search_key,
+                "attempt_id": self.search_attempt_id,
+                "result_file": self.search_rel,
+                "sha256": sha(search_path),
+            },
+            "candidate_rankings": candidate_input["candidate_rankings"],
+            "is_valid_round": True,
+            "has_actionable_candidates": True,
+            "coverage_complete": True,
+            "coverage_gap_exists": False,
+            "search_gap_exists": False,
+            "re_search_needed": False,
+            "novelty_stop_blocker": False,
+            "coverage_observations": {
+                "machine_translation_track_attempted": True,
+                "machine_translation_track_accepted": "machine_translation_proximity" in accepted_purposes,
+                "native_expression_track_attempted": True,
+                "native_expression_track_accepted": "native_expression_proximity" in accepted_purposes,
+                "functional_chain_track_attempted": False,
+                "functional_chain_track_accepted": False,
+                "claim_scope_recall_query_present": False,
+                "narrowing_terms_required_by_all_accepted_queries": [],
+                "covered_feature_ids": ["F1"],
+                "unsearched_essential_feature_ids": [],
+                "gap_features_for_search": [],
+                "ungrounded_covered_feature_ids": [],
+            },
+        })
+        result.update(FIXTURES.screen_business(candidate_ids))
+        result["unassessed"] = []
+        result["need_fulltext"] = []
+        result["optional_fulltext"] = []
+        # This is the legacy profile's canonical completion statement.  The
+        # new validation profile treats the same field as advisory only.
+        result["summary"] = "Coverage complete for this selected gap round."
+        return result
+
+    def materialize_and_validate_screens(self) -> dict[str, dict]:
+        screens: dict[str, dict] = {}
+        state = self.fixture.state
+        keys = state["rounds"]["round_001"]["screen_task_keys"]
+        for key in keys:
+            task = state["tasks"][key]
+            attempt = task["attempts"][0]
+            candidate_rel = str((self.root / attempt["attempt_dir"] / "candidate_input.json").relative_to(self.root))
+            attempt["input_files"] = [candidate_rel]
+            write_json(self.fixture.state_path, state)
+            BATCH.prepare(self.root, key, "attempt_001")
+            candidate_input = json.loads((self.root / candidate_rel).read_text(encoding="utf-8"))
+            result = self._screen_result(key, candidate_input)
+            attempt_dir = self.root / attempt["attempt_dir"]
+            draft_path = attempt_dir / "result.preflight.json"
+            write_json(draft_path, result)
+            state["running_tasks"] = [{
+                "task_key": key,
+                "agent": "screen",
+                "attempt_id": "attempt_001",
+                "attempt_dir": attempt["attempt_dir"],
+                "output_file": attempt["output_file"],
+                "input_files": list(attempt["input_files"]),
+                "status": "running",
+            }]
+            write_json(self.fixture.state_path, state)
+
+            draft_errors = VALIDATOR.validate_screen_attempt_draft(self.root, draft_path)
+            self.assert_no_hard(draft_errors)
+
+            output_path = self.root / attempt["output_file"]
+            write_json(output_path, result)
+            task["selected_attempt"] = "attempt_001"
+            task["status"] = "completed"
+            attempt["status"] = "completed"
+            attempt["result_sha256"] = sha(output_path)
+            state["running_tasks"] = []
+            write_json(self.fixture.state_path, state)
+            selected_errors: list[str] = []
+            VALIDATOR.validate_screen_v4_attempt(
+                self.root,
+                attempt_dir,
+                output_path,
+                key,
+                "attempt_001",
+                task,
+                attempt,
+                state,
+                result,
+                selected_errors,
+            )
+            self.assert_no_hard(selected_errors)
+            screens[key] = result
+        return screens
+
+
+class ScreenBatchIntegrationTest(unittest.TestCase):
+    def test_v4_draft_and_selected_validators_accept_130_and_160_two_batch_rounds(self):
+        for count in (130, 160):
+            with self.subTest(candidate_count=count):
+                workspace = V4BatchWorkspace(count)
+                try:
+                    screens = workspace.materialize_and_validate_screens()
+                    self.assertEqual(
+                        [
+                            len(item["candidate_rankings"])
+                            for item in screens.values()
+                        ],
+                        [80, count - 80],
+                    )
+                finally:
+                    shutil.rmtree(workspace.root)
+
+    def test_v4_screen_rejects_candidate_from_the_other_batch(self):
+        workspace = V4BatchWorkspace(130)
+        try:
+            screens = workspace.materialize_and_validate_screens()
+            state = workspace.fixture.state
+            second_key = state["rounds"]["round_001"]["screen_task_keys"][1]
+            second_task = state["tasks"][second_key]
+            second_attempt = second_task["attempts"][0]
+            second_path = workspace.root / second_attempt["output_file"]
+            forged = copy.deepcopy(screens[second_key])
+            forged["high_relevance"][0]["doc_id"] = screens[
+                state["rounds"]["round_001"]["screen_task_keys"][0]
+            ]["high_relevance"][0]["doc_id"]
+            errors: list[str] = []
+            VALIDATOR.validate_screen_v4_attempt(
+                workspace.root,
+                second_path.parent,
+                second_path,
+                second_key,
+                "attempt_001",
+                second_task,
+                second_attempt,
+                state,
+                forged,
+                errors,
+            )
+            self.assertTrue(hard_errors(errors))
+            self.assertTrue(
+                any(
+                    "assigned Search candidate slice" in error
+                    or "not bound to a ranked candidate identity" in error
+                    for error in errors
+                ),
+                errors,
+            )
+        finally:
+            shutil.rmtree(workspace.root)
+
+    def test_v2_draft_and_selected_batch_validators_accept_two_batches(self):
+        root = Path(tempfile.mkdtemp(prefix="screen-v2-batches-", dir="/private/tmp"))
+        self.addCleanup(shutil.rmtree, root)
+        root, search_path = FIXTURES.canonical_v3_fixture(root, search_selected="attempt_001")
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        cutoff = state["prior_art_cutoff_date"]
+        ids = [f"EP{index:04d}A1" for index in range(81)]
+        screen_keys = ["screen:round_001:1", "screen:round_001:2"]
+        round_state = state["rounds"]["round_001"]
+        round_state.update(
+            retrieval_contract_version=2,
+            search_goal="novelty_search",
+            epo_candidate_policy=POLICY,
+            screen_task_keys=screen_keys,
+        )
+        round_state.pop("screen_task_key", None)
+
+        search = FIXTURES.valid_search_result()
+        search.update(
+            retrieval_contract_version=2,
+            task_key="search:round_001",
+            attempt_id="attempt_001",
+            round_id="round_001",
+            search_goal="novelty_search",
+            prior_art_cutoff_date=cutoff,
+            api_calls={"epo_search": 3},
+            epo_candidate_policy=POLICY,
+            orderedPN=ids,
+            query_diagnostics={"truncated_query_ids": [], "truncated": False},
+        )
+        evidence_dir = root / "attempts/search_round_001/attempt_001/evidence"
+        candidate_sets = (ids[:80], ids[80:], [])
+        evidence_files: list[str] = []
+        for index, (query, candidate_ids) in enumerate(
+            zip(search["search_queries"]["epo"], candidate_sets),
+            start=1,
+        ):
+            evidence_path = evidence_dir / f"screen-batches-{index}.json"
+            raw = FIXTURES.write_epo_search_output(
+                evidence_path,
+                candidate_ids,
+                total_results=len(candidate_ids),
+                keywords=query["cql"],
+                normalized_query=query["cql"],
+                cutoff=cutoff,
+                max_results=80,
+            )
+            relative = str(evidence_path.relative_to(root))
+            evidence_files.append(relative)
+            query.update(
+                query_id=raw["query_id"],
+                original_keywords=query["cql"],
+                cutoff=cutoff,
+                max_results=80,
+                total_results=len(candidate_ids),
+                evidence_file=relative,
+                returned_results=len(candidate_ids),
+                truncated=False,
+                accepted=bool(candidate_ids),
+                outcome="accepted" if candidate_ids else "zero_results",
+                status="completed",
+                provider_calls_used=1,
+                retrieved_through=len(candidate_ids),
+                start_position=1,
+            )
+        write_json(search_path, search)
+        search_task = state["tasks"]["search:round_001"]
+        search_task["selected_attempt"] = "attempt_001"
+        search_task["attempts"][0].update(
+            status="completed",
+            artifact_files=evidence_files,
+            epo_candidate_policy=POLICY,
+        )
+        for index, key in enumerate(screen_keys):
+            attempt_dir = root / f"attempts/screen_round_001/batch_{index + 1}/attempt_001"
+            attempt_dir.mkdir(parents=True, exist_ok=True)
+            output_file = str((attempt_dir / "result.json").relative_to(root))
+            state["tasks"][key] = {
+                "agent": "screen",
+                "selected_attempt": None,
+                "status": "running",
+                "attempts": [{
+                    "attempt_id": "attempt_001",
+                    "attempt_dir": str(attempt_dir.relative_to(root)),
+                    "output_file": output_file,
+                    "input_files": [str((attempt_dir / "candidate_input.json").relative_to(root))],
+                    "artifact_files": [],
+                    "status": "running",
+                }],
+            }
+        state["tasks"]["search:round_001"]["attempts"][0]["epo_candidate_policy"] = POLICY
+        write_json(state_path, state)
+
+        for index, key in enumerate(screen_keys):
+            BATCH.prepare(root, key, "attempt_001")
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            attempt = state["tasks"][key]["attempts"][0]
+            candidate_path = root / attempt["input_files"][0]
+            candidate_input = json.loads(candidate_path.read_text(encoding="utf-8"))
+            candidate_ids = [item["candidate_key"] for item in candidate_input["candidates"]]
+            screen = FIXTURES.valid_screen_result()
+            screen.update(
+                retrieval_contract_version=2,
+                task_key=key,
+                attempt_id="attempt_001",
+                round_id="round_001",
+                search_goal="novelty_search",
+                epo_candidate_policy=POLICY,
+                high_relevance=[{
+                    "doc_id": candidate_id,
+                    "doc_type": "patent",
+                    "title": f"Title {candidate_id}",
+                    "relevance_score": 0.85,
+                    "matched_features": ["F1"],
+                    "unmatched_features": [],
+                    "technical_field_match": True,
+                    "reason": "direct relation",
+                } for candidate_id in candidate_ids],
+                low_relevance=[],
+                not_relevant=[],
+                duplicate_doc_ids=[],
+                unassessed=[],
+                excluded_results=[],
+                new_candidate_doc_ids=candidate_ids,
+                need_fulltext=[],
+                optional_fulltext=[],
+            )
+            draft_path = root / attempt["attempt_dir"] / "result.preflight.json"
+            write_json(draft_path, screen)
+            state["running_tasks"] = [{
+                "task_key": key,
+                "agent": "screen",
+                "attempt_id": "attempt_001",
+                "attempt_dir": attempt["attempt_dir"],
+                "output_file": attempt["output_file"],
+                "input_files": list(attempt["input_files"]),
+                "status": "running",
+            }]
+            write_json(state_path, state)
+            draft_errors = VALIDATOR.validate_screen_attempt_draft(root, draft_path)
+            self.assertEqual(hard_errors(draft_errors), [], draft_errors)
+
+            output_path = root / attempt["output_file"]
+            write_json(output_path, screen)
+            task = state["tasks"][key]
+            task["selected_attempt"] = "attempt_001"
+            task["status"] = "completed"
+            attempt["status"] = "completed"
+            attempt["result_sha256"] = sha(output_path)
+            state["running_tasks"] = []
+            write_json(state_path, state)
+            selected_errors: list[str] = []
+            VALIDATOR._m4_validate_v2_screen_candidates(
+                root,
+                output_path,
+                state,
+                attempt,
+                screen,
+                selected_errors,
+            )
+            self.assertEqual(hard_errors(selected_errors), [], selected_errors)
+
+        # Keep the fixture's selected state available for the cross-batch
+        # assertion while also proving both selected Screen inputs passed.
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        second_key = screen_keys[1]
+        second_task = state["tasks"][second_key]
+        second_attempt = second_task["attempts"][0]
+        second_path = root / second_attempt["output_file"]
+        forged = json.loads(second_path.read_text(encoding="utf-8"))
+        forged["high_relevance"][0]["doc_id"] = ids[0]
+        forged["new_candidate_doc_ids"] = [ids[0]]
+        errors: list[str] = []
+        VALIDATOR._m4_validate_v2_screen_candidates(
+            root,
+            second_path,
+            state,
+            second_attempt,
+            forged,
+            errors,
+        )
+        self.assertTrue(hard_errors(errors))
+        self.assertTrue(any("fixed Search slice" in error or "exactly cover" in error for error in errors), errors)
+
+    def test_two_selected_screen_sources_bind_independent_fetch_and_compare_results(self):
+        workspace = EPO_ACCEPTANCE.EPOV4Workspace()
+        try:
+            workspace.assemble_and_publish_search()
+            workspace.select_search_and_register_screen()
+            workspace.initialize_publish_select_screen()
+            fetch_result, compare_info, fetch_path, fulltext_path = workspace.register_fetch_and_compare()
+            workspace.initialize_publish_select_compare(fetch_path, fulltext_path, compare_info)
+
+            state = EPO_ACCEPTANCE.read_json(workspace.state_path)
+            second_screen_rel = "attempts/screen_round_001/batch_002/attempt_001/result.json"
+            second_screen_path = workspace.root / second_screen_rel
+            second_screen = EPO_ACCEPTANCE.read_json(workspace.root / workspace.screen_rel)
+            second_screen["task_key"] = "screen:round_001:2"
+            second_screen["candidate_rankings"][0]["candidate_key"] = "EP789A1"
+            for field in ("high_relevance", "low_relevance", "not_relevant"):
+                for item in second_screen[field]:
+                    item["doc_id"] = "EP789A1"
+            second_screen["new_candidate_doc_ids"] = ["EP789A1"]
+            second_screen["need_fulltext"] = [{
+                "doc_id": "EP789A1",
+                "doc_type": "patent",
+                "source_round_id": "round_001",
+                "search_goal": "gap_search",
+                "d_result_file": second_screen_rel,
+            }]
+            second_screen["optional_fulltext"] = []
+            write_json(second_screen_path, second_screen)
+            state["tasks"]["screen:round_001:2"] = {
+                "agent": "screen",
+                "status": "completed",
+                "selected_attempt": "attempt_001",
+                "attempts": [{
+                    "attempt_id": "attempt_001",
+                    "status": "completed",
+                    "attempt_dir": str(second_screen_path.parent.relative_to(workspace.root)),
+                    "output_file": second_screen_rel,
+                    "result_sha256": sha(second_screen_path),
+                }],
+            }
+
+            fetch_key = "fetch_EP789A1"
+            fetch_rel = f"attempts/{fetch_key}/attempt_001/result.json"
+            fetch_dir = workspace.root / f"attempts/{fetch_key}/attempt_001"
+            fulltext_rel = f"attempts/{fetch_key}/attempt_001/fulltext.md"
+            fulltext = workspace.root / fulltext_rel
+            fulltext.parent.mkdir(parents=True, exist_ok=True)
+            fulltext.write_text("The document discloses 数据聚合 in its abstract.\n", encoding="utf-8")
+            second_fetch = copy.deepcopy(fetch_result)
+            second_fetch.update({
+                "task_key": fetch_key,
+                "doc_id": "EP789A1",
+                "file_path": fulltext_rel,
+                "d_result_file": second_screen_rel,
+                "attempt_id": "attempt_001",
+                "source_round_id": "round_001",
+                "char_count": len(fulltext.read_text(encoding="utf-8")),
+            })
+            second_fetch["attempts"][0]["source_url"] = "https://patents.google.com/patent/EP789A1/en"
+            second_fetch_path = workspace.root / fetch_rel
+            write_json(second_fetch_path, second_fetch)
+            fetch_attempt = {
+                "attempt_id": "attempt_001",
+                "status": "completed",
+                "input_origin": "screen_selected",
+                "attempt_dir": str(fetch_dir.relative_to(workspace.root)),
+                "output_file": fetch_rel,
+                "input_files": [second_screen_rel],
+                "artifact_files": [fulltext_rel],
+            }
+            state["tasks"][fetch_key] = {
+                "agent": "fetch",
+                "selected_attempt": "attempt_001",
+                "status": "completed",
+                "attempts": [fetch_attempt],
+            }
+            fetch_errors: list[str] = []
+            VALIDATOR.validate_fetch_attempt(
+                workspace.root,
+                fetch_dir,
+                second_fetch_path,
+                fetch_key,
+                "attempt_001",
+                fetch_attempt,
+                second_fetch,
+                fetch_errors,
+                state,
+            )
+            self.assertEqual(fetch_errors, [])
+
+            compare_key = "compare_EP789A1"
+            compare_rel = f"attempts/{compare_key}/attempt_001/result.json"
+            compare_dir = workspace.root / f"attempts/{compare_key}/attempt_001"
+            compare_attempt = {
+                "attempt_id": "attempt_001",
+                "status": "completed",
+                "attempt_dir": str(compare_dir.relative_to(workspace.root)),
+                "output_file": compare_rel,
+                "input_files": [
+                    "task_info.json",
+                    workspace.feature_rel,
+                    second_screen_rel,
+                    fetch_rel,
+                    fulltext_rel,
+                ],
+                "artifact_files": [],
+                "source_fetch_task_key": fetch_key,
+            }
+            state["tasks"][compare_key] = {
+                "agent": "compare",
+                "selected_attempt": "attempt_001",
+                "status": "completed",
+                "source_fetch_task_key": fetch_key,
+                "attempts": [compare_attempt],
+            }
+            second_compare = workspace.build_compare_draft(
+                compare_key,
+                compare_attempt,
+                second_fetch_path,
+                fulltext,
+            )
+            second_compare.update({
+                "task_key": compare_key,
+                "doc_id": "EP789A1",
+                "a_result_file": compare_rel,
+                "d_result_file": second_screen_rel,
+                "selected_fulltext_file": fulltext_rel,
+                "selected_fulltext_sha256": sha(fulltext),
+            })
+            second_compare_path = workspace.root / compare_rel
+            write_json(second_compare_path, second_compare)
+            compare_attempt["result_sha256"] = sha(second_compare_path)
+            write_json(workspace.state_path, state)
+
+            errors: list[str] = []
+            chain = VALIDATOR.validate_selected_compare_chain(
+                workspace.root,
+                state,
+                EPO_ACCEPTANCE.read_json(workspace.root / "task_info.json"),
+                errors,
+            )
+            self.assertIsNotNone(chain)
+            self.assertEqual(errors, [])
+            first_compare = EPO_ACCEPTANCE.read_json(
+                workspace.root / compare_info["attempt"]["output_file"]
+            )
+            self.assertEqual(first_compare["d_result_file"], workspace.screen_rel)
+            self.assertEqual(second_fetch["d_result_file"], second_screen_rel)
+            self.assertEqual(second_compare["d_result_file"], second_screen_rel)
+        finally:
+            workspace.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,9 +11,10 @@ Plan format::
     {"case_id": "demo", "cutoff": "20260101",
      "query": "(ti=machine learning AND ab=neural network)",
      "known_relevant_publication_ids": ["US20200123456A1"],
-     "max_results": 20}
+     "max_results": 160, "start_position": 1}
 
-``cutoff`` may be null. ``max_results`` defaults to 20 and is capped at 80.
+``cutoff`` may be null. ``max_results`` defaults to 160 and is capped at 160.
+``start_position`` is optional and defaults to 1 for an independent provider window.
 """
 
 from __future__ import annotations
@@ -34,9 +35,9 @@ from typing import Any
 
 
 SCHEMA = "epo-retrieval-benchmark-v1"
-PLAN_KEYS = {"case_id", "cutoff", "query", "known_relevant_publication_ids", "max_results"}
-DEFAULT_MAX_RESULTS = 20
-MAX_RESULTS = 80
+PLAN_KEYS = {"case_id", "cutoff", "query", "known_relevant_publication_ids", "max_results", "start_position"}
+DEFAULT_MAX_RESULTS = 160
+MAX_RESULTS = 160
 
 
 class BenchmarkError(ValueError):
@@ -115,7 +116,7 @@ def load_plan(path: Path) -> dict[str, Any]:
     plan = _read_json(path)
     if not isinstance(plan, dict):
         raise BenchmarkError("query plan must be a JSON object")
-    required = PLAN_KEYS - {"max_results"}
+    required = PLAN_KEYS - {"max_results", "start_position"}
     missing = required - set(plan)
     unknown = set(plan) - PLAN_KEYS
     if missing:
@@ -153,17 +154,25 @@ def load_plan(path: Path) -> dict[str, Any]:
     limit = plan.get("max_results", DEFAULT_MAX_RESULTS)
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_RESULTS:
         raise BenchmarkError(f"max_results must be an integer from 1 to {MAX_RESULTS}")
-    return {"case_id": case_id.strip(), "cutoff": cutoff, "query": query.strip(), "known_relevant_publication_ids": known_ids, "max_results": limit}
+    start_position = plan.get("start_position", 1)
+    if isinstance(start_position, bool) or not isinstance(start_position, int) or start_position < 1:
+        raise BenchmarkError("start_position must be a positive integer")
+    return {"case_id": case_id.strip(), "cutoff": cutoff, "query": query.strip(), "known_relevant_publication_ids": known_ids, "max_results": limit, "start_position": start_position}
 
 
 def _request(plan: dict[str, Any]) -> dict[str, Any]:
-    return {"query": plan["query"], "cutoff": plan["cutoff"] or "", "max_results": plan["max_results"]}
+    request = {"query": plan["query"], "cutoff": plan["cutoff"] or "", "max_results": plan["max_results"]}
+    if plan["start_position"] != 1:
+        request["start_position"] = plan["start_position"]
+    return request
 
 
 def _arguments(plan: dict[str, Any], case_root: Path, evidence_path: Path) -> dict[str, Any]:
     arguments: dict[str, Any] = {"keywords": plan["query"], "max_results": plan["max_results"], "workspace_root": str(case_root), "output_file": str(evidence_path)}
     if plan["cutoff"]:
         arguments["pub_date_before"] = plan["cutoff"]
+    if plan["start_position"] != 1:
+        arguments["start_position"] = plan["start_position"]
     return arguments
 
 
@@ -173,12 +182,17 @@ def _validate_evidence(path: Path, plan: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(request, dict) or not isinstance(value.get("results"), list):
         raise BenchmarkError("EPO SearchOutput is missing request/results")
     expected = {"original_keywords": plan["query"], "cutoff": plan["cutoff"] or "", "max_results": plan["max_results"], "output_path": str(path)}
+    if plan["start_position"] != 1:
+        expected["start_position"] = plan["start_position"]
     for field, wanted in expected.items():
         if request.get(field) != wanted:
             raise BenchmarkError(f"EPO SearchOutput request mismatch for {field}: expected {wanted!r}, got {request.get(field)!r}")
     total = value.get("total_results")
     if isinstance(total, bool) or not isinstance(total, int) or total < 0:
         raise BenchmarkError("EPO SearchOutput total_results is invalid")
+    provider_calls_used = value.get("provider_calls_used", 1)
+    if isinstance(provider_calls_used, bool) or not isinstance(provider_calls_used, int) or provider_calls_used < 1:
+        raise BenchmarkError("EPO SearchOutput provider_calls_used is invalid")
     return value
 
 
@@ -270,11 +284,15 @@ def _hits(evidence: dict[str, Any], known: list[str]) -> tuple[list[dict[str, An
 
 def _summary(plan: dict[str, Any], request: dict[str, Any], digest: str, evidence_path: Path, raw_path: Path, transcript_path: Path, evidence: dict[str, Any] | None, calls: list[dict[str, Any]], errors: list[str], elapsed_ms: float, reused: bool, run_path: Path, probe_root: Path, stderr_path: Path | None) -> dict[str, Any]:
     if evidence is None:
-        total, results, hits, missing, status = None, [], [], plan["known_relevant_publication_ids"], "error"
+        total, results, hits, missing, status, provider_calls_used = None, [], [], plan["known_relevant_publication_ids"], "error", None
+        continuation_error = None
     else:
         results, total = evidence["results"], evidence["total_results"]
         hits, missing = _hits(evidence, plan["known_relevant_publication_ids"])
-        status = "provider_failure" if evidence.get("status") == "failed" else "ok"
+        raw_status = evidence.get("status")
+        status = "provider_failure" if raw_status == "failed" else "partial" if raw_status == "partial" else "ok"
+        provider_calls_used = evidence.get("provider_calls_used", 1)
+        continuation_error = evidence.get("continuation_error")
     result: dict[str, Any] = {
         "schema_version": SCHEMA, "case_id": plan["case_id"], "request": request, "request_sha256": digest,
         "evidence_file": str(evidence_path), "raw_response_file": str(raw_path), "transcript_file": str(transcript_path),
@@ -283,8 +301,13 @@ def _summary(plan: dict[str, Any], request: dict[str, Any], digest: str, evidenc
         "known_relevant_publication_ids": plan["known_relevant_publication_ids"], "known_relevant_hits": hits,
         "known_relevant_hit_count": len(hits), "known_relevant_missing": missing, "errors": errors, "calls": calls,
         "call_count": len(calls), "search_call_count": sum(item.get("method") == "tools/call" for item in calls),
+        "provider_calls_used": provider_calls_used,
         "duration_ms": elapsed_ms, "summary_file": str(run_path),
     }
+    if continuation_error:
+        result["continuation_error"] = continuation_error
+    if evidence is not None and "retrieved_through" in evidence:
+        result["retrieved_through"] = evidence["retrieved_through"]
     if stderr_path:
         result["stderr_file"] = str(stderr_path)
     for key in ("evidence_file", "raw_response_file", "transcript_file", "stderr_file"):

@@ -81,7 +81,7 @@ This is the complete binding contract for the `screen` Codex custom agent. Use o
 - **三状态必须分离**：`is_valid_round` 只表示本轮执行、输入/证据链和结构校验完成且通过 hard validation；即使有效轮次有 0 个可行动候选，也可以为 `true`。`has_actionable_candidates` 才由 `high_relevance` / `low_relevance` / `need_fulltext` / `optional_fulltext` 派生。`gap_features_for_search` / `re_search_needed` 只表示仍有检索方向（`search_work_pending`），已被 accepted query 检索但没有披露不等于 coverage gap；`coverage_complete`/Judge blocker 只由 `unsearched_essential_feature_ids`、ungrounded/narrowing 质量障碍、明确 unavailable/unassessed/provider failure（且未进入 `need_fulltext`，或全文最终失败/放弃）或显式 coverage gap 派生。旧生产者的 `is_valid_round` 仅兼容读取并最多产生 warning，不得替代 actionability、coverage 或 max-round 计数。
 - 这三个 producer label 及 canonical `summary` 是可派生提示：缺失、类型错误或与候选分区/coverage observations 不一致只记录 warning；下游必须按实际队列、coverage observations 和 `re_search_needed` 重新派生。身份、分区互斥、accepted evidence、hash/cutoff 等底层证据错误仍是 hard；`re_search_needed` 与实质覆盖或检索方向不一致仍是 hard。
 - 旧 profile 的兼容读取仍可看到严格等于 `bool(high_relevance or low_relevance)` 这一历史定义，但新 profile 不得用它替代上述三状态派生。
-- 直接 EPO v4 的 Screen 输入是跨 query 去重后的整轮候选并集，最多 80 条；每次 provider call 默认 20 条，按整轮剩余名额调整。provider 成功且 raw `total_results >80` 仍可保留窗口，但必须使用 raw 机械生成的 `returned_results`/`truncated`，不能宣称穷尽。历史 EPO fallback 的旧窗口约束和 selected PatSnap v3 的每个 `query_id` 默认 1-100、合法解锁后 101-150 规则仅作兼容读取。这些是检索证据约束，不是另一套 `is_valid_round` 定义。
+- 新 `screen_batches_320_v1` 的直接 EPO Screen 输入是 Search 发布前已冻结、跨 query 去重后的整轮候选并集，最多 320 条；每个 Screen task 消费一个 coordinator 冻结的连续切片，最多 80 条，最多四个 task 并行。provider 的单次窗口最多 160（工具内部可为 100+60）；raw 的 `provider_calls_used`、绝对 `retrieved_through`、`returned_results`/`truncated` 只按工具事实读取，不能把未读范围宣称为穷尽。历史 EPO fallback 的旧窗口约束和 selected PatSnap v3 的每个 `query_id` 默认 1-100、合法解锁后 101-150 规则仅作兼容读取。这些是检索证据约束，不是另一套 `is_valid_round` 定义。
 
 有效轮次只表示该轮检索有信息价值，不等于发现了可破坏新颖性的文献。
 
@@ -108,10 +108,10 @@ This is the complete binding contract for the `screen` Codex custom agent. Use o
 - `re_search_needed` 只是摘要层建议，不能直接放行下一轮 `search`。协调者必须等待本轮 `fetch` / `compare` 完成，并结合 `compare` 的全文确认作最终决定。
 - **重搜建议**：如果需要重搜，必须提供具体理由和关键词调整建议（例如：“当前结果过于宽泛，建议增加技术特征 F2 以聚焦相关领域”）。
 - 输出 `coverage_observations`，明确本轮覆盖了哪些必要特征、仍有哪些关键特征没有被任何 accepted 查询覆盖。
-- 核验 search 的表达轨不是只看 `purpose` 标签：读取每条查询的 `expression_source` / `term_groups`，确认机器翻译轨确实使用 `translation_variants_en`，地道表达轨确实使用 `feature_native_en` / `synonyms_en`。真实忠实来源重合时不得编造差异；将轨道重合或未形成多样性覆盖记入 coverage/query diagnostics，并保持 `novelty_stop_blocker=true`，不能据此声称多样性覆盖。
+- 核验 search 的表达轨不是只看 `purpose` 标签：读取每条查询的 `expression_source` / `term_groups`，确认实际尝试的机器翻译轨使用 `translation_variants_en`，地道表达轨使用 `feature_native_en` / `synonyms_en`。真实忠实来源重合时不得编造差异；轨道未尝试、重合或未形成多样性覆盖都如实写入 coverage/query diagnostics，不补造 query，也不因建议轨未执行而虚报覆盖。
 - `coverage_observations` 必须包含 `machine_translation_track_attempted/accepted`、`native_expression_track_attempted/accepted`、`functional_chain_track_attempted/accepted` 和 `ungrounded_covered_feature_ids`。技术主题词不得被用于“隐含覆盖”没有直接词项或功能关系支撑的具体特征。
 - 当 `search_goal="novelty_search"` 时，必须输出 `novelty_stop_blocker`：若 `re_search_needed=true`、`unsearched_essential_feature_ids` 非空，或任一必要特征未被 accepted 查询覆盖，则为 `true`；否则为 `false`。该字段只阻止协调者过早终止，不代表法律结论。
-- 当机器翻译轨或地道表达轨没有 accepted 查询、两轨核心词组未实质区分、`query_diversity.claim_scope_recall_query_present=false`、存在 `narrowing_terms_required_by_all_accepted_queries`，或 `ungrounded_covered_feature_ids` 非空时，`novelty_stop_blocker` 必须为 true。`functional_chain` 在 novelty search 中没有 accepted 查询时同样阻止覆盖完成。
+- 当实际需要的表达轨没有 accepted 查询、两轨核心词组未实质区分、`query_diversity.claim_scope_recall_query_present=false`、存在 `narrowing_terms_required_by_all_accepted_queries`，或 `ungrounded_covered_feature_ids` 非空时，按 diagnostics 标记 `novelty_stop_blocker`/`re_search_needed`；建议轨未尝试本身不允许伪造 accepted，也不要求在已用尽 provider 预算后重复调用。`functional_chain` 的未尝试状态同样如实记录，并交由 coordinator 结合覆盖和预算决定后续方向。
 - 不要求固定最少轮次；是否达到覆盖和收敛条件由协调者根据 `workflow_state.json` 判断。
 
 ### 步骤 5：向协调者极简汇报（防挤爆上下文）
@@ -127,9 +127,10 @@ This is the complete binding contract for the `screen` Codex custom agent. Use o
 直接 EPO v4 的筛选输入和结果约束如下：
 
 - `input_search` 必须精确指向 state selected 的 Search v4 `result.json`，并以实际 SHA-256 绑定；Search 必须是同一 authoritative `round_id` 的 selected attempt。
-- `candidate_rankings` 只复制 accepted EPO raw `SearchOutput.results[*]` 的第一处 occurrence，顺序按 query 列表和 raw result 顺序保持稳定；每条 ranking 的 `provider` 固定为 `epo`，`candidate_key` 逐字等于 raw `id`，处理窗口内 `rank` 为 1–80，`evidence_file` 必须是 selected Search attempt 已登记的 evidence path。provider 成功但 `total_results >80` 的 query 仍可贡献窗口内候选，`returned_results`/`truncated` 必须与 raw 机械一致；不得把截断窗口写成穷尽。失败、zero-result query 不贡献候选；跨 query 重复候选只保留第一处 ranking。
-- Screen 只对 Search 已跨 query 去重后的候选分批读取约 10–20 篇完整摘要；同一 `candidate_key` 不因多条 query 重复阅读或重复输出。每篇保留 evidence pointer 和紧凑的相关性判断，不能在 agent 消息中打印全部摘要；完整 raw evidence 仍由其 immutable path 供下游复核。
-- EPO raw evidence 必须是 `evidence_schema_version: 3`，并验证 `request.normalized_cql`、cutoff、`max_results`、output path、query/request/raw hashes 及 `results[*].abstract`。摘要为空或 provider 无记录的候选只能进入 `unassessed` 或带 unavailable 原因的 `excluded_results`，仍可进入全文队列但不能改列为 `high_relevance` / `low_relevance` / `not_relevant`。
+- `candidate_rankings` 只复制 accepted EPO raw `SearchOutput.results[*]` 的第一处 occurrence，顺序按冻结 candidate input 保持稳定；每条 ranking 的 `provider` 固定为 `epo`，`candidate_key` 逐字等于 raw `id`，`rank` 必须保留所属 raw 的本地 rank（续取 raw 也保持工具返回的 1–160），不得按 batch 或跨 query 自行重编号；batch 序号由 candidate input 单独记录，每个 Screen 切片最多 80。`evidence_file` 必须是 selected Search attempt 已登记的 evidence path。provider 成功但对应 CQL 仍有未读范围时，`returned_results`/`truncated` 必须与 raw 机械一致；不得把截断窗口写成穷尽。失败、zero-result query 不贡献候选；跨 query 重复候选只保留第一处 ranking。
+- coordinator 先对当前 selected Search 运行 `python3 scripts/prepare_screen_batch.py --task "{workspace_root}" --round-id "{round_id}" --plan`，读取只读的 `candidate_count`/`batch_sizes`，登记 1–4 个有序 `screen_task_keys` 后，再对每个 registered attempt 运行 `python3 scripts/prepare_screen_batch.py --task "{workspace_root}" --task-key "{screen_task_key}" --attempt-id "{attempt_id}"`。Screen 只读取自己 attempt 的 `candidate_input.json`、指定 Feature 和 task info；不得按目录、query 或摘要自行重排/切分候选，也不得读取其他 batch 的输入。
+- Screen 只对自己的冻结切片读取完整摘要并输出紧凑相关性判断；同一 `candidate_key` 不因多条 query 重复阅读或重复输出。每篇保留 evidence pointer，不能在 agent 消息中打印全部摘要；完整 raw evidence 仍由其 immutable path 供下游复核。每个 Screen task 最多提出 2 个有具体理由的全文探索候选，coordinator 再按全案预算去重调度。每个 batch 保留自己的 `d_result_file` 直接供 Fetch/Compare，Screen 不生成跨 batch 的 LLM 汇总或全局重排名。
+- EPO raw evidence 必须是 `evidence_schema_version: 3`，并验证 `request.normalized_cql`、cutoff、`max_results`、output path 和 `results[*].abstract`。新 policy 的 query/request/raw hash 若由工具提供则保留，但不是新增接受门；摘要为空或 provider 无记录的候选只能进入 `unassessed` 或带 unavailable 原因的 `excluded_results`，仍可进入全文队列但不能改列为 `high_relevance` / `low_relevance` / `not_relevant`。
 - 六类候选分区保持互斥，`new_candidate_doc_ids` 与前三类精确并集；`need_fulltext` / `optional_fulltext` 的 pointer 必须回指当前 Screen 结果。`coverage_observations` 的轨道、accepted feature 和检索缺口只复用 selected Search v4 diagnostics，不从标题或说明书推导。
 - v4 结果禁止 `enriched_candidate_log`、`fallback_reason`、PatSnap ranking/provider 和任何 `patsnap_*` 字段。accepted 结果之后不得调用任何摘要工具；Screen 只筛选摘要并给出后续检索方向，不作法理判断。
 
@@ -238,7 +239,7 @@ v3 结果只增加最小 pointer，不复制事实；`prior_art_cutoff_date`、`
 | 0.4-0.6 | 摘要仅公开辅助特征、上位概念或合理代理线索，技术领域部分相关 | 可选获取 |
 | 0.0-0.4 | 技术领域不相关或技术方案完全不同 | 不获取 |
 
-没有明确的强候选但有值得探索的线索时，`novelty_search` 每轮最多直接选择 2 篇来自不同技术线索的 `need_fulltext`，并在 reason 中写明核心关系或代理信号；这些是实际全文探索队列，coordinator 应按该队列派发 Fetch/Compare，不再等待另一个“可选晋升”决定。没有合理线索时可以为 0 篇，不能为了填满名额虚增 `matched_features`。较弱但仍有记录价值的线索可留在 `optional_fulltext`，它不表示已经阅读全文。日期门、跨轮去重和候选身份仍必须满足，代理/部分公开不能直接记为 missing。
+没有明确的强候选但有值得探索的线索时，每个并行 Screen task 最多直接选择 2 篇来自不同技术线索的 `need_fulltext`，并在 reason 中写明核心关系或代理信号；coordinator 仍按全案全文预算和跨批次去重汇总，再派发 Fetch/Compare。未实际取全文的线索保持未处理，不能因并行 Screen 就声称全文已审查。没有合理线索时可以为 0 篇，不能为了填满名额虚增 `matched_features`。较弱但仍有记录价值的线索可留在 `optional_fulltext`，它不表示已经阅读全文。日期门、跨轮去重和候选身份仍必须满足，代理/部分公开不能直接记为 missing。
 
 #### `compare` 后缺口补充检索（`gap_search`）
 | 评分 | 条件 | 全文获取建议 |
@@ -265,7 +266,7 @@ v3 结果只增加最小 pointer，不复制事实；`prior_art_cutoff_date`、`
 ## 输出契约（严格 JSON 格式；历史/非 selected 或 novelty/common v2）
 
 `technical_field_match`、`technical_problem_match`、`technical_solution_match` 仅为检索结果排序备注；它们不构成 F 覆盖、缺失或 Judge 法律结论，且不得替代 selected Feature 的 `claim_quote`/Compare 矩阵。
-现代 v2（结果带 `epo_candidate_policy: "bounded_window_v1"`）必须读取所有 accepted raw 的完整窗口，先按候选 ID 跨 query 稳定去重，再将去重后的完整集合逐一分入 `high_relevance`、`low_relevance`、`not_relevant`、`duplicate_doc_ids`、`unassessed`、`excluded_results` 六类候选分区（空类也必须写 `[]`）；`preview` 只能用于展示，不能代替 raw 集合或省略未展示候选。`returned_results`、窗口计数与 `raw_sha256` 由短的只读脚本从不可变 raw 机械提取，不能由 LLM 手填；无 marker 的历史 v2 继续只读兼容。
+现代 v2（结果带 `epo_candidate_policy: "screen_batches_320_v1"`）由 coordinator/helper 读取 selected Search 的 accepted raw 窗口、按候选 ID 跨 query 稳定去重并冻结本批 `candidate_input.json`；Screen 只读取自己 attempt 的该输入文件，不读取整轮其他 batch 的 raw，也不自行重排。整轮最多 320、每个 Screen task 最多 80。将本批候选逐一分入 `high_relevance`、`low_relevance`、`not_relevant`、`duplicate_doc_ids`、`unassessed`、`excluded_results` 六类候选分区（空类也必须写 `[]`）；`preview` 只能用于展示，不能代替本批输入或省略本批候选。`returned_results`、`retrieved_through`、`truncated` 与 provider-call 计数由短的只读脚本从不可变 raw 机械提取，不能由 LLM 手填；无 marker 或历史 `bounded_window_v1` 的 v2 继续只读兼容。
 ```json
 {
   "retrieval_contract_version": 2,
@@ -274,7 +275,7 @@ v3 结果只增加最小 pointer，不复制事实；`prior_art_cutoff_date`、`
   "attempt_id": "{attempt_id}",
   "round_id": "round_001",
   "search_goal": "novelty_search",
-  "epo_candidate_policy": "bounded_window_v1",
+  "epo_candidate_policy": "screen_batches_320_v1",
   "target_features": [],
   "is_valid_round": true,
   "re_search_needed": true,

@@ -4,6 +4,52 @@ Baseline: `runtime/codex` at `30be91a3543ed2b9fbd50e436d21d32c3c4e7404`.
 All experiments and edits run in the isolated `codex/retrieval-recall` worktree.
 Existing case evidence and selected pointers are read-only.
 
+## User-selected revision: parallel Screen batches
+
+The initial default-20 / hard-round-80 proposal below was withdrawn after
+review with the user. The selected replacement is `screen_batches_320_v1`:
+
+- Start with a candidate budget of 160. Search may request more with a concrete
+  retrieval rationale, up to 320 distinct publication IDs in the round. The
+  coordinator owns the round budget and Screen scheduling; Screen contributes
+  feedback for subsequent searches rather than independently increasing it.
+  A tool request for 160 uses EPO ranges 1–100
+  and 101–160 as needed; it does not send an unsupported 160-record range to EPO.
+- A script deduplicates and partitions the completed Search candidate set into
+  batches of at most 80: 1–80 uses one Screen, 81–160 two, 161–240 three, and
+  241–320 four. Screens run in parallel and the final batch may be smaller.
+- Retrieval chunks and Screen batches are different: 100 + 60 retrieved
+  records become two 80-record Screen assignments after deduplication.
+- Each Screen receives only its own complete abstracts and preserves its own
+  downstream Fetch/Compare pointers. The coordinator combines concise results;
+  no additional LLM Screen reads the abstracts again.
+- Results beyond the chosen processing window remain unprocessed, not negative
+  evidence. Actual EPO range requests count toward the call budget. Expansion
+  finishes before Search publication and Screen dispatch, keeping each batch
+  tied to a fixed candidate set.
+- The new policy does not introduce raw-file hash gates. Publication numbers
+  identify and deduplicate candidates; existing historical contracts remain
+  readable under their recorded policies.
+
+The recorded 20-record experiments remain observations about those specific
+queries, not justification for a universal 20-record retrieval limit.
+
+### Retrieval and scheduling authority
+
+Search decides whether a further window or query direction has a technical
+reason to be read and requests expansion within the coordinator's round budget.
+The coordinator handles that request without another user approval step, while
+retaining the 320-candidate and six-provider-request ceilings. A large provider
+total alone is not evidence that expansion is useful. Screen reports relevance
+and missing-feature leads; it does not independently allocate retrieval budget.
+
+The sequence is Feature → Search and any justified expansion → published Search
+→ script-generated batches → parallel Screens → individual Fetch/Compare paths.
+For one large query, the first 160 positions require ranges 1–100 and 101–160.
+Continuing to 240 uses positions 161–240; continuing to 320 uses 161–260 and
+261–320. Continuation starts after the last retrieved provider position, which
+can differ from the number of unique publication IDs after deduplication.
+
 ## Questions and acceptance criteria
 
 The investigation separates provider retrieval, query acceptance, abstract
@@ -27,7 +73,7 @@ is not automatically a relevant positive.
    accounting and immutable attempts intact. PatSnap remains retired; Anna is
    unavailable and is not a test dependency.
 
-## Findings and implemented changes
+## Initial findings and first implementation
 
 - EPO searches technical terms in title/abstract. Full-text details
   should inform a retrieval hypothesis, not become an AND list that the
@@ -88,6 +134,21 @@ EPO's returned order must not be treated as a guarantee of relevance ranking.
 
 ### Balancing downstream context
 
+The revised adapter was also exercised live with the larger windows. The
+report/source/task query returned 160 of 297 results using two provider range
+requests. A separate continuation from position 161 returned the remaining
+137 using two further requests, with no overlapping publication IDs: 297
+distinct candidates overall. Passing those same raw files through the batch
+script's extraction produced sizes 80 + 80 + 80 + 57. The canonical query
+assembler and raw validator accepted both windows, counted four provider
+requests, and cleared the aggregate unread-result marker after position 297.
+The XML proxy returned all 109 results using two requests,
+and the UI relation returned all three using one. Their known related items
+remained at ranks 80, 18 and 2 in the initial windows. These checks establish
+window retrieval and continuation behavior, not aggregate recall or the
+relevance of all 297 documents. Actual Screen agent runs are not part of these
+adapter probes.
+
 The four final formulations (report/source relation, graph/partition relation,
 XML proxy and UI interface relation) were rerun with `max_results: 20`. All four
 known items remained in their returned windows. The four calls returned
@@ -96,16 +157,13 @@ earlier 80-record requests. This is a reduction in screening input for these
 specific queries, not a general claim about recall or an optimal universal
 window size.
 
-The production budget therefore applies to the whole handoff: default 20 per
-request, no more than 80 distinct accepted raw candidate IDs per Search round,
-and no more than six calls. Search reserves capacity for the required query
-directions and uses the remaining budget for useful refinements. It must not
-delete immutable raw records or omit returned candidates merely to pass the
-limit. Duplicate IDs across queries consume one candidate slot. Screen reads
-small batches of complete abstracts and emits compact judgments; limited
-exploratory full-text selection is capped at two promising candidates when no
-strong candidate is available. Unread windows and deferred directions are not
-negative evidence and do not establish exhaustive coverage.
+The first implementation used default 20 per request and a hard 80-candidate
+round cap. This was not sufficiently justified by the exploratory measurements.
+Reading small batches consecutively in the same Screen also does not reset its
+accumulated context. The user-selected revision above replaces these defaults
+with an initial budget of 160 candidates, expandable to 320, and one to four
+independent Screens of at most 80 candidates each. Unread windows and deferred directions remain unprocessed;
+they do not establish negative evidence or exhaustive coverage.
 
 For the XML case, the indexed abstract describes templates and structured data
 exchange rules but does not mention XML. The selected comparison locates XML in
@@ -157,12 +215,14 @@ truncation are derived from raw evidence; a truncated accepted query does not
 mean the complete result set was screened. The six-call budget, immutable raw
 evidence, claim anchors and selected-pointer validation remain in force.
 
-For marked v2 novelty/common rounds, Screen must classify the entire distinct
-accepted raw candidate set exactly once across its six outcome partitions;
+For new marked v2 novelty/common rounds, each Screen must classify its assigned
+distinct candidate batch exactly once across its six outcome partitions;
 the preview is not the candidate universe. Full-text queues must refer to that
-same set. v4 retains its raw ID/rank-bound handoff. v2 mechanical counts and
-hashes are extracted by a local script and verified against raw evidence;
-v4 uses the existing deterministic assembler.
+same batch. All batches together cover the accepted distinct candidate set. v4
+retains its raw ID/rank-bound handoff. The batch script extracts candidate
+counts and complete abstracts, while v4 uses the deterministic Search assembler.
+The new policy binds candidates by publication number without requiring a
+raw-file hash gate.
 
 ## Reproduction
 
@@ -174,7 +234,7 @@ response, hashes and candidate IDs and can rescore cached evidence without a
 second provider call. Use a fresh case ID when testing a changed adapter so a
 cached response from the previous adapter is not mistaken for a new execution.
 
-## Validation
+## Validation of the first implementation
 
 - Final integrated Python suite: **1,089 passed, 1 skipped, 777 subtests passed**.
   The first run omitted the existing web-history dependencies `markdownify`
@@ -192,6 +252,28 @@ Python suite command:
 uv run --no-project --with pytest --with requests --with httpx \
   --with markdownify --with warcio python -m pytest tests -q
 ```
+
+## Validation of the parallel-batch revision
+
+- Complete Python suite: **1,104 passed, 1 skipped, 777 subtests passed**.
+- The subsequently added production-entry integration module passed separately:
+  **4 tests and 2 subtests**. It exercises two v4 Screen drafts/selected results
+  at 130 and 160 candidates, two v2 batches at 81 candidates, cross-batch
+  rejection, and independent Screen-to-Fetch/Compare source pointers.
+- Batch helper tests cover 80, 81, 130, 160, 241 and 320 candidates; 321 is
+  rejected. They also cover explicit round selection when history exists and
+  the requirement that every sibling Screen be selected before closing a round.
+- EPO `go test ./...`, workflow static validation, TOML parsing, and
+  `git diff --check` passed. The Go tests include initial 100+60 retrieval,
+  continuation from 161 with both 80 and 160 requested records, stable PN
+  deduplication, and preservation of the first segment after continuation failure.
+- Live adapter probes and local replay of those actual responses are recorded
+  above and in `retrieval-recall-results.json`. No production Screen agent run
+  or overall recall percentage is claimed.
+
+The first integrated run exposed a legacy missing-Screen closure regression;
+it was fixed before the passing complete run. A documentation marker omitted
+during prompt edits was also restored and the static checks passed afterward.
 
 These checks verify request/response handling, policy binding and existing
 workflow compatibility. The complete Feature → Search → Screen → Fetch → Compare
