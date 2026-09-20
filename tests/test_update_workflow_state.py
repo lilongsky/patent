@@ -84,6 +84,140 @@ class WorkflowStateUpdateTest(unittest.TestCase):
         return state, task_key, payload
 
     @staticmethod
+    def write_web_search_service_failure_fixture(root: Path):
+        """Write one strict contract-6 service-failure result on a running task."""
+        task_key = "web_search:novelty_search"
+        attempt_dir = "attempts/web_search/attempt_001"
+        output_file = f"{attempt_dir}/result.json"
+        receipt_file = f"{attempt_dir}/evidence/q1.json"
+        query = "F1 public technical relation"
+        receipt = {
+            "schema_version": 1,
+            "evidence_schema_version": 1,
+            "provider": "minimax",
+            "tool": "mcp__minimax__web_search",
+            "recorded_at": "2026-09-21T00:00:00Z",
+            "query": query,
+            "query_sha256": hashlib.sha256(query.encode()).hexdigest(),
+            "provider_status": "error",
+            "outcome": "service_failure",
+            "organic": [],
+            "provider_raw": {"malformed": True},
+            "error": "MiniMax response organic field must be an array",
+        }
+        receipt_bytes = (json.dumps(receipt, sort_keys=True) + "\n").encode()
+        result = {
+            "retrieval_contract_version": 1,
+            "task_key": task_key,
+            "attempt_id": "attempt_001",
+            "round_id": "web_round_001",
+            "source": "web",
+            "search_goal": "novelty_search",
+            "gap_route_id": None,
+            "retrieval_target_feature_ids": ["F1"],
+            "prior_art_cutoff_date": "20240201",
+            "provider": "minimax",
+            "tool": "mcp__minimax__web_search",
+            "provider_status": "error",
+            "status": "failed",
+            "outcome": "service_failure",
+            "queries": [{
+                "query_id": "q1",
+                "query": query,
+                "status": "failed",
+                "outcome": "service_failure",
+                "receipt_file": receipt_file,
+                "receipt_sha256": hashlib.sha256(receipt_bytes).hexdigest(),
+                "candidates": [],
+            }],
+        }
+        result_bytes = (json.dumps(result, sort_keys=True) + "\n").encode()
+        attempt = {
+            "attempt_id": "attempt_001",
+            "status": "running",
+            "attempt_dir": attempt_dir,
+            "output_file": output_file,
+            "input_files": [],
+            "artifact_files": [receipt_file],
+            "runtime_task_id": "ses_web_1",
+            "runtime_generation": 1,
+        }
+        state = {
+            "revision": 1,
+            "contract_version": 6,
+            "prior_art_cutoff_date": "20240201",
+            "coverage_gap_exists": True,
+            "search_work_pending": False,
+            "search_loops": {"novelty_search": {"status": "completed"}},
+            "paper_search_loops": {"novelty_search": {"status": "completed"}},
+            "web_search_loops": {
+                "novelty_search": {
+                    "status": "running",
+                    "round_id": "web_round_001",
+                },
+            },
+            "web_search_rounds": {
+                "web_round_001": {
+                    "source": "web",
+                    "search_goal": "novelty_search",
+                    "retrieval_contract_version": 1,
+                    "web_search_task_key": task_key,
+                    "gap_route_id": None,
+                    "target_feature_ids": ["F1"],
+                    "result_file": output_file,
+                    "status": "running",
+                },
+            },
+            "gap_source_routes": {},
+            "tasks": {
+                "feature:round_001": {
+                    "agent": "feature",
+                    "status": "completed",
+                    "selected_attempt": "attempt_001",
+                    "attempts": [{
+                        "attempt_id": "attempt_001",
+                        "status": "completed",
+                        "attempt_dir": "attempts/feature/attempt_001",
+                        "output_file": "attempts/feature/attempt_001/result.json",
+                        "artifact_files": [],
+                    }],
+                },
+                task_key: {
+                    "agent": "search",
+                    "search_source": "web",
+                    "status": "running",
+                    "selected_attempt": None,
+                    "attempts": [attempt],
+                },
+            },
+            "running_tasks": [{
+                "task_key": task_key,
+                "agent": "search",
+                "attempt_id": "attempt_001",
+                "attempt_dir": attempt_dir,
+                "output_file": output_file,
+                "input_files": [],
+                "status": "running",
+                "runtime_task_id": "ses_web_1",
+                "runtime_generation": 1,
+            }],
+        }
+        (root / receipt_file).parent.mkdir(parents=True, exist_ok=True)
+        (root / receipt_file).write_bytes(receipt_bytes)
+        (root / output_file).write_bytes(result_bytes)
+        (root / "task_info.json").write_text(
+            json.dumps({"prior_art_cutoff_date": "20240201"}), encoding="utf-8"
+        )
+        feature_path = root / "attempts/feature/attempt_001/result.json"
+        feature_path.parent.mkdir(parents=True, exist_ok=True)
+        feature_path.write_text(json.dumps({
+            "retrieval_contract_version": 3,
+            "feature_scope": "claim_only",
+            "atomic_features": [{"id": "F1"}],
+        }), encoding="utf-8")
+        return state, task_key, result, output_file, result_bytes
+
+    @staticmethod
     def gap_route_state(*, contract_version=5, pending=False, routes=None):
         return {
             "revision": 1,
@@ -1026,6 +1160,84 @@ class WorkflowStateUpdateTest(unittest.TestCase):
 
                 self.assertEqual(state_path.read_bytes(), before_state)
                 self.assertEqual(output.read_bytes(), before_output)
+
+    def test_terminalize_web_search_service_failure_uses_strict_validator_and_preserves_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state, task_key, _result, output_file, output_bytes = self.write_web_search_service_failure_fixture(root)
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            before_state = state_path.read_bytes()
+
+            with self.assertRaisesRegex(ValueError, "output_file"):
+                UPDATER.terminalize_runtime_task(
+                    state_path, 1, task_key, "attempt_001", "ses_web_1", 1,
+                    "failed",
+                )
+            self.assertEqual(state_path.read_bytes(), before_state)
+            self.assertEqual((root / output_file).read_bytes(), output_bytes)
+
+            self.assertEqual(
+                UPDATER.terminalize_runtime_task(
+                    state_path, 1, task_key, "attempt_001", "ses_web_1", 1,
+                    "failed", True,
+                ),
+                2,
+            )
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            attempt = updated["tasks"][task_key]["attempts"][0]
+            self.assertEqual(updated["tasks"][task_key]["status"], "failed")
+            self.assertEqual(attempt["status"], "failed")
+            self.assertEqual(updated["running_tasks"], [])
+            self.assertEqual(
+                attempt["result_sha256"], hashlib.sha256(output_bytes).hexdigest()
+            )
+            self.assertEqual((root / output_file).read_bytes(), output_bytes)
+
+    def test_terminalize_web_search_service_failure_rejects_success_mixed_identity_hash_and_selection(self):
+        cases = {
+            "success": lambda state, result, attempt: (
+                result.update(provider_status="success", status="completed", outcome="accepted"),
+                result["queries"][0].update(status="completed", outcome="accepted"),
+            ),
+            "mixed_candidates": lambda state, result, attempt: result["queries"][0]["candidates"].append({
+                "candidate_id": "web:q1:0",
+                "title": "unbound",
+                "url": "https://example.test/unbound",
+                "snippet": "candidate",
+            }),
+            "wrong_identity": lambda state, result, attempt: result.update(attempt_id="attempt_002"),
+            "wrong_receipt_hash": lambda state, result, attempt: result["queries"][0].update(receipt_sha256="0" * 64),
+            "unregistered_receipt": lambda state, result, attempt: attempt.update(artifact_files=[]),
+            "receipt_path_escape": lambda state, result, attempt: result["queries"][0].update(receipt_file="../outside.json"),
+            "round_mismatch": lambda state, result, attempt: result.update(round_id="web_round_999"),
+            "wrong_result_hash": lambda state, result, attempt: attempt.update(result_sha256="0" * 64),
+            "selected": lambda state, result, attempt: state["tasks"][result["task_key"]].update(selected_attempt="attempt_001"),
+            "escaped_output": lambda state, result, attempt: (
+                attempt.update(output_file="../outside.json"),
+                state["running_tasks"][0].update(output_file="../outside.json"),
+            ),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                state, task_key, result, output_file, output_bytes = self.write_web_search_service_failure_fixture(root)
+                attempt = state["tasks"][task_key]["attempts"][0]
+                mutate(state, result, attempt)
+                (root / output_file).write_text(json.dumps(result, sort_keys=True) + "\n", encoding="utf-8")
+                state_path = root / "workflow_state.json"
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+                before_state = state_path.read_bytes()
+                before_output = (root / output_file).read_bytes()
+
+                with self.assertRaises(ValueError):
+                    UPDATER.terminalize_runtime_task(
+                        state_path, 1, task_key, "attempt_001", "ses_web_1", 1,
+                        "failed", True,
+                    )
+                self.assertEqual(state_path.read_bytes(), before_state)
+                if (root / output_file).exists():
+                    self.assertEqual((root / output_file).read_bytes(), before_output)
 
     def test_terminalize_validated_patent_failure_preserves_immutable_result(self):
         for mode in ("comparative_docs", "target_patent"):

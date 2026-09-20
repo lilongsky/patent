@@ -1,5 +1,7 @@
 # Attempt Recovery Contract
 
+WebSearch 的合法失败结果也需要显式终态入口。协调者确认原 native runtime 已结束后，可对未选中的 bound running attempt 使用 `--terminalize-runtime --terminal-status failed --allow-existing-invalid-output`。该例外只接受既有 WebSearch validator 验证通过、与 task/attempt/round 和不可变 receipt 精确绑定的 `status=failed`、`outcome=service_failure`、无候选结果。helper 保留 result/receipt 字节、登记实际结果 SHA、保存原 running marker 并清除该 marker；不选择、不重试、不推断运行时状态，也不自动改变来源进度或调用计数。协调者随后通过受检事务登记 round 和来源终态。失败的本地 MCP 调用与 provider HTTP 请求分别计数；缺少 API key 而未发出请求时 provider 调用为零，绝不能记为零命中检索。
+
 新 profile 的 state、round 和 search/paper/screen/pscreen attempt 必须记录 `provider_calls_used`、`attempts_used`、`completed_substantive_rounds`；格式或 schema 失败只增加尝试计数，不增加业务轮。
 
 每个新的 agent invocation 只创建并绑定一个不可变 attempt。唯一的恢复例外是 runtime 已确认终止、checkpoint 指示可恢复且 attempt 状态为 `interrupted`：协调者用原 runtime tuple 原子恢复同一 attempt；恢复 marker 后，若尚无正式 output，才通过原生现有会话发送继续/续接指令，让原 session 继续执行；已有正式 output 时直接交原 validator/candidate gate，不唤醒 agent；不新启动第二个 agent，也不创建替代 attempt。逻辑任务与物理执行分离：
