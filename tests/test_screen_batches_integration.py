@@ -282,6 +282,151 @@ class ScreenBatchIntegrationTest(unittest.TestCase):
                 finally:
                     shutil.rmtree(workspace.root)
 
+    def test_v4_gap_round_can_register_search_before_screen_plan(self):
+        """A fresh gap Search may run before its selected result determines batches."""
+        workspace = V4BatchWorkspace(160)
+        root = workspace.root
+        self.addCleanup(shutil.rmtree, root)
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+
+        # Reuse the valid assembler fixture, but make its only round the fresh
+        # round under test.  The Search result remains a real v4 EPO fixture;
+        # only its state identity is advanced to round_002.
+        round_state = state["rounds"].pop("round_001")
+        round_state.update(
+            status="running",
+            business_round_completed=False,
+            substantive_round_completed=False,
+            search_goal="gap_search",
+            retrieval_contract_version=4,
+            search_task_key="search:round_002",
+        )
+        round_state.pop("screen_task_keys", None)
+        round_state.pop("screen_task_key", None)
+        state["rounds"]["round_002"] = round_state
+        search_task = state["tasks"].pop("search:round_001")
+        search_task.update(
+            status="running",
+            selected_attempt=None,
+            round_id="round_002",
+            search_goal="gap_search",
+        )
+        search_task["attempts"][0].update(
+            status="running",
+            round_id="round_002",
+            search_goal="gap_search",
+        )
+        state["tasks"]["search:round_002"] = search_task
+        for task_key in list(state["tasks"]):
+            if task_key.startswith("screen:"):
+                state["tasks"].pop(task_key)
+
+        route = state["gap_source_routes"]["gap_route_001"]
+        route.update(status="running", completion_reason=None)
+        route["source_progress"].update(patent="running", paper="not_started")
+        state["search_loops"]["gap_search"] = {
+            "status": "running",
+            "round_id": "round_002",
+            "source": "patent",
+            "termination_reason": None,
+        }
+        state.update(
+            current_patent_gap_round_id="round_002",
+            coverage_gap_exists=True,
+            search_gap_exists=True,
+            search_work_pending=True,
+            search_gap_source_files=["gap-source.json"],
+        )
+        search_attempt = search_task["attempts"][0]
+        state["running_tasks"] = [{
+            "task_key": "search:round_002",
+            "agent": "search",
+            "attempt_id": "attempt_001",
+            "attempt_dir": search_attempt["attempt_dir"],
+            "output_file": search_attempt["output_file"],
+            "input_files": search_attempt["input_files"],
+            "status": "running",
+        }]
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        # Explicit empty keys are still invalid, even in this open checkpoint.
+        state["rounds"]["round_002"]["screen_task_keys"] = []
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("current round requires one to four" in error for error in errors), errors)
+        state["rounds"]["round_002"].pop("screen_task_keys")
+
+        # Select the valid Search result and validate the still-open state
+        # before any Screen keys are registered.
+        result_path = root / search_attempt["output_file"]
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        result.update(task_key="search:round_002", round_id="round_002")
+        result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        state["tasks"]["search:round_002"]["selected_attempt"] = "attempt_001"
+        state["tasks"]["search:round_002"]["status"] = "completed"
+        search_attempt.update(status="completed", result_sha256=sha(result_path))
+        state["running_tasks"] = []
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        plan = BATCH.prepare(root, "", "", plan=True)
+        self.assertEqual(plan["round_id"], "round_002")
+        self.assertEqual(plan["batch_count"], 2)
+        self.assertEqual(plan["batch_sizes"], [80, 80])
+
+        # Register the planned Screen attempts, then materialize each real
+        # candidate_input and validate the state after both transitions.
+        keys = ["screen:round_002:1", "screen:round_002:2"]
+        state["rounds"]["round_002"]["screen_task_keys"] = keys
+        state["running_tasks"] = []
+        for index, task_key in enumerate(keys, start=1):
+            attempt_dir = f"attempts/screen_round_002/batch_{index}/attempt_001"
+            output_file = f"{attempt_dir}/result.json"
+            attempt = {
+                "attempt_id": "attempt_001",
+                "status": "running",
+                "attempt_dir": attempt_dir,
+                "output_file": output_file,
+                "input_files": [],
+                "artifact_files": [],
+                "runtime_task_id": f"runtime-screen-{index}",
+                "runtime_generation": 1,
+            }
+            state["tasks"][task_key] = {
+                "agent": "screen",
+                "status": "running",
+                "round_id": "round_002",
+                "search_goal": "gap_search",
+                "selected_attempt": None,
+                "attempts": [attempt],
+            }
+            state["running_tasks"].append({
+                "task_key": task_key,
+                "agent": "screen",
+                "attempt_id": "attempt_001",
+                "attempt_dir": attempt_dir,
+                "output_file": output_file,
+                "input_files": [],
+                "runtime_task_id": f"runtime-screen-{index}",
+                "runtime_generation": 1,
+                "status": "running",
+            })
+            (root / attempt_dir).mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        for task_key in keys:
+            prepared = BATCH.prepare(root, task_key, "attempt_001")
+            attempt = state["tasks"][task_key]["attempts"][0]
+            attempt["input_files"] = prepared["input_files"]
+            marker = next(item for item in state["running_tasks"] if item["task_key"] == task_key)
+            marker["input_files"] = prepared["input_files"]
+        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
     def test_v4_screen_rejects_candidate_from_the_other_batch(self):
         workspace = V4BatchWorkspace(130)
         try:

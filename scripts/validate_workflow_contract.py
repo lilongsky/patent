@@ -4826,6 +4826,20 @@ def _m4_current_gap_pointer(
     for agent, field in (("search", "search_task_key"), ("screen", "screen_task_key")):
         if agent == "screen" and current.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
             task_keys = _m4_round_task_keys(current, agent)
+            # A new bounded Search round is registered before its Search
+            # result exists, so the coordinator cannot know the candidate
+            # count (and therefore cannot register Screen batches) yet.
+            # Keep this open pre-plan state valid both before Search is
+            # selected and after selection while the coordinator is about to
+            # run --plan; still reject an explicitly supplied empty/invalid
+            # key list and require full batch registration once the round is
+            # closed.
+            if (
+                "screen_task_keys" not in current
+                and current.get("screen_task_key") is None
+                and not require_closed
+            ):
+                continue
             require(
                 1 <= len(task_keys) <= 4 and len(task_keys) == len(set(task_keys)),
                 f"{result_path}: screen_batches_320_v1 current round requires one to four unique screen_task_keys",

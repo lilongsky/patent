@@ -69,7 +69,7 @@ python3 scripts/validate_workflow_contract.py \
   --publish-search-attempt-draft "{absolute_attempt_dir}/result.preflight.json"
 ```
 
-发布成功并由 coordinator 选择后，Search 的顺序、raw pointer、rank、公开日和可用性信息视为冻结事实。发布前不要预填未知数量的 `screen_task_keys`。
+发布成功并由 coordinator 选择后，Search 的顺序、raw pointer、rank、公开日和可用性信息视为冻结事实。发布前不要预填未知数量的 `screen_task_keys`：新轮和 Search 已选用、尚未计算批次的开放中间态均省略该字段，不填空数组。批次计划完成后再登记完整键列表；关闭轮次仍须满足全部批次与全文确认要求。
 
 ### 2. 冻结后计算 Screen 批次
 
