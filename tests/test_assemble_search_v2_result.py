@@ -269,6 +269,10 @@ class SearchV2AssemblyTests(unittest.TestCase):
         self.assertFalse(self.output.exists(), "assemble() must not install a draft")
 
     def test_unavailable_positions_make_mixed_v2_result_partial_and_reach_screen_diagnostics(self):
+        state_path = self.root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"][self.task_key]["attempts"][0].pop("failure")
+        self._write_json(state_path, state)
         raw_path = self.root / "attempts/search_round_001/attempt_001/evidence/q_native.json"
         self._write_json(
             raw_path,
@@ -289,6 +293,7 @@ class SearchV2AssemblyTests(unittest.TestCase):
         self.assertEqual(native["outcome"], "accepted")
         self.assertEqual(native["unavailable_positions"], [2, 4])
         self.assertEqual(result["status"], "partial")
+        self.assertNotIn("runtime_failure", result)
         self.assertEqual(result["epo_results"]["count"], 6)
         self.assertEqual(
             result["query_diagnostics"]["unavailable_positions"],
@@ -392,7 +397,10 @@ class SearchV2AssemblyTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["epo_results"]["count"], 0)
         self.assertEqual(result["query_diagnostics"]["unavailable_positions"][0]["positions"], list(range(1, 9)))
-        self.assertEqual(attempt["completed_substantive_rounds"], 0)
+        attempt["completed_substantive_rounds"] = 1
+        self._write_json(state_path, state)
+        with self.assertRaisesRegex(SUBJECT.AssemblyError, "completed_substantive_rounds"):
+            self._assemble()
 
     def test_install_is_immutable_and_does_not_clobber(self):
         result = self._assemble()
