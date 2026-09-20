@@ -70,7 +70,7 @@ This is the complete binding contract for the `screen` Codex custom agent. For `
 `attempt_dir` 与 `output_file` 必须使用协调者已登记且 helper verify 通过的精确路径；不得自行创建新 attempt、复用或覆盖已有 `output_file`。若正式 `output_file` 已存在，报告 `output_collision` 并停止；只能编辑 helper 固定的 preflight draft。
 
 ### 步骤 1：读取环境
-1. 按上面的输入规则读取 `c_result_file` 的必要元数据。新策略从 `candidate_input_file` 读取本批完整摘要和 `candidate_rankings`，不打开整轮 raw 或其他批次的候选；完整 raw 的核验由 helper/validator 机械执行。
+1. 按上面的输入规则读取 `c_result_file` 的必要元数据。新策略从 `candidate_input_file` 读取本批完整摘要和 `candidate_rankings`，不打开整轮 raw 或其他批次的候选；完整 raw 的核验由 helper/validator 机械执行。跨 query、跨批次的公开号去重也已经由分批脚本完成，不要再打开兄弟批次的 candidate_input 或 Screen result 做交叉核验；跨轮重复只依据任务显式传入的 `known_doc_ids` 判断。
 2. 仅历史策略读取其 publication-number handoff、enriched candidate log 或 EPO raw evidence，获得该历史合同的候选集合。所有 raw、handoff 和 enriched log 均不可变；不得把 Search/Screen 的 accepted、total、cap、query hash 或 provider success 重新写成竞争真相。
 3. 读取任务指定的 `feature_result_file` 和 `task_info_file`。
 4. 从本轮 `c_result_file` 的 `search_goal` 判断筛选目标：`novelty_search` / `gap_search` / `common_knowledge_evidence`。`screen` 只做摘要层面的候选过滤，不作新颖性/创造性法律判断。
@@ -239,6 +239,8 @@ v3 结果只增加最小 pointer，不复制事实；`prior_art_cutoff_date`、`
 | 0.6-0.8 | 摘要公开一个核心关系或多个相近线索，技术领域部分重叠，值得全文核实 | 建议获取 |
 | 0.4-0.6 | 摘要仅公开辅助特征、上位概念或合理代理线索，技术领域部分相关 | 可选获取 |
 | 0.0-0.4 | 技术领域不相关或技术方案完全不同 | 不获取 |
+
+先逐篇判定相关性，再由 coordinator 分配全文预算；`low_relevance` / `optional_fulltext` 不是前二名列表，不得为凑到两篇而把其余相关线索放入 `not_relevant`。若摘要在相近技术场景中已出现权利要求有依据的动作—对象关系或多个相互关联的代理线索，即使具体应用名称不同、未写出完整目标链，也应保留为低相关线索并在 `reason` 写明已见关系与尚未公开部分。不能仅因未出现目标方案的全部步骤或某个更细的实施限定就否定已出现的技术子链；只有孤立通用词相同、没有可辨认技术关系时仍可判为不相关。此规则不提高全文证据等级，也不要求无依据的特征匹配。
 
 没有明确的强候选但有值得探索的线索时，新 `screen_batches_320_v1` 的每个 Screen 将线索放入 `optional_fulltext`，在对应 `low_relevance` 等相关性条目的 `reason` 中写明核心关系或代理信号（全文队列只保留规定的指针字段），不直接列为 `need_fulltext`。coordinator 等待所有批次 selected，确认全轮没有明确强候选后，从不同技术线索中合计选择最多 2 篇派发 Fetch/Compare；这是整轮探索额度，与 Screen 数量无关，不限制强候选的正常全文队列。被选中的 optional 候选纳入本轮 Fetch/Compare 等待范围，仍回指原 Screen，不能修改已发布的结果。历史单 Screen 策略仍可在同一轮最多选择 2 篇探索性 `need_fulltext`。未选择或未实际完成全文/Compare 的线索保持未处理；没有合理线索时可以为 0 篇，不能为了填满名额虚增 `matched_features`。日期门、跨轮去重和候选身份仍必须满足，代理/部分公开不能直接记为 missing。
 
@@ -429,10 +431,10 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "epo",
   "--",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
+  "mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
 ]
 env_vars = ["EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"]
 omit_tools_from = ["deferred"]

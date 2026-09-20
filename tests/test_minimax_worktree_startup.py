@@ -31,11 +31,15 @@ class MiniMaxWorktreeStartupTest(unittest.TestCase):
             fake_home = sandbox / "home"
             fake_bin = sandbox / "bin"
             capture = sandbox / "capture"
+            events = sandbox / "events"
             gateway_env = fake_home / ".config" / "patent-ccload" / "patent.env"
             fake_codex = fake_bin / "codex"
+            fake_go = fake_bin / "go"
             fake_start = checkout / "scripts" / "start_patent_codex.sh"
+            fake_build = checkout / "scripts" / "build_epo_mcp.sh"
             fake_local_env = checkout / ".codex" / "mcp.local.env"
             fake_agents = checkout / ".codex" / "agents"
+            fake_epo_root = checkout / "mcp_servers_mac" / "epo-ops-mcp"
             roles = {
                 "amendment-review",
                 "compare",
@@ -54,7 +58,12 @@ class MiniMaxWorktreeStartupTest(unittest.TestCase):
             fake_bin.mkdir()
             fake_start.parent.mkdir(parents=True)
             fake_agents.mkdir(parents=True)
+            fake_epo_root.mkdir(parents=True)
             shutil.copy2(START, fake_start)
+            shutil.copy2(ROOT / "scripts" / "build_epo_mcp.sh", fake_build)
+            (fake_epo_root / "go.mod").write_text(
+                "module test-epo-mcp\n\ngo 1.25\n", encoding="utf-8"
+            )
             for role in roles:
                 (fake_agents / f"{role}.toml").write_text(
                     f"# dummy role config for {role}\n", encoding="utf-8"
@@ -64,8 +73,33 @@ class MiniMaxWorktreeStartupTest(unittest.TestCase):
             )
             gateway_env.write_text("CCLOAD_API_KEY=unit-test-placeholder\n", encoding="utf-8")
             gateway_env.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            fake_go.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "build_root = Path(args[args.index('-C') + 1]).resolve()\n"
+                "output = Path(args[args.index('-o') + 1]).resolve()\n"
+                "capture = Path(os.environ['CAPTURE_FILE'])\n"
+                "(Path(str(capture) + '.build-cwd')).write_text(\n"
+                "    str(Path.cwd().resolve()) + '\\n', encoding='utf-8'\n"
+                ")\n"
+                "(Path(str(capture) + '.build-argv')).write_text(\n"
+                "    '\\n'.join(args) + '\\n', encoding='utf-8'\n"
+                ")\n"
+                "with Path(os.environ['EVENT_FILE']).open('a', encoding='utf-8') as stream:\n"
+                "    stream.write('build\\n')\n"
+                "if build_root != output.parent.resolve():\n"
+                "    raise SystemExit('fake go received an unexpected output directory')\n"
+                "output.write_text('#!/bin/sh\\nexit 0\\n', encoding='utf-8')\n"
+                "output.chmod(0o755)\n",
+                encoding="utf-8",
+            )
+            fake_go.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
             fake_codex.write_text(
                 "#!/bin/sh\n"
+                "printf 'codex\\n' >> \"$EVENT_FILE\"\n"
                 "printf '%s\\n' \"$PWD\" > \"$CAPTURE_FILE.cwd\"\n"
                 ": > \"$CAPTURE_FILE.argv\"\n"
                 "for arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"$CAPTURE_FILE.argv\"; done\n"
@@ -80,6 +114,7 @@ class MiniMaxWorktreeStartupTest(unittest.TestCase):
                     "HOME": str(fake_home),
                     "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                     "CAPTURE_FILE": str(capture),
+                    "EVENT_FILE": str(events),
                 }
             )
             completed = subprocess.run(
@@ -95,8 +130,23 @@ class MiniMaxWorktreeStartupTest(unittest.TestCase):
             child_cwd = (sandbox / "capture.cwd").read_text(encoding="utf-8").strip()
             argv = (sandbox / "capture.argv").read_text(encoding="utf-8").splitlines()
             codex_home = (sandbox / "capture.codex_home").read_text(encoding="utf-8").strip()
+            build_cwd = (sandbox / "capture.build-cwd").read_text(encoding="utf-8").strip()
+            build_argv = (sandbox / "capture.build-argv").read_text(encoding="utf-8").splitlines()
+            event_log = events.read_text(encoding="utf-8").splitlines()
 
             self.assertEqual(Path(child_cwd).resolve(), checkout.resolve())
+            self.assertEqual(Path(build_cwd).resolve(), checkout.resolve())
+            self.assertEqual(event_log, ["build", "codex"])
+            self.assertEqual(
+                Path(build_argv[build_argv.index("-C") + 1]).resolve(),
+                fake_epo_root.resolve(),
+            )
+            self.assertEqual(
+                Path(build_argv[build_argv.index("-o") + 1]).resolve(),
+                (fake_epo_root / "epo-ops-mcp").resolve(),
+            )
+            self.assertTrue((fake_epo_root / "epo-ops-mcp").is_file())
+            self.assertTrue(os.access(fake_epo_root / "epo-ops-mcp", os.X_OK))
             self.assertEqual(Path(codex_home).resolve(), (fake_home / ".codex-patent-cli").resolve())
             self.assertIn("--profile", argv)
             self.assertIn("patent", argv)

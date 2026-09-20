@@ -29,6 +29,11 @@ CHECKOUT_RELATIVE_MCP_SERVERS = {
     "aminer_mcp": ("aminer", "mcp_servers_mac"),
 }
 
+EPO_CONFIGS = (
+    ROOT / ".codex" / "config.toml",
+    *sorted((ROOT / ".codex" / "agents").glob("*.toml")),
+)
+
 
 def _configured_aminer(path: Path) -> dict:
     config = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -42,6 +47,32 @@ def _configured_servers(path: Path) -> dict[str, dict]:
     servers = config.get("mcp_servers", {})
     assert isinstance(servers, dict), path
     return servers
+
+
+def test_epo_configs_follow_the_active_checkout():
+    """EPO registrations must launch the binary built by this checkout."""
+
+    expected_launcher = "scripts/mcp_launcher.py"
+    expected_binary = "mcp_servers_mac/epo-ops-mcp/epo-ops-mcp"
+    for path in EPO_CONFIGS:
+        server = _configured_servers(path).get("epo")
+        if server is None:
+            continue
+        args = list(server["args"])
+        assert args[:3] == [expected_launcher, "epo", "--"], path
+        assert args[3] == expected_binary, path
+        assert all(not Path(arg).is_absolute() for arg in args), path
+        assert all("/Users/longskyli/Desktop/Codex/patent/" not in arg for arg in args), path
+
+
+def test_patent_startup_rebuilds_epo_before_codex():
+    """Startup must rebuild the checkout-local EPO binary before exec."""
+
+    script = (ROOT / "scripts" / "start_patent_codex.sh").read_text(encoding="utf-8")
+    build_call = '"$patent_root/scripts/build_epo_mcp.sh"'
+    assert build_call in script
+    assert script.index('cd "$patent_root"') < script.index(build_call)
+    assert script.index(build_call) < script.index('exec codex ')
 
 
 def test_active_aminer_configs_use_root_bound_launcher_and_uv_directory():

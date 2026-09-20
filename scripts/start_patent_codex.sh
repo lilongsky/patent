@@ -22,6 +22,7 @@ if [[ -z "$CCLOAD_API_KEY" ]]; then
 fi
 export CODEX_HOME="$HOME/.codex-patent-cli"
 cd "$patent_root"
+"$patent_root/scripts/build_epo_mcp.sh"
 # The installed profile historically points every specialist at the original
 # checkout. Keep the profile/model selection in CODEX_HOME, but override only
 # the role config paths for this checkout on the CLI invocation. This avoids

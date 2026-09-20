@@ -260,11 +260,10 @@ cd patent
 
 DeepSeek-OCR-2 MCP 与 PaddleOCR-VL 暴露相同的 `paddleocr_vl` 工具输入和输出契约，二者都必须接收绝对 `workspace_root`。其输出优先保留 LaTeX 公式和 HTML 表格，不保障普通图片解析。LM Studio API 不可达时，备用 MCP 先用 LM Studio 0.4.21+2 支持的 `lms server start --port ... --bind 127.0.0.1` 启动本地服务；CLI 不可用时再尝试打开已安装的 LM Studio 应用，并轮询 API 就绪。默认上下文为 16384（可用 `LMSTUDIO_OCR_CONTEXT_LENGTH` 调整），`max_tokens` 保持 4096。已加载的目标模型实例直接复用；只有本次 MCP 自己加载的实例才在整份 OCR 完成后卸载，绝不卸载预先加载的实例。
 
-构建 EPO MCP：
+启动器每次使用 Go 构建缓存，从当前 checkout 构建 EPO MCP 后再启动 Codex；首次克隆或切换分支后不会复用旧 checkout 的二进制。根配置与 specialist 的 EPO 注册都使用当前 checkout 的相对路径。也可以在仓库根目录单独检查构建：
 
 ```bash
-cd mcp_servers_mac/epo-ops-mcp
-go build -o epo-ops-mcp .
+./scripts/build_epo_mcp.sh
 ```
 
 如启用论文分支，另行准备 Anna's Archive MCP 二进制并放到 settings 指定路径。
