@@ -730,6 +730,31 @@ class EPOV4RepairAcceptanceTest(unittest.TestCase):
         self.assertTrue(any("producer label advisory:" in error for error in errors), errors)
         self.assertIsNotNone(cache.get((workspace.search_key, workspace.attempt_id, True)))
 
+    def test_v4_invalid_purpose_reports_observed_and_allowed_values(self):
+        workspace = self.workspace()
+        search = workspace.assemble_and_publish_search()
+        search["search_queries"]["epo"][0]["purpose"] = "target_feature_proximity"
+        state = read_json(workspace.state_path)
+        search_task = state["tasks"][workspace.search_key]
+        errors: list[str] = []
+        VALIDATOR.validate_search_v4_attempt(
+            workspace.root,
+            workspace.search_dir,
+            workspace.search_dir / "result.json",
+            workspace.search_key,
+            workspace.attempt_id,
+            search_task,
+            search_task["attempts"][0],
+            state,
+            search,
+            errors,
+        )
+        invalid = next(error for error in errors if "query purpose is invalid" in error)
+        self.assertIn("observed='target_feature_proximity'", invalid)
+        self.assertIn("allowed=", invalid)
+        for purpose in VALIDATOR.V4_QUERY_PURPOSES:
+            self.assertIn(purpose, invalid)
+
     def test_v4_screen_publishes_textual_target_feature_signal(self):
         workspace = self.workspace(raw_specs=[{
             "purpose": "machine_translation_proximity",

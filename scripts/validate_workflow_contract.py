@@ -7965,7 +7965,12 @@ def validate_search_v4_attempt(
         require(isinstance(query_id, str) and bool(query_id) and query_id not in query_by_id, f"{qlabel}: query_id must be unique and non-empty", errors)
         basis = query.get("basis_feature_ids")
         require(is_unique_string_list(basis) and set(basis) <= set(retrieval_targets), f"{qlabel}: basis_feature_ids must stay inside retrieval targets", errors)
-        require(query.get("purpose") in V4_QUERY_PURPOSES, f"{qlabel}: query purpose is invalid", errors)
+        purpose = query.get("purpose")
+        require(
+            isinstance(purpose, str) and purpose in V4_QUERY_PURPOSES,
+            f"{qlabel}: query purpose is invalid (observed={purpose!r}; allowed={sorted(V4_QUERY_PURPOSES)!r})",
+            errors,
+        )
         if isinstance(query_id, str) and query_id and query_id not in query_by_id:
             query_by_id[query_id] = query
     require(set(query_by_id) == {call.get("query_id") for call in calls if isinstance(call, dict)}, f"{label}: epo_calls must cover each canonical EPO query exactly", errors)

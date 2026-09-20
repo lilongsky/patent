@@ -923,6 +923,13 @@ class RetrievalContractValidationTest(unittest.TestCase):
         self.assertNotIn("P002 中文+英文完成", search)
         self.assertIn("current_patent_gap_round_id", screen)
 
+    def test_search_prompt_uses_current_gap_purposes_and_raw_cql_binding(self):
+        search = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
+        self.assertNotIn("target_feature_proximity", search)
+        for purpose in ("gap_feature_proximity", "gap_feature_proxy", "gap_technical_relation"):
+            self.assertIn(purpose, search)
+        self.assertIn("逐字符复制工具实际写入 raw 的 `normalized_cql`", search)
+
     def test_search_v2_example_is_semantic_handoff_not_formal_result(self):
         """The v2 example must stay within the assembler-owned plan contract."""
         search = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
