@@ -361,6 +361,12 @@ M4_SCREEN_OPTIONAL_KEYS = {
     "duplicate_doc_ids", "excluded_results", "unassessed", "new_candidate_doc_ids", "summary", "need_fulltext", "optional_fulltext", "enriched_candidate_log",
 }
 M4_RANKING_KEYS = {"provider", "query_id", "candidate_key", "rank", "evidence_file"}
+M4_SCREEN_CANDIDATE_REQUIRED_KEYS = {
+    "candidate_key", "id", "title", "abstract", "rank", "query_id", "evidence_file",
+}
+M4_SCREEN_CANDIDATE_OPTIONAL_KEYS = {
+    "publication_date", "publication_date_unavailable", "status",
+}
 M4_ID_FIELDS = ("patent_id", "patentId", "id")
 M4_PN_FIELDS = ("pn", "patent_number", "patentNumber", "publication_number", "publicationNumber")
 M4_LOG_IDENTITY_KEYS = {"patent_id", "pn"}
@@ -6659,6 +6665,85 @@ def _m4_validate_v2_bounded_window(
     return accepted_candidate_ids
 
 
+def _m4_candidate_id(value: object) -> str | None:
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, dict):
+        for field in ("candidate_key", "id", "doc_id", "publication_number", "pn"):
+            candidate_id = value.get(field)
+            if isinstance(candidate_id, str) and candidate_id.strip():
+                return candidate_id.strip()
+    return None
+
+
+def _m4_authoritative_search_candidates(
+    task_dir: Path,
+    search_result: dict,
+    search_attempt_dir: Path,
+    result_path: Path,
+    errors: list[str],
+) -> tuple[list[str], dict[str, dict]] | None:
+    """Read candidate content and order from accepted Search raw evidence."""
+    records: dict[str, dict] = {}
+    search_queries = search_result.get("search_queries")
+    epo_queries = search_queries.get("epo") if isinstance(search_queries, dict) else None
+    for query in epo_queries if isinstance(epo_queries, list) else []:
+        if not isinstance(query, dict) or query.get("accepted") is not True:
+            continue
+        pointer = next((query.get(field) for field in M4_EPO_POINTER_FIELDS if isinstance(query.get(field), str) and query.get(field)), None)
+        path = resolve_under(task_dir, pointer, f"{result_path}: ordered EPO candidate evidence", errors) if pointer else None
+        if path is None or not is_under(path, search_attempt_dir / "evidence"):
+            continue
+        raw = load_json(path, errors)
+        for item in raw.get("results", []) if isinstance(raw, dict) else []:
+            candidate_id = _m4_candidate_id(item)
+            if not candidate_id or candidate_id in records or not isinstance(item, dict):
+                continue
+            record = {
+                "candidate_key": candidate_id,
+                "id": candidate_id,
+                "title": item.get("title"),
+                "abstract": item.get("abstract"),
+                "rank": item.get("rank"),
+                "query_id": query.get("query_id"),
+                "evidence_file": pointer,
+            }
+            for field in M4_SCREEN_CANDIDATE_OPTIONAL_KEYS:
+                if field in item:
+                    record[field] = item[field]
+            records[candidate_id] = record
+
+    authoritative_ids = list(records)
+    ordered_field = "orderedPN" if "orderedPN" in search_result else "ordered_pn" if "ordered_pn" in search_result else None
+    if ordered_field is not None:
+        declared = search_result.get(ordered_field)
+        declared_ids: list[str] = []
+        require(isinstance(declared, list), f"{result_path}: {ordered_field} must be an array when present", errors)
+        for index, item in enumerate(declared if isinstance(declared, list) else []):
+            candidate_id = _m4_candidate_id(item)
+            require(
+                isinstance(candidate_id, str) and bool(candidate_id),
+                f"{result_path}: {ordered_field}[{index}] must carry a publication number",
+                errors,
+            )
+            if isinstance(candidate_id, str) and candidate_id:
+                require(
+                    candidate_id not in declared_ids,
+                    f"{result_path}: {ordered_field} contains duplicate candidate {candidate_id!r}",
+                    errors,
+                )
+                if candidate_id not in declared_ids:
+                    declared_ids.append(candidate_id)
+        require(
+            declared_ids == authoritative_ids,
+            f"{result_path}: {ordered_field} must exactly match the ordered accepted Search raw candidates",
+            errors,
+        )
+        if declared_ids != authoritative_ids:
+            return None
+    return authoritative_ids, records
+
+
 def _m4_v2_ordered_candidate_ids(
     task_dir: Path,
     attempt_dir: Path,
@@ -6667,36 +6752,11 @@ def _m4_v2_ordered_candidate_ids(
     result_path: Path,
     errors: list[str],
 ) -> list[str]:
-    """Read the frozen ordered PN sequence used to assign Screen batches."""
-    raw_order = search_result.get("orderedPN")
-    if not isinstance(raw_order, list):
-        raw_order = search_result.get("ordered_pn")
-    ordered: list[str] = []
-    if isinstance(raw_order, list):
-        for index, item in enumerate(raw_order):
-            candidate_id = item if isinstance(item, str) else None
-            if isinstance(item, dict):
-                candidate_id = item.get("candidate_key") or item.get("id") or item.get("doc_id") or item.get("publication_number") or item.get("pn")
-            require(isinstance(candidate_id, str) and candidate_id, f"{result_path}: orderedPN[{index}] must carry a publication number", errors)
-            if isinstance(candidate_id, str) and candidate_id and candidate_id not in ordered:
-                ordered.append(candidate_id)
-        return ordered
-
-    search_queries = search_result.get("search_queries")
-    epo_queries = search_queries.get("epo") if isinstance(search_queries, dict) else None
-    for query in epo_queries if isinstance(epo_queries, list) else []:
-        if not isinstance(query, dict) or query.get("accepted") is not True:
-            continue
-        pointer = next((query.get(field) for field in M4_EPO_POINTER_FIELDS if isinstance(query.get(field), str) and query.get(field)), None)
-        path = resolve_under(task_dir, pointer, f"{result_path}: ordered EPO candidate evidence", errors) if pointer else None
-        if path is None or not is_under(path, attempt_dir / "evidence"):
-            continue
-        raw = load_json(path, errors)
-        for item in raw.get("results", []) if isinstance(raw, dict) else []:
-            candidate_id = item.get("id") if isinstance(item, dict) else None
-            if isinstance(candidate_id, str) and candidate_id and candidate_id not in ordered:
-                ordered.append(candidate_id)
-    return ordered
+    """Read the authoritative accepted raw PN sequence used for Screen batches."""
+    candidates = _m4_authoritative_search_candidates(
+        task_dir, search_result, attempt_dir, result_path, errors,
+    )
+    return candidates[0] if candidates is not None else []
 
 
 def _m4_validate_v2_screen_candidates(
@@ -6807,12 +6867,19 @@ def _m4_validate_v2_screen_candidates(
     if accepted_candidate_ids is None:
         return
     if round_state.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
-        ordered_ids = _m4_v2_ordered_candidate_ids(
+        authoritative_candidates = _m4_authoritative_search_candidates(
             task_dir,
-            search_attempt_dir,
-            search_attempt,
             search_result,
+            search_attempt_dir,
             result_path,
+            errors,
+        )
+        if authoritative_candidates is None:
+            return
+        ordered_ids, expected_candidates = authoritative_candidates
+        require(
+            set(ordered_ids) == accepted_candidate_ids,
+            f"{result_path}: ordered Search raw candidates must equal the accepted Search candidate set",
             errors,
         )
         batch_index = _m4_validate_screen_batch_input(
@@ -6824,6 +6891,14 @@ def _m4_validate_v2_screen_candidates(
             result.get("round_id"),
             result.get("task_key"),
             expected_ids=ordered_ids,
+            expected_candidates=expected_candidates,
+            expected_input_metadata={
+                "search_task_key": search_task_key,
+                "search_attempt_id": selected_search_attempt_id,
+                "screen_task_key": result.get("task_key"),
+                "screen_attempt_id": screen_attempt.get("attempt_id"),
+                "search_result_file": search_output_file,
+            },
             attempt_dir=(
                 resolve_under(task_dir, screen_attempt.get("attempt_dir"), f"{result_path}: Screen attempt_dir", errors)
                 if isinstance(screen_attempt, dict) else None
@@ -8408,6 +8483,8 @@ def _m4_validate_screen_batch_input(
     *,
     expected_rankings: list[tuple[str, str, str, int, str]] | None = None,
     expected_ids: list[str] | None = None,
+    expected_candidates: dict[str, dict] | None = None,
+    expected_input_metadata: dict[str, object] | None = None,
     attempt_dir: Path | None = None,
     errors: list[str],
 ) -> int | None:
@@ -8471,6 +8548,13 @@ def _m4_validate_screen_batch_input(
         f"{result_path}: candidate_input metadata is not bound to the authoritative Screen batch",
         errors,
     )
+    if isinstance(expected_input_metadata, dict):
+        for field, expected in expected_input_metadata.items():
+            require(
+                candidate_input.get(field) == expected,
+                f"{result_path}: candidate_input.{field} is not bound to the authoritative Search/Screen attempt",
+                errors,
+            )
     candidate_rankings = candidate_input.get("candidate_rankings")
     candidates = candidate_input.get("candidates")
     require(
@@ -8525,6 +8609,38 @@ def _m4_validate_screen_batch_input(
             f"{label}: candidate title and complete abstract are required",
             errors,
         )
+        if isinstance(item, dict):
+            require(
+                _v3_keys(
+                    item,
+                    M4_SCREEN_CANDIDATE_REQUIRED_KEYS,
+                    M4_SCREEN_CANDIDATE_OPTIONAL_KEYS,
+                    label,
+                    errors,
+                ),
+                f"{label}: candidate content/provenance fields are incomplete",
+                errors,
+            )
+            expected_candidate = expected_candidates.get(candidate_id) if isinstance(expected_candidates, dict) and isinstance(candidate_id, str) else None
+            require(
+                isinstance(expected_candidate, dict),
+                f"{label}: candidate is not present in authoritative Search raw evidence",
+                errors,
+            )
+            if isinstance(expected_candidate, dict):
+                for field in M4_SCREEN_CANDIDATE_REQUIRED_KEYS | M4_SCREEN_CANDIDATE_OPTIONAL_KEYS:
+                    if field in expected_candidate:
+                        require(
+                            item.get(field) == expected_candidate.get(field),
+                            f"{label}.{field} is not bound to authoritative Search raw evidence",
+                            errors,
+                        )
+                    elif field in item:
+                        require(
+                            False,
+                            f"{label}.{field} is not present in authoritative Search raw evidence",
+                            errors,
+                        )
         if isinstance(candidate_id, str):
             candidate_ids.append(candidate_id)
     require(candidate_ids == expected_batch_ids, f"{result_path}: candidate_input candidates do not match candidate_rankings", errors)
@@ -8772,6 +8888,21 @@ def validate_screen_v4_attempt(
     if isinstance(rounds, dict) and isinstance(result.get("round_id"), str) and isinstance(rounds.get(result["round_id"]), dict):
         screen_round_state = rounds[result["round_id"]]
     if screen_round_state.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
+        authoritative_candidates = _m4_authoritative_search_candidates(
+            task_dir,
+            search_result,
+            search_attempt_dir,
+            result_path,
+            errors,
+        )
+        if authoritative_candidates is None:
+            return
+        authoritative_ids, expected_candidates = authoritative_candidates
+        require(
+            authoritative_ids == [item[2] for item in epo_expected],
+            f"{result_path}: Screen candidate source must equal the validated Search raw sequence",
+            errors,
+        )
         batch_index = _m4_validate_screen_batch_input(
             task_dir,
             result_path,
@@ -8781,6 +8912,14 @@ def validate_screen_v4_attempt(
             result.get("round_id"),
             task_key,
             expected_rankings=epo_expected,
+            expected_candidates=expected_candidates,
+            expected_input_metadata={
+                "search_task_key": search_task_key,
+                "search_attempt_id": search_attempt.get("attempt_id"),
+                "screen_task_key": task_key,
+                "screen_attempt_id": attempt_id,
+                "search_result_file": search_attempt.get("output_file"),
+            },
             attempt_dir=attempt_dir,
             errors=errors,
         )

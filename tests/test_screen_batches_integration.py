@@ -465,6 +465,52 @@ class ScreenBatchIntegrationTest(unittest.TestCase):
         finally:
             shutil.rmtree(workspace.root)
 
+    def test_v4_screen_rejects_mutated_candidate_content_and_attempt_binding(self):
+        workspace = V4BatchWorkspace(130)
+        try:
+            screens = workspace.materialize_and_validate_screens()
+            state = workspace.fixture.state
+            first_key = state["rounds"]["round_001"]["screen_task_keys"][0]
+            task = state["tasks"][first_key]
+            attempt = task["attempts"][0]
+            result_path = workspace.root / attempt["output_file"]
+            candidate_path = workspace.root / attempt["input_files"][0]
+            original = json.loads(candidate_path.read_text(encoding="utf-8"))
+
+            mutations = {
+                "abstract": lambda payload: payload["candidates"][0].update(abstract="unrelated"),
+                "title": lambda payload: payload["candidates"][0].update(title="wrong title"),
+                "query_id": lambda payload: payload["candidates"][0].update(query_id="wrong-query"),
+                "evidence_file": lambda payload: payload["candidates"][0].update(evidence_file="wrong-evidence.json"),
+                "search_attempt_id": lambda payload: payload.update(search_attempt_id="wrong-search"),
+                "screen_attempt_id": lambda payload: payload.update(screen_attempt_id="wrong-screen"),
+            }
+            for field, mutate in mutations.items():
+                with self.subTest(field=field):
+                    payload = copy.deepcopy(original)
+                    mutate(payload)
+                    write_json(candidate_path, payload)
+                    errors: list[str] = []
+                    VALIDATOR.validate_screen_v4_attempt(
+                        workspace.root,
+                        result_path.parent,
+                        result_path,
+                        first_key,
+                        "attempt_001",
+                        task,
+                        attempt,
+                        state,
+                        screens[first_key],
+                        errors,
+                    )
+                    self.assertTrue(hard_errors(errors), errors)
+                    self.assertTrue(
+                        any(field in error or "authoritative Search/Screen attempt" in error for error in errors),
+                        errors,
+                    )
+        finally:
+            shutil.rmtree(workspace.root)
+
     def test_v2_draft_and_selected_batch_validators_accept_two_batches(self):
         root = Path(tempfile.mkdtemp(prefix="screen-v2-batches-", dir="/private/tmp"))
         self.addCleanup(shutil.rmtree, root)
@@ -472,7 +518,7 @@ class ScreenBatchIntegrationTest(unittest.TestCase):
         state_path = root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         cutoff = state["prior_art_cutoff_date"]
-        ids = [f"EP{index:04d}A1" for index in range(81)]
+        ids = [f"EP{index:04d}A1" for index in range(82)]
         screen_keys = ["screen:round_001:1", "screen:round_001:2"]
         round_state = state["rounds"]["round_001"]
         round_state.update(
@@ -627,13 +673,67 @@ class ScreenBatchIntegrationTest(unittest.TestCase):
             )
             self.assertEqual(hard_errors(selected_errors), [], selected_errors)
 
-        # Keep the fixture's selected state available for the cross-batch
-        # assertion while also proving both selected Screen inputs passed.
+        # The authoritative accepted raw union is 82 documents.  A shorter
+        # orderedPN declaration must fail closed instead of silently reducing
+        # the second Screen slice to one document.
         state = json.loads(state_path.read_text(encoding="utf-8"))
         second_key = screen_keys[1]
         second_task = state["tasks"][second_key]
         second_attempt = second_task["attempts"][0]
         second_path = root / second_attempt["output_file"]
+
+        # v2 candidate content and attempt identity are bound to the same
+        # frozen Search/raw slice as the v4 path.
+        candidate_path = root / second_attempt["input_files"][0]
+        original_candidate_input = candidate_path.read_bytes()
+        for field, value in (
+            ("abstract", "unrelated"),
+            ("search_attempt_id", "wrong-search"),
+            ("screen_attempt_id", "wrong-screen"),
+        ):
+            with self.subTest(v2_field=field):
+                candidate_input = json.loads(original_candidate_input)
+                if field in {"abstract"}:
+                    candidate_input["candidates"][0][field] = value
+                else:
+                    candidate_input[field] = value
+                write_json(candidate_path, candidate_input)
+                binding_errors: list[str] = []
+                VALIDATOR._m4_validate_v2_screen_candidates(
+                    root,
+                    second_path,
+                    state,
+                    second_attempt,
+                    json.loads(second_path.read_text(encoding="utf-8")),
+                    binding_errors,
+                )
+                self.assertTrue(hard_errors(binding_errors), binding_errors)
+                self.assertTrue(
+                    any(field in error or "authoritative Search/Screen attempt" in error for error in binding_errors),
+                    binding_errors,
+                )
+        candidate_path.write_bytes(original_candidate_input)
+
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        original_ordered_pn = search["orderedPN"]
+        search["orderedPN"] = ids[:-1]
+        write_json(search_path, search)
+        ordered_errors: list[str] = []
+        VALIDATOR._m4_validate_v2_screen_candidates(
+            root,
+            second_path,
+            state,
+            second_attempt,
+            json.loads(second_path.read_text(encoding="utf-8")),
+            ordered_errors,
+        )
+        self.assertTrue(hard_errors(ordered_errors), ordered_errors)
+        self.assertTrue(any("orderedPN must exactly match" in error for error in ordered_errors), ordered_errors)
+        search["orderedPN"] = original_ordered_pn
+        write_json(search_path, search)
+
+        # Keep the fixture's selected state available for the cross-batch
+        # assertion while also proving both selected Screen inputs passed.
         forged = json.loads(second_path.read_text(encoding="utf-8"))
         forged["high_relevance"][0]["doc_id"] = ids[0]
         forged["new_candidate_doc_ids"] = [ids[0]]

@@ -133,6 +133,95 @@ class ScreenBatchTests(unittest.TestCase):
             finally:
                 fixture.close()
 
+    def test_materialization_is_idempotent_and_rejects_different_content(self):
+        fixture = ScreenBatchFixture(80)
+        try:
+            key = fixture.screen_keys[0]
+            attempt = fixture.state["tasks"][key]["attempts"][0]
+            input_rel = str((fixture.root / attempt["attempt_dir"] / "candidate_input.json").relative_to(fixture.root))
+            attempt["input_files"] = [input_rel]
+            write_json(fixture.root / "workflow_state.json", fixture.state)
+            first = BATCH.prepare(fixture.root, key, "attempt_001")
+            candidate_path = fixture.root / first["candidate_input_file"]
+            before_bytes = candidate_path.read_bytes()
+            before_mtime = candidate_path.stat().st_mtime_ns
+
+            second = BATCH.prepare(fixture.root, key, "attempt_001")
+            self.assertEqual(second, first)
+            self.assertEqual(candidate_path.read_bytes(), before_bytes)
+            self.assertEqual(candidate_path.stat().st_mtime_ns, before_mtime)
+
+            # Once selected/terminal, the exact same materialization remains
+            # idempotent and keeps its original bytes and mtime.
+            attempt["status"] = "completed"
+            fixture.state["tasks"][key]["selected_attempt"] = "attempt_001"
+            fixture.state["tasks"][key]["status"] = "completed"
+            write_json(fixture.root / "workflow_state.json", fixture.state)
+            terminal_repeat = BATCH.prepare(fixture.root, key, "attempt_001")
+            self.assertEqual(terminal_repeat, first)
+            self.assertEqual(candidate_path.read_bytes(), before_bytes)
+            self.assertEqual(candidate_path.stat().st_mtime_ns, before_mtime)
+
+            changed = json.loads(before_bytes)
+            changed["candidates"][0]["abstract"] = "different content"
+            candidate_path.write_text(json.dumps(changed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(BATCH.BatchError, "different content"):
+                BATCH.prepare(fixture.root, key, "attempt_001")
+
+            candidate_path.unlink()
+            with self.assertRaisesRegex(BATCH.BatchError, "terminal/selected"):
+                BATCH.prepare(fixture.root, key, "attempt_001")
+        finally:
+            fixture.close()
+
+    def test_plan_rejects_truncated_ordered_pn_and_uses_raw_union_when_absent(self):
+        fixture = ScreenBatchFixture(82)
+        try:
+            search_path = fixture.root / fixture.search_rel
+            search = json.loads(search_path.read_text(encoding="utf-8"))
+            ids = [f"EP{index:04d}A1" for index in range(82)]
+            plan = BATCH.prepare(fixture.root, "", "", plan=True)
+            self.assertEqual(plan["candidate_count"], 82)
+            self.assertEqual(plan["batch_sizes"], [80, 2])
+
+            search["orderedPN"] = ids[:-1]
+            write_json(search_path, search)
+            with self.assertRaisesRegex(BATCH.BatchError, "orderedPN must exactly match"):
+                BATCH.prepare(fixture.root, "", "", plan=True)
+        finally:
+            fixture.close()
+
+    def test_ordered_pn_metadata_cannot_override_authoritative_raw_candidate(self):
+        fixture = ScreenBatchFixture(80)
+        try:
+            search_path = fixture.root / fixture.search_rel
+            search = json.loads(search_path.read_text(encoding="utf-8"))
+            raw = json.loads((fixture.root / fixture.raw_rel).read_text(encoding="utf-8"))
+            search["orderedPN"] = [
+                {
+                    "id": item["id"],
+                    "title": "spoofed title",
+                    "abstract": "spoofed abstract",
+                    "query_id": "spoofed-query",
+                    "evidence_file": "spoofed-evidence.json",
+                }
+                for item in raw["results"]
+            ]
+            write_json(search_path, search)
+
+            key = fixture.screen_keys[0]
+            attempt = fixture.state["tasks"][key]["attempts"][0]
+            input_rel = str((fixture.root / attempt["attempt_dir"] / "candidate_input.json").relative_to(fixture.root))
+            attempt["input_files"] = [input_rel]
+            output = BATCH.prepare(fixture.root, key, "attempt_001")
+            payload = json.loads((fixture.root / output["candidate_input_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(payload["candidates"][0]["title"], raw["results"][0]["title"])
+            self.assertEqual(payload["candidates"][0]["abstract"], raw["results"][0]["abstract"])
+            self.assertEqual(payload["candidates"][0]["query_id"], "q1")
+            self.assertEqual(payload["candidates"][0]["evidence_file"], fixture.raw_rel)
+        finally:
+            fixture.close()
+
     def test_invalid_batch_registration_does_not_create_attempt_directory(self):
         fixture = ScreenBatchFixture(81)
         try:

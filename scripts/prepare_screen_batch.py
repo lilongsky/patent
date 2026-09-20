@@ -135,48 +135,36 @@ def _raw_records(root: Path, result: dict, attempt_dir: Path) -> dict[str, dict]
 def ordered_candidates(root: Path, result: dict, attempt_dir: Path) -> list[dict]:
     """Extract the selected Search stable PN order, deduplicated once."""
     raw_records = _raw_records(root, result, attempt_dir)
-    source = result.get("orderedPN")
-    if not isinstance(source, list):
-        source = result.get("ordered_pn")
-    if not isinstance(source, list):
-        source = []
-        search_queries = result.get("search_queries")
-        epo_queries = search_queries.get("epo") if isinstance(search_queries, dict) else None
-        for query in epo_queries if isinstance(epo_queries, list) else []:
-            if not isinstance(query, dict) or query.get("accepted") is not True:
-                continue
-            pointer = next((query.get(field) for field in ("evidence_file", "log_file") if isinstance(query.get(field), str) and query.get(field)), None)
-            if not isinstance(pointer, str):
-                continue
-            path = (root / pointer).resolve()
-            if attempt_dir not in path.parents or not path.is_file():
-                continue
-            raw = read_json(path)
-            source.extend(raw.get("results", []) if isinstance(raw, dict) and isinstance(raw.get("results"), list) else [])
+    authoritative_ids = list(raw_records)
+    ordered_field = "orderedPN" if "orderedPN" in result else "ordered_pn" if "ordered_pn" in result else None
+    if ordered_field is not None:
+        declared = result.get(ordered_field)
+        if not isinstance(declared, list):
+            raise BatchError(f"{ordered_field} must be an array when present")
+        declared_ids = []
+        for index, entry in enumerate(declared):
+            candidate_id = _candidate_id(entry)
+            if not candidate_id:
+                raise BatchError(f"{ordered_field}[{index}] must carry a publication number")
+            if candidate_id in declared_ids:
+                raise BatchError(f"{ordered_field} contains duplicate candidate {candidate_id!r}")
+            declared_ids.append(candidate_id)
+        if declared_ids != authoritative_ids:
+            raise BatchError(
+                f"{ordered_field} must exactly match the ordered accepted Search raw candidates"
+            )
 
-    candidates: list[dict] = []
-    seen: set[str] = set()
-    for index, entry in enumerate(source):
-        candidate_id = _candidate_id(entry)
-        if not candidate_id or candidate_id in seen:
-            continue
-        seen.add(candidate_id)
-        record = dict(raw_records.get(candidate_id, {}))
-        if isinstance(entry, dict):
-            for field in ("title", "abstract", *CANDIDATE_METADATA_FIELDS, "rank", "query_id", "evidence_file"):
-                if field in entry:
-                    record[field] = entry[field]
-        record.setdefault("candidate_key", candidate_id)
-        record.setdefault("id", candidate_id)
-        record.setdefault("title", "")
-        record.setdefault("abstract", "")
-        record.setdefault("rank", index + 1)
+    # Candidate content and provenance always come from the accepted raw EPO
+    # records.  An orderedPN list is only a consistency assertion; its dict
+    # metadata cannot override the raw title, abstract, rank, or source.
+    candidates = [dict(raw_records[candidate_id]) for candidate_id in authoritative_ids]
+    for candidate_id, record in zip(authoritative_ids, candidates):
         if not isinstance(record.get("title"), str) or not isinstance(record.get("abstract"), str):
-            raise BatchError(f"orderedPN candidate {candidate_id!r} lacks complete title/abstract strings")
+            raise BatchError(f"raw candidate {candidate_id!r} lacks complete title/abstract strings")
         if not isinstance(record.get("query_id"), str) or not isinstance(record.get("evidence_file"), str):
-            raise BatchError(f"orderedPN candidate {candidate_id!r} lacks Search provenance")
-        record["rank"] = record["rank"] if isinstance(record.get("rank"), int) else index + 1
-        candidates.append(record)
+            raise BatchError(f"raw candidate {candidate_id!r} lacks Search provenance")
+        if not isinstance(record.get("rank"), int):
+            raise BatchError(f"raw candidate {candidate_id!r} lacks a valid rank")
     if not candidates:
         raise BatchError("selected Search contains no orderedPN candidates")
     if len(candidates) > MAX_CANDIDATES:
@@ -265,11 +253,36 @@ def prepare(root: Path, task_key: str, attempt_id: str, *, plan: bool = False, r
         "search_diagnostics": read_json(search_path).get("query_diagnostics", {}),
         "search_result_file": str(search_path.relative_to(root)),
     }
-    # Inputs are prepared before Screen starts and runs its own --init.
-    # Create only the path registered above, after all batch checks pass.
-    attempt_dir.mkdir(parents=True, exist_ok=True)
     output_path = attempt_dir / "candidate_input.json"
-    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    payload_bytes = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    # Materialization is immutable.  A repeated call with the exact same
+    # payload is idempotent; a different payload is always a contract error,
+    # especially after the Screen attempt has become terminal or selected.
+    if output_path.is_symlink():
+        raise BatchError(f"{task_key}/{attempt_id}: candidate_input.json must not be a symlink")
+    terminal_statuses = {"completed", "failed", "blocked", "abandoned", "terminalized"}
+    terminal_or_selected = (
+        screen_task.get("selected_attempt") is not None
+        or screen_task.get("status") in terminal_statuses
+        or attempt.get("status") in terminal_statuses
+    )
+    if output_path.exists():
+        if not output_path.is_file():
+            raise BatchError(f"{task_key}/{attempt_id}: candidate_input.json is not a regular file")
+        try:
+            existing_bytes = output_path.read_bytes()
+        except OSError as exc:
+            raise BatchError(f"{task_key}/{attempt_id}: cannot read existing candidate_input.json: {exc}") from exc
+        if existing_bytes != payload_bytes:
+            raise BatchError(f"{task_key}/{attempt_id}: candidate_input.json already exists with different content")
+    elif terminal_or_selected:
+        raise BatchError(f"{task_key}/{attempt_id}: terminal/selected Screen attempt cannot materialize candidate_input.json")
+    else:
+        # Inputs are prepared before Screen starts and runs its own --init.
+        # Create only the path registered above, after all batch checks pass.
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(payload_bytes)
     input_files = list(dict.fromkeys([
         *attempt.get("input_files", []),
         str(search_path.relative_to(root)),

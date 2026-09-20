@@ -31,6 +31,12 @@ WF_SPEC = importlib.util.spec_from_file_location(
 assert WF_SPEC and WF_SPEC.loader
 WF_FIXTURE = importlib.util.module_from_spec(WF_SPEC)
 WF_SPEC.loader.exec_module(WF_FIXTURE)
+BATCH_SPEC = importlib.util.spec_from_file_location(
+    "prepare_agent_result_batch_helper", ROOT / "scripts" / "prepare_screen_batch.py"
+)
+assert BATCH_SPEC and BATCH_SPEC.loader
+BATCH = importlib.util.module_from_spec(BATCH_SPEC)
+BATCH_SPEC.loader.exec_module(BATCH)
 
 
 def digest(data: bytes) -> str:
@@ -780,7 +786,7 @@ class PrepareAgentResultTests(unittest.TestCase):
         state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
         return root, attempt_dir, state_path
 
-    def make_modern_v2_screen_batches_case(self):
+    def make_modern_v2_screen_batches_case(self, *, placeholder_inputs=True):
         root = self.root / "screen-v2-batches"
         root.mkdir()
         (root / "task_info.json").write_text(
@@ -820,10 +826,11 @@ class PrepareAgentResultTests(unittest.TestCase):
             attempt_dir = root / attempt_dir_rel
             attempt_dir.mkdir(parents=True)
             candidate_rel = f"{attempt_dir_rel}/candidate_input.json"
-            (root / candidate_rel).write_text(
-                json.dumps({"batch": batch, "candidates": []}) + "\n",
-                encoding="utf-8",
-            )
+            if placeholder_inputs:
+                (root / candidate_rel).write_text(
+                    json.dumps({"batch": batch, "candidates": []}) + "\n",
+                    encoding="utf-8",
+                )
             input_files = [
                 "task_info.json",
                 feature_rel,
@@ -882,7 +889,7 @@ class PrepareAgentResultTests(unittest.TestCase):
 
     def make_modern_v2_screen_publish_case(self):
         """Build one bounded v2 Screen batch with real EPO evidence bindings."""
-        root, attempt_dirs = self.make_modern_v2_screen_batches_case()
+        root, attempt_dirs = self.make_modern_v2_screen_batches_case(placeholder_inputs=False)
         root = Path(root)
         task_key = "screen:round_001:1"
         search_task_key = "search:round_001"
@@ -982,37 +989,6 @@ class PrepareAgentResultTests(unittest.TestCase):
         candidate_rel = str(
             (root / screen_attempt["attempt_dir"] / "candidate_input.json").relative_to(root)
         )
-        candidate_path = root / candidate_rel
-        candidate_path.write_text(
-            json.dumps(
-                {
-                    "schema_version": "screen-candidate-input-v1",
-                    "epo_candidate_policy": policy,
-                    "round_id": "round_001",
-                    "screen_task_key": task_key,
-                    "batch_index": 0,
-                    "batch_count": 1,
-                    "total_candidate_count": 1,
-                    "candidate_count": 1,
-                    "candidate_rankings": [{
-                        "provider": "epo",
-                        "query_id": raw["query_id"],
-                        "candidate_key": "EP0001A1",
-                        "rank": 1,
-                        "evidence_file": evidence_rel,
-                    }],
-                    "candidates": [{
-                        "candidate_key": "EP0001A1",
-                        "title": "Title EP0001A1",
-                        "abstract": "Abstract EP0001A1",
-                    }],
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
         screen_attempt["input_files"] = [
             "task_info.json",
             "attempts/feature/attempt_001/result.json",
@@ -1021,6 +997,7 @@ class PrepareAgentResultTests(unittest.TestCase):
         ]
         state["running_tasks"][0]["input_files"] = list(screen_attempt["input_files"])
         state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        BATCH.prepare(root, task_key, "attempt_001")
         return root, task_key, attempt_dirs[task_key]
 
     def test_modern_v2_multi_batch_screen_init_uses_registered_round(self):
