@@ -2,8 +2,9 @@
 """Plan and materialize one immutable Screen candidate batch.
 
 The coordinator owns task registration and ``input_files``.  This helper only
-reads the selected Search snapshot and writes the attempt-local
-``candidate_input.json``; it never edits workflow state.
+reads the selected Search snapshot, creates the registered Screen attempt
+directory if needed, and writes ``candidate_input.json``; it never edits
+workflow state. ``--plan`` does not create directories or files.
 """
 
 from __future__ import annotations
@@ -211,11 +212,11 @@ def prepare(root: Path, task_key: str, attempt_id: str, *, plan: bool = False, r
     if not isinstance(screen_task, dict) or screen_task.get("agent") != "screen" or not isinstance(attempt, dict):
         raise BatchError(f"{task_key}/{attempt_id}: Screen attempt is not registered")
     attempt_dir_value = attempt.get("attempt_dir")
-    if not isinstance(attempt_dir_value, str):
+    if not isinstance(attempt_dir_value, str) or not attempt_dir_value or Path(attempt_dir_value).is_absolute() or ".." in Path(attempt_dir_value).parts:
         raise BatchError(f"{task_key}/{attempt_id}: attempt_dir is invalid")
     attempt_dir = (root / attempt_dir_value).resolve()
-    if root not in attempt_dir.parents or not attempt_dir.is_dir():
-        raise BatchError(f"{task_key}/{attempt_id}: attempt_dir is outside task root or missing")
+    if root not in attempt_dir.parents:
+        raise BatchError(f"{task_key}/{attempt_id}: attempt_dir is outside task root")
     batch_count = len(sizes)
     if not 1 <= batch_count <= 4:
         raise BatchError(f"candidate count {len(candidates)} requires invalid batch count {batch_count}")
@@ -250,6 +251,9 @@ def prepare(root: Path, task_key: str, attempt_id: str, *, plan: bool = False, r
         "search_diagnostics": read_json(search_path).get("query_diagnostics", {}),
         "search_result_file": str(search_path.relative_to(root)),
     }
+    # Inputs are prepared before Screen starts and runs its own --init.
+    # Create only the path registered above, after all batch checks pass.
+    attempt_dir.mkdir(parents=True, exist_ok=True)
     output_path = attempt_dir / "candidate_input.json"
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return {

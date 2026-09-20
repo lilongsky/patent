@@ -85,7 +85,7 @@ python3 scripts/validate_workflow_contract.py \
 python3 scripts/prepare_screen_batch.py --task "{workspace_root}" --round-id "{round_id}" --plan
 ```
 按输出的 `batch_count` / `batch_sizes` 在 round 登记有序 `screen_task_keys`：1–80 篇一个，81–160 篇两个，161–240 篇三个，241–320 篇四个，末批处理余数。新策略使用复数指针，历史 `screen_task_key` 只作兼容。无候选时不启动空 Screen，按现有零结果/失败流程保留 checkpoint。
-- 先登记各 Screen attempt，再对每个任务执行：
+- 先登记各 Screen attempt，再对每个任务执行下面的 helper；它在核对登记路径和批次数量后创建缺失的 attempt 目录并生成输入，不需要提前启动 Screen，也不需要手工建目录。`--plan` 始终只读：
 ```sh
 python3 scripts/prepare_screen_batch.py --task "{workspace_root}" --task-key "{screen_task_key}" --attempt-id "{attempt_id}"
 ```

@@ -85,7 +85,6 @@ class ScreenBatchFixture:
                     "status": "running",
                 }],
             }
-            screen_dir.mkdir(parents=True, exist_ok=True)
         self.state = {
             "contract_version": 5,
             "prior_art_cutoff_date": "20240101",
@@ -115,12 +114,14 @@ class ScreenBatchTests(unittest.TestCase):
         for count, expected in ((80, [80]), (81, [80, 1]), (130, [80, 50]), (160, [80, 80]), (241, [80, 80, 80, 1]), (320, [80, 80, 80, 80])):
             fixture = ScreenBatchFixture(count)
             try:
+                state_bytes = (fixture.root / "workflow_state.json").read_bytes()
                 plan = BATCH.prepare(fixture.root, "", "", plan=True)
                 self.assertEqual(plan["candidate_count"], count)
                 self.assertEqual(plan["batch_sizes"], expected)
                 generated = []
                 for index, key in enumerate(fixture.screen_keys):
                     attempt = fixture.state["tasks"][key]["attempts"][0]
+                    self.assertFalse((fixture.root / attempt["attempt_dir"]).exists())
                     attempt["input_files"] = [str((fixture.root / attempt["attempt_dir"] / "candidate_input.json").relative_to(fixture.root))]
                     output = BATCH.prepare(fixture.root, key, "attempt_001")
                     generated.append(json.loads((fixture.root / output["candidate_input_file"]).read_text(encoding="utf-8")))
@@ -128,8 +129,40 @@ class ScreenBatchTests(unittest.TestCase):
                 ids = [candidate["candidate_key"] for batch in generated for candidate in batch["candidates"]]
                 self.assertEqual(len(ids), count)
                 self.assertEqual(len(ids), len(set(ids)))
+                self.assertEqual((fixture.root / "workflow_state.json").read_bytes(), state_bytes)
             finally:
                 fixture.close()
+
+    def test_invalid_batch_registration_does_not_create_attempt_directory(self):
+        fixture = ScreenBatchFixture(81)
+        try:
+            key = fixture.screen_keys[0]
+            attempt_dir = fixture.root / fixture.state["tasks"][key]["attempts"][0]["attempt_dir"]
+            with self.assertRaisesRegex(BATCH.BatchError, "not registered"):
+                BATCH.prepare(fixture.root, key, "unregistered_attempt")
+            fixture.state["rounds"][fixture.round_id]["screen_task_keys"] = [key]
+            write_json(fixture.root / "workflow_state.json", fixture.state)
+            with self.assertRaisesRegex(BATCH.BatchError, "Search requires 2"):
+                BATCH.prepare(fixture.root, key, "attempt_001")
+            self.assertFalse(attempt_dir.exists())
+        finally:
+            fixture.close()
+
+    def test_attempt_directory_must_be_task_relative(self):
+        fixture = ScreenBatchFixture(80)
+        try:
+            key = fixture.screen_keys[0]
+            attempt = fixture.state["tasks"][key]["attempts"][0]
+            registered_dir = fixture.root / attempt["attempt_dir"]
+            for invalid in (str(registered_dir), "../outside_screen", "."):
+                with self.subTest(path=invalid):
+                    attempt["attempt_dir"] = invalid
+                    write_json(fixture.root / "workflow_state.json", fixture.state)
+                    with self.assertRaises(BATCH.BatchError):
+                        BATCH.prepare(fixture.root, key, "attempt_001")
+            self.assertFalse(registered_dir.exists())
+        finally:
+            fixture.close()
 
     def test_plan_rejects_more_than_320(self):
         fixture = ScreenBatchFixture(321)

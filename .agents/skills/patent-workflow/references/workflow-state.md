@@ -32,7 +32,7 @@ early claim. Legacy attempts may omit all history fields and remain readable.
 
 ## Agent JSON 预检文件与选择边界
 
-root `feature`、`screen`、`compare`、`judge` 只能在协调者先以既有 checked helper/原子 state 流程登记的精确 `running` task、`attempt`、`running_tasks` marker、`input_files` 和 runtime pair 中运行；root 不使用 Reply stage 的外部 verify。其 `prepare_agent_result.py --init` 负责等价精确验证这些登记，并在 `workspace_root/{attempt_dir}` 缺失时安全创建且只允许创建登记路径。回案重审的 `reply-feature`、`reply-compare`、`reply-judge` 仍由 `start_reply_stage_attempt.py` 创建 `attempt_dir`；其 `--verify` 只属于 Reply stage，`prepare_agent_result.py --init` 必须在同一 task/session、`task_key` 和 `attempt_id` 内部复用 `verify_attempt`，不得由 agent 手工 `mkdir`：
+root `feature`、`screen`、`compare`、`judge` 只能在协调者先以既有 checked helper/原子 state 流程登记的精确 `running` task、`attempt`、`running_tasks` marker、`input_files` 和 runtime pair 中运行；root 不使用 Reply stage 的外部 verify。其 `prepare_agent_result.py --init` 负责等价精确验证这些登记，并在 `workspace_root/{attempt_dir}` 缺失时安全创建且只允许创建登记路径。新分批 Screen 的目录由 coordinator 在启动前调用 `prepare_screen_batch.py` 按登记路径创建并生成候选输入，Screen 启动后的 `--init` 复用该目录；分批 helper 不写 state 或 runtime 绑定，`--plan` 不创建目录。回案重审的 `reply-feature`、`reply-compare`、`reply-judge` 仍由 `start_reply_stage_attempt.py` 创建 `attempt_dir`；其 `--verify` 只属于 Reply stage，`prepare_agent_result.py --init` 必须在同一 task/session、`task_key` 和 `attempt_id` 内部复用 `verify_attempt`，不得由 agent 手工 `mkdir`：
 
 ```sh
 python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --init

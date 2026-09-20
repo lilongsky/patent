@@ -132,7 +132,6 @@ class V4BatchWorkspace:
         round_state.pop("screen_task_key", None)
         for index, key in enumerate(keys):
             attempt_dir = self.root / f"attempts/screen_round_001/batch_{index + 1}/attempt_001"
-            attempt_dir.mkdir(parents=True, exist_ok=True)
             output_file = str((attempt_dir / "result.json").relative_to(self.root))
             state["tasks"][key] = {
                 "agent": "screen",
@@ -397,7 +396,6 @@ class ScreenBatchIntegrationTest(unittest.TestCase):
         )
         for index, key in enumerate(screen_keys):
             attempt_dir = root / f"attempts/screen_round_001/batch_{index + 1}/attempt_001"
-            attempt_dir.mkdir(parents=True, exist_ok=True)
             output_file = str((attempt_dir / "result.json").relative_to(root))
             state["tasks"][key] = {
                 "agent": "screen",
