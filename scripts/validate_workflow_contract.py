@@ -8874,8 +8874,8 @@ def validate_screen_v4_attempt(
     if search_validation_cache is not None and cache_key in search_validation_cache:
         search_validation = search_validation_cache[cache_key]
     else:
-        modern_bounded_window = search_result.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
-        search_error_count = len(_hard_validation_errors(errors)) if modern_bounded_window else len(errors)
+        candidate_window_policy = search_result.get("epo_candidate_policy") in EPO_CANDIDATE_POLICIES
+        search_error_count = len(_hard_validation_errors(errors)) if candidate_window_policy else len(errors)
         search_validation = validate_search_v4_attempt(
             task_dir,
             search_attempt_dir,
@@ -8889,7 +8889,7 @@ def validate_screen_v4_attempt(
             errors,
         )
         if search_validation_cache is not None:
-            current_error_count = len(_hard_validation_errors(errors)) if modern_bounded_window else len(errors)
+            current_error_count = len(_hard_validation_errors(errors)) if candidate_window_policy else len(errors)
             search_validation_cache[cache_key] = search_validation if current_error_count == search_error_count else None
     if search_validation is None:
         return
@@ -10045,10 +10045,10 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                     elif task.get("agent") == "search" and version == 4 and attempt_dir is not None:
                                         cache_key = (task_key, attempt_id, selected_gap)
                                         if cache_key not in search_validation_cache:
-                                            modern_bounded_window = result.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
-                                            search_error_count = len(_hard_validation_errors(errors)) if modern_bounded_window else len(errors)
+                                            candidate_window_policy = result.get("epo_candidate_policy") in EPO_CANDIDATE_POLICIES
+                                            search_error_count = len(_hard_validation_errors(errors)) if candidate_window_policy else len(errors)
                                             search_validation_cache[cache_key] = validate_search_v4_attempt(task_dir, attempt_dir, result_path, task_key, attempt_id, task, attempt, state, result, errors)
-                                            current_error_count = len(_hard_validation_errors(errors)) if modern_bounded_window else len(errors)
+                                            current_error_count = len(_hard_validation_errors(errors)) if candidate_window_policy else len(errors)
                                             if current_error_count != search_error_count:
                                                 search_validation_cache[cache_key] = None
                                     elif task.get("agent") == "screen" and version == 3 and attempt_dir is not None:
@@ -11230,8 +11230,8 @@ def publish_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str]
         if errors:
             return errors
         errors.extend(_validate_search_attempt_draft_loaded(task_dir, result_path, state, result))
-        modern_bounded_window = result.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
-        blocking_errors = _hard_validation_errors(errors) if modern_bounded_window else errors
+        candidate_window_policy = result.get("epo_candidate_policy") in EPO_CANDIDATE_POLICIES
+        blocking_errors = _hard_validation_errors(errors) if candidate_window_policy else errors
         if blocking_errors:
             return errors
         try:

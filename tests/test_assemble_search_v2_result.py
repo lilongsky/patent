@@ -257,6 +257,51 @@ class SearchV2AssemblyTests(unittest.TestCase):
             SUBJECT._install_draft(self.output, result)
         self.assertEqual(self.output.read_bytes(), original)
 
+    def test_publisher_accepts_screen_batches_track_advisories(self):
+        state_path = self.root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        attempt = state["tasks"][self.task_key]["attempts"][0]
+        native_relative = "attempts/search_round_001/attempt_001/evidence/q_native.json"
+        attempt["artifact_files"] = [native_relative]
+        attempt["provider_calls_used"] = 1
+        attempt["failure"] = {
+            "error_code": "EPO_EMPTY_ARGUMENT_EOF",
+            "failure_origin": "runtime",
+            "preserved_valid_evidence": True,
+            "provider_calls_used": 1,
+        }
+        state["rounds"]["round_001"]["provider_calls_used"] = 1
+        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+        plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        plan["search_queries"]["epo"] = [plan["search_queries"]["epo"][1]]
+        self.plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+
+        result = self._assemble()
+        self.assertEqual(result["runtime_failure"]["provider_calls_used"], 1)
+        SUBJECT._install_draft(self.output, result)
+        draft_errors = SUBJECT.VALIDATOR.validate_search_attempt_draft(self.root, self.output)
+        self.assertTrue(draft_errors)
+        self.assertEqual(SUBJECT.VALIDATOR._hard_validation_errors(draft_errors), [])
+        self.assertTrue(all("producer label advisory:" in error for error in draft_errors))
+
+        self.assertEqual(SUBJECT.VALIDATOR.publish_search_attempt_draft(self.root, self.output), [])
+        self.assertEqual((self.attempt_dir / "result.json").read_bytes(), self.output.read_bytes())
+        published = (self.attempt_dir / "result.json").read_bytes()
+        self.assertTrue(SUBJECT.VALIDATOR.publish_search_attempt_draft(self.root, self.output))
+        self.assertEqual((self.attempt_dir / "result.json").read_bytes(), published)
+
+    def test_publisher_still_blocks_screen_batches_hard_errors(self):
+        result = self._assemble()
+        result["search_queries"]["epo"][1]["cql"] = "sensor AND altered"
+        SUBJECT._install_draft(self.output, result)
+
+        draft_errors = SUBJECT.VALIDATOR.validate_search_attempt_draft(self.root, self.output)
+        self.assertTrue(SUBJECT.VALIDATOR._hard_validation_errors(draft_errors))
+        publish_errors = SUBJECT.VALIDATOR.publish_search_attempt_draft(self.root, self.output)
+        self.assertTrue(SUBJECT.VALIDATOR._hard_validation_errors(publish_errors))
+        self.assertFalse((self.attempt_dir / "result.json").exists())
+
     def test_unregistered_raw_is_refused(self):
         state_path = self.root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
