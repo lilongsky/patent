@@ -1,6 +1,6 @@
 # 检索到摘要筛选的使用说明
 
-本文说明当前 `screen_batches_320_v1` 的 contract-5 patent `gap_search` 流程。入口是已选中的 claim-only Feature v3，当前 Search 使用直接 EPO v4；历史 v2/v3 结果继续按各自合同只读兼容，不在本流程中迁移。
+本文说明带有 `epo_candidate_policy: "screen_batches_320_v1"` 标记的现代 v2/v4 Search → Screen 流程。入口是已选中的 claim-only Feature v3；`novelty_search` 仍可使用现代 v2，contract-5 patent `gap_search` 使用直接 EPO v4。没有该 policy 标记的历史 v2/v3 结果继续按各自合同只读兼容，不在本流程中迁移。
 
 ## 固定边界
 
@@ -18,8 +18,8 @@ flowchart TD
     E -- 否 --> R[收齐 raw evidence 与 semantic handoff]
     E -- 是且有理由 --> X[在 160/320 总预算内续取<br/>最多 6 次 provider range]
     X --> Q
-    R --> P[assemble_search_v4_draft]
-    P --> V[Search draft preflight/publish]
+    R --> P[按登记版本构建 Search 草稿]
+    P --> V[按登记版本校验并发布]
     V --> S[coordinator 选择 selected Search]
     S --> B[prepare_screen_batch --plan<br/>读取 candidate_count/batch_sizes]
     B --> K{去重候选数}
@@ -43,9 +43,9 @@ flowchart TD
 
 ### 1. Feature 到 Search
 
-Search 只能围绕已选 Feature 的 claim-only 特征和当前 route 生成查询，保留每条查询的目的、目标特征和 semantic handoff。Search agent 负责查询词、CQL 和是否有技术理由续取；coordinator 负责整轮预算、provider-call 账本和调度。Search 不因命中总数自动宣称覆盖，也不能改写 Screen 的相关性结论。
+现代 v2/v4 Search 都只能围绕已选 Feature 的 claim-only 特征和当前 route 生成查询，保留每条查询的目的、目标特征和 semantic handoff。Search agent 负责查询词、CQL 和是否有技术理由续取；coordinator 负责整轮预算、provider-call 账本和调度。Search 不因命中总数自动宣称覆盖，也不能改写 Screen 的相关性结论。
 
-直接 EPO v4 的 raw evidence 先写入当前 Search attempt 的 `evidence/`，然后由已有 assembler 生成草稿：
+下面的命令示例**仅适用于 contract-5 `gap_search` 的直接 EPO v4**。它的 raw evidence 先写入当前 Search attempt 的 `evidence/`，然后由已有 assembler 生成草稿。现代 v2（包括仍可使用现代 v2 的 `novelty_search`）按该 role 原有的草稿、校验和发布合同执行，不调用这个 v4 assembler。
 
 ```bash
 python3 scripts/assemble_search_v4_draft.py \
