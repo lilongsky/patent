@@ -39,6 +39,26 @@ SEMANTIC_QUERY_KEYS = {
 SEMANTIC_QUERY_REQUIRED_KEYS = SEMANTIC_QUERY_KEYS - {"start_position"}
 
 
+def _runtime_failure_receipt(attempt: dict) -> dict | None:
+    """Return a local receipt for the coordinator-recorded EPO runtime stop."""
+    failure = attempt.get("failure") if isinstance(attempt, dict) else None
+    if not isinstance(failure, dict) or failure.get("error_code") != VALIDATOR.V4_RUNTIME_FAILURE_CODE:
+        return None
+    if failure.get("preserved_valid_evidence") is not True:
+        raise AssemblyError("EPO_EMPTY_ARGUMENT_EOF requires preserved_valid_evidence=true")
+    provider_calls_used = failure.get("provider_calls_used")
+    if type(provider_calls_used) is not int or provider_calls_used < 0:
+        raise AssemblyError("EPO_EMPTY_ARGUMENT_EOF requires a non-negative provider_calls_used count")
+    if "failure_origin" in failure and failure.get("failure_origin") != "runtime":
+        raise AssemblyError("EPO_EMPTY_ARGUMENT_EOF failure_origin must be runtime")
+    return {
+        "error_code": VALIDATOR.V4_RUNTIME_FAILURE_CODE,
+        "failure_origin": "runtime",
+        "preserved_valid_evidence": True,
+        "provider_calls_used": provider_calls_used,
+    }
+
+
 def _absolute(path: Path) -> Path:
     # Resolve only parent components.  This removes macOS's /var and /tmp
     # aliases while preserving the final directory/file entry so callers can
@@ -344,6 +364,7 @@ def assemble(
     round_id, route_id, cutoff, context = authoritative_context(task_root, state, task_key, attempt_id, semantic)
     if attempt_dir != context["attempt_dir"]:
         raise AssemblyError("--attempt-dir does not match the registered Search attempt")
+    runtime_failure = _runtime_failure_receipt(context["attempt"])
     feature = feature_reference(task_root, state, feature_path)
     feature_result = read_json(feature_path)
     if feature_result.get("retrieval_contract_version") != 3 or feature_result.get("feature_scope") != "claim_only":
@@ -397,7 +418,19 @@ def assemble(
     accepted = [query for query in queries if query["accepted"]]
     failures = [query for query in queries if query["status"] == "failed"]
     partial_queries = [query for query in queries if query.get("status") == "partial" or query.get("continuation_error")]
-    if accepted and (failures or partial_queries):
+    provider_calls_used = (
+        sum(
+            query.get("provider_calls_used")
+            if type(query.get("provider_calls_used")) is int
+            else 1
+            for query in queries
+        )
+        if context["epo_candidate_policy"] == VALIDATOR.EPO_CANDIDATE_POLICY_SCREEN_BATCHES
+        else len(calls)
+    )
+    if runtime_failure is not None and runtime_failure["provider_calls_used"] != provider_calls_used:
+        raise AssemblyError("registered EPO_EMPTY_ARGUMENT_EOF provider_calls_used does not match assembled raw evidence")
+    if accepted and (failures or partial_queries or runtime_failure is not None):
         status, outcome = "partial", "accepted"
     elif accepted:
         status, outcome = "completed", "accepted"
@@ -408,6 +441,8 @@ def assemble(
         else:
             classes = {query["outcome"] for query in failures}
             status, outcome = "failed", next(iter(classes)) if len(classes) == 1 else "partial_failure"
+    elif runtime_failure is not None:
+        status, outcome = "failed", "provider_failure"
     elif all(query["outcome"] == "zero_results" for query in queries):
         status, outcome = "completed", "zero_results"
     else:
@@ -436,21 +471,15 @@ def assemble(
         "status": status,
         "outcome": outcome,
         "accepted": bool(accepted),
-        "provider_calls_used": (
-            sum(
-                query.get("provider_calls_used")
-                if type(query.get("provider_calls_used")) is int
-                else 1
-                for query in queries
-            )
-            if context["epo_candidate_policy"] == VALIDATOR.EPO_CANDIDATE_POLICY_SCREEN_BATCHES
-            else len(calls)
-        ),
+        "provider_calls_used": provider_calls_used,
         "business_round_completed": bool(accepted),
         "substantive_round_completed": bool(accepted),
     }
     if context["epo_candidate_policy"]:
         result["epo_candidate_policy"] = context["epo_candidate_policy"]
+    if runtime_failure is not None:
+        result["failure_reason"] = VALIDATOR.V4_RUNTIME_FAILURE_CODE
+        result["runtime_failure"] = runtime_failure
     checked_attempt = dict(context["attempt"], artifact_files=attempt_artifact_files(task_root, attempt_dir))
     validation_errors: list[str] = []
     VALIDATOR.validate_search_v4_attempt(

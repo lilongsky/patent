@@ -272,6 +272,7 @@ V4_RESULT_OPTIONAL_KEYS = {
     "accepted", "business_round_completed", "substantive_round_completed",
     "provider_calls_used", "failure_reason", "failure_class", "errors",
     "summary", "accepted_query_ids", "attempted_query_ids", "epo_candidate_policy",
+    "runtime_failure",
 }
 V4_QUERY_OPTIONAL_KEYS = {
     "normalized_cql", "evidence_file", "log_file", "raw_sha256",
@@ -292,6 +293,10 @@ V4_QUERY_PURPOSES = {
 V4_CALL_REQUIRED_KEYS = {"query_id", "role", "evidence_file"}
 V4_CALL_OPTIONAL_KEYS = {"status", "outcome", "error"}
 V4_MAX_EPO_CALLS = 6
+V4_RUNTIME_FAILURE_CODE = "EPO_EMPTY_ARGUMENT_EOF"
+V4_RUNTIME_FAILURE_KEYS = {
+    "error_code", "failure_origin", "preserved_valid_evidence", "provider_calls_used",
+}
 EPO_CANDIDATE_POLICY_BOUNDED_WINDOW = "bounded_window_v1"
 EPO_CANDIDATE_POLICY_SCREEN_BATCHES = "screen_batches_320_v1"
 M4_SCREEN_BATCH_SIZE = 80
@@ -7232,6 +7237,70 @@ def _v4_epo_failure_class(value: object) -> str | None:
     return None
 
 
+def _v4_runtime_failure_projection(attempt: object) -> dict | None:
+    """Project the one coordinator-recorded runtime failure retained by v4."""
+    if not isinstance(attempt, dict) or not isinstance(attempt.get("failure"), dict):
+        return None
+    failure = attempt["failure"]
+    if failure.get("error_code") != V4_RUNTIME_FAILURE_CODE:
+        return None
+    return {
+        "error_code": V4_RUNTIME_FAILURE_CODE,
+        "failure_origin": "runtime",
+        "preserved_valid_evidence": failure.get("preserved_valid_evidence"),
+        "provider_calls_used": failure.get("provider_calls_used"),
+    }
+
+
+def _v4_validate_runtime_failure_receipt(value: object, label: str, errors: list[str]) -> dict | None:
+    """Validate a local receipt without treating it as provider/EPO evidence."""
+    if value is None:
+        return None
+    require(isinstance(value, dict), f"{label}: runtime_failure must be an object", errors)
+    if not isinstance(value, dict):
+        return None
+    if not _v3_keys(value, V4_RUNTIME_FAILURE_KEYS, set(), label, errors):
+        return dict(value)
+    require(
+        value.get("error_code") == V4_RUNTIME_FAILURE_CODE,
+        f"{label}: runtime_failure.error_code is invalid",
+        errors,
+    )
+    require(
+        value.get("failure_origin") == "runtime",
+        f"{label}: runtime_failure.failure_origin must be runtime",
+        errors,
+    )
+    require(
+        value.get("preserved_valid_evidence") is True,
+        f"{label}: runtime_failure must preserve valid evidence",
+        errors,
+    )
+    require(
+        type(value.get("provider_calls_used")) is int and value.get("provider_calls_used") >= 0,
+        f"{label}: runtime_failure.provider_calls_used must be a non-negative integer",
+        errors,
+    )
+    return dict(value)
+
+
+def _v4_registered_attempt(state: object, task_key: str, attempt_id: str) -> dict | None:
+    """Find the authoritative attempt in state, including its live status."""
+    if not isinstance(state, dict) or not isinstance(state.get("tasks"), dict):
+        return None
+    task = state["tasks"].get(task_key)
+    attempts = task.get("attempts") if isinstance(task, dict) else None
+    if not isinstance(attempts, list):
+        return None
+    return next(
+        (
+            item for item in attempts
+            if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+        ),
+        None,
+    )
+
+
 def _v4_epo_query_track(query: dict) -> str | None:
     purpose = query.get("purpose")
     return _m4_epo_track(purpose)
@@ -7637,6 +7706,49 @@ def validate_search_v4_attempt(
         f"{label}: Search v4 identity/goal is invalid (version mismatch)",
         errors,
     )
+    runtime_failure_value = result.get("runtime_failure")
+    runtime_failure = _v4_validate_runtime_failure_receipt(
+        runtime_failure_value,
+        f"{label}: runtime_failure",
+        errors,
+    )
+    runtime_failure_present = isinstance(runtime_failure_value, dict)
+    registered_attempt = _v4_registered_attempt(state, task_key, attempt_id)
+    registered_runtime_failure = _v4_runtime_failure_projection(registered_attempt)
+    if registered_runtime_failure is not None:
+        registered_failure = registered_attempt.get("failure") if isinstance(registered_attempt, dict) else None
+        if isinstance(registered_attempt, dict) and registered_attempt.get("status") == "running":
+            require(
+                isinstance(registered_failure, dict)
+                and registered_failure.get("preserved_valid_evidence") is True
+                and (
+                    "failure_origin" not in registered_failure
+                    or registered_failure.get("failure_origin") == "runtime"
+                )
+                and type(registered_failure.get("provider_calls_used")) is int
+                and registered_failure.get("provider_calls_used") >= 0,
+                f"{label}: registered EPO_EMPTY_ARGUMENT_EOF failure must preserve valid runtime evidence and provider count",
+                errors,
+            )
+            require(
+                runtime_failure_present,
+                f"{label}: registered EPO_EMPTY_ARGUMENT_EOF failure requires a runtime_failure receipt",
+                errors,
+            )
+        if runtime_failure_value is not None:
+            require(
+                runtime_failure == registered_runtime_failure,
+                f"{label}: runtime_failure receipt does not match the registered runtime failure",
+                errors,
+            )
+    elif runtime_failure_value is not None:
+        errors.append(f"{label}: runtime_failure is not bound to a registered EPO runtime failure")
+    if runtime_failure_present:
+        require(
+            result.get("failure_reason") == V4_RUNTIME_FAILURE_CODE,
+            f"{label}: runtime_failure requires failure_reason={V4_RUNTIME_FAILURE_CODE}",
+            errors,
+        )
     m4_binding = isinstance(state.get("contract_version"), int) and state.get("contract_version") >= 5
     binding = _m4_authoritative_round(state, task_key, "search", result_path, result, errors) if m4_binding else None
     if m4_binding and binding is None:
@@ -7812,6 +7924,9 @@ def validate_search_v4_attempt(
     if (failure_records or continuation_records) and accepted_records:
         top_outcome = "accepted"
         top_status = "partial"
+    elif runtime_failure_present and accepted_records:
+        top_outcome = "accepted"
+        top_status = "partial"
     elif accepted_records:
         top_outcome = "accepted"
         top_status = "completed"
@@ -7823,6 +7938,9 @@ def validate_search_v4_attempt(
             classes = {record["failure_class"] for record in failure_records}
             top_outcome = next(iter(classes)) if len(classes) == 1 else "partial_failure"
             top_status = "failed"
+    elif runtime_failure_present:
+        top_outcome = "provider_failure"
+        top_status = "failed"
     elif zero_records and len(zero_records) == len(records):
         top_outcome = "zero_results"
         top_status = "completed"
