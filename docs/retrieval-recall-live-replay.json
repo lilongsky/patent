@@ -1,0 +1,1426 @@
+{
+  "schema_version": "retrieval-recall-live-replay-v1",
+  "status": "completed_bounded_replay",
+  "case_id": "CN115345132A",
+  "cutoff": "20220816",
+  "workspace": "workspace/replay_20260920_CN115345132A",
+  "state": {
+    "revision": 73,
+    "phase": "search",
+    "provider_calls_used": 7,
+    "attempts_used": 8,
+    "completed_substantive_rounds": 2,
+    "coverage_gap_exists": true,
+    "search_gap_exists": true,
+    "search_work_pending": true,
+    "round_status": "round_001_completed",
+    "active_round_id": "round_002",
+    "active_round_status": "completed",
+    "active_gap_search_task_key": "search:gap_search:gap_route_001",
+    "active_gap_search_attempt": "attempt_001",
+    "active_gap_search_runtime_task_id": "01a0bf41-1cf0-7b60-aefa-4b171b5be439",
+    "active_gap_search_provider_calls": 2,
+    "active_gap_search_result_selected": true,
+    "active_gap_search_formal_result": true,
+    "active_gap_search_preserved_raw_evidence": true,
+    "active_gap_search_result_file": "attempts/search_gap_search_gap_route_001/attempt_001/result.json",
+    "active_gap_search_result_bytes": 4587,
+    "active_gap_search_result_sha256": "528bfc4db30625a04848faccd02d97e0983693e74cd6c536de8e6bcface99a66",
+    "active_gap_search_screen_pending": false,
+    "active_gap_screen_task_key": "screen:round_002:1",
+    "active_gap_screen_attempt": "attempt_001",
+    "active_gap_screen_status": "completed",
+    "active_gap_screen_runtime_task_id": "01a0bf4e-141a-7aa3-a7af-ffcf9e5515b9",
+    "active_gap_screen_candidate_count": 4,
+    "active_gap_screen_result_selected": true,
+    "active_gap_screen_result_file": "attempts/screen_round_002/batch_1/attempt_001/result.json",
+    "active_gap_screen_result_bytes": 7267,
+    "active_gap_screen_result_sha256": "43d4389849fef61eef885479a3b2265c6d8dff626a4d9610c02577863b1e6bcc",
+    "active_gap_screen_repair_count": 1,
+    "active_gap_screen_counts": {
+      "high": 0,
+      "low": 4,
+      "not_relevant": 0,
+      "need_fulltext": 0,
+      "optional_fulltext": 2,
+      "unassessed": 0
+    },
+    "active_gap_screen_fetch_tasks": [
+      "fetch_CN113361257A",
+      "fetch_CN110705213A"
+    ],
+    "active_gap_screen_fetch_status": {
+      "CN113361257A": "success_selected",
+      "CN110705213A": "success_selected"
+    },
+    "active_gap_screen_compare_tasks": [
+      "compare_CN113361257A",
+      "compare_CN110705213A"
+    ],
+    "active_gap_screen_compare_status": {
+      "CN113361257A": "completed_selected",
+      "CN110705213A": "completed_selected"
+    },
+    "active_gap_screen_compare_clean_acceptance": true,
+    "active_gap_screen_compare_boundary_violation": true,
+    "active_gap_screen_input_files": [
+      "task_info.json",
+      "attempts/feature/attempt_001/result.json",
+      "attempts/compare_CN113761873A/attempt_001/result.json",
+      "attempts/compare_CN112632332A/attempt_001/result.json",
+      "attempts/search_gap_search_gap_route_001/attempt_001/result.json",
+      "attempts/screen_round_002/batch_1/attempt_001/candidate_input.json"
+    ],
+    "active_gap_search_input_files": [
+      "task_info.json",
+      "attempts/feature/attempt_001/result.json",
+      "attempts/screen_round_001/batch_1/attempt_003/result.json",
+      "attempts/screen_round_001/batch_2/attempt_002/result.json",
+      "attempts/compare_CN113761873A/attempt_001/result.json",
+      "attempts/compare_CN112632332A/attempt_001/result.json"
+    ],
+    "a_confirmation_status": "confirmed",
+    "known_positive_publication_numbers_disclosed_to_screen": false,
+    "legal_coverage_status": "incomplete_bounded_replay_not_a_patentability_opinion",
+    "state_file": "workspace/replay_20260920_CN115345132A/workflow_state.json",
+    "events_capture": ".local/case-replay/20260920-CN115345132A/events-capture9.jsonl",
+    "selected_chain_evidence_capture": ".local/case-replay/20260920-CN115345132A/events-capture5.jsonl",
+    "active_gap_screen_compare_attempts": {
+      "CN113361257A": "attempt_002",
+      "CN110705213A": "attempt_002"
+    },
+    "active_gap_screen_compare_acceptance": "confirmed_attempt_002",
+    "active_gap_screen_compare_old_attempts": {
+      "CN113361257A": "attempt_001_completed_unselected_boundary_audit",
+      "CN110705213A": "attempt_001_failed_preserved_preflight_recovery"
+    },
+    "active_gap_screen_compare_fresh_input_audit": {
+      "observed": true,
+      "capture": ".local/case-replay/20260920-CN115345132A/events-capture9.jsonl",
+      "request_items": "1012-1019",
+      "registered_input_count_per_compare": 5,
+      "outside_registered_inputs": [],
+      "result": "both_fresh_attempt_002_calls_limited_to_current_five_inputs_and_allowed_draft_tracking_template_files",
+      "interpretation": "Fresh attempt 002 passed the exclusive-input audit and was selected; the earlier attempt 001 boundary issue remains immutable history."
+    }
+  },
+  "search": {
+    "task_key": "search:novelty_search",
+    "selected_attempt": "attempt_004",
+    "result_file": "workspace/replay_20260920_CN115345132A/attempts/search_novelty_search/attempt_004/result.json",
+    "result_bytes": 6286,
+    "result_sha256": "138771f8a2be234ed2ab09adf1a037e1b0d75b8a5c5dc85b8e980d587a39ca45",
+    "deduplicated_candidate_count": 114,
+    "provider_calls_used": 3,
+    "failed_attempts": [
+      {
+        "attempt_id": "attempt_001",
+        "error_code": "native_session_not_found",
+        "provider_calls_used": 1
+      },
+      {
+        "attempt_id": "attempt_002",
+        "error_code": "EPO_EMPTY_ARGUMENT_EOF",
+        "provider_calls_used": 1
+      },
+      {
+        "attempt_id": "attempt_003",
+        "error_code": "native_runtime_not_found",
+        "provider_calls_used": 0
+      }
+    ],
+    "queries": [
+      {
+        "query_id": "2333b698b47a1d5e866d2a34d6b82b9ab70347dc1075e4d66a314b5f5e575854",
+        "purpose": "native_expression_proximity",
+        "query": "ta=template* AND ta=rule* AND (ta=PDF OR ta=Word) AND (ta=extract* OR ta=structur*)",
+        "total_results": 109,
+        "returned_results": 109,
+        "provider_calls_used": 2,
+        "known_candidate_ranks": {
+          "CN113761873A": 10,
+          "CN112632943A": 18
+        },
+        "evidence_file": "workspace/replay_20260920_CN115345132A/attempts/search_novelty_search/attempt_004/evidence/proxy.json",
+        "evidence_sha256": "162c90144813041b46075a43af98be7e92fe77d3d6fea5af4918f465565979d4"
+      },
+      {
+        "query_id": "e7ddc088268c08096c38a3ca4cbd3ff8ee7d63f637e688f5a0b45b9238d0f332",
+        "purpose": "functional_chain",
+        "query": "(ta=XML prox/distance<=5 ta=rule*) AND (ta=pars* OR ta=extract*) AND (ta=data prox/distance<=5 ta=object*)",
+        "total_results": 5,
+        "returned_results": 5,
+        "provider_calls_used": 1,
+        "known_candidate_ranks": {},
+        "evidence_file": "workspace/replay_20260920_CN115345132A/attempts/search_novelty_search/attempt_004/evidence/functional_chain.json",
+        "evidence_sha256": "ebe1408c23404f426299d1e8fe6faa21f192a92526549b07c1219e5ee9aea705"
+      }
+    ],
+    "paired_raw_comparison": [
+      {
+        "role": "modified_proxy",
+        "query": "ta=template* AND ta=rule* AND (ta=PDF OR ta=Word) AND (ta=extract* OR ta=structur*)",
+        "total_results": 109,
+        "returned_results": 109,
+        "contains": {
+          "CN113761873A": 10,
+          "CN112632943A": 18
+        },
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_new_proxy/evidence/df5a7873d34e9b321ccfbac719773ba37cc2a07012569ed13995d90fbc313e0d.json",
+        "raw_bytes": 155419,
+        "raw_sha256": "efd3b5a348d795cb6166076ab2e965ef59fafcae0e8e460a4130d685149b6e77"
+      },
+      {
+        "role": "baseline_accepted_xml_memory",
+        "query": "ta=\"XML\" AND ta=rule* AND ta=memory AND ta=file",
+        "total_results": 19,
+        "returned_results": 19,
+        "contains": {},
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_old_xml_and_memory/evidence/856abf2acc2db03ba3d5419fc10850c13d320637f094d73f4f7be57284632274.json",
+        "raw_bytes": 23741,
+        "raw_sha256": "baa01fcd01b8937a273bb3c9621230632aa4793f83012e300ac70cc5297a33b1"
+      },
+      {
+        "role": "baseline_strict_xml_cache",
+        "query": "(ta=XML prox/distance<=8 ta=rule*) AND (ta=cach* prox/distance<=8 ta=memory)",
+        "total_results": 0,
+        "returned_results": 0,
+        "contains": {},
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_old_xml/evidence/e089e7467206e28d066b939adf660e5694e0827d9e1f35db29c3c776d0b783c7.json",
+        "raw_bytes": 1270,
+        "raw_sha256": "50c2ab49e1d593fd8c2215f6aeb84d7c979cd47bcceae0f3b7d530d8889cc040"
+      }
+    ],
+    "gap_search_in_progress": {
+      "task_key": "search:gap_search:gap_route_001",
+      "attempt_id": "attempt_001",
+      "status_at_revision_56": "completed_selected",
+      "status_interpretation": "provisional_partial_two_query_observation",
+      "formal_result_published": true,
+      "selected": true,
+      "provider_calls_used": 2,
+      "result_file": "workspace/replay_20260920_CN115345132A/attempts/search_gap_search_gap_route_001/attempt_001/result.json",
+      "result_bytes": 4587,
+      "result_sha256": "528bfc4db30625a04848faccd02d97e0983693e74cd6c536de8e6bcface99a66",
+      "preserved_raw_evidence": [
+        {
+          "file": "workspace/replay_20260920_CN115345132A/attempts/search_gap_search_gap_route_001/attempt_001/evidence/native_cell_proximity.json",
+          "purpose": "native_expression_proximity",
+          "total_results": 4,
+          "returned_results": 4,
+          "range": "1-4",
+          "provider_calls_used": 1,
+          "bytes": 6283,
+          "sha256": "1318e67cf9660e09f92cc971cd744f1a4a820c4ad2e2f997743abf563ea3431e"
+        },
+        {
+          "file": "workspace/replay_20260920_CN115345132A/attempts/search_gap_search_gap_route_001/attempt_001/evidence/machine_xml_template.json",
+          "purpose": "machine_translation_proximity",
+          "total_results": 0,
+          "returned_results": 0,
+          "range": "1-0",
+          "provider_calls_used": 1,
+          "bytes": 1310,
+          "sha256": "b986c5828b8183b840b2e3c397eccd675e79c95c5efae369225e1a6ec66f7091"
+        }
+      ],
+      "semantic_handoff": "workspace/replay_20260920_CN115345132A/attempts/search_gap_search_gap_route_001/attempt_001/semantic_handoff.json",
+      "semantic_handoff_bytes": 1899,
+      "semantic_handoff_sha256": "9967234820704e810a080f75c1385cdaeac343bd6c459b00fb247ba937ed1827",
+      "failure_marker": "EPO_EMPTY_ARGUMENT_EOF on the third serialized EPO query call; two valid query artifacts were preserved and the state-selected result was published from them",
+      "relay_completion_mismatch": {
+        "observed": true,
+        "response_file": ".local/diagnostics/live-search-capture-20260920/response-0723.sse",
+        "observation": "The third call had outer HTTP 200 but no argument deltas and an empty/incomplete final function item (arguments.done={} followed by an empty final function item).",
+        "interpretation": "This historical selected artifact is not a clean three-call completion; retain the two valid query artifacts as provisional partial Search evidence. A separate prospective runtime reassembly smoke verified the corrected publish path without mutating this artifact."
+      },
+      "screen_downstream_status": "selected_attempt_001_fetches_selected_compare_attempt_002_confirmed",
+      "screen_downstream_result_file": "attempts/screen_round_002/batch_1/attempt_001/result.json",
+      "screen_downstream_result_bytes": 7267,
+      "screen_downstream_result_sha256": "43d4389849fef61eef885479a3b2265c6d8dff626a4d9610c02577863b1e6bcc",
+      "screen_downstream_repair_count": 1,
+      "screen_downstream_repair_evidence": "result.preflight.state.json records repair_count=1; the same attempt then passed validation and published through prepare_agent_result.py --publish",
+      "screen_downstream_counts": {
+        "high": 0,
+        "low": 4,
+        "not_relevant": 0,
+        "need_fulltext": 0,
+        "optional_fulltext": 2,
+        "unassessed": 0
+      },
+      "screen_downstream_fetch_tasks": [
+        "fetch_CN113361257A",
+        "fetch_CN110705213A"
+      ],
+      "screen_downstream_fetch_status": {
+        "CN113361257A": "success_selected",
+        "CN110705213A": "success_selected"
+      },
+      "screen_downstream_fetch_results": [
+        {
+          "doc_id": "CN113361257A",
+          "task_key": "fetch_CN113361257A",
+          "status": "success_selected",
+          "result_file": "attempts/fetch_CN113361257A/attempt_001/result.json",
+          "result_bytes": 1814,
+          "result_sha256": "9bc17ed75d8ed76ad957b795a819e2688ca367d3eef3ae1ac21b7a621819d916",
+          "fulltext_file": "attempts/fetch_CN113361257A/attempt_001/fulltext.md",
+          "fulltext_bytes": 43754,
+          "fulltext_sha256": "27f3f564cc6733cc04e910cbb5def5770f802c3e44d3897dd0eddb2c794c6eca"
+        },
+        {
+          "doc_id": "CN110705213A",
+          "task_key": "fetch_CN110705213A",
+          "status": "success_selected",
+          "result_file": "attempts/fetch_CN110705213A/attempt_001/result.json",
+          "result_bytes": 3234,
+          "result_sha256": "842a750f0e8b8729dd95333f918a48c08efce304bb8a1fbabfbca3c6114b135a",
+          "fulltext_file": "attempts/fetch_CN110705213A/attempt_001/fulltext.md",
+          "fulltext_bytes": 63309,
+          "fulltext_sha256": "0d0739b301553d62d15beb471f2ab1d47b99da30dd5bfb6e39037d137524cd64"
+        }
+      ],
+      "screen_downstream_compare_tasks": [
+        "compare_CN113361257A",
+        "compare_CN110705213A"
+      ],
+      "screen_downstream_compare_status": {
+        "CN113361257A": "completed_selected",
+        "CN110705213A": "completed_selected"
+      },
+      "compare_input_boundary_audit": {
+        "observed": true,
+        "attempt_id": "attempt_001",
+        "request_files": [
+          ".local/diagnostics/live-search-capture-20260920/request-0913.json",
+          ".local/diagnostics/live-search-capture-20260920/request-0915.json"
+        ],
+        "registered_input_count_per_compare": 5,
+        "outside_registered_inputs": [
+          "old Compare judgment CN113761873A",
+          "old Compare judgment CN112632332A"
+        ],
+        "clean_acceptance": false,
+        "interpretation": "Attempt 001 histories remain preserved and unaccepted: CN113361257A completed unselected after the boundary audit, while CN110705213A failed with its preflight/recovery record. Fresh attempt 002 was bound to five inputs per document, passed the exclusive-input audit, and was published and selected at the round-002 confirmation.",
+        "old_attempts": {
+          "CN113361257A": "attempt_001_completed_unselected_boundary_audit",
+          "CN110705213A": "attempt_001_failed_preserved_preflight_recovery"
+        },
+        "fresh_attempts": {
+          "CN113361257A": "attempt_002_completed_selected",
+          "CN110705213A": "attempt_002_completed_selected"
+        },
+        "fresh_attempt_input_count_per_compare": 5,
+        "fresh_attempt_outside_registered_inputs": [],
+        "fresh_attempt_clean_acceptance": true,
+        "fresh_audit_capture": ".local/case-replay/20260920-CN115345132A/events-capture9.jsonl",
+        "fresh_audit_request_items": "1012-1019"
+      },
+      "dispatch_evidence": {
+        "initial_request_file": ".local/diagnostics/live-search-capture-20260920/request-0691.json",
+        "continuation_request_files": [
+          ".local/diagnostics/live-search-capture-20260920/request-0692.json",
+          ".local/diagnostics/live-search-capture-20260920/request-0703.json",
+          ".local/diagnostics/live-search-capture-20260920/request-0706.json",
+          ".local/diagnostics/live-search-capture-20260920/request-0716.json",
+          ".local/diagnostics/live-search-capture-20260920/request-0719.json",
+          ".local/diagnostics/live-search-capture-20260920/request-0726.json"
+        ],
+        "ordered_previous_d_result_files_consumed": [
+          "attempts/screen_round_001/batch_1/attempt_003/result.json",
+          "attempts/screen_round_001/batch_2/attempt_002/result.json"
+        ],
+        "ordered_previous_a_result_files_consumed": [
+          "attempts/compare_CN113761873A/attempt_001/result.json",
+          "attempts/compare_CN112632332A/attempt_001/result.json"
+        ],
+        "previous_a_confirmation_status": "confirmed",
+        "interpretation": "Captured request bodies show these ordered pointers and confirmation were in the actual Search dispatch; this is stronger than state registration alone."
+      },
+      "screen_downstream_compare_attempt_ids": {
+        "CN113361257A": "attempt_002",
+        "CN110705213A": "attempt_002"
+      },
+      "compare_status_at_revision_71": {
+        "CN113361257A": "running",
+        "CN110705213A": "running"
+      },
+      "compare_attempt_ids_at_revision_71": {
+        "CN113361257A": "attempt_002",
+        "CN110705213A": "attempt_002"
+      },
+      "screen_downstream_compare_results": [
+        {
+          "doc_id": "CN113361257A",
+          "task_key": "compare_CN113361257A",
+          "attempt_id": "attempt_002",
+          "status": "completed_selected",
+          "result_file": "attempts/compare_CN113361257A/attempt_002/result.json",
+          "result_bytes": 22698,
+          "result_sha256": "e9b71913ac4e87e18219b0e84d5bfde0e3015452176c1fe3550fa7b1ad3a68cf",
+          "fulltext_file": "attempts/fetch_CN113361257A/attempt_001/fulltext.md",
+          "fulltext_sha256": "27f3f564cc6733cc04e910cbb5def5770f802c3e44d3897dd0eddb2c794c6eca",
+          "confidence": 0.86,
+          "feature_found": true,
+          "novelty_destroyed": false,
+          "d1_candidate_strength": "low",
+          "inventive_step_concern": true,
+          "matched_features": [],
+          "equivalent_features": [],
+          "partially_matched_features": [
+            "F3",
+            "F10",
+            "F11",
+            "F12",
+            "F13",
+            "F23",
+            "F24",
+            "F25",
+            "F26"
+          ],
+          "unmatched_features": [
+            "F1",
+            "F2",
+            "F4",
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F14",
+            "F15",
+            "F16",
+            "F17",
+            "F18",
+            "F19",
+            "F20",
+            "F21",
+            "F22"
+          ],
+          "registered_input_count": 5,
+          "registered_input_files": [
+            "task_info.json",
+            "attempts/feature/attempt_001/result.json",
+            "attempts/screen_round_002/batch_1/attempt_001/result.json",
+            "attempts/fetch_CN113361257A/attempt_001/result.json",
+            "attempts/fetch_CN113361257A/attempt_001/fulltext.md"
+          ]
+        },
+        {
+          "doc_id": "CN110705213A",
+          "task_key": "compare_CN110705213A",
+          "attempt_id": "attempt_002",
+          "status": "completed_selected",
+          "result_file": "attempts/compare_CN110705213A/attempt_002/result.json",
+          "result_bytes": 22023,
+          "result_sha256": "e601231b7a8b8d876ba565f44ebf75f7723dc449dcfbab96be8d5202308413ec",
+          "fulltext_file": "attempts/fetch_CN110705213A/attempt_001/fulltext.md",
+          "fulltext_sha256": "0d0739b301553d62d15beb471f2ab1d47b99da30dd5bfb6e39037d137524cd64",
+          "confidence": 0.8,
+          "feature_found": true,
+          "novelty_destroyed": false,
+          "d1_candidate_strength": "low",
+          "inventive_step_concern": false,
+          "matched_features": [],
+          "equivalent_features": [],
+          "partially_matched_features": [
+            "F2",
+            "F3",
+            "F10",
+            "F11",
+            "F12",
+            "F13",
+            "F22",
+            "F23"
+          ],
+          "unmatched_features": [
+            "F1",
+            "F4",
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F14",
+            "F15",
+            "F16",
+            "F17",
+            "F18",
+            "F19",
+            "F20",
+            "F21",
+            "F24",
+            "F25",
+            "F26"
+          ],
+          "registered_input_count": 5,
+          "registered_input_files": [
+            "task_info.json",
+            "attempts/feature/attempt_001/result.json",
+            "attempts/screen_round_002/batch_1/attempt_001/result.json",
+            "attempts/fetch_CN110705213A/attempt_001/result.json",
+            "attempts/fetch_CN110705213A/attempt_001/fulltext.md"
+          ]
+        }
+      ],
+      "screen_downstream_status_at_revision_73": "completed_selected_fetches_selected_compares_confirmed",
+      "round_002_confirmation": {
+        "status": "confirmed",
+        "state_revision": 73,
+        "fulltext_barrier": "satisfied",
+        "selected_compare_results": [
+          {
+            "doc_id": "CN113361257A",
+            "attempt_id": "attempt_002",
+            "result_file": "attempts/compare_CN113361257A/attempt_002/result.json",
+            "result_sha256": "e9b71913ac4e87e18219b0e84d5bfde0e3015452176c1fe3550fa7b1ad3a68cf",
+            "confidence": 0.86,
+            "novelty_destroyed": false,
+            "d1_candidate_strength": "low",
+            "matched_features": [],
+            "equivalent_features": [],
+            "partially_matched_features": [
+              "F3",
+              "F10",
+              "F11",
+              "F12",
+              "F13",
+              "F23",
+              "F24",
+              "F25",
+              "F26"
+            ]
+          },
+          {
+            "doc_id": "CN110705213A",
+            "attempt_id": "attempt_002",
+            "result_file": "attempts/compare_CN110705213A/attempt_002/result.json",
+            "result_sha256": "e601231b7a8b8d876ba565f44ebf75f7723dc449dcfbab96be8d5202308413ec",
+            "confidence": 0.8,
+            "novelty_destroyed": false,
+            "d1_candidate_strength": "low",
+            "matched_features": [],
+            "equivalent_features": [],
+            "partially_matched_features": [
+              "F2",
+              "F3",
+              "F10",
+              "F11",
+              "F12",
+              "F13",
+              "F22",
+              "F23"
+            ]
+          }
+        ]
+      }
+    },
+    "round2_screen_in_progress": {
+      "task_key": "screen:round_002:1",
+      "attempt_id": "attempt_001",
+      "status_at_revision_59": "running",
+      "status_at_revision_60": "completed_selected",
+      "status_at_revision_62": "completed_selected_fetch_running",
+      "status_at_revision_66": "completed_selected_fetch_selected_compare_running",
+      "selected": true,
+      "runtime_task_id": "01a0bf4e-141a-7aa3-a7af-ffcf9e5515b9",
+      "candidate_count": 4,
+      "candidate_input": "workspace/replay_20260920_CN115345132A/attempts/screen_round_002/batch_1/attempt_001/candidate_input.json",
+      "candidate_input_bytes": 8312,
+      "candidate_input_sha256": "1f7d3a9a25a3c2c69622431d108f0cccbdf990c3d02fee8199a0b448854dd68",
+      "candidate_doc_ids": [
+        "CN113361257A",
+        "CN110705213A",
+        "CN110390269A",
+        "CN108132916A"
+      ],
+      "input_files": [
+        "task_info.json",
+        "attempts/feature/attempt_001/result.json",
+        "attempts/compare_CN113761873A/attempt_001/result.json",
+        "attempts/compare_CN112632332A/attempt_001/result.json",
+        "attempts/search_gap_search_gap_route_001/attempt_001/result.json",
+        "attempts/screen_round_002/batch_1/attempt_001/candidate_input.json"
+      ],
+      "result_file": "workspace/replay_20260920_CN115345132A/attempts/screen_round_002/batch_1/attempt_001/result.json",
+      "result_bytes": 7267,
+      "result_sha256": "43d4389849fef61eef885479a3b2265c6d8dff626a4d9610c02577863b1e6bcc",
+      "repair_count": 1,
+      "repair_count_evidence": "result.preflight.state.json records one counted repair; captured request-0763/request-0766 show the failed validation path and request-0774 records the successful normal publish",
+      "repair_evidence": {
+        "preflight_state_file": "workspace/replay_20260920_CN115345132A/attempts/screen_round_002/batch_1/attempt_001/result.preflight.state.json",
+        "initial_validation_request_files": [
+          ".local/diagnostics/live-search-capture-20260920/request-0763.json",
+          ".local/diagnostics/live-search-capture-20260920/request-0766.json"
+        ],
+        "final_publish_request_file": ".local/diagnostics/live-search-capture-20260920/request-0774.json",
+        "final_publish_status": "published",
+        "interpretation": "One counted same-attempt repair preceded a successful normal publish; no new attempt or bypass was used."
+      },
+      "counts": {
+        "high": 0,
+        "low": 4,
+        "not_relevant": 0,
+        "need_fulltext": 0,
+        "optional_fulltext": 2,
+        "unassessed": 0
+      },
+      "optional_doc_ids": [
+        "CN113361257A",
+        "CN110705213A"
+      ],
+      "fetch_tasks": [
+        "fetch_CN113361257A",
+        "fetch_CN110705213A"
+      ],
+      "fetch_dispatch": {
+        "dispatched": true,
+        "state_revision": 60,
+        "current_state_revision": 73,
+        "input_origin": "screen_selected",
+        "doc_ids": [
+          "CN113361257A",
+          "CN110705213A"
+        ],
+        "task_keys": [
+          "fetch_CN113361257A",
+          "fetch_CN110705213A"
+        ],
+        "statuses": {
+          "CN113361257A": "success_selected",
+          "CN110705213A": "success_selected"
+        },
+        "remaining_optional_candidates": []
+      },
+      "fetch_results": [
+        {
+          "doc_id": "CN113361257A",
+          "result_file": "attempts/fetch_CN113361257A/attempt_001/result.json",
+          "result_bytes": 1814,
+          "result_sha256": "9bc17ed75d8ed76ad957b795a819e2688ca367d3eef3ae1ac21b7a621819d916",
+          "fulltext_file": "attempts/fetch_CN113361257A/attempt_001/fulltext.md",
+          "fulltext_bytes": 43754,
+          "fulltext_sha256": "27f3f564cc6733cc04e910cbb5def5770f802c3e44d3897dd0eddb2c794c6eca",
+          "status": "success_selected"
+        },
+        {
+          "doc_id": "CN110705213A",
+          "result_file": "attempts/fetch_CN110705213A/attempt_001/result.json",
+          "result_bytes": 3234,
+          "result_sha256": "842a750f0e8b8729dd95333f918a48c08efce304bb8a1fbabfc3a6114b135a",
+          "fulltext_file": "attempts/fetch_CN110705213A/attempt_001/fulltext.md",
+          "fulltext_bytes": 63309,
+          "fulltext_sha256": "0d0739b301553d62d15beb471f2ab1d47b99da30dd5bfb6e39037d137524cd64",
+          "status": "success_selected"
+        }
+      ],
+      "compare_tasks": [
+        "compare_CN113361257A",
+        "compare_CN110705213A"
+      ],
+      "compare_status": {
+        "CN113361257A": "running",
+        "CN110705213A": "running"
+      },
+      "interpretation": "Selected Screen result for four gap-search candidates; one counted repair preceded normal publish; both optional candidates passed Fetch and were selected. Fresh Compare attempt 002 for each document passed the exclusive-input audit, published normally, and was selected at round-002 confirmation revision 73. The earlier attempt 001 histories remain preserved and unaccepted.",
+      "status_at_revision_71": "completed_selected_fetch_selected_compare_attempt_002_running",
+      "compare_attempt_ids": {
+        "CN113361257A": "attempt_002",
+        "CN110705213A": "attempt_002"
+      },
+      "compare_status_at_revision_71": {
+        "CN113361257A": "running",
+        "CN110705213A": "running"
+      },
+      "status_at_revision_73": "completed_selected_fetch_selected_compare_attempt_002_confirmed",
+      "compare_status_at_revision_73": {
+        "CN113361257A": "completed_selected",
+        "CN110705213A": "completed_selected"
+      },
+      "compare_clean_acceptance": true,
+      "compare_input_boundary_audit": {
+        "historical_attempt_001": "preserved_unaccepted",
+        "fresh_attempt_002": "exclusive_input_audit_passed",
+        "audit_capture": ".local/case-replay/20260920-CN115345132A/events-capture9.jsonl",
+        "audit_request_items": "1012-1019"
+      },
+      "compare_results": [
+        {
+          "doc_id": "CN113361257A",
+          "task_key": "compare_CN113361257A",
+          "attempt_id": "attempt_002",
+          "status": "completed_selected",
+          "result_file": "attempts/compare_CN113361257A/attempt_002/result.json",
+          "result_bytes": 22698,
+          "result_sha256": "e9b71913ac4e87e18219b0e84d5bfde0e3015452176c1fe3550fa7b1ad3a68cf",
+          "fulltext_file": "attempts/fetch_CN113361257A/attempt_001/fulltext.md",
+          "fulltext_sha256": "27f3f564cc6733cc04e910cbb5def5770f802c3e44d3897dd0eddb2c794c6eca",
+          "confidence": 0.86,
+          "feature_found": true,
+          "novelty_destroyed": false,
+          "d1_candidate_strength": "low",
+          "inventive_step_concern": true,
+          "matched_features": [],
+          "equivalent_features": [],
+          "partially_matched_features": [
+            "F3",
+            "F10",
+            "F11",
+            "F12",
+            "F13",
+            "F23",
+            "F24",
+            "F25",
+            "F26"
+          ],
+          "unmatched_features": [
+            "F1",
+            "F2",
+            "F4",
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F14",
+            "F15",
+            "F16",
+            "F17",
+            "F18",
+            "F19",
+            "F20",
+            "F21",
+            "F22"
+          ],
+          "registered_input_count": 5,
+          "registered_input_files": [
+            "task_info.json",
+            "attempts/feature/attempt_001/result.json",
+            "attempts/screen_round_002/batch_1/attempt_001/result.json",
+            "attempts/fetch_CN113361257A/attempt_001/result.json",
+            "attempts/fetch_CN113361257A/attempt_001/fulltext.md"
+          ]
+        },
+        {
+          "doc_id": "CN110705213A",
+          "task_key": "compare_CN110705213A",
+          "attempt_id": "attempt_002",
+          "status": "completed_selected",
+          "result_file": "attempts/compare_CN110705213A/attempt_002/result.json",
+          "result_bytes": 22023,
+          "result_sha256": "e601231b7a8b8d876ba565f44ebf75f7723dc449dcfbab96be8d5202308413ec",
+          "fulltext_file": "attempts/fetch_CN110705213A/attempt_001/fulltext.md",
+          "fulltext_sha256": "0d0739b301553d62d15beb471f2ab1d47b99da30dd5bfb6e39037d137524cd64",
+          "confidence": 0.8,
+          "feature_found": true,
+          "novelty_destroyed": false,
+          "d1_candidate_strength": "low",
+          "inventive_step_concern": false,
+          "matched_features": [],
+          "equivalent_features": [],
+          "partially_matched_features": [
+            "F2",
+            "F3",
+            "F10",
+            "F11",
+            "F12",
+            "F13",
+            "F22",
+            "F23"
+          ],
+          "unmatched_features": [
+            "F1",
+            "F4",
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F14",
+            "F15",
+            "F16",
+            "F17",
+            "F18",
+            "F19",
+            "F20",
+            "F21",
+            "F24",
+            "F25",
+            "F26"
+          ],
+          "registered_input_count": 5,
+          "registered_input_files": [
+            "task_info.json",
+            "attempts/feature/attempt_001/result.json",
+            "attempts/screen_round_002/batch_1/attempt_001/result.json",
+            "attempts/fetch_CN110705213A/attempt_001/result.json",
+            "attempts/fetch_CN110705213A/attempt_001/fulltext.md"
+          ]
+        }
+      ]
+    }
+  },
+  "screen": {
+    "policy": "screen_batches_320_v1",
+    "selected_batches": [
+      {
+        "task_key": "screen:round_001:1",
+        "attempt_id": "attempt_003",
+        "candidate_count": 80,
+        "candidate_input": "workspace/replay_20260920_CN115345132A/attempts/screen_round_001/batch_1/attempt_003/candidate_input.json",
+        "candidate_input_bytes": 149643,
+        "candidate_input_sha256": "b265dbbdcae4d74d484e0f96ab5b2b40c7eed177c79cb9d79e6643fa39c13678",
+        "result_file": "workspace/replay_20260920_CN115345132A/attempts/screen_round_001/batch_1/attempt_003/result.json",
+        "result_bytes": 12350,
+        "result_sha256": "366a50b2af5d47e5032cd48bfbcf45f8e4a54977496d3bca0ab7e0e548e47db1",
+        "counts": {
+          "high": 0,
+          "low": 2,
+          "not_relevant": 78,
+          "need_fulltext": 0,
+          "optional_fulltext": 2,
+          "unassessed": 0
+        },
+        "optional_doc_ids": [
+          "CN114842483A",
+          "CN113761873A"
+        ],
+        "gold_classification": {
+          "doc_id": "CN112632943A",
+          "partition": "not_relevant",
+          "fetch_compare_selected": false
+        }
+      },
+      {
+        "task_key": "screen:round_001:2",
+        "attempt_id": "attempt_002",
+        "candidate_count": 34,
+        "candidate_input": "workspace/replay_20260920_CN115345132A/attempts/screen_round_001/batch_2/attempt_002/candidate_input.json",
+        "candidate_input_bytes": 69318,
+        "candidate_input_sha256": "adeebc3c06379a707e15aeaf44a8fdc06b9075fbf19b13f5cc4f1660f35f6926",
+        "result_file": "workspace/replay_20260920_CN115345132A/attempts/screen_round_001/batch_2/attempt_002/result.json",
+        "result_bytes": 8221,
+        "result_sha256": "6d693017975d729877c27877370c8019eae6d905be2d376d2749fad489eb381f",
+        "counts": {
+          "high": 0,
+          "low": 2,
+          "not_relevant": 32,
+          "need_fulltext": 0,
+          "optional_fulltext": 2,
+          "unassessed": 0
+        },
+        "optional_doc_ids": [
+          "CN112632332A",
+          "CN101055578A"
+        ]
+      }
+    ],
+    "historical_batch1_correction": {
+      "attempt_id": "attempt_002",
+      "preflight_file": "workspace/replay_20260920_CN115345132A/attempts/screen_round_001/batch_1/attempt_002/result.preflight.json",
+      "preflight_bytes": 21963,
+      "preflight_sha256": "6ee5cdba53b083136f73e3945efd9ddf03e002d14a738fbcbec55f12ac54f43e",
+      "counts": {
+        "high": 3,
+        "low": 10,
+        "not_relevant": 67,
+        "need_fulltext": 3,
+        "optional_fulltext": 10,
+        "unassessed": 0
+      },
+      "gold_classification": {
+        "doc_id": "CN112632943A",
+        "partition": "low_relevance",
+        "score": 0.5,
+        "optional_fulltext": true
+      },
+      "terminal_reason": "repair_exhausted_after_template_unassessed_defect"
+    },
+    "observed_extra_cross_batch_read": {
+      "request_id": "0283",
+      "opened_sibling_batch2_candidate_input_and_result": true,
+      "abstracts_printed_to_model": false,
+      "printed": [
+        "empty intersection",
+        "counts",
+        "three not-relevant IDs"
+      ],
+      "interpretation": "extra file read; no evidence of sibling abstract payload contamination"
+    }
+  },
+  "independent_retention_screen": {
+    "status": "accepted_screen_stage_only",
+    "workspace": "workspace/screen_retention_20260920_CN115345132A",
+    "state_file": "workspace/screen_retention_20260920_CN115345132A/workflow_state.json",
+    "state_revision": 9,
+    "task_key": "screen:round_001:1",
+    "attempt_id": "attempt_005",
+    "runtime_task_id": "01a0bf3d-53b2-7a52-b907-8cdebf666f27",
+    "runtime_generation": 1,
+    "selected": true,
+    "wholevalidator_hard_errors": [],
+    "repair_count": 0,
+    "candidate_input": "workspace/screen_retention_20260920_CN115345132A/attempts/screen_round_001/batch_1/attempt_005/candidate_input.json",
+    "candidate_count": 80,
+    "candidate_input_bytes": 149643,
+    "candidate_input_sha256": "cdc54bd4b7169a3e355f30b494dfd12dee8cfa6c0ae807bb66a6d75f5c064917",
+    "same_candidates_array_as_main_selected_attempt_003": true,
+    "same_candidate_fields_checked": [
+      "candidate_key",
+      "title",
+      "abstract",
+      "publication_date",
+      "rank",
+      "id",
+      "query_id",
+      "evidence_file"
+    ],
+    "result_file": "workspace/screen_retention_20260920_CN115345132A/attempts/screen_round_001/batch_1/attempt_005/result.json",
+    "result_bytes": 22908,
+    "result_sha256": "2d30e21631297998ccea7c43d0e4a9c6c0828a472ab9875d8587ec9121c2644d",
+    "counts": {
+      "high": 1,
+      "low": 9,
+      "not_relevant": 70,
+      "need_fulltext": 1,
+      "optional_fulltext": 9,
+      "unassessed": 0
+    },
+    "high_doc_ids": [
+      "CN113761873A"
+    ],
+    "need_fulltext_doc_ids": [
+      "CN113761873A"
+    ],
+    "optional_doc_ids": [
+      "CN114842483A",
+      "CN113743076A",
+      "US9965484B1",
+      "CN112017019A",
+      "CN106980605A",
+      "CN112632943A",
+      "CN103886098A",
+      "US20210406772A1",
+      "CN104021216A"
+    ],
+    "gold_classification": {
+      "doc_id": "CN112632943A",
+      "partition": "low_relevance",
+      "score": 0.5,
+      "optional_fulltext": true
+    },
+    "downstream_dispatched": false,
+    "interpretation": "independent Screen-stage acceptance on the same 80 ordered candidates; no new EPO call and no Fetch/Compare downstream"
+  },
+  "downstream": {
+    "completed_chain": {
+      "doc_id": "CN113761873A",
+      "fetch_result": "workspace/replay_20260920_CN115345132A/attempts/fetch_CN113761873A/attempt_001/result.json",
+      "fetch_result_sha256": "e2bcd38185aac477fe5440a532694da87a5229480bb4f6c33bdce22ef938bb2e",
+      "fetch_fulltext": "workspace/replay_20260920_CN115345132A/attempts/fetch_CN113761873A/attempt_001/fulltext.md",
+      "fetch_fulltext_bytes": 49315,
+      "fetch_fulltext_sha256": "29360eba906034c675174cdf86ffb2ff6e1dc715250ebaeefcd038f1952c0192",
+      "compare_result": "workspace/replay_20260920_CN115345132A/attempts/compare_CN113761873A/attempt_001/result.json",
+      "compare_result_bytes": 21910,
+      "compare_result_sha256": "96672f798ac6555011619c6613329b81050cdc7b79ecd96f8bb5271a1e9e0b32",
+      "compare_confidence": 0.85,
+      "matched_features": [
+        "F2",
+        "F3",
+        "F7",
+        "F13",
+        "F22",
+        "F23",
+        "F24",
+        "F25"
+      ],
+      "partial_features": [
+        "F11"
+      ],
+      "novelty_destroyed": false,
+      "d1_candidate_strength": "low",
+      "inventive_step_concern": true
+    },
+    "second_fetch": {
+      "doc_id": "CN112632332A",
+      "fetch_result": "workspace/replay_20260920_CN115345132A/attempts/fetch_CN112632332A/attempt_001/result.json",
+      "fetch_result_bytes": 2554,
+      "fetch_result_sha256": "6fd82e7605b989e0f41241663c3d5269e20f4d9ed4c9808fe9c0acfca3d9de2b",
+      "fetch_fulltext": "workspace/replay_20260920_CN115345132A/attempts/fetch_CN112632332A/attempt_001/fulltext.md",
+      "fetch_fulltext_bytes": 34649,
+      "fetch_fulltext_sha256": "c99b6c1ba3b62f847fb0058adc493d6d0e280618e2ba070d43bf1da5503177cd",
+      "compare_result": "workspace/replay_20260920_CN115345132A/attempts/compare_CN112632332A/attempt_001/result.json",
+      "compare_status_at_revision_50": "bound_runtime_without_result_or_selected_pointer",
+      "compare_status_at_revision_52": "completed_selected",
+      "compare_selected": true
+    },
+    "second_compare": {
+      "doc_id": "CN112632332A",
+      "compare_result": "workspace/replay_20260920_CN115345132A/attempts/compare_CN112632332A/attempt_001/result.json",
+      "compare_result_bytes": 22762,
+      "compare_result_sha256": "ec2a52af508c10b4eb4b6c9eafec5b9f90d056afc7d066fc5c72bfd2200253e5",
+      "compare_status_at_revision_52": "completed_selected",
+      "confidence": 0.8,
+      "matched_features": [],
+      "equivalent_features": [
+        "F2",
+        "F22"
+      ],
+      "partial_features": [
+        "F3",
+        "F4",
+        "F5",
+        "F6",
+        "F13",
+        "F17",
+        "F19",
+        "F23",
+        "F24",
+        "F25"
+      ],
+      "unmatched_features": [
+        "F1",
+        "F7",
+        "F8",
+        "F9",
+        "F10",
+        "F11",
+        "F12",
+        "F14",
+        "F15",
+        "F16",
+        "F18",
+        "F20",
+        "F21",
+        "F26"
+      ],
+      "novelty_destroyed": false,
+      "d1_candidate_strength": "low",
+      "inventive_step_concern": true
+    },
+    "gold_end_to_end": {
+      "doc_id": "CN112632943A",
+      "search_rank": 18,
+      "screen_partition": "not_relevant",
+      "fetch_started": false,
+      "compare_started": false,
+      "end_to_end_recovery": false
+    },
+    "next_search": {
+      "selected_result": true,
+      "status": "round_002_gap_search_state_completed_screen_selected_fetch_selected_compare_attempt_002_confirmed",
+      "task_key": "search:gap_search:gap_route_001",
+      "attempt_id": "attempt_001",
+      "runtime_task_id": "01a0bf41-1cf0-7b60-aefa-4b171b5be439",
+      "provider_calls_used": 2,
+      "formal_result": true,
+      "preserved_raw_evidence": true,
+      "failure_marker": "EPO_EMPTY_ARGUMENT_EOF on the third serialized EPO query call",
+      "result_file": "workspace/replay_20260920_CN115345132A/attempts/search_gap_search_gap_route_001/attempt_001/result.json",
+      "result_bytes": 4587,
+      "result_sha256": "528bfc4db30625a04848faccd02d97e0983693e74cd6c536de8e6bcface99a66",
+      "screen_downstream_status": "selected_attempt_001_two_fetches_selected_two_compares_confirmed",
+      "screen_task_key": "screen:round_002:1",
+      "screen_attempt_id": "attempt_001",
+      "screen_runtime_task_id": "01a0bf4e-141a-7aa3-a7af-ffcf9e5515b9",
+      "screen_result_selected": true,
+      "screen_result_file": "workspace/replay_20260920_CN115345132A/attempts/screen_round_002/batch_1/attempt_001/result.json",
+      "screen_result_bytes": 7267,
+      "screen_result_sha256": "43d4389849fef61eef885479a3b2265c6d8dff626a4d9610c02577863b1e6bcc",
+      "screen_repair_count": 1,
+      "screen_repair_count_evidence": "result.preflight.state.json records one counted repair before normal publish",
+      "screen_counts": {
+        "high": 0,
+        "low": 4,
+        "not_relevant": 0,
+        "need_fulltext": 0,
+        "optional_fulltext": 2,
+        "unassessed": 0
+      },
+      "screen_optional_doc_ids": [
+        "CN113361257A",
+        "CN110705213A"
+      ],
+      "fetch_tasks": [
+        "fetch_CN113361257A",
+        "fetch_CN110705213A"
+      ],
+      "fetch_status_at_revision_60": "both_running",
+      "fetch_status_at_revision_62": "both_running",
+      "fetch_status_at_revision_66": "both_success_selected",
+      "fetch_results": [
+        {
+          "doc_id": "CN113361257A",
+          "result_file": "workspace/replay_20260920_CN115345132A/attempts/fetch_CN113361257A/attempt_001/result.json",
+          "result_bytes": 1814,
+          "result_sha256": "9bc17ed75d8ed76ad957b795a819e2688ca367d3eef3ae1ac21b7a621819d916",
+          "fulltext_file": "workspace/replay_20260920_CN115345132A/attempts/fetch_CN113361257A/attempt_001/fulltext.md",
+          "fulltext_bytes": 43754,
+          "fulltext_sha256": "27f3f564cc6733cc04e910cbb5def5770f802c3e44d3897dd0eddb2c794c6eca",
+          "status": "success_selected"
+        },
+        {
+          "doc_id": "CN110705213A",
+          "result_file": "workspace/replay_20260920_CN115345132A/attempts/fetch_CN110705213A/attempt_001/result.json",
+          "result_bytes": 3234,
+          "result_sha256": "842a750f0e8b8729dd95333f918a48c08efce304bb8a1fbabfc3a6114b135a",
+          "fulltext_file": "workspace/replay_20260920_CN115345132A/attempts/fetch_CN110705213A/attempt_001/fulltext.md",
+          "fulltext_bytes": 63309,
+          "fulltext_sha256": "0d0739b301553d62d15beb471f2ab1d47b99da30dd5bfb6e39037d137524cd64",
+          "status": "success_selected"
+        }
+      ],
+      "compare_tasks": [
+        "compare_CN113361257A",
+        "compare_CN110705213A"
+      ],
+      "compare_status_at_revision_66": {
+        "CN113361257A": "running",
+        "CN110705213A": "running"
+      },
+      "compare_clean_acceptance": true,
+      "compare_input_boundary_audit": {
+        "historical_attempt_001": {
+          "CN113361257A": "completed_unselected_boundary_audit",
+          "CN110705213A": "failed_preserved_preflight_recovery"
+        },
+        "historical_request_files": [
+          ".local/diagnostics/live-search-capture-20260920/request-0913.json",
+          ".local/diagnostics/live-search-capture-20260920/request-0915.json"
+        ],
+        "fresh_attempt_002": {
+          "CN113361257A": "completed_selected",
+          "CN110705213A": "completed_selected"
+        },
+        "fresh_audit_capture": ".local/case-replay/20260920-CN115345132A/events-capture9.jsonl",
+        "fresh_audit_request_items": "1012-1019",
+        "fresh_registered_input_count_per_compare": 5,
+        "fresh_outside_registered_inputs": [],
+        "fresh_clean_acceptance": true,
+        "interpretation": "Historical attempt-001 boundary issue is preserved; fresh attempt-002 passed the exclusive-input audit and was selected/confirmed."
+      },
+      "input_files": [
+        "task_info.json",
+        "attempts/feature/attempt_001/result.json",
+        "attempts/screen_round_001/batch_1/attempt_003/result.json",
+        "attempts/screen_round_001/batch_2/attempt_002/result.json",
+        "attempts/compare_CN113761873A/attempt_001/result.json",
+        "attempts/compare_CN112632332A/attempt_001/result.json"
+      ],
+      "fetch_status_at_revision_73": "both_success_selected",
+      "compare_attempt_ids_at_revision_73": {
+        "CN113361257A": "attempt_002",
+        "CN110705213A": "attempt_002"
+      },
+      "compare_status_at_revision_73": {
+        "CN113361257A": "completed_selected",
+        "CN110705213A": "completed_selected"
+      },
+      "compare_results": [
+        {
+          "doc_id": "CN113361257A",
+          "task_key": "compare_CN113361257A",
+          "attempt_id": "attempt_002",
+          "status": "completed_selected",
+          "result_file": "attempts/compare_CN113361257A/attempt_002/result.json",
+          "result_bytes": 22698,
+          "result_sha256": "e9b71913ac4e87e18219b0e84d5bfde0e3015452176c1fe3550fa7b1ad3a68cf",
+          "fulltext_file": "attempts/fetch_CN113361257A/attempt_001/fulltext.md",
+          "fulltext_sha256": "27f3f564cc6733cc04e910cbb5def5770f802c3e44d3897dd0eddb2c794c6eca",
+          "confidence": 0.86,
+          "feature_found": true,
+          "novelty_destroyed": false,
+          "d1_candidate_strength": "low",
+          "inventive_step_concern": true,
+          "matched_features": [],
+          "equivalent_features": [],
+          "partially_matched_features": [
+            "F3",
+            "F10",
+            "F11",
+            "F12",
+            "F13",
+            "F23",
+            "F24",
+            "F25",
+            "F26"
+          ],
+          "unmatched_features": [
+            "F1",
+            "F2",
+            "F4",
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F14",
+            "F15",
+            "F16",
+            "F17",
+            "F18",
+            "F19",
+            "F20",
+            "F21",
+            "F22"
+          ],
+          "registered_input_count": 5,
+          "registered_input_files": [
+            "task_info.json",
+            "attempts/feature/attempt_001/result.json",
+            "attempts/screen_round_002/batch_1/attempt_001/result.json",
+            "attempts/fetch_CN113361257A/attempt_001/result.json",
+            "attempts/fetch_CN113361257A/attempt_001/fulltext.md"
+          ]
+        },
+        {
+          "doc_id": "CN110705213A",
+          "task_key": "compare_CN110705213A",
+          "attempt_id": "attempt_002",
+          "status": "completed_selected",
+          "result_file": "attempts/compare_CN110705213A/attempt_002/result.json",
+          "result_bytes": 22023,
+          "result_sha256": "e601231b7a8b8d876ba565f44ebf75f7723dc449dcfbab96be8d5202308413ec",
+          "fulltext_file": "attempts/fetch_CN110705213A/attempt_001/fulltext.md",
+          "fulltext_sha256": "0d0739b301553d62d15beb471f2ab1d47b99da30dd5bfb6e39037d137524cd64",
+          "confidence": 0.8,
+          "feature_found": true,
+          "novelty_destroyed": false,
+          "d1_candidate_strength": "low",
+          "inventive_step_concern": false,
+          "matched_features": [],
+          "equivalent_features": [],
+          "partially_matched_features": [
+            "F2",
+            "F3",
+            "F10",
+            "F11",
+            "F12",
+            "F13",
+            "F22",
+            "F23"
+          ],
+          "unmatched_features": [
+            "F1",
+            "F4",
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F14",
+            "F15",
+            "F16",
+            "F17",
+            "F18",
+            "F19",
+            "F20",
+            "F21",
+            "F24",
+            "F25",
+            "F26"
+          ],
+          "registered_input_count": 5,
+          "registered_input_files": [
+            "task_info.json",
+            "attempts/feature/attempt_001/result.json",
+            "attempts/screen_round_002/batch_1/attempt_001/result.json",
+            "attempts/fetch_CN110705213A/attempt_001/result.json",
+            "attempts/fetch_CN110705213A/attempt_001/fulltext.md"
+          ]
+        }
+      ]
+    }
+  },
+  "original_gold_compare": {
+    "doc_id": "CN112632943A",
+    "source_result": "../patent/workspace/CN115345132A/attempts/compare_CN112632943A/attempt_003/result.json",
+    "source_round_id": "round_006",
+    "result_sha256": "23aea23bafb43b8b83331615ef1bae3606795e3f9a7d5e1c49d9bc7a99b2a543",
+    "confidence": 0.8,
+    "feature_found": true,
+    "novelty_destroyed": false,
+    "d1_candidate_strength": "low",
+    "matched_features": [
+      "F2",
+      "F25",
+      "F26",
+      "F28"
+    ],
+    "partial_features": [
+      "F1",
+      "F4",
+      "F8",
+      "F14",
+      "F18",
+      "F20",
+      "F23",
+      "F24",
+      "F27",
+      "F29"
+    ],
+    "interpretation": "partial technical overlap; not a complete novelty-destroying disclosure"
+  },
+  "context_cost": {
+    "diagnostics_dir": ".local/diagnostics/live-search-capture-20260920",
+    "filter_scope": "model=patent.screen, initial dispatch path and attempt identity",
+    "caveat": "attempt_002 rows include template fault diagnosis and repair; selected attempt_003 and retention attempt_005 are separate observations; neither is a clean abstract-only context estimate",
+    "batches": [
+      {
+        "task_key": "screen:round_001:1",
+        "attempt_id": "attempt_003",
+        "observed_records": 40,
+        "completed_usage_records": 39,
+        "incomplete_requests": [
+          "0281"
+        ],
+        "peak_input_tokens": 122031,
+        "peak_request_id": "0303",
+        "peak_cached_input_tokens": 121713,
+        "cumulative_input_tokens": 3157940,
+        "cumulative_cached_input_tokens": 3057975,
+        "relay_response_model": "muse-spark-1.3-contributor"
+      },
+      {
+        "task_key": "screen:round_001:1",
+        "attempt_id": "attempt_002",
+        "observed_records": 29,
+        "completed_usage_records": 29,
+        "incomplete_requests": [],
+        "peak_input_tokens": 104791,
+        "peak_request_id": "0194",
+        "peak_cached_input_tokens": 102513,
+        "cumulative_input_tokens": 2340623,
+        "cumulative_cached_input_tokens": 2179789
+      },
+      {
+        "task_key": "screen:round_001:2",
+        "attempt_id": "attempt_002",
+        "observed_records": 58,
+        "completed_usage_records": 56,
+        "incomplete_requests": [
+          "0163",
+          "0201"
+        ],
+        "peak_input_tokens": 134678,
+        "peak_request_id": "0231",
+        "peak_cached_input_tokens": 133873,
+        "cumulative_input_tokens": 5352332,
+        "cumulative_cached_input_tokens": 5001686
+      }
+    ],
+    "retention_attempt_005": {
+      "status": "completed_single_observation",
+      "observed_records": 25,
+      "completed_usage_records": 25,
+      "incomplete_requests": [],
+      "request_ids": [
+        "0652",
+        "0654",
+        "0655",
+        "0657",
+        "0658",
+        "0659",
+        "0661",
+        "0662",
+        "0665",
+        "0666",
+        "0667",
+        "0670",
+        "0671",
+        "0672",
+        "0673",
+        "0674",
+        "0675",
+        "0676",
+        "0679",
+        "0680",
+        "0681",
+        "0682",
+        "0684",
+        "0686",
+        "0687"
+      ],
+      "peak_input_tokens": 96572,
+      "peak_request_id": "0687",
+      "peak_cached_input_tokens": 95601,
+      "cumulative_input_tokens": 1613269,
+      "cumulative_cached_input_tokens": 1420967,
+      "relay_response_model": "muse-spark-1.3-contributor",
+      "repair_count": 0,
+      "capture_window_utc": "2026-09-20T14:34:22Z/2026-09-20T14:37:34Z",
+      "interpretation": "single accepted Screen-stage observation; no downstream work"
+    },
+    "candidate_payload_bytes": {
+      "batch1": 149643,
+      "batch2": 69318
+    },
+    "interpretation": "peak input tokens are the context proxy; cumulative input is reported separately and is not one context window. The two accepted Screen observations share the ordered 80-candidate slice, but runtime history, retry/continuation shape, and prompt/session state differ; no causal performance claim is supported."
+  },
+  "validation": {
+    "full_suite": {
+      "passed": 1128,
+      "skipped": 1,
+      "subtests": 793,
+      "elapsed_seconds": 42.67,
+      "receipt": ".local/diagnostics/final-python-suite-20260921-run2.log",
+      "status": "passed"
+    },
+    "runtime_reassembly_smoke": {
+      "receipt_dir": ".local/diagnostics/search-runtime-reassembly-20260920-run2",
+      "readme": ".local/diagnostics/search-runtime-reassembly-20260920-run2/README.txt",
+      "raw_relocation_manifest": ".local/diagnostics/search-runtime-reassembly-20260920-run2/raw-relocation-manifest.json",
+      "provider_calls": 0,
+      "source_raw_evidence_byte_identical": true,
+      "request_output_path_rebased_copy_only": true,
+      "published_result": "partial_accepted_four_candidates_two_provider_calls_typed_runtime_failure",
+      "main_historical_selected_result_overwritten": false,
+      "interpretation": "Prospective runtime reassembly/publish smoke; it verifies the new path without rewriting the historical selected Search artifact."
+    },
+    "final_audit": {
+      "workflow_state_revision": 73,
+      "round_002_status": "completed",
+      "a_confirmation_status": "confirmed",
+      "running_tasks": 0,
+      "compare_input_audit": "passed_for_both_fresh_attempt_002",
+      "compare_audit_capture": ".local/case-replay/20260920-CN115345132A/events-capture9.jsonl",
+      "compare_audit_request_items": "1012-1019",
+      "final_test_receipt": ".local/diagnostics/final-python-suite-20260921-run2.log",
+      "final_test_summary": "1128 passed, 1 skipped, 793 subtests passed in 42.67 seconds",
+      "citation_quote_audit": {
+        "CN113361257A": "10/10 selected Compare citations found in selected fulltext",
+        "CN110705213A": "9/9 selected Compare citations found in selected fulltext",
+        "total": "19/19"
+      },
+      "search_coverage_state": {
+        "search_work_pending": true,
+        "coverage_gap_exists": true,
+        "interpretation": "The bounded replay stages completed, while additional coverage work remains pending; this is not an overall recall estimate."
+      },
+      "capture9_outputs": {
+        "events": ".local/case-replay/20260920-CN115345132A/events-capture9.jsonl",
+        "final_capture": ".local/case-replay/20260920-CN115345132A/final-capture9.txt",
+        "report": ".local/case-replay/20260920-CN115345132A/replay_report_capture9.md",
+        "metrics": ".local/case-replay/20260920-CN115345132A/replay_metrics_capture9.json",
+        "status": "turn_completed_exit_0"
+      }
+    }
+  },
+  "acceptance": {
+    "query_to_compare_increment": "CN113761873A appears at rank 10 in the new 109-result proxy, survives selected Screen, Fetch and Compare, and Compare records 8 full plus 1 partial feature matches; CN112632332A also completes selected Screen, Fetch and Compare with 2 equivalent plus 10 partial feature matches",
+    "gap_search_increment": "Round-002 gap Search has a state-selected and state-completed artifact with one 4/4 native cell-proximity track and one 0/0 machine XML/template track; the third serialized call is malformed/incomplete in the relay capture, so the replay interprets query coverage as provisional two-track evidence. Its selected four-candidate Screen returned 0 high, 4 low, 0 not_relevant, 0 need_fulltext and 2 optional_fulltext with one counted repair before publish; both optional Fetches and fresh Compare attempt 002 results are selected and confirmed. CN113361257A has 9 partial and no full/equivalent matches at confidence .86; CN110705213A has 8 partial and no full/equivalent matches at confidence .80. Both are low D1 strength with novelty_destroyed=false.",
+    "known_positive_recovery": "not demonstrated end to end for CN112632943A",
+    "overall_recall_percent": null,
+    "screen_retention_rerun": "accepted as independent Screen-stage evidence only; no Fetch/Compare downstream",
+    "next_search": "Round-002 gap Search is state-completed after its selected four-candidate Screen, both optional Fetches and both fresh Compare attempt-002 results passed their gates and were confirmed at revision 73. The historical Search interpretation remains provisional because the relay capture contains two usable query tracks and a malformed third serialized call; the round does not establish exhaustive coverage."
+  },
+  "limits": [
+    "The paired 0/19 to 109/rank-10 and 109/rank-18 observations are curated query evidence, not overall recall.",
+    "CN112632943A is a partial Compare positive and must not be treated as a novelty-destroying document.",
+    "Optional or unprocessed candidates are not confirmed negatives.",
+    "Sleep/DarkWake wall-clock delay is not attributed to provider or code without matching request/result evidence.",
+    "CN112632332A Compare was pending without a runtime result at revision 50 and was selected only after the revision-52 confirmation.",
+    "Retention attempt_005 is accepted only as independent Screen-stage evidence on the same 80 ordered candidates; it has no Fetch/Compare continuation and does not establish causal performance improvement.",
+    "Round-002 gap Search is state-completed from two usable query tracks, but the third serialized call is malformed/incomplete in the historical relay capture; its four-candidate Screen, both optional Fetches and both fresh Compare attempt-002 results are selected. The earlier Compare attempt 001 history has an observed input-boundary violation for CN113361257A and a failed preflight/recovery record for CN110705213A; those attempts remain immutable and unaccepted. Fresh attempt 002 passed the five-input exclusive audit and the round-002 confirmation at revision 73. This bounded result does not establish exhaustive coverage or overall recall. The prospective runtime reassembly smoke verified a corrected publish path without mutating the historical Search artifact."
+  ]
+}
