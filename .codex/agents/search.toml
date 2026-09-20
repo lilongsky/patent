@@ -318,7 +318,7 @@ mcp__epo__search_patents({
 
 ### 步骤 4：输出精简结果到共享文件（Search v2：novelty/common 与历史未 selected gap）
 以下 JSON 适用于 Search v2；新建 v2 round 还必须登记 `epo_candidate_policy: "screen_batches_320_v1"` 及每条 EPO query 的 `returned_results`/`truncated`。新建 v2 的每个 raw EPO JSON 必须由工具写入当前 Search `attempt_dir/evidence/`，列入 attempt `artifact_files`，并以唯一 `evidence_file` 或 `log_file` 指针绑定；query 还必须逐字摘录工具生成的 `query_id`、`original_keywords`、`cql`（raw `request.normalized_cql`）、`cutoff`、`max_results`、`start_position`、`total_results`、`provider_calls_used`、`retrieved_through`，以及机械生成的窗口字段。现有工具提供的 hash/provenance 字段可以保留，但新 policy 不由 LLM 手填或新增 hash 门；历史 v2 artifact 缺失这些字段时保持只读兼容。历史 contract-5 selected gap patent 使用上面的 v3 canonical keys，当前 selected gap 必须使用上面的 v4 canonical keys；不得把本示例的 `base_docs`、`target_features`、`accepted` 或 `total_results` 搬入 v3/v4。
-下面 JSON 只是一个单条 raw/query 片段，不能作为完整的 novelty 结果；实际输出按本轮真实尝试记录 native、functional（以及需要时 claim-scope）条目和未尝试方向，并据实填写 `query_diversity`。其中 `epo_results.count` 表示跨 query 去重后实际返回窗口中的候选数，不是 `total_results` 的匹配总数。
+下面 JSON 仅说明单条 raw/query 的结构，不能原样当作可发布的完整结果模板；实际输出按本轮真实尝试记录查询条目、未尝试方向及 `query_diversity`。新策略不要求固定查询条数，单条有效查询填满获准窗口时也必须据实记录覆盖限制。其中 `epo_results.count` 表示跨 query 去重后实际返回窗口中的候选数，不是 `total_results` 的匹配总数。
 将元数据写入任务指定的 `output_file`，并在 JSON 中包含 `task_key` / `attempt_id`。**不要在 JSON 中列出几十条专利的摘要。**
 
 ```json
@@ -438,15 +438,15 @@ S3: S1 AND S2
 5. **检索过宽时先收紧 prox，再调整 title/abstract 概念组**：从 `distance<=6` 收到 `<=4`、`<=3`；仍过宽时拆分概念组、增加有区分力的动作—对象—关系或基于真实摘要反馈的忠实扩展。CPC/IPC、技术问题关键词和申请人/论文路由不能成为 query keyword、accepted 查询、F 覆盖或 Judge 结论的必要条件。
 6. **检索过窄时先放宽距离，再降级为短语或同字段 AND**：从 `distance<=3` 放到 `<=6`、`<=10`；仍无结果时使用固定短语或同字段 AND，不要自行切换到未经验证的语法变体。
 
-### 双表达轨 + 功能链检索策略（必须执行）
+### 双表达轨 + 功能链检索策略
 
 当前 v4 的 query keyword 只允许落在 EPO 的 `ti`、`ab` 或 `ta`（title/abstract/title-and-abstract）字段；`cpc`/`ipc`、申请人、论文背景和说明书词不能成为 query keyword 或 accepted 查询的必要条件。公开日 cutoff 由 `pub_date_before` API 参数及 raw request metadata 绑定，不把未经核实的年份词当作摘要关键词。
 
-每轮 EPO 检索必须尝试前两条表达轨；`novelty_search` 还必须尝试第三条功能链轨。任一表达轨没有 accepted 查询时，不得声称该轨已覆盖充分：
+采用 `screen_batches_320_v1` 的新轮次按候选预算、技术范围和真实表达来源选择下列检索轨，遵循前文的建议轨与 diagnostics/handoff 规则；单条有效查询已填满当前获准窗口时可以结束取数，不为凑轨道数量超出预算或丢弃已取得候选。未尝试的轨如实记录未尝试及理由，没有 accepted 查询的轨不得声称已覆盖充分。历史未采用该策略的轮次保留原合同：每轮必须尝试前两条表达轨，`novelty_search` 还必须尝试第三条功能链轨。
 
 1. **机器翻译表达 (`machine_translation_proximity`)**：面向 CN/JP/KR 等非英语原始申请的机器/人工直译文本，核心词来源只能是 `translation_variants_en`；不能把仅存在于 native 字段的标准英文术语标作机器轨。若 Feature 提供的忠实直译本身就是标准英文，机器轨可如实使用它，并在与 native 轨重合时保留该事实，不编造差异。
 2. **地道英文表达 (`native_expression_proximity`)**：面向英美原生写法和高质量翻译文本，使用 `feature_native_en`、`synonyms_en`、上位工程概念和 prox。
-3. **功能链 (`functional_chain`)**：仅在 `novelty_search` 强制；从至少两个必要特征抽取动作、对象、控制关系或结果，避免所有查询共同依赖同一个领域术语或实现代理词。每条 EPO CQL 通常以一个 gap 加一个 anchor/场景为主，保持 1–3 个语义组；4 个及以上只产生 advisory warning 并建议拆式，不因少数合理关系链直接 hard 阻断。
+3. **功能链 (`functional_chain`)**：新策略在 `novelty_search` 中建议尝试；历史未采用新策略的 `novelty_search` 仍为强制；从至少两个必要特征抽取动作、对象、控制关系或结果，避免所有查询共同依赖同一个领域术语或实现代理词。每条 EPO CQL 通常以一个 gap 加一个 anchor/场景为主，保持 1–3 个语义组；4 个及以上只产生 advisory warning 并建议拆式，不因少数合理关系链直接 hard 阻断。
 
 每条 EPO 查询必须输出 `expression_source`、`basis_feature_ids`、`term_groups` 和 `mandatory_terms_not_in_feature`。`term_groups` 中每组词必须给出精确 retrieval-only 来源（如 `F2.translation_variants_en` 或 `F3.synonyms_en`）；对于忠实的同义、上位或摘要代理扩展，可使用 `F#.retrieval_expansion`，但必须同时写扩展依据与 reason，且不得伪装成 Feature 已有字段或新增法律 F。列出的词必须实际出现在该条 CQL 中，不能只声明不检索。`functional_chain` 的 `expression_source` 写 `atomic_features`；`target_feature_proximity` 按实际来源写 `feature_matrix+atomic_features`。新增强制词不在 feature 结果中时，必须在 `mandatory_terms_not_in_feature` 记录该词、理由和是否属于收窄代理词。扩展查询的 purpose 使用 `claim_scope_recall`、`gap_feature_proxy` 或 `gap_technical_relation` 等明确值，并说明它仍服务于冻结的 F 范围。
 

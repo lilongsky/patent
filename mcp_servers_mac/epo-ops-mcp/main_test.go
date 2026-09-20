@@ -536,6 +536,97 @@ func TestSearchContinuationDeduplicatesRanksAndRetainsPartialSummary(t *testing.
 	}
 }
 
+func TestSearchContinuationRejectsInvalidResponsesWithoutAdvancingRange(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "malformed XML",
+			body: strings.TrimSuffix(searchTestXML(130, searchTestPublications(101, 30)), "</world-patent-data>"),
+		},
+		{
+			name: "HTML envelope",
+			body: "<html>upstream failure</html>",
+		},
+		{
+			name: "error envelope",
+			body: `<fault xmlns="http://ops.epo.org"><code>SERVER.Internal</code><message>upstream failure</message></fault>`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			first := searchTestPublications(1, 100)
+			ranges := []string{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				rangeValue := r.URL.Query().Get("Range")
+				ranges = append(ranges, rangeValue)
+				if rangeValue == "1-100" {
+					fmt.Fprint(w, searchTestXML(130, first))
+					return
+				}
+				fmt.Fprint(w, test.body)
+			}))
+			defer server.Close()
+
+			output := decodeSearchOutput(t, abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"}), SearchArgs{
+				Keywords:   "ta=fixture",
+				MaxResults: 130,
+			})
+			if !sameStrings(ranges, []string{"1-100", "101-130"}) {
+				t.Fatalf("provider ranges = %v", ranges)
+			}
+			if output.TotalResults != 130 || output.Range != "1-100" || len(output.Results) != 100 {
+				t.Fatalf("invalid continuation advanced or discarded the first page: %#v", output)
+			}
+			if output.Status != "partial" || output.ContinuationError == "" {
+				t.Fatalf("invalid continuation was not typed as partial: %#v", output)
+			}
+			if output.ProviderCallsUsed != 2 || output.RetrievedThrough == nil || *output.RetrievedThrough != 100 {
+				t.Fatalf("invalid continuation advanced retrieved_through: calls=%d through=%v", output.ProviderCallsUsed, output.RetrievedThrough)
+			}
+		})
+	}
+}
+
+func TestSearchInitialResponseRejectsNonSearchXML(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `<html>upstream failure</html>`)
+	}))
+	defer server.Close()
+
+	_, err := handleSearchPatents(context.Background(), abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"}), json.RawMessage(mustJSON(SearchArgs{
+		Keywords:   "ta=fixture",
+		MaxResults: 130,
+	})))
+	if err == nil || !strings.Contains(err.Error(), "invalid EPO search response") {
+		t.Fatalf("invalid initial response was accepted: %v", err)
+	}
+}
+
+func TestSearchValidZeroResultXMLRemainsSuccessful(t *testing.T) {
+	ranges := []string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ranges = append(ranges, r.URL.Query().Get("Range"))
+		fmt.Fprint(w, searchTestXML(0, nil))
+	}))
+	defer server.Close()
+
+	output := decodeSearchOutput(t, abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"}), SearchArgs{
+		Keywords:   "ta=fixture",
+		MaxResults: 130,
+	})
+	if !sameStrings(ranges, []string{"1-100"}) {
+		t.Fatalf("valid zero-result response triggered an unexpected continuation: %v", ranges)
+	}
+	if output.TotalResults != 0 || output.Range != "1-0" || len(output.Results) != 0 || output.Status != "" || output.ContinuationError != "" {
+		t.Fatalf("valid zero-result response was not preserved: %#v", output)
+	}
+	if output.ProviderCallsUsed != 1 || output.RetrievedThrough == nil || *output.RetrievedThrough != 0 {
+		t.Fatalf("valid zero-result metadata = calls %d through %v", output.ProviderCallsUsed, output.RetrievedThrough)
+	}
+}
+
 func TestSearchContinuationStartsAtExplicitProviderPosition(t *testing.T) {
 	ranges := []string{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

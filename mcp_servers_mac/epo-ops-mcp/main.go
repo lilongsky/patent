@@ -981,9 +981,11 @@ func parseSearchBiblioXML(xmlData string) ([]parsedSearchResult, int) {
 }
 
 // parseSearchBiblioXMLv2 uses a field-tracking approach to handle CharData correctly.
-func parseSearchBiblioXMLFull(xmlData string) ([]parsedSearchResult, int) {
+func parseSearchBiblioXMLFull(xmlData string) ([]parsedSearchResult, int, error) {
 	var results []parsedSearchResult
 	totalCount := 0
+	sawBiblioSearch := false
+	sawTotalCount := false
 
 	dec := xml.NewDecoder(strings.NewReader(xmlData))
 
@@ -1025,7 +1027,7 @@ func parseSearchBiblioXMLFull(xmlData string) ([]parsedSearchResult, int) {
 			break
 		}
 		if err != nil {
-			break
+			return nil, 0, fmt.Errorf("invalid EPO search XML: %w", err)
 		}
 
 		switch t := tok.(type) {
@@ -1036,9 +1038,15 @@ func parseSearchBiblioXMLFull(xmlData string) ([]parsedSearchResult, int) {
 
 			switch local {
 			case "biblio-search":
+				sawBiblioSearch = true
 				for _, a := range t.Attr {
 					if a.Name.Local == "total-result-count" {
-						fmt.Sscanf(a.Value, "%d", &totalCount)
+						parsedTotal, parseErr := strconv.Atoi(strings.TrimSpace(a.Value))
+						if parseErr != nil || parsedTotal < 0 {
+							return nil, 0, fmt.Errorf("invalid EPO search total-result-count %q", a.Value)
+						}
+						totalCount = parsedTotal
+						sawTotalCount = true
 					}
 				}
 
@@ -1189,7 +1197,13 @@ func parseSearchBiblioXMLFull(xmlData string) ([]parsedSearchResult, int) {
 			}
 		}
 	}
-	return results, totalCount
+	if !sawBiblioSearch {
+		return nil, 0, errors.New("response is not an EPO biblio-search document")
+	}
+	if !sawTotalCount {
+		return nil, 0, errors.New("EPO biblio-search response lacks total-result-count")
+	}
+	return results, totalCount, nil
 }
 
 type abstractDocumentID struct {
@@ -1558,6 +1572,41 @@ func validateCQL(query string) error {
 
 // ─── Tool handlers ────────────────────────────────────────────────────────────
 
+func publishSearchFailureEvidence(
+	outputHandle *workspaceOutputHandle,
+	args SearchArgs,
+	query string,
+	outputFile string,
+	windowMetadata bool,
+	providerCallsUsed int,
+	retrievedThrough int,
+	failureErr error,
+) error {
+	if outputHandle == nil {
+		return nil
+	}
+	normalizedQuery := strings.TrimSpace(query)
+	request, querySHA256, requestSHA256, queryID := buildSearchMetadata(args, normalizedQuery, outputFile)
+	failure := SearchOutput{
+		EvidenceSchemaVersion: searchOutputEvidenceSchemaVersion,
+		QueryID:               queryID,
+		Request:               request,
+		QuerySHA256:           querySHA256,
+		RequestSHA256:         requestSHA256,
+		Results:               []SearchResultItem{},
+		TotalResults:          0,
+		Range:                 "1-0",
+		Status:                "failed",
+		FailureClass:          classifySearchFailure(failureErr),
+		Error:                 failureErr.Error(),
+	}
+	if windowMetadata {
+		failure.ProviderCallsUsed = providerCallsUsed
+		failure.RetrievedThrough = &retrievedThrough
+	}
+	return outputHandle.publish(failure)
+}
+
 func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw json.RawMessage) (string, error) {
 	var args SearchArgs
 	if err := decodeToolArgs(raw, &args); err != nil {
@@ -1620,35 +1669,30 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		// A v4 gap Search attempt must retain a typed provider/service failure
 		// artifact even when the MCP call itself returns an error.  The request
 		// metadata and hashes use the same sealed output path as a success.
-		if outputHandle != nil {
-			normalizedQuery := strings.TrimSpace(query)
-			request, querySHA256, requestSHA256, queryID := buildSearchMetadata(args, normalizedQuery, outputFile)
-			failure := SearchOutput{
-				EvidenceSchemaVersion: searchOutputEvidenceSchemaVersion,
-				QueryID:               queryID,
-				Request:               request,
-				QuerySHA256:           querySHA256,
-				RequestSHA256:         requestSHA256,
-				Results:               []SearchResultItem{},
-				TotalResults:          0,
-				Range:                 "1-0",
-				Status:                "failed",
-				FailureClass:          classifySearchFailure(err),
-				Error:                 err.Error(),
-			}
-			if windowMetadata {
-				failure.ProviderCallsUsed = providerCallsUsed
-				failure.RetrievedThrough = &retrievedThrough
-			}
-			if publishErr := outputHandle.publish(failure); publishErr != nil {
-				return "", fmt.Errorf("search failed: %w; failure evidence write failed: %v", err, publishErr)
-			}
+		if publishErr := publishSearchFailureEvidence(outputHandle, args, query, outputFile, windowMetadata, providerCallsUsed, retrievedThrough, err); publishErr != nil {
+			return "", fmt.Errorf("search failed: %w; failure evidence write failed: %v", err, publishErr)
 		}
 		return "", fmt.Errorf("search failed: %w", err)
 	}
 
-	parsed, totalCount := parseSearchBiblioXMLFull(xmlData)
 	noResultsFault := isNoResultsSearchFault(xmlData)
+	var parsed []parsedSearchResult
+	totalCount := 0
+	if noResultsFault {
+		// EPO's typed 404 fault is the one valid non-search XML zero-result
+		// response.  All other response bodies must pass the biblio-search
+		// parser so an HTML/error envelope cannot masquerade as empty results.
+		parsed = []parsedSearchResult{}
+	} else {
+		parsed, totalCount, err = parseSearchBiblioXMLFull(xmlData)
+		if err != nil {
+			parseErr := fmt.Errorf("invalid EPO search response: %w", err)
+			if publishErr := publishSearchFailureEvidence(outputHandle, args, query, outputFile, windowMetadata, providerCallsUsed, retrievedThrough, parseErr); publishErr != nil {
+				return "", fmt.Errorf("search failed: %w; failure evidence write failed: %v", parseErr, publishErr)
+			}
+			return "", fmt.Errorf("search failed: %w", parseErr)
+		}
+	}
 
 	items := make([]SearchResultItem, 0, len(parsed))
 	seenPublicationNumbers := make(map[string]struct{}, len(parsed))
@@ -1696,9 +1740,14 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 				status = "partial"
 				continuationError = continuationErr.Error()
 			} else {
-				continuationParsed, _ := parseSearchBiblioXMLFull(continuationXML)
-				appendParsed(continuationParsed)
-				retrievedThrough = continuationEnd
+				continuationParsed, _, parseErr := parseSearchBiblioXMLFull(continuationXML)
+				if parseErr != nil {
+					status = "partial"
+					continuationError = parseErr.Error()
+				} else {
+					appendParsed(continuationParsed)
+					retrievedThrough = continuationEnd
+				}
 			}
 		}
 	}
