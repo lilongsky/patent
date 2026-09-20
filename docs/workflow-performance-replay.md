@@ -84,7 +84,7 @@ After the Fetch policy, advisory classification and Search handoff corrections, 
 
 The merged PR13 baseline passed **1211 tests, 1 skipped, 833 subtests**. After the v2 unavailable-position compatibility fix, independent verification passed **1213 tests, 1 skipped, 833 subtests**, 44.78 seconds, plus `go test ./...` and the static workflow contract. Logs remain in the primary worktree under `.local/pr13-integration-python-tests*.log`.
 
-The subsequent AMiner empty-query change passed **78 targeted tests and 16 subtests** covering the adapter, capture and Paper ledger, plus the static workflow contract and diff checks. Mocked HTTP assertions verify that invalid searches make no provider request. Existing live MCP processes are not treated as reloaded merely because source files changed.
+The subsequent AMiner empty-query change passed **78 targeted tests and 16 subtests** covering the adapter, capture and Paper ledger, plus the static workflow contract and diff checks. Mocked HTTP assertions verify that invalid searches make no provider request. A newly started Paper gap attempt later exercised the guard: an empty Pro call returned the local error in 0.0017 seconds, and the child stopped with its two captured raw records preserved. This verifies live uptake for that process. The coordinator initially miscounted this local rejection as a third provider request; the error now explicitly reports `AMINER_EMPTY_SEARCH_CRITERIA`, `failure_origin=local_validation` and `provider_calls_used=0`, with matching accounting guidance. The same 78 tests and 16 subtests passed after this clarification. The already recorded case count remains a pending native-coordinator correction before final acceptance.
 
 ## Final acceptance
 

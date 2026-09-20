@@ -67,6 +67,10 @@ def test_empty_or_non_query_search_is_rejected_before_provider(
     assert response["result"]["isError"] is True
     message = response["result"]["content"][0]["text"]
     assert "search criterion" in message
+    error = json.loads(message)
+    assert error["error_code"] == "AMINER_EMPTY_SEARCH_CRITERIA"
+    assert error["failure_origin"] == "local_validation"
+    assert error["provider_calls_used"] == 0
     provider.assert_not_called()
 
 

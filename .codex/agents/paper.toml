@@ -66,6 +66,8 @@ ledger 或结果。JSON 结果仍写入任务指定路径；call ledger 只能�
 attempt 若没有该 marker 保持历史 ledger 合同和可读性。带 capture marker 的 attempt 每次
 AMiner 调用都必须使用下面的 `arguments.capture`，不能只在最后补写本地 raw 文件。
 
+`AMINER_EMPTY_SEARCH_CRITERIA` 是 HTTP 之前的本地参数拒绝，返回的 `failure_origin` 为 `local_validation`、`provider_calls_used` 为 `0`；它计为一次失败的 MCP 调用，不计为 provider 请求。仍须按下方无有效 receipt/raw 的停止规则收束，不得补造捕获记录或重试。报告已有 provider 次数时只累加真实已发请求，不能用 MCP 调用次数替代。
+
 若带 capture marker 的任何一次调用返回 `MCP_CALLER_WORKSPACE_ROOT is required`、capture 参数错误或
 其他没有有效 receipt/raw record 的服务错误，Paper 必须停止并如实报告 capability/capture failure，
 保留已有失败记录或 checkpoint。不得省略 capture 重试探测、回退到旧 ledger/legacy 路径、直接 HTTP

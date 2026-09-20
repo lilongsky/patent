@@ -116,11 +116,14 @@ def _has_nonempty_search_value(value: Any) -> bool:
     return bool(value)
 
 
-def _missing_search_criteria_error(tool_name: str, fields: tuple[str, ...]) -> dict[str, str]:
+def _missing_search_criteria_error(tool_name: str, fields: tuple[str, ...]) -> dict[str, Any]:
     return {
+        "error_code": "AMINER_EMPTY_SEARCH_CRITERIA",
+        "failure_origin": "local_validation",
+        "provider_calls_used": 0,
         "error": (
             f"{tool_name} requires at least one non-empty search criterion: "
-            f"{', '.join(fields)}"
+            f"{', '.join(fields)}. No provider request was made."
         )
     }
 
