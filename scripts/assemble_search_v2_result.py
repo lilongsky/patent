@@ -492,6 +492,11 @@ def _canonical_query(task_root: Path, semantic: dict[str, Any], relative: str, r
     query["retrieved_through"] = retrieved
     if isinstance(raw.get("continuation_error"), str) and raw["continuation_error"].strip():
         query["continuation_error"] = raw["continuation_error"]
+    if "unavailable_positions" in raw:
+        # Provider-declared unavailable slots are positional evidence.  Copy
+        # the raw value verbatim so the shared v4 validator can type-check and
+        # bind it; no synthetic publication identity is created for a slot.
+        query["unavailable_positions"] = raw.get("unavailable_positions")
     query["returned_results"] = len(results)
     query["truncated"] = total > retrieved
     failure_class = VALIDATOR._v4_epo_failure_class(raw)
@@ -499,9 +504,15 @@ def _canonical_query(task_root: Path, semantic: dict[str, Any], relative: str, r
         query.update({"status": "failed", "outcome": failure_class, "accepted": False})
     elif total == 0 and not results:
         query.update({"status": "completed", "outcome": "zero_results", "accepted": False})
-    elif 1 <= len(results) <= (VALIDATOR.M4_SCREEN_QUERY_MAX) and total >= len(results):
+    elif query.get("unavailable_positions") and total > 0 and not results:
         query.update({
             "status": "partial" if query.get("continuation_error") else "completed",
+            "outcome": "unavailable_results",
+            "accepted": False,
+        })
+    elif 1 <= len(results) <= (VALIDATOR.M4_SCREEN_QUERY_MAX) and total >= len(results):
+        query.update({
+            "status": "partial" if query.get("continuation_error") or query.get("unavailable_positions") else "completed",
             "outcome": "accepted",
             "accepted": True,
         })
@@ -608,6 +619,7 @@ def _build_result(task_root: Path, context: dict[str, Any], plan: dict[str, Any]
     accepted = bool(accepted_records)
     failures = [record for record in records if record["status"] == "failed"]
     partial = [record for record in records if record["status"] == "partial" or record.get("continuation_error")]
+    availability_queries = [record for record in records if record.get("unavailable_positions")]
     if accepted and (failures or partial or runtime_failure is not None):
         status, outcome = "partial", "accepted"
     elif accepted:
@@ -617,6 +629,14 @@ def _build_result(task_root: Path, context: dict[str, Any], plan: dict[str, Any]
         status, outcome = ("partial", "partial_failure") if partial else ("failed", next(iter(classes)) if len(classes) == 1 else "partial_failure")
     elif runtime_failure is not None:
         status, outcome = "failed", "provider_failure"
+    elif availability_queries and all(
+        record["outcome"] in {"unavailable_results", "zero_results"}
+        for record in records
+    ):
+        # A provider page made entirely of unavailable positions is neither a
+        # zero-result search nor a substantive completed round.  Preserve the
+        # typed availability outcome for the coordinator/Screen handoff.
+        status, outcome = "completed", "unavailable_results"
     elif all(record["outcome"] == "zero_results" for record in records):
         status, outcome = "completed", "zero_results"
     else:

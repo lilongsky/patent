@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 import tempfile
 import unittest
@@ -11,6 +12,22 @@ SPEC = importlib.util.spec_from_file_location("assemble_search_v2_result_test_su
 assert SPEC is not None and SPEC.loader is not None
 SUBJECT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SUBJECT)
+
+BATCH_SPEC = importlib.util.spec_from_file_location(
+    "prepare_screen_batch_for_v2_test",
+    ROOT / "scripts" / "prepare_screen_batch.py",
+)
+assert BATCH_SPEC is not None and BATCH_SPEC.loader is not None
+BATCH = importlib.util.module_from_spec(BATCH_SPEC)
+BATCH_SPEC.loader.exec_module(BATCH)
+
+FIXTURE_SPEC = importlib.util.spec_from_file_location(
+    "validate_workflow_contract_fixtures_for_v2_test",
+    ROOT / "tests" / "test_validate_workflow_contract.py",
+)
+assert FIXTURE_SPEC is not None and FIXTURE_SPEC.loader is not None
+FIXTURES = importlib.util.module_from_spec(FIXTURE_SPEC)
+FIXTURE_SPEC.loader.exec_module(FIXTURES)
 
 
 class SearchV2AssemblyTests(unittest.TestCase):
@@ -148,7 +165,7 @@ class SearchV2AssemblyTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    def _raw(self, query_id, cql, total, candidates, provider_calls):
+    def _raw(self, query_id, cql, total, candidates, provider_calls, unavailable_positions=None):
         results = [
             {"id": candidate, "title": f"Title {candidate}", "abstract": f"Abstract {candidate}", "rank": index}
             for index, candidate in enumerate(candidates, start=1)
@@ -161,7 +178,7 @@ class SearchV2AssemblyTests(unittest.TestCase):
             "start_position": 1,
             "output_path": str((self.evidence_dir / f"{query_id}.json").resolve()),
         }
-        return {
+        output = {
             "evidence_schema_version": 3,
             "provider": "epo",
             "tool": "search_patents",
@@ -173,6 +190,9 @@ class SearchV2AssemblyTests(unittest.TestCase):
             "provider_calls_used": provider_calls,
             "retrieved_through": total,
         }
+        if unavailable_positions is not None:
+            output["unavailable_positions"] = unavailable_positions
+        return output
 
     def _plan(self):
         def query(purpose, expression_source, basis, groups, cql, covered):
@@ -247,6 +267,132 @@ class SearchV2AssemblyTests(unittest.TestCase):
         self.assertTrue(all(len(query["raw_sha256"]) == 64 for query in queries))
         self.assertIn("runtime_failure", result)
         self.assertFalse(self.output.exists(), "assemble() must not install a draft")
+
+    def test_unavailable_positions_make_mixed_v2_result_partial_and_reach_screen_diagnostics(self):
+        raw_path = self.root / "attempts/search_round_001/attempt_001/evidence/q_native.json"
+        self._write_json(
+            raw_path,
+            self._raw(
+                "q_native",
+                "sensor AND controller",
+                8,
+                ["CN100001A", "CN100002A", "CN100003A", "CN100004A", "CN100005A", "CN100006A"],
+                1,
+                unavailable_positions=[2, 4],
+            ),
+        )
+
+        result = self._assemble()
+        native = next(query for query in result["search_queries"]["epo"] if query["query_id"] == "q_native")
+        self.assertTrue(native["accepted"])
+        self.assertEqual(native["status"], "partial")
+        self.assertEqual(native["outcome"], "accepted")
+        self.assertEqual(native["unavailable_positions"], [2, 4])
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["epo_results"]["count"], 6)
+        self.assertEqual(
+            result["query_diagnostics"]["unavailable_positions"],
+            [{"query_id": "q_native", "positions": [2, 4]}],
+        )
+
+        # Exercise the actual bounded v2 Screen handoff: candidate_input.json
+        # must carry the Search diagnostics, while the Screen still partitions
+        # only real publication IDs (never unavailable provider slots).
+        state_path = self.root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        search_task = state["tasks"][self.task_key]
+        search_task["selected_attempt"] = self.attempt_id
+        search_task["status"] = "completed"
+        search_task["attempts"][0]["status"] = "completed"
+        search_result_path = self.attempt_dir / "result.json"
+        self._write_json(search_result_path, result)
+        search_task["attempts"][0]["result_sha256"] = hashlib.sha256(search_result_path.read_bytes()).hexdigest()
+
+        screen_key = "screen:round_001:1"
+        screen_attempt_dir = self.root / "attempts/screen_round_001/attempt_001"
+        screen_attempt = {
+            "attempt_id": "attempt_001",
+            "status": "running",
+            "attempt_dir": str(screen_attempt_dir.relative_to(self.root)),
+            "output_file": str((screen_attempt_dir / "result.json").relative_to(self.root)),
+            "input_files": [],
+            "artifact_files": [],
+            "epo_candidate_policy": "screen_batches_320_v1",
+        }
+        state["rounds"]["round_001"]["screen_task_keys"] = [screen_key]
+        state["tasks"][screen_key] = {
+            "agent": "screen",
+            "status": "running",
+            "selected_attempt": None,
+            "attempts": [screen_attempt],
+        }
+        self._write_json(state_path, state)
+        prepared = BATCH.prepare(self.root, screen_key, "attempt_001")
+        screen_attempt["input_files"] = prepared["input_files"]
+
+        screen = FIXTURES.valid_screen_result()
+        screen.update({
+            "task_key": screen_key,
+            "attempt_id": "attempt_001",
+            "round_id": "round_001",
+            "epo_candidate_policy": "screen_batches_320_v1",
+            "coverage_gap_exists": True,
+            "coverage_complete": False,
+        })
+        screen.update(FIXTURES.screen_business([
+            "CN100001A", "CN100002A", "CN100003A", "CN100004A", "CN100005A", "CN100006A",
+        ]))
+        screen["unassessed"] = []
+        screen_path = screen_attempt_dir / "result.preflight.json"
+        self._write_json(screen_path, screen)
+        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+        screen_errors: list[str] = []
+        SUBJECT.VALIDATOR._m4_validate_v2_screen_candidates(
+            self.root,
+            screen_path,
+            state,
+            screen_attempt,
+            screen,
+            screen_errors,
+            round_state=state["rounds"]["round_001"],
+        )
+        self.assertEqual(screen_errors, [])
+        candidate_input = json.loads((screen_attempt_dir / "candidate_input.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            candidate_input["search_diagnostics"]["unavailable_positions"],
+            [{"query_id": "q_native", "positions": [2, 4]}],
+        )
+
+    def test_all_unavailable_v2_page_is_typed_gap_not_zero_or_substantive(self):
+        state_path = self.root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        attempt = state["tasks"][self.task_key]["attempts"][0]
+        attempt.pop("failure")
+        attempt["completed_substantive_rounds"] = 0
+        state["rounds"]["round_001"]["completed_substantive_rounds"] = 0
+        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        raw_path = self.root / "attempts/search_round_001/attempt_001/evidence/q_native.json"
+        self._write_json(
+            raw_path,
+            self._raw(
+                "q_native",
+                "sensor AND controller",
+                8,
+                [],
+                1,
+                unavailable_positions=list(range(1, 9)),
+            ),
+        )
+
+        result = self._assemble()
+        native = next(query for query in result["search_queries"]["epo"] if query["query_id"] == "q_native")
+        self.assertFalse(native["accepted"])
+        self.assertEqual(native["outcome"], "unavailable_results")
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["epo_results"]["count"], 0)
+        self.assertEqual(result["query_diagnostics"]["unavailable_positions"][0]["positions"], list(range(1, 9)))
+        self.assertEqual(attempt["completed_substantive_rounds"], 0)
 
     def test_install_is_immutable_and_does_not_clobber(self):
         result = self._assemble()
