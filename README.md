@@ -111,7 +111,7 @@ python3 scripts/prepare_proactive_amendment_inputs.py \
 `proactive_amended_claims` Fetch attempt；主动 pre-review 也复用普通
 `amendment-review` task，不读取 OA 或申请人意见。普通审查和 reply 流程继续使用各自原有入口。
 
-桌面双击 `启动ccLoad.command` 只启动 ccLoad。需要进入 patent 时，以 `./scripts/start_patent_codex.sh` 启动 Codex；在本项目目录内直接运行 `codex` 也使用同一入口。该入口加载独立的 `~/.config/patent-ccload/patent.env`（`CCLOAD_API_KEY`，权限 `600`）和项目 MCP 环境。客户端直接连接 `http://127.0.0.1:8080/v1`，使用 Responses 协议。ccLoad 停止时先运行 `/Users/longskyli/Desktop/ccLoad/start.sh`。每个角色始终请求自己的 `patent.<role>` 别名；ccLoad 在别名内部按配置的渠道优先级执行跨模型、跨供应商降级。Codex MCP 只由仓库内 `.codex/config.toml` 管理，CC Switch 中所有 Codex MCP 开关必须保持关闭。若路由最终失败并返回 coordinator，该 attempt 终止；后续重试必须创建新 attempt，并继续使用同一角色别名。业务、validator、路径/hash/provenance 或 MCP/tool 失败不触发模型路由降级。
+桌面双击 `启动ccLoad.command` 只启动 ccLoad。需要进入 patent 时，以 `./scripts/start_patent_codex.sh` 启动 Codex；在本项目目录内直接运行 `codex` 也使用同一入口。该入口加载独立的 `~/.config/patent-ccload/patent.env`（`CCLOAD_API_KEY`，权限 `600`）和项目 MCP 环境。客户端直接连接 `http://127.0.0.1:8080/v1`，使用 Responses 协议。启动器每次从 profile 中实际配置的 `model_catalog_json` 读取外部 catalog，按 `.codex/model-tool-policy.json` 生成被 Git 忽略的 `.local/runtime/patent-ccload-model-catalog.json`，再把该 checkout-local projection 传给 Codex；不会改写共享 profile catalog。ccLoad 停止时先运行 `/Users/longskyli/Desktop/ccLoad/start.sh`。每个角色始终请求自己的 `patent.<role>` 别名；ccLoad 在别名内部按配置的渠道优先级执行跨模型、跨供应商降级。Codex MCP 只由仓库内 `.codex/config.toml` 管理，CC Switch 中所有 Codex MCP 开关必须保持关闭。若路由最终失败并返回 coordinator，该 attempt 终止；后续重试必须创建新 attempt，并继续使用同一角色别名。业务、validator、路径/hash/provenance 或 MCP/tool 失败不触发模型路由降级。
 
 ## MCP 配置
 

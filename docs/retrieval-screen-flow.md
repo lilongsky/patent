@@ -34,11 +34,14 @@ flowchart TD
     B4 --> M
     M --> SC[并行 Screen：每批最多 80<br/>只读自己的 candidate_input]
     SC --> A[收齐所有 selected Screen<br/>保留各批 d_result_file]
-    A --> FT[所有 need_fulltext 的 Fetch → Compare]
-    A --> O[整轮从 optional_fulltext 最多选择 2 篇<br/>Fetch → Compare]
-    FT --> C[a_confirmation 与 coverage 汇总]
+    A --> FT[处理全部 need_fulltext<br/>非空队列执行 Fetch → Compare]
+    FT --> H{全轮无明确强候选<br/>且有可探索线索?}
+    H -- 是 --> O[整轮 optional_fulltext 最多选择 2 篇<br/>Fetch → Compare]
+    H -- 否 --> C[a_confirmation 与 coverage 汇总]
     O --> C
-    C --> N[下一轮 Search<br/>previous_d_result_files 传入全部 Screen pointers]
+    C --> D{全文确认后仍有缺口<br/>且有检索方向和轮次预算?}
+    D -- 是 --> N[下一轮 Search<br/>previous_d_result_files 传入全部 Screen pointers]
+    D -- 否 --> END[按合同收口<br/>保留覆盖限制与未处理范围]
 ```
 
 ### 1. Feature 到 Search

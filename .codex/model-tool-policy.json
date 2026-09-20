@@ -1,7 +1,11 @@
 {
   "schema_version": 1,
-  "description": "Patent function/plugin tool policy for specialist aliases.",
+  "description": "Patent function/plugin tool policy for model aliases.",
   "models": {
+    "patent.coordinator": {
+      "supports_search_tool": false,
+      "remove_fields": []
+    },
     "patent.feature": {
       "supports_search_tool": false,
       "multi_agent_version": "disabled",

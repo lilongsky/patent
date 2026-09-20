@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import shutil
 import stat
 import subprocess
@@ -29,6 +30,7 @@ class MiniMaxWorktreeStartupTest(unittest.TestCase):
             sandbox = Path(raw)
             checkout = sandbox / "checkout"
             fake_home = sandbox / "home"
+            fake_codex_home = fake_home / ".codex-patent-cli"
             fake_bin = sandbox / "bin"
             capture = sandbox / "capture"
             events = sandbox / "events"
@@ -61,6 +63,38 @@ class MiniMaxWorktreeStartupTest(unittest.TestCase):
             fake_epo_root.mkdir(parents=True)
             shutil.copy2(START, fake_start)
             shutil.copy2(ROOT / "scripts" / "build_epo_mcp.sh", fake_build)
+            shutil.copy2(
+                ROOT / "scripts" / "apply_codex_model_tool_policy.py",
+                checkout / "scripts" / "apply_codex_model_tool_policy.py",
+            )
+            shutil.copy2(
+                ROOT / ".codex" / "model-tool-policy.json",
+                checkout / ".codex" / "model-tool-policy.json",
+            )
+            policy = json.loads(
+                (ROOT / ".codex" / "model-tool-policy.json").read_text(encoding="utf-8")
+            )
+            catalog_models = []
+            for slug, settings in policy["models"].items():
+                model = {"slug": slug, "supports_search_tool": True}
+                if "multi_agent_version" in settings:
+                    model["multi_agent_version"] = "v1"
+                for field in settings["remove_fields"]:
+                    model[field] = "legacy"
+                catalog_models.append(model)
+            fake_codex_home.mkdir(parents=True)
+            (fake_codex_home / "patent.config.toml").write_text(
+                "[agents]\nenabled = true\n",
+                encoding="utf-8",
+            )
+            (fake_codex_home / "config.toml").write_text(
+                'model_catalog_json = "patent-ccload-model-catalog.json"\n',
+                encoding="utf-8",
+            )
+            (fake_codex_home / "patent-ccload-model-catalog.json").write_text(
+                json.dumps({"models": catalog_models}, indent=2) + "\n",
+                encoding="utf-8",
+            )
             (fake_epo_root / "go.mod").write_text(
                 "module test-epo-mcp\n\ngo 1.25\n", encoding="utf-8"
             )
@@ -127,6 +161,7 @@ class MiniMaxWorktreeStartupTest(unittest.TestCase):
             )
 
             self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            self.assertEqual(completed.stdout, "")
             child_cwd = (sandbox / "capture.cwd").read_text(encoding="utf-8").strip()
             argv = (sandbox / "capture.argv").read_text(encoding="utf-8").splitlines()
             codex_home = (sandbox / "capture.codex_home").read_text(encoding="utf-8").strip()
@@ -157,6 +192,21 @@ class MiniMaxWorktreeStartupTest(unittest.TestCase):
             self.assertIn(str(checkout / ".codex" / "agents"), joined)
             self.assertNotIn(str(ORIGINAL_ROOT) + "/", joined)
             self.assertNotIn("unit-test-placeholder", joined)
+
+            catalog_paths = {
+                Path(value.split("=", 1)[1]).resolve()
+                for index, value in enumerate(argv)
+                if index
+                and argv[index - 1] == "-c"
+                and value.startswith("model_catalog_json=")
+            }
+            self.assertEqual(
+                catalog_paths,
+                {(checkout / ".local" / "runtime" / "patent-ccload-model-catalog.json").resolve()},
+            )
+            self.assertTrue(
+                (checkout / ".local" / "runtime" / "patent-ccload-model-catalog.json").is_file()
+            )
 
             role_paths = {
                 Path(value.split("=", 1)[1]).resolve()
