@@ -7,7 +7,8 @@
 - Search 首批最多请求 160 条，整轮按公开号稳定去重后最多保留 320 条；一轮最多 6 次实际 provider range 请求。需要扩量时，Search 必须给出技术覆盖或检索方向理由，并在发布前完成扩量；仅 `provider total` 较大不能自动扩量。
 - 单次 160 条窗口可能由 provider 的 `100 + 60` 两次 range 取得。这是 provider 取数方式，不是 Screen 分批方式。Screen 只在 Search 发布并选中后按稳定去重顺序每批最多 80 条切分。
 - provider 的 `total_results`、本次实际返回数、`retrieved_through` 和跨 query 去重后的候选数是不同事实。尚未读取的范围记为 `unknown`；不能因为 `total_results` 大就丢弃查询或判定结果无效。
-- Screen 最多四个并行批次。批次由候选并集决定：1–80 条为 1 批，81–160 为 2 批，161–240 为 3 批，241–320 为 4 批；0 条不启动空 Screen，保留零结果或失败 checkpoint。
+- OPS 明确标记不可用的记录由 raw `unavailable_positions` 保留绝对位置，同页可用文献继续进入候选。不可用位置不生成公开号、不占 Screen 分批名额，但必须保留证据覆盖缺口。位置由脚本按 query 绑定到 `query_diagnostics.unavailable_positions`，再传入本批 `search_diagnostics`；modern v2/v4 的 Screen 均须保留 `coverage_gap_exists=true`，不能声明 `coverage_complete=true`；全占位的 v4 `unavailable_results` 不是零命中。
+- Screen 最多四个并行批次。批次由候选并集决定：1–80 条为 1 批，81–160 为 2 批，161–240 为 3 批，241–320 为 4 批；0 条不启动空 Screen，保留零结果、不可用结果或失败 checkpoint。
 
 ## 主流程
 
@@ -112,6 +113,7 @@ Screen 负责摘要层相关性分区、`coverage_observations`、`re_search_nee
 | provider `total_results` | 表示该 CQL/范围在 provider 侧的总数 | 不能单独决定有效性或是否丢弃查询 |
 | raw 实际返回数 | 表示本次 range 写入的候选数 | 由 raw 的 `results`、`range`、`retrieved_through` 机械核对 |
 | 跨 query 去重候选数 | 决定 Screen 批次数 | 按公开号第一次 occurrence 稳定去重，硬上限 320 |
+| raw `unavailable_positions` | 已读取但官方明确不可用的位置 | 不伪造候选；保留证据缺口，不能等同于未读范围或零命中 |
 | 未读取的 provider 范围 | 表示尚未验证的候选空间 | 标为 `unknown`；需要时由 Search 在预算内续取 |
 
 因此，provider total 很大但当前范围尚未读完时，不能把未读取结果当作已筛除；provider range 失败时也要保留已经写入的首段 raw 和失败事实。只有冻结后的实际去重候选数才用于 80 条分批。

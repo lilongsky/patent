@@ -23,7 +23,7 @@ ASSEMBLER = load_module("v4_assembler", ROOT / "scripts/assemble_search_v4_draft
 
 
 class SearchV4Fixture:
-    def __init__(self, raw_specs):
+    def __init__(self, raw_specs, *, policy=None):
         # macOS exposes the default temp directory through /var -> /private;
         # use the real prefix so task-local path comparisons remain exact.
         self.root = Path(tempfile.mkdtemp(prefix="search-v4-", dir="/private/tmp"))
@@ -37,10 +37,14 @@ class SearchV4Fixture:
             "business_round_completed": False,
             "substantive_round_completed": False,
         })
+        if policy is not None:
+            round_state["epo_candidate_policy"] = policy
         self.search_task = self.state["tasks"]["search:round_001"]
         self.search_task.update({"selected_attempt": None, "status": "running"})
         self.attempt = self.search_task["attempts"][0]
         self.attempt.update({"status": "running", "input_files": []})
+        if policy is not None:
+            self.attempt["epo_candidate_policy"] = policy
         self.attempt_dir = self.root / self.attempt["attempt_dir"]
         evidence_dir = self.attempt_dir / "evidence"
         self.raw_paths = []
@@ -54,7 +58,7 @@ class SearchV4Fixture:
                 keywords=spec["cql"],
                 normalized_query=spec["cql"],
                 cutoff="20240201",
-                max_results=80,
+                max_results=spec.get("max_results", 80),
             )
             if spec.get("failure_class"):
                 raw = json.loads(raw_path.read_text(encoding="utf-8"))
@@ -69,6 +73,25 @@ class SearchV4Fixture:
                 for item in raw["results"]:
                     if item["id"] in spec["blank_ids"]:
                         item["abstract"] = ""
+                raw_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            if "unavailable_positions" in spec:
+                raw = json.loads(raw_path.read_text(encoding="utf-8"))
+                raw["unavailable_positions"] = spec["unavailable_positions"]
+                if policy == VALIDATOR.EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
+                    raw["provider_calls_used"] = spec.get("provider_calls_used", 1)
+                    raw["retrieved_through"] = spec.get(
+                        "retrieved_through",
+                        min(spec.get("total", len(spec["ids"])), spec.get("max_results", 80)),
+                    )
+                if spec.get("continuation_error"):
+                    raw["provider_calls_used"] = spec.get("provider_calls_used", 2)
+                    raw["continuation_error"] = spec["continuation_error"]
+                    raw["status"] = "partial"
+                raw_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            if policy == VALIDATOR.EPO_CANDIDATE_POLICY_SCREEN_BATCHES and spec.get("max_results", 80) > 100 and "retrieved_through" in spec and "unavailable_positions" not in spec:
+                raw = json.loads(raw_path.read_text(encoding="utf-8"))
+                raw["provider_calls_used"] = spec.get("provider_calls_used", 1)
+                raw["retrieved_through"] = spec["retrieved_through"]
                 raw_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             self.raw_paths.append(raw_path)
             semantic_queries.append({
@@ -352,6 +375,177 @@ class SearchV4DraftTest(unittest.TestCase):
         self.assertFalse(result["business_round_completed"])
         self.assertFalse(result["substantive_round_completed"])
         self.assertEqual(VALIDATOR.validate_search_attempt_draft(fixture.root, fixture.preflight_path), [])
+
+    def test_unavailable_positions_keep_usable_candidates_and_mark_search_partial(self):
+        fixture = SearchV4Fixture([
+            {
+                "purpose": "machine_translation_proximity",
+                "term": "data aggregation",
+                "source": "F1.translation_variants_en",
+                "cql": 'ta="data aggregation"',
+                "ids": ["EP123A1", "EP456A1"],
+                "total": 3,
+                "max_results": 3,
+                "unavailable_positions": [2],
+            },
+            {
+                "purpose": "native_expression_proximity",
+                "term": "data summarization",
+                "source": "F1.synonyms_en",
+                "cql": 'ta="data summarization"',
+                "ids": [],
+                "total": 0,
+                "max_results": 3,
+            },
+        ], policy=VALIDATOR.EPO_CANDIDATE_POLICY_SCREEN_BATCHES)
+        result = fixture.assemble()
+        query = result["search_queries"]["epo"][0]
+        self.assertTrue(query["accepted"])
+        self.assertEqual(query["outcome"], "accepted")
+        self.assertEqual(query["status"], "partial")
+        self.assertEqual(query["unavailable_positions"], [2])
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["outcome"], "accepted")
+        self.assertEqual(
+            result["query_diagnostics"]["unavailable_positions"],
+            [{"query_id": query["query_id"], "positions": [2]}],
+        )
+        self.assertEqual(VALIDATOR.validate_search_attempt_draft(fixture.root, fixture.preflight_path), [])
+
+    def test_all_unavailable_positions_are_not_zero_or_over_limit(self):
+        positions = list(range(1, 101))
+        fixture = SearchV4Fixture([
+            {
+                "purpose": "machine_translation_proximity",
+                "term": "data aggregation",
+                "source": "F1.translation_variants_en",
+                "cql": 'ta="data aggregation"',
+                "ids": [],
+                "total": 130,
+                "max_results": 100,
+                "unavailable_positions": positions,
+                "retrieved_through": 100,
+            },
+            {
+                "purpose": "native_expression_proximity",
+                "term": "data summarization",
+                "source": "F1.synonyms_en",
+                "cql": 'ta="data summarization"',
+                "ids": [],
+                "total": 0,
+                "max_results": 100,
+            },
+        ], policy=VALIDATOR.EPO_CANDIDATE_POLICY_SCREEN_BATCHES)
+        result = fixture.assemble()
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["outcome"], "unavailable_results")
+        query = result["search_queries"]["epo"][0]
+        self.assertFalse(query["accepted"])
+        self.assertEqual(query["outcome"], "unavailable_results")
+        self.assertEqual(query["unavailable_positions"], positions)
+        self.assertEqual(VALIDATOR.validate_search_attempt_draft(fixture.root, fixture.preflight_path), [])
+
+    def test_all_unavailable_positions_must_cover_every_read_slot(self):
+        fixture = SearchV4Fixture([
+            {
+                "purpose": "machine_translation_proximity",
+                "term": "data aggregation",
+                "source": "F1.translation_variants_en",
+                "cql": 'ta="data aggregation"',
+                "ids": [],
+                "total": 130,
+                "max_results": 100,
+                "unavailable_positions": [1],
+                "retrieved_through": 100,
+            },
+            {
+                "purpose": "native_expression_proximity",
+                "term": "data summarization",
+                "source": "F1.synonyms_en",
+                "cql": 'ta="data summarization"',
+                "ids": [],
+                "total": 0,
+                "max_results": 100,
+            },
+        ], policy=VALIDATOR.EPO_CANDIDATE_POLICY_SCREEN_BATCHES)
+        with self.assertRaises(ASSEMBLER.AssemblyError) as raised:
+            fixture.assemble()
+        self.assertIn("every covered provider position", str(raised.exception))
+
+    def test_all_unavailable_first_window_with_failed_continuation_stays_partial_failure(self):
+        fixture = SearchV4Fixture([
+            {
+                "purpose": "machine_translation_proximity",
+                "term": "data aggregation",
+                "source": "F1.translation_variants_en",
+                "cql": 'ta="data aggregation"',
+                "ids": [],
+                "total": 130,
+                "max_results": 160,
+                "unavailable_positions": list(range(1, 101)),
+                "retrieved_through": 100,
+                "provider_calls_used": 2,
+                "continuation_error": "invalid arguments: EOF",
+            },
+            {
+                "purpose": "native_expression_proximity",
+                "term": "data summarization",
+                "source": "F1.synonyms_en",
+                "cql": 'ta="data summarization"',
+                "ids": [],
+                "total": 0,
+                "max_results": 160,
+                "retrieved_through": 0,
+            },
+        ], policy=VALIDATOR.EPO_CANDIDATE_POLICY_SCREEN_BATCHES)
+        result = fixture.assemble()
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["outcome"], "partial_failure")
+        query = result["search_queries"]["epo"][0]
+        self.assertEqual(query["status"], "partial")
+        self.assertEqual(query["outcome"], "unavailable_results")
+        self.assertEqual(query["retrieved_through"], 100)
+        self.assertEqual(VALIDATOR.validate_search_attempt_draft(fixture.root, fixture.preflight_path), [])
+
+    def test_screen_must_retain_unavailable_position_coverage_gap(self):
+        screen = FIXTURES.valid_screen_result()
+        screen.update({
+            "retrieval_contract_version": 4,
+            "search_goal": "gap_search",
+            "is_valid_round": False,
+            "coverage_gap_exists": True,
+            "coverage_complete": False,
+            "candidate_rankings": [],
+        })
+        diagnostics = {
+            "claim_scope_recall_query_present": True,
+            "narrowing_terms_required_by_all_accepted_queries": [],
+            "unavailable_positions": [{"query_id": "q1", "positions": [58]}],
+        }
+        errors = []
+        VALIDATOR._m4_validate_screen_business(
+            Path("/tmp/screen-result.json").parent,
+            Path("/tmp/screen-result.json"),
+            screen,
+            errors,
+            candidate_aliases={},
+            query_diagnostics=diagnostics,
+        )
+        self.assertEqual(errors, [])
+
+        screen["coverage_gap_exists"] = False
+        errors = []
+        VALIDATOR._m4_validate_screen_business(
+            Path("/tmp/screen-result.json").parent,
+            Path("/tmp/screen-result.json"),
+            screen,
+            errors,
+            candidate_aliases={},
+            query_diagnostics=diagnostics,
+        )
+        self.assertTrue(any("coverage_gap_exists=true" in error for error in errors), errors)
 
     def test_registered_empty_argument_runtime_failure_preserves_partial_acceptance(self):
         raw_specs = [
