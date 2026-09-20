@@ -31,6 +31,7 @@ This is the complete binding contract for the `compare` Codex custom agent. Use 
 - 任务消息指定的 selected `source_result_file`（专利 screen 或论文 pscreen）；selected F 的 `input_origin` 为 `user_publication_id` / `user_local_pdf` 时必须显式传 `source_result_file: null`（缺少 `input_origin` 的 legacy `local_pdf_ocr` 同样传 `null`）
 - 任务消息指定的 selected `f_result_file` 和其中一致的 `fulltext_file`
 - coordinator 必须在 `workflow_state.tasks[compare_key].source_fetch_task_key` 登记本 Compare 所采用的 selected Fetch task；该 state 绑定比 Compare 自报的全文路径更权威。
+- 对 root `compare`，任务消息列出的当前 attempt 输入是唯一的实质分析来源；state 绑定只用于核验 selected Fetch、路径和哈希。不得读取 `workflow_state.previous_a_result_files`、任何 sibling/previous Compare `result.json`，也不得把它们当作 schema 示例；schema 只能来自本角色示例、catalog 或 helper。Previous Compare 反馈属于 Search/Screen/coordinator，不进入当前单篇 Compare；当前 Compare 仍必须以本篇 selected Fetch/fulltext 为 grounding。
 
 ### 输出文件
 - 任务消息指定的 `workspace_root/{output_file}`
