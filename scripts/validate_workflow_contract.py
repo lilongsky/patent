@@ -279,9 +279,10 @@ V4_QUERY_OPTIONAL_KEYS = {
     "original_keywords", "cutoff", "max_results", "total_results",
     "status", "outcome", "error", "failure_reason", "failure_class",
     "returned_results", "truncated", "provider_calls_used", "continuation_error", "retrieved_through", "start_position",
+    "unavailable_positions",
 }
 V4_OUTCOMES = {
-    "accepted", "zero_results", "over_limit", "provider_failure",
+    "accepted", "zero_results", "unavailable_results", "over_limit", "provider_failure",
     "transport_failure", "service_failure", "partial_failure",
     "no_actionable_results", "version_mismatch",
 }
@@ -376,7 +377,7 @@ M4_EPO_OUTPUT_KEYS = {"evidence_schema_version", "query_id", "request", "query_s
 # New screen_batches_320_v1 raw files may omit the legacy hash fields.  They
 # remain required by the legacy/ bounded validators, so they are optional only
 # at the common shape gate and are checked conditionally below.
-M4_EPO_OUTPUT_OPTIONAL_KEYS = {"provider_response", "query_sha256", "request_sha256", "provider_calls_used", "continuation_error", "retrieved_through", "status", "failure_class", "error", "http_status", "error_type"}
+M4_EPO_OUTPUT_OPTIONAL_KEYS = {"provider_response", "query_sha256", "request_sha256", "provider_calls_used", "continuation_error", "retrieved_through", "unavailable_positions", "status", "failure_class", "error", "http_status", "error_type"}
 M4_EPO_REQUEST_KEYS = {"original_keywords", "normalized_cql", "cutoff", "max_results", "output_path"}
 M4_EPO_REQUEST_OPTIONAL_KEYS = {"start_position"}
 M4_EPO_RESULT_KEYS = {"id", "title", "abstract", "rank"}
@@ -5016,6 +5017,18 @@ def _m4_query_diagnostics(
             "truncated_query_ids": truncated_query_ids,
             "truncated": bool(truncated_query_ids),
         })
+    unavailable_positions = [
+        {
+            "query_id": query.get("query_id"),
+            "positions": list(query.get("unavailable_positions")),
+        }
+        for query in epo_queries if isinstance(query, dict)
+        and isinstance(query.get("query_id"), str)
+        and isinstance(query.get("unavailable_positions"), list)
+        and query.get("unavailable_positions")
+    ]
+    if unavailable_positions:
+        diagnostics["unavailable_positions"] = unavailable_positions
     return diagnostics
 
 
@@ -6647,7 +6660,24 @@ def _m4_validate_v2_bounded_window(
         f"{result_path}: {policy} accepted EPO candidate union exceeds the {(M4_SCREEN_BATCH_MAX if screen_batches else 80)}-document round budget",
         errors,
     )
+    expected_unavailable_positions = [
+        {"query_id": record["query_id"], "positions": record["unavailable_positions"]}
+        for record in truncated_records if record.get("unavailable_positions")
+    ]
     diagnostics = result.get("query_diagnostics")
+    if expected_unavailable_positions:
+        require(
+            isinstance(diagnostics, dict)
+            and diagnostics.get("unavailable_positions") == expected_unavailable_positions,
+            f"{result_path}: bounded v2 query_diagnostics must preserve unavailable provider positions",
+            errors,
+        )
+    elif isinstance(diagnostics, dict):
+        require(
+            "unavailable_positions" not in diagnostics,
+            f"{result_path}: bounded v2 query_diagnostics cannot invent unavailable provider positions",
+            errors,
+        )
     if isinstance(diagnostics, dict):
         require(
             diagnostics.get("truncated_query_ids") == truncated_query_ids
@@ -6898,6 +6928,9 @@ def _m4_validate_v2_screen_candidates(
                 "screen_task_key": result.get("task_key"),
                 "screen_attempt_id": screen_attempt.get("attempt_id"),
                 "search_result_file": search_output_file,
+                **({"search_diagnostics": search_result["query_diagnostics"]}
+                   if isinstance(search_result.get("query_diagnostics"), dict)
+                   and search_result["query_diagnostics"].get("unavailable_positions") else {}),
             },
             attempt_dir=(
                 resolve_under(task_dir, screen_attempt.get("attempt_dir"), f"{result_path}: Screen attempt_dir", errors)
@@ -6909,6 +6942,24 @@ def _m4_validate_v2_screen_candidates(
             return
         start = batch_index * M4_SCREEN_BATCH_SIZE
         accepted_candidate_ids = set(ordered_ids[start:start + M4_SCREEN_BATCH_SIZE])
+
+    if round_state.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
+        availability_gap = bool(
+            isinstance(search_result.get("query_diagnostics"), dict)
+            and search_result["query_diagnostics"].get("unavailable_positions")
+        )
+        if availability_gap:
+            require(
+                result.get("coverage_gap_exists") is True,
+                f"{result_path}: unavailable provider positions require coverage_gap_exists=true",
+                errors,
+            )
+            if "coverage_complete" in result:
+                require(
+                    result.get("coverage_complete") is False,
+                    f"{result_path}: unavailable provider positions require coverage_complete=false",
+                    errors,
+                )
 
     def partition_ids(field: str) -> list[str]:
         value = result.get(field)
@@ -7381,6 +7432,68 @@ def _v4_epo_query_track(query: dict) -> str | None:
     return _m4_epo_track(purpose)
 
 
+def _m4_validate_unavailable_positions(
+    output: dict,
+    label: str,
+    *,
+    start_position: int,
+    coverage_end: int,
+    result_count: int,
+    total_results: int,
+    errors: list[str],
+) -> list[int]:
+    """Validate provider positions explicitly marked unavailable by OPS.
+
+    The positions are absolute provider positions, not candidate ranks.  They
+    are optional for backward compatibility, but when present they must be a
+    non-empty, strictly increasing list inside the provider window.  A missing
+    publication number never becomes a synthetic candidate; the count check
+    only proves that the provider slot was covered.
+    """
+    if "unavailable_positions" not in output:
+        return []
+    positions = output.get("unavailable_positions")
+    valid = isinstance(positions, list) and bool(positions) and all(type(item) is int and item > 0 for item in positions)
+    require(
+        valid,
+        f"{label}: unavailable_positions must be a non-empty array of positive integers",
+        errors,
+    )
+    if not valid:
+        return []
+    canonical = list(positions)
+    strictly_increasing = canonical == sorted(set(canonical))
+    require(
+        strictly_increasing,
+        f"{label}: unavailable_positions must be strictly increasing and unique",
+        errors,
+    )
+    in_window = all(start_position <= item <= coverage_end for item in canonical)
+    require(
+        in_window,
+        f"{label}: unavailable_positions must stay inside provider positions {start_position}-{coverage_end}",
+        errors,
+    )
+    covered_span = coverage_end - start_position + 1 if coverage_end >= start_position else 0
+    require(
+        result_count + len(canonical) <= covered_span,
+        f"{label}: results plus unavailable_positions exceed covered provider positions",
+        errors,
+    )
+    if result_count == 0:
+        require(
+            len(canonical) == covered_span,
+            f"{label}: an all-unavailable page must mark every covered provider position",
+            errors,
+        )
+    require(
+        total_results > 0,
+        f"{label}: unavailable_positions cannot accompany a zero provider total",
+        errors,
+    )
+    return canonical
+
+
 def _v4_epo_raw_call(
     task_dir: Path,
     attempt_dir: Path,
@@ -7555,6 +7668,11 @@ def _v4_epo_raw_call(
             errors,
         )
         require(query.get("accepted") is False, f"{label}: failed EPO call cannot be accepted", errors)
+        require(
+            "unavailable_positions" not in output and "unavailable_positions" not in query,
+            f"{label}: failed EPO call cannot carry unavailable_positions from a successful page",
+            errors,
+        )
         if candidate_policy in {
             EPO_CANDIDATE_POLICY_BOUNDED_WINDOW,
             EPO_CANDIDATE_POLICY_SCREEN_BATCHES,
@@ -7593,6 +7711,7 @@ def _v4_epo_raw_call(
             "total_results": 0,
             "candidate_ids": [],
             "unavailable_candidate_ids": [],
+            "unavailable_positions": [],
             "failure_class": failure_class,
             "returned_results": 0,
             "truncated": False,
@@ -7649,6 +7768,20 @@ def _v4_epo_raw_call(
                 f"{label}: continuation_error must preserve the first 100 provider positions for this start_position",
                 errors,
             )
+    coverage_end = (
+        retrieved_through
+        if screen_batches and isinstance(retrieved_through, int)
+        else min(total_results, start_position + max_results - 1)
+    )
+    unavailable_positions = _m4_validate_unavailable_positions(
+        output,
+        label,
+        start_position=start_position,
+        coverage_end=coverage_end,
+        result_count=len(results),
+        total_results=total_results,
+        errors=errors,
+    )
     expected_range = f"1-{len(results)}" if results else "1-0"
     require(range_value == expected_range, f"{label}: EPO SearchOutput.range is invalid", errors)
     candidate_ids: list[str] = []
@@ -7697,7 +7830,12 @@ def _v4_epo_raw_call(
         )
         and len(results) <= (M4_SCREEN_QUERY_MAX if screen_batches else 80)
     )
-    outcome = "zero_results" if total_results == 0 and not results else "accepted" if valid_total else "over_limit"
+    if total_results == 0 and not results:
+        outcome = "zero_results"
+    elif unavailable_positions and total_results > 0 and not results:
+        outcome = "unavailable_results"
+    else:
+        outcome = "accepted" if valid_total else "over_limit"
     accepted = outcome == "accepted"
     returned_results = len(results)
     truncated = total_results > (retrieved_through if screen_batches else returned_results)
@@ -7728,9 +7866,21 @@ def _v4_epo_raw_call(
                 f"{label}: canonical query continuation_error must equal raw SearchOutput",
                 errors,
             )
+    if "unavailable_positions" in output:
+        require(
+            query.get("unavailable_positions") == unavailable_positions,
+            f"{label}: canonical query unavailable_positions must equal raw SearchOutput",
+            errors,
+        )
+    else:
+        require(
+            "unavailable_positions" not in query,
+            f"{label}: canonical query cannot invent unavailable_positions absent from raw SearchOutput",
+            errors,
+        )
     require(query.get("accepted") is accepted, f"{label}: query.accepted does not match EPO result count", errors)
     if query.get("status") is not None:
-        expected_status = "partial" if continuation_error is not None else "completed"
+        expected_status = "partial" if continuation_error is not None or (accepted and unavailable_positions) else "completed"
         require(query.get("status") == expected_status, f"{label}: successful EPO query status must be {expected_status}", errors)
     if query.get("outcome") is not None:
         require(query.get("outcome") == outcome, f"{label}: EPO query outcome is inconsistent", errors)
@@ -7743,10 +7893,11 @@ def _v4_epo_raw_call(
         "evidence_file": relative,
         "accepted": accepted,
         "outcome": outcome,
-        "status": "partial" if continuation_error is not None else "completed",
+        "status": "partial" if continuation_error is not None or (accepted and unavailable_positions) else "completed",
         "total_results": total_results,
         "candidate_ids": candidate_ids,
         "unavailable_candidate_ids": unavailable_ids,
+        "unavailable_positions": unavailable_positions,
         "failure_class": None,
         "returned_results": returned_results,
         "truncated": truncated,
@@ -7929,14 +8080,16 @@ def validate_search_v4_attempt(
             EPO_CANDIDATE_POLICY_SCREEN_BATCHES,
         }:
             query_required_keys.update({"returned_results", "truncated"})
+            query_optional_keys = {"unavailable_positions"}
+        else:
+            query_optional_keys = set()
         if candidate_policy == EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
             query_required_keys.discard("raw_sha256")
             query_required_keys.update({"provider_calls_used", "retrieved_through", "start_position"})
-        query_optional_keys = set()
         if candidate_policy == EPO_CANDIDATE_POLICY_SCREEN_BATCHES:
             # Go may retain legacy hash fields for diagnostics, but the new
             # policy deliberately does not make them a validation gate.
-            query_optional_keys.update({"raw_sha256", "continuation_error"})
+            query_optional_keys.update({"raw_sha256", "continuation_error", "unavailable_positions"})
         require(
             _v3_keys(
                 query,
@@ -7995,8 +8148,9 @@ def validate_search_v4_attempt(
     failure_records = [record for record in records if record["failure_class"] is not None]
     zero_records = [record for record in records if record["outcome"] == "zero_results"]
     continuation_records = [record for record in records if record.get("continuation_error") is not None]
+    availability_records = [record for record in records if record.get("unavailable_positions")]
     top_accepted = bool(accepted_records)
-    if (failure_records or continuation_records) and accepted_records:
+    if (failure_records or continuation_records or availability_records) and accepted_records:
         top_outcome = "accepted"
         top_status = "partial"
     elif runtime_failure_present and accepted_records:
@@ -8016,6 +8170,12 @@ def validate_search_v4_attempt(
     elif runtime_failure_present:
         top_outcome = "provider_failure"
         top_status = "failed"
+    elif availability_records and all(
+        record["outcome"] in {"unavailable_results", "zero_results"}
+        for record in records
+    ):
+        top_outcome = "unavailable_results"
+        top_status = "completed"
     elif zero_records and len(zero_records) == len(records):
         top_outcome = "zero_results"
         top_status = "completed"
@@ -8257,6 +8417,22 @@ def _m4_validate_screen_business(
     if query_diagnostics is not None:
         require(coverage.get("claim_scope_recall_query_present") is query_diagnostics.get("claim_scope_recall_query_present"), f"{label}: claim_scope_recall_query_present is not bound to Search diagnostics", errors)
         require(coverage.get("narrowing_terms_required_by_all_accepted_queries") == query_diagnostics.get("narrowing_terms_required_by_all_accepted_queries"), f"{label}: narrowing_terms_required_by_all_accepted_queries is not bound to Search diagnostics", errors)
+    availability_gap = bool(
+        isinstance(query_diagnostics, dict)
+        and query_diagnostics.get("unavailable_positions")
+    )
+    if availability_gap:
+        require(
+            result.get("coverage_gap_exists") is True,
+            f"{label}: unavailable provider positions require coverage_gap_exists=true",
+            errors,
+        )
+        if "coverage_complete" in result:
+            require(
+                result.get("coverage_complete") is False,
+                f"{label}: unavailable provider positions require coverage_complete=false",
+                errors,
+            )
 
     rankings = result.get("candidate_rankings")
     require(isinstance(rankings, list), f"{label}: candidate_rankings must be an array", errors)
@@ -8326,7 +8502,7 @@ def _m4_validate_screen_business(
         _advisory(result.get("is_valid_round") is bool(high_ids or low_ids), f"{label}: is_valid_round is independent of actionable candidates; use has_actionable_candidates", errors)
         if "has_actionable_candidates" in result:
             _advisory(result.get("has_actionable_candidates") is actionable, f"{label}: has_actionable_candidates must be derived from ranked candidates", errors)
-        unavailable = result_has_unavailable_evidence(result) or bool(result.get("coverage_gap_exists") is True or result.get("search_gap_exists") is True)
+        unavailable = result_has_unavailable_evidence(result) or availability_gap or bool(result.get("coverage_gap_exists") is True or result.get("search_gap_exists") is True)
         coverage_complete = not bool(coverage.get("unsearched_essential_feature_ids") or coverage.get("ungrounded_covered_feature_ids") or coverage.get("narrowing_terms_required_by_all_accepted_queries") or unavailable)
         if "coverage_complete" in result:
             _advisory(result.get("coverage_complete") is coverage_complete, f"{label}: coverage_complete must be derived from coverage observations", errors)
@@ -8926,6 +9102,8 @@ def validate_screen_v4_attempt(
                 "screen_task_key": task_key,
                 "screen_attempt_id": attempt_id,
                 "search_result_file": search_attempt.get("output_file"),
+                **({"search_diagnostics": search_result["query_diagnostics"]}
+                   if diagnostics.get("unavailable_positions") else {}),
             },
             attempt_dir=attempt_dir,
             errors=errors,

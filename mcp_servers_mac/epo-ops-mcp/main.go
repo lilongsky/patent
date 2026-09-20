@@ -104,19 +104,21 @@ type SearchOutput struct {
 	ProviderCallsUsed     int                   `json:"provider_calls_used,omitempty"`
 	ContinuationError     string                `json:"continuation_error,omitempty"`
 	RetrievedThrough      *int                  `json:"retrieved_through,omitempty"`
+	UnavailablePositions  []int                 `json:"unavailable_positions,omitempty"`
 	// ProviderResponse retains a recognized no-results fault body for
 	// diagnostics while keeping the typed SearchOutput result shape successful.
 	ProviderResponse string `json:"provider_response,omitempty"`
 }
 
 type SearchSummary struct {
-	TotalResults      int                `json:"total_results"`
-	SavedTo           string             `json:"saved_to"`
-	Preview           []SearchResultItem `json:"preview"`
-	Status            string             `json:"status,omitempty"`
-	ContinuationError string             `json:"continuation_error,omitempty"`
-	ProviderCallsUsed int                `json:"provider_calls_used,omitempty"`
-	RetrievedThrough  *int               `json:"retrieved_through,omitempty"`
+	TotalResults         int                `json:"total_results"`
+	SavedTo              string             `json:"saved_to"`
+	Preview              []SearchResultItem `json:"preview"`
+	Status               string             `json:"status,omitempty"`
+	ContinuationError    string             `json:"continuation_error,omitempty"`
+	ProviderCallsUsed    int                `json:"provider_calls_used,omitempty"`
+	RetrievedThrough     *int               `json:"retrieved_through,omitempty"`
+	UnavailablePositions []int              `json:"unavailable_positions,omitempty"`
 }
 
 const (
@@ -799,11 +801,13 @@ type parsedSearchResult struct {
 }
 
 type parsedSearchPage struct {
-	Results    []parsedSearchResult
-	Total      int
-	RangeBegin int
-	RangeEnd   int
-	HasRange   bool
+	Results            []parsedSearchResult
+	UnavailableOffsets []int
+	ProviderPositions  int
+	Total              int
+	RangeBegin         int
+	RangeEnd           int
+	HasRange           bool
 }
 
 // parseSearchBiblioXML extracts search results from the /search/biblio XML response.
@@ -1019,7 +1023,13 @@ func parseSearchBiblioXMLFull(xmlData string) (parsedSearchPage, error) {
 
 		currentDocID *docIDData
 		docdbDocID   *docIDData
-		currentField string
+
+		exchangeStatusPresent   bool
+		exchangeStatusQualified bool
+		exchangeStatus          string
+		currentField            string
+		unavailableOffsets      []int
+		providerPositions       int
 
 		inInvTitle     bool
 		titleCollected bool
@@ -1098,6 +1108,16 @@ func parseSearchBiblioXMLFull(xmlData string) (parsedSearchPage, error) {
 					exchangeDocDepth = depth
 					docdbDocID = nil
 					currentDocID = nil
+					exchangeStatusPresent = false
+					exchangeStatusQualified = false
+					exchangeStatus = ""
+					for _, a := range t.Attr {
+						if a.Name.Local == "status" {
+							exchangeStatusPresent = true
+							exchangeStatusQualified = a.Name.Space != ""
+							exchangeStatus = a.Value
+						}
+					}
 					titleCollected = false
 					titleBuf.Reset()
 					abstractDone = false
@@ -1208,22 +1228,35 @@ func parseSearchBiblioXMLFull(xmlData string) (parsedSearchPage, error) {
 
 			case "exchange-document":
 				if ns == epoExchangeNS && exchangeDocDepth == depth {
-					country := ""
-					number := ""
-					kind := ""
-					if docdbDocID != nil {
-						country = strings.TrimSpace(docdbDocID.country)
-						number = strings.TrimSpace(docdbDocID.number)
-						kind = strings.TrimSpace(docdbDocID.kind)
-					}
-					if country != "" && number != "" {
-						pubNum := normalizePatentID(country + number + kind)
-						results = append(results, parsedSearchResult{
-							PubNumber: pubNum,
-							Title:     strings.TrimSpace(titleBuf.String()),
-							Abstract:  strings.Join(abstractBufs, " "),
-							Date:      docdbDocID.date,
-						})
+					positionOffset := providerPositions
+					providerPositions++
+					// Count provider slots independently from usable, deduplicated
+					// candidates. An exact OPS invalid-result status is the only
+					// recognized unavailable slot; arbitrary missing-ID records are
+					// not allowed to prove coverage.
+					if exchangeStatusPresent {
+						if exchangeStatusQualified || exchangeStatus != "invalid result" {
+							return parsedSearchPage{}, fmt.Errorf("unknown EPO exchange-document status %q", exchangeStatus)
+						}
+						unavailableOffsets = append(unavailableOffsets, positionOffset)
+					} else {
+						country := ""
+						number := ""
+						kind := ""
+						if docdbDocID != nil {
+							country = strings.TrimSpace(docdbDocID.country)
+							number = strings.TrimSpace(docdbDocID.number)
+							kind = strings.TrimSpace(docdbDocID.kind)
+						}
+						if country != "" && number != "" {
+							pubNum := normalizePatentID(country + number + kind)
+							results = append(results, parsedSearchResult{
+								PubNumber: pubNum,
+								Title:     strings.TrimSpace(titleBuf.String()),
+								Abstract:  strings.Join(abstractBufs, " "),
+								Date:      docdbDocID.date,
+							})
+						}
 					}
 					exchangeDocDepth = 0
 				}
@@ -1260,11 +1293,13 @@ func parseSearchBiblioXMLFull(xmlData string) (parsedSearchPage, error) {
 		return parsedSearchPage{}, errors.New("EPO biblio-search response lacks total-result-count")
 	}
 	return parsedSearchPage{
-		Results:    results,
-		Total:      totalCount,
-		RangeBegin: rangeBegin,
-		RangeEnd:   rangeEnd,
-		HasRange:   rangeSeen,
+		Results:            results,
+		UnavailableOffsets: unavailableOffsets,
+		ProviderPositions:  providerPositions,
+		Total:              totalCount,
+		RangeBegin:         rangeBegin,
+		RangeEnd:           rangeEnd,
+		HasRange:           rangeSeen,
 	}, nil
 }
 
@@ -1279,12 +1314,16 @@ func validateSearchPageCoverage(page parsedSearchPage, requestedStart, requested
 	if page.Total < availableEnd {
 		availableEnd = page.Total
 	}
-	expectedRecords := 0
+	expectedPositions := 0
 	if page.Total >= requestedStart && availableEnd >= requestedStart {
-		expectedRecords = availableEnd - requestedStart + 1
+		expectedPositions = availableEnd - requestedStart + 1
 	}
-	if len(page.Results) != expectedRecords {
-		return fmt.Errorf("provider returned %d valid records for requested range %d-%d; want %d", len(page.Results), requestedStart, requestedEnd, expectedRecords)
+	if page.ProviderPositions != expectedPositions {
+		return fmt.Errorf("provider returned %d provider positions for requested range %d-%d; want %d", page.ProviderPositions, requestedStart, requestedEnd, expectedPositions)
+	}
+	accountedPositions := len(page.Results) + len(page.UnavailableOffsets)
+	if accountedPositions != page.ProviderPositions {
+		return fmt.Errorf("provider returned %d accounted positions for requested range %d-%d; got %d provider positions; want %d", accountedPositions, requestedStart, requestedEnd, page.ProviderPositions, expectedPositions)
 	}
 	if page.HasRange {
 		if page.RangeBegin != requestedStart {
@@ -1792,11 +1831,20 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		}
 		return "", fmt.Errorf("search failed: %w", parseErr)
 	}
+	// An unavailable slot is position metadata even for a one-range request;
+	// expose the provider cursor whenever such metadata is present.
+	windowMetadata = windowMetadata || len(firstPage.UnavailableOffsets) > 0
 	parsed := firstPage.Results
 	totalCount := firstPage.Total
 
 	items := make([]SearchResultItem, 0, len(parsed))
+	var unavailablePositions []int
 	seenPublicationNumbers := make(map[string]struct{}, len(parsed))
+	appendUnavailable := func(offsets []int, pageStart int) {
+		for _, offset := range offsets {
+			unavailablePositions = append(unavailablePositions, pageStart+offset)
+		}
+	}
 	appendParsed := func(results []parsedSearchResult) {
 		for _, r := range results {
 			if _, seen := seenPublicationNumbers[r.PubNumber]; seen {
@@ -1813,6 +1861,7 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		}
 	}
 	appendParsed(parsed)
+	appendUnavailable(firstPage.UnavailableOffsets, args.StartPosition)
 	if windowMetadata && totalCount > 0 {
 		retrievedThrough = totalCount
 		if retrievedThrough >= args.StartPosition {
@@ -1850,6 +1899,7 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 					continuationError = coverageErr.Error()
 				} else {
 					appendParsed(continuationPage.Results)
+					appendUnavailable(continuationPage.UnavailableOffsets, firstRangeEnd+1)
 					retrievedThrough = continuationEnd
 				}
 			}
@@ -1870,6 +1920,7 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		Range:                 fmt.Sprintf("1-%d", n),
 		Status:                status,
 		ContinuationError:     continuationError,
+		UnavailablePositions:  unavailablePositions,
 	}
 	if windowMetadata {
 		output.ProviderCallsUsed = providerCallsUsed
@@ -1888,11 +1939,12 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 			preview = preview[:3]
 		}
 		summary := SearchSummary{
-			TotalResults:      totalCount,
-			SavedTo:           outputFile,
-			Preview:           preview,
-			Status:            status,
-			ContinuationError: continuationError,
+			TotalResults:         totalCount,
+			SavedTo:              outputFile,
+			Preview:              preview,
+			Status:               status,
+			ContinuationError:    continuationError,
+			UnavailablePositions: unavailablePositions,
 		}
 		if windowMetadata {
 			summary.ProviderCallsUsed = providerCallsUsed

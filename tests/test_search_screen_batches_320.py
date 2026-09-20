@@ -25,7 +25,7 @@ POLICY = VALIDATOR.EPO_CANDIDATE_POLICY_SCREEN_BATCHES
 
 def write_raw(path: Path, ids: list[str], *, total: int, cql: str = 'ta="fixture"', max_results: int = 160,
               start_position: int = 1, provider_calls_used: int = 2, retrieved_through: int | None = None,
-              continuation_error: str | None = None) -> dict:
+              continuation_error: str | None = None, unavailable_positions: list[int] | None = None) -> dict:
     results = [
         {"id": item, "title": f"Title {item}", "abstract": f"Abstract {item}", "rank": index}
         for index, item in enumerate(ids, start=1)
@@ -51,13 +51,15 @@ def write_raw(path: Path, ids: list[str], *, total: int, cql: str = 'ta="fixture
     }
     if continuation_error is not None:
         output.update({"continuation_error": continuation_error, "status": "partial"})
+    if unavailable_positions is not None:
+        output["unavailable_positions"] = unavailable_positions
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
     return output
 
 
 class SearchScreenBatchesRawTest(unittest.TestCase):
-    def raw_call(self, output_name: str, ids: list[str], **kwargs):
+    def raw_call(self, output_name: str, ids: list[str], *, query_unavailable_positions=None, **kwargs):
         root = Path(tempfile.mkdtemp(prefix="screen-batches-", dir="/private/tmp"))
         self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
         attempt_dir = root / "attempts/search_round_001/attempt_001"
@@ -83,6 +85,10 @@ class SearchScreenBatchesRawTest(unittest.TestCase):
         }
         if raw.get("continuation_error"):
             query["continuation_error"] = raw["continuation_error"]
+        if query_unavailable_positions is not None:
+            query["unavailable_positions"] = query_unavailable_positions
+        elif "unavailable_positions" in raw:
+            query["unavailable_positions"] = raw["unavailable_positions"]
         attempt = {"artifact_files": [relative]}
         errors: list[str] = []
         record = VALIDATOR._v4_epo_raw_call(
@@ -181,6 +187,41 @@ class SearchScreenBatchesRawTest(unittest.TestCase):
         )
         self.assertEqual(diagnostics["truncated_query_ids"], [])
         self.assertFalse(diagnostics["truncated"])
+
+    def test_unavailable_positions_are_typed_bounded_and_raw_bound(self):
+        cases = (
+            ("non-integer", ["42"], "non-empty array of positive integers"),
+            ("outside-window", [101], "stay inside provider positions"),
+            ("duplicate", [42, 42], "strictly increasing and unique"),
+        )
+        for name, positions, message in cases:
+            with self.subTest(name=name):
+                _record, errors = self.raw_call(
+                    f"q-invalid-{name}.json",
+                    ["EP1A1"],
+                    total=100,
+                    retrieved_through=100,
+                    unavailable_positions=positions,
+                )
+                self.assertTrue(any(message in error for error in errors), errors)
+
+        _record, errors = self.raw_call(
+            "q-all-unavailable-missing-slot.json",
+            [],
+            total=100,
+            retrieved_through=100,
+            unavailable_positions=[42],
+        )
+        self.assertTrue(any("every covered provider position" in error for error in errors), errors)
+
+        _record, errors = self.raw_call(
+            "q-query-position-forgery.json",
+            ["EP1A1"],
+            total=100,
+            retrieved_through=100,
+            query_unavailable_positions=[42],
+        )
+        self.assertTrue(any("cannot invent unavailable_positions" in error for error in errors), errors)
 
     def test_v2_provider_budget_sums_two_provider_calls_per_raw(self):
         root = Path(tempfile.mkdtemp(prefix="screen-batches-v2-", dir="/private/tmp"))

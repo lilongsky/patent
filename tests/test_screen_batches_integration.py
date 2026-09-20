@@ -634,7 +634,10 @@ class ScreenBatchIntegrationTest(unittest.TestCase):
         state_path = root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         cutoff = state["prior_art_cutoff_date"]
-        ids = [f"EP{index:04d}A1" for index in range(82)]
+        # One provider slot is explicitly unavailable.  The Search result
+        # still exposes 99 usable candidates, but Screen must carry the
+        # resulting coverage gap through both registered batches.
+        ids = [f"EP{index:04d}A1" for index in range(99)]
         screen_keys = ["screen:round_001:1", "screen:round_001:2"]
         round_state = state["rounds"]["round_001"]
         round_state.update(
@@ -659,40 +662,57 @@ class ScreenBatchIntegrationTest(unittest.TestCase):
             query_diagnostics={"truncated_query_ids": [], "truncated": False},
         )
         evidence_dir = root / "attempts/search_round_001/attempt_001/evidence"
-        candidate_sets = (ids[:80], ids[80:], [])
+        candidate_sets = (ids, [], [])
         evidence_files: list[str] = []
         for index, (query, candidate_ids) in enumerate(
             zip(search["search_queries"]["epo"], candidate_sets),
             start=1,
         ):
             evidence_path = evidence_dir / f"screen-batches-{index}.json"
+            first_query_unavailable = [42] if index == 1 else None
+            raw_total = 100 if index == 1 else len(candidate_ids)
+            raw_max_results = 160 if index == 1 else 80
             raw = FIXTURES.write_epo_search_output(
                 evidence_path,
                 candidate_ids,
-                total_results=len(candidate_ids),
+                total_results=raw_total,
                 keywords=query["cql"],
                 normalized_query=query["cql"],
                 cutoff=cutoff,
-                max_results=80,
+                max_results=raw_max_results,
+                unavailable_positions=first_query_unavailable,
             )
+            if first_query_unavailable:
+                raw.update(provider_calls_used=1, retrieved_through=100)
+                write_json(evidence_path, raw)
             relative = str(evidence_path.relative_to(root))
             evidence_files.append(relative)
             query.update(
                 query_id=raw["query_id"],
                 original_keywords=query["cql"],
                 cutoff=cutoff,
-                max_results=80,
-                total_results=len(candidate_ids),
+                max_results=raw_max_results,
+                total_results=raw_total,
                 evidence_file=relative,
                 returned_results=len(candidate_ids),
                 truncated=False,
                 accepted=bool(candidate_ids),
                 outcome="accepted" if candidate_ids else "zero_results",
-                status="completed",
+                status="partial" if first_query_unavailable else "completed",
                 provider_calls_used=1,
-                retrieved_through=len(candidate_ids),
+                retrieved_through=100 if first_query_unavailable else len(candidate_ids),
                 start_position=1,
             )
+            if first_query_unavailable:
+                query["unavailable_positions"] = first_query_unavailable
+        search["query_diagnostics"] = {
+            "truncated_query_ids": [],
+            "truncated": False,
+            "unavailable_positions": [{
+                "query_id": search["search_queries"]["epo"][0]["query_id"],
+                "positions": [42],
+            }],
+        }
         write_json(search_path, search)
         search_task = state["tasks"]["search:round_001"]
         search_task["selected_attempt"] = "attempt_001"
@@ -753,6 +773,8 @@ class ScreenBatchIntegrationTest(unittest.TestCase):
                 new_candidate_doc_ids=candidate_ids,
                 need_fulltext=[],
                 optional_fulltext=[],
+                coverage_gap_exists=False,
+                coverage_complete=True,
             )
             draft_path = root / attempt["attempt_dir"] / "result.preflight.json"
             write_json(draft_path, screen)
@@ -766,6 +788,16 @@ class ScreenBatchIntegrationTest(unittest.TestCase):
                 "status": "running",
             }]
             write_json(state_path, state)
+            draft_errors = VALIDATOR.validate_screen_attempt_draft(root, draft_path)
+            self.assertTrue(hard_errors(draft_errors), draft_errors)
+            self.assertTrue(any("coverage_gap_exists" in error for error in draft_errors), draft_errors)
+
+            # Once Screen records the provider-position gap, the same draft
+            # must pass.  This exercises the native v2 draft path rather than
+            # only the lower-level Search validator.
+            screen["coverage_gap_exists"] = True
+            screen["coverage_complete"] = False
+            write_json(draft_path, screen)
             draft_errors = VALIDATOR.validate_screen_attempt_draft(root, draft_path)
             self.assertEqual(hard_errors(draft_errors), [], draft_errors)
 
@@ -789,7 +821,52 @@ class ScreenBatchIntegrationTest(unittest.TestCase):
             )
             self.assertEqual(hard_errors(selected_errors), [], selected_errors)
 
-        # The authoritative accepted raw union is 82 documents.  A shorter
+        # The availability gap is part of the immutable Search diagnostics;
+        # neither a summary-only replacement nor a stale candidate-input copy
+        # may hide it from the v2 Screen contract.
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        first_key = screen_keys[0]
+        first_attempt = state["tasks"][first_key]["attempts"][0]
+        first_path = root / first_attempt["output_file"]
+        first_candidate_path = root / first_attempt["input_files"][0]
+        original_candidate_input = first_candidate_path.read_bytes()
+        candidate_input = json.loads(original_candidate_input)
+        candidate_input["search_diagnostics"] = {"truncated_query_ids": [], "truncated": False}
+        write_json(first_candidate_path, candidate_input)
+        stale_input_errors: list[str] = []
+        VALIDATOR._m4_validate_v2_screen_candidates(
+            root,
+            first_path,
+            state,
+            first_attempt,
+            json.loads(first_path.read_text(encoding="utf-8")),
+            stale_input_errors,
+        )
+        self.assertTrue(hard_errors(stale_input_errors), stale_input_errors)
+        self.assertTrue(any("search_diagnostics" in error for error in stale_input_errors), stale_input_errors)
+        first_candidate_path.write_bytes(original_candidate_input)
+
+        search = json.loads(search_path.read_text(encoding="utf-8"))
+        original_diagnostics = search["query_diagnostics"]
+        search["query_diagnostics"] = {"truncated_query_ids": [], "truncated": False}
+        search["summary"] = {"truncated": False}
+        write_json(search_path, search)
+        summary_only_errors: list[str] = []
+        VALIDATOR._m4_validate_v2_screen_candidates(
+            root,
+            first_path,
+            state,
+            first_attempt,
+            json.loads(first_path.read_text(encoding="utf-8")),
+            summary_only_errors,
+        )
+        self.assertTrue(hard_errors(summary_only_errors), summary_only_errors)
+        self.assertTrue(any("unavailable" in error or "diagnostics" in error for error in summary_only_errors), summary_only_errors)
+        search["query_diagnostics"] = original_diagnostics
+        search.pop("summary", None)
+        write_json(search_path, search)
+
+        # The authoritative accepted raw union is 99 documents.  A shorter
         # orderedPN declaration must fail closed instead of silently reducing
         # the second Screen slice to one document.
         state = json.loads(state_path.read_text(encoding="utf-8"))

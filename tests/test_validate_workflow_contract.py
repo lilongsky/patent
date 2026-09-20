@@ -340,7 +340,17 @@ def epo_framed_sha256(*parts):
     return digest.hexdigest()
 
 
-def write_epo_search_output(path, result_ids, *, total_results=None, keywords="ta=fixture", normalized_query=None, cutoff="20240201", max_results=80):
+def write_epo_search_output(
+    path,
+    result_ids,
+    *,
+    total_results=None,
+    keywords="ta=fixture",
+    normalized_query=None,
+    cutoff="20240201",
+    max_results=80,
+    unavailable_positions=None,
+):
     results = [
         {"id": result_id, "title": f"Title {result_id}", "abstract": f"Abstract {result_id}", "rank": index}
         for index, result_id in enumerate(result_ids, start=1)
@@ -367,6 +377,8 @@ def write_epo_search_output(path, result_ids, *, total_results=None, keywords="t
         "total_results": len(results) if total_results is None else total_results,
         "range": f"1-{len(results)}",
     }
+    if unavailable_positions is not None:
+        output["unavailable_positions"] = unavailable_positions
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return output
