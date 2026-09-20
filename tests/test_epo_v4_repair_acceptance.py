@@ -298,7 +298,7 @@ class EPOV4Workspace:
         }]
         write_json(self.state_path, state)
 
-    def build_screen_draft(self, *, missing_abstract: bool = False) -> dict:
+    def build_screen_draft(self, *, missing_abstract: bool = False, target_feature_signal: str | None = None) -> dict:
         search = read_json(self.root / self.search_rel)
         query = search["search_queries"]["epo"][0]
         accepted_purposes = {
@@ -365,15 +365,26 @@ class EPOV4Workspace:
         screen["optional_fulltext"] = []
         if missing_abstract:
             screen["unassessed"] = [{"doc_id": "EP123A1", "reason": "abstract_unavailable"}]
+        if target_feature_signal is not None:
+            if len(screen["high_relevance"]) < 2:
+                raise AssertionError("textual target_feature_signal regression needs a retained high candidate")
+            low = screen["high_relevance"].pop()
+            low["relevance_score"] = 0.6
+            low["target_feature_signal"] = target_feature_signal
+            low["reason"] = "Proxy signal warrants full-text review."
+            screen["low_relevance"].append(low)
         screen["summary"] = "No further search direction is required for this selected gap round."
         return screen
 
-    def initialize_publish_select_screen(self, *, missing_abstract: bool = False) -> dict:
+    def initialize_publish_select_screen(self, *, missing_abstract: bool = False, target_feature_signal: str | None = None) -> dict:
         code, receipt = call_prepare(self.root, self.screen_key, self.attempt_id, "--init")
         if code != 0 or receipt.get("status") != "initialized":
             raise AssertionError(receipt)
         draft_path = self.screen_dir / "result.preflight.json"
-        write_json(draft_path, self.build_screen_draft(missing_abstract=missing_abstract))
+        write_json(draft_path, self.build_screen_draft(
+            missing_abstract=missing_abstract,
+            target_feature_signal=target_feature_signal,
+        ))
         code, receipt = call_prepare(self.root, self.screen_key, self.attempt_id, "--publish")
         if code != 0 or receipt.get("status") != "published":
             raise AssertionError(receipt)
@@ -658,6 +669,30 @@ class EPOV4RepairAcceptanceTest(unittest.TestCase):
         workspace.select_search_and_register_screen()
         screen = workspace.initialize_publish_select_screen()
         self.assertEqual(screen["retrieval_contract_version"], 4)
+        self.assertEqual(VALIDATOR.validate_task_workspace(workspace.root), [])
+
+    def test_v4_screen_publishes_textual_target_feature_signal(self):
+        workspace = self.workspace(raw_specs=[{
+            "purpose": "machine_translation_proximity",
+            "term": "data aggregation",
+            "source": "F1.translation_variants_en",
+            "cql": 'ta="data aggregation"',
+            "ids": ["EP456A1", "EP789A1"],
+        }, {
+            "purpose": "native_expression_proximity",
+            "term": "data summarization",
+            "source": "F1.synonyms_en",
+            "cql": 'ta="data summarization"',
+            "ids": [],
+            "total": 0,
+        }])
+        workspace.assemble_and_publish_search()
+        workspace.select_search_and_register_screen()
+        screen = workspace.initialize_publish_select_screen(
+            target_feature_signal="proxy signal may imply target feature; full text needed",
+        )
+        self.assertEqual(screen["retrieval_contract_version"], 4)
+        self.assertEqual(screen["low_relevance"][0]["target_feature_signal"], "proxy signal may imply target feature; full text needed")
         self.assertEqual(VALIDATOR.validate_task_workspace(workspace.root), [])
 
     def test_search_outcome_flags_and_counters_are_derived_from_raw_evidence(self):
