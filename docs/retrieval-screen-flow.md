@@ -94,7 +94,7 @@ python3 scripts/prepare_screen_batch.py \
 
 ### 3. Screen、全文和下一轮
 
-Screen 负责摘要层相关性分区、`coverage_observations`、`re_search_needed` 及重搜方向建议。它可以把摘要代理线索放入 `optional_fulltext`，但不能把摘要线索写成全文事实或法律结论。Screen 不能修改 Search raw、候选顺序、provider total、公开日或 Feature。
+Screen 负责摘要层相关性分区、`coverage_observations`、`re_search_needed` 及重搜方向建议。它可以把摘要代理线索放入 `optional_fulltext`，但不能把摘要线索写成全文事实或法律结论。Screen 不能修改 Search raw、候选顺序、provider total、公开日或 Feature。 全文探索的“两篇”是 coordinator 的取全文预算，不是 Screen 的相关线索数量上限；有权利要求依据的技术子链或关联代理线索可以保留为低相关，不能为压到两篇而改判不相关。
 
 部分 Screen 批次先完成并通过校验时，可以先在正常 state 事务中选择并保存该批；若已选结果显示覆盖障碍，同次或随后事务必须将 `coverage_gap_exists` 同步为 `true`，不能保留为 `false`。这只是中间进度；不得仅因单批缺口就把 `search_work_pending` 从 `false` 改为 `true`、建立下一轮 gap route 或启动下一轮 Search；下一轮派发仍须等待全部兄弟批次 selected 和全文确认。
 
