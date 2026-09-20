@@ -72,6 +72,8 @@ This is the complete binding contract for the `feature` Codex custom agent. Use 
    只有返回 `status=published` 才算成功；正式 `output_file` 只能由该 publish 产生，且其 bytes 必须等于通过校验的草稿。Agent 不调用旧业务 validator，不手工 `mv`/`cp`/覆盖 `result.json`。
 4. 返回 `repair_required` 时保留同一 task/session 和同一 attempt，只根据返回的 `code`/`pointer` 修复同一个 `result.preflight.json` 后再次 `--publish`；相同 SHA 重试不耗修复额度。返回 `repair_exhausted` 或 `fatal` 立即停止并上报，不得自行新建 attempt。
 
+执行上述模板和 publish diagnostics 是 Feature 的第一检查路径。只有模板、publish 返回的 `code`/`pointer` 或当前合同不足以定位问题时，才对 validator/preflight source 做定向只读检查；不得在首次草稿前为了确认已有规则而读取整份 validator、整份 preflight helper 或无关 reference。必要的针对性诊断仍应保留，不得以本规则跳过合同、路径、hash 或发布校验。
+
 `result.preflight.json` 与 `result.preflight.state.json` 永远是 attempt-local 可变非证据文件：不得登记到 `input_files`/`artifact_files`，不得作为 selected result，不能进入 `evidence_manifest`、snapshot 或下游选择，也不得扫描它们选结果。回案 `reply-feature` publish 后仍由协调者按既有 candidate gate 处理；helper 不写 selected reply pointer 或 round status。
 
 ## 执行流程
@@ -187,7 +189,9 @@ Feature 只输出检索素材，不生成 `TACD:(...)`、`W/2`、`SENTENCE`、`$
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| task_info_sha256 / claims_sha256 | string | 实际 task_info.json 字节及 claims 数组的 SHA-256 |
+| task_info_sha256 | string | `task_info.json` 原始文件字节的 SHA-256；不得先 JSON 重序列化 |
+| claims_sha256 | string | `claims` 值的 canonical JSON SHA-256：`hashlib.sha256(json.dumps(claims, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()`；`claims` 必须逐值取自该 task_info |
+| claim_anchor.start / end | int | 原始 `claim.text` 上 Python `str` 字符偏移的半开区间 `[start, end)`；按 Python 字符计数，不按 UTF-8 字节或 UTF-16 code unit 计数 |
 | claim_feature_sets | array | 每项 claim 的自身 F、继承 F 和 necessary_feature_ids；按 `own_feature_ids`、逐个父项的 `necessary_feature_ids` 去重继承、`own + inherited` 的固定顺序由 depends_on 机械闭环 |
 
 ### atomic_features 字段说明
@@ -242,13 +246,13 @@ Feature 只输出检索素材，不生成 `TACD:(...)`、`W/2`、`SENTENCE`、`$
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "deepseek",
   "--",
   "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/deepseek_ocr_lmstudio",
+  "mcp_servers_mac/deepseek_ocr_lmstudio",
   "python",
   "main.py",
 ]
@@ -269,13 +273,13 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "paddleocr",
   "--",
   "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/paddleocr_direct",
+  "mcp_servers_mac/paddleocr_direct",
   "python",
   "main.py",
 ]
@@ -296,7 +300,7 @@ enabled = false
 args = [
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac",
+  "mcp_servers_mac",
   "python",
   "aminer_mcp/main.py",
 ]
@@ -307,10 +311,10 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "anna",
   "--",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/annas-mcp/annas-mcp",
+  "mcp_servers_mac/annas-mcp/annas-mcp",
   "mcp",
 ]
 env_vars = ["ANNAS_BASE_URL", "ANNAS_SECRET_KEY"]
@@ -332,10 +336,10 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "patsnap",
   "--",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp",
+  "mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp",
 ]
 env_vars = ["PATSNAP_API_KEY"]
 omit_tools_from = ["deferred"]

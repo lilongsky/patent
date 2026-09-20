@@ -9243,7 +9243,7 @@ def validate_gap_source_routes(
                 errors,
             )
 
-    if judge_started and state.get("search_gap_exists") is True:
+    if judge_started and gap_exists is True:
         require(bool(routes), f"{state_path}: judge started without a resolved gap route", errors)
         for route_id, route in routes.items():
             require(
@@ -9264,9 +9264,13 @@ def validate_search_source_semantics(task_dir: Path, state: dict, errors: list[s
     fallback = priority.get("fallback")
     priority_status = priority.get("status")
     require(priority_status in {"pending", "resolved"}, f"{state_path}: search_source_priority status is invalid", errors)
-    gap_exists = state.get("search_gap_exists")
+    gap_exists = _coverage_gap_exists(state, str(state_path), errors)
+    require(
+        type(gap_exists) is bool,
+        f"{state_path}: coverage_gap_exists or legacy search_gap_exists must be boolean",
+        errors,
+    )
     gap_source_files = state.get("search_gap_source_files")
-    require(isinstance(gap_exists, bool), f"{state_path}: search_gap_exists must be boolean", errors)
     require(isinstance(gap_source_files, list), f"{state_path}: search_gap_source_files must be an array", errors)
     if priority_status not in {"pending", "resolved"}:
         return

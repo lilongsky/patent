@@ -54,6 +54,10 @@ class PaperProvenanceRejectionTest(unittest.TestCase):
     """Exercise only the new, explicit rejection transaction."""
 
     def setUp(self):
+        # A fresh worktree has no ignored workspace directory yet.  The
+        # fixture must prepare its own parent instead of depending on a prior
+        # real case run or another test's side effects.
+        WORKSPACE.mkdir(parents=True, exist_ok=True)
         self._tmp = tempfile.TemporaryDirectory(
             prefix="paper-provenance-rejection-", dir=str(WORKSPACE)
         )

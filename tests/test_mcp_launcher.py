@@ -72,7 +72,8 @@ def test_patent_startup_rebuilds_epo_before_codex():
     build_call = '"$patent_root/scripts/build_epo_mcp.sh"'
     assert build_call in script
     assert script.index('cd "$patent_root"') < script.index(build_call)
-    assert script.index(build_call) < script.index('exec codex ')
+    assert 'patent_codex_bin="${PATENT_CODEX_BIN:-codex}"' in script
+    assert script.index(build_call) < script.index('exec "$patent_codex_bin" ')
 
 
 def test_active_aminer_configs_use_root_bound_launcher_and_uv_directory():

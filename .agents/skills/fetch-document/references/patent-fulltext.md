@@ -31,7 +31,7 @@ For a target without `local_pdf_path`, or a comparative task with `input_origin:
 2. 仅读取 metadata sidecar，不读取 HTML candidate 或正式全文。将其 `attempts` 和 metadata 复制到 result draft。若 `pdf_downloaded` 为 true，对 `pdf_output_file` 调用 PaddleOCR-VL，并在校验后用 OCR candidate 替换 fallback artifact。
 3. If both PDF and complete HTML fallback fail, use `/zh` only if English is unavailable, then try `/patent/{doc_id}/pdf`.
 4. Validate every downloaded payload as PDF; never pass an HTML error page to OCR.
-5. Only after Google page, direct PDF, and patentimages fail or are incomplete, use WebSearch for the exact query `"{doc_id} patent pdf full text"` and try WIPO, Espacenet, or a national patent office.
+5. The source order still places WebSearch for the exact query `"{doc_id} patent pdf full text"`, followed by WIPO, Espacenet, or a national patent office, only after the Google page, direct PDF, and patentimages fail or are incomplete. This is a coordinator-owned handoff under the existing workflow eligibility gates: Fetch cannot invoke WebSearch, WIPO, Espacenet, or national-office tools, and must not create a target WebSearch round to bypass Feature or round preconditions. A legal exact source or a staged task-relative local PDF must be registered before a new immutable Fetch attempt can continue.
 6. Only after public sources fail, call EPO `get_patent_fulltext`. Do not use EPO early merely because the document is not a US patent. Never call EPO fulltext for a CN publication number; OPS fulltext rejects the CN country code.
 7. For PDF/image content, run the Fetch OCR bridge exactly once with the task-relative source and candidate paths:
 
@@ -55,6 +55,10 @@ For a target without `local_pdf_path`, or a comparative task with `input_origin:
    retrying indefinitely.
 
 Every online-acquisition result must show the actual Google Patents attempt, including failures.
+
+### Unavailable public-source handoff
+
+The Fetch role has no WebSearch, WIPO, Espacenet, or national-office tool. When the ordered Google/direct-PDF/patentimages attempts have actually failed or are incomplete and no coordinator-supplied registered exact source or staged local PDF is available, Fetch records each actual attempt and returns the declared `partial` or `failed` result with `file_path: null`. It must not invoke an unavailable tool, use the history check as a substitute, fabricate a provider failure, claim that an uncalled source was exhausted, overwrite or retry the current attempt, or silently create a replacement attempt. The coordinator preserves the failed attempt and may resume only through a legal new immutable attempt after registering the exact source or local PDF; the existing identity, completeness, provenance, and hash gates remain unchanged.
 
 ## Completeness gate
 
