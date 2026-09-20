@@ -206,6 +206,91 @@ class CaseCompletionTest(unittest.TestCase):
         self.assertTrue(result["valid"], result["errors"])
         self.assertEqual(result["receipt"]["schema_version"], "case-completion-receipt-v1")
 
+    def test_active_round_stages_are_not_hidden_by_terminal_tasks(self) -> None:
+        variants = (
+            ("rounds", "c_running"),
+            ("rounds", "d_running"),
+            ("rounds", "f_running"),
+            ("rounds", "a_running"),
+            ("paper_rounds", "d_running"),
+        )
+        for container_name, status in variants:
+            with self.subTest(container_name=container_name, status=status):
+                self.tempdir.cleanup()
+                self.tempdir = tempfile.TemporaryDirectory()
+                root = self.make_case()
+                state_path = root / "workflow_state.json"
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                state[container_name] = {
+                    "round_001": {
+                        "status": status,
+                        "provider_calls_used": 0,
+                        "attempts_used": 0,
+                        "completed_substantive_rounds": 0,
+                    }
+                }
+                _write_json(state_path, state)
+                result = VERIFY.verify_case_completion(root)
+                self.assertFalse(result["valid"], result["errors"])
+                self.assertTrue(any(error["code"] == "RETRIEVAL_WORK" for error in result["errors"]))
+
+    def test_active_document_fetch_or_compare_is_not_hidden_by_terminal_tasks(self) -> None:
+        variants = (
+            {"f_status": "running", "a_status": "not_started"},
+            {"f_status": "success", "a_status": "running"},
+            {"f_status": "success", "a_status": "not_started"},
+            {"f_status": "success"},
+        )
+        for document in variants:
+            with self.subTest(document=document):
+                self.tempdir.cleanup()
+                self.tempdir = tempfile.TemporaryDirectory()
+                root = self.make_case()
+                state_path = root / "workflow_state.json"
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                state["documents"] = {"D1": document}
+                _write_json(state_path, state)
+                result = VERIFY.verify_case_completion(root)
+                self.assertFalse(result["valid"], result["errors"])
+                self.assertTrue(any(error["code"] == "RETRIEVAL_WORK" for error in result["errors"]))
+
+    def test_terminal_round_failure_and_optional_not_started_work_remain_valid(self) -> None:
+        root = self.make_case()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["rounds"] = {
+            "round_confirmed": {
+                "status": "a_confirmed",
+                "provider_calls_used": 0,
+                "attempts_used": 0,
+                "completed_substantive_rounds": 0,
+            },
+            "round_failed": {
+                "status": "failed",
+                "provider_calls_used": 0,
+                "attempts_used": 0,
+                "completed_substantive_rounds": 0,
+            },
+            "round_abandoned": {
+                "status": "abandoned",
+                "reason": "tool_failure",
+                "provider_calls_used": 0,
+                "attempts_used": 0,
+                "completed_substantive_rounds": 0,
+            },
+        }
+        state["documents"] = {
+            "optional": {"f_status": "not_started", "a_status": "not_started"},
+            "failed": {"f_status": "failed", "a_status": "not_started"},
+            "partial_abandoned": {"f_status": "partial", "a_status": "abandoned"},
+        }
+        state["search_loops"]["gap_search"] = {"status": "not_started"}
+        state["paper_search_loops"]["gap_search"] = {"status": "not_started"}
+        state["web_search_loops"]["novelty_search"]["status"] = "not_started"
+        _write_json(state_path, state)
+        result = VERIFY.verify_case_completion(root)
+        self.assertTrue(result["valid"], result["errors"])
+
     def test_phase_is_overview_only_when_selected_chain_is_quiescent(self) -> None:
         root = self.make_case()
         state_path = root / "workflow_state.json"

@@ -1027,6 +1027,77 @@ class WorkflowStateUpdateTest(unittest.TestCase):
                 self.assertEqual(state_path.read_bytes(), before_state)
                 self.assertEqual(output.read_bytes(), before_output)
 
+    def test_terminalize_validated_patent_failure_preserves_immutable_result(self):
+        for mode in ("comparative_docs", "target_patent"):
+            for scenario in ("valid", "wrong_case", "wrong_document", "wrong_attempt", "success", "partial", "body_pointer", "missing_schema_field", "wrong_hash", "no_opt_in", "wrong_runtime"):
+                with self.subTest(mode=mode, scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    state = self.runtime_state(bound=True)
+                    task = state["tasks"].pop("compare_D1")
+                    case_id = "CN115345132A"
+                    doc_id = "CN108132916A" if mode == "comparative_docs" else case_id
+                    key = f"fetch_{doc_id}" if mode == "comparative_docs" else "target_patent"
+                    state["task_id"] = case_id
+                    state["tasks"][key] = task
+                    task.update(agent="fetch", mode=mode, doc_id=doc_id)
+                    attempt = task["attempts"][0]
+                    attempt_dir = f"attempts/{key}/attempt_001"
+                    attempt.update(mode=mode, doc_id=doc_id, attempt_dir=attempt_dir,
+                                   output_file=f"{attempt_dir}/result.json", input_files=["task_info.json"])
+                    marker = state["running_tasks"][0]
+                    marker.update(task_key=key, agent="fetch", attempt_dir=attempt_dir,
+                                  output_file=attempt["output_file"], input_files=attempt["input_files"])
+                    validator = UPDATER._load_report_validator().FETCH_VALIDATOR
+                    payload = validator.template_for_mode(
+                        mode, validator.load_contract(),
+                        input_origin="screen_selected" if mode == "comparative_docs" else None,
+                        task_id=case_id,
+                    )
+                    payload.update(task_key=key, attempt_id="attempt_001", doc_id=doc_id,
+                                   status="failed", error_code="PUBLIC_SOURCE_UNAVAILABLE",
+                                   error="Google returned HTTP 503", method=None,
+                                   attempts=[{"source": "google_patents", "status": "failed", "error": "HTTP 503"}])
+                    if mode == "comparative_docs":
+                        identity = {"input_origin": "screen_selected", "batch_id": "screen:round_001:1",
+                                    "source_round_id": "round_001", "search_goal": "novelty_search",
+                                    "d_result_file": "screen.json"}
+                        task.update(identity); attempt.update(identity); payload.update(identity)
+                        attempt["input_files"].append("screen.json")
+                        queue = {field: payload[field] for field in ("doc_id", "source_round_id", "search_goal", "d_result_file")}
+                        queue["doc_type"] = "patent"
+                        (root / "screen.json").write_text(json.dumps({"optional_fulltext": [queue]}))
+                    else:
+                        payload["application_identity_status"] = "not_requested"
+                    (root / "task_info.json").write_text(json.dumps({"publication_number": case_id}))
+                    if scenario == "wrong_case": payload["task_id"] = "CN999999999A"
+                    elif scenario == "wrong_document": payload["doc_id"] = "CN999999998A"
+                    elif scenario == "wrong_attempt": payload["attempt_id"] = "attempt_002"
+                    elif scenario in {"success", "partial"}: payload["status"] = scenario
+                    elif scenario == "body_pointer": payload["file_path"] = f"{attempt_dir}/fulltext.md"
+                    elif scenario == "missing_schema_field": del payload["attempts"]
+                    elif scenario == "wrong_hash": attempt["result_sha256"] = "0" * 64
+                    output = root / attempt["output_file"]
+                    output.parent.mkdir(parents=True)
+                    output.write_text(json.dumps(payload))
+                    state_path = root / "workflow_state.json"
+                    state_path.write_text(json.dumps(state))
+                    before_output, before_state = output.read_bytes(), state_path.read_bytes()
+                    args = (state_path, 1, key, "attempt_001",
+                            "wrong" if scenario == "wrong_runtime" else "ses_runtime_1",
+                            1, "failed", scenario != "no_opt_in")
+                    if scenario == "valid":
+                        self.assertEqual(UPDATER.terminalize_runtime_task(*args), 2)
+                        updated = json.loads(state_path.read_text())
+                        record = updated["tasks"][key]["attempts"][0]
+                        self.assertEqual(record["status"], "failed")
+                        self.assertEqual(record["result_sha256"], hashlib.sha256(before_output).hexdigest())
+                        self.assertEqual(updated["running_tasks"], [])
+                        self.assertIsNone(updated["tasks"][key]["selected_attempt"])
+                    else:
+                        with self.assertRaises(ValueError): UPDATER.terminalize_runtime_task(*args)
+                        self.assertEqual(state_path.read_bytes(), before_state)
+                    self.assertEqual(output.read_bytes(), before_output)
+
     def test_new_comparative_fetch_origin_is_required_and_immutable(self):
         base = {"revision": 1, "tasks": {}, "running_tasks": []}
         task = {

@@ -159,6 +159,48 @@ Search/Screen 泛推已覆盖。
 
 现有预算不因 route 数量膨胀：全案专利 gap 最多 2 轮、论文 gap 最多 2 轮；协调者优先合并同来源 route。任一来源失败只终止该来源，不得阻止切换后备来源。每个 novelty goal 或 gap route 最多一个 WebSearch round；WebSearch 的 typed failure 也必须进入 route 终态并在报告中披露。所有 route 及其已启动候选的 Fetch/Compare 完成前不得启动 `judge`。
 
+### 当前 modern EPO v2 novelty/common round（Search/Screen v2）
+
+新建 `novelty_search` / `common_knowledge_evidence` 的 marker-2 round 使用直接 EPO 与
+`epo_candidate_policy: "screen_batches_320_v1"`。Search 只负责从 selected claim-only
+Feature 和本轮反馈形成 semantic handoff，并把每次真实 `mcp__epo__search_patents`
+调用的 `evidence_schema_version: 3` raw 写入当前 attempt 的 `evidence/`；Search 不写
+`workflow_state.json`、official `result.json`、attempt/round counters，也不自行重试或执行
+assembler。semantic handoff 只包含 query purpose、basis feature IDs、term groups、CQL
+和可选 `start_position` 等语义字段；`query_id`、accepted/total、hash、raw path、窗口
+计数、provider 状态和候选列表均由 assembler 从已登记 raw 派生。
+
+Search 返回 raw 路径和 semantic handoff 后，coordinator 必须先核对当前 running attempt
+并逐一登记实际 raw `artifact_files`，在同一次 expected-revision state transaction 中
+写入由 raw 推导的 `provider_calls_used`、`completed_substantive_rounds`，以及真实的
+`EPO_EMPTY_ARGUMENT_EOF` runtime failure（如有）。local-invalid/no-upstream 诊断不创建
+伪造 EPO raw，也不增加 provider 次数。随后 coordinator 依次运行：
+
+派发时必须使用 `prepare_agent_dispatch.py` 返回的完整 envelope；任务消息和后续 assembler
+调用都要原样携带该 attempt 登记的绝对 `semantic_handoff_file`、Feature/task-info 指针及
+反馈文件列表。coordinator 不得只传 attempt/output/input 三个旧字段，也不得按约定文件名
+自行重拼路径。
+
+```sh
+python3 scripts/assemble_search_v2_result.py --mode draft \
+  --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" \
+  --plan "{absolute_semantic_handoff}" \
+  --output "{absolute_attempt_dir}/result.preflight.json"
+python3 scripts/validate_workflow_contract.py --task "{workspace_root}" \
+  --search-attempt-draft "{absolute_attempt_dir}/result.preflight.json"
+python3 scripts/assemble_search_v2_result.py --mode publish \
+  --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" \
+  --output "{absolute_attempt_dir}/result.preflight.json"
+```
+
+该 helper 只接受同一 running/unselected attempt、selected Feature/task_info、authoritative
+round marker 和 state 已登记的当前 raw；它机械生成 v2 `search_queries`、`epo_results`、
+`api_calls.epo_search`、runtime receipt 和候选身份，并在既有 Search publisher 的锁内
+以 no-clobber 安装 official `result.json`。publish 后 coordinator 才运行整体 validator，
+登记 official bytes 的真实 SHA、完成 attempt/task 状态和 selected pointer。已有身份匹配
+且通过校验的 completed result 直接复用其 immutable bytes，不重新调用 EPO 或重新组装。
+无 marker 的历史 v2 仍按其原有只读合同读取，不迁移、不回填。
+
 ### 当前直接 EPO gap round（Search/Screen v4）
 
 当前 contract-5 的 patent `gap_search` 使用直接 EPO v4。协调者只能在 `workflow_state.json` 中登记并选择 `retrieval_contract_version: 4` 的 round：`current_patent_gap_round_id` 必须指向唯一 `round_NNN` entry，entry 的 `source` 为 `patent`、`search_goal` 为 `gap_search`，并反向绑定本轮 selected `search_task_key` / 有序 `screen_task_keys`（旧策略保留单数指针）。Search 只提供当前 attempt 的工具生成 EPO raw evidence 和独立 semantic handoff；协调者完成 ledger 原子事务后执行 `scripts/assemble_search_v4_draft.py` 及其专用 preflight/publish 门，Search 不执行这些机械命令。selected Search 必须由上述 assembler 从 semantic handoff 和当前 attempt 的 EPO raw evidence 生成；selected Screen 必须使用 `.codex/result-templates/screen-v4-epo.json`。v2/v3 结果仍可读取，但不能冒充当前 v4 round。

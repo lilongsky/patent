@@ -923,6 +923,28 @@ class RetrievalContractValidationTest(unittest.TestCase):
         self.assertNotIn("P002 中文+英文完成", search)
         self.assertIn("current_patent_gap_round_id", screen)
 
+    def test_search_v2_example_is_semantic_handoff_not_formal_result(self):
+        """The v2 example must stay within the assembler-owned plan contract."""
+        search = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
+        start = search.index("### 步骤 4：写 semantic handoff")
+        block_start = search.index("```json", start) + len("```json")
+        block_end = search.index("```", block_start)
+        plan = json.loads(search[block_start:block_end])
+
+        self.assertNotIn("task_key", plan)
+        self.assertNotIn("attempt_id", plan)
+        self.assertEqual(
+            {
+                "task_id", "round_id", "search_goal", "feedback_basis",
+                "target_features", "base_docs", "excluded_doc_ids", "search_queries",
+            },
+            set(plan),
+        )
+        self.assertEqual(plan["feedback_basis"]["previous_d_result_files"], [])
+        self.assertEqual(plan["feedback_basis"]["previous_a_result_files"], [])
+        self.assertNotIn("query_id", plan["search_queries"]["epo"][0])
+        self.assertNotIn("provider_calls_used", plan["search_queries"]["epo"][0])
+
     def test_live_gap_agents_fail_closed_on_workspace_and_epo_boundaries(self):
         root = SCRIPT.parents[1]
         search = (root / ".codex/agents/search.toml").read_text(encoding="utf-8")

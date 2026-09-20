@@ -36,7 +36,22 @@ RECEIPT_SCHEMA = "case-completion-receipt-v1"
 RESULT_SCHEMA = "case-completion-result-v1"
 TERMINAL_ATTEMPT_STATUSES = {"completed", "late_completed"}
 TARGET_PROJECTION_TERMINAL_STATUSES = TERMINAL_ATTEMPT_STATUSES | {"success"}
-ACTIVE_STATUSES = {"pending", "queued", "running", "waiting", "in_progress", "registered"}
+ACTIVE_STATUSES = {
+    "pending",
+    "queued",
+    "running",
+    "waiting",
+    "in_progress",
+    "registered",
+    "c_running",
+    "d_running",
+    "f_running",
+    "a_running",
+    "interrupted",
+}
+ROUND_TERMINAL_STATUSES = {"a_confirmed", "completed", "failed", "abandoned"}
+DOCUMENT_F_TERMINAL_STATUSES = {"success", "partial", "failed", "abandoned"}
+DOCUMENT_A_TERMINAL_STATUSES = {"completed", "failed", "abandoned"}
 TERMINAL_LOOP_STATUSES = {
     # ``not_started`` is a closed no-work state for an optional source/goal;
     # the independent gate still rejects pending/running/registered states.
@@ -244,6 +259,7 @@ def _check_state_quiescence(root: Path, state: Mapping[str, Any], audit: _Audit)
     else:
         audit.passed("SOURCE_PRIORITY", "search source priority is resolved")
     _check_terminal_containers(state, audit)
+    _check_registered_retrieval_work(state, audit)
     _check_barriers(state, audit)
 
 
@@ -291,6 +307,60 @@ def _check_terminal_containers(state: Mapping[str, Any], audit: _Audit) -> None:
         audit.failed("SOURCE_LOOPS", "source loop/route work is not terminal: " + ", ".join(bad), "workflow_state.json")
     else:
         audit.passed("SOURCE_LOOPS", "all source loops, rounds, and gap routes are terminal")
+
+
+def _check_registered_retrieval_work(state: Mapping[str, Any], audit: _Audit) -> None:
+    """Reject open round/document work that is outside the task list.
+
+    The workflow state keeps round and per-document progress separately from
+    agent tasks.  The base validator checks their shape and provenance, but a
+    final acceptance must also reject an active stage when its task happens to
+    look terminal.  ``not_started`` remains valid for optional document
+    work; an acquired fulltext, however, must have a terminal compare status.
+    """
+    bad: list[str] = []
+
+    for container_name in ("rounds", "paper_rounds"):
+        container = state.get(container_name)
+        if container is None:
+            continue
+        if not isinstance(container, Mapping):
+            bad.append(f"{container_name}:not-object")
+            continue
+        for round_id, round_state in container.items():
+            if not isinstance(round_state, Mapping):
+                bad.append(f"{container_name}.{round_id}:not-object")
+                continue
+            status = round_state.get("status")
+            if status not in ROUND_TERMINAL_STATUSES:
+                bad.append(f"{container_name}.{round_id}={status!r}")
+
+    documents = state.get("documents")
+    if documents is not None:
+        if not isinstance(documents, Mapping):
+            bad.append("documents:not-object")
+        else:
+            for doc_id, document in documents.items():
+                if not isinstance(document, Mapping):
+                    bad.append(f"documents.{doc_id}:not-object")
+                    continue
+                f_status = document.get("f_status")
+                a_status = document.get("a_status")
+                if f_status is not None and f_status != "not_started" and f_status not in DOCUMENT_F_TERMINAL_STATUSES:
+                    bad.append(f"documents.{doc_id}.f_status={f_status!r}")
+                if a_status is not None and a_status != "not_started" and a_status not in DOCUMENT_A_TERMINAL_STATUSES:
+                    bad.append(f"documents.{doc_id}.a_status={a_status!r}")
+                if f_status in {"success", "partial"} and a_status not in DOCUMENT_A_TERMINAL_STATUSES:
+                    bad.append(f"documents.{doc_id}:fulltext acquired without terminal compare")
+
+    if bad:
+        audit.failed(
+            "RETRIEVAL_WORK",
+            "round/document work is not terminal: " + ", ".join(bad),
+            "workflow_state.json",
+        )
+    else:
+        audit.passed("RETRIEVAL_WORK", "all registered rounds and document work are terminal or optional")
 
 
 def _check_barriers(state: Mapping[str, Any], audit: _Audit) -> None:

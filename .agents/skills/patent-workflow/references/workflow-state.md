@@ -148,6 +148,23 @@ python3 scripts/update_workflow_state.py \
 
 绑定 runtime 的 attempt 因确认终止而进入 `interrupted` 时，受检终止 helper 会把被移除的完整 `running_tasks` marker 原样暂存为该 attempt 的 `recovery_marker`，`recovery_checkpoint.py` 在 `checkpoint.interrupted_attempts` 中指示可恢复项及动作。恢复同一 attempt 必须使用原 `runtime_task_id` 与 `runtime_generation` 调用 `update_workflow_state.py --resume-interrupted`；helper 在锁内重新核对 attempt、runtime、路径和可选 preflight tracking，原子恢复 `interrupted -> running` marker 后移除该暂存字段。恢复 marker 后，协调器必须通过原生现有会话发送继续/续接消息，让原 session 继续执行，不得仅恢复 state 后等待或 spawn 新 agent。恢复只重新打开业务校验入口：已有 official output 交给原 validator/candidate gate，draft、repair counter、已见 SHA 和 artifact 继续由原 helper 管理；helper 不直接完成或 selected attempt。不存在统一 preflight tracking 的 Fetch/Search 仍可按同一 runtime tuple 续接。真实 `failed` 或已有 selected pointer 的 attempt 不走 resume；若旧 state 没有 `recovery_marker`，先复用已保存的 marker 或受检旧记录（包括经核对的 tracking `init_snapshot.running_marker`），必要时才按 canonical 字段兼容重建；无法真实续接原 session 时保留文件并明确登记后续新 attempt，不得伪造 runtime。上下文 compact、模型切换或会话重开本身不 terminalize。
 
+原生 runtime 已确认终止但 Fetch 已正常返回失败时，`target_patent` / `comparative_docs` 的现有失败 `result.json` 也可按受检窄路径收尾。协调者必须先从同一 state/checkpoint 读取 `revision`、task/attempt、`runtime_task_id`、`runtime_generation` 和 output 指针，并确认 task 未选中、attempt 仍为 bound running、result 的 `status=failed`、`file_path=null`、`char_count=null`、身份字段与 state 一致，且现有 Fetch validator 没有 hard error；不能把 agent 的取消文字当作 runtime 已终止。确认后原样执行：
+
+```sh
+python3 scripts/update_workflow_state.py \
+  --state "{workspace_root}/workflow_state.json" \
+  --expected-revision <revision> \
+  --terminalize-runtime \
+  --task-key "{task_key}" \
+  --attempt-id "{attempt_id}" \
+  --runtime-task-id "{runtime_task_id}" \
+  --runtime-generation <runtime_generation> \
+  --terminal-status failed \
+  --allow-existing-invalid-output
+```
+
+该 helper 在 state lock 内再次验证 Fetch result、task/attempt 身份和真实输出字节；通过后首次登记实际 `result_sha256`（若尚未登记），将 task/attempt 置为 `failed`、保存完整 `recovery_marker` 并移除精确 running marker，保持 `selected_attempt=null`，不改写或删除 result、不 retry、不改变 provider/attempt 计数。`success`、`partial`、`unverified`、selected、runtime tuple 或已登记 SHA 不匹配时必须拒绝；没有现有 output 时使用不带该 flag 的普通终止入口。
+
 `documents[doc_id]` 对全文和比对分别保存 `f_attempts` / `selected_f_attempt`、`a_attempts` / `selected_a_attempt` 及其结果文件指针。下游不得根据固定文件名或 mtime 推断当前结果。
 
 `report` 是 judge selected 后唯一的案件级 attempt。新 profile 下，协调者以 `task_key: "report"` 登记 report attempt；report agent 的 attempt-local `output_file: "<attempt_dir>/report.md"` 与同目录 `report.json`/evidence manifest 先通过 validator，再将 Markdown 和 manifest 原子发布为根 `report.md` 与根 `report.json`，并登记 `delivery_file: "report.md"`。旧 profile 的根 Markdown 例外仅为兼容读取，不得用于新流程。协调者必须传入精确 selected 指针和 compact 检索/失败论文摘要；成功后选择该案件级 attempt。不得为 report 创建 packet 或快照；generic state writer 仅在真实选择 root `feature`/`compare`/`judge` attempt 时，在锁内完成身份、SHA 和安全读取校验后绑定 `.reply-snapshots/<sha256>.json`，非 apply 或校验失败不得物化。

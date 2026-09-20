@@ -142,6 +142,10 @@ REQUIRED_MCP_TOOLS = {
 OUTPUT_IDENTITY_AGENTS = {
     "amendment-review", "feature", "search", "screen", "compare", "judge", "paper", "pscreen", "reply-review",
 }
+# Search v2's task-local handoff is intentionally semantic-only: its identity
+# and mechanical result fields are bound later by the coordinator assembler.
+# Other role examples remain formal result examples and keep the identity gate.
+SEMANTIC_HANDOFF_AGENTS = {"search"}
 LEGACY_INPUT_MARKERS = {
     "search": ("a_results/*.json", "/b_result.json"),
     "screen": ("a_results/*.json",),
@@ -910,6 +914,15 @@ def validate_contract() -> list[str]:
 
     for name in OUTPUT_IDENTITY_AGENTS:
         text = active_text.get(name, "")
+        if name in SEMANTIC_HANDOFF_AGENTS:
+            require(
+                "### 步骤 4：写 semantic handoff" in text
+                and '"feedback_basis"' in text
+                and '"search_queries"' in text,
+                f".codex/agents/{name}.toml: semantic handoff example is missing",
+                errors,
+            )
+            continue
         for field in ("task_key", "attempt_id"):
             require(
                 f'"{field}": "{{{field}}}"' in text,

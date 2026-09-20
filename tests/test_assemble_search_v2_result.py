@@ -1,0 +1,422 @@
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "assemble_search_v2_result.py"
+SPEC = importlib.util.spec_from_file_location("assemble_search_v2_result_test_subject", SCRIPT)
+assert SPEC is not None and SPEC.loader is not None
+SUBJECT = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(SUBJECT)
+
+
+class SearchV2AssemblyTests(unittest.TestCase):
+    task_key = "search:round_001"
+    attempt_id = "attempt_001"
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tempdir.name)
+        self.attempt_dir = self.root / "attempts/search_round_001/attempt_001"
+        self.evidence_dir = self.attempt_dir / "evidence"
+        self.evidence_dir.mkdir(parents=True)
+        (self.root / "attempts/feature/attempt_001").mkdir(parents=True)
+        self._write_json(
+            self.root / "task_info.json",
+            {"prior_art_cutoff_date": "20260920", "claims": [{"claim_number": 1}]},
+        )
+        self._write_json(
+            self.root / "attempts/feature/attempt_001/result.json",
+            {
+                "retrieval_contract_version": 3,
+                "feature_scope": "claim_only",
+                "atomic_features": [
+                    {"id": "F1", "feature_native_en": "sensor", "translation_variants_en": ["sensor"]},
+                    {"id": "F2", "feature_native_en": "controller", "translation_variants_en": ["controller"]},
+                    {"id": "F3", "feature_native_en": "rule", "translation_variants_en": ["rule"]},
+                ],
+            },
+        )
+
+        self.raw_specs = [
+            ("q_machine", "machine_translation_proximity", "translation", 0, [], 1),
+            ("q_native", "native_expression_proximity", "sensor AND controller", 6, ["CN100001A", "CN100002A", "CN100003A", "CN100004A", "CN100005A", "CN100006A"], 1),
+            ("q_functional", "functional_chain", "sensor AND rule", 0, [], 1),
+        ]
+        artifact_files = []
+        for query_id, _purpose, cql, total, candidates, provider_calls in self.raw_specs:
+            relative = f"attempts/search_round_001/attempt_001/evidence/{query_id}.json"
+            path = self.root / relative
+            self._write_json(path, self._raw(query_id, cql, total, candidates, provider_calls))
+            artifact_files.append(relative)
+        # A local argument check can leave a diagnostic artifact without an
+        # upstream EPO SearchOutput.  It is registered for auditability but
+        # must not become a fabricated fourth provider call.
+        local_invalid = "attempts/search_round_001/attempt_001/evidence/local-invalid.json"
+        self._write_json(
+            self.root / local_invalid,
+            {
+                "evidence_schema_version": 3,
+                "status": "local_invalid",
+                "upstream_called": False,
+                "request": {"normalized_cql": "never sent upstream"},
+                "error": "invalid local arguments",
+            },
+        )
+        artifact_files.append(local_invalid)
+
+        feature_relative = "attempts/feature/attempt_001/result.json"
+        attempt = {
+            "attempt_id": self.attempt_id,
+            "status": "running",
+            "attempt_dir": "attempts/search_round_001/attempt_001",
+            "output_file": "attempts/search_round_001/attempt_001/result.json",
+            "input_files": ["task_info.json", feature_relative],
+            "artifact_files": artifact_files,
+            "epo_candidate_policy": "screen_batches_320_v1",
+            "provider_calls_used": 3,
+            "completed_substantive_rounds": 1,
+            "failure": {
+                "error_code": "EPO_EMPTY_ARGUMENT_EOF",
+                "failure_origin": "runtime",
+                "preserved_valid_evidence": True,
+                "provider_calls_used": 3,
+            },
+        }
+        feature_attempt = {
+            "attempt_id": "attempt_001",
+            "status": "completed",
+            "attempt_dir": "attempts/feature/attempt_001",
+            "output_file": feature_relative,
+            "input_files": ["task_info.json"],
+            "artifact_files": [],
+        }
+        state = {
+            "task_id": "case-test",
+            "prior_art_cutoff_date": "20260920",
+            "tasks": {
+                self.task_key: {
+                    "agent": "search",
+                    "search_goal": "novelty_search",
+                    "round_id": "round_001",
+                    "status": "running",
+                    "selected_attempt": None,
+                    "attempts": [attempt],
+                },
+                "feature:case": {
+                    "agent": "feature",
+                    "status": "completed",
+                    "selected_attempt": "attempt_001",
+                    "attempts": [feature_attempt],
+                },
+            },
+            "rounds": {
+                "round_001": {
+                    "round_id": "round_001",
+                    "search_task_key": self.task_key,
+                    "search_goal": "novelty_search",
+                    "retrieval_contract_version": 2,
+                    "epo_candidate_policy": "screen_batches_320_v1",
+                    "provider_calls_used": 3,
+                    "completed_substantive_rounds": 1,
+                }
+            },
+            "running_tasks": [
+                {
+                    "task_key": self.task_key,
+                    "agent": "search",
+                    "attempt_id": self.attempt_id,
+                    "attempt_dir": attempt["attempt_dir"],
+                    "output_file": attempt["output_file"],
+                    "input_files": attempt["input_files"],
+                    "status": "running",
+                }
+            ],
+        }
+        self._write_json(self.root / "workflow_state.json", state)
+        self.plan_path = self.attempt_dir / "semantic-search.json"
+        self._write_json(self.plan_path, self._plan())
+        self.output = self.attempt_dir / "result.preflight.json"
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def _write_json(self, path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def _raw(self, query_id, cql, total, candidates, provider_calls):
+        results = [
+            {"id": candidate, "title": f"Title {candidate}", "abstract": f"Abstract {candidate}", "rank": index}
+            for index, candidate in enumerate(candidates, start=1)
+        ]
+        request = {
+            "original_keywords": cql,
+            "normalized_cql": cql,
+            "cutoff": "20260920",
+            "max_results": 80,
+            "start_position": 1,
+            "output_path": str((self.evidence_dir / f"{query_id}.json").resolve()),
+        }
+        return {
+            "evidence_schema_version": 3,
+            "provider": "epo",
+            "tool": "search_patents",
+            "query_id": query_id,
+            "request": request,
+            "results": results,
+            "total_results": total,
+            "range": f"1-{len(results)}" if results else "1-0",
+            "provider_calls_used": provider_calls,
+            "retrieved_through": total,
+        }
+
+    def _plan(self):
+        def query(purpose, expression_source, basis, groups, cql, covered):
+            return {
+                "purpose": purpose,
+                "expression_source": expression_source,
+                "basis_feature_ids": basis,
+                "term_groups": groups,
+                "mandatory_terms_not_in_feature": [],
+                "cql": cql,
+                "covered_feature_ids": covered,
+            }
+
+        return {
+            "task_id": "case-test",
+            "round_id": "round_001",
+            "search_goal": "novelty_search",
+            "feedback_basis": {"source": "selected_feature", "base_docs": []},
+            "target_features": ["F1", "F2", "F3"],
+            "base_docs": [],
+            "search_queries": {
+                "epo": [
+                    query(
+                        "machine_translation_proximity",
+                        "translation_variants_en",
+                        ["F1"],
+                        [{"terms": ["translation"], "source": "F1.translation_variants_en"}],
+                        "translation",
+                        ["F1"],
+                    ),
+                    query(
+                        "native_expression_proximity",
+                        "feature_native_en+synonyms_en",
+                        ["F1", "F2"],
+                        [
+                            {"terms": ["sensor"], "source": "F1.feature_native_en"},
+                            {"terms": ["controller"], "source": "F2.feature_native_en"},
+                        ],
+                        "sensor AND controller",
+                        ["F1", "F2"],
+                    ),
+                    query(
+                        "functional_chain",
+                        "atomic_features",
+                        ["F1", "F3"],
+                        [
+                            {"terms": ["sensor"], "source": "F1.feature_native_en"},
+                            {"terms": ["rule"], "source": "F3.feature_native_en"},
+                        ],
+                        "sensor AND rule",
+                        ["F1", "F3"],
+                    ),
+                ],
+                "non_patent": "disabled",
+            },
+            "excluded_doc_ids": [],
+        }
+
+    def _assemble(self):
+        return SUBJECT.assemble(self.root, self.task_key, self.attempt_id, self.plan_path, self.output)
+
+    def test_assembles_0_6_0_and_counts_only_registered_provider_calls(self):
+        result = self._assemble()
+
+        queries = result["search_queries"]["epo"]
+        self.assertEqual([query["total_results"] for query in queries], [0, 6, 0])
+        self.assertEqual([query["accepted"] for query in queries], [False, True, False])
+        self.assertEqual(result["api_calls"]["epo_search"], 3)
+        self.assertEqual(result["provider_calls_used"], 3)
+        self.assertEqual(result["epo_results"]["count"], 6)
+        self.assertEqual(len(result["epo_results"]["preview"]), 6)
+        self.assertTrue(all(len(query["raw_sha256"]) == 64 for query in queries))
+        self.assertIn("runtime_failure", result)
+        self.assertFalse(self.output.exists(), "assemble() must not install a draft")
+
+    def test_install_is_immutable_and_does_not_clobber(self):
+        result = self._assemble()
+        SUBJECT._install_draft(self.output, result)
+        self.assertEqual(SUBJECT.VALIDATOR.validate_search_attempt_draft(self.root, self.output), [])
+        original = self.output.read_bytes()
+        with self.assertRaises(SUBJECT.AssemblyError):
+            SUBJECT._install_draft(self.output, result)
+        self.assertEqual(self.output.read_bytes(), original)
+
+    def test_unregistered_raw_is_refused(self):
+        state_path = self.root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"][self.task_key]["attempts"][0]["artifact_files"].pop()
+        state["tasks"][self.task_key]["attempts"][0]["provider_calls_used"] = 2
+        state["tasks"][self.task_key]["attempts"][0]["failure"]["provider_calls_used"] = 2
+        state["rounds"]["round_001"]["provider_calls_used"] = 2
+        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(SUBJECT.AssemblyError):
+            self._assemble()
+
+    def test_semantic_plan_cannot_supply_mechanical_fields(self):
+        plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        plan["search_queries"]["epo"][0]["accepted"] = True
+        self.plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(SUBJECT.AssemblyError):
+            self._assemble()
+
+    def test_input_feature_must_be_the_selected_feature_attempt(self):
+        state_path = self.root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"]["feature:case"]["selected_attempt"] = None
+        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(SUBJECT.AssemblyError):
+            self._assemble()
+
+    def test_requires_one_exact_running_attempt(self):
+        state_path = self.root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        duplicate = dict(state["tasks"][self.task_key]["attempts"][0])
+        duplicate["attempt_id"] = "attempt_002"
+        state["tasks"][self.task_key]["attempts"].append(duplicate)
+        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(SUBJECT.AssemblyError):
+            self._assemble()
+
+    def test_runtime_binding_must_match_running_marker(self):
+        state_path = self.root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"][self.task_key]["attempts"][0].update(
+            runtime_task_id="runtime-search-001", runtime_generation=1
+        )
+        state["running_tasks"][0].update(
+            runtime_task_id="runtime-search-other", runtime_generation=1
+        )
+        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(SUBJECT.AssemblyError):
+            self._assemble()
+
+    def test_requires_selected_claim_only_feature_v3(self):
+        feature_path = self.root / "attempts/feature/attempt_001/result.json"
+        feature = json.loads(feature_path.read_text(encoding="utf-8"))
+        feature["retrieval_contract_version"] = 2
+        feature_path.write_text(json.dumps(feature, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(SUBJECT.AssemblyError):
+            self._assemble()
+
+    def test_semantic_source_must_reference_selected_feature(self):
+        plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        plan["search_queries"]["epo"][0]["term_groups"][0]["source"] = "F999.translation_variants_en"
+        self.plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(SUBJECT.AssemblyError):
+            self._assemble()
+
+    def test_all_registered_epo_raws_must_be_bound_by_plan(self):
+        extra_relative = "attempts/search_round_001/attempt_001/evidence/q_extra.json"
+        self._write_json(
+            self.root / extra_relative,
+            self._raw("q_extra", "extra", 0, [], 1),
+        )
+        state_path = self.root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["tasks"][self.task_key]["attempts"][0]["artifact_files"].append(extra_relative)
+        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(SUBJECT.AssemblyError):
+            self._assemble()
+
+    def test_publish_checks_cli_identity_and_preserves_publisher(self):
+        result = self._assemble()
+        SUBJECT._install_draft(self.output, result)
+        with self.assertRaises(SUBJECT.AssemblyError):
+            SUBJECT.publish(self.root, self.output, self.task_key, "wrong_attempt")
+        self.assertFalse((self.attempt_dir / "result.json").exists())
+
+        SUBJECT.publish(self.root, self.output, self.task_key, self.attempt_id)
+        self.assertEqual(
+            (self.attempt_dir / "result.json").read_bytes(),
+            self.output.read_bytes(),
+        )
+
+    def test_screen_batches_continuation_binds_two_windows_and_deduplicates_union(self):
+        state_path = self.root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        attempt = state["tasks"][self.task_key]["attempts"][0]
+        first_relative = "attempts/search_round_001/attempt_001/evidence/q_native.json"
+        second_relative = "attempts/search_round_001/attempt_001/evidence/q_native:161.json"
+        first_path = self.root / first_relative
+        second_path = self.root / second_relative
+
+        first = self._raw(
+            "q_native",
+            "sensor AND controller",
+            320,
+            [f"EP{index}A1" for index in range(1, 161)],
+            2,
+        )
+        first["request"].update({"max_results": 160, "start_position": 1})
+        first["retrieved_through"] = 160
+        self._write_json(first_path, first)
+        second = self._raw(
+            "q_native:161",
+            "sensor AND controller",
+            320,
+            [f"EP{index}A1" for index in range(161, 321)],
+            2,
+        )
+        second["request"].update({"max_results": 160, "start_position": 161})
+        second["retrieved_through"] = 320
+        self._write_json(second_path, second)
+
+        attempt["artifact_files"] = [first_relative, second_relative]
+        attempt["provider_calls_used"] = 4
+        attempt.pop("failure")
+        state["rounds"]["round_001"]["provider_calls_used"] = 4
+        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+        plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
+        native = plan["search_queries"]["epo"][1]
+        continuation = json.loads(json.dumps(native))
+        continuation["start_position"] = 161
+        plan["search_queries"]["epo"] = [native, continuation]
+        self.plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+
+        result = self._assemble()
+        queries = result["search_queries"]["epo"]
+        self.assertEqual([query["query_id"] for query in queries], ["q_native", "q_native:161"])
+        self.assertEqual([query["provider_calls_used"] for query in queries], [2, 2])
+        self.assertEqual([query["retrieved_through"] for query in queries], [160, 320])
+        self.assertEqual(result["api_calls"]["epo_search"], 4)
+        self.assertEqual(result["provider_calls_used"], 4)
+        self.assertEqual(result["epo_results"]["count"], 320)
+        self.assertEqual(result["query_diagnostics"]["truncated_query_ids"], [])
+
+        # A provider continuation can repeat a publication at a window
+        # boundary.  Keep the raw windows immutable and prove that the
+        # assembled candidate union remains stable and within the 320 budget.
+        deduplicated_second = self._raw(
+            "q_native:161",
+            "sensor AND controller",
+            320,
+            ["EP160A1"] + [f"EP{index}A1" for index in range(161, 320)],
+            2,
+        )
+        deduplicated_second["request"].update({"max_results": 160, "start_position": 161})
+        deduplicated_second["retrieved_through"] = 320
+        self._write_json(second_path, deduplicated_second)
+        deduplicated_result = self._assemble()
+        self.assertEqual(deduplicated_result["epo_results"]["count"], 319)
+        self.assertLessEqual(deduplicated_result["epo_results"]["count"], 320)
+
+
+if __name__ == "__main__":
+    unittest.main()

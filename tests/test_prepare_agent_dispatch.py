@@ -120,6 +120,104 @@ class PrepareAgentDispatchTest(unittest.TestCase):
         self._write_state()
         return attempt_dir, attempt
 
+    def _configure_comparative_fetch(
+        self,
+        *,
+        doc_id="CN108132916A",
+        target_id="CN123A",
+        input_origin="screen_selected",
+        batch_id="screen:round_001:1",
+        d_result_file="attempts/screen_round_001/batch_001/attempt_001/result.json",
+        local_pdf_path=None,
+        candidate_file=None,
+        fulltext_output_file=None,
+        task_metadata=True,
+    ):
+        """Register a current-style comparative patent Fetch marker."""
+        task_key = f"fetch_{doc_id}"
+        attempt_dir = self.root / "attempts" / task_key / "attempt_001"
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        self.input_path.write_text(
+            json.dumps({"publication_number": target_id}) + "\n",
+            encoding="utf-8",
+        )
+        input_files = ["task_info.json"]
+        if input_origin == "screen_selected":
+            input_files.append(d_result_file)
+            d_result_path = self.root / d_result_file
+            d_result_path.parent.mkdir(parents=True, exist_ok=True)
+            d_result_path.write_text("{}\n", encoding="utf-8")
+        elif input_origin == "user_local_pdf":
+            input_files.append(local_pdf_path or "manual_inputs/patent_pdf/local.pdf")
+        metadata = {
+            "mode": "comparative_docs",
+            "doc_id": doc_id,
+            "doc_type": "patent",
+            "source_round_id": "round_001",
+            "search_goal": "novelty_search",
+            "input_origin": input_origin,
+            "batch_id": batch_id,
+            "d_result_file": d_result_file,
+        }
+        if input_origin == "user_publication_id":
+            metadata["batch_id"] = None
+            metadata["d_result_file"] = None
+        if input_origin == "user_local_pdf":
+            metadata["batch_id"] = None
+            metadata["d_result_file"] = None
+            metadata["local_pdf_path"] = local_pdf_path or "manual_inputs/patent_pdf/local.pdf"
+        attempt = {
+            "attempt_id": "attempt_001",
+            "status": "running",
+            **({key: value for key, value in metadata.items() if task_metadata or key != "mode"}),
+            "attempt_dir": f"attempts/{task_key}/attempt_001",
+            "output_file": f"attempts/{task_key}/attempt_001/result.json",
+            "input_files": input_files,
+            "artifact_files": [],
+        }
+        if candidate_file is not None:
+            attempt["candidate_file"] = candidate_file
+        if fulltext_output_file is not None:
+            attempt["fulltext_output_file"] = fulltext_output_file
+        marker = {
+            "task_key": task_key,
+            "agent": "fetch",
+            "attempt_id": "attempt_001",
+            "attempt_dir": attempt["attempt_dir"],
+            "output_file": attempt["output_file"],
+            "input_files": input_files,
+            "status": "running",
+        }
+        task = {
+            "agent": "fetch",
+            **metadata,
+            "status": "running",
+            "selected_attempt": None,
+            "attempts": [attempt],
+        }
+        documents = {
+            doc_id: {
+                key: value
+                for key, value in metadata.items()
+                if key != "mode"
+            }
+            | {
+                "fetch_task_key": task_key,
+                "compare_task_key": f"compare_{doc_id}",
+                "f_status": "running",
+                "a_status": "not_started",
+            }
+        }
+        self.state = {
+            "revision": 1,
+            "task_id": target_id,
+            "tasks": {task_key: task},
+            "documents": documents,
+            "running_tasks": [marker],
+        }
+        self._write_state()
+        return attempt_dir, attempt
+
     def test_ready_envelope_is_derived_from_registration(self):
         result = DISPATCH.prepare_dispatch(
             self.state_path,
@@ -474,6 +572,138 @@ class PrepareAgentDispatchTest(unittest.TestCase):
                 self.state_path,
                 workspace_root=self.root,
                 task_key="target_patent",
+                attempt_id="attempt_001",
+                record_capability=False,
+            )
+
+    def test_comparative_fetch_envelope_projects_doc_task_and_attempt_artifacts(self):
+        attempt_dir, _attempt = self._configure_comparative_fetch()
+        before_state = self.state_path.read_bytes()
+        before_entries = sorted(path.relative_to(self.root).as_posix() for path in self.root.rglob("*"))
+
+        result = DISPATCH.prepare_dispatch(
+            self.state_path,
+            workspace_root=self.root,
+            task_key="fetch_CN108132916A",
+            attempt_id="attempt_001",
+            record_capability=False,
+        )
+
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["task_id"], "CN123A")
+        self.assertEqual(result["mode"], "comparative_docs")
+        self.assertEqual(result["doc_id"], "CN108132916A")
+        self.assertEqual(
+            result["doc_task"],
+            {
+                "doc_id": "CN108132916A",
+                "doc_type": "patent",
+                "source_round_id": "round_001",
+                "search_goal": "novelty_search",
+                "input_origin": "screen_selected",
+                "batch_id": "screen:round_001:1",
+                "d_result_file": "attempts/screen_round_001/batch_001/attempt_001/result.json",
+            },
+        )
+        self.assertEqual(result["candidate_file"], "attempts/fetch_CN108132916A/attempt_001/candidate.md")
+        self.assertEqual(result["fulltext_output_file"], "attempts/fetch_CN108132916A/attempt_001/fulltext.md")
+        self.assertEqual(result["candidate_file_path"], str((attempt_dir / "candidate.md").resolve()))
+        self.assertEqual(result["fulltext_output_file_path"], str((attempt_dir / "fulltext.md").resolve()))
+        self.assertEqual(self.state_path.read_bytes(), before_state)
+        self.assertEqual(
+            sorted(path.relative_to(self.root).as_posix() for path in self.root.rglob("*")),
+            before_entries,
+        )
+
+    def test_comparative_fetch_user_local_pdf_projects_local_input(self):
+        local_pdf = "manual_inputs/patent_pdf/abc.pdf"
+        self._configure_comparative_fetch(
+            input_origin="user_local_pdf",
+            batch_id=None,
+            d_result_file=None,
+            local_pdf_path=local_pdf,
+        )
+        result = DISPATCH.prepare_dispatch(
+            self.state_path,
+            workspace_root=self.root,
+            task_key="fetch_CN108132916A",
+            attempt_id="attempt_001",
+            record_capability=False,
+        )
+        self.assertEqual(result["doc_task"]["batch_id"], None)
+        self.assertEqual(result["doc_task"]["d_result_file"], None)
+        self.assertEqual(result["doc_task"]["local_pdf_path"], local_pdf)
+
+    def test_comparative_fetch_rejects_missing_or_mismatched_source_registration(self):
+        self._configure_comparative_fetch(batch_id=None)
+        with self.assertRaisesRegex(DISPATCH.DispatchError, "requires batch_id"):
+            DISPATCH.prepare_dispatch(
+                self.state_path,
+                workspace_root=self.root,
+                task_key="fetch_CN108132916A",
+                attempt_id="attempt_001",
+                record_capability=False,
+            )
+
+        self._configure_comparative_fetch()
+        self.state["tasks"]["fetch_CN108132916A"]["attempts"][0]["input_files"] = ["task_info.json"]
+        self.state["running_tasks"][0]["input_files"] = ["task_info.json"]
+        self._write_state()
+        with self.assertRaisesRegex(DISPATCH.DispatchError, "exactly once in input_files"):
+            DISPATCH.prepare_dispatch(
+                self.state_path,
+                workspace_root=self.root,
+                task_key="fetch_CN108132916A",
+                attempt_id="attempt_001",
+                record_capability=False,
+            )
+
+    def test_comparative_fetch_uses_task_info_identity_not_state_label(self):
+        self._configure_comparative_fetch()
+        self.state["task_id"] = "case-replay"
+        self._write_state()
+        result = DISPATCH.prepare_dispatch(
+            self.state_path,
+            workspace_root=self.root,
+            task_key="fetch_CN108132916A",
+            attempt_id="attempt_001",
+            record_capability=False,
+        )
+        self.assertEqual(result["task_id"], "CN123A")
+
+    def test_comparative_fetch_rejects_invalid_or_missing_task_info(self):
+        self._configure_comparative_fetch()
+        self.input_path.write_text("[]\n", encoding="utf-8")
+        with self.assertRaisesRegex(DISPATCH.DispatchError, "must be a JSON object"):
+            DISPATCH.prepare_dispatch(
+                self.state_path,
+                workspace_root=self.root,
+                task_key="fetch_CN108132916A",
+                attempt_id="attempt_001",
+                record_capability=False,
+            )
+
+        self._configure_comparative_fetch()
+        self.input_path.unlink()
+        with self.assertRaisesRegex(DISPATCH.DispatchError, "task_info.json does not exist"):
+            DISPATCH.prepare_dispatch(
+                self.state_path,
+                workspace_root=self.root,
+                task_key="fetch_CN108132916A",
+                attempt_id="attempt_001",
+                record_capability=False,
+            )
+
+    def test_comparative_fetch_requires_task_info_to_be_registered_once(self):
+        self._configure_comparative_fetch(input_origin="user_publication_id")
+        self.state["tasks"]["fetch_CN108132916A"]["attempts"][0]["input_files"] = []
+        self.state["running_tasks"][0]["input_files"] = []
+        self._write_state()
+        with self.assertRaisesRegex(DISPATCH.DispatchError, "task_info.json must occur exactly once"):
+            DISPATCH.prepare_dispatch(
+                self.state_path,
+                workspace_root=self.root,
+                task_key="fetch_CN108132916A",
                 attempt_id="attempt_001",
                 record_capability=False,
             )

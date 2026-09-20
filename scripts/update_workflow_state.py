@@ -2608,6 +2608,54 @@ def _fetch_output_is_web_history_service_failure(
     ) is not None
 
 
+def _fetch_output_patent_failure_snapshot(
+    root: Path,
+    task_key: str,
+    attempt_id: str,
+    task: dict[str, Any],
+    attempt: dict[str, Any],
+    state: dict[str, Any],
+) -> Any | None:
+    """Preserve a validated, identity-bound patent acquisition failure.
+
+    A specialist can finish normally with no fulltext. Such a business
+    failure still needs the exact-runtime terminalization gate; it must not
+    be relabeled completed or have its immutable output removed to proceed.
+    """
+    if task.get("agent") != "fetch" or task.get("mode") not in {"target_patent", "comparative_docs"}:
+        return None
+    try:
+        snapshot = REPLY_SECURITY.read_relative(root, attempt.get("output_file"), "Fetch patent failure")
+        payload = REPLY_SECURITY.parse_json(snapshot, "Fetch patent failure")
+        if not isinstance(payload, dict) or payload.get("status") != "failed":
+            return None
+        if payload.get("mode") != task.get("mode") or payload.get("file_path") is not None or payload.get("char_count") is not None:
+            return None
+        if not isinstance(payload.get("error"), str) or not payload["error"].strip():
+            return None
+        for field in ("doc_id", "input_origin", "batch_id", "source_round_id", "search_goal", "d_result_file"):
+            for owner in (task, attempt):
+                if field in owner and payload.get(field) != owner[field]:
+                    return None
+        # Comparative task_id is canonical task_info publication identity,
+        # checked by the Fetch validator; the workflow's task_id may be a
+        # separate case label. Target dispatch uses state task_id directly.
+        if task.get("mode") == "target_patent" and payload.get("task_id") != state.get("task_id"):
+            return None
+        validator = _load_report_validator()
+        errors: list[str] = []
+        validator.validate_fetch_attempt(
+            root, root / attempt["attempt_dir"], root / attempt["output_file"],
+            task_key, attempt_id, attempt, payload, errors, state,
+        )
+        if validator._hard_validation_errors(errors):
+            return None
+        after = REPLY_SECURITY.read_relative(root, attempt["output_file"], "Fetch patent failure")
+        return snapshot if snapshot.digest == after.digest else None
+    except (OSError, ValueError, TypeError, KeyError, REPLY_SECURITY.SecurityError):
+        return None
+
+
 def terminalize_runtime_task(
     state_path: Path,
     expected_revision: int,
@@ -2732,6 +2780,10 @@ def terminalize_runtime_task(
                             attempt,
                             task,
                         )
+                        if fetch_output_snapshot is None and allow_existing_invalid_output:
+                            fetch_output_snapshot = _fetch_output_patent_failure_snapshot(
+                                state_path.parent, task_key, attempt_id, task, attempt, state,
+                            )
                     if not (
                         allow_existing_invalid_output
                         and (
@@ -2748,7 +2800,7 @@ def terminalize_runtime_task(
                         registered_hash = attempt.get("result_sha256")
                         if registered_hash is not None and registered_hash != fetch_output_snapshot.digest:
                             raise ValueError(
-                                "Fetch Web History failure output SHA-256 does not match state"
+                                "Fetch failure output SHA-256 does not match state"
                             )
         except REPLY_SECURITY.SecurityError as exc:
             raise ValueError("runtime terminalization output_file is invalid") from exc
@@ -3411,7 +3463,7 @@ def main() -> int:
     parser.add_argument("--branch")
     parser.add_argument(
         "--allow-existing-invalid-output", action="store_true",
-        help="with --terminalize-runtime --terminal-status failed, preserve a recognized Screen preflight-pointer, Paper MCP-failure, Fetch Web History service-failure, or strictly validator-failed Report draft",
+        help="with --terminalize-runtime --terminal-status failed, preserve a recognized Screen preflight-pointer, Paper MCP-failure, Fetch Web History service-failure, validated patent Fetch failure, or strictly validator-failed Report draft",
     )
     args = parser.parse_args()
     try:
