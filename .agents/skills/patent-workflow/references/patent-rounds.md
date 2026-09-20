@@ -19,6 +19,8 @@ candidate can contribute to a Compare/Judge chain.
 
 新 profile 的 round/attempt 记录应区分 `provider_calls_used`、`attempts_used` 和 `completed_substantive_rounds`。provider 调用和格式重试可以增加前两者；schema/格式失败 attempt 的 substantive round 必须为 `0`，只有通过输入、证据和结果校验后完成的业务检索才可递增 substantive round。validator 不得把失败 attempt 的存在误算为已完成业务轮。
 
+OPS 明确标记不可用的记录仍占 provider 位置。工具以 `unavailable_positions` 保留其绝对位置，同页可用文献继续交给 Screen；这些位置本身不是候选，不生成占位公开号。读取至末尾不等于证据全部可用，Search、Screen 与协调者必须保留该覆盖限制。全占位的 v4 窗口使用 `unavailable_results`，不当作零命中，不启动空 Screen。
+
 所有新建 EPO Search round（v2 novelty/common 与 v4 patent gap）在 round、Search attempt 和 published result 三处登记 `epo_candidate_policy: "screen_batches_320_v1"`。首批预算最多 160 篇，Search 有技术相关性依据时可在同一 attempt 内扩到 240 或 320，整轮按公开号去重后最多 320。协调者派发时预先授权预算内扩容，Search 在 handoff 记录依据；无需新增用户确认，单纯总命中量大不构成扩容理由。每次请求最多 160，工具以最多 100 条的 provider range 读取（160 为 100+60）；续取从 `retrieved_through+1` 开始，已读 provider 位置与去重候选篇数分开。整轮最多 6 次实际 provider range 请求，账本按 raw 的 `provider_calls_used` 汇总，新 v2 `api_calls.epo_search` 同样计实际 range 次数。无 marker 或 `bounded_window_v1` 的历史结果保持原合同。未读结果/未试方向保留为未处理，不能宣称穷尽或 negative。
 
 ## 轮内屏障

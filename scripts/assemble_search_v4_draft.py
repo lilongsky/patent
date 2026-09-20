@@ -265,9 +265,15 @@ def _canonical_query(task_root: Path, semantic: dict, raw_path: Path, raw: dict,
         output["retrieved_through"] = retrieved_through
         if isinstance(raw.get("continuation_error"), str) and raw["continuation_error"].strip():
             output["continuation_error"] = raw["continuation_error"]
+    if "unavailable_positions" in raw:
+        # Keep the provider's absolute position evidence query-local.  A
+        # missing publication number is never projected into a candidate ID.
+        output["unavailable_positions"] = raw.get("unavailable_positions")
     failure_class = VALIDATOR._v4_epo_failure_class(raw)
     total = raw.get("total_results")
     results = raw.get("results")
+    unavailable_positions = raw.get("unavailable_positions")
+    has_unavailable_positions = isinstance(unavailable_positions, list) and bool(unavailable_positions)
     if candidate_policy in {
         VALIDATOR.EPO_CANDIDATE_POLICY_BOUNDED_WINDOW,
         VALIDATOR.EPO_CANDIDATE_POLICY_SCREEN_BATCHES,
@@ -290,6 +296,14 @@ def _canonical_query(task_root: Path, semantic: dict, raw_path: Path, raw: dict,
         if isinstance(total, int) and total == 0 and isinstance(results, list) and not results:
             outcome, status, accepted = "zero_results", "completed", False
         elif (
+            has_unavailable_positions
+            and isinstance(total, int)
+            and total > 0
+            and isinstance(results, list)
+            and not results
+        ):
+            outcome, status, accepted = "unavailable_results", ("partial" if continuation_error else "completed"), False
+        elif (
             candidate_policy in {
                 VALIDATOR.EPO_CANDIDATE_POLICY_BOUNDED_WINDOW,
                 VALIDATOR.EPO_CANDIDATE_POLICY_SCREEN_BATCHES,
@@ -310,7 +324,7 @@ def _canonical_query(task_root: Path, semantic: dict, raw_path: Path, raw: dict,
             and isinstance(results, list)
             and results
         ):
-            outcome, status, accepted = "accepted", ("partial" if continuation_error else "completed"), True
+            outcome, status, accepted = "accepted", ("partial" if continuation_error or has_unavailable_positions else "completed"), True
         else:
             outcome, status, accepted = "over_limit", "completed", False
     output.update({"status": status, "outcome": outcome, "accepted": accepted})
@@ -418,6 +432,7 @@ def assemble(
     accepted = [query for query in queries if query["accepted"]]
     failures = [query for query in queries if query["status"] == "failed"]
     partial_queries = [query for query in queries if query.get("status") == "partial" or query.get("continuation_error")]
+    availability_queries = [query for query in queries if query.get("unavailable_positions")]
     provider_calls_used = (
         sum(
             query.get("provider_calls_used")
@@ -430,7 +445,7 @@ def assemble(
     )
     if runtime_failure is not None and runtime_failure["provider_calls_used"] != provider_calls_used:
         raise AssemblyError("registered EPO_EMPTY_ARGUMENT_EOF provider_calls_used does not match assembled raw evidence")
-    if accepted and (failures or partial_queries or runtime_failure is not None):
+    if accepted and (failures or partial_queries or availability_queries or runtime_failure is not None):
         status, outcome = "partial", "accepted"
     elif accepted:
         status, outcome = "completed", "accepted"
@@ -443,6 +458,11 @@ def assemble(
             status, outcome = "failed", next(iter(classes)) if len(classes) == 1 else "partial_failure"
     elif runtime_failure is not None:
         status, outcome = "failed", "provider_failure"
+    elif availability_queries and all(
+        query["outcome"] in {"unavailable_results", "zero_results"}
+        for query in queries
+    ):
+        status, outcome = "completed", "unavailable_results"
     elif all(query["outcome"] == "zero_results" for query in queries):
         status, outcome = "completed", "zero_results"
     else:
