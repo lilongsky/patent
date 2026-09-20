@@ -1,0 +1,7 @@
+{
+  "case_id": "paired_20260920_cn115952774a_old_interface",
+  "cutoff": "20221024",
+  "query": "(ta=\"application interface\" prox/distance<=8 ta=form) AND (ta=edit* prox/distance<=8 ta=form) AND (ta=submit* prox/distance<=10 ta=adjust*)",
+  "known_relevant_publication_ids": ["CN112395840A"],
+  "max_results": 160
+}

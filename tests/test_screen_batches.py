@@ -172,6 +172,31 @@ class ScreenBatchTests(unittest.TestCase):
         finally:
             fixture.close()
 
+    def test_materialized_candidates_preserve_raw_publication_date(self):
+        fixture = ScreenBatchFixture(80)
+        try:
+            raw_path = fixture.root / fixture.raw_rel
+            raw = json.loads(raw_path.read_text(encoding="utf-8"))
+            raw["results"][0].update(
+                publication_date="20210813",
+                publication_date_unavailable=False,
+                status="found",
+            )
+            write_json(raw_path, raw)
+
+            key = fixture.screen_keys[0]
+            attempt = fixture.state["tasks"][key]["attempts"][0]
+            input_rel = str((fixture.root / attempt["attempt_dir"] / "candidate_input.json").relative_to(fixture.root))
+            attempt["input_files"] = [input_rel]
+            output = BATCH.prepare(fixture.root, key, "attempt_001")
+            payload = json.loads((fixture.root / output["candidate_input_file"]).read_text(encoding="utf-8"))
+
+            self.assertEqual(payload["candidates"][0]["publication_date"], "20210813")
+            self.assertFalse(payload["candidates"][0]["publication_date_unavailable"])
+            self.assertEqual(payload["candidates"][0]["status"], "found")
+        finally:
+            fixture.close()
+
     def test_plan_round_id_selects_current_round_when_history_exists(self):
         fixture = ScreenBatchFixture(81)
         try:

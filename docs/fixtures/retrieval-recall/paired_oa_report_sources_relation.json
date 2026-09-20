@@ -1,0 +1,7 @@
+{
+  "case_id": "paired_20260920_cn116127932a_report_sources_relation",
+  "cutoff": "20230210",
+  "query": "ta=report* AND (ta=source* prox/distance<=5 ta=associat*) AND ta=task*",
+  "known_relevant_publication_ids": ["CN112527848A", "CN112699134A"],
+  "max_results": 160
+}

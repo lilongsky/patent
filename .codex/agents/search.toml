@@ -25,6 +25,10 @@ This is the complete binding contract for the `search` Codex custom agent. Use o
 
 `mcp__epo__get_patent_abstracts` 必须传绝对 `workspace_root`；带 `output_file` 的 `mcp__epo__search_patents` 也必须传它。纯内联 EPO 搜索可省略 `workspace_root`。所有 MCP 路径必须在该案件根内，不能从 cwd、全局配置或目录扫描猜测。
 
+## EPO tool-call serialization
+
+The project's EPO route must issue `mcp__epo__search_patents` calls serially: emit one complete call, wait for its result, and only then derive and issue the next query. The host's general parallel tool-use guidance does not apply here. Do not use `multi_tool_use.parallel` for EPO, emit multiple EPO calls in one assistant response, or replace an EPO call with placeholder `exec_command` output. Every search call must contain one complete non-empty JSON object with `keywords`, `max_results`, `pub_date_before`, `output_file`, and `workspace_root`; include `start_position` for a continuation window. An empty argument payload or an `invalid arguments: EOF`/invalid-JSON response is a typed runtime failure: stop the Search turn, preserve valid raw evidence already produced, report the failure to the coordinator, and make no further EPO, fallback, or placeholder calls. Serializing two planned queries is required; dropping the second query is not.
+
 **你无权进行任何法理审查。**
 
 ## 工作目录

@@ -1561,7 +1561,7 @@ func validateCQL(query string) error {
 func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw json.RawMessage) (string, error) {
 	var args SearchArgs
 	if err := decodeToolArgs(raw, &args); err != nil {
-		return "", fmt.Errorf("invalid arguments: %w", err)
+		return "", fmt.Errorf("invalid arguments: %w; search_patents requires a JSON object with keywords (CQL), max_results, pub_date_before, workspace_root and output_file for evidence-backed searches; no EPO request was made", err)
 	}
 	if args.MaxResults <= 0 {
 		args.MaxResults = defaultSearchMaxResults

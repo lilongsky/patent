@@ -129,6 +129,21 @@ func TestToolHandlersRejectUnknownArguments(t *testing.T) {
 	}
 }
 
+func TestSearchEmptyArgumentsExplainCorrectionBeforeProviderAccess(t *testing.T) {
+	for _, raw := range []json.RawMessage{nil, json.RawMessage(``), json.RawMessage(` `)} {
+		// A nil client ensures malformed tool arguments never reach the provider.
+		_, err := handleSearchPatents(context.Background(), nil, raw)
+		if err == nil {
+			t.Fatal("empty search arguments were accepted")
+		}
+		for _, hint := range []string{"invalid arguments", "search_patents", "JSON object", "keywords", "workspace_root", "output_file", "no EPO request was made"} {
+			if !strings.Contains(err.Error(), hint) {
+				t.Fatalf("empty argument error lacks correction hint %q: %v", hint, err)
+			}
+		}
+	}
+}
+
 func TestToolsListSchemasRejectUnknownArguments(t *testing.T) {
 	result := toolsListResult().(map[string]interface{})
 	for _, raw := range result["tools"].([]map[string]interface{}) {

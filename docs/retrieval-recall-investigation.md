@@ -91,9 +91,12 @@ is not automatically a relevant positive.
   marked policy, that overlap is advisory rather than a reason to invent
   terminology or reject an otherwise valid retrieval result. Source provenance
   remains required, and overlap does not demonstrate diverse retrieval coverage.
-- Keep the six-call budget. Start with 20 results per query and cap the union
-  of accepted candidate IDs at 80 per round. Allocate the remaining capacity
-  across useful hypotheses rather than sending six 80-record windows to Screen.
+- Historical withdrawn proposal: the first implementation started with 20
+  results per query and capped the accepted candidate union at 80 per round.
+  That proposal remains documented as an experiment and must not be used as
+  the current policy. The selected replacement starts at 160 distinct
+  candidates, expands only with a retrieval rationale up to 320, and assigns
+  Screen batches of at most 80.
 - Screen previously graded novelty partly by feature count and left optional
   full text unprocessed by default. Promising partial/proxy matches now qualify
   for a small exploratory full-text selection without invented feature matches.
@@ -180,6 +183,71 @@ they cannot be counted as confirmed negatives or evidence that retrieval was
 exhaustive. These observations support limited exploratory full-text selection,
 not an assumed numerical recall improvement.
 
+## Fresh paired known-case checks
+
+On 2026-09-20 I reran bounded EPO probes with the current
+`.local/epo-probe/bin/epo-ops-mcp-parallel160` binary and
+`scripts/benchmark_retrieval.py`. Every plan used `max_results=160` and the
+case's recorded cutoff. The harness reports two MCP messages per probe
+(`initialize` and `tools/call`); `provider_calls_used` below is the number of
+EPO result-range requests. The raw paths, request hashes, evidence hashes and
+plan files are recorded in [`retrieval-recall-results.json`](retrieval-recall-results.json).
+
+The known-positive origins are fixed before judging retrieval. For CN115345132A,
+CN112632943A is the selected Compare document from
+`../patent/workspace/CN115345132A/attempts/compare_CN112632943A/attempt_003/result.json`
+(`source_round_id=round_006`); the comparison marks it partially relevant and
+leaves claim features missing. For CN115952774A, CN112395840A is the selected
+Compare document from
+`../patent/workspace/CN115952774A/attempts/compare_CN112395840A/attempt_001/result.json`
+(`source_round_id=round_001`); it matches F1/F3/F39 but leaves the core F2/F4
+limitations missing. Neither comparison is a complete novelty-destroying
+disclosure. For CN116127932A, CN112527848A and CN112699134A are the two OA
+citations recorded in the `gold_sources.oa` entry; they are known related
+documents, not a claim that either one alone discloses every feature.
+
+The exact paired results are:
+
+| Case and role | Query | Total / returned | Known item result | Provider ranges |
+| --- | --- | ---: | --- | ---: |
+| CN115345132A baseline, strict XML/cache | `(ta=XML prox/distance<=8 ta=rule*) AND (ta=cach* prox/distance<=8 ta=memory)` | 0 / 0 | CN112632943A missing; normalized `SERVER.EntityNotFound / No results found` | 1 |
+| CN115345132A baseline, accepted XML terms | `ta="XML" AND ta=rule* AND ta=memory AND ta=file` | 19 / 19 | CN112632943A missing | 1 |
+| CN115345132A modified proxy | `ta=template* AND ta=rule* AND (ta=PDF OR ta=Word) AND (ta=extract* OR ta=structur*)` | 109 / 109 | CN112632943A at rank 18 | 2 |
+| CN115952774A baseline, application-interface/form | `(ta="application interface" prox/distance<=8 ta=form) AND (ta=edit* prox/distance<=8 ta=form) AND (ta=submit* prox/distance<=10 ta=adjust*)` | 0 / 0 | CN112395840A missing; normalized `SERVER.EntityNotFound / No results found` | 1 |
+| CN115952774A modified relation | `(ta=main prox/distance<=3 ta=interfac*) AND (ta=edit* prox/distance<=3 ta=interfac*) AND ta=table` | 3 / 3 | CN112395840A at rank 2 | 1 |
+
+Thus the two same-case pairs move from exact known-item recovery `0/1` to
+`1/1`; together they are `0/2` to `2/2`. This is a curated known-item
+comparison, not an overall recall percentage. The XML proxy costs 109 abstract
+candidates and two provider ranges versus 19 candidates and one range for the
+old accepted XML query, while the UI relation costs only three candidates and
+one range versus the old zero-result query. A query that returns zero because
+the provider explicitly says “No results found” remains a successful zero-result
+observation after normalization; it is not evidence that the known document
+was screened and rejected.
+
+The two OA directions were also rerun under the same harness. The
+report/source relation query returned 11/11 and put CN112527848A at rank 3 in
+one provider range. The graph/database/query/partition relation query returned
+64/64 and put CN112699134A at rank 16 in one provider range. Their raw candidate
+sets have zero overlap, so the two directions provide 75 unique abstract
+candidates and recover both OA IDs in their union. The other OA ID being absent
+from each directional query is expected; only the union is evaluated. The
+earlier 160+137 continuation probe remains the context-cost boundary example:
+297 unique candidates, four provider ranges and Screen batches of
+80+80+80+57, with zero overlap between the two raw windows.
+
+For the parent live replay, accept a known-item recovery only when the exact
+publication ID appears in accepted raw Search evidence, appears once in the
+frozen deduplicated Screen input, and retains its evidence pointer. If Screen
+selects it for full text, Fetch and Compare must retain the same publication ID
+and source provenance. The initial distinct candidate set must stay at or below
+160; any expansion to 320 needs a retrieval rationale. Every frozen candidate
+must be classified exactly once in a Screen batch of at most 80. Continuation
+ranges and optional full-text candidates remain unknown until processed and
+must not be called negatives. These checks are deliberately measurable while
+preserving the no-overall-recall and partial-gold limits above.
+
 ## AMiner findings
 
 The official [QA search contract](https://open.aminer.cn/open/docs?id=676d1eaaa1e96db72a14e337)
@@ -233,6 +301,23 @@ MCP environment, and invoke `scripts/benchmark_retrieval.py --plan <plan.json>
 response, hashes and candidate IDs and can rescore cached evidence without a
 second provider call. Use a fresh case ID when testing a changed adapter so a
 cached response from the previous adapter is not mistaken for a new execution.
+
+The seven tracked plans used for the bounded checks are under
+`docs/fixtures/retrieval-recall/`. For example, with EPO credentials supplied
+through the process environment and a locally built executable:
+
+```sh
+python3 scripts/benchmark_retrieval.py \
+  --plan docs/fixtures/retrieval-recall/paired_cn115345132a_new.json \
+  --server-command /path/to/epo-ops-mcp
+```
+
+The other six fixture files use the same schema and are listed in the
+`fresh_paired_checks.reproduction_plans` field of
+[`retrieval-recall-results.json`](retrieval-recall-results.json). The recorded
+`0/2` to `2/2` result is limited to these curated known-publication query
+pairs; it is not an overall recall measurement and does not claim Screen or
+Compare completion.
 
 ## Validation of the first implementation
 

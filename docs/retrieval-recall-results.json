@@ -883,6 +883,232 @@
       "total_results": 297
     }
   ],
+  "fresh_paired_checks": {
+    "run_date": "2026-09-20",
+    "binary": ".local/epo-probe/bin/epo-ops-mcp-parallel160",
+    "harness": "scripts/benchmark_retrieval.py",
+    "scope": "Bounded same-cutoff adapter probes; curated known positives, not a blind recall benchmark.",
+    "known_item_recovery": {
+      "baseline_cases": 0,
+      "modified_cases": 2,
+      "paired_cases": 2,
+      "interpretation": "Both modified queries recovered their exact known publication; this is paired known-item recovery only and is not an overall recall percentage."
+    },
+    "checks": [
+      {
+        "case_id": "paired_20260920_cn115345132a_old_xml",
+        "comparison_case": "CN115345132A",
+        "comparison_role": "baseline",
+        "cutoff": "20220816",
+        "query": "(ta=XML prox/distance<=8 ta=rule*) AND (ta=cach* prox/distance<=8 ta=memory)",
+        "max_results": 160,
+        "total_results": 0,
+        "returned_results": 0,
+        "known_relevant_publication_ids": ["CN112632943A"],
+        "known_relevant_hits": [],
+        "known_relevant_missing": ["CN112632943A"],
+        "provider_calls_used": 1,
+        "mcp_call_count": 2,
+        "provider_status": "ok",
+        "zero_result_fault": "SERVER.EntityNotFound / No results found",
+        "retrieved_through": 0,
+        "request_sha256": "e089e7467206e28d066b939adf660e5694e0827d9e1f35db29c3c776d0b783c7",
+        "evidence_sha256": "50c2ab49e1d593fd8c2215f6aeb84d7c979cd47bcceae0f3b7d530d8889cc040",
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_old_xml/evidence/e089e7467206e28d066b939adf660e5694e0827d9e1f35db29c3c776d0b783c7.json",
+        "transcript_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_old_xml/evidence/e089e7467206e28d066b939adf660e5694e0827d9e1f35db29c3c776d0b783c7.transcript.jsonl"
+      },
+      {
+        "case_id": "paired_20260920_cn115345132a_old_xml_and_memory",
+        "comparison_case": "CN115345132A",
+        "comparison_role": "baseline",
+        "cutoff": "20220816",
+        "query": "ta=\"XML\" AND ta=rule* AND ta=memory AND ta=file",
+        "max_results": 160,
+        "total_results": 19,
+        "returned_results": 19,
+        "known_relevant_publication_ids": ["CN112632943A"],
+        "known_relevant_hits": [],
+        "known_relevant_missing": ["CN112632943A"],
+        "provider_calls_used": 1,
+        "mcp_call_count": 2,
+        "provider_status": "ok",
+        "retrieved_through": 19,
+        "request_sha256": "856abf2acc2db03ba3d5419fc10850c13d320637f094d73f4f7be57284632274",
+        "evidence_sha256": "baa01fcd01b8937a273bb3c9621230632aa4793f83012e300ac70cc5297a33b1",
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_old_xml_and_memory/evidence/856abf2acc2db03ba3d5419fc10850c13d320637f094d73f4f7be57284632274.json",
+        "transcript_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_old_xml_and_memory/evidence/856abf2acc2db03ba3d5419fc10850c13d320637f094d73f4f7be57284632274.transcript.jsonl"
+      },
+      {
+        "case_id": "paired_20260920_cn115345132a_new_proxy",
+        "comparison_case": "CN115345132A",
+        "comparison_role": "modified",
+        "cutoff": "20220816",
+        "query": "ta=template* AND ta=rule* AND (ta=PDF OR ta=Word) AND (ta=extract* OR ta=structur*)",
+        "max_results": 160,
+        "total_results": 109,
+        "returned_results": 109,
+        "known_relevant_publication_ids": ["CN112632943A"],
+        "known_relevant_hits": [
+          {
+            "publication_id": "CN112632943A",
+            "requested_publication_id": "CN112632943A",
+            "rank": 18,
+            "title": "Intelligent bid evaluation method and system, storage medium and electronic equipment"
+          }
+        ],
+        "known_relevant_missing": [],
+        "provider_calls_used": 2,
+        "mcp_call_count": 2,
+        "provider_status": "ok",
+        "retrieved_through": 109,
+        "request_sha256": "df5a7873d34e9b321ccfbac719773ba37cc2a07012569ed13995d90fbc313e0d",
+        "evidence_sha256": "efd3b5a348d795cb6166076ab2e965ef59fafcae0e8e460a4130d685149b6e77",
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_new_proxy/evidence/df5a7873d34e9b321ccfbac719773ba37cc2a07012569ed13995d90fbc313e0d.json",
+        "transcript_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_new_proxy/evidence/df5a7873d34e9b321ccfbac719773ba37cc2a07012569ed13995d90fbc313e0d.transcript.jsonl"
+      },
+      {
+        "case_id": "paired_20260920_cn115952774a_old_interface",
+        "comparison_case": "CN115952774A",
+        "comparison_role": "baseline",
+        "cutoff": "20221024",
+        "query": "(ta=\"application interface\" prox/distance<=8 ta=form) AND (ta=edit* prox/distance<=8 ta=form) AND (ta=submit* prox/distance<=10 ta=adjust*)",
+        "max_results": 160,
+        "total_results": 0,
+        "returned_results": 0,
+        "known_relevant_publication_ids": ["CN112395840A"],
+        "known_relevant_hits": [],
+        "known_relevant_missing": ["CN112395840A"],
+        "provider_calls_used": 1,
+        "mcp_call_count": 2,
+        "provider_status": "ok",
+        "zero_result_fault": "SERVER.EntityNotFound / No results found",
+        "retrieved_through": 0,
+        "request_sha256": "4f6dab9add41aaff53c72fa312256569afc240100715be4f938cb50ae323a9d9",
+        "evidence_sha256": "ea35f55f6234b1ed6b51dc364a9187f6e720779dcf6975f2a492554e6a956202",
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn115952774a_old_interface/evidence/4f6dab9add41aaff53c72fa312256569afc240100715be4f938cb50ae323a9d9.json",
+        "transcript_file": ".local/epo-probe/workspace/paired_20260920_cn115952774a_old_interface/evidence/4f6dab9add41aaff53c72fa312256569afc240100715be4f938cb50ae323a9d9.transcript.jsonl"
+      },
+      {
+        "case_id": "paired_20260920_cn115952774a_new_relation",
+        "comparison_case": "CN115952774A",
+        "comparison_role": "modified",
+        "cutoff": "20221024",
+        "query": "(ta=main prox/distance<=3 ta=interfac*) AND (ta=edit* prox/distance<=3 ta=interfac*) AND ta=table",
+        "max_results": 160,
+        "total_results": 3,
+        "returned_results": 3,
+        "known_relevant_publication_ids": ["CN112395840A"],
+        "known_relevant_hits": [
+          {
+            "publication_id": "CN112395840A",
+            "requested_publication_id": "CN112395840A",
+            "rank": 2,
+            "title": "Engineering data management system"
+          }
+        ],
+        "known_relevant_missing": [],
+        "provider_calls_used": 1,
+        "mcp_call_count": 2,
+        "provider_status": "ok",
+        "retrieved_through": 3,
+        "request_sha256": "c326b4025a3aa2baaacc13b752166b404a7387a091fcdf0b6a9304ac91d59c77",
+        "evidence_sha256": "c5d3a87d9e70c29f9db377bb3536306d1254b194c912db29214d26b7494750c6",
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn115952774a_new_relation/evidence/c326b4025a3aa2baaacc13b752166b404a7387a091fcdf0b6a9304ac91d59c77.json",
+        "transcript_file": ".local/epo-probe/workspace/paired_20260920_cn115952774a_new_relation/evidence/c326b4025a3aa2baaacc13b752166b404a7387a091fcdf0b6a9304ac91d59c77.transcript.jsonl"
+      }
+    ],
+    "known_case_checks": [
+      {
+        "case_id": "paired_20260920_cn116127932a_report_sources_relation",
+        "comparison_case": "CN116127932A",
+        "comparison_role": "modified_known_case_query",
+        "cutoff": "20230210",
+        "query": "ta=report* AND (ta=source* prox/distance<=5 ta=associat*) AND ta=task*",
+        "max_results": 160,
+        "total_results": 11,
+        "returned_results": 11,
+        "known_relevant_publication_ids": ["CN112527848A", "CN112699134A"],
+        "known_relevant_hits": [
+          {
+            "publication_id": "CN112527848A",
+            "requested_publication_id": "CN112527848A",
+            "rank": 3,
+            "title": "Report data query method, device and system based on multiple data sources and storage medium"
+          }
+        ],
+        "known_relevant_missing": ["CN112699134A"],
+        "provider_calls_used": 1,
+        "mcp_call_count": 2,
+        "provider_status": "ok",
+        "retrieved_through": 11,
+        "request_sha256": "b2cc7ab388abb14caab24203bb926a1b6eacb3eac64728dce4416fe3f76de45e",
+        "evidence_sha256": "6dfc6bb6680cbdf29b889b3effa3651f62ee73781b4efa9a39b21468f806790d",
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn116127932a_report_sources_relation/evidence/b2cc7ab388abb14caab24203bb926a1b6eacb3eac64728dce4416fe3f76de45e.json",
+        "transcript_file": ".local/epo-probe/workspace/paired_20260920_cn116127932a_report_sources_relation/evidence/b2cc7ab388abb14caab24203bb926a1b6eacb3eac64728dce4416fe3f76de45e.transcript.jsonl"
+      },
+      {
+        "case_id": "paired_20260920_cn116127932a_graph_partition_relation",
+        "comparison_case": "CN116127932A",
+        "comparison_role": "modified_known_case_query",
+        "cutoff": "20230210",
+        "query": "ta=graph AND ta=database AND ta=quer* AND (ta=partition* OR ta=subdiv* OR ta=divid*)",
+        "max_results": 160,
+        "total_results": 64,
+        "returned_results": 64,
+        "known_relevant_publication_ids": ["CN112527848A", "CN112699134A"],
+        "known_relevant_hits": [
+          {
+            "publication_id": "CN112699134A",
+            "requested_publication_id": "CN112699134A",
+            "rank": 16,
+            "title": "A graph subdivision-based distributed graph database storage and query method"
+          }
+        ],
+        "known_relevant_missing": ["CN112527848A"],
+        "provider_calls_used": 1,
+        "mcp_call_count": 2,
+        "provider_status": "ok",
+        "retrieved_through": 64,
+        "request_sha256": "b7a9bf2b8ac249c4b7a059ba9cd831db2df72b3b0221384161336817e3578bb0",
+        "evidence_sha256": "09c33754bba29cd28c0862f7ed3f7ec1a32aac7159edae95ca750d7652dbb44f",
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn116127932a_graph_partition_relation/evidence/b7a9bf2b8ac249c4b7a059ba9cd831db2df72b3b0221384161336817e3578bb0.json",
+        "transcript_file": ".local/epo-probe/workspace/paired_20260920_cn116127932a_graph_partition_relation/evidence/b7a9bf2b8ac249c4b7a059ba9cd831db2df72b3b0221384161336817e3578bb0.transcript.jsonl"
+      }
+    ],
+    "reproduction_plans": [
+      "docs/fixtures/retrieval-recall/paired_cn115345132a_old.json",
+      "docs/fixtures/retrieval-recall/paired_cn115345132a_old_accepted.json",
+      "docs/fixtures/retrieval-recall/paired_cn115345132a_new.json",
+      "docs/fixtures/retrieval-recall/paired_cn115952774a_old.json",
+      "docs/fixtures/retrieval-recall/paired_cn115952774a_new.json",
+      "docs/fixtures/retrieval-recall/paired_oa_report_sources_relation.json",
+      "docs/fixtures/retrieval-recall/paired_oa_graph_partition_relation.json"
+    ],
+    "downstream_context": {
+      "candidate_metric": "returned_results is the exact abstract-candidate count before Screen; it is not token usage.",
+      "current_policy": {
+        "initial_candidate_budget": 160,
+        "round_unique_cap": 320,
+        "screen_batch_size": 80,
+        "max_screen_batches": 4
+      },
+      "observed_continuation": {
+        "initial_returned": 160,
+        "continuation_returned": 137,
+        "unique_candidates": 297,
+        "provider_calls_used": 4,
+        "screen_batch_sizes": [80, 80, 80, 57],
+        "overlapping_publication_ids": 0
+      }
+    },
+    "acceptance_criteria": [
+      "For each paired case, hold cutoff and known-publication origin fixed and record exact IDs, ranks, total, returned window, typed status, provider range calls, MCP calls, request hash and evidence hash.",
+      "Count known-item recovery only when the exact publication ID occurs in accepted raw Search evidence and then occurs once in the frozen deduplicated Screen candidate input; an index lookup alone does not count.",
+      "A fresh replay must keep the initial distinct candidate set at or below 160, expand only with a recorded retrieval rationale up to 320, and classify every frozen candidate exactly once in a Screen batch of at most 80.",
+      "Unprocessed continuation ranges and optional full-text candidates remain unknown; they cannot be reported as negatives or exhaustive recall.",
+      "The selected known-positive candidate must preserve its Search evidence pointer through Screen and, when selected, Fetch/Compare must retain the same publication ID and source provenance."
+    ]
+  },
   "schema_version": "retrieval-recall-results-v1",
   "scope": {
     "blind_test": false,

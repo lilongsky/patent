@@ -1,0 +1,7 @@
+{
+  "case_id": "paired_20260920_cn115952774a_new_relation",
+  "cutoff": "20221024",
+  "query": "(ta=main prox/distance<=3 ta=interfac*) AND (ta=edit* prox/distance<=3 ta=interfac*) AND ta=table",
+  "known_relevant_publication_ids": ["CN112395840A"],
+  "max_results": 160
+}

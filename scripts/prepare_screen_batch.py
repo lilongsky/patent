@@ -20,6 +20,16 @@ from typing import Any
 POLICY = "screen_batches_320_v1"
 BATCH_SIZE = 80
 MAX_CANDIDATES = 320
+# Search v4's raw EPO items carry publication date alongside the fields needed
+# to rank a candidate.  Preserve the optional status markers when a compatible
+# orderedPN/raw input supplies them as well; Screen uses them for unavailable
+# evidence routing.  This also keeps the result stable when orderedPN contains
+# only candidate IDs.
+CANDIDATE_METADATA_FIELDS = (
+    "publication_date",
+    "publication_date_unavailable",
+    "status",
+)
 
 
 class BatchError(RuntimeError):
@@ -106,7 +116,7 @@ def _raw_records(root: Path, result: dict, attempt_dir: Path) -> dict[str, dict]
         for item in raw.get("results", []) if isinstance(raw, dict) else []:
             candidate_id = _candidate_id(item)
             if candidate_id and candidate_id not in records and isinstance(item, dict):
-                records[candidate_id] = {
+                record = {
                     "candidate_key": candidate_id,
                     "id": candidate_id,
                     "title": item.get("title", ""),
@@ -115,6 +125,10 @@ def _raw_records(root: Path, result: dict, attempt_dir: Path) -> dict[str, dict]
                     "query_id": query.get("query_id"),
                     "evidence_file": pointer,
                 }
+                for field in CANDIDATE_METADATA_FIELDS:
+                    if field in item:
+                        record[field] = item[field]
+                records[candidate_id] = record
     return records
 
 
@@ -149,7 +163,7 @@ def ordered_candidates(root: Path, result: dict, attempt_dir: Path) -> list[dict
         seen.add(candidate_id)
         record = dict(raw_records.get(candidate_id, {}))
         if isinstance(entry, dict):
-            for field in ("title", "abstract", "publication_date", "rank", "query_id", "evidence_file"):
+            for field in ("title", "abstract", *CANDIDATE_METADATA_FIELDS, "rank", "query_id", "evidence_file"):
                 if field in entry:
                     record[field] = entry[field]
         record.setdefault("candidate_key", candidate_id)

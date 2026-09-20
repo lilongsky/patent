@@ -1,0 +1,7 @@
+{
+  "case_id": "paired_20260920_cn115345132a_new_proxy",
+  "cutoff": "20220816",
+  "query": "ta=template* AND ta=rule* AND (ta=PDF OR ta=Word) AND (ta=extract* OR ta=structur*)",
+  "known_relevant_publication_ids": ["CN112632943A"],
+  "max_results": 160
+}
