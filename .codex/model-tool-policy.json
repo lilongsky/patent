@@ -11,6 +11,10 @@
       "multi_agent_version": "disabled",
       "remove_fields": ["apply_patch_tool_type", "web_search_tool_type"]
     },
+    "patent.fetch": {
+      "supports_search_tool": false,
+      "remove_fields": []
+    },
     "patent.amendment-review": {
       "supports_search_tool": false,
       "multi_agent_version": "disabled",
