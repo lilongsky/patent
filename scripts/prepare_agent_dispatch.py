@@ -497,11 +497,6 @@ def _comparative_fetch_projection(
     if context["task_key"] != f"fetch_{doc_id}":
         raise DispatchError("comparative Fetch task_key must equal fetch_{doc_id}")
 
-    documents = state.get("documents")
-    document_pointer = documents.get(doc_id) if isinstance(documents, dict) else None
-    if isinstance(document_pointer, dict):
-        records.append(("document", document_pointer))
-
     doc_type = _registered_fetch_value(records, ("doc_type",), "comparative doc_type")
     if doc_type != "patent":
         raise DispatchError("comparative_docs doc_type must be patent")

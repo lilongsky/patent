@@ -634,6 +634,36 @@ class PrepareAgentDispatchTest(unittest.TestCase):
         self.assertEqual(result["doc_task"]["d_result_file"], None)
         self.assertEqual(result["doc_task"]["local_pdf_path"], local_pdf)
 
+    def test_comparative_fetch_uses_current_attempt_source_over_document_history(self):
+        local_pdf = "manual_inputs/patent_pdf/abc.pdf"
+        self._configure_comparative_fetch(
+            input_origin="user_local_pdf",
+            batch_id=None,
+            d_result_file=None,
+            local_pdf_path=local_pdf,
+        )
+        # documents may retain the prior Screen origin as audit provenance;
+        # task/attempt registration is the source for this dispatch.
+        self.state["documents"]["CN108132916A"].update(
+            {
+                "input_origin": "screen_selected",
+                "batch_id": "screen:round_001:1",
+                "d_result_file": "attempts/screen_round_001/batch_001/attempt_001/result.json",
+            }
+        )
+        self._write_state()
+        result = DISPATCH.prepare_dispatch(
+            self.state_path,
+            workspace_root=self.root,
+            task_key="fetch_CN108132916A",
+            attempt_id="attempt_001",
+            record_capability=False,
+        )
+        self.assertEqual(result["doc_task"]["input_origin"], "user_local_pdf")
+        self.assertIsNone(result["doc_task"]["batch_id"])
+        self.assertIsNone(result["doc_task"]["d_result_file"])
+        self.assertEqual(result["doc_task"]["local_pdf_path"], local_pdf)
+
     def test_comparative_fetch_rejects_missing_or_mismatched_source_registration(self):
         self._configure_comparative_fetch(batch_id=None)
         with self.assertRaisesRegex(DISPATCH.DispatchError, "requires batch_id"):
