@@ -96,6 +96,8 @@ python3 scripts/prepare_screen_batch.py \
 
 Screen 负责摘要层相关性分区、`coverage_observations`、`re_search_needed` 及重搜方向建议。它可以把摘要代理线索放入 `optional_fulltext`，但不能把摘要线索写成全文事实或法律结论。Screen 不能修改 Search raw、候选顺序、provider total、公开日或 Feature。
 
+部分 Screen 批次先完成并通过校验时，可以先在正常 state 事务中选择并保存该批；若已选结果显示覆盖障碍，同次或随后事务必须将 `coverage_gap_exists` 同步为 `true`，不能保留为 `false`。这只是中间进度；不得仅因单批缺口就把 `search_work_pending` 从 `false` 改为 `true`、建立下一轮 gap route 或启动下一轮 Search；下一轮派发仍须等待全部兄弟批次 selected 和全文确认。
+
 所有批次都 selected 后，`need_fulltext` 中的必要候选按既有 Fetch → Compare 流程处理。若全轮没有明确强候选，coordinator 才能从全部 Screen 的 `optional_fulltext` 中按日期门、跨轮去重和全文预算选择最多 2 篇探索候选；这个额度属于整轮，不按 Screen 数量增加。每篇 Fetch/Compare 继续保存来源 Screen 的 `d_result_file`，不得创建合并 Screen 结果。
 
 形成 `a_confirmation` 前不得关闭本轮。创建下一轮 Search 时，按上一轮有序 `screen_task_keys` 收集**全部** selected Screen 结果，将这些路径作为 `previous_d_result_files` 逐项传入，并逐项登记在新 Search attempt 的 `input_files`。合法无候选且未启动 Screen 时传空数组；历史单 `screen_task_key` 转为单元素数组。下一轮 Search 可以读取 Screen 的紧凑相关性反馈和重搜建议，但 Compare 的全文确认优先，不能遗漏任何批次或只传 coordinator 摘要。
