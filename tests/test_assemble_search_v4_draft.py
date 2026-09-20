@@ -353,6 +353,73 @@ class SearchV4DraftTest(unittest.TestCase):
         self.assertFalse(result["substantive_round_completed"])
         self.assertEqual(VALIDATOR.validate_search_attempt_draft(fixture.root, fixture.preflight_path), [])
 
+    def test_registered_empty_argument_runtime_failure_preserves_partial_acceptance(self):
+        raw_specs = [
+            {
+                "purpose": "machine_translation_proximity",
+                "term": "data aggregation",
+                "source": "F1.translation_variants_en",
+                "cql": 'ta="data aggregation"',
+                "ids": ["EP123A1", "EP456A1", "EP789A1", "EP999A1"],
+            },
+            {
+                "purpose": "native_expression_proximity",
+                "term": "data summarization",
+                "source": "F1.synonyms_en",
+                "cql": 'ta="data summarization"',
+                "ids": [],
+                "total": 0,
+            },
+        ]
+        clean = SearchV4Fixture(raw_specs)
+        clean_result = clean.assemble()
+        self.assertEqual(clean_result["status"], "completed")
+        self.assertEqual(clean_result["outcome"], "accepted")
+        self.assertEqual(clean_result["provider_calls_used"], 2)
+
+        failed = SearchV4Fixture(raw_specs)
+        failed.attempt["failure"] = {
+            "error_code": VALIDATOR.V4_RUNTIME_FAILURE_CODE,
+            "message": "third serialized EPO query call failed with invalid arguments: EOF",
+            "native_operation": "mcp__epo__search_patents",
+            "preserved_valid_evidence": True,
+            "provider_calls_used": 2,
+            "stage": "search",
+        }
+        failed.state_path.write_text(json.dumps(failed.state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        result = failed.assemble()
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["outcome"], "accepted")
+        self.assertEqual(result["provider_calls_used"], 2)
+        self.assertEqual(result["failure_reason"], VALIDATOR.V4_RUNTIME_FAILURE_CODE)
+        self.assertEqual(result["runtime_failure"], {
+            "error_code": VALIDATOR.V4_RUNTIME_FAILURE_CODE,
+            "failure_origin": "runtime",
+            "preserved_valid_evidence": True,
+            "provider_calls_used": 2,
+        })
+        self.assertEqual(VALIDATOR.validate_search_attempt_draft(failed.root, failed.preflight_path), [])
+
+        historical = SearchV4Fixture(raw_specs)
+        historical_result = historical.assemble()
+        historical.select_search(historical_result)
+        historical.attempt["failure"] = dict(failed.attempt["failure"])
+        historical.state_path.write_text(json.dumps(historical.state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        errors = []
+        VALIDATOR.validate_search_v4_attempt(
+            historical.root,
+            historical.attempt_dir,
+            historical.attempt_dir / "result.json",
+            "search:round_001",
+            "attempt_001",
+            historical.search_task,
+            historical.attempt,
+            historical.state,
+            historical_result,
+            errors,
+        )
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

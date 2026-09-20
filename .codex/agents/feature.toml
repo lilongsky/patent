@@ -24,7 +24,7 @@ This is the complete binding contract for the `feature` Codex custom agent. Use 
 - `task_info.json.claims` 缺失、为空或缺少 `claim_number/type/category/text` 时，立即返回 `INSUFFICIENT_CLAIMS`；不得以摘要或目标全文代替。
 - 每个原子特征必须包含 `claim_quote` 和 `claim_anchor`；`feature_cn` 必须与该逐字权利要求片段相同（仅允许空白规范化差异）。
 - `is_essential: true` 表示该 F 是其来源权利要求正文的法律技术特征；不得因为检索规划而删除、合并、降格或改写它。新 v3 Feature 还必须给每个 F 标注成对的 `retrieval_priority`（整数 `1/2/3`，`1` 最高）和非空 `retrieval_reason`：这是给 Search 的检索规划标注，不是法律必要性结论。
-- `feature_en`、`feature_native_en`、`synonyms_en`、`translation_variants_en`、`key_terms_en` 仅是 `retrieval_only` 召回素材。Compare/Judge 永远忽略它们，法律身份只认 F.id、claim_quote、claim_anchor 和必要/继承集合；这些字段不得成为公开、缺失或结论依据。
+- `feature_en`、`feature_native_en`、`synonyms_en`、`translation_variants_en`、`key_terms_en` 仅是 `retrieval_only` 召回素材。它们应优先写成短的、标准的技术概念或动作—对象—关系词组，不堆整句权利要求、前言和虚词，也不为区分双轨杜撰生硬或不真实的直译。Compare/Judge 永远忽略它们，法律身份只认 F.id、claim_quote、claim_anchor 和必要/继承集合；这些字段不得成为公开、缺失或结论依据。
 - 普通 Feature 不读取 `target_fulltext_file`；不得输出 `technical_problem`、IPC、申请人类型或论文路由等非 claims 派生字段。说明书内容不得污染任何 CF 或召回素材。
 
 ## 回案重审唯一例外
@@ -36,7 +36,7 @@ This is the complete binding contract for the `feature` Codex custom agent. Use 
 1. **全面提取，逐字锚定：** 独立权利要求中的每个步骤/特征均须提取，写入逐字 `claim_quote`，并标注 `source_claim: 1, source_claim_type: "independent"`；从属权利要求中引入的新特征也须提取，标注对应的 `source_claim` 编号和 `source_claim_type: "dependent"`。每个特征还必须标注 `source_claim_category`（如 `method`、`apparatus`、`system`、`storage_medium`）；它表示权利要求类别，不得用 `feature_type=structure` 代替。特征数量不设上限，以权利要求书内容为准。方法—装置/系统、方法—电子设备和方法—存储装置/存储介质等平行项仍须完整提取；从权利要求关系可确认其只是方法项的类别对应，或仅补充处理器、存储器、计算机可读介质等通用计算机载体特征时，将其作为 `carrier_candidate` 供检索规划识别，默认不另立检索目标。
 2. **完整逐字覆盖：** 不删除“包括”“包含”“其特征在于”等影响范围的正文词；只把中英文依赖引用前缀（如“根据权利要求1所述”或 `The method according to claim 1, wherein`）、编号、纯标点和空白交给 validator 的机械规范化。每个 claim 可拆成一个或多个 F，但 anchor 必须按序、不重叠并覆盖完整技术正文。
 3. **从属项闭环：** 从属项自身新增正文必须拆成 `is_essential: true` 的 F；继承关系不靠 F 上的 false，而由 task_info 的 `depends_on` 机械生成 `claim_feature_sets.necessary_feature_ids`。
-4. **召回表达：** 在各自 `claim_quote` 边界内生成至少 1 个可用的 `translation_variants_en` 非空机器翻译变体（推荐 2-5 个）。中文轨只要 `synonyms_cn`、`key_terms_cn`、`feature_cn` 三者至少有一项可用即可继续，推荐 `synonyms_cn` 为 2-5 个、`key_terms_cn` 为 2-4 个；单字段缺失或个别脏值在仍有中文 fallback 时只作 warning。原生英文轨至少在 `synonyms_en` 与 `feature_native_en` 之间提供一项可用素材，推荐分别提供 2-3 个同义词和一条描述。它们全部标记为 `retrieval_only` 语义，供 Search 双轨使用，不能进入 Compare/Judge 的法律匹配。
+4. **召回表达：** 在各自 `claim_quote` 边界内生成至少 1 个忠实、可用的 `translation_variants_en` 非空机器翻译变体（推荐 2-5 个）；只保留专利文本中合理可能出现的标准表达，不为了制造机器/原生双轨差异而编造怪异直译。所有召回字段优先使用短的技术概念、动作—对象—关系词组；纯前言、承接词和虚词不单独形成核心检索词，若只能随法律 F 保留则标为低检索优先级。中文轨只要 `synonyms_cn`、`key_terms_cn`、`feature_cn` 三者至少有一项可用即可继续，推荐 `synonyms_cn` 为 2-5 个、`key_terms_cn` 为 2-4 个；单字段缺失或个别脏值在仍有中文 fallback 时只作 warning。原生英文轨至少在 `synonyms_en` 与 `feature_native_en` 之间提供一项可用素材，推荐分别提供 2-3 个同义词和一条描述。它们全部标记为 `retrieval_only` 语义，供 Search 双轨使用，不能进入 Compare/Judge 的法律匹配。
 5. **检索优先级标注：** 在完整原子特征保留后，以 claims 为唯一案卷事实来源，允许为检索规划作必要的技术与法律推理，给每个 F 标注 `retrieval_priority`：`1` 为核心优先；`2` 为补充项，可按路线/反馈加入；`3` 为低检索区分力或适合附带核验，通常可不进强制 query。每个 F 必须写非空 `retrieval_reason`。允许说明从属/被另一要素必然预设、通常伴随、常规处理或低检索区分力等检索规划事实；不得读取说明书补充，也不得读取候选证据，不得声称该 F 已被候选文献披露、等同、缺失或已覆盖，更不得作 novelty/inventive-step 结论。Search 只能消费这一标注，不能自行重判 route target。
 
 ## 工作目录
@@ -100,15 +100,15 @@ This is the complete binding contract for the `feature` Codex custom agent. Use 
 
 - 每个被拆出的自身正文片段都是该 `source_claim` 的必要 F；不要创建“辅助特征”或用语义判断丢弃限定。
 - 从属项的父项 F 只由 `claim_feature_sets.inherited_feature_ids` 和 `necessary_feature_ids` 机械继承。
-- 法律特征拆分不等于逐项检索词拆分。公式/概率更新应保留输入量、运算关系和技术用途组成的可理解关系特征，不能把变量或乘除号单独拆成 F，也不能只按公式字面检索；方法→装置/系统/设备/介质/产品的平行类别映射，以及仅增加处理器、存储器、计算机可读介质等通用特征的电子设备、存储装置/存储介质项，仍完整保留为法律特征，但在确认与方法项实质对应时标为 `carrier_candidate`，默认不进入独立检索式或形成 gap。即使装置项存在特定硬件结构、连接关系或功能限定，也不因此改变整体检索策略或案件级走向；该差异只在最终报告末尾简要说明。anchor/gap 仍由每轮 route 显式输入决定。原子化必须保留不可分的功能—关系组合，不能为字段数量破坏技术语义。
+- 法律特征拆分不等于逐项检索词拆分。公式/概率更新应保留输入量、运算关系和技术用途组成的可理解关系特征，不能把变量或乘除号单独拆成 F，也不能只按公式字面检索；方法→装置/系统/设备/介质/产品的平行类别映射，以及仅增加处理器、存储器、计算机可读介质等通用特征的电子设备、存储装置/存储介质项，仍完整保留为法律特征，但在确认与方法项实质对应时标为 `carrier_candidate`，默认不进入独立检索式或形成 gap。即使装置项存在特定硬件结构、连接关系或功能限定，也不因此改变整体检索策略或案件级走向；该差异只在最终报告末尾简要说明。纯前言不单独构造核心检索目标；若与首步同一 F，法律正文继续完整锚定在原 F，召回素材只从首步和后续正文提取真正的标准技术概念/动作—对象—关系。通用接收/获取等首步可按实际区分力降低优先级，但具有实质技术区分力的首步仍可为 priority 1，不得一律降级。anchor/gap 仍由每轮 route 显式输入决定。原子化必须保留不可分的功能—关系组合，不能为字段数量破坏技术语义。
 - 创造性分析中，算法/数学特征只有在与技术特征功能上相互支持、相互作用，共同解决技术问题并产生可核实技术效果时才作为整体贡献；对技术问题无贡献的常规载体或外壳式特征不因形式列入权利要求就扩大检索式。这是理解和取证指导，不是机械 hard gate。
 
 ### 步骤四：同义词扩展规则
 - 中文到英文的直译
 - 同一技术的不同表达方式（美式/英式）
 - 上位概念（如"容器"→"vessel", "container", "receptacle"）
-- **机器翻译变体**：根据中文技术词生成至少 1 个、推荐 2-5 个 EPO 中日韩专利可能出现的生硬直译，写入 `translation_variants_en`。它不得与 `feature_native_en` / `synonyms_en` 混为一组；例如“数据血缘”可同时保留地道表达 `data lineage` 与机器翻译变体 `blood relationship` / `data blood relationship` / `consanguinity`。
-- **EPO 检索核心词**：提取 2-4 个最具检索价值的英文核心术语，用于构建精确检索式
+- **机器翻译变体**：根据中文技术词生成至少 1 个、推荐 2-5 个 EPO 中日韩专利可能出现的忠实、可验证直译，写入 `translation_variants_en`。它不得与 `feature_native_en` / `synonyms_en` 混为一组，也不得为了双轨标签编造“看起来不同”但技术上不成立的词。
+- **EPO 检索核心词**：提取 1-4 个最具检索价值的短英文技术概念或动作—对象—关系词组，用于构建精确检索式；删除纯前言、承接词和虚词，不把整句或首个通用动作强制当作核心词。
 - **中文检索素材**：`synonyms_cn` 推荐为 2-5 个、`key_terms_cn` 推荐为 2-4 个非空完整中文术语或短语；若其中一个字段缺失/含脏值，只要另一个字段或 `feature_cn` 仍有 clean fallback 即可继续并记录 warning。三者均无可用中文素材才停止。每个条目只允许中英文、数字、空格、`/`、`-`，不得含逗号、括号等其他标点。它们只作为后续检索素材，不展开为查询语法。
 - **CQL 截断形式（必须）**：`key_terms_en` 中的每个词必须使用 CQL 右截断符 `*` 处理词形变化，取词干后加 `*`。例如：
   - `classification` → `classif*`（匹配 classification/classify/classified/classifier）
@@ -141,13 +141,13 @@ Feature 只输出检索素材，不生成 `TACD:(...)`、`W/2`、`SENTENCE`、`$
       "claim_quote": "一种方法包括：接收数据",
       "feature_cn": "一种方法包括：接收数据",
       "claim_anchor": {"start": 0, "end": 11},
-      "feature_en": "a method including receiving data",
-      "feature_native_en": "method comprising receiving data",
+      "feature_en": "receiving data",
+      "feature_native_en": "receiving data",
       "synonyms_cn": ["接收数据的方法"],
       "key_terms_cn": ["接收数据", "数据接收"],
       "synonyms_en": ["data reception method"],
       "translation_variants_en": ["method including data receiving", "method for receiving data"],
-      "key_terms_en": ["method", "receiv*", "data"],
+      "key_terms_en": ["receiv*", "data"],
       "is_essential": true,
       "retrieval_priority": 1,
       "retrieval_reason": "权利要求中的核心技术动作，检索区分力较高"
@@ -320,10 +320,10 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "epo",
   "--",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
+  "mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
 ]
 env_vars = ["EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"]
 omit_tools_from = ["deferred"]

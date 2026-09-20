@@ -55,7 +55,7 @@ ledger 或结果。JSON 结果仍写入任务指定路径；call ledger 只能�
 - `paper_search_goal="gap_search"` 时还必须包含 `target_features`、`base_docs` 和 `previous_a_result_files`
 - 第二轮起必须传入 `previous_h_result_file`；若上一轮发生全文比对，还必须传入 `previous_a_confirmation`
 
-读取 selected Feature 后必须核验 `retrieval_contract_version: 3`、`feature_scope: "claim_only"` 和逐项 `claim_quote`；不满足时输出 `CLAIM_ONLY_FEATURE_REQUIRED` 并停止。查询只能来自 CF 的 `claim_quote` 及其忠实翻译/同义词；`task_info.abstract`、目标说明书、实施例和技术效果不得进入查询或目标特征。gap search 仍只能使用这些 CF ID。
+读取 selected Feature 后必须核验 `retrieval_contract_version: 3`、`feature_scope: "claim_only"` 和逐项 `claim_quote`；不满足时输出 `CLAIM_ONLY_FEATURE_REQUIRED` 并停止。查询必须围绕 CF 的 `claim_quote`，可加入忠实的概念扩展、翻译/同义词，以及检索结果反馈出的新术语作为检索线索；每个扩展都要能回指对应 CF，且只影响检索，不得改写 Feature、claim coverage 或其他法律结论。`task_info.abstract`、目标说明书、实施例和技术效果不得进入查询或目标特征。gap search 仍只能使用这些 CF ID。
 
 同一轮的本 attempt 所有输出必须写入任务指定的 `attempt_dir`。一次调用只执行一个论文 round 的一个 attempt，不得覆盖历史轮次或其他 attempt。
 
@@ -167,11 +167,16 @@ runtime audit 对账，不能把 Paper agent 的结果称为原生完整性证�
    - 使用 `/api/paper/search/pro`
    - 适合 2-5 个核心英文关键词，或明确字段 `title` / `keyword` / `abstract`
    - `keyword` 不得传长自然语言；整句技术描述应放弃该模式或转为 2-5 个关键词
+   - 官方没有定义空格多词是短语、AND 还是 OR；多个独立概念应拆成可解释的单概念/稳定短语查询，再按 `paper_id`/DOI/标题去重合并，不把拼接字符串当作可靠 AND 表达
 
 3. `known_title`
    - 调用 `mcp__aminer_mcp__search_papers_by_title`
    - 使用免费 `/api/paper/search`
    - 只用于已知标题定位或补 DOI，不用于宽泛主题搜索
+
+`search_papers` 的 QA topic 模式接受兼容的平面列表和官方嵌套分组：平面字符串列表保持历史行为，编码为一个 OR 组；嵌套列表的每个内层组是 OR，组之间是 AND。需要多个独立概念同时命中时必须使用嵌套列表，例如 `[["data lineage", "data provenance"], ["Bayesian network"]]`；只传 `topic_middle` 或 `topic_low` 也会独立生效。传入 `query` 时，AMiner 使用 query 派生词并忽略 topic_* 字段。QA 的 `year` 是 provider 接受的数组，不能在 Paper 合同中把它描述为已确认的起止区间；最终日期准入仍按 `prior_art_cutoff_date` 和后续证据规则处理。
+
+为控制整轮上下文压力，Paper 先用 1–2 个稳定概念组取得小窗口，再按真实返回摘要反馈选择忠实扩展；跨 query 先按 `paper_id`/DOI/标题规范化去重，再分批读取约 10–20 篇候选的紧凑 `abstract_slice`，不要一次把 100 篇摘要搬入 agent 上下文。完整 AMiner raw receipt/日志仍须保留，读取分批只是传输与上下文节奏，不是新的候选硬门；本轮预算用尽时保留未处理方向供下一已授权 round，不能把未读候选写成 negative 或声称穷尽。
 
 `gap_search` 轮必须围绕 `target_features` 检索：每条论文查询以一个缺口要素为主，最多再带一个稳定 anchor 或技术场景；同义词、上位/下位表达应在不同 draft/后续 substantive round 中明确选择，不把全部 route target（尤其载体）一次 AND 进同一查询。carrier/权利要求类别特征不作为独立检索词，但仍保留在法律 coverage provenance 中，不进入 `unsearched_essential_feature_ids` 分母。若输入或结果带可选 `retrieval_target_feature_ids`，Paper/PScreen 沿用该检索子集；缺省才回退完整 `target_features`。优先使用对应 CF 的 `claim_quote`、忠实同义词和 compare 确认的技术问题，不得因 `feature.paper_search_recommended=false` 跳过，也不得引入目标说明书限定。
 
@@ -181,7 +186,7 @@ runtime audit 对账，不能把 Paper agent 的结果称为原生完整性证�
 2. 若结果有 DOI，直接保留。
 3. 若 DOI 缺失但 title 存在，允许调用一次免费 `mcp__aminer_mcp__search_papers_by_title` 尝试补 DOI。
 4. 仍无 DOI 时保留候选但标记 `doi_status: "missing"`，不得默认调用 `paper_detail`。
-5. 对所有有 `paper_id` 的候选，批量调用免费 `mcp__aminer_mcp__get_paper_info`，补齐 `abstract_slice`、authors、venue、year。
+5. 对去重后的有 `paper_id` 候选，分小批调用免费 `mcp__aminer_mcp__get_paper_info`，补齐 `abstract_slice`、authors、venue、year；不要为单轮方便一次拉取并搬运 100 篇摘要，未处理候选按既有轮次预算和后续授权继续。
 6. 将补齐后的候选写入 `logs/enriched_candidates.json`。
 
 ## 禁止事项
@@ -388,10 +393,10 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "epo",
   "--",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
+  "mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
 ]
 env_vars = ["EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"]
 omit_tools_from = ["deferred"]

@@ -298,9 +298,14 @@ class EPOV4Workspace:
         }]
         write_json(self.state_path, state)
 
-    def build_screen_draft(self, *, missing_abstract: bool = False) -> dict:
+    def build_screen_draft(self, *, missing_abstract: bool = False, target_feature_signal: str | None = None) -> dict:
         search = read_json(self.root / self.search_rel)
         query = search["search_queries"]["epo"][0]
+        accepted_purposes = {
+            item["purpose"]
+            for item in search["search_queries"]["epo"]
+            if item.get("accepted") is True
+        }
         ids = [item["id"] for item in read_json(self.root / query["evidence_file"])["results"]]
         rankings = [{
             "provider": "epo",
@@ -337,7 +342,7 @@ class EPOV4Workspace:
                 "machine_translation_track_attempted": True,
                 "machine_translation_track_accepted": True,
                 "native_expression_track_attempted": True,
-                "native_expression_track_accepted": False,
+                "native_expression_track_accepted": "native_expression_proximity" in accepted_purposes,
                 "functional_chain_track_attempted": False,
                 "functional_chain_track_accepted": False,
                 "claim_scope_recall_query_present": False,
@@ -360,15 +365,26 @@ class EPOV4Workspace:
         screen["optional_fulltext"] = []
         if missing_abstract:
             screen["unassessed"] = [{"doc_id": "EP123A1", "reason": "abstract_unavailable"}]
+        if target_feature_signal is not None:
+            if len(screen["high_relevance"]) < 2:
+                raise AssertionError("textual target_feature_signal regression needs a retained high candidate")
+            low = screen["high_relevance"].pop()
+            low["relevance_score"] = 0.6
+            low["target_feature_signal"] = target_feature_signal
+            low["reason"] = "Proxy signal warrants full-text review."
+            screen["low_relevance"].append(low)
         screen["summary"] = "No further search direction is required for this selected gap round."
         return screen
 
-    def initialize_publish_select_screen(self, *, missing_abstract: bool = False) -> dict:
+    def initialize_publish_select_screen(self, *, missing_abstract: bool = False, target_feature_signal: str | None = None) -> dict:
         code, receipt = call_prepare(self.root, self.screen_key, self.attempt_id, "--init")
         if code != 0 or receipt.get("status") != "initialized":
             raise AssertionError(receipt)
         draft_path = self.screen_dir / "result.preflight.json"
-        write_json(draft_path, self.build_screen_draft(missing_abstract=missing_abstract))
+        write_json(draft_path, self.build_screen_draft(
+            missing_abstract=missing_abstract,
+            target_feature_signal=target_feature_signal,
+        ))
         code, receipt = call_prepare(self.root, self.screen_key, self.attempt_id, "--publish")
         if code != 0 or receipt.get("status") != "published":
             raise AssertionError(receipt)
@@ -607,6 +623,78 @@ class EPOV4RepairAcceptanceTest(unittest.TestCase):
         self.assertEqual(compare["feature_matrix"][0]["match_status"], "full")
         self.assertEqual(VALIDATOR.validate_task_workspace(workspace.root), [])
 
+    def test_modern_overlapping_expression_tracks_pass_assembler_publish_and_screen(self):
+        workspace = self.workspace(raw_specs=[
+            {
+                "purpose": "machine_translation_proximity",
+                "term": "data aggregation",
+                "source": "F1.translation_variants_en",
+                "cql": 'ta="data aggregation"',
+                "ids": ["EP456A1"],
+            },
+            {
+                "purpose": "native_expression_proximity",
+                "term": "data aggregation",
+                "source": "F1.synonyms_en",
+                "cql": "ta=data AND ta=aggregation",
+                "ids": ["EP456A1"],
+            },
+        ])
+        state = read_json(workspace.state_path)
+        state["rounds"]["round_001"]["epo_candidate_policy"] = "bounded_window_v1"
+        state["tasks"][workspace.search_key]["attempts"][0]["epo_candidate_policy"] = "bounded_window_v1"
+        write_json(workspace.state_path, state)
+
+        search = workspace.assemble_and_publish_search()
+        self.assertEqual(search["epo_candidate_policy"], "bounded_window_v1")
+        state = read_json(workspace.state_path)
+        search_task = state["tasks"][workspace.search_key]
+        search_attempt = search_task["attempts"][0]
+        errors = []
+        VALIDATOR.validate_search_v4_attempt(
+            workspace.root,
+            workspace.search_dir,
+            workspace.search_dir / "result.json",
+            workspace.search_key,
+            workspace.attempt_id,
+            search_task,
+            search_attempt,
+            state,
+            search,
+            errors,
+        )
+        self.assertTrue(any("identical core terms" in error for error in errors), errors)
+        self.assertEqual(VALIDATOR._hard_validation_errors(errors), [], errors)
+
+        workspace.select_search_and_register_screen()
+        screen = workspace.initialize_publish_select_screen()
+        self.assertEqual(screen["retrieval_contract_version"], 4)
+        self.assertEqual(VALIDATOR.validate_task_workspace(workspace.root), [])
+
+    def test_v4_screen_publishes_textual_target_feature_signal(self):
+        workspace = self.workspace(raw_specs=[{
+            "purpose": "machine_translation_proximity",
+            "term": "data aggregation",
+            "source": "F1.translation_variants_en",
+            "cql": 'ta="data aggregation"',
+            "ids": ["EP456A1", "EP789A1"],
+        }, {
+            "purpose": "native_expression_proximity",
+            "term": "data summarization",
+            "source": "F1.synonyms_en",
+            "cql": 'ta="data summarization"',
+            "ids": [],
+            "total": 0,
+        }])
+        workspace.assemble_and_publish_search()
+        workspace.select_search_and_register_screen()
+        screen = workspace.initialize_publish_select_screen(
+            target_feature_signal="proxy signal may imply target feature; full text needed",
+        )
+        self.assertEqual(screen["retrieval_contract_version"], 4)
+        self.assertEqual(screen["low_relevance"][0]["target_feature_signal"], "proxy signal may imply target feature; full text needed")
+        self.assertEqual(VALIDATOR.validate_task_workspace(workspace.root), [])
+
     def test_search_outcome_flags_and_counters_are_derived_from_raw_evidence(self):
         cases = (
             ([{
@@ -656,6 +744,154 @@ class EPOV4RepairAcceptanceTest(unittest.TestCase):
         errors = VALIDATOR.validate_search_attempt_draft(workspace.root, preflight)
         self.assertTrue(any("provider_calls_used" in error for error in errors), errors)
         self.assertEqual(result["provider_calls_used"], 2)
+
+    def test_bounded_window_accepts_large_total_and_records_truncation(self):
+        workspace = self.workspace(raw_specs=[{
+            "purpose": "machine_translation_proximity",
+            "term": "data aggregation",
+            "source": "F1.translation_variants_en",
+            "cql": 'ta="data aggregation"',
+            "ids": ["EP456A1"],
+            "total": 109,
+        }, {
+            "purpose": "native_expression_proximity",
+            "term": "data summarization",
+            "source": "F1.synonyms_en",
+            "cql": 'ta="data summarization"',
+            "ids": [],
+            "total": 0,
+        }])
+        state = read_json(workspace.state_path)
+        state["rounds"]["round_001"]["epo_candidate_policy"] = "bounded_window_v1"
+        state["tasks"][workspace.search_key]["attempts"][0]["epo_candidate_policy"] = "bounded_window_v1"
+        write_json(workspace.state_path, state)
+        result = workspace.assemble_and_publish_search()
+        query = result["search_queries"]["epo"][0]
+        self.assertEqual(result["epo_candidate_policy"], "bounded_window_v1")
+        self.assertTrue(query["accepted"])
+        self.assertEqual(query["returned_results"], 1)
+        self.assertTrue(query["truncated"])
+        self.assertEqual(result["query_diagnostics"]["truncated_query_ids"], [query["query_id"]])
+        self.assertTrue(result["query_diagnostics"]["truncated"])
+
+    def test_bounded_window_rejects_tampered_returned_results_or_truncated(self):
+        for field in ("returned_results", "truncated"):
+            with self.subTest(field=field):
+                workspace = self.workspace(raw_specs=[{
+                    "purpose": "machine_translation_proximity",
+                    "term": "data aggregation",
+                    "source": "F1.translation_variants_en",
+                    "cql": 'ta="data aggregation"',
+                    "ids": ["EP456A1"],
+                    "total": 109,
+                }, {
+                    "purpose": "native_expression_proximity",
+                    "term": "data summarization",
+                    "source": "F1.synonyms_en",
+                    "cql": 'ta="data summarization"',
+                    "ids": [],
+                    "total": 0,
+                }])
+                state = read_json(workspace.state_path)
+                state["rounds"]["round_001"]["epo_candidate_policy"] = "bounded_window_v1"
+                state["tasks"][workspace.search_key]["attempts"][0]["epo_candidate_policy"] = "bounded_window_v1"
+                write_json(workspace.state_path, state)
+                workspace.assemble_and_publish_search()
+
+                preflight = workspace.search_dir / "result.preflight.json"
+                forged = read_json(preflight)
+                query = forged["search_queries"]["epo"][0]
+                query[field] = query[field] + 1 if field == "returned_results" else not query[field]
+                write_json(preflight, forged)
+                errors = VALIDATOR.validate_search_attempt_draft(workspace.root, preflight)
+                self.assertTrue(any(field in error for error in errors), errors)
+
+    def test_bounded_window_requires_consistent_policy_markers(self):
+        for owner in ("attempt", "round", "result"):
+            with self.subTest(owner=owner):
+                workspace = self.workspace(raw_specs=[{
+                    "purpose": "machine_translation_proximity",
+                    "term": "data aggregation",
+                    "source": "F1.translation_variants_en",
+                    "cql": 'ta="data aggregation"',
+                    "ids": ["EP456A1"],
+                    "total": 109,
+                }, {
+                    "purpose": "native_expression_proximity",
+                    "term": "data summarization",
+                    "source": "F1.synonyms_en",
+                    "cql": 'ta="data summarization"',
+                    "ids": [],
+                    "total": 0,
+                }])
+                state = read_json(workspace.state_path)
+                state["rounds"]["round_001"]["epo_candidate_policy"] = "bounded_window_v1"
+                state["tasks"][workspace.search_key]["attempts"][0]["epo_candidate_policy"] = "bounded_window_v1"
+                write_json(workspace.state_path, state)
+                workspace.assemble_and_publish_search()
+
+                preflight = workspace.search_dir / "result.preflight.json"
+                forged = read_json(preflight)
+                if owner == "result":
+                    forged["epo_candidate_policy"] = "other_policy"
+                else:
+                    state = read_json(workspace.state_path)
+                    marker_owner = (
+                        state["tasks"][workspace.search_key]["attempts"][0]
+                        if owner == "attempt" else state["rounds"]["round_001"]
+                    )
+                    marker_owner["epo_candidate_policy"] = "other_policy"
+                    write_json(workspace.state_path, state)
+                write_json(preflight, forged)
+                errors = VALIDATOR.validate_search_attempt_draft(workspace.root, preflight)
+                self.assertTrue(any("epo_candidate_policy" in error for error in errors), errors)
+
+    def test_bounded_window_deduplicates_cross_query_candidates_and_rejects_distinct_over_budget(self):
+        shared = [f"EP{index:03d}A1" for index in range(45)]
+        shared_workspace = self.workspace(raw_specs=[{
+            "purpose": "machine_translation_proximity",
+            "term": "data aggregation",
+            "source": "F1.translation_variants_en",
+            "cql": 'ta="data aggregation"',
+            "ids": shared,
+            "total": len(shared),
+        }, {
+            "purpose": "native_expression_proximity",
+            "term": "data summarization",
+            "source": "F1.synonyms_en",
+            "cql": 'ta="data summarization"',
+            "ids": shared,
+            "total": len(shared),
+        }])
+        state = read_json(shared_workspace.state_path)
+        state["rounds"]["round_001"]["epo_candidate_policy"] = "bounded_window_v1"
+        state["tasks"][shared_workspace.search_key]["attempts"][0]["epo_candidate_policy"] = "bounded_window_v1"
+        write_json(shared_workspace.state_path, state)
+        self.assertTrue(shared_workspace.assemble_and_publish_search()["accepted"])
+
+        over_budget = [f"EP{index:03d}A1" for index in range(41)]
+        over_budget += [f"EP{index:03d}A1" for index in range(41, 82)]
+        over_workspace = self.workspace(raw_specs=[{
+            "purpose": "machine_translation_proximity",
+            "term": "data aggregation",
+            "source": "F1.translation_variants_en",
+            "cql": 'ta="data aggregation"',
+            "ids": over_budget[:41],
+            "total": 41,
+        }, {
+            "purpose": "native_expression_proximity",
+            "term": "data summarization",
+            "source": "F1.synonyms_en",
+            "cql": 'ta="data summarization"',
+            "ids": over_budget[41:],
+            "total": 41,
+        }])
+        state = read_json(over_workspace.state_path)
+        state["rounds"]["round_001"]["epo_candidate_policy"] = "bounded_window_v1"
+        state["tasks"][over_workspace.search_key]["attempts"][0]["epo_candidate_policy"] = "bounded_window_v1"
+        write_json(over_workspace.state_path, state)
+        with self.assertRaises(AssertionError):
+            over_workspace.assemble_and_publish_search()
 
     def test_state_round_and_attempt_counters_bind_to_validated_v4_search(self):
         workspace = self.workspace()

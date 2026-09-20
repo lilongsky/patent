@@ -1,0 +1,7 @@
+{
+  "case_id": "paired_20260920_cn115345132a_old_xml_and_memory",
+  "cutoff": "20220816",
+  "query": "ta=\"XML\" AND ta=rule* AND ta=memory AND ta=file",
+  "known_relevant_publication_ids": ["CN112632943A"],
+  "max_results": 160
+}

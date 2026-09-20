@@ -31,6 +31,12 @@ WF_SPEC = importlib.util.spec_from_file_location(
 assert WF_SPEC and WF_SPEC.loader
 WF_FIXTURE = importlib.util.module_from_spec(WF_SPEC)
 WF_SPEC.loader.exec_module(WF_FIXTURE)
+BATCH_SPEC = importlib.util.spec_from_file_location(
+    "prepare_agent_result_batch_helper", ROOT / "scripts" / "prepare_screen_batch.py"
+)
+assert BATCH_SPEC and BATCH_SPEC.loader
+BATCH = importlib.util.module_from_spec(BATCH_SPEC)
+BATCH_SPEC.loader.exec_module(BATCH)
 
 
 def digest(data: bytes) -> str:
@@ -779,6 +785,289 @@ class PrepareAgentResultTests(unittest.TestCase):
         state_path = root / "workflow_state.json"
         state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
         return root, attempt_dir, state_path
+
+    def make_modern_v2_screen_batches_case(self, *, placeholder_inputs=True):
+        root = self.root / "screen-v2-batches"
+        root.mkdir()
+        (root / "task_info.json").write_text(
+            json.dumps({"task_id": "T-v2", "claims": []}) + "\n",
+            encoding="utf-8",
+        )
+        feature_rel = "attempts/feature/attempt_001/result.json"
+        feature_path = root / feature_rel
+        feature_path.parent.mkdir(parents=True)
+        feature_path.write_text(
+            json.dumps({
+                "retrieval_contract_version": 3,
+                "feature_scope": "claim_only",
+                "atomic_features": [],
+            }) + "\n",
+            encoding="utf-8",
+        )
+        selected_search_rel = "attempts/search_novelty_search/attempt_004/result.json"
+        selected_search_path = root / selected_search_rel
+        selected_search_path.parent.mkdir(parents=True)
+        selected_search_path.write_text(
+            json.dumps({
+                "retrieval_contract_version": 2,
+                "search_goal": "novelty_search",
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        tasks = {}
+        running_tasks = []
+        attempt_dirs = {}
+        screen_task_keys = []
+        for batch in (1, 2):
+            task_key = f"screen:round_001:{batch}"
+            screen_task_keys.append(task_key)
+            attempt_dir_rel = f"attempts/screen_round_001/batch_{batch}/attempt_001"
+            attempt_dir = root / attempt_dir_rel
+            attempt_dir.mkdir(parents=True)
+            candidate_rel = f"{attempt_dir_rel}/candidate_input.json"
+            if placeholder_inputs:
+                (root / candidate_rel).write_text(
+                    json.dumps({"batch": batch, "candidates": []}) + "\n",
+                    encoding="utf-8",
+                )
+            input_files = [
+                "task_info.json",
+                feature_rel,
+                selected_search_rel,
+                candidate_rel,
+            ]
+            output_rel = f"{attempt_dir_rel}/result.json"
+            attempt = {
+                "attempt_id": "attempt_001",
+                "status": "running",
+                "attempt_dir": attempt_dir_rel,
+                "output_file": output_rel,
+                "input_files": input_files,
+                "artifact_files": [],
+                "runtime_task_id": f"runtime-screen-v2-{batch}",
+                "runtime_generation": 1,
+            }
+            tasks[task_key] = {
+                "agent": "screen",
+                "status": "running",
+                "round_id": "round_001",
+                "search_goal": "novelty_search",
+                "retrieval_contract_version": 2,
+                "selected_attempt": None,
+                "attempts": [attempt],
+            }
+            running_tasks.append({
+                "task_key": task_key,
+                "agent": "screen",
+                **{field: attempt[field] for field in ("attempt_id", "attempt_dir", "output_file", "input_files")},
+                "runtime_task_id": attempt["runtime_task_id"],
+                "runtime_generation": 1,
+                "status": "running",
+            })
+            attempt_dirs[task_key] = attempt_dir
+
+        state = {
+            "revision": 1,
+            "rounds": {
+                "round_001": {
+                    "status": "d_running",
+                    "source": "patent",
+                    "search_goal": "novelty_search",
+                    "retrieval_contract_version": 2,
+                    "screen_task_keys": screen_task_keys,
+                }
+            },
+            "tasks": tasks,
+            "running_tasks": running_tasks,
+        }
+        (root / "workflow_state.json").write_text(
+            json.dumps(state, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return root, attempt_dirs
+
+    def make_modern_v2_screen_publish_case(self):
+        """Build one bounded v2 Screen batch with real EPO evidence bindings."""
+        root, attempt_dirs = self.make_modern_v2_screen_batches_case(placeholder_inputs=False)
+        root = Path(root)
+        task_key = "screen:round_001:1"
+        search_task_key = "search:round_001"
+        policy = "screen_batches_320_v1"
+        cutoff = "20240201"
+        search_attempt_id = "attempt_004"
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        round_state = state["rounds"]["round_001"]
+        round_state.update(
+            epo_candidate_policy=policy,
+            search_task_key=search_task_key,
+            retrieval_contract_version=2,
+            search_goal="novelty_search",
+            screen_task_keys=[task_key],
+        )
+        state["prior_art_cutoff_date"] = cutoff
+        state["tasks"].pop("screen:round_001:2")
+        state["running_tasks"] = [
+            marker for marker in state["running_tasks"] if marker["task_key"] == task_key
+        ]
+
+        search_rel = "attempts/search_novelty_search/attempt_004/result.json"
+        search_attempt_dir = root / "attempts/search_novelty_search/attempt_004"
+        evidence_path = search_attempt_dir / "evidence/search-1.json"
+        raw = WF_FIXTURE.write_epo_search_output(
+            evidence_path,
+            ["EP0001A1"],
+            total_results=1,
+            keywords="ta=fixture",
+            normalized_query="ta=fixture",
+            cutoff=cutoff,
+            max_results=80,
+        )
+        raw.update(provider_calls_used=1, retrieved_through=1, status="completed")
+        evidence_path.write_text(
+            json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        evidence_rel = str(evidence_path.relative_to(root))
+        query = {
+            "query_id": raw["query_id"],
+            "cql": "ta=fixture",
+            "original_keywords": "ta=fixture",
+            "cutoff": cutoff,
+            "max_results": 80,
+            "start_position": 1,
+            "total_results": 1,
+            "evidence_file": evidence_rel,
+            "raw_sha256": digest(evidence_path.read_bytes()),
+            "returned_results": 1,
+            "truncated": False,
+            "provider_calls_used": 1,
+            "retrieved_through": 1,
+            "accepted": True,
+            "status": "completed",
+            "outcome": "accepted",
+        }
+        search_path = root / search_rel
+        search_path.write_text(
+            json.dumps(
+                {
+                    "retrieval_contract_version": 2,
+                    "task_key": search_task_key,
+                    "attempt_id": search_attempt_id,
+                    "round_id": "round_001",
+                    "search_goal": "novelty_search",
+                    "prior_art_cutoff_date": cutoff,
+                    "epo_candidate_policy": policy,
+                    "api_calls": {"epo_search": 1},
+                    "search_queries": {"epo": [query]},
+                    "query_diagnostics": {"truncated_query_ids": [], "truncated": False},
+                    "orderedPN": ["EP0001A1"],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        state["tasks"][search_task_key] = {
+            "agent": "search",
+            "status": "completed",
+            "selected_attempt": search_attempt_id,
+            "attempts": [{
+                "attempt_id": search_attempt_id,
+                "status": "completed",
+                "attempt_dir": str(search_attempt_dir.relative_to(root)),
+                "output_file": search_rel,
+                "input_files": [],
+                "artifact_files": [evidence_rel],
+                "epo_candidate_policy": policy,
+            }],
+        }
+
+        screen_attempt = state["tasks"][task_key]["attempts"][0]
+        candidate_rel = str(
+            (root / screen_attempt["attempt_dir"] / "candidate_input.json").relative_to(root)
+        )
+        screen_attempt["input_files"] = [
+            "task_info.json",
+            "attempts/feature/attempt_001/result.json",
+            search_rel,
+            candidate_rel,
+        ]
+        state["running_tasks"][0]["input_files"] = list(screen_attempt["input_files"])
+        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        BATCH.prepare(root, task_key, "attempt_001")
+        return root, task_key, attempt_dirs[task_key]
+
+    def test_modern_v2_multi_batch_screen_init_uses_registered_round(self):
+        root, attempt_dirs = self.make_modern_v2_screen_batches_case()
+        for batch in (1, 2):
+            task_key = f"screen:round_001:{batch}"
+            with self.subTest(task_key=task_key):
+                code, receipt = self.call_for(root, task_key, "attempt_001", "--init")
+                self.assertEqual(code, 0, receipt)
+                self.assertEqual(receipt["status"], "initialized")
+                self.assertEqual(receipt["template_id"], "screen.root.v2")
+                draft_path = attempt_dirs[task_key] / PREPARE.DRAFT_NAME
+                self.assertTrue(draft_path.is_file())
+                draft = json.loads(draft_path.read_text(encoding="utf-8"))
+                self.assertEqual(draft["retrieval_contract_version"], 2)
+                self.assertEqual(draft["task_key"], "__REQUIRED__")
+
+    def test_modern_v2_screen_batch_init_and_publish_accepts_unassessed(self):
+        root, task_key, attempt_dir = self.make_modern_v2_screen_publish_case()
+        code, receipt = self.call_for(root, task_key, "attempt_001", "--init")
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(receipt["template_id"], "screen.root.v2")
+        draft_path = attempt_dir / PREPARE.DRAFT_NAME
+        result = {
+            "retrieval_contract_version": 2,
+            "task_id": "T-v2",
+            "task_key": task_key,
+            "attempt_id": "attempt_001",
+            "round_id": "round_001",
+            "search_goal": "novelty_search",
+            "target_features": [],
+            "is_valid_round": True,
+            "re_search_needed": False,
+            "novelty_stop_blocker": False,
+            "coverage_observations": {
+                "covered_feature_ids": [],
+                "unsearched_essential_feature_ids": [],
+                "gap_features_for_search": [],
+                "machine_translation_track_attempted": True,
+                "machine_translation_track_accepted": True,
+                "native_expression_track_attempted": True,
+                "native_expression_track_accepted": True,
+                "functional_chain_track_attempted": True,
+                "functional_chain_track_accepted": True,
+                "claim_scope_recall_query_present": True,
+                "narrowing_terms_required_by_all_accepted_queries": [],
+                "ungrounded_covered_feature_ids": [],
+            },
+            "re_search_suggestion": {
+                "reason": "none",
+                "keyword_adjustment": "none",
+                "proximity_adjustment": "none",
+                "goal_specific_adjustment": "none",
+            },
+            "high_relevance": [],
+            "low_relevance": [],
+            "not_relevant": [{"doc_id": "EP0001A1"}],
+            "duplicate_doc_ids": [],
+            "unassessed": [],
+            "excluded_results": [],
+            "new_candidate_doc_ids": ["EP0001A1"],
+            "summary": "Coverage complete for this selected gap round.",
+            "need_fulltext": [],
+            "optional_fulltext": [],
+        }
+        draft_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        code, receipt = self.call_for(root, task_key, "attempt_001", "--publish")
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(receipt["status"], "published")
+        self.assertEqual((attempt_dir / "result.json").read_bytes(), draft_path.read_bytes())
 
     def test_real_cli_selects_v4_and_keeps_historical_v3_selectable(self):
         v3_root, _v3_attempt_dir, _v3_state_path = self.make_screen_case("screen-v3-history", version=3)

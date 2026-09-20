@@ -1,6 +1,6 @@
 # Patent Rounds
 
-每个专利检索轮次严格执行：`search -> screen -> fetch -> compare`。
+每个专利检索轮次严格执行：`search -> 脚本分批 -> 并行 screen -> fetch -> compare`。Search 的必要扩容在发布前完成；发布后候选集固定。
 
 MiniMax WebSearch 不属于专利 round，也不改变该顺序。它只在本文件规定的
 patent/paper gap 来源都已受控终止、仍有明确目标时作为 contract-6 的最后网页来源；
@@ -19,13 +19,16 @@ candidate can contribute to a Compare/Judge chain.
 
 新 profile 的 round/attempt 记录应区分 `provider_calls_used`、`attempts_used` 和 `completed_substantive_rounds`。provider 调用和格式重试可以增加前两者；schema/格式失败 attempt 的 substantive round 必须为 `0`，只有通过输入、证据和结果校验后完成的业务检索才可递增 substantive round。validator 不得把失败 attempt 的存在误算为已完成业务轮。
 
+所有新建 EPO Search round（v2 novelty/common 与 v4 patent gap）在 round、Search attempt 和 published result 三处登记 `epo_candidate_policy: "screen_batches_320_v1"`。首批预算最多 160 篇，Search 有技术相关性依据时可在同一 attempt 内扩到 240 或 320，整轮按公开号去重后最多 320。协调者派发时预先授权预算内扩容，Search 在 handoff 记录依据；无需新增用户确认，单纯总命中量大不构成扩容理由。每次请求最多 160，工具以最多 100 条的 provider range 读取（160 为 100+60）；续取从 `retrieved_through+1` 开始，已读 provider 位置与去重候选篇数分开。整轮最多 6 次实际 provider range 请求，账本按 raw 的 `provider_calls_used` 汇总，新 v2 `api_calls.epo_search` 同样计实际 range 次数。无 marker 或 `bounded_window_v1` 的历史结果保持原合同。未读结果/未试方向保留为未处理，不能宣称穷尽或 negative。
+
 ## 轮内屏障
 
 - `screen` 只做摘要筛选和建议，无权直接触发下一轮 `search`。
-- `screen.need_fulltext` 为空时，本轮 `a_confirmation_status = not_applicable_no_candidates`。
-- selected `screen.need_fulltext` 非空时，每篇文献的 selected F attempt 一到达 `success` 就立即启动该篇单文献 `compare`，不得等待同轮其余 `fetch`；到达 `abandoned` 的文献不启动 `compare`。
+- 所有 Screen 批次都已完成、通过校验并 selected，汇总后的 `screen.need_fulltext` 为空，且 coordinator 未选中任何 `optional_fulltext` 候选派发或复用 Fetch/Compare 时，本轮才可写 `a_confirmation_status = not_applicable_no_candidates`；不能用先返回的一个空批次代表全轮。
+- 本轮应处理的全文队列包括所有 selected `screen.need_fulltext`，以及 coordinator 已选中的 `optional_fulltext` 候选。每篇文献的 selected F attempt 一到达 `success` 就立即启动该篇单文献 `compare`，不得等待同轮其余 `fetch`；到达 `abandoned` 的文献不启动 `compare`。
 - 必须等待每篇文献都有 selected compare attempt 到达 `completed` / `abandoned`，协调者才能形成 `a_confirmation`。
 - 只有当前轮达到 `a_confirmed` 或 `completed`，才能创建后续 `search` round。
+- 下一轮 Search 的 `previous_d_result_files` 必须按上一轮有序 `screen_task_keys` 包含全部 selected Screen 结果路径，并逐个登记在新 Search attempt 的 `input_files`。历史单 `screen_task_key` 转为单元素数组；上一轮合法零结果、没有 Screen 时传空数组。Search 用脚本逐项提取 `re_search_suggestion`、`re_search_needed`、`coverage_observations`、`summary`，不读取全部候选摘要；可以去重相同方向，不能漏掉某个批次的不同建议。`previous_a_result_files` 和 `previous_a_confirmation` 保持必需，Compare 全文确认优先于 Screen 摘要建议，不新增汇总 agent 或伪造合并 Screen artifact。
 - 同轮不同文献的多个单文献 `fetch`、单文献 `compare` 可交错并发；同一文献必须保持 `fetch -> compare` 依赖，同一 attempt 不得重复启动，也不得让同一 `round_id` 的后续 search/judge 阶段抢跑。
 
 ## 文献去重
@@ -33,8 +36,9 @@ candidate can contribute to a Compare/Judge chain.
 - 以规范化 `doc_id` 为主键；有专利族标识时保留公开文本最完整且日期合格的一件。
 - 同一文献被多个 round 命中时，只追加 `source_round_ids` / `search_goals`；已有合格 selected F/compare attempt 时复用其指针，不得重复启动或覆盖。
 - 已有 selected 全文但 selected compare 未完成，只启动单文献 compare attempt；已有合格 selected compare 则复用。
-- `optional_fulltext` 默认只登记，不阻塞 `judge`，也不能清除 unavailable/unassessed 证据障碍；只有协调者提升为 `need_fulltext` 后才进入 `fetch` / `compare`。
-- unavailable/unassessed 候选进入 `need_fulltext` 时，当前状态是 `search_work_pending`，不能直接形成永久 coverage gap；全文成功并完成 compare 后可清除该障碍，全文失败或放弃则由协调者明确写 `coverage_gap_exists=true`。仅进入 `optional_fulltext` 仍算未解决，不得解锁 Judge。
+- 未选中的 `optional_fulltext` 默认只登记，不阻塞 `judge`，也不能清除 unavailable/unassessed 证据障碍；它不表示已全文审查。coordinator 一旦选择其中的文献派发或复用 Fetch/Compare，该文献即纳入本轮全文屏障，不能仍按“可选、不等待”处理。
+- 新 `screen_batches_320_v1` 中，Screen 将探索线索写入 `optional_fulltext`，具体理由写在对应相关性条目的 `reason` 中，不向全文队列指针增加字段，也不自行占用探索名额。coordinator 收齐全部 selected Screen 后，若全轮没有明确强候选，从不同技术线索中合计选择最多 2 篇，按既有全文预算、日期门和跨轮去重规则派发 `fetch → compare`。这是整轮额度，不是每个 Screen 的额度，也不限制强候选的正常 `need_fulltext` 队列。选择通过正常 Fetch task 登记留痕，仍使用来源 Screen 的 `d_result_file`，不修改不可变 Screen 结果。历史单 Screen 策略保留每轮最多 2 篇探索性 `need_fulltext`。没有合理线索时可以为 0 篇；未选择或未实际完成全文/Compare 的候选保持未处理。
+- unavailable/unassessed 候选进入 `need_fulltext` 时，当前状态是 `search_work_pending`，不能直接形成永久 coverage gap；全文成功并完成 compare 后可清除该障碍，全文失败或放弃则由协调者明确写 `coverage_gap_exists=true`。仅列入 `optional_fulltext` 而未完成 Fetch/Compare 仍算未解决，不得解锁 Judge；已被 coordinator 选中并实际完成全文确认的候选按其 Fetch/Compare 事实处理。
 - 目标专利、公开日等于或晚于 `prior_art_cutoff_date` 的文献、`judge` 指定排除的 D1/D2 不得进入候选队列。
 
 ## 用户直接指定的对比专利
@@ -70,12 +74,12 @@ candidate can contribute to a Compare/Judge chain.
 禁止用含糊的 `sufficient_evidence_collected`。受控终止原因：`full_coverage_doc_found` / `coverage_complete_no_more_direction` / `stagnation_with_incomplete_coverage` / `max_rounds_with_incomplete_coverage` / `max_rounds_with_search_direction_remaining` / `tool_failure`。其中 `max_rounds_with_search_direction_remaining` 表示必要语义已检索覆盖但预算耗尽仍有未命中的进一步方向，不等于 coverage blocker。
 
 `coverage_complete` 至少满足：
-- contract-5 新建 selected gap patent round 必须由 state-owned `current_patent_gap_round_id` 明确指向唯一 `round_NNN` entry；当前 direct EPO entry 必须是 `source: patent`、`search_goal: gap_search`、`retrieval_contract_version: 4`，并唯一反向绑定 selected v4 `search_task_key` / `screen_task_key`。validator 对每个 authoritative round 都要求 selected Search/Screen 版本匹配其 marker（marker4 为 v4；历史 marker3 为 v3，显式 legacy marker2 为 v2），非 selected attempt 保持 v2/v3 兼容；validator 只用这个 state pointer 选择当前轮，绝不按序号、dict 顺序、attempt 名或 result.round_id 推导；result.round_id 只能与权威 round 相等。历史 artifact 可读不等于当前覆盖完成，不能单独证明当前检索覆盖完成；state 只有在该 pointer 指向 marker4 并闭合 selected Search/Screen v4 时才可宣称当前 gap 已完成。
-- 当前 selected direct EPO v4 的 accepted query 必须引用 EPO MCP 新 raw `SearchOutput`：`evidence_schema_version: 3`、`request.original_keywords`、`request.normalized_cql`、`request.cutoff`、`request.max_results`、`request.output_path`、tool-generated `query_id`/`query_sha256`/`request_sha256`、`results[*].rank`、`total_results` 和 `range`；Search 的 `evidence_file`/`raw_sha256` 必须与一次读取的 raw path/bytes 完全匹配，历史 v2 raw 不倒读该 schema。历史 EPO fallback v3 保留同一 raw evidence contract，但只读使用。
+- contract-5 新建 selected gap patent round 必须由 state-owned `current_patent_gap_round_id` 明确指向唯一 `round_NNN` entry；当前 direct EPO entry 必须是 `source: patent`、`search_goal: gap_search`、`retrieval_contract_version: 4`，并唯一反向绑定 selected v4 `search_task_key` / 有序 `screen_task_keys`（旧策略保留单数指针）。validator 对每个 authoritative round 都要求 selected Search/Screen 版本匹配其 marker（marker4 为 v4；历史 marker3 为 v3，显式 legacy marker2 为 v2），非 selected attempt 保持 v2/v3 兼容；validator 只用这个 state pointer 选择当前轮，绝不按序号、dict 顺序、attempt 名或 result.round_id 推导；result.round_id 只能与权威 round 相等。历史 artifact 可读不等于当前覆盖完成，不能单独证明当前检索覆盖完成；state 只有在该 pointer 指向 marker4 并闭合 selected Search/Screen v4 时才可宣称当前 gap 已完成。
+- 当前 selected direct EPO v4 的 accepted query 必须引用 EPO MCP 的真实 `SearchOutput`：`evidence_schema_version: 3`、`request.original_keywords`、`request.normalized_cql`、`request.cutoff`、`request.max_results`、`request.output_path`、tool-generated `query_id`、`results[*].id/title/abstract/rank`、`total_results` 和 `range`，续取时同时绑定 `start_position`、`retrieved_through` 和实际 `provider_calls_used`。新 `screen_batches_320_v1` 按公开号、路径、CQL、cutoff、读取位置和结果绑定，不要求额外 `raw_sha256`，也不新增 query/request hash 接受门。旧 `bounded_window_v1`、无 marker 及 EPO fallback v3 仍按自身历史哈希合同只读校验。
 - selected `feature` 为 `retrieval_contract_version: 3`、`feature_scope: "claim_only"` 且每个 F 的 `claim_quote` 已通过 `task_info.json.claims` 锚定校验；selected `search` / `screen` 必须匹配权威 round marker。既有 Feature v2/`attempt_legacy_001` 可继续提供历史候选与证据，但不能启动新的检索链或单独证明当前检索覆盖完成。
 - `search` 的 accepted CQL 覆盖分母是 authoritative `retrieval_target_feature_ids`；当前 v4 缺失或非法时契约失败，不得回退完整 `target_features`。历史 v3 同样要求显式 retrieval subset。显式 carrier 不因不进入检索式而制造 `unsearched_essential_feature_ids`。完整 route 仍保留作法律 provenance，由 `claim_relations`/Judge 审查方法到装置、介质、产品的对应限制。
 - `search` 的 `covered_feature_ids`、`screen` 的 `coverage_observations` 交叉检查后，不存在 accepted query 未覆盖、ungrounded/narrowing 或 unavailable/unassessed/provider 缺证等质量障碍；compare 的 `unmatched_features` / `partially_matched_features` / `feature_matrix` 仅记录单篇披露事实。它们只有在形成且预算内仍授权的检索方向时才写 `search_work_pending`，受控 stagnation/max budget 可完成并记录 termination/局限。
-- 机器翻译表达轨与地道英文表达轨均有 accepted 查询，且核心词组实质不同；novelty search 还须有 accepted 功能链查询。
+- 新 `screen_batches_320_v1` 的 machine/native/functional 轨道诊断用于提示检索方向，缺少某轨不单独拒绝有效候选窗口；未尝试方向和真实表达重合必须如实记录，不能伪造差异或宣称已覆盖全部方向。历史策略保留原轨道要求。
 - 至少一条 accepted 召回查询不以 CPC/IPC 为必要条件；至少一条 accepted 查询保持权利要求概念的原始抽象层级，不由下位实现、实施例或推定代理词收窄。
 - `screen.coverage_observations.ungrounded_covered_feature_ids` 为空；不能用宽泛技术主题词隐含覆盖具体特征。
 - `screen` 未指出仍有未检索的关键特征簇，且未要求继续 `novelty_search`。
@@ -93,7 +97,7 @@ candidate can contribute to a Compare/Judge chain.
 
 `gap_search` 不是 `novelty_search` 结束后的独立流程，也不是 `judge` 参与的普通循环。它由 `search_work_pending=true` 授权，专利来源最多 2 轮，可与后续 `novelty_search` 补覆盖 round 并行。每轮根据 selected screen/compare 的 `unsearched_essential_feature_ids`、`gap_features_for_search` 确定方向；`unmatched_features`、`partially_matched_features` 和 `feature_matrix` 仅描述单篇文献事实。上述 ID 必须存在于 selected claim-only Feature；不得把说明书内容新增为 gap 特征。`confirmed_partial` 只判断单篇文献能否作为 D1/组合基础，不控制 gap 是否存在。只有 `search_work_pending=false`，或优先论文已完整覆盖并记录 `reason: "covered_by_preferred_source"` 时，专利 gap 才可写 `not_needed`。
 
-`gap_search` 的候选准入可以基于摘要代理线索：摘要出现代理特征，且该代理特征在技术场景下合理可能导向目标缺口特征时，`screen` 可将文献放入 `optional_fulltext` 或 `need_fulltext`。是否真正公开目标缺口特征只能由 `fetch` / `compare` 在全文阶段确认，不得因摘要未明示就提前排除。
+`gap_search` 的候选准入可以基于摘要代理线索：摘要出现代理特征，且该代理特征在技术场景下合理可能导向目标缺口特征时，`screen` 可按相关强度将文献放入 `optional_fulltext` 或 `need_fulltext`；新策略中仅有探索线索的候选进入 `optional_fulltext`，统一适用上述整轮最多 2 篇的选择规则。是否真正公开目标缺口特征只能由 `fetch` / `compare` 在全文阶段确认，不得因摘要未明示就提前排除。
 
 ### Gap Source Routing
 
@@ -157,13 +161,13 @@ Search/Screen 泛推已覆盖。
 
 ### 当前直接 EPO gap round（Search/Screen v4）
 
-当前 contract-5 的 patent `gap_search` 使用直接 EPO v4。协调者只能在 `workflow_state.json` 中登记并选择 `retrieval_contract_version: 4` 的 round：`current_patent_gap_round_id` 必须指向唯一 `round_NNN` entry，entry 的 `source` 为 `patent`、`search_goal` 为 `gap_search`，并反向绑定本轮 selected `search_task_key` / `screen_task_key`。Search 只提供当前 attempt 的工具生成 EPO raw evidence 和独立 semantic handoff；协调者完成 ledger 原子事务后执行 `scripts/assemble_search_v4_draft.py` 及其专用 preflight/publish 门，Search 不执行这些机械命令。selected Search 必须由上述 assembler 从 semantic handoff 和当前 attempt 的 EPO raw evidence 生成；selected Screen 必须使用 `.codex/result-templates/screen-v4-epo.json`。v2/v3 结果仍可读取，但不能冒充当前 v4 round。
+当前 contract-5 的 patent `gap_search` 使用直接 EPO v4。协调者只能在 `workflow_state.json` 中登记并选择 `retrieval_contract_version: 4` 的 round：`current_patent_gap_round_id` 必须指向唯一 `round_NNN` entry，entry 的 `source` 为 `patent`、`search_goal` 为 `gap_search`，并反向绑定本轮 selected `search_task_key` / 有序 `screen_task_keys`（旧策略保留单数指针）。Search 只提供当前 attempt 的工具生成 EPO raw evidence 和独立 semantic handoff；协调者完成 ledger 原子事务后执行 `scripts/assemble_search_v4_draft.py` 及其专用 preflight/publish 门，Search 不执行这些机械命令。selected Search 必须由上述 assembler 从 semantic handoff 和当前 attempt 的 EPO raw evidence 生成；selected Screen 必须使用 `.codex/result-templates/screen-v4-epo.json`。v2/v3 结果仍可读取，但不能冒充当前 v4 round。
 
-v4 的 Search 只调用 EPO `search_patents`，每个 query 的 `output_file` 是当前 Search attempt `evidence/` 下的不可变 task-local 路径，且 `max_results` 不超过 80；最多 6 个 provider calls。Search result 的 `search_queries.epo` 和 `epo_calls` 必须逐条绑定 `evidence_schema_version: 3` 的 EPO `SearchOutput`，包括 normalized CQL、cutoff、output path、query/request/raw SHA-256、结果 rank、total 和 range。1–80 条结果为 accepted，合法 0 条为 completed/zero-result；over-limit 和 typed `provider_failure` / `transport_failure` / `service_failure` 不得贡献候选。失败 raw 必须保留空 results、`total_results: 0` 和 `range: "1-0"`；typed failure 自身不贡献候选，也不会单独把含有 accepted query 的 mixed round 标为非实质轮次。生产 assembler/validator 依据 accepted EPO query 汇总设置本轮 `business_round_completed` / `substantive_round_completed`：至少一个 accepted query 时为 true，全部 query 均为 failure、zero-result 或 over-limit 时为 false。
+v4 的 Search 只调用 EPO `search_patents`，每个窗口的 `output_file` 是当前 Search attempt `evidence/` 下的独立路径，单次最多 160，整轮最多 320 个去重公开号、6 次实际 provider range 请求。调用前为 `max_results>100` 预留两次请求，剩一次时传 `max_results<=100`。semantic handoff 以 `cql` 和可选 `start_position`（默认 1）选择对应 raw；assembler 从真实 `SearchOutput` 绑定 query ID、cutoff、路径、结果 rank、总数、读取位置及计数。新策略不要求额外 raw 文件哈希，公开号是候选身份和去重依据；历史哈希合同仍兼容读取。每条窗口的 `truncated` 由 `total_results > retrieved_through` 派生，整轮同 CQL 连续已读范围合并后再判断剩余未读结果。第二段失败保留首段及 `continuation_error`，合法 0 条为 completed/zero-result，typed failure 自身不贡献候选。 若后续工具调用因空参数/invalid-JSON 返回 `EPO_EMPTY_ARGUMENT_EOF`，协调者在 assembler 前把该真实失败登记到 running attempt 的 `failure`，保留 `preserved_valid_evidence: true` 和实际 `provider_calls_used`；assembler 生成本地 runtime receipt，已有 accepted raw 对应 `partial/accepted`，不虚增未发出的 EPO 请求。至少一个 accepted query 时，assembler 才将本轮 `business_round_completed` / `substantive_round_completed` 设为 true；全部 failure/zero-result 时为 false。
 
 v4 Search 顶层不写 `patsnap_queries`、`patsnap_calls`、`enrichment_manifest` 或 `fallback_reason`。有 accepted query 才能将该业务轮计入 substantive round；无 accepted 的 EPO failure/zero-result attempt 保留 checkpoint 后由协调者按 route 规则决定是否重试或切换来源，不能伪造 fallback。
 
-Screen v4 只能从 selected Search v4 的 accepted raw evidence 建立第一 occurrence 的候选 ranking；失败和 zero-result query 不进 ranking，跨 query duplicate 只保留第一处，空摘要或 provider no record 进入 `unassessed`/unavailable exclusion。`candidate_rankings[*].candidate_key` 必须逐字复用 EPO raw `results[*].id`，全文队列 pointer 回指当前 Screen result。Screen 不调用摘要工具；`coverage_observations`、`re_search_needed` 和 canonical summary 必须由 selected Search diagnostics 与实际候选分区推导。Search/Screen 成功发布后才可进入同轮 `fetch -> compare`，再形成 `a_confirmation`。
+Screen v4 的候选由 `scripts/prepare_screen_batch.py` 从 selected Search 的 accepted raw 顺序提取、按公开号稳定去重并分割。Search 的 draft/publish/selection 不依赖尚未确定的 Screen 批数；协调者在 Search selected 后运行 `--task {workspace_root} --round-id {round_id} --plan`，按输出登记有序 `screen_task_keys` 和各 attempt，再逐批运行 `--task {workspace_root} --task-key {screen_task_key} --attempt-id {attempt_id}`，将返回的完整 `input_files` 同步登记到对应 attempt 与精确 running marker 后并行启动：保留 Feature/task-info/previous Compare，并必须包含 selected Search 的 `search_result_file`（`c_result_file`）及本批 `candidate_input_file`，不能因只读 Search 的紧凑元数据而省略该输入指针。每批最多 80，整轮最多四批，最后一批处理余数；每个 Screen 的候选摘要只读取本批输入，另用脚本提取 selected Search 的身份、目标、查询来源及 diagnostics，并读取指定 Feature/task info/previous Compare；不得把整轮 raw 或其他批次摘要载入上下文。候选 `candidate_key` 逐字复用 EPO raw ID，本批输入保留 raw 的 `publication_date` 及存在时的不可用状态；空摘要或 provider no record 进入 `unassessed`/unavailable exclusion，不能省略。所有批次合起来必须恰好覆盖候选并集。每批独立保留结果与 Fetch/Compare 的 `d_result_file`，协调者只汇总精简判断/队列，不再阅读全文摘要，不新增汇总 Screen agent。Screen 不调用摘要工具；`coverage_observations`、`re_search_needed` 和 canonical summary 由 Search diagnostics 与本批实际分区推导。兄弟批次未全部 selected 时不得关闭轮次；各批按原 Fetch/Compare 屏障完成后形成 `a_confirmation`。
 
 v4 Search 的草稿必须由上述 assembler 生成，并由 EPO Search 合同规定的、当前实现已核验的专用校验/发布门完成；本节不指定未经核验的 `prepare_agent_result.py --init/--publish` 命令。发布门必须继续绑定同一 `workspace_root`、`task_key`、`attempt_id` 和 `result.preflight.json`，并在正式 `result.json` 可被选择前完成 state/attempt 身份、raw evidence、round marker 和输出哈希校验。
 

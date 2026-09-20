@@ -1,0 +1,1120 @@
+{
+  "adapter_regressions": [
+    {
+      "case_id": "xml_original_after_zero_fix",
+      "cutoff": "20220816",
+      "failure_class": null,
+      "provider_response_retained": true,
+      "provider_status": "ok",
+      "query": "(ta=XML prox/distance<=8 ta=rule*) AND (ta=cach* prox/distance<=8 ta=memory)",
+      "raw_file": ".local/epo-probe/workspace/xml_original_after_zero_fix/evidence/13ade0629bf76d9d7fca7e13722939821a8c54786f26bb24791e7ca879675090.json",
+      "raw_sha256": "152a55304d01f82cbfd3f490ade0b2865c3785ee5ea9a2875fcfe33c5f845b53",
+      "returned_results": 0,
+      "total_results": 0
+    },
+    {
+      "case_id": "ui_original_after_zero_fix",
+      "cutoff": "20221024",
+      "failure_class": null,
+      "provider_response_retained": true,
+      "provider_status": "ok",
+      "query": "(ta=\"application interface\" prox/distance<=8 ta=form) AND (ta=edit* prox/distance<=8 ta=form) AND (ta=submit* prox/distance<=10 ta=adjust*)",
+      "raw_file": ".local/epo-probe/workspace/ui_original_after_zero_fix/evidence/7f07c370dab62f049c45e635c05e2409ad5576fab67af37bb299958b0b5d452f.json",
+      "raw_sha256": "4e9b0b0786d812e34f3fcb51d919002da187961436ccf7f21102a710bbdb8657",
+      "returned_results": 0,
+      "total_results": 0
+    }
+  ],
+  "completeness": {
+    "all_proposed_queries_with_known_hit": 9,
+    "balanced_window": {
+      "known_hit_count": 4,
+      "max_results_per_query": 20,
+      "policy_status": "superseded: observations only, not the current default",
+      "query_count": 4,
+      "query_ids": [
+        "balanced_oa_graph_partition_relation",
+        "balanced_oa_report_sources_relation",
+        "balanced_ui_interface_relation",
+        "balanced_xml_proxy"
+      ],
+      "returned_total": 54,
+      "round_unique_cap": 80
+    },
+    "comparison_role_counts": {
+      "baseline": 3,
+      "diagnostic_index_lookup": 3,
+      "failed_exploration": 7,
+      "proposed": 5,
+      "proposed_balanced_window": 4
+    },
+    "diagnostic_index_rows_with_known_hit": 3,
+    "evidence_files_read": 22,
+    "evidence_result_count_total": 769,
+    "final_proposed_queries": [
+      "oa_report_sources",
+      "oa_report_sources_relation",
+      "oa_graph_partition_relation",
+      "xml_proxy",
+      "ui_interface_relation"
+    ],
+    "proposed_balanced_window_queries_with_known_hit": 4,
+    "proposed_queries_with_known_hit": 5,
+    "provider_status_counts": {
+      "ok": 20,
+      "provider_failure": 2
+    },
+    "result_bucket_counts": {
+      "0": 2,
+      "1-80": 12,
+      ">80": 8
+    },
+    "rows_emitted": 22,
+    "summary_files_read": 22
+  },
+  "current_candidate_policy": {
+    "initial_candidate_budget": 160,
+    "max_screen_batches": 4,
+    "name": "screen_batches_320_v1",
+    "round_unique_cap": 320,
+    "screen_batch_size": 80
+  },
+  "experiments": [
+    {
+      "case_id": "oa_baseline",
+      "comparison_role": "baseline",
+      "cutoff": "20230210",
+      "evidence_count": 3,
+      "evidence_file": ".local/epo-probe/workspace/oa_baseline/evidence/75f84149550accdb6ad50876c625dda0226788ab188242fcd83ea0df727bf56f.json",
+      "evidence_sha256": "7727bf3ff2a4d53444e232b93f8cdf7066ffbe83134335c35e8241d85e27e811",
+      "failure_class": null,
+      "gold_annotation": "oa_known_citation",
+      "gold_publication_ids": [
+        "CN112527848A",
+        "CN112699134A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 0,
+      "known_hits": [],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "(ta=data prox/distance<=3 ta=node*) AND (ta=report* prox/distance<=3 ta=generat*) AND (ta=business prox/distance<=3 ta=data)",
+      "raw_file": ".local/epo-probe/workspace/oa_baseline/evidence/75f84149550accdb6ad50876c625dda0226788ab188242fcd83ea0df727bf56f.json",
+      "raw_sha256": "7727bf3ff2a4d53444e232b93f8cdf7066ffbe83134335c35e8241d85e27e811",
+      "request_sha256": "75f84149550accdb6ad50876c625dda0226788ab188242fcd83ea0df727bf56f",
+      "result_bucket": "1-80",
+      "retrieval_success": false,
+      "returned": 3,
+      "summary_file": ".local/recall-experiments/oa_baseline-summary.json",
+      "summary_sha256": "2e35bcf3fa7bb3e1b29fbd27ce2292522f646d567f261745e02c5985050e4f74",
+      "total": 3,
+      "truncated": false
+    },
+    {
+      "case_id": "oa_concept",
+      "comparison_role": "failed_exploration",
+      "cutoff": "20230210",
+      "evidence_count": 80,
+      "evidence_file": ".local/epo-probe/workspace/oa_concept/evidence/1e9e3fc002e27b9190608ff8c9114f42dae5ef4b9357586caa8d0a09180fb3f1.json",
+      "evidence_sha256": "524fa0473ace52b6e0265277f9e24f47685d520a8bc5e2572e338a91732a11fc",
+      "failure_class": null,
+      "gold_annotation": "oa_known_citation",
+      "gold_publication_ids": [
+        "CN112527848A",
+        "CN112699134A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 0,
+      "known_hits": [],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "ta=report* AND (ta=graph OR ta=dependen* OR ta=lineage)",
+      "raw_file": ".local/epo-probe/workspace/oa_concept/evidence/1e9e3fc002e27b9190608ff8c9114f42dae5ef4b9357586caa8d0a09180fb3f1.json",
+      "raw_sha256": "524fa0473ace52b6e0265277f9e24f47685d520a8bc5e2572e338a91732a11fc",
+      "request_sha256": "1e9e3fc002e27b9190608ff8c9114f42dae5ef4b9357586caa8d0a09180fb3f1",
+      "result_bucket": ">80",
+      "retrieval_success": false,
+      "returned": 80,
+      "summary_file": ".local/recall-experiments/oa_concept-summary.json",
+      "summary_sha256": "77a62953b64fc838c17fc1e90e0e41aec19c6e734c39db364adf792b1c1634ed",
+      "total": 3954,
+      "truncated": true
+    },
+    {
+      "case_id": "oa_graph_lookup",
+      "comparison_role": "failed_exploration",
+      "cutoff": "20230210",
+      "evidence_count": 80,
+      "evidence_file": ".local/epo-probe/workspace/oa_graph_lookup/evidence/3d7d31edb0571c4284b9a8542faf46850aafb6ea818f9894f9c7e90c3a12c891.json",
+      "evidence_sha256": "e5f1d2708c7ac902d31e0f034e4a88d09c2e1eda4544072808ab94abf782fbc5",
+      "failure_class": null,
+      "gold_annotation": "oa_known_citation",
+      "gold_publication_ids": [
+        "CN112527848A",
+        "CN112699134A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 0,
+      "known_hits": [],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "ta=graph AND ta=quer* AND ta=stor*",
+      "raw_file": ".local/epo-probe/workspace/oa_graph_lookup/evidence/3d7d31edb0571c4284b9a8542faf46850aafb6ea818f9894f9c7e90c3a12c891.json",
+      "raw_sha256": "e5f1d2708c7ac902d31e0f034e4a88d09c2e1eda4544072808ab94abf782fbc5",
+      "request_sha256": "3d7d31edb0571c4284b9a8542faf46850aafb6ea818f9894f9c7e90c3a12c891",
+      "result_bucket": ">80",
+      "retrieval_success": false,
+      "returned": 80,
+      "summary_file": ".local/recall-experiments/oa_graph_lookup-summary.json",
+      "summary_sha256": "68774cc41fd501d4c5f75513d4d6883031a5fb92ea5645dfbf54c89f2aec0be3",
+      "total": 1846,
+      "truncated": true
+    },
+    {
+      "case_id": "oa_graph_partition",
+      "comparison_role": "failed_exploration",
+      "cutoff": "20230210",
+      "evidence_count": 80,
+      "evidence_file": ".local/epo-probe/workspace/oa_graph_partition/evidence/6d5c70cd75d886958b055cfff38d7489f6b968334b4ad7e47b96f16cc134b9e9.json",
+      "evidence_sha256": "e73b943ae4e2f9d21d4381e031de50643295047a2026892b8d48325646d1e16b",
+      "failure_class": null,
+      "gold_annotation": "oa_known_citation",
+      "gold_publication_ids": [
+        "CN112527848A",
+        "CN112699134A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 0,
+      "known_hits": [],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "ta=graph AND ta=quer* AND (ta=subgraph* OR (ta=sub prox/distance<=1 ta=graph*))",
+      "raw_file": ".local/epo-probe/workspace/oa_graph_partition/evidence/6d5c70cd75d886958b055cfff38d7489f6b968334b4ad7e47b96f16cc134b9e9.json",
+      "raw_sha256": "e73b943ae4e2f9d21d4381e031de50643295047a2026892b8d48325646d1e16b",
+      "request_sha256": "6d5c70cd75d886958b055cfff38d7489f6b968334b4ad7e47b96f16cc134b9e9",
+      "result_bucket": ">80",
+      "retrieval_success": false,
+      "returned": 80,
+      "summary_file": ".local/recall-experiments/oa_graph_partition-summary.json",
+      "summary_sha256": "5061b9a01596ca5db63e20374b82e249408f657f88fcf1f58e451cef980d4b14",
+      "total": 314,
+      "truncated": true
+    },
+    {
+      "case_id": "oa_graph_partition_relation",
+      "comparison_role": "proposed",
+      "cutoff": "20230210",
+      "evidence_count": 64,
+      "evidence_file": ".local/epo-probe/workspace/oa_graph_partition_relation/evidence/5d55199ef707a10eab2d3703928009f9e7323002a88a46ebd3a7c348a076f50d.json",
+      "evidence_sha256": "52bdcd98766a1d5ecb021396e183e8bf18ef6fbaa34d8f6d79ab5d3e56e8fa4f",
+      "failure_class": null,
+      "gold_annotation": "oa_known_citation",
+      "gold_publication_ids": [
+        "CN112527848A",
+        "CN112699134A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 1,
+      "known_hits": [
+        "CN112699134A"
+      ],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "ta=graph AND ta=database AND ta=quer* AND (ta=partition* OR ta=subdiv* OR ta=divid*)",
+      "raw_file": ".local/epo-probe/workspace/oa_graph_partition_relation/evidence/5d55199ef707a10eab2d3703928009f9e7323002a88a46ebd3a7c348a076f50d.json",
+      "raw_sha256": "52bdcd98766a1d5ecb021396e183e8bf18ef6fbaa34d8f6d79ab5d3e56e8fa4f",
+      "request_sha256": "5d55199ef707a10eab2d3703928009f9e7323002a88a46ebd3a7c348a076f50d",
+      "result_bucket": "1-80",
+      "retrieval_success": true,
+      "returned": 64,
+      "summary_file": ".local/recall-experiments/oa_graph_partition_relation-summary.json",
+      "summary_sha256": "51351f2511b568564763a008b86d742c9e798fb0adc1d9a2fa136c8a7a60fc5d",
+      "total": 64,
+      "truncated": false
+    },
+    {
+      "case_id": "oa_index_check",
+      "comparison_role": "diagnostic_index_lookup",
+      "cutoff": "20230210",
+      "evidence_count": 2,
+      "evidence_file": ".local/epo-probe/workspace/oa_index_check/evidence/a0d71f26c199b82bdb9a44e755b59794d0a00c64c573c9ff1f92d452a2f6ee22.json",
+      "evidence_sha256": "2784c69f95d8fe04f65f7ad1b4b6538bb0974ef954bbd9fc9561d3da9f2b78a5",
+      "failure_class": null,
+      "gold_annotation": "oa_known_citation",
+      "gold_publication_ids": [
+        "CN112527848A",
+        "CN112699134A"
+      ],
+      "index_lookup_only": true,
+      "known_hit_count": 2,
+      "known_hits": [
+        "CN112527848A",
+        "CN112699134A"
+      ],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "pn=CN112527848 OR pn=CN112699134",
+      "raw_file": ".local/epo-probe/workspace/oa_index_check/evidence/a0d71f26c199b82bdb9a44e755b59794d0a00c64c573c9ff1f92d452a2f6ee22.json",
+      "raw_sha256": "2784c69f95d8fe04f65f7ad1b4b6538bb0974ef954bbd9fc9561d3da9f2b78a5",
+      "request_sha256": "a0d71f26c199b82bdb9a44e755b59794d0a00c64c573c9ff1f92d452a2f6ee22",
+      "result_bucket": "1-80",
+      "retrieval_success": false,
+      "returned": 2,
+      "summary_file": ".local/recall-experiments/oa_index_check-summary.json",
+      "summary_sha256": "451e80ab67004c900a04b2e95c91c69851b6fe46171980627c24c76a5a13820c",
+      "total": 2,
+      "truncated": false
+    },
+    {
+      "case_id": "oa_report_sources",
+      "comparison_role": "proposed",
+      "cutoff": "20230210",
+      "evidence_count": 80,
+      "evidence_file": ".local/epo-probe/workspace/oa_report_sources/evidence/5b8787813a044b34d44d4a9098d41759db74d2e4dad4aa5ee57429e3b668d54c.json",
+      "evidence_sha256": "5b6aa3c2e61b3bec23a614564369868096261e5e6ffa00add46742013b4d01f6",
+      "failure_class": null,
+      "gold_annotation": "oa_known_citation",
+      "gold_publication_ids": [
+        "CN112527848A",
+        "CN112699134A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 1,
+      "known_hits": [
+        "CN112527848A"
+      ],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "ta=report* AND ta=source* AND ta=task*",
+      "raw_file": ".local/epo-probe/workspace/oa_report_sources/evidence/5b8787813a044b34d44d4a9098d41759db74d2e4dad4aa5ee57429e3b668d54c.json",
+      "raw_sha256": "5b6aa3c2e61b3bec23a614564369868096261e5e6ffa00add46742013b4d01f6",
+      "request_sha256": "5b8787813a044b34d44d4a9098d41759db74d2e4dad4aa5ee57429e3b668d54c",
+      "result_bucket": ">80",
+      "retrieval_success": true,
+      "returned": 80,
+      "summary_file": ".local/recall-experiments/oa_report_sources-summary.json",
+      "summary_sha256": "cfb42c22a359640e8e05f4c5317e21189af1de718f5eaebeb7be40593595123a",
+      "total": 297,
+      "truncated": true
+    },
+    {
+      "case_id": "oa_report_sources_relation",
+      "comparison_role": "proposed",
+      "cutoff": "20230210",
+      "evidence_count": 11,
+      "evidence_file": ".local/epo-probe/workspace/oa_report_sources_relation/evidence/bffc11b422f5f627d80bf4e7678b788367840e27277c1c85424d86e12106bfab.json",
+      "evidence_sha256": "2ef2bd31764a2cfbad0496b3990eae19fc2ae620d721ad5837f44e91a19c65ed",
+      "failure_class": null,
+      "gold_annotation": "oa_known_citation",
+      "gold_publication_ids": [
+        "CN112527848A",
+        "CN112699134A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 1,
+      "known_hits": [
+        "CN112527848A"
+      ],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "ta=report* AND (ta=source* prox/distance<=5 ta=associat*) AND ta=task*",
+      "raw_file": ".local/epo-probe/workspace/oa_report_sources_relation/evidence/bffc11b422f5f627d80bf4e7678b788367840e27277c1c85424d86e12106bfab.json",
+      "raw_sha256": "2ef2bd31764a2cfbad0496b3990eae19fc2ae620d721ad5837f44e91a19c65ed",
+      "request_sha256": "bffc11b422f5f627d80bf4e7678b788367840e27277c1c85424d86e12106bfab",
+      "result_bucket": "1-80",
+      "retrieval_success": true,
+      "returned": 11,
+      "summary_file": ".local/recall-experiments/oa_report_sources_relation-summary.json",
+      "summary_sha256": "75ca1ab8779494c24b038cac3e1da7da75d06c706d5cad607b2e84e91a785333",
+      "total": 11,
+      "truncated": false
+    },
+    {
+      "case_id": "ui_concepts",
+      "comparison_role": "failed_exploration",
+      "cutoff": "20221024",
+      "evidence_count": 67,
+      "evidence_file": ".local/epo-probe/workspace/ui_concepts/evidence/808da0d8dcf71929f164bbcc2d873d146b9c379a43f2a21e698f6f37d6db3bad.json",
+      "evidence_sha256": "b62b4e3cff4453f14899cf4d9b201a089f058abe2f84cd2a4feede309efb2907",
+      "failure_class": null,
+      "gold_annotation": "selected_compare_partial_relevance",
+      "gold_publication_ids": [
+        "CN112395840A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 0,
+      "known_hits": [],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "ta=spreadsheet* AND (ta=bind* OR ta=synchron*)",
+      "raw_file": ".local/epo-probe/workspace/ui_concepts/evidence/808da0d8dcf71929f164bbcc2d873d146b9c379a43f2a21e698f6f37d6db3bad.json",
+      "raw_sha256": "b62b4e3cff4453f14899cf4d9b201a089f058abe2f84cd2a4feede309efb2907",
+      "request_sha256": "808da0d8dcf71929f164bbcc2d873d146b9c379a43f2a21e698f6f37d6db3bad",
+      "result_bucket": "1-80",
+      "retrieval_success": false,
+      "returned": 67,
+      "summary_file": ".local/recall-experiments/ui_concepts-summary.json",
+      "summary_sha256": "aca6d0216aa1e2309dc832a85ed4a762168bb3fa4a982ae54d90ec504d6c0db8",
+      "total": 67,
+      "truncated": false
+    },
+    {
+      "case_id": "ui_index_check",
+      "comparison_role": "diagnostic_index_lookup",
+      "cutoff": "20221024",
+      "evidence_count": 1,
+      "evidence_file": ".local/epo-probe/workspace/ui_index_check/evidence/b5e0dab2991570a80505d403a337ac2c64c46891843931659bd4ac0c7e3fe278.json",
+      "evidence_sha256": "4a8390b821feb74051eb5554ca2b7eb1c4b86be35eb5eada0c8715c0e7f7a6a1",
+      "failure_class": null,
+      "gold_annotation": "selected_compare_partial_relevance",
+      "gold_publication_ids": [
+        "CN112395840A"
+      ],
+      "index_lookup_only": true,
+      "known_hit_count": 1,
+      "known_hits": [
+        "CN112395840A"
+      ],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "pn=CN112395840",
+      "raw_file": ".local/epo-probe/workspace/ui_index_check/evidence/b5e0dab2991570a80505d403a337ac2c64c46891843931659bd4ac0c7e3fe278.json",
+      "raw_sha256": "4a8390b821feb74051eb5554ca2b7eb1c4b86be35eb5eada0c8715c0e7f7a6a1",
+      "request_sha256": "b5e0dab2991570a80505d403a337ac2c64c46891843931659bd4ac0c7e3fe278",
+      "result_bucket": "1-80",
+      "retrieval_success": false,
+      "returned": 1,
+      "summary_file": ".local/recall-experiments/ui_index_check-summary.json",
+      "summary_sha256": "6bd022b674158a701e052413654ad905c4b6b118856f2e9ecc72229b603334ab",
+      "total": 1,
+      "truncated": false
+    },
+    {
+      "case_id": "ui_interface_relation",
+      "comparison_role": "proposed",
+      "cutoff": "20221024",
+      "evidence_count": 3,
+      "evidence_file": ".local/epo-probe/workspace/ui_interface_relation/evidence/47b311d2ef258604d8fdae86b28eb24f40673f03ea8c1ea40473c1275dc1031a.json",
+      "evidence_sha256": "9d2f949739c70978eb507accaffad2c28c5420f66604aa72e8aa4e08e03f4e41",
+      "failure_class": null,
+      "gold_annotation": "selected_compare_partial_relevance",
+      "gold_publication_ids": [
+        "CN112395840A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 1,
+      "known_hits": [
+        "CN112395840A"
+      ],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "(ta=main prox/distance<=3 ta=interfac*) AND (ta=edit* prox/distance<=3 ta=interfac*) AND ta=table",
+      "raw_file": ".local/epo-probe/workspace/ui_interface_relation/evidence/47b311d2ef258604d8fdae86b28eb24f40673f03ea8c1ea40473c1275dc1031a.json",
+      "raw_sha256": "9d2f949739c70978eb507accaffad2c28c5420f66604aa72e8aa4e08e03f4e41",
+      "request_sha256": "47b311d2ef258604d8fdae86b28eb24f40673f03ea8c1ea40473c1275dc1031a",
+      "result_bucket": "1-80",
+      "retrieval_success": true,
+      "returned": 3,
+      "summary_file": ".local/recall-experiments/ui_interface_relation-summary.json",
+      "summary_sha256": "3476702b85071c502cca217fbabde0ed2ed87bcdac616ad50829be9bb3292011",
+      "total": 3,
+      "truncated": false
+    },
+    {
+      "case_id": "ui_original",
+      "comparison_role": "baseline",
+      "cutoff": "20221024",
+      "evidence_count": 0,
+      "evidence_file": ".local/epo-probe/workspace/ui_original/evidence/7f07c370dab62f049c45e635c05e2409ad5576fab67af37bb299958b0b5d452f.json",
+      "evidence_sha256": "ddf3868af42492c28ec6834e6c5b6c6ecb084b3824a66c74350df49e7d5588db",
+      "failure_class": "service_failure",
+      "gold_annotation": "selected_compare_partial_relevance",
+      "gold_publication_ids": [
+        "CN112395840A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 0,
+      "known_hits": [],
+      "max_results": 80,
+      "provider_status": "provider_failure",
+      "query": "(ta=\"application interface\" prox/distance<=8 ta=form) AND (ta=edit* prox/distance<=8 ta=form) AND (ta=submit* prox/distance<=10 ta=adjust*)",
+      "raw_file": ".local/epo-probe/workspace/ui_original/evidence/7f07c370dab62f049c45e635c05e2409ad5576fab67af37bb299958b0b5d452f.json",
+      "raw_sha256": "ddf3868af42492c28ec6834e6c5b6c6ecb084b3824a66c74350df49e7d5588db",
+      "request_sha256": "7f07c370dab62f049c45e635c05e2409ad5576fab67af37bb299958b0b5d452f",
+      "result_bucket": "0",
+      "retrieval_success": false,
+      "returned": 0,
+      "summary_file": ".local/recall-experiments/ui_original-summary.json",
+      "summary_sha256": "cb12836a537959a068722dca961d7d59c67be24cfb029f0e692de50d9726f541",
+      "total": 0,
+      "truncated": false
+    },
+    {
+      "case_id": "ui_relation",
+      "comparison_role": "failed_exploration",
+      "cutoff": "20221024",
+      "evidence_count": 80,
+      "evidence_file": ".local/epo-probe/workspace/ui_relation/evidence/3cc1cf23a19921fc2cbe0f883e730421f08de493233c6db774acd66071b49259.json",
+      "evidence_sha256": "64740c058bc3aacf9649c58bc398a93518bde7f527b84b8bbea9ad7b8d3569a1",
+      "failure_class": null,
+      "gold_annotation": "selected_compare_partial_relevance",
+      "gold_publication_ids": [
+        "CN112395840A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 0,
+      "known_hits": [],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "ta=table AND ta=edit* AND ta=interfac*",
+      "raw_file": ".local/epo-probe/workspace/ui_relation/evidence/3cc1cf23a19921fc2cbe0f883e730421f08de493233c6db774acd66071b49259.json",
+      "raw_sha256": "64740c058bc3aacf9649c58bc398a93518bde7f527b84b8bbea9ad7b8d3569a1",
+      "request_sha256": "3cc1cf23a19921fc2cbe0f883e730421f08de493233c6db774acd66071b49259",
+      "result_bucket": ">80",
+      "retrieval_success": false,
+      "returned": 80,
+      "summary_file": ".local/recall-experiments/ui_relation-summary.json",
+      "summary_sha256": "fe6db0abd41b786803afc7a7d5ffb4ec0cde40a2dd7862de6f32bede46a3311e",
+      "total": 626,
+      "truncated": true
+    },
+    {
+      "case_id": "xml_concepts",
+      "comparison_role": "failed_exploration",
+      "cutoff": "20220816",
+      "evidence_count": 3,
+      "evidence_file": ".local/epo-probe/workspace/xml_concepts/evidence/38d0a74f42cf2603cc49e04436a9a89f1c45e787747706d406c075e77689bcf8.json",
+      "evidence_sha256": "5dc731e7d8810a6d91960c31c0e70e95c29f7cd9c0c169b79c7ccd083e82e7db",
+      "failure_class": null,
+      "gold_annotation": "selected_compare_partial_relevance",
+      "gold_publication_ids": [
+        "CN112632943A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 0,
+      "known_hits": [],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "ta=XML AND ta=file AND ta=rule* AND ta=cach*",
+      "raw_file": ".local/epo-probe/workspace/xml_concepts/evidence/38d0a74f42cf2603cc49e04436a9a89f1c45e787747706d406c075e77689bcf8.json",
+      "raw_sha256": "5dc731e7d8810a6d91960c31c0e70e95c29f7cd9c0c169b79c7ccd083e82e7db",
+      "request_sha256": "38d0a74f42cf2603cc49e04436a9a89f1c45e787747706d406c075e77689bcf8",
+      "result_bucket": "1-80",
+      "retrieval_success": false,
+      "returned": 3,
+      "summary_file": ".local/recall-experiments/xml_concepts-summary.json",
+      "summary_sha256": "b43202e80eb885448467f219f0b0015884b2df3caf78ca62c1cd976c2a196272",
+      "total": 3,
+      "truncated": false
+    },
+    {
+      "case_id": "xml_index_check",
+      "comparison_role": "diagnostic_index_lookup",
+      "cutoff": "20220816",
+      "evidence_count": 1,
+      "evidence_file": ".local/epo-probe/workspace/xml_index_check/evidence/a13a75c4f960a957719c4c8e97e0a69708cf0e856d39293cccd569953799008b.json",
+      "evidence_sha256": "461055882ba10469d2f3e02cecbeda7ecc940d5923bb7c118bfd9841f793724f",
+      "failure_class": null,
+      "gold_annotation": "selected_compare_partial_relevance",
+      "gold_publication_ids": [
+        "CN112632943A"
+      ],
+      "index_lookup_only": true,
+      "known_hit_count": 1,
+      "known_hits": [
+        "CN112632943A"
+      ],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "pn=CN112632943",
+      "raw_file": ".local/epo-probe/workspace/xml_index_check/evidence/a13a75c4f960a957719c4c8e97e0a69708cf0e856d39293cccd569953799008b.json",
+      "raw_sha256": "461055882ba10469d2f3e02cecbeda7ecc940d5923bb7c118bfd9841f793724f",
+      "request_sha256": "a13a75c4f960a957719c4c8e97e0a69708cf0e856d39293cccd569953799008b",
+      "result_bucket": "1-80",
+      "retrieval_success": false,
+      "returned": 1,
+      "summary_file": ".local/recall-experiments/xml_index_check-summary.json",
+      "summary_sha256": "2cb620ac7a13a9b23e1fc890e07e0f9b3b03bcfcb44603314a3e0925b7fa8fd4",
+      "total": 1,
+      "truncated": false
+    },
+    {
+      "case_id": "xml_original",
+      "comparison_role": "baseline",
+      "cutoff": "20220816",
+      "evidence_count": 0,
+      "evidence_file": ".local/epo-probe/workspace/xml_original/evidence/13ade0629bf76d9d7fca7e13722939821a8c54786f26bb24791e7ca879675090.json",
+      "evidence_sha256": "d26fcdc889d34654408ee72c5b9a2c791217934f28e6accd5b75d28dbd764ee5",
+      "failure_class": "service_failure",
+      "gold_annotation": "selected_compare_partial_relevance",
+      "gold_publication_ids": [
+        "CN112632943A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 0,
+      "known_hits": [],
+      "max_results": 80,
+      "provider_status": "provider_failure",
+      "query": "(ta=XML prox/distance<=8 ta=rule*) AND (ta=cach* prox/distance<=8 ta=memory)",
+      "raw_file": ".local/epo-probe/workspace/xml_original/evidence/13ade0629bf76d9d7fca7e13722939821a8c54786f26bb24791e7ca879675090.json",
+      "raw_sha256": "d26fcdc889d34654408ee72c5b9a2c791217934f28e6accd5b75d28dbd764ee5",
+      "request_sha256": "13ade0629bf76d9d7fca7e13722939821a8c54786f26bb24791e7ca879675090",
+      "result_bucket": "0",
+      "retrieval_success": false,
+      "returned": 0,
+      "summary_file": ".local/recall-experiments/xml_original-summary.json",
+      "summary_sha256": "64b9222be727f5d135c754b5339fc4f41c545b3e236694587bfa7791c65552df",
+      "total": 0,
+      "truncated": false
+    },
+    {
+      "case_id": "xml_proxy",
+      "comparison_role": "proposed",
+      "cutoff": "20220816",
+      "evidence_count": 80,
+      "evidence_file": ".local/epo-probe/workspace/xml_proxy/evidence/87f0e6469fcb69f20203ebfcffb8e26325de582c3d7ff560ebd70fc5ec723586.json",
+      "evidence_sha256": "894a615eb0de6d992eae2c2e6eacb769e623873105a57676bd34494e36a0bb63",
+      "failure_class": null,
+      "gold_annotation": "selected_compare_partial_relevance",
+      "gold_publication_ids": [
+        "CN112632943A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 1,
+      "known_hits": [
+        "CN112632943A"
+      ],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "ta=template* AND ta=rule* AND (ta=PDF OR ta=Word) AND (ta=extract* OR ta=structur*)",
+      "raw_file": ".local/epo-probe/workspace/xml_proxy/evidence/87f0e6469fcb69f20203ebfcffb8e26325de582c3d7ff560ebd70fc5ec723586.json",
+      "raw_sha256": "894a615eb0de6d992eae2c2e6eacb769e623873105a57676bd34494e36a0bb63",
+      "request_sha256": "87f0e6469fcb69f20203ebfcffb8e26325de582c3d7ff560ebd70fc5ec723586",
+      "result_bucket": ">80",
+      "retrieval_success": true,
+      "returned": 80,
+      "summary_file": ".local/recall-experiments/xml_proxy-summary.json",
+      "summary_sha256": "0500410a991a9a99438107a5c198500caf206cd2563da3841c44d6d57d1e9565",
+      "total": 109,
+      "truncated": true
+    },
+    {
+      "case_id": "xml_rule_parse",
+      "comparison_role": "failed_exploration",
+      "cutoff": "20220816",
+      "evidence_count": 80,
+      "evidence_file": ".local/epo-probe/workspace/xml_rule_parse/evidence/183dd98e982323d46df6bce0211e2474769c37b6655ee39bfb90ff487b78915d.json",
+      "evidence_sha256": "676e980f8dc3111bce382a5d4650dcb40ef053059a062fc10e019a0c03aa8924",
+      "failure_class": null,
+      "gold_annotation": "selected_compare_partial_relevance",
+      "gold_publication_ids": [
+        "CN112632943A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 0,
+      "known_hits": [],
+      "max_results": 80,
+      "provider_status": "ok",
+      "query": "ta=XML AND ta=rule* AND (ta=pars* OR ta=analys*)",
+      "raw_file": ".local/epo-probe/workspace/xml_rule_parse/evidence/183dd98e982323d46df6bce0211e2474769c37b6655ee39bfb90ff487b78915d.json",
+      "raw_sha256": "676e980f8dc3111bce382a5d4650dcb40ef053059a062fc10e019a0c03aa8924",
+      "request_sha256": "183dd98e982323d46df6bce0211e2474769c37b6655ee39bfb90ff487b78915d",
+      "result_bucket": ">80",
+      "retrieval_success": false,
+      "returned": 80,
+      "summary_file": ".local/recall-experiments/xml_rule_parse-summary.json",
+      "summary_sha256": "5f4b549baf279d4de998ec974d73fcd69dc7f502982073d5d611551b9bfc1c4d",
+      "total": 187,
+      "truncated": true
+    },
+    {
+      "case_id": "balanced_oa_graph_partition_relation",
+      "comparison_role": "proposed_balanced_window",
+      "cutoff": "20230210",
+      "evidence_count": 20,
+      "evidence_file": ".local/epo-probe/workspace/balanced_oa_graph_partition_relation/evidence/41d7d93b6255be9ba8ca550f30c96d4f619937bd6eda12a943d94779f8fd1295.json",
+      "evidence_sha256": "dcdf4ad0b0c51cc2ece4204044480fed44387a3038bf7171b92c71f50e7f265c",
+      "failure_class": null,
+      "gold_annotation": "oa_known_citation",
+      "gold_publication_ids": [
+        "CN112527848A",
+        "CN112699134A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 1,
+      "known_hits": [
+        "CN112699134A"
+      ],
+      "max_results": 20,
+      "provider_status": "ok",
+      "query": "ta=graph AND ta=database AND ta=quer* AND (ta=partition* OR ta=subdiv* OR ta=divid*)",
+      "raw_file": ".local/epo-probe/workspace/balanced_oa_graph_partition_relation/evidence/41d7d93b6255be9ba8ca550f30c96d4f619937bd6eda12a943d94779f8fd1295.json",
+      "raw_sha256": "dcdf4ad0b0c51cc2ece4204044480fed44387a3038bf7171b92c71f50e7f265c",
+      "request_sha256": "41d7d93b6255be9ba8ca550f30c96d4f619937bd6eda12a943d94779f8fd1295",
+      "result_bucket": "1-80",
+      "retrieval_success": true,
+      "returned": 20,
+      "summary_file": ".local/recall-experiments/balanced_oa_graph_partition_relation-summary.json",
+      "summary_sha256": "bfade84812039b13ceb54f3dde33dc83b6d15005d8449d4055935e209370d403",
+      "total": 64,
+      "truncated": true
+    },
+    {
+      "case_id": "balanced_oa_report_sources_relation",
+      "comparison_role": "proposed_balanced_window",
+      "cutoff": "20230210",
+      "evidence_count": 11,
+      "evidence_file": ".local/epo-probe/workspace/balanced_oa_report_sources_relation/evidence/c55498bc437ae779d7e7ee1f9f73ad86394d87f599bb560ea4eacbaeb9fa0389.json",
+      "evidence_sha256": "c56bde52a20eed4cfc64db5298f0bed6e00f0c764dec344c9972407e1739cfbb",
+      "failure_class": null,
+      "gold_annotation": "oa_known_citation",
+      "gold_publication_ids": [
+        "CN112527848A",
+        "CN112699134A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 1,
+      "known_hits": [
+        "CN112527848A"
+      ],
+      "max_results": 20,
+      "provider_status": "ok",
+      "query": "ta=report* AND (ta=source* prox/distance<=5 ta=associat*) AND ta=task*",
+      "raw_file": ".local/epo-probe/workspace/balanced_oa_report_sources_relation/evidence/c55498bc437ae779d7e7ee1f9f73ad86394d87f599bb560ea4eacbaeb9fa0389.json",
+      "raw_sha256": "c56bde52a20eed4cfc64db5298f0bed6e00f0c764dec344c9972407e1739cfbb",
+      "request_sha256": "c55498bc437ae779d7e7ee1f9f73ad86394d87f599bb560ea4eacbaeb9fa0389",
+      "result_bucket": "1-80",
+      "retrieval_success": true,
+      "returned": 11,
+      "summary_file": ".local/recall-experiments/balanced_oa_report_sources_relation-summary.json",
+      "summary_sha256": "e3b92aba89ed3b39c58e29b9754e650f1624d1a4c0c69ea1e5bd00549a19ebe6",
+      "total": 11,
+      "truncated": false
+    },
+    {
+      "case_id": "balanced_ui_interface_relation",
+      "comparison_role": "proposed_balanced_window",
+      "cutoff": "20221024",
+      "evidence_count": 3,
+      "evidence_file": ".local/epo-probe/workspace/balanced_ui_interface_relation/evidence/1123ee9da7d7cf5c149a5ea87027e9a90e79d4d667b6a3d870ec4ef955c7fd93.json",
+      "evidence_sha256": "6bb35afd04348bef62267effb25dc9035d90c170943787f548ac5834c77aa75c",
+      "failure_class": null,
+      "gold_annotation": "selected_compare_partial_relevance",
+      "gold_publication_ids": [
+        "CN112395840A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 1,
+      "known_hits": [
+        "CN112395840A"
+      ],
+      "max_results": 20,
+      "provider_status": "ok",
+      "query": "(ta=main prox/distance<=3 ta=interfac*) AND (ta=edit* prox/distance<=3 ta=interfac*) AND ta=table",
+      "raw_file": ".local/epo-probe/workspace/balanced_ui_interface_relation/evidence/1123ee9da7d7cf5c149a5ea87027e9a90e79d4d667b6a3d870ec4ef955c7fd93.json",
+      "raw_sha256": "6bb35afd04348bef62267effb25dc9035d90c170943787f548ac5834c77aa75c",
+      "request_sha256": "1123ee9da7d7cf5c149a5ea87027e9a90e79d4d667b6a3d870ec4ef955c7fd93",
+      "result_bucket": "1-80",
+      "retrieval_success": true,
+      "returned": 3,
+      "summary_file": ".local/recall-experiments/balanced_ui_interface_relation-summary.json",
+      "summary_sha256": "fdc613a15134aa65d1d11158d76c8667e54e62060eabb3a0e9c15a764e6cf1e4",
+      "total": 3,
+      "truncated": false
+    },
+    {
+      "case_id": "balanced_xml_proxy",
+      "comparison_role": "proposed_balanced_window",
+      "cutoff": "20220816",
+      "evidence_count": 20,
+      "evidence_file": ".local/epo-probe/workspace/balanced_xml_proxy/evidence/6f44c8007d9a030047537f4a84ec948db3766e149bd5a77355421f4ea9353547.json",
+      "evidence_sha256": "e5ec835991a06d84c70fcbd0567ad88bdc19a0f8337f348d85ee921ae5fda579",
+      "failure_class": null,
+      "gold_annotation": "selected_compare_partial_relevance",
+      "gold_publication_ids": [
+        "CN112632943A"
+      ],
+      "index_lookup_only": false,
+      "known_hit_count": 1,
+      "known_hits": [
+        "CN112632943A"
+      ],
+      "max_results": 20,
+      "provider_status": "ok",
+      "query": "ta=template* AND ta=rule* AND (ta=PDF OR ta=Word) AND (ta=extract* OR ta=structur*)",
+      "raw_file": ".local/epo-probe/workspace/balanced_xml_proxy/evidence/6f44c8007d9a030047537f4a84ec948db3766e149bd5a77355421f4ea9353547.json",
+      "raw_sha256": "e5ec835991a06d84c70fcbd0567ad88bdc19a0f8337f348d85ee921ae5fda579",
+      "request_sha256": "6f44c8007d9a030047537f4a84ec948db3766e149bd5a77355421f4ea9353547",
+      "result_bucket": ">80",
+      "retrieval_success": true,
+      "returned": 20,
+      "summary_file": ".local/recall-experiments/balanced_xml_proxy-summary.json",
+      "summary_sha256": "2ce6d45e629c457f1588121cdc6396c77ec346a0d4a63898572e5075a42c994e",
+      "total": 109,
+      "truncated": true
+    }
+  ],
+  "gold_sources": {
+    "oa": {
+      "annotation": "oa_known_citation",
+      "publication_ids": [
+        "CN112527848A",
+        "CN112699134A"
+      ],
+      "source_case": "CN116127932A",
+      "verification": "OA citations supplied as known related documents."
+    },
+    "ui": {
+      "annotation": "selected_compare_partial_relevance",
+      "publication_ids": [
+        "CN112395840A"
+      ],
+      "source_case": "CN115952774A",
+      "verification": "Selected Compare document; related but not a complete disclosure."
+    },
+    "xml": {
+      "annotation": "selected_compare_partial_relevance",
+      "publication_ids": [
+        "CN112632943A"
+      ],
+      "source_case": "CN115345132A",
+      "verification": "Selected Compare document; partial relevance only."
+    }
+  },
+  "hash_note": "raw_sha256/evidence_sha256 are SHA-256 of the referenced evidence_file; no absolute local paths or credential material are included.",
+  "parallel_screen_continuation": {
+    "actual_script_batch_sizes": [
+      80,
+      80,
+      80,
+      57
+    ],
+    "aggregate_pending_query_ids": [],
+    "continuation_returned": 137,
+    "expected_screen_batch_sizes": [
+      80,
+      80,
+      80,
+      57
+    ],
+    "initial_returned": 160,
+    "note": "Provider retrieval verified live; script extraction and raw/canonical validation replayed locally on those actual responses. No production Screen agent run is claimed.",
+    "overlapping_publication_ids": 0,
+    "provider_calls_used": 4,
+    "raw_validator_errors": 0,
+    "unique_candidates": 297
+  },
+  "parallel_screen_probes": [
+    {
+      "case_id": "parallel160_report_sources",
+      "cutoff": "20230210",
+      "known_relevant_hits": [
+        {
+          "publication_id": "CN112527848A",
+          "rank": 80,
+          "requested_publication_id": "CN112527848A",
+          "title": "Report data query method, device and system based on multiple data sources and storage medium"
+        }
+      ],
+      "max_results": 160,
+      "provider_calls_used": 2,
+      "provider_status": "ok",
+      "query": "ta=report* AND ta=source* AND ta=task*",
+      "raw_file": ".local/epo-probe/workspace/parallel160_report_sources/evidence/e48ef3c4fb51de5af18f47d51b2def5aca74e49b0d583d195a9d316040664eef.json",
+      "retrieved_through": 160,
+      "returned_results": 160,
+      "start_position": 1,
+      "total_results": 297
+    },
+    {
+      "case_id": "parallel160_ui_relation",
+      "cutoff": "20221024",
+      "known_relevant_hits": [
+        {
+          "publication_id": "CN112395840A",
+          "rank": 2,
+          "requested_publication_id": "CN112395840A",
+          "title": "Engineering data management system"
+        }
+      ],
+      "max_results": 160,
+      "provider_calls_used": 1,
+      "provider_status": "ok",
+      "query": "(ta=main prox/distance<=3 ta=interfac*) AND (ta=edit* prox/distance<=3 ta=interfac*) AND ta=table",
+      "raw_file": ".local/epo-probe/workspace/parallel160_ui_relation/evidence/c326b4025a3aa2baaacc13b752166b404a7387a091fcdf0b6a9304ac91d59c77.json",
+      "retrieved_through": 3,
+      "returned_results": 3,
+      "start_position": 1,
+      "total_results": 3
+    },
+    {
+      "case_id": "parallel160_xml_proxy",
+      "cutoff": "20220816",
+      "known_relevant_hits": [
+        {
+          "publication_id": "CN112632943A",
+          "rank": 18,
+          "requested_publication_id": "CN112632943A",
+          "title": "Intelligent bid evaluation method and system, storage medium and electronic equipment"
+        }
+      ],
+      "max_results": 160,
+      "provider_calls_used": 2,
+      "provider_status": "ok",
+      "query": "ta=template* AND ta=rule* AND (ta=PDF OR ta=Word) AND (ta=extract* OR ta=structur*)",
+      "raw_file": ".local/epo-probe/workspace/parallel160_xml_proxy/evidence/df5a7873d34e9b321ccfbac719773ba37cc2a07012569ed13995d90fbc313e0d.json",
+      "retrieved_through": 109,
+      "returned_results": 109,
+      "start_position": 1,
+      "total_results": 109
+    },
+    {
+      "case_id": "parallel320_report_sources_continuation",
+      "cutoff": "20230210",
+      "known_relevant_hits": [],
+      "max_results": 160,
+      "provider_calls_used": 2,
+      "provider_status": "ok",
+      "query": "ta=report* AND ta=source* AND ta=task*",
+      "raw_file": ".local/epo-probe/workspace/parallel320_report_sources_continuation/evidence/44fd4e5a9ea9a5bef77ac91cb5efd0a5aba87996b40a2927f6cbf02dad33d7f6.json",
+      "retrieved_through": 297,
+      "returned_results": 137,
+      "start_position": 161,
+      "total_results": 297
+    }
+  ],
+  "fresh_paired_checks": {
+    "run_date": "2026-09-20",
+    "binary": ".local/epo-probe/bin/epo-ops-mcp-parallel160",
+    "harness": "scripts/benchmark_retrieval.py",
+    "scope": "Bounded same-cutoff adapter probes; curated known positives, not a blind recall benchmark.",
+    "known_item_recovery": {
+      "baseline_cases": 0,
+      "modified_cases": 2,
+      "paired_cases": 2,
+      "interpretation": "Both modified queries recovered their exact known publication; this is paired known-item recovery only and is not an overall recall percentage."
+    },
+    "checks": [
+      {
+        "case_id": "paired_20260920_cn115345132a_old_xml",
+        "comparison_case": "CN115345132A",
+        "comparison_role": "baseline",
+        "cutoff": "20220816",
+        "query": "(ta=XML prox/distance<=8 ta=rule*) AND (ta=cach* prox/distance<=8 ta=memory)",
+        "max_results": 160,
+        "total_results": 0,
+        "returned_results": 0,
+        "known_relevant_publication_ids": ["CN112632943A"],
+        "known_relevant_hits": [],
+        "known_relevant_missing": ["CN112632943A"],
+        "provider_calls_used": 1,
+        "mcp_call_count": 2,
+        "provider_status": "ok",
+        "zero_result_fault": "SERVER.EntityNotFound / No results found",
+        "retrieved_through": 0,
+        "request_sha256": "e089e7467206e28d066b939adf660e5694e0827d9e1f35db29c3c776d0b783c7",
+        "evidence_sha256": "50c2ab49e1d593fd8c2215f6aeb84d7c979cd47bcceae0f3b7d530d8889cc040",
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_old_xml/evidence/e089e7467206e28d066b939adf660e5694e0827d9e1f35db29c3c776d0b783c7.json",
+        "transcript_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_old_xml/evidence/e089e7467206e28d066b939adf660e5694e0827d9e1f35db29c3c776d0b783c7.transcript.jsonl"
+      },
+      {
+        "case_id": "paired_20260920_cn115345132a_old_xml_and_memory",
+        "comparison_case": "CN115345132A",
+        "comparison_role": "baseline",
+        "cutoff": "20220816",
+        "query": "ta=\"XML\" AND ta=rule* AND ta=memory AND ta=file",
+        "max_results": 160,
+        "total_results": 19,
+        "returned_results": 19,
+        "known_relevant_publication_ids": ["CN112632943A"],
+        "known_relevant_hits": [],
+        "known_relevant_missing": ["CN112632943A"],
+        "provider_calls_used": 1,
+        "mcp_call_count": 2,
+        "provider_status": "ok",
+        "retrieved_through": 19,
+        "request_sha256": "856abf2acc2db03ba3d5419fc10850c13d320637f094d73f4f7be57284632274",
+        "evidence_sha256": "baa01fcd01b8937a273bb3c9621230632aa4793f83012e300ac70cc5297a33b1",
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_old_xml_and_memory/evidence/856abf2acc2db03ba3d5419fc10850c13d320637f094d73f4f7be57284632274.json",
+        "transcript_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_old_xml_and_memory/evidence/856abf2acc2db03ba3d5419fc10850c13d320637f094d73f4f7be57284632274.transcript.jsonl"
+      },
+      {
+        "case_id": "paired_20260920_cn115345132a_new_proxy",
+        "comparison_case": "CN115345132A",
+        "comparison_role": "modified",
+        "cutoff": "20220816",
+        "query": "ta=template* AND ta=rule* AND (ta=PDF OR ta=Word) AND (ta=extract* OR ta=structur*)",
+        "max_results": 160,
+        "total_results": 109,
+        "returned_results": 109,
+        "known_relevant_publication_ids": ["CN112632943A"],
+        "known_relevant_hits": [
+          {
+            "publication_id": "CN112632943A",
+            "requested_publication_id": "CN112632943A",
+            "rank": 18,
+            "title": "Intelligent bid evaluation method and system, storage medium and electronic equipment"
+          }
+        ],
+        "known_relevant_missing": [],
+        "provider_calls_used": 2,
+        "mcp_call_count": 2,
+        "provider_status": "ok",
+        "retrieved_through": 109,
+        "request_sha256": "df5a7873d34e9b321ccfbac719773ba37cc2a07012569ed13995d90fbc313e0d",
+        "evidence_sha256": "efd3b5a348d795cb6166076ab2e965ef59fafcae0e8e460a4130d685149b6e77",
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_new_proxy/evidence/df5a7873d34e9b321ccfbac719773ba37cc2a07012569ed13995d90fbc313e0d.json",
+        "transcript_file": ".local/epo-probe/workspace/paired_20260920_cn115345132a_new_proxy/evidence/df5a7873d34e9b321ccfbac719773ba37cc2a07012569ed13995d90fbc313e0d.transcript.jsonl"
+      },
+      {
+        "case_id": "paired_20260920_cn115952774a_old_interface",
+        "comparison_case": "CN115952774A",
+        "comparison_role": "baseline",
+        "cutoff": "20221024",
+        "query": "(ta=\"application interface\" prox/distance<=8 ta=form) AND (ta=edit* prox/distance<=8 ta=form) AND (ta=submit* prox/distance<=10 ta=adjust*)",
+        "max_results": 160,
+        "total_results": 0,
+        "returned_results": 0,
+        "known_relevant_publication_ids": ["CN112395840A"],
+        "known_relevant_hits": [],
+        "known_relevant_missing": ["CN112395840A"],
+        "provider_calls_used": 1,
+        "mcp_call_count": 2,
+        "provider_status": "ok",
+        "zero_result_fault": "SERVER.EntityNotFound / No results found",
+        "retrieved_through": 0,
+        "request_sha256": "4f6dab9add41aaff53c72fa312256569afc240100715be4f938cb50ae323a9d9",
+        "evidence_sha256": "ea35f55f6234b1ed6b51dc364a9187f6e720779dcf6975f2a492554e6a956202",
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn115952774a_old_interface/evidence/4f6dab9add41aaff53c72fa312256569afc240100715be4f938cb50ae323a9d9.json",
+        "transcript_file": ".local/epo-probe/workspace/paired_20260920_cn115952774a_old_interface/evidence/4f6dab9add41aaff53c72fa312256569afc240100715be4f938cb50ae323a9d9.transcript.jsonl"
+      },
+      {
+        "case_id": "paired_20260920_cn115952774a_new_relation",
+        "comparison_case": "CN115952774A",
+        "comparison_role": "modified",
+        "cutoff": "20221024",
+        "query": "(ta=main prox/distance<=3 ta=interfac*) AND (ta=edit* prox/distance<=3 ta=interfac*) AND ta=table",
+        "max_results": 160,
+        "total_results": 3,
+        "returned_results": 3,
+        "known_relevant_publication_ids": ["CN112395840A"],
+        "known_relevant_hits": [
+          {
+            "publication_id": "CN112395840A",
+            "requested_publication_id": "CN112395840A",
+            "rank": 2,
+            "title": "Engineering data management system"
+          }
+        ],
+        "known_relevant_missing": [],
+        "provider_calls_used": 1,
+        "mcp_call_count": 2,
+        "provider_status": "ok",
+        "retrieved_through": 3,
+        "request_sha256": "c326b4025a3aa2baaacc13b752166b404a7387a091fcdf0b6a9304ac91d59c77",
+        "evidence_sha256": "c5d3a87d9e70c29f9db377bb3536306d1254b194c912db29214d26b7494750c6",
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn115952774a_new_relation/evidence/c326b4025a3aa2baaacc13b752166b404a7387a091fcdf0b6a9304ac91d59c77.json",
+        "transcript_file": ".local/epo-probe/workspace/paired_20260920_cn115952774a_new_relation/evidence/c326b4025a3aa2baaacc13b752166b404a7387a091fcdf0b6a9304ac91d59c77.transcript.jsonl"
+      }
+    ],
+    "known_case_checks": [
+      {
+        "case_id": "paired_20260920_cn116127932a_report_sources_relation",
+        "comparison_case": "CN116127932A",
+        "comparison_role": "modified_known_case_query",
+        "cutoff": "20230210",
+        "query": "ta=report* AND (ta=source* prox/distance<=5 ta=associat*) AND ta=task*",
+        "max_results": 160,
+        "total_results": 11,
+        "returned_results": 11,
+        "known_relevant_publication_ids": ["CN112527848A", "CN112699134A"],
+        "known_relevant_hits": [
+          {
+            "publication_id": "CN112527848A",
+            "requested_publication_id": "CN112527848A",
+            "rank": 3,
+            "title": "Report data query method, device and system based on multiple data sources and storage medium"
+          }
+        ],
+        "known_relevant_missing": ["CN112699134A"],
+        "provider_calls_used": 1,
+        "mcp_call_count": 2,
+        "provider_status": "ok",
+        "retrieved_through": 11,
+        "request_sha256": "b2cc7ab388abb14caab24203bb926a1b6eacb3eac64728dce4416fe3f76de45e",
+        "evidence_sha256": "6dfc6bb6680cbdf29b889b3effa3651f62ee73781b4efa9a39b21468f806790d",
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn116127932a_report_sources_relation/evidence/b2cc7ab388abb14caab24203bb926a1b6eacb3eac64728dce4416fe3f76de45e.json",
+        "transcript_file": ".local/epo-probe/workspace/paired_20260920_cn116127932a_report_sources_relation/evidence/b2cc7ab388abb14caab24203bb926a1b6eacb3eac64728dce4416fe3f76de45e.transcript.jsonl"
+      },
+      {
+        "case_id": "paired_20260920_cn116127932a_graph_partition_relation",
+        "comparison_case": "CN116127932A",
+        "comparison_role": "modified_known_case_query",
+        "cutoff": "20230210",
+        "query": "ta=graph AND ta=database AND ta=quer* AND (ta=partition* OR ta=subdiv* OR ta=divid*)",
+        "max_results": 160,
+        "total_results": 64,
+        "returned_results": 64,
+        "known_relevant_publication_ids": ["CN112527848A", "CN112699134A"],
+        "known_relevant_hits": [
+          {
+            "publication_id": "CN112699134A",
+            "requested_publication_id": "CN112699134A",
+            "rank": 16,
+            "title": "A graph subdivision-based distributed graph database storage and query method"
+          }
+        ],
+        "known_relevant_missing": ["CN112527848A"],
+        "provider_calls_used": 1,
+        "mcp_call_count": 2,
+        "provider_status": "ok",
+        "retrieved_through": 64,
+        "request_sha256": "b7a9bf2b8ac249c4b7a059ba9cd831db2df72b3b0221384161336817e3578bb0",
+        "evidence_sha256": "09c33754bba29cd28c0862f7ed3f7ec1a32aac7159edae95ca750d7652dbb44f",
+        "raw_file": ".local/epo-probe/workspace/paired_20260920_cn116127932a_graph_partition_relation/evidence/b7a9bf2b8ac249c4b7a059ba9cd831db2df72b3b0221384161336817e3578bb0.json",
+        "transcript_file": ".local/epo-probe/workspace/paired_20260920_cn116127932a_graph_partition_relation/evidence/b7a9bf2b8ac249c4b7a059ba9cd831db2df72b3b0221384161336817e3578bb0.transcript.jsonl"
+      }
+    ],
+    "reproduction_plans": [
+      "docs/fixtures/retrieval-recall/paired_cn115345132a_old.json",
+      "docs/fixtures/retrieval-recall/paired_cn115345132a_old_accepted.json",
+      "docs/fixtures/retrieval-recall/paired_cn115345132a_new.json",
+      "docs/fixtures/retrieval-recall/paired_cn115952774a_old.json",
+      "docs/fixtures/retrieval-recall/paired_cn115952774a_new.json",
+      "docs/fixtures/retrieval-recall/paired_oa_report_sources_relation.json",
+      "docs/fixtures/retrieval-recall/paired_oa_graph_partition_relation.json"
+    ],
+    "downstream_context": {
+      "candidate_metric": "returned_results is the exact abstract-candidate count before Screen; it is not token usage.",
+      "current_policy": {
+        "initial_candidate_budget": 160,
+        "round_unique_cap": 320,
+        "screen_batch_size": 80,
+        "max_screen_batches": 4
+      },
+      "observed_continuation": {
+        "initial_returned": 160,
+        "continuation_returned": 137,
+        "unique_candidates": 297,
+        "provider_calls_used": 4,
+        "screen_batch_sizes": [80, 80, 80, 57],
+        "overlapping_publication_ids": 0
+      }
+    },
+    "acceptance_criteria": [
+      "For each paired case, hold cutoff and known-publication origin fixed and record exact IDs, ranks, total, returned window, typed status, provider range calls, MCP calls, request hash and evidence hash.",
+      "Count known-item recovery only when the exact publication ID occurs in accepted raw Search evidence and then occurs once in the frozen deduplicated Screen candidate input; an index lookup alone does not count.",
+      "A fresh replay must keep the initial distinct candidate set at or below 160, expand only with a recorded retrieval rationale up to 320, and classify every frozen candidate exactly once in a Screen batch of at most 80.",
+      "Unprocessed continuation ranges and optional full-text candidates remain unknown; they cannot be reported as negatives or exhaustive recall.",
+      "The selected known-positive candidate must preserve its Search evidence pointer through Screen and, when selected, Fetch/Compare must retain the same publication ID and source provenance."
+    ]
+  },
+  "schema_version": "retrieval-recall-results-v1",
+  "scope": {
+    "blind_test": false,
+    "index_check_policy": "_index_check only establishes library existence; it is not retrieval success.",
+    "query_provenance": "Queries were iterated from claims and prior feedback against known related documents.",
+    "recall_policy": "No overall recall percentage is reported because the set is not blind and the gold set is intentionally partial.",
+    "source": "local EPO retrieval experiment summaries and their evidence files"
+  }
+}

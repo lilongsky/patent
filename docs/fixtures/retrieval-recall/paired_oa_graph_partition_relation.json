@@ -1,0 +1,7 @@
+{
+  "case_id": "paired_20260920_cn116127932a_graph_partition_relation",
+  "cutoff": "20230210",
+  "query": "ta=graph AND ta=database AND ta=quer* AND (ta=partition* OR ta=subdiv* OR ta=divid*)",
+  "known_relevant_publication_ids": ["CN112527848A", "CN112699134A"],
+  "max_results": 160
+}

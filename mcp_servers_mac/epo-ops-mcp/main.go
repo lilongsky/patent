@@ -66,6 +66,7 @@ type ToolResult struct {
 type SearchArgs struct {
 	Keywords      string `json:"keywords"`
 	MaxResults    int    `json:"max_results"`
+	StartPosition int    `json:"start_position"`
 	PubDateBefore string `json:"pub_date_before"`
 	OutputFile    string `json:"output_file"`
 	WorkspaceRoot string `json:"workspace_root"`
@@ -84,6 +85,7 @@ type SearchRequestMetadata struct {
 	NormalizedCQL    string `json:"normalized_cql"`
 	Cutoff           string `json:"cutoff"`
 	MaxResults       int    `json:"max_results"`
+	StartPosition    int    `json:"start_position,omitempty"`
 	OutputPath       string `json:"output_path"`
 }
 
@@ -99,15 +101,31 @@ type SearchOutput struct {
 	Status                string                `json:"status,omitempty"`
 	FailureClass          string                `json:"failure_class,omitempty"`
 	Error                 string                `json:"error,omitempty"`
+	ProviderCallsUsed     int                   `json:"provider_calls_used,omitempty"`
+	ContinuationError     string                `json:"continuation_error,omitempty"`
+	RetrievedThrough      *int                  `json:"retrieved_through,omitempty"`
+	// ProviderResponse retains a recognized no-results fault body for
+	// diagnostics while keeping the typed SearchOutput result shape successful.
+	ProviderResponse string `json:"provider_response,omitempty"`
 }
 
 type SearchSummary struct {
-	TotalResults int                `json:"total_results"`
-	SavedTo      string             `json:"saved_to"`
-	Preview      []SearchResultItem `json:"preview"`
+	TotalResults      int                `json:"total_results"`
+	SavedTo           string             `json:"saved_to"`
+	Preview           []SearchResultItem `json:"preview"`
+	Status            string             `json:"status,omitempty"`
+	ContinuationError string             `json:"continuation_error,omitempty"`
+	ProviderCallsUsed int                `json:"provider_calls_used,omitempty"`
+	RetrievedThrough  *int               `json:"retrieved_through,omitempty"`
 }
 
-const searchOutputEvidenceSchemaVersion = 3
+const (
+	searchOutputEvidenceSchemaVersion = 3
+	defaultSearchMaxResults           = 100
+	maxSearchMaxResults               = 160
+	searchFirstRangeMax               = 100
+	searchContinuationMax             = 60
+)
 
 func framedSHA256(parts ...string) string {
 	hash := sha256.New()
@@ -126,6 +144,7 @@ func buildSearchMetadata(args SearchArgs, normalizedQuery, outputFile string) (S
 		NormalizedCQL:    normalizedQuery,
 		Cutoff:           args.PubDateBefore,
 		MaxResults:       args.MaxResults,
+		StartPosition:    args.StartPosition,
 		OutputPath:       outputFile,
 	}
 	querySHA256 := framedSHA256("epo-search-query-v1", request.NormalizedCQL)
@@ -137,7 +156,11 @@ func buildSearchMetadata(args SearchArgs, normalizedQuery, outputFile string) (S
 		strconv.Itoa(request.MaxResults),
 		request.OutputPath,
 	)
-	return request, querySHA256, requestSHA256, querySHA256
+	queryID := querySHA256
+	if request.StartPosition > 1 {
+		queryID = fmt.Sprintf("%s:%d", queryID, request.StartPosition)
+	}
+	return request, querySHA256, requestSHA256, queryID
 }
 
 func classifySearchFailure(err error) string {
@@ -166,7 +189,9 @@ func publicationQuery(keywords, cutoff string) (string, error) {
 	if upper.Format("20060102") < "19000101" {
 		return "", fmt.Errorf("pub_date_before must be after 19000101")
 	}
-	return fmt.Sprintf(`%s AND pd within "19000101 %s"`, keywords, upper.Format("20060102")), nil
+	// Keep the date restriction outside the caller's boolean expression so the
+	// request explicitly scopes the cutoff to the entire keyword expression.
+	return fmt.Sprintf(`(%s) AND pd within "19000101 %s"`, strings.TrimSpace(keywords), upper.Format("20060102")), nil
 }
 
 type workspaceOutputHandle struct {
@@ -593,11 +618,29 @@ func (c *publishedSearchClient) search(ctx context.Context, constituent, query, 
 	params.Set("q", query)
 	params.Set("Range", rangeStr)
 	endpoint.RawQuery = params.Encode()
-	body, err := c.request(ctx, http.MethodGet, endpoint.String(), "application/ops+xml", "", nil)
+	status, body, err := c.requestWithStatus(ctx, http.MethodGet, endpoint.String(), "application/ops+xml", "", nil)
 	if err != nil {
+		if status == http.StatusNotFound && isNoResultsSearchFault(body) {
+			return body, nil
+		}
 		return "", fmt.Errorf("EPO search request failed: %w", err)
 	}
 	return body, nil
+}
+
+func isNoResultsSearchFault(body string) bool {
+	var fault struct {
+		XMLName xml.Name `xml:"fault"`
+		Code    string   `xml:"code"`
+		Message string   `xml:"message"`
+	}
+	if err := xml.Unmarshal([]byte(body), &fault); err != nil {
+		return false
+	}
+	return fault.XMLName.Space == "http://ops.epo.org" &&
+		strings.TrimSpace(fault.XMLName.Local) == "fault" &&
+		strings.TrimSpace(fault.Code) == "SERVER.EntityNotFound" &&
+		strings.TrimSpace(fault.Message) == "No results found"
 }
 
 func (c *publishedSearchClient) request(ctx context.Context, method, endpoint, accept, contentType string, body []byte) (string, error) {
@@ -612,6 +655,8 @@ func (c *publishedSearchClient) requestWithStatus(ctx context.Context, method, e
 	}
 
 	var lastErr error
+	lastStatus := 0
+	lastBody := ""
 	refreshed := false
 	for attempt := 1; attempt <= 3; attempt++ {
 		req, reqErr := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
@@ -638,6 +683,8 @@ func (c *publishedSearchClient) requestWithStatus(ctx context.Context, method, e
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				return resp.StatusCode, string(body), nil
 			}
+			lastStatus = resp.StatusCode
+			lastBody = string(body)
 			if !refreshed && (resp.StatusCode == http.StatusUnauthorized ||
 				resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "invalid_access_token")) {
 				c.authenticator.ClearToken()
@@ -650,7 +697,7 @@ func (c *publishedSearchClient) requestWithStatus(ctx context.Context, method, e
 			}
 			lastErr = fmt.Errorf("EPO HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
-				return 0, "", lastErr
+				return resp.StatusCode, string(body), lastErr
 			}
 		}
 
@@ -662,7 +709,7 @@ func (c *publishedSearchClient) requestWithStatus(ctx context.Context, method, e
 			}
 		}
 	}
-	return 0, "", lastErr
+	return lastStatus, lastBody, lastErr
 }
 
 // ─── Usage stats tool types ──────────────────────────────────────────────────
@@ -934,9 +981,11 @@ func parseSearchBiblioXML(xmlData string) ([]parsedSearchResult, int) {
 }
 
 // parseSearchBiblioXMLv2 uses a field-tracking approach to handle CharData correctly.
-func parseSearchBiblioXMLFull(xmlData string) ([]parsedSearchResult, int) {
+func parseSearchBiblioXMLFull(xmlData string) ([]parsedSearchResult, int, error) {
 	var results []parsedSearchResult
 	totalCount := 0
+	sawBiblioSearch := false
+	sawTotalCount := false
 
 	dec := xml.NewDecoder(strings.NewReader(xmlData))
 
@@ -978,7 +1027,7 @@ func parseSearchBiblioXMLFull(xmlData string) ([]parsedSearchResult, int) {
 			break
 		}
 		if err != nil {
-			break
+			return nil, 0, fmt.Errorf("invalid EPO search XML: %w", err)
 		}
 
 		switch t := tok.(type) {
@@ -989,9 +1038,15 @@ func parseSearchBiblioXMLFull(xmlData string) ([]parsedSearchResult, int) {
 
 			switch local {
 			case "biblio-search":
+				sawBiblioSearch = true
 				for _, a := range t.Attr {
 					if a.Name.Local == "total-result-count" {
-						fmt.Sscanf(a.Value, "%d", &totalCount)
+						parsedTotal, parseErr := strconv.Atoi(strings.TrimSpace(a.Value))
+						if parseErr != nil || parsedTotal < 0 {
+							return nil, 0, fmt.Errorf("invalid EPO search total-result-count %q", a.Value)
+						}
+						totalCount = parsedTotal
+						sawTotalCount = true
 					}
 				}
 
@@ -1142,7 +1197,13 @@ func parseSearchBiblioXMLFull(xmlData string) ([]parsedSearchResult, int) {
 			}
 		}
 	}
-	return results, totalCount
+	if !sawBiblioSearch {
+		return nil, 0, errors.New("response is not an EPO biblio-search document")
+	}
+	if !sawTotalCount {
+		return nil, 0, errors.New("EPO biblio-search response lacks total-result-count")
+	}
+	return results, totalCount, nil
 }
 
 type abstractDocumentID struct {
@@ -1511,16 +1572,54 @@ func validateCQL(query string) error {
 
 // ─── Tool handlers ────────────────────────────────────────────────────────────
 
+func publishSearchFailureEvidence(
+	outputHandle *workspaceOutputHandle,
+	args SearchArgs,
+	query string,
+	outputFile string,
+	windowMetadata bool,
+	providerCallsUsed int,
+	retrievedThrough int,
+	failureErr error,
+) error {
+	if outputHandle == nil {
+		return nil
+	}
+	normalizedQuery := strings.TrimSpace(query)
+	request, querySHA256, requestSHA256, queryID := buildSearchMetadata(args, normalizedQuery, outputFile)
+	failure := SearchOutput{
+		EvidenceSchemaVersion: searchOutputEvidenceSchemaVersion,
+		QueryID:               queryID,
+		Request:               request,
+		QuerySHA256:           querySHA256,
+		RequestSHA256:         requestSHA256,
+		Results:               []SearchResultItem{},
+		TotalResults:          0,
+		Range:                 "1-0",
+		Status:                "failed",
+		FailureClass:          classifySearchFailure(failureErr),
+		Error:                 failureErr.Error(),
+	}
+	if windowMetadata {
+		failure.ProviderCallsUsed = providerCallsUsed
+		failure.RetrievedThrough = &retrievedThrough
+	}
+	return outputHandle.publish(failure)
+}
+
 func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw json.RawMessage) (string, error) {
 	var args SearchArgs
 	if err := decodeToolArgs(raw, &args); err != nil {
-		return "", fmt.Errorf("invalid arguments: %w", err)
+		return "", fmt.Errorf("invalid arguments: %w; search_patents requires a JSON object with keywords (CQL), max_results, pub_date_before, workspace_root and output_file for evidence-backed searches; no EPO request was made", err)
 	}
 	if args.MaxResults <= 0 {
-		args.MaxResults = 100
+		args.MaxResults = defaultSearchMaxResults
 	}
-	if args.MaxResults > 100 {
-		args.MaxResults = 100
+	if args.MaxResults > maxSearchMaxResults {
+		args.MaxResults = maxSearchMaxResults
+	}
+	if args.StartPosition <= 0 {
+		args.StartPosition = 1
 	}
 	outputFile := ""
 	var outputHandle *workspaceOutputHandle
@@ -1552,50 +1651,105 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		return "", err
 	}
 
-	rangeStr := fmt.Sprintf("1-%d", args.MaxResults)
+	firstRangeSize := args.MaxResults
+	if firstRangeSize > searchFirstRangeMax {
+		firstRangeSize = searchFirstRangeMax
+	}
+	firstRangeEnd := args.StartPosition + firstRangeSize - 1
+	rangeStr := fmt.Sprintf("%d-%d", args.StartPosition, firstRangeEnd)
 
 	// Use a direct Published-data request after local validation. The upstream
 	// library's simplified CQL tokenizer misclassifies qualified prox operators
 	// such as prox/distance<=3 as field names before the request reaches EPO.
+	providerCallsUsed := 1
+	retrievedThrough := 0
+	windowMetadata := args.MaxResults > searchFirstRangeMax || args.StartPosition > 1
 	xmlData, err := client.search(ctx, "biblio", query, rangeStr)
 	if err != nil {
 		// A v4 gap Search attempt must retain a typed provider/service failure
 		// artifact even when the MCP call itself returns an error.  The request
 		// metadata and hashes use the same sealed output path as a success.
-		if outputHandle != nil {
-			normalizedQuery := strings.TrimSpace(query)
-			request, querySHA256, requestSHA256, queryID := buildSearchMetadata(args, normalizedQuery, outputFile)
-			failure := SearchOutput{
-				EvidenceSchemaVersion: searchOutputEvidenceSchemaVersion,
-				QueryID:               queryID,
-				Request:               request,
-				QuerySHA256:           querySHA256,
-				RequestSHA256:         requestSHA256,
-				Results:               []SearchResultItem{},
-				TotalResults:          0,
-				Range:                 "1-0",
-				Status:                "failed",
-				FailureClass:          classifySearchFailure(err),
-				Error:                 err.Error(),
-			}
-			if publishErr := outputHandle.publish(failure); publishErr != nil {
-				return "", fmt.Errorf("search failed: %w; failure evidence write failed: %v", err, publishErr)
-			}
+		if publishErr := publishSearchFailureEvidence(outputHandle, args, query, outputFile, windowMetadata, providerCallsUsed, retrievedThrough, err); publishErr != nil {
+			return "", fmt.Errorf("search failed: %w; failure evidence write failed: %v", err, publishErr)
 		}
 		return "", fmt.Errorf("search failed: %w", err)
 	}
 
-	parsed, totalCount := parseSearchBiblioXMLFull(xmlData)
+	noResultsFault := isNoResultsSearchFault(xmlData)
+	var parsed []parsedSearchResult
+	totalCount := 0
+	if noResultsFault {
+		// EPO's typed 404 fault is the one valid non-search XML zero-result
+		// response.  All other response bodies must pass the biblio-search
+		// parser so an HTML/error envelope cannot masquerade as empty results.
+		parsed = []parsedSearchResult{}
+	} else {
+		parsed, totalCount, err = parseSearchBiblioXMLFull(xmlData)
+		if err != nil {
+			parseErr := fmt.Errorf("invalid EPO search response: %w", err)
+			if publishErr := publishSearchFailureEvidence(outputHandle, args, query, outputFile, windowMetadata, providerCallsUsed, retrievedThrough, parseErr); publishErr != nil {
+				return "", fmt.Errorf("search failed: %w; failure evidence write failed: %v", parseErr, publishErr)
+			}
+			return "", fmt.Errorf("search failed: %w", parseErr)
+		}
+	}
 
 	items := make([]SearchResultItem, 0, len(parsed))
-	for _, r := range parsed {
-		items = append(items, SearchResultItem{
-			ID:              r.PubNumber,
-			Title:           r.Title,
-			Abstract:        r.Abstract,
-			Rank:            len(items) + 1,
-			PublicationDate: r.Date,
-		})
+	seenPublicationNumbers := make(map[string]struct{}, len(parsed))
+	appendParsed := func(results []parsedSearchResult) {
+		for _, r := range results {
+			if _, seen := seenPublicationNumbers[r.PubNumber]; seen {
+				continue
+			}
+			seenPublicationNumbers[r.PubNumber] = struct{}{}
+			items = append(items, SearchResultItem{
+				ID:              r.PubNumber,
+				Title:           r.Title,
+				Abstract:        r.Abstract,
+				Rank:            len(items) + 1,
+				PublicationDate: r.Date,
+			})
+		}
+	}
+	appendParsed(parsed)
+	if windowMetadata && totalCount > 0 {
+		retrievedThrough = totalCount
+		if retrievedThrough >= args.StartPosition {
+			retrievedThrough = firstRangeEnd
+			if totalCount < retrievedThrough {
+				retrievedThrough = totalCount
+			}
+		}
+	}
+
+	status := ""
+	continuationError := ""
+	if args.MaxResults > searchFirstRangeMax && totalCount > firstRangeEnd {
+		continuationEnd := args.StartPosition + args.MaxResults - 1
+		if totalCount < continuationEnd {
+			continuationEnd = totalCount
+		}
+		if continuationEnd > firstRangeEnd+searchContinuationMax {
+			continuationEnd = firstRangeEnd + searchContinuationMax
+		}
+		if continuationEnd > firstRangeEnd {
+			providerCallsUsed++
+			continuationRange := fmt.Sprintf("%d-%d", firstRangeEnd+1, continuationEnd)
+			continuationXML, continuationErr := client.search(ctx, "biblio", query, continuationRange)
+			if continuationErr != nil {
+				status = "partial"
+				continuationError = continuationErr.Error()
+			} else {
+				continuationParsed, _, parseErr := parseSearchBiblioXMLFull(continuationXML)
+				if parseErr != nil {
+					status = "partial"
+					continuationError = parseErr.Error()
+				} else {
+					appendParsed(continuationParsed)
+					retrievedThrough = continuationEnd
+				}
+			}
+		}
 	}
 
 	n := len(items)
@@ -1610,6 +1764,15 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		Results:               items,
 		TotalResults:          totalCount,
 		Range:                 fmt.Sprintf("1-%d", n),
+		Status:                status,
+		ContinuationError:     continuationError,
+	}
+	if windowMetadata {
+		output.ProviderCallsUsed = providerCallsUsed
+		output.RetrievedThrough = &retrievedThrough
+	}
+	if noResultsFault {
+		output.ProviderResponse = xmlData
 	}
 
 	if outputHandle != nil {
@@ -1621,9 +1784,15 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 			preview = preview[:3]
 		}
 		summary := SearchSummary{
-			TotalResults: totalCount,
-			SavedTo:      outputFile,
-			Preview:      preview,
+			TotalResults:      totalCount,
+			SavedTo:           outputFile,
+			Preview:           preview,
+			Status:            status,
+			ContinuationError: continuationError,
+		}
+		if windowMetadata {
+			summary.ProviderCallsUsed = providerCallsUsed
+			summary.RetrievedThrough = &retrievedThrough
 		}
 		b, _ := json.MarshalIndent(summary, "", "  ")
 		return string(b), nil
@@ -1918,8 +2087,13 @@ func toolsListResult() interface{} {
 						},
 						"max_results": map[string]interface{}{
 							"type":        "integer",
-							"description": "最大返回条数（默认100，范围1-100）",
+							"description": "最大返回条数（默认100，范围1-160；超过100时工具自动请求100+最多60）",
 							"default":     100,
+						},
+						"start_position": map[string]interface{}{
+							"type":        "integer",
+							"description": "可选的 EPO 续取起点（从1开始，默认1）；续取使用独立 raw，不重复读取此前位置",
+							"default":     1,
 						},
 						"pub_date_before": map[string]interface{}{
 							"type":        "string",

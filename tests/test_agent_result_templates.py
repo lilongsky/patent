@@ -199,6 +199,16 @@ class ResultTemplateCatalogTests(unittest.TestCase):
         screen_v4 = json.loads((TEMPLATE_DIR / "screen-v4-epo.json").read_text(encoding="utf-8"))
         coverage_keys = {"covered_feature_ids", "unsearched_essential_feature_ids", "gap_features_for_search", "machine_translation_track_attempted", "machine_translation_track_accepted", "native_expression_track_attempted", "native_expression_track_accepted", "functional_chain_track_attempted", "functional_chain_track_accepted", "claim_scope_recall_query_present", "narrowing_terms_required_by_all_accepted_queries", "ungrounded_covered_feature_ids"}
         self.assertEqual(set(screen_v2["coverage_observations"]), coverage_keys)
+        self.assertEqual(set(screen_v2["unassessed"][0]), {"doc_id", "reason"})
+        self.assertEqual(set(screen_v4["unassessed"][0]), {"doc_id", "reason"})
+        self.assertEqual(
+            self.catalog["$defs"]["screen_root_v2"]["properties"]["excluded_results"]["items"]["properties"]["reason"],
+            {"$ref": "#/$defs/req_string"},
+        )
+        self.assertEqual(
+            self.catalog["$defs"]["screen_root_v2"]["properties"]["unassessed"]["items"]["properties"]["reason"]["allowed"],
+            ["evidence_unavailable", "abstract_unavailable", "publication_date_unavailable", "provider_no_record", "unassessed"],
+        )
         self.assertEqual(set(screen_v3["candidate_rankings"][0]), {"provider", "query_id", "candidate_key", "rank", "evidence_file"})
         self.assertEqual(screen_v3["candidate_rankings"][0]["provider"], "patsnap")
         self.assertIn("enriched_candidate_log", screen_v3)

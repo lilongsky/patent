@@ -66,6 +66,7 @@
   "not_relevant": [{"doc_id": "__REQUIRED__"}],
   "duplicate_doc_ids": ["__REQUIRED__"],
   "excluded_results": [{"doc_id": "__REQUIRED__", "reason": "__REQUIRED__"}],
+  "unassessed": [{"doc_id": "__REQUIRED__", "reason": "__REQUIRED__"}],
   "new_candidate_doc_ids": ["__REQUIRED__"],
   "summary": "__REQUIRED__",
   "need_fulltext": [

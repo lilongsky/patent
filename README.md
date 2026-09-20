@@ -111,7 +111,7 @@ python3 scripts/prepare_proactive_amendment_inputs.py \
 `proactive_amended_claims` Fetch attempt；主动 pre-review 也复用普通
 `amendment-review` task，不读取 OA 或申请人意见。普通审查和 reply 流程继续使用各自原有入口。
 
-桌面双击 `启动ccLoad.command` 只启动 ccLoad。需要进入 patent 时，以 `./scripts/start_patent_codex.sh` 启动 Codex；在本项目目录内直接运行 `codex` 也使用同一入口。该入口加载独立的 `~/.config/patent-ccload/patent.env`（`CCLOAD_API_KEY`，权限 `600`）和项目 MCP 环境。客户端直接连接 `http://127.0.0.1:8080/v1`，使用 Responses 协议。ccLoad 停止时先运行 `/Users/longskyli/Desktop/ccLoad/start.sh`。每个角色始终请求自己的 `patent.<role>` 别名；ccLoad 在别名内部按配置的渠道优先级执行跨模型、跨供应商降级。Codex MCP 只由仓库内 `.codex/config.toml` 管理，CC Switch 中所有 Codex MCP 开关必须保持关闭。若路由最终失败并返回 coordinator，该 attempt 终止；后续重试必须创建新 attempt，并继续使用同一角色别名。业务、validator、路径/hash/provenance 或 MCP/tool 失败不触发模型路由降级。
+桌面双击 `启动ccLoad.command` 只启动 ccLoad。需要进入 patent 时，以 `./scripts/start_patent_codex.sh` 启动 Codex；在本项目目录内直接运行 `codex` 也使用同一入口。该入口加载独立的 `~/.config/patent-ccload/patent.env`（`CCLOAD_API_KEY`，权限 `600`）和项目 MCP 环境。客户端直接连接 `http://127.0.0.1:8080/v1`，使用 Responses 协议。启动器每次从 profile 中实际配置的 `model_catalog_json` 读取外部 catalog，按 `.codex/model-tool-policy.json` 生成被 Git 忽略的 `.local/runtime/patent-ccload-model-catalog.json`，再把该 checkout-local projection 传给 Codex；不会改写共享 profile catalog。ccLoad 停止时先运行 `/Users/longskyli/Desktop/ccLoad/start.sh`。每个角色始终请求自己的 `patent.<role>` 别名；ccLoad 在别名内部按配置的渠道优先级执行跨模型、跨供应商降级。Codex MCP 只由仓库内 `.codex/config.toml` 管理，CC Switch 中所有 Codex MCP 开关必须保持关闭。若路由最终失败并返回 coordinator，该 attempt 终止；后续重试必须创建新 attempt，并继续使用同一角色别名。业务、validator、路径/hash/provenance 或 MCP/tool 失败不触发模型路由降级。
 
 ## MCP 配置
 
@@ -260,11 +260,10 @@ cd patent
 
 DeepSeek-OCR-2 MCP 与 PaddleOCR-VL 暴露相同的 `paddleocr_vl` 工具输入和输出契约，二者都必须接收绝对 `workspace_root`。其输出优先保留 LaTeX 公式和 HTML 表格，不保障普通图片解析。LM Studio API 不可达时，备用 MCP 先用 LM Studio 0.4.21+2 支持的 `lms server start --port ... --bind 127.0.0.1` 启动本地服务；CLI 不可用时再尝试打开已安装的 LM Studio 应用，并轮询 API 就绪。默认上下文为 16384（可用 `LMSTUDIO_OCR_CONTEXT_LENGTH` 调整），`max_tokens` 保持 4096。已加载的目标模型实例直接复用；只有本次 MCP 自己加载的实例才在整份 OCR 完成后卸载，绝不卸载预先加载的实例。
 
-构建 EPO MCP：
+启动器每次使用 Go 构建缓存，从当前 checkout 构建 EPO MCP 后再启动 Codex；首次克隆或切换分支后不会复用旧 checkout 的二进制。根配置与 specialist 的 EPO 注册都使用当前 checkout 的相对路径。也可以在仓库根目录单独检查构建：
 
 ```bash
-cd mcp_servers_mac/epo-ops-mcp
-go build -o epo-ops-mcp .
+./scripts/build_epo_mcp.sh
 ```
 
 如启用论文分支，另行准备 Anna's Archive MCP 二进制并放到 settings 指定路径。
