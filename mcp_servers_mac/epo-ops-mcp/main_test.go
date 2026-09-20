@@ -305,6 +305,10 @@ func searchTestPublications(start, count int) []string {
 }
 
 func searchTestXML(total int, publications []string) string {
+	return searchTestXMLWithRange(total, publications, "")
+}
+
+func searchTestXMLWithRange(total int, publications []string, rangeElement string) string {
 	var documents strings.Builder
 	for _, publication := range publications {
 		docdb, err := abstractDocDB(publication)
@@ -318,8 +322,8 @@ func searchTestXML(total int, publications []string) string {
 		))
 	}
 	return fmt.Sprintf(
-		`<world-patent-data xmlns="http://www.epo.org/exchange"><biblio-search total-result-count="%d"><exchange-documents>%s</exchange-documents></biblio-search></world-patent-data>`,
-		total, documents.String(),
+		`<world-patent-data xmlns="http://www.epo.org/exchange" xmlns:ops="http://ops.epo.org"><biblio-search total-result-count="%d">%s<exchange-documents>%s</exchange-documents></biblio-search></world-patent-data>`,
+		total, rangeElement, documents.String(),
 	)
 }
 
@@ -481,7 +485,7 @@ func TestSearchContinuationDeduplicatesRanksAndRetainsPartialSummary(t *testing.
 	if err := os.Mkdir(evidenceDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	first := searchTestPublications(1, 100)
+	first := searchTestPublications(1, 99)
 	first = append(first, first[0])
 	ranges := []string{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -526,7 +530,7 @@ func TestSearchContinuationDeduplicatesRanksAndRetainsPartialSummary(t *testing.
 	if err := json.Unmarshal(payload, &output); err != nil {
 		t.Fatal(err)
 	}
-	if output.Status != "partial" || output.ProviderCallsUsed != 2 || output.RetrievedThrough == nil || *output.RetrievedThrough != 100 || output.TotalResults != 130 || output.Range != "1-100" || len(output.Results) != 100 {
+	if output.Status != "partial" || output.ProviderCallsUsed != 2 || output.RetrievedThrough == nil || *output.RetrievedThrough != 100 || output.TotalResults != 130 || output.Range != "1-99" || len(output.Results) != 99 {
 		t.Fatalf("unexpected partial output: %#v", output)
 	}
 	for index, item := range output.Results {
@@ -552,6 +556,18 @@ func TestSearchContinuationRejectsInvalidResponsesWithoutAdvancingRange(t *testi
 		{
 			name: "error envelope",
 			body: `<fault xmlns="http://ops.epo.org"><code>SERVER.Internal</code><message>upstream failure</message></fault>`,
+		},
+		{
+			name: "empty valid search page",
+			body: searchTestXML(130, nil),
+		},
+		{
+			name: "short valid search page",
+			body: searchTestXML(130, searchTestPublications(101, 20)),
+		},
+		{
+			name: "overlong valid search page",
+			body: searchTestXML(130, searchTestPublications(101, 31)),
 		},
 	}
 	for _, test := range tests {
@@ -584,6 +600,168 @@ func TestSearchContinuationRejectsInvalidResponsesWithoutAdvancingRange(t *testi
 			}
 			if output.ProviderCallsUsed != 2 || output.RetrievedThrough == nil || *output.RetrievedThrough != 100 {
 				t.Fatalf("invalid continuation advanced retrieved_through: calls=%d through=%v", output.ProviderCallsUsed, output.RetrievedThrough)
+			}
+		})
+	}
+}
+
+func TestSearchInitialResponseRejectsIncompleteBiblioPage(t *testing.T) {
+	caller := t.TempDir()
+	caseRoot := strictCaseRoot(t, caller, "CN1A1")
+	t.Setenv("MCP_CALLER_WORKSPACE_ROOT", caller)
+	evidenceDir := filepath.Join(caseRoot, "evidence")
+	if err := os.Mkdir(evidenceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, searchTestXML(130, nil))
+	}))
+	defer server.Close()
+
+	outputPath := filepath.Join(evidenceDir, "epo-search.json")
+	_, err := handleSearchPatents(context.Background(), abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"}), json.RawMessage(mustJSON(SearchArgs{
+		Keywords:      "ta=fixture",
+		MaxResults:    130,
+		OutputFile:    outputPath,
+		WorkspaceRoot: caseRoot,
+	})))
+	if err == nil || !strings.Contains(err.Error(), "want 100") {
+		t.Fatalf("incomplete initial page was accepted: %v", err)
+	}
+	payload, readErr := os.ReadFile(outputPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	var output SearchOutput
+	if err := json.Unmarshal(payload, &output); err != nil {
+		t.Fatal(err)
+	}
+	if output.Status != "failed" || output.FailureClass == "" || output.ProviderCallsUsed != 1 || output.RetrievedThrough == nil || *output.RetrievedThrough != 0 || len(output.Results) != 0 {
+		t.Fatalf("incomplete initial page did not publish typed failure evidence: %#v", output)
+	}
+}
+
+func TestSearchInitialPageMissingDocNumberDoesNotCountCoverage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `<world-patent-data xmlns="http://www.epo.org/exchange"><biblio-search total-result-count="1"><exchange-documents><exchange-document xmlns="http://www.epo.org/exchange"><bibliographic-data><publication-reference><document-id document-id-type="docdb"><country>EP</country><kind>A1</kind><date>20240101</date></document-id></publication-reference><invention-title>Title</invention-title></bibliographic-data><abstract><p>Abstract</p></abstract></exchange-document></exchange-documents></biblio-search></world-patent-data>`)
+	}))
+	defer server.Close()
+
+	_, err := handleSearchPatents(context.Background(), abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"}), json.RawMessage(mustJSON(SearchArgs{
+		Keywords:   "ta=fixture",
+		MaxResults: 1,
+	})))
+	if err == nil || !strings.Contains(err.Error(), "want 1") {
+		t.Fatalf("record without doc-number counted as provider coverage: %v", err)
+	}
+}
+
+func TestSearchContinuationAcceptsDuplicateProviderSlots(t *testing.T) {
+	first := searchTestPublications(1, 100)
+	continuation := searchTestPublications(1, 30)
+	ranges := []string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rangeValue := r.URL.Query().Get("Range")
+		ranges = append(ranges, rangeValue)
+		switch rangeValue {
+		case "1-100":
+			fmt.Fprint(w, searchTestXMLWithRange(130, first, `<ops:range begin="1" end="100"/>`))
+		case "101-130":
+			fmt.Fprint(w, searchTestXMLWithRange(130, continuation, `<ops:range begin="101" end="130"/>`))
+		default:
+			http.Error(w, "unexpected range", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	output := decodeSearchOutput(t, abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"}), SearchArgs{
+		Keywords:   "ta=fixture",
+		MaxResults: 130,
+	})
+	if !sameStrings(ranges, []string{"1-100", "101-130"}) {
+		t.Fatalf("provider ranges = %v", ranges)
+	}
+	if output.Status != "" || output.ContinuationError != "" || output.RetrievedThrough == nil || *output.RetrievedThrough != 130 {
+		t.Fatalf("duplicate provider slots were treated as incomplete: %#v", output)
+	}
+	if output.TotalResults != 130 || output.Range != "1-100" || len(output.Results) != 100 {
+		t.Fatalf("duplicate slots changed deduplicated output: %#v", output)
+	}
+}
+
+func TestSearchContinuationRejectsMismatchedProviderRange(t *testing.T) {
+	first := searchTestPublications(1, 100)
+	continuation := searchTestPublications(101, 30)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("Range") == "1-100" {
+			fmt.Fprint(w, searchTestXMLWithRange(130, first, `<ops:range begin="1" end="100"/>`))
+			return
+		}
+		fmt.Fprint(w, searchTestXMLWithRange(130, continuation, `<ops:range begin="102" end="131"/>`))
+	}))
+	defer server.Close()
+
+	output := decodeSearchOutput(t, abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"}), SearchArgs{
+		Keywords:   "ta=fixture",
+		MaxResults: 130,
+	})
+	if output.Status != "partial" || output.ContinuationError == "" || output.RetrievedThrough == nil || *output.RetrievedThrough != 100 {
+		t.Fatalf("mismatched provider range was accepted: %#v", output)
+	}
+	if output.Range != "1-100" || len(output.Results) != 100 {
+		t.Fatalf("mismatched continuation altered first-page output: %#v", output)
+	}
+}
+
+func TestSearchContinuationRejectsChangedTotal(t *testing.T) {
+	first := searchTestPublications(1, 100)
+	continuation := searchTestPublications(101, 30)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("Range") == "1-100" {
+			fmt.Fprint(w, searchTestXML(130, first))
+			return
+		}
+		fmt.Fprint(w, searchTestXML(129, continuation))
+	}))
+	defer server.Close()
+
+	output := decodeSearchOutput(t, abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"}), SearchArgs{
+		Keywords:   "ta=fixture",
+		MaxResults: 130,
+	})
+	if output.Status != "partial" || !strings.Contains(output.ContinuationError, "changed") || output.RetrievedThrough == nil || *output.RetrievedThrough != 100 {
+		t.Fatalf("changed provider total was accepted: %#v", output)
+	}
+	if output.Range != "1-100" || len(output.Results) != 100 {
+		t.Fatalf("changed continuation altered first-page output: %#v", output)
+	}
+}
+
+func TestSearchInitialPageAcceptsEchoedOrClampedTailRange(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		rangeElement string
+	}{
+		{name: "echoed requested end", rangeElement: `<ops:range begin="1" end="100"/>`},
+		{name: "clamped available end", rangeElement: `<ops:range begin="1" end="80"/>`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ranges := []string{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ranges = append(ranges, r.URL.Query().Get("Range"))
+				fmt.Fprint(w, searchTestXMLWithRange(80, searchTestPublications(1, 80), test.rangeElement))
+			}))
+			defer server.Close()
+
+			output := decodeSearchOutput(t, abstractTestClient(server, &abstractTestAuthenticator{token: "test-token"}), SearchArgs{
+				Keywords:   "ta=fixture",
+				MaxResults: 130,
+			})
+			if !sameStrings(ranges, []string{"1-100"}) {
+				t.Fatalf("provider ranges = %v", ranges)
+			}
+			if output.TotalResults != 80 || len(output.Results) != 80 || output.Status != "" || output.RetrievedThrough == nil || *output.RetrievedThrough != 80 {
+				t.Fatalf("tail range was not accepted: %#v", output)
 			}
 		})
 	}

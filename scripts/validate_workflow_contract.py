@@ -8585,11 +8585,18 @@ def _m4_validate_screen_batch_input(
             if not isinstance(item, dict):
                 continue
             actual_rankings.append((item.get("provider"), item.get("query_id"), item.get("candidate_key"), item.get("rank"), item.get("evidence_file")))
-            require(
-                actual_rankings[-1] == expected_batch[index],
-                f"{label}: ranking provenance/rank is not bound to the ordered Search sequence",
-                errors,
-            )
+            if index < len(expected_batch):
+                require(
+                    actual_rankings[-1] == expected_batch[index],
+                    f"{label}: ranking provenance/rank is not bound to the ordered Search sequence",
+                    errors,
+                )
+            else:
+                require(
+                    False,
+                    f"{label}: ranking is outside the assigned Search candidate slice",
+                    errors,
+                )
 
     candidate_ids: list[str] = []
     for index, item in enumerate(candidates):

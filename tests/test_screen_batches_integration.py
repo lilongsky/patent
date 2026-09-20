@@ -7,6 +7,8 @@ import hashlib
 import importlib.util
 import json
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -281,6 +283,120 @@ class ScreenBatchIntegrationTest(unittest.TestCase):
                     )
                 finally:
                     shutil.rmtree(workspace.root)
+
+    def test_v4_batch_length_errors_are_reported_by_selected_draft_and_cli_paths(self):
+        workspace = V4BatchWorkspace(130)
+        try:
+            screens = workspace.materialize_and_validate_screens()
+            state = workspace.fixture.state
+            key = state["rounds"]["round_001"]["screen_task_keys"][0]
+            task = state["tasks"][key]
+            attempt = task["attempts"][0]
+            result_path = workspace.root / attempt["output_file"]
+            candidate_path = workspace.root / attempt["input_files"][0]
+            original_candidate_input = json.loads(candidate_path.read_text(encoding="utf-8"))
+
+            # The selected-result path must report an overlong ranking list as
+            # ordinary contract errors rather than indexing past the slice.
+            overlong = copy.deepcopy(original_candidate_input)
+            overlong["candidate_rankings"].append(copy.deepcopy(overlong["candidate_rankings"][0]))
+            write_json(candidate_path, overlong)
+            selected_errors: list[str] = []
+            VALIDATOR.validate_screen_v4_attempt(
+                workspace.root,
+                result_path.parent,
+                result_path,
+                key,
+                attempt["attempt_id"],
+                task,
+                attempt,
+                state,
+                screens[key],
+                selected_errors,
+            )
+            self.assertTrue(hard_errors(selected_errors), selected_errors)
+            self.assertTrue(any("complete assigned candidate slice" in error for error in selected_errors), selected_errors)
+            self.assertTrue(any("outside the assigned Search candidate slice" in error for error in selected_errors), selected_errors)
+
+            # Re-enter the same fixture through the running draft contract.
+            # The preflight file is retained, while result.json is absent as
+            # required by the draft entry point.
+            result_path.unlink()
+            state = json.loads(workspace.fixture.state_path.read_text(encoding="utf-8"))
+            task = state["tasks"][key]
+            attempt = task["attempts"][0]
+            task["selected_attempt"] = None
+            task["status"] = "running"
+            attempt["status"] = "running"
+            state["running_tasks"] = [{
+                "task_key": key,
+                "agent": "screen",
+                "attempt_id": attempt["attempt_id"],
+                "attempt_dir": attempt["attempt_dir"],
+                "output_file": attempt["output_file"],
+                "input_files": list(attempt["input_files"]),
+                "status": "running",
+            }]
+            write_json(workspace.fixture.state_path, state)
+            draft_path = workspace.root / attempt["attempt_dir"] / "result.preflight.json"
+
+            def run_cli() -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [
+                        sys.executable,
+                        str(ROOT / "scripts/validate_workflow_contract.py"),
+                        "--task",
+                        str(workspace.root),
+                        "--screen-attempt-draft",
+                        str(draft_path),
+                        "--json",
+                    ],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            draft_errors = VALIDATOR.validate_screen_attempt_draft(workspace.root, draft_path)
+            self.assertTrue(hard_errors(draft_errors), draft_errors)
+            self.assertTrue(any("complete assigned candidate slice" in error for error in draft_errors), draft_errors)
+
+            cli = run_cli()
+            self.assertEqual(cli.returncode, 1, cli.stdout + cli.stderr)
+            receipt = json.loads(cli.stdout)
+            self.assertTrue(receipt.get("hard"), receipt)
+            hard_messages = "\n".join(item.get("message", "") for item in receipt["hard"])
+            self.assertIn("complete assigned candidate slice", hard_messages)
+            self.assertIn("outside the assigned Search candidate slice", hard_messages)
+            self.assertNotIn("IndexError", cli.stdout + cli.stderr)
+
+            # A short ranking list follows the same safe failure path.
+            missing = copy.deepcopy(original_candidate_input)
+            missing["candidate_rankings"] = missing["candidate_rankings"][:-1]
+            write_json(candidate_path, missing)
+            missing_errors = VALIDATOR.validate_screen_attempt_draft(workspace.root, draft_path)
+            self.assertTrue(hard_errors(missing_errors), missing_errors)
+            self.assertTrue(any("complete assigned candidate slice" in error for error in missing_errors), missing_errors)
+            missing_cli = run_cli()
+            self.assertEqual(missing_cli.returncode, 1, missing_cli.stdout + missing_cli.stderr)
+            missing_receipt = json.loads(missing_cli.stdout)
+            missing_messages = "\n".join(item.get("message", "") for item in missing_receipt["hard"])
+            self.assertIn("complete assigned candidate slice", missing_messages)
+            self.assertNotIn("IndexError", missing_cli.stdout + missing_cli.stderr)
+
+            # Restoring the legal 80-document batch enters the successful
+            # draft/CLI path, proving the fix does not turn every batch into a
+            # permanent failure.
+            write_json(candidate_path, original_candidate_input)
+            valid_errors = VALIDATOR.validate_screen_attempt_draft(workspace.root, draft_path)
+            self.assertEqual(hard_errors(valid_errors), [], valid_errors)
+            valid_cli = run_cli()
+            self.assertEqual(valid_cli.returncode, 0, valid_cli.stdout + valid_cli.stderr)
+            valid_receipt = json.loads(valid_cli.stdout)
+            self.assertTrue(valid_receipt.get("valid"), valid_receipt)
+            self.assertEqual(valid_receipt.get("hard"), [], valid_receipt)
+        finally:
+            shutil.rmtree(workspace.root)
 
     def test_v4_gap_round_can_register_search_before_screen_plan(self):
         """A fresh gap Search may run before its selected result determines batches."""
