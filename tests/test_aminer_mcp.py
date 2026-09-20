@@ -4,6 +4,9 @@ import os
 from pathlib import Path
 from unittest import mock
 
+import httpx
+import pytest
+
 
 MODULE_PATH = Path(__file__).parents[1] / "mcp_servers_mac" / "aminer_mcp" / "main.py"
 SPEC = importlib.util.spec_from_file_location("aminer_mcp", MODULE_PATH)
@@ -31,6 +34,117 @@ def test_missing_token_is_an_mcp_tool_error():
     with mock.patch.dict(os.environ, {"AMINER_API_KEY": "", "AMINER_TOKEN": ""}, clear=False):
         response = AMINER.handle_request(request)
     assert response["result"]["isError"] is True
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "http_method"),
+    [
+        ("search_papers", {}, "post"),
+        ("search_papers", {"capture": None}, "post"),
+        ("search_papers", {"query": "  ", "size": 20}, "post"),
+        ("search_papers", {"topic_high": [[], [" "]]}, "post"),
+        ("search_papers", {"offset": 20, "force_year_sort": True}, "post"),
+        ("search_papers_pro", {}, "get"),
+        ("search_papers_pro", {"keyword": "\t", "page": 1}, "get"),
+        ("search_papers_pro", {"order": "year", "size": 10}, "get"),
+        ("search_papers_pro", {"unexpected": "value"}, "get"),
+    ],
+)
+def test_empty_or_non_query_search_is_rejected_before_provider(
+    tool_name: str, arguments: dict, http_method: str
+):
+    request = {
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": tool_name, "arguments": arguments},
+    }
+    provider = mock.Mock(side_effect=AssertionError("provider called for empty search"))
+    with mock.patch.dict(os.environ, {"AMINER_API_KEY": "unit-test-token"}, clear=False), mock.patch.object(
+        AMINER.httpx, http_method, new=provider
+    ):
+        response = AMINER.handle_request(request)
+
+    assert response["result"]["isError"] is True
+    message = response["result"]["content"][0]["text"]
+    assert "search criterion" in message
+    provider.assert_not_called()
+
+
+def test_search_tool_schema_requires_a_query_field():
+    response = AMINER._handle_request({"id": 1, "method": "tools/list"})
+    tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+
+    qa_schema = tools["search_papers"]["inputSchema"]
+    assert {item["required"][0] for item in qa_schema["anyOf"]} == {
+        "query",
+        "topic_high",
+        "topic_middle",
+        "topic_low",
+        "title",
+        "year",
+        "author_terms",
+        "org_terms",
+    }
+    pro_schema = tools["search_papers_pro"]["inputSchema"]
+    assert {item["required"][0] for item in pro_schema["anyOf"]} == {
+        "title",
+        "keyword",
+        "abstract",
+        "author",
+        "org",
+        "venue",
+    }
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "http_method", "url"),
+    [
+        (
+            "search_papers",
+            {"query": "data lineage"},
+            "post",
+            AMINER.API_URL,
+        ),
+        (
+            "search_papers_pro",
+            {"keyword": "data lineage"},
+            "get",
+            AMINER.SEARCH_PRO_API_URL,
+        ),
+        (
+            "search_papers",
+            {"topic_middle": [["XML rules"], ["PDF tables"]]},
+            "post",
+            AMINER.API_URL,
+        ),
+        (
+            "search_papers",
+            {"year": [2020, 2021]},
+            "post",
+            AMINER.API_URL,
+        ),
+    ],
+)
+def test_nonempty_search_query_keeps_provider_request(
+    tool_name: str, arguments: dict, http_method: str, url: str
+):
+    request = {
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": tool_name, "arguments": arguments},
+    }
+    provider_response = httpx.Response(
+        200,
+        json={"data": []},
+        request=httpx.Request(http_method.upper(), url),
+    )
+    with mock.patch.dict(os.environ, {"AMINER_API_KEY": "unit-test-token"}, clear=False), mock.patch.object(
+        AMINER.httpx, http_method, return_value=provider_response
+    ) as provider:
+        response = AMINER.handle_request(request)
+
+    assert "isError" not in response["result"]
+    provider.assert_called_once()
 
 
 def test_topic_payload_keeps_flat_lists_as_one_or_group_and_accepts_nested_and_groups():
