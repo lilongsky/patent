@@ -90,7 +90,7 @@ python3 scripts/prepare_screen_batch.py \
   --attempt-id "{attempt_id}"
 ```
 
-将返回的 `candidate_input_file` 登记到该 attempt 的 `input_files` 后再启动 Screen。输入保留 raw 的 `publication_date` 及存在时的不可用状态；Screen 只读取自己的 `candidate_input.json`，以及任务消息指定的 Feature、task info、selected Search 的紧凑元数据和 previous Compare 输入，不读取整轮 raw、其他批次摘要，也不调用摘要 provider。
+将 helper 返回的完整 `input_files` 同步登记到该 attempt 和精确 running marker 后再启动 Screen。该列表保留原有输入，并包含 selected Search 的 `search_result_file`（任务消息中的 `c_result_file`）和本批 `candidate_input_file`；只读取 Search 的紧凑元数据也必须登记这个输入指针。输入保留 raw 的 `publication_date` 及存在时的不可用状态；Screen 只读取自己的 `candidate_input.json`，以及任务消息指定的 Feature、task info、selected Search 的紧凑元数据和 previous Compare 输入，不读取整轮 raw、其他批次摘要，也不调用摘要 provider。
 
 ### 3. Screen、全文和下一轮
 

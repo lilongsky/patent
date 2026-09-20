@@ -197,6 +197,28 @@ class ScreenBatchTests(unittest.TestCase):
         finally:
             fixture.close()
 
+    def test_handoff_inputs_include_selected_search_and_keep_registered_inputs(self):
+        fixture = ScreenBatchFixture(81)
+        try:
+            key = fixture.screen_keys[1]
+            attempt = fixture.state["tasks"][key]["attempts"][0]
+            attempt["input_files"] = ["task_info.json", "attempts/feature/result.json", fixture.search_rel]
+            state_path = fixture.root / "workflow_state.json"
+            write_json(state_path, fixture.state)
+            before = state_path.read_bytes()
+
+            handoff = BATCH.prepare(fixture.root, key, "attempt_001")
+
+            self.assertEqual(handoff["search_result_file"], fixture.search_rel)
+            self.assertEqual(handoff["input_files"], [
+                "task_info.json", "attempts/feature/result.json", fixture.search_rel,
+                handoff["candidate_input_file"],
+            ])
+            self.assertEqual(handoff["candidate_count"], 1)
+            self.assertEqual(state_path.read_bytes(), before)
+        finally:
+            fixture.close()
+
     def test_plan_round_id_selects_current_round_when_history_exists(self):
         fixture = ScreenBatchFixture(81)
         try:

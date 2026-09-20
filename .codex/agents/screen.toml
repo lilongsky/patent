@@ -25,7 +25,7 @@ This is the complete binding contract for the `screen` Codex custom agent. For `
 `workspace_root/{relative_path}`，不得根据 `publication_number`、项目路径或进程 cwd 重拼案件根。
 
 ### 输入文件
-- 任务消息指定的 `c_result_file` - selected `search` attempt（包含 `log_file` 或 `log_files` 引用）
+- 任务消息指定的 `c_result_file` - selected `search` attempt（包含 `log_file` 或 `log_files` 引用），必须登记在本 attempt 的 `input_files`；新分批策略也保留此元数据输入，不能只登记候选切片
 - `screen_batches_320_v1` 的摘要核心输入是任务消息指定、已登记在本 attempt `input_files` 的 `candidate_input_file`，即本批 `candidate_input.json`。`c_result_file` 仅提供身份、目标、查询来源与 diagnostics 元数据；用脚本提取 `search_goal`、`target_features`、`retrieval_target_feature_ids`、`excluded_doc_ids`、`query_diagnostics`、`search_queries.epo`、`epo_calls` 等必要字段，不载入整轮候选或 raw 摘要。
 - 历史策略才读取 `c_result_file` 指向的 attempt 日志：历史 accepted PatSnap Search v3 读取 `enrichment_manifest` 的 publication-number handoff、`enriched_candidate_log` 和 EPO raw evidence pointers；历史 EPO fallback / 无新策略 marker 的 v2/v4 读取其原 EPO evidence。Screen 不调用 EPO 摘要工具，也不得在筛选后补调摘要。
 - 任务消息指定的 `feature_result_file` - selected claim-only 原子特征 v3

@@ -780,6 +780,121 @@ class PrepareAgentResultTests(unittest.TestCase):
         state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
         return root, attempt_dir, state_path
 
+    def make_modern_v2_screen_batches_case(self):
+        root = self.root / "screen-v2-batches"
+        root.mkdir()
+        (root / "task_info.json").write_text(
+            json.dumps({"task_id": "T-v2", "claims": []}) + "\n",
+            encoding="utf-8",
+        )
+        feature_rel = "attempts/feature/attempt_001/result.json"
+        feature_path = root / feature_rel
+        feature_path.parent.mkdir(parents=True)
+        feature_path.write_text(
+            json.dumps({
+                "retrieval_contract_version": 3,
+                "feature_scope": "claim_only",
+                "atomic_features": [],
+            }) + "\n",
+            encoding="utf-8",
+        )
+        selected_search_rel = "attempts/search_novelty_search/attempt_004/result.json"
+        selected_search_path = root / selected_search_rel
+        selected_search_path.parent.mkdir(parents=True)
+        selected_search_path.write_text(
+            json.dumps({
+                "retrieval_contract_version": 2,
+                "search_goal": "novelty_search",
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        tasks = {}
+        running_tasks = []
+        attempt_dirs = {}
+        screen_task_keys = []
+        for batch in (1, 2):
+            task_key = f"screen:round_001:{batch}"
+            screen_task_keys.append(task_key)
+            attempt_dir_rel = f"attempts/screen_round_001/batch_{batch}/attempt_001"
+            attempt_dir = root / attempt_dir_rel
+            attempt_dir.mkdir(parents=True)
+            candidate_rel = f"{attempt_dir_rel}/candidate_input.json"
+            (root / candidate_rel).write_text(
+                json.dumps({"batch": batch, "candidates": []}) + "\n",
+                encoding="utf-8",
+            )
+            input_files = [
+                "task_info.json",
+                feature_rel,
+                selected_search_rel,
+                candidate_rel,
+            ]
+            output_rel = f"{attempt_dir_rel}/result.json"
+            attempt = {
+                "attempt_id": "attempt_001",
+                "status": "running",
+                "attempt_dir": attempt_dir_rel,
+                "output_file": output_rel,
+                "input_files": input_files,
+                "artifact_files": [],
+                "runtime_task_id": f"runtime-screen-v2-{batch}",
+                "runtime_generation": 1,
+            }
+            tasks[task_key] = {
+                "agent": "screen",
+                "status": "running",
+                "round_id": "round_001",
+                "search_goal": "novelty_search",
+                "retrieval_contract_version": 2,
+                "selected_attempt": None,
+                "attempts": [attempt],
+            }
+            running_tasks.append({
+                "task_key": task_key,
+                "agent": "screen",
+                **{field: attempt[field] for field in ("attempt_id", "attempt_dir", "output_file", "input_files")},
+                "runtime_task_id": attempt["runtime_task_id"],
+                "runtime_generation": 1,
+                "status": "running",
+            })
+            attempt_dirs[task_key] = attempt_dir
+
+        state = {
+            "revision": 1,
+            "rounds": {
+                "round_001": {
+                    "status": "d_running",
+                    "source": "patent",
+                    "search_goal": "novelty_search",
+                    "retrieval_contract_version": 2,
+                    "screen_task_keys": screen_task_keys,
+                }
+            },
+            "tasks": tasks,
+            "running_tasks": running_tasks,
+        }
+        (root / "workflow_state.json").write_text(
+            json.dumps(state, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return root, attempt_dirs
+
+    def test_modern_v2_multi_batch_screen_init_uses_registered_round(self):
+        root, attempt_dirs = self.make_modern_v2_screen_batches_case()
+        for batch in (1, 2):
+            task_key = f"screen:round_001:{batch}"
+            with self.subTest(task_key=task_key):
+                code, receipt = self.call_for(root, task_key, "attempt_001", "--init")
+                self.assertEqual(code, 0, receipt)
+                self.assertEqual(receipt["status"], "initialized")
+                self.assertEqual(receipt["template_id"], "screen.root.v2")
+                draft_path = attempt_dirs[task_key] / PREPARE.DRAFT_NAME
+                self.assertTrue(draft_path.is_file())
+                draft = json.loads(draft_path.read_text(encoding="utf-8"))
+                self.assertEqual(draft["retrieval_contract_version"], 2)
+                self.assertEqual(draft["task_key"], "__REQUIRED__")
+
     def test_real_cli_selects_v4_and_keeps_historical_v3_selectable(self):
         v3_root, _v3_attempt_dir, _v3_state_path = self.make_screen_case("screen-v3-history", version=3)
         v3_code, v3_receipt = self.call_for(v3_root, "screen:round_001", "attempt_001", "--init")

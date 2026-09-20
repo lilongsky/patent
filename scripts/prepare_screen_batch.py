@@ -270,8 +270,15 @@ def prepare(root: Path, task_key: str, attempt_id: str, *, plan: bool = False, r
     attempt_dir.mkdir(parents=True, exist_ok=True)
     output_path = attempt_dir / "candidate_input.json"
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    input_files = list(dict.fromkeys([
+        *attempt.get("input_files", []),
+        str(search_path.relative_to(root)),
+        str(output_path.relative_to(root)),
+    ]))
     return {
         "candidate_input_file": str(output_path.relative_to(root)),
+        "search_result_file": str(search_path.relative_to(root)),
+        "input_files": input_files,
         "candidate_count": len(selected),
         "batch_index": batch_index,
         "batch_count": batch_count,

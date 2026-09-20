@@ -789,6 +789,23 @@ def _round_entry(state: dict[str, Any], task_key: str) -> dict[str, Any]:
     if isinstance(direct, dict):
         return direct
     rounds = state.get("rounds")
+    if isinstance(rounds, dict):
+        # Multi-batch Screen tasks carry the round identity on the registered
+        # task.  A task key such as ``screen:round_001:2`` is a batch key, so
+        # its final colon-delimited suffix is not itself a round id.
+        tasks = state.get("tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        round_id = task.get("round_id") if isinstance(task, dict) else None
+        if isinstance(round_id, str) and isinstance(rounds.get(round_id), dict):
+            return rounds[round_id]
+        # Older state may omit task.round_id while still recording the
+        # authoritative ordered Screen task keys on the round.
+        for entry in rounds.values():
+            if not isinstance(entry, dict):
+                continue
+            screen_task_keys = entry.get("screen_task_keys")
+            if isinstance(screen_task_keys, list) and task_key in screen_task_keys:
+                return entry
     suffix = task_key.split(":", 1)[1] if ":" in task_key else None
     if isinstance(rounds, dict):
         if isinstance(suffix, str) and isinstance(rounds.get(suffix), dict):
