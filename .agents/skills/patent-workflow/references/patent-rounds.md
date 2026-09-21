@@ -21,7 +21,7 @@ candidate can contribute to a Compare/Judge chain.
 
 OPS 明确标记不可用的记录仍占 provider 位置。工具以 `unavailable_positions` 保留其绝对位置，同页可用文献继续交给 Screen；这些位置本身不是候选，不生成占位公开号。读取至末尾不等于证据全部可用，Search、Screen 与协调者必须保留该覆盖限制。全占位的 v4 窗口使用 `unavailable_results`，不当作零命中，不启动空 Screen。
 
-所有新建 EPO Search round（v2 novelty/common 与 v4 patent gap）在 round、Search attempt 和 published result 三处登记 `epo_candidate_policy: "screen_batches_320_v1"`。首批预算最多 160 篇，Search 有技术相关性依据时可在同一 attempt 内扩到 240 或 320，整轮按公开号去重后最多 320。协调者派发时预先授权预算内扩容，Search 在 handoff 记录依据；无需新增用户确认，单纯总命中量大不构成扩容理由。每次请求最多 160，工具以最多 100 条的 provider range 读取（160 为 100+60）；续取从 `retrieved_through+1` 开始，已读 provider 位置与去重候选篇数分开。整轮最多 6 次实际 provider range 请求，账本按 raw 的 `provider_calls_used` 汇总，新 v2 `api_calls.epo_search` 同样计实际 range 次数。无 marker 或 `bounded_window_v1` 的历史结果保持原合同。未读结果/未试方向保留为未处理，不能宣称穷尽或 negative。
+所有新建 EPO Search round（v2 novelty/common 与 v4 patent gap）在 round、Search attempt 和 published result 三处登记 `epo_candidate_policy: "screen_batches_320_v1"`。首批预算最多 160 篇，Search 有技术相关性依据时可在同一 attempt 内扩到 240 或 320，整轮按公开号去重后最多 320。协调者派发时预先授权预算内扩容，Search 在 handoff 记录依据；无需新增用户确认，单纯总命中量大不构成扩容理由。每次请求最多 160，工具以最多 100 条的 provider range 读取（160 为 100+60）；续取从 `retrieved_through+1` 开始，已读 provider 位置与去重候选篇数分开。整轮最多 6 次实际 provider range 请求，账本按 raw 的 `provider_calls_used` 汇总，新 v2 `api_calls.epo_search` 同样计实际 range 次数。无 marker 或 `bounded_window_v1` 的历史结果保持原合同。未读结果/未试方向保留为未处理，不能宣称穷尽或 negative。现代 v2 novelty/common 若后来作为 provider-gap origin，必须保留当前 selected Feature 输入、selected 原 v2 Screen 及全部兄弟/required queue 的闭合链，不能改写历史。
 
 ## 轮内屏障
 
@@ -59,7 +59,7 @@ OPS 明确标记不可用的记录仍占 provider 位置。工具以 `unavailabl
 后续 `search` 必须同时接收来源轮次 `screen` 建议和 `compare` 全文确认。两者冲突时，以 `compare` 为准。
 
 - 当前仍在 `novelty_search` 且 `search` / `screen` / `compare` 任一侧显示覆盖不足、`screen` 要求重搜、`screen` 有 `novelty_stop_blocker`、或 `compare` 仍有必要特征缺失/部分公开：创建新的 `novelty_search` round 补覆盖。
-- selected screen/compare 显示仍有检索方向时，协调者写 `search_work_pending=true`，并按本文件的 Gap Source Routing 为实际缺口解析来源顺序；当前 v3 只接受 Search 明确提供且已验证的 `retrieval_target_feature_ids`，缺失或非法时契约失败，不得回退完整 `target_features`。accepted query 未覆盖该检索子集、ungrounded/narrowing 或 unavailable/unassessed/provider 缺证时才写 `coverage_gap_exists=true`。完整必要特征和 carrier 只作法律 provenance，不得把单篇未披露事实当检索失败。
+- selected screen/compare 显示仍有检索方向时，协调者写 `search_work_pending=true`，并按本文件的 Gap Source Routing 为实际缺口解析来源顺序；当前 v3 只接受 Search 明确提供且已验证的 `retrieval_target_feature_ids`，缺失或非法时契约失败，不得回退完整 `target_features`。accepted query 未覆盖该检索子集、ungrounded/narrowing 或 unavailable/unassessed/provider 缺证时才写 `coverage_gap_exists=true`。完整必要特征和 carrier 只作法律 provenance，不得把单篇未披露事实当检索失败；`re_search_needed`、`gap_features_for_search` 不单独升级 material gap，`novelty_stop_blocker` 仍按独立质量屏障处理，`search_work_pending` 仍是独立门。
 - `gap_search` 必须冻结 `gap_route_id`、`base_docs`、`target_features`、`source_round_id`、`previous_a_result_files`。
 - `novelty_search` 和 `gap_search` 可并行，但各自完整执行 `search -> screen -> fetch -> compare`；`gap_search` 不替代 `novelty_search`，也不计入 novelty 的连续无进展终止计数。
 
@@ -80,7 +80,7 @@ OPS 明确标记不可用的记录仍占 provider 位置。工具以 `unavailabl
 - 当前 selected direct EPO v4 的 accepted query 必须引用 EPO MCP 的真实 `SearchOutput`：`evidence_schema_version: 3`、`request.original_keywords`、`request.normalized_cql`、`request.cutoff`、`request.max_results`、`request.output_path`、tool-generated `query_id`、`results[*].id/title/abstract/rank`、`total_results` 和 `range`，续取时同时绑定 `start_position`、`retrieved_through` 和实际 `provider_calls_used`。新 `screen_batches_320_v1` 按公开号、路径、CQL、cutoff、读取位置和结果绑定，不要求额外 `raw_sha256`，也不新增 query/request hash 接受门。旧 `bounded_window_v1`、无 marker 及 EPO fallback v3 仍按自身历史哈希合同只读校验。
 - selected `feature` 为 `retrieval_contract_version: 3`、`feature_scope: "claim_only"` 且每个 F 的 `claim_quote` 已通过 `task_info.json.claims` 锚定校验；selected `search` / `screen` 必须匹配权威 round marker。既有 Feature v2/`attempt_legacy_001` 可继续提供历史候选与证据，但不能启动新的检索链或单独证明当前检索覆盖完成。
 - `search` 的 accepted CQL 覆盖分母是 authoritative `retrieval_target_feature_ids`；当前 v4 缺失或非法时契约失败，不得回退完整 `target_features`。历史 v3 同样要求显式 retrieval subset。显式 carrier 不因不进入检索式而制造 `unsearched_essential_feature_ids`。完整 route 仍保留作法律 provenance，由 `claim_relations`/Judge 审查方法到装置、介质、产品的对应限制。
-- `search` 的 `covered_feature_ids`、`screen` 的 `coverage_observations` 交叉检查后，不存在 accepted query 未覆盖、ungrounded/narrowing 或 unavailable/unassessed/provider 缺证等质量障碍；compare 的 `unmatched_features` / `partially_matched_features` / `feature_matrix` 仅记录单篇披露事实。它们只有在形成且预算内仍授权的检索方向时才写 `search_work_pending`，受控 stagnation/max budget 可完成并记录 termination/局限。
+- `search` 的 `covered_feature_ids`、`screen` 的 `coverage_observations` 交叉检查后，不存在 accepted query 未覆盖、ungrounded/narrowing 或 unavailable/unassessed/provider 缺证等质量障碍；compare 的 `unmatched_features` / `partially_matched_features` / `feature_matrix` 仅记录单篇披露事实。检索完成依据 以 validated raw、observations 和 queues 为准，Screen 的 advisory `coverage_complete` 标签不是充分条件；方向字段只有在形成且预算内仍授权的检索方向时才写 `search_work_pending`，受控 stagnation/max budget 可完成并记录 termination/局限。
 - 新 `screen_batches_320_v1` 的 machine/native/functional 轨道诊断用于提示检索方向，缺少某轨不单独拒绝有效候选窗口；未尝试方向和真实表达重合必须如实记录，不能伪造差异或宣称已覆盖全部方向。历史策略保留原轨道要求。
 - 至少一条 accepted 召回查询不以 CPC/IPC 为必要条件；至少一条 accepted 查询保持权利要求概念的原始抽象层级，不由下位实现、实施例或推定代理词收窄。
 - `screen.coverage_observations.ungrounded_covered_feature_ids` 为空；不能用宽泛技术主题词隐含覆盖具体特征。
@@ -140,6 +140,13 @@ contract-5 state 的两来源 route 仍按其历史合同读取，只有迁移�
 }
 ```
 
+若 provider gap 起源于 modern v2 `novelty_search` / `common_knowledge_evidence`，
+`source_files` 必须指向 selected 原 v2 Screen，或指向完整验证的 selected Compare 且其
+`d_result_file` 回指该 Screen。原 v2 Search attempt 的 `input_files` 必须包含 current
+selected Feature；原 query 的 `basis_feature_ids` 必须属于 route target，并由后续 v4
+闭合证据覆盖。所有 v2 兄弟 Screen 和 required Fetch/Compare queues 均须 selected 并闭合，
+历史 artifact 不改写。
+
 `confidence` 只允许 `high` / `medium` / `low`。`reason_codes` 使用以下短值：`algorithm_or_mathematical_mechanism`、`scientific_measurement_or_relation`、`device_structure_or_relationship`、`manufacturing_or_process`、`engineering_control_or_integration`、`mixed_or_uncertain_default`。
 
 route 启动后写 `status: "running"`；每个 patent/paper gap round 必须记录对应 `gap_route_id`，
@@ -182,3 +189,9 @@ gap route 的专利 Search v3 只有一个 canonical schema：`input_feature` �
 `patsnap_queries` 的 query scope 必须包含 route、`zh`/`en`、严格 purpose 和排序去重的目标 Feature IDs；term groups 逐值来自 Feature v3，expression source 区分中文、native English、machine translation。每个 P002 evidence 必须是 Go 已验证的 TACD query，`role=materialize` 必须对应 `request.probe=false`、同 query 最后 accepted probe 的 query/hash/cutoff，并使用独立 receipt、bytes 和 inode。
 
 `patsnap_calls` 数组位置就是唯一调用顺序；所有中文 calls 完成后才能有英文 calls。accepted、total、cap、query hash、provider success 和 cutoff 均从一次读取的真实 P002 evidence bytes 推导，不在 Search result 重复保存。无 accepted 只允许真实双语无 accepted 或真实 HTTP/transport/provider error fallback；有 accepted 的同轮不写 EPO search fallback。历史/非 selected M3 gap 保持只读兼容；当前 selected contract-5 gap 的 accepted PatSnap 按 M4 顺序完成 publication-number handoff、EPO `get_patent_abstracts` 内部分批 ≤100、v2 enriched log 后使用 Screen v3，EPO fallback 为 EPO-only v3；novelty/common knowledge 继续 EPO-only 旧功能链。
+
+### Provider 位置缺口的后续解除
+
+直接 EPO v4 的历史 `unavailable_positions` 和 Screen `coverage_gap_exists=true` 保持原样；案件级状态不对历史布尔值作永久 OR。同 route 的权威 round 闭合、所有 Screen selected、全部 need_fulltext 与已启动 optional Fetch/Compare 完成后，受控 `covered_by_preferred_source` 路由可凭有效证据解除 provider 位置缺口：同路由已闭合轮次的 selected 全文 Compare 的 full/equivalent 覆盖受影响 query 的全部 `basis_feature_ids`，或后续同路由完整 accepted Search/clean Screen 覆盖这些目标。若 origin 是 modern v2 novelty/common，仍须先通过 source_files、Feature 输入、route target 和兄弟/queue 校验。必须显式设置 `remaining_feature_ids=[]`。失败、截断、未选中或未完成输入，以及单独修改状态标记，都不能解除；检索完成依据 读取 validated raw/observations/queues，不以 advisory `coverage_complete` 标签单独解除；其他独立 coverage 障碍继续保留。Judge draft/publish 与 selected workspace 使用相同当前缺口判断，不改写历史 attempt。
+
+已完成的 route 独立保留解除效力，当前 pointer 切到另一 route 不会使旧缺口复燃。相同公开号再次进入必要全文队列时，可以复用同 route 已核验的 selected Fetch/Compare，保留其原始 `d_result_file`，无需重复全文比对。这里仅解除 direct EPO v4 的 provider 位置缺口；其他来源的缺口和 route 终止理由继续执行原有合同。
