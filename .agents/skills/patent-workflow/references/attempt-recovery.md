@@ -2,6 +2,8 @@
 
 WebSearch 的合法失败结果也需要显式终态入口。协调者确认原 native runtime 已结束后，可对未选中的 bound running attempt 使用 `--terminalize-runtime --terminal-status failed --allow-existing-invalid-output`。该例外只接受既有 WebSearch validator 验证通过、与 task/attempt/round 和不可变 receipt 精确绑定的 `status=failed`、`outcome=service_failure`、无候选结果。helper 保留 result/receipt 字节、登记实际结果 SHA、保存原 running marker 并清除该 marker；不选择、不重试、不推断运行时状态，也不自动改变来源进度或调用计数。协调者随后通过受检事务登记 round 和来源终态。失败的本地 MCP 调用与 provider HTTP 请求分别计数；缺少 API key 而未发出请求时 provider 调用为零，绝不能记为零命中检索。
 
+Web Fetch 的失败收束与证据接受分开处理。对于已确认 native runtime 结束、未选中的 bound running `external_document` / `web_search` Fetch，协调者先用 metadata-only 受检事务登记实际 `result.json` SHA 和真实 artifact 指针，再使用同一 `--terminalize-runtime --terminal-status failed --allow-existing-invalid-output` 入口。helper 核对精确 task/attempt、路径、runtime 和已登记 SHA：既有 Fetch validator 验证通过的 `status=failed` 可按真实失败收束；`status=unverified` / `partial` 只有在原 validator 重现 hard errors 时才能作为校验拒绝记为 failed，并保存机器生成的拒绝原因。成功结果、selected attempt 或身份/路径/SHA 不匹配不适用。原 result、receipt、全文字节及 recovery marker 均保留；这不是 manual accept，不产生 selected pointer，不重试或增加检索计数，也不把抓取失败、归档不完整或当前页面自报日期当作不存在现有技术或截止日前公开的证据。文献、来源和队列状态随后由协调者按实际失败情况单独收束。
+
 新 profile 的 state、round 和 search/paper/screen/pscreen attempt 必须记录 `provider_calls_used`、`attempts_used`、`completed_substantive_rounds`；格式或 schema 失败只增加尝试计数，不增加业务轮。
 
 每个新的 agent invocation 只创建并绑定一个不可变 attempt。唯一的恢复例外是 runtime 已确认终止、checkpoint 指示可恢复且 attempt 状态为 `interrupted`：协调者用原 runtime tuple 原子恢复同一 attempt；恢复 marker 后，若尚无正式 output，才通过原生现有会话发送继续/续接指令，让原 session 继续执行；已有正式 output 时直接交原 validator/candidate gate，不唤醒 agent；不新启动第二个 agent，也不创建替代 attempt。逻辑任务与物理执行分离：

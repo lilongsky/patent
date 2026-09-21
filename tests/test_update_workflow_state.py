@@ -83,6 +83,74 @@ class WorkflowStateUpdateTest(unittest.TestCase):
         }
         return state, task_key, payload
 
+    def web_fetch_failure_state(self, status="failed", *, invalid=False):
+        """Build a state-bound external_document Web Fetch terminal result."""
+        fixture_path = Path(__file__).with_name("test_web_fallback_acceptance.py")
+        fixture_spec = importlib.util.spec_from_file_location(
+            "web_fallback_fixture_for_update_state", fixture_path
+        )
+        assert fixture_spec and fixture_spec.loader
+        fixture_module = importlib.util.module_from_spec(fixture_spec)
+        fixture_spec.loader.exec_module(fixture_module)
+        fixture = fixture_module.WebFallbackAcceptanceTest("runTest")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        root, state, web_result, web_result_path, _receipt_bytes = fixture._core_web_workspace()
+        result, result_path, _compare, _compare_path = fixture._add_web_bound_compare_chain(
+            root, state, web_result, web_result_path
+        )
+        task_key = result["task_key"]
+        task = state["tasks"][task_key]
+        attempt = task["attempts"][0]
+        identity_fields = (
+            "task_id", "external_doc_id", "doc_id", "mode", "source_type", "source_path",
+        )
+        for field in identity_fields:
+            task[field] = result[field]
+            attempt[field] = result[field]
+        task["round_id"] = result["web_search_binding"]["round_id"]
+        attempt["round_id"] = task["round_id"]
+        task.update(status="running", selected_attempt=None)
+        attempt.update(status="running", runtime_task_id="ses_web_fetch_1", runtime_generation=1)
+        trace_file = root / attempt["attempt_dir"] / "failure-trace.json"
+        trace_file.write_text(json.dumps({"status": status}), encoding="utf-8")
+        trace_rel = str(trace_file.relative_to(root))
+        attempt["artifact_files"] = [trace_rel]
+
+        result.update(
+            status=status,
+            file_path=None,
+            char_count=0,
+            error_code="source_unavailable" if status == "failed" else "FETCH_PROVENANCE_VALIDATION_FAILED",
+            error="The exact source did not produce a complete readable document.",
+        )
+        result["attempts"][0].update(
+            status=status,
+            complete=False,
+            error_code=result["error_code"],
+            error=result["error"],
+        )
+        if invalid:
+            result["web_search_binding"]["result_sha256"] = "0" * 64
+        result_path.write_text(json.dumps(result, ensure_ascii=False) + "\n", encoding="utf-8")
+        attempt["result_sha256"] = hashlib.sha256(result_path.read_bytes()).hexdigest()
+        marker = {
+            "task_key": task_key,
+            "agent": "fetch",
+            "attempt_id": "attempt_001",
+            "attempt_dir": attempt["attempt_dir"],
+            "output_file": attempt["output_file"],
+            "input_files": attempt["input_files"],
+            "status": "running",
+            "runtime_task_id": "ses_web_fetch_1",
+            "runtime_generation": 1,
+        }
+        state["revision"] = 1
+        state["running_tasks"] = [marker]
+        state_path = root / "workflow_state.json"
+        state_path.write_text(json.dumps(state, ensure_ascii=False) + "\n", encoding="utf-8")
+        return state_path, task_key, result_path, result_path.read_bytes()
+
     @staticmethod
     def write_web_search_service_failure_fixture(root: Path):
         """Write one strict contract-6 service-failure result on a running task."""
@@ -1160,6 +1228,96 @@ class WorkflowStateUpdateTest(unittest.TestCase):
 
                 self.assertEqual(state_path.read_bytes(), before_state)
                 self.assertEqual(output.read_bytes(), before_output)
+
+    def test_terminalize_web_fetch_failure_or_validator_rejection_preserves_bytes(self):
+        for status, invalid in (("failed", False), ("partial", True), ("unverified", True)):
+            with self.subTest(status=status):
+                state_path, task_key, output_path, output_bytes = self.web_fetch_failure_state(
+                    status, invalid=invalid
+                )
+                before_state = state_path.read_bytes()
+                expected_marker = json.loads(before_state)["running_tasks"][0]
+                revision = UPDATER.terminalize_runtime_task(
+                    state_path,
+                    1,
+                    task_key,
+                    "attempt_001",
+                    "ses_web_fetch_1",
+                    1,
+                    "failed",
+                    True,
+                )
+
+                self.assertEqual(revision, 2)
+                updated = json.loads(state_path.read_text(encoding="utf-8"))
+                task = updated["tasks"][task_key]
+                attempt = task["attempts"][0]
+                self.assertEqual(task["status"], "failed")
+                self.assertIsNone(task["selected_attempt"])
+                self.assertEqual(attempt["status"], "failed")
+                self.assertEqual(updated["running_tasks"], [])
+                self.assertEqual(attempt["recovery_marker"], expected_marker)
+                self.assertEqual(
+                    attempt["result_sha256"], hashlib.sha256(output_bytes).hexdigest()
+                )
+                self.assertEqual(output_path.read_bytes(), output_bytes)
+                if invalid:
+                    rejection = attempt[UPDATER.FETCH_VALIDATION_REJECTION_FIELD]
+                    self.assertEqual(rejection["validator"], "validate_fetch_attempt")
+                    self.assertEqual(rejection["classification"], "hard_validation_errors")
+                    self.assertTrue(rejection["errors"])
+                    self.assertEqual(rejection["errors"], rejection["hard_errors"])
+                else:
+                    self.assertNotIn(UPDATER.FETCH_VALIDATION_REJECTION_FIELD, attempt)
+                self.assertNotEqual(before_state, state_path.read_bytes())
+
+    def test_terminalize_web_fetch_requires_invalid_opt_in_and_exact_failure_shape(self):
+        cases = ("no_opt_in", "partial_without_hard_error", "success", "selected", "wrong_hash", "wrong_runtime", "unsafe_path")
+        for case in cases:
+            with self.subTest(case=case):
+                status = "partial" if case == "partial_without_hard_error" else "failed"
+                state_path, task_key, output_path, output_bytes = self.web_fetch_failure_state(
+                    status, invalid=False
+                )
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                attempt = state["tasks"][task_key]["attempts"][0]
+                marker = state["running_tasks"][0]
+                if case == "success":
+                    result = json.loads(output_path.read_text(encoding="utf-8"))
+                    result.update(
+                        status="success",
+                        file_path=f"{attempt['attempt_dir']}/fulltext.md",
+                        char_count=1,
+                        error_code=None,
+                        error=None,
+                    )
+                    result["attempts"][0].update(status="success", complete=True, error_code=None, error=None)
+                    output_path.write_text(json.dumps(result) + "\n", encoding="utf-8")
+                    attempt["result_sha256"] = hashlib.sha256(output_path.read_bytes()).hexdigest()
+                elif case == "selected":
+                    state["tasks"][task_key]["selected_attempt"] = "attempt_001"
+                elif case == "wrong_hash":
+                    attempt["result_sha256"] = "0" * 64
+                elif case == "unsafe_path":
+                    attempt["output_file"] = marker["output_file"] = "../outside.json"
+                state_path.write_text(json.dumps(state) + "\n", encoding="utf-8")
+                before_state = state_path.read_bytes()
+                before_output = output_path.read_bytes()
+                allow = case not in {"no_opt_in"}
+                runtime_id = "wrong_runtime" if case == "wrong_runtime" else "ses_web_fetch_1"
+                with self.assertRaises(ValueError):
+                    UPDATER.terminalize_runtime_task(
+                        state_path,
+                        1,
+                        task_key,
+                        "attempt_001",
+                        runtime_id,
+                        1,
+                        "failed",
+                        allow,
+                    )
+                self.assertEqual(state_path.read_bytes(), before_state)
+                self.assertEqual(output_path.read_bytes(), before_output)
 
     def test_terminalize_web_search_service_failure_uses_strict_validator_and_preserves_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
