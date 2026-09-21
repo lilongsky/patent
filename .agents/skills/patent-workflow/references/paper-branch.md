@@ -1,6 +1,6 @@
 # Paper Branch
 
-论文 novelty 分支是否先执行由 `workflow_state.search_source_priority` 决定，不由 `feature.paper_search_recommended` 直接启停。论文 gap 分支则由当前 `gap_source_routes[gap_route_id]` 决定：route 的 `preferred="paper"` 时论文先行，`fallback="paper"` 时该 route 的专利来源受控终止后仍有缺口才启动论文。false 只推荐整体/novelty 专利优先，绝不表示禁用论文或决定 gap 顺序。
+论文 novelty 分支是否先执行由 `workflow_state.search_source_priority` 决定，不由 `feature.paper_search_recommended` 直接启停。论文 gap 分支则由当前 `gap_source_routes[gap_route_id]` 决定：route 的 `preferred="paper"` 时论文先行，`fallback="paper"` 时该 route 的专利来源受控终止后仍有缺口才启动论文。当前 v3 Feature 不输出 `paper_search_recommended`；整体来源顺序由 coordinator 按 `workflow-state.md` 的用户指示及 claim-only 来源信号解析。旧结果的 false 仅保留为历史建议，绝不表示禁用论文或决定 gap 顺序。
 
 论文分支不复用 `search/screen`；逻辑轮次登记在 state 的 `paper_rounds`，物理输出统一写入各自 `attempt_dir`。
 

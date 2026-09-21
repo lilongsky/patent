@@ -35,6 +35,24 @@ def test_coordinator_policy_only_changes_search_tool_surface():
     assert coordinator == {"supports_search_tool": False, "remove_fields": []}
 
 
+def test_fetch_policy_disables_search_tool_without_removing_other_metadata():
+    policy = POLICY.load_policy(POLICY_PATH)
+
+    fetch = policy["models"]["patent.fetch"]
+    assert fetch == {"supports_search_tool": False, "remove_fields": []}
+
+    catalog = _minimal_catalog(policy)
+    fetch_model = next(item for item in catalog["models"] if item["slug"] == "patent.fetch")
+    fetch_model.update({"context_window": 256000, "provider": "fixed-provider"})
+    projected, changed = POLICY.apply_policy(catalog, policy)
+
+    assert changed is True
+    fetch_model = next(item for item in projected["models"] if item["slug"] == "patent.fetch")
+    assert fetch_model["supports_search_tool"] is False
+    assert fetch_model["context_window"] == 256000
+    assert fetch_model["provider"] == "fixed-provider"
+
+
 def test_apply_policy_preserves_coordinator_missing_multi_agent_version():
     policy = POLICY.load_policy(POLICY_PATH)
     catalog = _minimal_catalog(policy)

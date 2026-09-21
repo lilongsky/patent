@@ -94,6 +94,38 @@ def _sha256(path: Path) -> str | None:
         return None
 
 
+def _validate_registered_result_sha256(
+    value: object,
+    actual_sha256: str | None,
+    label: str,
+    errors: list[str],
+) -> None:
+    """Validate an optional state-owned hash against the active result bytes."""
+
+    if not isinstance(value, str) or SHA256_RE.fullmatch(value) is None:
+        _error(
+            errors,
+            label,
+            "result_sha256 must be exactly 64 lowercase hexadecimal characters; "
+            "recompute it from the actual result bytes (a truncated hash is invalid)",
+        )
+        return
+    if actual_sha256 is None:
+        _error(
+            errors,
+            label,
+            "result bytes are unreadable; recompute result_sha256 after the result file is available",
+        )
+        return
+    if value != actual_sha256:
+        _error(
+            errors,
+            label,
+            "result_sha256 does not match result bytes; recompute SHA-256 from the exact result file "
+            "(a truncated hash is invalid)",
+        )
+
+
 def _round_pointer(value: Mapping[str, Any]) -> str | None:
     pointer = value.get("round_id")
     return pointer if isinstance(pointer, str) and pointer else None
@@ -969,6 +1001,14 @@ def validate_web_search_result(
         )
     else:
         _require(result_relative is not None and registered_output == result_relative, errors, label, "WebSearch result path does not match registered attempt output_file")
+    actual_result_sha256 = _sha256(result_path)
+    if "result_sha256" in attempt:
+        _validate_registered_result_sha256(
+            attempt.get("result_sha256"),
+            actual_result_sha256,
+            f"{label}: attempt.result_sha256",
+            errors,
+        )
     queries = result.get("queries")
     _require(isinstance(queries, list) and bool(queries) and len(queries) <= MAX_QUERIES, errors, label, "WebSearch queries must contain 1..6 entries")
     if not isinstance(queries, list) or not queries:
@@ -1017,6 +1057,13 @@ def validate_web_search_result(
             canonical_result_relative = None
         if round_result_file is not None and canonical_result_relative is not None:
             _require(round_result_file == canonical_result_relative, errors, label, "registered result output does not match the state-owned web round result_file")
+        if "result_sha256" in round_state:
+            _validate_registered_result_sha256(
+                round_state.get("result_sha256"),
+                actual_result_sha256,
+                f"{label}: web round {round_id}.result_sha256",
+                errors,
+            )
         if round_state.get("status") in {"completed", "failed", "blocked"}:
             _require(round_state.get("status") == status, errors, label, "result status does not match terminal web round status")
         if preflight:
