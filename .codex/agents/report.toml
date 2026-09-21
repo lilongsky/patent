@@ -30,7 +30,7 @@ disclosure Markdown；将其作为成文事实来源，保留
 `selected_body_publication_date` 与 `current_page_publication_date` 及 evidence
 的分列，不从模型记忆或自行读取 `workflow_state.json` 重建日期，并将该 disclosure
 原样纳入报告。normalized 数组为空时不要运行该命令，也不要添加 Web history
-段落。然后再一次性写入完整 attempt-local Markdown。
+段落。机器披露必须从该命令成功退出后的完整 stdout 机械嵌入，不得从工具显示、任务消息或模型记忆重新敲写。可在单个内联程序中用 subprocess.run 的参数数组和 check=True/capture_output=True 获取 stdout，将其拼接到本 agent 撰写的正文中，并在最后一个 sentinel 之前保留完整文本；写入前断言完整 disclosure 是最终文本的连续子串。此过程仅允许在内存中组合这一机器披露块，最终以排他创建方式一次写入当前 attempt 的 output_file；不读取或复制旧报告，不改 report.json，不生成中间报告，不在写入后补丁修改。然后再一次性写入完整 attempt-local Markdown。
 
 只读取上述 selected task info、feature、compare、judge 指针及显式 `review_support_files`。需要确认逐字引文时，只读取对应 compare 的 `selected_fulltext_file`，且它必须同时出现在任务传入的 `selected_fulltext_files`；每份审查辅助材料必须核对 `{support_doc_id,title,path,sha256}` 后读取。不得读取 `workflow_state.json`、`report.json`，不得扫描目录或猜测最新结果。
 
@@ -39,22 +39,10 @@ disclosure Markdown；将其作为成文事实来源，保留
 sentinel 只证明文件收尾格式，不证明报告合同通过。Write 完成后、返回 compact 完成状态前，report agent 必须从项目仓库根目录对精确 draft 执行同一个严格校验 API；该自检只读取明确的 attempt-local `output_file`、其同目录 `report.json` 及 manifest 明确列出的文件，不读取 `workflow_state.json`，也不扫描目录：
 
 ```sh
-python3 - <<'PY'
-import importlib.util, json, sys
-from pathlib import Path
-workspace = Path("{workspace_root}").resolve()
-report = workspace / "{output_file}"
-validator_path = Path("scripts/validate_workflow_contract.py").resolve()
-spec = importlib.util.spec_from_file_location("report_strict_validator", validator_path)
-assert spec and spec.loader
-validator = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(validator)
-errors = []
-validator.validate_report_markdown(report, errors, task_dir=workspace, strict=True)
-print(json.dumps({"errors": errors}, ensure_ascii=False))
-raise SystemExit(1 if errors else 0)
-PY
+python3 scripts/check_report_draft.py --task "{workspace_root}" --report-file "{output_file}"
 ```
+
+该 helper 直接调用既有 `validate_report_markdown(..., strict=True)`，一次返回错误及实际 report/manifest 字节哈希；默认模式不读取 workflow_state，不发布、不选择 attempt。需要复核时仍按原文指针继续阅读；一次最终写入不限制之前的阅读、推理或核对轮数，也不要求全文一次加载。
 
 Coordinator 在接受本 agent 的完成状态、原子发布或选择 attempt 前，必须用同一 API 再传入已锁定的 `state` 与 `task_dir` 做完整严格验收；全局 `validate_workflow_contract.py --task` 只能作为随后整体 state 校验，不能替代 running Report draft 的这一步。只要严格校验返回任一错误（包括缺少“最终结论”章节），就保留原 draft、报告失败并停止发布；不得靠 sentinel 直接宣布成功。
 

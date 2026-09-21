@@ -44,6 +44,7 @@ REPLY_STAGE_TASK_ROOT_RE = re.compile(
     r"|reply-judge(?:~1|:)oa_\d{2})$"
 )
 RECOVERY_MARKER_FIELD = "recovery_marker"
+FETCH_VALIDATION_REJECTION_FIELD = "fetch_validation_rejection"
 REPORT_ROLE_RECOVERY_FAILURE_FIELD = "report_role_recovery_failure"
 REPORT_ROLE_RECOVERY_REASON = "role_alias_unrecoverable"
 REPLY_V1_TASK_KEY_RE = re.compile(
@@ -2449,6 +2450,7 @@ def _paper_output_is_terminal_failure(
 
 
 _REPORT_VALIDATOR: Any | None = None
+_WEB_SEARCH_VALIDATOR: Any | None = None
 
 
 def _load_report_validator() -> Any:
@@ -2465,6 +2467,22 @@ def _load_report_validator() -> Any:
         validator_spec.loader.exec_module(validator)
         _REPORT_VALIDATOR = validator
     return _REPORT_VALIDATOR
+
+
+def _load_web_search_validator() -> Any:
+    """Load the existing strict contract-6 WebSearch validator lazily."""
+    global _WEB_SEARCH_VALIDATOR
+    if _WEB_SEARCH_VALIDATOR is None:
+        validator_spec = importlib.util.spec_from_file_location(
+            "workflow_web_search_validator_for_terminalization",
+            ROOT / "scripts" / "web_search_fallback.py",
+        )
+        if validator_spec is None or validator_spec.loader is None:
+            raise ValueError("WebSearch validator is unavailable")
+        validator = importlib.util.module_from_spec(validator_spec)
+        validator_spec.loader.exec_module(validator)
+        _WEB_SEARCH_VALIDATOR = validator
+    return _WEB_SEARCH_VALIDATOR
 
 
 def _report_output_is_invalid_draft(
@@ -2596,6 +2614,129 @@ def _fetch_output_web_history_service_failure_snapshot(
     return snapshot
 
 
+def _web_search_output_service_failure_snapshot(
+    root: Path,
+    task_key: str,
+    attempt_id: str,
+    task: dict[str, Any],
+    attempt: dict[str, Any],
+    state: dict[str, Any],
+) -> Any | None:
+    """Recognize one strictly validated, bound WebSearch service failure.
+
+    The native runtime can publish a typed WebSearch failure before its
+    terminal task transition is persisted.  Preserve that immutable result
+    only through the exact-runtime terminalization path: validate a terminal
+    projection with the existing contract-6 validator, then re-read the
+    bytes before returning the digest to the caller.  No result or receipt is
+    rewritten here.
+    """
+    if task.get("agent") != "search" or task.get("search_source") not in {"web", "web_search"}:
+        return None
+    output_file = attempt.get("output_file")
+    if not isinstance(output_file, str) or not output_file:
+        return None
+    registered_hash = attempt.get("result_sha256")
+    if registered_hash is not None and (
+        not isinstance(registered_hash, str) or SHA256_RE.fullmatch(registered_hash) is None
+    ):
+        return None
+    try:
+        _attempt_dir, output_path = REPLY_SECURITY.validate_root_selected_attempt(
+            root,
+            task_key,
+            attempt_id,
+            attempt.get("attempt_dir"),
+            output_file,
+            label="WebSearch terminalization output",
+        )
+        before = REPLY_SECURITY.read_relative(root, output_file, "WebSearch terminalization output")
+        if registered_hash is not None and before.digest != registered_hash:
+            return None
+        payload = REPLY_SECURITY.parse_json(before, "WebSearch terminalization output")
+    except (OSError, ValueError, REPLY_SECURITY.SecurityError):
+        return None
+
+    if not isinstance(payload, dict) or (
+        payload.get("task_key") != task_key
+        or payload.get("attempt_id") != attempt_id
+        or payload.get("provider_status") != "error"
+        or payload.get("status") != "failed"
+        or payload.get("outcome") != "service_failure"
+    ):
+        return None
+
+    # Validate the published result against a throwaway terminal projection.
+    # The persisted state is still running until the exact-runtime operation
+    # below commits; passing the live state directly would therefore make the
+    # strict WebSearch validator reject an otherwise valid terminal result.
+    projected = json.loads(json.dumps(state, ensure_ascii=False))
+    projected_tasks = projected.get("tasks")
+    projected_task = projected_tasks.get(task_key) if isinstance(projected_tasks, dict) else None
+    if not isinstance(projected_task, dict):
+        return None
+    projected_attempts = projected_task.get("attempts")
+    projected_matches = [
+        item for item in projected_attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+    ] if isinstance(projected_attempts, list) else []
+    if len(projected_matches) != 1:
+        return None
+    projected_attempt = projected_matches[0]
+    projected_task["status"] = "failed"
+    projected_task["selected_attempt"] = None
+    projected_attempt["status"] = "failed"
+
+    round_id = payload.get("round_id")
+    rounds = projected.get("web_search_rounds")
+    round_state = rounds.get(round_id) if isinstance(rounds, dict) and isinstance(round_id, str) else None
+    if not isinstance(round_state, dict):
+        return None
+    round_state["status"] = "failed"
+    goal = payload.get("search_goal")
+    if goal == "novelty_search":
+        loops = projected.get("web_search_loops")
+        loop = loops.get("novelty_search") if isinstance(loops, dict) else None
+        if not isinstance(loop, dict):
+            return None
+        loop.update(
+            status="failed",
+            provider_status=payload.get("provider_status"),
+            outcome=payload.get("outcome"),
+        )
+    elif goal == "gap_search":
+        route_id = payload.get("gap_route_id")
+        routes = projected.get("gap_source_routes")
+        route = routes.get(route_id) if isinstance(routes, dict) and isinstance(route_id, str) else None
+        progress = route.get("source_progress") if isinstance(route, dict) else None
+        if not isinstance(progress, dict):
+            return None
+        progress["web"] = "failed"
+    else:
+        return None
+
+    try:
+        validator = _load_web_search_validator()
+        errors: list[str] = []
+        validator.validate_web_search_result(
+            root,
+            root / str(projected_attempt.get("attempt_dir")),
+            output_path,
+            task_key,
+            attempt_id,
+            projected_task,
+            projected_attempt,
+            projected,
+            payload,
+            errors,
+        )
+        if errors:
+            return None
+        after = REPLY_SECURITY.read_relative(root, output_file, "WebSearch terminalization output")
+    except (OSError, ValueError, TypeError, KeyError, REPLY_SECURITY.SecurityError):
+        return None
+    return before if before.digest == after.digest else None
+
+
 def _fetch_output_is_web_history_service_failure(
     root: Path,
     task_key: str,
@@ -2606,6 +2747,182 @@ def _fetch_output_is_web_history_service_failure(
     return _fetch_output_web_history_service_failure_snapshot(
         root, task_key, attempt_id, attempt, task
     ) is not None
+
+
+def _fetch_output_patent_failure_snapshot(
+    root: Path,
+    task_key: str,
+    attempt_id: str,
+    task: dict[str, Any],
+    attempt: dict[str, Any],
+    state: dict[str, Any],
+) -> Any | None:
+    """Preserve a validated, identity-bound patent acquisition failure.
+
+    A specialist can finish normally with no fulltext. Such a business
+    failure still needs the exact-runtime terminalization gate; it must not
+    be relabeled completed or have its immutable output removed to proceed.
+    """
+    if task.get("agent") != "fetch" or task.get("mode") not in {"target_patent", "comparative_docs"}:
+        return None
+    try:
+        snapshot = REPLY_SECURITY.read_relative(root, attempt.get("output_file"), "Fetch patent failure")
+        payload = REPLY_SECURITY.parse_json(snapshot, "Fetch patent failure")
+        if not isinstance(payload, dict) or payload.get("status") != "failed":
+            return None
+        if payload.get("mode") != task.get("mode") or payload.get("file_path") is not None or payload.get("char_count") is not None:
+            return None
+        if not isinstance(payload.get("error"), str) or not payload["error"].strip():
+            return None
+        for field in ("doc_id", "input_origin", "batch_id", "source_round_id", "search_goal", "d_result_file"):
+            for owner in (task, attempt):
+                if field in owner and payload.get(field) != owner[field]:
+                    return None
+        # Comparative task_id is canonical task_info publication identity,
+        # checked by the Fetch validator; the workflow's task_id may be a
+        # separate case label. Target dispatch uses state task_id directly.
+        if task.get("mode") == "target_patent" and payload.get("task_id") != state.get("task_id"):
+            return None
+        validator = _load_report_validator()
+        errors: list[str] = []
+        validator.validate_fetch_attempt(
+            root, root / attempt["attempt_dir"], root / attempt["output_file"],
+            task_key, attempt_id, attempt, payload, errors, state,
+        )
+        if validator._hard_validation_errors(errors):
+            return None
+        after = REPLY_SECURITY.read_relative(root, attempt["output_file"], "Fetch patent failure")
+        return snapshot if snapshot.digest == after.digest else None
+    except (OSError, ValueError, TypeError, KeyError, REPLY_SECURITY.SecurityError):
+        return None
+
+
+def _fetch_output_web_failure_snapshot(
+    root: Path,
+    task_key: str,
+    attempt_id: str,
+    task: dict[str, Any],
+    attempt: dict[str, Any],
+    state: dict[str, Any],
+) -> tuple[Any, dict[str, Any] | None] | None:
+    """Recognize one bound Web Fetch output for explicit failure closure.
+
+    This path is intentionally narrower than the historical service-failure
+    predicate above.  The coordinator must first register the immutable
+    result hash and every attempt artifact.  A strict Fetch validation pass
+    then either proves a real ``failed`` result or produces the machine-owned
+    hard errors that quarantine an invalid ``partial``/``unverified`` result.
+    No caller-provided failure reason is accepted and no evidence is selected.
+    """
+    if (
+        task.get("agent") != "fetch"
+        or task.get("mode") != "external_document"
+        or task.get("source_type") != "web_search"
+        or task.get("selected_attempt") is not None
+        or FETCH_VALIDATION_REJECTION_FIELD in attempt
+    ):
+        return None
+    output_file = attempt.get("output_file")
+    registered_hash = attempt.get("result_sha256")
+    artifact_files = attempt.get("artifact_files")
+    if (
+        not isinstance(output_file, str)
+        or not output_file
+        or not isinstance(registered_hash, str)
+        or SHA256_RE.fullmatch(registered_hash) is None
+        or not isinstance(artifact_files, list)
+        or any(not isinstance(item, str) or not item for item in artifact_files)
+        or len(artifact_files) != len(set(artifact_files))
+    ):
+        return None
+    try:
+        _attempt_dir, output_path = REPLY_SECURITY.validate_root_selected_attempt(
+            root,
+            task_key,
+            attempt_id,
+            attempt.get("attempt_dir"),
+            output_file,
+            label="Web Fetch terminalization output",
+        )
+        before = REPLY_SECURITY.read_relative(root, output_file, "Web Fetch terminalization output")
+        if before.digest != registered_hash:
+            return None
+        payload = REPLY_SECURITY.parse_json(before, "Web Fetch terminalization output")
+        if not isinstance(payload, dict):
+            return None
+        if (
+            payload.get("task_key") != task_key
+            or payload.get("attempt_id") != attempt_id
+            or payload.get("mode") != "external_document"
+            or payload.get("source_type") != "web_search"
+            or not isinstance(payload.get("web_search_binding"), dict)
+            or payload.get("file_path") is not None
+            or payload.get("fulltext_file") is not None
+            or payload.get("selected_fulltext_file") is not None
+            or payload.get("content_file") is not None
+            or payload.get("status") not in {"failed", "partial", "unverified"}
+        ):
+            return None
+        # Result identity is owned by the registered task/attempt.  Compare
+        # fields only when the state carries them so older compatible states
+        # retain the same narrow lifecycle path.
+        for owner in (task, attempt):
+            for field in (
+                "external_doc_id", "doc_id", "mode", "source_type",
+                "source_path", "round_id", "search_goal",
+            ):
+                if (
+                    field in owner
+                    and owner.get(field) is not None
+                    and field in payload
+                    and payload.get(field) != owner.get(field)
+                ):
+                    return None
+        binding = payload["web_search_binding"]
+        for owner in (task, attempt):
+            if owner.get("round_id") is not None and binding.get("round_id") != owner.get("round_id"):
+                return None
+            if owner.get("source_path") is not None and binding.get("url") != owner.get("source_path"):
+                return None
+        for artifact in artifact_files:
+            REPLY_SECURITY.read_relative(root, artifact, "Web Fetch terminalization artifact")
+
+        validator = _load_report_validator()
+        errors: list[str] = []
+        validator.validate_fetch_attempt(
+            root,
+            output_path.parent,
+            output_path,
+            task_key,
+            attempt_id,
+            attempt,
+            payload,
+            errors,
+            state,
+        )
+        hard_errors = validator._hard_validation_errors(errors)
+        status = payload.get("status")
+        if status == "failed":
+            if errors:
+                return None
+            rejection = None
+        elif status in {"partial", "unverified"}:
+            if not hard_errors:
+                return None
+            rejection = {
+                "validator": "validate_fetch_attempt",
+                "classification": "hard_validation_errors",
+                "errors": list(errors),
+                "hard_errors": list(hard_errors),
+            }
+        else:
+            return None
+        after = REPLY_SECURITY.read_relative(root, output_file, "Web Fetch terminalization output")
+        if before.digest != after.digest:
+            return None
+        return before, rejection
+    except (OSError, ValueError, TypeError, KeyError, REPLY_SECURITY.SecurityError):
+        return None
 
 
 def terminalize_runtime_task(
@@ -2673,6 +2990,8 @@ def terminalize_runtime_task(
             raise ValueError("runtime terminalization attempt already has a recovery marker")
         output_file = attempt.get("output_file")
         fetch_output_snapshot = None
+        fetch_validation_rejection = None
+        web_search_output_snapshot = None
         try:
             REPLY_SECURITY.validate_root_selected_attempt(
                 state_path.parent,
@@ -2732,6 +3051,20 @@ def terminalize_runtime_task(
                             attempt,
                             task,
                         )
+                        if fetch_output_snapshot is None and allow_existing_invalid_output:
+                            web_fetch_failure = _fetch_output_web_failure_snapshot(
+                                state_path.parent, task_key, attempt_id, task, attempt, state,
+                            )
+                            if web_fetch_failure is not None:
+                                fetch_output_snapshot, fetch_validation_rejection = web_fetch_failure
+                            else:
+                                fetch_output_snapshot = _fetch_output_patent_failure_snapshot(
+                                    state_path.parent, task_key, attempt_id, task, attempt, state,
+                                )
+                    if allow_existing_invalid_output and task.get("agent") == "search":
+                        web_search_output_snapshot = _web_search_output_service_failure_snapshot(
+                            state_path.parent, task_key, attempt_id, task, attempt, state,
+                        )
                     if not (
                         allow_existing_invalid_output
                         and (
@@ -2739,26 +3072,36 @@ def terminalize_runtime_task(
                             or paper_output_valid
                             or report_output_invalid
                             or fetch_output_snapshot is not None
+                            or web_search_output_snapshot is not None
                         )
                     ):
                         raise ValueError(
                             "runtime terminalization requires output_file to be absent"
                         )
-                    if fetch_output_snapshot is not None:
+                    preserved_output_snapshot = fetch_output_snapshot or web_search_output_snapshot
+                    if preserved_output_snapshot is not None:
                         registered_hash = attempt.get("result_sha256")
-                        if registered_hash is not None and registered_hash != fetch_output_snapshot.digest:
+                        if registered_hash is not None and registered_hash != preserved_output_snapshot.digest:
+                            label = "WebSearch" if web_search_output_snapshot is not None else "Fetch"
                             raise ValueError(
-                                "Fetch Web History failure output SHA-256 does not match state"
+                                f"{label} failure output SHA-256 does not match state"
                             )
         except REPLY_SECURITY.SecurityError as exc:
             raise ValueError("runtime terminalization output_file is invalid") from exc
         task_token = json_pointer_token(task_key)
         operations = []
-        if fetch_output_snapshot is not None and attempt.get("result_sha256") is None:
+        preserved_output_snapshot = fetch_output_snapshot or web_search_output_snapshot
+        if preserved_output_snapshot is not None and attempt.get("result_sha256") is None:
             operations.append({
                 "op": "add",
                 "path": f"/tasks/{task_token}/attempts/{attempt_index}/result_sha256",
-                "value": fetch_output_snapshot.digest,
+                "value": preserved_output_snapshot.digest,
+            })
+        if fetch_validation_rejection is not None:
+            operations.append({
+                "op": "add",
+                "path": f"/tasks/{task_token}/attempts/{attempt_index}/{FETCH_VALIDATION_REJECTION_FIELD}",
+                "value": json.loads(json.dumps(fetch_validation_rejection, ensure_ascii=False)),
             })
         operations.extend([
             {"op": "replace", "path": f"/tasks/{task_token}/status", "value": terminal_status},
@@ -3411,7 +3754,7 @@ def main() -> int:
     parser.add_argument("--branch")
     parser.add_argument(
         "--allow-existing-invalid-output", action="store_true",
-        help="with --terminalize-runtime --terminal-status failed, preserve a recognized Screen preflight-pointer, Paper MCP-failure, Fetch Web History service-failure, or strictly validator-failed Report draft",
+        help="with --terminalize-runtime --terminal-status failed, preserve a recognized Screen preflight-pointer, Paper MCP-failure, Web Fetch failure/quarantine, Fetch Web History service-failure, strictly validated WebSearch service_failure, validated patent Fetch failure, or strictly validator-failed Report draft",
     )
     args = parser.parse_args()
     try:

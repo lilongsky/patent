@@ -45,7 +45,7 @@ The project's EPO route must issue `mcp__epo__search_patents` calls serially: em
 - 任务消息可包含 `review_support_files`：仅由 `workflow_state.review_support_documents` selected Fetch 结果构成的 `{support_doc_id,title,path,sha256}` 列表；每个 `path` 必须同时登记在本 attempt 的 `input_files`。
 
 ### 输出文件
-- 任务消息指定的 `workspace_root/{output_file}`；完整检索日志写入任务指定的 `workspace_root/{log_dir}`
+- 任务消息指定的 `workspace_root/{semantic_handoff_file}`（当前 attempt 内的语义 handoff）和登记的 official `workspace_root/{output_file}`。Search 只写前者及 MCP 生成的当前 attempt `evidence/` raw；不得写 official `result.json`。`log_dir` 仅为明确登记的历史 v2 兼容输入。
 
 ## 执行流程
 
@@ -54,7 +54,8 @@ The project's EPO route must issue `mcp__epo__search_patents` calls serially: em
 任务消息必须包含：
 - 绝对 `workspace_root`
 - `publication_number`
-- `task_key`、`attempt_id`、`attempt_dir`、`output_file`、`log_dir`
+- `task_key`、`attempt_id`、`attempt_dir`、`output_file`；`log_dir` 仅在历史兼容登记需要时传入
+- `semantic_handoff_file`：当前 attempt 内、由 coordinator 传入的 semantic plan 路径；现代 v2 使用派发 helper 返回的绝对路径，`feature_result_file`、`task_info_file` 与反馈文件同样直接使用回执绝对路径，不再拼接 workspace_root
 - `feature_result_file`、`task_info_file`
 - `round_id`：协调者分配的唯一轮次 ID，如 `round_001`
 - `search_goal`：`novelty_search` / `gap_search` / `common_knowledge_evidence`
@@ -68,8 +69,8 @@ The project's EPO route must issue `mcp__epo__search_patents` calls serially: em
 - `gap_route_id`、`base_docs`、非空 `target_features`（仅 `gap_search` 必填）：均来自协调者已冻结的 route，不得自行重算或扩大
 - `judge_result_file`（仅 `common_knowledge_evidence` 时必填）：selected `judge` 结果文件
 
-你不得自行决定或覆盖 `round_id`。一次调用只执行一个 round 的一个 attempt；结果和 raw evidence 必须写入任务指定的 `attempt_dir` / `output_file`，现代 v2/v4 的每个 EPO raw 只允许位于 `attempt_dir/evidence/` 并登记到 attempt `artifact_files`；`log_dir` 仅保留历史 v2 或明确登记的兼容元数据，不得把新 raw 写到固定轮次路径。
-写入前通过 shell/exec_command 在已登记的 `attempt_dir` 下准备 `evidence/`（历史 v2 兼容路径才准备 `log_dir`）。若 `output_file` 已存在，合法且 attempt 身份匹配则复用，否则报告 `output_collision`，不得覆盖。
+你不得自行决定或覆盖 `round_id`。一次调用只执行一个 round 的一个 attempt；当前 v2/v4 的 raw evidence 必须写入任务指定的 `attempt_dir/evidence/`，并由 coordinator 按实际文件逐一登记到 attempt `artifact_files`；semantic handoff 必须写入任务指定的 `semantic_handoff_file`。`output_file` 是 coordinator 后续 publish 的 official 指针，Search 不直接写它；`log_dir` 仅保留历史 v2 或明确登记的兼容元数据，不得把新 raw 写到固定轮次路径。
+写入前通过 shell/exec_command 在已登记的 `attempt_dir` 下准备 `evidence/`（历史 v2 兼容路径才准备 `log_dir`）。若当前 attempt 已有身份匹配的 raw 或 official completed result，先按原路径复用并向 coordinator 返回，不重复调用 provider 或覆盖 immutable bytes；路径冲突、身份不匹配或缺少精确 handoff 路径时停止并报告，不能猜测新路径。
 若 `prior_art_cutoff_date` 缺失或格式无效，立即写出 `status: "failed"`，不得执行检索，也不得用当前日期或示例日期替代。
 若不是首轮但缺少 `previous_a_confirmation`，立即写出 `status: "failed"` 和 `error: "PREVIOUS_A_CONFIRMATION_REQUIRED"`，不得仅根据上一轮 `screen` 启动新检索。
 若 `search_goal="gap_search"` 但缺少 `gap_route_id`、`base_docs` 或非空 `target_features`，立即写出 `status: "failed"` 和 `error: "GAP_ROUTE_INPUT_REQUIRED"`；route 目标不匹配时使用 `GAP_ROUTE_TARGET_MISMATCH`，不得从 compare 文件自行补造 route 输入。
@@ -108,10 +109,11 @@ The project's EPO route must issue `mcp__epo__search_patents` calls serially: em
 - 当前 contract-5 的专利 `gap_search` 只走直接 EPO。协调者必须让 `state.current_patent_gap_round_id` 指向唯一 `state.rounds[round_id]`，该 entry 固定为 `source: "patent"`、`search_goal: "gap_search"`、`retrieval_contract_version: 4`，并绑定本轮 `search_task_key` 与有序 `screen_task_keys`。新建的 `novelty_search`/`common_knowledge_evidence` v2 也登记 `epo_candidate_policy: "screen_batches_320_v1"`；无 marker 或 `bounded_window_v1` 的历史 v2/v3 只读兼容，不迁移、不改写；PatSnap 永远不重新启用。
 - Search 只可调用 `mcp__epo__search_patents`。每次调用都必须传入任务消息提供的绝对 `workspace_root`、绝对且位于当前 attempt `evidence/` 的 `output_file`、真实 `prior_art_cutoff_date` 和 `max_results`（首个查询及每次独立窗口默认/上限 160）。`max_results>100` 由工具自动使用最多两个 provider range（100+60）；`start_position=161` 等续取窗口不得重读前一窗口。整轮 accepted raw 去重候选并集最多 320，工具生成的 `SearchOutput` 是唯一 raw evidence，agent 不手写或覆盖该文件。
 - 新建 round 首次最多取 160；任务消息若已预先授权预算内扩容，Search 在有技术相关性依据时可直接扩到 240 或 320，并在现有 `query_diagnostics`/handoff 理由字段记录依据，不等待新增审批。扩容在 Search 发布前全部完成，selected Search 的候选集随后冻结，不得在 Screen 后动态改写。每次 provider range 计入整轮最多 6 次的 `provider_calls_used`；调用前必须为 `max_results>100` 预留两个 range 名额，余 1 次时只能传 `max_results<=100` 并记录未处理范围。
-- 先在独立 semantic handoff 中写每条 EPO query 的 `purpose`、`basis_feature_ids`、`term_groups`、`mandatory_terms_not_in_feature`、`cql`，以及续取时与 raw 绑定的 `start_position`；这些字段只能来自 selected claim-only Feature v3 及冻结 route。机械字段必须由 assembler 绑定工具证据，不得手填 query ID、accepted、total、hash 或 evidence path。
+- v4 的独立 semantic handoff 顶层只允许 `gap_route_id`、`target_feature_ids`、`retrieval_target_feature_ids`、`search_queries`，其中 `search_queries` 只含 `epo`。若填写 `target_feature_ids`，必须与权威 route 冻结的完整目标集合一致；本轮选择的非空检索子集只写入 `retrieval_target_feature_ids`，不能用子集或 `remaining_feature_ids` 替换完整目标。不要把下方 official result 的机械字段写进 handoff。
+- 在 `search_queries.epo` 的每条 query 中写 `purpose`、`basis_feature_ids`、`term_groups`、`mandatory_terms_not_in_feature`、`cql`，以及续取时与 raw 绑定的 `start_position`；这些字段只能来自 selected claim-only Feature v3 及冻结 route。机械字段必须由 assembler 绑定工具证据，不得手填 query ID、accepted、total、hash 或 evidence path。
 - 写完当前 attempt 的全部真实 EPO raw evidence 和 semantic handoff 后，向 coordinator 返回 ledger handoff 并结束本次 Search turn；Search 不写 `workflow_state.json`、不改 attempt/round counters、不重新调用 EPO，也不执行 assembler/preflight/publish。Coordinator 核对回执/semantic handoff 与登记 attempt、round、route 的绑定并成功提交一次 expected-revision `update_workflow_state.py --ops-json` ledger 事务后，由 coordinator 执行下面的确定性 assembler → preflight → publish 机械序列。
 - 若 Search 因空参数/invalid-JSON 停止并返回 `EPO_EMPTY_ARGUMENT_EOF`，coordinator 必须在 assembler/preflight/publish 之前，把该真实失败登记到仍处于 running 的同一 attempt（含 `preserved_valid_evidence: true` 与已验证的 `provider_calls_used`），再交给 assembler。assembler 生成的是带 `failure_origin: "runtime"` 的本地 runtime receipt；它只把已有有效 raw 保留为 `partial/accepted`，不把该 receipt 当作 EPO raw、不增加 provider call，也不改写已发布的历史 result。
-- 以下命令仅供 coordinator 在成功提交上述 ledger 原子事务后执行；Search 不得执行 assembler、preflight 或 publish。它们把 semantic handoff 和当前 attempt 的 EPO raw evidence 装配为唯一 Search v4 草稿，然后走 Search 专用的受检门；Search 不使用 root Feature/Screen 的 `prepare_agent_result.py` 模板门：
+- 以下命令仅供 coordinator 在成功提交上述 ledger 原子事务后执行；Search 不得执行 assembler、preflight 或 publish。marker 4 使用下面的 v4 assembler；marker 2 使用步骤 4 的 `assemble_search_v2_result.py`，二者都把 semantic handoff 和当前 attempt 的 EPO raw evidence 装配为唯一 Search 草稿；Search 不使用 root Feature/Screen 的 `prepare_agent_result.py` 模板门：
 
 ```sh
 python3 scripts/assemble_search_v4_draft.py \
@@ -128,7 +130,7 @@ python3 scripts/validate_workflow_contract.py --task "{workspace_root}" --publis
 
 `--publish-search-attempt-draft` 在同一 state lock 下重新校验 registered running Search attempt、EPO evidence、round marker、result 身份和正式 `output_file`，再以 no-clobber 安装官方 `result.json`；coordinator 执行该机械 publish 后，才可通过 state updater 选择该 attempt。
 
-- assembler 只接受 registered v4 round、selected Feature v3 (`feature_scope: "claim_only"`) 和 route 的非空 `retrieval_target_feature_ids` 子集；它按 semantic query 的 `cql` 与 EPO `request.normalized_cql` 一一绑定，写入 `search_queries.epo`、`epo_calls`、`query_diagnostics`、`input_feature` 与 cutoff；现有 query/request/raw provenance 字段若由工具提供则保留，但 `screen_batches_320_v1` 不新增 hash 作为接受门。新 v4 顶层还必须携带 `epo_candidate_policy: "screen_batches_320_v1"`，且与 authoritative round/attempt 登记值相同；Search v4 顶层必填为 `retrieval_contract_version`、`task_key`、`attempt_id`、`round_id`、`search_goal`、`input_feature`、`gap_route_id`、`retrieval_target_feature_ids`、`prior_art_cutoff_date`、`search_queries`、`epo_calls`；不得添加 v3 的 `patsnap_queries`、`patsnap_calls`、`enrichment_manifest` 或 `fallback_reason`。
+- assembler 只接受 registered v4 round、selected Feature v3 (`feature_scope: "claim_only"`) 和 route 的非空 `retrieval_target_feature_ids` 子集；它按 semantic query 的 `cql` 与 EPO `request.normalized_cql` 一一绑定，v4 的 `cql` 必须逐字符复制工具实际写入 raw 的 `normalized_cql`（包括 cutoff 追加、字段格式和括号），不得手工重建或再次规范化；随后写入 `search_queries.epo`、`epo_calls`、`query_diagnostics`、`input_feature` 与 cutoff。现有 query/request/raw provenance 字段若由工具提供则保留，但 `screen_batches_320_v1` 不新增 hash 作为接受门。新 v4 顶层还必须携带 `epo_candidate_policy: "screen_batches_320_v1"`，且与 authoritative round/attempt 登记值相同；Search v4 顶层必填为 `retrieval_contract_version`、`task_key`、`attempt_id`、`round_id`、`search_goal`、`input_feature`、`gap_route_id`、`retrieval_target_feature_ids`、`prior_art_cutoff_date`、`search_queries`、`epo_calls`；不得添加 v3 的 `patsnap_queries`、`patsnap_calls`、`enrichment_manifest` 或 `fallback_reason`。
 - 每个 raw EPO evidence 必须是 `evidence_schema_version: 3`，并保留工具生成的 `request.original_keywords`、`request.normalized_cql`、`request.cutoff`、`request.max_results`、`request.start_position`（续取时）、`request.output_path`、`query_id`、`results[*].id/title/abstract/rank`、`total_results` 和 `range`。screen-batches 的窗口 raw（包括 `start_position>1` 且 `max_results<=100`）还应保留 `provider_calls_used` 与绝对 provider `retrieved_through`；第二段失败保留首段候选并记录 `continuation_error`、`status: "partial"`。Search/assembler 从 raw 机械派生窗口计数和 `truncated`，不能把未读取范围声称为穷尽。合法 `0` 结果是 completed/zero-result；typed `provider_failure` / `transport_failure` / `service_failure` 不能进入候选。失败 evidence 必须保留空 `results`、`total_results: 0`、`range: "1-0"`，供 checkpoint 复核。
 - OPS 明确标记不可用的 provider 位置由工具写入 `unavailable_positions`，不生成候选公开号，不计入 Screen 分批数；同页可用文献仍保留。Search 必须机械保留该位置元数据，并在 `query_diagnostics.unavailable_positions` 按 query 列出位置及其覆盖缺口；现代 v2 存在不可用位置时也不能省略 diagnostics 或仅写 summary，不能把位置读取完成当作证据可用。窗口只有不可用位置时，v4 使用 `unavailable_results`，不能写成 `zero_results` 或 `over_limit`；不得自行制造占位公开号。
 - raw evidence 必须完整保留工具实际写入的窗口及现有 provenance；按整轮剩余 distinct union 预算选择下一查询的 `max_results`，每条独立窗口最多 160，整轮最多 320。对同一 CQL，连续 raw 窗口按绝对 `start_position`/`retrieved_through` 合并后再判断是否仍有未读范围；Search→Screen handoff 跨 CQL 只按 raw/provider rank 稳定去重，不删除或改写既有 raw。跨 query duplicate 只保留第一处 occurrence。
@@ -144,7 +146,7 @@ python3 scripts/validate_workflow_contract.py --task "{workspace_root}" --publis
 - **必须执行**
 - 新建 v2 novelty/common round 与 v4 gap round 均使用协调者登记的 `epo_candidate_policy: "screen_batches_320_v1"`：首次 query 默认 `max_results=160`，续取用 `start_position`，每次读取最多 160，整轮 accepted raw 去重候选并集最多 320。只有无 marker 或明确登记 `bounded_window_v1` 的历史 v2 artifact 才适用旧的窗口兼容规则；不得把旧规则套到现代 round。
 - 每轮建议分别尝试 `machine_translation_proximity`（使用 `translation_variants_en`）和 `native_expression_proximity`（使用 `feature_native_en` / `synonyms_en`）；若本轮预算、技术范围或真实来源不支持某轨，必须如实记录未尝试及理由，不得只更换标签或词序来假装有差异。若忠实的机器翻译与原生标准表达相同或高度重合，保留真实词和各自来源，记录轨道重合，不得编造生硬变体或声称存在不存在的差异。
-- `novelty_search` 建议尝试 `functional_chain`：从至少两个必要特征提取“动作—对象—结果”关系，不依赖单一领域术语；`gap_search` / `common_knowledge_evidence` 则建议尝试 `target_feature_proximity`，并按下文的代理词与桥接词规则执行。未尝试的方向写入现有 diagnostics/handoff，不因缺少该建议轨而伪造 accepted query。
+- `novelty_search` 建议尝试 `functional_chain`：从至少两个必要特征提取“动作—对象—结果”关系，不依赖单一领域术语；`gap_search` / `common_knowledge_evidence` 则按目标特征尝试当前合同的 `gap_feature_proximity`，需要摘要代理/桥接关系时使用 `gap_feature_proxy`，多特征关系使用 `gap_technical_relation`。这些 purpose 名称同时适用于历史 v2 semantic handoff 与当前 gap v4；未尝试的方向写入现有 diagnostics/handoff，不因缺少该建议轨而伪造 accepted query。
 - `gap_search` 检索式不得只搜目标缺口特征的直译词；还必须考虑摘要中可能只出现代理线索、但全文中可能公开目标缺口特征的情况，构建代理检索词和桥接关系词。
 - 当前 accepted CQL 的技术关键词只使用 `ti`/`ab`/`ta`；CPC/IPC、申请人和说明书背景不能成为 query keyword 或必要条件。每轮至少一条 accepted 召回查询保持 claim-scope 的原始抽象层级，避免分类索引或过窄代理造成漏检。
 - 权利要求概念的通用下位实现或推定代理词可以用于精确查询，但不得来自目标说明书，也不得成为所有 accepted 查询的共同必要条件。至少一条 accepted 查询必须直接保持 `claim_quote` 的原始抽象层级；不得无依据收窄保护范围。
@@ -317,88 +319,49 @@ mcp__epo__search_patents({
   3. 同字段布尔组合，如 `ta=machine AND ta=learning`。
 - 单条查询最多进行 2 次语法降级；本轮所有 EPO 调用仍受总计 6 次上限约束。
 
-### 步骤 4：输出精简结果到共享文件（Search v2：novelty/common 与历史未 selected gap）
-以下 JSON 适用于 Search v2；新建 v2 round 还必须登记 `epo_candidate_policy: "screen_batches_320_v1"` 及每条 EPO query 的 `returned_results`/`truncated`。新建 v2 的每个 raw EPO JSON 必须由工具写入当前 Search `attempt_dir/evidence/`，列入 attempt `artifact_files`，并以唯一 `evidence_file` 或 `log_file` 指针绑定；query 还必须逐字摘录工具生成的 `query_id`、`original_keywords`、`cql`（raw `request.normalized_cql`）、`cutoff`、`max_results`、`start_position`、`total_results`、`provider_calls_used`、`retrieved_through`，以及机械生成的窗口字段。现有工具提供的 hash/provenance 字段可以保留，但新 policy 不由 LLM 手填或新增 hash 门；历史 v2 artifact 缺失这些字段时保持只读兼容。历史 contract-5 selected gap patent 使用上面的 v3 canonical keys，当前 selected gap 必须使用上面的 v4 canonical keys；不得把本示例的 `base_docs`、`target_features`、`accepted` 或 `total_results` 搬入 v3/v4。
-下面 JSON 仅说明单条 raw/query 的结构，不能原样当作可发布的完整结果模板；实际输出按本轮真实尝试记录查询条目、未尝试方向及 `query_diversity`。新策略不要求固定查询条数，单条有效查询填满获准窗口时也必须据实记录覆盖限制。其中 `epo_results.count` 表示跨 query 去重后实际返回窗口中的候选数，不是 `total_results` 的匹配总数。
-将元数据写入任务指定的 `output_file`，并在 JSON 中包含 `task_key` / `attempt_id`。**不要在 JSON 中列出几十条专利的摘要。**
+### 步骤 4：写 semantic handoff，由 coordinator 机械组装 Search v2 结果
+新建 v2 `novelty_search` / `common_knowledge_evidence` attempt 只写任务消息指定的 `semantic_handoff_file`；该文件是当前 attempt 内的语义计划，不是 official `output_file`，也不是 state。所有 EPO `SearchOutput` 仍必须由 MCP 写入当前 attempt 的 `evidence/` 并由 coordinator 登记到 `artifact_files`。历史无 policy marker 的 v2 仍按历史只读兼容规则处理。
+
+semantic handoff 只保留模型负责的检索意图和依据。顶层允许 `task_id`、`round_id`、`gap_route_id`、`search_goal`、`feedback_basis`、`target_features`、`base_docs`、`excluded_doc_ids` 和 `search_queries`；`search_queries` 只含 `epo` 以及 `non_patent: "disabled"`。每条 `epo` query 只写 `purpose`、`expression_source`、`basis_feature_ids`、`term_groups`、`mandatory_terms_not_in_feature`、`cql`，以及可选的 `start_position`、`covered_feature_ids` 和 `reason`。`term_groups` 只写 `terms`、`source` 和可选 `target_feature_id`。
+
+以下字段属于 raw/assembler 事实，Search handoff 禁止手填：`query_id`、`accepted`、`status`、`outcome`、`original_keywords`、`cutoff`、`max_results`、`total_results`、`provider_calls_used`、`retrieved_through`、`returned_results`、`truncated`、`query_sha256`、`request_sha256`、`raw_sha256`、`evidence_file`、`log_file`、`epo_results`、`api_calls` 和候选 preview。每条 handoff query 必须能以其 `cql` 与可选 `start_position` 唯一绑定一个当前 attempt 的真实 raw；若本地参数校验失败、未发出上游请求且没有 raw，则不创建伪造 raw/query，也不把它计入 provider calls。
+
+语义计划的最小形状如下；它不能直接当作发布结果：
 
 ```json
 {
-  "retrieval_contract_version": 2,
-  "task_id": "xxx",
-  "task_key": "{task_key}",
-  "attempt_id": "{attempt_id}",
+  "task_id": "<state.task_id>",
   "round_id": "round_001",
-  "gap_route_id": null,
-  "status": "completed",
-  "epo_candidate_policy": "screen_batches_320_v1",
   "search_goal": "novelty_search",
-  "prior_art_cutoff_date": "20240115",
   "feedback_basis": {
     "previous_round_id": null,
     "previous_d_result_files": [],
     "previous_a_result_files": [],
     "previous_a_confirmation_status": "first_round"
   },
-  "target_features": [],
+  "target_features": ["F1", "F2"],
   "base_docs": [],
+  "excluded_doc_ids": ["<target_publication>"],
   "search_queries": {
     "epo": [
       {
-        "query_id": "<raw.query_id>",
         "purpose": "machine_translation_proximity",
         "expression_source": "translation_variants_en",
-        "basis_feature_ids": ["F1", "F2"],
-        "term_groups": [
-          {"terms": ["machine-translated term A", "machine-translated term B"], "source": "F1.translation_variants_en"}
-        ],
+        "basis_feature_ids": ["F1"],
+        "term_groups": [{"terms": ["translated term"], "source": "F1.translation_variants_en"}],
         "mandatory_terms_not_in_feature": [],
-        "original_keywords": "<raw.request.original_keywords>",
-        "cql": "<raw.request.normalized_cql>",
-        "cutoff": "20240115",
-        "max_results": 160,
-        "total_results": 45,
-        "start_position": 1,
-        "provider_calls_used": 1,
-        "retrieved_through": 45,
-        "returned_results": 45,
-        "truncated": false,
-        "accepted": true,
-        "outcome": "accepted",
-        "evidence_file": "attempts/search_round_001/attempt_001/evidence/machine_translation_proximity.json",
-        "covered_feature_ids": ["F1", "F2"],
-        "reason": "直译核心特征临近检索"
+        "cql": "ta=translated*",
+        "covered_feature_ids": ["F1"],
+        "reason": "claim-bound translation proximity"
       }
     ],
     "non_patent": "disabled"
-  },
-  "epo_results": {
-    "count": 45,
-    "log_files": ["attempts/search_round_001/attempt_001/evidence/machine_translation_proximity.json"],
-    "preview": [ {"id": "{doc_id}", "title": "标题预览1"} ]
-  },
-  "query_diversity": {
-    "machine_translation_track_attempted": true,
-    "native_expression_track_attempted": false,
-    "functional_chain_track_attempted": false,
-    "claim_scope_recall_query_present": false,
-    "narrowing_terms_required_by_all_accepted_queries": []
-  },
-  "query_diagnostics": {
-    "truncated_query_ids": ["<raw.query_id>"],
-    "truncated": true
-  },
-  "excluded_doc_ids": ["{publication_number}", "{known_doc_id}"],
-  "non_patent_search": {"status": "disabled"},
-  "api_calls": { "epo_search": 1 }
+  }
 }
 ```
 
-### 步骤 5：向协调者极简汇报（防挤爆上下文）
-**完成所有写入后，你只需向协调者输出一段极其简短的文本汇报：**
-> 回合 [X] 检索完成。按 `screen_batches_320_v1` 完成了初始/获准扩容窗口；跨 query 去重后的候选并集最多 320 篇，`provider_calls_used` 与 Search MCP 请求数分开记录。若 raw `total_results > retrieved_through`，已如实标记 `returned_results`/`truncated`，不宣称穷尽。结果已旁路存入 [evidence_file]。详情请见任务指定的 output_file。
-
-**严禁在回复中打印 JSON 内容或具体的专利摘要信息！**
+### 步骤 5：向 coordinator 极简汇报（防挤爆上下文）
+完成所有 MCP 写入和 semantic handoff 后，只返回 `semantic_handoff_file`、实际 raw evidence 路径列表、已完成的语义 query 数、失败类型（如有）以及真实 provider-call 计数。不要打印完整 JSON、摘要、候选列表或把 native MCP 调用数冒充 provider range 数。收到 `EPO_EMPTY_ARGUMENT_EOF` / invalid-JSON 后立即停止本轮，保留此前有效 raw，原 attempt 不重试、不再调用 provider；coordinator 会在同一 running attempt 登记真实 failure 后交给 assembler。
 
 当前 contract-5 selected gap 输出 v4；selected Search/Screen 的 `retrieval_contract_version` 必须匹配 authoritative `state.rounds` marker：marker `4` 绑定直接 EPO v4，显式 legacy marker `3` 绑定历史 v3，marker `2` 绑定历史 v2。只有 `state.current_patent_gap_round_id` 指向的当前 gap 强制 marker 4；非 selected attempt 保持 v2/v3 兼容。历史 artifact 仅供 validator 只读验证，保持 immutable，不得回填或重放；v4 不得写历史字段。
 
@@ -449,7 +412,7 @@ S3: S1 AND S2
 2. **地道英文表达 (`native_expression_proximity`)**：面向英美原生写法和高质量翻译文本，使用 `feature_native_en`、`synonyms_en`、上位工程概念和 prox。
 3. **功能链 (`functional_chain`)**：新策略在 `novelty_search` 中建议尝试；历史未采用新策略的 `novelty_search` 仍为强制；从至少两个必要特征抽取动作、对象、控制关系或结果，避免所有查询共同依赖同一个领域术语或实现代理词。每条 EPO CQL 通常以一个 gap 加一个 anchor/场景为主，保持 1–3 个语义组；4 个及以上只产生 advisory warning 并建议拆式，不因少数合理关系链直接 hard 阻断。
 
-每条 EPO 查询必须输出 `expression_source`、`basis_feature_ids`、`term_groups` 和 `mandatory_terms_not_in_feature`。`term_groups` 中每组词必须给出精确 retrieval-only 来源（如 `F2.translation_variants_en` 或 `F3.synonyms_en`）；对于忠实的同义、上位或摘要代理扩展，可使用 `F#.retrieval_expansion`，但必须同时写扩展依据与 reason，且不得伪装成 Feature 已有字段或新增法律 F。列出的词必须实际出现在该条 CQL 中，不能只声明不检索。`functional_chain` 的 `expression_source` 写 `atomic_features`；`target_feature_proximity` 按实际来源写 `feature_matrix+atomic_features`。新增强制词不在 feature 结果中时，必须在 `mandatory_terms_not_in_feature` 记录该词、理由和是否属于收窄代理词。扩展查询的 purpose 使用 `claim_scope_recall`、`gap_feature_proxy` 或 `gap_technical_relation` 等明确值，并说明它仍服务于冻结的 F 范围。
+v2 semantic handoff（novelty/common 及显式兼容轮次）的每条 EPO 查询必须输出 `expression_source`、`basis_feature_ids`、`term_groups` 和 `mandatory_terms_not_in_feature`；当前 v4 semantic handoff 不输出 `expression_source`，只按上方 v4 字段合同提供 `purpose` 及其语义依据。两种合同的 `term_groups` 中每组词都必须给出精确 retrieval-only 来源（如 `F2.translation_variants_en` 或 `F3.synonyms_en`）；对于忠实的同义、上位或摘要代理扩展，可使用 `F#.retrieval_expansion`，但必须同时写扩展依据与 reason，且不得伪装成 Feature 已有字段或新增法律 F。列出的词必须实际出现在该条 CQL 中，不能只声明不检索。v2 的 `functional_chain` 使用 `expression_source: "atomic_features"`；gap purpose 使用当前合同的 `gap_feature_proximity`、`gap_feature_proxy` 或 `gap_technical_relation`。新增强制词不在 feature 结果中时，必须在 `mandatory_terms_not_in_feature` 记录该词、理由和是否属于收窄代理词。扩展查询仍须说明它服务于冻结的 F 范围。
 
 查询先宽后窄但保持可解释：初始尝试优先用 1–2 个概念组寻找技术方案，不把 2–5 个互不相关概念拼成一个长串，也不要求摘要逐一复述权利要求的每个细步骤。只有在读取真实返回摘要后，才可按其中出现的技术表达补充忠实同义词、上位词或关系词；每个扩展都登记 `F#.retrieval_expansion` 及 basis/reason，且至少保留一条不依赖该下位代理词的召回式。可复用的策略例子包括：以 report/source/task 的关系找技术方案、以 graph/database/query 与 partition/divide 的关系扩大另一条线索、摘要只有 template/structured-data exchange rules 时先用其代理关系检索并留待全文核验 XML、application interface + submit + adjust 无结果时改用 main/edit interface 的关系表达；这些只是按实际摘要反馈选择的例子，不是固定必搜词。
 
@@ -527,13 +490,13 @@ AMiner/论文检索已由独立的 `paper` / `pscreen` 论文分支承担。`sea
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "deepseek",
   "--",
   "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/deepseek_ocr_lmstudio",
+  "mcp_servers_mac/deepseek_ocr_lmstudio",
   "python",
   "main.py",
 ]
@@ -554,13 +517,13 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "paddleocr",
   "--",
   "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/paddleocr_direct",
+  "mcp_servers_mac/paddleocr_direct",
   "python",
   "main.py",
 ]
@@ -581,7 +544,7 @@ enabled = false
 args = [
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac",
+  "mcp_servers_mac",
   "python",
   "aminer_mcp/main.py",
 ]
@@ -592,10 +555,10 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "anna",
   "--",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/annas-mcp/annas-mcp",
+  "mcp_servers_mac/annas-mcp/annas-mcp",
   "mcp",
 ]
 env_vars = ["ANNAS_BASE_URL", "ANNAS_SECRET_KEY"]
@@ -617,10 +580,10 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "patsnap",
   "--",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp",
+  "mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp",
 ]
 env_vars = ["PATSNAP_API_KEY"]
 omit_tools_from = ["deferred"]

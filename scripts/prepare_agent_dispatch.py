@@ -22,13 +22,27 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFLIGHT_PREFIX = "result.preflight."
 ATTEMPT_ID_RE = re.compile(r"^attempt_[0-9]{3}$")
+# Keep this aligned with the repository's canonical two-letter jurisdiction /
+# numeric body / kind-code validation.  Dispatch must not narrow an existing
+# target registration to CN merely because the fresh-case initializer does.
+TARGET_PUBLICATION_RE = re.compile(r"^[A-Z]{2}[0-9]{1,15}[A-Z][0-9]?$")
+JPWO_REPUBLICATION_RE = re.compile(r"^JP(?P<canonical>WO(?:[0-9]{8}|[0-9]{10})A1)$")
+TARGET_FETCH_TASK_KEY = "target_patent"
+COMPARATIVE_FETCH_TASK_RE = re.compile(r"^fetch_(?!NPL_).+$")
+FETCH_INPUT_ORIGINS = frozenset({
+    "screen_selected", "user_publication_id", "user_local_pdf",
+})
+FETCH_CANDIDATE_LEAF = "candidate.md"
+FETCH_FULLTEXT_LEAF = "fulltext.md"
+FETCH_METADATA_FIELDS = ("mode", "publication_number", "doc_id", "candidate_file", "fulltext_output_file")
 # Codex can expose an MCP server/tool as ``namespace.tool`` at runtime while
 # workflow contracts use the stable ``namespace__tool`` identifier.  Keep this
 # compatibility surface deliberately finite: accepting every dotted name would
@@ -153,6 +167,548 @@ def _relative_path(root: Path, value: object, label: str) -> tuple[str, Path]:
 
 def _is_preflight_path(relative: str) -> bool:
     return any(part.startswith(PREFLIGHT_PREFIX) for part in Path(relative).parts)
+
+
+def _registered_fetch_value(
+    records: Sequence[tuple[str, dict[str, Any]]],
+    fields: Sequence[str],
+    label: str,
+    *,
+    normalize: Callable[[str], str] | None = None,
+) -> str:
+    """Read one explicitly registered Fetch value and reject ambiguity.
+
+    Task and attempt metadata are both registration records.  They may repeat
+    an identity for auditability, but they must not disagree.  In particular,
+    this helper never derives publication identity from ``task_id``, a task
+    key, a directory name, or an old file.
+    """
+    values: list[tuple[str, str]] = []
+    for record_label, record in records:
+        for field in fields:
+            if field in record:
+                value = _clean_nonempty(record[field], f"{record_label}.{field}")
+                values.append((record_label, normalize(value) if normalize is not None else value))
+    if not values:
+        raise DispatchError(f"target Fetch requires explicitly registered {label}")
+    distinct = {value for _source, value in values}
+    if len(distinct) != 1:
+        rendered = ", ".join(f"{source}={value!r}" for source, value in values)
+        raise DispatchError(f"target Fetch {label} registration is ambiguous: {rendered}")
+    return values[0][1]
+
+
+def _registered_optional_fetch_value(
+    records: Sequence[tuple[str, dict[str, Any]]],
+    fields: Sequence[str],
+    label: str,
+    *,
+    normalize: Callable[[str], str] | None = None,
+) -> str | None:
+    """Read an explicitly registered optional Fetch value.
+
+    Comparative Fetch registrations use JSON ``null`` for source pointers
+    that do not apply to the selected input origin.  The required-value
+    helper intentionally rejects null, so keep this small companion helper
+    for those fields while retaining the same ambiguity check.
+    """
+    values: list[tuple[str, str | None]] = []
+    for record_label, record in records:
+        for field in fields:
+            if field not in record:
+                continue
+            raw = record[field]
+            if raw is None:
+                value = None
+            else:
+                value = _clean_nonempty(raw, f"{record_label}.{field}")
+                if normalize is not None:
+                    value = normalize(value)
+            values.append((record_label, value))
+    if not values:
+        return None
+    distinct = {value for _source, value in values}
+    if len(distinct) != 1:
+        rendered = ", ".join(f"{source}={value!r}" for source, value in values)
+        raise DispatchError(f"{label} registration is ambiguous: {rendered}")
+    return values[0][1]
+
+
+def _has_registered_fetch_field(
+    records: Sequence[tuple[str, dict[str, Any]]],
+    fields: Sequence[str],
+) -> bool:
+    return any(field in record for _record_label, record in records for field in fields)
+
+
+def _normalize_publication_identity(value: str) -> str:
+    """Normalize one explicit canonical publication identity.
+
+    This mirrors the repository's existing publication-number normalization:
+    case, Unicode width, and harmless separators are normalized, while an
+    arbitrary task id or free-form text is rejected.  No identity is inferred
+    from the case id, task key, or path.
+    """
+    if any(ord(char) < 32 for char in value):
+        raise DispatchError("target Fetch publication identity contains a control character")
+    normalized = re.sub(r"[\s.\-]+", "", unicodedata.normalize("NFKC", value).upper())
+    alias = JPWO_REPUBLICATION_RE.fullmatch(normalized)
+    if alias is not None:
+        normalized = alias.group("canonical")
+    if TARGET_PUBLICATION_RE.fullmatch(normalized) is None:
+        raise DispatchError("target Fetch publication identity is not a canonical publication number")
+    return normalized
+
+
+def _registered_attempt_local_fetch_path(
+    root: Path,
+    context: dict[str, Any],
+    records: Sequence[tuple[str, dict[str, Any]]],
+    field: str,
+    default_leaf: str,
+) -> tuple[str, Path]:
+    """Return an explicit or canonical path below this registered attempt.
+
+    The canonical fallback is a direct child of the registered attempt.  It
+    is a deterministic projection, not a directory scan or a search for an
+    existing historical file.
+    """
+    raw_value = None
+    if _has_registered_fetch_field(records, (field,)):
+        raw_value = _registered_fetch_value(records, (field,), field)
+    if raw_value is None:
+        raw_value = str(Path(context["attempt_dir"]) / default_leaf)
+    relative, absolute = _relative_path(root, raw_value, field)
+    attempt_dir = Path(context["attempt_dir_path"])
+    try:
+        absolute.relative_to(attempt_dir)
+    except ValueError as exc:
+        raise DispatchError(f"{field} must stay inside the registered attempt_dir") from exc
+    if absolute == attempt_dir:
+        raise DispatchError(f"{field} must name a file inside the registered attempt_dir")
+    if _is_preflight_path(relative):
+        raise DispatchError(f"preflight file cannot be registered as {field}")
+    return relative, absolute
+
+
+def _target_fetch_projection(
+    root: Path,
+    state: dict[str, Any],
+    context: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Build the complete structured envelope for a new target Fetch.
+
+    This projection does not apply to other agents or legacy task keys.
+    A ``target_patent`` Fetch opts into the projection only
+    when its new identity/path metadata is explicitly registered; otherwise
+    its legacy envelope remains unchanged.
+    """
+    if context["agent"] != "fetch" or context["task_key"] != TARGET_FETCH_TASK_KEY:
+        return None
+
+    pointer = state.get(TARGET_FETCH_TASK_KEY)
+    records: list[tuple[str, dict[str, Any]]] = [("task", context["task"]), ("attempt", context["attempt"])]
+    if isinstance(pointer, dict):
+        records.append(("target_patent", pointer))
+
+    # Existing target registrations did not carry this enrichment metadata;
+    # keep their generic envelope intact.  The presence of any new field is
+    # the explicit opt-in to the stricter target Fetch projection.
+    if not _has_registered_fetch_field(records, FETCH_METADATA_FIELDS):
+        return None
+
+    mode = _registered_fetch_value(records, ("mode",), "mode")
+    if mode != "target_patent":
+        raise DispatchError("target Fetch mode must be explicitly registered as target_patent")
+    publication_number = _registered_fetch_value(
+        records,
+        ("publication_number", "doc_id"),
+        "publication identity",
+        normalize=_normalize_publication_identity,
+    )
+    task_id = _clean_nonempty(state.get("task_id"), "state task_id")
+    path_records = [("task", context["task"]), ("attempt", context["attempt"])]
+
+    candidate_file, candidate_path = _registered_attempt_local_fetch_path(
+        root,
+        context,
+        path_records,
+        "candidate_file",
+        FETCH_CANDIDATE_LEAF,
+    )
+    fulltext_output_file, fulltext_output_path = _registered_attempt_local_fetch_path(
+        root,
+        context,
+        path_records,
+        "fulltext_output_file",
+        FETCH_FULLTEXT_LEAF,
+    )
+    if candidate_path == fulltext_output_path:
+        raise DispatchError("candidate_file and fulltext_output_file must be distinct")
+
+    reserved_paths = {
+        Path(context["output_file_path"]),
+        *(Path(path) for path in context["input_file_paths"]),
+    }
+    for field, path in (
+        ("candidate_file", candidate_path),
+        ("fulltext_output_file", fulltext_output_path),
+    ):
+        if path in reserved_paths:
+            raise DispatchError(f"{field} cannot conflict with result or input files")
+
+    return {
+        "task_id": task_id,
+        "mode": mode,
+        "publication_number": publication_number,
+        # Fetch's target contract names the same identity doc_id; retaining
+        # the alias avoids asking the coordinator or agent to reconstruct it.
+        "doc_id": publication_number,
+        "candidate_file": candidate_file,
+        "candidate_file_path": str(candidate_path),
+        "fulltext_output_file": fulltext_output_file,
+        "fulltext_output_file_path": str(fulltext_output_path),
+    }
+
+
+def _case_publication_number(
+    root: Path,
+    context: dict[str, Any],
+) -> str:
+    """Read the target publication identity used by comparative Fetch.
+
+    The Fetch result contract binds comparative ``task_id`` to
+    ``task_info.json.publication_number``.  The task-info file is an explicit
+    registered input and must occur exactly once before it is read.  State's
+    task_id is only a workflow label and is not used as the result identity.
+    """
+    task_info_relative, task_info = _relative_path(root, "task_info.json", "task_info.json")
+    if context["input_files"].count(task_info_relative) != 1:
+        raise DispatchError("comparative Fetch task_info.json must occur exactly once in input_files")
+    _assert_regular_file(task_info, "task_info.json")
+    try:
+        payload = json.loads(task_info.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise DispatchError("comparative Fetch requires readable task_info.json") from exc
+    if not isinstance(payload, dict):
+        raise DispatchError("comparative Fetch task_info.json must be a JSON object")
+    publication_number = _clean_nonempty(
+        payload.get("publication_number"),
+        "task_info.json publication_number",
+    )
+    publication_number = _normalize_publication_identity(publication_number)
+    return publication_number
+
+
+def _registered_comparative_input(
+    root: Path,
+    context: dict[str, Any],
+    *,
+    input_origin: str,
+    batch_id: str | None,
+    d_result_file: str | None,
+    local_pdf_path: str | None,
+) -> dict[str, Any]:
+    """Validate source-specific comparative input registration.
+
+    The state contract requires screen-selected and user-local inputs to be
+    registered in the attempt input list exactly once.  User-publication
+    inputs carry null source pointers and need no additional input file.
+    """
+    input_files = context["input_files"]
+    if input_origin == "screen_selected":
+        if not batch_id:
+            raise DispatchError("comparative_docs screen_selected requires batch_id")
+        if not d_result_file:
+            raise DispatchError("comparative_docs screen_selected requires d_result_file")
+        if local_pdf_path is not None:
+            raise DispatchError("comparative_docs screen_selected cannot register local_pdf_path")
+        d_result_relative, _d_result_absolute = _relative_path(
+            root, d_result_file, "d_result_file"
+        )
+        if input_files.count(d_result_relative) != 1:
+            raise DispatchError(
+                "comparative_docs screen_selected d_result_file must occur exactly once in input_files"
+            )
+    elif input_origin == "user_publication_id":
+        if batch_id is not None or d_result_file is not None or local_pdf_path is not None:
+            raise DispatchError(
+                "comparative_docs user_publication_id requires null source pointers"
+            )
+    elif input_origin == "user_local_pdf":
+        if batch_id is not None or d_result_file is not None:
+            raise DispatchError(
+                "comparative_docs user_local_pdf requires null batch_id and d_result_file"
+            )
+        if not local_pdf_path:
+            raise DispatchError("comparative_docs user_local_pdf requires local_pdf_path")
+        local_relative, _local_absolute = _relative_path(
+            root, local_pdf_path, "local_pdf_path"
+        )
+        if input_files.count(local_relative) != 1:
+            raise DispatchError(
+                "comparative_docs user_local_pdf local_pdf_path must occur exactly once in input_files"
+            )
+    else:
+        raise DispatchError("comparative_docs input_origin is invalid")
+    return {
+        "batch_id": batch_id,
+        "d_result_file": d_result_file,
+        **({"local_pdf_path": local_pdf_path} if local_pdf_path is not None else {}),
+    }
+
+
+def _comparative_fetch_projection(
+    root: Path,
+    state: dict[str, Any],
+    context: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Build the complete structured envelope for a comparative patent Fetch.
+
+    Legacy attempts without comparative metadata keep the generic envelope.
+    Any registration that opts into ``comparative_docs`` is validated before
+    dispatch so the coordinator cannot omit the nested ``doc_task`` or the
+    attempt-local candidate/fulltext paths.
+    """
+    if (
+        context["agent"] != "fetch"
+        or context["task_key"] == TARGET_FETCH_TASK_KEY
+        or COMPARATIVE_FETCH_TASK_RE.fullmatch(context["task_key"]) is None
+    ):
+        return None
+
+    task = context["task"]
+    attempt = context["attempt"]
+    records: list[tuple[str, dict[str, Any]]] = [("task", task), ("attempt", attempt)]
+
+    mode = _registered_optional_fetch_value(records, ("mode",), "comparative Fetch mode")
+    # A mode-less historical fetch remains on the pre-existing generic path.
+    if mode is None:
+        return None
+    if mode != "comparative_docs":
+        return None
+
+    doc_id = _registered_fetch_value(
+        records,
+        ("doc_id", "publication_number"),
+        "comparative publication identity",
+        normalize=_normalize_publication_identity,
+    )
+    if context["task_key"] != f"fetch_{doc_id}":
+        raise DispatchError("comparative Fetch task_key must equal fetch_{doc_id}")
+
+    doc_type = _registered_fetch_value(records, ("doc_type",), "comparative doc_type")
+    if doc_type != "patent":
+        raise DispatchError("comparative_docs doc_type must be patent")
+    source_round_id = _registered_fetch_value(
+        records, ("source_round_id",), "comparative source_round_id"
+    )
+    search_goal = _registered_fetch_value(
+        records, ("search_goal",), "comparative search_goal"
+    )
+    input_origin = _registered_fetch_value(
+        records, ("input_origin",), "comparative input_origin"
+    )
+    if input_origin not in FETCH_INPUT_ORIGINS:
+        raise DispatchError("comparative_docs input_origin is invalid")
+    batch_id = _registered_optional_fetch_value(records, ("batch_id",), "comparative batch_id")
+    d_result_file = _registered_optional_fetch_value(
+        records, ("d_result_file",), "comparative d_result_file"
+    )
+    local_pdf_path = _registered_optional_fetch_value(
+        records, ("local_pdf_path",), "comparative local_pdf_path"
+    )
+    source = _registered_comparative_input(
+        root,
+        context,
+        input_origin=input_origin,
+        batch_id=batch_id,
+        d_result_file=d_result_file,
+        local_pdf_path=local_pdf_path,
+    )
+    task_id = _case_publication_number(root, context)
+
+    path_records = [("task", task), ("attempt", attempt)]
+    candidate_file, candidate_path = _registered_attempt_local_fetch_path(
+        root,
+        context,
+        path_records,
+        "candidate_file",
+        FETCH_CANDIDATE_LEAF,
+    )
+    fulltext_output_file, fulltext_output_path = _registered_attempt_local_fetch_path(
+        root,
+        context,
+        path_records,
+        "fulltext_output_file",
+        FETCH_FULLTEXT_LEAF,
+    )
+    if candidate_path == fulltext_output_path:
+        raise DispatchError("candidate_file and fulltext_output_file must be distinct")
+
+    reserved_paths = {
+        Path(context["output_file_path"]),
+        *(Path(path) for path in context["input_file_paths"]),
+    }
+    for field, path in (
+        ("candidate_file", candidate_path),
+        ("fulltext_output_file", fulltext_output_path),
+    ):
+        if path in reserved_paths:
+            raise DispatchError(f"{field} cannot conflict with result or input files")
+
+    doc_task = {
+        "doc_id": doc_id,
+        "doc_type": doc_type,
+        "source_round_id": source_round_id,
+        "search_goal": search_goal,
+        "input_origin": input_origin,
+        "batch_id": source["batch_id"],
+        "d_result_file": source["d_result_file"],
+    }
+    if "local_pdf_path" in source:
+        doc_task["local_pdf_path"] = source["local_pdf_path"]
+
+    return {
+        "task_id": task_id,
+        "mode": "comparative_docs",
+        "doc_id": doc_id,
+        "doc_task": doc_task,
+        "candidate_file": candidate_file,
+        "candidate_file_path": str(candidate_path),
+        "fulltext_output_file": fulltext_output_file,
+        "fulltext_output_file_path": str(fulltext_output_path),
+    }
+
+
+def _search_v2_projection(
+    root: Path, state: dict[str, Any], context: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Project explicit modern v2 handoff metadata without guessing inputs.
+
+    Historical generic dispatches remain readable. Modern v2 registrations
+    must supply their handoff and input pointers before returning ``ready``.
+    Semantic interpretation and final selected-evidence checks remain with
+    Search and its existing assembler/validator.
+    """
+    if context["agent"] != "search":
+        return None
+    task, attempt = context["task"], context["attempt"]
+    rounds = state.get("rounds", {})
+    matches = [
+        (key, value) for key, value in rounds.items()
+        if isinstance(value, dict) and value.get("search_task_key") == context["task_key"]
+    ] if isinstance(rounds, dict) else []
+    modern_v2 = any(
+        value.get("retrieval_contract_version") == 2
+        and value.get("epo_candidate_policy") == "screen_batches_320_v1"
+        for _, value in matches
+    )
+    explicit_handoff = any("semantic_handoff_file" in record for record in (task, attempt))
+    if not modern_v2 and not explicit_handoff:
+        return None
+    # v4 has a different registration/assembly contract; do not reinterpret it.
+    if len(matches) == 1 and matches[0][1].get("retrieval_contract_version") != 2:
+        return None
+    if len(matches) != 1:
+        raise DispatchError("Search v2 must bind exactly one authoritative round")
+    round_id, round_state = matches[0]
+    records = [("task", task), ("attempt", attempt)]
+
+    def registered(field: str, *, required: bool = True) -> Any:
+        values = [record[field] for _, record in records if field in record]
+        if not values:
+            if required:
+                raise DispatchError(f"Search v2 requires explicitly registered {field}")
+            return None
+        if any(value != values[0] for value in values[1:]):
+            raise DispatchError(f"Search v2 {field} registration is ambiguous")
+        return values[0]
+
+    for record in (task, attempt):
+        if "round_id" in record and record["round_id"] != round_id:
+            raise DispatchError("Search v2 round_id does not match authoritative round")
+    goal = _clean_nonempty(registered("search_goal"), "search_goal")
+    if goal not in {"novelty_search", "common_knowledge_evidence"} or goal != round_state.get("search_goal"):
+        raise DispatchError("Search v2 search_goal does not match authoritative novelty/common-knowledge round")
+    result = {
+        "task_id": _clean_nonempty(state.get("task_id"), "state task_id"),
+        "round_id": round_id,
+        "search_goal": goal,
+    }
+
+    def input_path(value: Any, field: str) -> str:
+        relative, absolute = _relative_path(root, value, field)
+        if relative not in context["input_files"]:
+            raise DispatchError(f"{field} must be registered in input_files")
+        _assert_regular_file(absolute, field)
+        return str(absolute)
+
+    for field in ("feature_result_file", "task_info_file"):
+        result[field] = input_path(registered(field), field)
+    relative, handoff = _relative_path(root, registered("semantic_handoff_file"), "semantic_handoff_file")
+    attempt_dir = Path(context["attempt_dir_path"])
+    if handoff == attempt_dir or attempt_dir not in handoff.parents:
+        raise DispatchError("semantic_handoff_file must stay inside the registered attempt_dir")
+    if _is_preflight_path(relative) or handoff == Path(context["output_file_path"]) or str(handoff) in context["input_file_paths"]:
+        raise DispatchError("semantic_handoff_file conflicts with result, preflight or input files")
+    if handoff.exists():
+        _assert_regular_file(handoff, "semantic_handoff_file")
+    result["semantic_handoff_file"] = str(handoff)
+    try:
+        info = json.loads(Path(result["task_info_file"]).read_text(encoding="utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise DispatchError("Search task_info_file must contain a JSON object") from exc
+    if not isinstance(info, dict):
+        raise DispatchError("Search task_info_file must contain a JSON object")
+    for field in ("publication_number", "prior_art_cutoff_date"):
+        value = _clean_nonempty(info.get(field), f"task_info.{field}")
+        for record in (state, task, attempt):
+            if field in record and record[field] != value:
+                raise DispatchError(f"Search v2 {field} disagrees with task_info_file")
+        result[field] = value
+    if re.fullmatch(r"[0-9]{8}", result["prior_art_cutoff_date"]) is None:
+        raise DispatchError("prior_art_cutoff_date must be YYYYMMDD")
+    known = registered("known_doc_ids")
+    if not isinstance(known, list) or any(not isinstance(item, str) or not item.strip() for item in known):
+        raise DispatchError("known_doc_ids must be an array of document IDs")
+    result["known_doc_ids"] = known
+
+    previous = registered("previous_round_id", required=False)
+    if previous is not None:
+        result["previous_round_id"] = _clean_nonempty(previous, "previous_round_id")
+        # Preserve feedback, including a legitimate empty comparison list.
+        for field in ("previous_a_result_files", "previous_a_confirmation"):
+            result[field] = registered(field)
+            if result[field] is None:
+                raise DispatchError(f"{field} must not be null for a subsequent round")
+        screens = registered("previous_d_result_files", required=False)
+        if screens is None:
+            screens = [registered("previous_d_result_file")]
+        if not isinstance(screens, list):
+            raise DispatchError("previous_d_result_files must be an array of registered input paths")
+        result["previous_d_result_files"] = [input_path(item, "previous_d_result_files") for item in screens]
+    for field in ("previous_d_result_file", "judge_result_file"):
+        required = field == "judge_result_file" and goal == "common_knowledge_evidence"
+        value = registered(field, required=required)
+        if value is not None or required:
+            result[field] = input_path(value, field)
+    for field in ("previous_d_result_files", "previous_a_result_files"):
+        value = registered(field, required=False)
+        if value is not None:
+            if not isinstance(value, list):
+                raise DispatchError(f"{field} must be an array of registered input paths")
+            result[field] = [input_path(item, field) for item in value]
+    for field in ("previous_a_confirmation", "target_features", "base_docs", "exclude_doc_ids", "search_focus"):
+        value = registered(field, required=False)
+        if value is not None:
+            result[field] = value
+    # A legacy log_dir is forwarded only when explicitly registered. New raw
+    # evidence uses attempt_dir/evidence as specified by the Search role.
+    log_dir = registered("log_dir", required=False)
+    if log_dir is not None:
+        result["log_dir"] = str(_relative_path(root, log_dir, "log_dir")[1])
+    return result
 
 
 def _registration_context(
@@ -355,6 +911,10 @@ def prepare_dispatch(
     if output_file is not None and output_file != context["output_file"]:
         raise DispatchError("output_file does not match the registered attempt")
 
+    fetch_projection = _target_fetch_projection(root, state, context)
+    if fetch_projection is None:
+        fetch_projection = _comparative_fetch_projection(root, state, context)
+    search_projection = _search_v2_projection(root, state, context)
     required = _normalise_tools(required_tools, "required_tools") or []
     history_projection: dict[str, Any] | None = None
     if WEB_HISTORY.history_dispatch_required(
@@ -404,6 +964,10 @@ def prepare_dispatch(
         "available_tools": available,
         "missing_tools": missing,
     }
+    if fetch_projection is not None:
+        result.update(fetch_projection)
+    if search_projection is not None:
+        result.update(search_projection)
     if history_projection is not None:
         result.update({
             "history_dispatch_version": WEB_HISTORY.HISTORY_DISPATCH_VERSION,

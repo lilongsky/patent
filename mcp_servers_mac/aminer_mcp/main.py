@@ -46,6 +46,33 @@ CAPTURE_FIELDS = {
     "local_call_id",
 }
 
+# These fields carry an actual search constraint. Pagination, ordering and
+# the optional capture envelope must not turn an otherwise empty call into a
+# provider request. QA also retains legacy Python-only search fields; its MCP
+# schema continues to advertise only the existing public fields.
+SEARCH_PAPERS_QUERY_FIELDS = (
+    "query",
+    "topic_high",
+    "topic_middle",
+    "topic_low",
+    "title",
+    "doi",
+    "year",
+    "author_terms",
+    "org_terms",
+    "author_id",
+    "org_id",
+    "venue_ids",
+)
+SEARCH_PAPERS_PRO_QUERY_FIELDS = (
+    "title",
+    "keyword",
+    "abstract",
+    "author",
+    "org",
+    "venue",
+)
+
 
 def _capture_schema() -> dict[str, Any]:
     return {
@@ -75,6 +102,30 @@ def _stable_json_bytes(value: Any) -> bytes:
 
 def _json_sha256(value: Any) -> str:
     return hashlib.sha256(_stable_json_bytes(value)).hexdigest()
+
+
+def _has_nonempty_search_value(value: Any) -> bool:
+    """Return whether a value contains a usable search constraint."""
+
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, Mapping):
+        return any(_has_nonempty_search_value(item) for item in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(_has_nonempty_search_value(item) for item in value)
+    return bool(value)
+
+
+def _missing_search_criteria_error(tool_name: str, fields: tuple[str, ...]) -> dict[str, Any]:
+    return {
+        "error_code": "AMINER_EMPTY_SEARCH_CRITERIA",
+        "failure_origin": "local_validation",
+        "provider_calls_used": 0,
+        "error": (
+            f"{tool_name} requires at least one non-empty search criterion: "
+            f"{', '.join(fields)}. No provider request was made."
+        )
+    }
 
 
 def _regular_directory(path: Path, label: str) -> Path:
@@ -463,6 +514,25 @@ def search_papers(
     if capture_error:
         return capture_error
 
+    if not any(
+        _has_nonempty_search_value(value)
+        for value in (
+            query,
+            topic_high,
+            topic_middle,
+            topic_low,
+            title,
+            doi,
+            year,
+            author_terms,
+            org_terms,
+            author_id,
+            org_id,
+            venue_ids,
+        )
+    ):
+        return _missing_search_criteria_error("search_papers", SEARCH_PAPERS_QUERY_FIELDS)
+
     token = get_token()
     if not token:
         return {"error": "AMINER_API_KEY or AMINER_TOKEN environment variable not set"}
@@ -554,6 +624,13 @@ def search_papers_pro(
     capture_context, capture_error = _capture_or_error(capture, "search_papers_pro")
     if capture_error:
         return capture_error
+
+    if not any(
+        _has_nonempty_search_value(value) for value in (title, keyword, abstract, author, org, venue)
+    ):
+        return _missing_search_criteria_error(
+            "search_papers_pro", SEARCH_PAPERS_PRO_QUERY_FIELDS
+        )
 
     token = get_token()
     if not token:
@@ -840,6 +917,19 @@ def _handle_request(request: dict) -> Optional[dict]:
                                 "force_year_sort": {"type": "boolean", "default": False, "description": "Sort by year"},
                                 "capture": {"$ref": "#/$defs/paperCapture"},
                             },
+                            "anyOf": [
+                                {"required": [field]}
+                                for field in (
+                                    "query",
+                                    "topic_high",
+                                    "topic_middle",
+                                    "topic_low",
+                                    "title",
+                                    "year",
+                                    "author_terms",
+                                    "org_terms",
+                                )
+                            ],
                             "$defs": {"paperCapture": _capture_schema()},
                         }
                     },
@@ -875,6 +965,7 @@ def _handle_request(request: dict) -> Optional[dict]:
                                 "size": {"type": "integer", "default": 10, "description": "Number of results per page (max 100)"},
                                 "capture": {"$ref": "#/$defs/paperCapture"},
                             },
+                            "anyOf": [{"required": [field]} for field in SEARCH_PAPERS_PRO_QUERY_FIELDS],
                             "$defs": {"paperCapture": _capture_schema()},
                         }
                     },

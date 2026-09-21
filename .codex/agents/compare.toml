@@ -52,10 +52,12 @@ This is the complete binding contract for the `compare` Codex custom agent. Use 
    `python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --init`
    helper 按 `.codex/result-templates/catalog.json` 的 authoritative selector 选择唯一 Compare 模板；无匹配或多匹配立即停止。
    若 coordinator 已根据 `recovery_checkpoint.py` 的 `interrupted_attempts` 用原 runtime tuple 原子恢复同一 attempt，且原 `result.preflight.json` / `result.preflight.state.json` 已存在，则跳过本次 `--init`，读取原 draft/tracking 并继续 repair/publish；恢复 state 后由 coordinator 向原生现有会话发送继续指令，不得仅等待或 spawn 新 agent；不得初始化覆盖、重置 draft、`repair_count`、已见 SHA 或 artifact。若原 preflight 文件不存在，才按正常流程运行 `--init`。
+初始化回执的 `input_inventory` 一次列出已绑定输入的路径、SHA-256 和字节数，不包含正文，也不代表上下文容量已通过检查。root 模板已从这些输入机械预填可确定的身份、路径和哈希；保留这些字段，继续按本角色规则读取必要原文并完成分析。不要再次手算已提供的哈希、重新初始化或把全部文件一次倾倒进上下文；允许按需分段读取和复核，不设置固定模型轮数。
+
 2. 只编辑 helper 返回/固定的同一 attempt-local `result.preflight.json`。`result.preflight.state.json` 是 helper 管理的可变预检状态，不得编辑；不得另造 schema、不得把草稿改名、不得直接写任务 `output_file`。完整替换模板中的 `__REQUIRED__` 等占位值，再保存草稿。
 3. 使用同一 `workspace_root`、`task_key` 和 `attempt_id` 运行：
    `python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{task_key}" --attempt-id "{attempt_id}" --publish`
-   只有返回 `status=published` 才算成功；正式 `output_file` 只能由该 publish 产生，且其 bytes 必须等于通过校验的草稿。Agent 不调用旧业务 validator，不手工 `mv`/`cp`/覆盖 `result.json`。
+   只有返回 `status=published` 才算成功；回执同时返回实际输出的 `result_sha256` 和 `result_bytes`，原样交给协调者，不手工重录哈希。正式 `output_file` 只能由该 publish 产生，且其 bytes 必须等于通过校验的草稿。Agent 不调用旧业务 validator，不手工 `mv`/`cp`/覆盖 `result.json`。
 4. 返回 `repair_required` 时保留同一 task/session 和同一 attempt，只根据返回的 `code`/`pointer` 修复同一个 `result.preflight.json` 后再次 `--publish`；相同 SHA 重试不耗修复额度。返回 `repair_exhausted` 或 `fatal` 立即停止并上报，不得自行新建 attempt。
 
 `result.preflight.json` 与 `result.preflight.state.json` 永远是 attempt-local 可变非证据文件：不得登记到 `input_files`/`artifact_files`，不得作为 selected result，不能进入 `evidence_manifest`、snapshot 或下游选择，也不得扫描它们选结果。回案 `reply-compare` publish 后仍由协调者按既有 candidate gate 处理；helper 不写 selected reply pointer 或 round status。
@@ -350,13 +352,13 @@ Compare.
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "deepseek",
   "--",
   "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/deepseek_ocr_lmstudio",
+  "mcp_servers_mac/deepseek_ocr_lmstudio",
   "python",
   "main.py",
 ]
@@ -377,13 +379,13 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "paddleocr",
   "--",
   "/Users/longskyli/.local/bin/uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/paddleocr_direct",
+  "mcp_servers_mac/paddleocr_direct",
   "python",
   "main.py",
 ]
@@ -404,7 +406,7 @@ enabled = false
 args = [
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac",
+  "mcp_servers_mac",
   "python",
   "aminer_mcp/main.py",
 ]
@@ -415,10 +417,10 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "anna",
   "--",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/annas-mcp/annas-mcp",
+  "mcp_servers_mac/annas-mcp/annas-mcp",
   "mcp",
 ]
 env_vars = ["ANNAS_BASE_URL", "ANNAS_SECRET_KEY"]
@@ -440,10 +442,10 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "patsnap",
   "--",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp",
+  "mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp",
 ]
 env_vars = ["PATSNAP_API_KEY"]
 omit_tools_from = ["deferred"]

@@ -355,25 +355,26 @@ class ReportRuntimeTerminalizationTest(unittest.TestCase):
         instructions = tomllib.loads(
             (Path(__file__).resolve().parents[1] / ".codex/agents/report.toml").read_text(encoding="utf-8")
         )["developer_instructions"]
-        match = re.search(r"```sh\npython3 - <<'PY'\n(?P<script>.*?)\nPY\n```", instructions, re.DOTALL)
+        match = re.search(r"```sh\n(?P<command>python3 scripts/check_report_draft\.py[^\n]+)\n```", instructions)
         self.assertIsNotNone(match)
-        script_template = match.group("script")
-        self.assertNotIn("workflow_state", script_template)
+        command_template = match.group("command")
+        self.assertNotIn("--with-state", command_template)
         for valid in (False, True):
             with self.subTest(valid=valid):
                 root, _state_path, report_path, _report_sha = self._case(valid_report=valid)
-                script = script_template.replace("{workspace_root}", str(root)).replace(
+                command = command_template.replace("{workspace_root}", str(root)).replace(
                     "{output_file}", "attempts/report/attempt_001/report.md"
                 )
+                import shlex
                 completed = subprocess.run(
-                    ["python3", "-"],
+                    shlex.split(command),
                     cwd=Path(__file__).resolve().parents[1],
-                    input=script,
                     text=True,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                 )
                 self.assertEqual(completed.returncode, 0 if valid else 1, completed.stdout)
+                self.assertEqual(json.loads(completed.stdout)["valid"], valid)
                 self.assertTrue(report_path.is_file())
 
     def test_report_rejection_requires_registered_matching_hash(self):

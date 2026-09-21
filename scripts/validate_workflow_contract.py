@@ -142,6 +142,10 @@ REQUIRED_MCP_TOOLS = {
 OUTPUT_IDENTITY_AGENTS = {
     "amendment-review", "feature", "search", "screen", "compare", "judge", "paper", "pscreen", "reply-review",
 }
+# Search v2's task-local handoff is intentionally semantic-only: its identity
+# and mechanical result fields are bound later by the coordinator assembler.
+# Other role examples remain formal result examples and keep the identity gate.
+SEMANTIC_HANDOFF_AGENTS = {"search"}
 LEGACY_INPUT_MARKERS = {
     "search": ("a_results/*.json", "/b_result.json"),
     "screen": ("a_results/*.json",),
@@ -911,6 +915,15 @@ def validate_contract() -> list[str]:
 
     for name in OUTPUT_IDENTITY_AGENTS:
         text = active_text.get(name, "")
+        if name in SEMANTIC_HANDOFF_AGENTS:
+            require(
+                "### 步骤 4：写 semantic handoff" in text
+                and '"feedback_basis"' in text
+                and '"search_queries"' in text,
+                f".codex/agents/{name}.toml: semantic handoff example is missing",
+                errors,
+            )
+            continue
         for field in ("task_key", "attempt_id"):
             require(
                 f'"{field}": "{{{field}}}"' in text,
@@ -8323,7 +8336,12 @@ def validate_search_v4_attempt(
         require(isinstance(query_id, str) and bool(query_id) and query_id not in query_by_id, f"{qlabel}: query_id must be unique and non-empty", errors)
         basis = query.get("basis_feature_ids")
         require(is_unique_string_list(basis) and set(basis) <= set(retrieval_targets), f"{qlabel}: basis_feature_ids must stay inside retrieval targets", errors)
-        require(query.get("purpose") in V4_QUERY_PURPOSES, f"{qlabel}: query purpose is invalid", errors)
+        purpose = query.get("purpose")
+        require(
+            isinstance(purpose, str) and purpose in V4_QUERY_PURPOSES,
+            f"{qlabel}: query purpose is invalid (observed={purpose!r}; allowed={sorted(V4_QUERY_PURPOSES)!r})",
+            errors,
+        )
         if isinstance(query_id, str) and query_id and query_id not in query_by_id:
             query_by_id[query_id] = query
     require(set(query_by_id) == {call.get("query_id") for call in calls if isinstance(call, dict)}, f"{label}: epo_calls must cover each canonical EPO query exactly", errors)
@@ -9262,8 +9280,8 @@ def validate_screen_v4_attempt(
     if search_validation_cache is not None and cache_key in search_validation_cache:
         search_validation = search_validation_cache[cache_key]
     else:
-        modern_bounded_window = search_result.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
-        search_error_count = len(_hard_validation_errors(errors)) if modern_bounded_window else len(errors)
+        candidate_window_policy = search_result.get("epo_candidate_policy") in EPO_CANDIDATE_POLICIES
+        search_error_count = len(_hard_validation_errors(errors)) if candidate_window_policy else len(errors)
         search_validation = validate_search_v4_attempt(
             task_dir,
             search_attempt_dir,
@@ -9277,7 +9295,7 @@ def validate_screen_v4_attempt(
             errors,
         )
         if search_validation_cache is not None:
-            current_error_count = len(_hard_validation_errors(errors)) if modern_bounded_window else len(errors)
+            current_error_count = len(_hard_validation_errors(errors)) if candidate_window_policy else len(errors)
             search_validation_cache[cache_key] = search_validation if current_error_count == search_error_count else None
     if search_validation is None:
         return
@@ -9646,7 +9664,7 @@ def validate_gap_source_routes(
                 errors,
             )
 
-    if judge_started and state.get("search_gap_exists") is True:
+    if judge_started and gap_exists is True:
         require(bool(routes), f"{state_path}: judge started without a resolved gap route", errors)
         for route_id, route in routes.items():
             require(
@@ -9667,9 +9685,13 @@ def validate_search_source_semantics(task_dir: Path, state: dict, errors: list[s
     fallback = priority.get("fallback")
     priority_status = priority.get("status")
     require(priority_status in {"pending", "resolved"}, f"{state_path}: search_source_priority status is invalid", errors)
-    gap_exists = state.get("search_gap_exists")
+    gap_exists = _coverage_gap_exists(state, str(state_path), errors)
+    require(
+        type(gap_exists) is bool,
+        f"{state_path}: coverage_gap_exists or legacy search_gap_exists must be boolean",
+        errors,
+    )
     gap_source_files = state.get("search_gap_source_files")
-    require(isinstance(gap_exists, bool), f"{state_path}: search_gap_exists must be boolean", errors)
     require(isinstance(gap_source_files, list), f"{state_path}: search_gap_source_files must be an array", errors)
     if priority_status not in {"pending", "resolved"}:
         return
@@ -10431,10 +10453,10 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                     elif task.get("agent") == "search" and version == 4 and attempt_dir is not None:
                                         cache_key = (task_key, attempt_id, selected_gap)
                                         if cache_key not in search_validation_cache:
-                                            modern_bounded_window = result.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
-                                            search_error_count = len(_hard_validation_errors(errors)) if modern_bounded_window else len(errors)
+                                            candidate_window_policy = result.get("epo_candidate_policy") in EPO_CANDIDATE_POLICIES
+                                            search_error_count = len(_hard_validation_errors(errors)) if candidate_window_policy else len(errors)
                                             search_validation_cache[cache_key] = validate_search_v4_attempt(task_dir, attempt_dir, result_path, task_key, attempt_id, task, attempt, state, result, errors)
-                                            current_error_count = len(_hard_validation_errors(errors)) if modern_bounded_window else len(errors)
+                                            current_error_count = len(_hard_validation_errors(errors)) if candidate_window_policy else len(errors)
                                             if current_error_count != search_error_count:
                                                 search_validation_cache[cache_key] = None
                                     elif task.get("agent") == "screen" and version == 3 and attempt_dir is not None:
@@ -11624,8 +11646,8 @@ def publish_search_attempt_draft(task_dir: Path, result_path: Path) -> list[str]
         if errors:
             return errors
         errors.extend(_validate_search_attempt_draft_loaded(task_dir, result_path, state, result))
-        modern_bounded_window = result.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_BOUNDED_WINDOW
-        blocking_errors = _hard_validation_errors(errors) if modern_bounded_window else errors
+        candidate_window_policy = result.get("epo_candidate_policy") in EPO_CANDIDATE_POLICIES
+        blocking_errors = _hard_validation_errors(errors) if candidate_window_policy else errors
         if blocking_errors:
             return errors
         try:

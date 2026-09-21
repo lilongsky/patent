@@ -164,6 +164,70 @@ class PrepareAgentResultTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "fatal")
         self.assertEqual(before, draft.read_bytes())
 
+    def test_init_prefills_identity_and_hashes_without_loading_body_into_receipt(self):
+        claims = [{"number": 1, "text": "一种处理方法。" * 10000}]
+        info = {"task_id": "T1", "publication_number": "CN123456789A", "claims": claims}
+        self.input_path.write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n")
+        state_before = self.state_path.read_bytes()
+        code, receipt = self.call("--init")
+        self.assertEqual(code, 0)
+        draft = json.loads((self.attempt_dir / "result.preflight.json").read_text())
+        self.assertEqual(draft["task_key"], "feature")
+        self.assertEqual(draft["attempt_id"], "attempt_001")
+        self.assertEqual(draft["task_id"], "T1")
+        self.assertEqual(draft["task_info_file"], "task_info.json")
+        self.assertEqual(draft["task_info_sha256"], digest(self.input_path.read_bytes()))
+        expected_claims = digest(json.dumps(claims, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
+        self.assertEqual(draft["claims_sha256"], expected_claims)
+        self.assertEqual(draft["atomic_features"][0]["claim_quote"], "__REQUIRED__")
+        inventory = receipt["input_inventory"]
+        self.assertEqual(inventory["files"], [{"path": "task_info.json", "sha256": draft["task_info_sha256"], "bytes": self.input_path.stat().st_size}])
+        self.assertFalse(inventory["content_included"])
+        self.assertFalse(inventory["context_fit_assessed"])
+        self.assertEqual(inventory["total_bytes"], self.input_path.stat().st_size)
+        self.assertLess(len(json.dumps(receipt)), 1500)
+        self.assertEqual(state_before, self.state_path.read_bytes())
+
+    def test_prefill_does_not_guess_an_ambiguous_or_explicit_missing_input(self):
+        other = self.root / "other.json"
+        other.write_text(json.dumps({"task_id": "other", "claims": []}))
+        snapshots = []
+        for path in (self.input_path, other):
+            snap = PREPARE.SECURITY.read_path(path, "test input")
+            snapshots.append({"path": path.name, "sha256": snap.digest, "snapshot": snap})
+        context = {"reply_context": None, "agent": "feature", "task_key": "feature", "attempt_id": "attempt_001", "task": {}, "attempt": {}, "input_snapshots": snapshots}
+        template = (ROOT / ".codex/result-templates/feature-root-v3.json").read_bytes()
+        for registration in ({}, {"task_info_file": "not-registered.json"}):
+            context["attempt"] = registration
+            value = json.loads(PREPARE._mechanical_template_prefill(self.root, context, template))
+            self.assertEqual(value["task_info_file"], "__REQUIRED__")
+            self.assertEqual(value["claims_sha256"], "__REQUIRED__")
+        context["attempt"] = {"task_info_file": "other.json"}
+        value = json.loads(PREPARE._mechanical_template_prefill(self.root, context, template))
+        self.assertEqual(value["task_id"], "other")
+        context["reply_context"] = ("reply-feature", 1, None)
+        self.assertEqual(PREPARE._mechanical_template_prefill(self.root, context, template), template)
+
+    def test_compare_prefill_preserves_all_analytical_placeholders(self):
+        feature = self.root / "feature.json"
+        feature.write_text(json.dumps({"atomic_features": [{"id": "F1", "claim_quote": "原文"}]}))
+        fulltext = self.root / "fulltext.md"
+        fulltext.write_text("Selected document body\n")
+        snapshots = []
+        for path in (self.input_path, feature, fulltext):
+            snap = PREPARE.SECURITY.read_path(path, "test input")
+            snapshots.append({"path": path.name, "sha256": snap.digest, "snapshot": snap})
+        context = {"reply_context": None, "agent": "compare", "task_key": "compare_CN123456789A", "attempt_id": "attempt_001", "output_rel": "attempts/compare_CN123456789A/attempt_001/result.json", "task": {"doc_id": "CN123456789A"}, "attempt": {"selected_fulltext_file": "fulltext.md", "feature_result_file": "feature.json"}, "input_snapshots": snapshots}
+        template = (ROOT / ".codex/result-templates/compare-root.json").read_bytes()
+        value = json.loads(PREPARE._mechanical_template_prefill(self.root, context, template))
+        self.assertEqual(value["selected_fulltext_sha256"], digest(fulltext.read_bytes()))
+        self.assertEqual(value["feature_result_sha256"], digest(feature.read_bytes()))
+        self.assertEqual(value["a_result_file"], context["output_rel"])
+        self.assertEqual(value["doc_id"], "CN123456789A")
+        original = json.loads(template)
+        for field in ("feature_matrix", "claim_results", "quote_from_text", "confidence", "reasoning", "novelty_destroyed", "inventive_step_concern"):
+            self.assertEqual(value[field], original[field])
+
     def test_runtime_binding_missing_invalid_and_mismatch_are_rejected(self):
         base = json.loads(json.dumps(self.state))
 
@@ -320,6 +384,8 @@ class PrepareAgentResultTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertEqual(receipt["status"], "published")
+        self.assertEqual(receipt["result_sha256"], digest(valid))
+        self.assertEqual(receipt["result_bytes"], len(valid))
         self.assertEqual((self.attempt_dir / "result.json").read_bytes(), valid)
 
     def test_real_compare_sibling_exit_publishes_and_identity_drift_rejects(self):

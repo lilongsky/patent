@@ -1532,6 +1532,30 @@ class WebFallbackAcceptanceTest(unittest.TestCase):
             errors,
         )
 
+    def test_web_result_state_hashes_require_exact_result_bytes(self) -> None:
+        root, state, result, result_path, _receipt_bytes = self._core_web_workspace()
+        task = state["tasks"][result["task_key"]]
+        attempt = task["attempts"][0]
+        round_state = state["web_search_rounds"][result["round_id"]]
+        actual_sha256 = hashlib.sha256(result_path.read_bytes()).hexdigest()
+        wrong_sha256 = ("0" if actual_sha256[0] != "0" else "1") + actual_sha256[1:]
+
+        for label, registered_sha256 in (
+            ("truncated", actual_sha256[:-1]),
+            ("wrong", wrong_sha256),
+        ):
+            with self.subTest(label=label):
+                attempt["result_sha256"] = registered_sha256
+                round_state["result_sha256"] = registered_sha256
+                errors = self._validate_result(root, state, result, task, attempt)
+                hash_errors = [error for error in errors if "result_sha256" in error]
+                self.assertGreaterEqual(len(hash_errors), 2, errors)
+                self.assertTrue(all("recompute" in error.lower() for error in hash_errors), errors)
+
+        attempt["result_sha256"] = actual_sha256
+        round_state["result_sha256"] = actual_sha256
+        self.assertEqual(self._validate_result(root, state, result, task, attempt), [])
+
     def test_search_preflight_and_publish_use_registered_running_attempt(self) -> None:
         root, state, draft_path, formal_path, _receipt_bytes = self._prepare_running_web_draft()
         preflight = subprocess.run(
@@ -1550,6 +1574,36 @@ class WebFallbackAcceptanceTest(unittest.TestCase):
         )
         self.assertEqual(preflight.returncode, 0, preflight.stdout + preflight.stderr)
         self.assertFalse(formal_path.exists())
+
+        # A preflight draft may be checked before coordinator registration of
+        # this optional hash (the path remains result.preflight.json).  When a
+        # hash is already present, the same draft bytes must satisfy it.
+        draft_sha256 = hashlib.sha256(draft_path.read_bytes()).hexdigest()
+        task = state["tasks"]["web_search:novelty_search"]
+        task["attempts"][0]["result_sha256"] = draft_sha256
+        state["web_search_rounds"]["web_round_001"]["result_sha256"] = draft_sha256
+        (root / "workflow_state.json").write_text(
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        registered_hash_preflight = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts/validate_workflow_contract.py"),
+                "--task",
+                str(root),
+                "--search-attempt-draft",
+                str(draft_path),
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            registered_hash_preflight.returncode,
+            0,
+            registered_hash_preflight.stdout + registered_hash_preflight.stderr,
+        )
 
         publish = subprocess.run(
             [

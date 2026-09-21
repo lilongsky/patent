@@ -53,7 +53,7 @@ python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{t
 ## Schema 3 必备区域
 
 - `schema_version`, `contract_version`, `revision`, `task_id`, `phase`
-- `next_round_seq`, `next_batch_seq`, `prior_art_cutoff_date`
+- `next_round_seq`, `next_batch_seq`, `prior_art_cutoff_date`（目标 Fetch selected 后派生）
 - `external_inputs.prior_art_literature`
 - `target_patent`
 - `search_source_priority`, `gap_source_routes`, `coverage_gap_exists`, `search_work_pending`, `search_gap_exists`（兼容别名）, `search_gap_source_files`
@@ -66,11 +66,13 @@ python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{t
 
 ## 最小初始值
 
+普通 CN A 新案且明确 `workspace_root` 为空、其父目录 `workspace` 已存在、无对应历史归档时，运行 `python3 scripts/start_workflow_case.py --workspace-root "{workspace_root}" --publication-number "{publication_number}"`。helper 独占创建初始 state，不登记 attempt、不启动模型；已有 state 或归档必须转恢复入口。其他国别和回案流程不使用此限定入口。首次目标 Fetch 尚未 selected 时省略 `prior_art_cutoff_date`，目标成功后由 `build_task_info.py` 派生；不得写入会与派生日期冲突的空值。
+
 - selected 目标 Fetch 的 result/fulltext pointer 落盘后，协调者必须运行 `python3 scripts/build_task_info.py --workspace-root "{workspace_root}"`。该 helper 从 selected 目标全文原子写入 `task_info.json`；`task_info.json.claims` 必须是非空完整权利要求数组，每项含 `claim_number/type/category/text`，摘要不得代替 claims。helper 或随后 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}"` 失败时不得启动 Feature。普通 selected Feature 必须为 `retrieval_contract_version: 3`、`feature_scope: "claim_only"`，且逐项 `claim_quote` 已通过 task_info claims 锚定校验，才能启动新的检索和审查链；既有 v2 Feature 不改写，但恢复检索前必须新建 v3 attempt。
 - 所有日期字段统一为 `YYYYMMDD` 或 `null`。
 - `target_patent` 使用 `status`、`selected_f_attempt`、selected `result_file`、selected `fulltext_file`，不得另造 `f_status` / `f_result_file` 同义字段。
 - `external_inputs.prior_art_literature` 初始为 `{ "status": "absent" }`。
-- `search_source_priority` 初始为 `{ "status": "pending", "preferred": null, "fallback": null, "basis": null }`；selected `feature` 校验通过后，用户未指定时按 `paper_search_recommended` 解析为 paper/patent 或 patent/paper，并写 `status: "resolved"`。它控制 novelty search，并作为低置信 gap 路由的默认顺序；未 resolved 前不得启动检索。
+- `search_source_priority` 初始为 `{ "status": "pending", "preferred": null, "fallback": null, "basis": null }`；selected `feature` 校验通过后，优先遵守用户明确指定的来源顺序；否则由协调者仅依据 claim-only 特征按 `patent-rounds.md` 的来源信号判断：算法内部机理、数学模型、实验测量或科学关系优先 paper，装置结构、制造工艺、工程控制链或产品应用流程优先 patent。混合或低置信度时保留已有已解析顺序；没有既有顺序则按工程默认 patent/paper，并在 `basis` 中如实记录默认依据。写 `status: "resolved"`，`basis` 归属于 user/coordinator，不要求当前 v3 Feature 输出已禁止的 `paper_search_recommended`；该字段只兼容解释历史建议，不能关闭来源。它控制 novelty search，并作为低置信 gap 路由的默认顺序；未 resolved 前不得启动检索。
 - 新 profile 的 `contract_version` 为 `6`，`gap_source_routes` 初始为 `{}`。每当 selected screen/pscreen/compare 形成一组实际 `target_feature_ids`，协调者按 `patent-rounds.md` 追加一个路由；contract 6 路由的 `source_progress` 必须同时含 `paper`、`patent`、`web`，旧 contract 5 路由只按历史合同读取。已 resolved 的旧路由不得覆盖。路由只保存特征 ID、selected 依据指针、短 reason code、来源顺序和来源进度，不复制特征文本、矩阵或长 reasoning；网页来源的详细状态见 [web-search-fallback.md](web-search-fallback.md)。
 - 新 profile 初始写 `coverage_gap_exists=false`、`search_work_pending=false`，并将 `search_gap_source_files` 初始化为 `[]`；旧 `search_gap_exists` 仅在迁移旧 state 时兼容读取，不作为新流程写入指令。每次选择新的 screen/pscreen/compare attempt 后重新计算；只保存支持判断的 selected 结果文件指针，不复制特征列表。
 - `search_loops.novelty_search/gap_search/common_knowledge_evidence` 均显式存在，初始 `status: "not_started"`。
@@ -95,6 +97,8 @@ python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{t
 自动尝试和用户授权恢复分开计数：`automatic_attempts_used` 受重试上限约束；用户按 `attempt-recovery.md` 明确授权的 `user_authorized_override` attempt 不受该次数限制，可在原 checkpoint 继续且不要求归档旧 run。人工文件仍以 SHA-256 为键，每个新 SHA-256 只允许一个 manual attempt，不增加自动尝试计数。没有用户授权时不得把普通自动重试伪装成 override。
 
 ## Task 和 attempt 记录
+
+新 `target_patent` Fetch 在 task/attempt 中显式登记 `mode: "target_patent"`，并在 task/attempt/目标 pointer 中登记规范公开号。`prepare_agent_dispatch.py` 返回完整的 `task_id`、`mode`、`publication_number`/`doc_id`、`candidate_file` 和 `fulltext_output_file`；协调者全部原样转交。若未显式指定两个 artifact 路径，helper 仅从当前登记 attempt 投影 `candidate.md`/`fulltext.md`，不扫描旧文件；显式路径必须在当前 attempt 内，不能与 input/result 重叠。其他模式专属输入仍按对应合同提供。
 
 `tasks[task_key]` 至少包含。以下使用单篇专利 fetch 示例；论文/NPL 必须改用 `attempt-recovery.md` 表中独立的 NPL 命名空间：
 
@@ -144,9 +148,28 @@ python3 scripts/update_workflow_state.py \
 
 绑定 runtime 的 attempt 因确认终止而进入 `interrupted` 时，受检终止 helper 会把被移除的完整 `running_tasks` marker 原样暂存为该 attempt 的 `recovery_marker`，`recovery_checkpoint.py` 在 `checkpoint.interrupted_attempts` 中指示可恢复项及动作。恢复同一 attempt 必须使用原 `runtime_task_id` 与 `runtime_generation` 调用 `update_workflow_state.py --resume-interrupted`；helper 在锁内重新核对 attempt、runtime、路径和可选 preflight tracking，原子恢复 `interrupted -> running` marker 后移除该暂存字段。恢复 marker 后，协调器必须通过原生现有会话发送继续/续接消息，让原 session 继续执行，不得仅恢复 state 后等待或 spawn 新 agent。恢复只重新打开业务校验入口：已有 official output 交给原 validator/candidate gate，draft、repair counter、已见 SHA 和 artifact 继续由原 helper 管理；helper 不直接完成或 selected attempt。不存在统一 preflight tracking 的 Fetch/Search 仍可按同一 runtime tuple 续接。真实 `failed` 或已有 selected pointer 的 attempt 不走 resume；若旧 state 没有 `recovery_marker`，先复用已保存的 marker 或受检旧记录（包括经核对的 tracking `init_snapshot.running_marker`），必要时才按 canonical 字段兼容重建；无法真实续接原 session 时保留文件并明确登记后续新 attempt，不得伪造 runtime。上下文 compact、模型切换或会话重开本身不 terminalize。
 
+原生 runtime 已确认终止但 Fetch 已正常返回失败时，`target_patent` / `comparative_docs` 的现有失败 `result.json` 也可按受检窄路径收尾。协调者必须先从同一 state/checkpoint 读取 `revision`、task/attempt、`runtime_task_id`、`runtime_generation` 和 output 指针，并确认 task 未选中、attempt 仍为 bound running、result 的 `status=failed`、`file_path=null`、`char_count=null`、身份字段与 state 一致，且现有 Fetch validator 没有 hard error；不能把 agent 的取消文字当作 runtime 已终止。确认后原样执行：
+
+```sh
+python3 scripts/update_workflow_state.py \
+  --state "{workspace_root}/workflow_state.json" \
+  --expected-revision <revision> \
+  --terminalize-runtime \
+  --task-key "{task_key}" \
+  --attempt-id "{attempt_id}" \
+  --runtime-task-id "{runtime_task_id}" \
+  --runtime-generation <runtime_generation> \
+  --terminal-status failed \
+  --allow-existing-invalid-output
+```
+
+该 helper 在 state lock 内再次验证 Fetch result、task/attempt 身份和真实输出字节；通过后首次登记实际 `result_sha256`（若尚未登记），将 task/attempt 置为 `failed`、保存完整 `recovery_marker` 并移除精确 running marker，保持 `selected_attempt=null`，不改写或删除 result、不 retry、不改变 provider/attempt 计数。`success`、`partial`、`unverified`、selected、runtime tuple 或已登记 SHA 不匹配时必须拒绝；没有现有 output 时使用不带该 flag 的普通终止入口。
+
 `documents[doc_id]` 对全文和比对分别保存 `f_attempts` / `selected_f_attempt`、`a_attempts` / `selected_a_attempt` 及其结果文件指针。下游不得根据固定文件名或 mtime 推断当前结果。
 
 `report` 是 judge selected 后唯一的案件级 attempt。新 profile 下，协调者以 `task_key: "report"` 登记 report attempt；report agent 的 attempt-local `output_file: "<attempt_dir>/report.md"` 与同目录 `report.json`/evidence manifest 先通过 validator，再将 Markdown 和 manifest 原子发布为根 `report.md` 与根 `report.json`，并登记 `delivery_file: "report.md"`。旧 profile 的根 Markdown 例外仅为兼容读取，不得用于新流程。协调者必须传入精确 selected 指针和 compact 检索/失败论文摘要；成功后选择该案件级 attempt。不得为 report 创建 packet 或快照；generic state writer 仅在真实选择 root `feature`/`compare`/`judge` attempt 时，在锁内完成身份、SHA 和安全读取校验后绑定 `.reply-snapshots/<sha256>.json`，非 apply 或校验失败不得物化。
+
+普通新 contract 6 案件根交付完成后，运行只读 `python3 scripts/verify_case_completion.py --task "{workspace_root}" --json`；`valid: true` 才表示 selected 全链、全部必要工作及根报告一致性通过。`phase` 仍仅为概览，不得替代这个验收或用于消除其诊断。
 
 ## 旧合同迁移
 
@@ -168,13 +191,13 @@ python3 scripts/update_workflow_state.py \
 
 每次恢复先执行 `attempt-recovery.md` 的 running task 对账，并读取 `recovery_checkpoint.py` 返回的 `interrupted_attempts` 动作指示，再使用下表决定业务继续点。可恢复项未按原 runtime tuple resume 前不得启动任何新 agent 或 `judge`；上下文 compact 或会话重开本身不 terminalize。
 
-已有非空 `workspace_root` 默认恢复当前 run。只有用户明确确认完整重新开始、且 `running_tasks` 为空时，协调者才可在登记新 attempt 前运行 `scripts/restart_task.py --workspace-root ... --confirm-publication-number ...`；helper 将旧目录整体原样归档到 `{workspace_root}/.history/{publication_number}/run_NNN/` 并重建空 workspace。不得在同一 state 中增加 `restart_epoch`、重跑 target Fetch 或覆盖旧 `task_info.json` 来模拟新 run。
+已有非空 `workspace_root` 默认恢复当前 run。恢复入口不得调用 `scripts/restart_task.py`、移动或删除案件目录，或自动初始化另一轮；整案重开只能由用户在本项目外完成归档和初始化。不得在同一 state 中增加 `restart_epoch`、重跑 target Fetch 或覆盖旧 `task_info.json` 来模拟新 run。
 
 | 存在文件 | 继续点 |
 | --- | --- |
 | 无 `task_info.json` 或 `claims` 缺失/不完整 | 对 selected 目标 Fetch 运行 `scripts/build_task_info.py`，通过 task contract 后再继续 |
 | 无 selected `feature` result | 启动 `feature` attempt |
-| 有 selected `feature`、`search_source_priority.status != resolved` | 根据用户明确指示或 `paper_search_recommended` 解析整体来源顺序 |
+| 有 selected `feature`、`search_source_priority.status != resolved` | 按本文件的用户指示优先及 claim-only 来源信号规则解析整体顺序，不等待 v3 Feature 的旧路由字段 |
 | 优先来源为专利、无 selected `search` result | 启动专利 `search` attempt |
 | 优先来源为论文、无 selected `paper` result | 启动论文 `paper` attempt |
 | 有 selected `search`、无 selected `screen` result | 启动 `screen` attempt |
@@ -188,5 +211,5 @@ python3 scripts/update_workflow_state.py \
 | `manual_fulltext` barrier blocked 且用户提供本地文件 | 以文件 SHA-256 创建对应论文的新 manual fetch attempt；身份通过后只创建该篇新 compare attempt，再计算 barrier |
 | `compare` 全部完成、`judge` 未开始 | 校验 `judge` 前 barrier，确认 patent/paper 及已启动 WebSearch 均已按受控终态结束，且所有 WebSearch 候选的精确 Fetch/Compare 已终止；再确认 novelty 已按受控 `termination_reason` 终止后启动 `judge` |
 | `judge` 请求公知常识证据 | 执行证据检索轮次后重启 `judge` |
-| selected `judge` 完成但缺报告 | 协调者生成 `report.json`，再启动案件级 `report` attempt 直接写 `report.md` |
-| 两个报告均存在 | 询问是否重新开始；明确确认后只用 `scripts/restart_task.py` 归档旧 run，再从空 workspace 初始化 |
+| selected `judge` 完成但缺报告 | 协调者登记唯一案件级 `report` attempt，在该 attempt 内准备 `report.json`/evidence manifest；先运行 `prepare_report_manifest.py --follow-up-context`，再运行通常 manifest 准备命令，启动 `report` 写入 attempt-local `report.md`，通过严格草稿校验和整体合同校验后原子发布根报告 |
+| report attempt 或根交付已存在 | 保留并校验现有 selected report；不得询问重开或调用 `restart_task.py`。交付失败时按 `attempt-recovery.md` 保留旧字节并登记新的 report attempt |

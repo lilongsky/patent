@@ -54,6 +54,10 @@ FETCH = load_module(
     "epo_v4_repair_acceptance_fetch",
     ROOT / ".agents/skills/fetch-document/scripts/validate_fetch_result.py",
 )
+BATCH = load_module(
+    "epo_v4_repair_acceptance_screen_batch",
+    ROOT / "scripts/prepare_screen_batch.py",
+)
 
 
 def sha(path: Path) -> str:
@@ -670,6 +674,86 @@ class EPOV4RepairAcceptanceTest(unittest.TestCase):
         screen = workspace.initialize_publish_select_screen()
         self.assertEqual(screen["retrieval_contract_version"], 4)
         self.assertEqual(VALIDATOR.validate_task_workspace(workspace.root), [])
+
+    def test_screen_cache_accepts_screen_batch_search_advisories(self):
+        workspace = self.workspace(raw_specs=[{
+            "purpose": "machine_translation_proximity",
+            "term": "data aggregation",
+            "source": "F1.translation_variants_en",
+            "cql": 'ta="data aggregation"',
+            "ids": ["EP456A1"],
+        }])
+        state = read_json(workspace.state_path)
+        state["rounds"]["round_001"].update({
+            "epo_candidate_policy": VALIDATOR.EPO_CANDIDATE_POLICY_SCREEN_BATCHES,
+            "screen_task_keys": [workspace.screen_key],
+        })
+        state["tasks"][workspace.search_key]["attempts"][0]["epo_candidate_policy"] = VALIDATOR.EPO_CANDIDATE_POLICY_SCREEN_BATCHES
+        write_json(workspace.state_path, state)
+
+        workspace.assemble_and_publish_search()
+        workspace.select_search_and_register_screen()
+        state = read_json(workspace.state_path)
+        screen_attempt = state["tasks"][workspace.screen_key]["attempts"][0]
+        candidate_relative = str((workspace.screen_dir / "candidate_input.json").relative_to(workspace.root))
+        screen_attempt["input_files"].append(candidate_relative)
+        state["rounds"]["round_001"]["screen_task_keys"] = [workspace.screen_key]
+        state["running_tasks"][0]["input_files"] = list(screen_attempt["input_files"])
+        write_json(workspace.state_path, state)
+        BATCH.prepare(workspace.root, workspace.screen_key, workspace.attempt_id)
+
+        screen = workspace.build_screen_draft()
+        screen["coverage_observations"]["native_expression_track_attempted"] = False
+        screen["need_fulltext"] = []
+        screen["optional_fulltext"] = []
+        draft_path = workspace.screen_dir / "result.preflight.json"
+        write_json(draft_path, screen)
+
+        errors: list[str] = []
+        cache: dict[tuple[str, str, bool], object] = {}
+        state = read_json(workspace.state_path)
+        screen_task = state["tasks"][workspace.screen_key]
+        VALIDATOR.validate_screen_v4_attempt(
+            workspace.root,
+            workspace.screen_dir,
+            draft_path,
+            workspace.screen_key,
+            workspace.attempt_id,
+            screen_task,
+            screen_task["attempts"][0],
+            state,
+            screen,
+            errors,
+            cache,
+        )
+        self.assertEqual(VALIDATOR._hard_validation_errors(errors), [], errors)
+        self.assertTrue(any("producer label advisory:" in error for error in errors), errors)
+        self.assertIsNotNone(cache.get((workspace.search_key, workspace.attempt_id, True)))
+
+    def test_v4_invalid_purpose_reports_observed_and_allowed_values(self):
+        workspace = self.workspace()
+        search = workspace.assemble_and_publish_search()
+        search["search_queries"]["epo"][0]["purpose"] = "target_feature_proximity"
+        state = read_json(workspace.state_path)
+        search_task = state["tasks"][workspace.search_key]
+        errors: list[str] = []
+        VALIDATOR.validate_search_v4_attempt(
+            workspace.root,
+            workspace.search_dir,
+            workspace.search_dir / "result.json",
+            workspace.search_key,
+            workspace.attempt_id,
+            search_task,
+            search_task["attempts"][0],
+            state,
+            search,
+            errors,
+        )
+        invalid = next(error for error in errors if "query purpose is invalid" in error)
+        self.assertIn("observed='target_feature_proximity'", invalid)
+        self.assertIn("allowed=", invalid)
+        for purpose in VALIDATOR.V4_QUERY_PURPOSES:
+            self.assertIn(purpose, invalid)
 
     def test_v4_screen_publishes_textual_target_feature_signal(self):
         workspace = self.workspace(raw_specs=[{

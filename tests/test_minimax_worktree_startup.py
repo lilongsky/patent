@@ -61,6 +61,9 @@ class MiniMaxWorktreeStartupTest(unittest.TestCase):
             fake_start.parent.mkdir(parents=True)
             fake_agents.mkdir(parents=True)
             fake_epo_root.mkdir(parents=True)
+            # A linked checkout has a .git file; this selects the isolated
+            # CODEX_HOME path while preserving the main-checkout behavior.
+            (checkout / ".git").write_text("gitdir: /tmp/fake-worktree\n", encoding="utf-8")
             shutil.copy2(START, fake_start)
             shutil.copy2(ROOT / "scripts" / "build_epo_mcp.sh", fake_build)
             shutil.copy2(
@@ -84,7 +87,7 @@ class MiniMaxWorktreeStartupTest(unittest.TestCase):
                 catalog_models.append(model)
             fake_codex_home.mkdir(parents=True)
             (fake_codex_home / "patent.config.toml").write_text(
-                "[agents]\nenabled = true\n",
+                f'[agents]\nenabled = true\n\n[projects."{checkout}"]\ntrust_level = "trusted"\n',
                 encoding="utf-8",
             )
             (fake_codex_home / "config.toml").write_text(
@@ -102,6 +105,10 @@ class MiniMaxWorktreeStartupTest(unittest.TestCase):
                 (fake_agents / f"{role}.toml").write_text(
                     f"# dummy role config for {role}\n", encoding="utf-8"
                 )
+            (fake_agents / "coordinator.toml").write_text(
+                'developer_instructions = """isolated coordinator contract"""\n',
+                encoding="utf-8",
+            )
             fake_local_env.write_text(
                 "MINIMAX_API_KEY=unit-test-placeholder\n", encoding="utf-8"
             )
@@ -182,7 +189,24 @@ class MiniMaxWorktreeStartupTest(unittest.TestCase):
             )
             self.assertTrue((fake_epo_root / "epo-ops-mcp").is_file())
             self.assertTrue(os.access(fake_epo_root / "epo-ops-mcp", os.X_OK))
-            self.assertEqual(Path(codex_home).resolve(), (fake_home / ".codex-patent-cli").resolve())
+            expected_codex_home = checkout / ".local" / "runtime" / "codex-home"
+            self.assertEqual(Path(codex_home).resolve(), expected_codex_home.resolve())
+            self.assertEqual(
+                stat.S_IMODE(expected_codex_home.stat().st_mode),
+                stat.S_IRWXU,
+            )
+            isolated_profile = tomllib.loads(
+                (expected_codex_home / "patent.config.toml").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                isolated_profile["developer_instructions"],
+                "isolated coordinator contract",
+            )
+            trusted_projects = isolated_profile["projects"]
+            self.assertEqual(len(trusted_projects), 1)
+            project_path, project_settings = next(iter(trusted_projects.items()))
+            self.assertEqual(Path(project_path).resolve(), checkout.resolve())
+            self.assertEqual(project_settings["trust_level"], "trusted")
             self.assertIn("--profile", argv)
             self.assertIn("patent", argv)
             self.assertEqual(argv[-2:], ["--acceptance-sentinel", "value"])

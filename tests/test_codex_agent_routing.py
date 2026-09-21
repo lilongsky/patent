@@ -66,7 +66,7 @@ class CodexAgentRoutingTests(unittest.TestCase):
         self.assertIn("review_support_files", judge)
         self.assertIn("用户审查辅助材料", report)
         self.assertIn("不能称为对比文件、NPL、公知常识或证据", report)
-        self.assertIn("validate_report_markdown(report, errors, task_dir=workspace, strict=True)", report)
+        self.assertIn('scripts/check_report_draft.py --task "{workspace_root}" --report-file "{output_file}"', report)
         self.assertIn("包括缺少“最终结论”章节", report)
         self.assertIn("state=state, task_dir=workspace, strict=True", coordinator)
 

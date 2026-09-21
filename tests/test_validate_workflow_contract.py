@@ -935,6 +935,35 @@ class RetrievalContractValidationTest(unittest.TestCase):
         self.assertNotIn("P002 中文+英文完成", search)
         self.assertIn("current_patent_gap_round_id", screen)
 
+    def test_search_prompt_uses_current_gap_purposes_and_raw_cql_binding(self):
+        search = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
+        self.assertNotIn("target_feature_proximity", search)
+        for purpose in ("gap_feature_proximity", "gap_feature_proxy", "gap_technical_relation"):
+            self.assertIn(purpose, search)
+        self.assertIn("逐字符复制工具实际写入 raw 的 `normalized_cql`", search)
+
+    def test_search_v2_example_is_semantic_handoff_not_formal_result(self):
+        """The v2 example must stay within the assembler-owned plan contract."""
+        search = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
+        start = search.index("### 步骤 4：写 semantic handoff")
+        block_start = search.index("```json", start) + len("```json")
+        block_end = search.index("```", block_start)
+        plan = json.loads(search[block_start:block_end])
+
+        self.assertNotIn("task_key", plan)
+        self.assertNotIn("attempt_id", plan)
+        self.assertEqual(
+            {
+                "task_id", "round_id", "search_goal", "feedback_basis",
+                "target_features", "base_docs", "excluded_doc_ids", "search_queries",
+            },
+            set(plan),
+        )
+        self.assertEqual(plan["feedback_basis"]["previous_d_result_files"], [])
+        self.assertEqual(plan["feedback_basis"]["previous_a_result_files"], [])
+        self.assertNotIn("query_id", plan["search_queries"]["epo"][0])
+        self.assertNotIn("provider_calls_used", plan["search_queries"]["epo"][0])
+
     def test_live_gap_agents_fail_closed_on_workspace_and_epo_boundaries(self):
         root = SCRIPT.parents[1]
         search = (root / ".codex/agents/search.toml").read_text(encoding="utf-8")
@@ -4630,6 +4659,80 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         state["tasks"] = {}
         state_path.write_text(json.dumps(state), encoding="utf-8")
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_contract6_source_semantics_accepts_authoritative_coverage_without_legacy_alias(self):
+        state = {
+            "contract_version": 6,
+            "coverage_gap_exists": False,
+            "search_work_pending": False,
+            "search_gap_source_files": [],
+            "search_source_priority": {
+                "status": "pending",
+                "preferred": None,
+                "fallback": None,
+                "basis": None,
+            },
+            "tasks": {},
+            "rounds": {},
+            "paper_rounds": {},
+        }
+        errors = []
+        VALIDATOR.validate_search_source_semantics(Path("workflow_state.json"), state, errors)
+        self.assertEqual(errors, [])
+
+    def test_source_semantics_rejects_missing_authoritative_and_legacy_gap_flags(self):
+        state = {
+            "contract_version": 6,
+            "search_work_pending": False,
+            "search_gap_source_files": [],
+            "search_source_priority": {
+                "status": "pending",
+                "preferred": None,
+                "fallback": None,
+                "basis": None,
+            },
+            "tasks": {},
+            "rounds": {},
+            "paper_rounds": {},
+        }
+        errors = []
+        VALIDATOR.validate_search_source_semantics(Path("workflow_state.json"), state, errors)
+        self.assertTrue(any(
+            "coverage_gap_exists or legacy search_gap_exists must be boolean" in error
+            for error in errors
+        ))
+
+    def test_contract6_coverage_gap_keeps_judge_route_gate_without_legacy_alias(self):
+        root = self.make_task()
+        self.add_judge(root)
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state.pop("search_gap_exists")
+        state["coverage_gap_exists"] = True
+        state["search_gap_source_files"] = ["attempts/compare_D1/attempt_001/result.json"]
+        state["gap_source_routes"] = {
+            "gap_route_001": {
+                "status": "running",
+                "target_feature_ids": ["F4"],
+                "source_files": ["attempts/compare_D1/attempt_001/result.json"],
+                "preferred": "patent",
+                "fallback": "paper",
+                "confidence": "high",
+                "reason_codes": ["device_structure_or_relationship"],
+                "source_progress": {"patent": "completed", "paper": "not_started"},
+                "completion_reason": None,
+            }
+        }
+        state["search_loops"]["gap_search"] = {
+            "status": "completed",
+            "termination_reason": "stagnation_with_incomplete_coverage",
+        }
+        state["paper_search_loops"]["gap_search"] = {"status": "not_needed"}
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+
+        errors = VALIDATOR.validate_task_workspace(root)
+        self.assertTrue(any("judge started before gap route" in error for error in errors))
+        self.assertFalse(any("search_gap_exists must be boolean" in error for error in errors))
 
     def test_gap_exists_without_completion_keeps_legacy_gap_routing_readable(self):
         root = self.make_task()

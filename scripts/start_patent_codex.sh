@@ -2,8 +2,25 @@
 # Launch the Patent profile with its ccLoad credentials and project MCP env.
 set -e
 patent_root="${0:A:h:h}"
-patent_gateway_env="$HOME/.config/patent-ccload/patent.env"
+patent_gateway_env="${PATENT_GATEWAY_ENV:-$HOME/.config/patent-ccload/patent.env}"
 patent_mcp_env="$patent_root/.codex/mcp.local.env"
+patent_source_codex_home="${PATENT_SOURCE_CODEX_HOME:-$HOME/.codex-patent-cli}"
+patent_runtime_root="${PATENT_RUNTIME_ROOT:-$patent_root/.local/runtime}"
+patent_codex_bin="${PATENT_CODEX_BIN:-codex}"
+patent_is_worktree=false
+if [[ -f "$patent_root/.git" ]]; then
+  patent_is_worktree=true
+fi
+patent_isolated_home=false
+if [[ -n "${PATENT_CODEX_HOME:-}" ]]; then
+  patent_codex_home="$PATENT_CODEX_HOME"
+  patent_isolated_home=true
+elif $patent_is_worktree; then
+  patent_codex_home="$patent_runtime_root/codex-home"
+  patent_isolated_home=true
+else
+  patent_codex_home="$patent_source_codex_home"
+fi
 if [[ ! -r "$patent_gateway_env" || "$(stat -f '%Lp' "$patent_gateway_env")" != "600" ]]; then
   print -u2 "Patent ccLoad environment must exist with mode 0600: $patent_gateway_env"
   exit 1
@@ -20,8 +37,88 @@ if [[ -z "$CCLOAD_API_KEY" ]]; then
   print -u2 "CCLOAD_API_KEY is missing from Patent ccLoad environment"
   exit 1
 fi
-export CODEX_HOME="$HOME/.codex-patent-cli"
+if [[ "$patent_isolated_home" = true && "$patent_codex_home" = "$patent_source_codex_home" ]]; then
+  print -u2 "Patent CODEX_HOME must be isolated from the source profile: $patent_codex_home"
+  exit 1
+fi
+if [[ "$patent_isolated_home" = true && ( ! -r "$patent_source_codex_home/config.toml" || ! -r "$patent_source_codex_home/patent.config.toml" || ! -r "$patent_source_codex_home/patent-ccload-model-catalog.json" ) ]]; then
+  print -u2 "Patent source Codex profile is incomplete: $patent_source_codex_home"
+  exit 1
+fi
+if [[ "$patent_isolated_home" = true ]]; then
+  mkdir -p "$patent_codex_home"
+  chmod 700 "$patent_codex_home"
+  # Copy only the profile inputs needed by this invocation.  Runtime databases,
+  # locks, histories and sessions remain local to the isolated CODEX_HOME.
+  python3 - "$patent_source_codex_home/config.toml" "$patent_source_codex_home/patent.config.toml" "$patent_codex_home/config.toml" "$patent_codex_home/patent.config.toml" "$patent_root" "$patent_root/.codex/agents/coordinator.toml" <<'PY'
+from __future__ import annotations
+
+import json
+import re
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+
+source_config, source_profile, target_config, target_profile, root, coordinator_contract = map(Path, sys.argv[1:])
+root = root.resolve()
+roles = (
+    "feature", "search", "screen", "fetch", "compare", "judge", "report",
+    "paper", "pscreen", "amendment-review", "reply-review", "reply",
+)
+
+
+def render(path: Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    text = re.sub(
+        r'(?m)^\[projects\."[^"\n]*/patent"\]$',
+        f'[projects.{json.dumps(str(root))}]',
+        text,
+        count=1,
+    )
+    for role in roles:
+        pattern = rf'(?m)^config_file\s*=\s*"[^"]*/{re.escape(role)}\.toml"\s*$'
+        replacement = f'config_file = {json.dumps(str(root / ".codex" / "agents" / f"{role}.toml"))}'
+        text = re.sub(pattern, lambda _: replacement, text)
+    if path == source_profile:
+        coordinator = tomllib.loads(coordinator_contract.read_text(encoding="utf-8"))
+        instructions = coordinator.get("developer_instructions")
+        if not isinstance(instructions, str) or not instructions:
+            raise SystemExit("coordinator contract has no developer_instructions string")
+        replacement = "developer_instructions = " + json.dumps(instructions, ensure_ascii=False)
+        text, count = re.subn(
+            r'(?s)^developer_instructions\s*=\s*""".*?"""',
+            lambda _: replacement,
+            text,
+            count=1,
+        )
+        if count == 0:
+            text = replacement + "\n\n" + text
+    return text
+
+
+def write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+        stream.write(text)
+        temporary = Path(stream.name)
+    temporary.chmod(0o600)
+    temporary.replace(path)
+    path.chmod(0o600)
+
+
+write_atomic(Path(target_config), render(source_config))
+write_atomic(Path(target_profile), render(source_profile))
+PY
+  cp -p "$patent_source_codex_home/patent-ccload-model-catalog.json" "$patent_codex_home/patent-ccload-model-catalog.json"
+  chmod 600 "$patent_codex_home/patent-ccload-model-catalog.json"
+fi
+export CODEX_HOME="$patent_codex_home"
 cd "$patent_root"
+# A stale caller-provided project variable can otherwise make MCP children
+# bind to the production checkout; the launcher must inherit this checkout.
+export CLAUDE_PROJECT_DIR="$patent_root"
 "$patent_root/scripts/build_epo_mcp.sh"
 # Project the configured catalog into this checkout so coordinator native
 # management tools stay direct without mutating the shared profile catalog.
@@ -39,10 +136,17 @@ role_config_overrides=(
   -c
   "model_catalog_json=$patent_catalog_projection"
 )
+if [[ -n "${PATENT_CCLOAD_BASE_URL:-}" ]]; then
+  role_config_overrides+=(-c "model_providers.ccload.base_url=$PATENT_CCLOAD_BASE_URL")
+fi
 for role in feature search screen fetch compare judge report paper pscreen amendment-review reply-review reply; do
   role_config_overrides+=(
     -c
     "agents.${role}.config_file=${patent_root}/.codex/agents/${role}.toml"
   )
 done
-exec codex "${role_config_overrides[@]}" "$@"
+# The parent shell may have cached a different `codex` path; honour this
+# invocation's PATH so isolated test shims and pinned installations resolve
+# deterministically.
+rehash 2>/dev/null || true
+exec "$patent_codex_bin" "${role_config_overrides[@]}" "$@"
