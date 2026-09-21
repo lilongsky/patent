@@ -1250,6 +1250,73 @@ def _history_template_prefill(
     return _json_bytes(payload)
 
 
+def _input_inventory(context: dict[str, Any]) -> dict[str, Any]:
+    """Describe the already pinned inputs without putting their bodies in context."""
+    files = [
+        {"path": item["path"], "sha256": item["sha256"], "bytes": len(item["snapshot"].data)}
+        for item in context["input_snapshots"]
+    ]
+    return {
+        "files": files,
+        "total_bytes": sum(item["bytes"] for item in files),
+        "content_included": False,
+        "context_fit_assessed": False,
+    }
+
+
+def _mechanical_template_prefill(task_dir: Path, context: dict[str, Any], template_data: bytes) -> bytes:
+    """Fill root identity/digests only; leave every analytical field to the agent.
+
+    Sources are exclusively the registered input snapshots, never filesystem
+    discovery or previous results. Ambiguous legacy metadata stays unfilled.
+    Existing publish validation remains authoritative for selected bindings.
+    """
+    if context["reply_context"] is not None or context["agent"] not in {"feature", "compare", "judge"}:
+        return template_data
+    payload = strict_json(template_data, require_object=True)
+    values: dict[str, Any] = {
+        "task_key": context["task_key"], "attempt_id": context["attempt_id"],
+    }
+    objects = dict(_input_objects(task_dir, context))
+    inputs = {item["path"]: item for item in context["input_snapshots"]}
+
+    def source(field: str, predicate: Callable[[dict[str, Any]], bool]) -> str | None:
+        # An explicit registration is never silently replaced by another file.
+        for registration in (context["attempt"], context["task"]):
+            if field in registration:
+                path = registration[field]
+                value = objects.get(path) if isinstance(path, str) else None
+                return path if isinstance(value, dict) and predicate(value) else None
+        candidates = [path for path, value in objects.items() if isinstance(value, dict) and predicate(value)]
+        return candidates[0] if len(candidates) == 1 else None
+
+    info_path = source("task_info_file", lambda value: isinstance(value.get("claims"), list))
+    if info_path is not None:
+        info = objects[info_path]
+        values.update(
+            task_info_file=info_path,
+            task_info_sha256=inputs[info_path]["sha256"],
+            claims_sha256=_sha256(json.dumps(info["claims"], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")),
+        )
+        for field in ("task_id", "publication_number", "prior_art_cutoff_date"):
+            if field in info:
+                values[field] = info[field]
+    feature_path = source("feature_result_file", lambda value: isinstance(value.get("atomic_features"), list))
+    if feature_path is not None:
+        values.update(feature_result_file=feature_path, feature_result_sha256=inputs[feature_path]["sha256"])
+    if context["agent"] == "compare":
+        values["a_result_file"] = context["output_rel"]
+        path = context["attempt"].get("selected_fulltext_file")
+        if isinstance(path, str) and path in inputs:
+            values.update(selected_fulltext_file=path, selected_fulltext_sha256=inputs[path]["sha256"])
+        if "doc_id" in context["task"]:
+            values["doc_id"] = context["task"]["doc_id"]
+    for field, value in values.items():
+        if payload.get(field) == PLACEHOLDER:
+            payload[field] = value
+    return _json_bytes(payload)
+
+
 def _clone(value: object) -> object:
     return json.loads(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
@@ -1679,6 +1746,7 @@ def _init(task_dir: Path, task_key: str, attempt_id: str) -> dict[str, Any]:
         projection = _projection(task_dir, state_value, context)
         entry = _select_template(catalog, projection)
         template_data = _validate_template(catalog, entry)
+        template_data = _mechanical_template_prefill(task_dir, context, template_data)
         template_data = _history_template_prefill(
             task_dir,
             state_value,
@@ -1728,6 +1796,7 @@ def _init(task_dir: Path, task_key: str, attempt_id: str) -> dict[str, Any]:
             "template_id": entry.get("id"),
             "draft_file": context["draft_rel"],
             "output_file": context["output_rel"],
+            "input_inventory": _input_inventory(context),
             "issues": [],
         }
     finally:
@@ -1744,6 +1813,12 @@ def _receipt(context: dict[str, Any], template_id: str, status: str, issues: lis
         "output_file": context["output_rel"],
         "issues": issues,
     }
+
+
+def _published_receipt(context: dict[str, Any], template_id: str, snapshot: Any) -> dict[str, Any]:
+    receipt = _receipt(context, template_id, "published", [])
+    receipt.update(result_sha256=snapshot.digest, result_bytes=len(snapshot.data))
+    return receipt
 
 
 def _prepare_publish(task_dir: Path, task_key: str, attempt_id: str) -> dict[str, Any]:
@@ -1847,7 +1922,7 @@ def _locked_publish(task_dir: Path, prepared: dict[str, Any], state_payload: byt
             ):
                 if draft_snapshot.digest != output_snapshot.digest or draft_snapshot.data != output_snapshot.data:
                     raise FatalError("draft_changed", "/draft_file")
-                return _receipt(context, template_id, "published", [])
+                return _published_receipt(context, template_id, output_snapshot)
             raise FatalError("output_collision", "/output_file")
         _verify_validation_directory_guard(task_dir, context)
         invalid = prepared.get("validation_issues")
@@ -1894,7 +1969,7 @@ def _locked_publish(task_dir: Path, prepared: dict[str, Any], state_payload: byt
             raise FatalError("output_collision", "/output_file") from exc
         except Exception as exc:
             raise FatalError("publish_failed", "/output_file") from exc
-        return _receipt(context, template_id, "published", [])
+        return _published_receipt(context, template_id, expected_draft)
     finally:
         _close_context(current)
 

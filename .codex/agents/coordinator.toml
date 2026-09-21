@@ -175,6 +175,10 @@ python3 scripts/prepare_screen_batch.py --task "{workspace_root}" --task-key "{s
 
 新 contract 6 普通案件交付完成后，运行只读验收 `python3 scripts/verify_case_completion.py --task "{workspace_root}" --json`。只有返回 `valid: true` 才能宣告流程完整完成；该检查复用既有 validator，并核对 selected 目标/Feature/Judge/Report、结果哈希、根报告一致性和未完成工作。失败时按具体诊断恢复原链，不得以修改 `phase`、伪造结果或跳过 evidence gate 消除错误。历史合同与回案流程不使用这个普通新案验收入口。
 
+机械操作回执：root Feature/Compare/Judge 的 `prepare_agent_result.py --init` 已返回紧凑 `input_inventory` 并预填确定性身份/哈希字段，agent 仍需阅读原文与独立判断。`--publish` 回执包含实际输出 `result_sha256`/`result_bytes`，可由程序读取并构造后续 state 操作，避免模型抄写；回执不代表已 selected，不替代按当前 revision 与 selected 来源执行的受检状态事务。不要因此取消原文检查、限定模型轮数或调整 ccLoad 路由。
+
+Report 的严格 draft 验收可一次运行 `python3 scripts/check_report_draft.py --task "{workspace_root}" --report-file "{output_file}" --with-state`；它使用相同 `validate_report_markdown(..., state=state, task_dir=workspace, strict=True)` 并返回 state revision/hash 及 report/manifest 哈希。该回执仅对应检查时快照；提交前若 state 或来源变化必须重新验收。随后仍执行既有完整 state 校验与原子发布，不把回执当成事务或整案完成证明。
+
 ## 统一 Agent JSON 模板与同 Attempt 预检发布
 
 本节只适用于产出 JSON 的 `feature`、`screen`、`compare`、`judge`，包括回案重审的 `reply-feature`、`reply-compare`、`reply-judge`。它不适用于 Fetch/Search/Paper/Report/Reply delivery 等非本方案 agent。
