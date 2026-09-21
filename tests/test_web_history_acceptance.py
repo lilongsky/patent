@@ -2886,6 +2886,150 @@ def test_state_runtime_failure_retry_manifest_and_strict_report_validation(
     assert report_errors == [], report_errors
 
 
+def test_machine_rejected_fetch_is_disclosed_without_promoting_invalid_history(
+    tmp_path: Path,
+) -> None:
+    """A checked invalid Web Fetch stays auditable but cannot supply history."""
+
+    case = _complete_workflow_case(tmp_path)
+    url = "https://example.test/rejected-history"
+    state_path, state, _registered = _register_running_web_fetch(case, url=url)
+    fetch_key = "fetch_NPL_web_q1_0"
+    web_result, web_result_path, web_result_sha = _write_web_search_source(
+        case,
+        url=url,
+        title="Rejected history candidate",
+    )
+    state, _trigger, _query = _attach_history_dispatch(
+        case,
+        task_key=fetch_key,
+        url=url,
+        web_result=web_result,
+        web_result_path=web_result_path,
+        high_relevance=True,
+        page_claim_before_cutoff=None,
+        claimed_publication_date=None,
+        cutoff=state["prior_art_cutoff_date"],
+    )
+
+    task = state["tasks"][fetch_key]
+    attempt = task["attempts"][0]
+    attempt_dir = case / attempt["attempt_dir"]
+    receipt_path = attempt_dir / "web_history" / "result.json"
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    receipt_path.write_text('{"archive_status":"incomplete"}\n', encoding="utf-8")
+    result_path = case / attempt["output_file"]
+    result = {
+        "task_key": fetch_key,
+        "attempt_id": "attempt_001",
+        "task_id": "CN123A",
+        "mode": "external_document",
+        "status": "unverified",
+        "method": "exact_url",
+        "file_path": None,
+        "fulltext_file": None,
+        "selected_fulltext_file": None,
+        "content_file": None,
+        "char_count": 0,
+        "attempts": [],
+        "error_code": "fetch_validator_context_mismatch",
+        "error": "receipt query did not match dispatch",
+        "external_doc_id": "web_q1_0",
+        "source_type": "web_search",
+        "source_path": url,
+        "doc_id": "NPL:web_q1_0",
+        # These dates come from the rejected result and must never be rendered
+        # as verified history metadata.
+        "publication_date": "19990101",
+        "current_page_publication_date": "19990101",
+        "current_page_publication_date_evidence": {
+            "source": "selected_fulltext",
+            "location": "article header",
+            "quote": "Publication date: 19990101",
+        },
+        "web_search_binding": {
+            "result_file": str(web_result_path.relative_to(case)),
+            "result_sha256": web_result_sha,
+            "round_id": web_result["round_id"],
+            "candidate_id": "web:q1:0",
+            "url": url,
+        },
+        "web_history_contract_version": 1,
+        "archive_evidence": {
+            "result_file": str(receipt_path.relative_to(case)),
+            "result_sha256": _sha(receipt_path),
+            "selected_snapshot_id": "invalid-unverified-snapshot",
+        },
+    }
+    result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    rejection_error = (
+        f"{result_path}: archive receipt query: query claimed_publication_date does not match the machine-derived dispatch"
+    )
+    attempt.update({
+        "mode": "external_document",
+        "source_type": "web_search",
+        "source_path": url,
+        "round_id": web_result["round_id"],
+        "status": "failed",
+        "result_sha256": _sha(result_path),
+        "artifact_files": [
+            str(result_path.relative_to(case)),
+            str(receipt_path.relative_to(case)),
+        ],
+        "fetch_validation_rejection": {
+            "validator": "validate_fetch_attempt",
+            "classification": "hard_validation_errors",
+            "errors": [rejection_error],
+            "hard_errors": [rejection_error],
+        },
+    })
+    task.update({
+        "mode": "external_document",
+        "source_type": "web_search",
+        "source_path": url,
+        "round_id": web_result["round_id"],
+        "status": "failed",
+        "selected_attempt": None,
+    })
+    state["running_tasks"] = [
+        marker
+        for marker in state.get("running_tasks", [])
+        if not (isinstance(marker, dict) and marker.get("task_key") == fetch_key)
+    ]
+    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    errors: list[str] = []
+    entries = CONTRACT.collect_history_evidence(case.resolve(), state, errors=errors)
+    assert errors == [], errors
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["result_file"] == str(result_path.relative_to(case))
+    assert entry["result_sha256"] == _sha(result_path)
+    assert entry["history_metadata"]["archive_evidence"] is None
+    assert entry["history_metadata"]["historical_snapshot"] is None
+    assert entry["history_metadata"]["current_page_publication_date"] is None
+    assert entry["history_metadata"]["selected_body_publication_date"] is None
+    assert entry["history_failure"] == {
+        "source": CONTRACT.FETCH_VALIDATION_REJECTION_SOURCE,
+        "status": "failed",
+        "reason_code": CONTRACT.FETCH_VALIDATION_REJECTION_REASON,
+        "result_preserved": True,
+        "receipt_present": True,
+        "receipt_verified": False,
+        "body_selected": False,
+        "validation_errors": [rejection_error],
+        "hard_errors": [rejection_error],
+    }
+    disclosure = CONTRACT.history_markdown_disclosure(entries)
+    assert "validation_rejected" in disclosure
+    assert "result_preserved=true" in disclosure
+    assert "receipt_present=true" in disclosure
+    assert "receipt_verified=false" in disclosure
+    assert "body_selected=false" in disclosure
+    assert "claimed_publication_date does not match" in disclosure
+    assert "19990101" not in disclosure
+
+
 def test_state_runtime_failure_requires_exact_checked_record_and_result_presence(
     tmp_path: Path,
 ) -> None:

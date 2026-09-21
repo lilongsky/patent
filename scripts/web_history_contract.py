@@ -149,6 +149,12 @@ HISTORY_METADATA_KEYS = {
 STATE_RUNTIME_FAILURE_SOURCE = "workflow_state/runtime_record"
 STATE_RUNTIME_FAILURE_REASON = "runtime_terminated_without_result"
 
+# The state updater records this only after it has preserved an immutable Web
+# Fetch result and captured the validator's hard errors.  It is a failure
+# disclosure marker, never a replacement for a verified history receipt.
+FETCH_VALIDATION_REJECTION_SOURCE = "workflow_state/fetch_validation_rejection"
+FETCH_VALIDATION_REJECTION_REASON = "fetch_result_rejected_by_validator"
+
 # These fields identify the query itself.  ``derived_utc_bounds`` may also
 # carry service-generated local display fields; those are checked for validity
 # by ``_validate_query`` but are deliberately excluded from the binding key.
@@ -1692,6 +1698,85 @@ def _legacy_failed_history_metadata(
     }
 
 
+def _fetch_validation_rejection_record(
+    task_key: str,
+    attempt_id: str,
+    task: Mapping[str, Any],
+    attempt: Mapping[str, Any],
+    result: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    """Return a checked machine rejection for one unselected Web Fetch.
+
+    The updater writes this marker only after preserving the result bytes and
+    running the ordinary Fetch validator.  Report history may disclose that
+    terminal failure, but must never use its receipt, page date, or snapshot as
+    accepted historical evidence.
+    """
+
+    if (
+        task.get("agent") != "fetch"
+        or task.get("mode") != "external_document"
+        or task.get("source_type") != "web_search"
+        or task.get("status") != "failed"
+        or task.get("selected_attempt") is not None
+        or attempt.get("status") != "failed"
+        or attempt.get("history_dispatch_version") != HISTORY_DISPATCH_VERSION
+        or result.get("status") not in {"partial", "unverified"}
+        or result.get("task_key") != task_key
+        or result.get("attempt_id") != attempt_id
+        or result.get("mode") != "external_document"
+        or result.get("source_type") != "web_search"
+        or any(
+            result.get(field) is not None
+            for field in ("file_path", "fulltext_file", "selected_fulltext_file", "content_file")
+        )
+    ):
+        return None
+    rejection = attempt.get("fetch_validation_rejection")
+    if not isinstance(rejection, Mapping):
+        return None
+    if (
+        rejection.get("validator") != "validate_fetch_attempt"
+        or rejection.get("classification") != "hard_validation_errors"
+    ):
+        return None
+    errors = rejection.get("errors")
+    hard_errors = rejection.get("hard_errors")
+    if (
+        not isinstance(errors, list)
+        or not errors
+        or any(not isinstance(item, str) or not item.strip() for item in errors)
+        or not isinstance(hard_errors, list)
+        or not hard_errors
+        or any(not isinstance(item, str) or not item.strip() for item in hard_errors)
+        or any(item not in errors for item in hard_errors)
+    ):
+        return None
+    return rejection
+
+
+def _fetch_validation_rejection_metadata(
+    projection: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Return history metadata that cannot be mistaken for verified content."""
+
+    query = projection.get("historical_query") if isinstance(projection, Mapping) else None
+    return {
+        "web_history_contract_version": None,
+        "archive_evidence": None,
+        "historical_query": dict(query) if isinstance(query, Mapping) else None,
+        "historical_snapshot": None,
+        "historical_coverage": {
+            "complete": False,
+            "stop_reason": FETCH_VALIDATION_REJECTION_REASON,
+        },
+        "archive_status": "validation_rejected",
+        "selected_body_publication_date": None,
+        "current_page_publication_date": None,
+        "current_page_publication_date_evidence": None,
+    }
+
+
 def _checked_runtime_no_output_history_failure(
     task_dir: Path,
     task_key: str,
@@ -2102,6 +2187,13 @@ def collect_history_evidence(
             before = len(errors)
             projection: dict[str, Any] | None = None
             legacy_failure = False
+            validation_rejection = _fetch_validation_rejection_record(
+                task_key,
+                str(attempt.get("attempt_id")),
+                task,
+                attempt,
+                result,
+            )
             if marker:
                 projection = validate_history_dispatch(
                     task_dir,
@@ -2111,7 +2203,11 @@ def collect_history_evidence(
                     result=result,
                     errors=errors,
                 )
-                if isinstance(projection, Mapping) and isinstance(state.get("prior_art_cutoff_date"), str):
+                if (
+                    validation_rejection is None
+                    and isinstance(projection, Mapping)
+                    and isinstance(state.get("prior_art_cutoff_date"), str)
+                ):
                     projection = derive_post_fetch_history_dispatch(
                         projection,
                         result,
@@ -2134,7 +2230,7 @@ def collect_history_evidence(
                     result,
                     result_sha256=result_sha,
                 )
-                if not legacy_failure:
+                if not legacy_failure and validation_rejection is None:
                     validate_history_fetch(
                         task_dir,
                         attempt_dir,
@@ -2147,6 +2243,41 @@ def collect_history_evidence(
                         require_selected=high_only and result.get("status") == "success",
                         errors=errors,
                     )
+            if validation_rejection is not None:
+                if len(errors) != before:
+                    continue
+                rejection_errors = list(validation_rejection.get("errors", []))
+                hard_errors = list(validation_rejection.get("hard_errors", []))
+                entry = {
+                    "task_key": task_key,
+                    "attempt_id": attempt.get("attempt_id"),
+                    "status": attempt.get("status"),
+                    "result_file": str(result_path.relative_to(task_dir.resolve())),
+                    "result_sha256": result_sha,
+                    "history_metadata": _fetch_validation_rejection_metadata(projection),
+                    "history_failure": {
+                        "source": FETCH_VALIDATION_REJECTION_SOURCE,
+                        "status": "failed",
+                        "reason_code": FETCH_VALIDATION_REJECTION_REASON,
+                        "result_preserved": True,
+                        "receipt_present": (
+                            isinstance(result.get("archive_evidence"), Mapping)
+                            and _nonempty(result["archive_evidence"].get("result_file"))
+                        ),
+                        "receipt_verified": False,
+                        "body_selected": False,
+                        "validation_errors": rejection_errors,
+                        "hard_errors": hard_errors,
+                    },
+                }
+                if isinstance(projection, Mapping):
+                    entry["historical_trigger"] = projection.get("historical_trigger")
+                    entry["historical_query"] = projection.get("historical_query")
+                    candidate = projection.get("candidate")
+                    if isinstance(candidate, Mapping) and _nonempty(candidate.get("url")):
+                        entry["candidate_url"] = candidate.get("url")
+                entries.append(entry)
+                continue
             metadata = (
                 _legacy_failed_history_metadata(result, projection)
                 if legacy_failure
@@ -2263,6 +2394,39 @@ def history_markdown_disclosure(entries: list[Mapping[str, Any]]) -> str:
                     + "`, `"
                     + cell(reason, "unknown")
                     + "`; result_available=false, receipt_verified=false, body_selected=false)."
+                )
+            elif source == FETCH_VALIDATION_REJECTION_SOURCE:
+                result_preserved = str(failure.get("result_preserved", False)).lower()
+                receipt_present = str(failure.get("receipt_present", False)).lower()
+                receipt_verified = str(failure.get("receipt_verified", False)).lower()
+                body_selected = str(failure.get("body_selected", False)).lower()
+                reasons = failure.get("hard_errors")
+                if not isinstance(reasons, list) or not reasons:
+                    reasons = failure.get("validation_errors")
+                reason_text = (
+                    "; ".join(cell(item, "unknown") for item in reasons if isinstance(item, str))
+                    if isinstance(reasons, list)
+                    else "unknown"
+                )
+                failure_disclosures.append(
+                    "- `"
+                    + cell(f"{entry.get('task_key')}/{entry.get('attempt_id')}", "unknown")
+                    + "`: terminal Fetch result was preserved but excluded from historical evidence "
+                    + "because Fetch validation rejected it (`"
+                    + cell(source, "unknown")
+                    + "`, `"
+                    + cell(reason, "unknown")
+                    + "`; result_preserved="
+                    + result_preserved
+                    + ", receipt_present="
+                    + receipt_present
+                    + ", receipt_verified="
+                    + receipt_verified
+                    + ", body_selected="
+                    + body_selected
+                    + "). Validation rejection: "
+                    + reason_text
+                    + "."
                 )
             else:
                 failure_disclosures.append(
