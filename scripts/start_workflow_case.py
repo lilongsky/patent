@@ -25,6 +25,7 @@ from typing import Any
 PUBLICATION_RE = re.compile(r"^CN[0-9]{1,15}A$")
 STATE_NAME = "workflow_state.json"
 WORKSPACE_NAME = "workspace"
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 RECOVERY_EXIT = 2
 VALIDATOR_PATH = Path(__file__).resolve().with_name("validate_workflow_contract.py")
 # The repository currently defines a revision for validation receipts, but no
@@ -80,11 +81,13 @@ def _assert_parent(workspace: Path) -> Path:
         raise CaseInitError("workspace_root must be a direct child of a workspace directory")
     if _is_repo_root(workspace):
         raise CaseInitError("workspace_root parent must not be the repository root")
+    if workspace.resolve(strict=True) != REPOSITORY_ROOT / WORKSPACE_NAME:
+        raise CaseInitError("workspace_root must be below this repository workspace/<case>; external files are import sources, not case roots")
     return workspace.resolve(strict=True)
 
 
 def _assert_case_location(root: Path, publication: str) -> tuple[Path, Path]:
-    """Validate an arbitrary case directory under an existing workspace."""
+    """Validate a case directory under this checkout's existing workspace."""
     if _is_repo_root(root):
         raise CaseInitError("workspace_root must be a case directory, not the repository root")
     workspace = _assert_parent(root.parent)
@@ -94,6 +97,22 @@ def _assert_case_location(root: Path, publication: str) -> tuple[Path, Path]:
     if root.is_symlink():
         raise CaseInitError("workspace_root must not be a symlink")
     return workspace, resolved_root
+
+
+def resolve_case_root(publication_number: str, workspace_root: str | os.PathLike[str] | None = None) -> Path:
+    """Select the checkout-local default or validate an explicitly supplied case.
+
+    Input document paths and process cwd never participate in this decision.
+    This function only resolves the location; existing state/history still goes
+    through recovery rather than initialization.
+    """
+    publication = _publication_number(publication_number)
+    requested = _raw_absolute_path(
+        workspace_root if workspace_root is not None
+        else REPOSITORY_ROOT / WORKSPACE_NAME / publication
+    )
+    _, root = _assert_case_location(requested, publication)
+    return root
 
 
 def _validation_contract() -> dict[str, str]:
@@ -271,7 +290,7 @@ def initialize_case(workspace_root: str | os.PathLike[str], publication_number: 
     file is changed by this function when it raises.
     """
     publication = _publication_number(publication_number)
-    requested = _raw_absolute_path(workspace_root)
+    requested = resolve_case_root(publication, workspace_root)
     workspace, root = _assert_case_location(requested, publication)
 
     if _archive_exists(workspace, publication):
@@ -312,12 +331,18 @@ def initialize_case(workspace_root: str | os.PathLike[str], publication_number: 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workspace-root", required=True, help="absolute case directory under an existing workspace directory")
+    parser.add_argument("--workspace-root", help="explicit case directory below this checkout's workspace; defaults to workspace/<publication-number>")
     parser.add_argument("--publication-number", required=True, help="canonical CN A publication number")
-    parser.add_argument("--dry-run", action="store_true", help="validate and preview without creating the state")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="validate and preview without creating the state")
+    mode.add_argument("--resolve-only", action="store_true", help="print the absolute case root without creating or inspecting case state")
     args = parser.parse_args(argv)
     try:
-        status = initialize_case(args.workspace_root, args.publication_number, dry_run=args.dry_run)
+        root = resolve_case_root(args.publication_number, args.workspace_root)
+        if args.resolve_only:
+            print(root)
+            return 0
+        status = initialize_case(root, args.publication_number, dry_run=args.dry_run)
     except CaseRecoveryRequired as exc:
         print(f"WORKFLOW_CASE_RECOVERY_REQUIRED: {exc}")
         return RECOVERY_EXIT
@@ -325,9 +350,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"WORKFLOW_CASE_INIT_FAILED: {exc}")
         return 1
     if status == "dry_run":
-        print(f"WORKFLOW_CASE_DRY_RUN: would initialize {Path(args.workspace_root)}")
+        print(f"WORKFLOW_CASE_DRY_RUN: would initialize {root}")
     else:
-        print(f"WORKFLOW_CASE_INITIALIZED: {Path(args.workspace_root) / STATE_NAME}")
+        print(f"WORKFLOW_CASE_INITIALIZED: {root / STATE_NAME}")
     return 0
 
 

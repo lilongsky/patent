@@ -66,7 +66,9 @@ python3 scripts/prepare_agent_result.py --task "{workspace_root}" --task-key "{t
 
 ## 最小初始值
 
-普通 CN A 新案且明确 `workspace_root` 为空、其父目录 `workspace` 已存在、无对应历史归档时，运行 `python3 scripts/start_workflow_case.py --workspace-root "{workspace_root}" --publication-number "{publication_number}"`。helper 独占创建初始 state，不登记 attempt、不启动模型；已有 state 或归档必须转恢复入口。其他国别和回案流程不使用此限定入口。首次目标 Fetch 尚未 selected 时省略 `prior_art_cutoff_date`，目标成功后由 `build_task_info.py` 派生；不得写入会与派生日期冲突的空值。
+顶层用户消息可以只给目标公开号和材料来源。协调者先将案件根确定为当前 checkout 的 `workspace/<目标公开号>`；外部附件/参考报告路径不参与根目录选择，即使源目录也名为 `workspace/<公开号>`。普通 CN A 案件运行 `python3 scripts/start_workflow_case.py --publication-number "{publication_number}" --resolve-only` 获取绝对根；只有明确指定的案件目录或既有续接上下文才附加 `--workspace-root`，入口拒绝当前 checkout 的 `workspace` 直属目录之外的路径。此解析不创建或重置 state；续接必须保持既有根并走恢复入口，不得重新选目录。
+
+普通 CN A 新案且已解析的 `workspace_root` 为空、其父目录为当前 checkout 已存在的 `workspace`、无对应历史归档时，运行 `python3 scripts/start_workflow_case.py --workspace-root "{workspace_root}" --publication-number "{publication_number}"`。helper 独占创建初始 state，不登记 attempt、不启动模型；已有 state 或归档必须转恢复入口。初始化成功后才通过 `prepare_manual_input.py` 复制外部材料，保留源文件并登记返回的 case-relative `input_file` / `sha256`；不能先将材料放进空案件根、移走源材料以满足初始化，也不能经仓库根中转。源目录的其他旧文件不属于本案恢复状态。其他国别和回案流程不使用此限定入口，但沿用相同的根与来源区分。首次目标 Fetch 尚未 selected 时省略 `prior_art_cutoff_date`，目标成功后由 `build_task_info.py` 派生；不得写入会与派生日期冲突的空值。
 
 - selected 目标 Fetch 的 result/fulltext pointer 落盘后，协调者必须运行 `python3 scripts/build_task_info.py --workspace-root "{workspace_root}"`。该 helper 从 selected 目标全文原子写入 `task_info.json`；`task_info.json.claims` 必须是非空完整权利要求数组，每项含 `claim_number/type/category/text`，摘要不得代替 claims。helper 或随后 `python3 scripts/validate_workflow_contract.py --task "{workspace_root}"` 失败时不得启动 Feature。普通 selected Feature 必须为 `retrieval_contract_version: 3`、`feature_scope: "claim_only"`，且逐项 `claim_quote` 已通过 task_info claims 锚定校验，才能启动新的检索和审查链；既有 v2 Feature 不改写，但恢复检索前必须新建 v3 attempt。
 - 所有日期字段统一为 `YYYYMMDD` 或 `null`。

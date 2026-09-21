@@ -9,7 +9,7 @@ Keep detailed coordinator contracts out of ordinary subagent contexts. Load only
 
 ## Route references
 
-1. Before initializing or resuming `workflow_state.json`, read:
+1. Before selecting the case root, initializing or resuming `workflow_state.json`, read:
    - [workflow-state.md](references/workflow-state.md)
    - [attempt-recovery.md](references/attempt-recovery.md)
 2. Before registering, launching, retrying, selecting, or abandoning any attempt, read [attempt-recovery.md](references/attempt-recovery.md).

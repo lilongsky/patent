@@ -12,7 +12,7 @@
 - **按职责固定路由**：每个角色固定请求 `patent.<role>` ccLoad 别名；别名是稳定业务合同，ccLoad 按配置的渠道优先级执行有意设计的跨模型、跨供应商降级。Agent 不替换角色别名，仓库不保存 provider 凭据。
 - **可执行协调者配置**：主会话使用 `.codex/agents/coordinator.toml`，其余 12 个角色使用同目录自包含 TOML；根 `AGENTS.md` 只保留所有 agent 共享的不变量。
 - **专用 Skill 隔离**：协调者按阶段加载 `patent-workflow`；`fetch` 只加载单文献 `fetch-document`，不把协调器状态机注入普通 subagent 上下文。
-- **文件驱动断点恢复**：每个任务写入任务消息提供的绝对 `workspace_root`，协调者通过 `workflow_state.json` 和各 subagent 结果文件恢复进度。
+- **案件根与材料来源分离**：新审查默认使用当前 checkout 的 `workspace/<目标公开号>`，由协调者确定绝对 `workspace_root` 后传给各 subagent。用户提供的参考文件路径只作为导入来源，不能将其父目录当作案件根。协调者通过该根下的 `workflow_state.json` 和各 subagent 结果文件恢复进度。
 - **明确初始化合同**：`fetch` 生成并选中目标正文和著录结果后，协调者运行 `python3 scripts/build_task_info.py --workspace-root "{workspace_root}"`，从 selected 全文原子创建含完整 claims、来源 SHA-256、`YYYYMMDD` 日期边界和 target Fetch 绑定的 `task_info.json`；helper/合同校验失败或 cutoff 未确认时停止检索。
 - **严格 CDFA 轮次**：专利检索按 `search -> screen -> fetch -> compare` 完成；单篇 `fetch` 校验成功后立即启动该篇 `compare`，同轮任务可交错并发，全部汇合后再决定是否补检。
 - **直接 EPO gap v4**：当前 contract-5 patent gap 使用 state-owned `current_patent_gap_round_id` 和 marker `4`，Search 只调用 EPO 并将每条 `SearchOutput` 以 query/request/raw hash 绑定到 Search v4；Screen 只消费 selected EPO evidence，历史 v2/v3/PatSnap enrichment 继续保留为兼容读取。
@@ -298,7 +298,9 @@ python3 scripts/restart_task.py \
 
 旧 run 位于 `workspace_root/.history/{publication_number}/run_NNN/`。不得在原 state 中新增 `restart_epoch`，也不得手工覆盖 `task_info.json` 或删除历史 attempt。
 
-若用户提供本地专利 PDF，先复制为 case 内不可变输入（论文人工全文改用 `--kind paper_fulltext`，外部现有技术用 `--kind external_document`，不作为现有技术的审查辅助材料用 `--kind review_support_document`）：
+普通 CN A 审查先运行 `python3 scripts/start_workflow_case.py --publication-number "{publication_number}" --resolve-only` 获取当前 checkout 的 `workspace/<公开号>`。新案再用同一命令去掉 `--resolve-only` 初始化；已有案件保持该根并走恢复入口。仅在用户明确指定案件目录或续接既有根时传 `--workspace-root`，且目录必须直属当前 checkout 的 `workspace`。外部参考文件的父目录不用于此决定。
+
+state 建立后，若用户提供本地专利 PDF，复制为 case 内不可变输入并保留原文件，不经仓库根中转（论文人工全文改用 `--kind paper_fulltext`，外部现有技术用 `--kind external_document`，不作为现有技术的审查辅助材料用 `--kind review_support_document`）：
 
 ```bash
 python3 scripts/prepare_manual_input.py \

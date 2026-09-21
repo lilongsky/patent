@@ -1,6 +1,7 @@
 import importlib.util
 import hashlib
 import json
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -34,6 +35,13 @@ class WorkflowCaseStartTest(unittest.TestCase):
         # The helper must treat the case's checkout as a repository boundary,
         # while still allowing a case below its workspace directory.
         (self.checkout / ".git").write_text("gitdir: /tmp/fake-worktree\n", encoding="utf-8")
+        # Run the real CLI from a copied checkout: its file location, not cwd
+        # or the source document's parent, owns the case namespace.
+        scripts = self.checkout / "scripts"
+        scripts.mkdir()
+        for name in ("start_workflow_case.py", "validate_workflow_contract.py", "prepare_manual_input.py", "reply_security.py"):
+            shutil.copy2(ROOT / "scripts" / name, scripts / name)
+        self.script = scripts / "start_workflow_case.py"
 
     def tearDown(self):
         self.tempdir.cleanup()
@@ -45,7 +53,7 @@ class WorkflowCaseStartTest(unittest.TestCase):
 
     def run_cli(self, root: Path, publication: str, *extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["python3", str(SCRIPT), "--workspace-root", str(root), "--publication-number", publication, *extra],
+            ["python3", str(self.script), "--workspace-root", str(root), "--publication-number", publication, *extra],
             cwd=ROOT,
             capture_output=True,
             text=True,
@@ -148,8 +156,8 @@ class WorkflowCaseStartTest(unittest.TestCase):
     def test_concurrent_initializers_leave_one_complete_state(self):
         root = self.case()
         commands = [
-            ["python3", str(SCRIPT), "--workspace-root", str(root), "--publication-number", root.name],
-            ["python3", str(SCRIPT), "--workspace-root", str(root), "--publication-number", root.name],
+            ["python3", str(self.script), "--workspace-root", str(root), "--publication-number", root.name],
+            ["python3", str(self.script), "--workspace-root", str(root), "--publication-number", root.name],
         ]
         first = subprocess.Popen(commands[0], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         second = subprocess.Popen(commands[1], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -159,6 +167,79 @@ class WorkflowCaseStartTest(unittest.TestCase):
         state = json.loads((root / "workflow_state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["task_id"], root.name)
         self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
+
+    def test_external_reference_directory_never_becomes_case_root(self):
+        publication = "CN654321A"
+        external = Path(self.tempdir.name) / "another-tool" / "workspace" / publication
+        external.mkdir(parents=True)
+        source = external / "research-notes.md"
+        source.write_text("User reference, not workflow state", encoding="utf-8")
+        legacy = external / "old-results.json"
+        legacy.write_text('{"source":"another-tool"}', encoding="utf-8")
+        before = {p.name: p.read_bytes() for p in external.iterdir()}
+        source_stat = source.stat()
+        command = ["python3", str(self.script), "--publication-number", publication]
+        resolved = subprocess.run(command + ["--resolve-only"], cwd=external, capture_output=True, text=True)
+        case = self.workspace.resolve() / publication
+        self.assertEqual(resolved.returncode, 0, resolved.stdout + resolved.stderr)
+        self.assertEqual(resolved.stdout.strip(), str(case))
+        self.assertFalse(case.exists())
+        # Both the preview and mutation entry reject the old ambiguous root.
+        for extra in (("--resolve-only",), ("--dry-run",), ()):
+            rejected = self.run_cli(external, publication, *extra)
+            self.assertEqual(rejected.returncode, 1, rejected.stdout + rejected.stderr)
+            self.assertIn("this repository workspace/<case>", rejected.stdout)
+        created = subprocess.run(command, cwd=external, capture_output=True, text=True)
+        self.assertEqual(created.returncode, 0, created.stdout + created.stderr)
+        state = case / "workflow_state.json"
+        state_before = state.read_bytes()
+        imported = subprocess.run(
+            ["python3", str(self.script.with_name("prepare_manual_input.py")),
+             "--workspace-root", str(case), "--kind", "review_support_document", "--source", str(source)],
+            cwd=external, capture_output=True, text=True,
+        )
+        self.assertEqual(imported.returncode, 0, imported.stdout + imported.stderr)
+        result = json.loads(imported.stdout)
+        self.assertEqual((case / result["input_file"]).read_bytes(), before[source.name])
+        self.assertEqual(result["sha256"], hashlib.sha256(before[source.name]).hexdigest())
+        self.assertEqual(state.read_bytes(), state_before)
+        self.assertEqual({p.name: p.read_bytes() for p in external.iterdir()}, before)
+        self.assertEqual(source.stat().st_ino, source_stat.st_ino)
+        self.assertEqual(source.stat().st_mtime_ns, source_stat.st_mtime_ns)
+        self.assertFalse((self.checkout / source.name).exists())
+        # Re-resolving an established case is read-only; reinitializing it is not allowed.
+        resolved_again = subprocess.run(command + ["--resolve-only"], cwd=external, capture_output=True, text=True)
+        self.assertEqual(resolved_again.stdout, resolved.stdout)
+        repeated = subprocess.run(command, cwd=external, capture_output=True, text=True)
+        self.assertEqual(repeated.returncode, START.RECOVERY_EXIT)
+        self.assertEqual(state.read_bytes(), state_before)
+
+    def test_empty_external_workspace_is_rejected_before_creating_case(self):
+        external_workspace = Path(self.tempdir.name) / "external" / "workspace"
+        external_workspace.mkdir(parents=True)
+        root = external_workspace / "CN123456A"
+        result = self.run_cli(root, root.name)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertFalse(root.exists())
+
+    def test_local_nonempty_case_is_preserved_and_not_reselected(self):
+        root = self.case()
+        source = root / "notes.md"
+        source.write_text("existing local case input", encoding="utf-8")
+        result = self.run_cli(root, root.name)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("must be empty", result.stdout)
+        self.assertEqual(list(root.iterdir()), [source])
+
+    def test_symlink_to_external_workspace_cannot_bypass_checkout_boundary(self):
+        external = Path(self.tempdir.name) / "external-workspace"
+        external.mkdir()
+        self.workspace.rmdir()
+        self.workspace.symlink_to(external, target_is_directory=True)
+        root = self.workspace / "CN123456A"
+        result = self.run_cli(root, root.name)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(list(external.iterdir()), [])
 
     def test_target_fetch_can_derive_cutoff_after_initialization(self):
         publication = "CN123456A"
