@@ -97,8 +97,10 @@ checkout's flat service layout.
 
 `scripts/start_patent_codex.sh` supplies role config paths from the current
 checkout at launch time. `.codex-cli/patent.config.toml` uses checkout-relative
-role paths so a worktree cannot accidentally run another checkout's role
-instructions. No global client config is scanned or rewritten.
+role paths as the shared source template. For a normal checkout, the launcher
+keeps the source `CODEX_HOME` and its session history, writes a checkout-specific
+`patent-runtime-<hash>.config.toml` beside the source profile, and leaves the
+source symlink untouched; a worktree uses its isolated runtime profile.
 
 The project-level `web_history` server is enabled so a native Codex runtime can
 start the service. Codex 0.154.0 parses role MCP tables, but its role overlay

@@ -6,9 +6,9 @@
 
 | 内容 | 当前唯一权威源 | 约束 |
 | --- | --- | --- |
-| 顶层会话 | `CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent` | 顶层角色固定为 `coordinator` |
+| 顶层会话 | `./scripts/start_patent_codex.sh` | 顶层角色固定为 `coordinator`；普通 checkout 保留 source `CODEX_HOME`，启动器选择按 checkout 生成的 runtime profile |
 | 角色合同 | `.codex/agents/*.toml` | 13 个 TOML 必须可由 `tomllib` 解析；正文自包含 |
-| profile | `.codex-cli/patent.config.toml` | 保存 profile、agent 注册和 MCP tool approval；不声明 MCP server 的 command/args/env/path |
+| profile | `.codex-cli/patent.config.toml` | 保存共享 profile 模板、agent 注册和 MCP tool approval；启动器按 checkout 派生运行 profile，不声明 MCP server 的 command/args/env/path |
 | 业务 Skills | `.agents/skills/<skill>/` | 三项均为真实目录，不是软链接；每项只有一个 `SKILL.md` |
 | 工作流事实 | `workspace_root/workflow_state.json` | 通过 selected pointers、attempt、路径和 SHA-256 连接上下游 |
 | 模型路由 | 本机 ccLoad SQLite | profile 只请求 `patent.<role>`；部署与降级顺序不复制到本仓库 |
