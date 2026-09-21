@@ -11,6 +11,16 @@ or replace the existing evidence validators.
 
 ## Changes
 
+`prepare_agent_dispatch.py` returns modern Search v2's registered semantic
+handoff, Feature/task-info inputs and feedback paths as checked absolute paths,
+along with the state task ID, authoritative round/goal and task-info identity
+and cutoff. New v2 registrations must include the dedicated input pointers and
+known document IDs; incomplete or conflicting registrations fail before dispatch.
+Feedback order and legal empty lists are preserved. The coordinator passes the
+receipt directly to Search and uses the same handoff path for the assembler.
+Historical generic and v4 dispatch behavior is unchanged. This fixes the PR15
+review finding that coordinator instructions required fields the helper omitted.
+
 `prepare_agent_result.py --init` now reuses the input snapshots it already
 checks to return `input_inventory`: exact registered paths, SHA-256 values and
 byte sizes. It does not return file bodies or claim that the files fit a model
@@ -99,3 +109,16 @@ unchanged. The full regression command was:
 uv run --no-project --with pytest --with pytest-subtests --with httpx \
   --with python-dotenv --with markdownify --with warcio python -m pytest -q
 ```
+
+## PR15 review follow-up
+
+The dispatch-receipt-to-assembler integration test reproduced the missing
+`semantic_handoff_file` failure before the fix. Afterward the same test creates
+the semantic handoff using only receipt identity/path fields and successfully
+runs the assembler CLI without state changes or official-result publication.
+Feedback tests cover ordering, legal empty lists, the legacy single-Screen
+alias, common-knowledge Judge input, and refusal of missing, conflicting or
+unregistered pointers. Full regression: **1,273 passed, 1 skipped, 886 subtests**
+in 66.07 seconds. A final targeted run after the null-Judge-pointer correction
+passed **44 tests and 23 subtests**. Static workflow validation and diff checks
+passed; all 88 production baseline files and production HEAD remain unchanged.

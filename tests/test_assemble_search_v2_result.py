@@ -1,9 +1,12 @@
+import copy
 import importlib.util
 import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
+
+from tests import test_prepare_agent_dispatch as dispatch_fixture
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -250,6 +253,130 @@ class SearchV2AssemblyTests(unittest.TestCase):
             },
             "excluded_doc_ids": [],
         }
+
+    def _register_dispatch_inputs(self):
+        state_path = self.root / "workflow_state.json"
+        state = json.loads(state_path.read_text())
+        attempt = state["tasks"][self.task_key]["attempts"][0]
+        attempt.update({
+            "semantic_handoff_file": str(self.plan_path.relative_to(self.root)),
+            "feature_result_file": "attempts/feature/attempt_001/result.json",
+            "task_info_file": "task_info.json",
+            "known_doc_ids": [],
+        })
+        task_info = json.loads((self.root / "task_info.json").read_text())
+        task_info["publication_number"] = "CN123A"
+        self._write_json(self.root / "task_info.json", task_info)
+        self._write_json(state_path, state)
+        return state
+
+    def _dispatch(self):
+        return dispatch_fixture.DISPATCH.prepare_dispatch(
+            self.root / "workflow_state.json", workspace_root=self.root,
+            task_key=self.task_key, attempt_id=self.attempt_id,
+        )
+
+    def test_dispatch_receipt_drives_search_handoff_and_assembler_cli(self):
+        self._register_dispatch_inputs()
+        state_before = (self.root / "workflow_state.json").read_bytes()
+        self.plan_path.unlink()  # The semantic output does not exist at dispatch time.
+        receipt = self._dispatch()
+        self.assertEqual(receipt["status"], "ready")
+        for field, expected in (
+            ("semantic_handoff_file", self.plan_path),
+            ("feature_result_file", self.root / "attempts/feature/attempt_001/result.json"),
+            ("task_info_file", self.root / "task_info.json"),
+        ):
+            self.assertEqual(receipt[field], str(expected.resolve()))
+        self.assertEqual(receipt["publication_number"], "CN123A")
+        self.assertEqual(receipt["prior_art_cutoff_date"], "20260920")
+        self.assertEqual(receipt["known_doc_ids"], [])
+        # Model-owned query semantics stay in the fixture; all dispatch identity
+        # and path data come verbatim from the receipt, as the role instructs.
+        plan = self._plan()
+        for field in ("task_id", "round_id", "search_goal"):
+            plan[field] = receipt[field]
+        self._write_json(Path(receipt["semantic_handoff_file"]), plan)
+        self.assertEqual(SUBJECT.main([
+            "--mode", "draft", "--task", receipt["workspace_root"],
+            "--task-key", receipt["task_key"], "--attempt-id", receipt["attempt_id"],
+            "--plan", receipt["semantic_handoff_file"],
+            "--output", str(Path(receipt["attempt_dir_path"]) / "result.preflight.json"),
+        ]), 0)
+        result = json.loads(self.output.read_text())
+        self.assertEqual(result["task_id"], "case-test")
+        self.assertEqual(result["round_id"], "round_001")
+        self.assertEqual((self.root / "workflow_state.json").read_bytes(), state_before)
+        self.assertFalse(Path(receipt["output_file_path"]).exists())
+
+    def test_dispatch_preserves_registered_feedback_and_common_knowledge_input(self):
+        state = self._register_dispatch_inputs()
+        task = state["tasks"][self.task_key]
+        attempt = task["attempts"][0]
+        task["search_goal"] = "common_knowledge_evidence"
+        state["rounds"]["round_001"]["search_goal"] = task["search_goal"]
+        pointers = ["feedback/screen-two.json", "feedback/screen-one.json", "feedback/compare.json", "feedback/judge.json"]
+        for pointer in pointers:
+            self._write_json(self.root / pointer, {})
+        attempt["input_files"].extend(pointers)
+        state["running_tasks"][0]["input_files"] = list(attempt["input_files"])
+        attempt.update({
+            "previous_round_id": "round_000",
+            "previous_d_result_files": pointers[:2],
+            "previous_a_result_files": [pointers[2]],
+            "previous_a_confirmation": {"confirmed": True, "notes": "keep exact feedback"},
+            "judge_result_file": pointers[3],
+        })
+        self._write_json(self.root / "workflow_state.json", state)
+        receipt = self._dispatch()
+        self.assertEqual(receipt["previous_d_result_files"], [str((self.root / p).resolve()) for p in pointers[:2]])
+        self.assertEqual(receipt["previous_a_result_files"], [str((self.root / pointers[2]).resolve())])
+        self.assertEqual(receipt["judge_result_file"], str((self.root / pointers[3]).resolve()))
+        self.assertEqual(receipt["previous_a_confirmation"], attempt["previous_a_confirmation"])
+        # Historical single-Screen feedback is an explicit alias, not a guessed path.
+        attempt["previous_d_result_file"] = attempt.pop("previous_d_result_files")[0]
+        attempt["previous_a_result_files"] = []
+        self._write_json(self.root / "workflow_state.json", state)
+        receipt = self._dispatch()
+        self.assertEqual(receipt["previous_d_result_files"], [receipt["previous_d_result_file"]])
+        self.assertEqual(receipt["previous_a_result_files"], [])
+        attempt["judge_result_file"] = None
+        self._write_json(self.root / "workflow_state.json", state)
+        with self.assertRaises(dispatch_fixture.DISPATCH.DispatchError):
+            self._dispatch()
+
+    def test_dispatch_rejects_incomplete_conflicting_or_unregistered_search_inputs(self):
+        baseline = self._register_dispatch_inputs()
+        bad_values = [
+            ("semantic_handoff_file", None),
+            ("semantic_handoff_file", "attempts/search_round_001/attempt_002/plan.json"),
+            ("semantic_handoff_file", "attempts/search_round_001/attempt_001/result.json"),
+            ("semantic_handoff_file", "attempts/search_round_001/attempt_001/result.preflight.json"),
+            ("semantic_handoff_file", "../outside.json"),
+            ("semantic_handoff_file", str(self.plan_path.resolve())),
+            ("feature_result_file", "unregistered-feature.json"),
+            ("task_info_file", "unregistered-task.json"),
+            ("round_id", "round_999"),
+            ("search_goal", "common_knowledge_evidence"),
+            ("prior_art_cutoff_date", "20000101"),
+            ("previous_d_result_files", ["unregistered-feedback.json"]),
+            ("previous_a_result_files", "not-a-list"),
+            ("previous_round_id", "round_000"),  # Missing required feedback.
+            ("known_doc_ids", None),
+        ]
+        for field, value in bad_values:
+            with self.subTest(field=field, value=value):
+                state = copy.deepcopy(baseline)
+                attempt = state["tasks"][self.task_key]["attempts"][0]
+                if value is None:
+                    attempt.pop(field, None)
+                else:
+                    attempt[field] = value
+                self._write_json(self.root / "workflow_state.json", state)
+                before = (self.root / "workflow_state.json").read_bytes()
+                with self.assertRaises(dispatch_fixture.DISPATCH.DispatchError):
+                    self._dispatch()
+                self.assertEqual((self.root / "workflow_state.json").read_bytes(), before)
 
     def _assemble(self):
         return SUBJECT.assemble(self.root, self.task_key, self.attempt_id, self.plan_path, self.output)

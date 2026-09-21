@@ -298,8 +298,8 @@ def _target_fetch_projection(
 ) -> dict[str, Any] | None:
     """Build the complete structured envelope for a new target Fetch.
 
-    The generic dispatch envelope remains unchanged for Search, Compare, and
-    legacy task keys.  A ``target_patent`` Fetch opts into the projection only
+    This projection does not apply to other agents or legacy task keys.
+    A ``target_patent`` Fetch opts into the projection only
     when its new identity/path metadata is explicitly registered; otherwise
     its legacy envelope remains unchanged.
     """
@@ -581,6 +581,136 @@ def _comparative_fetch_projection(
     }
 
 
+def _search_v2_projection(
+    root: Path, state: dict[str, Any], context: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Project explicit modern v2 handoff metadata without guessing inputs.
+
+    Historical generic dispatches remain readable. Modern v2 registrations
+    must supply their handoff and input pointers before returning ``ready``.
+    Semantic interpretation and final selected-evidence checks remain with
+    Search and its existing assembler/validator.
+    """
+    if context["agent"] != "search":
+        return None
+    task, attempt = context["task"], context["attempt"]
+    rounds = state.get("rounds", {})
+    matches = [
+        (key, value) for key, value in rounds.items()
+        if isinstance(value, dict) and value.get("search_task_key") == context["task_key"]
+    ] if isinstance(rounds, dict) else []
+    modern_v2 = any(
+        value.get("retrieval_contract_version") == 2
+        and value.get("epo_candidate_policy") == "screen_batches_320_v1"
+        for _, value in matches
+    )
+    explicit_handoff = any("semantic_handoff_file" in record for record in (task, attempt))
+    if not modern_v2 and not explicit_handoff:
+        return None
+    # v4 has a different registration/assembly contract; do not reinterpret it.
+    if len(matches) == 1 and matches[0][1].get("retrieval_contract_version") != 2:
+        return None
+    if len(matches) != 1:
+        raise DispatchError("Search v2 must bind exactly one authoritative round")
+    round_id, round_state = matches[0]
+    records = [("task", task), ("attempt", attempt)]
+
+    def registered(field: str, *, required: bool = True) -> Any:
+        values = [record[field] for _, record in records if field in record]
+        if not values:
+            if required:
+                raise DispatchError(f"Search v2 requires explicitly registered {field}")
+            return None
+        if any(value != values[0] for value in values[1:]):
+            raise DispatchError(f"Search v2 {field} registration is ambiguous")
+        return values[0]
+
+    for record in (task, attempt):
+        if "round_id" in record and record["round_id"] != round_id:
+            raise DispatchError("Search v2 round_id does not match authoritative round")
+    goal = _clean_nonempty(registered("search_goal"), "search_goal")
+    if goal not in {"novelty_search", "common_knowledge_evidence"} or goal != round_state.get("search_goal"):
+        raise DispatchError("Search v2 search_goal does not match authoritative novelty/common-knowledge round")
+    result = {
+        "task_id": _clean_nonempty(state.get("task_id"), "state task_id"),
+        "round_id": round_id,
+        "search_goal": goal,
+    }
+
+    def input_path(value: Any, field: str) -> str:
+        relative, absolute = _relative_path(root, value, field)
+        if relative not in context["input_files"]:
+            raise DispatchError(f"{field} must be registered in input_files")
+        _assert_regular_file(absolute, field)
+        return str(absolute)
+
+    for field in ("feature_result_file", "task_info_file"):
+        result[field] = input_path(registered(field), field)
+    relative, handoff = _relative_path(root, registered("semantic_handoff_file"), "semantic_handoff_file")
+    attempt_dir = Path(context["attempt_dir_path"])
+    if handoff == attempt_dir or attempt_dir not in handoff.parents:
+        raise DispatchError("semantic_handoff_file must stay inside the registered attempt_dir")
+    if _is_preflight_path(relative) or handoff == Path(context["output_file_path"]) or str(handoff) in context["input_file_paths"]:
+        raise DispatchError("semantic_handoff_file conflicts with result, preflight or input files")
+    if handoff.exists():
+        _assert_regular_file(handoff, "semantic_handoff_file")
+    result["semantic_handoff_file"] = str(handoff)
+    try:
+        info = json.loads(Path(result["task_info_file"]).read_text(encoding="utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise DispatchError("Search task_info_file must contain a JSON object") from exc
+    if not isinstance(info, dict):
+        raise DispatchError("Search task_info_file must contain a JSON object")
+    for field in ("publication_number", "prior_art_cutoff_date"):
+        value = _clean_nonempty(info.get(field), f"task_info.{field}")
+        for record in (state, task, attempt):
+            if field in record and record[field] != value:
+                raise DispatchError(f"Search v2 {field} disagrees with task_info_file")
+        result[field] = value
+    if re.fullmatch(r"[0-9]{8}", result["prior_art_cutoff_date"]) is None:
+        raise DispatchError("prior_art_cutoff_date must be YYYYMMDD")
+    known = registered("known_doc_ids")
+    if not isinstance(known, list) or any(not isinstance(item, str) or not item.strip() for item in known):
+        raise DispatchError("known_doc_ids must be an array of document IDs")
+    result["known_doc_ids"] = known
+
+    previous = registered("previous_round_id", required=False)
+    if previous is not None:
+        result["previous_round_id"] = _clean_nonempty(previous, "previous_round_id")
+        # Preserve feedback, including a legitimate empty comparison list.
+        for field in ("previous_a_result_files", "previous_a_confirmation"):
+            result[field] = registered(field)
+            if result[field] is None:
+                raise DispatchError(f"{field} must not be null for a subsequent round")
+        screens = registered("previous_d_result_files", required=False)
+        if screens is None:
+            screens = [registered("previous_d_result_file")]
+        if not isinstance(screens, list):
+            raise DispatchError("previous_d_result_files must be an array of registered input paths")
+        result["previous_d_result_files"] = [input_path(item, "previous_d_result_files") for item in screens]
+    for field in ("previous_d_result_file", "judge_result_file"):
+        required = field == "judge_result_file" and goal == "common_knowledge_evidence"
+        value = registered(field, required=required)
+        if value is not None or required:
+            result[field] = input_path(value, field)
+    for field in ("previous_d_result_files", "previous_a_result_files"):
+        value = registered(field, required=False)
+        if value is not None:
+            if not isinstance(value, list):
+                raise DispatchError(f"{field} must be an array of registered input paths")
+            result[field] = [input_path(item, field) for item in value]
+    for field in ("previous_a_confirmation", "target_features", "base_docs", "exclude_doc_ids", "search_focus"):
+        value = registered(field, required=False)
+        if value is not None:
+            result[field] = value
+    # A legacy log_dir is forwarded only when explicitly registered. New raw
+    # evidence uses attempt_dir/evidence as specified by the Search role.
+    log_dir = registered("log_dir", required=False)
+    if log_dir is not None:
+        result["log_dir"] = str(_relative_path(root, log_dir, "log_dir")[1])
+    return result
+
+
 def _registration_context(
     root: Path,
     state: dict[str, Any],
@@ -784,6 +914,7 @@ def prepare_dispatch(
     fetch_projection = _target_fetch_projection(root, state, context)
     if fetch_projection is None:
         fetch_projection = _comparative_fetch_projection(root, state, context)
+    search_projection = _search_v2_projection(root, state, context)
     required = _normalise_tools(required_tools, "required_tools") or []
     history_projection: dict[str, Any] | None = None
     if WEB_HISTORY.history_dispatch_required(
@@ -835,6 +966,8 @@ def prepare_dispatch(
     }
     if fetch_projection is not None:
         result.update(fetch_projection)
+    if search_projection is not None:
+        result.update(search_projection)
     if history_projection is not None:
         result.update({
             "history_dispatch_version": WEB_HISTORY.HISTORY_DISPATCH_VERSION,

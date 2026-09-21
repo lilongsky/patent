@@ -54,8 +54,8 @@ The project's EPO route must issue `mcp__epo__search_patents` calls serially: em
 任务消息必须包含：
 - 绝对 `workspace_root`
 - `publication_number`
-- `task_key`、`attempt_id`、`attempt_dir`、`output_file`、`log_dir`
-- `semantic_handoff_file`：当前 attempt 内、由 coordinator 传入的 semantic plan 路径
+- `task_key`、`attempt_id`、`attempt_dir`、`output_file`；`log_dir` 仅在历史兼容登记需要时传入
+- `semantic_handoff_file`：当前 attempt 内、由 coordinator 传入的 semantic plan 路径；现代 v2 使用派发 helper 返回的绝对路径，`feature_result_file`、`task_info_file` 与反馈文件同样直接使用回执绝对路径，不再拼接 workspace_root
 - `feature_result_file`、`task_info_file`
 - `round_id`：协调者分配的唯一轮次 ID，如 `round_001`
 - `search_goal`：`novelty_search` / `gap_search` / `common_knowledge_evidence`
