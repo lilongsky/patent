@@ -1624,8 +1624,190 @@ def _validate_stage_result(agent: str, task_key: str, result: dict, path: Path, 
             require(result.get("legal_conclusion_ready") is False and result.get("conclusion_status") in {"provisional", "indeterminate", "insufficient_coverage"} and result.get("claims_allowable") is None and result.get("rejection_type") in {None, "none"}, f"{label}: incomplete coverage permits Judge work but forbids a deterministic conclusion", errors)
 
 
+def _coverage_selected(task_dir: Path, state: dict, key: str) -> tuple[dict, dict, Path] | None:
+    """Read a completed selected input; running and abandoned work is not proof."""
+    tasks = state.get("tasks")
+    task = tasks.get(key) if isinstance(tasks, dict) else None
+    if not isinstance(task, dict):
+        return None
+    attempts = task.get("attempts")
+    if not isinstance(attempts, list):
+        return None
+    selected = task.get("selected_attempt")
+    matches = [a for a in attempts if isinstance(a, dict) and a.get("attempt_id") == selected]
+    if len(matches) != 1 or matches[0].get("status") not in {"completed", "late_completed"}:
+        return None
+    attempt = matches[0]
+    errors: list[str] = []
+    path = resolve_under(task_dir, attempt.get("output_file"), "coverage selected input", errors)
+    result = load_json(path, errors) if path is not None and path.is_file() else None
+    if errors or not isinstance(result, dict):
+        return None
+    return result, attempt, path
+
+
+def _screen_other_coverage_gap(result: dict) -> bool:
+    coverage = result.get("coverage_observations", {})
+    return bool(
+        not isinstance(coverage, dict)
+        or any(coverage.get(field) for field in (
+            "unsearched_essential_feature_ids", "ungrounded_covered_feature_ids",
+            "narrowing_terms_required_by_all_accepted_queries", "gap_features_for_search",
+        ))
+        or result.get("re_search_needed") is True
+        or result.get("search_gap_exists") is True
+        or bool(result.get("novelty_stop_blocker"))
+        or result_has_unavailable_evidence(result)
+    )
+
+
+def _resolved_provider_gap_screens(task_dir: Path, state: dict) -> set[str]:
+    """Keep each closed route's evidence effective when the current pointer moves."""
+    routes = state.get("gap_source_routes")
+    rounds = state.get("rounds")
+    if not isinstance(routes, dict) or not isinstance(rounds, dict):
+        return set()
+    errors: list[str] = []
+    validate_gap_source_routes(task_dir / "workflow_state.json", state, state.get("search_gap_source_files"), False, errors)
+    if _hard_validation_errors(errors):
+        return set()
+    current_id = state.get("current_patent_gap_round_id")
+    current = rounds.get(current_id) if isinstance(current_id, str) else None
+    _m4_current_gap_pointer(task_dir, state, task_dir / "workflow_state.json", False, errors)
+    if _hard_validation_errors(errors):
+        return set()
+    resolved: set[str] = set()
+    for route_id, route in routes.items():
+        if not isinstance(route, dict) or route.get("status") != "completed" or route.get("completion_reason") != "covered_by_preferred_source" or route.get("remaining_feature_ids") != []:
+            continue
+        required_round = current_id if isinstance(current, dict) and current.get("gap_route_id") == route_id else None
+        resolved.update(_resolved_route_provider_gap_screens(task_dir, state, route_id, required_round))
+    return resolved
+
+
+def _resolved_route_provider_gap_screens(task_dir: Path, state: dict, route_id: str, current_id: str | None) -> set[str]:
+    """Use validated evidence within one route, preserving all historical facts.
+
+    Route flags only permit considering a resolution. Proof comes from selected
+    raw Search/Screen or full-text Compare, with required siblings and queues
+    closed. Other gap kinds retain their existing behavior.
+    """
+    errors: list[str] = []
+    rounds = state["rounds"]
+    # Use the existing exact selected Fetch/Compare provenance and quote checks.
+    task_info = load_json(task_dir / "task_info.json", errors)
+    chain = validate_selected_compare_chain(task_dir, state, task_info, errors) if isinstance(task_info, dict) else None
+    if chain is None or _hard_validation_errors(errors):
+        return set()
+    feature_ids = {f["id"] for f in chain[0].get("atomic_features", []) if isinstance(f, dict) and isinstance(f.get("id"), str)}
+    comparisons: dict[tuple[str, str], dict] = {}
+    for compare, _path, _hash in chain[3]:
+        key = compare.get("task_key")
+        task = state["tasks"].get(key, {})
+        fetch_key = task.get("source_fetch_task_key")
+        fetched = _coverage_selected(task_dir, state, fetch_key) if isinstance(fetch_key, str) else None
+        if not isinstance(key, str) or _coverage_selected(task_dir, state, key) is None or fetched is None:
+            continue
+        fetch, attempt, path = fetched
+        fetch_errors: list[str] = []
+        validate_fetch_attempt(task_dir, path.parent, path, fetch_key, attempt["attempt_id"], attempt, fetch, fetch_errors, state)
+        if not _hard_validation_errors(fetch_errors):
+            comparisons[(compare.get("d_result_file"), compare.get("doc_id"))] = compare
+
+    validated: dict[str, tuple[dict, list[tuple[str, dict, str]]]] = {}
+    for round_id, round_state in rounds.items():
+        if not isinstance(round_state, dict) or round_state.get("gap_route_id") != route_id or round_state.get("retrieval_contract_version") != 4:
+            continue
+        if round_state.get("status") not in {"a_confirmed", "completed"}:
+            continue
+        search_key = round_state.get("search_task_key")
+        search_selected = _coverage_selected(task_dir, state, search_key) if isinstance(search_key, str) else None
+        keys = _m4_round_task_keys(round_state, "screen")
+        if search_selected is None or not keys:
+            continue
+        search, _attempt, _path = search_selected
+        screen_records: list[tuple[str, dict, str]] = []
+        round_errors: list[str] = []
+        cache: dict = {}
+        for key in keys:
+            selected = _coverage_selected(task_dir, state, key)
+            if selected is None:
+                break
+            screen, attempt, path = selected
+            validate_screen_v4_attempt(task_dir, path.parent, path, key, attempt["attempt_id"], state["tasks"][key], attempt, state, screen, round_errors, cache)
+            rel = str(path.relative_to(task_dir))
+            screen_records.append((key, screen, rel))
+        if len(screen_records) == len(keys) and not _hard_validation_errors(round_errors):
+            validated[round_id] = search, screen_records
+    # A Compare keeps its original source pointer when the same publication is
+    # found again. Reuse it by publication ID only after that source round has
+    # passed the same selected Search/Screen validation within this route.
+    source_paths = {rel for _search, screens in validated.values() for _key, _screen, rel in screens}
+    comparisons = {(source, doc): compare for (source, doc), compare in comparisons.items() if source in source_paths}
+    compared_ids = {doc for _source, doc in comparisons}
+    closed: dict[str, tuple[dict, list[tuple[str, dict, str]]]] = {}
+    for round_id, record in validated.items():
+        queues_closed = True
+        for _key, screen, rel in record[1]:
+            required = {item.get("doc_id") for item in screen.get("need_fulltext", []) if isinstance(item, dict)}
+            for fetch_key, fetch_task in state["tasks"].items():
+                if not isinstance(fetch_task, dict) or fetch_task.get("agent") != "fetch":
+                    continue
+                selected_fetch = _coverage_selected(task_dir, state, fetch_key)
+                if selected_fetch is not None and selected_fetch[0].get("d_result_file") == rel:
+                    required.add(selected_fetch[0].get("doc_id"))
+                # A currently running optional Fetch is pending; an unrelated,
+                # unselected historical attempt is not a new queue obligation.
+                for running in state.get("running_tasks", []):
+                    if isinstance(running, dict) and running.get("task_key") == fetch_key and rel in running.get("input_files", []):
+                        queues_closed = False
+            if not required <= compared_ids:
+                queues_closed = False
+        if queues_closed:
+            closed[round_id] = record
+    if current_id is not None and current_id not in closed:
+        return set()
+    # A route with a live round is not resolved merely by a completion flag.
+    if any(isinstance(r, dict) and r.get("gap_route_id") == route_id and r.get("status") not in {"completed", "a_confirmed", "failed", "abandoned", "terminated"} for r in rounds.values()):
+        return set()
+    covered: set[str] = set()
+    closed_sources = {rel for _search, screens in closed.values() for _key, _screen, rel in screens}
+    for (source, _doc), compare in comparisons.items():
+        if source in closed_sources:
+            covered.update(row.get("feature_id") for row in compare.get("feature_matrix", []) if isinstance(row, dict) and row.get("match_status") in {"full", "equivalent"})
+    # For the active route, only its state-owned current round can prove clean
+    # retrieval. Closed historical routes retain their independently validated
+    # completion evidence; dictionary order and round numbers select nothing.
+    witnesses = [closed[current_id]] if current_id is not None else list(closed.values())
+    for search, screens in witnesses:
+        clean = all(not _screen_other_coverage_gap(screen) and screen.get("coverage_gap_exists") is False and screen.get("coverage_complete") is True for _key, screen, _rel in screens)
+        if clean and search.get("status") == "completed" and search.get("accepted") is True and not search.get("query_diagnostics", {}).get("unavailable_positions") and not search.get("runtime_failure"):
+            for query in search.get("search_queries", {}).get("epo", []):
+                if query.get("accepted") is True and query.get("truncated") is False and not query.get("unavailable_positions") and not query.get("continuation_error"):
+                    covered.update(query.get("basis_feature_ids", []))
+
+    resolved: set[str] = set()
+    for round_id, (search, screens) in closed.items():
+        affected: set[str] = set()
+        positions = search.get("query_diagnostics", {}).get("unavailable_positions", [])
+        query_ids = {entry.get("query_id") for entry in positions if isinstance(entry, dict) and entry.get("positions")}
+        queries = {q.get("query_id"): q for q in search.get("search_queries", {}).get("epo", [])}
+        if not query_ids:
+            continue
+        for query_id in query_ids:
+            basis = queries.get(query_id, {}).get("basis_feature_ids")
+            if not is_unique_string_list(basis) or not set(basis) <= feature_ids:
+                break
+            affected.update(basis)
+        else:
+            if affected and affected <= covered:
+                resolved.update(key for key, screen, _rel in screens if not _screen_other_coverage_gap(screen))
+    return resolved
+
+
 def _derive_effective_coverage_gap(task_dir: Path, state: dict, errors: list[str]) -> bool:
     derived = False
+    resolved_provider_screens = _resolved_provider_gap_screens(task_dir, state)
     new_profile = isinstance(state.get("validation_contract"), dict)
     tasks = state.get("tasks") if isinstance(state, dict) else None
     if not isinstance(tasks, dict):
@@ -1642,6 +1824,13 @@ def _derive_effective_coverage_gap(task_dir: Path, state: dict, errors: list[str
             continue
         coverage = result.get("coverage_observations")
         if task.get("agent") in {"screen", "pscreen"}:
+            if task_key in resolved_provider_screens:
+                continue
+            input_search = result.get("input_search")
+            search_key = input_search.get("task_key") if isinstance(input_search, dict) else None
+            search = _coverage_selected(task_dir, state, search_key) if isinstance(search_key, str) else None
+            if search is not None and search[0].get("query_diagnostics", {}).get("unavailable_positions"):
+                derived = True
             if isinstance(coverage, dict) and (result.get("coverage_gap_exists") is True or result.get("search_gap_exists") is True or bool(coverage.get("unsearched_essential_feature_ids") or coverage.get("ungrounded_covered_feature_ids") or coverage.get("narrowing_terms_required_by_all_accepted_queries") or result_has_unavailable_evidence(result))):
                 derived = True
         elif result.get("coverage_gap_exists") is True or result.get("search_gap_exists") is True or (isinstance(coverage, dict) and bool(coverage.get("unsearched_essential_feature_ids") or coverage.get("ungrounded_covered_feature_ids") or coverage.get("narrowing_terms_required_by_all_accepted_queries"))) or (not new_profile and (result.get("re_search_needed") is True or bool(result.get("gap_features_for_search")))):
@@ -11265,6 +11454,14 @@ def _validate_judge_attempt_draft(
             ],
         ],
         errors,
+    )
+    effective_gap = _derive_effective_coverage_gap(task_dir, state, errors)
+    _validate_stage_result(
+        "judge", context["task_key"], result, result_path, errors,
+        coverage_gap=effective_gap,
+        new_profile=isinstance(state.get("validation_contract"), dict),
+        task_dir=task_dir,
+        expected_cutoff=task_info.get("prior_art_cutoff_date"),
     )
     validate_judge_result(
         result_path,

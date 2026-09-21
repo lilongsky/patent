@@ -182,3 +182,9 @@ gap route 的专利 Search v3 只有一个 canonical schema：`input_feature` �
 `patsnap_queries` 的 query scope 必须包含 route、`zh`/`en`、严格 purpose 和排序去重的目标 Feature IDs；term groups 逐值来自 Feature v3，expression source 区分中文、native English、machine translation。每个 P002 evidence 必须是 Go 已验证的 TACD query，`role=materialize` 必须对应 `request.probe=false`、同 query 最后 accepted probe 的 query/hash/cutoff，并使用独立 receipt、bytes 和 inode。
 
 `patsnap_calls` 数组位置就是唯一调用顺序；所有中文 calls 完成后才能有英文 calls。accepted、total、cap、query hash、provider success 和 cutoff 均从一次读取的真实 P002 evidence bytes 推导，不在 Search result 重复保存。无 accepted 只允许真实双语无 accepted 或真实 HTTP/transport/provider error fallback；有 accepted 的同轮不写 EPO search fallback。历史/非 selected M3 gap 保持只读兼容；当前 selected contract-5 gap 的 accepted PatSnap 按 M4 顺序完成 publication-number handoff、EPO `get_patent_abstracts` 内部分批 ≤100、v2 enriched log 后使用 Screen v3，EPO fallback 为 EPO-only v3；novelty/common knowledge 继续 EPO-only 旧功能链。
+
+### Provider 位置缺口的后续解除
+
+直接 EPO v4 的历史 `unavailable_positions` 和 Screen `coverage_gap_exists=true` 保持原样；案件级状态不对历史布尔值作永久 OR。同 route 的权威 round 闭合、所有 Screen selected、全部 need_fulltext 与已启动 optional Fetch/Compare 完成后，受控 `covered_by_preferred_source` 路由可凭有效证据解除 provider 位置缺口：同路由已闭合轮次的 selected 全文 Compare 的 full/equivalent 覆盖受影响 query 的全部 `basis_feature_ids`，或后续同路由完整 accepted Search/clean Screen 覆盖这些目标。必须显式设置 `remaining_feature_ids=[]`。失败、截断、未选中或未完成输入，以及单独修改状态标记，都不能解除；其他独立 coverage 障碍继续保留。Judge draft/publish 与 selected workspace 使用相同当前缺口判断，不改写历史 attempt。
+
+已完成的 route 独立保留解除效力，当前 pointer 切到另一 route 不会使旧缺口复燃。相同公开号再次进入必要全文队列时，可以复用同 route 已核验的 selected Fetch/Compare，保留其原始 `d_result_file`，无需重复全文比对。这里仅解除 direct EPO v4 的 provider 位置缺口；其他来源的缺口和 route 终止理由继续执行原有合同。

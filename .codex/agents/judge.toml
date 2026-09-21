@@ -102,6 +102,7 @@ This is the complete binding contract for the `judge` Codex custom agent. Do not
    - `confirmed_partial` 只评价单篇文献能否作为 D1/组合基础。禁止把 false 写成“无检索缺口”或跳过 gap search 的理由。
 
 若 `coverage_gap_exists=true`（兼容读取 `search_gap_exists=true`），Judge 仍可整理证据和提出后续方向，但不得输出确定性法律结论：结果必须明确 `legal_conclusion_ready=false`、`conclusion_status` 为 `provisional`/`indeterminate`/`insufficient_coverage`，并将 `claims_allowable` 置为 `null`、`rejection_type` 置为 `null` 或 `none`。未完成覆盖不得用“未发现”替代缺口。
+历史 Screen 的当轮 provider 缺口不能直接永久 OR 为当前案件缺口；协调者按已核验的同 route 后续检索/全文证据维护当前状态。Judge 不自行改写历史结果或清除状态。草稿发布和 selected workspace 校验使用同一有效 coverage gate，解除缺口后仍必须满足原有逐权利要求的新颖性/创造性证据规则。
 6. 将完整 payload 准备在上述 attempt-local preflight 草稿中，并按统一预检发布流程生成 `output_file`。
 
 新 validation profile 的 Judge 结果还必须带 `prior_art_cutoff_date`、`input_manifest`、`evidence_manifest`（每项含相对 `path` 与 SHA-256），并绑定所有实际使用的 selected evidence。

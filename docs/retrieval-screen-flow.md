@@ -124,3 +124,16 @@ Screen 负责摘要层相关性分区、`coverage_observations`、`re_search_nee
 - [patent-rounds.md](../.agents/skills/patent-workflow/references/patent-rounds.md) 的当前 v4 Search/Screen 与后续轮规则；
 - [workflow-state.md](../.agents/skills/patent-workflow/references/workflow-state.md) 的 `screen_task_keys`、全文屏障和 `previous_d_result_files` 约束；
 - [coordinator.toml](../.codex/agents/coordinator.toml) 与 [screen.toml](../.codex/agents/screen.toml) 的 agent 输入边界。
+
+### 4. 历史不可用记录与当前案件缺口
+
+Screen 对 `unavailable_positions` 的记录是当轮事实，后续不能改写它。案件级 `coverage_gap_exists` 则表示仍未解决的实质覆盖缺口。当前直接 EPO v4 gap route 可以在证据闭合后解除这类 provider 位置缺口：
+
+- 当前权威 round 和同一路由已完成，路由以 `covered_by_preferred_source` 结束，显式 `remaining_feature_ids=[]`。
+- 涉及的所有 Screen 批次均已选中且通过原始 Search/批次绑定校验；每个 `need_fulltext` 及已经启动的 optional Fetch 均有成功 selected Fetch 和完成的 selected Compare。
+- 同一路由已闭合轮次的完整原文 Compare 对受影响 query 的全部 `basis_feature_ids` 给出经全文核验的 full/equivalent 覆盖；或者后续同 route 的完整 accepted Search 和全部 clean Screen 覆盖这些目标。失败、截断或未完成的补检不构成解除依据。
+- 未检索目标、无依据的 covered 声明、额外收窄、其他 unavailable/unassessed 等独立障碍仍保留。普通单篇 Compare 的 missing/partial 不自动产生新的检索缺口。
+
+协调者保留历史文件，只在这些条件成立后更新当前 state。仅改 route/coverage 布尔值不能解除缺口。Judge 的草稿发布与 selected 案件校验使用同一判断：缺口仍在时只允许 provisional/indeterminate/insufficient_coverage 结论；缺口已解除时再执行原有新颖性、创造性证据规则。
+
+已完成的 route 独立保留解除效力，当前 pointer 切到另一 route 不会使旧缺口复燃。相同公开号再次进入必要全文队列时，可以复用同 route 已核验的 selected Fetch/Compare，保留其原始 `d_result_file`，无需重复全文比对。这里仅解除 direct EPO v4 的 provider 位置缺口；其他来源的缺口和 route 终止理由继续执行原有合同。
