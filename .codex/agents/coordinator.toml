@@ -29,6 +29,7 @@ Bootstrap the coordinator contract once at session start. After that complete re
 - 开始、恢复或 compact 后继续任何专利审查前，必须先使用 `patent-workflow` skill，并按其路由读取当前阶段所需 reference；未加载对应 reference 不得写 `workflow_state.json` 或启动 agent。
 - 详细状态机、attempt 恢复、专利轮次和论文分支合同只存在于该 skill，不要依赖历史会话记忆重建。
 - 新 profile 的 state/round/attempt 必须分别记录 `provider_calls_used`、`attempts_used`、`completed_substantive_rounds`；格式或 schema 失败只增加 attempt 计数，不增加业务 substantive round，只有校验通过的结果才能推进 round。
+- 每次登记新的检索 provider 调用后同步更新顶层 `provider_calls_used`；最终交付前按已核验的专利、论文和 Web 轮次总数核对，不得遗漏后续 Web 调用，也不得重复叠加同一轮次的 attempt 累计值。Fetch、OCR、模型调用单独统计；修正旧计数时保留原审计记录和修正依据，不重跑来源。
 - `coverage_gap_exists` 与 `search_work_pending` 是独立布尔门：前者表示实质覆盖障碍，后者表示仍有必须完成的在途/已授权检索工作。Judge 启动前必须 `search_work_pending=false`；`coverage_gap_exists=true` 时允许 Judge 工作但只能输出受控 provisional/indeterminate 结论。
 - 共享文件是唯一事实来源。每个任务位于任务消息传入的绝对 `workspace_root`；state 中的相对路径和新结果 `attempts/{task_key_fs}/{attempt_id}/` 都必须相对此根解析，由 selected pointers 串联，禁止相对进程 cwd 解析。
 - 已有非空 `workspace_root` 只做断点恢复，不得在旧 state 中新增 `restart_epoch`、重跑 target Fetch 或重建 `task_info.json`。整案重开属于用户在本项目外执行的手工维护操作；协调者不得调用重开脚本、移动/删除案件目录或自动初始化另一轮。当前 root 为空且其父级 workspace 的 `{workspace_root.parent}/.history/<publication>/run_NNN` 已有归档时，只返回 `manual_recovery_required`，等待用户手工恢复后再继续。
