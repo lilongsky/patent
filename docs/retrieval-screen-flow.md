@@ -1,6 +1,6 @@
 # 检索到摘要筛选的使用说明
 
-本文说明带有 `epo_candidate_policy: "screen_batches_320_v1"` 标记的现代 v2/v4 Search → Screen 流程。入口是已选中的 claim-only Feature v3；`novelty_search` 仍可使用现代 v2，contract-5 patent `gap_search` 使用直接 EPO v4。没有该 policy 标记的历史 v2/v3 结果继续按各自合同只读兼容，不在本流程中迁移。
+本文说明带有 `epo_candidate_policy: "screen_batches_320_v1"` 标记的现代 v2/v4 Search → Screen 流程。入口是已选中的 claim-only Feature v3；`novelty_search` 仍可使用现代 v2，contract-5 patent `gap_search` 使用直接 EPO v4。现代 v2 `novelty_search` / `common_knowledge_evidence` 只能通过显式来源指针作为后续 v4 provider-gap route 的起点，历史 artifact 保持不可变。没有该 policy 标记的历史 v2/v3 结果继续按各自合同只读兼容，不在本流程中迁移。
 
 ## 固定边界
 
@@ -47,7 +47,7 @@ flowchart TD
 
 ### 1. Feature 到 Search
 
-现代 v2/v4 Search 都只能围绕已选 Feature 的 claim-only 特征和当前 route 生成查询，保留每条查询的目的、目标特征和 semantic handoff。Search agent 负责查询词、CQL 和是否有技术理由续取；coordinator 负责整轮预算、provider-call 账本和调度。Search 不因命中总数自动宣称覆盖，也不能改写 Screen 的相关性结论。
+现代 v2/v4 Search 都只能围绕已选 Feature 的 claim-only 特征和当前 route 生成查询，保留每条查询的目的、目标特征和 semantic handoff。现代 v2 原 Search attempt 的 `input_files` 必须包含当前 selected Feature 路径；若该轮后来作为 provider-gap origin，原 query 的 `basis_feature_ids` 还必须属于 route target，并由后续 v4 闭合证据覆盖。Search agent 负责查询词、CQL 和是否有技术理由续取；coordinator 负责整轮预算、provider-call 账本和调度。Search 不因命中总数自动宣称覆盖，也不能改写 Screen 的相关性结论。
 
 下面的命令示例**仅适用于 contract-5 `gap_search` 的直接 EPO v4**。它的 raw evidence 先写入当前 Search attempt 的 `evidence/`，然后由已有 assembler 生成草稿。现代 v2（包括仍可使用现代 v2 的 `novelty_search`）按该 role 原有的草稿、校验和发布合同执行，不调用这个 v4 assembler。
 
@@ -98,7 +98,7 @@ python3 scripts/prepare_screen_batch.py \
 
 ### 3. Screen、全文和下一轮
 
-Screen 负责摘要层相关性分区、`coverage_observations`、`re_search_needed` 及重搜方向建议。它可以把摘要代理线索放入 `optional_fulltext`，但不能把摘要线索写成全文事实或法律结论。Screen 不能修改 Search raw、候选顺序、provider total、公开日或 Feature。 全文探索的“两篇”是 coordinator 的取全文预算，不是 Screen 的相关线索数量上限；有权利要求依据的技术子链或关联代理线索可以保留为低相关，不能为压到两篇而改判不相关。
+Screen 负责摘要层相关性分区、`coverage_observations`、`re_search_needed` 及重搜方向建议。它可以把摘要代理线索放入 `optional_fulltext`，但不能把摘要线索写成全文事实或法律结论。Screen 不能修改 Search raw、候选顺序、provider total、公开日或 Feature。检索完成依据 不以 advisory `coverage_complete` 标签为依据，而以 validated raw、observations 和 queue closure 为依据；方向字段 `re_search_needed`、`gap_features_for_search` 本身不额外升级 material gap，`novelty_stop_blocker` 仍是独立质量/终止屏障，`search_work_pending` 仍是独立门。全文探索的“两篇”是 coordinator 的取全文预算，不是 Screen 的相关线索数量上限；有权利要求依据的技术子链或关联代理线索可以保留为低相关，不能为压到两篇而改判不相关。
 
 部分 Screen 批次先完成并通过校验时，可以先在正常 state 事务中选择并保存该批；若已选结果显示覆盖障碍，同次或随后事务必须将 `coverage_gap_exists` 同步为 `true`，不能保留为 `false`。这只是中间进度；不得仅因单批缺口就把 `search_work_pending` 从 `false` 改为 `true`、建立下一轮 gap route 或启动下一轮 Search；下一轮派发仍须等待全部兄弟批次 selected 和全文确认。
 
@@ -132,8 +132,9 @@ Screen 对 `unavailable_positions` 的记录是当轮事实，后续不能改写
 - 当前权威 round 和同一路由已完成，路由以 `covered_by_preferred_source` 结束，显式 `remaining_feature_ids=[]`。
 - 涉及的所有 Screen 批次均已选中且通过原始 Search/批次绑定校验；每个 `need_fulltext` 及已经启动的 optional Fetch 均有成功 selected Fetch 和完成的 selected Compare。
 - 同一路由已闭合轮次的完整原文 Compare 对受影响 query 的全部 `basis_feature_ids` 给出经全文核验的 full/equivalent 覆盖；或者后续同 route 的完整 accepted Search 和全部 clean Screen 覆盖这些目标。失败、截断或未完成的补检不构成解除依据。
+- 若 provider gap 起源于现代 v2 `novelty_search` / `common_knowledge_evidence`，`source_files` 必须指向 selected 原 v2 Screen，或指向完整验证的 selected Compare 且该 Compare 的 `d_result_file` 回指该 Screen；原 v2 所有兄弟 Screen、required Fetch/Compare queues 均须完成并 selected。仅共享 Feature ID 或 route 标志不能建立 origin。
 - 未检索目标、无依据的 covered 声明、额外收窄、其他 unavailable/unassessed 等独立障碍仍保留。普通单篇 Compare 的 missing/partial 不自动产生新的检索缺口。
 
-协调者保留历史文件，只在这些条件成立后更新当前 state。仅改 route/coverage 布尔值不能解除缺口。Judge 的草稿发布与 selected 案件校验使用同一判断：缺口仍在时只允许 provisional/indeterminate/insufficient_coverage 结论；缺口已解除时再执行原有新颖性、创造性证据规则。
+协调者保留历史文件，只在这些条件成立后更新当前 state。仅改 route/coverage 布尔值不能解除缺口。Judge 的草稿发布与 selected 案件校验使用同一判断：缺口仍在时只允许 provisional/indeterminate/insufficient_coverage 结论；缺口已解除时再执行原有新颖性、创造性证据规则。`search_work_pending` 仍独立控制在途或已授权检索工作，不能由方向提示字段单独改写。
 
 已完成的 route 独立保留解除效力，当前 pointer 切到另一 route 不会使旧缺口复燃。相同公开号再次进入必要全文队列时，可以复用同 route 已核验的 selected Fetch/Compare，保留其原始 `d_result_file`，无需重复全文比对。这里仅解除 direct EPO v4 的 provider 位置缺口；其他来源的缺口和 route 终止理由继续执行原有合同。

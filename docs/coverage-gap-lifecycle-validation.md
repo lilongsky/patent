@@ -94,7 +94,7 @@ publication-number workflows, candidate budget, or call ceiling:
 The test's local raw evidence does not represent a provider benchmark and does
 not justify a recall or performance percentage.
 
-## Baseline comparison and regression results
+## First review baseline comparison and regression results
 
 The same final fourteen lifecycle tests were run against an archived checkout of
 merge base `7e1f50d` and the repair. The base produced **7 passed / 7 failed**;
@@ -112,8 +112,8 @@ not import errors or incomplete-fixture exceptions:
   Search availability diagnostics (the older whole-workspace Screen validator
   already rejected those booleans).
 
-Final full-suite validation, including both new lifecycle files and the updated
-role instructions, passed: **1149 passed, 1 skipped, 801 subtests passed**,
+First-delivery full-suite validation, including both original lifecycle files
+and the updated role instructions, passed: **1149 passed, 1 skipped, 801 subtests passed**,
 50.71 seconds. An earlier existing-suite run also passed 1135 tests and 796
 subtests; the final command below excludes nothing. The fourteen focused
 lifecycle tests passed separately with five subtests.
@@ -144,3 +144,61 @@ The implementation and contract references are
 `.agents/skills/patent-workflow/references/patent-rounds.md`, and
 `docs/retrieval-screen-flow.md`. This proves the specific workflow improvement;
 it does not measure production patent recall or provider performance.
+
+## Second review: modern v2 origins and clean-witness gates
+
+The second review extends the same selected-workspace gate to a provider gap
+that originated in a selected modern v2 `novelty_search` or
+`common_knowledge_evidence` round. A later v4 route must name the selected v2
+Screen in `source_files`, or name a fully validated selected Compare whose
+`d_result_file` points back to that Screen. The v2 Search attempt must include
+the current selected Feature path in `input_files`; each origin query's
+`basis_feature_ids` must be within the route target, and the v4 closure must
+provide the required coverage evidence. All v2 sibling Screens and required
+Fetch/Compare queues must be selected and closed. Historical v2 artifacts are
+not rewritten.
+
+For the P2 clean witness, `coverage_complete` is advisory. The gate relies on
+validated raw Search evidence, Screen observations, and queue closure. The
+direction-only fields `re_search_needed` and `gap_features_for_search` do not
+by themselves upgrade a material coverage gap; `novelty_stop_blocker` remains
+an independent quality/termination barrier. The independent
+`search_work_pending` barrier remains unchanged.
+
+The final second-review full suite passed **1164 tests, 1 skipped, 809
+subtests**, in 59.39 seconds, including the role instructions and all original
+page-integrity and lifecycle regressions. No Go source or tests changed in this
+revision; the uncached Go result and build recorded above still cover that code.
+
+The added tests exercise both origin pointers (selected v2 Screen and selected
+Compare pointing back to it), clean Search resolution when Compare is genuinely
+`missing`, unchanged historical v2 bytes, unrelated sources, incomplete target
+coverage, missing Feature input binding, unselected siblings and required queues.
+The v2 fixture's three expression tracks all have actual accepted raw evidence;
+the unavailable position is retained only in its affected query.
+
+The advisory fixture uses a full `validation_contract` profile and ledger counts
+derived from its selected Search results and registered attempts. With the older
+Compare genuinely `missing`, missing/false/wrong-type `coverage_complete` labels
+all pass real Judge init, `no_prior_art` draft, publish, selection and whole-case
+validation. Direction-only suggestions do not create a material gap; actual
+unsearched, ungrounded and continuation-failure evidence still blocks closure.
+`novelty_stop_blocker` retains its separate quality/termination role.
+
+Against the archived first PR head `c5c5550`, the exact new v2-origin suite ran
+10 tests and failed three assertions (the positive closure/publish cases). The
+new advisory suite ran five tests and failed seven assertions, including label
+subtests. These are expected behavior failures, not setup/import errors. The
+repair passes all 15 added tests, including eight advisory subtests.
+
+```sh
+python3 -m unittest tests.test_coverage_gap_v2_origin \
+  tests.test_coverage_gap_advisory -q
+uv run --no-project --with pytest --with requests --with httpx \
+  --with markdownify --with warcio python -m pytest tests -q
+```
+
+For independent reproduction, archive `c5c5550` separately and copy only
+`tests/test_coverage_gap_v2_origin.py` and `tests/test_coverage_gap_advisory.py`
+from this revision into its `tests/` before running the first command. The
+original two lifecycle files are already present at that baseline.

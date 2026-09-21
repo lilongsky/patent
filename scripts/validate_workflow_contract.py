@@ -1652,11 +1652,10 @@ def _screen_other_coverage_gap(result: dict) -> bool:
         not isinstance(coverage, dict)
         or any(coverage.get(field) for field in (
             "unsearched_essential_feature_ids", "ungrounded_covered_feature_ids",
-            "narrowing_terms_required_by_all_accepted_queries", "gap_features_for_search",
+            "narrowing_terms_required_by_all_accepted_queries",
         ))
-        or result.get("re_search_needed") is True
         or result.get("search_gap_exists") is True
-        or bool(result.get("novelty_stop_blocker"))
+        or result.get("novelty_stop_blocker") is True
         or result_has_unavailable_evidence(result)
     )
 
@@ -1700,8 +1699,10 @@ def _resolved_route_provider_gap_screens(task_dir: Path, state: dict, route_id: 
     if chain is None or _hard_validation_errors(errors):
         return set()
     feature_ids = {f["id"] for f in chain[0].get("atomic_features", []) if isinstance(f, dict) and isinstance(f.get("id"), str)}
+    route = state["gap_source_routes"][route_id]
+    origin_sources = set(route.get("source_files", []))
     comparisons: dict[tuple[str, str], dict] = {}
-    for compare, _path, _hash in chain[3]:
+    for compare, compare_path, _hash in chain[3]:
         key = compare.get("task_key")
         task = state["tasks"].get(key, {})
         fetch_key = task.get("source_fetch_task_key")
@@ -1713,28 +1714,51 @@ def _resolved_route_provider_gap_screens(task_dir: Path, state: dict, route_id: 
         validate_fetch_attempt(task_dir, path.parent, path, fetch_key, attempt["attempt_id"], attempt, fetch, fetch_errors, state)
         if not _hard_validation_errors(fetch_errors):
             comparisons[(compare.get("d_result_file"), compare.get("doc_id"))] = compare
+            # A route may be opened by either its selected Screen or the
+            # selected Compare which retains that Screen's source pointer.
+            if compare_path in origin_sources and isinstance(compare.get("d_result_file"), str):
+                origin_sources.add(compare["d_result_file"])
 
     validated: dict[str, tuple[dict, list[tuple[str, dict, str]]]] = {}
     for round_id, round_state in rounds.items():
-        if not isinstance(round_state, dict) or round_state.get("gap_route_id") != route_id or round_state.get("retrieval_contract_version") != 4:
+        if not isinstance(round_state, dict) or round_state.get("status") not in {"a_confirmed", "completed"}:
             continue
-        if round_state.get("status") not in {"a_confirmed", "completed"}:
+        version = round_state.get("retrieval_contract_version", 2)
+        v2_origin = version == 2 and round_state.get("epo_candidate_policy") == EPO_CANDIDATE_POLICY_SCREEN_BATCHES
+        if not v2_origin and not (version == 4 and round_state.get("gap_route_id") == route_id):
             continue
         search_key = round_state.get("search_task_key")
         search_selected = _coverage_selected(task_dir, state, search_key) if isinstance(search_key, str) else None
         keys = _m4_round_task_keys(round_state, "screen")
         if search_selected is None or not keys:
             continue
-        search, _attempt, _path = search_selected
-        screen_records: list[tuple[str, dict, str]] = []
+        search, search_attempt, search_path = search_selected
         round_errors: list[str] = []
+        if v2_origin:
+            selected_screens = [_coverage_selected(task_dir, state, key) for key in keys]
+            # Initial novelty/common-knowledge rounds have no gap_route_id.
+            # Follow explicit route source pointers, never shared feature IDs
+            # alone, and keep their complete sibling/queue obligations.
+            if not any(selected is not None and str(selected[2].relative_to(task_dir)) in origin_sources for selected in selected_screens):
+                continue
+            if str(chain[1].relative_to(task_dir)) not in search_attempt.get("input_files", []):
+                continue
+            _m4_authoritative_round(state, search_key, "search", search_path, search, round_errors)
+            validate_search_result(search_path, search, round_errors)
+        screen_records: list[tuple[str, dict, str]] = []
         cache: dict = {}
         for key in keys:
             selected = _coverage_selected(task_dir, state, key)
             if selected is None:
                 break
             screen, attempt, path = selected
-            validate_screen_v4_attempt(task_dir, path.parent, path, key, attempt["attempt_id"], state["tasks"][key], attempt, state, screen, round_errors, cache)
+            if v2_origin:
+                require(screen.get("retrieval_contract_version") == 2 and screen.get("task_key") == key and screen.get("attempt_id") == attempt["attempt_id"], f"{path}: v2 coverage origin must match its selected identity", round_errors)
+                _m4_authoritative_round(state, key, "screen", path, screen, round_errors)
+                _m4_validate_v2_screen_candidates(task_dir, path, state, attempt, screen, round_errors, round_state=round_state)
+                validate_screen_result(path, screen, round_errors)
+            else:
+                validate_screen_v4_attempt(task_dir, path.parent, path, key, attempt["attempt_id"], state["tasks"][key], attempt, state, screen, round_errors, cache)
             rel = str(path.relative_to(task_dir))
             screen_records.append((key, screen, rel))
         if len(screen_records) == len(keys) and not _hard_validation_errors(round_errors):
@@ -1780,7 +1804,7 @@ def _resolved_route_provider_gap_screens(task_dir: Path, state: dict, route_id: 
     # completion evidence; dictionary order and round numbers select nothing.
     witnesses = [closed[current_id]] if current_id is not None else list(closed.values())
     for search, screens in witnesses:
-        clean = all(not _screen_other_coverage_gap(screen) and screen.get("coverage_gap_exists") is False and screen.get("coverage_complete") is True for _key, screen, _rel in screens)
+        clean = all(not _screen_other_coverage_gap(screen) and screen.get("coverage_gap_exists") is not True for _key, screen, _rel in screens)
         if clean and search.get("status") == "completed" and search.get("accepted") is True and not search.get("query_diagnostics", {}).get("unavailable_positions") and not search.get("runtime_failure"):
             for query in search.get("search_queries", {}).get("epo", []):
                 if query.get("accepted") is True and query.get("truncated") is False and not query.get("unavailable_positions") and not query.get("continuation_error"):
@@ -1800,7 +1824,7 @@ def _resolved_route_provider_gap_screens(task_dir: Path, state: dict, route_id: 
                 break
             affected.update(basis)
         else:
-            if affected and affected <= covered:
+            if affected and affected <= covered and affected <= set(route.get("target_feature_ids", [])):
                 resolved.update(key for key, screen, _rel in screens if not _screen_other_coverage_gap(screen))
     return resolved
 
@@ -1828,6 +1852,11 @@ def _derive_effective_coverage_gap(task_dir: Path, state: dict, errors: list[str
                 continue
             input_search = result.get("input_search")
             search_key = input_search.get("task_key") if isinstance(input_search, dict) else None
+            if result.get("retrieval_contract_version") == 2:
+                binding_errors: list[str] = []
+                binding = _m4_authoritative_round(state, task_key, "screen", path, result, binding_errors)
+                if binding is not None and not binding_errors:
+                    search_key = binding[1].get("search_task_key")
             search = _coverage_selected(task_dir, state, search_key) if isinstance(search_key, str) else None
             if search is not None and search[0].get("query_diagnostics", {}).get("unavailable_positions"):
                 derived = True
