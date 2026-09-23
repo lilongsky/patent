@@ -1,63 +1,69 @@
 # Autonomous Patent Review System（基于 Codex 原生 custom agents 的自动化专利审查系统）
 
-当前版本：v2.4.0（2026-08-12）
+当前产品版本：v2.4.0（2026-08-12）。当前 workflow state protocol：schema 3、contract 7。九角色 root-review chain 的新 attempt 使用 contract 7；独立 Reply 与 proactive-amendment 路由仍明确使用 contract 6。
 
-运行策略更新（2026-09-10）：**PatSnap 持续停用，后续不再调用。** 项目和角色 MCP 开关保持关闭，统一启动入口拒绝启动 PatSnap；下文 PatSnap 集成说明仅作历史记录。当前 contract-5 专利 gap 已迁移为直接 EPO Search/Screen v4：state round marker 为 `4`，Search 使用 `scripts/assemble_search_v4_draft.py`，raw evidence 使用 EPO `evidence_schema_version: 3`。历史 v2/v3 结果仍可只读验证，但不能作为当前 gap 选择；新请求到达历史 PatSnap 路径时在 checkpoint 报 `PATSNAP_RETIRED`，不得伪造 provider error、重试或重启。EPO novelty/common-knowledge、按公开号获取全文、回案既有文献复核不依赖 PatSnap。详见 [CN116127932A 链路排查](docs/CN116127932A-workflow-investigation.md)。
+PatSnap 已退出在线工作流，不能重新启用或绕过禁用状态。当前 EPO patent-gap Search/Screen 使用直接 EPO v4 与 evidence schema 3；这些检索合同独立于顶层 state contract 7。历史 state 与 attempts 保留原版本，按其版本只读兼容。EPO novelty/common-knowledge 检索、按公开号 Fetch、论文检索和回案复核仍可使用。
 
-本项目是一个基于 **Codex custom agents** 的多 subagent 专利审查流水线，支持专利与论文检索、全文获取、特征比对、新颖性/创造性判断、正式报告，以及对既有审查意见的回案答复。流程以不可变 attempt、selected pointer 和机器校验支持断点恢复，案卷材料可限定为仅本地处理。
+本项目使用 Codex custom agents 完成专利与论文检索、全文获取、特征比对、新颖性/创造性判断、报告和回案答复。协调者对用户任务、进度、结果接受和交付负责；通常委派专业角色，也可使用同一业务角色方法亲自接管。接管记录执行者身份，不声称进行独立盲审。完整行为见 [Coordinator and agent contract v7](docs/design/coordinator-v7.md) 与 [shared agent contract](.agents/skills/patent-workflow/references/agent-contract-v7.md)。
 
 ## 核心能力
 
-- **语义化 subagent**：协调者按职责调用 `feature`、`search`、`screen`、`fetch`、`compare`、`judge`、`report`、`paper` 和 `pscreen`。
-- **按职责固定路由**：每个角色固定请求 `patent.<role>` ccLoad 别名；别名是稳定业务合同，ccLoad 按配置的渠道优先级执行有意设计的跨模型、跨供应商降级。Agent 不替换角色别名，仓库不保存 provider 凭据。
-- **可执行协调者配置**：主会话使用 `.codex/agents/coordinator.toml`，其余 12 个角色使用同目录自包含 TOML；根 `AGENTS.md` 只保留所有 agent 共享的不变量。
-- **专用 Skill 隔离**：协调者按阶段加载 `patent-workflow`；`fetch` 只加载单文献 `fetch-document`，不把协调器状态机注入普通 subagent 上下文。
-- **案件根与材料来源分离**：新审查默认使用当前 checkout 的 `workspace/<目标公开号>`，由协调者确定绝对 `workspace_root` 后传给各 subagent。用户提供的参考文件路径只作为导入来源，不能将其父目录当作案件根。协调者通过该根下的 `workflow_state.json` 和各 subagent 结果文件恢复进度。
-- **明确初始化合同**：`fetch` 生成并选中目标正文和著录结果后，协调者运行 `python3 scripts/build_task_info.py --workspace-root "{workspace_root}"`，从 selected 全文原子创建含完整 claims、来源 SHA-256、`YYYYMMDD` 日期边界和 target Fetch 绑定的 `task_info.json`；helper/合同校验失败或 cutoff 未确认时停止检索。
-- **严格 CDFA 轮次**：专利检索按 `search -> screen -> fetch -> compare` 完成；单篇 `fetch` 校验成功后立即启动该篇 `compare`，同轮任务可交错并发，全部汇合后再决定是否补检。
-- **直接 EPO gap v4**：当前 contract-5 patent gap 使用 state-owned `current_patent_gap_round_id` 和 marker `4`，Search 只调用 EPO 并将每条 `SearchOutput` 以 query/request/raw hash 绑定到 Search v4；Screen 只消费 selected EPO evidence，历史 v2/v3/PatSnap enrichment 继续保留为兼容读取。
-- **受约束的全文获取**：`fetch` 每个 attempt 只处理一篇文献；用户提供的本地 PDF 只走 PaddleOCR-VL 和一次 DeepSeek-OCR-2 备用，在线文献按 Google Patents、其他公开来源、EPO fallback 的顺序获取，永不调用 PatSnap，CN 公开号不调用 EPO 全文。结果由机器生成模板并在选中前校验，所有路径都必须定位于绝对 `workspace_root` 内。
-- **按缺口动态选择来源**：Feature 的整体建议控制 novelty/default 顺序；gap search 根据当时实际缺失特征判断更可能出现于论文还是专利，首选来源仍有缺口时自动切换后备来源。
-- **claim-only 检索输入**：Search 只把 Feature 的英文翻译、同义词和机器翻译变体作为 retrieval-only 召回素材；Compare/Judge 不把这些扩展当法律特征。
-- **论文证据命名空间**：论文逻辑 ID 使用 `NPL:{external_doc_id}`，文件名使用 `NPL_{external_doc_id}`，避免与专利文献冲突。
-- **外部文献接入**：若 `prior_art_literature.json` 存在，`judge` 会按 cutoff 和证据层级重新核验。
-- **CF 法律边界**：Feature 的英文翻译/同义词仅供 Search 召回；Compare 的 `feature_text` 必须逐字等于 `claim_quote`，Judge 只读取已验证 Compare 和逐项 `claim_results`，不把多文献特征并集自动等同创造性结论。
-- **轻量可读报告输出**：`report` agent 按权利要求和 necessary F 在案件级 attempt 内直接生成中文 Markdown，逐项展示结论、逐字原文、忠实概括和无可定位原文；协调者在 running attempt 已登记 marker 且 attempt-local `report.json` 已准备后，运行 `scripts/prepare_report_manifest.py` 从 state 的 selected Judge 机械规范化绑定，再校验 attempt-local draft、manifest/evidence manifest 和 selected Judge 后，原子发布根 `report.md` / `report.json`，再选择该 report attempt。
-- **最终报告后续检索建议**：协调者依据 selected claim-only Feature、Compare、Judge 和已完成的检索状态，使用固定的 `report.json.follow_up_search` 接口准备可选人工线索，再将同一 payload 传给 `report`；`report` 只在 `required=true` 时于检索历史后按目的展示中英文表达式，不自动执行建议。终局驳回或仅剩公知常识时省略；非驳回且没有可用 Compare（由 selected Judge 的 `no_prior_art`、逐项 `compare_doc_ids` 与 selected 输出共同确定，含 provisional/null 结论）时触发，普通技术缺口在补充检索后仍未填补时也触发；平行方法/装置/系统/载体项沿用现有 Feature 检索范围。
-- **回案答复**：可选分支在本地不可变导入前次通知书、申请人意见和权利要求，按需复用或重审既有 D1/D2，不改变普通审查结果，也不自动启动完整审查。
-- **主动补正一期**：独立于 `reply_rounds` 接收成对公开文本 PDF 与完整修改后权利要求；公开文本提供著录信息/说明书依据，修改后 claims 是主链唯一权利要求依据。输入、attempt、selected pointer 均按 SHA-256 绑定；一期明确记录 `article_33.status = "not_reviewed"`，不作超范围判断。
+- **当前意图与义务**：协调者记录最新用户意图，把材料处置、检索、证据分析和交付变成可追踪义务。用户要求“全部处理”时逐项记录处置；任务完成和证据是否足以形成确定结论分开报告。
+- **v7 状态操作**：新 root-review state 使用 `schema_version: 3`、`contract_version: 7`；九角色链的新 attempt 与 running marker 固定写 `contract_version: 7`。协调者通过 `scripts/coordinator_action.py` 的 `inspect`、`record-intent`、`register-material`、`register-candidate`、`start`、`accept`、`settle`、`intervene` 和受检 `migrate` 管理状态和结果。各 action 的真实字段与三种 provenance / 九角色入口示例见 [Coordinator Actions v7](.agents/skills/patent-workflow/references/coordinator-actions-v7.md)。
+- **执行者与业务角色分开**：`executor.mode` 记录由 specialist 或 coordinator 执行；`task.agent` 保持业务角色。运行时 ID 只记录真实 Codex 执行，结束后的接管使用新 attempt。
+- **九个主链角色**：`feature` 保持 claim-only；`search` 保留 provider raw receipt；`fetch` 核验文献身份、全文和公开日期；`compare` 以逐字引文和精确位置支撑比对；`judge` 作法律判断；`report` 忠实呈现 selected 证据和结论；`screen`、`paper`、`pscreen` 按各自方法提供候选筛选与论文检索。
+- **材料来源、用途与身份分离**：同一份 exact 导入可有多种用途；引用候选保留来源 ID、精确位置、原摘录和独立身份核验。材料不会因被导入或被引用而自动成为 prior art、NPL、公知常识证据或 Compare 来源。
+- **自主引用处置**：一般“可以参考”允许协调者按相关性筛选并说明处置；明确“全部”时每个输入项目都要有处置。歧义只阻塞对应项目，其他义务继续。
+- **直接来源不伪装检索**：用户直接指定的 publication ID、材料引用和检索所得文献保留不同 provenance 与 purpose。直接 Fetch 不会生成虚假的 Search、Screen、PScreen 或 WebSearch 记录；新增材料权限也不跳过正常覆盖检索。
+- **不可变结果与失效传播**：每个 attempt 固定合同版本；validator 通过后才接受和选择结果。新增全文分析会使依赖它的 Judge/Report 结果过期；迟到结果不覆盖较新的 selected 结果。
+- **回案与主动补正**：既有答复分支和主动补正保留各自的法律任务方法，使用共享执行接口，不自动触发完整审查或混入普通审查结果。
+
+已有 v7 案件的最小状态查询示例（新案先按 bootstrap reference 初始化 state）：
+
+```sh
+python3 scripts/coordinator_action.py \
+  --state "/absolute/path/to/workspace/CN123456789A/workflow_state.json" inspect
+python3 scripts/coordinator_action.py \
+  --state "/absolute/path/to/workspace/CN123456789A/workflow_state.json" \
+  record-intent --payload-json '{"instruction":"审查当前权利要求并报告检索结论"}'
+```
+
+动作顺序、payload 和返回 dispatch 见 [Coordinator Actions v7](.agents/skills/patent-workflow/references/coordinator-actions-v7.md)。
+已实现的检索与论文干预包括 `record_retrieval_artifacts` / `record_paper_artifacts`、`register_gap_route`、`plan_screen_batches`、`close_round` / `close_paper_round`，以及 Web round 的登记、receipt 和关闭。`end_local_execution` 只保留经验证的失败官方结果/hash，不选择失败结果；成功必须走 `accept`。意图中显式 `requested_actions` 会替换对应范围的用户明确义务，省略时继承。Report dispatch 冻结当前材料、义务和证据上下文；这些内容在 dispatch 后或选中后变化都会使 Report 失效。
 
 ## Subagent 分工
 
-| 当前 Codex 角色 | ccLoad 路由别名 | 职责 |
+| Codex 角色 | ccLoad 路由别名 | 职责 |
 | --- | --- | --- |
-| `coordinator` | `patent.coordinator` | 调度、状态控制、断点恢复和最终报告 |
-| `feature` | `patent.feature` | 按原文锚点拆解权利要求并生成 retrieval-only 检索素材 |
-| `search` | `patent.search` | 设计并执行直接 EPO Search v4（历史 v2/v3 PatSnap evidence 只读兼容），输出检索结果 |
-| `screen` | `patent.screen` | 摘要初筛，判断 `need_fulltext` / `optional_fulltext` / `not_relevant` |
-| `fetch` | `patent.fetch` | 获取目标专利、候选专利、论文 DOI 或外部文献全文 |
-| `compare` | `patent.compare` | 基于全文做逐特征比对和 A 确认 |
-| `judge` | `patent.judge` | 终审新颖性/创造性，必要时请求公知常识证据 |
-| `report` | `patent.report` | 汇集 selected feature、compare 和 judge，直接生成最终中文 Markdown |
-| `paper` | `patent.paper` | AMiner 论文检索并补 DOI / `abstract_slice` |
-| `pscreen` | `patent.pscreen` | 只读论文 enriched log 做摘要初筛 |
-| `amendment-review` | `patent.amendment-review` | 回案权利要求权威性、第 33 条、清楚性/支持性和实质修改门 |
-| `reply-review` | `patent.reply-review` | 判断申请人主张及证据复用路线，给出 final outcome |
-| `reply` | `patent.reply` | 将 selected 结论写为正式回案 Markdown |
+| `coordinator` | `patent.coordinator` | 维护意图、调度和监督各阶段，接受结果并交付 |
+| `feature` | `patent.feature` | 按权利要求原文拆分特征和检索素材 |
+| `search` | `patent.search` | 执行专利检索并保留 raw receipt |
+| `screen` | `patent.screen` | 按注册候选摘要进行专利初筛 |
+| `fetch` | `patent.fetch` | 核验并获取单篇文献全文 |
+| `compare` | `patent.compare` | 逐特征比对全文并提供可定位引用 |
+| `judge` | `patent.judge` | 基于 selected Compare 与证据进行法律判断 |
+| `report` | `patent.report` | 忠实写作 selected 结果 |
+| `paper` | `patent.paper` | 检索论文并补齐筛选元数据 |
+| `pscreen` | `patent.pscreen` | 对论文候选作摘要初筛 |
+| `amendment-review` | `patent.amendment-review` | 审查回案修改与当前权利要求 |
+| `reply-review` | `patent.reply-review` | 复核申请人主张与可复用证据路线 |
+| `reply` | `patent.reply` | 根据 selected 回案结论起草正式答复 |
 
 ## 规则文件
 
 | 文件 | 用途 |
 | --- | --- |
-| `AGENTS.md` | 所有 agent 共享的 workspace、attempt 与 selected-pointer 不变量 |
-| `.codex/agents/` | coordinator 与 12 个专业 Codex custom agent 的自包含业务合同 |
-| `.agents/skills/patent-workflow/` | 协调者按需加载的 state、attempt、专利轮次和论文分支合同；普通 subagent 不继承 |
-| `.agents/skills/patent-workflow/references/web-search-fallback.md` | contract-6 MiniMax WebSearch 最后来源、receipt、Fetch/Compare 绑定和迁移规则 |
-| `.agents/skills/fetch-document/` | `fetch` 按文献类型加载的单文献获取合同、结果模板和校验器 |
-| `.agents/skills/patent-evidence-output/` | 外部现有技术、公知常识与最终报告的显式 reference 路由 |
-| `.agents/skills/patent-evidence-output/references/external-prior-art.md` | 外部 `prior_art_literature.json` 接入和过期处理 |
-| `.agents/skills/patent-evidence-output/references/common-knowledge.md` | 公知常识证据补强循环 |
-| `.agents/skills/patent-evidence-output/references/report-output.md` | `report.json`、report agent 直接成文和证据展示要求 |
+| `AGENTS.md` | 仓库级共享不变量 |
+| `.codex/agents/*.toml` | 各业务角色的方法、工具范围和结果 schema；路由 alias 保持稳定 |
+| `.agents/skills/patent-workflow/SKILL.md` | 协调者的按需参考路由 |
+| `.agents/skills/patent-workflow/references/agent-contract-v7.md` | 共享的 intent、权限、executor、attempt、证据和反馈合同 |
+| `.agents/skills/patent-workflow/references/coordinator-actions-v7.md` | `coordinator_action.py` 参数和动作接口 |
+| `.agents/skills/patent-workflow/references/direct-fetch-bootstrap.md` | 新案和直接材料候选的启动路由 |
+| `.agents/skills/patent-workflow/references/material-intake-v7.md` | v7 exact material、citation、provenance 与用途的导入合同 |
+| `.agents/skills/fetch-document/` | Fetch 身份、全文、日期、OCR 与结果合同 |
+| `.agents/skills/patent-evidence-output/` | 外部文献、公知常识和最终报告合同 |
+| `docs/design/coordinator-v7.md` | v7 状态模型和验收路径 |
+| `docs/adr/0001-coordinator-and-executor-separation.md` | 协调职责与业务执行身份分离的决策 |
 
 ## 工作目录
 
@@ -125,12 +131,11 @@ python3 scripts/prepare_proactive_amendment_inputs.py \
 | AMiner MCP | 论文标题检索、DOI/摘要补齐 | Python 服务在 `mcp_servers_mac/aminer_mcp/`，论文分支条件触发 | `AMINER_API_KEY` 或 `AMINER_TOKEN` |
 | Anna's Archive MCP | 按 DOI 下载 `pscreen` 放行论文全文 | 本仓库不提交平台二进制；由 `scripts/mcp_launcher.py` 注入调用者隔离的临时路径 | `ANNAS_SECRET_KEY`, `ANNAS_BASE_URL` |
 
-### MiniMax WebSearch 最后来源
+### MiniMax WebSearch
 
-当前 checkout 内置了 repo-local MiniMax Token Plan WebSearch MCP adapter。它只向
+当前 checkout 内置 repo-local MiniMax Token Plan WebSearch adapter，只向
 `search` 角色开放 `mcp__minimax__web_search`；其他角色保持禁用，hosted
-`web_search` 也保持禁用。MiniMax 是专利和论文来源都完成、仍需公开网页线索时的最后检索来源，
-不会替代 EPO 或论文检索，也不会自动把网页摘要当作现有技术证据。
+`web_search` 也保持禁用。九角色 v7 Web 使用 `scripts/workflow_v7_web.py`，attempt 版本为 7，独立的来源检索标记为 1。Web 何时运行由登记并冻结的 `source_order` 决定；协调者可说明理由后调整默认顺序。v7 Web 不替代正常专利或论文覆盖，网页片段也不是现有技术证据。contract-6 WebSearch 仍是在专利和论文来源之后运行的独立旧路线，见 [contract-6 WebSearch fallback](.agents/skills/patent-workflow/references/web-search-fallback.md)。
 
 从当前 checkout 根目录启动：
 
@@ -149,10 +154,7 @@ chmod 600 .codex/mcp.local.env
 `https://api.minimax.cn`，`MINIMAX_WEBSEARCH_TIMEOUT` 可按需调整。真实值只放在这个
 权限为 `600` 的本地文件中，不要提交它。
 
-MiniMax 返回的是网页候选线索。需要纳入证据链时，必须把候选的精确 URL 交给既有
-`Fetch` 流程重新获取和核对，再由 `Compare` 进行逐特征比对；标题、snippet 或网页摘要本身
-不能直接作为 Fetch、Compare 或最终报告的证据。状态、receipt、失败类型和迁移规则见
-[WebSearch 最后来源流程合同](.agents/skills/patent-workflow/references/web-search-fallback.md)。
+MiniMax 返回网页候选线索。v7 只有在成功选中的 Web 结果中出现、且与精确 result 路径/hash 绑定的 URL 才能登记为 `retrieval` 候选，再通过 `candidate_document` Fetch 和 Compare 核验。contract-6 案件按自己的 URL Fetch 路线继续。标题、snippet 或网页摘要不能直接作为 Fetch、Compare 或最终报告的证据。v7 actions 见 [Coordinator Actions v7](.agents/skills/patent-workflow/references/coordinator-actions-v7.md)，legacy receipt 和状态合同见 [contract-6 WebSearch fallback](.agents/skills/patent-workflow/references/web-search-fallback.md)。
 
 ### 直接 EPO Gap Search v4
 
@@ -300,7 +302,20 @@ python3 scripts/restart_task.py \
 
 普通 CN A 审查先运行 `python3 scripts/start_workflow_case.py --publication-number "{publication_number}" --resolve-only` 获取当前 checkout 的 `workspace/<公开号>`。新案再用同一命令去掉 `--resolve-only` 初始化；已有案件保持该根并走恢复入口。仅在用户明确指定案件目录或续接既有根时传 `--workspace-root`，且目录必须直属当前 checkout 的 `workspace`。外部参考文件的父目录不用于此决定。
 
-state 建立后，若用户提供本地专利 PDF，复制为 case 内不可变输入并保留原文件，不经仓库根中转（论文人工全文改用 `--kind paper_fulltext`，外部现有技术用 `--kind external_document`，不作为现有技术的审查辅助材料用 `--kind review_support_document`）：
+新案若同时给出直接对比公开号或审查辅助文件，先按
+[Direct Fetch Bootstrap](.agents/skills/patent-workflow/references/direct-fetch-bootstrap.md)
+路由：公开号是在线 `user_publication_id` 输入，不能据此寻找本地 PDF；本地文件必须是用户消息中明确给出的 exact path。目标 Fetch 成功并 selected、`task_info.json` 生成后，才启动 comparative Fetch。这个启动路径不读取 external-prior-art、common-knowledge 或 report reference。
+
+`task_info.json` 生成后立即交回普通 root Feature；Feature selected 后按 state 的
+`search_source_priority` 进入既有 `search -> screen -> fetch -> compare` 或
+`paper -> pscreen -> fetch -> compare` 主链。直接 comparative Fetch 不替代该主链，且其
+Compare 还须等待 selected Feature、`task_info.json` 和该篇 selected fulltext。
+
+### Legacy contract-6 manual-input examples
+
+The following `prepare_manual_input.py`, `input_origin`, `documents`, `review_support_documents`, and fixed registry instructions document existing contract-6/manual-helper paths. The nine-role v7 chain registers exact files and citations through `register-material`, records multiple purposes on one material, and starts `material_normalization` or `candidate_document` through the v7 dispatch; see [Material Intake v7](.agents/skills/patent-workflow/references/material-intake-v7.md) and [Coordinator Actions v7](.agents/skills/patent-workflow/references/coordinator-actions-v7.md).
+
+state 建立后，只有用户明确给出本地专利 PDF 的 exact path 时，才复制为 case 内不可变输入并保留原文件，不经仓库根中转（论文人工全文改用 `--kind paper_fulltext`，外部现有技术用 `--kind external_document`，不作为现有技术的审查辅助材料用 `--kind review_support_document`）。公开号、报告路径或某个文件的父目录都不能授权发现其他 PDF；不要扫描 `fulltexts/` 或按文件名挑选同族文件：
 
 ```bash
 python3 scripts/prepare_manual_input.py \
@@ -310,9 +325,9 @@ python3 scripts/prepare_manual_input.py \
 
 只把命令返回的 case-relative `input_file` / `sha256` 登记为 `local_pdf_path` / attempt input，且设置 `input_origin: "user_local_pdf"`；不得把原绝对路径交给 agent。该 attempt 只做本地文件校验和 OCR；若结果是 claims-only、身份不完整但同案已有可靠 selected target，则按上面的主动补正配对入口重新登记为 `amended_claims`，不得把它继续当作 public PDF。若需改为在线获取，必须创建 `input_origin: "user_publication_id"` 且不含 `local_pdf_path` 的新 attempt。
 
-若用户只给出要直接比对的专利公开号，不需要伪造 Search/Screen 结果；以 `input_origin: "user_publication_id"` 直接执行该篇 `fetch -> compare`，`batch_id` / `d_result_file` 均为 `null`。该直接证据不替代正常检索覆盖。Search/Screen 发现的普通候选必须使用 `input_origin: "screen_selected"` 和非空的两个来源字段。
+若用户只给出要直接比对的专利公开号，不需要伪造 Search/Screen 结果；以 `input_origin: "user_publication_id"` 直接登记该篇 Fetch，`batch_id` / `d_result_file` 均为 `null`。该文献的 Compare 仍须等待 selected Feature/`task_info.json` 和 selected fulltext，且不替代正常检索覆盖。Search/Screen 发现的普通候选必须使用 `input_origin: "screen_selected"` 和非空的两个来源字段。
 
-若用户提供有助于理解术语、技术背景、检索重点或审查争点，但**不主张为现有技术**的补充文件，使用独立的审查辅助材料分类：
+在上述 legacy/manual-support 路由中，若用户提供有助于理解术语、技术背景、检索重点或审查争点，但**不主张为现有技术**的补充文件，使用独立的审查辅助材料分类：
 
 ```bash
 python3 scripts/prepare_manual_input.py \
@@ -321,6 +336,8 @@ python3 scripts/prepare_manual_input.py \
 ```
 
 协调器为每份材料创建单篇 `review_support_document` Fetch attempt，把 PDF、图片或文本正规化为 selected Markdown，并登记在 `workflow_state.json.review_support_documents`，不得放入 `documents` 或添加 `NPL:`。随后由协调器根据材料声明用途、内容与当前阶段的相关性，决定交给零个、一个或多个专业 agent 使用；消费者不固定，也不限于 Search/Judge/Report。接收者只能在自身职责内使用该材料，并以各阶段权威 selected 输入为准。它不能证明公开日、特征公开、D1/D2、公知常识或法律结论；如用户要把某份材料作为现有技术，必须按其真实的专利或 NPL 类别另建 Fetch/Compare attempt。
+
+以下固定 `prior_art_literature.json` 的导入方式同属旧工作流路径。v7 检索候选须从 selected Search/Paper/Web dispatch 经受检的材料注册与 Fetch/Compare 流程进入，不通过该固定文件注入。
 
 若要加入外部非专利或网络检索结果，把文件写入：
 
@@ -361,23 +378,8 @@ python3 scripts/validate_workflow_contract.py --task "/absolute/path/to/workspac
 
 ## 流程约束
 
-1. 协调者只调度、维护 `workflow_state.json` 和生成机器可读 `report.json`，不替 subagent 完成专属判断或工具调用；`report` agent 只写 attempt-local `report.md`，协调者校验 Markdown、manifest 和 selected Judge 后原子发布根 `report.md` / `report.json`。新报告 attempt 的目录由协调者登记并创建、写入完整 attempt-local `report.json`，并登记 matching `running_tasks` marker 后，运行 `python3 scripts/prepare_report_manifest.py --workspace-root "{workspace_root}" --attempt-id "{attempt_id}" --attempt-dir "attempts/report/{attempt_id}"`；helper 会从该文件和 state 的 selected Judge 机械同步 Judge 绑定并原子替换。retry/recovery 才用 `--base-manifest attempts/report/<previous-failed>/report.json`，且新目标必须为空；无 base 且目标不存在、stale 值、终态/旧 attempt 或 marker 缺失都会拒绝。
-2. `task_info.json.prior_art_cutoff_date` 是日期边界唯一权威值；builder 通过受控 state helper 写入/校验 `workflow_state.json` 的同值镜像。`search` 只能在该值已核验后启动，不能用当前日期或目标专利公开日兜底。
-3. EPO CQL 必须使用英文和 OPS 支持的语法；prox 写作 `ta=foo prox/distance<=3 ta=bar`。
-4. `screen.need_fulltext` 非空时，每篇 selected F 校验成功后立即启动对应 `compare`，不等待同轮其余 `fetch`；必须等待本轮全部 `fetch` / `compare` 汇合后才能创建下一轮。
-5. `search_gap_exists` 由 selected screen/pscreen/compare 的未检索、缺失或部分确认特征驱动，不依赖单篇文献的 `confirmed_partial`；每组实际 gap 必须先登记 `gap_source_routes`，按特征来源倾向选择论文或专利，仍有缺口时切换后备来源。
-6. 若 `paper` 无法调用 AMiner MCP，协调者不得自行 AMiner 兜底；应将论文轮标记为 `failed_mcp_unavailable`。
-7. `judge` 不自行 OCR 或转换全文，只读取 state 明确选择且已通过 validator 的 `fetch` 全文 artifacts 和结果指针；每个 Compare task 必须通过 `source_fetch_task_key` 绑定候选 Fetch。
-8. 最终必须同时输出 `report.json` 和有效的纯 Markdown `report.md`；每个 selected F 在 compare 中恰好出现一次，Compare 还必须按权利要求输出由必要 F 机械派生的 `claim_results`，全局匹配列表只能由其稳定去重派生；只有 `direct_quote` 可称为逐字原文，`faithful_summary` 必须标为忠实概括，报告不得改变 compare 状态或 judge 结论。
-9. 论文 `novelty_search` 最多 3 轮、论文 `gap_search` 最多 2 轮；连续 2 轮无新增价值时受控终止。
-10. 报告 attempt 登记 running marker 后，先用 `scripts/prepare_report_manifest.py --follow-up-context` 做无文件写入的门控发现，再由 coordinator 独立构建中英文建议并写入 base manifest；随后运行通常的 manifest 准备命令做校验/规范化，并把其返回的 payload 传给 `report`。发现阶段的空 suggestions 不可发布；user-instruction skip 单独不证明补充检索已运行。schema-2 报告必须含 `follow_up_search`，已完成的 schema-1 报告可继续读取。
-11. 新案件使用 contract 6；专利和论文都终止后仍有实际目标时，只有 `search` 角色可启动一次 MiniMax 最后来源。网页候选必须经过 exact URL Fetch 和 Compare，失败类型与 zero result 分开记录。旧 contract 4/5 完成案件继续可读，只有恢复新的检索工作时才迁移；详见 [WebSearch 最后来源流程合同](.agents/skills/patent-workflow/references/web-search-fallback.md)。
-
-提交前可运行静态合同校验（用于检查 Codex agent 声明、关键合同标记和旧 workspace 记录，不代替真实 provider/MCP 验收）：
-
-```bash
-python3 scripts/validate_workflow_contract.py
-python3 scripts/validate_workflow_contract.py --workspace
-```
-
-完整调度契约以 `AGENTS.md`、`.codex/config.toml`、`.codex/agents/`、`.agents/skills/` 和 `docs/migration-map.md` 为准；Codex MCP server 注册只以项目配置为准，profile 仅提供 tool approval。
+- 九角色 root-review 工作由 coordinator 读取当前 state 和用户意图后，通过 `scripts/coordinator_action.py` 执行注册、派发、接受、结算或干预。Reply 与 proactive-amendment 使用各自显式 routed 的 contract-6 helpers。
+- 九角色 root-review chain 的每个新 attempt 和 running marker 固定记录 `contract_version: 7`；Reply/proactive attempt 保持其记录的 contract 6，旧 attempt 保持原值。Coordinator takeover 使用原业务角色方法和校验，终止 runtime 后建立新 attempt。
+- 有关轮次、来源顺序、材料导入、候选身份解析、全文、比对、Judge 和 Report 的细节只维护在 `patent-workflow` 与各角色 routed references 中，不在 README 或每个角色 TOML 重复定义。
+- 角色自检只能依赖当前 assignment 指定的精确路径、输入和工具。协调者可读取必要的 selected 证据和任务日志用于监督与验收。不要扫描未授权文件，也不要通过修改运行中脚本绕过工程缺陷。
+- 静态 TOML/提示合同检查不得加载 provider 凭据、启动 MCP/provider，也不得读取全局 Codex/ccLoad 配置。

@@ -39,7 +39,7 @@ class WorkflowCaseStartTest(unittest.TestCase):
         # or the source document's parent, owns the case namespace.
         scripts = self.checkout / "scripts"
         scripts.mkdir()
-        for name in ("start_workflow_case.py", "validate_workflow_contract.py", "prepare_manual_input.py", "reply_security.py"):
+        for name in ("start_workflow_case.py", "workflow_v7.py", "validate_workflow_contract.py", "prepare_manual_input.py", "reply_security.py"):
             shutil.copy2(ROOT / "scripts" / name, scripts / name)
         self.script = scripts / "start_workflow_case.py"
 
@@ -60,7 +60,7 @@ class WorkflowCaseStartTest(unittest.TestCase):
             check=False,
         )
 
-    def test_fresh_state_is_contract6_and_real_validator_accepts_it(self):
+    def test_fresh_state_is_contract7_and_real_validator_accepts_it(self):
         root = self.case()
         completed = self.run_cli(root, root.name)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
@@ -68,7 +68,10 @@ class WorkflowCaseStartTest(unittest.TestCase):
         self.assertEqual(state_path.stat().st_mode & 0o777, 0o600)
         state = json.loads(state_path.read_text(encoding="utf-8"))
         self.assertEqual(state["schema_version"], 3)
-        self.assertEqual(state["contract_version"], 6)
+        self.assertEqual(state["contract_version"], 7)
+        self.assertEqual(state["coordination"]["evidence_revision"], 0)
+        self.assertEqual(state["coordination"]["materials"], {})
+        self.assertEqual(state["coordination"]["obligations"], {})
         self.assertEqual(
             state["validation_contract"],
             {

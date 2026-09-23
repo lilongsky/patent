@@ -1,4 +1,6 @@
-# Review support document
+# Legacy review-support document
+
+This reference describes the old `review_support_document` classification only. In v7, use registered materials with a purpose such as `document_review`; purpose does not establish publication identity, prior-art status, or evidence eligibility. Use `material_normalization` only for the exact hash-bound source registered for that task. A material citation intended for novelty, gap, or common-knowledge work follows `candidate_document` identity, full-text, date, Compare, and Judge checks instead of this legacy mode.
 
 Use this reference for `review_support_document` only.
 

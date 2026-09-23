@@ -16,6 +16,27 @@
   ],
   "attempt_required": ["source", "status"],
   "modes": {
+    "candidate_document": {
+      "required": [
+        "fetch_contract_version", "source", "purpose", "doc_type", "doc_id",
+        "identity_kind", "identity_check", "publication_date_status",
+        "publication_date_evidence", "fulltext_sha256"
+      ],
+      "methods": [
+        "google_patents_html", "google_patents_pdf", "public_pdf", "epo_mcp",
+        "public_open_access_pdf_ocr", "manual_fulltext_ocr", "local_pdf_ocr",
+        "local_text", "local_html", "exact_url", "exact_url_pdf_ocr",
+        "archive_snapshot", "archive_snapshot_pdf_ocr", "existing_file"
+      ]
+    },
+    "material_normalization": {
+      "required": [
+        "fetch_contract_version", "source", "purpose", "fulltext_sha256"
+      ],
+      "methods": [
+        "local_pdf_text", "local_pdf_ocr", "local_text", "local_html", "existing_file"
+      ]
+    },
     "target_patent": {
       "required": [
         "batch_id",
@@ -35,6 +56,7 @@
         "observed_application_number",
         "application_identity_status"
       ],
+      "optional": ["source", "local_pdf_source", "local_parse_only"],
       "methods": [
         "google_patents_application_discovery",
         "google_patents_html",

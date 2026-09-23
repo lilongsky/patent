@@ -2802,6 +2802,123 @@ class WorkflowStateUpdateTest(unittest.TestCase):
             updated = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(updated["tasks"]["feature"]["attempts"][0]["status"], "late_completed")
 
+    def test_prelaunch_attempt_can_be_superseded_only_by_checked_transition(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps({
+                "revision": 1,
+                "tasks": {"compare_D1": {
+                    "agent": "compare",
+                    "status": "completed",
+                    "selected_attempt": "attempt_003",
+                    "attempts": [
+                        {
+                            "attempt_id": "attempt_002",
+                            "status": "interrupted",
+                            "attempt_dir": "attempts/compare_D1/attempt_002",
+                            "output_file": "attempts/compare_D1/attempt_002/result.json",
+                            "input_files": ["task_info.json"],
+                            "artifact_files": [],
+                            "error_code": "CONTRACT_CORRECTION_NOT_STARTED",
+                            "reason": "pre-registered without runtime",
+                            "recovery_marker": {
+                                "task_key": "compare_D1",
+                                "agent": "compare",
+                                "attempt_id": "attempt_002",
+                                "attempt_dir": "attempts/compare_D1/attempt_002",
+                                "output_file": "attempts/compare_D1/attempt_002/result.json",
+                                "input_files": ["task_info.json"],
+                                "status": "running",
+                            },
+                        },
+                        {
+                            "attempt_id": "attempt_003",
+                            "status": "completed",
+                            "attempt_dir": "attempts/compare_D1/attempt_003",
+                            "output_file": "attempts/compare_D1/attempt_003/result.json",
+                            "input_files": ["task_info.json"],
+                            "artifact_files": [],
+                        },
+                    ],
+                }},
+                "running_tasks": [],
+            }), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "interrupted attempts may only remain interrupted"):
+                UPDATER.update_state(
+                    state_path,
+                    1,
+                    [{"op": "replace", "path": "/tasks/compare_D1/attempts/0/status", "value": "superseded"}],
+                )
+
+            revision = UPDATER.supersede_prelaunch_attempt(
+                state_path,
+                1,
+                "compare_D1",
+                "attempt_002",
+                "attempt_003",
+                "Pre-registered without runtime; superseded before invocation.",
+                "User authorized contract correction for the selected successor.",
+            )
+            self.assertEqual(revision, 2)
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            attempt = updated["tasks"]["compare_D1"]["attempts"][0]
+            self.assertEqual(attempt["status"], "superseded")
+            self.assertEqual(attempt["superseded_by_attempt"], "attempt_003")
+            self.assertNotIn("result_sha256", attempt)
+            self.assertEqual(
+                set(attempt["supersession_authorization"]["scope"]),
+                {"attempt_supersession", "contract_correction"},
+            )
+
+    def test_prelaunch_supersession_rejects_existing_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "attempts/compare_D1/attempt_002/result.json"
+            output.parent.mkdir(parents=True)
+            output.write_text("{}", encoding="utf-8")
+            state_path = root / "workflow_state.json"
+            state_path.write_text(json.dumps({
+                "revision": 1,
+                "tasks": {"compare_D1": {
+                    "agent": "compare",
+                    "status": "completed",
+                    "selected_attempt": "attempt_003",
+                    "attempts": [
+                        {
+                            "attempt_id": "attempt_002",
+                            "status": "interrupted",
+                            "attempt_dir": "attempts/compare_D1/attempt_002",
+                            "output_file": "attempts/compare_D1/attempt_002/result.json",
+                            "input_files": [],
+                            "artifact_files": [],
+                            "error_code": "CONTRACT_CORRECTION_NOT_STARTED",
+                        },
+                        {
+                            "attempt_id": "attempt_003",
+                            "status": "completed",
+                            "attempt_dir": "attempts/compare_D1/attempt_003",
+                            "output_file": "attempts/compare_D1/attempt_003/result.json",
+                            "input_files": [],
+                            "artifact_files": [],
+                        },
+                    ],
+                }},
+                "running_tasks": [],
+            }), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "no formal result file"):
+                UPDATER.supersede_prelaunch_attempt(
+                    state_path,
+                    1,
+                    "compare_D1",
+                    "attempt_002",
+                    "attempt_003",
+                    "Pre-registered without runtime; superseded before invocation.",
+                    "User authorized contract correction for the selected successor.",
+                )
+
     def test_generic_patch_cannot_revive_failed_attempt_through_parent_paths(self):
         for path, value in (
             (

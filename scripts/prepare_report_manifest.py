@@ -432,6 +432,19 @@ def build_manifest(
     manifest.setdefault("failed_paper_fulltexts", [])
     if "selected_evidence_manifest" not in manifest:
         manifest["selected_evidence_manifest"] = copy.deepcopy(judge.get("input_manifest") or judge.get("evidence_manifest"))
+    evidence_entries = manifest.get("selected_evidence_manifest")
+    if not isinstance(evidence_entries, list):
+        raise ManifestError("selected_evidence_manifest must be an array")
+    selected_judge_entry = {"path": judge_file, "sha256": judge_hash}
+    matching_judge_entries = [
+        entry for entry in evidence_entries
+        if isinstance(entry, dict) and entry.get("path") == judge_file
+    ]
+    if matching_judge_entries:
+        if len(matching_judge_entries) != 1 or matching_judge_entries[0].get("sha256") != judge_hash:
+            raise ManifestError("selected_evidence_manifest has a stale selected Judge binding")
+    else:
+        evidence_entries.append(selected_judge_entry)
     manifest["selected_evidence_manifest"] = _validate_manifest_entries(
         root, manifest.get("selected_evidence_manifest"), "selected_evidence_manifest"
     )
@@ -605,6 +618,7 @@ def prepare_report_manifest(
     attempt_id: str,
     *,
     attempt_dir: str | None = None,
+    manifest_file: str | None = None,
     base_manifest: Mapping[str, Any] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -613,7 +627,14 @@ def prepare_report_manifest(
     attempt_dir_value = attempt_dir or expected_dir
     state = _load_state(root)
     _validate_report_attempt(state, attempt_id, attempt_dir_value, require_running=not dry_run)
-    destination = _safe_path(root, f"{attempt_dir_value}/report.json", "report manifest output")
+    default_manifest_file = f"{attempt_dir_value}/report.json"
+    destination_file = manifest_file or default_manifest_file
+    if destination_file not in {
+        default_manifest_file,
+        f"{attempt_dir_value}/report.preflight.json",
+    }:
+        raise ManifestError("report manifest output must be the registered attempt report.json or report.preflight.json")
+    destination = _safe_path(root, destination_file, "report manifest output")
     destination_exists = destination.exists() or destination.is_symlink()
     auto_base = base_manifest is None
     if not auto_base and destination_exists:
@@ -685,6 +706,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--attempt-dir")
     parser.add_argument(
+        "--manifest-file",
+        help="optional registered attempt-local report.preflight.json destination for v7 draft publication",
+    )
+    parser.add_argument(
         "--base-manifest",
         help="previous failed report.json for retry/recovery; omit for an existing live attempt-local report.json",
     )
@@ -741,6 +766,7 @@ def main(argv: list[str] | None = None) -> int:
                 root,
                 args.attempt_id,
                 attempt_dir=args.attempt_dir,
+                manifest_file=args.manifest_file,
                 base_manifest=base,
                 dry_run=args.dry_run,
             )

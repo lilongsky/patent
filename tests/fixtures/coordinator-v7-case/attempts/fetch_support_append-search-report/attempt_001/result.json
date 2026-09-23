@@ -1,0 +1,24 @@
+{
+  "task_key": "fetch_support_append-search-report",
+  "attempt_id": "attempt_001",
+  "task_id": "CN116541649A",
+  "mode": "review_support_document",
+  "status": "success",
+  "method": "local_text",
+  "file_path": "attempts/fetch_support_append-search-report/attempt_001/fulltext.md",
+  "char_count": 3659,
+  "attempts": [
+    {
+      "source": "local_text",
+      "status": "success"
+    }
+  ],
+  "error_code": null,
+  "error": null,
+  "support_doc_id": "append-search-report",
+  "title": "追加文献检索报告",
+  "source_type": "user_provided",
+  "source_path": "manual_inputs/review_support_document/0759fcf357d65ebc4b57b7ad9c99afd4c78a05ce551766c25447c03202a21fb0.md",
+  "source_sha256": "0759fcf357d65ebc4b57b7ad9c99afd4c78a05ce551766c25447c03202a21fb0",
+  "classification": "review_support"
+}

@@ -1,6 +1,14 @@
-# DOI paper full text
+# Paper full text
 
-Use this reference for `paper_doi` only.
+## V7 `candidate_document` mode
+
+Use this route for a v7 candidate with `doc_type: "paper"`. Accept only the registered `doc_id`, `identity_kind`, `source`, `purpose`, and exact paths from the dispatch. An observed paper title may be resolved through independent bibliographic metadata; a DOI is not required if the metadata establishes the work. When the registered identity is a DOI, verify that exact DOI. A publication URL must be resolved from that exact URL and its returned content; do not construct a URL from a title or broaden a lookup to a different work.
+
+Use an exact registered local full-text material when the task dispatch supplies one; otherwise acquire the identified work through the enabled retrieval tools and record each actual source attempt. Check the downloaded/normalized text against the resolved title and available authors, year, and DOI. Confirm readable, sufficiently complete text, verified bibliographic facts, and the publication's public availability date. Do not infer a date from the text body or download time. A failed identity, incomplete text, or unknown date remains partial/unverified and cannot be promoted as evidence. Keep the assigned single `purpose` and its source provenance unchanged in the v7 result. The coordinator validates and selects the attempt through `accept`.
+
+The remaining `paper_doi` procedure is for its legacy recorded contract. It requires a DOI and does not define v7 candidate inputs or output fields.
+
+## Legacy `paper_doi` mode
 
 ## Validate the input
 

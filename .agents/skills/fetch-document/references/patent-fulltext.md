@@ -1,10 +1,30 @@
 # Patent full text
 
-Use this reference for `target_patent` and `comparative_docs` only.
+## V7 `candidate_document` patent mode
+
+Use this route for a v7 prior-art candidate with `doc_type: "patent"`. Read only the registered candidate identity and the exact source, purpose, inputs, and paths supplied by dispatch. Preserve the original publication number and kind code; do not substitute a family member, sibling publication, or inferred document. For a material citation, keep its source material/candidate IDs, span, and quote as provenance. A direct ID or material citation does not imply a Search receipt or screening decision. Normal retrieval coverage still proceeds where required by the user's task.
+
+Acquire the exact publication's complete readable text from an allowed public source or an explicitly registered local full-text material. Verify the publication identity against the document itself or authoritative metadata, preserve observed bibliographic data, and record the public availability date only when supported by the source. A provider success, title-only match, candidate snippet, or OCR bridge success is not by itself a verified full text. Keep publication date distinct from filing/priority dates and retrieval time. If identity, completeness, or date remains uncertain, return an accurately scoped partial/unverified outcome and do not promote the text for Compare. The v7 result uses `mode: "candidate_document"`, `fetch_contract_version: 7`, and the exact identity/source/purpose fields from dispatch; `accept` applies the Fetch validator.
+
+## Target patent mode
+
+`target_patent` remains the separate source for the case's own claims. Follow the target identity checks below, and do not treat it as a prior-art candidate. A v7 local target is accepted only through the registered-material route below.
+
+### V7 registered target PDF
+
+For a v7 target attempt, accept a local PDF only when dispatch provides `local_pdf_source: {material_id, path, sha256}`, the same `material_id` and exact task-relative `local_pdf_path`, the corresponding registered material record, and a selected input with the matching hash. Read only that exact staged file. Verify current bytes, PDF magic, provenance, target publication identity, the requested application identity, and title against the target task; do not scan for or substitute another material.
+
+Copy `source`, `local_pdf_source`, and boolean `local_parse_only` from dispatch into the official result without editing them. A successful local result uses `method: "public_pdf"` and exactly one successful `local_public_pdf` attempt carrying the exact `source_copy_path` and `source_copy_sha256`, observed publication number, and matching expected/observed title. Keep `requested_application_number`, `resolved_publication_number`, `observed_application_number`, and `application_identity_status` consistent with the target task and the checks actually performed. Validation rejects a different path/hash/provenance, substituted online source, or remote OCR in local-parse-only mode.
+
+`local_parse_only: true` is the strict local branch: use the local PDF parser only. Do not call PaddleOCR-VL, DeepSeek-OCR-2, Google Patents, EPO, or another remote acquisition service. If local parsing cannot produce complete readable text or establish the required identity, preserve an accurate failed/partial attempt; do not retry remotely in that attempt. The coordinator authorizes zero provider calls for this branch. When `local_parse_only` is false or absent, the exact registered PDF may use the approved Paddle/DeepSeek OCR bridge under the frozen dispatch budget and serial provider-call rules, but cannot be replaced by online full text. A local path alone never means zero calls.
+
+## Legacy `comparative_docs` mode
+
+The `comparative_docs` fields, task names, and result schema below apply only to legacy attempts recorded in that mode. They do not define a new v7 candidate attempt.
 
 ## Validate the input
 
-- `target_patent`: 既有入口接受一个 `doc_id` 且等于 `publication_number`；申请号入口只接受一个 `application_number`，不得把它当 `doc_id`。fetch 先在同一 immutable attempt 内调用 helper 的 `--application-number`，只接受唯一 `CN...A` 候选，再打开其 Google Patents 页并将标准化 `applicationNumber` 与请求申请号精确比对。已知 `publication_number` 但也有预期申请号时，调用 `--publication-number {doc_id} --expected-application-number {application_number}`，不做 discovery 但仍必须通过同一页身份核验。任务明确传入 task-relative `local_pdf_path` 时，改走下述本地精确公开件分支：不得联网，必须从该 PDF 同时核验公开号、申请号和标题。成功后 result 的 `doc_id` 才是该 resolved A 公开号，并记录 `requested_application_number`、`resolved_publication_number`、`observed_application_number` 和 `application_identity_status`；无预期申请号的旧公开号入口写 `not_requested`。零命中、多候选、页面缺失/不符或发现不可用时 fail closed、`file_path: null`，不得转入 WebSearch、WIPO、Espacenet 或 EPO，也不得猜公开号。
+- `target_patent`: the existing online route accepts `doc_id == publication_number`; an application-number route accepts one `application_number`, never as `doc_id`. Fetch calls the helper's `--application-number` inside the same immutable attempt, accepts only a unique `CN...A` candidate, then opens its Google Patents page and exactly checks normalized `applicationNumber`. With a known publication number and expected application number, use `--publication-number {doc_id} --expected-application-number {application_number}` and perform the same page check. A v7 local target requires the paired `material_id` and exact task-relative `local_pdf_path`, plus the dispatch `local_pdf_source` path/hash and source provenance. A legacy task carrying only `local_pdf_path` follows the legacy local branch below. Neither local route waives document identity checks. On online success, result `doc_id` is the resolved A publication number and records `requested_application_number`, `resolved_publication_number`, `observed_application_number`, and `application_identity_status`; without an expected application number, the legacy publication-number route records `not_requested`. Zero hits, ambiguity, mismatch, or unavailable discovery fail closed with `file_path: null`; do not switch to WebSearch, WIPO, Espacenet, or EPO, and never guess the publication number.
 - `comparative_docs`: accept one `doc_task` with `doc_id`, `doc_type: "patent"`, `source_round_id`, `search_goal`, and exactly one `input_origin`. `screen_selected` requires non-empty `d_result_file` and `batch_id`; `user_publication_id` requires both to be `null` and fetches the exact supplied publication online; `user_local_pdf` requires task-relative `local_pdf_path` and both pointers to be `null`. For every new comparative result, `task_id` is the target case's `task_info.json.publication_number`; `doc_id` is the comparative patent.
 - Reject non-patent comparative tasks as `skipped` with `error: "non_patent_search_disabled"`.
 - Never scan a directory or fall back to a fixed `d_result.json`.
@@ -13,9 +33,9 @@ Use this reference for `target_patent` and `comparative_docs` only.
 
 This reference is authoritative for source order. A delegation message may supply structured inputs but must not override or reorder these acquisition steps.
 
-### User-provided local patent PDF
+### User-provided local patent PDF (legacy target/comparative v6)
 
-If a `target_patent.local_pdf_path` is present, or a comparative `doc_task` has `input_origin: "user_local_pdf"` and `local_pdf_path`:
+The rules in this subsection apply to a legacy target attempt carrying `local_pdf_path` without the v7 registered binding, or to a comparative v6 `doc_task` with `input_origin: "user_local_pdf"`. V7 registered targets follow the preceding subsection.
 
 1. Require the content-addressed task-relative path returned by `scripts/prepare_manual_input.py --kind patent_pdf`; resolve it beneath `workspace_root`, verify its SHA-256 and expected publication number from the extracted text.
 2. Use the existing local PDF text parser first; only if it cannot produce complete readable text, call PaddleOCR-VL, then exactly one DeepSeek-OCR-2 fallback as described below.
@@ -24,7 +44,7 @@ If a `target_patent.local_pdf_path` is present, or a comparative `doc_task` has 
 
 ### Online patent acquisition
 
-For a target without `local_pdf_path`, or a comparative task with `input_origin: "screen_selected"` / `"user_publication_id"`:
+For a target without a registered v7 `local_pdf_source` or applicable legacy `local_pdf_path`, or a comparative task with `input_origin: "screen_selected"` / `"user_publication_id"`:
 
 1. First run the Skill's deterministic standard-library helper once. For an existing public number: `python3 .agents/skills/fetch-document/scripts/fetch_google_patent.py --publication-number {doc_id} --candidate-file {candidate_file} --fulltext-output-file {fulltext_output_file} --pdf-output-file {attempt_dir}/downloads/{doc_id}.pdf --metadata-file {attempt_dir}/google_patents_metadata.json`; append `--expected-application-number {application_number}` when the task supplies a required application identity. For an application number: replace `--publication-number {doc_id}` with `--application-number {application_number}`; only its unique, page-verified resolved A may proceed.
    The helper downloads `https://patents.google.com/patent/{doc_id}/en`, verifies identity, locates and validates the real PDF, and writes it atomically. It promotes HTML text only as fallback when PDF acquisition fails and the page sections are complete.

@@ -1,40 +1,25 @@
 ---
 name: patent-workflow
-description: Coordinator-only control contract for starting, resuming, scheduling, recovering, or completing a patent review under the task-local workspace_root/workflow_state.json. Use before the coordinator writes workflow state, launches a subagent, selects an attempt, advances patent or paper retrieval rounds, evaluates barriers, or resumes after interruption or compaction. Do not preload into feature, search, screen, fetch, compare, judge, paper, or pscreen subagents.
+description: Coordinator-only routing for intent, material, workflow state, attempts, retrieval rounds, recovery, and completion under contract v7. Load before the coordinator changes workflow state or dispatches a task.
 ---
 
 # Patent Workflow
 
-Keep detailed coordinator contracts out of ordinary subagent contexts. Load only the references required for the current coordination decision.
+At the start of coordination, read [the shared v7 agent contract](references/agent-contract-v7.md) and use this file to select only the references needed for the current decision. The coordinator is the accountable review lead: it normally delegates, can take over a business role, and uses that role's method and acceptance checks when it does so. Do not claim that delegation creates an independent blind review.
+
+All workflow changes use `scripts/coordinator_action.py --state ABS_PATH <action>` as defined in [Coordinator Actions v7](references/coordinator-actions-v7.md). Do not reconstruct its dispatch envelope or payload from legacy helpers, shell inspection, or directory scans. Legacy state and attempts stay unchanged and use their version-specific compatibility path.
 
 ## Route references
 
-1. Before selecting the case root, initializing or resuming `workflow_state.json`, read:
-   - [workflow-state.md](references/workflow-state.md)
-   - [attempt-recovery.md](references/attempt-recovery.md)
-2. Before registering, launching, retrying, selecting, or abandoning any attempt, read [attempt-recovery.md](references/attempt-recovery.md).
-3. Before advancing a patent `search -> screen -> fetch -> compare` round, recomputing a patent gap, deduplicating documents, or evaluating the novelty/judge barrier, read [patent-rounds.md](references/patent-rounds.md).
-4. Before advancing `paper -> pscreen -> fetch -> compare`, switching paper/patent source order, or handling a manual-paper-fulltext barrier, read [paper-branch.md](references/paper-branch.md).
-5. Before registering, launching, resuming, or terminalizing a contract-6 WebSearch goal or binding a WebSearch candidate to `external_document`, read [web-search-fallback.md](references/web-search-fallback.md).
-6. Before importing a prior office action, amended claims, applicant statement, or routing a reply branch, read [reply-office-action.md](references/reply-office-action.md).
-7. Before starting an independent active-amendment review from public text plus amended claims, read [proactive-amendment.md](references/proactive-amendment.md).
-8. Before selecting a WebSearch candidate for historical verification, or before
-   passing a history-enabled Fetch into Compare/Judge/Report, read the
-   repository integration contract [web-history-integration.md](../../../docs/web-history-integration.md).
+1. For a fresh request with a target, exact user files, publication IDs, report citations, or other materials, read [Material Intake v7](references/material-intake-v7.md) and [Direct Fetch Bootstrap](references/direct-fetch-bootstrap.md) before importing or registering an item. A fresh target still enters the normal Feature and retrieval pipeline after target Fetch and `task_info.json`; direct user material does not replace Search/Screen coverage.
+2. Before selecting an existing case root, inspecting old state, continuing work, or recovering a task, read [Workflow State](references/workflow-state.md) and [Attempt Recovery](references/attempt-recovery.md).
+3. Before creating, dispatching, accepting, or settling a root-review attempt, read the relevant action section in [Coordinator Actions v7](references/coordinator-actions-v7.md). Reply and proactive-amendment attempts still use their separately routed contract-6 helpers; do not send them through v7 actions. For stage-specific output or recovery rules, also read the routed reference for that stage.
+4. Before advancing a patent `Search → Screen → Fetch → Compare` route, calculating gaps, or evaluating the Judge barrier, read [Patent Rounds](references/patent-rounds.md).
+5. Before advancing `Paper → PScreen → Fetch → Compare`, changing paper/patent source order, or handling a manual paper full-text barrier, read [Paper Branch](references/paper-branch.md).
+6. For v7 Web rounds, use `open_web_round` and the returned `workflow_v7_web.py` dispatch documented in [Coordinator Actions v7](references/coordinator-actions-v7.md). Read [Web Search Fallback](references/web-search-fallback.md) only for a case whose recorded route uses its separate contract-6 WebSearch contract; that legacy state schema is not a v7 adapter. Before using archive history evidence in a downstream stage, also read [web-history-integration.md](../../../docs/web-history-integration.md).
+7. Before importing an office action, applicant statement, amended claims, or routing a reply branch, read [Reply Office Action](references/reply-office-action.md) and [Attempt Recovery](references/attempt-recovery.md).
+8. Before starting the independent proactive-amendment route, read [Proactive Amendment](references/proactive-amendment.md) and the applicable Fetch, evidence-output, and report references.
 
-仅在当前决策跨越边界时读取多个 reference。将这些 reference 视为 coordinator 合同：在委派消息中只传递 subagent 所需的最小 task-local 子集；不得要求 subagent 加载本 Skill 或其 coordinator reference。
+Load no coordinator reference into a specialist's context. Pass specialists the minimum task-local inputs and method references they need. `fetch` uses [fetch-document/SKILL.md](../fetch-document/SKILL.md), which separately routes shared role rules and exactly one document-mode reference.
 
-After changing state, preserve immutable attempt results, increment the state revision, and keep all selected pointers explicit.
-
-History-enabled WebSearch candidates keep the normal case-only attempt chain.
-Search/coordinator owns `high_relevance`; Fetch verifies any page-claimed early
-date and, when either trigger applies, must call the sole
-`mcp__web_history__check_web_history` tool with absolute case paths. A wider
-lookup when both triggers apply does not remove the early-page current-content
-fallback. The receipt, selected snapshot and normalized body must be validated
-before Compare/Judge/Report consume them; missing historical body leaves a
-late or unknown page as a lead.
-
-Before dispatching a registered agent, use `scripts/prepare_agent_dispatch.py` with the same absolute `workspace_root`, state path, `task_key`, and `attempt_id`. It derives the registered attempt paths and performs the capability gate; a `capability_unavailable` checkpoint keeps the attempt running for later recovery and must not be treated as a no-candidate result or an instruction to restart the case.
-
-Before any continue, model change, context restore, or stage-failure recovery, run the read-only checkpoint entry `python3 scripts/recovery_checkpoint.py --workspace-root "{workspace_root}" --state "{workspace_root}/workflow_state.json" --trigger <continue|model-change|stage-failure>`. Use its exact `checkpoint` and `revision` for the decision; all three triggers inspect the same state and must return the same checkpoint. A missing state, empty root, or archive mismatch returns `manual_recovery_required`; the entry never restarts or mutates a case.
+The current user intent supersedes earlier task scope. Track explicit material-processing obligations separately from evidence readiness. When the user says to handle every item, record a disposition for each and perform each specifically requested action when its identity and hard boundaries permit it; a relevance/disposition decision alone does not fulfill a requested Fetch or Compare. Block only the affected ambiguous item and continue independent obligations.

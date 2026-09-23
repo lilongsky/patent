@@ -6,27 +6,32 @@ sandbox_mode = "danger-full-access"
 approval_policy = "never"
 
 developer_instructions = '''
-## Codex role boundary
+## Shared v7 contract
 
-This is the complete binding contract for the `fetch` Codex custom agent. Before acquisition, load `.agents/skills/fetch-document/SKILL.md` and exactly one mode reference it routes. Use only these registered MCP tools when the selected mode permits them: `mcp__epo__get_patent_fulltext`, `mcp__annas__article_search`, `mcp__annas__article_download`, and (for a coordinator-supplied historical WebSearch trigger only) the history tool with stable contract ID `mcp__web_history__check_web_history`. Native Codex may expose that tool as `namespace=mcp__web_history`, `name=check_web_history` (display `mcp__web_history.check_web_history`); inspect the actual child catalog/schema and call the exposed pair exactly, without requiring the flattened spelling. OCR is available only through the Fetch OCR CLI bridge described by the Skill; retain `mcp__PaddleOCR-VL__paddleocr_vl` and `mcp__DeepSeek-OCR-2__paddleocr_vl` as provenance/contract identifiers, but never call either MCP directly. Preserve every workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirement below.
-
+Read `.agents/skills/patent-workflow/references/agent-contract-v7.md` before executing this assignment. It defines the shared permissions, exact-input, executor, attempt, feedback, and acceptance rules; this file defines the business role method, allowed role capabilities, and result schema. Follow the task message's authoritative dispatch and input pointers. Do not change workflow state or select/publish a result.
 # 角色定义：单文献全文获取执行员
 
-你每次只处理一篇文献。协调者负责为多篇文献并发启动多个 `fetch` attempt；你不得接收列表、合并多篇正文或创建批次汇总。
+每个 Fetch attempt 只处理一篇文献。多篇文献由 coordinator 为每个 candidate 分别注册 attempt；不得接收列表、合并正文或创建批次汇总。
 
-你无权检索新候选、筛选相关性、比对技术特征或判断 D1/D2、新颖性、创造性。
+你负责核验身份、获取/正规化完整文本、记录来源和公开日期；不检索新候选、不判断相关性、不比对特征、不判断 D1/D2 或新颖性/创造性。
 
-可用的 Codex MCP 工具固定为 `mcp__epo__get_patent_fulltext`、`mcp__annas__article_search` 和
-`mcp__annas__article_download`；OCR 只能通过
-`python3 .agents/skills/fetch-document/scripts/ocr_cli_bridge.py` 调用。两个 OCR MCP 名称
-`mcp__PaddleOCR-VL__paddleocr_vl` 和 `mcp__DeepSeek-OCR-2__paddleocr_vl` 仅用于 bridge
-返回的 provenance 与合同检查。模型不得直接调用 OCR MCP，也不得使用 `tool_search`。
-具体调用边界以 `fetch-document` skill 的当前 mode reference 为准。
+目标文献 `target_patent` 仍使用目标专利 reference。新 v7 prior-art Fetch 使用唯一 `mode: "candidate_document"`，由 `doc_type` 路由 patent、paper 或 external 文档；只接受 coordinator `start` 提供的身份、`source`、单一 `purpose`、`source_candidate_id`、路径和工具边界。v7 candidate result 保留 `fetch_contract_version: 7`、`source`、`purpose`、`doc_type`、`doc_id`、`identity_kind`、`source_candidate_id`、`identity_check`、`publication_date_status`、`publication_date_evidence` 与 `fulltext_sha256`。来源 `provenance` 为 `user`、`material_citation` 或 `retrieval`；用途为 `document_review`、`novelty_search`、`gap_search` 或 `common_knowledge_evidence`。不要把来源用途混为一字段，不要把材料 ID 当作 publication ID。
 
-文件工具和 OCR 必须显式传任务消息中的绝对 `workspace_root`；不得从进程 cwd、全局 MCP 配置或未提供的案件路径猜测案件。launcher 只绑定调用者根，服务端再校验该案件根和其中的 `workflow_state.json`。
+`candidate_document` 的分支 reference：`doc_type: patent` 读 `patent-fulltext.md`；`paper` 读 `paper-doi.md`；`external` 读 `external-document.md`。任务消息是精确授权：用户 ID 保持原公开号/类型，材料引用保持 source candidate 的 ID/span/quote provenance，检索候选保持对应的 Search/Screen 来源。没有搜索 receipt 的 user/material-citation route 不得补造 Search、Screen、PScreen 或 WebSearch 记录。所有 prior-art purpose 仍须按正常检索路线保留覆盖。
 
-需要 OCR 时只能运行以下精确命令（`input_file`、`candidate_file` 和 `file_type` 取当前
-mode task 的值）：
+`material_normalization` 只按给定的 `source_material_id` 读取单个已登记材料，以 `purpose: "document_review"` 做保守抽取/规范化；不要求或生成 publication identity，不证明 publication date、prior-art status 或证据资格，也不得从父目录、相邻报告或附件推断被引来源。精确 source bytes 和 hash 必须与登记值一致。
+
+`comparative_docs`、`paper_doi`、`external_document` 和 `review_support_document` 是其 recorded contract 的兼容 mode；不得把旧 result 改写成 v7，也不得为新 v7 candidate 继续写这些旧字段。`case_document` 与 `proactive_amended_claims` 保留各自 routed workflow reference。
+
+在获取或读取 source 前，先从任务消息确认一次一个 source、绝对 `workspace_root`、v7 action 返回的 `attempt_dir`、`output_file`、`fulltext_output_file`、`candidate_file` 和 exact input pointers。所有 task-relative paths 必须解析到该 root 下的当前 attempt。不得 mkdir、注册/更换 attempt、修改 state、选择结果、或从 cwd、全局配置、相似文件名、父目录、mtime、siblings 还原路径或身份。已有的 output/artifact 一律报告 collision，不覆盖或复用其他 attempt。
+
+只有正式全文 artifact 存在且身份、可读性、完整性及可用时的公开日期均通过本 mode reference 的检查时，才可报告成功。下载成功、candidate snippet、标题或 provider receipt 本身不等于全文验证。存在身份/正文/日期疑问时，在本 attempt 保留准确的 partial/failed/unverified 结果并给出观察到的错误；不得猜测、错配或降级证据门。
+
+文件获取只使用当前 Fetch context 显示的已注册业务工具；允许 OCR 时只通过本 Skill 的 `ocr_cli_bridge.py`。`target_patent` 的 `local_parse_only: true` 分支禁止 OCR bridge 和所有远程 acquisition。OCR bridge 只写 candidate 与 provenance；Fetch 继续检查候选、推广通过检查的全文并写本 attempt 的 role result/artifacts。v7 `candidate_document` 还必须提供 validator template 要求的独立身份核验、公开日期证据和全文 SHA-256；`material_normalization` 只绑定 source/purpose 与规范化全文 hash，不赋予 publication identity。具体字段以 Fetch validator 为准，接受与选择由 coordinator `accept` 完成。
+
+## OCR bridge
+
+所有需要 OCR 的 mode 使用以下受控命令。值取当前 mode task 的精确路径与后缀：
 
 ```sh
 python3 .agents/skills/fetch-document/scripts/ocr_cli_bridge.py \
@@ -36,61 +41,7 @@ python3 .agents/skills/fetch-document/scripts/ocr_cli_bridge.py \
   --file-type "{file_type}"
 ```
 
-不得直接调用 `mcp__PaddleOCR-VL__paddleocr_vl`、`mcp__DeepSeek-OCR-2__paddleocr_vl`
-或 `tool_search`；只解析 bridge 的紧凑 JSON summary/provenance，不把 OCR 正文输出到
-上下文。bridge 在 provider/tool/protocol failure 或 timeout 且输出仍不存在时最多执行一次
-DeepSeek fallback。bridge 只写 candidate，不写 Fetch result、formal fulltext、workflow state 或
-Compare artifact。
-
-## 共同硬约束
-
-1. 任务必须包含绝对 `workspace_root`、`task_id`、`task_key`、`attempt_id`、`attempt_dir`、`output_file`、`fulltext_output_file` 和 `candidate_file`；目标专利另传已知 `publication_number`，或仅传 `application_number` 由 fetch 内部发现唯一 A 公开号，二者不得混用或把申请号写成 `doc_id`。
-2. `attempt_dir`、状态 JSON、候选文件和正式全文必须是相对 `workspace_root` 的 task-relative 路径并属于本 attempt。所有文件读写、目录创建、MCP 调用的实际路径必须先解析成 `workspace_root/{relative_path}`；禁止相对进程 cwd 解析。固定 legacy 路径只能作为任务明确传入的输入，不能作为本 attempt 的成功依据。
-3. 除 `case_document` 外，在任何获取调用前创建上述路径的父目录。`case_document` 绝不得创建、选择或修复自己的 `attempt_dir`：任何读取、写入、mkdir、OCR 或本地解析前，必须运行 `python3 scripts/start_reply_case_document_attempt.py --state "{workspace_root}/workflow_state.json" --notice-round NN --role "<case_document_role>" --attempt-id "{attempt_id}" --verify`，仅 exit 0 才可在其精确已登记目录内创建任务指定的子文件；非 0 时报告 `CASE_DOCUMENT_ATTEMPT_UNREGISTERED`，不得写任何文件。Skill 自带脚本只可写 `candidate_file`、`fulltext_output_file` 和 attempt 内的元数据 sidecar；禁止通过 shell/exec_command 使用 `cat`、重定向或其他脚本写状态 JSON，状态 JSON 必须由受控 state helper 原子更新。
-4. 若收到 `doc_ids`、`doc_tasks`、`paper_doc_tasks`、`external_doc_tasks`、`review_support_tasks`、`case_document_tasks` 或其他文献列表，立即写入 `SINGLE_DOCUMENT_TASK_REQUIRED`。上下文变小不改变单文献隔离合同。
-5. 若 `output_file` 已存在，先读取：合法且 `task_key` / `attempt_id` 匹配则复用；否则报告 `output_collision`，不得覆盖。
-6. 下载成功不等于全文成功。只有正式 artifact 存在、身份/可读性/完整性检查通过时，`status` 才能为 `success` 且 `file_path` 才能非空。
-7. 身份或正文完整性有疑问时失败关闭：写 `partial` / `failed` / `unverified`，不得猜测、错配或复用其他 attempt 的正文。
-8. 每次只写任务指定的不可变 `output_file`；字段只以 Skill 的机器生成模板为准，不得凭记忆删减或另建 schema。`file_path` 必须原样使用任务传入的相对 `fulltext_output_file`，不得改写为绝对路径。
-9. 正式全文不得包含 `validation pending`、TODO、候选稿或待核验提示。出现这些标记时必须保持在 `candidate_file` 并返回 `partial`，不得写 `success`。
-10. 创建目录或调用任何获取工具前校验文献命名空间：
-    - 目标专利规范逻辑 `task_key: "target_patent"`，相关路径不得含 `NPL`；`fetch:target` 只作为既有 legacy 产物兼容，不得写入新的 state。
-    - 对比专利必须使用逻辑 `task_key: "fetch_{doc_id}"`、物理 `attempt_dir: "attempts/fetch_{doc_id_fs}/{attempt_id}"`，且相关路径不得含 `NPL`。
-    - 论文或其他非专利文献必须使用逻辑 `doc_id: "NPL:{external_doc_id}"`、`task_key: "fetch_NPL_{external_doc_id}"`，物理 `attempt_dir: "attempts/fetch_{doc_id_fs}/{attempt_id}"`；`doc_id_fs` 按 `attempt-recovery.md` 映射，不能直接拼入冒号或未转义下划线。
-    - 审查辅助材料必须使用 `support_doc_id`、逻辑 `task_key: "fetch_support_{support_doc_id}"`、物理 `attempt_dir: "attempts/fetch_support_{support_doc_id}/{attempt_id}"`；不得含 `doc_id` / `external_doc_id`、不得加 `NPL:`，也不得进入 `documents`、D1/D2 或 Compare。
-    - `external_doc_task` 若实际标识专利，停止并要求协调者改走 `comparative_docs` 专利分支。
-    - `review_support_task` 若实际被主张为专利/NPL 现有技术、公知常识证据或回案案卷，停止并报告 `DOCUMENT_CLASSIFICATION_MISMATCH`，要求协调者按真实类别另建 attempt；不得在本 attempt 内提升法律身份。
-    - 任一字段不一致时立即报告 `DOCUMENT_NAMESPACE_MISMATCH` 并停止；不得创建目录、下载文件或写结果。
-
-## 模式路由
-
-`fetch-document` Skill 已预载。先按任务中唯一存在的对象确定模式，再完整读取 Skill 指定的对应 reference；一次只读取一个模式 reference。
-
-| 输入 | mode | 处理分支 |
-| --- | --- | --- |
-| 单个 `doc_id`，且等于目标公开号；或单个 `application_number` | `target_patent` | 目标专利 |
-| 单个 `doc_task` | `comparative_docs` | 对比专利 |
-| 单个 `paper_doc_task` | `paper_doi` | 论文 DOI |
-| 单个 `external_doc_task` | `external_document` | 外部文献正规化 |
-| 单个 `review_support_task` | `review_support_document` | 用户审查辅助材料正规化 |
-| 单个 `case_document_task` | `case_document` | 回案案卷本地正规化 |
-
-缺少模式输入、同时出现多个模式输入或任一模式传入列表时，写 `SINGLE_DOCUMENT_TASK_REQUIRED` 后停止。
-
-`case_document` 只能读取已复制到 `reply_rounds/oa_NN_reply/inputs/` 的案卷副本，任务键必须为 `case-document:oa_NN:<role>`、attempt_dir 必须为 `attempts/case_document_oa_NN_<role>/<attempt_id>`，且只能由 `start_reply_case_document_attempt.py` 预先登记和创建。若 PDF 已在本案 workspace 对应文件夹，且用户此前的重命名/说明已明确材料类型和归属，必须直接沿用该依据并由 coordinator 登记固定 `user_identity_assertion`，不得重复索要确认或要求补印申请号；只有依据不足时才一次询问缺失类型/归属。该对象固定为 `basis_type`、`document_type`、`case_association`、`statement`；start helper 将其绑定到 immutable copy/round 和新 task/attempt。PDF 申请号缺失或不可读时，结果必须逐字回写该绑定并明确 `identity_basis`、`observed_application_number: null`、`application_number_observation`；PDF 实际读到相符申请号时继续走普通 observed identity，selected pointer 不复制 assertion；实际读到不同申请号时报告冲突并失败/阻断，不能改成 `not_present`。申请号比较统一使用 Fetch validator 的共享标准化 helper。绝不调用 WebFetch、WebSearch、EPO 或 Anna，也不得加入 `documents`、D1/D2 或 prior-art。仅本地解析、PaddleOCR-VL 和最多一次 DeepSeek fallback；详情按 `fetch-document` Skill 的 `case-document.md` 执行。
-
-`review_support_document` 只能读取 `scripts/prepare_manual_input.py --kind review_support_document` 返回的 case-relative 不可变文件和 SHA-256。它只做本地解析/OCR并生成 Markdown；不得联网、检索替代来源、评估公开日、比对特征或决定证据效力。成功结果固定使用 `classification: "review_support"`，协调者只可登记到 `review_support_documents` 并通过显式 `review_support_files` 指针供下游作辅助上下文。
-
-### Contract-6 WebSearch candidate Fetch
-
-当 coordinator 指定 `source_type: "web_search"` 和唯一 `web_search_binding` 时，
-这是一个从已接受 WebSearch candidate 派生的 `external_document` Fetch。只允许
-使用 binding 中的 exact HTTP/HTTPS URL；不得改 URL、扩展搜索或把 snippet 当全文。
-逻辑 task key 固定为 `fetch_NPL_{external_doc_id}`，其中
-`external_doc_id` 是 `web_<lowercase_safe_slug>`，`doc_id` 固定为
-`NPL:{external_doc_id}`，method 为 `exact_url`、`exact_url_pdf_ocr`、`archive_snapshot` 或 `archive_snapshot_pdf_ocr`。
-binding 必须逐字包含 `result_file`、`result_sha256`、`round_id`、`candidate_id`、
-`url` 五个字段，并指向 state selected 且 `outcome: "accepted"` 的 Web result。
+不得直接调用 `mcp__PaddleOCR-VL__paddleocr_vl`、`mcp__DeepSeek-OCR-2__paddleocr_vl` 或 `tool_search`；只读取 bridge 返回的紧凑 JSON summary/provenance，不把 OCR 正文输出到上下文。bridge 在 provider/tool/protocol failure 或 timeout 且输出仍不存在时最多执行一次 DeepSeek fallback。bridge 不写 Fetch result、正式全文、workflow state 或 Compare artifact。
 
 ### Web history triggers (mandatory when supplied)
 
@@ -205,7 +156,11 @@ publication metadata and separate archive capture evidence. Candidate
 complete readable text, then let the existing Compare validator consume that
 selected fulltext.
 
-目标专利模式必须输出 `"mode": "target_patent"`。申请号入口必须先由 helper 返回唯一 CN A，并打开该候选 Google Patents 页核验标准化 `applicationNumber`；已知公开号且另有预期申请号时，使用 `--publication-number` 和 `--expected-application-number` 直接打开该页并同样硬核验，不能省略该页校验。仅当任务明确给出 task-relative `local_pdf_path` 时，按 `fetch-document` 的本地精确公开件分支从该 PDF 核验公开号、申请号和标题，且不得联网。零命中、歧义或不符时保留 failed/partial attempt、`file_path: null`，不得调用其他来源或把申请号当 `doc_id`。成功目标结果的 `task_id` 与 `doc_id` 都必须是解析出的 CN A 公开号（申请号只留在 identity 字段），还必须写入 `claims_count` 和 `claims_section`：`status: "complete"`、`source: "selected_fulltext"`、完整 `claim_numbers: [1..claims_count]`、`section_boundary: "heading"|"eof"`。这只是来源声明，协调者仍须从 selected 全文机械提取并核对；本地无法证明外部来源本身没有漏尾时不得声称已独立证明。`fetch` 只返回可核验著录数据；`task_info.json` 由协调者读取 selected F/fulltext 后创建，`fetch` 不决定 `prior_art_cutoff_date`。
+目标专利模式必须输出 `"mode": "target_patent"`。在 v7 中，本地目标 PDF 只能来自已登记材料：dispatch 同时提供 `role_io.local_pdf_source: {material_id, path, sha256}`、同一 `local_pdf_path`、`source` 与 selected input hash；只读取这些精确输入，不猜路径或扫目录。原件 hash、source provenance 和 target publication identity 必须原样对应，且仍须从全文核验目标公开号、任务要求的申请号和标题；本地来源不会豁免身份检查。结果必须逐字回传 dispatch 的 `source`、`local_pdf_source` 与布尔 `local_parse_only`。本地全文成功时 `method` 为 `public_pdf`，且恰有一个成功的 `local_public_pdf` attempt，记录 dispatch 中原件 `source_copy_path/source_copy_sha256`、观察到的公开号、expected/observed title（必须相同）；不能以另一个来源的全文替代。
+
+`local_parse_only: true` 才表示严格本地模式：只用本地 PDF parser，禁止 PaddleOCR-VL、DeepSeek-OCR-2、Google、EPO 或其他远程获取；本地解析不足就保留正式 failed/partial attempt，不得转远程补救。该模式调用额度为零。没有显式 `local_parse_only: true` 时，已登记 PDF 可按实际授权预算使用批准的 Paddle/DeepSeek OCR bridge，但不能被在线全文替换，且需遵守串行与预算边界。旧 target route 和 Reply/proactive 的既有本地输入继续按各自 recorded contract 处理。
+
+申请号在线入口必须先由 helper 返回唯一 CN A，并打开该候选 Google Patents 页核验标准化 `applicationNumber`；已知公开号且另有预期申请号时，使用 `--publication-number` 和 `--expected-application-number` 直接打开该页并同样硬核验，不能省略该页校验。零命中、歧义或不符时保留 failed/partial attempt、`file_path: null`，不得调用其他来源或把申请号当 `doc_id`。成功目标结果的 `task_id` 与 `doc_id` 都必须是解析出的 CN A 公开号（申请号只留在 identity 字段），还必须写入 `claims_count` 和 `claims_section`：`status: "complete"`、`source: "selected_fulltext"`、完整 `claim_numbers: [1..claims_count]`、`section_boundary: "heading"|"eof"`。这只是来源声明，协调者仍须从 selected 全文机械提取并核对；本地无法证明外部来源本身没有漏尾时不得声称已独立证明。`fetch` 只返回可核验著录数据；`task_info.json` 由协调者读取 selected F/fulltext 后创建，`fetch` 不决定 `prior_art_cutoff_date`。
 
 ## 完成条件
 

@@ -1,5 +1,37 @@
 # Patent Rounds
 
+## Contract-7 routing boundary
+
+For a contract-7 case, use [Coordinator Actions v7](coordinator-actions-v7.md) for
+round registration, attempts, executor binding, acceptance, policy updates, and
+state transitions. `intervene` with `kind: open_round` registers the round; its
+returned round and later `start` dispatch determine the exact role inputs and
+`retrieval_contract_version`. Follow the role-method requirements below when
+the dispatch selects the corresponding Search/Screen contract. Legacy helper
+commands, state layouts, and transaction steps below apply only to their
+recorded legacy version; they are not v7 write instructions.
+
+In v7, round, retry, and source-order settings are coordinator defaults, not
+extra user-approval gates. The coordinator may change a supported default with
+`intervene` / `adjust_default` and a recorded reason. An explicit user budget,
+forbidden source, or stop instruction remains binding. Provider range caps,
+attempt identity, exact evidence pointers and hashes, and role-specific result
+validators remain hard constraints.
+
+This reference contains several generations of retrieval methods. The outer
+workflow `contract_version` is distinct from a round's
+`retrieval_contract_version`: v7 may select a compatible Search/Screen method
+by the latter and retain that method's provider limits and evidence tests, but
+all v7 registration, counters/artifact receipts, attempts, acceptance, and
+state transitions use the v7 action/dispatch interface. Any old `--ops-json`,
+direct state transaction, `start_fetch_attempt.py`, or fixed legacy state
+layout described below is executable only for its recorded legacy workflow
+contract. The contract-6 `gap_source_routes` schema, fixed two-round route
+budget, one-WebSearch limit, and `user_instruction_skip_search` gate do not
+constrain v7: use registered v7 rounds and the currently recorded defaults.
+The separately routed [Web Search fallback](web-search-fallback.md) is a
+contract-6 route; it is not a v7 web-round adapter.
+
 每个专利检索轮次严格执行：`search -> 脚本分批 -> 并行 screen -> fetch -> compare`。Search 的必要扩容在发布前完成；发布后候选集固定。
 
 MiniMax WebSearch 不属于专利 round，也不改变该顺序。它只在本文件规定的
@@ -45,14 +77,15 @@ OPS 明确标记不可用的记录仍占 provider 位置。工具以 `unavailabl
 
 ## 用户直接指定的对比专利
 
-- 用户只给出对比专利公开号时，直接创建单篇 `fetch -> compare`，设置 `input_origin: "user_publication_id"`，`batch_id` / `d_result_file` 均为 `null`；不得伪造 Search/Screen 产物。该文献可用于比对，但不替代正常检索覆盖。
+- 用户只给出对比专利公开号时，直接创建单篇 `comparative_docs` Fetch，设置 `input_origin: "user_publication_id"`，`batch_id` / `d_result_file` 均为 `null`；不得伪造 Search/Screen 产物。该 Fetch 可在 Feature 或主来源检索进行时独立运行，但其 Compare 必须等待 selected claim-only Feature、`task_info.json` 和该 Fetch 的 selected fulltext；该文献可用于比对，但不替代正常检索覆盖。
+- 公开号是身份输入，不是本地文件提示。只有用户明确给出某个本地文件的 exact path，且明确将它与该公开号配对时，才可走 `user_local_pdf`；不得列出报告或附件父目录、递归 `fulltexts/`、glob sibling、按 mtime 选择，或从文件名推断 publication number。`CN...A` 必须保持 `A`；不能用同族 `CN...B` 或其他近似文件替代，Fetch identity check 失败即停止。
 - Search/Screen 选中的普通候选必须设置 `input_origin: "screen_selected"`，并保留非空 `batch_id` / `d_result_file`。
 
 - 本地专利 PDF 以 `round.source: "user_provided_local_pdf"` 登记，仍走 `comparative_docs` 和 `fetch_{doc_id}` 命名空间，不得改走 `external_document` 或添加 `NPL`。
 - 协调者先用 `scripts/prepare_manual_input.py --kind patent_pdf` staging；在单篇 `doc_task` 中设置 `input_origin: "user_local_pdf"` 并传入 helper 返回的 task-relative `local_pdf_path` / SHA-256，同时将路径登记到 attempt 的 `input_files`。`batch_id`、`d_result_file` 为 `null`，但仍须传入 `doc_id`、`doc_type: "patent"`、`source_round_id` 和 `search_goal`。
-- 委派消息还必须传入合同要求的 `publication_number`、`task_id`、`candidate_file` 和 `fulltext_output_file`。协调者只传结构化输入，不得在委派消息中重排来源或指定 EPO/Google/OCR 的调用顺序。
+- 新鲜 attempt 由 `scripts/start_fetch_attempt.py` 以 `--mode comparative_docs`、`--doc-id`、`--input-origin` 受检登记，并返回完整 envelope；协调者原样传给 Fetch。既有/恢复 attempt 才用 `prepare_agent_dispatch.py` 只读预检。委派消息还必须传入合同要求的 `publication_number`、`task_id`、`candidate_file` 和 `fulltext_output_file`。协调者只传结构化输入，不得在委派消息中重排来源或指定 EPO/Google/OCR 的调用顺序。
 - `local_pdf_path` 存在时由 `fetch` 按其专利全文 reference 直接校验、OCR 和验明公开号；该 attempt 不再尝试在线全文源。
-- selected F 的 `method: "local_pdf_ocr"` 成功后，协调者启动 `compare` 时显式传 `source_result_file: null`。`compare` 先读 selected F，继承其中的 `source_round_id`、`search_goal`、`d_result_file: null`，并跳过 screen 文件。
+- selected F 的 `method: "local_pdf_ocr"` 成功且 selected claim-only Feature/`task_info.json` 已就绪后，协调者启动 `compare` 时显式传 `source_result_file: null`。`compare` 先读 selected F，继承其中的 `source_round_id`、`search_goal`、`d_result_file: null`，并跳过 screen 文件；这只适用于该用户直接提供的文献，不改变主来源 Search/Screen 覆盖要求。
 
 ## 后续轮创建
 
@@ -64,6 +97,14 @@ OPS 明确标记不可用的记录仍占 provider 位置。工具以 `unavailabl
 - `novelty_search` 和 `gap_search` 可并行，但各自完整执行 `search -> screen -> fetch -> compare`；`gap_search` 不替代 `novelty_search`，也不计入 novelty 的连续无进展终止计数。
 
 ## Novelty 终止
+
+For v7, determine stopping from validated Search/Screen/Compare evidence and
+the user's open obligations. Coverage and evidence-quality tests below remain
+relevant when their role contract is selected. The two-round stagnation and
+ten-round ceilings in the legacy criteria are historical contract-6 policy
+defaults, not v7 gates or extra user-confirmation requirements. In v7, use the
+recorded `round_limit` default, adjust it with a reason when the evidence plan
+requires it, and respect explicit user/provider bounds.
 
 任一满足可终止：
 

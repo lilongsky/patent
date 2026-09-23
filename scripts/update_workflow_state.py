@@ -36,6 +36,24 @@ _PROVENANCE_SPEC = importlib.util.spec_from_file_location(
 assert _PROVENANCE_SPEC and _PROVENANCE_SPEC.loader
 PAPER_PROVENANCE = importlib.util.module_from_spec(_PROVENANCE_SPEC)
 _PROVENANCE_SPEC.loader.exec_module(PAPER_PROVENANCE)
+_V7_SPEC = importlib.util.spec_from_file_location(
+    "workflow_state_contract_v7", ROOT / "scripts" / "workflow_v7.py"
+)
+assert _V7_SPEC and _V7_SPEC.loader
+WORKFLOW_V7 = importlib.util.module_from_spec(_V7_SPEC)
+_V7_SPEC.loader.exec_module(WORKFLOW_V7)
+_BUDGET_SPEC = importlib.util.spec_from_file_location(
+    "workflow_state_budget_v7", ROOT / "scripts" / "workflow_v7_budget.py"
+)
+assert _BUDGET_SPEC and _BUDGET_SPEC.loader
+V7_BUDGET = importlib.util.module_from_spec(_BUDGET_SPEC)
+_BUDGET_SPEC.loader.exec_module(V7_BUDGET)
+_GAP_SPEC = importlib.util.spec_from_file_location(
+    "workflow_state_gap_v7", ROOT / "scripts" / "workflow_v7_gap.py"
+)
+assert _GAP_SPEC and _GAP_SPEC.loader
+V7_GAP = importlib.util.module_from_spec(_GAP_SPEC)
+_GAP_SPEC.loader.exec_module(V7_GAP)
 REPLY_STAGE_TASK_ROOT_RE = re.compile(
     r"^/tasks/(?:(?:amendment-review|reply-review-precheck|reply-review|reply)(?:~1|:)oa_\d{2}"
     r"|case-document(?:~1|:)oa_\d{2}(?:~1|:)[a-z][a-z0-9_]*"
@@ -76,6 +94,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 ATTEMPT_ID_RE = re.compile(r"^attempt_(\d{3})$")
 MANUAL_ACCEPT_COPY_SCOPES = frozenset({"retry_limit", "attempt_copy", "manual_accept"})
 VALIDATOR_REVALIDATION_SCOPE = frozenset({"validator_revalidation"})
+PRELAUNCH_SUPERSESSION_SCOPES = frozenset({"attempt_supersession", "contract_correction"})
 RECOVERY_VERSION = 1
 RUNTIME_BINDING_FIELDS = ("runtime_task_id", "runtime_generation")
 HISTORY_DISPATCH_FIELDS = (
@@ -83,7 +102,10 @@ HISTORY_DISPATCH_FIELDS = (
     "historical_trigger",
     "historical_query",
 )
-COMPARATIVE_FETCH_TASK_RE = re.compile(r"^fetch_(?!NPL_).+$")
+# Review-support Fetches share the ``fetch_`` prefix but have a separate
+# namespace and source contract; only publication Fetch task keys are
+# comparative_docs here.
+COMPARATIVE_FETCH_TASK_RE = re.compile(r"^fetch_(?!NPL_|support_).+$")
 FETCH_INPUT_ORIGINS = frozenset({
     "screen_selected", "user_publication_id", "user_local_pdf",
 })
@@ -823,8 +845,11 @@ def _update_state(
     after_replace: Callable[[], None] | None = None,
     _allow_runtime_terminalization: tuple[str, str, str, int, str] | None = None,
     _allow_unbound_prelaunch_interrupt: tuple[str, str, str] | None = None,
+    _allow_prelaunch_supersession: tuple[str, str, str] | None = None,
     _allow_interrupted_resume: tuple[str, str, str, int] | None = None,
     _allow_interrupted_report_failure: tuple[str, str, str, int, str] | None = None,
+    _allow_v7_accept: tuple[str, str] | None = None,
+    _allow_v7_local_terminalization: tuple[str, str, str] | None = None,
 ) -> int:
     parent_fd = _open_state_parent(state_path)
     created_root_snapshots: list[Path] = []
@@ -859,6 +884,7 @@ def _update_state(
             revalidated_attempts=revalidated_attempts,
             resumed_attempt=_allow_interrupted_resume,
             interrupted_report_failure=_allow_interrupted_report_failure,
+            prelaunch_supersession=_allow_prelaunch_supersession,
         )
         validate_user_accepted_attempt_copy_operations(state_path, original, operations)
         if isinstance(operations, list):
@@ -873,6 +899,9 @@ def _update_state(
             ]
         previous_state = json.loads(json.dumps(original))
         apply_operations(original, operations)
+        legacy_version_operations = WORKFLOW_V7.legacy_extension_version_operations(previous_state, original)
+        if legacy_version_operations:
+            apply_operations(original, legacy_version_operations)
         _validate_fetch_selection_projection(state_path, previous_state, original)
         _validate_pending_gap_route_projection(original)
         validate_runtime_binding_transition(
@@ -880,8 +909,10 @@ def _update_state(
             original,
             _allow_runtime_terminalization=_allow_runtime_terminalization,
             _allow_unbound_prelaunch_interrupt=_allow_unbound_prelaunch_interrupt,
+            _allow_v7_local_terminalization=_allow_v7_local_terminalization,
             _allow_interrupted_resume=_allow_interrupted_resume,
         )
+        WORKFLOW_V7.validate_transition(previous_state, original, accepted=_allow_v7_accept)
         original["revision"] = revision + 1
         next_payload = (json.dumps(original, ensure_ascii=False, indent=2) + "\n").encode()
         _write_state(
@@ -1012,6 +1043,7 @@ def reject_immutable_attempt_status_operations(
     *, revalidated_attempts: set[tuple[str, str]] = frozenset(),
     resumed_attempt: tuple[str, str, str, int] | None = None,
     interrupted_report_failure: tuple[str, str, str, int, str] | None = None,
+    prelaunch_supersession: tuple[str, str, str] | None = None,
 ) -> None:
     """Keep generic patches from reviving historical attempts."""
     if not isinstance(operations, list) or not isinstance(state, dict):
@@ -1061,6 +1093,14 @@ def reject_immutable_attempt_status_operations(
                 and matches[0].get("status") == "failed"
             ):
                 continue
+            if (
+                status == "interrupted"
+                and prelaunch_supersession is not None
+                and (task_key, attempt_id) == prelaunch_supersession[:2]
+                and len(matches) == 1
+                and matches[0].get("status") == "superseded"
+            ):
+                continue
             allowed = {"failed"} if status == "failed" else {"interrupted", "late_completed"}
             if len(matches) == 1 and matches[0].get("status") in allowed:
                 continue
@@ -1094,6 +1134,7 @@ def validate_runtime_binding_transition(
     *,
     _allow_runtime_terminalization: tuple[str, str, str, int, str] | None = None,
     _allow_unbound_prelaunch_interrupt: tuple[str, str, str] | None = None,
+    _allow_v7_local_terminalization: tuple[str, str, str] | None = None,
     _allow_interrupted_resume: tuple[str, str, str, int] | None = None,
 ) -> None:
     """Keep runtime and new comparative Fetch identities immutable."""
@@ -1207,6 +1248,8 @@ def validate_runtime_binding_transition(
             not isinstance(task, dict)
             or task.get("agent") != "fetch"
             or COMPARATIVE_FETCH_TASK_RE.fullmatch(task_key) is None
+            or (len(attempts) == 1 and attempts[0].get("contract_version") == 7
+                and attempts[0].get("mode") in {"candidate_document", "material_normalization"})
             or already_comparative
         ):
             continue
@@ -1220,7 +1263,7 @@ def validate_runtime_binding_transition(
 
     original_bindings: dict[tuple[str, str], tuple[str, int]] = {}
     projected_bindings: dict[tuple[str, str], tuple[str, int]] = {}
-    runtime_records: dict[str, list[tuple[int, tuple[str, str], dict[str, Any], str]]] = {}
+    runtime_records: dict[str, list[tuple[int, tuple[str, str], dict[str, Any], str, str | None]]] = {}
 
     for key, attempts in original_attempts.items():
         bindings = [
@@ -1248,22 +1291,29 @@ def validate_runtime_binding_transition(
         agent = task.get("agent") if isinstance(task, dict) else None
         if not isinstance(agent, str) or not agent:
             raise ValueError(f"task attempt {key!r}: runtime binding requires a task agent")
-        runtime_records.setdefault(binding[0], []).append((binding[1], key, attempts[0], agent))
+        executor = attempts[0].get("executor")
+        mode = executor.get("mode") if isinstance(executor, dict) and attempts[0].get("contract_version") == 7 else None
+        runtime_records.setdefault(binding[0], []).append((binding[1], key, attempts[0], agent, mode))
         projected_bindings[key] = binding
 
     for runtime_task_id, records in runtime_records.items():
         agents = {record[3] for record in records}
+        modes = {record[4] for record in records}
         generations = sorted(record[0] for record in records)
-        if len(agents) != 1:
+        if len(agents) != 1 and modes != {"coordinator"}:
             raise ValueError(
                 f"runtime_task_id {runtime_task_id!r} may only be resumed by the same agent"
             )
+        if (len(records) > 1 and modes != {"coordinator"}
+                and len({record[1] for record in records}) > 1
+                and any(record[1] not in original_bindings for record in records)):
+            raise ValueError(f"runtime_task_id {runtime_task_id!r} cannot be reused by a specialist")
         if generations != list(range(1, len(records) + 1)):
             raise ValueError(
                 f"runtime_task_id {runtime_task_id!r} generations must be unique and contiguous from 1"
             )
         newest = generations[-1]
-        for generation, key, attempt, _agent in records:
+        for generation, key, attempt, _agent, _mode in records:
             status = attempt.get("status")
             if status not in TERMINAL_ATTEMPT_STATUSES | {"running"}:
                 raise ValueError(f"task attempt {key!r}: bound runtime status is invalid")
@@ -1283,13 +1333,39 @@ def validate_runtime_binding_transition(
     for key, binding in projected_bindings.items():
         if key in original_bindings:
             continue
-        if binding[1] != 1:
+        attempt = projected_attempts[key][0]
+        executor = attempt.get("executor")
+        mode = executor.get("mode") if isinstance(executor, dict) and attempt.get("contract_version") == 7 else None
+        prior_generations = [value[1] for old_key, value in original_bindings.items() if value[0] == binding[0] and old_key != key]
+        expected_generation = max(prior_generations, default=0) + 1 if mode == "coordinator" else 1
+        if binding[1] != expected_generation:
             raise ValueError(
-                f"task attempt {key!r}: new runtime binding must use runtime_generation 1"
+                f"task attempt {key!r}: new runtime binding must use runtime_generation {expected_generation}"
             )
         new_bindings_by_runtime_id.setdefault(binding[0], []).append(key)
     for runtime_task_id, keys in new_bindings_by_runtime_id.items():
-        if runtime_task_id in original_runtime_task_ids or len(keys) > 1:
+        if len(keys) > 1:
+            raise ValueError(
+                f"runtime_task_id {runtime_task_id!r} cannot be bound to a second attempt; "
+                "use a new runtime task/session"
+            )
+        new_attempt = projected_attempts[keys[0]][0]
+        executor = new_attempt.get("executor")
+        coordinator_reuse = (
+            isinstance(executor, dict)
+            and new_attempt.get("contract_version") == 7
+            and executor.get("mode") == "coordinator"
+            and all(
+                isinstance(projected_attempts[old_key][0].get("executor"), dict)
+                and projected_attempts[old_key][0]["executor"].get("mode") == "coordinator"
+                and projected_attempts[old_key][0].get("status") in TERMINAL_ATTEMPT_STATUSES
+                and isinstance(projected_attempts[old_key][0].get("execution_ended"), dict)
+                and projected_attempts[old_key][0]["execution_ended"].get("status") in {"completed", "cancelled", "stopped"}
+                and projected_attempts[old_key][0]["execution_ended"].get("evidence")
+                for old_key, value in original_bindings.items() if value[0] == runtime_task_id
+            )
+        )
+        if runtime_task_id in original_runtime_task_ids and not coordinator_reuse:
             raise ValueError(
                 f"runtime_task_id {runtime_task_id!r} cannot be bound to a second attempt; "
                 "use a new runtime task/session"
@@ -1315,6 +1391,14 @@ def validate_runtime_binding_transition(
             continue
         binding = original_bindings.get(key)
         marker_binding = _runtime_binding(marker, f"running task {key!r}")
+        if (
+            _allow_v7_local_terminalization == (task_key, attempt_id, after["status"])
+            and isinstance(before.get("executor"), dict)
+            and before.get("contract_version") == 7
+            and before["executor"].get("mode") == "coordinator"
+            and marker_binding == binding
+        ):
+            continue
         if binding is None:
             allowed = (task_key, attempt_id, after["status"])
             if (
@@ -1623,6 +1707,135 @@ def update_state_checked(
     )
 
 
+def supersede_prelaunch_attempt(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+    superseded_by_attempt: str,
+    superseded_reason: str,
+    authorization_reason: str,
+) -> int:
+    """Retire one pre-launch attempt after a later attempt was selected.
+
+    This narrow transaction is for a registered attempt that never acquired a
+    native runtime and never produced a result.  It cannot be used to discard
+    a running attempt, an attempt with evidence, or an unselected task.
+    """
+    values = (
+        task_key,
+        attempt_id,
+        superseded_by_attempt,
+        superseded_reason,
+        authorization_reason,
+    )
+    if not all(isinstance(value, str) and value.strip() for value in values):
+        raise ValueError("pre-launch supersession arguments must be non-empty strings")
+    if attempt_id == superseded_by_attempt:
+        raise ValueError("pre-launch supersession requires a different selected attempt")
+    old_match = ATTEMPT_ID_RE.fullmatch(attempt_id)
+    new_match = ATTEMPT_ID_RE.fullmatch(superseded_by_attempt)
+    if old_match is None or new_match is None or int(new_match.group(1)) <= int(old_match.group(1)):
+        raise ValueError("pre-launch supersession requires a later attempt_id")
+
+    authorization = (task_key, attempt_id, superseded_by_attempt)
+    supersession_authorization = {
+        "authorized_by": "user",
+        "scope": sorted(PRELAUNCH_SUPERSESSION_SCOPES),
+        "reason": authorization_reason.strip(),
+        "executor": "coordinator",
+    }
+
+    def build_operations(state: dict[str, Any]) -> object:
+        tasks = state.get("tasks")
+        running = state.get("running_tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if not isinstance(task, dict) or not isinstance(running, list):
+            raise ValueError("pre-launch supersession requires tasks/running_tasks")
+        if task.get("status") != "completed" or task.get("selected_attempt") != superseded_by_attempt:
+            raise ValueError("pre-launch supersession requires a completed task selected by the later attempt")
+
+        attempts = task.get("attempts")
+        matches = [
+            (index, item)
+            for index, item in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+        ]
+        selected_matches = [
+            item
+            for item in attempts if isinstance(item, dict) and item.get("attempt_id") == superseded_by_attempt
+        ] if isinstance(attempts, list) else []
+        marker_matches = [
+            item
+            for item in running
+            if isinstance(item, dict)
+            and item.get("task_key") == task_key
+            and item.get("attempt_id") == attempt_id
+        ]
+        if len(matches) != 1 or len(selected_matches) != 1 or marker_matches:
+            raise ValueError("pre-launch supersession requires one exact unmarked attempt and selected successor")
+        attempt_index, attempt = matches[0]
+        successor = selected_matches[0]
+        if attempt.get("status") != "interrupted":
+            raise ValueError("pre-launch supersession requires an interrupted pre-launch attempt")
+        if successor.get("status") not in {"completed", "late_completed"}:
+            raise ValueError("pre-launch supersession successor must be completed")
+        if attempt.get("error_code") != "CONTRACT_CORRECTION_NOT_STARTED":
+            raise ValueError("pre-launch supersession requires CONTRACT_CORRECTION_NOT_STARTED")
+        if "result_sha256" in attempt:
+            raise ValueError("pre-launch supersession cannot discard a hashed result")
+        if attempt.get("artifact_files") != []:
+            raise ValueError("pre-launch supersession requires no artifacts")
+        if any(
+            field in attempt
+            for field in ("superseded_by_attempt", "superseded_reason", "supersession_authorization")
+        ):
+            raise ValueError("pre-launch supersession metadata is already present")
+        _runtime_binding(attempt, "pre-launch supersession attempt")
+        recovery_marker = attempt.get(RECOVERY_MARKER_FIELD)
+        if recovery_marker is not None:
+            _runtime_binding(recovery_marker, "pre-launch supersession recovery marker")
+
+        try:
+            _attempt_dir, output_path = REPLY_SECURITY.validate_root_selected_attempt(
+                state_path.parent,
+                task_key,
+                attempt_id,
+                attempt.get("attempt_dir"),
+                attempt.get("output_file"),
+                label="pre-launch supersession",
+            )
+            os.lstat(output_path)
+        except FileNotFoundError:
+            pass
+        except REPLY_SECURITY.SecurityError as exc:
+            raise ValueError("pre-launch supersession paths are invalid") from exc
+        except OSError as exc:
+            raise ValueError("pre-launch supersession output_file cannot be inspected") from exc
+        else:
+            raise ValueError("pre-launch supersession requires no formal result file")
+
+        task_token = json_pointer_token(task_key)
+        attempt_path = f"/tasks/{task_token}/attempts/{attempt_index}"
+        return [
+            {"op": "replace", "path": f"{attempt_path}/status", "value": "superseded"},
+            {"op": "add", "path": f"{attempt_path}/superseded_by_attempt", "value": superseded_by_attempt},
+            {"op": "add", "path": f"{attempt_path}/superseded_reason", "value": superseded_reason.strip()},
+            {
+                "op": "add",
+                "path": f"{attempt_path}/supersession_authorization",
+                "value": json.loads(json.dumps(supersession_authorization, ensure_ascii=False)),
+            },
+        ]
+
+    return _update_state(
+        state_path,
+        expected_revision,
+        build_operations,
+        _allow_prelaunch_supersession=authorization,
+    )
+
+
 def record_capability_unavailable(
     state_path: Path,
     expected_revision: int,
@@ -1880,8 +2093,13 @@ def bind_runtime_task(
                 )
             return _NO_STATE_CHANGE
 
-        if runtime_generation is not None and runtime_generation != 1:
-            raise ValueError("new runtime binding must use runtime_generation 1")
+        executor = attempt.get("executor")
+        coordinator_v7 = (
+            attempt.get("contract_version") == 7
+            and isinstance(executor, dict)
+            and executor.get("mode") == "coordinator"
+        )
+        prior_generations: list[int] = []
 
         for prior_task_key, prior_task in tasks.items():
             if not isinstance(prior_task, dict):
@@ -1900,10 +2118,22 @@ def bind_runtime_task(
                     f"{(prior_task_key, prior_attempt.get('attempt_id') if isinstance(prior_attempt, dict) else None)!r}",
                 )
                 if binding is not None and binding[0] == runtime_task_id:
-                    raise ValueError(
-                        "runtime task/session is already bound to another attempt; "
-                        "use a new runtime task/session"
-                    )
+                    if not (
+                        coordinator_v7
+                        and isinstance(prior_attempt, dict)
+                        and prior_attempt.get("contract_version") == 7
+                        and isinstance(prior_attempt.get("executor"), dict)
+                        and prior_attempt["executor"].get("mode") == "coordinator"
+                        and prior_attempt.get("status") in TERMINAL_ATTEMPT_STATUSES
+                        and isinstance(prior_attempt.get("execution_ended"), dict)
+                        and prior_attempt["execution_ended"].get("status") in {"completed", "cancelled", "stopped"}
+                        and prior_attempt["execution_ended"].get("evidence")
+                    ):
+                        raise ValueError(
+                            "runtime task/session is already bound to another attempt; "
+                            "prior coordinator execution must be terminal and confirmed"
+                        )
+                    prior_generations.append(binding[1])
 
         for prior_marker_index, prior_marker in enumerate(running):
             if (
@@ -1917,11 +2147,13 @@ def bind_runtime_task(
             )
             if binding is not None and binding[0] == runtime_task_id:
                 raise ValueError(
-                    "runtime task/session is already bound to another attempt; "
-                    "use a new runtime task/session"
+                    "runtime task/session still has a running marker; terminate it before takeover"
                 )
 
-        requested = (runtime_task_id, 1)
+        next_generation = max(prior_generations, default=0) + 1
+        if runtime_generation is not None and runtime_generation != next_generation:
+            raise ValueError(f"new runtime binding must use runtime_generation {next_generation}")
+        requested = (runtime_task_id, next_generation)
 
         task_token = json_pointer_token(task_key)
         return [
@@ -1948,6 +2180,210 @@ def bind_runtime_task(
         ]
 
     return update_state_checked(state_path, expected_revision, build_operations)
+
+
+def accept_v7_attempt(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+    validate_result: Callable[[dict[str, Any], dict[str, Any], dict[str, Any], bytes], None],
+) -> int:
+    """Validate one immutable output under the state lock and select it once.
+
+    The callback owns role-specific semantics.  It may read existing files but
+    cannot write state; this function alone performs the selected transition.
+    """
+    if not callable(validate_result):
+        raise ValueError("v7 acceptance requires a business validator")
+
+    def build_operations(state: dict[str, Any]) -> object:
+        tasks = state.get("tasks")
+        running = state.get("running_tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if not isinstance(task, dict) or not isinstance(running, list):
+            raise ValueError("v7 acceptance requires an exact task")
+        attempts = task.get("attempts")
+        matches = [
+            (index, attempt) for index, attempt in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(attempt, dict) and attempt.get("attempt_id") == attempt_id
+        ]
+        markers = [
+            (index, marker) for index, marker in enumerate(running)
+            if isinstance(marker, dict) and marker.get("task_key") == task_key and marker.get("attempt_id") == attempt_id
+        ]
+        if len(matches) != 1 or len(markers) != 1:
+            raise ValueError("v7 acceptance requires one running attempt and marker")
+        attempt_index, attempt = matches[0]
+        marker_index, marker = markers[0]
+        if (
+            attempt.get("contract_version") != 7
+            or marker.get("contract_version") != 7
+            or attempt.get("status") != "running"
+            or marker.get("status") != "running"
+            or task.get("status") != "running"
+            or task.get("selected_attempt") is not None
+            or marker.get("executor") != attempt.get("executor")
+            or marker.get("agent") != task.get("agent")
+        ):
+            raise ValueError("v7 acceptance identity or status is invalid")
+        attempt_binding = _runtime_binding(attempt, "v7 accepted attempt")
+        marker_binding = _runtime_binding(marker, "v7 accepted marker")
+        executor = attempt.get("executor")
+        local_coordinator = (
+            isinstance(executor, dict)
+            and executor.get("mode") == "coordinator"
+            and attempt_binding is None
+            and marker_binding is None
+        )
+        if not local_coordinator and (attempt_binding is None or marker_binding != attempt_binding):
+            raise ValueError("v7 specialist acceptance requires one real bound runtime")
+        WORKFLOW_V7.validate_frozen_io(state_path.parent, state, attempt)
+        try:
+            REPLY_SECURITY.validate_root_selected_attempt(
+                state_path.parent, task_key, attempt_id,
+                attempt.get("attempt_dir"), attempt.get("output_file"),
+                label="v7 acceptance",
+            )
+            snapshot = REPLY_SECURITY.read_relative(
+                state_path.parent, attempt.get("output_file"), "v7 accepted result"
+            )
+        except REPLY_SECURITY.SecurityError as exc:
+            raise ValueError("v7 accepted output is not safely readable") from exc
+        validate_result(state, task, attempt, snapshot.data)
+        parsed_result: dict[str, Any] | None = None
+        if task.get("agent") != "report":
+            try:
+                parsed_value = json.loads(snapshot.data.decode("utf-8"))
+            except (UnicodeError, json.JSONDecodeError) as exc:
+                raise ValueError("accepted JSON result is unreadable") from exc
+            if not isinstance(parsed_value, dict):
+                raise ValueError("accepted JSON result must be an object")
+            parsed_result = parsed_value
+        else:
+            manifest_relative = str(Path(attempt["attempt_dir"]) / "report.json")
+            manifest = REPLY_SECURITY.read_relative(state_path.parent, manifest_relative, "accepted Report manifest")
+            ops_manifest = (manifest_relative, manifest.digest)
+        token = json_pointer_token(task_key)
+        base = f"/tasks/{token}/attempts/{attempt_index}"
+        ops: list[dict[str, Any]] = [
+            {"op": "add", "path": f"{base}/result_sha256", "value": snapshot.digest},
+            {"op": "replace", "path": f"{base}/status", "value": "completed"},
+            {"op": "replace", "path": f"/tasks/{token}/status", "value": "completed"},
+            {"op": "replace", "path": f"/tasks/{token}/selected_attempt", "value": attempt_id},
+            {"op": "remove", "path": f"/running_tasks/{marker_index}"},
+        ]
+        if task.get("agent") == "report":
+            manifest_relative, manifest_digest = ops_manifest
+            ops.append({"op": "add", "path": f"{base}/report_manifest_sha256", "value": manifest_digest})
+            ops.append({"op": "add", "path": f"{base}/delivery_file", "value": "report.md"})
+            if manifest_relative not in attempt.get("artifact_files", []):
+                ops.append({"op": "add", "path": f"{base}/artifact_files/-", "value": manifest_relative})
+        if isinstance(executor, dict) and executor.get("mode") == "coordinator":
+            ops.append({
+                "op": "add", "path": f"{base}/execution_ended",
+                "value": {"status": "completed", "evidence": "validated_result_acceptance"},
+            })
+        result: dict[str, Any] | None = None
+        if task.get("agent") == "fetch":
+            result = parsed_result
+            assert isinstance(result, dict)
+            fulltext = result.get("file_path")
+            _path, _full, fulltext_sha = WORKFLOW_V7._regular_case_file(state_path.parent, fulltext, "accepted Fetch fulltext")
+            artifact_files = attempt.get("artifact_files")
+            if not isinstance(artifact_files, list):
+                raise ValueError("accepted Fetch artifact_files must be an array")
+            if fulltext not in artifact_files:
+                ops.append({"op": "add", "path": f"{base}/artifact_files/-", "value": fulltext})
+        if task.get("agent") in {"fetch", "search", "paper"} and isinstance(parsed_result, dict):
+            if task.get("agent") == "fetch":
+                calls = V7_BUDGET.verified_fetch_calls(parsed_result)
+            elif task.get("agent") == "paper":
+                api_calls = parsed_result.get("api_calls")
+                if not isinstance(api_calls, dict) or any(type(value) is not int or value < 0 for value in api_calls.values()):
+                    raise ValueError("accepted Paper result needs a validated API call ledger")
+                calls = sum(api_calls.values())
+            else:
+                calls = parsed_result.get("provider_calls_used")
+                if type(calls) is not int or calls < 0:
+                    raise ValueError("accepted provider result needs a nonnegative provider_calls_used")
+            ops.extend(V7_BUDGET.settlement_operations(
+                state, attempt, base, calls,
+                prior_accounted_default=attempt.get("provider_calls_used", 0) if task.get("agent") == "paper" else 0,
+            ))
+        coordination = state.get("coordination")
+        if isinstance(coordination, dict):
+            evidence_revision = coordination.get("evidence_revision", 0)
+            agent = task.get("agent")
+            if agent in {"fetch", "feature", "compare"} and not (isinstance(result, dict) and result.get("mode") == "material_normalization"):
+                evidence_revision += 1
+                ops.append({"op": "replace", "path": "/coordination/evidence_revision", "value": evidence_revision})
+            if agent in {"judge", "report"}:
+                basis_key = json_pointer_token(f"{task_key}/{attempt_id}")
+                ops.append({"op": "add", "path": f"/coordination/selection_basis/{basis_key}", "value": evidence_revision})
+            source = attempt.get("role_io", {}).get("source") if isinstance(attempt.get("role_io"), dict) else None
+            candidate_id = source.get("source_candidate_id") if isinstance(source, dict) else attempt.get("candidate_id")
+            action = "fetch" if agent == "fetch" else "compare" if agent == "compare" else None
+            if isinstance(candidate_id, str) and action is not None:
+                obligation_id = f"obl_{candidate_id}_{action}"
+                obligation = coordination.get("obligations", {}).get(obligation_id) if isinstance(coordination.get("obligations"), dict) else None
+                if isinstance(obligation, dict):
+                    obligation_token = json_pointer_token(obligation_id)
+                    ops.extend([
+                        {"op": "replace", "path": f"/coordination/obligations/{obligation_token}/status", "value": "fulfilled"},
+                        {"op": "add", "path": f"/coordination/obligations/{obligation_token}/evidence_task_key", "value": task_key},
+                        {"op": "add", "path": f"/coordination/obligations/{obligation_token}/evidence_attempt_id", "value": attempt_id},
+                    ])
+        if task_key == "target_patent" and task.get("agent") == "fetch":
+            assert isinstance(result, dict)
+            fulltext = result.get("file_path")
+            _path, _full, fulltext_sha = WORKFLOW_V7._regular_case_file(state_path.parent, fulltext, "selected target fulltext")
+            ops.extend([
+                {"op": "replace", "path": "/target_patent/status", "value": "success"},
+                {"op": "replace", "path": "/target_patent/selected_f_attempt", "value": attempt_id},
+                {"op": "replace", "path": "/target_patent/selected_result_file", "value": attempt.get("output_file")},
+                {"op": "replace", "path": "/target_patent/selected_fulltext_file", "value": fulltext},
+                {"op": "add", "path": "/target_patent/selected_fulltext_sha256", "value": fulltext_sha},
+            ])
+        if isinstance(result, dict) and result.get("mode") == "material_normalization":
+            material_id = attempt.get("material_id")
+            material = coordination.get("materials", {}).get(material_id) if isinstance(coordination, dict) and isinstance(coordination.get("materials"), dict) else None
+            if not isinstance(material, dict):
+                raise ValueError("normalization source material is missing")
+            _path, _full, normalized_sha = WORKFLOW_V7._regular_case_file(state_path.parent, result.get("file_path"), "normalized material")
+            material_token = json_pointer_token(material_id)
+            ops.append({
+                "op": "add", "path": f"/coordination/materials/{material_token}/normalization",
+                "value": {
+                    "status": "completed", "task_key": task_key, "attempt_id": attempt_id,
+                    "result_file": attempt["output_file"], "result_sha256": snapshot.digest,
+                    "normalized_file": result["file_path"], "normalized_sha256": normalized_sha,
+                },
+            })
+        if task.get("agent") == "fetch" and isinstance(attempt.get("role_io"), dict):
+            source = attempt["role_io"].get("source")
+            candidate_id = source.get("source_candidate_id") if isinstance(source, dict) else None
+            documents = state.get("documents")
+            document = documents.get(candidate_id) if isinstance(documents, dict) and isinstance(candidate_id, str) else None
+            if isinstance(document, dict):
+                assert isinstance(result, dict)
+                fulltext = result.get("file_path")
+                _path, _full, fulltext_sha = WORKFLOW_V7._regular_case_file(state_path.parent, fulltext, "selected candidate fulltext")
+                doc_token = json_pointer_token(candidate_id)
+                ops.extend([
+                    {"op": "replace", "path": f"/documents/{doc_token}/status", "value": "success"},
+                    {"op": "replace", "path": f"/documents/{doc_token}/selected_f_attempt", "value": attempt_id},
+                    {"op": "replace", "path": f"/documents/{doc_token}/selected_result_file", "value": attempt.get("output_file")},
+                    {"op": "replace", "path": f"/documents/{doc_token}/selected_fulltext_file", "value": fulltext},
+                    {"op": "add", "path": f"/documents/{doc_token}/result_sha256", "value": snapshot.digest},
+                    {"op": "add", "path": f"/documents/{doc_token}/fulltext_sha256", "value": fulltext_sha},
+                ])
+        return ops
+
+    return _update_state(
+        state_path, expected_revision, build_operations,
+        _allow_v7_accept=(task_key, attempt_id),
+    )
 
 
 def _optional_recovery_file(root: Path, attempt: dict[str, Any], leaf: str):
@@ -2449,6 +2885,82 @@ def _paper_output_is_terminal_failure(
     return isinstance(error, dict) and error.get("code") == "failed_mcp_unavailable"
 
 
+def _fetch_output_paper_failure_snapshot(
+    root: Path,
+    state: dict[str, Any],
+    task_key: str,
+    attempt_id: str,
+    task: dict[str, Any],
+    attempt: dict[str, Any],
+) -> Any | None:
+    """Preserve a validated, identity-bound paper acquisition failure.
+
+    Paper DOI Fetches can finish with a real Anna/download failure after the
+    result JSON has been written.  This is distinct from a Paper search MCP
+    failure, but it is still a terminal Fetch result and must not remain
+    indefinitely marked ``running``.
+    """
+    if task.get("agent") != "fetch" or task.get("mode") != "paper_doi":
+        return None
+    output_file = attempt.get("output_file")
+    if not isinstance(output_file, str) or not output_file:
+        return None
+    try:
+        snapshot = REPLY_SECURITY.read_relative(root, output_file, "Paper Fetch failure")
+        payload = REPLY_SECURITY.parse_json(snapshot, "Paper Fetch failure")
+        if (
+            not isinstance(payload, dict)
+            or payload.get("task_key") != task_key
+            or payload.get("attempt_id") != attempt_id
+            or payload.get("task_id") != state.get("task_id")
+            or payload.get("mode") != "paper_doi"
+            or payload.get("status") != "failed"
+            or not isinstance(payload.get("error_code"), str)
+            or not payload["error_code"].strip()
+            or not isinstance(payload.get("error"), str)
+            or not payload["error"].strip()
+            or payload.get("method") is not None
+            or payload.get("file_path") is not None
+            or payload.get("char_count") is not None
+            or payload.get("downloaded_file") is not None
+        ):
+            return None
+        for field in ("doc_id", "external_doc_id", "source_type", "doi", "title"):
+            expected = task.get(field)
+            if expected is not None and payload.get(field) != expected:
+                return None
+        identity = payload.get("identity_check")
+        if (
+            not isinstance(identity, dict)
+            or identity.get("status") not in {"failed", "unverified"}
+            or identity.get("expected_title") != task.get("title")
+            or identity.get("observed_title") is not None
+            or identity.get("observed_doi") is not None
+            or not isinstance(identity.get("evidence"), str)
+            or not identity["evidence"].strip()
+        ):
+            return None
+        validator = _load_report_validator()
+        errors: list[str] = []
+        validator.validate_fetch_attempt(
+            root,
+            root / attempt["attempt_dir"],
+            root / output_file,
+            task_key,
+            attempt_id,
+            attempt,
+            payload,
+            errors,
+            state,
+        )
+        if validator._hard_validation_errors(errors):
+            return None
+        after = REPLY_SECURITY.read_relative(root, output_file, "Paper Fetch failure")
+        return snapshot if snapshot.digest == after.digest else None
+    except (OSError, ValueError, TypeError, KeyError, REPLY_SECURITY.SecurityError):
+        return None
+
+
 _REPORT_VALIDATOR: Any | None = None
 _WEB_SEARCH_VALIDATOR: Any | None = None
 
@@ -2731,6 +3243,14 @@ def _web_search_output_service_failure_snapshot(
         )
         if errors:
             return None
+        if projected_attempt.get("contract_version", state.get("contract_version")) == 7:
+            calls = payload.get("provider_calls_used")
+            queries = payload.get("queries")
+            local_zero = validator.is_local_missing_credential_result(root, projected_attempt, payload)
+            if not (local_zero and (calls is None or (type(calls) is int and calls == 0))) and (
+                type(calls) is not int or not isinstance(queries, list) or calls != len(queries)
+            ):
+                return None
         after = REPLY_SECURITY.read_relative(root, output_file, "WebSearch terminalization output")
     except (OSError, ValueError, TypeError, KeyError, REPLY_SECURITY.SecurityError):
         return None
@@ -2925,6 +3445,244 @@ def _fetch_output_web_failure_snapshot(
         return None
 
 
+def _v7_terminal_business_operations(
+    state_path: Path,
+    state: dict[str, Any],
+    task_key: str,
+    task: dict[str, Any],
+    attempt: dict[str, Any],
+    attempt_index: int,
+    terminal_status: str,
+    *,
+    official_data: bytes | None,
+    validated_failure: dict[str, Any] | None,
+    failure_validated: bool,
+    no_provider_call_started: bool = False,
+) -> list[dict[str, Any]]:
+    """Apply the same role effects and call accounting after either execution mode ends."""
+    token = json_pointer_token(task_key)
+    base = f"/tasks/{token}/attempts/{attempt_index}"
+    operations: list[dict[str, Any]] = []
+    result = json.loads(official_data.decode("utf-8")) if official_data is not None and failure_validated else None
+    if task.get("agent") == "paper" and isinstance(result, dict):
+        receipts = validated_failure.get("paper_evidence_artifacts") if isinstance(validated_failure, dict) else None
+        manifest = result.get("evidence_manifest")
+        if (result.get("status") != "failed_mcp_unavailable" or not isinstance(receipts, list)
+                or not receipts or receipts != manifest):
+            raise ValueError("failed Paper evidence was not validated before terminalization")
+        for receipt in receipts:
+            if not isinstance(receipt, dict) or set(receipt) != {"path", "sha256"}:
+                raise ValueError("failed Paper receipt is invalid")
+            snapshot = REPLY_SECURITY.read_relative(state_path.parent, receipt["path"], "failed Paper capture")
+            if snapshot.digest != receipt["sha256"]:
+                raise ValueError("failed Paper capture bytes changed")
+        round_id = attempt.get("paper_round_id")
+        paper_round = state.get("paper_rounds", {}).get(round_id) if isinstance(round_id, str) else None
+        if (not isinstance(paper_round, dict) or paper_round.get("paper_task_key") != task_key
+                or result.get("round_id") != round_id
+                or result.get("paper_search_goal") != paper_round.get("search_goal")
+                or paper_round.get("status") not in {"registered", "running"}):
+            raise ValueError("failed Paper round is not the running attempt's source")
+        goal = paper_round["search_goal"]
+        loop = state.get("paper_search_loops", {}).get(goal)
+        if not isinstance(loop, dict) or (loop.get("status") in {"completed", "failed"} and loop.get("round_id") != round_id):
+            raise ValueError("failed Paper loop already belongs to another terminal round")
+        operations.extend([
+            {"op": "replace", "path": f"{base}/artifact_files", "value": [item["path"] for item in receipts]},
+            {"op": "add", "path": f"{base}/paper_evidence_artifacts", "value": receipts},
+            {"op": "replace", "path": f"/paper_rounds/{json_pointer_token(round_id)}/status", "value": "failed"},
+            {"op": "replace", "path": f"/paper_search_loops/{json_pointer_token(goal)}", "value": {
+                "status": "failed", "round_id": round_id,
+                "termination_reason": "failed_mcp_unavailable", "coverage_complete": False,
+            }},
+        ])
+        route_id = paper_round.get("gap_route_id")
+        if isinstance(route_id, str):
+            result_sha = hashlib.sha256(official_data).hexdigest()
+            transitioned = V7_GAP.prepare_source_transition(
+                state_path, state, route_id, "paper", round_id, "failed",
+                "validated Paper MCP failure",
+                terminal_receipt={
+                    "task_key": task_key, "attempt_id": attempt["attempt_id"],
+                    "result_file": attempt["output_file"], "result_sha256": result_sha,
+                },
+            )
+            operations.extend([
+                {"op": "replace", "path": f"/gap_source_routes/{json_pointer_token(route_id)}", "value": transitioned["route"]},
+                {"op": "replace", "path": "/coverage_gap_exists", "value": transitioned["coverage_gap_exists"]},
+                {"op": "replace", "path": "/search_work_pending", "value": transitioned["search_work_pending"]},
+                {"op": "add", "path": "/coordination/decisions/-", "value": {
+                    "kind": "advance_gap_route", "gap_route_id": route_id,
+                    "source": "paper", "round_id": round_id, "source_status": "failed",
+                    "task_key": task_key, "attempt_id": attempt["attempt_id"],
+                    "result_file": attempt["output_file"], "result_sha256": result_sha,
+                    "outcome": transitioned["outcome"], "next_source": transitioned["next_source"],
+                    "reason": "validated Paper MCP failure",
+                }},
+            ])
+        operations.extend(V7_BUDGET.settlement_operations(
+            state, attempt, base, 0, prior_accounted_default=attempt.get("provider_calls_used", 0),
+        ))
+    elif task.get("agent") == "search" and task.get("search_source") in {"web", "web_search"} and isinstance(result, dict):
+        calls = result.get("provider_calls_used")
+        validator = _load_web_search_validator()
+        local_zero = validator.is_local_missing_credential_result(state_path.parent, attempt, result)
+        if local_zero and calls is None:
+            calls = 0
+        queries = result.get("queries")
+        if not (local_zero and type(calls) is int and calls == 0) and (
+            type(calls) is not int or not isinstance(queries, list) or calls != len(queries)
+        ):
+            raise ValueError("failed WebSearch provider call count is invalid")
+        operations.extend(V7_BUDGET.settlement_operations(state, attempt, base, calls))
+    elif task.get("agent") == "fetch" and isinstance(result, dict):
+        operations.extend(V7_BUDGET.settlement_operations(
+            state, attempt, base, V7_BUDGET.verified_fetch_calls(result),
+        ))
+    elif V7_BUDGET.can_call_provider(task.get("agent"), attempt.get("role_io")):
+        hard = state.get("coordination", {}).get("policy", {}).get("hard", {})
+        limit = hard.get("provider_call_budget") if isinstance(hard, dict) else None
+        fallback_allowance = (
+            max(0, limit - state.get("provider_calls_used", 0) - V7_BUDGET.unresolved_reservations(state))
+            if type(limit) is int else None
+        )
+        operations.extend(V7_BUDGET.unresolved_operations(
+            attempt, base, no_call_proven=no_provider_call_started,
+            fallback_allowance=fallback_allowance,
+        ))
+    if task.get("agent") == "fetch":
+        if task_key == "target_patent":
+            operations.append({"op": "replace", "path": "/target_patent/status", "value": terminal_status})
+        else:
+            source = attempt.get("source")
+            candidate_id = source.get("source_candidate_id") if isinstance(source, dict) else None
+            document = state.get("documents", {}).get(candidate_id) if isinstance(state.get("documents"), dict) else None
+            if isinstance(document, dict):
+                operations.append({"op": "replace", "path": f"/documents/{json_pointer_token(candidate_id)}/status", "value": terminal_status})
+    return operations
+
+
+def end_local_v7_execution(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+    terminal_status: str,
+    failure_code: str,
+    reason: str,
+    *,
+    evidence_path: str | None = None,
+    evidence_sha256: str | None = None,
+    provider_calls_not_started: bool = False,
+    validate_failed_result: Callable[[dict[str, Any], dict[str, Any], dict[str, Any], bytes], dict[str, Any] | None] | None = None,
+) -> int:
+    """End one coordinator-owned execution without claiming native session exit."""
+    if terminal_status not in {"failed", "interrupted"}:
+        raise ValueError("local execution terminal_status must be failed or interrupted")
+    if not all(isinstance(item, str) and item.strip() for item in (task_key, attempt_id, failure_code, reason)):
+        raise ValueError("local execution ending requires identity, failure_code, and reason")
+    if (evidence_path is None) != (evidence_sha256 is None):
+        raise ValueError("local execution evidence path and SHA-256 must be paired")
+    if type(provider_calls_not_started) is not bool:
+        raise ValueError("provider_calls_not_started must be boolean")
+
+    def build(state: dict[str, Any]) -> list[dict[str, Any]]:
+        task = state.get("tasks", {}).get(task_key)
+        attempts = task.get("attempts") if isinstance(task, dict) else None
+        matches = [(index, item) for index, item in enumerate(attempts or []) if isinstance(item, dict) and item.get("attempt_id") == attempt_id]
+        markers = [(index, item) for index, item in enumerate(state.get("running_tasks", [])) if isinstance(item, dict) and item.get("task_key") == task_key and item.get("attempt_id") == attempt_id]
+        if len(matches) != 1 or len(markers) != 1 or not isinstance(task, dict) or task.get("selected_attempt") is not None:
+            raise ValueError("local ending requires one unselected registered attempt and marker")
+        attempt_index, attempt = matches[0]
+        marker_index, marker = markers[0]
+        executor = attempt.get("executor")
+        if attempt.get("contract_version") != 7 or not isinstance(executor, dict) or executor.get("mode") != "coordinator" or marker.get("executor") != executor:
+            raise ValueError("only a v7 coordinator execution can end locally")
+        if attempt.get("status") != "running" or marker.get("status") != "running" or task.get("status") != "running":
+            raise ValueError("local execution is not running")
+        output_digest = None
+        validated_failure = None
+        output = state_path.parent / attempt.get("output_file", "")
+        if output.exists() or output.is_symlink():
+            if provider_calls_not_started:
+                raise ValueError("provider_calls_not_started requires no official result")
+            if terminal_status != "failed" or not callable(validate_failed_result):
+                raise ValueError("official result exists; validate/accept or record maintenance instead")
+            try:
+                official = REPLY_SECURITY.read_relative(
+                    state_path.parent, attempt.get("output_file"), "failed v7 official result"
+                )
+            except REPLY_SECURITY.SecurityError as exc:
+                raise ValueError("failed official result is not safely readable") from exc
+            validated_failure = validate_failed_result(state, task, attempt, official.data)
+            after_validation = REPLY_SECURITY.read_relative(
+                state_path.parent, attempt.get("output_file"), "failed v7 official result"
+            )
+            if after_validation.digest != official.digest:
+                raise ValueError("failed official result changed during validation")
+            output_digest = official.digest
+        elif task.get("agent") == "paper" and failure_code == "failed_mcp_unavailable":
+            raise ValueError("Paper MCP-unavailable failure requires an official zero-call result and capture")
+        if provider_calls_not_started:
+            if ("runtime_task_id" in attempt or "runtime_generation" in attempt
+                    or attempt.get("provider_calls_used", 0) != 0
+                    or attempt.get("provider_calls_accounted", 0) != 0
+                    or attempt.get("artifact_files")
+                    or attempt.get("retrieval_artifacts")
+                    or attempt.get("paper_evidence_artifacts")):
+                raise ValueError("provider_calls_not_started conflicts with runtime or registered provider evidence")
+        evidence_digest = None
+        if evidence_path is not None:
+            snapshot = REPLY_SECURITY.read_relative(state_path.parent, evidence_path, "local execution failure evidence")
+            if snapshot.digest != evidence_sha256:
+                raise ValueError("local execution evidence hash mismatch")
+            evidence_digest = snapshot.digest
+        failure = hashlib.sha256(json.dumps({
+            "failure_code": failure_code.strip(),
+            "provider_calls_not_started": provider_calls_not_started,
+            "evidence_sha256": evidence_digest,
+            "result_sha256": output_digest,
+            "reason": reason.strip() if evidence_digest is None else None,
+        }, sort_keys=True).encode("utf-8")).hexdigest()
+        token = json_pointer_token(task_key)
+        ending = {
+            "status": "cancelled" if terminal_status == "interrupted" else "stopped",
+            "evidence": "local coordinator execution ended",
+            "reason": reason.strip(),
+            "failure_code": failure_code.strip(),
+            "provider_calls_not_started": provider_calls_not_started,
+            **({"evidence_path": evidence_path, "evidence_sha256": evidence_digest} if evidence_digest else {}),
+            **({"result_file": attempt["output_file"], "result_sha256": output_digest} if output_digest else {}),
+        }
+        operations = [
+            {"op": "replace", "path": f"/tasks/{token}/status", "value": terminal_status},
+            {"op": "replace", "path": f"/tasks/{token}/attempts/{attempt_index}/status", "value": terminal_status},
+            {"op": "add", "path": f"/tasks/{token}/attempts/{attempt_index}/failure_signature", "value": failure},
+            {"op": "add", "path": f"/tasks/{token}/attempts/{attempt_index}/execution_ended", "value": ending},
+            {"op": "remove", "path": f"/running_tasks/{marker_index}"},
+            {"op": "add", "path": "/coordination/decisions/-", "value": {
+                "kind": "end_local_execution", "task_key": task_key,
+                "attempt_id": attempt_id, "terminal_status": terminal_status,
+                "failure_signature": failure, "reason": reason.strip(),
+                "provider_calls_not_started": provider_calls_not_started,
+            }},
+        ]
+        if output_digest is not None:
+            operations.append({"op": "add", "path": f"/tasks/{token}/attempts/{attempt_index}/result_sha256", "value": output_digest})
+        operations.extend(_v7_terminal_business_operations(
+            state_path, state, task_key, task, attempt, attempt_index, terminal_status,
+            official_data=official.data if output_digest is not None else None,
+            validated_failure=validated_failure, failure_validated=output_digest is not None,
+            no_provider_call_started=provider_calls_not_started,
+        ))
+        return operations
+
+    return _update_state(
+        state_path, expected_revision, build,
+        _allow_v7_local_terminalization=(task_key, attempt_id, terminal_status),
+    )
+
+
 def terminalize_runtime_task(
     state_path: Path,
     expected_revision: int,
@@ -2934,6 +3692,7 @@ def terminalize_runtime_task(
     runtime_generation: int,
     terminal_status: str,
     allow_existing_invalid_output: bool = False,
+    validate_failed_result: Callable[[dict[str, Any], dict[str, Any], dict[str, Any], bytes], dict[str, Any] | None] | None = None,
 ) -> int:
     """Explicitly terminalize one exact bound runtime after verified termination."""
     if not all(isinstance(value, str) and value for value in (task_key, attempt_id, runtime_task_id)):
@@ -2992,6 +3751,8 @@ def terminalize_runtime_task(
         fetch_output_snapshot = None
         fetch_validation_rejection = None
         web_search_output_snapshot = None
+        v7_verified_snapshot = None
+        v7_failure_info = None
         try:
             REPLY_SECURITY.validate_root_selected_attempt(
                 state_path.parent,
@@ -3014,6 +3775,18 @@ def terminalize_runtime_task(
                 except FileNotFoundError:
                     pass
                 else:
+                    if (attempt.get("contract_version") == 7 and terminal_status == "failed"
+                            and callable(validate_failed_result)):
+                        before = REPLY_SECURITY.read_relative(
+                            state_path.parent, output_file, "v7 specialist failure result"
+                        )
+                        v7_failure_info = validate_failed_result(state, task, attempt, before.data)
+                        after = REPLY_SECURITY.read_relative(
+                            state_path.parent, output_file, "v7 specialist failure result"
+                        )
+                        if before.digest != after.digest:
+                            raise ValueError("v7 specialist failure result changed during validation")
+                        v7_verified_snapshot = before
                     screen_output_valid = (
                         task.get("agent") == "screen"
                         and _screen_output_has_preflight_queue_pointer(
@@ -3058,27 +3831,37 @@ def terminalize_runtime_task(
                             if web_fetch_failure is not None:
                                 fetch_output_snapshot, fetch_validation_rejection = web_fetch_failure
                             else:
-                                fetch_output_snapshot = _fetch_output_patent_failure_snapshot(
-                                    state_path.parent, task_key, attempt_id, task, attempt, state,
-                                )
+                                if task.get("mode") == "paper_doi":
+                                    fetch_output_snapshot = _fetch_output_paper_failure_snapshot(
+                                        state_path.parent,
+                                        state,
+                                        task_key,
+                                        attempt_id,
+                                        task,
+                                        attempt,
+                                    )
+                                else:
+                                    fetch_output_snapshot = _fetch_output_patent_failure_snapshot(
+                                        state_path.parent, task_key, attempt_id, task, attempt, state,
+                                    )
                     if allow_existing_invalid_output and task.get("agent") == "search":
                         web_search_output_snapshot = _web_search_output_service_failure_snapshot(
                             state_path.parent, task_key, attempt_id, task, attempt, state,
                         )
                     if not (
-                        allow_existing_invalid_output
+                        v7_verified_snapshot is not None or (allow_existing_invalid_output
                         and (
                             screen_output_valid
                             or paper_output_valid
                             or report_output_invalid
                             or fetch_output_snapshot is not None
                             or web_search_output_snapshot is not None
-                        )
+                        ))
                     ):
                         raise ValueError(
                             "runtime terminalization requires output_file to be absent"
                         )
-                    preserved_output_snapshot = fetch_output_snapshot or web_search_output_snapshot
+                    preserved_output_snapshot = v7_verified_snapshot or fetch_output_snapshot or web_search_output_snapshot
                     if preserved_output_snapshot is not None:
                         registered_hash = attempt.get("result_sha256")
                         if registered_hash is not None and registered_hash != preserved_output_snapshot.digest:
@@ -3090,7 +3873,7 @@ def terminalize_runtime_task(
             raise ValueError("runtime terminalization output_file is invalid") from exc
         task_token = json_pointer_token(task_key)
         operations = []
-        preserved_output_snapshot = fetch_output_snapshot or web_search_output_snapshot
+        preserved_output_snapshot = v7_verified_snapshot or fetch_output_snapshot or web_search_output_snapshot
         if preserved_output_snapshot is not None and attempt.get("result_sha256") is None:
             operations.append({
                 "op": "add",
@@ -3102,6 +3885,17 @@ def terminalize_runtime_task(
                 "op": "add",
                 "path": f"/tasks/{task_token}/attempts/{attempt_index}/{FETCH_VALIDATION_REJECTION_FIELD}",
                 "value": json.loads(json.dumps(fetch_validation_rejection, ensure_ascii=False)),
+            })
+        if attempt.get("contract_version") == 7 and terminal_status == "failed":
+            failure_value = {
+                "status": terminal_status,
+                "result_sha256": preserved_output_snapshot.digest if preserved_output_snapshot is not None else None,
+                "validation_rejection": fetch_validation_rejection,
+            }
+            operations.append({
+                "op": "add",
+                "path": f"/tasks/{task_token}/attempts/{attempt_index}/failure_signature",
+                "value": hashlib.sha256(json.dumps(failure_value, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest(),
             })
         operations.extend([
             {"op": "replace", "path": f"/tasks/{task_token}/status", "value": terminal_status},
@@ -3117,6 +3911,24 @@ def terminalize_runtime_task(
             },
             {"op": "remove", "path": f"/running_tasks/{marker_index}"},
         ])
+        if attempt.get("contract_version") == 7:
+            operations.append({
+                "op": "add",
+                "path": f"/tasks/{task_token}/attempts/{attempt_index}/execution_ended",
+                "value": {
+                    "status": "stopped" if terminal_status == "failed" else "cancelled",
+                    "evidence": "explicit_runtime_terminalization",
+                    "runtime_task_id": runtime_task_id,
+                    "runtime_generation": runtime_generation,
+                },
+            })
+        if attempt.get("contract_version") == 7:
+            operations.extend(_v7_terminal_business_operations(
+                state_path, state, task_key, task, attempt, attempt_index, terminal_status,
+                official_data=v7_verified_snapshot.data if v7_verified_snapshot is not None else None,
+                validated_failure=v7_failure_info,
+                failure_validated=v7_verified_snapshot is not None,
+            ))
         return operations
 
     return _update_state(
@@ -3735,10 +4547,15 @@ def main() -> int:
     mode.add_argument("--reject-paper-provenance", action="store_true")
     mode.add_argument("--record-capability-unavailable", action="store_true")
     mode.add_argument("--resume-interrupted", dest="resume_interrupted", action="store_true")
+    mode.add_argument("--supersede-prelaunch", dest="supersede_prelaunch", action="store_true")
     parser.add_argument("--task-key")
     parser.add_argument("--attempt-id")
     parser.add_argument("--runtime-task-id")
     parser.add_argument("--runtime-generation", type=int)
+    parser.add_argument("--superseded-by-attempt")
+    parser.add_argument("--superseded-reason")
+    parser.add_argument("--authorization-reason")
+    parser.add_argument("--user-authorized", action="store_true")
     parser.add_argument("--terminal-status", choices=("failed", "interrupted"))
     parser.add_argument(
         "--report-role-failure-reason",
@@ -3758,6 +4575,13 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
+        if not args.supersede_prelaunch and (
+            args.superseded_by_attempt is not None
+            or args.superseded_reason is not None
+            or args.authorization_reason is not None
+            or args.user_authorized
+        ):
+            raise ValueError("pre-launch supersession arguments require --supersede-prelaunch")
         if args.bind_runtime:
             if (
                 args.terminal_status is not None
@@ -3827,6 +4651,37 @@ def main() -> int:
                 args.runtime_generation,
             )
             runtime_generation = args.runtime_generation
+        elif args.supersede_prelaunch:
+            if any(value is None for value in (
+                args.task_key,
+                args.attempt_id,
+                args.superseded_by_attempt,
+                args.superseded_reason,
+                args.authorization_reason,
+            )) or not args.user_authorized:
+                raise ValueError(
+                    "--supersede-prelaunch requires --task-key, --attempt-id, "
+                    "--superseded-by-attempt, --superseded-reason, "
+                    "--authorization-reason, and --user-authorized"
+                )
+            if any(value is not None for value in (
+                args.runtime_task_id,
+                args.runtime_generation,
+                args.terminal_status,
+                args.expected_result_sha256,
+                args.native_session,
+                args.expected_native_sha256,
+            )) or args.allow_existing_invalid_output or args.missing_tool or args.branch is not None or args.report_role_failure_reason is not None:
+                raise ValueError("pre-launch supersession cannot use runtime, terminalization, or capability arguments")
+            revision = supersede_prelaunch_attempt(
+                args.state,
+                args.expected_revision,
+                args.task_key,
+                args.attempt_id,
+                args.superseded_by_attempt,
+                args.superseded_reason,
+                args.authorization_reason,
+            )
         elif args.terminalize_interrupted_report:
             if any(value is None for value in (
                 args.task_key,
@@ -3965,7 +4820,7 @@ def main() -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     result = {"state": str(args.state), "revision": revision}
-    if args.bind_runtime or args.terminalize_runtime or args.terminalize_interrupted_report or args.reject_paper_provenance or args.record_capability_unavailable or args.resume_interrupted:
+    if args.bind_runtime or args.terminalize_runtime or args.terminalize_interrupted_report or args.reject_paper_provenance or args.record_capability_unavailable or args.resume_interrupted or args.supersede_prelaunch:
         result.update({
             "task_key": args.task_key,
             "attempt_id": args.attempt_id,
@@ -3982,6 +4837,8 @@ def main() -> int:
         result["report_role_failure_reason"] = args.report_role_failure_reason
     if args.reject_paper_provenance:
         result["terminal_status"] = "failed"
+    if args.supersede_prelaunch:
+        result["superseded_by_attempt"] = args.superseded_by_attempt
     print(json.dumps(result))
     return 0
 

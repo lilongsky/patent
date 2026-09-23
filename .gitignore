@@ -43,6 +43,10 @@ workspace/
 .tmp/
 .local/
 attempts/
+!/tests/fixtures/coordinator-v7-case/attempts/
+!/tests/fixtures/coordinator-v7-case/attempts/**
+!/tests/fixtures/coordinator-v7-web-failure/attempts/
+!/tests/fixtures/coordinator-v7-web-failure/attempts/**
 outputs/
 
 # Local reference checkouts and vendored experiments

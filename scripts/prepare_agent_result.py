@@ -590,26 +590,36 @@ def _binding(
         join_pointer(join_pointer("/tasks", task_key), "attempts"), attempt_index
     )
     marker_pointer = join_pointer("/running_tasks", marker_index)
-    for field in ("runtime_task_id", "runtime_generation"):
-        if field not in attempt:
-            raise FatalError("runtime_binding_missing", join_pointer(attempt_pointer, field))
-        if field not in marker:
-            raise FatalError("runtime_binding_missing", join_pointer(marker_pointer, field))
-    for value, pointer in (
-        (attempt.get("runtime_task_id"), join_pointer(attempt_pointer, "runtime_task_id")),
-        (marker.get("runtime_task_id"), join_pointer(marker_pointer, "runtime_task_id")),
-    ):
-        if not isinstance(value, str) or not value.strip():
-            raise FatalError("runtime_binding_invalid", pointer)
-    for value, pointer in (
-        (attempt.get("runtime_generation"), join_pointer(attempt_pointer, "runtime_generation")),
-        (marker.get("runtime_generation"), join_pointer(marker_pointer, "runtime_generation")),
-    ):
-        if type(value) is not int or value <= 0:
-            raise FatalError("runtime_binding_invalid", pointer)
-    for field in ("runtime_task_id", "runtime_generation"):
-        if marker.get(field) != attempt.get(field):
-            raise FatalError("runtime_binding_mismatch", join_pointer(marker_pointer, field))
+    local_coordinator = (
+        attempt.get("contract_version") == 7
+        and isinstance(attempt.get("executor"), dict)
+        and attempt["executor"].get("mode") == "coordinator"
+        and "runtime_task_id" not in attempt
+        and "runtime_generation" not in attempt
+        and "runtime_task_id" not in marker
+        and "runtime_generation" not in marker
+    )
+    if not local_coordinator:
+        for field in ("runtime_task_id", "runtime_generation"):
+            if field not in attempt:
+                raise FatalError("runtime_binding_missing", join_pointer(attempt_pointer, field))
+            if field not in marker:
+                raise FatalError("runtime_binding_missing", join_pointer(marker_pointer, field))
+        for value, pointer in (
+            (attempt.get("runtime_task_id"), join_pointer(attempt_pointer, "runtime_task_id")),
+            (marker.get("runtime_task_id"), join_pointer(marker_pointer, "runtime_task_id")),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise FatalError("runtime_binding_invalid", pointer)
+        for value, pointer in (
+            (attempt.get("runtime_generation"), join_pointer(attempt_pointer, "runtime_generation")),
+            (marker.get("runtime_generation"), join_pointer(marker_pointer, "runtime_generation")),
+        ):
+            if type(value) is not int or value <= 0:
+                raise FatalError("runtime_binding_invalid", pointer)
+        for field in ("runtime_task_id", "runtime_generation"):
+            if marker.get(field) != attempt.get(field):
+                raise FatalError("runtime_binding_mismatch", join_pointer(marker_pointer, field))
     expected = {
         "task_key": task_key,
         "agent": agent,
@@ -715,8 +725,8 @@ def _binding(
         "marker": marker,
         "marker_index": marker_index,
         "agent": agent,
-        "runtime_task_id": attempt["runtime_task_id"],
-        "runtime_generation": attempt["runtime_generation"],
+        "runtime_task_id": attempt.get("runtime_task_id"),
+        "runtime_generation": attempt.get("runtime_generation"),
         "reply_context": reply_context,
         "attempt_dir_rel": attempt_dir_rel,
         "output_rel": output_rel,
@@ -1426,6 +1436,17 @@ def _initial_tracking(binding: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _repair_limit(tracking: dict[str, Any]) -> int:
+    binding = tracking.get("init_snapshot")
+    attempt = binding.get("attempt_registration") if isinstance(binding, dict) else None
+    if isinstance(attempt, dict) and attempt.get("contract_version") == 7:
+        limit = attempt.get("repair_limit", 3)
+        if type(limit) is not int or limit < 1:
+            raise FatalError("tracking_invalid", "/init_snapshot/attempt_registration/repair_limit")
+        return limit
+    return 3
+
+
 def _validate_tracking(tracking: object) -> dict[str, Any]:
     if not isinstance(tracking, dict):
         raise FatalError("tracking_invalid", "")
@@ -1450,7 +1471,8 @@ def _validate_tracking(tracking: object) -> dict[str, Any]:
     count = tracking.get("repair_count")
     if not isinstance(seen, list) or any(not isinstance(item, str) or SHA256_RE.fullmatch(item) is None for item in seen) or len(set(seen)) != len(seen):
         raise FatalError("tracking_invalid", "/seen_hashes")
-    if type(count) is not int or count < 0 or count > 3 or count != max(0, len(seen) - 1):
+    repair_limit = _repair_limit(tracking)
+    if type(count) is not int or count < 0 or count > repair_limit or count != max(0, len(seen) - 1):
         raise FatalError("tracking_invalid", "/repair_count")
     baseline = tracking.get("baseline_sha256")
     if (seen and baseline != seen[0]) or (not seen and baseline is not None):
@@ -1464,7 +1486,7 @@ def _validate_tracking(tracking: object) -> dict[str, Any]:
             raise FatalError("tracking_invalid", "/publish_sha256")
     elif publish_hash is not None:
         raise FatalError("tracking_invalid", "/publish_sha256")
-    if terminal == "repair_exhausted" and count != 3:
+    if terminal == "repair_exhausted" and count != repair_limit:
         raise FatalError("tracking_invalid", "/terminal")
     return tracking
 
@@ -1940,7 +1962,7 @@ def _locked_publish(task_dir: Path, prepared: dict[str, Any], state_payload: byt
                 updated["repair_count"] += 1
             updated["seen_hashes"] = seen
             status = "repair_required"
-            if updated["repair_count"] >= 3:
+            if updated["repair_count"] >= _repair_limit(updated):
                 updated["terminal"] = "repair_exhausted"
                 status = "repair_exhausted"
             _verify_attempt_directory(task_dir, context)
@@ -1994,6 +2016,47 @@ def _publish(task_dir: Path, task_key: str, attempt_id: str) -> dict[str, Any]:
             raise
     finally:
         _close_context(prepared.get("context"))
+
+
+def verify_published_result(task_dir: Path, task_key: str, attempt_id: str) -> dict[str, Any]:
+    """Verify an existing official JSON was installed by the catalog publisher.
+
+    The publisher deliberately leaves its durable tracking at ``publishing``
+    after the no-replace installation.  Matching the frozen draft, publish
+    hash, selected catalog binding, and official bytes distinguishes that
+    state from a writer that created result.json directly.
+    """
+    _path, _snapshot, state_value = _state_snapshot(task_dir)
+    context: dict[str, Any] | None = None
+    try:
+        context = _binding(task_dir, state_value, task_key, attempt_id, phase="publish")
+        catalog = _load_catalog()
+        projection = _projection(task_dir, state_value, context)
+        entry = _select_template(catalog, projection)
+        binding = _relevant_binding(state_value, context, entry, projection)
+        _tracking_snapshot, tracking = _read_tracking(context)
+        _validate_tracking(tracking)
+        _compare_binding(tracking["init_snapshot"], binding)
+        if tracking.get("terminal") not in {"publishing", "published"}:
+            raise FatalError("not_published", "/terminal")
+        draft = _read_attempt_leaf(context, DRAFT_NAME, "preflight draft", "/draft_file", "draft_untrusted")
+        output = _read_attempt_leaf(context, "result.json", "official result", "/output_file", "output_untrusted")
+        if output.digest != tracking.get("publish_sha256") or output.digest != draft.digest or output.data != draft.data:
+            raise FatalError("publish_hash_mismatch", "/output_file")
+        # The business draft validator intentionally refuses a pre-existing
+        # official output during publication.  At acceptance the official
+        # output is expected; recheck its schema here, while the coordinator
+        # runs the role business validator against the installed bytes.
+        value = strict_json(draft.data, require_object=True)
+        schema = entry.get("schema")
+        if not isinstance(schema, dict):
+            raise FatalError("catalog_schema_invalid", "")
+        schema_errors = _schema_issues(catalog, value, schema)
+        if schema_errors:
+            raise DraftInvalid(schema_errors)
+        return _published_receipt(context, entry.get("id"), output)
+    finally:
+        _close_context(context)
 
 
 def _receipt_error(task_key: str | None, attempt_id: str | None, exc: Exception) -> dict[str, Any]:

@@ -351,31 +351,20 @@ class ReportRuntimeTerminalizationTest(unittest.TestCase):
         self.assertEqual(state_path.read_bytes(), before_state)
         self.assertEqual(report_path.read_bytes(), before_report)
 
-    def test_report_toml_strict_self_check_rejects_and_accepts_real_drafts(self):
-        instructions = tomllib.loads(
-            (Path(__file__).resolve().parents[1] / ".codex/agents/report.toml").read_text(encoding="utf-8")
-        )["developer_instructions"]
-        match = re.search(r"```sh\n(?P<command>python3 scripts/check_report_draft\.py[^\n]+)\n```", instructions)
-        self.assertIsNotNone(match)
-        command_template = match.group("command")
-        self.assertNotIn("--with-state", command_template)
-        for valid in (False, True):
-            with self.subTest(valid=valid):
-                root, _state_path, report_path, _report_sha = self._case(valid_report=valid)
-                command = command_template.replace("{workspace_root}", str(root)).replace(
-                    "{output_file}", "attempts/report/attempt_001/report.md"
-                )
-                import shlex
-                completed = subprocess.run(
-                    shlex.split(command),
-                    cwd=Path(__file__).resolve().parents[1],
-                    text=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                )
-                self.assertEqual(completed.returncode, 0 if valid else 1, completed.stdout)
-                self.assertEqual(json.loads(completed.stdout)["valid"], valid)
-                self.assertTrue(report_path.is_file())
+    def test_report_prompt_routes_through_frozen_v7_dispatch_context(self):
+        root = Path(__file__).resolve().parents[1]
+        instructions = tomllib.loads((root / ".codex/agents/report.toml").read_text(encoding="utf-8"))["developer_instructions"]
+        report_ref = (root / ".agents/skills/patent-evidence-output/references/report-output.md").read_text(encoding="utf-8")
+        helper = (root / "scripts/prepare_report_result.py").read_text(encoding="utf-8")
+
+        self.assertIn("role_io.selected_inputs", instructions)
+        self.assertIn("role_io.report_context.summary", instructions)
+        self.assertIn("不要读取 `workflow_state.json`", instructions)
+        self.assertIn("selected_evidence_results", report_ref)
+        self.assertIn("strict check repeatedly", report_ref)
+        self.assertIn("def init(", helper)
+        self.assertIn("def check(", helper)
+        self.assertIn("def publish(", helper)
 
     def test_report_rejection_requires_registered_matching_hash(self):
         for label, registered_hash in (

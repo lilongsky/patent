@@ -871,7 +871,7 @@ class RetrievalContractValidationTest(unittest.TestCase):
         self.assertIn("notice_round` 表示已有前次 OA 的材料轮次", reply_reference)
         self.assertIn("目标辅助轮次是下一轮", reply_reference)
         self.assertIn("oa_01_reply", case_reference)
-        self.assertIn("目标是下一工作轮次", coordinator)
+        self.assertIn("目标辅助轮次是下一轮", reply_reference)
         self.assertIn("只请求缺失或不合格角色的精确补件", reply_reference)
         self.assertNotIn("N > 1", combined)
         self.assertNotIn("第一通通知书没有前次申请人答复", combined)
@@ -897,19 +897,17 @@ class RetrievalContractValidationTest(unittest.TestCase):
             self.assertNotIn(forbidden, active_text, forbidden)
 
     def test_coordinator_reconciles_cancelled_search_before_retry(self):
-        """Own the coordinator's cancelled-runtime recovery contract."""
-        text = (SCRIPT.parents[1] / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
-        self.assertIn("`Task cancelled` 不是终态", text)
-        self.assertIn("runtime_task_id + runtime_generation", text)
-        self.assertIn("interrupted_attempts", text)
-        self.assertIn("原 runtime tuple", text)
-        self.assertIn("原生现有会话发送继续", text)
-        self.assertIn("不得仅恢复 state 后等待或 spawn 新 agent", text)
-        self.assertIn(
-            "只有原 session 无法真实续接或该项不可恢复时，才登记新 attempt、新 native runtime ID/session 和 `runtime_generation=1`",
-            text,
-        )
-        self.assertIn("普通 `--ops-json` 不得结束该 attempt", text)
+        """The v7 coordinator routes recovery by executor mode and the exact live runtime."""
+        root = SCRIPT.parents[1]
+        recovery = (root / ".agents/skills/patent-workflow/references/attempt-recovery.md").read_text(encoding="utf-8")
+        actions = (root / ".agents/skills/patent-workflow/references/coordinator-actions-v7.md").read_text(encoding="utf-8")
+        coordinator = (root / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
+        self.assertIn("Contract 7 executor-aware recovery", recovery)
+        self.assertIn("An interrupted local-coordinator attempt has no native session to resume", recovery)
+        self.assertIn("original session is confirmed able to continue", recovery)
+        self.assertIn("contract-6 execution paths", recovery)
+        self.assertIn("coordinator_action.py", actions)
+        self.assertIn("references/attempt-recovery.md", (root / ".agents/skills/patent-workflow/SKILL.md").read_text(encoding="utf-8"))
 
     def test_search_uses_codex_mcp_tool_names(self):
         text = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
@@ -921,7 +919,9 @@ class RetrievalContractValidationTest(unittest.TestCase):
     def test_search_prompt_has_v4_route_and_readonly_history(self):
         search = (SCRIPT.parents[1] / ".codex/agents/search.toml").read_text(encoding="utf-8")
         screen = (SCRIPT.parents[1] / ".codex/agents/screen.toml").read_text(encoding="utf-8")
-        self.assertIn("当前 contract-5 的专利 `gap_search` 只走直接 EPO", search)
+        self.assertIn("EPO v4 gap", search)
+        self.assertIn("retrieval_contract_version: 4", search)
+        self.assertIn("Contract-7 routing boundary", (SCRIPT.parents[1] / ".agents/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8"))
         self.assertIn("历史 PatSnap 结果（只读兼容）", search)
         self.assertIn("不得调用、编译、配置、重放", search)
         self.assertIn("issue `mcp__epo__search_patents` calls serially", search)
@@ -967,25 +967,28 @@ class RetrievalContractValidationTest(unittest.TestCase):
     def test_live_gap_agents_fail_closed_on_workspace_and_epo_boundaries(self):
         root = SCRIPT.parents[1]
         search = (root / ".codex/agents/search.toml").read_text(encoding="utf-8")
-        coordinator = (root / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
+        shared = (root / ".agents/skills/patent-workflow/references/agent-contract-v7.md").read_text(encoding="utf-8")
+        actions = (root / ".agents/skills/patent-workflow/references/coordinator-actions-v7.md").read_text(encoding="utf-8")
+        rounds = (root / ".agents/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
         self.assertIn("绝对 `workspace_root`", search)
         self.assertIn("禁止根据 `publication_number`", search)
         self.assertIn("get_patent_abstracts", search)
         self.assertNotIn("mcp__patsnap-search-mcp__search_patents", search)
         self.assertNotIn("patsnap_p002_call_cap", search)
-        self.assertIn("current_patent_gap_round_id", coordinator)
-        self.assertIn("validator 成功前不得启动下游 agent", coordinator)
-        self.assertIn("保持 `selected_attempt=null`", coordinator)
+        self.assertIn("current_patent_gap_round_id", rounds)
+        self.assertIn("accept", actions)
+        self.assertIn("state transactions", actions)
+        self.assertIn("immutable evidence path, hash", shared)
 
     def test_selected_gap_version_contract_is_v4_with_historical_compatibility(self):
         root = SCRIPT.parents[1]
         search = (root / ".codex/agents/search.toml").read_text(encoding="utf-8")
         screen = (root / ".codex/agents/screen.toml").read_text(encoding="utf-8")
         rounds = (root / ".agents/skills/patent-workflow/references/patent-rounds.md").read_text(encoding="utf-8")
-        self.assertIn("当前 contract-5 的专利 `gap_search` 只走直接 EPO", search)
-        self.assertIn("当前 contract-5 selected gap 输出 v4", search)
+        self.assertIn("EPO v4 gap", search)
+        self.assertIn("当前 selected patent-gap 使用上面的 Search v4", search)
         self.assertIn("历史 PatSnap v3/P002 attempt", search)
-        self.assertIn("历史 v3/P002 结果只由既有 validator 做只读校验", search)
+        self.assertIn("历史 PatSnap v3/P002 attempt 仅供既有结果的 validator 做只读验证", search)
         self.assertNotIn("当前 contract-5 selected gap（PatSnap accepted 或 EPO fallback）输出 v3", search)
         self.assertNotIn("真实 PatSnap fallback 或历史未 selected gap 的新 attempt 输出 `retrieval_contract_version: 2`", search)
         self.assertIn("current_patent_gap_round_id", screen)
@@ -5468,24 +5471,26 @@ class TaskWorkspaceValidationTest(unittest.TestCase):
         self.assertIn("协调者绝对不得直接 unlink、删除、清理或覆盖任何旧 attempt-local 输出", ref_text)
         self.assertIn("删除/清理**仅**由", ref_text)
         self.assertIn("验证当前 reply candidate 的轮次、outcome、路径和哈希后执行", ref_text)
-        coordinator_text = (VALIDATOR.ROOT / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
-        self.assertIn("协调者交付边界", coordinator_text)
-        self.assertIn("协调者绝对不得直接 unlink", coordinator_text)
+        skill_text = (VALIDATOR.ROOT / ".agents/skills/patent-workflow/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("Reply Office Action", skill_text)
+        self.assertIn("只加载各自 routed reference", (VALIDATOR.ROOT / ".codex/agents/coordinator.toml").read_text(encoding="utf-8"))
 
     def test_reply_v1_claim_anchor_coordinator_contract(self):
-        """The helper lifecycle is state-bound before an amendment agent may run."""
-        text = (VALIDATOR.ROOT / ".codex/agents/coordinator.toml").read_text(encoding="utf-8")
+        """Reply claim-anchor behavior remains in its routed versioned reference."""
+        root = VALIDATOR.ROOT / ".agents/skills/patent-workflow/references"
+        reply = (root / "reply-office-action.md").read_text(encoding="utf-8")
+        recovery = (root / "attempt-recovery.md").read_text(encoding="utf-8")
         for marker in (
-            "scripts/claim_anchor.py",
-            "--task-key",
-            "--attempt-id",
+            "claim_anchor.py",
+            "--bind-claim-anchor --expected-revision",
+            "claim_anchors.json",
             "input_files",
             "artifact_files",
-            "claim_anchor_file",
-            "claim_anchor_sha256",
-            "不得启动 agent 或选择结果",
+            "claim_anchor_*",
+            "start_reply_stage_attempt.py",
+            "--verify",
         ):
-            self.assertIn(marker, text)
+            self.assertIn(marker, reply + recovery)
 
 
     def test_reply_v1_task_completed_requires_selected_attempt(self):

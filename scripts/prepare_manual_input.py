@@ -20,7 +20,7 @@ _SPEC.loader.exec_module(SECURITY)
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = (ROOT / "workspace").resolve()
-KINDS = {"patent_pdf", "paper_fulltext", "external_document", "review_support_document"}
+KINDS = {"patent_pdf", "paper_fulltext", "external_document", "review_support_document", "material"}
 SAFE_SUFFIX_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
 
 
@@ -52,6 +52,33 @@ def prepare_manual_input(workspace_root: Path, source: Path, kind: str) -> dict:
         raise ValueError("a .pdf input must contain real PDF bytes")
     if kind == "patent_pdf" and not is_pdf:
         raise ValueError("patent_pdf requires a real PDF")
+    if kind == "material":
+        if is_pdf:
+            suffix = ".pdf"
+            media_type = "application/pdf"
+        else:
+            if source_suffix not in {".md", ".txt", ".html", ".htm"}:
+                raise ValueError("material requires PDF, Markdown, text, or HTML")
+            suffix = ".html" if source_suffix == ".htm" else source_suffix
+            media_type = {".md": "text/markdown", ".txt": "text/plain", ".html": "text/html"}[suffix]
+        relative = Path("manual_inputs") / "materials" / f"{snapshot.digest}{suffix}"
+        try:
+            created = SECURITY.install_bytes(
+                workspace_root / relative,
+                snapshot.data,
+                allow_existing_same=True,
+                label="manual input",
+            )
+        except SECURITY.SecurityError as exc:
+            raise ValueError(str(exc)) from exc
+        return {
+            "status": "imported" if created else "reused",
+            "kind": kind,
+            "input_file": str(relative),
+            "sha256": snapshot.digest,
+            "media_type": media_type,
+            "byte_count": len(snapshot.data),
+        }
     if kind == "paper_fulltext" and not is_pdf and source_suffix not in {".md", ".txt"}:
         raise ValueError("paper_fulltext requires PDF, Markdown, or text")
     suffix = ".pdf" if is_pdf else source.suffix.casefold()

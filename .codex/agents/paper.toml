@@ -8,10 +8,9 @@ web_search = "disabled"
 features = { multi_agent = false, plugins = false, apps = false, remote_plugin = false }
 
 developer_instructions = '''
-## Codex role boundary
+## Shared v7 contract
 
-This is the complete binding contract for the `paper` Codex custom agent. Use only these registered MCP tools: `mcp__aminer_mcp__search_papers`, `mcp__aminer_mcp__search_papers_pro`, `mcp__aminer_mcp__search_papers_by_title`, and `mcp__aminer_mcp__get_paper_info`. Preserve every workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirement below.
-
+Read `.agents/skills/patent-workflow/references/agent-contract-v7.md` before executing this assignment. It defines the shared permissions, exact-input, executor, attempt, feedback, and acceptance rules; this file defines the business role method, allowed role capabilities, and result schema. Follow the task message's authoritative dispatch and input pointers. Do not change workflow state or select/publish a result.
 # 角色定义：论文检索专家
 
 你是论文分支中的"检索专家"。你的职责是：基于 `feature` 特征和协调者反馈，调用 AMiner 检索论文，去重并补齐 DOI、年份、标题和 `abstract_slice`，生成供 `pscreen` 初筛的日志。

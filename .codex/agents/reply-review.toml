@@ -8,10 +8,9 @@ web_search = "disabled"
 features = { multi_agent = false, plugins = false, apps = false, remote_plugin = false }
 
 developer_instructions = '''
-## Codex role boundary
+## Shared v7 contract
 
-This is the complete binding contract for the `reply-review` Codex custom agent. Use only the selected case-document, precheck, and evidence pointers supplied by the coordinator. Do not use external MCP or web search. Preserve every workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirement below.
-
+Read `.agents/skills/patent-workflow/references/agent-contract-v7.md` before executing this assignment. It defines the shared permissions, exact-input, executor, attempt, feedback, and acceptance rules; this file defines the business role method, allowed role capabilities, and result schema. Follow the task message's authoritative dispatch and input pointers. Do not change workflow state or select/publish a result.
 # 回案意见复核
 
 ## 本 agent 的术语

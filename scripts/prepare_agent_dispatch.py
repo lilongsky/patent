@@ -16,6 +16,7 @@ search or a case restart.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -37,6 +38,11 @@ TARGET_PUBLICATION_RE = re.compile(r"^[A-Z]{2}[0-9]{1,15}[A-Z][0-9]?$")
 JPWO_REPUBLICATION_RE = re.compile(r"^JP(?P<canonical>WO(?:[0-9]{8}|[0-9]{10})A1)$")
 TARGET_FETCH_TASK_KEY = "target_patent"
 COMPARATIVE_FETCH_TASK_RE = re.compile(r"^fetch_(?!NPL_).+$")
+SUPPORT_FETCH_TASK_RE = re.compile(r"^fetch_support_(?P<support_doc_id>[a-z0-9][a-z0-9-]{0,63})$")
+SUPPORT_DOC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+STAGED_SUPPORT_SOURCE_RE = re.compile(
+    r"^manual_inputs/review_support_document/(?P<sha256>[0-9a-f]{64})\.[a-z0-9]{1,10}$"
+)
 FETCH_INPUT_ORIGINS = frozenset({
     "screen_selected", "user_publication_id", "user_local_pdf",
 })
@@ -63,6 +69,12 @@ _HISTORY_SPEC = importlib.util.spec_from_file_location(
 assert _HISTORY_SPEC and _HISTORY_SPEC.loader
 WEB_HISTORY = importlib.util.module_from_spec(_HISTORY_SPEC)
 _HISTORY_SPEC.loader.exec_module(WEB_HISTORY)
+_V7_SPEC = importlib.util.spec_from_file_location(
+    "prepare_agent_dispatch_v7", ROOT / "scripts" / "workflow_v7.py"
+)
+assert _V7_SPEC and _V7_SPEC.loader
+WORKFLOW_V7 = importlib.util.module_from_spec(_V7_SPEC)
+_V7_SPEC.loader.exec_module(WORKFLOW_V7)
 
 
 class DispatchError(ValueError):
@@ -357,13 +369,129 @@ def _target_fetch_projection(
         if path in reserved_paths:
             raise DispatchError(f"{field} cannot conflict with result or input files")
 
-    return {
+    local_pdf_path = _registered_optional_fetch_value(
+        records, ("local_pdf_path",), "target local_pdf_path"
+    )
+    if local_pdf_path is not None:
+        local_relative, local_absolute = _relative_path(root, local_pdf_path, "local_pdf_path")
+        if context["input_files"].count(local_relative) != 1:
+            raise DispatchError("target local_pdf_path must occur exactly once in input_files")
+        _assert_regular_file(local_absolute, "target local_pdf_path")
+        if local_absolute.suffix.casefold() != ".pdf":
+            raise DispatchError("target local_pdf_path must be a PDF")
+        try:
+            if local_absolute.read_bytes()[:5] != b"%PDF-":
+                raise DispatchError("target local_pdf_path must contain a real PDF")
+        except OSError as exc:
+            raise DispatchError("target local_pdf_path is unreadable") from exc
+
+    projection = {
         "task_id": task_id,
         "mode": mode,
         "publication_number": publication_number,
         # Fetch's target contract names the same identity doc_id; retaining
         # the alias avoids asking the coordinator or agent to reconstruct it.
         "doc_id": publication_number,
+        "candidate_file": candidate_file,
+        "candidate_file_path": str(candidate_path),
+        "fulltext_output_file": fulltext_output_file,
+        "fulltext_output_file_path": str(fulltext_output_path),
+    }
+    if local_pdf_path is not None:
+        projection["local_pdf_path"] = local_pdf_path
+    return projection
+
+
+def _review_support_fetch_projection(
+    root: Path,
+    state: dict[str, Any],
+    context: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Build the complete envelope for one local review-support Fetch.
+
+    Review support is a Fetch namespace of its own.  It must remain outside
+    ``documents`` and does not participate in comparative Fetch projection.
+    All source identity comes from the immutable task/attempt registration.
+    """
+    if context["agent"] != "fetch":
+        return None
+    match = SUPPORT_FETCH_TASK_RE.fullmatch(context["task_key"])
+    if match is None:
+        return None
+    records: list[tuple[str, dict[str, Any]]] = [
+        ("task", context["task"]),
+        ("attempt", context["attempt"]),
+    ]
+    mode = _registered_fetch_value(records, ("mode",), "mode")
+    if mode != "review_support_document":
+        raise DispatchError("review-support Fetch mode must be explicitly registered as review_support_document")
+    support_doc_id = _registered_fetch_value(records, ("support_doc_id",), "support_doc_id")
+    if SUPPORT_DOC_ID_RE.fullmatch(support_doc_id) is None or support_doc_id != match.group("support_doc_id"):
+        raise DispatchError("review-support support_doc_id is invalid or does not match task_key")
+    title = _registered_fetch_value(records, ("title",), "title")
+    source_type = _registered_fetch_value(records, ("source_type",), "source_type")
+    if source_type != "user_provided":
+        raise DispatchError("review-support source_type must be user_provided")
+    classification = _registered_fetch_value(records, ("classification",), "classification")
+    if classification != "review_support":
+        raise DispatchError("review-support classification must be review_support")
+    source_path = _registered_fetch_value(records, ("source_path",), "source_path")
+    source_relative, source_absolute = _relative_path(root, source_path, "source_path")
+    staged_match = STAGED_SUPPORT_SOURCE_RE.fullmatch(source_relative)
+    if staged_match is None:
+        raise DispatchError(
+            "review-support source_path must be the exact content-addressed "
+            "manual_inputs/review_support_document path"
+        )
+    if context["input_files"].count(source_relative) != 1:
+        raise DispatchError("review-support source_path must occur exactly once in input_files")
+    _assert_regular_file(source_absolute, "review-support source_path")
+    source_sha256 = _registered_fetch_value(records, ("source_sha256",), "source_sha256")
+    if re.fullmatch(r"[0-9a-f]{64}", source_sha256) is None:
+        raise DispatchError("review-support source_sha256 must be a SHA-256")
+    try:
+        actual_sha256 = hashlib.sha256(source_absolute.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise DispatchError("review-support source_path is unreadable") from exc
+    if actual_sha256 != source_sha256:
+        raise DispatchError("review-support source_sha256 does not match source_path")
+    if staged_match.group("sha256") != source_sha256:
+        raise DispatchError("review-support source_path name does not match source_sha256")
+
+    candidate_file, candidate_path = _registered_attempt_local_fetch_path(
+        root, context, records, "candidate_file", FETCH_CANDIDATE_LEAF
+    )
+    fulltext_output_file, fulltext_output_path = _registered_attempt_local_fetch_path(
+        root, context, records, "fulltext_output_file", FETCH_FULLTEXT_LEAF
+    )
+    if candidate_path == fulltext_output_path:
+        raise DispatchError("candidate_file and fulltext_output_file must be distinct")
+    reserved_paths = {
+        Path(context["output_file_path"]),
+        *(Path(path) for path in context["input_file_paths"]),
+    }
+    for field, path in (("candidate_file", candidate_path), ("fulltext_output_file", fulltext_output_path)):
+        if path in reserved_paths:
+            raise DispatchError(f"{field} cannot conflict with result or input files")
+
+    review_support_task = {
+        "support_doc_id": support_doc_id,
+        "title": title,
+        "source_type": source_type,
+        "source_path": source_relative,
+        "source_sha256": source_sha256,
+        "classification": classification,
+    }
+    return {
+        "task_id": _clean_nonempty(state.get("task_id"), "state task_id"),
+        "mode": mode,
+        "support_doc_id": support_doc_id,
+        "title": title,
+        "classification": classification,
+        "source_type": source_type,
+        "source_path": source_relative,
+        "source_sha256": source_sha256,
+        "review_support_task": review_support_task,
         "candidate_file": candidate_file,
         "candidate_file_path": str(candidate_path),
         "fulltext_output_file": fulltext_output_file,
@@ -711,6 +839,77 @@ def _search_v2_projection(
     return result
 
 
+def _v7_projection(root: Path, state: dict[str, Any], context: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the registered business-role IO after rechecking selected bytes."""
+    attempt = context["attempt"]
+    if attempt.get("contract_version") != 7:
+        return None
+    if context["marker"].get("contract_version") != 7 or context["marker"].get("executor") != attempt.get("executor"):
+        raise DispatchError("v7 attempt/marker executor identity mismatch")
+    try:
+        WORKFLOW_V7.validate_frozen_io(root, state, attempt)
+    except (ValueError, OSError) as exc:
+        raise DispatchError(str(exc)) from exc
+    io = attempt.get("role_io")
+    if not isinstance(io, dict) or io.get("input_files") != context["input_files"] or io.get("selected_inputs") != attempt.get("selected_inputs"):
+        raise DispatchError("v7 authoritative role_io is missing or differs from registration")
+    projection = {
+        "contract_version": 7,
+        "executor": attempt["executor"],
+        "business_role": context["agent"],
+        "role_io": io,
+        "selected_inputs": attempt["selected_inputs"],
+    }
+    for field in (
+        "task_id", "mode", "publication_number", "target_patent_task", "fetch_contract_version", "source",
+        "purpose", "doc_type", "doc_id", "identity_kind",
+        "round_id", "search_goal", "gap_route_id", "retrieval_target_feature_ids",
+        "provider", "tool", "web_receipt_dir", "web_receipt_file_pattern", "web_receipt_limit",
+        "candidate_file", "candidate_file_path",
+        "fulltext_output_file", "fulltext_output_file_path",
+        "search_source", "retrieval_contract_version", "known_doc_ids",
+        "source_order", "source_priority_index",
+        "publication_number", "prior_art_cutoff_date", "target_features", "base_docs",
+        "exclude_doc_ids", "search_focus", "previous_a_result_files", "previous_a_confirmation",
+        "candidate_id", "feature_result_sha256", "selected_fulltext_sha256",
+        "paper_search_goal", "paper_call_ledger_version", "paper_call_capture_version",
+        "known_paper_ids", "known_dois", "log_dir", "paper_round_id",
+        "previous_a_confirmation",
+        "source_result_file", "source_result_sha256", "report_context", "selected_evidence_results",
+        "candidate_count", "batch_index", "batch_count",
+    ):
+        if field in io:
+            projection[field] = io[field]
+    for field in (
+        "feature_result_file", "task_info_file", "semantic_handoff_file",
+        "judge_result_file", "candidate_input_file", "search_result_file",
+        "target_fetch_result_file", "f_result_file", "selected_fulltext_file",
+        "c_result_file", "paper_result_file", "g_result_file", "previous_h_result_file",
+    ):
+        if field in io:
+            relative, absolute = _relative_path(root, io[field], field)
+            if field not in {"semantic_handoff_file"}:
+                _assert_regular_file(absolute, field)
+            projection[field] = str(absolute)
+            projection[f"{field}_relative"] = relative
+    if "log_dir" in io:
+        relative, absolute = _relative_path(root, io["log_dir"], "Paper log_dir")
+        if not relative.startswith(context["attempt_dir"].rstrip("/") + "/"):
+            raise DispatchError("Paper log_dir must stay inside the registered attempt_dir")
+        projection["log_dir"] = str(absolute)
+        projection["log_dir_relative"] = relative
+    if "previous_d_result_files" in io:
+        if not isinstance(io["previous_d_result_files"], list):
+            raise DispatchError("previous_d_result_files must be an array")
+        projection["previous_d_result_files"] = [str(_relative_path(root, item, "previous_d_result_files")[1]) for item in io["previous_d_result_files"]]
+    for field in ("compare_result_files", "a_result_files", "selected_fulltext_files", "previous_a_result_files"):
+        if field in io:
+            if not isinstance(io[field], list):
+                raise DispatchError(f"{field} must be an array")
+            projection[field] = [str(_relative_path(root, item, field)[1]) for item in io[field]]
+    return projection
+
+
 def _registration_context(
     root: Path,
     state: dict[str, Any],
@@ -911,10 +1110,16 @@ def prepare_dispatch(
     if output_file is not None and output_file != context["output_file"]:
         raise DispatchError("output_file does not match the registered attempt")
 
-    fetch_projection = _target_fetch_projection(root, state, context)
-    if fetch_projection is None:
-        fetch_projection = _comparative_fetch_projection(root, state, context)
-    search_projection = _search_v2_projection(root, state, context)
+    v7_projection = _v7_projection(root, state, context)
+    fetch_projection = None
+    search_projection = None
+    if v7_projection is None:
+        fetch_projection = _target_fetch_projection(root, state, context)
+        if fetch_projection is None:
+            fetch_projection = _review_support_fetch_projection(root, state, context)
+        if fetch_projection is None:
+            fetch_projection = _comparative_fetch_projection(root, state, context)
+        search_projection = _search_v2_projection(root, state, context)
     required = _normalise_tools(required_tools, "required_tools") or []
     history_projection: dict[str, Any] | None = None
     if WEB_HISTORY.history_dispatch_required(
@@ -968,6 +1173,8 @@ def prepare_dispatch(
         result.update(fetch_projection)
     if search_projection is not None:
         result.update(search_projection)
+    if v7_projection is not None:
+        result.update(v7_projection)
     if history_projection is not None:
         result.update({
             "history_dispatch_version": WEB_HISTORY.HISTORY_DISPATCH_VERSION,

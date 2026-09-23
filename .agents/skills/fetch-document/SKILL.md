@@ -1,13 +1,18 @@
 ---
 name: fetch-document
-description: Fetch and normalize exactly one patent, DOI paper, registered external evidence document, or user-provided review support document for the patent-review workflow. Use only inside the fetch subagent after the coordinator has created an immutable single-document attempt with explicit input and artifact paths.
+description: Fetch and normalize exactly one target patent, v7 candidate document, proactive-amendment input, or legacy document mode using the coordinator's exact attempt and input pointers.
 ---
 
 # Fetch one document
 
-在使用任何获取工具前，准确读取一个 mode reference：
+Before a new v7 candidate Fetch, read the shared [agent contract](../patent-workflow/references/agent-contract-v7.md). In every mode, read exactly the matching document reference before using a retrieval or OCR capability:
 
-- `target_patent` or `comparative_docs`: read [references/patent-fulltext.md](references/patent-fulltext.md).
+- `target_patent`: read [references/patent-fulltext.md](references/patent-fulltext.md).
+- `candidate_document` with `doc_type: patent`: read [references/patent-fulltext.md](references/patent-fulltext.md).
+- `candidate_document` with `doc_type: paper`: read [references/paper-doi.md](references/paper-doi.md).
+- `candidate_document` with `doc_type: external`: read [references/external-document.md](references/external-document.md).
+- `material_normalization`: read [Material Intake v7](../patent-workflow/references/material-intake-v7.md); this mode normalizes only the exact registered source material for `document_review`.
+- Legacy `comparative_docs`: read [references/patent-fulltext.md](references/patent-fulltext.md).
 - `paper_doi`: read [references/paper-doi.md](references/paper-doi.md).
 - `external_document`: read [references/external-document.md](references/external-document.md).
 - `review_support_document`: read [references/review-support-document.md](references/review-support-document.md).
@@ -15,10 +20,17 @@ description: Fetch and normalize exactly one patent, DOI paper, registered exter
 
 For `proactive_amended_claims`, read [references/proactive-amendment.md](references/proactive-amendment.md). This local mode consumes only the staged amended-claims copy returned by `prepare_proactive_amendment_inputs.py`; it never enters `documents`, D1/D2, NPL, or any `reply_rounds` namespace. The coordinator registers and selects the attempt through the ordinary task/state contract; the result must pass `validate_fetch_result.py`.
 
+## V7 identity and result boundary
+
+For `candidate_document`, use only the registered candidate identity and the exact `source`, single `purpose`, material/candidate IDs, path, and tool limits in the authoritative dispatch. Do not replace an ambiguous identity, construct a URL, or infer a publication from a repository slug. An approved `material_normalization` task is not a publication Fetch: it reads one hash-bound registered material under `document_review`, preserves source provenance, and returns normalized material according to the v7 result contract. It does not establish a cited work's identity, publication date, prior-art status, or evidence eligibility.
+
+V7 `candidate_document` results use `fetch_contract_version: 7`, `mode: "candidate_document"`, `source`, `purpose`, `doc_type`, `doc_id`, `identity_kind`, `source_candidate_id`, `identity_check`, `publication_date_status`, `publication_date_evidence`, and `fulltext_sha256`, alongside the common Fetch result fields. `identity_check` records the observed identity and its exact supporting evidence. `material_normalization` uses the common result fields plus its registered `source`, `purpose: "document_review"`, `source_material_id`, and normalized `fulltext_sha256`; it makes no publication-identity claim. `target_patent` remains the separate target-claims source mode. New candidates must not be written in the legacy `comparative_docs`, `paper_doi`, `external_document`, or `review_support_document` schemas. Let the v7 validator selected by the registered attempt contract determine the exact result template; the coordinator's `accept` action owns validation and selection. The legacy `validate_fetch_result.py --print-template` instructions below apply only to legacy modes unless the current v7 validator explicitly selects that mode.
+
 ## Historical WebSearch candidate integration
 
-For an `external_document` task, the coordinator may supply a verified
-`historical_trigger` alongside the exact contract-6 `web_search_binding`.
+For a v7 `candidate_document` task with `doc_type: external` and retrieval provenance, the coordinator may supply a verified
+`historical_trigger` alongside the exact WebSearch candidate binding. The legacy
+`external_document` mode remains available only under its recorded contract.
 Fetch must execute the sole registered history tool when either trigger applies;
 the stable workflow contract ID is
 `mcp__web_history__check_web_history`. Native Codex may expose that same tool as

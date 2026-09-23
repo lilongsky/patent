@@ -1,0 +1,16 @@
+{
+  "error": "MINIMAX_API_KEY is required",
+  "evidence_schema_version": 1,
+  "organic": [],
+  "outcome": "service_failure",
+  "provider": "minimax",
+  "provider_raw": {
+    "error_type": "service_failure"
+  },
+  "provider_status": "error",
+  "query": "varying-coefficient panel data regression fitting carbon emission electricity consumption primary block secondary block coefficient downscaling 变系数面板数据回归 电力统计 碳排放量 一级区块 二级区块 变系数矩阵",
+  "query_sha256": "0f4aaa92f40b0f36cb723237528f322c03587d76ec17ff9d627aa4ded5c76321",
+  "recorded_at": "2026-09-22T15:09:15Z",
+  "schema_version": 1,
+  "tool": "mcp__minimax__web_search"
+}

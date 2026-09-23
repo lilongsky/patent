@@ -62,6 +62,11 @@ SECURITY_SPEC = importlib.util.spec_from_file_location("workflow_contract_securi
 assert SECURITY_SPEC and SECURITY_SPEC.loader
 SECURITY = importlib.util.module_from_spec(SECURITY_SPEC)
 SECURITY_SPEC.loader.exec_module(SECURITY)
+GAP_PATH = ROOT / "scripts" / "workflow_v7_gap.py"
+GAP_SPEC = importlib.util.spec_from_file_location("workflow_contract_v7_gap", GAP_PATH)
+assert GAP_SPEC and GAP_SPEC.loader
+GAP = importlib.util.module_from_spec(GAP_SPEC)
+GAP_SPEC.loader.exec_module(GAP)
 
 
 class _DuplicateJSONKey(ValueError):
@@ -130,14 +135,6 @@ REQUIRED_MCP_TOOLS = {
         "mcp__aminer_mcp__search_papers_by_title",
         "mcp__aminer_mcp__get_paper_info",
     },
-    "fetch": {
-        "mcp__epo__get_patent_fulltext",
-        "mcp__annas__article_search",
-        "mcp__annas__article_download",
-        "mcp__PaddleOCR-VL__paddleocr_vl",
-        "mcp__DeepSeek-OCR-2__paddleocr_vl",
-        "mcp__web_history__check_web_history",
-    },
 }
 OUTPUT_IDENTITY_AGENTS = {
     "amendment-review", "feature", "search", "screen", "compare", "judge", "paper", "pscreen", "reply-review",
@@ -169,13 +166,14 @@ GAP_ROUTE_REASONS = {
     "engineering_control_or_integration",
     "mixed_or_uncertain_default",
 }
-GAP_ROUTE_STATUSES = {"resolved", "running", "completed"}
+GAP_ROUTE_STATUSES = {"resolved", "running", "completed", "superseded"}
 GAP_SOURCE_PROGRESS_STATUSES = {
     "not_started", "running", "completed", "failed", "blocked", "not_needed",
 }
 GAP_SOURCE_TERMINAL_STATUSES = {"completed", "failed", "blocked"}
 GAP_ROUTE_COMPLETION_REASONS = {
     "covered_by_preferred_source",
+    "covered_by_ordered_source",
     "both_sources_terminated",
     "all_sources_terminated",
     "user_instruction_skip_search",
@@ -424,6 +422,7 @@ JUDGE_REJECTION_TYPES = {"novelty", "inventive_step", "no_prior_art", "none"}
 VALIDATION_RECEIPT_SCHEMA = "workflow-validation-receipt-v1"
 VALIDATION_SEVERITIES = {"hard", "warning", "note"}
 REPORT_END_SENTINEL = "<!-- REPORT_END -->"
+PRELAUNCH_SUPERSESSION_SCOPES = frozenset({"attempt_supersession", "contract_correction"})
 
 
 def read(relative: str) -> str:
@@ -665,45 +664,34 @@ def validate_contract() -> list[str]:
 
     markers = {
         "AGENTS.md": [
-            "./scripts/start_patent_codex.sh",
-            ".codex/agents/coordinator.toml", "workspace_root", "selected pointers",
-            "MCP launchers bind only the caller root", "user_authorized_override", "attempt_copy", "manual_accept",
-            "any specialist whose current task can materially use them", "never a fixed role list",
+            "The top-level `coordinator` owns the current user intent",
+            "Keep ccLoad aliases `patent.<role>` fixed",
+            "The project's `.codex/config.toml` is the only Codex MCP registration source",
+            "Keep PatSnap retired: never re-enable its MCP, call its binary, or use its HTTP API",
+            "Engineering work on this checkout does not authorize changes to global MCP or CC Switch configuration",
+            "New attempts use `contract_version: 7`",
+            "Feature is claim-only; Search preserves raw receipts; Fetch verifies identity, full text, and public date",
         ],
         "coordinator": [
-            "task_key + attempt_id", "patent-workflow", "patent-evidence-output",
-            "reply-office-action.md", "scripts/prepare_agent_dispatch.py", "scripts/build_task_info.py",
-            "scripts/update_workflow_state.py", "禁止通过编辑操作或全量覆盖更新已有 state", "未加载对应 reference 不得写",
-            "selected 结果", "不得等待同轮其余", "不得在依赖任务仍为 running 时结束本轮",
-            "DOCUMENT_NAMESPACE_MISMATCH", "Codex subagent/thread", "validate_workflow_contract.py --task",
-            "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision",
-            "--terminalize-runtime", "不得用通用 state patch 写 attempt/task status、selected pointer、round status",
-            "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files",
-            "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink",
-            "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt",
-            "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\"",
-            "用户授权例外", "user_authorized_override", "attempt_copy", "manual_accept",
-            "review_support_document", "review_support_documents", "review_support_files", "消费者集合不是固定角色列表",
+            "## 使命", "## 最新用户意图与范围", "## 决策循环", "## 自治策略", "## 证据职责", "## 异常与交付",
+            "coordinator-actions-v7.md", "direct-fetch-bootstrap.md",
+            "PatSnap 保持退休", "不得伪造执行记录", "不得声称盲审",
+            "已完成的用户义务、未解阻塞、证据就绪状态", "回案答复、reply-review 与主动补正",
         ],
         ".agents/skills/patent-workflow/SKILL.md": [
-            "Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md",
-            "references/patent-rounds.md", "references/paper-branch.md", "references/reply-office-action.md",
-            "不得要求 subagent 加载",
+            "Coordinator-only", "references/agent-contract-v7.md", "references/workflow-state.md",
+            "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md",
+            "Load no coordinator reference into a specialist's context",
         ],
         ".agents/skills/patent-evidence-output/SKILL.md": [
             "references/external-prior-art.md", "references/common-knowledge.md",
-            "references/report-output.md", "Do not infer or auto-load",
+            "references/report-output.md", "Load only the reference required by the current decision",
+            "does not automatically add it to an external prior-art catalog",
         ],
         "fetch": [
-            "mode\": \"target_patent", "case_document", "workspace_root", "task_info.json",
-            "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH",
-            "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending",
-            "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl",
-            "mcp__annas__article_download", "机器生成模板", "start_reply_case_document_attempt.py",
-            "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify",
-            "review_support_document", "fetch_support_{support_doc_id}", "DOCUMENT_CLASSIFICATION_MISMATCH",
-            "mcp__web_history__check_web_history", "historical_trigger", "archive_snapshot",
-            "archive_snapshot_pdf_ocr", "archive_evidence", "ocr_bridge",
+            "mode: \"candidate_document\"", "material_normalization", "fetch-document",
+            "fetch_contract_version: 7", "source_candidate_id", "publication_date_evidence",
+            "fulltext_sha256", "target_patent", "不得补造 Search", "公开日期",
         ],
         ".agents/skills/fetch-document/SKILL.md": [
             "references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md",
@@ -752,10 +740,9 @@ def validate_contract() -> list[str]:
         "pscreen": ["NPL:paper_001", "不预先指定后续 F/A 物理路径", "CLAIM_ONLY_FEATURE_REQUIRED"],
         "paper": ["CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
         "compare": [
-            "selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null",
-            "每次调用只处理", "doc_id", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}",
-            "compare_NPL_{external_doc_id}", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote", "--publish-compare-attempt-draft",
-            "Historical body provenance", "markdown_sha256", "archive_snapshot_pdf_ocr",
+            "candidate_id", "source_candidate_id", "selected Fetch", "claim_quote",
+            "fulltext", "精确位置", "v6 及更早", "source_round_id",
+            "purpose", "identity",
         ],
         "feature": [
             "retrieval_contract_version", "retrieval_contract_version\": 3", "translation_variants_en", "机器翻译变体",
@@ -803,15 +790,13 @@ def validate_contract() -> list[str]:
             "search_source_priority", "gap_source_routes", "paper_a_confirmation", "不得等待同轮其余",
         ],
         "judge": [
-            "patent-evidence-output", "external-prior-art.md", "blocked_search_source_barrier", "禁止把 false 写成",
-            "selected precheck", "presumed_established", "普通", "basis_ids", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote",
-            "review_support_files", "与本节外部现有技术完全分离", "web_history_contract_version",
-            "档案服务当时抓取网页的时间", "MCP 不判断技术相关性", "既有 Compare/Judge",
+            "法律判断", "selected Compare", "selected Feature", "claims_allowable",
+            "novelty_conclusion", "inventive_step_conclusion", "claim_quote",
         ],
         "report": [
-            "patent-evidence-output", "report-output.md", "feature_scope: \"claim_only\"", "claim_quote",
-            "review_support_files", "用户审查辅助材料", "review_support_manifest", "archive_evidence",
-            "OCR bridge", "Fetch retrieval time",
+            "agent-contract-v7.md", "report-output.md", "draft_file", "manifest",
+            "role_io.selected_inputs", "role_io.report_context.summary", "workflow_state.json", "不扫描目录",
+            "用户义务是否完成", "证据是否支持确定结论", "忠实呈现",
         ],
         ".agents/skills/patent-evidence-output/references/external-prior-art.md": [
             "只有非专利外部文献", "comparative_docs", "不得添加",
@@ -899,19 +884,58 @@ def validate_contract() -> list[str]:
             require(marker in text, f"{relative}: missing contract marker {marker!r}", errors)
 
     coordinator_text = active_text.get("coordinator", "")
-    require("ccLoad may deliberately degrade across models and providers" in coordinator_text, "coordinator: ccLoad fallback boundary missing", errors)
-    require("never substitute a different role alias" in coordinator_text, "coordinator: role alias boundary missing", errors)
+    shared_contract = read(".agents/skills/patent-workflow/references/agent-contract-v7.md")
+    public_invariants = read("AGENTS.md")
+    require("Keep ccLoad aliases `patent.<role>` fixed" in public_invariants, "AGENTS.md: fixed ccLoad role aliases are missing", errors)
+    require("never substitute another model alias" in shared_contract, "shared contract: specialist alias boundary is missing", errors)
+    require("retains its real `patent.coordinator` runtime identity" in shared_contract, "shared contract: coordinator takeover identity is missing", errors)
+    require("sole Codex MCP registration source" in shared_contract, "shared contract: project MCP ownership is missing", errors)
+    require("Engineering work on this checkout does not authorize changes to global MCP or CC Switch configuration" in public_invariants, "AGENTS.md: global MCP/CC Switch boundary is missing", errors)
+    require("use its HTTP API to bypass" in public_invariants, "AGENTS.md: retired PatSnap bypass boundary is missing", errors)
+    require("stop instruction remains binding" in shared_contract, "shared contract: user hard limits are missing", errors)
+
+    main_roles = {"feature", "search", "screen", "fetch", "compare", "judge", "report", "paper", "pscreen"}
+    for role in main_roles:
+        text = active_text.get(role, "")
+        require(
+            ".agents/skills/patent-workflow/references/agent-contract-v7.md" in text,
+            f"{role}: shared v7 permission/execution contract is not routed",
+            errors,
+        )
+    require("claim_only" in active_text.get("feature", ""), "feature: claim-only method was removed", errors)
+    require("raw receipt" in active_text.get("search", "").lower(), "search: provider receipt method was removed", errors)
+    require("公开日期" in active_text.get("fetch", ""), "fetch: publication-date verification was removed", errors)
+    require("direct_quote" in active_text.get("compare", ""), "compare: exact quotation method was removed", errors)
+    require("法律判断" in active_text.get("judge", ""), "judge: legal-assessment boundary was removed", errors)
+    require("忠实" in active_text.get("report", ""), "report: faithful-reporting duty was removed", errors)
+
+    fetch_role = active_text.get("fetch", "")
+    fetch_skill = read(".agents/skills/fetch-document/SKILL.md")
+    require("patent-fulltext.md" in fetch_role and "paper-doi.md" in fetch_role and "external-document.md" in fetch_role,
+            "fetch: candidate document methods are not routed by document type", errors)
+    require("material_normalization" in fetch_role and "candidate_document" in fetch_role,
+            "fetch: v7 candidate and material routes are missing", errors)
+    require("mcp_servers.epo" in read(".codex/config.toml") and "mcp_servers.annas" in read(".codex/config.toml")
+            and "mcp_servers.PaddleOCR-VL" in read(".codex/config.toml")
+            and "mcp_servers.DeepSeek-OCR-2" in read(".codex/config.toml"),
+            "fetch: registered EPO, Anna, and OCR capability routes are missing", errors)
+    require("ocr_cli_bridge.py" in fetch_skill and "mcp__web_history__check_web_history" in fetch_skill,
+            "fetch: OCR bridge or web-history method route is missing", errors)
+
     search_contract = active_text.get("search", "")
     require("mcp__patsnap-search-mcp__search_patents" not in search_contract, "search: retired PatSnap tool must not be in the live prompt", errors)
     require("compile-patsnap-suite" not in search_contract, "search: retired PatSnap compiler must not be in the live prompt", errors)
     require("--patsnap-query" not in search_contract, "search: retired PatSnap preflight must not be in the live prompt", errors)
-    require("历史 v3/P002 结果只由既有 validator 做只读校验" in search_contract, "search: historical read-only boundary is missing", errors)
+    require("历史 PatSnap/v3 结果只读兼容" in search_contract, "search: historical read-only boundary is missing", errors)
     require("patsnap" not in active_text.get("fetch", "").casefold(), "fetch: Fetch must remain free of PatSnap", errors)
 
-    for name in declared:
-        text = active_text.get(name, "")
-        for marker in ("task_key", "attempt_id", "output_file"):
-            require(marker in text, f".codex/agents/{name}.toml: missing attempt marker {marker!r}", errors)
+    project_mcp = tomllib.loads(read(".codex/config.toml")).get("mcp_servers", {})
+    require(
+        isinstance(project_mcp.get("patsnap-search-mcp"), dict)
+        and project_mcp["patsnap-search-mcp"].get("enabled") is False,
+        ".codex/config.toml: retired PatSnap MCP must remain disabled",
+        errors,
+    )
 
     for name in OUTPUT_IDENTITY_AGENTS:
         text = active_text.get(name, "")
@@ -1019,6 +1043,104 @@ def _is_superseded_feature_history(task: object) -> bool:
             and attempt.get("status") in {"failed", "interrupted", "superseded"}
             for attempt in attempts
         )
+    )
+
+
+def validate_prelaunch_superseded_attempt(
+    task_dir: Path,
+    state_path: Path,
+    task_key: str,
+    attempt_id: str,
+    task: Mapping[str, Any],
+    attempt: Mapping[str, Any],
+    result_path: Path | None,
+    attempts_by_id: Mapping[str, Mapping[str, Any]],
+    errors: list[str],
+) -> None:
+    """Validate an artifact-free attempt retired before its agent was started."""
+    label = f"{state_path}: pre-launch superseded attempt {task_key!r}/{attempt_id}"
+    successor_id = attempt.get("superseded_by_attempt")
+    require(
+        isinstance(successor_id, str) and successor_id and successor_id != attempt_id,
+        f"{label}: superseded_by_attempt must name a different attempt",
+        errors,
+    )
+    require(
+        task.get("selected_attempt") == successor_id,
+        f"{label}: superseded_by_attempt must be the task's selected attempt",
+        errors,
+    )
+    successor = attempts_by_id.get(successor_id) if isinstance(successor_id, str) else None
+    if successor is None:
+        all_attempts = task.get("attempts")
+        successor = next(
+            (
+                item for item in all_attempts
+                if isinstance(item, Mapping) and item.get("attempt_id") == successor_id
+            ),
+            None,
+        ) if isinstance(all_attempts, list) else None
+    require(
+        isinstance(successor, Mapping) and successor.get("status") in {"completed", "late_completed"},
+        f"{label}: selected successor must be completed or late_completed",
+        errors,
+    )
+    require(
+        attempt.get("error_code") == "CONTRACT_CORRECTION_NOT_STARTED",
+        f"{label}: error_code must be CONTRACT_CORRECTION_NOT_STARTED",
+        errors,
+    )
+    require(
+        isinstance(attempt.get("superseded_reason"), str) and bool(attempt["superseded_reason"].strip()),
+        f"{label}: superseded_reason must be non-empty",
+        errors,
+    )
+    authorization = attempt.get("supersession_authorization")
+    validate_user_authorized_override(authorization, f"{label}: supersession_authorization", errors)
+    if isinstance(authorization, Mapping):
+        scope = authorization.get("scope")
+        require(
+            isinstance(scope, list) and set(scope) == PRELAUNCH_SUPERSESSION_SCOPES,
+            f"{label}: supersession_authorization scope must be attempt_supersession and contract_correction",
+            errors,
+        )
+    require(
+        "result_sha256" not in attempt,
+        f"{label}: pre-launch superseded attempt must not have result_sha256",
+        errors,
+    )
+    require(
+        attempt.get("artifact_files") == [],
+        f"{label}: pre-launch superseded attempt must not have artifacts",
+        errors,
+    )
+    for record_label, record in (
+        ("attempt", attempt),
+        ("recovery_marker", attempt.get("recovery_marker")),
+    ):
+        if record is None:
+            continue
+        require(
+            isinstance(record, Mapping),
+            f"{label}: {record_label} must be an object",
+            errors,
+        )
+        if isinstance(record, Mapping):
+            require(
+                "runtime_task_id" not in record and "runtime_generation" not in record,
+                f"{label}: {record_label} must not have a runtime binding",
+                errors,
+            )
+    if result_path is not None:
+        require(
+            not os.path.lexists(result_path),
+            f"{label}: pre-launch superseded attempt must not have a formal result file",
+            errors,
+        )
+    require(
+        attempt.get("status") == "superseded",
+        f"{label}: attempt status must be superseded",
+        errors,
     )
 
 
@@ -1674,22 +1796,37 @@ def _screen_other_coverage_gap(result: dict) -> bool:
 
 
 def _resolved_provider_gap_screens(task_dir: Path, state: dict) -> set[str]:
-    """Keep each closed route's evidence effective when the current pointer moves."""
+    """Use the shared, revalidated route-chain residual projection.
+
+    Contract-7 routes include intermediate Paper/PScreen and fallback results;
+    the GAP resolver checks those against the exact current witnesses. Legacy
+    route handling below remains unchanged.
+    """
     routes = state.get("gap_source_routes")
     rounds = state.get("rounds")
-    if not isinstance(routes, dict) or not isinstance(rounds, dict):
+    if not isinstance(routes, dict):
         return set()
+    v7_route_ids = {
+        route_id for route_id, route in routes.items()
+        if isinstance(route_id, str) and isinstance(route, dict) and isinstance(route.get("source_order"), list)
+    }
+    resolved = GAP.resolved_gap_source_task_keys(task_dir, state)
+    legacy_routes = {
+        route_id: route for route_id, route in routes.items()
+        if isinstance(route_id, str) and isinstance(route, dict) and route_id not in v7_route_ids
+    }
+    if not legacy_routes or not isinstance(rounds, dict):
+        return resolved
     errors: list[str] = []
     validate_gap_source_routes(task_dir / "workflow_state.json", state, state.get("search_gap_source_files"), False, errors)
     if _hard_validation_errors(errors):
-        return set()
+        return resolved
     current_id = state.get("current_patent_gap_round_id")
     current = rounds.get(current_id) if isinstance(current_id, str) else None
     _m4_current_gap_pointer(task_dir, state, task_dir / "workflow_state.json", False, errors)
     if _hard_validation_errors(errors):
-        return set()
-    resolved: set[str] = set()
-    for route_id, route in routes.items():
+        return resolved
+    for route_id, route in legacy_routes.items():
         if not isinstance(route, dict) or route.get("status") != "completed" or route.get("completion_reason") != "covered_by_preferred_source" or route.get("remaining_feature_ids") != []:
             continue
         required_round = current_id if isinstance(current, dict) and current.get("gap_route_id") == route_id else None
@@ -1860,9 +1997,9 @@ def _derive_effective_coverage_gap(task_dir: Path, state: dict, errors: list[str
         if not isinstance(result, dict):
             continue
         coverage = result.get("coverage_observations")
+        if task_key in resolved_provider_screens:
+            continue
         if task.get("agent") in {"screen", "pscreen"}:
-            if task_key in resolved_provider_screens:
-                continue
             input_search = result.get("input_search")
             search_key = input_search.get("task_key") if isinstance(input_search, dict) else None
             if result.get("retrieval_contract_version") == 2:
@@ -1873,7 +2010,14 @@ def _derive_effective_coverage_gap(task_dir: Path, state: dict, errors: list[str
             search = _coverage_selected(task_dir, state, search_key) if isinstance(search_key, str) else None
             if search is not None and search[0].get("query_diagnostics", {}).get("unavailable_positions"):
                 derived = True
-            if isinstance(coverage, dict) and (result.get("coverage_gap_exists") is True or result.get("search_gap_exists") is True or bool(coverage.get("unsearched_essential_feature_ids") or coverage.get("ungrounded_covered_feature_ids") or coverage.get("narrowing_terms_required_by_all_accepted_queries") or result_has_unavailable_evidence(result))):
+            if (result.get("coverage_gap_exists") is True or result.get("search_gap_exists") is True
+                    or result.get("novelty_stop_blocker") is True
+                    or (isinstance(coverage, dict) and bool(
+                        coverage.get("unsearched_essential_feature_ids")
+                        or coverage.get("ungrounded_covered_feature_ids")
+                        or coverage.get("narrowing_terms_required_by_all_accepted_queries")
+                        or result_has_unavailable_evidence(result)
+                    ))):
                 derived = True
         elif result.get("coverage_gap_exists") is True or result.get("search_gap_exists") is True or (isinstance(coverage, dict) and bool(coverage.get("unsearched_essential_feature_ids") or coverage.get("ungrounded_covered_feature_ids") or coverage.get("narrowing_terms_required_by_all_accepted_queries"))) or (not new_profile and (result.get("re_search_needed") is True or bool(result.get("gap_features_for_search")))):
             derived = True
@@ -2338,7 +2482,7 @@ def _validate_report_follow_up_search(
             errors,
         )
 
-def validate_report_markdown(path: Path, errors: list[str], *, state: dict | None = None, task_dir: Path | None = None, strict: bool = False) -> None:
+def validate_report_markdown(path: Path, errors: list[str], *, state: dict | None = None, task_dir: Path | None = None, strict: bool = False, manifest_path: Path | None = None) -> None:
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
@@ -2357,7 +2501,7 @@ def validate_report_markdown(path: Path, errors: list[str], *, state: dict | Non
         require(text.count("```") % 2 == 0, f"{path}: report contains an unclosed fenced code block", errors)
         unfenced = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
         require(unfenced.count("`") % 2 == 0, f"{path}: report contains an unclosed inline code span", errors)
-    manifest = path.with_name("report.json")
+    manifest = Path(manifest_path) if manifest_path is not None else path.with_name("report.json")
     proactive_report = _is_proactive_state(state)
     if proactive_report:
         require(manifest.is_file(), f"{path}: proactive report.json is required", errors)
@@ -2614,6 +2758,8 @@ def validate_fetch_attempt(
         workflow_state=state if isinstance(state, dict) else None,
     )
     errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
+    if mode == "target_patent":
+        _validate_v7_target_local_pdf_binding(task_dir, attempt, result, errors, state)
     registered_task = (
         state.get("tasks", {}).get(task_key)
         if isinstance(state, dict) and isinstance(state.get("tasks"), dict)
@@ -2766,6 +2912,109 @@ def validate_fetch_attempt(
             f"{result_path}: success artifact must stay inside attempt_dir",
             errors,
         )
+
+
+def _validate_v7_target_local_pdf_binding(
+    task_dir: Path, attempt: dict, result: dict, errors: list[str], state: dict | None,
+) -> None:
+    """Bind a v7 target's local PDF result to its registered material bytes."""
+    role_io = attempt.get("role_io") if isinstance(attempt.get("role_io"), dict) else {}
+    local_source = role_io.get("local_pdf_source")
+    if not isinstance(local_source, dict):
+        require(attempt.get("local_pdf_source") is None, "v7 target attempt has an unbound local PDF source", errors)
+        require(result.get("local_pdf_source") is None, "target result claims an unregistered local PDF source", errors)
+        require(result.get("local_parse_only") in {None, False}, "target result claims local_parse_only without a registered local PDF", errors)
+        return
+
+    required_source_fields = {"material_id", "path", "sha256"}
+    require(set(local_source) == required_source_fields, "target local_pdf_source requires exact material_id/path/sha256", errors)
+    require(attempt.get("local_pdf_source") == local_source, "target attempt local PDF metadata differs from frozen role IO", errors)
+    require(result.get("local_pdf_source") == local_source, "target result local PDF source differs from the frozen registered source", errors)
+    require(role_io.get("local_pdf_path") == local_source.get("path"), "target local_pdf_path differs from the registered material path", errors)
+    require(attempt.get("input_files") == [local_source.get("path")], "target local PDF must be the exact sole attempt input", errors)
+    require(attempt.get("selected_inputs") == [{
+        "kind": "target_local_pdf", "material_id": local_source.get("material_id"),
+        "path": local_source.get("path"), "sha256": local_source.get("sha256"),
+    }], "target local PDF selected_inputs must bind the exact registered material", errors)
+
+    if not isinstance(state, dict):
+        errors.append("v7 target local PDF validation requires authoritative workflow state")
+        return
+    coordination = state.get("coordination")
+    materials = coordination.get("materials") if isinstance(coordination, dict) else None
+    material_id = local_source.get("material_id")
+    material = materials.get(material_id) if isinstance(materials, dict) else None
+    if not isinstance(material, dict):
+        errors.append("target local PDF material is no longer registered")
+        return
+    target = state.get("target_patent")
+    expected_publication = target.get("publication_number") if isinstance(target, dict) else None
+    if result.get("status") == "success":
+        require(
+            FETCH_VALIDATOR.normalize_doc_id(result.get("doc_id")) == FETCH_VALIDATOR.normalize_doc_id(expected_publication)
+            and result.get("task_id") == result.get("doc_id"),
+            "target local PDF result identity must match the exact case publication number",
+            errors,
+        )
+        local_attempts = [
+            item for item in result.get("attempts", [])
+            if isinstance(item, dict) and item.get("source") == "local_public_pdf"
+        ]
+        require(len(local_attempts) == 1, "target local PDF requires exactly one local_public_pdf identity attempt", errors)
+        if len(local_attempts) == 1:
+            local_attempt = local_attempts[0]
+            require(local_attempt.get("status") == "success", "target local_public_pdf identity check must succeed", errors)
+            require(local_attempt.get("source_copy_path") == local_source.get("path"), "target local_public_pdf must read the exact registered material path", errors)
+            require(local_attempt.get("source_copy_sha256") == local_source.get("sha256"), "target local_public_pdf must preserve the registered material hash", errors)
+            require(
+                FETCH_VALIDATOR.normalize_doc_id(local_attempt.get("observed_publication_number"))
+                == FETCH_VALIDATOR.normalize_doc_id(expected_publication),
+                "target local PDF observed publication identity differs from the case target",
+                errors,
+            )
+            require(
+                isinstance(local_attempt.get("expected_title"), str)
+                and bool(local_attempt.get("expected_title", "").strip())
+                and local_attempt.get("observed_title") == local_attempt.get("expected_title"),
+                "target local PDF title identity must be checked against the dispatched expected title",
+                errors,
+            )
+    expected_path = material.get("path")
+    expected_hash = material.get("sha256")
+    require(material.get("material_id") == material_id == expected_hash, "target local PDF material ID must equal its registered SHA-256", errors)
+    require(material.get("media_type") == "application/pdf", "target local PDF source must be a registered PDF", errors)
+    require(local_source.get("path") == expected_path and local_source.get("sha256") == expected_hash, "target local PDF source differs from registered path/hash", errors)
+    require(role_io.get("source") == {
+        "provenance": material.get("source_type"),
+        "source_material_id": material_id,
+        "source_candidate_id": None,
+        "source_round_id": material.get("source_round_id") if material.get("source_type") == "retrieval" else None,
+    }, "target local PDF source provenance differs from registered material", errors)
+    require(attempt.get("source") == role_io.get("source") and result.get("source") == role_io.get("source"), "target local PDF provenance differs from frozen registered material", errors)
+    source_path = resolve_under(task_dir, expected_path, "registered target PDF", errors)
+    if source_path is not None:
+        try:
+            raw = source_path.read_bytes()
+        except OSError as exc:
+            errors.append(f"registered target PDF cannot be read: {exc}")
+        else:
+            require(raw.startswith(b"%PDF-"), "registered target source bytes are not a PDF", errors)
+            require(hashlib.sha256(raw).hexdigest() == expected_hash, "registered target PDF changed bytes", errors)
+
+    local_parse_only = role_io.get("local_parse_only") is True
+    require(type(role_io.get("local_parse_only", False)) is bool, "target local_parse_only must be boolean", errors)
+    require(attempt.get("local_parse_only") is local_parse_only, "target local_parse_only differs from registered attempt metadata", errors)
+    require(result.get("local_parse_only") is local_parse_only, "target local_parse_only differs from frozen attempt", errors)
+    attempt_sources = {
+        item.get("source") for item in result.get("attempts", []) if isinstance(item, dict)
+    }
+    if local_parse_only:
+        require(not (attempt_sources & {"paddleocr_vl", "deepseek_ocr_2"}), "local_parse_only target Fetch cannot use remote OCR", errors)
+    require(
+        attempt_sources <= FETCH_VALIDATOR.LOCAL_TARGET_PUBLIC_PDF_SOURCES,
+        "registered local target PDF cannot be replaced by online acquisition",
+        errors,
+    )
 
 
 def validate_proactive_review_attempt(
@@ -3207,6 +3456,13 @@ def validate_target_task_info_binding(
     require(result.get("status") == "success", f"{result_path}: selected target Fetch must be successful", errors)
     require(result.get("attempt_id") == target.get("selected_f_attempt"), f"{result_path}: selected target attempt mismatch", errors)
     require(result.get("file_path") == fulltext_rel, f"{result_path}: selected target fulltext pointer mismatch", errors)
+    target_task = state.get("tasks", {}).get("target_patent") if isinstance(state.get("tasks"), dict) else None
+    target_attempt = next((
+        item for item in target_task.get("attempts", [])
+        if isinstance(item, dict) and item.get("attempt_id") == target.get("selected_f_attempt")
+    ), None) if isinstance(target_task, dict) else None
+    if isinstance(target_attempt, dict) and target_attempt.get("contract_version") == 7:
+        _validate_v7_target_local_pdf_binding(task_dir, target_attempt, result, errors, state)
     fetch_errors = FETCH_VALIDATOR.validate_result(
         result,
         "target_patent",
@@ -3215,6 +3471,8 @@ def validate_target_task_info_binding(
         result.get("file_path"),
         task_dir.resolve(),
         result_path,
+        registered_attempt=target_attempt if isinstance(target_attempt, dict) else None,
+        workflow_state=state,
     )
     errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
     if _is_proactive_state(state):
@@ -3383,6 +3641,8 @@ def validate_compare_result(
     expected_h_result_file: object = None,
     expected_doc_type: str | None = None,
     expected_external_doc_id: object = None,
+    expected_source: Mapping[str, Any] | None = None,
+    expected_purpose: str | None = None,
     expected_history_metadata: Mapping[str, Any] | None = None,
 ) -> None:
     """Validate one Compare result against the selected claim-only Feature."""
@@ -3448,6 +3708,9 @@ def validate_compare_result(
         require(result.get("h_result_file") == expected_h_result_file, f"{result_path}: Compare h_result_file must bind selected source", errors)
         require(result.get("doc_type") == expected_doc_type, f"{result_path}: Compare doc_type must bind selected Fetch", errors)
         require(result.get("external_doc_id") == expected_external_doc_id, f"{result_path}: Compare external_doc_id must bind selected Fetch", errors)
+        if expected_source is not None:
+            require(result.get("source") == expected_source, f"{result_path}: v7 Compare source must bind selected Fetch provenance", errors)
+            require(result.get("purpose") == expected_purpose, f"{result_path}: v7 Compare purpose must bind selected Fetch", errors)
 
     feature_items = feature.get("atomic_features") if isinstance(feature, dict) else None
     feature_ids = [item.get("id") for item in feature_items if isinstance(item, dict)] if isinstance(feature_items, list) else []
@@ -3613,6 +3876,7 @@ def validate_judge_result(
     selected_feature_path: str | None = None,
     selected_feature_sha256: str | None = None,
     expected_history_evidence: list[dict[str, Any]] | None = None,
+    eligible_prior_art_doc_ids: set[str] | None = None,
 ) -> None:
     """Validate Judge references and per-claim conclusions without inventing them."""
     require(isinstance(task_info, dict), f"{result_path}: Judge requires selected task_info", errors)
@@ -3666,6 +3930,7 @@ def validate_judge_result(
         }
         compare_coverage[str(compare.get("doc_id"))] = {item for item in covered if isinstance(item, str)}
     all_compare_ids = [item for item in compare_ids if isinstance(item, str)]
+    eligible_ids = set(all_compare_ids) if eligible_prior_art_doc_ids is None else eligible_prior_art_doc_ids
     require(len(all_compare_ids) == len(set(all_compare_ids)), f"{result_path}: selected Compare doc_id values must be unique", errors)
     common_knowledge_id = "COMMON_KNOWLEDGE"
     common_evidence = result.get("common_knowledge_evidence", [])
@@ -3707,6 +3972,8 @@ def validate_judge_result(
                 f"{result_path}: documented COMMON_KNOWLEDGE evidence must be 1-3 unique selected Compare doc_ids",
                 errors,
             )
+            if documented_valid:
+                require(set(evidence) <= eligible_ids, f"{result_path}: documented COMMON_KNOWLEDGE cannot use an undated or ineligible document", errors)
             basic_valid = basic_valid and documented_valid
         elif ck_type == "obvious":
             obvious_valid = isinstance(evidence, str) and bool(evidence.strip())
@@ -3736,6 +4003,7 @@ def validate_judge_result(
             require(all(isinstance(item, str) for item in necessary), f"{result_path}: claim {claim_number} necessary_feature_ids must contain strings", errors)
             necessary = [item for item in necessary if isinstance(item, str)]
         refs = _valid_id_list(claim_result.get("compare_doc_ids"), set(all_compare_ids), f"{result_path}: claim {claim_number} compare_doc_ids", errors)
+        require(set(refs) <= eligible_ids, f"{result_path}: claim {claim_number} cannot adopt an undated or ineligible document as prior art", errors)
         rejection_type = claim_result.get("rejection_type")
         require(rejection_type in JUDGE_REJECTION_TYPES, f"{result_path}: claim {claim_number} rejection_type is invalid", errors)
         covered = set().union(*(compare_coverage.get(doc_id, set()) for doc_id in refs)) if refs else set()
@@ -3915,7 +4183,9 @@ def validate_judge_result(
         require(closest is None, f"{result_path}: no_prior_art cannot name a closest prior art", errors)
     elif global_type in {"novelty", "inventive_step"}:
         require(closest in all_compare_ids, f"{result_path}: closest_prior_art_id must reference a selected validated Compare", errors)
+        require(closest in eligible_ids, f"{result_path}: closest_prior_art_id must be temporally eligible prior art", errors)
     secondary = _valid_id_list(result.get("secondary_prior_art_ids"), set(all_compare_ids) | {common_knowledge_id}, f"{result_path}: secondary_prior_art_ids", errors)
+    require(set(secondary) - {common_knowledge_id} <= eligible_ids, f"{result_path}: secondary_prior_art_ids contain an undated or ineligible document", errors)
     require(closest not in secondary, f"{result_path}: closest_prior_art_id cannot also be secondary", errors)
     if global_type == "no_prior_art":
         require(not secondary, f"{result_path}: no_prior_art cannot name secondary prior art", errors)
@@ -4184,7 +4454,27 @@ def _compare_source_expectations(
     state: dict,
     fetched: dict,
     errors: list[str],
+    compare_attempt: dict | None = None,
 ) -> dict | None:
+    if fetched.get("mode") == "candidate_document":
+        source = fetched.get("source")
+        if not isinstance(source, Mapping) or source.get("provenance") not in {"user", "material_citation", "retrieval"}:
+            errors.append(f"{task_dir / 'workflow_state.json'}: v7 Compare source provenance is invalid")
+            return None
+        purpose = fetched.get("purpose")
+        if purpose not in {"document_review", "novelty_search", "gap_search", "common_knowledge_evidence"}:
+            errors.append(f"{task_dir / 'workflow_state.json'}: v7 Compare source purpose is invalid")
+            return None
+        return {
+            "source_round_id": source.get("source_round_id"),
+            "search_goal": None if purpose == "document_review" else purpose,
+            "d_result_file": None,
+            "h_result_file": None,
+            "doc_type": fetched.get("doc_type"),
+            "external_doc_id": None,
+            "source": dict(source),
+            "purpose": purpose,
+        }
     if fetched.get("mode") == "external_document" and isinstance(fetched.get("web_search_binding"), Mapping):
         binding = fetched["web_search_binding"]
         bound_file = binding.get("result_file")
@@ -4211,13 +4501,22 @@ def _compare_source_expectations(
             "external_doc_id": fetched.get("external_doc_id"),
         }
     if fetched.get("mode") == "comparative_docs":
+        legacy_direct = (
+            isinstance(compare_attempt, dict)
+            and compare_attempt.get("contract_version") == 7
+            and fetched.get("search_goal") == "user_provided"
+            and fetched.get("source_round_id") in {None, "user_provided"}
+            and fetched.get("input_origin") in {"user_publication_id", "user_local_pdf"}
+            and fetched.get("d_result_file") is None
+        )
         return {
-            "source_round_id": fetched.get("source_round_id"),
-            "search_goal": fetched.get("search_goal"),
+            "source_round_id": None if legacy_direct else fetched.get("source_round_id"),
+            "search_goal": None if legacy_direct else fetched.get("search_goal"),
             "d_result_file": fetched.get("d_result_file"),
             "h_result_file": None,
             "doc_type": "patent",
             "external_doc_id": None,
+            **({"source": {"provenance": "user", "source_material_id": None, "source_candidate_id": compare_attempt.get("candidate_id"), "source_round_id": None}, "purpose": "document_review"} if legacy_direct else {}),
         }
     if fetched.get("mode") != "paper_doi":
         errors.append(f"{task_dir / 'workflow_state.json'}: Compare selected Fetch mode is invalid")
@@ -4261,6 +4560,18 @@ def _validate_root_compare_namespace(
     if not isinstance(doc_id, str) or not doc_id:
         errors.append(f"{label}: selected Fetch doc_id is invalid")
         return None
+    if attempt.get("contract_version") == 7:
+        candidate_id = attempt.get("candidate_id")
+        if not isinstance(candidate_id, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", candidate_id) is None:
+            errors.append(f"{label}: v7 Compare candidate_id is invalid")
+            return None
+        expected_task_key = f"compare_candidate_{candidate_id}"
+        expected_dir = f"attempts/{expected_task_key.replace(':', '_')}/{attempt_id}"
+        expected_output = f"{expected_dir}/result.json"
+        require(task_key == expected_task_key, f"{label}: v7 Compare task_key candidate namespace mismatch", errors)
+        require(attempt.get("attempt_dir") == expected_dir, f"{label}: v7 Compare attempt_dir candidate namespace mismatch", errors)
+        require(attempt.get("output_file") == expected_output, f"{label}: v7 Compare output_file candidate namespace mismatch", errors)
+        return expected_output
     if fetched.get("mode") == "paper_doi":
         external_doc_id = fetched.get("external_doc_id")
         expected_task_key = f"compare_NPL_{external_doc_id}"
@@ -4372,7 +4683,7 @@ def validate_selected_compare_chain(
             errors,
             str(compare_path),
         ) if isinstance(compare.get("attempt_id"), str) else None
-        source = _compare_source_expectations(task_dir, state, fetched, errors) if isinstance(fetched, dict) else None
+        source = _compare_source_expectations(task_dir, state, fetched, errors, attempt if isinstance(attempt, dict) else None) if isinstance(fetched, dict) else None
         validate_compare_result(
             compare_path,
             compare,
@@ -4394,11 +4705,63 @@ def validate_selected_compare_chain(
             expected_h_result_file=source.get("h_result_file") if isinstance(source, dict) else None,
             expected_doc_type=source.get("doc_type") if isinstance(source, dict) else None,
             expected_external_doc_id=source.get("external_doc_id") if isinstance(source, dict) else None,
+            expected_source=source.get("source") if isinstance(source, dict) else None,
+            expected_purpose=source.get("purpose") if isinstance(source, dict) else None,
             expected_history_metadata=expected_history_metadata,
         )
         if len(errors) == before:
             compare_records.append((compare, str(compare_path.relative_to(task_dir)), sha256_file(compare_path)))
     return feature, feature_path, feature_hash, compare_records
+
+
+def _v7_eligible_prior_art_doc_ids(
+    task_dir: Path,
+    state: dict,
+    task_info: dict,
+    compares: list[tuple[dict, str, str]],
+    errors: list[str],
+) -> set[str]:
+    """Separate readable Compare inputs from documents eligible for legal use."""
+    cutoff = task_info.get("prior_art_cutoff_date")
+    eligible: set[str] = set()
+    tasks = state.get("tasks")
+    for compare, _path, _hash in compares:
+        doc_id = compare.get("doc_id")
+        if not isinstance(doc_id, str):
+            continue
+        compare_task = tasks.get(compare.get("task_key")) if isinstance(tasks, dict) else None
+        fetch_key = compare_task.get("source_fetch_task_key") if isinstance(compare_task, dict) else None
+        fetch_task = tasks.get(fetch_key) if isinstance(tasks, dict) and isinstance(fetch_key, str) else None
+        attempts = fetch_task.get("attempts") if isinstance(fetch_task, dict) else None
+        selected_id = fetch_task.get("selected_attempt") if isinstance(fetch_task, dict) else None
+        fetch_attempt = next(
+            (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == selected_id),
+            None,
+        ) if isinstance(attempts, list) else None
+        if not isinstance(fetch_attempt, dict):
+            continue
+        result_file = resolve_under(task_dir, fetch_attempt.get("output_file"), "selected Fetch temporal source", errors)
+        fetched = load_json(result_file, errors) if result_file is not None else None
+        if not isinstance(fetched, dict):
+            continue
+        if fetch_attempt.get("contract_version") == 7:
+            if result_file is None or fetch_attempt.get("result_sha256") != sha256_file(result_file):
+                errors.append(f"{task_dir / 'workflow_state.json'}: v7 selected Fetch result hash changed before Judge")
+                continue
+        if fetched.get("mode") != "candidate_document":
+            eligible.add(doc_id)
+            continue
+        identity = fetched.get("identity_check")
+        date = fetched.get("publication_date")
+        if (
+            not isinstance(identity, dict) or identity.get("status") != "verified"
+            or fetched.get("publication_date_status") != "verified"
+            or not _v3_date(date) or not _v3_date(cutoff) or date >= cutoff
+            or (fetched.get("doc_type") == "external" and not isinstance(fetched.get("archive_evidence"), dict))
+        ):
+            continue
+        eligible.add(doc_id)
+    return eligible
 
 
 def validate_selected_judge_chain(
@@ -4443,6 +4806,7 @@ def validate_selected_judge_chain(
         selected_feature_path=str(feature_path.relative_to(task_dir)),
         selected_feature_sha256=feature_hash,
         expected_history_evidence=expected_history_evidence,
+        eligible_prior_art_doc_ids=_v7_eligible_prior_art_doc_ids(task_dir, state, task_info, compare_records, errors),
     )
 
 
@@ -4995,6 +5359,15 @@ def _m4_gap_completion_claimed(state: dict) -> bool:
     rounds = state.get("rounds")
     current = rounds.get(pointer) if isinstance(rounds, dict) and isinstance(pointer, str) else None
     if not isinstance(current, dict):
+        routes = state.get("gap_source_routes")
+        if (state.get("contract_version", 0) >= 7 and isinstance(routes, dict) and routes
+                and all(isinstance(route, dict) and isinstance(route.get("source_order"), list)
+                        for route in routes.values())):
+            # Contract-7 routes may complete through Paper or Web before any
+            # patent round exists. Their own source-bound witnesses are
+            # validated by validate_gap_source_routes; the legacy M4 pointer
+            # gate applies only when a patent route round was actually opened.
+            return False
         # Sources can fail before any patent round is registered. Only this
         # explicit terminal failure permits completion without a round pointer.
         patent_gap_round_exists = isinstance(rounds, dict) and any(
@@ -9497,6 +9870,7 @@ def validate_gap_source_routes(
     global_priority = state.get("search_source_priority", {})
     route_ids = set(routes)
     valid_gap_source_files = set(gap_source_files) if isinstance(gap_source_files, list) else set()
+    GAP.validate_supersession_links(state, errors)
     for route_id, route in routes.items():
         label = f"{state_path}: gap_source_routes[{route_id!r}]"
         require(isinstance(route, dict), f"{label} must be an object", errors)
@@ -9514,6 +9888,12 @@ def validate_gap_source_routes(
         completion_reason = route.get("completion_reason")
 
         require(status in GAP_ROUTE_STATUSES, f"{label} status is invalid", errors)
+        if status == "superseded":
+            require(
+                state.get("contract_version", 0) >= 7 and isinstance(route.get("source_order"), list),
+                f"{label} only a paired contract-7 route may be superseded",
+                errors,
+            )
         require(
             {preferred, fallback} == {"paper", "patent"} and preferred != fallback,
             f"{label} must order paper and patent",
@@ -9556,7 +9936,12 @@ def validate_gap_source_routes(
                 f"{label} low confidence requires mixed_or_uncertain_default",
                 errors,
             )
-            if isinstance(global_priority, dict):
+            # Contract-7 routes freeze their own source order.  The global
+            # priority is retained only for older routes without that order.
+            if isinstance(global_priority, dict) and not (
+                state.get("contract_version", 0) >= 7
+                and isinstance(route.get("source_order"), list)
+            ):
                 require(
                     preferred == global_priority.get("preferred")
                     and fallback == global_priority.get("fallback"),
@@ -9579,6 +9964,10 @@ def validate_gap_source_routes(
                 f"{label} {source} source_progress is invalid",
                 errors,
             )
+
+        if state.get("contract_version", 0) >= 7 and isinstance(route.get("source_order"), list):
+            GAP.validate_route_state(state_path.parent, state, route_id, route, errors)
+            continue
 
         preferred_progress = progress.get(preferred)
         fallback_progress = progress.get(fallback)
@@ -9648,6 +10037,16 @@ def validate_gap_source_routes(
         else:
             require(completion_reason is None, f"{label} unfinished route cannot have completion_reason", errors)
 
+    if state.get("contract_version", 0) >= 7 and any(
+        isinstance(route, dict) and isinstance(route.get("source_order"), list)
+        for route in routes.values()
+    ):
+        route_gap, route_pending = GAP._all_route_flags(state, state_path.parent)
+        if route_gap:
+            require(gap_exists is True, f"{state_path}: residual v7 route features require coverage_gap_exists=true", errors)
+        if route_pending:
+            require(work_pending is True, f"{state_path}: active v7 source routes require search_work_pending=true", errors)
+
     for source, round_id, round_state in gap_rounds:
         route_id = round_state.get("gap_route_id")
         require(
@@ -9667,6 +10066,8 @@ def validate_gap_source_routes(
     if judge_started and gap_exists is True:
         require(bool(routes), f"{state_path}: judge started without a resolved gap route", errors)
         for route_id, route in routes.items():
+            if isinstance(route, dict) and route.get("status") == "superseded":
+                continue
             require(
                 isinstance(route, dict) and route.get("status") == "completed",
                 f"{state_path}: judge started before gap route {route_id!r} completed",
@@ -10292,6 +10693,22 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                     result,
                                     errors,
                                 )
+                    prelaunch_superseded = (
+                        attempt.get("status") == "superseded"
+                        and "superseded_by_attempt" in attempt
+                    )
+                    if prelaunch_superseded:
+                        validate_prelaunch_superseded_attempt(
+                            task_dir,
+                            state_path,
+                            task_key,
+                            attempt_id,
+                            task,
+                            attempt,
+                            result_path,
+                            by_id,
+                            errors,
+                        )
                     elif attempt.get("status") in {"completed", "late_completed", "superseded"}:
                         require(isinstance(output_file, str), f"{state_path}: completed attempt {task_key!r}/{attempt_id} lacks output_file", errors)
                         if result_path is not None:
@@ -11002,8 +11419,9 @@ def _running_attempt_context(
     *,
     label: str,
     allow_legacy_missing_input_files: bool = False,
+    official_result: bool = False,
 ) -> dict | None:
-    """Bind a draft to exactly one registered, still-running attempt.
+    """Bind a draft or published output to one registered running attempt.
 
     This helper deliberately reads only the supplied state and draft.  It does
     not repair missing metadata, register a result hash, select an attempt, or
@@ -11060,18 +11478,25 @@ def _running_attempt_context(
         f"{result_path}: {label} output_file must be the attempt-local result.json",
         errors,
     )
-    require(
-        result_path == expected_draft
-        and result_path != output_path
-        and not result_path.is_symlink(),
-        f"{result_path}: {label} draft must be the attempt-local result.preflight.json, not output_file",
-        errors,
-    )
-    require(
-        not output_path.exists(),
-        f"{result_path}: {label} output_file already exists",
-        errors,
-    )
+    if official_result:
+        require(
+            result_path == output_path and output_path.is_file() and not output_path.is_symlink(),
+            f"{result_path}: {label} official result must be the registered attempt-local result.json",
+            errors,
+        )
+    else:
+        require(
+            result_path == expected_draft
+            and result_path != output_path
+            and not result_path.is_symlink(),
+            f"{result_path}: {label} draft must be the attempt-local result.preflight.json, not output_file",
+            errors,
+        )
+        require(
+            not output_path.exists(),
+            f"{result_path}: {label} output_file already exists",
+            errors,
+        )
     require(
         task.get("status") == "running"
         and task.get("selected_attempt") is None
@@ -11341,6 +11766,7 @@ def _validate_compare_attempt_draft(
     result: dict,
     *,
     allow_legacy_missing_input_files: bool = False,
+    official_result: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     try:
@@ -11356,6 +11782,7 @@ def _validate_compare_attempt_draft(
         errors,
         label="Compare",
         allow_legacy_missing_input_files=allow_legacy_missing_input_files,
+        official_result=official_result,
     )
     if context is None:
         return errors
@@ -11387,7 +11814,7 @@ def _validate_compare_attempt_draft(
         errors,
         str(result_path),
     )
-    source = _compare_source_expectations(task_dir, state, fetched, errors)
+    source = _compare_source_expectations(task_dir, state, fetched, errors, attempt)
     task_info_path = task_dir / "task_info.json"
     feature_relative = str(feature_path.relative_to(task_dir))
     source_inputs: list[str] = []
@@ -11455,6 +11882,8 @@ def _validate_compare_attempt_draft(
         expected_h_result_file=source.get("h_result_file") if isinstance(source, dict) else None,
         expected_doc_type=source.get("doc_type") if isinstance(source, dict) else None,
         expected_external_doc_id=source.get("external_doc_id") if isinstance(source, dict) else None,
+        expected_source=source.get("source") if isinstance(source, dict) else None,
+        expected_purpose=source.get("purpose") if isinstance(source, dict) else None,
     )
     return errors
 
@@ -11481,11 +11910,13 @@ def _validate_judge_attempt_draft(
     state: dict,
     task_info: dict,
     result: dict,
+    *,
+    official_result: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     context = _running_attempt_context(
         task_dir, state, result_path, result, "judge", errors,
-        label="Judge",
+        label="Judge", official_result=official_result,
     )
     if context is None:
         return errors
@@ -11525,6 +11956,7 @@ def _validate_judge_attempt_draft(
         selected_task_info_sha256=sha256_file(task_dir / "task_info.json"),
         selected_feature_path=str(feature_path.relative_to(task_dir)),
         selected_feature_sha256=feature_hash,
+        eligible_prior_art_doc_ids=_v7_eligible_prior_art_doc_ids(task_dir, state, task_info, compare_records, errors),
     )
     return errors
 

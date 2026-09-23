@@ -36,6 +36,7 @@ def load_module(name, relative):
 PREPARER = load_module("reply_case_document_preparer", "scripts/prepare_reply_inputs.py")
 STARTER = load_module("reply_case_document_starter", "scripts/start_reply_case_document_attempt.py")
 WORKFLOW = load_module("reply_case_document_workflow", "scripts/validate_workflow_contract.py")
+CASE_START = load_module("reply_case_document_v7_case_start", "scripts/start_workflow_case.py")
 
 
 class CaseDocumentAttemptStartTest(unittest.TestCase):
@@ -135,6 +136,20 @@ class CaseDocumentAttemptStartTest(unittest.TestCase):
         verified = STARTER.verify_attempt(self.state_path, 3, "previous_office_action", "attempt_001")
         self.assertEqual(verified["attempt_dir"], self.attempt_rel())
         self.assertEqual(before, self.state_path.read_bytes())
+
+    def test_contract7_case_uses_explicit_legacy_reply_attempt_version(self):
+        reply_rounds = self.read_state()["reply_rounds"]
+        state = CASE_START._initial_state("CN2024000001A")
+        state["reply_rounds"] = reply_rounds
+        self.write_state(state)
+        context = self.start()
+        selected = self.read_state()
+        task = selected["tasks"][self.task_key()]
+        attempt = task["attempts"][0]
+        marker = selected["running_tasks"][0]
+        self.assertEqual(context["task_key"], self.task_key())
+        self.assertEqual(attempt["contract_version"], 6)
+        self.assertEqual(marker["contract_version"], 6)
 
     def test_first_office_action_starts_in_oa_01_case_document_namespace(self):
         imported = PREPARER.prepare_inputs(

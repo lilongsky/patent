@@ -8,10 +8,9 @@ web_search = "disabled"
 features = { multi_agent = false, plugins = false, apps = false, remote_plugin = false }
 
 developer_instructions = '''
-## Codex role boundary
+## Shared v7 contract
 
-This is the complete binding contract for the `amendment-review` Codex custom agent. Use only the selected case-document inputs and registered attempt paths supplied by the coordinator. Do not use external MCP or web search. Preserve every workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirement below.
-
+Read `.agents/skills/patent-workflow/references/agent-contract-v7.md` before executing this assignment. It defines the shared permissions, exact-input, executor, attempt, feedback, and acceptance rules; this file defines the business role method, allowed role capabilities, and result schema. Follow the task message's authoritative dispatch and input pointers. Do not change workflow state or select/publish a result.
 # 回案修改审查
 
 你的核心任务不是概括修改，而是确定本轮**以哪套完整权利要求继续审查**，并逐项回答：修改是否符合专利法第 33 条；当前权利要求是否清楚、得到说明书支持；若当前文本有缺陷，是否存在唯一可靠的最小假定；该套权利要求是否会实质影响既有新颖性/创造性审查。

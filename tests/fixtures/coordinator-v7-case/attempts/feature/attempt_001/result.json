@@ -1,0 +1,1126 @@
+{
+  "retrieval_contract_version": 3,
+  "feature_scope": "claim_only",
+  "task_id": "CN116541649A",
+  "task_key": "feature",
+  "attempt_id": "attempt_001",
+  "publication_number": "CN116541649A",
+  "task_info_file": "task_info.json",
+  "task_info_sha256": "c04d42d29d6b5a0dace0ea3fda709fb4044e3efc9921dc47701c14d1d5cb715c",
+  "claims_sha256": "06a400d247794ecdb362e731bd24452172ef9270f5b293e277fc99ad9bd99699",
+  "atomic_features": [
+    {
+      "id": "F1",
+      "source_claim": 1,
+      "source_claim_type": "independent",
+      "source_claim_category": "method",
+      "claim_quote": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：包括如下步骤： 根据时间标尺获取一级区块对应的二级区块各电力消耗部门的第二电力负荷数据：",
+      "claim_anchor": {
+        "start": 0,
+        "end": 72
+      },
+      "feature_cn": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：包括如下步骤： 根据时间标尺获取一级区块对应的二级区块各电力消耗部门的第二电力负荷数据：",
+      "feature_en": "acquiring second power load data of power-consuming sectors in secondary blocks corresponding to primary block by time scale",
+      "feature_native_en": "obtaining secondary-block sectoral power load data on a time scale",
+      "synonyms_cn": [
+        "按时间标尺获取二级区块部门电力负荷",
+        "分时标尺采集二级区块各部门用电负荷",
+        "二级区块分部门二次电力负荷获取"
+      ],
+      "key_terms_cn": [
+        "时间标尺",
+        "二级区块",
+        "电力消耗部门",
+        "第二电力负荷"
+      ],
+      "synonyms_en": [
+        "time-scale-based power load data acquisition",
+        "sectoral electricity load data collection for sub-regions"
+      ],
+      "translation_variants_en": [
+        "acquiring second power load data of respective power consumption departments of second-level blocks corresponding to first-level block according to time scale",
+        "obtaining second electric load data of each electricity consumption sector of secondary blocks corresponding to primary block based on time scale",
+        "acquiring sub-block sector-wise second power load data on the time scale"
+      ],
+      "key_terms_en": [
+        "electr*",
+        "load*",
+        "sector*",
+        "time*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "核算输入数据的首要获取动作，界定二级区块分部门电力负荷这一核心输入对象，检索区分力高",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F2",
+      "source_claim": 1,
+      "source_claim_type": "independent",
+      "source_claim_category": "method",
+      "claim_quote": " 根据第二电力负荷数据计算得到一级区块各电力消耗部门的第一用电量统计数据；",
+      "claim_anchor": {
+        "start": 72,
+        "end": 109
+      },
+      "feature_cn": " 根据第二电力负荷数据计算得到一级区块各电力消耗部门的第一用电量统计数据；",
+      "feature_en": "computing first electricity consumption statistics of power-consuming sectors in primary block from second power load data",
+      "feature_native_en": "aggregating secondary load data into primary-block sectoral electricity statistics",
+      "synonyms_cn": [
+        "由第二电力负荷计算第一用电量统计",
+        "一级区块分部门用电量统计计算",
+        "二级负荷汇总为一级用电统计"
+      ],
+      "key_terms_cn": [
+        "第一用电量统计",
+        "一级区块",
+        "电力消耗部门",
+        "计算"
+      ],
+      "synonyms_en": [
+        "deriving primary-block electricity consumption statistics from secondary load data",
+        "secondary-to-primary electricity data aggregation"
+      ],
+      "translation_variants_en": [
+        "calculating first electricity consumption statistical data of respective power consumption departments of first-level block according to second power load data",
+        "computing first power consumption statistics of primary-block electricity-consuming sectors from second electric load data",
+        "deriving first-level-block sectoral electricity statistics based on second power load data"
+      ],
+      "key_terms_en": [
+        "electr*",
+        "consum*",
+        "statist*",
+        "calculat*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "由二级负荷得到一级用电统计的核心计算步骤，限定核算的数据基础",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F3",
+      "source_claim": 1,
+      "source_claim_type": "independent",
+      "source_claim_category": "method",
+      "claim_quote": " 根据时间标尺获取一级区块对应的碳排放量数据：",
+      "claim_anchor": {
+        "start": 109,
+        "end": 132
+      },
+      "feature_cn": " 根据时间标尺获取一级区块对应的碳排放量数据：",
+      "feature_en": "acquiring carbon emission data of primary block by time scale",
+      "feature_native_en": "obtaining primary-block carbon emission data on a time scale",
+      "synonyms_cn": [
+        "按时间标尺获取一级区块碳排放数据",
+        "一级区块碳排放量数据采集"
+      ],
+      "key_terms_cn": [
+        "碳排放量数据",
+        "一级区块",
+        "时间标尺"
+      ],
+      "synonyms_en": [
+        "time-scale-based carbon emission data acquisition",
+        "primary-region carbon emission data collection"
+      ],
+      "translation_variants_en": [
+        "acquiring carbon emission data corresponding to first-level block according to time scale",
+        "obtaining carbon emissions data of primary block based on time scale"
+      ],
+      "key_terms_en": [
+        "carbon*",
+        "emiss*",
+        "time*",
+        "scale*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "拟合与核算所需的碳排放输入数据的获取步骤，与用电统计共同构成模型输入",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F4",
+      "source_claim": 1,
+      "source_claim_type": "independent",
+      "source_claim_category": "method",
+      "claim_quote": " 采用变系数面板数据回归模型对一级区块对应的碳排放量数据及对应的第一用电量统计数据进行拟合，得到时间标尺上的一级区块对应的变系数，得到变系数矩阵；",
+      "claim_anchor": {
+        "start": 132,
+        "end": 205
+      },
+      "feature_cn": " 采用变系数面板数据回归模型对一级区块对应的碳排放量数据及对应的第一用电量统计数据进行拟合，得到时间标尺上的一级区块对应的变系数，得到变系数矩阵；",
+      "feature_en": "fitting block carbon emission data and first electricity statistics with varying-coefficient panel data regression model to obtain time-scale varying coefficients and coefficient matrix",
+      "feature_native_en": "estimating time-varying coefficients and coefficient matrix via varying coefficient panel regression",
+      "synonyms_cn": [
+        "变系数面板回归拟合求变系数矩阵",
+        "面板数据变系数模型拟合碳排放与用电统计",
+        "时间标尺变系数估计"
+      ],
+      "key_terms_cn": [
+        "变系数面板数据回归模型",
+        "拟合",
+        "变系数",
+        "变系数矩阵"
+      ],
+      "synonyms_en": [
+        "varying coefficient panel data regression fitting",
+        "time-varying coefficient matrix estimation with panel regression"
+      ],
+      "translation_variants_en": [
+        "fitting carbon emission data and corresponding first electricity consumption statistics of first-level block using varying-coefficient panel data regression model to obtain varying coefficients on time scale and derive varying-coefficient matrix",
+        "performing varying coefficient panel regression on primary-block emissions and electricity statistics to estimate time-scale coefficients and coefficient matrix",
+        "obtaining time-scale varying coefficients and coefficient matrix by fitting panel data with time-varying coefficient regression model"
+      ],
+      "key_terms_en": [
+        "vary*",
+        "coeffici*",
+        "panel*",
+        "regress*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "模型拟合是全案方法枢纽，变系数矩阵是向二级核算传递的核心对象，优先检索",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F5",
+      "source_claim": 1,
+      "source_claim_type": "independent",
+      "source_claim_category": "method",
+      "claim_quote": " 通过时间标尺上的一级区块对应的变系数与对应二级区块的第二电力负荷数据，计算二级区块对应的碳排放量数据。",
+      "claim_anchor": {
+        "start": 205,
+        "end": 257
+      },
+      "feature_cn": " 通过时间标尺上的一级区块对应的变系数与对应二级区块的第二电力负荷数据，计算二级区块对应的碳排放量数据。",
+      "feature_en": "computing carbon emission data of secondary blocks from time-scale varying coefficients of primary block and second power load data of secondary blocks",
+      "feature_native_en": "combining primary-block time-varying coefficients with secondary load data for secondary-block emissions",
+      "synonyms_cn": [
+        "由一级变系数与二级负荷算二级碳排放",
+        "变系数下推二级区块碳排放量核算"
+      ],
+      "key_terms_cn": [
+        "变系数",
+        "二级区块",
+        "碳排放量数据",
+        "第二电力负荷"
+      ],
+      "synonyms_en": [
+        "coefficient-based secondary-block carbon emission computation",
+        "deriving sub-block emissions from block coefficients and load data"
+      ],
+      "translation_variants_en": [
+        "calculating carbon emission data of secondary blocks through time-scale varying coefficients of primary block and second power load data of corresponding secondary blocks",
+        "computing sub-block carbon emissions from primary-block time-varying coefficients combined with secondary-block power load data",
+        "deriving secondary-block emissions using first-level time-scale coefficients and second-level load data"
+      ],
+      "key_terms_en": [
+        "carbon*",
+        "emiss*",
+        "coeffici*",
+        "load*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "由一级变系数求二级碳排放的最终核算输出步骤，体现分级核算构思",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F6",
+      "source_claim": 2,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述根据时间标尺获取一级区块对应的二级区块各电力消耗部门的第二电力负荷数据，包括如下步骤： 以年为单位获取各一级区块对应的二级区块中各电力消耗部门的第二电力负荷数据；",
+      "claim_anchor": {
+        "start": 10,
+        "end": 121
+      },
+      "feature_cn": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述根据时间标尺获取一级区块对应的二级区块各电力消耗部门的第二电力负荷数据，包括如下步骤： 以年为单位获取各一级区块对应的二级区块中各电力消耗部门的第二电力负荷数据；",
+      "feature_en": "annually acquiring second power load data of power-consuming sectors in secondary blocks of each primary block",
+      "feature_native_en": "yearly collection of sub-block sectoral power load data",
+      "synonyms_cn": [
+        "以年为单位获取二级区块部门电力负荷",
+        "年度二级区块分部门负荷采集"
+      ],
+      "key_terms_cn": [
+        "年为单位",
+        "二级区块",
+        "第二电力负荷"
+      ],
+      "synonyms_en": [
+        "annual power load data acquisition for sub-block sectors",
+        "year-by-year secondary load data collection"
+      ],
+      "translation_variants_en": [
+        "acquiring second power load data of respective power consumption departments in secondary blocks corresponding to each primary block on a yearly basis",
+        "obtaining annual second electric load data of electricity-consuming sectors of sub-blocks per primary block",
+        "collecting yearly sector-wise power load data of secondary blocks"
+      ],
+      "key_terms_en": [
+        "annual*",
+        "load*",
+        "sector*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 2,
+      "retrieval_reason": "对获取步骤时间粒度的年度具体化，单独检索区分力低于模型与核算步骤，作补充检索项",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F7",
+      "source_claim": 2,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": " 获取第二电力负荷数据中的多重属性数据，根据碳能转换比对多重属性数据进行归类。",
+      "claim_anchor": {
+        "start": 121,
+        "end": 160
+      },
+      "feature_cn": " 获取第二电力负荷数据中的多重属性数据，根据碳能转换比对多重属性数据进行归类。",
+      "feature_en": "classifying multi-attribute data in second power load data by carbon-energy conversion ratio",
+      "feature_native_en": "carbon-energy-ratio-based classification of multi-attribute load data",
+      "synonyms_cn": [
+        "多重属性数据按碳能转换比归类",
+        "负荷多属性按碳能比分类"
+      ],
+      "key_terms_cn": [
+        "多重属性数据",
+        "碳能转换比",
+        "归类"
+      ],
+      "synonyms_en": [
+        "multi-attribute load data classification with carbon-energy conversion ratio",
+        "grouping load attributes by carbon-to-energy ratio"
+      ],
+      "translation_variants_en": [
+        "acquiring multi-attribute data in second power load data and classifying the multi-attribute data according to carbon-energy conversion ratio",
+        "obtaining multiple-attribute data of second electric load data and grouping them based on carbon to energy conversion ratio",
+        "classifying multi-attribute power load data by carbon-energy transformation ratio"
+      ],
+      "key_terms_en": [
+        "attribut*",
+        "classif*",
+        "carbon*",
+        "ratio*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "以碳能转换比归类的负荷属性处理，具有技术区分力",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F8",
+      "source_claim": 3,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述第二电力负荷数据包括有产业电力负荷数据、区域电力负荷数据以及行业电力负荷数据。",
+      "claim_anchor": {
+        "start": 10,
+        "end": 79
+      },
+      "feature_cn": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述第二电力负荷数据包括有产业电力负荷数据、区域电力负荷数据以及行业电力负荷数据。",
+      "feature_en": "second power load data comprising industrial power load data, regional power load data and industry-sector power load data",
+      "feature_native_en": "load data taxonomy of industrial, regional and trade-sector power loads",
+      "synonyms_cn": [
+        "第二电力负荷含产业区域行业负荷",
+        "负荷数据三类划分产业区域行业"
+      ],
+      "key_terms_cn": [
+        "产业电力负荷",
+        "区域电力负荷",
+        "行业电力负荷"
+      ],
+      "synonyms_en": [
+        "industrial regional and industry-sector power load categories",
+        "three-category power load data composition"
+      ],
+      "translation_variants_en": [
+        "second power load data including industrial power load data, regional power load data and industry power load data",
+        "second electric load data comprising industry power load, region power load and sector power load data",
+        "power load data composed of industrial, geographic-region and business-sector load components"
+      ],
+      "key_terms_en": [
+        "industr*",
+        "region*",
+        "sector*",
+        "load*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 2,
+      "retrieval_reason": "负荷数据的三类划分，属数据细化限定，单独检索区分力中等，作补充检索项",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F9",
+      "source_claim": 4,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述产业电力负荷数据的碳能转换比为产业年碳排放量与产业年生产总值的比值；",
+      "claim_anchor": {
+        "start": 10,
+        "end": 74
+      },
+      "feature_cn": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述产业电力负荷数据的碳能转换比为产业年碳排放量与产业年生产总值的比值；",
+      "feature_en": "carbon-energy conversion ratio of industrial power load data being ratio of industrial annual carbon emissions to industrial annual gross product",
+      "feature_native_en": "industrial carbon ratio of annual emissions over annual output value",
+      "synonyms_cn": [
+        "产业负荷碳能转换比为年排放与年产值之比",
+        "产业碳比年碳排放除以年生产总值"
+      ],
+      "key_terms_cn": [
+        "产业电力负荷",
+        "碳能转换比",
+        "年碳排放量",
+        "年生产总值"
+      ],
+      "synonyms_en": [
+        "industrial emissions-to-output carbon-energy ratio",
+        "industry annual carbon per output conversion factor"
+      ],
+      "translation_variants_en": [
+        "carbon-energy conversion ratio of industrial power load data defined as industrial annual carbon emissions divided by industrial annual gross product",
+        "industrial load carbon intensity calculated as yearly industrial emissions over yearly industrial production value",
+        "ratio of annual industrial carbon emissions to annual industrial output as industrial conversion ratio"
+      ],
+      "key_terms_en": [
+        "industr*",
+        "carbon*",
+        "ratio*",
+        "output*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "具体的产业碳能转换比量化定义，关系明确，检索区分力高",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F10",
+      "source_claim": 4,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": " 所述区域电力负荷数据的碳能转换比为区域年碳排放量与区域年生产总值的比值；",
+      "claim_anchor": {
+        "start": 74,
+        "end": 111
+      },
+      "feature_cn": " 所述区域电力负荷数据的碳能转换比为区域年碳排放量与区域年生产总值的比值；",
+      "feature_en": "carbon-energy conversion ratio of regional power load data being ratio of regional annual carbon emissions to regional annual gross product",
+      "feature_native_en": "regional carbon ratio of annual emissions over annual output value",
+      "synonyms_cn": [
+        "区域负荷碳能转换比为年排放与年产值之比",
+        "区域碳比年碳排放除以年生产总值"
+      ],
+      "key_terms_cn": [
+        "区域电力负荷",
+        "碳能转换比",
+        "年碳排放量",
+        "年生产总值"
+      ],
+      "synonyms_en": [
+        "regional emissions-to-output carbon-energy ratio",
+        "region annual carbon per output conversion factor"
+      ],
+      "translation_variants_en": [
+        "carbon-energy conversion ratio of regional power load data defined as regional annual carbon emissions divided by regional annual gross product",
+        "regional load carbon intensity calculated as yearly regional emissions over yearly regional production value",
+        "ratio of annual regional carbon emissions to annual regional output as regional conversion ratio"
+      ],
+      "key_terms_en": [
+        "region*",
+        "carbon*",
+        "ratio*",
+        "output*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "具体的区域碳能转换比量化定义，关系明确，检索区分力高",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F11",
+      "source_claim": 4,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": " 所述行业电力负荷数据的碳能转换比为行业年碳排放量与行业年生产总值的比值。",
+      "claim_anchor": {
+        "start": 111,
+        "end": 148
+      },
+      "feature_cn": " 所述行业电力负荷数据的碳能转换比为行业年碳排放量与行业年生产总值的比值。",
+      "feature_en": "carbon-energy conversion ratio of industry-sector power load data being ratio of sector annual carbon emissions to sector annual gross product",
+      "feature_native_en": "trade-sector carbon ratio of annual emissions over annual output value",
+      "synonyms_cn": [
+        "行业负荷碳能转换比为年排放与年产值之比",
+        "行业碳比年碳排放除以年生产总值"
+      ],
+      "key_terms_cn": [
+        "行业电力负荷",
+        "碳能转换比",
+        "年碳排放量",
+        "年生产总值"
+      ],
+      "synonyms_en": [
+        "sector emissions-to-output carbon-energy ratio",
+        "trade annual carbon per output conversion factor"
+      ],
+      "translation_variants_en": [
+        "carbon-energy conversion ratio of industry power load data defined as industry annual carbon emissions divided by industry annual gross product",
+        "sector load carbon intensity calculated as yearly sector emissions over yearly sector production value",
+        "ratio of annual industry carbon emissions to annual industry output as industry conversion ratio"
+      ],
+      "key_terms_en": [
+        "sector*",
+        "carbon*",
+        "ratio*",
+        "output*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "具体的行业碳能转换比量化定义，关系明确，检索区分力高",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F12",
+      "source_claim": 5,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述根据第二电力负荷数据计算得到一级区块各电力消耗部门的第一用电量统计数据，包括如下步骤： 所述一级区块对应若干个二级区块；",
+      "claim_anchor": {
+        "start": 10,
+        "end": 100
+      },
+      "feature_cn": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述根据第二电力负荷数据计算得到一级区块各电力消耗部门的第一用电量统计数据，包括如下步骤： 所述一级区块对应若干个二级区块；",
+      "feature_en": "first-level block corresponding to several secondary blocks as aggregation hierarchy for computing first electricity statistics",
+      "feature_native_en": "primary-to-secondary block hierarchy for load aggregation",
+      "synonyms_cn": [
+        "一级区块对应若干二级区块",
+        "一二级区块隶属层级关系"
+      ],
+      "key_terms_cn": [
+        "一级区块",
+        "二级区块",
+        "对应"
+      ],
+      "synonyms_en": [
+        "primary block covering multiple secondary blocks",
+        "parent-child block correspondence for electricity aggregation"
+      ],
+      "translation_variants_en": [
+        "first-level block corresponding to several second-level blocks for deriving primary sectoral electricity statistics",
+        "primary block encompassing a plurality of secondary blocks in load aggregation hierarchy",
+        "one primary region mapped to multiple secondary regions for power data summation"
+      ],
+      "key_terms_en": [
+        "block*",
+        "hierarch*",
+        "aggregat*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 2,
+      "retrieval_reason": "区块层级对应关系说明，单独检索区分力低，作附带核验",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F13",
+      "source_claim": 5,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": "依次获取各个二级区块对应的各电力消耗部门的第二电力负荷数据，依据属性对获取的第二电力负荷数据进行归类后，进行累加得到隶属于一级区块各电力消耗部门的第一用电量统计数据。",
+      "claim_anchor": {
+        "start": 100,
+        "end": 183
+      },
+      "feature_cn": "依次获取各个二级区块对应的各电力消耗部门的第二电力负荷数据，依据属性对获取的第二电力负荷数据进行归类后，进行累加得到隶属于一级区块各电力消耗部门的第一用电量统计数据。",
+      "feature_en": "sequentially acquiring sectoral second power load data of each secondary block, classifying by attribute and summing into first electricity statistics of primary-block sectors",
+      "feature_native_en": "block-wise load collection with attribute grouping and summation to primary statistics",
+      "synonyms_cn": [
+        "逐区块获取负荷按属性归类累加",
+        "二级负荷归类汇总为一级用电统计"
+      ],
+      "key_terms_cn": [
+        "归类",
+        "累加",
+        "第一用电量统计",
+        "二级区块"
+      ],
+      "synonyms_en": [
+        "sequential sub-block load acquisition with attribute-based summation",
+        "attribute-grouped accumulation of secondary loads into primary statistics"
+      ],
+      "translation_variants_en": [
+        "successively obtaining second power load data of power-consuming sectors of each secondary block, grouping the acquired data by attribute and accumulating to derive first electricity statistics of primary-block sectors",
+        "sequentially collecting sectoral load data across secondary blocks, classifying by attribute and summing into first-level sectoral electricity consumption statistics",
+        "aggregating secondary-block sector loads by attribute into primary-block electricity statistics through sequential acquisition and summation"
+      ],
+      "key_terms_en": [
+        "attribut*",
+        "aggregat*",
+        "statist*",
+        "sector*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "归类后累加得到一级统计的具体聚合过程，限定数据流向，检索价值高",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F14",
+      "source_claim": 6,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述根据时间标尺获取一级区块对应的碳排放量数据，包括如下步骤： 根据各级区块对应的年度统计年鉴获取一级区块和二级区块对应的碳排放量数据；",
+      "claim_anchor": {
+        "start": 10,
+        "end": 106
+      },
+      "feature_cn": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述根据时间标尺获取一级区块对应的碳排放量数据，包括如下步骤： 根据各级区块对应的年度统计年鉴获取一级区块和二级区块对应的碳排放量数据；",
+      "feature_en": "acquiring carbon emission data of primary and secondary blocks from annual statistical yearbooks of each block level",
+      "feature_native_en": "yearbook-based collection of block-level carbon emission data",
+      "synonyms_cn": [
+        "按年度统计年鉴获取一二级碳排放",
+        "年鉴来源区块碳排放数据采集"
+      ],
+      "key_terms_cn": [
+        "年度统计年鉴",
+        "碳排放量数据",
+        "一级区块",
+        "二级区块"
+      ],
+      "synonyms_en": [
+        "annual statistical yearbook carbon data acquisition",
+        "yearbook-derived primary and secondary emission records"
+      ],
+      "translation_variants_en": [
+        "obtaining carbon emission data of primary and secondary blocks according to annual statistical yearbooks corresponding to each block level",
+        "acquiring yearly yearbook-based carbon emissions records for first-level and second-level blocks",
+        "collecting block-level carbon emission data from yearly statistical yearbooks"
+      ],
+      "key_terms_en": [
+        "yearbook*",
+        "annual*",
+        "carbon*",
+        "emiss*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 2,
+      "retrieval_reason": "碳排放数据的年鉴来源限定，属数据来源细化，作补充检索项",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F15",
+      "source_claim": 6,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": "通过二级区块对一级区块的碳排放量数据进行修正得到碳排放量修正数据。",
+      "claim_anchor": {
+        "start": 106,
+        "end": 139
+      },
+      "feature_cn": "通过二级区块对一级区块的碳排放量数据进行修正得到碳排放量修正数据。",
+      "feature_en": "correcting carbon emission data of primary block with secondary blocks to obtain corrected carbon emission data",
+      "feature_native_en": "secondary-block-based correction of primary-block emissions",
+      "synonyms_cn": [
+        "以二级区块修正一级碳排放数据",
+        "一二级排放数据修正得修正数据"
+      ],
+      "key_terms_cn": [
+        "修正",
+        "碳排放量修正数据",
+        "二级区块"
+      ],
+      "synonyms_en": [
+        "sub-block-assisted primary emission correction",
+        "secondary-to-primary carbon data revision"
+      ],
+      "translation_variants_en": [
+        "correcting first-level carbon emission data through secondary blocks to derive corrected carbon emission data",
+        "revising primary-block emissions using secondary-block data to obtain emission correction data",
+        "adjusting first-level carbon figures with sub-block emissions into corrected data"
+      ],
+      "key_terms_en": [
+        "correct*",
+        "carbon*",
+        "emiss*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "以二级修正一级的修正构思，具体实现由从属修正步骤展开，检索意义明确",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F16",
+      "source_claim": 7,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述通过二级区块对一级区块的碳排放量数据进行修正得到碳排放量数据，包括： 基于一级区块的碳排放量数据及其对应的二级区块的碳排放量数据对prophet预测模型进行训练得到碳排放预测模型；",
+      "claim_anchor": {
+        "start": 10,
+        "end": 130
+      },
+      "feature_cn": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述通过二级区块对一级区块的碳排放量数据进行修正得到碳排放量数据，包括： 基于一级区块的碳排放量数据及其对应的二级区块的碳排放量数据对prophet预测模型进行训练得到碳排放预测模型；",
+      "feature_en": "training prophet prediction model on carbon emission data of primary block and corresponding secondary blocks to obtain carbon emission prediction model",
+      "feature_native_en": "prophet model training on primary and secondary emission records",
+      "synonyms_cn": [
+        "一二级碳排放训练prophet预测模型",
+        "碳排放预测模型训练"
+      ],
+      "key_terms_cn": [
+        "prophet预测模型",
+        "训练",
+        "碳排放预测模型"
+      ],
+      "synonyms_en": [
+        "prophet-based carbon emission model training",
+        "emission predictor learned from block-level carbon histories"
+      ],
+      "translation_variants_en": [
+        "training a prophet forecasting model based on first-level carbon emission data and corresponding secondary-block carbon emission data to derive a carbon emission prediction model",
+        "learning a carbon prediction model by training prophet predictor with primary and secondary block emission data",
+        "fitting prophet time-series model on block carbon emission records to obtain emission forecast model"
+      ],
+      "key_terms_en": [
+        "prophet",
+        "train*",
+        "predict*",
+        "emiss*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "明确采用prophet模型的训练步骤，模型选型具有高检索区分力",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F17",
+      "source_claim": 7,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": " 通过训练好的碳排放预测模型获取年度碳排放预测值，取碳排放预测值和实际碳排放值的平均值作为碳排放量修正数据。",
+      "claim_anchor": {
+        "start": 130,
+        "end": 184
+      },
+      "feature_cn": " 通过训练好的碳排放预测模型获取年度碳排放预测值，取碳排放预测值和实际碳排放值的平均值作为碳排放量修正数据。",
+      "feature_en": "obtaining annual carbon emission predictions from trained model and averaging predicted and actual values as corrected carbon emission data",
+      "feature_native_en": "prediction-actual averaging for corrected annual emissions",
+      "synonyms_cn": [
+        "预测值与实际值取平均作修正",
+        "年度预测平均修正碳排放"
+      ],
+      "key_terms_cn": [
+        "碳排放预测值",
+        "实际碳排放值",
+        "平均值",
+        "修正数据"
+      ],
+      "synonyms_en": [
+        "predicted-actual average emission correction",
+        "annual forecast and observation averaging for emission revision"
+      ],
+      "translation_variants_en": [
+        "acquiring annual carbon emission predictions via trained carbon prediction model and taking the mean of predicted and actual carbon emission values as corrected carbon emission data",
+        "averaging yearly emission forecasts from trained model with actual emission values to produce corrected emissions",
+        "using the average of predicted annual emissions and measured emissions as revised carbon data"
+      ],
+      "key_terms_en": [
+        "predict*",
+        "averag*",
+        "correct*",
+        "annual*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "预测值与实际值取平均的具体修正运算，区别于一般修正表述，检索价值高",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F18",
+      "source_claim": 8,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述固定效应面板数据变系数模型，公式如下： $$ C_{\\mathrm{it}}=P_{\\mathrm{it}}^{\\top}\\alpha(Z_{\\mathrm{it}})^{+}\\mu_{\\mathrm{it}}+\\varepsilon_{\\mathrm{it}},i=1,\\cdots,23;t=1,\\cdots,T; $$",
+      "claim_anchor": {
+        "start": 10,
+        "end": 202
+      },
+      "feature_cn": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述固定效应面板数据变系数模型，公式如下： $$ C_{\\mathrm{it}}=P_{\\mathrm{it}}^{\\top}\\alpha(Z_{\\mathrm{it}})^{+}\\mu_{\\mathrm{it}}+\\varepsilon_{\\mathrm{it}},i=1,\\cdots,23;t=1,\\cdots,T; $$",
+      "feature_en": "fixed-effect panel data varying-coefficient model with stated formula relating block carbon totals to sectoral power data, varying coefficients, fixed effects and error",
+      "feature_native_en": "panel varying-coefficient specification linking emissions to electricity inputs",
+      "synonyms_cn": [
+        "固定效应面板变系数模型公式",
+        "碳排放面板变系数方程"
+      ],
+      "key_terms_cn": [
+        "固定效应面板数据变系数模型",
+        "公式",
+        "变系数",
+        "固定效应"
+      ],
+      "synonyms_en": [
+        "fixed-effects panel varying coefficient formulation",
+        "panel-data time-varying coefficient emission model equation"
+      ],
+      "translation_variants_en": [
+        "fixed-effect panel data varying-coefficient model expressed by formula with block carbon totals responding to sectoral electricity variables through time-varying coefficients plus individual fixed effects and error term",
+        "panel varying-coefficient specification where block carbon totals respond to sectoral electricity variables through time-varying coefficients with fixed effects and error",
+        "fixed-effects varying-coefficient panel equation for emissions with sectoral power regressors and defined block year indices"
+      ],
+      "key_terms_en": [
+        "panel*",
+        "vary*",
+        "coeffici*",
+        "effect*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "模型公式本身是核心可检索技术对象，公式结构检索区分力最高",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F19",
+      "source_claim": 8,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": " 其中， $ P_{it} $ 为 $ \\lambda \\times 1 $ 维解释变量，即一级区块对应的 $ \\lambda $ 个电力消耗部门的用电数据， $ \\lambda $ 为电力消耗部门的个数，i 为一级区块的个数，t 为年份； $ C_{it} $ 是实值响应变量，即各一级区块的碳排放总量； $ Z_{it} $ 为协变量， $ \\mu_{it} $ 是个体的固定效应， $ \\varepsilon_{it} $ 为误差项。",
+      "claim_anchor": {
+        "start": 202,
+        "end": 422
+      },
+      "feature_cn": " 其中， $ P_{it} $ 为 $ \\lambda \\times 1 $ 维解释变量，即一级区块对应的 $ \\lambda $ 个电力消耗部门的用电数据， $ \\lambda $ 为电力消耗部门的个数，i 为一级区块的个数，t 为年份； $ C_{it} $ 是实值响应变量，即各一级区块的碳排放总量； $ Z_{it} $ 为协变量， $ \\mu_{it} $ 是个体的固定效应， $ \\varepsilon_{it} $ 为误差项。",
+      "feature_en": "variable definitions where P_it denotes sectoral electricity inputs, C_it block carbon totals, Z_it covariates with individual fixed effects and error",
+      "feature_native_en": "regressor response covariate and effect definitions for the panel model",
+      "synonyms_cn": [
+        "模型变量解释变量响应变量定义",
+        "协变量固定效应误差项定义"
+      ],
+      "key_terms_cn": [
+        "解释变量",
+        "响应变量",
+        "固定效应",
+        "误差项"
+      ],
+      "synonyms_en": [
+        "panel model variable and effect definitions",
+        "explanatory response and fixed-effect term semantics"
+      ],
+      "translation_variants_en": [
+        "defining P_it as lambda-dimensional explanatory power-consumption variables, C_it as real-valued block carbon totals, and Z_it as covariates with individual fixed effects and error term",
+        "specifying sectoral electricity regressors, carbon-total response, covariate, individual fixed effect and error in panel varying-coefficient model",
+        "variable semantics for panel model covering input dimensions, block and year indices, response, covariate and fixed effects"
+      ],
+      "key_terms_en": [
+        "explanat*",
+        "respons*",
+        "covariat*",
+        "panel*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 2,
+      "retrieval_reason": "公式符号含义说明，支撑公式理解，单独检索时通用术语较多，作补充项",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F20",
+      "source_claim": 9,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述通过时间标尺上的一级区块对应的变系数与对应二级区块的第二电力负荷数据，计算二级区块对应的碳排放量数据，包括如下步骤： 根据固定效应面板数据变系数模型计算得到变系数矩阵分离出各一级区块的变系数时间序列 $ \\alpha(Z_{it}) $、个体固定效应 $ \\mu_{it} $与误差项 $ \\varepsilon_{it} $，",
+      "claim_anchor": {
+        "start": 10,
+        "end": 204
+      },
+      "feature_cn": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述通过时间标尺上的一级区块对应的变系数与对应二级区块的第二电力负荷数据，计算二级区块对应的碳排放量数据，包括如下步骤： 根据固定效应面板数据变系数模型计算得到变系数矩阵分离出各一级区块的变系数时间序列 $ \\alpha(Z_{it}) $、个体固定效应 $ \\mu_{it} $与误差项 $ \\varepsilon_{it} $，",
+      "feature_en": "separating block-wise coefficient time series, individual fixed effects and errors from computed coefficient matrix to build adapted fixed-effect panel varying-coefficient models",
+      "feature_native_en": "matrix decomposition into coefficient series and effects for block-adapted panel models",
+      "synonyms_cn": [
+        "变系数矩阵分离变系数时间序列",
+        "构建适配各区块面板变系数模型"
+      ],
+      "key_terms_cn": [
+        "变系数矩阵",
+        "分离",
+        "变系数时间序列",
+        "固定效应"
+      ],
+      "synonyms_en": [
+        "coefficient-matrix separation into time series and fixed effects",
+        "construction of block-adapted varying-coefficient panel models"
+      ],
+      "translation_variants_en": [
+        "separating time-series varying coefficients, individual fixed effects and error terms of each primary block from coefficient matrix computed with fixed-effect panel varying-coefficient model, and building adapted models per primary block",
+        "decomposing computed varying-coefficient matrix into block coefficient series, fixed effects and errors to construct block-specific panel models",
+        "deriving per-block adapted fixed-effect varying-coefficient models from separated coefficient sequences and effect terms"
+      ],
+      "key_terms_en": [
+        "coeffici*",
+        "separat*",
+        "panel*",
+        "adapt*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "由矩阵分离出变系数序列并构建适配模型，是二级核算的方法枢纽",
+      "retrieval_role_hint": "semantic"
+    },
+    {
+      "id": "F21",
+      "source_claim": 9,
+      "source_claim_type": "dependent",
+      "source_claim_category": "method",
+      "claim_quote": "构建适配各一级区块的固定效应面板数据变系数模型，将一级区块对应的二级区块的第二电力负荷数据输入固定效应面板数据变系数模型得到对应二级区块的碳排放量数据。",
+      "claim_anchor": {
+        "start": 204,
+        "end": 280
+      },
+      "feature_cn": "构建适配各一级区块的固定效应面板数据变系数模型，将一级区块对应的二级区块的第二电力负荷数据输入固定效应面板数据变系数模型得到对应二级区块的碳排放量数据。",
+      "feature_en": "feeding second power load data of secondary blocks into adapted fixed-effect panel varying-coefficient models to obtain secondary-block carbon emission data",
+      "feature_native_en": "sub-block load inference with adapted panel models for emissions",
+      "synonyms_cn": [
+        "二级负荷输入模型得二级碳排放",
+        "适配模型推理二级区块排放"
+      ],
+      "key_terms_cn": [
+        "输入",
+        "固定效应面板数据变系数模型",
+        "二级区块",
+        "碳排放量数据"
+      ],
+      "synonyms_en": [
+        "model-based secondary emission inference from sub-block loads",
+        "applying adapted panel models to secondary load inputs"
+      ],
+      "translation_variants_en": [
+        "inputting second power load data of secondary blocks under each primary block into fixed-effect panel varying-coefficient models to derive corresponding secondary carbon emission data",
+        "feeding sub-block sectoral load data into block-adapted panel varying-coefficient models for secondary emission estimation",
+        "inferring secondary-block carbon emissions by applying adapted varying-coefficient panel models to secondary load inputs"
+      ],
+      "key_terms_en": [
+        "panel*",
+        "load*",
+        "carbon*",
+        "emiss*"
+      ],
+      "is_essential": true,
+      "retrieval_priority": 1,
+      "retrieval_reason": "二级负荷输入适配模型得到二级排放的最终核算输出步骤",
+      "retrieval_role_hint": "semantic"
+    }
+  ],
+  "claim_feature_sets": [
+    {
+      "claim_number": 1,
+      "own_feature_ids": [
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ],
+      "inherited_feature_ids": [],
+      "necessary_feature_ids": [
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ]
+    },
+    {
+      "claim_number": 2,
+      "own_feature_ids": [
+        "F6",
+        "F7"
+      ],
+      "inherited_feature_ids": [
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ],
+      "necessary_feature_ids": [
+        "F6",
+        "F7",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ]
+    },
+    {
+      "claim_number": 3,
+      "own_feature_ids": [
+        "F8"
+      ],
+      "inherited_feature_ids": [
+        "F6",
+        "F7",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ],
+      "necessary_feature_ids": [
+        "F8",
+        "F6",
+        "F7",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ]
+    },
+    {
+      "claim_number": 4,
+      "own_feature_ids": [
+        "F9",
+        "F10",
+        "F11"
+      ],
+      "inherited_feature_ids": [
+        "F8",
+        "F6",
+        "F7",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ],
+      "necessary_feature_ids": [
+        "F9",
+        "F10",
+        "F11",
+        "F8",
+        "F6",
+        "F7",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ]
+    },
+    {
+      "claim_number": 5,
+      "own_feature_ids": [
+        "F12",
+        "F13"
+      ],
+      "inherited_feature_ids": [
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ],
+      "necessary_feature_ids": [
+        "F12",
+        "F13",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ]
+    },
+    {
+      "claim_number": 6,
+      "own_feature_ids": [
+        "F14",
+        "F15"
+      ],
+      "inherited_feature_ids": [
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ],
+      "necessary_feature_ids": [
+        "F14",
+        "F15",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ]
+    },
+    {
+      "claim_number": 7,
+      "own_feature_ids": [
+        "F16",
+        "F17"
+      ],
+      "inherited_feature_ids": [
+        "F14",
+        "F15",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ],
+      "necessary_feature_ids": [
+        "F16",
+        "F17",
+        "F14",
+        "F15",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ]
+    },
+    {
+      "claim_number": 8,
+      "own_feature_ids": [
+        "F18",
+        "F19"
+      ],
+      "inherited_feature_ids": [
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ],
+      "necessary_feature_ids": [
+        "F18",
+        "F19",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ]
+    },
+    {
+      "claim_number": 9,
+      "own_feature_ids": [
+        "F20",
+        "F21"
+      ],
+      "inherited_feature_ids": [
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ],
+      "necessary_feature_ids": [
+        "F20",
+        "F21",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5"
+      ]
+    }
+  ]
+}

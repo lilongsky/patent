@@ -1,0 +1,19 @@
+# PR #16 第二轮审查修复
+
+本页把第二轮确认的 R9–R11 问题对应到 v7 路由、失败收口和 Compare gap source 行为。实现位于隔离分支 `codex/coordinator-redesign`；生产目录保持只读。回归使用隔离 case 与受控收据，经 coordinator CLI、result publish/accept 和状态事务验证；没有 live provider、OCR 或真实 native runtime 调用。
+
+| 项 | 修复与边界 | 回归 |
+| --- | --- | --- |
+| R9 同一路由的旧 PScreen residual 阻止 Judge | `resolved_gap_source_task_keys` 是全局 gap flag 与 Judge 共用的唯一 v7 resolver。每条 route 先重验 origin、冻结来源顺序和当前 selected coverage witnesses，再沿 route 登记的 patent/paper/web round 读取当前 selected 输出、哈希与 v7 frozen inputs。只有一个来源结果列出的全部显式 Feature residual 都落在该 route target、并被同一路由当前有效 witness 覆盖，且没有独立 stop、unavailable/query failure、opaque narrowing、陈旧 Fetch/Compare 或未完成义务，才允许该 task 不再贡献旧 coverage gap。它不会改写旧 PScreen 或清除历史结果。`re_search_needed`、`coverage_complete` 仍是提示/派生标签，不能单独证明或推翻覆盖。 | `test_coordinator_v7_gap_fallback_integration.py::test_paper_residual_then_patent_f3_coverage_reaches_full_settlement`；`test_coordinator_v7_gap_integration.py::test_selected_gap_source_closes_and_reaches_fresh_judge_report_settlement` |
+| R10 Patent gap Search 正式失败后不能交接来源 | 本地 v7 coordinator Search 可通过 `end_local_execution` 终结失败 attempt；`provider_calls_not_started: true` 仅在没有正式输出、runtime/native 绑定、provider 收据或已计调用时成立。之后以 `close_round` 的 `source_status: "failed"` 和精确 `terminal_receipt`（task/attempt/failure signature）在同一受检事务关闭 Patent 来源并推进 route。失败 attempt 保持未选中。已登记 provider 收据按验证结果计费；native 调用结束但未能核实用量时，未知额度继续作为 reservation，来源保持 policy-blocked。改变策略本身不会释放该 reservation；只有硬预算足以覆盖未核实占用，或后续正式证据核清调用量后，才能继续授权来源。 | `test_coordinator_v7_patent_failure_handoff.py::test_local_epo_preflight_failure_explicitly_hands_off_to_paper`；`test_coordinator_v7_patent_failure_handoff.py::test_registered_epo_receipt_is_billed_before_failed_source_close`；`test_coordinator_v7_patent_failure_handoff.py::test_native_no_output_failure_closes_source_without_refunding_unknown_budget` |
+| R11 Compare 不能作为明确 gap route source | 对 selected v7 Compare 注册 route 时，协调者必须传 `target_feature_ids`。source evidence 以 `evidence_kind: "compare_feature_selection"` 冻结所选 Feature IDs、Compare attempt/result/hash 与 `source_round_id`。复验要求它们仍对应当前 selected Compare、当前 selected claim-only Feature，以及同 candidate/source 的 selected Fetch 与 fulltext；targets 还须仍是 Compare `feature_matrix` 中 `missing`/`partial` 且分别与 `unmatched_features`/`partially_matched_features` 一致的行。未选的其他 unmatched/partial 特征不会自动进入本 route，也不会因普通 Compare 被提升为全局 gap。candidate ID 从 selected Compare attempt 读取，作为只读绑定传给下游；direct v7 Compare 的 `source_round_id: null` 可用，旧 v6 的尝试和字节不变。 | `test_coordinator_v7_compare_gap_integration.py::test_retrieval_compare_missing_f3_routes_to_patent_and_full_settlement`；`test_coordinator_v7_compare_gap_integration.py::test_direct_legacy_fetch_compare_partial_f3_routes_to_full_settlement`；`test_coordinator_v7_paper_dispatch.py::test_paper_round_closes_after_required_retrieval_candidate_fetch_and_compare`（断言 candidate ID 来自 selected Compare attempt，且 Fetch/Compare attempt、result path 和 hash 的 witness 精确匹配） |
+
+R9 的真实 CLI 链先接受 Paper/PScreen 并保留 F3 residual，再由 Patent v4 Search/Screen 对 F3 建立受检 coverage witness，随后重新发布并选择 Judge 与 Report；完整结算达到 `full_complete`。R10 失败交接分别验证零调用交接、已登记收据计费和未知 native 用量保留；改变策略本身不会释放未知额度 reservation。R11 两条 Compare 路由回归包含检索来源和 direct legacy Fetch→Compare，并验证源绑定。另有两件旧 Fetch 经新 Compare、Judge、Report 且原始文件字节不变的隔离原案回放；因检索覆盖/义务不完整，该原案仍为 `phase_result`，没有将其描述为 `full_complete`，也没有把受控 fallback 证据带入原案。所有回归使用隔离 case 与受控收据，无 live provider、OCR 或 native 服务调用。
+
+最终全量测试命令：
+
+```sh
+uv run --no-project --with pytest --with pytest-subtests --with httpx --with python-dotenv --with markdownify --with warcio python -m pytest -q -rs --tb=short
+```
+
+结果：**1,394 passed，1 skipped，888 subtests passed**，耗时 238.30 秒。唯一跳过项为 `tests/test_paper_provenance_rejection.py:574` 的开发专用真实审计样本。完整日志见 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round2-release.log`；隔离审计记录见 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round2-isolation-checks.json`。

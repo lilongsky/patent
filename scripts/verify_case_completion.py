@@ -194,9 +194,11 @@ def _check_result_hash(attempt: Mapping[str, Any], path: Path, audit: _Audit, la
         audit.passed("RESULT_HASH", f"{label}: registered result hash matches output bytes")
 
 
-def _check_state_quiescence(root: Path, state: Mapping[str, Any], audit: _Audit) -> None:
-    if state.get("schema_version") != 3 or state.get("contract_version") != 6:
-        audit.failed("CASE_SCHEMA", "new case completion requires schema_version=3 and contract_version=6", "workflow_state.json")
+def _check_state_quiescence(
+    root: Path, state: Mapping[str, Any], audit: _Audit, *, base_valid: bool,
+) -> None:
+    if state.get("schema_version") != 3 or state.get("contract_version") not in {6, 7}:
+        audit.failed("CASE_SCHEMA", "case completion requires schema_version=3 and contract_version=6 or 7", "workflow_state.json")
     else:
         audit.passed("CASE_SCHEMA", "workflow state uses schema 3 / contract 6")
     profile = state.get("validation_contract")
@@ -258,12 +260,14 @@ def _check_state_quiescence(root: Path, state: Mapping[str, Any], audit: _Audit)
         audit.failed("SOURCE_PRIORITY", "search_source_priority must be resolved at final acceptance", "workflow_state.json/search_source_priority")
     else:
         audit.passed("SOURCE_PRIORITY", "search source priority is resolved")
-    _check_terminal_containers(state, audit)
+    _check_terminal_containers(state, audit, base_valid=base_valid)
     _check_registered_retrieval_work(state, audit)
     _check_barriers(state, audit)
 
 
-def _check_terminal_containers(state: Mapping[str, Any], audit: _Audit) -> None:
+def _check_terminal_containers(
+    state: Mapping[str, Any], audit: _Audit, *, base_valid: bool,
+) -> None:
     containers = ("search_loops", "paper_search_loops", "web_search_loops")
     bad: list[str] = []
     for container_name in containers:
@@ -294,6 +298,11 @@ def _check_terminal_containers(state: Mapping[str, Any], audit: _Audit) -> None:
                 bad.append(f"gap_source_routes.{route_id}:not-object")
                 continue
             status = route.get("status")
+            if status == "superseded" and state.get("contract_version", 0) >= 7 and base_valid:
+                # The base validator has already checked the paired decision,
+                # immutable archive receipts, and successor's full target set.
+                # Retired source progress remains an audit snapshot, not work.
+                continue
             if status in ACTIVE_STATUSES or status not in {"resolved", "completed"}:
                 bad.append(f"gap_source_routes.{route_id}={status!r}")
             progress = route.get("source_progress")
@@ -659,7 +668,7 @@ def verify_case_completion(task_dir: Path, *, include_receipt: bool = False) -> 
         for issue in base_receipt.get("hard", []):
             if isinstance(issue, Mapping):
                 audit.failed("BASE_VALIDATOR", str(issue.get("message", "workflow validator rejected the task")), "workflow_state.json")
-        _check_state_quiescence(root, state, audit)
+        _check_state_quiescence(root, state, audit, base_valid=not bool(base_receipt.get("hard")))
         _check_target(root, state, audit)
         feature, feature_path = _check_feature(root, state, audit)
         judge, judge_path = _check_judge(root, state, feature, feature_path, audit)
