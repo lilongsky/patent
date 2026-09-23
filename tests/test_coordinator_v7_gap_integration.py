@@ -21,7 +21,10 @@ def _cli(*args):
     return completed
 
 
-def _complete_gap(case, dispatch, _origin_gap_attempt, raw_fixture):
+def _complete_gap(
+    case, dispatch, _origin_gap_attempt, raw_fixture, *,
+    expected_source_progress=None,
+):
     state = case.read_state()
     attempt = state["tasks"][dispatch["task_key"]]["attempts"][-1]
     feature = json.loads((case.case / "attempts/feature/attempt_001/result.json").read_text(encoding="utf-8"))
@@ -159,7 +162,9 @@ def _complete_gap(case, dispatch, _origin_gap_attempt, raw_fixture):
     assert route["status"] == "completed"
     assert route["completion_reason"] == "covered_by_ordered_source"
     assert route["remaining_feature_ids"] == []
-    assert route["source_progress"] == {"patent": "completed", "paper": "not_needed", "web": "not_needed"}
+    assert route["source_progress"] == (expected_source_progress or {
+        "patent": "completed", "paper": "not_needed", "web": "not_needed",
+    })
     assert closed_state["coverage_gap_exists"] is False
     assert closed_state["search_work_pending"] is False
     selected_screen = closed_state["tasks"][screen["task_key"]]["attempts"][-1]

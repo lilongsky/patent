@@ -24,7 +24,10 @@ ACCEPTANCE = _fixture("v7_retrieval_acceptance", "test_coordinator_v7_acceptance
 RAW = _fixture("v7_retrieval_raw", "test_assemble_search_v2_result.py")
 
 
-def _run_v7_retrieval_scenario(after_gap_search=None) -> None:
+def _run_v7_retrieval_scenario(
+    after_gap_search=None, *, before_gap_route=None, after_gap_route=None,
+    after_novelty_completion=None,
+) -> None:
     case = ACCEPTANCE.CoordinatorV7AcceptanceTest()
     case.setUp()
     raw = RAW.SearchV2AssemblyTests()
@@ -266,6 +269,9 @@ def _run_v7_retrieval_scenario(after_gap_search=None) -> None:
         case.complete_selected_report()
         settlement = case.run_action("settle", {"full_completion": True})
         assert settlement["status"] == "full_complete", json.dumps(settlement, ensure_ascii=False, indent=2)
+        if after_novelty_completion is not None:
+            after_novelty_completion(case, compared, compare_attempt, raw)
+            return
         case.run_action("record-intent", {
             "scope": "new_review", "instruction": "Recheck the material scope before delivering another report.",
         })
@@ -301,6 +307,8 @@ def _run_v7_retrieval_scenario(after_gap_search=None) -> None:
         )
         case.run_prepare_result(gap_screen["task_key"], gap_screen["attempt_id"], "publish")
         assert case.run_action("accept", {"task_key": gap_screen["task_key"], "attempt_id": gap_screen["attempt_id"]})["status"] == "accepted"
+        if before_gap_route is not None:
+            before_gap_route(case, gap_attempt)
         route = case.run_action("intervene", {
             "kind": "register_gap_route", "gap_route_id": "route_001",
             "source_result_file": gap_attempt["output_file"],
@@ -308,6 +316,8 @@ def _run_v7_retrieval_scenario(after_gap_search=None) -> None:
             "reason": "selected Screen records F3 as undisclosed by accepted EPO candidates",
         })
         assert route["target_feature_ids"] == ["F3"]
+        if after_gap_route is not None:
+            after_gap_route(case, route, gap_attempt)
         case.run_action("intervene", {
             "kind": "open_round", "source": "patent", "search_goal": "gap_search",
             "round_id": "round_002", "gap_route_id": "route_001",

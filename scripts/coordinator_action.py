@@ -2100,19 +2100,44 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
         if len(selected_sources) != 1:
             raise ValueError("gap source must be exactly one selected Screen/PScreen/Compare result")
         source_key, source_attempt = selected_sources[0]
+        source_task = state.get("tasks", {}).get(source_key)
+        source_agent = source_task.get("agent") if isinstance(source_task, dict) else None
         _path, full, digest = V7._regular_case_file(state_path.parent, source_file, "selected gap source")
         if digest != source_attempt.get("result_sha256"):
             raise ValueError("selected gap source changed bytes")
         source_result = json.loads(full.read_text(encoding="utf-8"))
-        if not VALIDATOR.result_has_explicit_gap(source_result):
-            raise ValueError("selected source result does not record an explicit coverage gap")
-        observations = source_result.get("coverage_observations")
-        gap_features = set(source_result.get("gap_features_for_search", [])) if isinstance(source_result.get("gap_features_for_search"), list) else set()
-        if isinstance(observations, dict):
-            for field in ("gap_features_for_search", "unsearched_essential_feature_ids"):
-                values = observations.get(field)
-                if isinstance(values, list):
-                    gap_features.update(values)
+        if not isinstance(source_result, dict):
+            raise ValueError("selected gap source result must be a JSON object")
+        compare_origin = source_agent == "compare"
+        compare_evidence: dict[str, Any] | None = None
+        if compare_origin:
+            if "target_feature_ids" not in payload:
+                raise ValueError("Compare gap route requires explicit target_feature_ids selected by the coordinator")
+            if source_attempt.get("contract_version") != 7:
+                raise ValueError("Compare gap route requires a selected contract-7 Compare with frozen inputs")
+            compare_source = source_result.get("source")
+            if not isinstance(compare_source, dict):
+                raise ValueError("selected Compare gap source lacks its registered candidate provenance")
+            compare_evidence = {
+                "evidence_kind": "compare_feature_selection",
+                "task_key": source_key,
+                "attempt_id": source_attempt["attempt_id"],
+                "result_file": source_file,
+                "result_sha256": digest,
+                "source_round_id": compare_source.get("source_round_id"),
+                "selected_feature_ids": payload.get("target_feature_ids"),
+            }
+            gap_features: set[str] = set()
+        else:
+            if not VALIDATOR.result_has_explicit_gap(source_result):
+                raise ValueError("selected source result does not record an explicit coverage gap")
+            observations = source_result.get("coverage_observations")
+            gap_features = set(source_result.get("gap_features_for_search", [])) if isinstance(source_result.get("gap_features_for_search"), list) else set()
+            if isinstance(observations, dict):
+                for field in ("gap_features_for_search", "unsearched_essential_feature_ids"):
+                    values = observations.get(field)
+                    if isinstance(values, list):
+                        gap_features.update(values)
         feature_task = state.get("tasks", {}).get("feature")
         feature_attempt = next((item for item in feature_task.get("attempts", []) if isinstance(item, dict) and item.get("attempt_id") == feature_task.get("selected_attempt")), None) if isinstance(feature_task, dict) else None
         if not isinstance(feature_attempt, dict):
@@ -2123,9 +2148,23 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
         feature = json.loads(feature_file.read_text(encoding="utf-8"))
         feature_ids = {item.get("id") for item in feature.get("atomic_features", []) if isinstance(item, dict)}
         targets = payload.get("target_feature_ids", sorted(gap_features))
-        if (not isinstance(targets, list) or not targets or len(set(targets)) != len(targets)
-                or any(not isinstance(item, str) or item not in gap_features or item not in feature_ids for item in targets)):
-            raise ValueError("gap route targets must be unique selected Feature IDs exposed by the source gap")
+        if (not isinstance(targets, list) or not targets
+                or any(not isinstance(item, str) for item in targets)
+                or len(set(targets)) != len(targets)
+                or any(item not in feature_ids for item in targets)):
+            raise ValueError("gap route targets must be unique selected Feature IDs")
+        if compare_origin:
+            assert compare_evidence is not None
+            compare_errors: list[str] = []
+            selected_compare_targets = GAP._compare_feature_selection_features(
+                state_path.parent, state, compare_evidence, targets, compare_errors,
+            )
+            if compare_errors or selected_compare_targets != set(targets):
+                details = "; ".join(compare_errors[:5]) or "selected Compare targets are not eligible"
+                raise ValueError("selected Compare cannot source this gap route: " + details)
+            gap_features = selected_compare_targets
+        elif any(item not in gap_features for item in targets):
+            raise ValueError("gap route targets must be exposed by the selected source's explicit gap")
         confidence = payload.get("confidence", "low")
         reason_codes = payload.get("reason_codes", ["mixed_or_uncertain_default"])
         if confidence not in VALIDATOR.GAP_ROUTE_CONFIDENCE or not isinstance(reason_codes, list) or not reason_codes or any(item not in VALIDATOR.GAP_ROUTE_REASONS for item in reason_codes):
@@ -2154,14 +2193,17 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             source_order.insert(web_index, "web")
         ranked = [item for item in source_order if item in {"patent", "paper"}]
         preferred, fallback = ranked
+        source_evidence = {
+            "task_key": source_key, "attempt_id": source_attempt["attempt_id"],
+            "result_file": source_file, "result_sha256": digest,
+        }
+        if compare_evidence is not None:
+            source_evidence.update(compare_evidence)
         route_basis = {
             "target_feature_ids": list(targets),
             "source_files": [source_file], "preferred": preferred, "fallback": fallback,
             "source_order": source_order, "remaining_feature_ids": list(targets),
-            "source_evidence": [{
-                "task_key": source_key, "attempt_id": source_attempt["attempt_id"],
-                "result_file": source_file, "result_sha256": digest,
-            }],
+            "source_evidence": [source_evidence],
             "coverage_witnesses": [],
             "confidence": confidence, "reason_codes": list(reason_codes),
             "origin_gap_feature_ids": sorted(gap_features),
@@ -2212,6 +2254,7 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
                     "kind": "register_gap_route", "gap_route_id": route_id,
                     "source_task_key": source_key, "source_result_file": source_file,
                     "source_result_sha256": digest, "source_order": list(source_order),
+                    "target_feature_ids": list(targets),
                     "initial_source": next_source, "policy_block": policy_block,
                     "reason": reason.strip(),
                 }},
@@ -2482,6 +2525,73 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
         round_state = state.get("rounds", {}).get(round_id)
         if not isinstance(round_state, dict) or round_state.get("source") != "patent":
             raise ValueError("close_round requires one registered patent round")
+        if "source_status" in payload and payload.get("source_status") != "failed":
+            raise ValueError("close_round source_status only supports explicit failed Patent closure")
+        if payload.get("source_status") == "failed":
+            route_id = round_state.get("gap_route_id")
+            route = state.get("gap_source_routes", {}).get(route_id) if isinstance(route_id, str) else None
+            search_key = round_state.get("search_task_key")
+            search = state.get("tasks", {}).get(search_key)
+            receipt = payload.get("terminal_receipt")
+            screen_keys = round_state.get("screen_task_keys")
+            if (round_state.get("status") not in {"registered", "running"}
+                    or not isinstance(route, dict) or not isinstance(route.get("source_order"), list)
+                    or route.get("source_progress", {}).get("patent") != "running"):
+                raise ValueError("failed close_round requires the active v7 Patent gap source round")
+            if (not isinstance(search_key, str) or not isinstance(search, dict)
+                    or search.get("agent") != "search" or search.get("round_id") != round_id
+                    or search.get("selected_attempt") is not None
+                    or not isinstance(receipt, dict) or receipt.get("task_key") != search_key
+                    or (screen_keys is not None and screen_keys != [])):
+                raise ValueError("failed close_round requires exact unselected Search and no planned Screen batches")
+            round_task_keys = {search_key}
+            for key, task in state.get("tasks", {}).items():
+                if (isinstance(task, dict) and task.get("agent") in {"search", "screen"}
+                        and task.get("round_id") == round_id and task.get("status") == "running"):
+                    raise ValueError(f"failed close_round cannot skip active round task {key}")
+            if any(isinstance(marker, dict) and marker.get("task_key") in round_task_keys
+                   for marker in state.get("running_tasks", [])):
+                raise ValueError("failed close_round requires no active Search/Screen runtime marker")
+            transition_result: dict[str, Any] = {}
+            goal = round_state.get("search_goal")
+            def build_failed(current: dict[str, Any]) -> list[dict[str, Any]]:
+                if current.get("rounds", {}).get(round_id) != round_state or current.get("tasks", {}).get(search_key) != search:
+                    raise ValueError("Patent Search changed before failed source closure")
+                transition = GAP.prepare_source_transition(
+                    state_path, current, route_id, "patent", round_id, "failed", reason,
+                    terminal_receipt=receipt,
+                )
+                transition_result.update(transition)
+                loop = current.get("search_loops", {}).get(goal)
+                if not isinstance(loop, dict) or loop.get("round_id") not in {None, round_id}:
+                    raise ValueError("failed Patent source loop is not bound to this round")
+                return [
+                    {"op": "replace", "path": f"/rounds/{STATE.json_pointer_token(round_id)}/status", "value": "failed"},
+                    {"op": "replace", "path": f"/search_loops/{STATE.json_pointer_token(goal)}", "value": {
+                        "status": "failed", "round_id": round_id,
+                        "termination_reason": "failed_source_terminal", "coverage_complete": False,
+                    }},
+                    {"op": "replace", "path": f"/gap_source_routes/{STATE.json_pointer_token(route_id)}", "value": transition["route"]},
+                    {"op": "replace", "path": "/coverage_gap_exists", "value": transition["coverage_gap_exists"]},
+                    {"op": "replace", "path": "/search_work_pending", "value": transition["search_work_pending"]},
+                    {"op": "add", "path": "/coordination/decisions/-", "value": {
+                        "kind": "close_round", "round_id": round_id, "source_status": "failed",
+                        "terminal_receipt": dict(receipt), "reason": reason.strip(),
+                    }},
+                    {"op": "add", "path": "/coordination/decisions/-", "value": {
+                        "kind": "advance_gap_route", "gap_route_id": route_id,
+                        "source": "patent", "round_id": round_id,
+                        "outcome": transition["outcome"], "next_source": transition["next_source"],
+                        "remaining_feature_ids": transition["route"]["remaining_feature_ids"],
+                        "reason": reason.strip(),
+                    }},
+                ]
+            revision = STATE.update_state_checked(state_path, state["revision"], build_failed)
+            return {
+                "status": "round_closed", "revision": revision, "round_id": round_id,
+                "source_status": "failed", "gap_route_outcome": transition_result["outcome"],
+                "next_source": transition_result["next_source"],
+            }
         if round_state.get("status") in {"completed", "a_confirmed"}:
             raise ValueError("round is already closed")
         search_key = round_state.get("search_task_key")

@@ -3911,15 +3911,16 @@ def terminalize_runtime_task(
             },
             {"op": "remove", "path": f"/running_tasks/{marker_index}"},
         ])
-        if (
-            attempt.get("contract_version") == 7
-            and isinstance(attempt.get("executor"), dict)
-            and attempt["executor"].get("mode") == "coordinator"
-        ):
+        if attempt.get("contract_version") == 7:
             operations.append({
                 "op": "add",
                 "path": f"/tasks/{task_token}/attempts/{attempt_index}/execution_ended",
-                "value": {"status": "stopped", "evidence": "explicit_runtime_terminalization"},
+                "value": {
+                    "status": "stopped" if terminal_status == "failed" else "cancelled",
+                    "evidence": "explicit_runtime_terminalization",
+                    "runtime_task_id": runtime_task_id,
+                    "runtime_generation": runtime_generation,
+                },
             })
         if attempt.get("contract_version") == 7:
             operations.extend(_v7_terminal_business_operations(

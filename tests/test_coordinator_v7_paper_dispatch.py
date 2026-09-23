@@ -18,6 +18,12 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC and SPEC.loader
 FIXTURE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(FIXTURE)
+GAP_SPEC = importlib.util.spec_from_file_location(
+    "paper_dispatch_gap_source", ROOT / "scripts" / "workflow_v7_gap.py"
+)
+assert GAP_SPEC and GAP_SPEC.loader
+GAP = importlib.util.module_from_spec(GAP_SPEC)
+GAP_SPEC.loader.exec_module(GAP)
 
 
 class CoordinatorV7PaperDispatchTest(unittest.TestCase):
@@ -556,6 +562,31 @@ class CoordinatorV7PaperDispatchTest(unittest.TestCase):
         self.assertEqual(state["paper_search_loops"]["novelty_search"]["round_id"], round_id)
         self.assertEqual(state["coordination"]["obligations"][f"obl_{candidate_id}_fetch"]["status"], "fulfilled")
         self.assertEqual(state["coordination"]["obligations"][f"obl_{candidate_id}_compare"]["status"], "fulfilled")
+        selected_comparisons = GAP._selected_comparisons(self.case.case, state, round_id)
+        self.assertEqual(len(selected_comparisons), 1)
+        selected_task, selected_attempt, selected_output, covered_feature_ids = selected_comparisons[0]
+        self.assertNotIn("candidate_id", state["tasks"][compare_dispatch["task_key"]])
+        self.assertEqual(selected_task["candidate_id"], candidate_id)
+        self.assertEqual(selected_attempt["candidate_id"], candidate_id)
+        self.assertEqual(selected_task["source_fetch_task_key"], fetch_dispatch["task_key"])
+        selected_fetch_attempt = state["tasks"][fetch_dispatch["task_key"]]["attempts"][0]
+        self.assertEqual(selected_output["evidence"], {
+            "fetch": {
+                "task_key": fetch_dispatch["task_key"], "attempt_id": fetch_dispatch["attempt_id"],
+                "result_file": selected_fetch_attempt["output_file"],
+                "result_sha256": selected_fetch_attempt["result_sha256"],
+            },
+            "compare": {
+                "task_key": compare_dispatch["task_key"], "attempt_id": compare_dispatch["attempt_id"],
+                "result_file": selected_attempt["output_file"],
+                "result_sha256": selected_attempt["result_sha256"],
+            },
+        })
+        expected_covered = {
+            row["feature_id"] for row in donor_compare["feature_matrix"]
+            if row.get("match_status") in {"full", "equivalent"}
+        }
+        self.assertEqual(covered_feature_ids, expected_covered)
 
 
 if __name__ == "__main__":

@@ -1796,7 +1796,12 @@ def _screen_other_coverage_gap(result: dict) -> bool:
 
 
 def _resolved_provider_gap_screens(task_dir: Path, state: dict) -> set[str]:
-    """Keep each closed route's evidence effective when the current pointer moves."""
+    """Use the shared, revalidated route-chain residual projection.
+
+    Contract-7 routes include intermediate Paper/PScreen and fallback results;
+    the GAP resolver checks those against the exact current witnesses. Legacy
+    route handling below remains unchanged.
+    """
     routes = state.get("gap_source_routes")
     rounds = state.get("rounds")
     if not isinstance(routes, dict):
@@ -1992,9 +1997,9 @@ def _derive_effective_coverage_gap(task_dir: Path, state: dict, errors: list[str
         if not isinstance(result, dict):
             continue
         coverage = result.get("coverage_observations")
+        if task_key in resolved_provider_screens:
+            continue
         if task.get("agent") in {"screen", "pscreen"}:
-            if task_key in resolved_provider_screens:
-                continue
             input_search = result.get("input_search")
             search_key = input_search.get("task_key") if isinstance(input_search, dict) else None
             if result.get("retrieval_contract_version") == 2:
@@ -2005,7 +2010,14 @@ def _derive_effective_coverage_gap(task_dir: Path, state: dict, errors: list[str
             search = _coverage_selected(task_dir, state, search_key) if isinstance(search_key, str) else None
             if search is not None and search[0].get("query_diagnostics", {}).get("unavailable_positions"):
                 derived = True
-            if isinstance(coverage, dict) and (result.get("coverage_gap_exists") is True or result.get("search_gap_exists") is True or bool(coverage.get("unsearched_essential_feature_ids") or coverage.get("ungrounded_covered_feature_ids") or coverage.get("narrowing_terms_required_by_all_accepted_queries") or result_has_unavailable_evidence(result))):
+            if (result.get("coverage_gap_exists") is True or result.get("search_gap_exists") is True
+                    or result.get("novelty_stop_blocker") is True
+                    or (isinstance(coverage, dict) and bool(
+                        coverage.get("unsearched_essential_feature_ids")
+                        or coverage.get("ungrounded_covered_feature_ids")
+                        or coverage.get("narrowing_terms_required_by_all_accepted_queries")
+                        or result_has_unavailable_evidence(result)
+                    ))):
                 derived = True
         elif result.get("coverage_gap_exists") is True or result.get("search_gap_exists") is True or (isinstance(coverage, dict) and bool(coverage.get("unsearched_essential_feature_ids") or coverage.get("ungrounded_covered_feature_ids") or coverage.get("narrowing_terms_required_by_all_accepted_queries"))) or (not new_profile and (result.get("re_search_needed") is True or bool(result.get("gap_features_for_search")))):
             derived = True
