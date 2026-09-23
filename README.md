@@ -13,8 +13,9 @@
 - **可执行协调者配置**：主会话使用 `.codex/agents/coordinator.toml`，其余 12 个角色使用同目录自包含 TOML；根 `AGENTS.md` 只保留所有 agent 共享的不变量。
 - **专用 Skill 隔离**：协调者按阶段加载 `patent-workflow`；`fetch` 只加载单文献 `fetch-document`，不把协调器状态机注入普通 subagent 上下文。
 - **案件根与材料来源分离**：新审查默认使用当前 checkout 的 `workspace/<目标公开号>`，由协调者确定绝对 `workspace_root` 后传给各 subagent。用户提供的参考文件路径只作为导入来源，不能将其父目录当作案件根。协调者通过该根下的 `workflow_state.json` 和各 subagent 结果文件恢复进度。
+- **直接 Fetch 启动路由**：新案先 Fetch 目标并生成 `task_info.json`，随后立即进入 root Feature 和既有来源优先级/检索主链；用户点名的公开号可另行登记 `comparative_docs` Fetch。用户公开号走 `user_publication_id`，只有用户明确给出的 exact 文件路径才走本地文件输入。协调者不得扫描报告父目录、`fulltexts/` 或兄弟文件，也不得按文件名把 `A` 文献替换成 `B` 文献。
 - **明确初始化合同**：`fetch` 生成并选中目标正文和著录结果后，协调者运行 `python3 scripts/build_task_info.py --workspace-root "{workspace_root}"`，从 selected 全文原子创建含完整 claims、来源 SHA-256、`YYYYMMDD` 日期边界和 target Fetch 绑定的 `task_info.json`；helper/合同校验失败或 cutoff 未确认时停止检索。
-- **严格 CDFA 轮次**：专利检索按 `search -> screen -> fetch -> compare` 完成；单篇 `fetch` 校验成功后立即启动该篇 `compare`，同轮任务可交错并发，全部汇合后再决定是否补检。
+- **严格 CDFA 轮次**：证据文献按各自主链完成 `fetch -> compare`；专利 `comparative_docs`、论文 `paper_doi`（含 `manual_fulltext_ocr` 恢复）和已选 `external_document` 只有在 selected Feature/`task_info.json` 就绪后才启动 Compare。Target、review-support 和 case-document 不属于该证据比对触发器；同轮任务可按现有并发规则交错，全部汇合后再决定是否补检。
 - **直接 EPO gap v4**：当前 contract-5 patent gap 使用 state-owned `current_patent_gap_round_id` 和 marker `4`，Search 只调用 EPO 并将每条 `SearchOutput` 以 query/request/raw hash 绑定到 Search v4；Screen 只消费 selected EPO evidence，历史 v2/v3/PatSnap enrichment 继续保留为兼容读取。
 - **受约束的全文获取**：`fetch` 每个 attempt 只处理一篇文献；用户提供的本地 PDF 只走 PaddleOCR-VL 和一次 DeepSeek-OCR-2 备用，在线文献按 Google Patents、其他公开来源、EPO fallback 的顺序获取，永不调用 PatSnap，CN 公开号不调用 EPO 全文。结果由机器生成模板并在选中前校验，所有路径都必须定位于绝对 `workspace_root` 内。
 - **按缺口动态选择来源**：Feature 的整体建议控制 novelty/default 顺序；gap search 根据当时实际缺失特征判断更可能出现于论文还是专利，首选来源仍有缺口时自动切换后备来源。
@@ -52,6 +53,7 @@
 | `AGENTS.md` | 所有 agent 共享的 workspace、attempt 与 selected-pointer 不变量 |
 | `.codex/agents/` | coordinator 与 12 个专业 Codex custom agent 的自包含业务合同 |
 | `.agents/skills/patent-workflow/` | 协调者按需加载的 state、attempt、专利轮次和论文分支合同；普通 subagent 不继承 |
+| `.agents/skills/patent-workflow/references/direct-fetch-bootstrap.md` | 新案目标、用户直接公开号、明确本地文件与审查辅助材料的最小 Fetch 启动路由 |
 | `.agents/skills/patent-workflow/references/web-search-fallback.md` | contract-6 MiniMax WebSearch 最后来源、receipt、Fetch/Compare 绑定和迁移规则 |
 | `.agents/skills/fetch-document/` | `fetch` 按文献类型加载的单文献获取合同、结果模板和校验器 |
 | `.agents/skills/patent-evidence-output/` | 外部现有技术、公知常识与最终报告的显式 reference 路由 |
@@ -300,7 +302,16 @@ python3 scripts/restart_task.py \
 
 普通 CN A 审查先运行 `python3 scripts/start_workflow_case.py --publication-number "{publication_number}" --resolve-only` 获取当前 checkout 的 `workspace/<公开号>`。新案再用同一命令去掉 `--resolve-only` 初始化；已有案件保持该根并走恢复入口。仅在用户明确指定案件目录或续接既有根时传 `--workspace-root`，且目录必须直属当前 checkout 的 `workspace`。外部参考文件的父目录不用于此决定。
 
-state 建立后，若用户提供本地专利 PDF，复制为 case 内不可变输入并保留原文件，不经仓库根中转（论文人工全文改用 `--kind paper_fulltext`，外部现有技术用 `--kind external_document`，不作为现有技术的审查辅助材料用 `--kind review_support_document`）：
+新案若同时给出直接对比公开号或审查辅助文件，先按
+[Direct Fetch Bootstrap](.agents/skills/patent-workflow/references/direct-fetch-bootstrap.md)
+路由：公开号是在线 `user_publication_id` 输入，不能据此寻找本地 PDF；本地文件必须是用户消息中明确给出的 exact path。目标 Fetch 成功并 selected、`task_info.json` 生成后，才启动 comparative Fetch。这个启动路径不读取 external-prior-art、common-knowledge 或 report reference。
+
+`task_info.json` 生成后立即交回普通 root Feature；Feature selected 后按 state 的
+`search_source_priority` 进入既有 `search -> screen -> fetch -> compare` 或
+`paper -> pscreen -> fetch -> compare` 主链。直接 comparative Fetch 不替代该主链，且其
+Compare 还须等待 selected Feature、`task_info.json` 和该篇 selected fulltext。
+
+state 建立后，只有用户明确给出本地专利 PDF 的 exact path 时，才复制为 case 内不可变输入并保留原文件，不经仓库根中转（论文人工全文改用 `--kind paper_fulltext`，外部现有技术用 `--kind external_document`，不作为现有技术的审查辅助材料用 `--kind review_support_document`）。公开号、报告路径或某个文件的父目录都不能授权发现其他 PDF；不要扫描 `fulltexts/` 或按文件名挑选同族文件：
 
 ```bash
 python3 scripts/prepare_manual_input.py \
@@ -310,7 +321,7 @@ python3 scripts/prepare_manual_input.py \
 
 只把命令返回的 case-relative `input_file` / `sha256` 登记为 `local_pdf_path` / attempt input，且设置 `input_origin: "user_local_pdf"`；不得把原绝对路径交给 agent。该 attempt 只做本地文件校验和 OCR；若结果是 claims-only、身份不完整但同案已有可靠 selected target，则按上面的主动补正配对入口重新登记为 `amended_claims`，不得把它继续当作 public PDF。若需改为在线获取，必须创建 `input_origin: "user_publication_id"` 且不含 `local_pdf_path` 的新 attempt。
 
-若用户只给出要直接比对的专利公开号，不需要伪造 Search/Screen 结果；以 `input_origin: "user_publication_id"` 直接执行该篇 `fetch -> compare`，`batch_id` / `d_result_file` 均为 `null`。该直接证据不替代正常检索覆盖。Search/Screen 发现的普通候选必须使用 `input_origin: "screen_selected"` 和非空的两个来源字段。
+若用户只给出要直接比对的专利公开号，不需要伪造 Search/Screen 结果；以 `input_origin: "user_publication_id"` 直接登记该篇 Fetch，`batch_id` / `d_result_file` 均为 `null`。该文献的 Compare 仍须等待 selected Feature/`task_info.json` 和 selected fulltext，且不替代正常检索覆盖。Search/Screen 发现的普通候选必须使用 `input_origin: "screen_selected"` 和非空的两个来源字段。
 
 若用户提供有助于理解术语、技术背景、检索重点或审查争点，但**不主张为现有技术**的补充文件，使用独立的审查辅助材料分类：
 

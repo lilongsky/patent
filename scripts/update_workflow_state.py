@@ -76,6 +76,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 ATTEMPT_ID_RE = re.compile(r"^attempt_(\d{3})$")
 MANUAL_ACCEPT_COPY_SCOPES = frozenset({"retry_limit", "attempt_copy", "manual_accept"})
 VALIDATOR_REVALIDATION_SCOPE = frozenset({"validator_revalidation"})
+PRELAUNCH_SUPERSESSION_SCOPES = frozenset({"attempt_supersession", "contract_correction"})
 RECOVERY_VERSION = 1
 RUNTIME_BINDING_FIELDS = ("runtime_task_id", "runtime_generation")
 HISTORY_DISPATCH_FIELDS = (
@@ -83,7 +84,10 @@ HISTORY_DISPATCH_FIELDS = (
     "historical_trigger",
     "historical_query",
 )
-COMPARATIVE_FETCH_TASK_RE = re.compile(r"^fetch_(?!NPL_).+$")
+# Review-support Fetches share the ``fetch_`` prefix but have a separate
+# namespace and source contract; only publication Fetch task keys are
+# comparative_docs here.
+COMPARATIVE_FETCH_TASK_RE = re.compile(r"^fetch_(?!NPL_|support_).+$")
 FETCH_INPUT_ORIGINS = frozenset({
     "screen_selected", "user_publication_id", "user_local_pdf",
 })
@@ -823,6 +827,7 @@ def _update_state(
     after_replace: Callable[[], None] | None = None,
     _allow_runtime_terminalization: tuple[str, str, str, int, str] | None = None,
     _allow_unbound_prelaunch_interrupt: tuple[str, str, str] | None = None,
+    _allow_prelaunch_supersession: tuple[str, str, str] | None = None,
     _allow_interrupted_resume: tuple[str, str, str, int] | None = None,
     _allow_interrupted_report_failure: tuple[str, str, str, int, str] | None = None,
 ) -> int:
@@ -859,6 +864,7 @@ def _update_state(
             revalidated_attempts=revalidated_attempts,
             resumed_attempt=_allow_interrupted_resume,
             interrupted_report_failure=_allow_interrupted_report_failure,
+            prelaunch_supersession=_allow_prelaunch_supersession,
         )
         validate_user_accepted_attempt_copy_operations(state_path, original, operations)
         if isinstance(operations, list):
@@ -1012,6 +1018,7 @@ def reject_immutable_attempt_status_operations(
     *, revalidated_attempts: set[tuple[str, str]] = frozenset(),
     resumed_attempt: tuple[str, str, str, int] | None = None,
     interrupted_report_failure: tuple[str, str, str, int, str] | None = None,
+    prelaunch_supersession: tuple[str, str, str] | None = None,
 ) -> None:
     """Keep generic patches from reviving historical attempts."""
     if not isinstance(operations, list) or not isinstance(state, dict):
@@ -1059,6 +1066,14 @@ def reject_immutable_attempt_status_operations(
                 and (task_key, attempt_id) == interrupted_report_failure[:2]
                 and len(matches) == 1
                 and matches[0].get("status") == "failed"
+            ):
+                continue
+            if (
+                status == "interrupted"
+                and prelaunch_supersession is not None
+                and (task_key, attempt_id) == prelaunch_supersession[:2]
+                and len(matches) == 1
+                and matches[0].get("status") == "superseded"
             ):
                 continue
             allowed = {"failed"} if status == "failed" else {"interrupted", "late_completed"}
@@ -1620,6 +1635,135 @@ def update_state_checked(
         before_replace=before_replace,
         after_replace=after_replace,
         _allow_unbound_prelaunch_interrupt=_allow_unbound_prelaunch_interrupt,
+    )
+
+
+def supersede_prelaunch_attempt(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+    superseded_by_attempt: str,
+    superseded_reason: str,
+    authorization_reason: str,
+) -> int:
+    """Retire one pre-launch attempt after a later attempt was selected.
+
+    This narrow transaction is for a registered attempt that never acquired a
+    native runtime and never produced a result.  It cannot be used to discard
+    a running attempt, an attempt with evidence, or an unselected task.
+    """
+    values = (
+        task_key,
+        attempt_id,
+        superseded_by_attempt,
+        superseded_reason,
+        authorization_reason,
+    )
+    if not all(isinstance(value, str) and value.strip() for value in values):
+        raise ValueError("pre-launch supersession arguments must be non-empty strings")
+    if attempt_id == superseded_by_attempt:
+        raise ValueError("pre-launch supersession requires a different selected attempt")
+    old_match = ATTEMPT_ID_RE.fullmatch(attempt_id)
+    new_match = ATTEMPT_ID_RE.fullmatch(superseded_by_attempt)
+    if old_match is None or new_match is None or int(new_match.group(1)) <= int(old_match.group(1)):
+        raise ValueError("pre-launch supersession requires a later attempt_id")
+
+    authorization = (task_key, attempt_id, superseded_by_attempt)
+    supersession_authorization = {
+        "authorized_by": "user",
+        "scope": sorted(PRELAUNCH_SUPERSESSION_SCOPES),
+        "reason": authorization_reason.strip(),
+        "executor": "coordinator",
+    }
+
+    def build_operations(state: dict[str, Any]) -> object:
+        tasks = state.get("tasks")
+        running = state.get("running_tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if not isinstance(task, dict) or not isinstance(running, list):
+            raise ValueError("pre-launch supersession requires tasks/running_tasks")
+        if task.get("status") != "completed" or task.get("selected_attempt") != superseded_by_attempt:
+            raise ValueError("pre-launch supersession requires a completed task selected by the later attempt")
+
+        attempts = task.get("attempts")
+        matches = [
+            (index, item)
+            for index, item in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+        ]
+        selected_matches = [
+            item
+            for item in attempts if isinstance(item, dict) and item.get("attempt_id") == superseded_by_attempt
+        ] if isinstance(attempts, list) else []
+        marker_matches = [
+            item
+            for item in running
+            if isinstance(item, dict)
+            and item.get("task_key") == task_key
+            and item.get("attempt_id") == attempt_id
+        ]
+        if len(matches) != 1 or len(selected_matches) != 1 or marker_matches:
+            raise ValueError("pre-launch supersession requires one exact unmarked attempt and selected successor")
+        attempt_index, attempt = matches[0]
+        successor = selected_matches[0]
+        if attempt.get("status") != "interrupted":
+            raise ValueError("pre-launch supersession requires an interrupted pre-launch attempt")
+        if successor.get("status") not in {"completed", "late_completed"}:
+            raise ValueError("pre-launch supersession successor must be completed")
+        if attempt.get("error_code") != "CONTRACT_CORRECTION_NOT_STARTED":
+            raise ValueError("pre-launch supersession requires CONTRACT_CORRECTION_NOT_STARTED")
+        if "result_sha256" in attempt:
+            raise ValueError("pre-launch supersession cannot discard a hashed result")
+        if attempt.get("artifact_files") != []:
+            raise ValueError("pre-launch supersession requires no artifacts")
+        if any(
+            field in attempt
+            for field in ("superseded_by_attempt", "superseded_reason", "supersession_authorization")
+        ):
+            raise ValueError("pre-launch supersession metadata is already present")
+        _runtime_binding(attempt, "pre-launch supersession attempt")
+        recovery_marker = attempt.get(RECOVERY_MARKER_FIELD)
+        if recovery_marker is not None:
+            _runtime_binding(recovery_marker, "pre-launch supersession recovery marker")
+
+        try:
+            _attempt_dir, output_path = REPLY_SECURITY.validate_root_selected_attempt(
+                state_path.parent,
+                task_key,
+                attempt_id,
+                attempt.get("attempt_dir"),
+                attempt.get("output_file"),
+                label="pre-launch supersession",
+            )
+            os.lstat(output_path)
+        except FileNotFoundError:
+            pass
+        except REPLY_SECURITY.SecurityError as exc:
+            raise ValueError("pre-launch supersession paths are invalid") from exc
+        except OSError as exc:
+            raise ValueError("pre-launch supersession output_file cannot be inspected") from exc
+        else:
+            raise ValueError("pre-launch supersession requires no formal result file")
+
+        task_token = json_pointer_token(task_key)
+        attempt_path = f"/tasks/{task_token}/attempts/{attempt_index}"
+        return [
+            {"op": "replace", "path": f"{attempt_path}/status", "value": "superseded"},
+            {"op": "add", "path": f"{attempt_path}/superseded_by_attempt", "value": superseded_by_attempt},
+            {"op": "add", "path": f"{attempt_path}/superseded_reason", "value": superseded_reason.strip()},
+            {
+                "op": "add",
+                "path": f"{attempt_path}/supersession_authorization",
+                "value": json.loads(json.dumps(supersession_authorization, ensure_ascii=False)),
+            },
+        ]
+
+    return _update_state(
+        state_path,
+        expected_revision,
+        build_operations,
+        _allow_prelaunch_supersession=authorization,
     )
 
 
@@ -2449,6 +2593,82 @@ def _paper_output_is_terminal_failure(
     return isinstance(error, dict) and error.get("code") == "failed_mcp_unavailable"
 
 
+def _fetch_output_paper_failure_snapshot(
+    root: Path,
+    state: dict[str, Any],
+    task_key: str,
+    attempt_id: str,
+    task: dict[str, Any],
+    attempt: dict[str, Any],
+) -> Any | None:
+    """Preserve a validated, identity-bound paper acquisition failure.
+
+    Paper DOI Fetches can finish with a real Anna/download failure after the
+    result JSON has been written.  This is distinct from a Paper search MCP
+    failure, but it is still a terminal Fetch result and must not remain
+    indefinitely marked ``running``.
+    """
+    if task.get("agent") != "fetch" or task.get("mode") != "paper_doi":
+        return None
+    output_file = attempt.get("output_file")
+    if not isinstance(output_file, str) or not output_file:
+        return None
+    try:
+        snapshot = REPLY_SECURITY.read_relative(root, output_file, "Paper Fetch failure")
+        payload = REPLY_SECURITY.parse_json(snapshot, "Paper Fetch failure")
+        if (
+            not isinstance(payload, dict)
+            or payload.get("task_key") != task_key
+            or payload.get("attempt_id") != attempt_id
+            or payload.get("task_id") != state.get("task_id")
+            or payload.get("mode") != "paper_doi"
+            or payload.get("status") != "failed"
+            or not isinstance(payload.get("error_code"), str)
+            or not payload["error_code"].strip()
+            or not isinstance(payload.get("error"), str)
+            or not payload["error"].strip()
+            or payload.get("method") is not None
+            or payload.get("file_path") is not None
+            or payload.get("char_count") is not None
+            or payload.get("downloaded_file") is not None
+        ):
+            return None
+        for field in ("doc_id", "external_doc_id", "source_type", "doi", "title"):
+            expected = task.get(field)
+            if expected is not None and payload.get(field) != expected:
+                return None
+        identity = payload.get("identity_check")
+        if (
+            not isinstance(identity, dict)
+            or identity.get("status") not in {"failed", "unverified"}
+            or identity.get("expected_title") != task.get("title")
+            or identity.get("observed_title") is not None
+            or identity.get("observed_doi") is not None
+            or not isinstance(identity.get("evidence"), str)
+            or not identity["evidence"].strip()
+        ):
+            return None
+        validator = _load_report_validator()
+        errors: list[str] = []
+        validator.validate_fetch_attempt(
+            root,
+            root / attempt["attempt_dir"],
+            root / output_file,
+            task_key,
+            attempt_id,
+            attempt,
+            payload,
+            errors,
+            state,
+        )
+        if validator._hard_validation_errors(errors):
+            return None
+        after = REPLY_SECURITY.read_relative(root, output_file, "Paper Fetch failure")
+        return snapshot if snapshot.digest == after.digest else None
+    except (OSError, ValueError, TypeError, KeyError, REPLY_SECURITY.SecurityError):
+        return None
+
+
 _REPORT_VALIDATOR: Any | None = None
 _WEB_SEARCH_VALIDATOR: Any | None = None
 
@@ -3058,9 +3278,19 @@ def terminalize_runtime_task(
                             if web_fetch_failure is not None:
                                 fetch_output_snapshot, fetch_validation_rejection = web_fetch_failure
                             else:
-                                fetch_output_snapshot = _fetch_output_patent_failure_snapshot(
-                                    state_path.parent, task_key, attempt_id, task, attempt, state,
-                                )
+                                if task.get("mode") == "paper_doi":
+                                    fetch_output_snapshot = _fetch_output_paper_failure_snapshot(
+                                        state_path.parent,
+                                        state,
+                                        task_key,
+                                        attempt_id,
+                                        task,
+                                        attempt,
+                                    )
+                                else:
+                                    fetch_output_snapshot = _fetch_output_patent_failure_snapshot(
+                                        state_path.parent, task_key, attempt_id, task, attempt, state,
+                                    )
                     if allow_existing_invalid_output and task.get("agent") == "search":
                         web_search_output_snapshot = _web_search_output_service_failure_snapshot(
                             state_path.parent, task_key, attempt_id, task, attempt, state,
@@ -3735,10 +3965,15 @@ def main() -> int:
     mode.add_argument("--reject-paper-provenance", action="store_true")
     mode.add_argument("--record-capability-unavailable", action="store_true")
     mode.add_argument("--resume-interrupted", dest="resume_interrupted", action="store_true")
+    mode.add_argument("--supersede-prelaunch", dest="supersede_prelaunch", action="store_true")
     parser.add_argument("--task-key")
     parser.add_argument("--attempt-id")
     parser.add_argument("--runtime-task-id")
     parser.add_argument("--runtime-generation", type=int)
+    parser.add_argument("--superseded-by-attempt")
+    parser.add_argument("--superseded-reason")
+    parser.add_argument("--authorization-reason")
+    parser.add_argument("--user-authorized", action="store_true")
     parser.add_argument("--terminal-status", choices=("failed", "interrupted"))
     parser.add_argument(
         "--report-role-failure-reason",
@@ -3758,6 +3993,13 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
+        if not args.supersede_prelaunch and (
+            args.superseded_by_attempt is not None
+            or args.superseded_reason is not None
+            or args.authorization_reason is not None
+            or args.user_authorized
+        ):
+            raise ValueError("pre-launch supersession arguments require --supersede-prelaunch")
         if args.bind_runtime:
             if (
                 args.terminal_status is not None
@@ -3827,6 +4069,37 @@ def main() -> int:
                 args.runtime_generation,
             )
             runtime_generation = args.runtime_generation
+        elif args.supersede_prelaunch:
+            if any(value is None for value in (
+                args.task_key,
+                args.attempt_id,
+                args.superseded_by_attempt,
+                args.superseded_reason,
+                args.authorization_reason,
+            )) or not args.user_authorized:
+                raise ValueError(
+                    "--supersede-prelaunch requires --task-key, --attempt-id, "
+                    "--superseded-by-attempt, --superseded-reason, "
+                    "--authorization-reason, and --user-authorized"
+                )
+            if any(value is not None for value in (
+                args.runtime_task_id,
+                args.runtime_generation,
+                args.terminal_status,
+                args.expected_result_sha256,
+                args.native_session,
+                args.expected_native_sha256,
+            )) or args.allow_existing_invalid_output or args.missing_tool or args.branch is not None or args.report_role_failure_reason is not None:
+                raise ValueError("pre-launch supersession cannot use runtime, terminalization, or capability arguments")
+            revision = supersede_prelaunch_attempt(
+                args.state,
+                args.expected_revision,
+                args.task_key,
+                args.attempt_id,
+                args.superseded_by_attempt,
+                args.superseded_reason,
+                args.authorization_reason,
+            )
         elif args.terminalize_interrupted_report:
             if any(value is None for value in (
                 args.task_key,
@@ -3965,7 +4238,7 @@ def main() -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     result = {"state": str(args.state), "revision": revision}
-    if args.bind_runtime or args.terminalize_runtime or args.terminalize_interrupted_report or args.reject_paper_provenance or args.record_capability_unavailable or args.resume_interrupted:
+    if args.bind_runtime or args.terminalize_runtime or args.terminalize_interrupted_report or args.reject_paper_provenance or args.record_capability_unavailable or args.resume_interrupted or args.supersede_prelaunch:
         result.update({
             "task_key": args.task_key,
             "attempt_id": args.attempt_id,
@@ -3982,6 +4255,8 @@ def main() -> int:
         result["report_role_failure_reason"] = args.report_role_failure_reason
     if args.reject_paper_provenance:
         result["terminal_status"] = "failed"
+    if args.supersede_prelaunch:
+        result["superseded_by_attempt"] = args.superseded_by_attempt
     print(json.dumps(result))
     return 0
 

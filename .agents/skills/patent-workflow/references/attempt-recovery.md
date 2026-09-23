@@ -8,6 +8,8 @@ Web Fetch 的失败收束与证据接受分开处理。对于已确认 native ru
 
 每个新的 agent invocation 只创建并绑定一个不可变 attempt。唯一的恢复例外是 runtime 已确认终止、checkpoint 指示可恢复且 attempt 状态为 `interrupted`：协调者用原 runtime tuple 原子恢复同一 attempt；恢复 marker 后，若尚无正式 output，才通过原生现有会话发送继续/续接指令，让原 session 继续执行；已有正式 output 时直接交原 validator/candidate gate，不唤醒 agent；不新启动第二个 agent，也不创建替代 attempt。逻辑任务与物理执行分离：
 
+若一个 attempt 仅完成了预登记、从未获得 native runtime、没有正式结果或 artifact，且同一 task 已由后续合法 attempt selected，协调者可在明确的用户授权下使用专用 `--supersede-prelaunch` 事务将其从 `interrupted` 收束为 `superseded`。该事务只允许记录 successor、原因和授权，保留原 attempt 字段、recovery marker 与文件字节；它不复制或生成结果，也不允许带 runtime 绑定、哈希、artifact 或正式输出的 attempt 进入该路径。普通 JSON Patch 不得模拟此状态转换。
+
 - `task_key`：稳定逻辑任务 ID；单篇文献任务使用下表中的文件系统安全格式。
 - `attempt_id`：同一 `task_key` 下递增的 `attempt_001`、`attempt_002`。
 - `workspace_root`：当前案件的绝对案件根路径；只在 agent invocation 中传递，不写入 state。所有相对输入/输出指针必须相对此根解析，禁止相对进程 cwd 解析。

@@ -424,6 +424,7 @@ JUDGE_REJECTION_TYPES = {"novelty", "inventive_step", "no_prior_art", "none"}
 VALIDATION_RECEIPT_SCHEMA = "workflow-validation-receipt-v1"
 VALIDATION_SEVERITIES = {"hard", "warning", "note"}
 REPORT_END_SENTINEL = "<!-- REPORT_END -->"
+PRELAUNCH_SUPERSESSION_SCOPES = frozenset({"attempt_supersession", "contract_correction"})
 
 
 def read(relative: str) -> str:
@@ -1019,6 +1020,104 @@ def _is_superseded_feature_history(task: object) -> bool:
             and attempt.get("status") in {"failed", "interrupted", "superseded"}
             for attempt in attempts
         )
+    )
+
+
+def validate_prelaunch_superseded_attempt(
+    task_dir: Path,
+    state_path: Path,
+    task_key: str,
+    attempt_id: str,
+    task: Mapping[str, Any],
+    attempt: Mapping[str, Any],
+    result_path: Path | None,
+    attempts_by_id: Mapping[str, Mapping[str, Any]],
+    errors: list[str],
+) -> None:
+    """Validate an artifact-free attempt retired before its agent was started."""
+    label = f"{state_path}: pre-launch superseded attempt {task_key!r}/{attempt_id}"
+    successor_id = attempt.get("superseded_by_attempt")
+    require(
+        isinstance(successor_id, str) and successor_id and successor_id != attempt_id,
+        f"{label}: superseded_by_attempt must name a different attempt",
+        errors,
+    )
+    require(
+        task.get("selected_attempt") == successor_id,
+        f"{label}: superseded_by_attempt must be the task's selected attempt",
+        errors,
+    )
+    successor = attempts_by_id.get(successor_id) if isinstance(successor_id, str) else None
+    if successor is None:
+        all_attempts = task.get("attempts")
+        successor = next(
+            (
+                item for item in all_attempts
+                if isinstance(item, Mapping) and item.get("attempt_id") == successor_id
+            ),
+            None,
+        ) if isinstance(all_attempts, list) else None
+    require(
+        isinstance(successor, Mapping) and successor.get("status") in {"completed", "late_completed"},
+        f"{label}: selected successor must be completed or late_completed",
+        errors,
+    )
+    require(
+        attempt.get("error_code") == "CONTRACT_CORRECTION_NOT_STARTED",
+        f"{label}: error_code must be CONTRACT_CORRECTION_NOT_STARTED",
+        errors,
+    )
+    require(
+        isinstance(attempt.get("superseded_reason"), str) and bool(attempt["superseded_reason"].strip()),
+        f"{label}: superseded_reason must be non-empty",
+        errors,
+    )
+    authorization = attempt.get("supersession_authorization")
+    validate_user_authorized_override(authorization, f"{label}: supersession_authorization", errors)
+    if isinstance(authorization, Mapping):
+        scope = authorization.get("scope")
+        require(
+            isinstance(scope, list) and set(scope) == PRELAUNCH_SUPERSESSION_SCOPES,
+            f"{label}: supersession_authorization scope must be attempt_supersession and contract_correction",
+            errors,
+        )
+    require(
+        "result_sha256" not in attempt,
+        f"{label}: pre-launch superseded attempt must not have result_sha256",
+        errors,
+    )
+    require(
+        attempt.get("artifact_files") == [],
+        f"{label}: pre-launch superseded attempt must not have artifacts",
+        errors,
+    )
+    for record_label, record in (
+        ("attempt", attempt),
+        ("recovery_marker", attempt.get("recovery_marker")),
+    ):
+        if record is None:
+            continue
+        require(
+            isinstance(record, Mapping),
+            f"{label}: {record_label} must be an object",
+            errors,
+        )
+        if isinstance(record, Mapping):
+            require(
+                "runtime_task_id" not in record and "runtime_generation" not in record,
+                f"{label}: {record_label} must not have a runtime binding",
+                errors,
+            )
+    if result_path is not None:
+        require(
+            not os.path.lexists(result_path),
+            f"{label}: pre-launch superseded attempt must not have a formal result file",
+            errors,
+        )
+    require(
+        attempt.get("status") == "superseded",
+        f"{label}: attempt status must be superseded",
+        errors,
     )
 
 
@@ -10292,6 +10391,22 @@ def _validate_task_workspace_hard(task_dir: Path) -> list[str]:
                                     result,
                                     errors,
                                 )
+                    prelaunch_superseded = (
+                        attempt.get("status") == "superseded"
+                        and "superseded_by_attempt" in attempt
+                    )
+                    if prelaunch_superseded:
+                        validate_prelaunch_superseded_attempt(
+                            task_dir,
+                            state_path,
+                            task_key,
+                            attempt_id,
+                            task,
+                            attempt,
+                            result_path,
+                            by_id,
+                            errors,
+                        )
                     elif attempt.get("status") in {"completed", "late_completed", "superseded"}:
                         require(isinstance(output_file, str), f"{state_path}: completed attempt {task_key!r}/{attempt_id} lacks output_file", errors)
                         if result_path is not None:

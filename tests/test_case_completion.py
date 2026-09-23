@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import copy
 import shutil
 import subprocess
 import sys
@@ -205,6 +206,40 @@ class CaseCompletionTest(unittest.TestCase):
         result = VERIFY.verify_case_completion(root, include_receipt=True)
         self.assertTrue(result["valid"], result["errors"])
         self.assertEqual(result["receipt"]["schema_version"], "case-completion-receipt-v1")
+
+    def test_prelaunch_superseded_history_is_quiescent(self) -> None:
+        root = self.make_case()
+        state_path = root / "workflow_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        task = state["tasks"]["compare_D1"]
+        selected_id = task["selected_attempt"]
+        selected = next(item for item in task["attempts"] if item["attempt_id"] == selected_id)
+        retired = copy.deepcopy(selected)
+        retired.update(
+            {
+                "attempt_id": "attempt_000",
+                "status": "superseded",
+                "attempt_dir": "attempts/compare_D1/attempt_000",
+                "output_file": "attempts/compare_D1/attempt_000/result.json",
+                "error_code": "CONTRACT_CORRECTION_NOT_STARTED",
+                "superseded_by_attempt": selected_id,
+                "superseded_reason": "Pre-registered without runtime; superseded before invocation.",
+                "supersession_authorization": {
+                    "authorized_by": "user",
+                    "scope": ["attempt_supersession", "contract_correction"],
+                    "reason": "User authorized contract correction for the selected successor.",
+                    "executor": "coordinator",
+                },
+            }
+        )
+        retired.pop("result_sha256", None)
+        retired["artifact_files"] = []
+        task["attempts"].insert(0, retired)
+        _write_json(state_path, state)
+
+        result = VERIFY.verify_case_completion(root)
+        self.assertTrue(result["valid"], result["errors"])
+        self.assertFalse(any(error["code"] == "TASK_ACTIVE" for error in result["errors"]))
 
     def test_active_round_stages_are_not_hidden_by_terminal_tasks(self) -> None:
         variants = (

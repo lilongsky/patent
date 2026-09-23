@@ -16,6 +16,7 @@ search or a case restart.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -37,6 +38,11 @@ TARGET_PUBLICATION_RE = re.compile(r"^[A-Z]{2}[0-9]{1,15}[A-Z][0-9]?$")
 JPWO_REPUBLICATION_RE = re.compile(r"^JP(?P<canonical>WO(?:[0-9]{8}|[0-9]{10})A1)$")
 TARGET_FETCH_TASK_KEY = "target_patent"
 COMPARATIVE_FETCH_TASK_RE = re.compile(r"^fetch_(?!NPL_).+$")
+SUPPORT_FETCH_TASK_RE = re.compile(r"^fetch_support_(?P<support_doc_id>[a-z0-9][a-z0-9-]{0,63})$")
+SUPPORT_DOC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+STAGED_SUPPORT_SOURCE_RE = re.compile(
+    r"^manual_inputs/review_support_document/(?P<sha256>[0-9a-f]{64})\.[a-z0-9]{1,10}$"
+)
 FETCH_INPUT_ORIGINS = frozenset({
     "screen_selected", "user_publication_id", "user_local_pdf",
 })
@@ -357,13 +363,129 @@ def _target_fetch_projection(
         if path in reserved_paths:
             raise DispatchError(f"{field} cannot conflict with result or input files")
 
-    return {
+    local_pdf_path = _registered_optional_fetch_value(
+        records, ("local_pdf_path",), "target local_pdf_path"
+    )
+    if local_pdf_path is not None:
+        local_relative, local_absolute = _relative_path(root, local_pdf_path, "local_pdf_path")
+        if context["input_files"].count(local_relative) != 1:
+            raise DispatchError("target local_pdf_path must occur exactly once in input_files")
+        _assert_regular_file(local_absolute, "target local_pdf_path")
+        if local_absolute.suffix.casefold() != ".pdf":
+            raise DispatchError("target local_pdf_path must be a PDF")
+        try:
+            if local_absolute.read_bytes()[:5] != b"%PDF-":
+                raise DispatchError("target local_pdf_path must contain a real PDF")
+        except OSError as exc:
+            raise DispatchError("target local_pdf_path is unreadable") from exc
+
+    projection = {
         "task_id": task_id,
         "mode": mode,
         "publication_number": publication_number,
         # Fetch's target contract names the same identity doc_id; retaining
         # the alias avoids asking the coordinator or agent to reconstruct it.
         "doc_id": publication_number,
+        "candidate_file": candidate_file,
+        "candidate_file_path": str(candidate_path),
+        "fulltext_output_file": fulltext_output_file,
+        "fulltext_output_file_path": str(fulltext_output_path),
+    }
+    if local_pdf_path is not None:
+        projection["local_pdf_path"] = local_pdf_path
+    return projection
+
+
+def _review_support_fetch_projection(
+    root: Path,
+    state: dict[str, Any],
+    context: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Build the complete envelope for one local review-support Fetch.
+
+    Review support is a Fetch namespace of its own.  It must remain outside
+    ``documents`` and does not participate in comparative Fetch projection.
+    All source identity comes from the immutable task/attempt registration.
+    """
+    if context["agent"] != "fetch":
+        return None
+    match = SUPPORT_FETCH_TASK_RE.fullmatch(context["task_key"])
+    if match is None:
+        return None
+    records: list[tuple[str, dict[str, Any]]] = [
+        ("task", context["task"]),
+        ("attempt", context["attempt"]),
+    ]
+    mode = _registered_fetch_value(records, ("mode",), "mode")
+    if mode != "review_support_document":
+        raise DispatchError("review-support Fetch mode must be explicitly registered as review_support_document")
+    support_doc_id = _registered_fetch_value(records, ("support_doc_id",), "support_doc_id")
+    if SUPPORT_DOC_ID_RE.fullmatch(support_doc_id) is None or support_doc_id != match.group("support_doc_id"):
+        raise DispatchError("review-support support_doc_id is invalid or does not match task_key")
+    title = _registered_fetch_value(records, ("title",), "title")
+    source_type = _registered_fetch_value(records, ("source_type",), "source_type")
+    if source_type != "user_provided":
+        raise DispatchError("review-support source_type must be user_provided")
+    classification = _registered_fetch_value(records, ("classification",), "classification")
+    if classification != "review_support":
+        raise DispatchError("review-support classification must be review_support")
+    source_path = _registered_fetch_value(records, ("source_path",), "source_path")
+    source_relative, source_absolute = _relative_path(root, source_path, "source_path")
+    staged_match = STAGED_SUPPORT_SOURCE_RE.fullmatch(source_relative)
+    if staged_match is None:
+        raise DispatchError(
+            "review-support source_path must be the exact content-addressed "
+            "manual_inputs/review_support_document path"
+        )
+    if context["input_files"].count(source_relative) != 1:
+        raise DispatchError("review-support source_path must occur exactly once in input_files")
+    _assert_regular_file(source_absolute, "review-support source_path")
+    source_sha256 = _registered_fetch_value(records, ("source_sha256",), "source_sha256")
+    if re.fullmatch(r"[0-9a-f]{64}", source_sha256) is None:
+        raise DispatchError("review-support source_sha256 must be a SHA-256")
+    try:
+        actual_sha256 = hashlib.sha256(source_absolute.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise DispatchError("review-support source_path is unreadable") from exc
+    if actual_sha256 != source_sha256:
+        raise DispatchError("review-support source_sha256 does not match source_path")
+    if staged_match.group("sha256") != source_sha256:
+        raise DispatchError("review-support source_path name does not match source_sha256")
+
+    candidate_file, candidate_path = _registered_attempt_local_fetch_path(
+        root, context, records, "candidate_file", FETCH_CANDIDATE_LEAF
+    )
+    fulltext_output_file, fulltext_output_path = _registered_attempt_local_fetch_path(
+        root, context, records, "fulltext_output_file", FETCH_FULLTEXT_LEAF
+    )
+    if candidate_path == fulltext_output_path:
+        raise DispatchError("candidate_file and fulltext_output_file must be distinct")
+    reserved_paths = {
+        Path(context["output_file_path"]),
+        *(Path(path) for path in context["input_file_paths"]),
+    }
+    for field, path in (("candidate_file", candidate_path), ("fulltext_output_file", fulltext_output_path)):
+        if path in reserved_paths:
+            raise DispatchError(f"{field} cannot conflict with result or input files")
+
+    review_support_task = {
+        "support_doc_id": support_doc_id,
+        "title": title,
+        "source_type": source_type,
+        "source_path": source_relative,
+        "source_sha256": source_sha256,
+        "classification": classification,
+    }
+    return {
+        "task_id": _clean_nonempty(state.get("task_id"), "state task_id"),
+        "mode": mode,
+        "support_doc_id": support_doc_id,
+        "title": title,
+        "classification": classification,
+        "source_type": source_type,
+        "source_path": source_relative,
+        "source_sha256": source_sha256,
+        "review_support_task": review_support_task,
         "candidate_file": candidate_file,
         "candidate_file_path": str(candidate_path),
         "fulltext_output_file": fulltext_output_file,
@@ -912,6 +1034,8 @@ def prepare_dispatch(
         raise DispatchError("output_file does not match the registered attempt")
 
     fetch_projection = _target_fetch_projection(root, state, context)
+    if fetch_projection is None:
+        fetch_projection = _review_support_fetch_projection(root, state, context)
     if fetch_projection is None:
         fetch_projection = _comparative_fetch_projection(root, state, context)
     search_projection = _search_v2_projection(root, state, context)

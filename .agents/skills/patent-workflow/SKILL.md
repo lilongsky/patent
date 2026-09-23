@@ -9,20 +9,46 @@ Keep detailed coordinator contracts out of ordinary subagent contexts. Load only
 
 ## Route references
 
-1. Before selecting the case root, initializing or resuming `workflow_state.json`, read:
+1. For a fresh request containing a target publication, optionally accompanied
+   by direct publication IDs, explicitly supplied local files, or review
+   support, read only
+   [direct-fetch-bootstrap.md](references/direct-fetch-bootstrap.md) before
+   resolving the root, initializing state, staging the exact files, or
+   registering the initial Fetch attempts. Its helper calls and gates are the
+   complete startup contract through target selection and the
+   `task_info.json` handoff; they are not a replacement for the ordinary
+   Feature/source-order/Search pipeline. Do not preload `workflow-state.md`,
+   `attempt-recovery.md`, or `patent-evidence-output` for this route. If case
+   initialization returns `WORKFLOW_CASE_RECOVERY_REQUIRED`, an existing
+   state, or an archive/recovery condition, stop this route and switch to rule
+   2; `--resolve-only` only resolves the current checkout path.
+2. Before selecting an existing case root, resuming `workflow_state.json`, or
+   handling a recovery/continuation branch, read:
    - [workflow-state.md](references/workflow-state.md)
    - [attempt-recovery.md](references/attempt-recovery.md)
-2. Before registering, launching, retrying, selecting, or abandoning any attempt, read [attempt-recovery.md](references/attempt-recovery.md).
-3. Before advancing a patent `search -> screen -> fetch -> compare` round, recomputing a patent gap, deduplicating documents, or evaluating the novelty/judge barrier, read [patent-rounds.md](references/patent-rounds.md).
-4. Before advancing `paper -> pscreen -> fetch -> compare`, switching paper/patent source order, or handling a manual-paper-fulltext barrier, read [paper-branch.md](references/paper-branch.md).
-5. Before registering, launching, resuming, or terminalizing a contract-6 WebSearch goal or binding a WebSearch candidate to `external_document`, read [web-search-fallback.md](references/web-search-fallback.md).
-6. Before importing a prior office action, amended claims, applicant statement, or routing a reply branch, read [reply-office-action.md](references/reply-office-action.md).
-7. Before starting an independent active-amendment review from public text plus amended claims, read [proactive-amendment.md](references/proactive-amendment.md).
-8. Before selecting a WebSearch candidate for historical verification, or before
+3. Before registering, launching, retrying, selecting, or abandoning an
+   attempt outside the fresh Fetch helper, read
+   [attempt-recovery.md](references/attempt-recovery.md).
+4. Before advancing a patent `search -> screen -> fetch -> compare` round,
+   recomputing a patent gap, deduplicating documents, or evaluating the
+   novelty/judge barrier, read [patent-rounds.md](references/patent-rounds.md).
+5. Before advancing `paper -> pscreen -> fetch -> compare`, switching paper/patent source order, or handling a manual-paper-fulltext barrier, read [paper-branch.md](references/paper-branch.md).
+6. Before registering, launching, resuming, or terminalizing a contract-6 WebSearch goal or binding a WebSearch candidate to `external_document`, read [web-search-fallback.md](references/web-search-fallback.md).
+7. Before importing a prior office action, amended claims, applicant statement, or routing a reply branch, read [reply-office-action.md](references/reply-office-action.md).
+8. Before starting an independent active-amendment review from public text plus amended claims, read [proactive-amendment.md](references/proactive-amendment.md).
+9. Before selecting a WebSearch candidate for historical verification, or before
    passing a history-enabled Fetch into Compare/Judge/Report, read the
    repository integration contract [web-history-integration.md](../../../docs/web-history-integration.md).
 
-仅在当前决策跨越边界时读取多个 reference。将这些 reference 视为 coordinator 合同：在委派消息中只传递 subagent 所需的最小 task-local 子集；不得要求 subagent 加载本 Skill 或其 coordinator reference。
+Only read the references required by the current decision. 不得要求 subagent 加载
+this Skill or its coordinator references; the fresh direct-
+Fetch route is intentionally separate from the evidence-output skill: a user
+publication ID is not an external prior-art catalog, and a review-support file
+is not an NPL/D1/D2 source unless the user explicitly reclassifies it. An
+explicitly paired local patent PDF remains a `comparative_docs` input and its
+identity must still be validated by Fetch. Treat these references as
+coordinator contracts; pass only the minimum task-local subset to a specialist
+and never ask a specialist to load this Skill or its coordinator references.
 
 After changing state, preserve immutable attempt results, increment the state revision, and keep all selected pointers explicit.
 
