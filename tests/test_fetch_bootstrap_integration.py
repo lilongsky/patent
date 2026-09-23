@@ -123,6 +123,18 @@ class FetchBootstrapIntegrationTest(unittest.TestCase):
         self.state = expected / "workflow_state.json"
         self.assertTrue(self.state.is_file())
         self.assertFalse((expected / "task_info.json").exists())
+        # These tests cover the retired v6 start_fetch_attempt compatibility
+        # helper. Keep that contract explicit instead of registering an
+        # unversioned root attempt into a v7 state and weakening its checks.
+        legacy_state = self.read_state()
+        legacy_state["contract_version"] = 6
+        legacy_state.pop("validation_contract", None)
+        legacy_state.pop("coordination", None)
+        self.state.write_text(
+            json.dumps(legacy_state, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.read_state()["contract_version"], 6)
         return expected
 
     def import_input(self, kind: str, source: Path) -> dict[str, Any]:

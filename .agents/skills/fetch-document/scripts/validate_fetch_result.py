@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -466,6 +467,268 @@ def normalize_doc_id(value: object) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", value).upper() if isinstance(value, str) else ""
 
 
+def _v7_file(workspace_root: Path, relative: object, label: str, errors: list[str]) -> Path | None:
+    if not isinstance(relative, str) or not relative or "\\" in relative:
+        errors.append(f"{label} must be a case-relative path")
+        return None
+    path = Path(relative)
+    if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
+        errors.append(f"{label} must be a safe case-relative path")
+        return None
+    current = workspace_root
+    for part in path.parts:
+        current /= part
+        if current.is_symlink():
+            errors.append(f"{label} contains a symlink")
+            return None
+    try:
+        info = current.lstat()
+    except OSError:
+        errors.append(f"{label} is missing")
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        errors.append(f"{label} must be a unique regular file")
+        return None
+    return current
+
+
+def _v7_date(value: object) -> datetime.date | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        if re.fullmatch(r"[0-9]{8}", value):
+            return datetime.datetime.strptime(value, "%Y%m%d").date()
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return datetime.date.fromisoformat(value)
+    except ValueError:
+        pass
+    return None
+
+
+def _v7_identity_equal(kind: object, observed: object, requested: object) -> bool:
+    if not isinstance(observed, str) or not isinstance(requested, str):
+        return False
+    if kind == "publication_number":
+        return normalize_doc_id(observed) == normalize_doc_id(requested)
+    if kind == "doi":
+        def doi(value: str) -> str:
+            value = value.strip()
+            value = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", value, flags=re.IGNORECASE)
+            return value.casefold()
+        return doi(observed) == doi(requested)
+    if kind == "url":
+        return observed.strip() == requested.strip()
+    return observed.strip().casefold() == requested.strip().casefold()
+
+
+def _v7_evidence(workspace_root: Path, value: object, label: str, errors: list[str]) -> None:
+    if not isinstance(value, dict) or not isinstance(value.get("locator"), str) or not value["locator"].strip():
+        errors.append(f"{label} needs a typed path/hash/locator record")
+        return
+    evidence_file = _v7_file(workspace_root, value.get("path"), label, errors)
+    digest = value.get("sha256")
+    if evidence_file is not None and (not isinstance(digest, str) or sha256_file(evidence_file) != digest):
+        errors.append(f"{label} hash differs from raw evidence")
+
+
+def _validate_v7_fetch(
+    result: dict, mode: str, task_key: str, attempt_id: str,
+    workspace_root: Path, registered_attempt: dict | None,
+    workflow_state: dict | None,
+) -> list[str]:
+    """Validate source, raw evidence and normalized bytes against the attempt.
+
+    Identity/date findings are separate from successful normalization: an
+    unverified candidate may be read, but cannot become Compare evidence.
+    """
+    errors: list[str] = []
+    if not isinstance(registered_attempt, dict) or registered_attempt.get("contract_version") != 7:
+        return ["v7 Fetch requires its registered contract-7 attempt"]
+    if not isinstance(workflow_state, dict) or workflow_state.get("contract_version") != 7:
+        return ["v7 Fetch requires its registered contract-7 state"]
+    contract = load_contract()
+    mode_contract = contract["modes"][mode]
+    required = set(contract["common_required"]) | set(mode_contract["required"])
+    missing = sorted(required - result.keys())
+    if missing:
+        errors.append("missing fields: " + ", ".join(missing))
+    for name, expected in (
+        ("task_key", task_key), ("attempt_id", attempt_id),
+        ("task_id", workflow_state.get("task_id")), ("mode", mode),
+        ("fetch_contract_version", 7), ("source", registered_attempt.get("source")),
+        ("purpose", registered_attempt.get("purpose", "document_review")),
+    ):
+        if result.get(name) != expected:
+            errors.append(f"{name} differs from registered Fetch attempt")
+    if result.get("method") not in mode_contract["methods"]:
+        errors.append(f"invalid method for {mode}")
+    if result.get("status") not in contract["statuses"]:
+        errors.append("invalid status")
+    source = result.get("source")
+    if not isinstance(source, dict) or source.get("provenance") not in {"user", "material_citation", "retrieval"}:
+        errors.append("source provenance is invalid")
+    else:
+        if source["provenance"] == "retrieval" and not isinstance(source.get("source_round_id"), str):
+            errors.append("retrieval source needs a real round ID")
+        if source["provenance"] != "retrieval" and source.get("source_round_id") is not None:
+            errors.append("direct source_round_id must be null")
+    if result.get("purpose") not in {"document_review", "novelty_search", "gap_search", "common_knowledge_evidence"}:
+        errors.append("purpose is invalid")
+    coordination = workflow_state.get("coordination", {})
+    materials = coordination.get("materials", {}) if isinstance(coordination, dict) else {}
+    material_id = source.get("source_material_id") if isinstance(source, dict) else None
+    material = materials.get(material_id) if isinstance(materials, dict) else None
+    if not isinstance(material, dict):
+        errors.append("source material is not registered")
+    else:
+        source_file = _v7_file(workspace_root, material.get("path"), "source material", errors)
+        if source_file is not None and sha256_file(source_file) != material.get("sha256"):
+            errors.append("source material hash differs from registration")
+    if mode == "candidate_document":
+        candidate_id = source.get("source_candidate_id") if isinstance(source, dict) else None
+        candidates = coordination.get("candidates", {}) if isinstance(coordination, dict) else {}
+        candidate = candidates.get(candidate_id) if isinstance(candidates, dict) else None
+        if not isinstance(candidate, dict) or candidate.get("material_id") != material_id:
+            errors.append("source candidate/material binding is invalid")
+        elif candidate.get("source_artifact") is not None:
+            artifact = candidate["source_artifact"]
+            normalization = material.get("normalization") if isinstance(material, dict) else None
+            if (not isinstance(artifact, dict) or artifact.get("kind") != "material_normalization"
+                    or not isinstance(normalization, dict) or normalization.get("status") != "completed"
+                    or artifact.get("path") != normalization.get("normalized_file")
+                    or artifact.get("sha256") != normalization.get("normalized_sha256")):
+                errors.append("candidate normalized source differs from selected normalization")
+            else:
+                normalized = _v7_file(workspace_root, artifact["path"], "candidate normalized source", errors)
+                if normalized is not None and sha256_file(normalized) != artifact["sha256"]:
+                    errors.append("candidate normalized source hash mismatch")
+        if task_key != f"fetch_candidate_{candidate_id}":
+            errors.append("candidate task key differs from source candidate")
+        for name in ("doc_type", "doc_id", "identity_kind"):
+            if result.get(name) != registered_attempt.get(name):
+                errors.append(f"{name} differs from registered candidate identity")
+        if result.get("doc_type") not in {"patent", "paper", "external"}:
+            errors.append("doc_type is invalid")
+        identity = result.get("identity_check")
+        if not isinstance(identity, dict) or identity.get("status") not in {"verified", "unverified", "ambiguous", "mismatch"}:
+            errors.append("identity_check status is invalid")
+        elif identity["status"] == "verified":
+            observed = identity.get("observed_identity")
+            requested_kind, requested_id = result.get("identity_kind"), result.get("doc_id")
+            if not isinstance(observed, dict) or observed.get("kind") != requested_kind or not isinstance(requested_id, str):
+                errors.append("verified identity kind does not match requested document")
+            else:
+                observed_id = observed.get("value")
+                if not _v7_identity_equal(requested_kind, observed_id, requested_id):
+                    errors.append("verified observed identity does not match requested document")
+            _v7_evidence(workspace_root, identity.get("evidence"), "identity evidence", errors)
+        try:
+            task_info = json.loads((workspace_root / "task_info.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            task_info = None
+        date_status = result.get("publication_date_status")
+        if date_status not in {"verified", "unverified", "unavailable", "not_applicable"}:
+            errors.append("publication_date_status is invalid")
+        elif date_status == "verified":
+            publication_date = _v7_date(result.get("publication_date"))
+            if publication_date is None:
+                errors.append("verified publication date must be a real calendar date")
+            _v7_evidence(workspace_root, result.get("publication_date_evidence"), "publication date evidence", errors)
+            cutoff = _v7_date(task_info.get("prior_art_cutoff_date")) if isinstance(task_info, dict) else None
+            if result.get("status") == "success" and result.get("purpose") != "document_review" and (cutoff is None or publication_date is None or publication_date >= cutoff):
+                errors.append("prior-art publication date must precede the case cutoff")
+        elif date_status == "not_applicable":
+            if result.get("doc_type") != "external" or result.get("purpose") != "document_review":
+                errors.append("evidence-use publication date cannot be not_applicable")
+        if result.get("status") == "success" and result.get("purpose") != "document_review" and date_status != "verified":
+            errors.append("evidence-use candidate needs verified publication date")
+        if result.get("status") == "success" and result.get("doc_type") == "external" and result.get("purpose") != "document_review":
+            archive = result.get("archive_evidence")
+            if not isinstance(archive, dict):
+                errors.append("external prior art requires a historical archive receipt")
+            else:
+                try:
+                    history = _load_history_contract()
+                    selected = history.validate_archive_receipt(
+                        workspace_root, workspace_root / registered_attempt["attempt_dir"], archive,
+                        expected_url=str(result.get("doc_id")),
+                        expected_cutoff=task_info.get("prior_art_cutoff_date") if isinstance(task_info, dict) else None,
+                        expected_body_file=result.get("file_path"),
+                        expected_body_sha256=result.get("fulltext_sha256"),
+                        method=result.get("method"), result=result, attempt=registered_attempt,
+                        errors=errors,
+                    )
+                    if selected is None:
+                        errors.append("external prior art lacks a selected historical body")
+                except (KeyError, ValueError, TypeError) as exc:
+                    errors.append(f"historical archive evidence invalid: {exc}")
+    else:
+        if not isinstance(source, dict) or source.get("source_candidate_id") is not None:
+            errors.append("material normalization cannot bind a prior-art candidate")
+        if result.get("purpose") != "document_review":
+            errors.append("material normalization purpose must be document_review")
+        if result.get("doc_id") is not None or result.get("identity_check") is not None:
+            errors.append("material normalization does not establish document identity")
+    attempts = result.get("attempts")
+    if not isinstance(attempts, list) or not attempts:
+        errors.append("attempts must be a non-empty array")
+    else:
+        for index, item in enumerate(attempts):
+            if not isinstance(item, dict) or not isinstance(item.get("source"), str) or item.get("status") not in {"success", "failed", "partial"}:
+                errors.append(f"attempts[{index}] needs source and status")
+                continue
+            if item.get("status") == "success":
+                evidence_path = item.get("raw_evidence_path") or item.get("source_copy_path")
+                evidence_hash = item.get("raw_evidence_sha256") or item.get("source_copy_sha256")
+                evidence_file = _v7_file(workspace_root, evidence_path, f"attempts[{index}] raw evidence", errors)
+                if evidence_file is not None and (not isinstance(evidence_hash, str) or sha256_file(evidence_file) != evidence_hash):
+                    errors.append(f"attempts[{index}] raw evidence hash mismatch")
+                if item.get("source") not in {"local_text", "local_html", "local_pdf", "existing_file", "pypdf", "paddleocr_vl", "deepseek_ocr_2"} and not item.get("source_url"):
+                    errors.append(f"attempts[{index}] provider source URL is missing")
+        if mode == "candidate_document":
+            raw_bindings = {
+                (item.get("raw_evidence_path") or item.get("source_copy_path"), item.get("raw_evidence_sha256") or item.get("source_copy_sha256"))
+                for item in attempts if isinstance(item, dict) and item.get("status") == "success"
+            }
+            evidence_records = [
+                result.get("identity_check", {}).get("evidence") if isinstance(result.get("identity_check"), dict) else None,
+                result.get("publication_date_evidence"),
+            ]
+            for label, evidence in zip(("identity", "publication date"), evidence_records):
+                if isinstance(evidence, dict) and (evidence.get("path"), evidence.get("sha256")) not in raw_bindings:
+                    errors.append(f"{label} evidence is not bound to a successful raw acquisition")
+    if result.get("status") == "success":
+        expected_file = registered_attempt.get("fulltext_output_file")
+        if result.get("file_path") != expected_file:
+            errors.append("file_path differs from registered fulltext output")
+        fulltext = _v7_file(workspace_root, expected_file, "normalized fulltext", errors)
+        if fulltext is not None:
+            if fulltext.suffix != ".md":
+                errors.append("normalized fulltext must be Markdown")
+            fulltext_bytes = fulltext.read_bytes()
+            if result.get("fulltext_sha256") != hashlib.sha256(fulltext_bytes).hexdigest():
+                errors.append("normalized fulltext hash mismatch")
+            try:
+                count = len(fulltext_bytes.decode("utf-8"))
+            except UnicodeError:
+                errors.append("normalized fulltext is not UTF-8")
+            else:
+                if result.get("char_count") != count or count == 0:
+                    errors.append("normalized fulltext char_count mismatch or empty")
+        if result.get("error_code") is not None or result.get("error") is not None:
+            errors.append("successful Fetch needs null error fields")
+    elif result.get("file_path") is not None:
+        errors.append("non-success Fetch file_path must be null")
+    if result.get("status") == "failed":
+        if not isinstance(result.get("error_code"), str) or not result["error_code"].strip():
+            errors.append("failed Fetch needs a nonempty error_code")
+        if not isinstance(result.get("error"), str) or not result["error"].strip():
+            errors.append("failed Fetch needs a nonempty error")
+        if result.get("fulltext_sha256") is not None or result.get("char_count") != 0:
+            errors.append("failed Fetch cannot claim normalized fulltext")
+    return errors
+
+
 def validate_target_application_identity(result: dict, errors: list[str], workspace_root: Path) -> None:
     fields = (
         "requested_application_number", "resolved_publication_number",
@@ -563,6 +826,13 @@ def validate_result(
     registered_attempt: dict | None = None,
     workflow_state: dict | None = None,
 ) -> list[str]:
+    if mode in {"candidate_document", "material_normalization"}:
+        if not workspace_root.is_absolute():
+            return ["workspace_root must be absolute"]
+        return _validate_v7_fetch(
+            result, mode, task_key, attempt_id, workspace_root.resolve(),
+            registered_attempt, workflow_state,
+        )
     errors: list[str] = []
     if not workspace_root.is_absolute():
         errors.append("workspace_root must be absolute")

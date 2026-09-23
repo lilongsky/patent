@@ -1,5 +1,40 @@
 # Direct Fetch Bootstrap
 
+## Contract-7 fresh-case initialization
+
+Use this section for new root-review cases. Resolve the case root from the
+current checkout's `workspace/<publication_number>` or a case path already
+explicitly selected for this task. The source file's parent, current working
+directory, and sibling files never determine the case root. For a new case,
+initialize only after confirming the exact target is a canonical CN A
+publication and no case state/history already exists:
+
+```sh
+python3 scripts/start_workflow_case.py \
+  --workspace-root "/absolute/path/to/workspace/CN123456789A" \
+  --publication-number CN123456789A
+```
+
+This creates a schema-3, contract-7 state. It refuses an existing case; do not
+use it as a reset or recovery command. Once the state exists, use
+[Coordinator Actions v7](coordinator-actions-v7.md): `inspect`, then
+`record-intent`, exact `register-material`/`register-candidate` actions as
+needed, and `start` for the target `fetch` with `mode: "target_patent"`.
+Pass the returned dispatch unchanged, then use `accept` with its exact
+`task_key` and `attempt_id`. After selected target Fetch, prepare the case's
+task information and continue with Feature and the ordinary source-priority
+retrieval pipeline. A direct user-provided candidate never substitutes for
+Search/Screen coverage. Read the v7 Fetch route in
+[`fetch-document/SKILL.md`](../../fetch-document/SKILL.md).
+
+The remaining detailed helper commands and `comparative_docs` / legacy support
+routes below describe the recorded contract-6 direct-Fetch procedure only.
+They are historical compatibility instructions; never use them to create or
+write a contract-7 case. V7 state changes always use
+`scripts/coordinator_action.py`.
+
+## Legacy contract-6 direct-Fetch procedure
+
 This is the coordinator-only input and Fetch bootstrap for a fresh review that
 names a target publication and may also name direct publication IDs, local
 files, or review support. After the target is selected and `task_info.json` is

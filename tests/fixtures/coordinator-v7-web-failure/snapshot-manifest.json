@@ -1,0 +1,14 @@
+{
+  "source": "/Users/longskyli/Desktop/Codex/patent/workspace/CN116541649A",
+  "purpose": "exact immutable service_failure replay inputs",
+  "files": {
+    "attempts/web_search_novelty_search/attempt_001/result.json": {
+      "sha256": "e3b7d0b37c60f074337ad7b67e4703bdba57bf93f02a736d5deaaf8fe1d0d25b",
+      "bytes": 1249
+    },
+    "attempts/web_search_novelty_search/attempt_001/evidence/q1.json": {
+      "sha256": "f1d725dbf2d3aede498aa1b0d102318917b6fe529f0e05c8bdff3cf723ffd205",
+      "bytes": 684
+    }
+  }
+}

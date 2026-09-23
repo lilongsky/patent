@@ -1,6 +1,14 @@
 # Registered external document
 
-Use this reference for `external_document` only.
+## V7 `candidate_document` with `doc_type: external`
+
+Use only the registered candidate and its exact resolved URL or supplied hash-bound source file. Preserve `source` provenance and the assigned single purpose. For a URL, resolve that exact URL and inspect its returned content; never construct or guess a URL from a title, repository name, owner, or domain. If a candidate is only a repository slug or other unresolved mention, do only the registered identity-resolution step; do not invent a URL, publication, or result. For local material, use only the dispatch's registered path and hash. Keep identity verification, complete readable text, and public availability date as separate checks. A page title, snippet, provider `published_at`, retrieval date, or repository name is not proof of publication identity or date. Report the source and any uncertainty faithfully; only a fully verified document can proceed to Compare.
+
+The v7 result keeps `mode: "candidate_document"`, `doc_type: "external"`, `fetch_contract_version: 7`, and the exact source/purpose/identity fields assigned by dispatch. A v7 candidate is not automatically NPL or prior art; the declared purpose and later Compare/Judge steps determine its use.
+
+## Legacy `external_document` mode
+
+Everything below this heading describes the recorded legacy `external_document` result contract, including its `external_doc_id`, `doc_task`, and WebSearch binding. Do not translate those legacy fields into a new v7 result.
 
 ## Validate the input
 

@@ -1,0 +1,125 @@
+{
+  "task_id": "CN116541649A",
+  "publication_number": "CN116541649A",
+  "patent_title": "一种基于电力统计数据的区域碳排放量核算方法",
+  "claims": [
+    {
+      "claim_number": 1,
+      "type": "independent",
+      "category": "method",
+      "text": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：包括如下步骤： 根据时间标尺获取一级区块对应的二级区块各电力消耗部门的第二电力负荷数据： 根据第二电力负荷数据计算得到一级区块各电力消耗部门的第一用电量统计数据； 根据时间标尺获取一级区块对应的碳排放量数据： 采用变系数面板数据回归模型对一级区块对应的碳排放量数据及对应的第一用电量统计数据进行拟合，得到时间标尺上的一级区块对应的变系数，得到变系数矩阵； 通过时间标尺上的一级区块对应的变系数与对应二级区块的第二电力负荷数据，计算二级区块对应的碳排放量数据。",
+      "depends_on": []
+    },
+    {
+      "claim_number": 2,
+      "type": "dependent",
+      "category": "method",
+      "text": "根据权利要求1所述的一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述根据时间标尺获取一级区块对应的二级区块各电力消耗部门的第二电力负荷数据，包括如下步骤： 以年为单位获取各一级区块对应的二级区块中各电力消耗部门的第二电力负荷数据； 获取第二电力负荷数据中的多重属性数据，根据碳能转换比对多重属性数据进行归类。",
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "claim_number": 3,
+      "type": "dependent",
+      "category": "method",
+      "text": "根据权利要求2所述的一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述第二电力负荷数据包括有产业电力负荷数据、区域电力负荷数据以及行业电力负荷数据。",
+      "depends_on": [
+        2
+      ]
+    },
+    {
+      "claim_number": 4,
+      "type": "dependent",
+      "category": "method",
+      "text": "根据权利要求3所述的一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述产业电力负荷数据的碳能转换比为产业年碳排放量与产业年生产总值的比值； 所述区域电力负荷数据的碳能转换比为区域年碳排放量与区域年生产总值的比值； 所述行业电力负荷数据的碳能转换比为行业年碳排放量与行业年生产总值的比值。",
+      "depends_on": [
+        3
+      ]
+    },
+    {
+      "claim_number": 5,
+      "type": "dependent",
+      "category": "method",
+      "text": "根据权利要求1所述的一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述根据第二电力负荷数据计算得到一级区块各电力消耗部门的第一用电量统计数据，包括如下步骤： 所述一级区块对应若干个二级区块；依次获取各个二级区块对应的各电力消耗部门的第二电力负荷数据，依据属性对获取的第二电力负荷数据进行归类后，进行累加得到隶属于一级区块各电力消耗部门的第一用电量统计数据。",
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "claim_number": 6,
+      "type": "dependent",
+      "category": "method",
+      "text": "根据权利要求1所述的一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述根据时间标尺获取一级区块对应的碳排放量数据，包括如下步骤： 根据各级区块对应的年度统计年鉴获取一级区块和二级区块对应的碳排放量数据；通过二级区块对一级区块的碳排放量数据进行修正得到碳排放量修正数据。",
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "claim_number": 7,
+      "type": "dependent",
+      "category": "method",
+      "text": "根据权利要求6所述的一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述通过二级区块对一级区块的碳排放量数据进行修正得到碳排放量数据，包括： 基于一级区块的碳排放量数据及其对应的二级区块的碳排放量数据对prophet预测模型进行训练得到碳排放预测模型； 通过训练好的碳排放预测模型获取年度碳排放预测值，取碳排放预测值和实际碳排放值的平均值作为碳排放量修正数据。",
+      "depends_on": [
+        6
+      ]
+    },
+    {
+      "claim_number": 8,
+      "type": "dependent",
+      "category": "method",
+      "text": "根据权利要求1所述的一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述固定效应面板数据变系数模型，公式如下： $$ C_{\\mathrm{it}}=P_{\\mathrm{it}}^{\\top}\\alpha(Z_{\\mathrm{it}})^{+}\\mu_{\\mathrm{it}}+\\varepsilon_{\\mathrm{it}},i=1,\\cdots,23;t=1,\\cdots,T; $$ 其中， $ P_{it} $ 为 $ \\lambda \\times 1 $ 维解释变量，即一级区块对应的 $ \\lambda $ 个电力消耗部门的用电数据， $ \\lambda $ 为电力消耗部门的个数，i 为一级区块的个数，t 为年份； $ C_{it} $ 是实值响应变量，即各一级区块的碳排放总量； $ Z_{it} $ 为协变量， $ \\mu_{it} $ 是个体的固定效应， $ \\varepsilon_{it} $ 为误差项。",
+      "depends_on": [
+        1
+      ]
+    },
+    {
+      "claim_number": 9,
+      "type": "dependent",
+      "category": "method",
+      "text": "根据权利要求1所述的一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述通过时间标尺上的一级区块对应的变系数与对应二级区块的第二电力负荷数据，计算二级区块对应的碳排放量数据，包括如下步骤： 根据固定效应面板数据变系数模型计算得到变系数矩阵分离出各一级区块的变系数时间序列 $ \\alpha(Z_{it}) $、个体固定效应 $ \\mu_{it} $与误差项 $ \\varepsilon_{it} $，构建适配各一级区块的固定效应面板数据变系数模型，将一级区块对应的二级区块的第二电力负荷数据输入固定效应面板数据变系数模型得到对应二级区块的碳排放量数据。",
+      "depends_on": [
+        1
+      ]
+    }
+  ],
+  "abstract": "",
+  "ipc_classifications": [],
+  "applicant_type": "unknown",
+  "priority_dates": [
+    "20230323"
+  ],
+  "filing_date": "20230323",
+  "publication_date": "20230804",
+  "prior_art_cutoff_date": "20230323",
+  "date_boundary_status": "confirmed",
+  "target_fetch": {
+    "task_key": "target_patent",
+    "attempt_id": "attempt_001",
+    "result_file": "attempts/target_patent/attempt_001/result.json",
+    "fulltext_file": "attempts/target_patent/attempt_001/fulltext.md",
+    "doc_id": "CN116541649A"
+  },
+  "claims_source": {
+    "fulltext_file": "attempts/target_patent/attempt_001/fulltext.md",
+    "fulltext_sha256": "b5ffb10ff451c9914de1e6b5b457d9b872c6879fd431a76162fa59cab4d9a31f",
+    "fulltext_char_count": 14258,
+    "section_start_line": 42,
+    "section_end_line": 91,
+    "section_boundary": "heading",
+    "claim_count": 9,
+    "claim_numbers": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "extraction": "numbered_claim_markers_v1",
+    "source_claim_count": 9
+  }
+}

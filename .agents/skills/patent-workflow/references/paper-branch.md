@@ -1,5 +1,15 @@
 # Paper Branch
 
+## v7 lifecycle boundary
+
+The paper-search and screening methods below remain the business method for paper work. For the nine-role v7 root-review chain, the coordinator registers paper rounds and starts `paper` / `pscreen` through [Coordinator Actions v7](coordinator-actions-v7.md); use the returned role inputs and named dispatch pointers, including the per-round prior results and current Paper-to-PScreen binding. The v7 Paper dispatch supplies `log_dir`, `known_paper_ids`, `known_dois`, `prior_art_cutoff_date`, `paper_call_ledger_version: 1`, and `paper_call_capture_version: 1`. Register only the attempt-local ledger, capture, and evidence manifest through `record_paper_artifacts`. Close through `close_paper_round` only after selected Paper/PScreen coverage and selected Fetch+Compare for every `need_fulltext` item; match explicit PScreen identity fields to the registered candidate, and require the v7 Fetch source hash to bind to that round's selected PScreen result. A coordinator-mode `failed_mcp_unavailable` result can be terminalized only through the separately validated `end_local_execution` path described in the action reference.
+
+Any legacy `--ops-json`, direct state transaction, manually fixed round count, or request for separate user permission before changing a default applies only to the legacy workflow path described by that instruction. In v7, the coordinator may adjust a default round/retry/source-order policy with a recorded reason; explicit user budgets, forbidden sources, stop instructions, provider limits, and evidence validators remain binding. Do not use legacy helpers to create or close a v7 Paper round.
+
+In v7 a coordinator executing a Paper or Fetch task uses the delegated role's method, tool capability actually present in its runtime, exact dispatch inputs, result schema, and acceptance gate. The legacy restrictions below against coordinator-side AMiner fallback, OCR, identity verification, or writing an F result apply to the legacy coordinator workflow; they do not remove the coordinator's authorized role takeover. A coordinator must still use the registered v7 attempt and may not fetch, normalize, or publish evidence outside that role route.
+
+The state field names, hand-written attempt registration, and legacy `paper_doc_task` / `NPL:` chain below describe contract-6 execution. A v7 paper candidate proceeds through the returned Paper/PScreen dispatch and registered `candidate_document` Fetch route; paper identity can be resolved through bibliographic metadata, and DOI is not a universal v7 prerequisite. Do not copy legacy state updates into a v7 case.
+
 论文 novelty 分支是否先执行由 `workflow_state.search_source_priority` 决定，不由 `feature.paper_search_recommended` 直接启停。论文 gap 分支则由当前 `gap_source_routes[gap_route_id]` 决定：route 的 `preferred="paper"` 时论文先行，`fallback="paper"` 时该 route 的专利来源受控终止后仍有缺口才启动论文。当前 v3 Feature 不输出 `paper_search_recommended`；整体来源顺序由 coordinator 按 `workflow-state.md` 的用户指示及 claim-only 来源信号解析。旧结果的 false 仅保留为历史建议，绝不表示禁用论文或决定 gap 顺序。
 
 论文分支不复用 `search/screen`；逻辑轮次登记在 state 的 `paper_rounds`，物理输出统一写入各自 `attempt_dir`。
@@ -13,7 +23,7 @@
 - 协调者启动 `paper` 前必须先在 `paper_rounds`、`tasks` 和 `running_tasks` 登记该轮 attempt；相同 `task_key + attempt_id` 不得重复启动。
 - `paper` 通过 shell/exec_command 执行 `mkdir -p` 创建任务指定的 `log_dir`，结果 JSON 仍写入任务指定路径；恢复规则统一遵守 `attempt-recovery.md`。
 - 搜索结果缺摘要时，`paper` 可用免费 `/api/paper/info` 补 `abstract_slice`。
-- `paper` 无法调用 AMiner MCP 时，协调者不得兜底调用 AMiner；该论文轮标记 `failed_mcp_unavailable` 并停止。
+- Legacy v6: `paper` 无法调用 AMiner MCP 时，协调者不得兜底调用 AMiner；该论文轮标记 `failed_mcp_unavailable` 并停止。In v7, if the coordinator takes over the Paper role, it follows that role's actual available tools and the v7 dispatch.
 - `pscreen` 不调用 AMiner，只读 enriched log 做摘要筛选。
 - 元数据筛选循环只消耗搜索和元数据，不启动 Anna、`fetch` 或 `compare`。
 
@@ -23,19 +33,19 @@ AMiner 检索词合同：`search_papers_pro` 的每次查询围绕一个稳定�
 
 `search_work_pending=true` 且当前 route 的 `preferred="paper"` 时，协调者必须先创建 `paper_search_goal: "gap_search"` 的论文轮；旧 `search_gap_exists=true` 仅兼容读取。`fallback="paper"` 时，则在该 route 的专利 gap 完成、失败、达到上限或受控终止后仍有检索方向时创建。任务消息和 `paper_rounds` 记录必须包含 `gap_route_id`，并传入该 route 冻结的 `base_docs`、`target_features`、`previous_a_result_files`、`known_paper_ids` 和 `known_dois`。不得以 `confirmed_partial=false`、`paper_search_recommended=false` 或整体 `search_source_priority` 跳过。
 
-论文来源必须先按本分支合同到达终态，才能进入 contract-6 的最后 WebSearch；WebSearch
+在 contract-6 路由中，论文来源必须先按本分支合同到达终态，才能进入 contract-6 的最后 WebSearch；WebSearch
 不得替代 `paper -> pscreen -> fetch -> compare`，也不得绕过被阻断的
 `manual_fulltext` barrier。论文和专利来源都终止后，若协调者维护的 gap
 `remaining_feature_ids` 仍非空，才按 [web-search-fallback.md](web-search-fallback.md)
 为该 route 登记独立的 web progress/round。论文的 DOI identity chain 保持不变；网页
 候选仍须走 exact URL Fetch 和 Compare。
 
-## 全文确认循环
+## Legacy contract-6 full-text confirmation loop
 
 `paper -> pscreen -> fetch -> compare -> paper_a_confirmation -> 下一轮 paper`
 
 - 只有 `pscreen.need_fulltext` 中 DOI 存在的论文，才能登记 `paper_doc_task`。
-- 每篇论文一个 `fetch` attempt。`fetch` 只能按 DOI 调 Anna，不得用标题、作者或关键词搜索 Anna；一次调用不得包含论文列表。
+- 每篇论文一个 `fetch` attempt。Legacy contract 6 的 `paper_doc_task` 只能按 DOI 调 Anna，不得用标题、作者或关键词搜索 Anna；一次调用不得包含论文列表。v7 的 registered `candidate_document` Fetch follows its own identity and source contract and does not require a DOI when metadata or an exact publication URL resolves the paper.
 - Anna 下载成功不等于全文成功；必须生成任务指定的不可变 F attempt，并通过论文身份校验后才能生成同一 attempt 的正式全文 artifact。
 - 论文逻辑证据 ID 固定为 `doc_id: "NPL:{external_doc_id}"`；物理路径由协调者分配，禁止把冒号拼入目录或文件名。
 - `compare` 只接收 `status: success` 且 `identity_check.status: passed` 的论文，参数包含 `doc_type: scholar_paper`、`doc_id`、`external_doc_id`、`source_round_id`、selected `h_result_file`、selected `f_result_file` 和新 attempt 的 `output_file`。
@@ -43,7 +53,7 @@ AMiner 检索词合同：`search_papers_pro` 的每次查询围绕一个稳定�
 - 只有 `compare` 全文确认仍有明确缺口且能指导下一轮论文检索，才创建下一轮 `paper`。
 - 不设计 `pscreen -> fetch -> compare` 的局部循环；`pscreen` 不能反复直接调 `fetch` / `compare`。
 
-## 人工全文断点
+## Legacy contract-6 manual-fulltext barrier
 
 单篇 `fetch` 失败时不得立即打断用户。协调者先完成其余可自动获取论文的 `fetch -> compare` 和仍有新增价值的后续论文检索轮次；自动路径完成或受控终止后，再同时检查：
 

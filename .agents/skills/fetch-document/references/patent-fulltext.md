@@ -1,6 +1,18 @@
 # Patent full text
 
-Use this reference for `target_patent` and `comparative_docs` only.
+## V7 `candidate_document` patent mode
+
+Use this route for a v7 prior-art candidate with `doc_type: "patent"`. Read only the registered candidate identity and the exact source, purpose, inputs, and paths supplied by dispatch. Preserve the original publication number and kind code; do not substitute a family member, sibling publication, or inferred document. For a material citation, keep its source material/candidate IDs, span, and quote as provenance. A direct ID or material citation does not imply a Search receipt or screening decision. Normal retrieval coverage still proceeds where required by the user's task.
+
+Acquire the exact publication's complete readable text from an allowed public source or an explicitly registered local full-text material. Verify the publication identity against the document itself or authoritative metadata, preserve observed bibliographic data, and record the public availability date only when supported by the source. A provider success, title-only match, candidate snippet, or OCR bridge success is not by itself a verified full text. Keep publication date distinct from filing/priority dates and retrieval time. If identity, completeness, or date remains uncertain, return an accurately scoped partial/unverified outcome and do not promote the text for Compare. The v7 result uses `mode: "candidate_document"`, `fetch_contract_version: 7`, and the exact identity/source/purpose fields from dispatch; `accept` applies the Fetch validator.
+
+## Target patent mode
+
+`target_patent` remains the separate source for the case's own claims. Follow the target identity and local-public-PDF checks below, and do not treat it as a prior-art candidate.
+
+## Legacy `comparative_docs` mode
+
+The `comparative_docs` fields, task names, and result schema below apply only to legacy attempts recorded in that mode. They do not define a new v7 candidate attempt.
 
 ## Validate the input
 

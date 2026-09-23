@@ -1,5 +1,37 @@
 # Patent Rounds
 
+## Contract-7 routing boundary
+
+For a contract-7 case, use [Coordinator Actions v7](coordinator-actions-v7.md) for
+round registration, attempts, executor binding, acceptance, policy updates, and
+state transitions. `intervene` with `kind: open_round` registers the round; its
+returned round and later `start` dispatch determine the exact role inputs and
+`retrieval_contract_version`. Follow the role-method requirements below when
+the dispatch selects the corresponding Search/Screen contract. Legacy helper
+commands, state layouts, and transaction steps below apply only to their
+recorded legacy version; they are not v7 write instructions.
+
+In v7, round, retry, and source-order settings are coordinator defaults, not
+extra user-approval gates. The coordinator may change a supported default with
+`intervene` / `adjust_default` and a recorded reason. An explicit user budget,
+forbidden source, or stop instruction remains binding. Provider range caps,
+attempt identity, exact evidence pointers and hashes, and role-specific result
+validators remain hard constraints.
+
+This reference contains several generations of retrieval methods. The outer
+workflow `contract_version` is distinct from a round's
+`retrieval_contract_version`: v7 may select a compatible Search/Screen method
+by the latter and retain that method's provider limits and evidence tests, but
+all v7 registration, counters/artifact receipts, attempts, acceptance, and
+state transitions use the v7 action/dispatch interface. Any old `--ops-json`,
+direct state transaction, `start_fetch_attempt.py`, or fixed legacy state
+layout described below is executable only for its recorded legacy workflow
+contract. The contract-6 `gap_source_routes` schema, fixed two-round route
+budget, one-WebSearch limit, and `user_instruction_skip_search` gate do not
+constrain v7: use registered v7 rounds and the currently recorded defaults.
+The separately routed [Web Search fallback](web-search-fallback.md) is a
+contract-6 route; it is not a v7 web-round adapter.
+
 每个专利检索轮次严格执行：`search -> 脚本分批 -> 并行 screen -> fetch -> compare`。Search 的必要扩容在发布前完成；发布后候选集固定。
 
 MiniMax WebSearch 不属于专利 round，也不改变该顺序。它只在本文件规定的
@@ -65,6 +97,14 @@ OPS 明确标记不可用的记录仍占 provider 位置。工具以 `unavailabl
 - `novelty_search` 和 `gap_search` 可并行，但各自完整执行 `search -> screen -> fetch -> compare`；`gap_search` 不替代 `novelty_search`，也不计入 novelty 的连续无进展终止计数。
 
 ## Novelty 终止
+
+For v7, determine stopping from validated Search/Screen/Compare evidence and
+the user's open obligations. Coverage and evidence-quality tests below remain
+relevant when their role contract is selected. The two-round stagnation and
+ten-round ceilings in the legacy criteria are historical contract-6 policy
+defaults, not v7 gates or extra user-confirmation requirements. In v7, use the
+recorded `round_limit` default, adjust it with a reason when the evidence plan
+requires it, and respect explicit user/provider bounds.
 
 任一满足可终止：
 

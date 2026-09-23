@@ -47,6 +47,51 @@ class RecoveryCheckpointTest(unittest.TestCase):
         state = {"revision": 7, "tasks": {"feature": task}, "running_tasks": running or []}
         (self.root / "workflow_state.json").write_text(json.dumps(state) + "\n", encoding="utf-8")
 
+    def write_v7_state(self, *, mode="coordinator", status="interrupted", runtime=None, marker=False, marker_executor=None):
+        executor = {"mode": mode, "execution_id": "exec-test-001"}
+        attempt = {
+            "attempt_id": "attempt_001",
+            "status": status,
+            "contract_version": 7,
+            "executor": executor,
+            "attempt_dir": "attempts/feature/attempt_001",
+            "output_file": "attempts/feature/attempt_001/result.json",
+            "input_files": ["task_info.json"],
+        }
+        if runtime is not None:
+            attempt.update(runtime)
+        task = {
+            "agent": "feature",
+            "status": "running" if status == "running" else status,
+            "selected_attempt": None,
+            "attempts": [attempt],
+        }
+        running_tasks = []
+        if marker:
+            running_marker = {
+                "task_key": "feature",
+                "agent": "feature",
+                "attempt_id": "attempt_001",
+                "attempt_dir": attempt["attempt_dir"],
+                "output_file": attempt["output_file"],
+                "input_files": attempt["input_files"],
+                "status": "running",
+                "contract_version": 7,
+                "executor": marker_executor if marker_executor is not None else executor,
+            }
+            if runtime is not None:
+                running_marker.update(runtime)
+            running_tasks.append(running_marker)
+        state = {
+            "schema_version": 3,
+            "contract_version": 7,
+            "revision": 8,
+            "tasks": {"feature": task},
+            "running_tasks": running_tasks,
+        }
+        (self.root / "workflow_state.json").write_text(json.dumps(state) + "\n", encoding="utf-8")
+        return state
+
     def test_continue_model_change_and_stage_failure_return_same_checkpoint(self):
         marker = {
             "task_key": "feature",
@@ -292,6 +337,69 @@ class RecoveryCheckpointTest(unittest.TestCase):
         candidate = result["interrupted_attempts"][0]
         self.assertFalse(candidate["recoverable"])
         self.assertIn("new attempt", candidate["recommendation"])
+
+    def test_v7_local_coordinator_execution_id_is_not_a_resumable_runtime(self):
+        attempt_dir = self.root / "attempts" / "feature" / "attempt_001"
+        attempt_dir.mkdir(parents=True)
+        (attempt_dir / "result.json").write_text(
+            '{"task_key":"feature","attempt_id":"attempt_001"}\n', encoding="utf-8"
+        )
+        self.write_v7_state(mode="coordinator")
+
+        result = RECOVERY.recovery_decision(self.root, trigger="continue")
+
+        self.assertEqual(result["decision"], "start_next_attempt")
+        candidate = result["interrupted_attempts"][0]
+        self.assertFalse(candidate["recoverable"])
+        self.assertIn("no resumable native session", candidate["reason"])
+        self.assertNotIn("runtime_task_id", candidate)
+        self.assertIn("new coordinator execution", candidate["recommendation"])
+
+    def test_v7_specialist_interrupted_attempt_requires_and_reuses_real_runtime_tuple(self):
+        attempt_dir = self.root / "attempts" / "feature" / "attempt_001"
+        attempt_dir.mkdir(parents=True)
+        runtime = {"runtime_task_id": "native-feature-001", "runtime_generation": 1}
+        self.write_v7_state(mode="specialist", runtime=runtime)
+
+        result = RECOVERY.recovery_decision(self.root, trigger="model-change")
+
+        self.assertEqual(result["decision"], "resume_interrupted")
+        candidate = result["recovery_candidates"][0]
+        self.assertEqual(candidate["action"], "resume_same_attempt")
+        self.assertEqual(candidate["runtime_task_id"], "native-feature-001")
+        self.assertEqual(candidate["runtime_generation"], 1)
+
+    def test_v7_coordinator_with_native_session_requires_exact_marker_executor(self):
+        runtime = {"runtime_task_id": "native-coordinator-session", "runtime_generation": 2}
+        self.write_v7_state(mode="coordinator", status="running", runtime=runtime, marker=True)
+
+        result = RECOVERY.recovery_decision(self.root, trigger="continue")
+
+        self.assertEqual(result["decision"], "reconcile_running")
+        self.assertEqual(result["running_tasks"][0]["executor"], {
+            "mode": "coordinator", "execution_id": "exec-test-001"
+        })
+        self.assertEqual(result["running_tasks"][0]["contract_version"], 7)
+
+    def test_v7_local_coordinator_running_marker_allows_no_native_binding(self):
+        self.write_v7_state(mode="coordinator", status="running", marker=True)
+
+        result = RECOVERY.recovery_decision(self.root, trigger="continue")
+
+        self.assertEqual(result["decision"], "reconcile_running")
+        self.assertEqual(result["running_tasks"][0]["executor"]["mode"], "coordinator")
+        self.assertNotIn("runtime_task_id", result["running_tasks"][0])
+
+    def test_v7_running_marker_rejects_executor_mismatch(self):
+        self.write_v7_state(
+            mode="coordinator", status="running", marker=True,
+            marker_executor={"mode": "specialist", "execution_id": "exec-test-001"},
+        )
+
+        result = RECOVERY.recovery_decision(self.root, trigger="continue")
+
+        self.assertEqual(result["decision"], "manual_recovery_required")
+        self.assertIn("executor identity", result["reason"])
 
 
 if __name__ == "__main__":

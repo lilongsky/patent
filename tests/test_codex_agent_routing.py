@@ -32,43 +32,38 @@ class CodexAgentRoutingTests(unittest.TestCase):
         self.assertEqual(list(AGENTS.glob("fallback-*.toml")), [])
 
         coordinator = tomllib.loads((AGENTS / "coordinator.toml").read_text())["developer_instructions"]
-        self.assertIn("ccLoad may deliberately degrade across models and providers", coordinator)
-        self.assertIn("never substitute a different role alias", coordinator)
+        shared = (ROOT / ".agents/skills/patent-workflow/references/agent-contract-v7.md").read_text()
+        self.assertIn("`patent.coordinator` 运行身份", coordinator)
+        self.assertIn("must not impersonate the specialist alias", shared)
+        self.assertIn("`patent.<role>` fixed", shared)
 
     def test_coordinator_routes_pdf_through_fetch_markdown_before_reading(self):
         coordinator = tomllib.loads((AGENTS / "coordinator.toml").read_text())["developer_instructions"]
+        skill = (ROOT / ".agents/skills/fetch-document/SKILL.md").read_text()
+        patent = (ROOT / ".agents/skills/fetch-document/references/patent-fulltext.md").read_text()
+        material = (ROOT / ".agents/skills/patent-workflow/references/material-intake-v7.md").read_text()
 
-        self.assertIn("PDF 输入门", coordinator)
-        self.assertIn("在任何实质阅读前必须先登记并调用单文献 `fetch` attempt", coordinator)
-        self.assertIn("不得用 `Read`、截图、页面渲染或图像阅读直接理解 PDF 正文", coordinator)
-        self.assertIn("`fulltext_output_file` 指向完整 Markdown artifact", coordinator)
-        self.assertIn("不得改为直接阅读 PDF 页面图片来绕过 Fetch 门", coordinator)
+        self.assertIn("direct-fetch-bootstrap.md", coordinator)
+        self.assertIn('mode: "candidate_document"', skill)
+        self.assertIn("User-provided local patent PDF", patent)
+        self.assertIn("identity", patent)
+        self.assertIn("PDF imports retain exact source bytes", material)
+        self.assertIn("one hash-bound registered material", skill)
 
     def test_review_support_documents_are_used_without_becoming_npl(self):
         project = (ROOT / "AGENTS.md").read_text()
-        coordinator = tomllib.loads((AGENTS / "coordinator.toml").read_text())["developer_instructions"]
-        fetch = tomllib.loads((AGENTS / "fetch.toml").read_text())["developer_instructions"]
-        search = tomllib.loads((AGENTS / "search.toml").read_text())["developer_instructions"]
-        judge = tomllib.loads((AGENTS / "judge.toml").read_text())["developer_instructions"]
-        report = tomllib.loads((AGENTS / "report.toml").read_text())["developer_instructions"]
+        shared = (ROOT / ".agents/skills/patent-workflow/references/agent-contract-v7.md").read_text()
+        intake = (ROOT / ".agents/skills/patent-workflow/references/material-intake-v7.md").read_text()
+        fetch = (ROOT / ".agents/skills/fetch-document/references/review-support-document.md").read_text()
+        report = (ROOT / ".agents/skills/patent-evidence-output/references/report-output.md").read_text()
 
-        self.assertIn("审查辅助材料分类", coordinator)
-        self.assertIn("review_support_documents", coordinator)
-        self.assertIn("不得因为它是 PDF、论文格式、标准、产品资料或技术说明就自动添加 `NPL:`", coordinator)
-        self.assertIn("消费者集合不是固定角色列表", coordinator)
-        self.assertIn("不限于 `search` / `judge` / `report`", coordinator)
-        self.assertNotIn("`search`、`judge` 和 `report` attempt 必须收到", coordinator)
-        self.assertIn("any specialist whose current task can materially use them", project)
-        self.assertIn("never a fixed role list", project)
-        self.assertIn("review_support_document", fetch)
-        self.assertIn("DOCUMENT_CLASSIFICATION_MISMATCH", fetch)
-        self.assertIn("review_support_files", search)
-        self.assertIn("review_support_files", judge)
-        self.assertIn("用户审查辅助材料", report)
-        self.assertIn("不能称为对比文件、NPL、公知常识或证据", report)
-        self.assertIn('scripts/check_report_draft.py --task "{workspace_root}" --report-file "{output_file}"', report)
-        self.assertIn("包括缺少“最终结论”章节", report)
-        self.assertIn("state=state, task_dir=workspace, strict=True", coordinator)
+        self.assertIn("does not automatically become prior art", project)
+        self.assertIn("does not become prior art, NPL, common-knowledge evidence", shared)
+        self.assertIn("`purposes` may contain several uses", intake)
+        self.assertIn("review_support_document` and legacy review-support records", intake)
+        self.assertIn("purpose does not establish publication identity", fetch)
+        self.assertIn("声明用途和实际辅助作用", report)
+        self.assertIn("不得据此声称特征已公开", report)
 
 
 if __name__ == "__main__":

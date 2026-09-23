@@ -46,10 +46,28 @@ STAGED_PATENT_PDF_RE = re.compile(r"^manual_inputs/patent_pdf/([0-9a-f]{64})\.pd
 STAGED_SUPPORT_RE = re.compile(
     r"^manual_inputs/review_support_document/([0-9a-f]{64})\.[a-z0-9]{1,10}$"
 )
-FETCH_MODES = frozenset({"target_patent", "comparative_docs", "review_support_document"})
+FETCH_MODES = frozenset({
+    "target_patent", "comparative_docs", "review_support_document",
+    "candidate_document", "material_normalization",
+})
 FETCH_INPUT_ORIGINS = frozenset({"screen_selected", "user_publication_id", "user_local_pdf"})
 TERMINAL_ATTEMPT_STATUSES = frozenset({"failed", "interrupted", "completed", "late_completed", "superseded"})
-STABLE_TASK_FIELDS = frozenset({"mode", "publication_number", "doc_id", "doc_type", "support_doc_id"})
+STABLE_TASK_FIELDS = frozenset({
+    "mode", "publication_number", "doc_id", "doc_type", "support_doc_id",
+    "fetch_contract_version", "identity_kind", "candidate_id", "source_candidate_id",
+    "source_material_id", "source", "purpose",
+})
+V7_PURPOSES = frozenset({"document_review", "novelty_search", "gap_search", "common_knowledge_evidence"})
+V7_PROVENANCE = frozenset({"user", "material_citation", "retrieval"})
+V7_DOC_TYPES = frozenset({"patent", "paper", "external"})
+V7_IDENTITY_KINDS = frozenset({
+    "publication_number", "doi", "url", "title", "identifier",
+    "citation_text", "repository_slug", "url_resolution",
+})
+V7_EXECUTOR_MODES = frozenset({"specialist", "coordinator"})
+EXECUTION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+V7_DOI_RE = re.compile(r"^10\.\d{4,9}/[^\s<>\"'{}|\\^`]+$", re.IGNORECASE)
+V7_URL_RE = re.compile(r"^https?://[^\s<>\"']+$", re.IGNORECASE)
 
 
 class FetchStartError(ValueError):
@@ -276,6 +294,263 @@ def _validate_target_pointer(state: dict[str, Any], publication: str) -> None:
         raise FetchStartError("target_patent task already has a selected Fetch attempt")
 
 
+def _candidate_document_metadata(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    fetch_contract_version: int | None,
+    executor: dict[str, Any] | None,
+    provenance: str | None,
+    source_material_id: str | None,
+    source_candidate_id: str | None,
+    source_round_id: str | None,
+    purpose: str | None,
+    doc_type: str | None,
+    doc_id: str | None,
+    identity_kind: str | None,
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """Validate and freeze one v7 candidate Fetch dispatch envelope."""
+    if fetch_contract_version != 7:
+        raise FetchStartError("candidate_document requires fetch_contract_version=7")
+    if not isinstance(executor, dict) or executor.get("mode") not in V7_EXECUTOR_MODES:
+        raise FetchStartError("v7 Fetch requires executor.mode specialist or coordinator")
+    execution_id = executor.get("execution_id")
+    if not isinstance(execution_id, str) or EXECUTION_ID_RE.fullmatch(execution_id) is None:
+        raise FetchStartError("v7 Fetch requires a safe executor.execution_id")
+    if set(executor) != {"mode", "execution_id"}:
+        raise FetchStartError("v7 executor accepts only mode and execution_id")
+    if provenance not in V7_PROVENANCE:
+        raise FetchStartError("v7 Fetch source provenance is invalid")
+    if not isinstance(source_material_id, str) or SHA256_RE.fullmatch(source_material_id) is None:
+        raise FetchStartError("v7 Fetch requires source_material_id SHA-256")
+    if not isinstance(source_candidate_id, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", source_candidate_id) is None:
+        raise FetchStartError("v7 Fetch requires a safe source_candidate_id")
+    if provenance == "retrieval":
+        if not isinstance(source_round_id, str) or not source_round_id.strip():
+            raise FetchStartError("retrieval Fetch requires its source_round_id")
+        source_round_id = _clean(source_round_id, "source_round_id")
+    elif source_round_id is not None:
+        raise FetchStartError("direct v7 Fetch source_round_id must be null")
+    if purpose not in V7_PURPOSES:
+        raise FetchStartError("v7 Fetch purpose is invalid")
+    if doc_type not in V7_DOC_TYPES:
+        raise FetchStartError("v7 Fetch doc_type must be patent, paper, or external")
+    if identity_kind not in V7_IDENTITY_KINDS:
+        raise FetchStartError("v7 Fetch identity_kind is invalid")
+    # An ambiguous observed value such as ``CN...A/B`` should be rejected as
+    # unresolved before applying the stricter syntax rule for one resolved
+    # publication number.  Check that the candidate is actually registered
+    # to this material before returning the more specific explanation.
+    coordination = state.get("coordination")
+    candidates = coordination.get("candidates") if isinstance(coordination, dict) else None
+    early_candidate = candidates.get(source_candidate_id) if isinstance(candidates, dict) else None
+    if (
+        isinstance(early_candidate, dict)
+        and early_candidate.get("material_id") == source_material_id
+        and early_candidate.get("candidate_kind") in {"ambiguous_publication", "unresolved_source_mention"}
+    ):
+        raise FetchStartError("ambiguous source candidate must be resolved before Fetch")
+    identity = _clean(doc_id, "doc_id") if doc_id is not None else None
+    if identity is None:
+        raise FetchStartError("v7 Fetch requires doc_id")
+    if identity_kind == "publication_number":
+        identity = _normalise_publication(identity, "doc_id")
+        if doc_type != "patent":
+            raise FetchStartError("publication_number identity requires doc_type patent")
+    elif identity_kind == "doi" and V7_DOI_RE.fullmatch(identity) is None:
+        raise FetchStartError("doi identity is not an exact DOI")
+    elif identity_kind in {"url", "url_resolution"} and V7_URL_RE.fullmatch(identity) is None:
+        raise FetchStartError("URL identity must be an exact HTTP(S) URL")
+
+    coordination = state.get("coordination")
+    candidates = coordination.get("candidates") if isinstance(coordination, dict) else None
+    materials = coordination.get("materials") if isinstance(coordination, dict) else None
+    candidate = candidates.get(source_candidate_id) if isinstance(candidates, dict) else None
+    material = materials.get(source_material_id) if isinstance(materials, dict) else None
+    if not isinstance(candidate, dict) or not isinstance(material, dict):
+        raise FetchStartError("v7 Fetch source candidate/material is not registered")
+    if candidate.get("material_id") != source_material_id:
+        raise FetchStartError("v7 source_candidate_id does not belong to source_material_id")
+    if candidate.get("provenance", material.get("source_type")) != provenance:
+        raise FetchStartError("v7 Fetch provenance does not match registered candidate")
+    expected_round = candidate.get("source_round_id")
+    if provenance == "retrieval" and expected_round != source_round_id:
+        raise FetchStartError("v7 retrieval source_round_id does not match candidate")
+    if provenance != "retrieval" and expected_round is not None:
+        raise FetchStartError("direct v7 candidate must have null source_round_id")
+    candidate_kind = candidate.get("candidate_kind")
+    if candidate_kind in {"ambiguous_publication", "unresolved_source_mention"}:
+        raise FetchStartError("ambiguous source candidate must be resolved before Fetch")
+    if candidate.get("disposition") in {"irrelevant", "out_of_scope", "duplicate"}:
+        raise FetchStartError("candidate disposition does not permit a new Fetch")
+    observed = candidate.get("observed_identity")
+    if not isinstance(observed, dict):
+        raise FetchStartError("registered candidate lacks observed identity")
+    observed_kind, observed_value = observed.get("kind"), observed.get("value")
+    direct_kinds = {"publication_number", "doi", "url"}
+    if identity_kind in direct_kinds:
+        matches_observed = observed_kind == identity_kind and observed_value == identity
+        if identity_kind == "publication_number" and isinstance(observed_value, str):
+            try:
+                matches_observed = _normalise_publication(observed_value) == identity
+            except FetchStartError:
+                matches_observed = False
+        resolution = candidate.get("identity_resolution")
+        resolved = resolution.get("resolved_identity") if isinstance(resolution, dict) else None
+        resolved_value = resolved.get("value") if isinstance(resolved, dict) else resolved
+        if not matches_observed and resolved_value != identity:
+            raise FetchStartError("v7 Fetch identity must match its observed or resolved candidate identity")
+    elif identity_kind in {"title", "citation_text"}:
+        if doc_type != "paper" or candidate_kind not in {"title", "citation_text"}:
+            raise FetchStartError("title-based metadata resolution is only valid for paper candidates")
+        if observed_value != identity:
+            resolution = candidate.get("identity_resolution")
+            resolved = resolution.get("resolved_identity") if isinstance(resolution, dict) else None
+            resolved_value = resolved.get("value") if isinstance(resolved, dict) else resolved
+            if resolved_value != identity:
+                raise FetchStartError("paper title/citation text must match the registered observation")
+    elif identity_kind == "repository_slug":
+        if doc_type != "external" or candidate_kind != "url_resolution" or observed_value != identity:
+            raise FetchStartError("repository slug resolution must match the registered external lead")
+    elif identity_kind == "identifier":
+        if observed_kind != "identifier" or observed_value != identity:
+            resolution = candidate.get("identity_resolution")
+            resolved = resolution.get("resolved_identity") if isinstance(resolution, dict) else None
+            resolved_value = resolved.get("value") if isinstance(resolved, dict) else resolved
+            if resolved_value != identity:
+                raise FetchStartError("opaque identifier must match its observation or resolved identity")
+    else:
+        raise FetchStartError("this candidate has no dispatchable identity kind")
+    resolution_attempt = (
+        (doc_type == "paper" and identity_kind in {"title", "citation_text", "identifier"})
+        or (doc_type == "external" and identity_kind == "repository_slug")
+    )
+    if provenance == "material_citation" and candidate.get("disposition") != "proceed" and not resolution_attempt:
+        raise FetchStartError("material citation must be explicitly marked proceed before Fetch")
+
+    source = {
+        "provenance": provenance,
+        "source_material_id": source_material_id,
+        "source_candidate_id": source_candidate_id,
+        "source_round_id": source_round_id,
+    }
+    request = {
+        "task_key": f"fetch_candidate_{source_candidate_id}",
+        "mode": "candidate_document",
+        "candidate_id": source_candidate_id,
+        "source_candidate_id": source_candidate_id,
+        "purpose": purpose,
+        "doc_type": doc_type,
+        "doc_id": identity,
+        "identity_kind": identity_kind,
+    }
+    try:
+        role_io = UPDATER.WORKFLOW_V7.derive_role_io(root, state, "fetch", request)
+    except (ValueError, OSError, KeyError) as exc:
+        raise FetchStartError(f"v7 Fetch role inputs are invalid: {exc}") from exc
+    # Provenance belongs to the candidate's route.  The material record's
+    # source_type describes how the material entered the case.
+    role_io["source"] = source
+    metadata = {
+        "mode": "candidate_document",
+        "contract_version": 7,
+        "fetch_contract_version": 7,
+        "executor": dict(executor),
+        "source": source,
+        "source_candidate_id": source_candidate_id,
+        "source_material_id": source_material_id,
+        "candidate_id": source_candidate_id,
+        "purpose": purpose,
+        "doc_type": doc_type,
+        "doc_id": identity,
+        "identity_kind": identity_kind,
+        "role_io": role_io,
+        "selected_inputs": role_io["selected_inputs"],
+    }
+    return metadata, role_io, list(role_io["input_files"])
+
+
+def _material_normalization_metadata(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    fetch_contract_version: int | None,
+    executor: dict[str, Any] | None,
+    source_material_id: str | None,
+    purpose: str | None,
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """Prepare a Fetch/OCR normalization task without publication identity."""
+    if fetch_contract_version != 7:
+        raise FetchStartError("material_normalization requires fetch_contract_version=7")
+    if not isinstance(executor, dict) or executor.get("mode") not in V7_EXECUTOR_MODES:
+        raise FetchStartError("v7 normalization requires executor.mode specialist or coordinator")
+    execution_id = executor.get("execution_id")
+    if not isinstance(execution_id, str) or EXECUTION_ID_RE.fullmatch(execution_id) is None:
+        raise FetchStartError("v7 normalization requires a safe executor.execution_id")
+    if set(executor) != {"mode", "execution_id"}:
+        raise FetchStartError("v7 executor accepts only mode and execution_id")
+    if purpose != "document_review":
+        raise FetchStartError("material normalization purpose must be document_review")
+    if not isinstance(source_material_id, str) or SHA256_RE.fullmatch(source_material_id) is None:
+        raise FetchStartError("material_normalization requires source_material_id SHA-256")
+    coordination = state.get("coordination")
+    materials = coordination.get("materials") if isinstance(coordination, dict) else None
+    material = materials.get(source_material_id) if isinstance(materials, dict) else None
+    if not isinstance(material, dict):
+        raise FetchStartError("material_normalization source material is not registered")
+    relative, full = _relative_path(
+        root, material.get("path") or material.get("staged_path"), "source material path"
+    )
+    path = _regular_file(root, relative, "source material")
+    digest = _sha256(path, "source material")
+    if material.get("sha256") != digest or digest != source_material_id:
+        raise FetchStartError("material_normalization source hash does not match registered material")
+    provenance = material.get("source_type")
+    if provenance not in V7_PROVENANCE:
+        raise FetchStartError("material source provenance is invalid")
+    source_round_id = material.get("source_round_id") if provenance == "retrieval" else None
+    if provenance == "retrieval" and (not isinstance(source_round_id, str) or not source_round_id.strip()):
+        raise FetchStartError("retrieval normalization requires its source_round_id")
+    if provenance != "retrieval" and material.get("source_round_id") is not None:
+        raise FetchStartError("direct material normalization source_round_id must be null")
+    source = {
+        "provenance": provenance,
+        "source_material_id": source_material_id,
+        "source_candidate_id": None,
+        "source_round_id": source_round_id,
+    }
+    input_binding = {
+        "kind": "material",
+        "material_id": source_material_id,
+        "path": relative,
+        "sha256": digest,
+    }
+    task_key = f"normalize_material_{source_material_id[:16]}"
+    role_io = {
+        "input_files": [relative],
+        "selected_inputs": [input_binding],
+        "fetch_contract_version": 7,
+        "mode": "material_normalization",
+        "source": source,
+        "purpose": purpose,
+        "doc_type_hint": material.get("doc_type_hint"),
+    }
+    metadata = {
+        "mode": "material_normalization",
+        "contract_version": 7,
+        "fetch_contract_version": 7,
+        "executor": dict(executor),
+        "source": source,
+        "source_material_id": source_material_id,
+        "source_candidate_id": None,
+        "purpose": purpose,
+        "doc_type_hint": material.get("doc_type_hint"),
+        "role_io": role_io,
+        "selected_inputs": role_io["selected_inputs"],
+    }
+    return metadata, role_io, [relative]
+
+
 def _context(
     root: Path,
     state: dict[str, Any],
@@ -292,6 +567,13 @@ def _context(
         doc_id = metadata["doc_id"]
         family = f"fetch_{doc_id}"
         task_key = family
+    elif mode == "candidate_document":
+        candidate_id = metadata["source_candidate_id"]
+        family = f"fetch_candidate_{candidate_id}"
+        task_key = family
+    elif mode == "material_normalization":
+        task_key = f"normalize_material_{metadata['source_material_id'][:16]}"
+        family = task_key
     else:
         support_doc_id = metadata["support_doc_id"]
         family = f"fetch_support_{support_doc_id}"
@@ -346,6 +628,14 @@ def _build_registration(
     title: str | None,
     source_path: str | None,
     source_sha256: str | None,
+    fetch_contract_version: int | None,
+    executor: dict[str, Any] | None,
+    provenance: str | None,
+    source_material_id: str | None,
+    source_candidate_id: str | None,
+    purpose: str | None,
+    doc_type: str | None,
+    identity_kind: str | None,
 ) -> tuple[dict[str, Any], list[Path]]:
     if type(expected_revision) is not int or expected_revision < 0:
         raise FetchStartError("expected_revision must be a non-negative integer")
@@ -431,6 +721,36 @@ def _build_registration(
         if input_origin == "user_local_pdf":
             metadata["local_pdf_path"] = input_files[-1]
         metadata["task_id"] = task_id
+    elif mode == "candidate_document":
+        if any(value is not None for value in (publication_number, input_origin, local_pdf_path, batch_id, d_result_file, search_goal, support_doc_id, title, source_path, source_sha256)):
+            raise FetchStartError("candidate_document received legacy Fetch source arguments")
+        metadata, _role_io, input_files = _candidate_document_metadata(
+            root,
+            state,
+            fetch_contract_version=fetch_contract_version,
+            executor=executor,
+            provenance=provenance,
+            source_material_id=source_material_id,
+            source_candidate_id=source_candidate_id,
+            source_round_id=source_round_id,
+            purpose=purpose,
+            doc_type=doc_type,
+            doc_id=doc_id,
+            identity_kind=identity_kind,
+        )
+    elif mode == "material_normalization":
+        if any(value is not None for value in (publication_number, doc_id, input_origin, local_pdf_path, batch_id, d_result_file, search_goal, support_doc_id, title, source_path, source_sha256, provenance, source_candidate_id, doc_type, identity_kind)):
+            raise FetchStartError("material_normalization received publication identity/source arguments")
+        metadata, _role_io, input_files = _material_normalization_metadata(
+            root,
+            state,
+            fetch_contract_version=fetch_contract_version,
+            executor=executor,
+            source_material_id=source_material_id,
+            purpose=purpose,
+        )
+        if source_round_id is not None and source_round_id != metadata["source"]["source_round_id"]:
+            raise FetchStartError("material_normalization source_round_id does not match registered material")
     else:
         if support_doc_id is None or SUPPORT_DOC_ID_RE.fullmatch(support_doc_id) is None:
             raise FetchStartError("review_support_document requires a lowercase safe support_doc_id")
@@ -516,6 +836,9 @@ def _build_registration(
         "input_files": list(input_files),
         "status": "running",
     }
+    if metadata.get("contract_version") == 7:
+        marker["contract_version"] = 7
+        marker["executor"] = dict(metadata["executor"])
     created: list[Path] = []
     token = _token(context["task_key"])
 
@@ -526,6 +849,34 @@ def _build_registration(
             raise FetchStartError(f"expected revision {expected_revision}, found {locked.get('revision')!r}")
         if mode == "target_patent":
             _validate_target_pointer(locked, metadata["publication_number"])
+        elif mode == "candidate_document":
+            locked_metadata, _locked_io, _locked_files = _candidate_document_metadata(
+                root,
+                locked,
+                fetch_contract_version=fetch_contract_version,
+                executor=executor,
+                provenance=provenance,
+                source_material_id=source_material_id,
+                source_candidate_id=source_candidate_id,
+                source_round_id=source_round_id,
+                purpose=purpose,
+                doc_type=doc_type,
+                doc_id=doc_id,
+                identity_kind=identity_kind,
+            )
+            if locked_metadata != metadata:
+                raise FetchStartError("candidate Fetch source changed before atomic registration")
+        elif mode == "material_normalization":
+            locked_metadata, _locked_io, _locked_files = _material_normalization_metadata(
+                root,
+                locked,
+                fetch_contract_version=fetch_contract_version,
+                executor=executor,
+                source_material_id=source_material_id,
+                purpose=purpose,
+            )
+            if locked_metadata != metadata:
+                raise FetchStartError("normalization material changed before atomic registration")
         locked_tasks = locked.get("tasks")
         locked_running = locked.get("running_tasks")
         if not isinstance(locked_tasks, dict) or not isinstance(locked_running, list) or any(not isinstance(item, dict) for item in locked_running):
@@ -551,6 +902,40 @@ def _build_registration(
                 {"op": "add", "path": f"/tasks/{token}/attempts/-", "value": attempt},
                 {"op": "replace", "path": f"/tasks/{token}/status", "value": "running"},
             ]
+        if mode == "candidate_document":
+            documents = locked.get("documents")
+            if not isinstance(documents, dict):
+                raise FetchStartError("v7 candidate Fetch requires state.documents object")
+            candidate_id = metadata["source_candidate_id"]
+            candidate_token = _token(candidate_id)
+            document = documents.get(candidate_id)
+            if document is None:
+                operations.append(
+                    {
+                        "op": "add",
+                        "path": f"/documents/{candidate_token}",
+                        "value": {
+                            "doc_id": metadata["doc_id"],
+                            "doc_type": metadata["doc_type"],
+                            "identity_kind": metadata["identity_kind"],
+                            "task_key": context["task_key"],
+                            "status": "fetch_running",
+                            "selected_f_attempt": None,
+                            "selected_result_file": None,
+                            "selected_fulltext_file": None,
+                            "source_candidate_id": candidate_id,
+                        },
+                    }
+                )
+            else:
+                if not isinstance(document, dict):
+                    raise FetchStartError("existing v7 document pointer is invalid")
+                if any(document.get(field) != metadata[field] for field in ("doc_id", "doc_type", "identity_kind", "task_key", "source_candidate_id")):
+                    raise FetchStartError("existing v7 document identity is immutable")
+                if any(document.get(field) is not None for field in ("selected_f_attempt", "selected_result_file", "selected_fulltext_file")):
+                    raise FetchStartError("v7 candidate already has a selected Fetch attempt")
+                if document.get("status") != "fetch_running":
+                    operations.append({"op": "replace", "path": f"/documents/{candidate_token}/status", "value": "fetch_running"})
         create_attempt_dir(root, context["attempt_dir"], created)
         operations.append({"op": "add", "path": "/running_tasks/-", "value": marker})
         return operations
@@ -589,6 +974,14 @@ def start_attempt(
     title: str | None = None,
     source_path: str | None = None,
     source_sha256: str | None = None,
+    fetch_contract_version: int | None = None,
+    executor: dict[str, Any] | None = None,
+    provenance: str | None = None,
+    source_material_id: str | None = None,
+    source_candidate_id: str | None = None,
+    purpose: str | None = None,
+    doc_type: str | None = None,
+    identity_kind: str | None = None,
 ) -> dict[str, Any]:
     state_path = _state_path(Path(state_value))
     payload, _mode = UPDATER.read_recovered_state(state_path)
@@ -612,6 +1005,14 @@ def start_attempt(
         title=title,
         source_path=source_path,
         source_sha256=source_sha256,
+        fetch_contract_version=fetch_contract_version,
+        executor=executor,
+        provenance=provenance,
+        source_material_id=source_material_id,
+        source_candidate_id=source_candidate_id,
+        purpose=purpose,
+        doc_type=doc_type,
+        identity_kind=identity_kind,
     )
     return context
 
@@ -641,6 +1042,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--title")
     parser.add_argument("--source-path")
     parser.add_argument("--source-sha256")
+    parser.add_argument("--fetch-contract-version", type=int)
+    parser.add_argument("--executor-mode", choices=sorted(V7_EXECUTOR_MODES))
+    parser.add_argument("--execution-id")
+    parser.add_argument("--provenance", choices=sorted(V7_PROVENANCE))
+    parser.add_argument("--source-material-id")
+    parser.add_argument("--source-candidate-id")
+    parser.add_argument("--purpose", choices=sorted(V7_PURPOSES))
+    parser.add_argument("--doc-type", choices=sorted(V7_DOC_TYPES))
+    parser.add_argument("--identity-kind", choices=sorted(V7_IDENTITY_KINDS))
     try:
         args = parser.parse_args(argv)
         result = start_attempt(
@@ -660,6 +1070,18 @@ def main(argv: list[str] | None = None) -> int:
             title=args.title,
             source_path=args.source_path,
             source_sha256=args.source_sha256,
+            fetch_contract_version=args.fetch_contract_version,
+            executor=(
+                {"mode": args.executor_mode, "execution_id": args.execution_id}
+                if args.executor_mode is not None or args.execution_id is not None
+                else None
+            ),
+            provenance=args.provenance,
+            source_material_id=args.source_material_id,
+            source_candidate_id=args.source_candidate_id,
+            purpose=args.purpose,
+            doc_type=args.doc_type,
+            identity_kind=args.identity_kind,
         )
     except (OSError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

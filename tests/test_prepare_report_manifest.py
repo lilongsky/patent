@@ -201,6 +201,29 @@ class PrepareReportManifestTest(unittest.TestCase):
             "novelty_conclusion": "not_novel",
             "inventive_step_conclusion": "not_applicable",
         })
+        self.assertIn(
+            {
+                "path": "attempts/judge/attempt_001/result.json",
+                "sha256": self._judge_hash(),
+            },
+            manifest["selected_evidence_manifest"],
+        )
+
+    def test_supports_v7_preflight_manifest_destination_without_changing_legacy_default(self) -> None:
+        base = {
+            "selected_evidence_manifest": [{"path": "task_info.json", "sha256": PREPARER.sha256_file(self.root / "task_info.json")}],
+            "judge_summary": {},
+        }
+        result = PREPARER.prepare_report_manifest(
+            self.root,
+            "attempt_002",
+            attempt_dir="attempts/report/attempt_002",
+            manifest_file="attempts/report/attempt_002/report.preflight.json",
+            base_manifest=base,
+        )
+        self.assertEqual(result["output_file"], "attempts/report/attempt_002/report.preflight.json")
+        self.assertTrue((self.root / result["output_file"]).is_file())
+        self.assertFalse((self.root / "attempts/report/attempt_002/report.json").exists())
 
     def test_does_not_modify_old_template_and_reuses_identical_output(self) -> None:
         base = {

@@ -1,4 +1,10 @@
-# Workflow State Contract
+# Workflow State and Legacy Compatibility
+
+## Current v7 state operations
+
+New cases use `schema_version: 3` and top-level `contract_version: 7`. All v7 state actions, attempt registration, acceptance, selection, and completion checks go through [Coordinator Actions v7](coordinator-actions-v7.md). This reference's detailed `workflow_state.json` fields, `--ops-json` examples, and helper sequences below describe earlier state contracts and are retained for read-only compatibility and migration review; do not apply them to v7 state. Existing v6 state is inspected through its recorded contract before any explicit migration, and active attempts must be resolved before migration. Old attempt bytes and version markers are preserved.
+
+# Legacy Workflow State Contract (contract 6 and earlier)
 
 `workflow_state.json` 是小型任务账本，只保存阶段、轮次、整体检索来源优先级、按实际缺口形成的 `gap_source_routes`、contract 6 的独立 `web_search_loops` / `web_search_rounds`、`coverage_gap_exists`、`search_work_pending`（旧 `search_gap_exists` 仍可读）、selected attempt 文件指针、独立的 `review_support_documents`、`fetch` / `compare` 状态、running tasks、重试计数、barrier、外部输入指纹和终止原因。
 

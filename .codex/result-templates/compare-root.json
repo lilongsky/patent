@@ -55,5 +55,7 @@
   "inventive_step_reason": "__REQUIRED__",
   "history_metadata": null,
   "web_history_contract_version": null,
-  "archive_evidence": null
+  "archive_evidence": null,
+  "source": null,
+  "purpose": null
 }

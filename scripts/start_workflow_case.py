@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Create the immutable initial state for one ordinary CN A case.
 
-This helper owns contract-6 case initialization only.  It does not register an
+This helper owns contract-7 case initialization only.  It does not register an
 agent attempt, dispatch a runtime, call a provider, or restart an existing
 case.  Once a state file exists, recovery/continuation helpers own all later
 writes.
@@ -13,6 +13,7 @@ import argparse
 import errno
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -28,6 +29,12 @@ WORKSPACE_NAME = "workspace"
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 RECOVERY_EXIT = 2
 VALIDATOR_PATH = Path(__file__).resolve().with_name("validate_workflow_contract.py")
+_V7_SPEC = importlib.util.spec_from_file_location(
+    "start_workflow_case_v7", Path(__file__).resolve().with_name("workflow_v7.py")
+)
+assert _V7_SPEC and _V7_SPEC.loader
+WORKFLOW_V7 = importlib.util.module_from_spec(_V7_SPEC)
+_V7_SPEC.loader.exec_module(WORKFLOW_V7)
 # The repository currently defines a revision for validation receipts, but no
 # separate workflow-state schema revision.  Keep that provenance explicit
 # until the state contract publishes its own revision constant.
@@ -156,10 +163,10 @@ def _existing_state(root: Path) -> bool:
 
 
 def _initial_state(publication: str) -> dict[str, Any]:
-    """Return the contract-6 state shape before target Fetch registration."""
+    """Return the contract-7 state shape before target Fetch registration."""
     return {
         "schema_version": 3,
-        "contract_version": 6,
+        "contract_version": 7,
         "validation_contract": _validation_contract(),
         "revision": 0,
         "task_id": publication,
@@ -215,6 +222,7 @@ def _initial_state(publication: str) -> dict[str, Any]:
         "tasks": {},
         "running_tasks": [],
         "barriers": {},
+        "coordination": WORKFLOW_V7.initial_coordination(),
     }
 
 

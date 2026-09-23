@@ -130,14 +130,6 @@ REQUIRED_MCP_TOOLS = {
         "mcp__aminer_mcp__search_papers_by_title",
         "mcp__aminer_mcp__get_paper_info",
     },
-    "fetch": {
-        "mcp__epo__get_patent_fulltext",
-        "mcp__annas__article_search",
-        "mcp__annas__article_download",
-        "mcp__PaddleOCR-VL__paddleocr_vl",
-        "mcp__DeepSeek-OCR-2__paddleocr_vl",
-        "mcp__web_history__check_web_history",
-    },
 }
 OUTPUT_IDENTITY_AGENTS = {
     "amendment-review", "feature", "search", "screen", "compare", "judge", "paper", "pscreen", "reply-review",
@@ -666,45 +658,34 @@ def validate_contract() -> list[str]:
 
     markers = {
         "AGENTS.md": [
-            "./scripts/start_patent_codex.sh",
-            ".codex/agents/coordinator.toml", "workspace_root", "selected pointers",
-            "MCP launchers bind only the caller root", "user_authorized_override", "attempt_copy", "manual_accept",
-            "any specialist whose current task can materially use them", "never a fixed role list",
+            "The top-level `coordinator` owns the current user intent",
+            "Keep ccLoad aliases `patent.<role>` fixed",
+            "The project's `.codex/config.toml` is the only Codex MCP registration source",
+            "Keep PatSnap retired: never re-enable its MCP, call its binary, or use its HTTP API",
+            "Engineering work on this checkout does not authorize changes to global MCP or CC Switch configuration",
+            "New attempts use `contract_version: 7`",
+            "Feature is claim-only; Search preserves raw receipts; Fetch verifies identity, full text, and public date",
         ],
         "coordinator": [
-            "task_key + attempt_id", "patent-workflow", "patent-evidence-output",
-            "reply-office-action.md", "scripts/prepare_agent_dispatch.py", "scripts/build_task_info.py",
-            "scripts/update_workflow_state.py", "禁止通过编辑操作或全量覆盖更新已有 state", "未加载对应 reference 不得写",
-            "selected 结果", "不得等待同轮其余", "不得在依赖任务仍为 running 时结束本轮",
-            "DOCUMENT_NAMESPACE_MISMATCH", "Codex subagent/thread", "validate_workflow_contract.py --task",
-            "validate_reply_round.py", "validate_reply_candidate.py", "--apply", "--expected-revision",
-            "--terminalize-runtime", "不得用通用 state patch 写 attempt/task status、selected pointer、round status",
-            "claim_anchor.py", "--task-key", "--attempt-id", "input_files", "artifact_files",
-            "claim_anchor_sha256", "--bind-claim-anchor", "协调者交付边界", "协调者绝对不得直接 unlink",
-            "start_reply_case_document_attempt.py", "start_reply_stage_attempt.py", "--verify", "--interrupt",
-            "不得手写 running marker", "不得用摘要代替", "feature_scope: \"claim_only\"",
-            "用户授权例外", "user_authorized_override", "attempt_copy", "manual_accept",
-            "review_support_document", "review_support_documents", "review_support_files", "消费者集合不是固定角色列表",
+            "## 使命", "## 最新用户意图与范围", "## 决策循环", "## 自治策略", "## 证据职责", "## 异常与交付",
+            "coordinator-actions-v7.md", "direct-fetch-bootstrap.md",
+            "PatSnap 保持退休", "不得伪造执行记录", "不得声称盲审",
+            "已完成的用户义务、未解阻塞、证据就绪状态", "回案答复、reply-review 与主动补正",
         ],
         ".agents/skills/patent-workflow/SKILL.md": [
-            "Coordinator-only", "references/workflow-state.md", "references/attempt-recovery.md",
-            "references/patent-rounds.md", "references/paper-branch.md", "references/reply-office-action.md",
-            "不得要求 subagent 加载",
+            "Coordinator-only", "references/agent-contract-v7.md", "references/workflow-state.md",
+            "references/attempt-recovery.md", "references/patent-rounds.md", "references/paper-branch.md",
+            "Load no coordinator reference into a specialist's context",
         ],
         ".agents/skills/patent-evidence-output/SKILL.md": [
             "references/external-prior-art.md", "references/common-knowledge.md",
-            "references/report-output.md", "Do not infer or auto-load",
+            "references/report-output.md", "Load only the reference required by the current decision",
+            "does not automatically add it to an external prior-art catalog",
         ],
         "fetch": [
-            "mode\": \"target_patent", "case_document", "workspace_root", "task_info.json",
-            "fetch-document", "SINGLE_DOCUMENT_TASK_REQUIRED", "DOCUMENT_NAMESPACE_MISMATCH",
-            "fetch_{doc_id}", "fetch_NPL_{external_doc_id}", "不得改写为绝对路径", "validation pending",
-            "mcp__PaddleOCR-VL__paddleocr_vl", "mcp__DeepSeek-OCR-2__paddleocr_vl",
-            "mcp__annas__article_download", "机器生成模板", "start_reply_case_document_attempt.py",
-            "CASE_DOCUMENT_ATTEMPT_UNREGISTERED", "--verify",
-            "review_support_document", "fetch_support_{support_doc_id}", "DOCUMENT_CLASSIFICATION_MISMATCH",
-            "mcp__web_history__check_web_history", "historical_trigger", "archive_snapshot",
-            "archive_snapshot_pdf_ocr", "archive_evidence", "ocr_bridge",
+            "mode: \"candidate_document\"", "material_normalization", "fetch-document",
+            "fetch_contract_version: 7", "source_candidate_id", "publication_date_evidence",
+            "fulltext_sha256", "target_patent", "不得补造 Search", "公开日期",
         ],
         ".agents/skills/fetch-document/SKILL.md": [
             "references/patent-fulltext.md", "references/paper-doi.md", "references/external-document.md",
@@ -753,10 +734,9 @@ def validate_contract() -> list[str]:
         "pscreen": ["NPL:paper_001", "不预先指定后续 F/A 物理路径", "CLAIM_ONLY_FEATURE_REQUIRED"],
         "paper": ["CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote"],
         "compare": [
-            "selected F", "source_result_file: null", "逐字继承 selected F", "d_result_file: null",
-            "每次调用只处理", "doc_id", "DOCUMENT_NAMESPACE_MISMATCH", "compare_{doc_id}",
-            "compare_NPL_{external_doc_id}", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote", "--publish-compare-attempt-draft",
-            "Historical body provenance", "markdown_sha256", "archive_snapshot_pdf_ocr",
+            "candidate_id", "source_candidate_id", "selected Fetch", "claim_quote",
+            "fulltext", "精确位置", "v6 及更早", "source_round_id",
+            "purpose", "identity",
         ],
         "feature": [
             "retrieval_contract_version", "retrieval_contract_version\": 3", "translation_variants_en", "机器翻译变体",
@@ -804,15 +784,13 @@ def validate_contract() -> list[str]:
             "search_source_priority", "gap_source_routes", "paper_a_confirmation", "不得等待同轮其余",
         ],
         "judge": [
-            "patent-evidence-output", "external-prior-art.md", "blocked_search_source_barrier", "禁止把 false 写成",
-            "selected precheck", "presumed_established", "普通", "basis_ids", "CLAIM_ONLY_FEATURE_REQUIRED", "claim_quote",
-            "review_support_files", "与本节外部现有技术完全分离", "web_history_contract_version",
-            "档案服务当时抓取网页的时间", "MCP 不判断技术相关性", "既有 Compare/Judge",
+            "法律判断", "selected Compare", "selected Feature", "claims_allowable",
+            "novelty_conclusion", "inventive_step_conclusion", "claim_quote",
         ],
         "report": [
-            "patent-evidence-output", "report-output.md", "feature_scope: \"claim_only\"", "claim_quote",
-            "review_support_files", "用户审查辅助材料", "review_support_manifest", "archive_evidence",
-            "OCR bridge", "Fetch retrieval time",
+            "agent-contract-v7.md", "report-output.md", "draft_file", "manifest",
+            "role_io.selected_inputs", "role_io.report_context.summary", "workflow_state.json", "不扫描目录",
+            "用户义务是否完成", "证据是否支持确定结论", "忠实呈现",
         ],
         ".agents/skills/patent-evidence-output/references/external-prior-art.md": [
             "只有非专利外部文献", "comparative_docs", "不得添加",
@@ -900,19 +878,58 @@ def validate_contract() -> list[str]:
             require(marker in text, f"{relative}: missing contract marker {marker!r}", errors)
 
     coordinator_text = active_text.get("coordinator", "")
-    require("ccLoad may deliberately degrade across models and providers" in coordinator_text, "coordinator: ccLoad fallback boundary missing", errors)
-    require("never substitute a different role alias" in coordinator_text, "coordinator: role alias boundary missing", errors)
+    shared_contract = read(".agents/skills/patent-workflow/references/agent-contract-v7.md")
+    public_invariants = read("AGENTS.md")
+    require("Keep ccLoad aliases `patent.<role>` fixed" in public_invariants, "AGENTS.md: fixed ccLoad role aliases are missing", errors)
+    require("never substitute another model alias" in shared_contract, "shared contract: specialist alias boundary is missing", errors)
+    require("retains its real `patent.coordinator` runtime identity" in shared_contract, "shared contract: coordinator takeover identity is missing", errors)
+    require("sole Codex MCP registration source" in shared_contract, "shared contract: project MCP ownership is missing", errors)
+    require("Engineering work on this checkout does not authorize changes to global MCP or CC Switch configuration" in public_invariants, "AGENTS.md: global MCP/CC Switch boundary is missing", errors)
+    require("use its HTTP API to bypass" in public_invariants, "AGENTS.md: retired PatSnap bypass boundary is missing", errors)
+    require("stop instruction remains binding" in shared_contract, "shared contract: user hard limits are missing", errors)
+
+    main_roles = {"feature", "search", "screen", "fetch", "compare", "judge", "report", "paper", "pscreen"}
+    for role in main_roles:
+        text = active_text.get(role, "")
+        require(
+            ".agents/skills/patent-workflow/references/agent-contract-v7.md" in text,
+            f"{role}: shared v7 permission/execution contract is not routed",
+            errors,
+        )
+    require("claim_only" in active_text.get("feature", ""), "feature: claim-only method was removed", errors)
+    require("raw receipt" in active_text.get("search", "").lower(), "search: provider receipt method was removed", errors)
+    require("公开日期" in active_text.get("fetch", ""), "fetch: publication-date verification was removed", errors)
+    require("direct_quote" in active_text.get("compare", ""), "compare: exact quotation method was removed", errors)
+    require("法律判断" in active_text.get("judge", ""), "judge: legal-assessment boundary was removed", errors)
+    require("忠实" in active_text.get("report", ""), "report: faithful-reporting duty was removed", errors)
+
+    fetch_role = active_text.get("fetch", "")
+    fetch_skill = read(".agents/skills/fetch-document/SKILL.md")
+    require("patent-fulltext.md" in fetch_role and "paper-doi.md" in fetch_role and "external-document.md" in fetch_role,
+            "fetch: candidate document methods are not routed by document type", errors)
+    require("material_normalization" in fetch_role and "candidate_document" in fetch_role,
+            "fetch: v7 candidate and material routes are missing", errors)
+    require("mcp_servers.epo" in read(".codex/config.toml") and "mcp_servers.annas" in read(".codex/config.toml")
+            and "mcp_servers.PaddleOCR-VL" in read(".codex/config.toml")
+            and "mcp_servers.DeepSeek-OCR-2" in read(".codex/config.toml"),
+            "fetch: registered EPO, Anna, and OCR capability routes are missing", errors)
+    require("ocr_cli_bridge.py" in fetch_skill and "mcp__web_history__check_web_history" in fetch_skill,
+            "fetch: OCR bridge or web-history method route is missing", errors)
+
     search_contract = active_text.get("search", "")
     require("mcp__patsnap-search-mcp__search_patents" not in search_contract, "search: retired PatSnap tool must not be in the live prompt", errors)
     require("compile-patsnap-suite" not in search_contract, "search: retired PatSnap compiler must not be in the live prompt", errors)
     require("--patsnap-query" not in search_contract, "search: retired PatSnap preflight must not be in the live prompt", errors)
-    require("历史 v3/P002 结果只由既有 validator 做只读校验" in search_contract, "search: historical read-only boundary is missing", errors)
+    require("历史 PatSnap/v3 结果只读兼容" in search_contract, "search: historical read-only boundary is missing", errors)
     require("patsnap" not in active_text.get("fetch", "").casefold(), "fetch: Fetch must remain free of PatSnap", errors)
 
-    for name in declared:
-        text = active_text.get(name, "")
-        for marker in ("task_key", "attempt_id", "output_file"):
-            require(marker in text, f".codex/agents/{name}.toml: missing attempt marker {marker!r}", errors)
+    project_mcp = tomllib.loads(read(".codex/config.toml")).get("mcp_servers", {})
+    require(
+        isinstance(project_mcp.get("patsnap-search-mcp"), dict)
+        and project_mcp["patsnap-search-mcp"].get("enabled") is False,
+        ".codex/config.toml: retired PatSnap MCP must remain disabled",
+        errors,
+    )
 
     for name in OUTPUT_IDENTITY_AGENTS:
         text = active_text.get(name, "")
@@ -2437,7 +2454,7 @@ def _validate_report_follow_up_search(
             errors,
         )
 
-def validate_report_markdown(path: Path, errors: list[str], *, state: dict | None = None, task_dir: Path | None = None, strict: bool = False) -> None:
+def validate_report_markdown(path: Path, errors: list[str], *, state: dict | None = None, task_dir: Path | None = None, strict: bool = False, manifest_path: Path | None = None) -> None:
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
@@ -2456,7 +2473,7 @@ def validate_report_markdown(path: Path, errors: list[str], *, state: dict | Non
         require(text.count("```") % 2 == 0, f"{path}: report contains an unclosed fenced code block", errors)
         unfenced = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
         require(unfenced.count("`") % 2 == 0, f"{path}: report contains an unclosed inline code span", errors)
-    manifest = path.with_name("report.json")
+    manifest = Path(manifest_path) if manifest_path is not None else path.with_name("report.json")
     proactive_report = _is_proactive_state(state)
     if proactive_report:
         require(manifest.is_file(), f"{path}: proactive report.json is required", errors)
@@ -3482,6 +3499,8 @@ def validate_compare_result(
     expected_h_result_file: object = None,
     expected_doc_type: str | None = None,
     expected_external_doc_id: object = None,
+    expected_source: Mapping[str, Any] | None = None,
+    expected_purpose: str | None = None,
     expected_history_metadata: Mapping[str, Any] | None = None,
 ) -> None:
     """Validate one Compare result against the selected claim-only Feature."""
@@ -3547,6 +3566,9 @@ def validate_compare_result(
         require(result.get("h_result_file") == expected_h_result_file, f"{result_path}: Compare h_result_file must bind selected source", errors)
         require(result.get("doc_type") == expected_doc_type, f"{result_path}: Compare doc_type must bind selected Fetch", errors)
         require(result.get("external_doc_id") == expected_external_doc_id, f"{result_path}: Compare external_doc_id must bind selected Fetch", errors)
+        if expected_source is not None:
+            require(result.get("source") == expected_source, f"{result_path}: v7 Compare source must bind selected Fetch provenance", errors)
+            require(result.get("purpose") == expected_purpose, f"{result_path}: v7 Compare purpose must bind selected Fetch", errors)
 
     feature_items = feature.get("atomic_features") if isinstance(feature, dict) else None
     feature_ids = [item.get("id") for item in feature_items if isinstance(item, dict)] if isinstance(feature_items, list) else []
@@ -3712,6 +3734,7 @@ def validate_judge_result(
     selected_feature_path: str | None = None,
     selected_feature_sha256: str | None = None,
     expected_history_evidence: list[dict[str, Any]] | None = None,
+    eligible_prior_art_doc_ids: set[str] | None = None,
 ) -> None:
     """Validate Judge references and per-claim conclusions without inventing them."""
     require(isinstance(task_info, dict), f"{result_path}: Judge requires selected task_info", errors)
@@ -3765,6 +3788,7 @@ def validate_judge_result(
         }
         compare_coverage[str(compare.get("doc_id"))] = {item for item in covered if isinstance(item, str)}
     all_compare_ids = [item for item in compare_ids if isinstance(item, str)]
+    eligible_ids = set(all_compare_ids) if eligible_prior_art_doc_ids is None else eligible_prior_art_doc_ids
     require(len(all_compare_ids) == len(set(all_compare_ids)), f"{result_path}: selected Compare doc_id values must be unique", errors)
     common_knowledge_id = "COMMON_KNOWLEDGE"
     common_evidence = result.get("common_knowledge_evidence", [])
@@ -3806,6 +3830,8 @@ def validate_judge_result(
                 f"{result_path}: documented COMMON_KNOWLEDGE evidence must be 1-3 unique selected Compare doc_ids",
                 errors,
             )
+            if documented_valid:
+                require(set(evidence) <= eligible_ids, f"{result_path}: documented COMMON_KNOWLEDGE cannot use an undated or ineligible document", errors)
             basic_valid = basic_valid and documented_valid
         elif ck_type == "obvious":
             obvious_valid = isinstance(evidence, str) and bool(evidence.strip())
@@ -3835,6 +3861,7 @@ def validate_judge_result(
             require(all(isinstance(item, str) for item in necessary), f"{result_path}: claim {claim_number} necessary_feature_ids must contain strings", errors)
             necessary = [item for item in necessary if isinstance(item, str)]
         refs = _valid_id_list(claim_result.get("compare_doc_ids"), set(all_compare_ids), f"{result_path}: claim {claim_number} compare_doc_ids", errors)
+        require(set(refs) <= eligible_ids, f"{result_path}: claim {claim_number} cannot adopt an undated or ineligible document as prior art", errors)
         rejection_type = claim_result.get("rejection_type")
         require(rejection_type in JUDGE_REJECTION_TYPES, f"{result_path}: claim {claim_number} rejection_type is invalid", errors)
         covered = set().union(*(compare_coverage.get(doc_id, set()) for doc_id in refs)) if refs else set()
@@ -4014,7 +4041,9 @@ def validate_judge_result(
         require(closest is None, f"{result_path}: no_prior_art cannot name a closest prior art", errors)
     elif global_type in {"novelty", "inventive_step"}:
         require(closest in all_compare_ids, f"{result_path}: closest_prior_art_id must reference a selected validated Compare", errors)
+        require(closest in eligible_ids, f"{result_path}: closest_prior_art_id must be temporally eligible prior art", errors)
     secondary = _valid_id_list(result.get("secondary_prior_art_ids"), set(all_compare_ids) | {common_knowledge_id}, f"{result_path}: secondary_prior_art_ids", errors)
+    require(set(secondary) - {common_knowledge_id} <= eligible_ids, f"{result_path}: secondary_prior_art_ids contain an undated or ineligible document", errors)
     require(closest not in secondary, f"{result_path}: closest_prior_art_id cannot also be secondary", errors)
     if global_type == "no_prior_art":
         require(not secondary, f"{result_path}: no_prior_art cannot name secondary prior art", errors)
@@ -4283,7 +4312,27 @@ def _compare_source_expectations(
     state: dict,
     fetched: dict,
     errors: list[str],
+    compare_attempt: dict | None = None,
 ) -> dict | None:
+    if fetched.get("mode") == "candidate_document":
+        source = fetched.get("source")
+        if not isinstance(source, Mapping) or source.get("provenance") not in {"user", "material_citation", "retrieval"}:
+            errors.append(f"{task_dir / 'workflow_state.json'}: v7 Compare source provenance is invalid")
+            return None
+        purpose = fetched.get("purpose")
+        if purpose not in {"document_review", "novelty_search", "gap_search", "common_knowledge_evidence"}:
+            errors.append(f"{task_dir / 'workflow_state.json'}: v7 Compare source purpose is invalid")
+            return None
+        return {
+            "source_round_id": source.get("source_round_id"),
+            "search_goal": None if purpose == "document_review" else purpose,
+            "d_result_file": None,
+            "h_result_file": None,
+            "doc_type": fetched.get("doc_type"),
+            "external_doc_id": None,
+            "source": dict(source),
+            "purpose": purpose,
+        }
     if fetched.get("mode") == "external_document" and isinstance(fetched.get("web_search_binding"), Mapping):
         binding = fetched["web_search_binding"]
         bound_file = binding.get("result_file")
@@ -4310,13 +4359,22 @@ def _compare_source_expectations(
             "external_doc_id": fetched.get("external_doc_id"),
         }
     if fetched.get("mode") == "comparative_docs":
+        legacy_direct = (
+            isinstance(compare_attempt, dict)
+            and compare_attempt.get("contract_version") == 7
+            and fetched.get("search_goal") == "user_provided"
+            and fetched.get("source_round_id") in {None, "user_provided"}
+            and fetched.get("input_origin") in {"user_publication_id", "user_local_pdf"}
+            and fetched.get("d_result_file") is None
+        )
         return {
-            "source_round_id": fetched.get("source_round_id"),
-            "search_goal": fetched.get("search_goal"),
+            "source_round_id": None if legacy_direct else fetched.get("source_round_id"),
+            "search_goal": None if legacy_direct else fetched.get("search_goal"),
             "d_result_file": fetched.get("d_result_file"),
             "h_result_file": None,
             "doc_type": "patent",
             "external_doc_id": None,
+            **({"source": {"provenance": "user", "source_material_id": None, "source_candidate_id": compare_attempt.get("candidate_id"), "source_round_id": None}, "purpose": "document_review"} if legacy_direct else {}),
         }
     if fetched.get("mode") != "paper_doi":
         errors.append(f"{task_dir / 'workflow_state.json'}: Compare selected Fetch mode is invalid")
@@ -4360,6 +4418,18 @@ def _validate_root_compare_namespace(
     if not isinstance(doc_id, str) or not doc_id:
         errors.append(f"{label}: selected Fetch doc_id is invalid")
         return None
+    if attempt.get("contract_version") == 7:
+        candidate_id = attempt.get("candidate_id")
+        if not isinstance(candidate_id, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", candidate_id) is None:
+            errors.append(f"{label}: v7 Compare candidate_id is invalid")
+            return None
+        expected_task_key = f"compare_candidate_{candidate_id}"
+        expected_dir = f"attempts/{expected_task_key.replace(':', '_')}/{attempt_id}"
+        expected_output = f"{expected_dir}/result.json"
+        require(task_key == expected_task_key, f"{label}: v7 Compare task_key candidate namespace mismatch", errors)
+        require(attempt.get("attempt_dir") == expected_dir, f"{label}: v7 Compare attempt_dir candidate namespace mismatch", errors)
+        require(attempt.get("output_file") == expected_output, f"{label}: v7 Compare output_file candidate namespace mismatch", errors)
+        return expected_output
     if fetched.get("mode") == "paper_doi":
         external_doc_id = fetched.get("external_doc_id")
         expected_task_key = f"compare_NPL_{external_doc_id}"
@@ -4471,7 +4541,7 @@ def validate_selected_compare_chain(
             errors,
             str(compare_path),
         ) if isinstance(compare.get("attempt_id"), str) else None
-        source = _compare_source_expectations(task_dir, state, fetched, errors) if isinstance(fetched, dict) else None
+        source = _compare_source_expectations(task_dir, state, fetched, errors, attempt if isinstance(attempt, dict) else None) if isinstance(fetched, dict) else None
         validate_compare_result(
             compare_path,
             compare,
@@ -4493,11 +4563,63 @@ def validate_selected_compare_chain(
             expected_h_result_file=source.get("h_result_file") if isinstance(source, dict) else None,
             expected_doc_type=source.get("doc_type") if isinstance(source, dict) else None,
             expected_external_doc_id=source.get("external_doc_id") if isinstance(source, dict) else None,
+            expected_source=source.get("source") if isinstance(source, dict) else None,
+            expected_purpose=source.get("purpose") if isinstance(source, dict) else None,
             expected_history_metadata=expected_history_metadata,
         )
         if len(errors) == before:
             compare_records.append((compare, str(compare_path.relative_to(task_dir)), sha256_file(compare_path)))
     return feature, feature_path, feature_hash, compare_records
+
+
+def _v7_eligible_prior_art_doc_ids(
+    task_dir: Path,
+    state: dict,
+    task_info: dict,
+    compares: list[tuple[dict, str, str]],
+    errors: list[str],
+) -> set[str]:
+    """Separate readable Compare inputs from documents eligible for legal use."""
+    cutoff = task_info.get("prior_art_cutoff_date")
+    eligible: set[str] = set()
+    tasks = state.get("tasks")
+    for compare, _path, _hash in compares:
+        doc_id = compare.get("doc_id")
+        if not isinstance(doc_id, str):
+            continue
+        compare_task = tasks.get(compare.get("task_key")) if isinstance(tasks, dict) else None
+        fetch_key = compare_task.get("source_fetch_task_key") if isinstance(compare_task, dict) else None
+        fetch_task = tasks.get(fetch_key) if isinstance(tasks, dict) and isinstance(fetch_key, str) else None
+        attempts = fetch_task.get("attempts") if isinstance(fetch_task, dict) else None
+        selected_id = fetch_task.get("selected_attempt") if isinstance(fetch_task, dict) else None
+        fetch_attempt = next(
+            (item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == selected_id),
+            None,
+        ) if isinstance(attempts, list) else None
+        if not isinstance(fetch_attempt, dict):
+            continue
+        result_file = resolve_under(task_dir, fetch_attempt.get("output_file"), "selected Fetch temporal source", errors)
+        fetched = load_json(result_file, errors) if result_file is not None else None
+        if not isinstance(fetched, dict):
+            continue
+        if fetch_attempt.get("contract_version") == 7:
+            if result_file is None or fetch_attempt.get("result_sha256") != sha256_file(result_file):
+                errors.append(f"{task_dir / 'workflow_state.json'}: v7 selected Fetch result hash changed before Judge")
+                continue
+        if fetched.get("mode") != "candidate_document":
+            eligible.add(doc_id)
+            continue
+        identity = fetched.get("identity_check")
+        date = fetched.get("publication_date")
+        if (
+            not isinstance(identity, dict) or identity.get("status") != "verified"
+            or fetched.get("publication_date_status") != "verified"
+            or not _v3_date(date) or not _v3_date(cutoff) or date >= cutoff
+            or (fetched.get("doc_type") == "external" and not isinstance(fetched.get("archive_evidence"), dict))
+        ):
+            continue
+        eligible.add(doc_id)
+    return eligible
 
 
 def validate_selected_judge_chain(
@@ -4542,6 +4664,7 @@ def validate_selected_judge_chain(
         selected_feature_path=str(feature_path.relative_to(task_dir)),
         selected_feature_sha256=feature_hash,
         expected_history_evidence=expected_history_evidence,
+        eligible_prior_art_doc_ids=_v7_eligible_prior_art_doc_ids(task_dir, state, task_info, compare_records, errors),
     )
 
 
@@ -11117,8 +11240,9 @@ def _running_attempt_context(
     *,
     label: str,
     allow_legacy_missing_input_files: bool = False,
+    official_result: bool = False,
 ) -> dict | None:
-    """Bind a draft to exactly one registered, still-running attempt.
+    """Bind a draft or published output to one registered running attempt.
 
     This helper deliberately reads only the supplied state and draft.  It does
     not repair missing metadata, register a result hash, select an attempt, or
@@ -11175,18 +11299,25 @@ def _running_attempt_context(
         f"{result_path}: {label} output_file must be the attempt-local result.json",
         errors,
     )
-    require(
-        result_path == expected_draft
-        and result_path != output_path
-        and not result_path.is_symlink(),
-        f"{result_path}: {label} draft must be the attempt-local result.preflight.json, not output_file",
-        errors,
-    )
-    require(
-        not output_path.exists(),
-        f"{result_path}: {label} output_file already exists",
-        errors,
-    )
+    if official_result:
+        require(
+            result_path == output_path and output_path.is_file() and not output_path.is_symlink(),
+            f"{result_path}: {label} official result must be the registered attempt-local result.json",
+            errors,
+        )
+    else:
+        require(
+            result_path == expected_draft
+            and result_path != output_path
+            and not result_path.is_symlink(),
+            f"{result_path}: {label} draft must be the attempt-local result.preflight.json, not output_file",
+            errors,
+        )
+        require(
+            not output_path.exists(),
+            f"{result_path}: {label} output_file already exists",
+            errors,
+        )
     require(
         task.get("status") == "running"
         and task.get("selected_attempt") is None
@@ -11456,6 +11587,7 @@ def _validate_compare_attempt_draft(
     result: dict,
     *,
     allow_legacy_missing_input_files: bool = False,
+    official_result: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     try:
@@ -11471,6 +11603,7 @@ def _validate_compare_attempt_draft(
         errors,
         label="Compare",
         allow_legacy_missing_input_files=allow_legacy_missing_input_files,
+        official_result=official_result,
     )
     if context is None:
         return errors
@@ -11502,7 +11635,7 @@ def _validate_compare_attempt_draft(
         errors,
         str(result_path),
     )
-    source = _compare_source_expectations(task_dir, state, fetched, errors)
+    source = _compare_source_expectations(task_dir, state, fetched, errors, attempt)
     task_info_path = task_dir / "task_info.json"
     feature_relative = str(feature_path.relative_to(task_dir))
     source_inputs: list[str] = []
@@ -11570,6 +11703,8 @@ def _validate_compare_attempt_draft(
         expected_h_result_file=source.get("h_result_file") if isinstance(source, dict) else None,
         expected_doc_type=source.get("doc_type") if isinstance(source, dict) else None,
         expected_external_doc_id=source.get("external_doc_id") if isinstance(source, dict) else None,
+        expected_source=source.get("source") if isinstance(source, dict) else None,
+        expected_purpose=source.get("purpose") if isinstance(source, dict) else None,
     )
     return errors
 
@@ -11596,11 +11731,13 @@ def _validate_judge_attempt_draft(
     state: dict,
     task_info: dict,
     result: dict,
+    *,
+    official_result: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     context = _running_attempt_context(
         task_dir, state, result_path, result, "judge", errors,
-        label="Judge",
+        label="Judge", official_result=official_result,
     )
     if context is None:
         return errors
@@ -11640,6 +11777,7 @@ def _validate_judge_attempt_draft(
         selected_task_info_sha256=sha256_file(task_dir / "task_info.json"),
         selected_feature_path=str(feature_path.relative_to(task_dir)),
         selected_feature_sha256=feature_hash,
+        eligible_prior_art_doc_ids=_v7_eligible_prior_art_doc_ids(task_dir, state, task_info, compare_records, errors),
     )
     return errors
 

@@ -1,0 +1,49 @@
+{
+  "retrieval_contract_version": 1,
+  "task_key": "web_search:novelty_search",
+  "attempt_id": "attempt_001",
+  "round_id": "web_round_001",
+  "source": "web",
+  "search_goal": "novelty_search",
+  "gap_route_id": null,
+  "retrieval_target_feature_ids": [
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+    "F13",
+    "F14",
+    "F15",
+    "F16",
+    "F17",
+    "F18",
+    "F19",
+    "F20",
+    "F21"
+  ],
+  "prior_art_cutoff_date": "20230323",
+  "provider": "minimax",
+  "tool": "mcp__minimax__web_search",
+  "provider_status": "error",
+  "status": "failed",
+  "outcome": "service_failure",
+  "queries": [
+    {
+      "query_id": "q1",
+      "query": "varying-coefficient panel data regression fitting carbon emission electricity consumption primary block secondary block coefficient downscaling 变系数面板数据回归 电力统计 碳排放量 一级区块 二级区块 变系数矩阵",
+      "status": "failed",
+      "outcome": "service_failure",
+      "receipt_file": "attempts/web_search_novelty_search/attempt_001/evidence/q1.json",
+      "receipt_sha256": "f1d725dbf2d3aede498aa1b0d102318917b6fe529f0e05c8bdff3cf723ffd205",
+      "candidates": []
+    }
+  ]
+}

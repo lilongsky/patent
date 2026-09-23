@@ -1099,8 +1099,10 @@ class EPOV4RepairAcceptanceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="epo-v3-history-", dir="/private/tmp") as directory:
             root, _search, _screen = FIXTURES.m4_fixture(Path(directory), count=3)
             self.assertEqual(VALIDATOR.validate_task_workspace(root), [])
-            text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-            self.assertIn("Existing selected v2/v3 rounds remain readable", text)
+            shared_contract = ROOT / ".agents" / "skills" / "patent-workflow" / "references" / "agent-contract-v7.md"
+            text = shared_contract.read_text(encoding="utf-8")
+            self.assertIn("Existing attempts retain their recorded version", text)
+            self.assertIn("remain readable through their version-specific compatibility path", text)
 
 
 if __name__ == "__main__":

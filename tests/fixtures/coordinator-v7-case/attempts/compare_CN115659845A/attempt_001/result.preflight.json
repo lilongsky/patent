@@ -1,0 +1,547 @@
+{
+ "task_id": "CN116541649A",
+ "task_key": "compare_CN115659845A",
+ "attempt_id": "attempt_001",
+ "task_info_file": "task_info.json",
+ "task_info_sha256": "c04d42d29d6b5a0dace0ea3fda709fb4044e3efc9921dc47701c14d1d5cb715c",
+ "claims_sha256": "06a400d247794ecdb362e731bd24452172ef9270f5b293e277fc99ad9bd99699",
+ "feature_result_file": "attempts/feature/attempt_001/result.json",
+ "feature_result_sha256": "9474e0f30c276dfda938d122cb5f75e8640103723c52bbc716b3d7e607702d87",
+ "doc_id": "CN115659845A",
+ "a_result_file": "attempts/compare_CN115659845A/attempt_001/result.json",
+ "source_round_id": "user_provided",
+ "search_goal": "user_provided",
+ "d_result_file": null,
+ "h_result_file": null,
+ "doc_type": "patent",
+ "external_doc_id": null,
+ "selected_fulltext_file": "attempts/fetch_CN115659845A/attempt_001/fulltext.md",
+ "selected_fulltext_sha256": "cbc24c53b7308894c8d13bf458b0763bfcd95675d46327691de2591cac513f96",
+ "feature_found": true,
+ "confidence": 0.8,
+ "quote_from_text": "基于各行业企业历史用电及碳排放数据，对各个企业进行了企业画像和电碳关联分析",
+ "reasoning": "候选为企业画像加Apriori加多回归融合的企业级测算，无一二级区块层级、无变系数面板回归与系数矩阵、无碳能转换比与prophet修正，仅在电力数据获取、碳数据获取、一般回归拟合与碳排放推算四点构成上位部分公开，其余十七项缺失，各权利要求均有未公开必要特征。",
+ "matched_features": [],
+ "unmatched_features": [
+  "F2",
+  "F6",
+  "F7",
+  "F8",
+  "F9",
+  "F10",
+  "F11",
+  "F12",
+  "F13",
+  "F14",
+  "F15",
+  "F16",
+  "F17",
+  "F18",
+  "F19",
+  "F20",
+  "F21"
+ ],
+ "equivalent_features": [],
+ "partially_matched_features": [
+  "F1",
+  "F3",
+  "F4",
+  "F5"
+ ],
+ "feature_matrix": [
+  {
+   "feature_id": "F1",
+   "feature_text": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：包括如下步骤： 根据时间标尺获取一级区块对应的二级区块各电力消耗部门的第二电力负荷数据：",
+   "match_status": "partial",
+   "disclosure_location": "说明书[0025][0028]/权利要求1企业属性库及电力消耗数值",
+   "evidence_type": "faithful_summary",
+   "evidence_quote": "该文献获取企业历史生产数据及电力消耗数据并建立企业属性库，但未公开一级/二级区块、分部门第二电力负荷与时间标尺层级关系。",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "仅公开企业级电力数据获取上位概念，未公开区块层级与部门负荷逻辑拓扑。"
+  },
+  {
+   "feature_id": "F2",
+   "feature_text": " 根据第二电力负荷数据计算得到一级区块各电力消耗部门的第一用电量统计数据；",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开由二级负荷计算一级分部门用电统计的汇总关系"
+  },
+  {
+   "feature_id": "F3",
+   "feature_text": " 根据时间标尺获取一级区块对应的碳排放量数据：",
+   "match_status": "partial",
+   "disclosure_location": "说明书[0028][0031]/权利要求1企业历史生产及碳排放参考案例",
+   "evidence_type": "faithful_summary",
+   "evidence_quote": "该文献获取企业历史碳排放参考案例用于建模，但未公开按时间标尺获取一级区块碳排放量数据的区块层级限定。",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "仅公开企业历史碳排放数据获取，未公开一级区块时间标尺限定的对应关系。"
+  },
+  {
+   "feature_id": "F4",
+   "feature_text": " 采用变系数面板数据回归模型对一级区块对应的碳排放量数据及对应的第一用电量统计数据进行拟合，得到时间标尺上的一级区块对应的变系数，得到变系数矩阵；",
+   "match_status": "partial",
+   "disclosure_location": "说明书[0005]-[0007][0043]-[0046]/权利要求1规则子集回归函数",
+   "evidence_type": "faithful_summary",
+   "evidence_quote": "该文献用线性/多项式/指数等多种回归函数拟合电力与碳排放关系并融合，但未公开变系数面板数据回归模型、时间标尺变系数与变系数矩阵。",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "仅公开一般多回归拟合上位概念，未公开变系数面板回归与变系数矩阵。"
+  },
+  {
+   "feature_id": "F5",
+   "feature_text": " 通过时间标尺上的一级区块对应的变系数与对应二级区块的第二电力负荷数据，计算二级区块对应的碳排放量数据。",
+   "match_status": "partial",
+   "disclosure_location": "说明书[0006][0007][0054]-[0057]/权利要求1格式向量碳排放推测值",
+   "evidence_type": "faithful_summary",
+   "evidence_quote": "该文献根据格式向量计算目标案例碳排放推测值，但未公开用一级区块时间标尺变系数与二级区块第二电力负荷计算二级碳排放的下推关系。",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "仅公开由电力模型计算碳排放推测值的上位结果，未公开一级变系数下推二级的限定关系。"
+  },
+  {
+   "feature_id": "F6",
+   "feature_text": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述根据时间标尺获取一级区块对应的二级区块各电力消耗部门的第二电力负荷数据，包括如下步骤： 以年为单位获取各一级区块对应的二级区块中各电力消耗部门的第二电力负荷数据；",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开以年为单位获取一级/二级区块分部门第二电力负荷的限定"
+  },
+  {
+   "feature_id": "F7",
+   "feature_text": " 获取第二电力负荷数据中的多重属性数据，根据碳能转换比对多重属性数据进行归类。",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开多重属性按碳能转换比归类"
+  },
+  {
+   "feature_id": "F8",
+   "feature_text": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述第二电力负荷数据包括有产业电力负荷数据、区域电力负荷数据以及行业电力负荷数据。",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开产业/区域/行业三类负荷构成"
+  },
+  {
+   "feature_id": "F9",
+   "feature_text": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述产业电力负荷数据的碳能转换比为产业年碳排放量与产业年生产总值的比值；",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开产业碳能转换比为年排放与年产值之比"
+  },
+  {
+   "feature_id": "F10",
+   "feature_text": " 所述区域电力负荷数据的碳能转换比为区域年碳排放量与区域年生产总值的比值；",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开区域碳能转换比为年排放与年产值之比"
+  },
+  {
+   "feature_id": "F11",
+   "feature_text": " 所述行业电力负荷数据的碳能转换比为行业年碳排放量与行业年生产总值的比值。",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开行业碳能转换比为年排放与年产值之比"
+  },
+  {
+   "feature_id": "F12",
+   "feature_text": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述根据第二电力负荷数据计算得到一级区块各电力消耗部门的第一用电量统计数据，包括如下步骤： 所述一级区块对应若干个二级区块；",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开一级对应若干二级的层级关系"
+  },
+  {
+   "feature_id": "F13",
+   "feature_text": "依次获取各个二级区块对应的各电力消耗部门的第二电力负荷数据，依据属性对获取的第二电力负荷数据进行归类后，进行累加得到隶属于一级区块各电力消耗部门的第一用电量统计数据。",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开按属性归类后累加得一级统计"
+  },
+  {
+   "feature_id": "F14",
+   "feature_text": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述根据时间标尺获取一级区块对应的碳排放量数据，包括如下步骤： 根据各级区块对应的年度统计年鉴获取一级区块和二级区块对应的碳排放量数据；",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开按年度统计年鉴获取一二级碳排放数据"
+  },
+  {
+   "feature_id": "F15",
+   "feature_text": "通过二级区块对一级区块的碳排放量数据进行修正得到碳排放量修正数据。",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开以二级修正一级得修正数据"
+  },
+  {
+   "feature_id": "F16",
+   "feature_text": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述通过二级区块对一级区块的碳排放量数据进行修正得到碳排放量数据，包括： 基于一级区块的碳排放量数据及其对应的二级区块的碳排放量数据对prophet预测模型进行训练得到碳排放预测模型；",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开用一二级碳排放训练prophet得预测模型"
+  },
+  {
+   "feature_id": "F17",
+   "feature_text": " 通过训练好的碳排放预测模型获取年度碳排放预测值，取碳排放预测值和实际碳排放值的平均值作为碳排放量修正数据。",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开预测值与实际值取平均作修正数据"
+  },
+  {
+   "feature_id": "F18",
+   "feature_text": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述固定效应面板数据变系数模型，公式如下： $$ C_{\\mathrm{it}}=P_{\\mathrm{it}}^{\\top}\\alpha(Z_{\\mathrm{it}})^{+}\\mu_{\\mathrm{it}}+\\varepsilon_{\\mathrm{it}},i=1,\\cdots,23;t=1,\\cdots,T; $$",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开固定效应面板变系数模型公式"
+  },
+  {
+   "feature_id": "F19",
+   "feature_text": " 其中， $ P_{it} $ 为 $ \\lambda \\times 1 $ 维解释变量，即一级区块对应的 $ \\lambda $ 个电力消耗部门的用电数据， $ \\lambda $ 为电力消耗部门的个数，i 为一级区块的个数，t 为年份； $ C_{it} $ 是实值响应变量，即各一级区块的碳排放总量； $ Z_{it} $ 为协变量， $ \\mu_{it} $ 是个体的固定效应， $ \\varepsilon_{it} $ 为误差项。",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开该模型变量与效应定义"
+  },
+  {
+   "feature_id": "F20",
+   "feature_text": "一种基于电力统计数据的区域碳排放量核算方法，其特征在于：所述通过时间标尺上的一级区块对应的变系数与对应二级区块的第二电力负荷数据，计算二级区块对应的碳排放量数据，包括如下步骤： 根据固定效应面板数据变系数模型计算得到变系数矩阵分离出各一级区块的变系数时间序列 $ \\alpha(Z_{it}) $、个体固定效应 $ \\mu_{it} $与误差项 $ \\varepsilon_{it} $，",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开由变系数矩阵分离时间序列与效应并构建适配模型"
+  },
+  {
+   "feature_id": "F21",
+   "feature_text": "构建适配各一级区块的固定效应面板数据变系数模型，将一级区块对应的二级区块的第二电力负荷数据输入固定效应面板数据变系数模型得到对应二级区块的碳排放量数据。",
+   "match_status": "missing",
+   "disclosure_location": "",
+   "evidence_type": "none",
+   "evidence_quote": "",
+   "evidence_ref_feature_id": null,
+   "category_gap": null,
+   "reason": "未公开将二级负荷输入适配模型得二级碳排放"
+  }
+ ],
+ "claim_results": [
+  {
+   "claim_number": 1,
+   "necessary_feature_ids": [
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "matched_feature_ids": [],
+   "equivalent_feature_ids": [],
+   "partially_matched_feature_ids": [
+    "F1",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "unmatched_feature_ids": [
+    "F2"
+   ]
+  },
+  {
+   "claim_number": 2,
+   "necessary_feature_ids": [
+    "F6",
+    "F7",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "matched_feature_ids": [],
+   "equivalent_feature_ids": [],
+   "partially_matched_feature_ids": [
+    "F1",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "unmatched_feature_ids": [
+    "F6",
+    "F7",
+    "F2"
+   ]
+  },
+  {
+   "claim_number": 3,
+   "necessary_feature_ids": [
+    "F8",
+    "F6",
+    "F7",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "matched_feature_ids": [],
+   "equivalent_feature_ids": [],
+   "partially_matched_feature_ids": [
+    "F1",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "unmatched_feature_ids": [
+    "F8",
+    "F6",
+    "F7",
+    "F2"
+   ]
+  },
+  {
+   "claim_number": 4,
+   "necessary_feature_ids": [
+    "F9",
+    "F10",
+    "F11",
+    "F8",
+    "F6",
+    "F7",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "matched_feature_ids": [],
+   "equivalent_feature_ids": [],
+   "partially_matched_feature_ids": [
+    "F1",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "unmatched_feature_ids": [
+    "F9",
+    "F10",
+    "F11",
+    "F8",
+    "F6",
+    "F7",
+    "F2"
+   ]
+  },
+  {
+   "claim_number": 5,
+   "necessary_feature_ids": [
+    "F12",
+    "F13",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "matched_feature_ids": [],
+   "equivalent_feature_ids": [],
+   "partially_matched_feature_ids": [
+    "F1",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "unmatched_feature_ids": [
+    "F12",
+    "F13",
+    "F2"
+   ]
+  },
+  {
+   "claim_number": 6,
+   "necessary_feature_ids": [
+    "F14",
+    "F15",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "matched_feature_ids": [],
+   "equivalent_feature_ids": [],
+   "partially_matched_feature_ids": [
+    "F1",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "unmatched_feature_ids": [
+    "F14",
+    "F15",
+    "F2"
+   ]
+  },
+  {
+   "claim_number": 7,
+   "necessary_feature_ids": [
+    "F16",
+    "F17",
+    "F14",
+    "F15",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "matched_feature_ids": [],
+   "equivalent_feature_ids": [],
+   "partially_matched_feature_ids": [
+    "F1",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "unmatched_feature_ids": [
+    "F16",
+    "F17",
+    "F14",
+    "F15",
+    "F2"
+   ]
+  },
+  {
+   "claim_number": 8,
+   "necessary_feature_ids": [
+    "F18",
+    "F19",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "matched_feature_ids": [],
+   "equivalent_feature_ids": [],
+   "partially_matched_feature_ids": [
+    "F1",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "unmatched_feature_ids": [
+    "F18",
+    "F19",
+    "F2"
+   ]
+  },
+  {
+   "claim_number": 9,
+   "necessary_feature_ids": [
+    "F20",
+    "F21",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "matched_feature_ids": [],
+   "equivalent_feature_ids": [],
+   "partially_matched_feature_ids": [
+    "F1",
+    "F3",
+    "F4",
+    "F5"
+   ],
+   "unmatched_feature_ids": [
+    "F20",
+    "F21",
+    "F2"
+   ]
+  }
+ ],
+ "d1_candidate_strength": "low",
+ "distinguishing_features_if_d1": [
+  "F2",
+  "F6",
+  "F7",
+  "F8",
+  "F9",
+  "F10",
+  "F11",
+  "F12",
+  "F13",
+  "F14",
+  "F15",
+  "F16",
+  "F17",
+  "F18",
+  "F19",
+  "F20",
+  "F21"
+ ],
+ "novelty_destroyed": false,
+ "inventive_step_concern": false,
+ "inventive_step_reason": "候选对象与模型路线均不同，未给出向分级区块变系数面板核算组合的启示，分级下推与矩阵分离等区别特征不易想到。",
+ "history_metadata": null,
+ "web_history_contract_version": null,
+ "archive_evidence": null
+}

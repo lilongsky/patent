@@ -32,6 +32,7 @@ _SECURITY_SPEC.loader.exec_module(SECURITY)
 PUBLICATION_RE = re.compile(r"^CN\d+A$")
 ATTEMPT_ID_RE = re.compile(r"^attempt_\d{3}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+EXECUTION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 TRIGGERS = {"continue", "model-change", "stage-failure"}
 DRAFT_NAME = "result.preflight.json"
 TRACKING_NAME = "result.preflight.state.json"
@@ -146,7 +147,36 @@ def _running_markers(state: dict[str, Any]) -> tuple[list[dict[str, Any]], str |
             if field in attempt or field in marker:
                 if field not in attempt or field not in marker or attempt.get(field) != marker.get(field):
                     return [], f"running_tasks[{index}] {field} does not match its attempt"
-        markers.append({"index": index, "task_key": task_key, "attempt_id": attempt_id})
+        if attempt.get("contract_version") == 7:
+            executor = attempt.get("executor")
+            if (
+                marker.get("contract_version") != 7
+                or not isinstance(executor, dict)
+                or executor.get("mode") not in {"specialist", "coordinator"}
+                or not isinstance(executor.get("execution_id"), str)
+                or EXECUTION_ID_RE.fullmatch(executor["execution_id"]) is None
+                or marker.get("executor") != executor
+            ):
+                return [], f"running_tasks[{index}] v7 executor identity does not match its attempt"
+            attempt_runtime_fields = {
+                field for field in ("runtime_task_id", "runtime_generation") if field in attempt
+            }
+            marker_runtime_fields = {
+                field for field in ("runtime_task_id", "runtime_generation") if field in marker
+            }
+            if attempt_runtime_fields != marker_runtime_fields or len(attempt_runtime_fields) == 1:
+                return [], f"running_tasks[{index}] has an incomplete v7 runtime binding"
+            runtime = _runtime_pair(attempt)
+            if executor["mode"] == "specialist" and runtime is None:
+                return [], f"running_tasks[{index}] specialist lacks a real runtime binding"
+            if attempt_runtime_fields and runtime is None:
+                return [], f"running_tasks[{index}] runtime binding is invalid"
+        markers.append({
+            "index": index,
+            "task_key": task_key,
+            "attempt_id": attempt_id,
+            **({"contract_version": 7, "executor": attempt["executor"]} if attempt.get("contract_version") == 7 else {}),
+        })
 
     # Every running attempt needs exactly one marker.  This catches a state
     # that would otherwise look resumable while silently losing a worker.
@@ -247,13 +277,36 @@ def _inspect_interrupted_attempt(
         reasons.append("task already has a selected attempt")
     if task_key in running_task_keys:
         reasons.append("task has an active running marker")
+    is_v7 = attempt.get("contract_version") == 7
+    executor = attempt.get("executor") if is_v7 else None
+    local_coordinator = (
+        is_v7
+        and isinstance(executor, dict)
+        and executor.get("mode") == "coordinator"
+        and "runtime_task_id" not in attempt
+        and "runtime_generation" not in attempt
+    )
+    if is_v7:
+        if (
+            not isinstance(executor, dict)
+            or executor.get("mode") not in {"specialist", "coordinator"}
+            or not isinstance(executor.get("execution_id"), str)
+            or EXECUTION_ID_RE.fullmatch(executor["execution_id"]) is None
+        ):
+            reasons.append("v7 executor identity is invalid")
+        elif local_coordinator:
+            # A local coordinator execution has no native session to resume.
+            # Its execution_id is an audit identity, not a runtime identifier.
+            reasons.append("local coordinator execution has no resumable native session")
+        elif executor.get("mode") == "specialist" and _runtime_pair(attempt) is None:
+            reasons.append("v7 specialist lacks a real runtime binding")
     paths = _safe_attempt_paths(root, attempt)
     if paths is None:
         reasons.append("attempt paths are invalid")
     runtime = _runtime_pair(attempt)
     if runtime is not None:
         result.update({"runtime_task_id": runtime[0], "runtime_generation": runtime[1]})
-    else:
+    elif not local_coordinator:
         reasons.append("runtime tuple is unavailable")
 
     if not reasons and paths is not None:
@@ -359,7 +412,11 @@ def _inspect_interrupted_attempt(
                             })
     if not result["recoverable"]:
         result["reason"] = "; ".join(dict.fromkeys(reasons)) or "interrupted attempt is not recoverable"
-        result["recommendation"] = "create a new attempt with a new runtime; preserve this attempt and its files"
+        result["recommendation"] = (
+            "preserve this attempt and its files, then create a new attempt with a new coordinator execution"
+            if local_coordinator
+            else "create a new attempt with a new runtime; preserve this attempt and its files"
+        )
     return result
 
 

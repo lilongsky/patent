@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import stat
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
@@ -160,6 +161,26 @@ def _source_terminal(value: object) -> bool:
     return isinstance(value, str) and value in TERMINAL_STATUSES
 
 
+def _preceding_sources(state: Mapping[str, Any], source_order: object = None) -> tuple[str, ...]:
+    """Use a frozen v7 order; contract 6 retains its original web-last gate."""
+    if state.get("contract_version") != 7:
+        return ("patent", "paper")
+    if source_order is None:
+        policy = state.get("coordination", {}).get("policy", {})
+        defaults = policy.get("defaults", {}) if isinstance(policy, Mapping) else {}
+        source_order = defaults.get("source_order", ["patent", "paper", "web"]) if isinstance(defaults, Mapping) else None
+    if not isinstance(source_order, list) or len(source_order) != 3 or set(source_order) != {"patent", "paper", "web"}:
+        return ("patent", "paper")
+    return tuple(source_order[:source_order.index("web")])
+
+
+def _novelty_source_loop(state: Mapping[str, Any], source: str) -> Mapping[str, Any] | None:
+    field = "search_loops" if source == "patent" else "paper_search_loops"
+    loops = state.get(field)
+    loop = loops.get("novelty_search") if isinstance(loops, Mapping) else None
+    return loop if isinstance(loop, Mapping) else None
+
+
 def _raw_field(value: object, key: str) -> object | None:
     """Find a provider field in the public raw response, shallow or nested."""
 
@@ -288,7 +309,7 @@ def _running_downstream_tasks(tasks: object) -> list[str]:
     return running
 
 
-def _novelty_web_eligible(state: Mapping[str, Any]) -> bool:
+def _novelty_web_eligible(state: Mapping[str, Any], source_order: object = None) -> bool:
     loops = state.get("search_loops")
     paper_loops = state.get("paper_search_loops")
     web_loops = state.get("web_search_loops")
@@ -297,14 +318,16 @@ def _novelty_web_eligible(state: Mapping[str, Any]) -> bool:
     web = web_loops.get("novelty_search") if isinstance(web_loops, Mapping) else None
     if not isinstance(patent, Mapping) or not isinstance(paper, Mapping) or not isinstance(web, Mapping):
         return False
-    if not (_source_terminal(patent.get("status")) and _source_terminal(paper.get("status"))):
+    preceding = _preceding_sources(state, source_order)
+    if any(not _source_terminal(source.get("status")) for source in (patent if name == "patent" else paper for name in preceding)):
         return False
-    # A terminal Web loop is immutable.  ``not_needed`` remains eligible for
-    # this calculation because the state may have mislabeled an unsatisfied
-    # target; the coverage and pending-work checks below decide whether that
-    # label is actually justified.  Completed/failed/blocked rounds cannot be
-    # started again.
-    if web.get("status") in {"completed", "failed", "blocked"}:
+    # Completed Web evidence ends this source. A v7 failed/blocked loop may
+    # point to a fresh round after a recorded changed-strategy retry; the old
+    # round and its receipts remain immutable. ``not_needed`` is checked
+    # against actual unresolved targets below.
+    if web.get("status") == "completed" or (
+        state.get("contract_version") != 7 and web.get("status") in {"failed", "blocked"}
+    ):
         return False
     # A completed source advertises an incomplete novelty search by its
     # controlled termination reason or explicit coverage flag.  A pending
@@ -328,8 +351,16 @@ def _novelty_web_eligible(state: Mapping[str, Any]) -> bool:
         source.get("termination_reason") in incomplete_reasons
         or source.get("coverage_complete") is False
         or source.get("coverage_gap_exists") is True
-        for source in (patent, paper)
+        for source in (patent if name == "patent" else paper for name in preceding)
     )
+    if state.get("contract_version") == 7 and not preceding:
+        tasks = state.get("tasks")
+        selected_feature = isinstance(tasks, Mapping) and any(
+            isinstance(task, Mapping) and task.get("agent") == "feature" and task.get("selected_attempt")
+            for task in tasks.values()
+        )
+        if selected_feature:
+            return True
     return bool(incomplete or state.get("coverage_gap_exists") is True or state.get("search_work_pending") is True)
 
 
@@ -367,6 +398,7 @@ def _gap_web_eligible(
     state: Mapping[str, Any] | None = None,
     *,
     task_dir: Path | None = None,
+    source_order: object = None,
 ) -> bool:
     # The authoritative case-level flag closes every route when no actual
     # search work remains.  ``search_gap_exists`` is read only for legacy
@@ -383,13 +415,15 @@ def _gap_web_eligible(
     if not isinstance(progress, Mapping):
         return False
     # As with novelty, a bare ``not_needed`` marker cannot hide a remaining
-    # target.  Explicit user skip is handled below; an actually terminal Web
-    # round remains immutable and is never started again.
-    if progress.get("web") in {"completed", "failed", "blocked"}:
+    # target. Explicit user skip is handled below; a terminal round is never
+    # restarted, although v7 can register a new round after a typed failure.
+    if progress.get("web") == "completed" or (
+        not isinstance(state, Mapping) or state.get("contract_version") != 7
+    ) and progress.get("web") in {"failed", "blocked"}:
         return False
     if route.get("completion_reason") in {"covered_by_preferred_source", "user_instruction_skip_search"}:
         return False
-    return _source_terminal(progress.get("paper")) and _source_terminal(progress.get("patent"))
+    return all(_source_terminal(progress.get(source)) for source in _preceding_sources(state or {}, source_order))
 
 
 def _web_start_eligible(
@@ -398,6 +432,7 @@ def _web_start_eligible(
     route_id: object,
     *,
     task_dir: Path | None = None,
+    source_order: object = None,
 ) -> bool:
     """Return whether a new Web round still has an actual target.
 
@@ -409,12 +444,12 @@ def _web_start_eligible(
     """
 
     if goal == "novelty_search":
-        return _novelty_web_eligible(state)
+        return _novelty_web_eligible(state, source_order)
     if goal != "gap_search" or not isinstance(route_id, str):
         return False
     routes = state.get("gap_source_routes")
     route = routes.get(route_id) if isinstance(routes, Mapping) else None
-    return isinstance(route, Mapping) and _gap_web_eligible(route, state, task_dir=task_dir)
+    return isinstance(route, Mapping) and _gap_web_eligible(route, state, task_dir=task_dir, source_order=source_order)
 
 
 def web_terminal_attempt_is_round_closure(
@@ -618,21 +653,20 @@ def _validate_loop(
             "novelty WebSearch cannot be not_needed while an actual target remains",
         )
     if status == "running":
-        source_loops = []
-        patent_loops = state.get("search_loops")
-        paper_loops = state.get("paper_search_loops")
-        for container in (patent_loops, paper_loops):
-            item = container.get(goal) if isinstance(container, Mapping) else None
-            if isinstance(item, Mapping):
-                source_loops.append(item)
+        current_round = rounds.get(pointer) if isinstance(pointer, str) else None
+        order = current_round.get("source_order") if isinstance(current_round, Mapping) else None
+        preceding = _preceding_sources(state, order)
+        source_loops = [_novelty_source_loop(state, name) for name in preceding]
         _require(
-            len(source_loops) == 2 and all(_source_terminal(item.get("status")) for item in source_loops),
+            all(isinstance(item, Mapping) and _source_terminal(item.get("status")) for item in source_loops),
             errors,
             loop_label,
-            "WebSearch started before patent and paper sources were terminal",
+            ("WebSearch started before preceding sources were terminal"
+             if state.get("contract_version") == 7
+             else "WebSearch started before patent and paper sources were terminal"),
         )
         _require(
-            _web_start_eligible(state, goal, None),
+            _web_start_eligible(state, goal, None, source_order=order),
             errors,
             loop_label,
             "WebSearch started without an actual unsatisfied target",
@@ -661,12 +695,14 @@ def _validate_round(
             round_state.get("gap_route_id"),
             label,
             errors,
+            source_order=round_state.get("source_order"),
         )
         _require(
             _web_start_eligible(
                 state,
                 round_state.get("search_goal"),
                 round_state.get("gap_route_id"),
+                source_order=round_state.get("source_order"),
             ),
             errors,
             label,
@@ -727,15 +763,25 @@ def _validate_round(
             loops = state.get("web_search_loops")
             loop = loops.get("novelty_search") if isinstance(loops, Mapping) else None
             if isinstance(loop, Mapping):
-                _require(loop.get("round_id") == round_id, errors, label, "novelty web round is not bound to web_search_loops.novelty_search")
-                _require(loop.get("status") == status, errors, label, "novelty web round status does not match its loop")
+                historical_failed = (
+                    state.get("contract_version") == 7 and status in {"failed", "blocked"}
+                    and loop.get("round_id") != round_id
+                )
+                if not historical_failed:
+                    _require(loop.get("round_id") == round_id, errors, label, "novelty web round is not bound to web_search_loops.novelty_search")
+                    _require(loop.get("status") == status, errors, label, "novelty web round status does not match its loop")
         elif goal == "gap_search":
             routes = state.get("gap_source_routes")
             route_id = round_state.get("gap_route_id")
             route = routes.get(route_id) if isinstance(routes, Mapping) else None
             progress = route.get("source_progress") if isinstance(route, Mapping) else None
             if isinstance(progress, Mapping):
-                _require(progress.get("web") == status, errors, label, "gap web round status does not match route web progress")
+                historical_failed = (
+                    state.get("contract_version") == 7 and status in {"failed", "blocked"}
+                    and route.get("web_round_id") != round_id
+                )
+                if not historical_failed:
+                    _require(progress.get("web") == status, errors, label, "gap web round status does not match route web progress")
 
 
 def _selected_feature_ids(task_dir: Path, state: Mapping[str, Any], errors: list[str]) -> set[str]:
@@ -784,6 +830,8 @@ def _validate_source_barrier(
     route_id: object,
     label: str,
     errors: list[str],
+    *,
+    source_order: object = None,
 ) -> None:
     """Reject WebSearch while source or downstream document work is active."""
 
@@ -799,26 +847,20 @@ def _validate_source_barrier(
             routes = state.get("gap_source_routes")
             route = routes.get(route_id) if isinstance(routes, Mapping) else None
             progress = route.get("source_progress") if isinstance(route, Mapping) else None
+            preceding = _preceding_sources(state, source_order)
             _require(
                 isinstance(progress, Mapping)
-                and _source_terminal(progress.get("paper"))
-                and _source_terminal(progress.get("patent")),
-                errors,
-                label,
-                "gap WebSearch requires terminal paper and patent route progress",
+                and all(_source_terminal(progress.get(source)) for source in preceding),
+                errors, label, ("gap WebSearch requires terminal preceding route sources"
+                                if state.get("contract_version") == 7
+                                else "gap WebSearch requires terminal paper and patent route progress"),
             )
     else:
-        source_loops: list[Mapping[str, Any]] = []
-        for field in ("search_loops", "paper_search_loops"):
-            loops = state.get(field)
-            loop = loops.get(goal) if isinstance(loops, Mapping) and isinstance(goal, str) else None
-            if isinstance(loop, Mapping):
-                source_loops.append(loop)
+        preceding = _preceding_sources(state, source_order)
+        source_loops = [_novelty_source_loop(state, source) for source in preceding]
         _require(
-            len(source_loops) == 2 and all(_source_terminal(loop.get("status")) for loop in source_loops),
-            errors,
-            label,
-            "WebSearch requires terminal patent and paper source loops",
+            all(isinstance(loop, Mapping) and _source_terminal(loop.get("status")) for loop in source_loops),
+            errors, label, "WebSearch requires terminal preceding source loops",
         )
     barriers = state.get("barriers")
     manual = barriers.get("manual_fulltext") if isinstance(barriers, Mapping) else None
@@ -903,6 +945,54 @@ def _validate_receipt(
         # receipt to make it pass.
         pass
     return dict(receipt)
+
+
+def is_local_missing_credential_result(
+    task_dir: Path, attempt: Mapping[str, Any], result: Mapping[str, Any],
+) -> bool:
+    """Prove that the sole query failed locally before any provider call.
+
+    This narrow compatibility path preserves the original missing-key result
+    bytes, which predate v7's provider_calls_used field. Other service errors
+    require an explicit counted call.
+    """
+    if (result.get("provider_status") != "error" or result.get("status") != "failed"
+            or result.get("outcome") != "service_failure"):
+        return False
+    queries = result.get("queries")
+    if not isinstance(queries, list) or len(queries) != 1 or not isinstance(queries[0], Mapping):
+        return False
+    query = queries[0]
+    relative = query.get("receipt_file")
+    registered = attempt.get("artifact_files")
+    if (query.get("status") != "failed" or query.get("outcome") != "service_failure"
+            or query.get("candidates") != [] or not isinstance(registered, list)
+            or relative not in registered):
+        return False
+    errors: list[str] = []
+    path = _safe_relative(task_dir, relative, "missing credential receipt", errors)
+    attempt_dir = _safe_relative(task_dir, attempt.get("attempt_dir"), "missing credential attempt", errors)
+    if errors or path is None or attempt_dir is None or path != attempt_dir / "evidence" / "q1.json":
+        return False
+    try:
+        identity = path.lstat()
+        if not stat.S_ISREG(identity.st_mode) or identity.st_nlink != 1 or path.is_symlink():
+            return False
+        data = path.read_bytes()
+        receipt = json.loads(data.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    return bool(
+        isinstance(receipt, Mapping)
+        and hashlib.sha256(data).hexdigest() == query.get("receipt_sha256")
+        and receipt.get("query") == query.get("query")
+        and receipt.get("provider") == PROVIDER and receipt.get("tool") == TOOL
+        and receipt.get("provider_status") == "error"
+        and receipt.get("outcome") == "service_failure"
+        and receipt.get("organic") == []
+        and receipt.get("error") == "MINIMAX_API_KEY is required"
+        and receipt.get("provider_raw") == {"error_type": "service_failure"}
+    )
 
 
 def validate_web_search_result(
@@ -1017,7 +1107,7 @@ def validate_web_search_result(
     # Bind the result to the state-owned round when a contract-6 state is
     # available.  A real task cannot bypass this pointer; there is no
     # standalone/empty-state acceptance path.
-    _require(state.get("contract_version") == 6, errors, label, "WebSearch result requires contract_version=6")
+    _require(state.get("contract_version") in {6, 7}, errors, label, "WebSearch result requires contract_version=6 or 7")
     rounds = state.get("web_search_rounds")
     round_id = result.get("round_id")
     _require(isinstance(round_id, str) and ROUND_ID_RE.fullmatch(round_id) is not None, errors, label, "round_id must match web_round_NNN")
@@ -1088,9 +1178,10 @@ def validate_web_search_result(
     # Once the round has terminalized, its candidate leads may proceed through
     # the existing exact external_document fetch and compare chain.
     if preflight or status == "running":
-        _validate_source_barrier(state, goal, route_id, label, errors)
+        frozen_order = round_state.get("source_order") if isinstance(round_state, Mapping) else None
+        _validate_source_barrier(state, goal, route_id, label, errors, source_order=frozen_order)
         _require(
-            _web_start_eligible(state, goal, route_id, task_dir=task_dir),
+            _web_start_eligible(state, goal, route_id, task_dir=task_dir, source_order=frozen_order),
             errors,
             label,
             "WebSearch start requires an actual unsatisfied target; completed preferred-source coverage or a closed gap cannot start WebSearch",

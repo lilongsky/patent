@@ -1,0 +1,47 @@
+{
+  "task_key": "fetch_CN115659845A",
+  "attempt_id": "attempt_001",
+  "task_id": "CN116541649A",
+  "mode": "comparative_docs",
+  "status": "success",
+  "method": "google_patents_pdf",
+  "file_path": "attempts/fetch_CN115659845A/attempt_001/fulltext.md",
+  "char_count": 16600,
+  "attempts": [
+    {
+      "source": "google_patents",
+      "method": "google_patents_html",
+      "status": "success",
+      "identity_match": true,
+      "application_identity_status": "not_requested",
+      "complete": true,
+      "source_url": "https://patents.google.com/patent/CN115659845A/en"
+    },
+    {
+      "source": "google_patents_pdf",
+      "method": "google_patents_pdf",
+      "status": "success",
+      "source_url": "https://patentimages.storage.googleapis.com/9c/97/81/75f85619a766e9/CN115659845A.pdf",
+      "pdf_size_bytes": 1038853
+    },
+    {
+      "source": "mcp__PaddleOCR-VL__paddleocr_vl",
+      "status": "success"
+    }
+  ],
+  "error_code": null,
+  "error": null,
+  "input_origin": "user_publication_id",
+  "batch_id": null,
+  "doc_id": "CN115659845A",
+  "source_round_id": "user_provided",
+  "search_goal": "user_provided",
+  "d_result_file": null,
+  "publication_date": "20230131",
+  "filing_date": "20221208",
+  "priority_dates": [
+    "20221208"
+  ],
+  "has_formula": true,
+  "formula_count": 15
+}

@@ -195,8 +195,8 @@ def _check_result_hash(attempt: Mapping[str, Any], path: Path, audit: _Audit, la
 
 
 def _check_state_quiescence(root: Path, state: Mapping[str, Any], audit: _Audit) -> None:
-    if state.get("schema_version") != 3 or state.get("contract_version") != 6:
-        audit.failed("CASE_SCHEMA", "new case completion requires schema_version=3 and contract_version=6", "workflow_state.json")
+    if state.get("schema_version") != 3 or state.get("contract_version") not in {6, 7}:
+        audit.failed("CASE_SCHEMA", "case completion requires schema_version=3 and contract_version=6 or 7", "workflow_state.json")
     else:
         audit.passed("CASE_SCHEMA", "workflow state uses schema 3 / contract 6")
     profile = state.get("validation_contract")

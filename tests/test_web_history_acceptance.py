@@ -3145,15 +3145,16 @@ def test_project_history_mcp_and_role_responsibilities_are_explicit() -> None:
     fetch_text = (role_dir / "fetch.toml").read_text(encoding="utf-8")
     assert "mcp__web_history__check_web_history" in fetch_text
     assert "historical_trigger" in fetch_text
-    for role in ("coordinator", "compare", "judge", "report"):
-        text = (role_dir / f"{role}.toml").read_text(encoding="utf-8")
-        assert (
-            "archive_evidence" in text
-            or "historical_trigger" in text
-            or "history" in text.casefold()
-        )
-        parsed = tomllib.loads(text)
-        # Codex 0.154 ignores role-level MCP overrides.  The project server is
-        # therefore the sole configuration source; role prose and workflow
-        # gates define who may call or consume it.
+    compare = (role_dir / "compare.toml").read_text(encoding="utf-8")
+    judge = (role_dir / "judge.toml").read_text(encoding="utf-8")
+    coordinator = (role_dir / "coordinator.toml").read_text(encoding="utf-8")
+    report_ref = (ROOT / ".agents/skills/patent-evidence-output/references/report-output.md").read_text(encoding="utf-8")
+    assert "archive_evidence" in compare
+    assert "archive_evidence" in judge
+    assert "coordinator-actions-v7.md" in coordinator
+    assert "archive_evidence" in report_ref
+    for role in ("coordinator", "compare", "judge", "report", "search"):
+        parsed = tomllib.loads((role_dir / f"{role}.toml").read_text(encoding="utf-8"))
+        # The project server is the sole registration source. Fetch performs
+        # archive calls; downstream roles consume the selected receipt chain.
         assert "web_history" not in parsed.get("mcp_servers", {})

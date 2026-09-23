@@ -1,11 +1,19 @@
 # Report Output
 
+For a v7 report, `start` supplies the exact attempt-local `draft_file`, coordinator-owned manifest staging path, and immutable `output_file`. The agent writes Markdown only to `draft_file`; it does not read workflow state, construct or edit the report manifest, or write a root delivery file. The dispatch freezes these inputs:
+
+- `role_io.selected_inputs` lists each exact selected result, target/comparative full text, original material, and normalized material with its case-relative `path` and verified `sha256`. It is the complete file allowlist for the report task.
+- `role_io.selected_evidence_results` identifies the selected Fetch, Search, Screen, Paper, PScreen, Compare, and Judge result pointers and hashes. These are the typed result records; full texts and materials remain separately identified in `selected_inputs`.
+- `role_io.report_context` contains `summary` and `sha256`. The summary freezes `current_intent`, registered `materials`, `candidates`, all `obligations`, `required_obligations`, `maintenance`, and `evidence_revision`. The Report agent uses these facts to disclose material handling and outstanding work without reading state.
+
+The coordinator prepares the report output manifest from the selected evidence, may call the strict check repeatedly while the draft is corrected, then freezes the attempt-local `report.md` and `report.json`. During `accept`, the coordinator recomputes `report_context` from current state and rejects a stale summary or changed obligations before selecting the attempt. Only after selection does it publish matching root delivery files. The report output manifest is separate from the frozen input bindings in `role_io`; the Report agent may read the assigned inputs but may not change either coordinator-owned context. The remaining detailed manifest fields and content rules below describe the report data contract; legacy helper flags or paths are used only when the coordinator dispatch explicitly assigns that compatible route.
+
 最终必须同时生成：
 
 - `report.json`：机器可读结构化结果，保留各结果文件关键字段、检索循环、证据链和最终判定。
 - 新 profile 的 `report.json` 还必须含 `selected_judge: {path, sha256}` 和完整 `judge_summary`（`claims_allowable`、`rejection_type`、`novelty_conclusion`、`inventive_step_conclusion`），并与 state selected Judge 的精确路径和实际哈希一致；顶层 `follow_up_search` 由 coordinator 按本文件的门控和接口准备。
 - 存在 selected 审查辅助材料时，`report.json` 另含 `review_support_manifest` 数组；每项为 `{support_doc_id,title,path,sha256}`，路径和哈希绑定 selected `review_support_document` Markdown。该数组与 selected evidence manifest 分离，不能赋予材料 prior-art 身份。
-- `report.md`：由 `report` agent 基于 coordinator 明确传入的 selected evidence/Judge 指针直接一次写入 attempt-local draft；coordinator 只校验 draft 与 manifest 后原子发布根文件。它不是 JSON 展开，也不得从 `report.json` 机械转换。
+- `report.md`：由 `report` agent 基于 coordinator 明确传入的 selected evidence/Judge 指针写入 attempt-local `report.preflight.md`；校验通过后由 coordinator helper 冻结成 attempt-local `report.md`。仅当该 attempt 被 `accept` 选中后，v7 coordinator 才发布字节一致的根 `report.md` / `report.json`。它不是 JSON 展开，也不得从 `report.json` 机械转换。
 
 当前 patent gap 的 selected Search/Screen 若为直接 EPO v4，报告必须沿 coordinator 传入的 selected pointers 展示 EPO query 目的、accepted/zero-result/typed failure 状态、候选 ranking provenance 和必要的检索局限；raw evidence 的路径与 SHA-256 只作为 manifest provenance 使用，不能把 Search/Screen 摘要筛选升级为全文公开或法律结论。历史 v2/v3/PatSnap evidence 继续按其原合同标注。
 
@@ -35,7 +43,7 @@ hash 只作 provenance；PDF 披露 archive PDF 与 OCR bridge input/output 的
 时，若 Fetch 已核验页面公开日在 cutoff 前，报告可沿当前页面 Compare 引用并
 交由 Judge 评价日期基础；late/unknown 页面没有历史 body 时只能作为 lead。
 
-发布门：`report.md` 最后一个非空行必须是固定结束标记 `<!-- REPORT_END -->`，且不得有未闭合的 fenced code block 或行内反引号。报告必须先在 attempt-local draft 中完成 `report.json`、证据 manifest、selected Judge 一致性和本规则校验，再由 coordinator 原子替换根目录报告。
+发布门：`report.preflight.md` 最后一个非空行必须是固定结束标记 `<!-- REPORT_END -->`，且不得有未闭合的 fenced code block 或行内反引号。协调者先准备 `report.preflight.json` 并检查 draft/manifest、证据清单、selected Judge 一致性和本规则，再冻结 attempt-local 结果；只有 state 接受该 attempt 后，才更新根交付文件。
 
 ## report.md 必须体现
 

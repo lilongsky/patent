@@ -1,0 +1,66 @@
+{
+  "task_key": "target_patent",
+  "attempt_id": "attempt_001",
+  "task_id": "CN116541649A",
+  "mode": "target_patent",
+  "status": "success",
+  "method": "google_patents_pdf",
+  "file_path": "attempts/target_patent/attempt_001/fulltext.md",
+  "char_count": 14258,
+  "attempts": [
+    {
+      "source": "google_patents",
+      "method": "google_patents_html",
+      "status": "success",
+      "identity_match": true,
+      "application_identity_status": "not_requested",
+      "complete": true,
+      "source_url": "https://patents.google.com/patent/CN116541649A/en"
+    },
+    {
+      "source": "google_patents_pdf",
+      "method": "google_patents_pdf",
+      "status": "success",
+      "source_url": "https://patentimages.storage.googleapis.com/f3/c1/7e/fa4df3eb509ce0/CN116541649A.pdf",
+      "pdf_size_bytes": 590542
+    },
+    {
+      "source": "mcp__PaddleOCR-VL__paddleocr_vl",
+      "status": "success"
+    }
+  ],
+  "error_code": null,
+  "error": null,
+  "batch_id": null,
+  "doc_id": "CN116541649A",
+  "patent_title": "一种基于电力统计数据的区域碳排放量核算方法",
+  "publication_date": "20230804",
+  "filing_date": "20230323",
+  "priority_dates": [
+    "20230323"
+  ],
+  "claims_count": 9,
+  "claims_section": {
+    "status": "complete",
+    "source": "selected_fulltext",
+    "claim_count": 9,
+    "claim_numbers": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "section_boundary": "heading"
+  },
+  "has_formula": true,
+  "formula_count": 17,
+  "requested_application_number": null,
+  "resolved_publication_number": "CN116541649A",
+  "observed_application_number": "CN202310293733.8A",
+  "application_identity_status": "not_requested"
+}

@@ -10,6 +10,7 @@ workflow state. ``--plan`` does not create directories or files.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -185,9 +186,13 @@ def _screen_index(round_state: dict, task_key: str) -> int:
     return keys.index(task_key)
 
 
-def prepare(root: Path, task_key: str, attempt_id: str, *, plan: bool = False, round_id: str | None = None) -> dict:
+def prepare(
+    root: Path, task_key: str, attempt_id: str, *, plan: bool = False,
+    round_id: str | None = None, preview_attempt_dir: str | None = None,
+    state_override: dict | None = None,
+) -> dict:
     root = root.resolve()
-    state = read_json(root / "workflow_state.json")
+    state = state_override if state_override is not None else read_json(root / "workflow_state.json")
     if not isinstance(state, dict):
         raise BatchError("workflow_state.json must be an object")
     round_id, round_state = _round_for_task(state, None if plan and not task_key else task_key, round_id)
@@ -211,7 +216,9 @@ def prepare(root: Path, task_key: str, attempt_id: str, *, plan: bool = False, r
     screen_task = tasks.get(task_key) if isinstance(tasks, dict) else None
     attempts = screen_task.get("attempts") if isinstance(screen_task, dict) else None
     attempt = next((item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id), None) if isinstance(attempts, list) else None
-    if not isinstance(screen_task, dict) or screen_task.get("agent") != "screen" or not isinstance(attempt, dict):
+    if preview_attempt_dir is not None:
+        attempt = {"attempt_dir": preview_attempt_dir, "input_files": []}
+    elif not isinstance(screen_task, dict) or screen_task.get("agent") != "screen" or not isinstance(attempt, dict):
         raise BatchError(f"{task_key}/{attempt_id}: Screen attempt is not registered")
     attempt_dir_value = attempt.get("attempt_dir")
     if not isinstance(attempt_dir_value, str) or not attempt_dir_value or Path(attempt_dir_value).is_absolute() or ".." in Path(attempt_dir_value).parts:
@@ -255,6 +262,16 @@ def prepare(root: Path, task_key: str, attempt_id: str, *, plan: bool = False, r
     }
     output_path = attempt_dir / "candidate_input.json"
     payload_bytes = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if preview_attempt_dir is not None:
+        return {
+            "candidate_input_file": str(output_path.relative_to(root)),
+            "search_result_file": str(search_path.relative_to(root)),
+            "candidate_input_sha256": hashlib.sha256(payload_bytes).hexdigest(),
+            "candidate_input_bytes": payload_bytes,
+            "candidate_count": len(selected),
+            "batch_index": batch_index,
+            "batch_count": batch_count,
+        }
 
     # Materialization is immutable.  A repeated call with the exact same
     # payload is idempotent; a different payload is always a contract error,

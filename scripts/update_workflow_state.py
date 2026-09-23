@@ -36,6 +36,12 @@ _PROVENANCE_SPEC = importlib.util.spec_from_file_location(
 assert _PROVENANCE_SPEC and _PROVENANCE_SPEC.loader
 PAPER_PROVENANCE = importlib.util.module_from_spec(_PROVENANCE_SPEC)
 _PROVENANCE_SPEC.loader.exec_module(PAPER_PROVENANCE)
+_V7_SPEC = importlib.util.spec_from_file_location(
+    "workflow_state_contract_v7", ROOT / "scripts" / "workflow_v7.py"
+)
+assert _V7_SPEC and _V7_SPEC.loader
+WORKFLOW_V7 = importlib.util.module_from_spec(_V7_SPEC)
+_V7_SPEC.loader.exec_module(WORKFLOW_V7)
 REPLY_STAGE_TASK_ROOT_RE = re.compile(
     r"^/tasks/(?:(?:amendment-review|reply-review-precheck|reply-review|reply)(?:~1|:)oa_\d{2}"
     r"|case-document(?:~1|:)oa_\d{2}(?:~1|:)[a-z][a-z0-9_]*"
@@ -830,6 +836,8 @@ def _update_state(
     _allow_prelaunch_supersession: tuple[str, str, str] | None = None,
     _allow_interrupted_resume: tuple[str, str, str, int] | None = None,
     _allow_interrupted_report_failure: tuple[str, str, str, int, str] | None = None,
+    _allow_v7_accept: tuple[str, str] | None = None,
+    _allow_v7_local_terminalization: tuple[str, str, str] | None = None,
 ) -> int:
     parent_fd = _open_state_parent(state_path)
     created_root_snapshots: list[Path] = []
@@ -879,6 +887,9 @@ def _update_state(
             ]
         previous_state = json.loads(json.dumps(original))
         apply_operations(original, operations)
+        legacy_version_operations = WORKFLOW_V7.legacy_extension_version_operations(previous_state, original)
+        if legacy_version_operations:
+            apply_operations(original, legacy_version_operations)
         _validate_fetch_selection_projection(state_path, previous_state, original)
         _validate_pending_gap_route_projection(original)
         validate_runtime_binding_transition(
@@ -886,8 +897,10 @@ def _update_state(
             original,
             _allow_runtime_terminalization=_allow_runtime_terminalization,
             _allow_unbound_prelaunch_interrupt=_allow_unbound_prelaunch_interrupt,
+            _allow_v7_local_terminalization=_allow_v7_local_terminalization,
             _allow_interrupted_resume=_allow_interrupted_resume,
         )
+        WORKFLOW_V7.validate_transition(previous_state, original, accepted=_allow_v7_accept)
         original["revision"] = revision + 1
         next_payload = (json.dumps(original, ensure_ascii=False, indent=2) + "\n").encode()
         _write_state(
@@ -1109,6 +1122,7 @@ def validate_runtime_binding_transition(
     *,
     _allow_runtime_terminalization: tuple[str, str, str, int, str] | None = None,
     _allow_unbound_prelaunch_interrupt: tuple[str, str, str] | None = None,
+    _allow_v7_local_terminalization: tuple[str, str, str] | None = None,
     _allow_interrupted_resume: tuple[str, str, str, int] | None = None,
 ) -> None:
     """Keep runtime and new comparative Fetch identities immutable."""
@@ -1222,6 +1236,8 @@ def validate_runtime_binding_transition(
             not isinstance(task, dict)
             or task.get("agent") != "fetch"
             or COMPARATIVE_FETCH_TASK_RE.fullmatch(task_key) is None
+            or (len(attempts) == 1 and attempts[0].get("contract_version") == 7
+                and attempts[0].get("mode") in {"candidate_document", "material_normalization"})
             or already_comparative
         ):
             continue
@@ -1235,7 +1251,7 @@ def validate_runtime_binding_transition(
 
     original_bindings: dict[tuple[str, str], tuple[str, int]] = {}
     projected_bindings: dict[tuple[str, str], tuple[str, int]] = {}
-    runtime_records: dict[str, list[tuple[int, tuple[str, str], dict[str, Any], str]]] = {}
+    runtime_records: dict[str, list[tuple[int, tuple[str, str], dict[str, Any], str, str | None]]] = {}
 
     for key, attempts in original_attempts.items():
         bindings = [
@@ -1263,22 +1279,29 @@ def validate_runtime_binding_transition(
         agent = task.get("agent") if isinstance(task, dict) else None
         if not isinstance(agent, str) or not agent:
             raise ValueError(f"task attempt {key!r}: runtime binding requires a task agent")
-        runtime_records.setdefault(binding[0], []).append((binding[1], key, attempts[0], agent))
+        executor = attempts[0].get("executor")
+        mode = executor.get("mode") if isinstance(executor, dict) and attempts[0].get("contract_version") == 7 else None
+        runtime_records.setdefault(binding[0], []).append((binding[1], key, attempts[0], agent, mode))
         projected_bindings[key] = binding
 
     for runtime_task_id, records in runtime_records.items():
         agents = {record[3] for record in records}
+        modes = {record[4] for record in records}
         generations = sorted(record[0] for record in records)
-        if len(agents) != 1:
+        if len(agents) != 1 and modes != {"coordinator"}:
             raise ValueError(
                 f"runtime_task_id {runtime_task_id!r} may only be resumed by the same agent"
             )
+        if (len(records) > 1 and modes != {"coordinator"}
+                and len({record[1] for record in records}) > 1
+                and any(record[1] not in original_bindings for record in records)):
+            raise ValueError(f"runtime_task_id {runtime_task_id!r} cannot be reused by a specialist")
         if generations != list(range(1, len(records) + 1)):
             raise ValueError(
                 f"runtime_task_id {runtime_task_id!r} generations must be unique and contiguous from 1"
             )
         newest = generations[-1]
-        for generation, key, attempt, _agent in records:
+        for generation, key, attempt, _agent, _mode in records:
             status = attempt.get("status")
             if status not in TERMINAL_ATTEMPT_STATUSES | {"running"}:
                 raise ValueError(f"task attempt {key!r}: bound runtime status is invalid")
@@ -1298,13 +1321,39 @@ def validate_runtime_binding_transition(
     for key, binding in projected_bindings.items():
         if key in original_bindings:
             continue
-        if binding[1] != 1:
+        attempt = projected_attempts[key][0]
+        executor = attempt.get("executor")
+        mode = executor.get("mode") if isinstance(executor, dict) and attempt.get("contract_version") == 7 else None
+        prior_generations = [value[1] for old_key, value in original_bindings.items() if value[0] == binding[0] and old_key != key]
+        expected_generation = max(prior_generations, default=0) + 1 if mode == "coordinator" else 1
+        if binding[1] != expected_generation:
             raise ValueError(
-                f"task attempt {key!r}: new runtime binding must use runtime_generation 1"
+                f"task attempt {key!r}: new runtime binding must use runtime_generation {expected_generation}"
             )
         new_bindings_by_runtime_id.setdefault(binding[0], []).append(key)
     for runtime_task_id, keys in new_bindings_by_runtime_id.items():
-        if runtime_task_id in original_runtime_task_ids or len(keys) > 1:
+        if len(keys) > 1:
+            raise ValueError(
+                f"runtime_task_id {runtime_task_id!r} cannot be bound to a second attempt; "
+                "use a new runtime task/session"
+            )
+        new_attempt = projected_attempts[keys[0]][0]
+        executor = new_attempt.get("executor")
+        coordinator_reuse = (
+            isinstance(executor, dict)
+            and new_attempt.get("contract_version") == 7
+            and executor.get("mode") == "coordinator"
+            and all(
+                isinstance(projected_attempts[old_key][0].get("executor"), dict)
+                and projected_attempts[old_key][0]["executor"].get("mode") == "coordinator"
+                and projected_attempts[old_key][0].get("status") in TERMINAL_ATTEMPT_STATUSES
+                and isinstance(projected_attempts[old_key][0].get("execution_ended"), dict)
+                and projected_attempts[old_key][0]["execution_ended"].get("status") in {"completed", "cancelled", "stopped"}
+                and projected_attempts[old_key][0]["execution_ended"].get("evidence")
+                for old_key, value in original_bindings.items() if value[0] == runtime_task_id
+            )
+        )
+        if runtime_task_id in original_runtime_task_ids and not coordinator_reuse:
             raise ValueError(
                 f"runtime_task_id {runtime_task_id!r} cannot be bound to a second attempt; "
                 "use a new runtime task/session"
@@ -1330,6 +1379,14 @@ def validate_runtime_binding_transition(
             continue
         binding = original_bindings.get(key)
         marker_binding = _runtime_binding(marker, f"running task {key!r}")
+        if (
+            _allow_v7_local_terminalization == (task_key, attempt_id, after["status"])
+            and isinstance(before.get("executor"), dict)
+            and before.get("contract_version") == 7
+            and before["executor"].get("mode") == "coordinator"
+            and marker_binding == binding
+        ):
+            continue
         if binding is None:
             allowed = (task_key, attempt_id, after["status"])
             if (
@@ -2024,8 +2081,13 @@ def bind_runtime_task(
                 )
             return _NO_STATE_CHANGE
 
-        if runtime_generation is not None and runtime_generation != 1:
-            raise ValueError("new runtime binding must use runtime_generation 1")
+        executor = attempt.get("executor")
+        coordinator_v7 = (
+            attempt.get("contract_version") == 7
+            and isinstance(executor, dict)
+            and executor.get("mode") == "coordinator"
+        )
+        prior_generations: list[int] = []
 
         for prior_task_key, prior_task in tasks.items():
             if not isinstance(prior_task, dict):
@@ -2044,10 +2106,22 @@ def bind_runtime_task(
                     f"{(prior_task_key, prior_attempt.get('attempt_id') if isinstance(prior_attempt, dict) else None)!r}",
                 )
                 if binding is not None and binding[0] == runtime_task_id:
-                    raise ValueError(
-                        "runtime task/session is already bound to another attempt; "
-                        "use a new runtime task/session"
-                    )
+                    if not (
+                        coordinator_v7
+                        and isinstance(prior_attempt, dict)
+                        and prior_attempt.get("contract_version") == 7
+                        and isinstance(prior_attempt.get("executor"), dict)
+                        and prior_attempt["executor"].get("mode") == "coordinator"
+                        and prior_attempt.get("status") in TERMINAL_ATTEMPT_STATUSES
+                        and isinstance(prior_attempt.get("execution_ended"), dict)
+                        and prior_attempt["execution_ended"].get("status") in {"completed", "cancelled", "stopped"}
+                        and prior_attempt["execution_ended"].get("evidence")
+                    ):
+                        raise ValueError(
+                            "runtime task/session is already bound to another attempt; "
+                            "prior coordinator execution must be terminal and confirmed"
+                        )
+                    prior_generations.append(binding[1])
 
         for prior_marker_index, prior_marker in enumerate(running):
             if (
@@ -2061,11 +2135,13 @@ def bind_runtime_task(
             )
             if binding is not None and binding[0] == runtime_task_id:
                 raise ValueError(
-                    "runtime task/session is already bound to another attempt; "
-                    "use a new runtime task/session"
+                    "runtime task/session still has a running marker; terminate it before takeover"
                 )
 
-        requested = (runtime_task_id, 1)
+        next_generation = max(prior_generations, default=0) + 1
+        if runtime_generation is not None and runtime_generation != next_generation:
+            raise ValueError(f"new runtime binding must use runtime_generation {next_generation}")
+        requested = (runtime_task_id, next_generation)
 
         task_token = json_pointer_token(task_key)
         return [
@@ -2092,6 +2168,217 @@ def bind_runtime_task(
         ]
 
     return update_state_checked(state_path, expected_revision, build_operations)
+
+
+def accept_v7_attempt(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+    validate_result: Callable[[dict[str, Any], dict[str, Any], dict[str, Any], bytes], None],
+) -> int:
+    """Validate one immutable output under the state lock and select it once.
+
+    The callback owns role-specific semantics.  It may read existing files but
+    cannot write state; this function alone performs the selected transition.
+    """
+    if not callable(validate_result):
+        raise ValueError("v7 acceptance requires a business validator")
+
+    def build_operations(state: dict[str, Any]) -> object:
+        tasks = state.get("tasks")
+        running = state.get("running_tasks")
+        task = tasks.get(task_key) if isinstance(tasks, dict) else None
+        if not isinstance(task, dict) or not isinstance(running, list):
+            raise ValueError("v7 acceptance requires an exact task")
+        attempts = task.get("attempts")
+        matches = [
+            (index, attempt) for index, attempt in enumerate(attempts if isinstance(attempts, list) else [])
+            if isinstance(attempt, dict) and attempt.get("attempt_id") == attempt_id
+        ]
+        markers = [
+            (index, marker) for index, marker in enumerate(running)
+            if isinstance(marker, dict) and marker.get("task_key") == task_key and marker.get("attempt_id") == attempt_id
+        ]
+        if len(matches) != 1 or len(markers) != 1:
+            raise ValueError("v7 acceptance requires one running attempt and marker")
+        attempt_index, attempt = matches[0]
+        marker_index, marker = markers[0]
+        if (
+            attempt.get("contract_version") != 7
+            or marker.get("contract_version") != 7
+            or attempt.get("status") != "running"
+            or marker.get("status") != "running"
+            or task.get("status") != "running"
+            or task.get("selected_attempt") is not None
+            or marker.get("executor") != attempt.get("executor")
+            or marker.get("agent") != task.get("agent")
+        ):
+            raise ValueError("v7 acceptance identity or status is invalid")
+        attempt_binding = _runtime_binding(attempt, "v7 accepted attempt")
+        marker_binding = _runtime_binding(marker, "v7 accepted marker")
+        executor = attempt.get("executor")
+        local_coordinator = (
+            isinstance(executor, dict)
+            and executor.get("mode") == "coordinator"
+            and attempt_binding is None
+            and marker_binding is None
+        )
+        if not local_coordinator and (attempt_binding is None or marker_binding != attempt_binding):
+            raise ValueError("v7 specialist acceptance requires one real bound runtime")
+        WORKFLOW_V7.validate_frozen_io(state_path.parent, state, attempt)
+        try:
+            REPLY_SECURITY.validate_root_selected_attempt(
+                state_path.parent, task_key, attempt_id,
+                attempt.get("attempt_dir"), attempt.get("output_file"),
+                label="v7 acceptance",
+            )
+            snapshot = REPLY_SECURITY.read_relative(
+                state_path.parent, attempt.get("output_file"), "v7 accepted result"
+            )
+        except REPLY_SECURITY.SecurityError as exc:
+            raise ValueError("v7 accepted output is not safely readable") from exc
+        validate_result(state, task, attempt, snapshot.data)
+        parsed_result: dict[str, Any] | None = None
+        if task.get("agent") != "report":
+            try:
+                parsed_value = json.loads(snapshot.data.decode("utf-8"))
+            except (UnicodeError, json.JSONDecodeError) as exc:
+                raise ValueError("accepted JSON result is unreadable") from exc
+            if not isinstance(parsed_value, dict):
+                raise ValueError("accepted JSON result must be an object")
+            parsed_result = parsed_value
+        else:
+            manifest_relative = str(Path(attempt["attempt_dir"]) / "report.json")
+            manifest = REPLY_SECURITY.read_relative(state_path.parent, manifest_relative, "accepted Report manifest")
+            ops_manifest = (manifest_relative, manifest.digest)
+        token = json_pointer_token(task_key)
+        base = f"/tasks/{token}/attempts/{attempt_index}"
+        ops: list[dict[str, Any]] = [
+            {"op": "add", "path": f"{base}/result_sha256", "value": snapshot.digest},
+            {"op": "replace", "path": f"{base}/status", "value": "completed"},
+            {"op": "replace", "path": f"/tasks/{token}/status", "value": "completed"},
+            {"op": "replace", "path": f"/tasks/{token}/selected_attempt", "value": attempt_id},
+            {"op": "remove", "path": f"/running_tasks/{marker_index}"},
+        ]
+        if task.get("agent") == "report":
+            manifest_relative, manifest_digest = ops_manifest
+            ops.append({"op": "add", "path": f"{base}/report_manifest_sha256", "value": manifest_digest})
+            ops.append({"op": "add", "path": f"{base}/delivery_file", "value": "report.md"})
+            if manifest_relative not in attempt.get("artifact_files", []):
+                ops.append({"op": "add", "path": f"{base}/artifact_files/-", "value": manifest_relative})
+        if isinstance(executor, dict) and executor.get("mode") == "coordinator":
+            ops.append({
+                "op": "add", "path": f"{base}/execution_ended",
+                "value": {"status": "completed", "evidence": "validated_result_acceptance"},
+            })
+        result: dict[str, Any] | None = None
+        if task.get("agent") == "fetch":
+            result = parsed_result
+            assert isinstance(result, dict)
+            fulltext = result.get("file_path")
+            _path, _full, fulltext_sha = WORKFLOW_V7._regular_case_file(state_path.parent, fulltext, "accepted Fetch fulltext")
+            artifact_files = attempt.get("artifact_files")
+            if not isinstance(artifact_files, list):
+                raise ValueError("accepted Fetch artifact_files must be an array")
+            if fulltext not in artifact_files:
+                ops.append({"op": "add", "path": f"{base}/artifact_files/-", "value": fulltext})
+        if task.get("agent") in {"fetch", "search", "paper"} and isinstance(parsed_result, dict):
+            if task.get("agent") == "fetch":
+                local_sources = {"local_text", "local_html", "local_pdf", "existing_file", "pypdf", "paddleocr_vl", "deepseek_ocr_2", "local_public_pdf"}
+                calls = sum(1 for item in parsed_result.get("attempts", []) if isinstance(item, dict) and item.get("source") not in local_sources)
+            elif task.get("agent") == "paper":
+                api_calls = parsed_result.get("api_calls")
+                if not isinstance(api_calls, dict) or any(type(value) is not int or value < 0 for value in api_calls.values()):
+                    raise ValueError("accepted Paper result needs a validated API call ledger")
+                calls = sum(api_calls.values())
+            else:
+                calls = parsed_result.get("provider_calls_used")
+                if type(calls) is not int or calls < 0:
+                    raise ValueError("accepted provider result needs a nonnegative provider_calls_used")
+            remaining = attempt.get("provider_calls_remaining")
+            if type(remaining) is int and calls > remaining:
+                raise ValueError("accepted provider result exceeds user provider-call budget")
+            hard = state.get("coordination", {}).get("policy", {}).get("hard", {})
+            current_budget = hard.get("provider_call_budget") if isinstance(hard, dict) else None
+            current_calls = state.get("provider_calls_used", 0)
+            if type(current_budget) is int and current_calls + calls > current_budget:
+                raise ValueError("accepted provider result exceeds current user provider-call budget")
+            ops.append({"op": "replace", "path": f"{base}/provider_calls_used", "value": calls})
+            ops.append({"op": "replace", "path": "/provider_calls_used", "value": current_calls + calls})
+        coordination = state.get("coordination")
+        if isinstance(coordination, dict):
+            evidence_revision = coordination.get("evidence_revision", 0)
+            agent = task.get("agent")
+            if agent in {"fetch", "feature", "compare"} and not (isinstance(result, dict) and result.get("mode") == "material_normalization"):
+                evidence_revision += 1
+                ops.append({"op": "replace", "path": "/coordination/evidence_revision", "value": evidence_revision})
+            if agent in {"judge", "report"}:
+                basis_key = json_pointer_token(f"{task_key}/{attempt_id}")
+                ops.append({"op": "add", "path": f"/coordination/selection_basis/{basis_key}", "value": evidence_revision})
+            source = attempt.get("role_io", {}).get("source") if isinstance(attempt.get("role_io"), dict) else None
+            candidate_id = source.get("source_candidate_id") if isinstance(source, dict) else attempt.get("candidate_id")
+            action = "fetch" if agent == "fetch" else "compare" if agent == "compare" else None
+            if isinstance(candidate_id, str) and action is not None:
+                obligation_id = f"obl_{candidate_id}_{action}"
+                obligation = coordination.get("obligations", {}).get(obligation_id) if isinstance(coordination.get("obligations"), dict) else None
+                if isinstance(obligation, dict):
+                    obligation_token = json_pointer_token(obligation_id)
+                    ops.extend([
+                        {"op": "replace", "path": f"/coordination/obligations/{obligation_token}/status", "value": "fulfilled"},
+                        {"op": "add", "path": f"/coordination/obligations/{obligation_token}/evidence_task_key", "value": task_key},
+                        {"op": "add", "path": f"/coordination/obligations/{obligation_token}/evidence_attempt_id", "value": attempt_id},
+                    ])
+        if task_key == "target_patent" and task.get("agent") == "fetch":
+            assert isinstance(result, dict)
+            fulltext = result.get("file_path")
+            _path, _full, fulltext_sha = WORKFLOW_V7._regular_case_file(state_path.parent, fulltext, "selected target fulltext")
+            ops.extend([
+                {"op": "replace", "path": "/target_patent/status", "value": "success"},
+                {"op": "replace", "path": "/target_patent/selected_f_attempt", "value": attempt_id},
+                {"op": "replace", "path": "/target_patent/selected_result_file", "value": attempt.get("output_file")},
+                {"op": "replace", "path": "/target_patent/selected_fulltext_file", "value": fulltext},
+                {"op": "add", "path": "/target_patent/selected_fulltext_sha256", "value": fulltext_sha},
+            ])
+        if isinstance(result, dict) and result.get("mode") == "material_normalization":
+            material_id = attempt.get("material_id")
+            material = coordination.get("materials", {}).get(material_id) if isinstance(coordination, dict) and isinstance(coordination.get("materials"), dict) else None
+            if not isinstance(material, dict):
+                raise ValueError("normalization source material is missing")
+            _path, _full, normalized_sha = WORKFLOW_V7._regular_case_file(state_path.parent, result.get("file_path"), "normalized material")
+            material_token = json_pointer_token(material_id)
+            ops.append({
+                "op": "add", "path": f"/coordination/materials/{material_token}/normalization",
+                "value": {
+                    "status": "completed", "task_key": task_key, "attempt_id": attempt_id,
+                    "result_file": attempt["output_file"], "result_sha256": snapshot.digest,
+                    "normalized_file": result["file_path"], "normalized_sha256": normalized_sha,
+                },
+            })
+        if task.get("agent") == "fetch" and isinstance(attempt.get("role_io"), dict):
+            source = attempt["role_io"].get("source")
+            candidate_id = source.get("source_candidate_id") if isinstance(source, dict) else None
+            documents = state.get("documents")
+            document = documents.get(candidate_id) if isinstance(documents, dict) and isinstance(candidate_id, str) else None
+            if isinstance(document, dict):
+                assert isinstance(result, dict)
+                fulltext = result.get("file_path")
+                _path, _full, fulltext_sha = WORKFLOW_V7._regular_case_file(state_path.parent, fulltext, "selected candidate fulltext")
+                doc_token = json_pointer_token(candidate_id)
+                ops.extend([
+                    {"op": "replace", "path": f"/documents/{doc_token}/status", "value": "success"},
+                    {"op": "replace", "path": f"/documents/{doc_token}/selected_f_attempt", "value": attempt_id},
+                    {"op": "replace", "path": f"/documents/{doc_token}/selected_result_file", "value": attempt.get("output_file")},
+                    {"op": "replace", "path": f"/documents/{doc_token}/selected_fulltext_file", "value": fulltext},
+                    {"op": "add", "path": f"/documents/{doc_token}/result_sha256", "value": snapshot.digest},
+                    {"op": "add", "path": f"/documents/{doc_token}/fulltext_sha256", "value": fulltext_sha},
+                ])
+        return ops
+
+    return _update_state(
+        state_path, expected_revision, build_operations,
+        _allow_v7_accept=(task_key, attempt_id),
+    )
 
 
 def _optional_recovery_file(root: Path, attempt: dict[str, Any], leaf: str):
@@ -2951,6 +3238,14 @@ def _web_search_output_service_failure_snapshot(
         )
         if errors:
             return None
+        if projected_attempt.get("contract_version", state.get("contract_version")) == 7:
+            calls = payload.get("provider_calls_used")
+            queries = payload.get("queries")
+            local_zero = validator.is_local_missing_credential_result(root, projected_attempt, payload)
+            if not (local_zero and (calls is None or (type(calls) is int and calls == 0))) and (
+                type(calls) is not int or not isinstance(queries, list) or calls != len(queries)
+            ):
+                return None
         after = REPLY_SECURITY.read_relative(root, output_file, "WebSearch terminalization output")
     except (OSError, ValueError, TypeError, KeyError, REPLY_SECURITY.SecurityError):
         return None
@@ -3145,6 +3440,179 @@ def _fetch_output_web_failure_snapshot(
         return None
 
 
+def end_local_v7_execution(
+    state_path: Path,
+    expected_revision: int,
+    task_key: str,
+    attempt_id: str,
+    terminal_status: str,
+    failure_code: str,
+    reason: str,
+    *,
+    evidence_path: str | None = None,
+    evidence_sha256: str | None = None,
+    validate_failed_result: Callable[[dict[str, Any], dict[str, Any], dict[str, Any], bytes], dict[str, Any] | None] | None = None,
+) -> int:
+    """End one coordinator-owned execution without claiming native session exit."""
+    if terminal_status not in {"failed", "interrupted"}:
+        raise ValueError("local execution terminal_status must be failed or interrupted")
+    if not all(isinstance(item, str) and item.strip() for item in (task_key, attempt_id, failure_code, reason)):
+        raise ValueError("local execution ending requires identity, failure_code, and reason")
+    if (evidence_path is None) != (evidence_sha256 is None):
+        raise ValueError("local execution evidence path and SHA-256 must be paired")
+
+    def build(state: dict[str, Any]) -> list[dict[str, Any]]:
+        task = state.get("tasks", {}).get(task_key)
+        attempts = task.get("attempts") if isinstance(task, dict) else None
+        matches = [(index, item) for index, item in enumerate(attempts or []) if isinstance(item, dict) and item.get("attempt_id") == attempt_id]
+        markers = [(index, item) for index, item in enumerate(state.get("running_tasks", [])) if isinstance(item, dict) and item.get("task_key") == task_key and item.get("attempt_id") == attempt_id]
+        if len(matches) != 1 or len(markers) != 1 or not isinstance(task, dict) or task.get("selected_attempt") is not None:
+            raise ValueError("local ending requires one unselected registered attempt and marker")
+        attempt_index, attempt = matches[0]
+        marker_index, marker = markers[0]
+        executor = attempt.get("executor")
+        if attempt.get("contract_version") != 7 or not isinstance(executor, dict) or executor.get("mode") != "coordinator" or marker.get("executor") != executor:
+            raise ValueError("only a v7 coordinator execution can end locally")
+        if attempt.get("status") != "running" or marker.get("status") != "running" or task.get("status") != "running":
+            raise ValueError("local execution is not running")
+        output_digest = None
+        validated_failure = None
+        output = state_path.parent / attempt.get("output_file", "")
+        if output.exists() or output.is_symlink():
+            if terminal_status != "failed" or not callable(validate_failed_result):
+                raise ValueError("official result exists; validate/accept or record maintenance instead")
+            try:
+                official = REPLY_SECURITY.read_relative(
+                    state_path.parent, attempt.get("output_file"), "failed v7 official result"
+                )
+            except REPLY_SECURITY.SecurityError as exc:
+                raise ValueError("failed official result is not safely readable") from exc
+            validated_failure = validate_failed_result(state, task, attempt, official.data)
+            output_digest = official.digest
+        elif task.get("agent") == "paper" and failure_code == "failed_mcp_unavailable":
+            raise ValueError("Paper MCP-unavailable failure requires an official zero-call result and capture")
+        evidence_digest = None
+        if evidence_path is not None:
+            snapshot = REPLY_SECURITY.read_relative(state_path.parent, evidence_path, "local execution failure evidence")
+            if snapshot.digest != evidence_sha256:
+                raise ValueError("local execution evidence hash mismatch")
+            evidence_digest = snapshot.digest
+        failure = hashlib.sha256(json.dumps({
+            "failure_code": failure_code.strip(),
+            "evidence_sha256": evidence_digest,
+            "result_sha256": output_digest,
+            "reason": reason.strip() if evidence_digest is None else None,
+        }, sort_keys=True).encode("utf-8")).hexdigest()
+        token = json_pointer_token(task_key)
+        ending = {
+            "status": "cancelled" if terminal_status == "interrupted" else "stopped",
+            "evidence": "local coordinator execution ended",
+            "reason": reason.strip(),
+            "failure_code": failure_code.strip(),
+            **({"evidence_path": evidence_path, "evidence_sha256": evidence_digest} if evidence_digest else {}),
+            **({"result_file": attempt["output_file"], "result_sha256": output_digest} if output_digest else {}),
+        }
+        operations = [
+            {"op": "replace", "path": f"/tasks/{token}/status", "value": terminal_status},
+            {"op": "replace", "path": f"/tasks/{token}/attempts/{attempt_index}/status", "value": terminal_status},
+            {"op": "add", "path": f"/tasks/{token}/attempts/{attempt_index}/failure_signature", "value": failure},
+            {"op": "add", "path": f"/tasks/{token}/attempts/{attempt_index}/execution_ended", "value": ending},
+            {"op": "remove", "path": f"/running_tasks/{marker_index}"},
+            {"op": "add", "path": "/coordination/decisions/-", "value": {
+                "kind": "end_local_execution", "task_key": task_key,
+                "attempt_id": attempt_id, "terminal_status": terminal_status,
+                "failure_signature": failure, "reason": reason.strip(),
+            }},
+        ]
+        if output_digest is not None:
+            operations.append({"op": "add", "path": f"/tasks/{token}/attempts/{attempt_index}/result_sha256", "value": output_digest})
+            if task.get("agent") == "paper":
+                if REPLY_SECURITY.read_relative(
+                    state_path.parent, attempt["output_file"], "failed Paper official result"
+                ).digest != output_digest:
+                    raise ValueError("failed Paper official result changed during terminalization")
+                receipts = validated_failure.get("paper_evidence_artifacts") if isinstance(validated_failure, dict) else None
+                result = json.loads(official.data.decode("utf-8"))
+                manifest = result.get("evidence_manifest") if isinstance(result, dict) else None
+                if (result.get("status") != "failed_mcp_unavailable" or failure_code != "failed_mcp_unavailable"
+                        or not isinstance(receipts, list) or not receipts or receipts != manifest):
+                    raise ValueError("failed Paper evidence was not validated before local terminalization")
+                for receipt in receipts:
+                    if not isinstance(receipt, dict) or set(receipt) != {"path", "sha256"}:
+                        raise ValueError("failed Paper receipt is invalid")
+                    snapshot = REPLY_SECURITY.read_relative(state_path.parent, receipt["path"], "failed Paper capture")
+                    if snapshot.digest != receipt["sha256"]:
+                        raise ValueError("failed Paper capture bytes changed")
+                round_id = attempt.get("paper_round_id")
+                paper_round = state.get("paper_rounds", {}).get(round_id) if isinstance(round_id, str) else None
+                if (not isinstance(paper_round, dict) or paper_round.get("paper_task_key") != task_key
+                        or result.get("round_id") != round_id
+                        or result.get("paper_search_goal") != paper_round.get("search_goal")
+                        or paper_round.get("status") not in {"registered", "running"}):
+                    raise ValueError("failed Paper round is not the running attempt's source")
+                goal = paper_round["search_goal"]
+                loop = state.get("paper_search_loops", {}).get(goal)
+                if not isinstance(loop, dict) or (loop.get("status") in {"completed", "failed"} and loop.get("round_id") != round_id):
+                    raise ValueError("failed Paper loop already belongs to another terminal round")
+                attempt_base = f"/tasks/{token}/attempts/{attempt_index}"
+                operations.extend([
+                    {"op": "replace", "path": f"{attempt_base}/artifact_files", "value": [item["path"] for item in receipts]},
+                    {"op": "add", "path": f"{attempt_base}/paper_evidence_artifacts", "value": receipts},
+                    {"op": "replace", "path": f"{attempt_base}/provider_calls_used", "value": 0},
+                    {"op": "replace", "path": f"/paper_rounds/{json_pointer_token(round_id)}/status", "value": "failed"},
+                    {"op": "replace", "path": f"/paper_search_loops/{json_pointer_token(goal)}", "value": {
+                        "status": "failed", "round_id": round_id,
+                        "termination_reason": "failed_mcp_unavailable", "coverage_complete": False,
+                    }},
+                ])
+                route_id = paper_round.get("gap_route_id")
+                if isinstance(route_id, str):
+                    route = state.get("gap_source_routes", {}).get(route_id)
+                    progress = route.get("source_progress") if isinstance(route, dict) else None
+                    if not isinstance(progress, dict) or progress.get("paper") != "running":
+                        raise ValueError("failed Paper gap route is not active")
+                    operations.append({
+                        "op": "replace", "path": f"/gap_source_routes/{json_pointer_token(route_id)}/source_progress/paper",
+                        "value": "failed",
+                    })
+            if task.get("agent") == "search" and task.get("search_source") in {"web", "web_search"}:
+                web_result = json.loads(official.data.decode("utf-8"))
+                calls = web_result.get("provider_calls_used")
+                validator = _load_web_search_validator()
+                local_zero = validator.is_local_missing_credential_result(state_path.parent, attempt, web_result)
+                if local_zero and calls is None:
+                    calls = 0
+                queries = web_result.get("queries")
+                if not (local_zero and type(calls) is int and calls == 0) and (
+                    type(calls) is not int or not isinstance(queries, list) or calls != len(queries)
+                ):
+                    raise ValueError("failed WebSearch provider call count is invalid")
+                used = state.get("provider_calls_used", 0)
+                hard = state.get("coordination", {}).get("policy", {}).get("hard", {})
+                budget = hard.get("provider_call_budget") if isinstance(hard, dict) else None
+                if type(used) is not int or (type(budget) is int and used + calls > budget):
+                    raise ValueError("failed WebSearch exceeds current hard provider-call budget")
+                operations.extend([
+                    {"op": "replace", "path": f"/tasks/{token}/attempts/{attempt_index}/provider_calls_used", "value": calls},
+                    {"op": "replace", "path": "/provider_calls_used", "value": used + calls},
+                ])
+        if task.get("agent") == "fetch":
+            if task_key == "target_patent":
+                operations.append({"op": "replace", "path": "/target_patent/status", "value": terminal_status})
+            else:
+                source = attempt.get("source")
+                candidate_id = source.get("source_candidate_id") if isinstance(source, dict) else None
+                document = state.get("documents", {}).get(candidate_id) if isinstance(state.get("documents"), dict) else None
+                if isinstance(document, dict):
+                    operations.append({"op": "replace", "path": f"/documents/{json_pointer_token(candidate_id)}/status", "value": terminal_status})
+        return operations
+
+    return _update_state(
+        state_path, expected_revision, build,
+        _allow_v7_local_terminalization=(task_key, attempt_id, terminal_status),
+    )
+
+
 def terminalize_runtime_task(
     state_path: Path,
     expected_revision: int,
@@ -3333,6 +3801,17 @@ def terminalize_runtime_task(
                 "path": f"/tasks/{task_token}/attempts/{attempt_index}/{FETCH_VALIDATION_REJECTION_FIELD}",
                 "value": json.loads(json.dumps(fetch_validation_rejection, ensure_ascii=False)),
             })
+        if attempt.get("contract_version") == 7 and terminal_status == "failed":
+            failure_value = {
+                "status": terminal_status,
+                "result_sha256": preserved_output_snapshot.digest if preserved_output_snapshot is not None else None,
+                "validation_rejection": fetch_validation_rejection,
+            }
+            operations.append({
+                "op": "add",
+                "path": f"/tasks/{task_token}/attempts/{attempt_index}/failure_signature",
+                "value": hashlib.sha256(json.dumps(failure_value, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest(),
+            })
         operations.extend([
             {"op": "replace", "path": f"/tasks/{task_token}/status", "value": terminal_status},
             {
@@ -3347,6 +3826,16 @@ def terminalize_runtime_task(
             },
             {"op": "remove", "path": f"/running_tasks/{marker_index}"},
         ])
+        if (
+            attempt.get("contract_version") == 7
+            and isinstance(attempt.get("executor"), dict)
+            and attempt["executor"].get("mode") == "coordinator"
+        ):
+            operations.append({
+                "op": "add",
+                "path": f"/tasks/{task_token}/attempts/{attempt_index}/execution_ended",
+                "value": {"status": "stopped", "evidence": "explicit_runtime_terminalization"},
+            })
         return operations
 
     return _update_state(

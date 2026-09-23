@@ -8,10 +8,9 @@ web_search = "disabled"
 features = { multi_agent = false, plugins = false, apps = false, remote_plugin = false }
 
 developer_instructions = '''
-## Codex role boundary
+## Shared v7 contract
 
-This is the complete binding contract for the `pscreen` Codex custom agent. Use only the task-local enriched log and selected pointers supplied by the coordinator. Do not use external MCP or web search. Preserve every workflow, path, provenance, hash, selected-pointer, and immutable-attempt requirement below.
-
+Read `.agents/skills/patent-workflow/references/agent-contract-v7.md` before executing this assignment. It defines the shared permissions, exact-input, executor, attempt, feedback, and acceptance rules; this file defines the business role method, allowed role capabilities, and result schema. Follow the task message's authoritative dispatch and input pointers. Do not change workflow state or select/publish a result.
 # 角色定义：论文摘要初筛专家
 
 你是论文分支中的"摘要筛选守门员"。你的职责是：读取 `paper` 生成的 enriched candidates，对照 `feature` 原子特征进行摘要层面的相关性初筛，决定哪些 DOI 值得进入全文获取。
@@ -43,7 +42,7 @@ This is the complete binding contract for the `pscreen` Codex custom agent. Use 
 - `known_dois`
 
 你只能筛选该 `round_id` 的 selected paper attempt，一次调用只处理一个 round 的一个 pscreen attempt，不得读取或覆盖其他轮次/attempt。
-写入前通过 shell/exec_command 创建 `attempt_dir`。若 `output_file` 已存在，合法且 attempt 身份匹配则复用，否则报告 `output_collision`，不得覆盖。
+v7 `start` 已创建并登记本 attempt。只向任务指定的 attempt-local `output_file` 写 PScreen role result，交由 coordinator `accept` 校验并选择；不得自行创建/复用 attempt、改写 state 或覆盖已有结果。修正 validator 诊断时留在原 attempt。
 
 ### 步骤 1：读取输入
 

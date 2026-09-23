@@ -1,0 +1,62 @@
+{
+  "source": "/Users/longskyli/Desktop/Codex/patent/workspace/CN116541649A",
+  "purpose": "isolated legacy Fetch to v7 Compare replay",
+  "files": {
+    "task_info.json": {
+      "sha256": "c04d42d29d6b5a0dace0ea3fda709fb4044e3efc9921dc47701c14d1d5cb715c",
+      "bytes": 7438
+    },
+    "attempts/target_patent/attempt_001/result.json": {
+      "sha256": "0e1cacc5a8b6cb08c5c356b3f238f013598134b828e002d207e9c90a939bd0e9",
+      "bytes": 1715
+    },
+    "attempts/target_patent/attempt_001/fulltext.md": {
+      "sha256": "b5ffb10ff451c9914de1e6b5b457d9b872c6879fd431a76162fa59cab4d9a31f",
+      "bytes": 28532
+    },
+    "attempts/feature/attempt_001/result.json": {
+      "sha256": "9474e0f30c276dfda938d122cb5f75e8640103723c52bbc716b3d7e607702d87",
+      "bytes": 49748
+    },
+    "attempts/fetch_support_append-search-report/attempt_001/result.json": {
+      "sha256": "84eda167ee69c2affe6c9571bed638e3bfdca18eef9ef6c5fa3a59a878aa65cf",
+      "bytes": 805
+    },
+    "attempts/fetch_support_append-search-report/attempt_001/fulltext.md": {
+      "sha256": "0759fcf357d65ebc4b57b7ad9c99afd4c78a05ce551766c25447c03202a21fb0",
+      "bytes": 7212
+    },
+    "attempts/fetch_CN115034454A/attempt_001/result.json": {
+      "sha256": "82479289c596307ac886804c84d79bfdb55ad736df431b85316aeac42d50f944",
+      "bytes": 1563
+    },
+    "attempts/fetch_CN115034454A/attempt_001/fulltext.md": {
+      "sha256": "1327d1b8f8b29b1efed6590fd48e172e52a871d59d47139e9a00325da212a4bd",
+      "bytes": 21505
+    },
+    "attempts/compare_CN115034454A/attempt_001/result.preflight.json": {
+      "sha256": "7b14cbede01cbc7d90ef08c40aa6dd371ddd9cccc980dd9e82dfbe6a0fda4d7c",
+      "bytes": 20848
+    },
+    "attempts/fetch_CN115659845A/attempt_001/result.json": {
+      "sha256": "88837a46cee0a69907b0f9fc58df0b5abc3f4e25884d98742310783c8fc91507",
+      "bytes": 1314
+    },
+    "attempts/fetch_CN115659845A/attempt_001/fulltext.md": {
+      "sha256": "cbc24c53b7308894c8d13bf458b0763bfcd95675d46327691de2591cac513f96",
+      "bytes": 36758
+    },
+    "attempts/compare_CN115659845A/attempt_001/result.preflight.json": {
+      "sha256": "0e65f607be632af2bb61840f34a2f89c2e91fca0743721d1cc38e34ca3d5709a",
+      "bytes": 17868
+    },
+    "attempts/fetch_CN115034454A/attempt_001/downloads/CN115034454A.pdf": {
+      "sha256": "e3114950ddd180bc7410be57d7c98b4d90eaf26c4f07dd8942bb176621f6ca56",
+      "bytes": 636655
+    },
+    "manual_inputs/review_support_document/0759fcf357d65ebc4b57b7ad9c99afd4c78a05ce551766c25447c03202a21fb0.md": {
+      "sha256": "0759fcf357d65ebc4b57b7ad9c99afd4c78a05ce551766c25447c03202a21fb0",
+      "bytes": 7212
+    }
+  }
+}
