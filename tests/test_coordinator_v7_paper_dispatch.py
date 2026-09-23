@@ -125,8 +125,13 @@ class CoordinatorV7PaperDispatchTest(unittest.TestCase):
         path.write_bytes(data)
         return path, data
 
-    def run_paper_then_pscreen(self, round_id: str, *, need_fulltext: list[dict[str, Any]]) -> str:
-        self.open_paper_round(round_id, "novelty_search")
+    def run_paper_then_pscreen(
+        self, round_id: str, *, need_fulltext: list[dict[str, Any]],
+        goal: str = "novelty_search", gap_route_id: str | None = None,
+        residual_feature_ids: list[str] | None = None,
+    ) -> str:
+        residual_feature_ids = list(residual_feature_ids or [])
+        self.open_paper_round(round_id, goal, gap_route_id=gap_route_id)
         paper_dispatch = self.case.run_action("start", {
             "agent": "paper", "round_id": round_id,
             "executor": {"mode": "coordinator"},
@@ -186,7 +191,7 @@ class CoordinatorV7PaperDispatchTest(unittest.TestCase):
         paper_result = {
             "task_id": FIXTURE.PUBLICATION,
             "task_key": paper_dispatch["task_key"], "attempt_id": paper_dispatch["attempt_id"],
-            "round_id": round_id, "paper_search_goal": "novelty_search", "status": "completed",
+            "round_id": round_id, "paper_search_goal": goal, "status": "completed",
             "prior_art_cutoff_date": paper_dispatch["prior_art_cutoff_date"],
             "input_manifest": [
                 {"path": "task_info.json", "sha256": hashlib.sha256(task_info.read_bytes()).hexdigest()},
@@ -199,7 +204,7 @@ class CoordinatorV7PaperDispatchTest(unittest.TestCase):
                 {"path": raw_relative, "sha256": hashlib.sha256(raw_bytes).hexdigest()},
                 {"path": candidate_relative, "sha256": hashlib.sha256(candidate_bytes).hexdigest()},
             ],
-            "query_plan": [{"query": "controlled fixture query", "purpose": "novelty_search"}],
+            "query_plan": [{"query": "controlled fixture query", "purpose": goal}],
             "candidate_count": 1, "doi_present_count": 1, "doi_missing_count": 0,
             "logs": {**summary["logs"], "enriched_candidates": candidate_relative},
             "api_calls": summary["api_calls"], "call_ledger": summary["call_ledger"],
@@ -213,6 +218,13 @@ class CoordinatorV7PaperDispatchTest(unittest.TestCase):
             "reason": "register the exact captured Paper evidence declared by its result",
         })
         self.assertEqual(registered["status"], "recorded")
+        repeated = self.case.run_action("intervene", {
+            "kind": "record_paper_artifacts", "task_key": paper_dispatch["task_key"],
+            "attempt_id": paper_dispatch["attempt_id"],
+            "reason": "repeat the same exact captured Paper evidence registration",
+        })
+        self.assertEqual(repeated["status"], "already_registered")
+        self.assertEqual(repeated["provider_calls_used"], registered["provider_calls_used"])
         accepted_paper = self.case.run_action("accept", {
             "task_key": paper_dispatch["task_key"], "attempt_id": paper_dispatch["attempt_id"],
         })
@@ -228,7 +240,7 @@ class CoordinatorV7PaperDispatchTest(unittest.TestCase):
         pscreen_result = {
             "task_id": FIXTURE.PUBLICATION,
             "task_key": pscreen_dispatch["task_key"], "attempt_id": pscreen_dispatch["attempt_id"],
-            "round_id": round_id, "paper_search_goal": "novelty_search",
+            "round_id": round_id, "paper_search_goal": goal,
             "prior_art_cutoff_date": pscreen_dispatch["prior_art_cutoff_date"],
             "input_manifest": [{"path": item["path"], "sha256": item["sha256"]} for item in selected_files],
             "evidence_manifest": [{
@@ -238,12 +250,12 @@ class CoordinatorV7PaperDispatchTest(unittest.TestCase):
             "high_relevance": [], "low_relevance": [], "not_relevant": [],
             "need_fulltext": need_fulltext, "optional_fulltext": [],
             "is_valid_round": True, "has_actionable_candidates": bool(need_fulltext),
-            "coverage_complete": True, "re_search_needed": False,
+            "coverage_complete": not residual_feature_ids, "re_search_needed": bool(residual_feature_ids),
             "coverage_observations": {
-                "gap_features_for_search": [], "unsearched_essential_feature_ids": [],
+                "gap_features_for_search": [], "unsearched_essential_feature_ids": residual_feature_ids,
                 "ungrounded_covered_feature_ids": [], "narrowing_terms_required_by_all_accepted_queries": [],
             },
-            "summary": "Controlled Paper screening result with complete feature coverage.",
+            "summary": "Controlled Paper screening result with explicit residual features." if residual_feature_ids else "Controlled Paper screening result with complete feature coverage.",
         }
         self.write_json(self.case.case, pscreen_attempt["output_file"], pscreen_result)
         accepted_pscreen = self.case.run_action("accept", {

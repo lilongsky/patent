@@ -17,6 +17,7 @@
 ## 已验证的实际入口
 
 - 专利主链通过 CLI 完成原始检索回执登记、Search 组装、Screen、Fetch、Compare、关闭轮次、Judge、Report 和完成判定；另验了 v2 来源进入 v4 补检的派发与来源绑定。
+- 另用真实 coordinator CLI 跑完 gap 收口：对选中 F3 gap 登记 route，登记并组装受控 Search 回执，接受 Screen 后以 Search/Screen 的精确 path/hash coverage witness 关闭 route，确认 `covered_by_ordered_source`、`remaining_feature_ids: []` 和后续来源 `not_needed`；随后重新接受 Judge 和 Report，并由 `settle(full_completion=true)` 返回 `full_complete`。此路径复现于 [受控 gap 集成测试](../../tests/test_coordinator_v7_gap_integration.py)。
 - 原案两份旧 Fetch 进入新 Compare，并保留原始文件字节。原案局部快照缺少完整检索覆盖且有待处理义务，因此其最终状态仍为 `phase_result`，没有宣称该实际案件已完成审查。
 - 论文流程包含 Paper 调用账本与 capture、PScreen、多轮反馈，以及非空全文队列的候选登记、Fetch、Compare、关闭轮次。PScreen 目录 ID 与 DOI 不同的情况通过精确标识和 selected 来源绑定关联。
 - Paper 的合法 `failed_mcp_unavailable` 经原有业务和零调用账本校验后可结束协调者执行，不选择失败结果，不伪造 PScreen 或原生 runtime 终止。
@@ -24,7 +25,7 @@
 - 材料重复导入保留已核验身份、处置、原文件与已完成义务；新增用途和显式用户动作分别处理。新的全文分析使 Judge/Report 失效，意图或材料上下文变化使旧 Report 失效。
 - Report 在 attempt 内校验并固定产物，选中后才交付根副本；更新报告保留上一份 attempt。迁移拒绝活动案件，Reply 与主动补正继续保留各自的 v6 合同。
 
-这些测试运行真实注册、派发、发布、验收和状态事务代码，分析结果及 provider 回执使用受控输入。没有进行外部检索或 OCR 服务实调，也不据此声称法律结论质量或在线性能提升。
+这些测试运行真实注册、派发、发布、验收和状态事务代码，分析结果及 provider 回执使用受控输入。报告里的 gap full-complete 是独立受控案例；原案仍为 `phase_result`，并未把受控证据混入原案。没有进行外部检索或 OCR 服务实调，也不据此声称法律结论质量或在线性能提升。
 
 ## 隔离与原件核验
 
@@ -38,6 +39,6 @@
 uv run --no-project --with pytest --with pytest-subtests --with httpx --with python-dotenv --with markdownify --with warcio python -m pytest -q -rs --tb=short
 ```
 
-最终全量结果：**1,360 passed，1 skipped，886 subtests passed**，耗时 121.63 秒。跳过项是既有的开发专用真实审计样本。完整日志保存在 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/integration-release.log`。
+最终全量结果：**1,388 passed，1 skipped，888 subtests passed**，耗时 168.85 秒。唯一跳过项为 `tests/test_paper_provenance_rejection.py:574` 的真实审计样本；该样本是开发专用 fixture。完整日志保存在 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round1-release.log`。
 
-46 份改动或新增 Python 文件通过语法检查，13 份 agent TOML 均可解析。代码、编写的文档与测试脚本通过空白检查；清单列明的 16 份原件按字节保留，不清理其原有尾空格。Git 暂存内容的原件哈希也已复核。
+53 份改动或新增 Python 文件通过 AST 解析检查，13 份 agent TOML 均可解析，agent 运行配置相对基线未变。最终隔离审计记录保存在 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round1-isolation-checks.json`：生产 `runtime/codex` HEAD、status 和 17 份基线文件未变；原案及 Web 失败 fixture 的 16 份原件共 841,106 字节，逐一保持原 SHA-256 与字节内容。

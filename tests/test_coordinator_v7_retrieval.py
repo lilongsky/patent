@@ -24,7 +24,7 @@ ACCEPTANCE = _fixture("v7_retrieval_acceptance", "test_coordinator_v7_acceptance
 RAW = _fixture("v7_retrieval_raw", "test_assemble_search_v2_result.py")
 
 
-def test_v7_search_assembler_and_screen_batch_use_registered_raw_provider_receipts() -> None:
+def _run_v7_retrieval_scenario(after_gap_search=None) -> None:
     case = ACCEPTANCE.CoordinatorV7AcceptanceTest()
     case.setUp()
     raw = RAW.SearchV2AssemblyTests()
@@ -332,6 +332,12 @@ def test_v7_search_assembler_and_screen_batch_use_registered_raw_provider_receip
         )
         validator._m4_current_gap_pointer(case.case, gap_state, case.state_path, False, gap_errors)
         assert validator._hard_validation_errors(gap_errors) == [], gap_errors
+        if after_gap_search is not None:
+            after_gap_search(case, gap_search, gap_attempt, raw)
     finally:
         raw.tearDown()
         case.tearDown()
+
+
+def test_v7_search_assembler_and_screen_batch_use_registered_raw_provider_receipts() -> None:
+    _run_v7_retrieval_scenario()

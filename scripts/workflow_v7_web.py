@@ -32,6 +32,7 @@ STATE = _module("workflow_v7_web_state", "update_workflow_state.py")
 V7 = _module("workflow_v7_web_contract", "workflow_v7.py")
 WEB = _module("workflow_v7_web_fallback", "web_search_fallback.py")
 VALIDATOR = _module("workflow_v7_web_validator", "validate_workflow_contract.py")
+GAP = _module("workflow_v7_web_gap", "workflow_v7_gap.py")
 WEB_TASK_KEY = "web_search:novelty_search"
 
 
@@ -136,14 +137,44 @@ def open_round(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("open_web_round requires a recorded reason")
     hard, defaults = _policy(state)
-    if hard.get("stop") is True or "web" in hard.get("forbidden_sources", []):
-        raise ValueError("user hard policy blocks WebSearch")
-    attempt_budget = hard.get("attempt_budget")
-    if type(attempt_budget) is int and state.get("attempts_used", 0) >= attempt_budget:
-        raise ValueError("user attempt budget is exhausted")
-    budget = hard.get("provider_call_budget")
-    if type(budget) is int and state.get("provider_calls_used", 0) >= budget:
-        raise ValueError("user provider-call budget is exhausted")
+    gap_route: Mapping[str, Any] | None = None
+    ordered_gap_route = False
+    resume_policy_block = False
+    if goal == "gap_search":
+        routes = state.get("gap_source_routes")
+        candidate_route = routes.get(route_id) if isinstance(routes, Mapping) else None
+        if not isinstance(candidate_route, Mapping) or candidate_route.get("status") not in {"resolved", "running"}:
+            raise ValueError("gap WebSearch requires an active evidence-bound route")
+        gap_route = candidate_route
+        ordered_gap_route = isinstance(gap_route.get("source_order"), list)
+        if ordered_gap_route:
+            progress = gap_route.get("source_progress")
+            route_order = gap_route.get("source_order")
+            if not isinstance(progress, Mapping) or len(route_order) != 3 or set(route_order) != {"patent", "paper", "web"}:
+                raise ValueError("gap route source-order metadata is invalid")
+            resume_policy_block = (
+                progress.get("web") == "blocked"
+                and isinstance(gap_route.get("policy_block"), Mapping)
+                and gap_route["policy_block"].get("source") == "web"
+                and GAP._next_source_block(state, "web") is None
+            )
+            if progress.get("web") != "running" and not resume_policy_block:
+                raise ValueError("gap route has not authorized WebSearch")
+            if any(progress.get(source) not in {"completed", "failed", "blocked", "not_needed"}
+                   for source in route_order[:route_order.index("web")]):
+                raise ValueError("WebSearch is not next in the frozen gap source_order")
+            block_reason = GAP._next_source_block(state, "web")
+            if block_reason is not None:
+                raise ValueError(block_reason)
+    if not ordered_gap_route:
+        if hard.get("stop") is True or "web" in hard.get("forbidden_sources", []):
+            raise ValueError("user hard policy blocks WebSearch")
+        attempt_budget = hard.get("attempt_budget")
+        if type(attempt_budget) is int and state.get("attempts_used", 0) >= attempt_budget:
+            raise ValueError("user attempt budget is exhausted")
+        budget = hard.get("provider_call_budget")
+        if type(budget) is int and state.get("provider_calls_used", 0) >= budget:
+            raise ValueError("user provider-call budget is exhausted")
     round_limit = defaults.get("round_limit", 3)
     if type(round_limit) is not int or round_limit < 1:
         raise ValueError("registered WebSearch round limit is invalid")
@@ -156,7 +187,7 @@ def open_round(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("WebSearch round limit reached")
     if round_id in state.get("web_search_rounds", {}):
         raise ValueError("WebSearch round_id is already registered")
-    order = defaults.get("source_order", ["patent", "paper", "web"])
+    order = list(gap_route.get("source_order")) if ordered_gap_route and isinstance(gap_route, Mapping) else defaults.get("source_order", ["patent", "paper", "web"])
     if not isinstance(order, list) or len(order) != 3 or set(order) != {"patent", "paper", "web"}:
         raise ValueError("registered source order is invalid")
     feature, task_info, targets = _round_context(state_path.parent, state, goal, route_id, order)
@@ -216,6 +247,20 @@ def open_round(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
                 "gap_route_id": route_id, "reason": reason.strip(),
             }},
         ]
+        if goal == "gap_search" and ordered_gap_route and resume_policy_block:
+            fresh_route = current.get("gap_source_routes", {}).get(route_id)
+            if fresh_route != gap_route:
+                raise ValueError("gap route changed before policy-block resume")
+            resumed_route = dict(fresh_route)
+            resumed_progress = dict(resumed_route.get("source_progress", {}))
+            resumed_progress["web"] = "running"
+            resumed_route["source_progress"] = resumed_progress
+            resumed_route.pop("policy_block", None)
+            ops.append({
+                "op": "replace",
+                "path": f"/gap_source_routes/{STATE.json_pointer_token(route_id)}",
+                "value": resumed_route,
+            })
         if current.get("prior_art_cutoff_date") is None:
             ops.append({"op": "add", "path": "/prior_art_cutoff_date", "value": cutoff})
         return ops
@@ -237,17 +282,37 @@ def derive_start(state_path: Path, state: Mapping[str, Any], payload: Mapping[st
     if payload.get("agent") != "search" or payload.get("task_key", task_key) != task_key:
         raise ValueError("WebSearch start task_key/role differs from registered round")
     hard, _defaults = _policy(state)
-    if hard.get("stop") is True or "web" in hard.get("forbidden_sources", []):
-        raise ValueError("user hard policy blocks WebSearch")
-    attempt_budget = hard.get("attempt_budget")
-    if type(attempt_budget) is int and state.get("attempts_used", 0) >= attempt_budget:
-        raise ValueError("user attempt budget is exhausted")
-    provider_budget = hard.get("provider_call_budget")
-    if type(provider_budget) is int and state.get("provider_calls_used", 0) >= provider_budget:
-        raise ValueError("user provider-call budget is exhausted")
     order = round_state.get("source_order")
     if not isinstance(order, list) or len(order) != 3 or set(order) != {"patent", "paper", "web"}:
         raise ValueError("WebSearch frozen source order is invalid")
+    provider_budget = hard.get("provider_call_budget")
+    if goal == "gap_search":
+        route = state.get("gap_source_routes", {}).get(route_id)
+        progress = route.get("source_progress") if isinstance(route, Mapping) else None
+        if not isinstance(route, Mapping) or not isinstance(progress, Mapping):
+            raise ValueError("WebSearch gap route is missing")
+        if isinstance(route.get("source_order"), list):
+            if route.get("source_order") != order or progress.get("web") != "running":
+                raise ValueError("WebSearch start is not authorized by the frozen gap route")
+            block_reason = GAP._next_source_block(state, "web")
+            if block_reason is not None:
+                raise ValueError(block_reason)
+        else:
+            if hard.get("stop") is True or "web" in hard.get("forbidden_sources", []):
+                raise ValueError("user hard policy blocks WebSearch")
+            attempt_budget = hard.get("attempt_budget")
+            if type(attempt_budget) is int and state.get("attempts_used", 0) >= attempt_budget:
+                raise ValueError("user attempt budget is exhausted")
+            if type(provider_budget) is int and state.get("provider_calls_used", 0) >= provider_budget:
+                raise ValueError("user provider-call budget is exhausted")
+    else:
+        if hard.get("stop") is True or "web" in hard.get("forbidden_sources", []):
+            raise ValueError("user hard policy blocks WebSearch")
+        attempt_budget = hard.get("attempt_budget")
+        if type(attempt_budget) is int and state.get("attempts_used", 0) >= attempt_budget:
+            raise ValueError("user attempt budget is exhausted")
+        if type(provider_budget) is int and state.get("provider_calls_used", 0) >= provider_budget:
+            raise ValueError("user provider-call budget is exhausted")
     if payload.get("strategy", {}) != round_state.get("strategy", {}):
         raise ValueError("WebSearch start strategy differs from recorded round strategy")
     feature, task_info, targets = _round_context(root, state, goal, route_id, order)
@@ -568,7 +633,20 @@ def close_round(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
     if issues:
         raise ValueError("WebSearch closing result rejected: " + "; ".join(issues[:8]))
     goal, route_id = round_state.get("search_goal"), round_state.get("gap_route_id")
+    gap_route: Mapping[str, Any] | None = None
+    ordered_gap_route = False
+    if goal == "gap_search":
+        routes = state.get("gap_source_routes")
+        route = routes.get(route_id) if isinstance(routes, Mapping) else None
+        if not isinstance(route_id, str) or not isinstance(route, Mapping):
+            raise ValueError("WebSearch gap round has no registered route")
+        gap_route = route
+        ordered_gap_route = isinstance(route.get("source_order"), list)
+        progress = route.get("source_progress")
+        if not isinstance(progress, Mapping) or (ordered_gap_route and progress.get("web") not in {"running", status}):
+            raise ValueError("WebSearch gap route has not authorized or terminalized this source")
     round_path = f"/web_search_rounds/{STATE.json_pointer_token(round_id)}"
+    transition_result: dict[str, Any] = {}
     def build(current: dict[str, Any]) -> list[dict[str, Any]]:
         fresh_round = current.get("web_search_rounds", {}).get(round_id)
         fresh_task = current.get("tasks", {}).get(task_key)
@@ -592,12 +670,37 @@ def close_round(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
                 {"op": "replace", "path": f"{base}/outcome", "value": result["outcome"]},
                 {"op": "replace", "path": f"{base}/termination_reason", "value": result["outcome"]},
             ])
+        elif ordered_gap_route:
+            transition = GAP.prepare_source_transition(
+                state_path, current, route_id, "web", round_id, status, reason,
+                terminal_receipt=(
+                    {"task_key": task_key, "attempt_id": attempt["attempt_id"],
+                     "result_file": attempt["output_file"], "result_sha256": digest}
+                    if status in {"failed", "blocked"} else None
+                ),
+            )
+            transition_result.update(transition)
+            route_token = STATE.json_pointer_token(route_id)
+            ops.extend([
+                {"op": "replace", "path": f"/gap_source_routes/{route_token}", "value": transition["route"]},
+                {"op": "replace", "path": "/coverage_gap_exists", "value": transition["coverage_gap_exists"]},
+                {"op": "replace", "path": "/search_work_pending", "value": transition["search_work_pending"]},
+                {"op": "add", "path": "/coordination/decisions/-", "value": {
+                    "kind": "advance_gap_route", "gap_route_id": route_id,
+                    "source": "web", "round_id": round_id,
+                    "outcome": transition["outcome"], "next_source": transition["next_source"],
+                    "remaining_feature_ids": transition["route"]["remaining_feature_ids"],
+                    "reason": reason.strip(),
+                }},
+            ])
         else:
             base = f"/gap_source_routes/{STATE.json_pointer_token(route_id)}/source_progress/web"
             ops.append({"op": "replace", "path": base, "value": status})
         return ops
     revision = STATE.update_state_checked(state_path, state["revision"], build)
-    return {"status": "web_round_closed", "revision": revision, "round_id": round_id, "outcome": result["outcome"], "source_status": status}
+    return {"status": "web_round_closed", "revision": revision, "round_id": round_id,
+            "outcome": result["outcome"], "source_status": status,
+            **({"gap_route_outcome": transition_result["outcome"], "next_source": transition_result["next_source"]} if transition_result else {})}
 
 
 def bind_retrieval_candidate(

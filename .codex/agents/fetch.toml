@@ -27,7 +27,7 @@ Read `.agents/skills/patent-workflow/references/agent-contract-v7.md` before exe
 
 只有正式全文 artifact 存在且身份、可读性、完整性及可用时的公开日期均通过本 mode reference 的检查时，才可报告成功。下载成功、candidate snippet、标题或 provider receipt 本身不等于全文验证。存在身份/正文/日期疑问时，在本 attempt 保留准确的 partial/failed/unverified 结果并给出观察到的错误；不得猜测、错配或降级证据门。
 
-文件获取只使用当前 Fetch context 显示的已注册业务工具；OCR 只通过本 Skill 的 `ocr_cli_bridge.py`。OCR bridge 只写 candidate 与 provenance；Fetch 继续检查候选、推广通过检查的全文并写本 attempt 的 role result/artifacts。v7 `candidate_document` 还必须提供 validator template 要求的独立身份核验、公开日期证据和全文 SHA-256；`material_normalization` 只绑定 source/purpose 与规范化全文 hash，不赋予 publication identity。具体字段以 Fetch validator 为准，接受与选择由 coordinator `accept` 完成。
+文件获取只使用当前 Fetch context 显示的已注册业务工具；允许 OCR 时只通过本 Skill 的 `ocr_cli_bridge.py`。`target_patent` 的 `local_parse_only: true` 分支禁止 OCR bridge 和所有远程 acquisition。OCR bridge 只写 candidate 与 provenance；Fetch 继续检查候选、推广通过检查的全文并写本 attempt 的 role result/artifacts。v7 `candidate_document` 还必须提供 validator template 要求的独立身份核验、公开日期证据和全文 SHA-256；`material_normalization` 只绑定 source/purpose 与规范化全文 hash，不赋予 publication identity。具体字段以 Fetch validator 为准，接受与选择由 coordinator `accept` 完成。
 
 ## OCR bridge
 
@@ -156,7 +156,11 @@ publication metadata and separate archive capture evidence. Candidate
 complete readable text, then let the existing Compare validator consume that
 selected fulltext.
 
-目标专利模式必须输出 `"mode": "target_patent"`。申请号入口必须先由 helper 返回唯一 CN A，并打开该候选 Google Patents 页核验标准化 `applicationNumber`；已知公开号且另有预期申请号时，使用 `--publication-number` 和 `--expected-application-number` 直接打开该页并同样硬核验，不能省略该页校验。仅当任务明确给出 task-relative `local_pdf_path` 时，按 `fetch-document` 的本地精确公开件分支从该 PDF 核验公开号、申请号和标题，且不得联网。零命中、歧义或不符时保留 failed/partial attempt、`file_path: null`，不得调用其他来源或把申请号当 `doc_id`。成功目标结果的 `task_id` 与 `doc_id` 都必须是解析出的 CN A 公开号（申请号只留在 identity 字段），还必须写入 `claims_count` 和 `claims_section`：`status: "complete"`、`source: "selected_fulltext"`、完整 `claim_numbers: [1..claims_count]`、`section_boundary: "heading"|"eof"`。这只是来源声明，协调者仍须从 selected 全文机械提取并核对；本地无法证明外部来源本身没有漏尾时不得声称已独立证明。`fetch` 只返回可核验著录数据；`task_info.json` 由协调者读取 selected F/fulltext 后创建，`fetch` 不决定 `prior_art_cutoff_date`。
+目标专利模式必须输出 `"mode": "target_patent"`。在 v7 中，本地目标 PDF 只能来自已登记材料：dispatch 同时提供 `role_io.local_pdf_source: {material_id, path, sha256}`、同一 `local_pdf_path`、`source` 与 selected input hash；只读取这些精确输入，不猜路径或扫目录。原件 hash、source provenance 和 target publication identity 必须原样对应，且仍须从全文核验目标公开号、任务要求的申请号和标题；本地来源不会豁免身份检查。结果必须逐字回传 dispatch 的 `source`、`local_pdf_source` 与布尔 `local_parse_only`。本地全文成功时 `method` 为 `public_pdf`，且恰有一个成功的 `local_public_pdf` attempt，记录 dispatch 中原件 `source_copy_path/source_copy_sha256`、观察到的公开号、expected/observed title（必须相同）；不能以另一个来源的全文替代。
+
+`local_parse_only: true` 才表示严格本地模式：只用本地 PDF parser，禁止 PaddleOCR-VL、DeepSeek-OCR-2、Google、EPO 或其他远程获取；本地解析不足就保留正式 failed/partial attempt，不得转远程补救。该模式调用额度为零。没有显式 `local_parse_only: true` 时，已登记 PDF 可按实际授权预算使用批准的 Paddle/DeepSeek OCR bridge，但不能被在线全文替换，且需遵守串行与预算边界。旧 target route 和 Reply/proactive 的既有本地输入继续按各自 recorded contract 处理。
+
+申请号在线入口必须先由 helper 返回唯一 CN A，并打开该候选 Google Patents 页核验标准化 `applicationNumber`；已知公开号且另有预期申请号时，使用 `--publication-number` 和 `--expected-application-number` 直接打开该页并同样硬核验，不能省略该页校验。零命中、歧义或不符时保留 failed/partial attempt、`file_path: null`，不得调用其他来源或把申请号当 `doc_id`。成功目标结果的 `task_id` 与 `doc_id` 都必须是解析出的 CN A 公开号（申请号只留在 identity 字段），还必须写入 `claims_count` 和 `claims_section`：`status: "complete"`、`source: "selected_fulltext"`、完整 `claim_numbers: [1..claims_count]`、`section_boundary: "heading"|"eof"`。这只是来源声明，协调者仍须从 selected 全文机械提取并核对；本地无法证明外部来源本身没有漏尾时不得声称已独立证明。`fetch` 只返回可核验著录数据；`task_info.json` 由协调者读取 selected F/fulltext 后创建，`fetch` 不决定 `prior_art_cutoff_date`。
 
 ## 完成条件
 

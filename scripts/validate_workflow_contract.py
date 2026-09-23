@@ -62,6 +62,11 @@ SECURITY_SPEC = importlib.util.spec_from_file_location("workflow_contract_securi
 assert SECURITY_SPEC and SECURITY_SPEC.loader
 SECURITY = importlib.util.module_from_spec(SECURITY_SPEC)
 SECURITY_SPEC.loader.exec_module(SECURITY)
+GAP_PATH = ROOT / "scripts" / "workflow_v7_gap.py"
+GAP_SPEC = importlib.util.spec_from_file_location("workflow_contract_v7_gap", GAP_PATH)
+assert GAP_SPEC and GAP_SPEC.loader
+GAP = importlib.util.module_from_spec(GAP_SPEC)
+GAP_SPEC.loader.exec_module(GAP)
 
 
 class _DuplicateJSONKey(ValueError):
@@ -168,6 +173,7 @@ GAP_SOURCE_PROGRESS_STATUSES = {
 GAP_SOURCE_TERMINAL_STATUSES = {"completed", "failed", "blocked"}
 GAP_ROUTE_COMPLETION_REASONS = {
     "covered_by_preferred_source",
+    "covered_by_ordered_source",
     "both_sources_terminated",
     "all_sources_terminated",
     "user_instruction_skip_search",
@@ -1793,19 +1799,29 @@ def _resolved_provider_gap_screens(task_dir: Path, state: dict) -> set[str]:
     """Keep each closed route's evidence effective when the current pointer moves."""
     routes = state.get("gap_source_routes")
     rounds = state.get("rounds")
-    if not isinstance(routes, dict) or not isinstance(rounds, dict):
+    if not isinstance(routes, dict):
         return set()
+    v7_route_ids = {
+        route_id for route_id, route in routes.items()
+        if isinstance(route_id, str) and isinstance(route, dict) and isinstance(route.get("source_order"), list)
+    }
+    resolved = GAP.resolved_gap_source_task_keys(task_dir, state)
+    legacy_routes = {
+        route_id: route for route_id, route in routes.items()
+        if isinstance(route_id, str) and isinstance(route, dict) and route_id not in v7_route_ids
+    }
+    if not legacy_routes or not isinstance(rounds, dict):
+        return resolved
     errors: list[str] = []
     validate_gap_source_routes(task_dir / "workflow_state.json", state, state.get("search_gap_source_files"), False, errors)
     if _hard_validation_errors(errors):
-        return set()
+        return resolved
     current_id = state.get("current_patent_gap_round_id")
     current = rounds.get(current_id) if isinstance(current_id, str) else None
     _m4_current_gap_pointer(task_dir, state, task_dir / "workflow_state.json", False, errors)
     if _hard_validation_errors(errors):
-        return set()
-    resolved: set[str] = set()
-    for route_id, route in routes.items():
+        return resolved
+    for route_id, route in legacy_routes.items():
         if not isinstance(route, dict) or route.get("status") != "completed" or route.get("completion_reason") != "covered_by_preferred_source" or route.get("remaining_feature_ids") != []:
             continue
         required_round = current_id if isinstance(current, dict) and current.get("gap_route_id") == route_id else None
@@ -2730,6 +2746,8 @@ def validate_fetch_attempt(
         workflow_state=state if isinstance(state, dict) else None,
     )
     errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
+    if mode == "target_patent":
+        _validate_v7_target_local_pdf_binding(task_dir, attempt, result, errors, state)
     registered_task = (
         state.get("tasks", {}).get(task_key)
         if isinstance(state, dict) and isinstance(state.get("tasks"), dict)
@@ -2882,6 +2900,109 @@ def validate_fetch_attempt(
             f"{result_path}: success artifact must stay inside attempt_dir",
             errors,
         )
+
+
+def _validate_v7_target_local_pdf_binding(
+    task_dir: Path, attempt: dict, result: dict, errors: list[str], state: dict | None,
+) -> None:
+    """Bind a v7 target's local PDF result to its registered material bytes."""
+    role_io = attempt.get("role_io") if isinstance(attempt.get("role_io"), dict) else {}
+    local_source = role_io.get("local_pdf_source")
+    if not isinstance(local_source, dict):
+        require(attempt.get("local_pdf_source") is None, "v7 target attempt has an unbound local PDF source", errors)
+        require(result.get("local_pdf_source") is None, "target result claims an unregistered local PDF source", errors)
+        require(result.get("local_parse_only") in {None, False}, "target result claims local_parse_only without a registered local PDF", errors)
+        return
+
+    required_source_fields = {"material_id", "path", "sha256"}
+    require(set(local_source) == required_source_fields, "target local_pdf_source requires exact material_id/path/sha256", errors)
+    require(attempt.get("local_pdf_source") == local_source, "target attempt local PDF metadata differs from frozen role IO", errors)
+    require(result.get("local_pdf_source") == local_source, "target result local PDF source differs from the frozen registered source", errors)
+    require(role_io.get("local_pdf_path") == local_source.get("path"), "target local_pdf_path differs from the registered material path", errors)
+    require(attempt.get("input_files") == [local_source.get("path")], "target local PDF must be the exact sole attempt input", errors)
+    require(attempt.get("selected_inputs") == [{
+        "kind": "target_local_pdf", "material_id": local_source.get("material_id"),
+        "path": local_source.get("path"), "sha256": local_source.get("sha256"),
+    }], "target local PDF selected_inputs must bind the exact registered material", errors)
+
+    if not isinstance(state, dict):
+        errors.append("v7 target local PDF validation requires authoritative workflow state")
+        return
+    coordination = state.get("coordination")
+    materials = coordination.get("materials") if isinstance(coordination, dict) else None
+    material_id = local_source.get("material_id")
+    material = materials.get(material_id) if isinstance(materials, dict) else None
+    if not isinstance(material, dict):
+        errors.append("target local PDF material is no longer registered")
+        return
+    target = state.get("target_patent")
+    expected_publication = target.get("publication_number") if isinstance(target, dict) else None
+    if result.get("status") == "success":
+        require(
+            FETCH_VALIDATOR.normalize_doc_id(result.get("doc_id")) == FETCH_VALIDATOR.normalize_doc_id(expected_publication)
+            and result.get("task_id") == result.get("doc_id"),
+            "target local PDF result identity must match the exact case publication number",
+            errors,
+        )
+        local_attempts = [
+            item for item in result.get("attempts", [])
+            if isinstance(item, dict) and item.get("source") == "local_public_pdf"
+        ]
+        require(len(local_attempts) == 1, "target local PDF requires exactly one local_public_pdf identity attempt", errors)
+        if len(local_attempts) == 1:
+            local_attempt = local_attempts[0]
+            require(local_attempt.get("status") == "success", "target local_public_pdf identity check must succeed", errors)
+            require(local_attempt.get("source_copy_path") == local_source.get("path"), "target local_public_pdf must read the exact registered material path", errors)
+            require(local_attempt.get("source_copy_sha256") == local_source.get("sha256"), "target local_public_pdf must preserve the registered material hash", errors)
+            require(
+                FETCH_VALIDATOR.normalize_doc_id(local_attempt.get("observed_publication_number"))
+                == FETCH_VALIDATOR.normalize_doc_id(expected_publication),
+                "target local PDF observed publication identity differs from the case target",
+                errors,
+            )
+            require(
+                isinstance(local_attempt.get("expected_title"), str)
+                and bool(local_attempt.get("expected_title", "").strip())
+                and local_attempt.get("observed_title") == local_attempt.get("expected_title"),
+                "target local PDF title identity must be checked against the dispatched expected title",
+                errors,
+            )
+    expected_path = material.get("path")
+    expected_hash = material.get("sha256")
+    require(material.get("material_id") == material_id == expected_hash, "target local PDF material ID must equal its registered SHA-256", errors)
+    require(material.get("media_type") == "application/pdf", "target local PDF source must be a registered PDF", errors)
+    require(local_source.get("path") == expected_path and local_source.get("sha256") == expected_hash, "target local PDF source differs from registered path/hash", errors)
+    require(role_io.get("source") == {
+        "provenance": material.get("source_type"),
+        "source_material_id": material_id,
+        "source_candidate_id": None,
+        "source_round_id": material.get("source_round_id") if material.get("source_type") == "retrieval" else None,
+    }, "target local PDF source provenance differs from registered material", errors)
+    require(attempt.get("source") == role_io.get("source") and result.get("source") == role_io.get("source"), "target local PDF provenance differs from frozen registered material", errors)
+    source_path = resolve_under(task_dir, expected_path, "registered target PDF", errors)
+    if source_path is not None:
+        try:
+            raw = source_path.read_bytes()
+        except OSError as exc:
+            errors.append(f"registered target PDF cannot be read: {exc}")
+        else:
+            require(raw.startswith(b"%PDF-"), "registered target source bytes are not a PDF", errors)
+            require(hashlib.sha256(raw).hexdigest() == expected_hash, "registered target PDF changed bytes", errors)
+
+    local_parse_only = role_io.get("local_parse_only") is True
+    require(type(role_io.get("local_parse_only", False)) is bool, "target local_parse_only must be boolean", errors)
+    require(attempt.get("local_parse_only") is local_parse_only, "target local_parse_only differs from registered attempt metadata", errors)
+    require(result.get("local_parse_only") is local_parse_only, "target local_parse_only differs from frozen attempt", errors)
+    attempt_sources = {
+        item.get("source") for item in result.get("attempts", []) if isinstance(item, dict)
+    }
+    if local_parse_only:
+        require(not (attempt_sources & {"paddleocr_vl", "deepseek_ocr_2"}), "local_parse_only target Fetch cannot use remote OCR", errors)
+    require(
+        attempt_sources <= FETCH_VALIDATOR.LOCAL_TARGET_PUBLIC_PDF_SOURCES,
+        "registered local target PDF cannot be replaced by online acquisition",
+        errors,
+    )
 
 
 def validate_proactive_review_attempt(
@@ -3323,6 +3444,13 @@ def validate_target_task_info_binding(
     require(result.get("status") == "success", f"{result_path}: selected target Fetch must be successful", errors)
     require(result.get("attempt_id") == target.get("selected_f_attempt"), f"{result_path}: selected target attempt mismatch", errors)
     require(result.get("file_path") == fulltext_rel, f"{result_path}: selected target fulltext pointer mismatch", errors)
+    target_task = state.get("tasks", {}).get("target_patent") if isinstance(state.get("tasks"), dict) else None
+    target_attempt = next((
+        item for item in target_task.get("attempts", [])
+        if isinstance(item, dict) and item.get("attempt_id") == target.get("selected_f_attempt")
+    ), None) if isinstance(target_task, dict) else None
+    if isinstance(target_attempt, dict) and target_attempt.get("contract_version") == 7:
+        _validate_v7_target_local_pdf_binding(task_dir, target_attempt, result, errors, state)
     fetch_errors = FETCH_VALIDATOR.validate_result(
         result,
         "target_patent",
@@ -3331,6 +3459,8 @@ def validate_target_task_info_binding(
         result.get("file_path"),
         task_dir.resolve(),
         result_path,
+        registered_attempt=target_attempt if isinstance(target_attempt, dict) else None,
+        workflow_state=state,
     )
     errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
     if _is_proactive_state(state):
@@ -5217,6 +5347,15 @@ def _m4_gap_completion_claimed(state: dict) -> bool:
     rounds = state.get("rounds")
     current = rounds.get(pointer) if isinstance(rounds, dict) and isinstance(pointer, str) else None
     if not isinstance(current, dict):
+        routes = state.get("gap_source_routes")
+        if (state.get("contract_version", 0) >= 7 and isinstance(routes, dict) and routes
+                and all(isinstance(route, dict) and isinstance(route.get("source_order"), list)
+                        for route in routes.values())):
+            # Contract-7 routes may complete through Paper or Web before any
+            # patent round exists. Their own source-bound witnesses are
+            # validated by validate_gap_source_routes; the legacy M4 pointer
+            # gate applies only when a patent route round was actually opened.
+            return False
         # Sources can fail before any patent round is registered. Only this
         # explicit terminal failure permits completion without a round pointer.
         patent_gap_round_exists = isinstance(rounds, dict) and any(
@@ -9778,7 +9917,12 @@ def validate_gap_source_routes(
                 f"{label} low confidence requires mixed_or_uncertain_default",
                 errors,
             )
-            if isinstance(global_priority, dict):
+            # Contract-7 routes freeze their own source order.  The global
+            # priority is retained only for older routes without that order.
+            if isinstance(global_priority, dict) and not (
+                state.get("contract_version", 0) >= 7
+                and isinstance(route.get("source_order"), list)
+            ):
                 require(
                     preferred == global_priority.get("preferred")
                     and fallback == global_priority.get("fallback"),
@@ -9801,6 +9945,10 @@ def validate_gap_source_routes(
                 f"{label} {source} source_progress is invalid",
                 errors,
             )
+
+        if state.get("contract_version", 0) >= 7 and isinstance(route.get("source_order"), list):
+            GAP.validate_route_state(state_path.parent, state, route_id, route, errors)
+            continue
 
         preferred_progress = progress.get(preferred)
         fallback_progress = progress.get(fallback)
@@ -9869,6 +10017,16 @@ def validate_gap_source_routes(
                 )
         else:
             require(completion_reason is None, f"{label} unfinished route cannot have completion_reason", errors)
+
+    if state.get("contract_version", 0) >= 7 and any(
+        isinstance(route, dict) and isinstance(route.get("source_order"), list)
+        for route in routes.values()
+    ):
+        route_gap, route_pending = GAP._all_route_flags(state, state_path.parent)
+        if route_gap:
+            require(gap_exists is True, f"{state_path}: residual v7 route features require coverage_gap_exists=true", errors)
+        if route_pending:
+            require(work_pending is True, f"{state_path}: active v7 source routes require search_work_pending=true", errors)
 
     for source, round_id, round_state in gap_rounds:
         route_id = round_state.get("gap_route_id")

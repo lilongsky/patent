@@ -17,11 +17,15 @@ A purpose records why the material may be used; it does not make the material ev
 
 PDF imports retain exact source bytes, path, and hash. Do not invent extracted text, references, or OCR output at registration time. For Markdown, text, and HTML, conservatively extract explicit patent identifiers, DOI strings, and URLs. A numbered References entry may be retained as one exact candidate citation line. Retain the original character offsets as half-open positions, line and column coordinates, and the verbatim excerpt so a reviewer can return to the source precisely.
 
+`register-material` returns the authoritative `material_id`, staged `path`, `sha256`, and `media_type`. Later actions must use those returned values verbatim; do not calculate a storage path from an ID or substitute the original input path for the staged path. For a target local PDF, `start` additionally binds that exact registered PDF to `local_pdf_source` and its source provenance.
+
 ## Disposition and user scope
 
 For ordinary “可以参考” instructions, choose useful cited items autonomously and record a reasoned disposition for evaluated items. A material may be irrelevant or duplicate; preserve that decision instead of silently discarding it.
 
 When the user says all supplied items must be handled, create an obligation and disposition for each item. Apply every specifically requested operation to each identifiable in-scope item. If the user requested Fetch and Compare for all items, marking an item irrelevant or merely recording its citation is not a substitute for those requested operations. If an identity is unresolved, block only that item's dependent work and continue independent obligations. Never mark an unresolved citation as resolved to make the case complete.
+
+For registrations under the latest explicit `all_registered_materials` or applicable `specified_materials` intent, the coordinator inherits that intent's action set and `required_by` for both imported citations and manually registered candidates. A prose or hard-policy follow-up does not withdraw those actions. `register-material` or `register-candidate` cannot narrow an active user scope with `requested_actions: []` or an `override_reason`; record a newer explicit user intent first. Action arrays are sets, so changing their order is not a scope change. Registration computes inheritance inside the checked state transaction, including when the intent changes while a large material is staged. An explicit `record-intent.requested_actions` replaces the prior applicable action set; omission carries it forward.
 
 For report citations, inspect only the exact report imported or explicitly selected for this task. Extract each cited item with its source material ID, exact source span, verbatim quote, and observed identity. Do not read the report's siblings or infer a citation from an unprovided source.
 

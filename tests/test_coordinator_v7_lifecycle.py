@@ -130,31 +130,44 @@ def test_parallel_started_fetches_cannot_double_spend_provider_budget() -> None:
             "instruction": "The user authorizes at most one provider call in this controlled case.",
             "scope": "new_review", "hard_policy": {"provider_call_budget": 1},
         })
-        dispatches = []
+        candidates = []
         for doc_id in ("CN115034454A", "CN115659845A"):
             candidate_id = case.run_action("register-material", {
                 "source": doc_id, "source_kind": "reference", "source_type": "user",
                 "purposes": ["document_review"],
             })["candidate_ids"][0]
-            dispatch = case.run_action("start", {
-                "agent": "fetch", "candidate_id": candidate_id, "purpose": "document_review",
-                "executor": {"mode": "coordinator", "execution_id": f"budget-{doc_id}"},
-            })["dispatch"]
-            result = case.write_candidate_fetch_receipt(dispatch["task_key"], dispatch["attempt_id"])
-            result["method"] = "epo_mcp"
-            result["attempts"][0].update(source="epo_mcp", source_url=f"https://example.test/patent/{doc_id}")
-            (case.case / dispatch["output_file"]).write_text(
-                json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-            )
-            dispatches.append(dispatch)
+            candidates.append(candidate_id)
+        first = case.run_action("start", {
+            "agent": "fetch", "candidate_id": candidates[0], "purpose": "document_review",
+            "executor": {"mode": "coordinator", "execution_id": "budget-first"},
+        })["dispatch"]
+        assert first["role_io"]["provider_calls_remaining"] == 1
+        before_second = case.read_state()
+        refused = case.run_action("start", {
+            "agent": "fetch", "candidate_id": candidates[1], "purpose": "document_review",
+            "executor": {"mode": "coordinator", "execution_id": "budget-second"},
+        }, success=False)
+        assert "active provider attempt" in refused["error"]
+        after_second = case.read_state()
+        assert after_second["attempts_used"] == before_second["attempts_used"]
+        assert after_second["running_tasks"] == before_second["running_tasks"]
+        assert f"fetch_candidate_{candidates[1]}" not in after_second["tasks"]
         assert case.read_state()["provider_calls_used"] == 0
-        first, second = dispatches
+        result = case.write_candidate_fetch_receipt(first["task_key"], first["attempt_id"])
+        result["method"] = "epo_mcp"
+        result["attempts"][0].update(source="epo_mcp", source_url="https://example.test/patent/CN115034454A")
+        (case.case / first["output_file"]).write_text(
+            json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
         assert case.run_action("accept", {"task_key": first["task_key"], "attempt_id": first["attempt_id"]})["status"] == "accepted"
-        rejected = case.run_action("accept", {"task_key": second["task_key"], "attempt_id": second["attempt_id"]}, success=False)
-        assert "current user provider-call budget" in rejected["error"]
+        rejected = case.run_action("start", {
+            "agent": "fetch", "candidate_id": candidates[1], "purpose": "document_review",
+            "executor": {"mode": "coordinator", "execution_id": "budget-second-after-accept"},
+        }, success=False)
+        assert "provider-call budget is exhausted" in rejected["error"]
         state = case.read_state()
         assert state["provider_calls_used"] == 1
-        assert state["tasks"][second["task_key"]]["selected_attempt"] is None
+        assert f"fetch_candidate_{candidates[1]}" not in state["tasks"]
     finally:
         case.tearDown()
 

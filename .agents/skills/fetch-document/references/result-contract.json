@@ -56,6 +56,7 @@
         "observed_application_number",
         "application_identity_status"
       ],
+      "optional": ["source", "local_pdf_source", "local_parse_only"],
       "methods": [
         "google_patents_application_discovery",
         "google_patents_html",

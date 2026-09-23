@@ -102,6 +102,83 @@ def _normalise_actions(values: object) -> list[str]:
     return result
 
 
+def resolve_material_requirements(
+    state: dict[str, Any],
+    material_id: str,
+    *,
+    requested_actions: object = None,
+    required_by: str | None = None,
+) -> dict[str, Any]:
+    """Resolve registration obligations against the latest applicable intent.
+
+    An all-material or specified-material intent remains authoritative for new
+    manual citation candidates from that material. Registration payloads may
+    not silently narrow that user scope; a user must record the narrower
+    action set through ``record-intent`` first.
+    """
+    if not isinstance(state, dict) or not isinstance(material_id, str) or not material_id:
+        raise MaterialIntakeError("state and material_id are required to resolve material obligations")
+    if required_by not in {None, "user_explicit_all", "coordinator_judgment"}:
+        raise MaterialIntakeError("required_by is invalid")
+    coordination = state.get("coordination")
+    intent_record = coordination.get("intent") if isinstance(coordination, dict) else None
+    current = intent_record.get("current") if isinstance(intent_record, dict) else None
+    history = intent_record.get("history", []) if isinstance(intent_record, dict) else []
+    if not isinstance(history, list):
+        history = []
+    # Prose-only followups are recorded as the current intent, but do not
+    # replace the last explicit user action set.  Search history for the most
+    # recent explicit action scope, so a later explicit empty/narrow scope is
+    # still authoritative and cannot fall back to an older all-material scope.
+    explicit_scopes = [
+        item for item in history
+        if isinstance(item, dict)
+        and item.get("requested_actions_explicit") is True
+        and item.get("scope") in {"all_registered_materials", "specified_materials"}
+    ]
+    if (
+        isinstance(current, dict)
+        and current.get("requested_actions_explicit") is True
+        and current.get("scope") in {"all_registered_materials", "specified_materials"}
+        and (not explicit_scopes or explicit_scopes[-1] != current)
+    ):
+        explicit_scopes.append(current)
+    applicable = explicit_scopes[-1] if explicit_scopes else None
+    applies = False
+    if isinstance(applicable, dict) and applicable.get("scope") == "all_registered_materials":
+        applies = True
+    elif isinstance(applicable, dict) and applicable.get("scope") == "specified_materials":
+        material_ids = applicable.get("material_ids")
+        if not isinstance(material_ids, list) or any(not isinstance(value, str) for value in material_ids):
+            raise MaterialIntakeError("current specified_materials intent has invalid material_ids")
+        applies = material_id in material_ids
+
+    supplied_actions = None if requested_actions is None else _normalise_actions(requested_actions)
+    if applies:
+        inherited_actions = _normalise_actions(applicable.get("requested_actions", []))
+        if supplied_actions is not None and set(supplied_actions) != set(inherited_actions):
+            raise MaterialIntakeError(
+                "registration cannot narrow or replace the current user action scope; record a new explicit intent first"
+            )
+        if required_by not in {None, "user_explicit_all"}:
+            raise MaterialIntakeError(
+                "registration cannot downgrade the current user action scope; record a new explicit intent first"
+            )
+        return {
+            "requested_actions": inherited_actions,
+            "required_by": "user_explicit_all",
+            "intent_id": applicable.get("intent_id"),
+            "inherited": True,
+        }
+
+    return {
+        "requested_actions": supplied_actions or [],
+        "required_by": required_by or "coordinator_judgment",
+        "intent_id": applicable.get("intent_id") if isinstance(applicable, dict) else None,
+        "inherited": False,
+    }
+
+
 def _requires_identity_resolution(candidate: dict[str, Any]) -> bool:
     return candidate.get("candidate_kind") not in {"patent", "doi", "url"}
 

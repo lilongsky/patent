@@ -39,6 +39,8 @@ RESULT = _module("coordinator_action_result", "prepare_agent_result.py")
 REPORT = _module("coordinator_action_report", "prepare_report_result.py")
 VALIDATOR = _module("coordinator_action_validator", "validate_workflow_contract.py")
 V7 = _module("coordinator_action_v7", "workflow_v7.py")
+BUDGET = _module("coordinator_action_budget", "workflow_v7_budget.py")
+GAP = _module("coordinator_action_gap", "workflow_v7_gap.py")
 MATERIAL = _module("coordinator_action_material", "material_intake.py")
 BATCH = _module("coordinator_action_batch", "prepare_screen_batch.py")
 COMPLETION = _module("coordinator_action_completion", "verify_case_completion.py")
@@ -122,12 +124,23 @@ def inspect(state_path: Path) -> dict[str, Any]:
     state = _read(state_path)
     _v7(state)
     projection = _completion_projection(state_path, state)
+    hard = state["coordination"].get("policy", {}).get("hard", {})
+    call_limit = hard.get("provider_call_budget") if isinstance(hard, dict) else None
+    used_calls = state.get("provider_calls_used", 0)
+    unresolved_calls = BUDGET.unresolved_reservations(state)
     projection.update({
         "status": projection["status"],
         "revision": state["revision"],
         "workspace_root": str(state_path.parent),
         "task_id": state.get("task_id"),
         "intent": state["coordination"]["intent"].get("current"),
+        "provider_budget": {
+            "limit": call_limit,
+            "verified_calls_used": used_calls,
+            "unresolved_reservations": unresolved_calls,
+            "remaining": max(0, call_limit - used_calls - unresolved_calls) if type(call_limit) is int else None,
+            "provider_attempt_running": BUDGET.active_provider_attempt(state),
+        },
         "recommended_source_order": [
             source for source in state["coordination"]["policy"]["defaults"].get("source_order", ["patent", "paper", "web"])
             if source not in state["coordination"]["policy"]["hard"].get("forbidden_sources", [])
@@ -404,16 +417,6 @@ def register_material(state_path: Path, payload: Mapping[str, Any]) -> dict[str,
     source_value: str | Path = Path(source) if payload.get("source_kind") == "file" else source
     current = _read(state_path)
     _v7(current)
-    intent = current["coordination"].get("intent", {}).get("current")
-    inherited_all = isinstance(intent, dict) and intent.get("scope") == "all_registered_materials"
-    inherited_actions = intent.get("requested_actions", []) if inherited_all else []
-    explicit_actions = payload.get("requested_actions")
-    explicit_required_by = payload.get("required_by")
-    if inherited_all and (explicit_actions is not None and explicit_actions != inherited_actions or explicit_required_by not in {None, "user_explicit_all"}):
-        if not isinstance(payload.get("override_reason"), str) or not payload["override_reason"].strip():
-            raise ValueError("overriding current all-material actions requires override_reason")
-    requested_actions = inherited_actions if explicit_actions is None else explicit_actions
-    required_by = "user_explicit_all" if inherited_all and explicit_required_by is None else explicit_required_by or "coordinator_judgment"
     target_number = current.get("target_patent", {}).get("publication_number")
     if payload.get("target_publication_number") not in {None, target_number}:
         raise ValueError("material target publication must equal the current case target")
@@ -421,22 +424,49 @@ def register_material(state_path: Path, payload: Mapping[str, Any]) -> dict[str,
         state_path.parent, source_value,
         source_type=payload.get("source_type", "user"),
         purposes=payload.get("purposes", []),
-        requested_actions=requested_actions,
-        required_by=required_by,
+        requested_actions=[],
+        required_by="coordinator_judgment",
         target_publication_number=target_number,
         material_id=payload.get("material_id"),
         source_round_id=payload.get("source_round_id"),
         doc_type_hint=payload.get("doc_type_hint"),
     )
-
     def transform(current: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        # Material staging may take a while. Resolve inherited user scope only
+        # against the state revision inside the checked write transaction so
+        # a record-intent committed during staging cannot be missed.
+        try:
+            requirements = MATERIAL.resolve_material_requirements(
+                current,
+                prepared["material"]["material_id"],
+                requested_actions=payload.get("requested_actions"),
+                required_by=payload.get("required_by"),
+            )
+        except MATERIAL.MaterialIntakeError as exc:
+            raise ValueError(str(exc)) from exc
+        candidate_records = [dict(item) for item in prepared["candidate_records"]]
+        obligation_records = [dict(item) for item in prepared["obligation_records"]]
+        if candidate_records:
+            obligation_records = []
+        for candidate in candidate_records:
+            candidate["requested_actions"] = list(requirements["requested_actions"])
+            candidate["required_by"] = requirements["required_by"]
+            obligation_records.extend(
+                MATERIAL.build_candidate_obligations(candidate, required_by=requirements["required_by"])
+            )
+        if not candidate_records:
+            for obligation in obligation_records:
+                obligation["requested_actions"] = list(requirements["requested_actions"])
+                obligation["required_by"] = requirements["required_by"]
+                obligation["status"] = "blocked" if requirements["requested_actions"] else "required"
+
         updated = MATERIAL.register_material(current, prepared["material"])
         coordination = updated["coordination"]
         candidates = coordination["candidates"]
         obligations = coordination["obligations"]
         reused_candidate_ids: list[str] = []
         new_candidate_ids: list[str] = []
-        for candidate in prepared["candidate_records"]:
+        for candidate in candidate_records:
             # The pure MATERIAL helpers return deep-copied state. Refresh all
             # nested maps for each iteration so a copy made while adding an
             # obligation cannot make the next candidate edit disappear.
@@ -523,7 +553,7 @@ def register_material(state_path: Path, payload: Mapping[str, Any]) -> dict[str,
                 elif prior_status in {"required", "blocked"}:
                     current_obligation["status"] = obligation["status"]
             reused_candidate_ids.append(candidate_id)
-        for obligation in prepared["obligation_records"]:
+        for obligation in obligation_records:
             if obligation["candidate_id"] is None:
                 coordination = updated["coordination"]
                 obligations = coordination["obligations"]
@@ -536,12 +566,15 @@ def register_material(state_path: Path, payload: Mapping[str, Any]) -> dict[str,
                 "kind": "material_scope_override",
                 "material_id": prepared["material"]["material_id"],
                 "reason": payload["override_reason"],
-                "requested_actions": requested_actions,
-                "required_by": required_by,
+                "requested_actions": requirements["requested_actions"],
+                "required_by": requirements["required_by"],
             })
         return updated, {
             "material_id": prepared["material"]["material_id"],
-            "candidate_ids": [candidate["candidate_id"] for candidate in prepared["candidate_records"]],
+            "path": prepared["material"]["path"],
+            "sha256": prepared["material"]["sha256"],
+            "media_type": prepared["material"]["media_type"],
+            "candidate_ids": [candidate["candidate_id"] for candidate in candidate_records],
             "candidate_ids_reused": reused_candidate_ids,
             "candidate_ids_new": new_candidate_ids,
             "purposes": coordination["materials"][prepared["material"]["material_id"]]["purposes"],
@@ -554,6 +587,9 @@ def register_material(state_path: Path, payload: Mapping[str, Any]) -> dict[str,
 
 def register_candidate(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
     record = dict(payload)
+    override_reason = record.pop("override_reason", None)
+    if override_reason is not None and (not isinstance(override_reason, str) or not override_reason.strip()):
+        raise ValueError("override_reason must be a non-empty string when supplied")
     if record.get("identity_resolution") is not None:
         resolution = record["identity_resolution"]
         if not isinstance(resolution, dict) or resolution != {"status": "unverified"}:
@@ -562,6 +598,18 @@ def register_candidate(state_path: Path, payload: Mapping[str, Any]) -> dict[str
         material = current["coordination"]["materials"].get(record.get("material_id"))
         if not isinstance(material, dict):
             raise ValueError("candidate material is not registered")
+        try:
+            requirements = MATERIAL.resolve_material_requirements(
+                current,
+                record["material_id"],
+                requested_actions=record.get("requested_actions"),
+                required_by=record.get("required_by"),
+            )
+        except (KeyError, MATERIAL.MaterialIntakeError) as exc:
+            raise ValueError(str(exc)) from exc
+        candidate = dict(record)
+        candidate["requested_actions"] = list(requirements["requested_actions"])
+        candidate["required_by"] = requirements["required_by"]
         artifact = record.get("source_artifact")
         if artifact is not None:
             normalization = material.get("normalization")
@@ -576,9 +624,22 @@ def register_candidate(state_path: Path, payload: Mapping[str, Any]) -> dict[str
         _path, full, digest = V7._regular_case_file(state_path.parent, source_path, "candidate material")
         if digest != expected_sha:
             raise ValueError("candidate source changed bytes")
-        MATERIAL.validate_candidate_source_bytes(full.read_bytes(), record)
-        updated = MATERIAL.register_candidate(current, record)
-        return updated, {"candidate_id": record["candidate_id"]}
+        MATERIAL.validate_candidate_source_bytes(full.read_bytes(), candidate)
+        updated = MATERIAL.register_candidate(current, candidate)
+        if override_reason:
+            updated["coordination"]["decisions"].append({
+                "kind": "candidate_scope_override",
+                "candidate_id": candidate["candidate_id"],
+                "material_id": candidate["material_id"],
+                "requested_actions": candidate["requested_actions"],
+                "required_by": candidate["required_by"],
+                "reason": override_reason.strip(),
+            })
+        return updated, {
+            "candidate_id": candidate["candidate_id"],
+            "requested_actions": candidate["requested_actions"],
+            "required_by": candidate["required_by"],
+        }
     revision, receipt = _write_coordination(state_path, transform)
     return {"status": "registered", "revision": revision, **receipt}
 
@@ -757,7 +818,7 @@ def start(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
     if type(budget) is int and state.get("attempts_used", 0) >= budget:
         raise ValueError("user attempt budget is exhausted")
     if agent == "fetch":
-        source_name = "local_material" if role_request.get("mode") == "material_normalization" else "patent" if task_key == "target_patent" or role_request.get("doc_type") == "patent" else "paper" if role_request.get("doc_type") == "paper" else "web"
+        source_name = "local_material" if role_request.get("mode") == "material_normalization" or isinstance(role_io.get("local_pdf_source"), Mapping) else "patent" if task_key == "target_patent" or role_request.get("doc_type") == "patent" else "paper" if role_request.get("doc_type") == "paper" else "web"
     elif agent == "paper" or agent == "pscreen":
         source_name = "paper"
     elif agent in {"search", "screen"}:
@@ -787,11 +848,7 @@ def start(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
         source_name = None
     if source_name is not None and source_name in hard.get("forbidden_sources", []):
         raise ValueError("user forbidden source blocks this attempt")
-    provider_budget = hard.get("provider_call_budget")
-    if agent in {"fetch", "search", "paper"} and type(provider_budget) is int and state.get("provider_calls_used", 0) >= provider_budget:
-        raise ValueError("user provider-call budget is exhausted")
-    if agent in {"fetch", "search", "paper"} and type(provider_budget) is int:
-        role_io["provider_calls_remaining"] = provider_budget - state.get("provider_calls_used", 0)
+    provider_capable = BUDGET.can_call_provider(agent, role_io)
     output_file = f"{attempt_dir}/report.md" if agent == "report" else f"{attempt_dir}/result.json"
     screen_preview: dict[str, Any] | None = None
     if agent == "screen":
@@ -972,6 +1029,9 @@ def start(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
         if task_key == "target_patent":
             attempt["mode"] = "target_patent"
             attempt["publication_number"] = role_io["publication_number"]
+            if isinstance(role_io.get("local_pdf_source"), Mapping):
+                attempt["local_pdf_source"] = dict(role_io["local_pdf_source"])
+                attempt["local_parse_only"] = role_io.get("local_parse_only") is True
         if role_request.get("mode") == "material_normalization":
             attempt["mode"] = "material_normalization"
             attempt["material_id"] = role_request["material_id"]
@@ -981,8 +1041,7 @@ def start(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
         attempt.update(provider_calls_used=0, attempts_used=0, completed_substantive_rounds=0)
     if agent in {"fetch", "search", "paper"}:
         attempt.setdefault("provider_calls_used", 0)
-        if "provider_calls_remaining" in role_io:
-            attempt["provider_calls_remaining"] = role_io["provider_calls_remaining"]
+        attempt["provider_call_capable"] = provider_capable
     if agent in {"paper", "pscreen"}:
         paper_round = state.get("paper_rounds", {}).get(payload.get("round_id"))
         if not isinstance(paper_round, dict):
@@ -1045,6 +1104,18 @@ def start(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             fresh_io["input_files"].append(fresh_binding["path"])
         if any(role_io.get(key) != value for key, value in fresh_io.items()):
             raise ValueError("authoritative role IO changed before registration")
+        current_hard = current.get("coordination", {}).get("policy", {}).get("hard", {})
+        current_budget = current_hard.get("provider_call_budget") if isinstance(current_hard, dict) else None
+        if agent in BUDGET.PROVIDER_ROLES and type(current_budget) is int:
+            used = current.get("provider_calls_used", 0)
+            remaining = current_budget - used - BUDGET.unresolved_reservations(current)
+            if provider_capable and BUDGET.active_provider_attempt(current):
+                raise ValueError("hard provider-call budget has an active provider attempt; finish it before dispatching another")
+            if provider_capable and remaining <= 0:
+                raise ValueError("user provider-call budget is exhausted")
+            allowance = remaining if provider_capable else 0
+            role_io["provider_calls_remaining"] = allowance
+            attempt["provider_calls_remaining"] = allowance
         current_task = current.get("tasks", {}).get(task_key)
         if _next_attempt_id(current_task) != attempt_id:
             raise ValueError("attempt sequence changed before registration")
@@ -1284,7 +1355,27 @@ def _deliver_selected_report(state_path: Path, task_key: str, attempt_id: str) -
         task = state.get("tasks", {}).get(task_key)
         if not isinstance(task, dict) or task.get("selected_attempt") != attempt_id:
             raise ValueError("Report delivery requires the exact selected attempt")
+        attempts = task.get("attempts", [])
+        selected_attempt = next((
+            item for item in attempts
+            if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+        ), None)
+        if not isinstance(selected_attempt, dict) or selected_attempt.get("contract_version") != 7:
+            raise ValueError("Report delivery requires the selected v7 attempt")
+        V7.validate_frozen_io(root, state, selected_attempt)
+        if selected_attempt.get("role_io", {}).get("report_context") != V7.report_context(state):
+            raise ValueError("Report delivery is stale because material, obligation, intent, or evidence context changed")
+        readiness = V7.readiness(state)
+        stale_blockers = [
+            item for item in readiness["blockers"]
+            if item.startswith("stale_judge:") or item.startswith("stale_report:")
+        ]
+        if stale_blockers:
+            raise ValueError("Report delivery is stale: " + "; ".join(stale_blockers[:4]))
         new_files, old_files = _report_delivery_files(root, state, task_key, attempt_id)
+        validation_errors = _result_errors(state_path, state, task, selected_attempt, new_files["report.md"])
+        if validation_errors:
+            raise ValueError("selected Report no longer passes strict validation: " + "; ".join(validation_errors[:8]))
         _check_report_delivery(root, new_files, old_files)
         for leaf, new_bytes in new_files.items():
             path = root / leaf
@@ -1453,17 +1544,6 @@ def _record_paper_artifacts(state_path: Path, payload: Mapping[str, Any], reason
     if not isinstance(api_calls, dict) or any(type(value) is not int or value < 0 for value in api_calls.values()):
         raise ValueError("Paper api_calls counters are invalid")
     provider_calls = sum(api_calls.values())
-    hard = state.get("coordination", {}).get("policy", {}).get("hard", {})
-    budget = hard.get("provider_call_budget") if isinstance(hard, dict) else None
-    pending_other = sum(
-        item.get("provider_calls_used", 0)
-        for other_key, other_task in state.get("tasks", {}).items()
-        if other_key != task_key and isinstance(other_task, dict) and other_task.get("agent") in {"search", "fetch", "paper"}
-        for item in other_task.get("attempts", [])
-        if isinstance(item, dict) and item.get("status") == "running" and type(item.get("provider_calls_used", 0)) is int
-    )
-    if type(budget) is int and state.get("provider_calls_used", 0) + pending_other + provider_calls > budget:
-        raise ValueError("Paper evidence exceeds remaining user provider-call budget")
 
     revision = state["revision"]
     token = STATE.json_pointer_token(task_key)
@@ -1482,14 +1562,12 @@ def _record_paper_artifacts(state_path: Path, payload: Mapping[str, Any], reason
         return [
             {"op": "replace", "path": f"{base}/artifact_files", "value": artifact_paths},
             {"op": "add", "path": f"{base}/paper_evidence_artifacts", "value": receipts},
-            {"op": "replace", "path": f"{base}/provider_calls_used", "value": provider_calls},
-            {"op": "replace", "path": f"/provider_calls_used", "value": current.get("provider_calls_used", 0) + provider_calls},
             {"op": "replace", "path": f"/paper_rounds/{round_token}/provider_calls_used", "value": paper_round.get("provider_calls_used", 0) + provider_calls},
             {"op": "add", "path": "/coordination/decisions/-", "value": {
                 "kind": "record_paper_artifacts", "task_key": task_key, "attempt_id": attempt_id,
                 "paths": artifact_paths, "provider_calls_used": provider_calls, "reason": reason.strip(),
             }},
-        ]
+        ] + BUDGET.settlement_operations(current, current_matches[0], base, provider_calls)
 
     revision = STATE.update_state_checked(state_path, revision, build)
     return {
@@ -1497,6 +1575,55 @@ def _record_paper_artifacts(state_path: Path, payload: Mapping[str, Any], reason
         "attempt_id": attempt_id, "provider_calls_used": provider_calls,
         "artifact_count": len(artifact_paths),
     }
+
+
+def _gap_source_residual_features(result: Mapping[str, Any], route: Mapping[str, Any]) -> set[str]:
+    """Read only explicit, selected-result feature IDs left by one source."""
+    remaining = route.get("remaining_feature_ids", route.get("target_feature_ids"))
+    if not isinstance(remaining, list) or any(not isinstance(item, str) for item in remaining):
+        raise ValueError("gap route remaining feature IDs are invalid")
+    remaining_set = set(remaining)
+    coverage = result.get("coverage_observations")
+    if not isinstance(coverage, Mapping):
+        raise ValueError("gap source result lacks coverage_observations")
+    residual: set[str] = set()
+    fields = (
+        (result, "gap_features_for_search"),
+        (coverage, "gap_features_for_search"),
+        (coverage, "unsearched_essential_feature_ids"),
+        (coverage, "ungrounded_covered_feature_ids"),
+    )
+    for owner, field in fields:
+        values = owner.get(field)
+        if values is None:
+            continue
+        if not isinstance(values, list) or any(not isinstance(item, str) for item in values):
+            raise ValueError(f"gap source {field} must be an array of exact Feature IDs")
+        residual.update(values)
+    narrowing = coverage.get("narrowing_terms_required_by_all_accepted_queries")
+    if narrowing is not None and (not isinstance(narrowing, list) or any(not isinstance(item, str) for item in narrowing)):
+        raise ValueError("gap source narrowing requirements must be an array")
+    if narrowing:
+        # The selected result's own validator binds these terms to every
+        # accepted query, but they are not Feature IDs. Conservatively leave
+        # every current target unresolved for the next source.
+        residual.update(remaining_set)
+    if residual - remaining_set:
+        raise ValueError("gap source residual IDs differ from the route's current unresolved targets")
+    incomplete_query = result.get("query_diagnostics")
+    search_diagnostics = result.get("search_diagnostics")
+    for diagnostics in (incomplete_query, search_diagnostics):
+        if isinstance(diagnostics, Mapping) and diagnostics.get("unavailable_positions"):
+            raise ValueError("gap source has unavailable provider positions; finish the query before advancing")
+    if result.get("runtime_failure"):
+        raise ValueError("gap source has an incomplete provider query")
+    if result.get("re_search_needed") is True and not residual:
+        raise ValueError("gap source requests more search without exact residual Feature IDs")
+    if result.get("coverage_complete") is False and not residual:
+        raise ValueError("gap source reports incomplete coverage without exact residual Feature IDs")
+    if (result.get("coverage_gap_exists") is True or result.get("search_gap_exists") is True) and not residual:
+        raise ValueError("gap source reports an unresolved gap without exact residual Feature IDs")
+    return residual
 
 
 def _close_paper_round(state_path: Path, payload: Mapping[str, Any], reason: str) -> dict[str, Any]:
@@ -1511,6 +1638,13 @@ def _close_paper_round(state_path: Path, payload: Mapping[str, Any], reason: str
     if round_state.get("status") in {"completed", "a_confirmed"}:
         raise ValueError("Paper round is already closed")
     goal = round_state.get("search_goal")
+    route_id = round_state.get("gap_route_id")
+    route = state.get("gap_source_routes", {}).get(route_id) if isinstance(route_id, str) else None
+    if isinstance(route_id, str) and (
+        not isinstance(route, dict) or route.get("source_order") is None
+        or route.get("source_progress", {}).get("paper") != "running"
+    ):
+        raise ValueError("Paper gap round is not the active source in its registered gap route")
     if goal not in {"novelty_search", "gap_search"}:
         raise ValueError("only novelty or gap Paper rounds can be closed by PScreen")
     paper_key = round_state.get("paper_task_key") or f"paper:{round_id}"
@@ -1561,21 +1695,31 @@ def _close_paper_round(state_path: Path, payload: Mapping[str, Any], reason: str
     pscreen_task, pscreen_attempt, pscreen_result, _pscreen_raw = selected_result("pscreen", pscreen_key)
     if paper_result.get("status") != "completed" or paper_result.get("paper_search_goal") != goal:
         raise ValueError("selected Paper result is not a completed result for this search goal")
-    if pscreen_result.get("paper_search_goal") != goal or pscreen_result.get("re_search_needed") is not False:
-        raise ValueError("selected PScreen reports unresolved retrieval work")
+    if pscreen_result.get("paper_search_goal") != goal:
+        raise ValueError("selected PScreen belongs to another Paper search goal")
     if pscreen_result.get("novelty_stop_blocker") is True:
         raise ValueError("selected PScreen reports a novelty stop blocker")
     coverage = pscreen_result.get("coverage_observations")
     if not isinstance(coverage, dict):
         raise ValueError("selected PScreen lacks coverage observations")
-    for field in (
-        "gap_features_for_search", "unsearched_essential_feature_ids",
-        "ungrounded_covered_feature_ids", "narrowing_terms_required_by_all_accepted_queries",
-    ):
-        if coverage.get(field):
-            raise ValueError(f"selected PScreen leaves {field} unresolved")
-    if pscreen_result.get("coverage_complete") is False or VALIDATOR.result_has_unavailable_evidence(pscreen_result):
+    if VALIDATOR.result_has_unavailable_evidence(pscreen_result):
         raise ValueError("selected PScreen leaves required evidence unavailable")
+    residual_features: set[str] = set()
+    if isinstance(route, dict):
+        residual_features = _gap_source_residual_features(pscreen_result, route)
+        if (goal == "gap_search" and not residual_features
+                and (pscreen_result.get("re_search_needed") is not False
+                     or pscreen_result.get("coverage_complete") is False)):
+            raise ValueError("Paper gap source cannot advance without exact residual Feature IDs")
+    else:
+        for field in (
+            "gap_features_for_search", "unsearched_essential_feature_ids",
+            "ungrounded_covered_feature_ids", "narrowing_terms_required_by_all_accepted_queries",
+        ):
+            if coverage.get(field):
+                raise ValueError(f"selected PScreen leaves {field} unresolved")
+        if pscreen_result.get("re_search_needed") is not False or pscreen_result.get("coverage_complete") is False:
+            raise ValueError("selected PScreen reports unresolved retrieval work")
 
     paper_bindings = [
         item for item in pscreen_attempt.get("selected_inputs", [])
@@ -1759,20 +1903,36 @@ def _close_paper_round(state_path: Path, payload: Mapping[str, Any], reason: str
             fresh_task = current.get("tasks", {}).get(task_key)
             if not isinstance(fresh_task, dict) or fresh_task.get("selected_attempt") != selected_attempt:
                 raise ValueError("selected Paper or PScreen task changed before closing")
+        route_transition = None
+        if route_id is not None:
+            route_transition = GAP.prepare_source_transition(
+                state_path, current, route_id, "paper", round_id, "completed", reason,
+            )
+            if residual_features and not residual_features <= set(route_transition["route"].get("remaining_feature_ids", [])):
+                raise ValueError("selected Paper residual IDs conflict with selected Compare coverage")
         ops = [
             {"op": "replace", "path": f"/paper_rounds/{round_token}/status", "value": "completed"},
             {"op": "replace", "path": f"/paper_search_loops/{goal_token}", "value": {
                 "status": "completed", "round_id": round_id,
-                "termination_reason": "coverage_confirmed", "coverage_complete": True,
+                "termination_reason": "coverage_confirmed" if route_transition is None or not route_transition["route"].get("remaining_feature_ids") else "stagnation_with_incomplete_coverage",
+                "coverage_complete": route_transition is None or not route_transition["route"].get("remaining_feature_ids"),
             }},
             {"op": "add", "path": "/coordination/decisions/-", "value": decision},
         ]
         if route_token is not None:
-            ops.append({
-                "op": "replace",
-                "path": f"/gap_source_routes/{route_token}/source_progress/paper",
-                "value": "completed",
-            })
+            assert route_transition is not None
+            ops.extend([
+                {"op": "replace", "path": f"/gap_source_routes/{route_token}", "value": route_transition["route"]},
+                {"op": "replace", "path": "/coverage_gap_exists", "value": route_transition["coverage_gap_exists"]},
+                {"op": "replace", "path": "/search_work_pending", "value": route_transition["search_work_pending"]},
+                {"op": "add", "path": "/coordination/decisions/-", "value": {
+                    "kind": "advance_gap_route", "gap_route_id": route_id,
+                    "source": "paper", "round_id": round_id,
+                    "outcome": route_transition["outcome"], "next_source": route_transition["next_source"],
+                    "remaining_feature_ids": route_transition["route"]["remaining_feature_ids"],
+                    "reason": reason.strip(),
+                }},
+            ])
         return ops
 
     revision = STATE.update_state_checked(state_path, state["revision"], build)
@@ -1780,6 +1940,113 @@ def _close_paper_round(state_path: Path, payload: Mapping[str, Any], reason: str
         "status": "round_closed", "revision": revision, "round_id": round_id,
         "reviewed_fulltext_doc_ids": sorted(reviewed),
     }
+
+
+def _validate_failed_v7_result(
+    state_path: Path, current: dict[str, Any], task: dict[str, Any],
+    attempt: dict[str, Any], data: bytes, task_key: str, attempt_id: str,
+    failure_code: str | None,
+) -> dict[str, Any]:
+    """Validate a role's official failure before either local or native ending."""
+    try:
+        result = json.loads(data.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("failed official result is not UTF-8 JSON") from exc
+    if not isinstance(result, dict):
+        raise ValueError("failed official result must be an object")
+    if task.get("agent") == "paper":
+        code = result.get("error", {}).get("code") if isinstance(result.get("error"), dict) else None
+        if (result.get("status") != "failed_mcp_unavailable" or code != "failed_mcp_unavailable"
+                or failure_code not in {None, code}):
+            raise ValueError("failed Paper result must have status/error.code=failed_mcp_unavailable")
+        round_id = attempt.get("paper_round_id")
+        paper_round = current.get("paper_rounds", {}).get(round_id)
+        if (not isinstance(paper_round, dict) or paper_round.get("paper_task_key") != task_key
+                or result.get("round_id") != round_id
+                or result.get("paper_search_goal") != paper_round.get("search_goal")
+                or result.get("task_id") != current.get("task_id")
+                or result.get("task_key") != task_key or result.get("attempt_id") != attempt_id):
+            raise ValueError("failed Paper result differs from its registered task, round, or case")
+        if (attempt.get("paper_call_ledger_version") != 1 or attempt.get("paper_call_capture_version") != 1
+                or result.get("paper_call_ledger_version") != 1 or result.get("paper_call_capture_version") != 1
+                or any(type(result.get(field)) is not int or result[field] != 0 for field in (
+                    "candidate_count", "doi_present_count", "doi_missing_count"
+                ))):
+            raise ValueError("failed Paper result requires v7 capture and zero candidate counts")
+        selected_inputs = attempt.get("selected_inputs")
+        input_manifest = result.get("input_manifest")
+        if (not isinstance(selected_inputs, list) or not isinstance(input_manifest, list)
+                or [{"path": item.get("path"), "sha256": item.get("sha256")} for item in selected_inputs if isinstance(item, dict)] != input_manifest):
+            raise ValueError("failed Paper input manifest differs from its frozen selected inputs")
+        manifest = result.get("evidence_manifest")
+        if not isinstance(manifest, list) or not manifest:
+            raise ValueError("failed Paper result requires exact capture evidence")
+        receipts: list[dict[str, str]] = []
+        seen: set[str] = set()
+        prefix = attempt.get("attempt_dir")
+        if not isinstance(prefix, str):
+            raise ValueError("failed Paper attempt directory is invalid")
+        for item in manifest:
+            if not isinstance(item, dict) or set(item) != {"path", "sha256"}:
+                raise ValueError("failed Paper evidence_manifest entries require path and sha256")
+            relative, expected_sha = item["path"], item["sha256"]
+            if (not isinstance(relative, str) or not relative.startswith(prefix + "/")
+                    or relative in seen or not isinstance(expected_sha, str)):
+                raise ValueError("failed Paper evidence must use unique attempt-local paths")
+            _relative, _full, digest = V7._regular_case_file(state_path.parent, relative, "failed Paper evidence")
+            if digest != expected_sha:
+                raise ValueError("failed Paper evidence hash mismatch")
+            seen.add(relative)
+            receipts.append({"path": relative, "sha256": digest})
+        artifact_paths = [item["path"] for item in receipts]
+        if attempt.get("artifact_files") not in (None, [], artifact_paths):
+            raise ValueError("failed Paper capture differs from registered artifacts")
+        if attempt.get("paper_evidence_artifacts") not in (None, receipts):
+            raise ValueError("failed Paper capture differs from registered receipts")
+        checked_attempt = {**attempt, "artifact_files": artifact_paths}
+        errors = _result_errors(state_path, current, task, checked_attempt, data)
+        if errors:
+            raise ValueError("failed Paper result rejected: " + "; ".join(errors[:8]))
+        ledger_path = result.get("call_ledger", {}).get("result_file") if isinstance(result.get("call_ledger"), dict) else None
+        if not isinstance(ledger_path, str):
+            raise ValueError("failed Paper call ledger is missing")
+        ledger_receipt = next((item for item in receipts if item["path"] == ledger_path), None)
+        if ledger_receipt is None:
+            raise ValueError("failed Paper call ledger lacks a capture receipt")
+        ledger_snapshot = STATE.REPLY_SECURITY.read_relative(state_path.parent, ledger_path, "failed Paper call ledger")
+        if ledger_snapshot.digest != ledger_receipt["sha256"]:
+            raise ValueError("failed Paper call ledger changed bytes")
+        ledger = json.loads(ledger_snapshot.data.decode("utf-8"))
+        if ledger.get("entries") != [] or any(value != 0 for value in result.get("api_calls", {}).values()):
+            raise ValueError("failed Paper MCP-unavailable result must prove zero calls")
+        return {"paper_evidence_artifacts": receipts, "provider_calls_used": 0}
+    if result.get("status") != "failed":
+        raise ValueError("official result must be failed")
+    if task.get("agent") == "search" and task.get("search_source") in {"web", "web_search"}:
+        code = result.get("outcome")
+        if not isinstance(code, str) or not code or (failure_code is not None and code != failure_code):
+            raise ValueError("failed WebSearch outcome must match the recorded failure_code")
+        if result.get("provider_status") != "error":
+            raise ValueError("failed WebSearch provider_status must be error")
+        errors = _web_adapter().validate_result(state_path.parent, current, task, attempt, result)
+        if errors:
+            raise ValueError("failed WebSearch result rejected: " + "; ".join(errors[:8]))
+        return {}
+    if task.get("agent") != "fetch":
+        raise ValueError("official failed result is unsupported for this business role")
+    code = result.get("error_code")
+    if not isinstance(code, str) or not code or (failure_code is not None and code != failure_code):
+        raise ValueError("failed Fetch result must match the recorded failure_code")
+    errors: list[str] = []
+    VALIDATOR.validate_fetch_attempt(
+        state_path.parent, state_path.parent / attempt["attempt_dir"],
+        state_path.parent / attempt["output_file"],
+        task_key, attempt_id, attempt, result, errors, current,
+    )
+    if errors:
+        raise ValueError("failed Fetch result rejected: " + "; ".join(errors[:8]))
+    BUDGET.verified_fetch_calls(result)
+    return {}
 
 
 def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -1865,37 +2132,88 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("gap route confidence/reason_codes are invalid")
         defaults = state["coordination"].get("policy", {}).get("defaults", {})
         order = defaults.get("source_order", ["patent", "paper", "web"])
-        ranked = [item for item in order if item in {"patent", "paper"}]
-        if len(ranked) != 2:
+        if not isinstance(order, list) or len(order) != 3 or set(order) != {"patent", "paper", "web"}:
             raise ValueError("gap source order is invalid")
-        preferred, fallback = ranked
+        source_order = list(order)
         priority = state.get("search_source_priority")
-        if isinstance(priority, dict) and priority.get("status") == "resolved":
-            preferred, fallback = priority.get("preferred"), priority.get("fallback")
-        route = {
-            "status": "running", "target_feature_ids": list(targets),
+        decisions = state.get("coordination", {}).get("decisions", [])
+        explicit_order = (
+            source_order != ["patent", "paper", "web"]
+            or any(
+                isinstance(item, dict) and item.get("kind") == "adjust_default"
+                and item.get("field") == "source_order"
+                for item in decisions
+            )
+        )
+        if isinstance(priority, dict) and priority.get("status") == "resolved" and not explicit_order:
+            ranked = [priority.get("preferred"), priority.get("fallback")]
+            if set(ranked) != {"patent", "paper"}:
+                raise ValueError("resolved search source priority is invalid")
+            web_index = source_order.index("web")
+            source_order = list(ranked)
+            source_order.insert(web_index, "web")
+        ranked = [item for item in source_order if item in {"patent", "paper"}]
+        preferred, fallback = ranked
+        route_basis = {
+            "target_feature_ids": list(targets),
             "source_files": [source_file], "preferred": preferred, "fallback": fallback,
+            "source_order": source_order, "remaining_feature_ids": list(targets),
+            "source_evidence": [{
+                "task_key": source_key, "attempt_id": source_attempt["attempt_id"],
+                "result_file": source_file, "result_sha256": digest,
+            }],
+            "coverage_witnesses": [],
             "confidence": confidence, "reason_codes": list(reason_codes),
-            "source_progress": {"paper": "running" if preferred == "paper" else "not_started",
-                                "patent": "running" if preferred == "patent" else "not_started",
-                                "web": "not_started"},
-            "completion_reason": None,
+            "origin_gap_feature_ids": sorted(gap_features),
         }
         def build(current: dict[str, Any]) -> list[dict[str, Any]]:
-            if route_id in current.get("gap_source_routes", {}):
+            routes = current.get("gap_source_routes")
+            if not isinstance(routes, dict) or route_id in routes:
                 raise ValueError("gap route changed before registration")
             files = current.get("search_gap_source_files", [])
             if not isinstance(files, list):
                 raise ValueError("search gap source files are invalid")
+            source_progress = {item: "not_started" for item in ("patent", "paper", "web")}
+            source_skip_reasons: dict[str, str] = {}
+            policy_block: dict[str, str] | None = None
+            next_source: str | None = None
+            for candidate_source in source_order:
+                block_reason = GAP._next_source_block(current, candidate_source)
+                if block_reason is None:
+                    next_source = candidate_source
+                    source_progress[candidate_source] = "running"
+                    break
+                source_progress[candidate_source] = "blocked"
+                if block_reason == f"user hard policy forbids {candidate_source}":
+                    source_skip_reasons[candidate_source] = block_reason
+                    continue
+                policy_block = {"source": candidate_source, "reason": block_reason}
+                break
+            route_status = "running" if next_source is not None or policy_block is not None else "completed"
+            route = {
+                **route_basis, "status": route_status,
+                "source_progress": source_progress,
+                "completion_reason": None if route_status == "running" else "all_sources_terminated",
+            }
+            if source_skip_reasons:
+                route["source_skip_reasons"] = source_skip_reasons
+            if policy_block is not None:
+                route["policy_block"] = policy_block
+            updated_files = list(dict.fromkeys([*files, source_file]))
+            projected = {**current, "gap_source_routes": {**routes, route_id: route},
+                         "search_gap_source_files": updated_files}
+            coverage_gap, search_pending = GAP._all_route_flags(projected, state_path.parent)
             ops = [
                 {"op": "add", "path": f"/gap_source_routes/{STATE.json_pointer_token(route_id)}", "value": route},
-                {"op": "replace", "path": "/search_gap_source_files", "value": list(dict.fromkeys([*files, source_file]))},
-                {"op": "replace", "path": "/coverage_gap_exists", "value": True},
-                {"op": "replace", "path": "/search_work_pending", "value": True},
+                {"op": "replace", "path": "/search_gap_source_files", "value": updated_files},
+                {"op": "replace", "path": "/coverage_gap_exists", "value": coverage_gap},
+                {"op": "replace", "path": "/search_work_pending", "value": search_pending},
                 {"op": "add", "path": "/coordination/decisions/-", "value": {
                     "kind": "register_gap_route", "gap_route_id": route_id,
                     "source_task_key": source_key, "source_result_file": source_file,
-                    "source_result_sha256": digest, "reason": reason.strip(),
+                    "source_result_sha256": digest, "source_order": list(source_order),
+                    "initial_source": next_source, "policy_block": policy_block,
+                    "reason": reason.strip(),
                 }},
             ]
             if isinstance(priority, dict) and priority.get("status") == "pending":
@@ -1952,8 +2270,23 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             route = state.get("gap_source_routes", {}).get(route_id)
             if not isinstance(route_id, str) or not isinstance(route, dict) or route.get("status") not in {"resolved", "running"}:
                 raise ValueError("gap Search requires a registered evidence-bound gap route")
-            if route.get("source_progress", {}).get(source) != "running":
+            route_order = route.get("source_order")
+            if (not isinstance(route_order, list) or len(route_order) != 3
+                    or set(route_order) != {"patent", "paper", "web"}):
+                raise ValueError("gap route has no frozen source_order")
+            source_progress = route.get("source_progress", {})
+            resume_policy_block = (
+                isinstance(source_progress, dict) and source_progress.get(source) == "blocked"
+                and isinstance(route.get("policy_block"), dict) and route["policy_block"].get("source") == source
+                and GAP._next_source_block(state, source) is None
+            )
+            if source_progress.get(source) != "running" and not resume_policy_block:
                 raise ValueError("gap route has not authorized this source")
+            if any(source_progress.get(prior) not in {"completed", "failed", "blocked", "not_needed"}
+                   for prior in route_order[:route_order.index(source)]):
+                raise ValueError("gap route source is not next in its frozen source_order")
+            record["source_order"] = list(route_order)
+            record["source_priority_index"] = route_order.index(source)
             if source == "patent" and state.get("current_patent_gap_round_id") is not None:
                 prior_gap_id = state["current_patent_gap_round_id"]
                 prior_gap = state.get("rounds", {}).get(prior_gap_id)
@@ -2002,6 +2335,18 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
                 {"op": "add", "path": f"/{bucket}/{STATE.json_pointer_token(round_id)}", "value": record},
                 {"op": "add", "path": "/coordination/decisions/-", "value": decision},
             ]
+            if goal == "gap_search" and resume_policy_block:
+                fresh_route = current.get("gap_source_routes", {}).get(route_id)
+                if fresh_route != route:
+                    raise ValueError("gap route changed before policy-block resume")
+                resumed_route = dict(fresh_route)
+                resumed_progress = dict(resumed_route.get("source_progress", {}))
+                resumed_progress[source] = "running"
+                resumed_route["source_progress"] = resumed_progress
+                resumed_route.pop("policy_block", None)
+                route_token = STATE.json_pointer_token(route_id)
+                ops.append({"op": "replace", "path": f"/gap_source_routes/{route_token}", "value": resumed_route})
+                ops.append({"op": "replace", "path": "/search_work_pending", "value": True})
             priority = current.get("search_source_priority")
             if isinstance(priority, dict) and priority.get("status") == "pending":
                 ops.append({"op": "replace", "path": "/search_source_priority", "value": {
@@ -2105,16 +2450,6 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             combined.append(dict(item))
         if len(seen_paths) != len(combined):
             raise ValueError("duplicate raw artifact registration")
-        hard = state["coordination"].get("policy", {}).get("hard", {})
-        budget = hard.get("provider_call_budget") if isinstance(hard, dict) else None
-        pending_other = sum(
-            item.get("provider_calls_used", 0)
-            for key, other in state.get("tasks", {}).items() if key != task_key and isinstance(other, dict)
-            for item in other.get("attempts", []) if isinstance(item, dict) and item.get("status") == "running" and other.get("agent") in {"search", "fetch", "paper"}
-            and type(item.get("provider_calls_used", 0)) is int
-        )
-        if type(budget) is int and state.get("provider_calls_used", 0) + pending_other + provider_calls > budget:
-            raise ValueError("raw EPO evidence exceeds remaining user provider-call budget")
         def build(current: dict[str, Any]) -> list[dict[str, Any]]:
             current_task = current.get("tasks", {}).get(task_key)
             current_attempts = current_task.get("attempts", []) if isinstance(current_task, dict) else []
@@ -2126,7 +2461,6 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             return [
                 {"op": "add", "path": f"{base}/retrieval_artifacts", "value": combined},
                 {"op": "replace", "path": f"{base}/artifact_files", "value": [item["path"] for item in combined]},
-                {"op": "replace", "path": f"{base}/provider_calls_used", "value": provider_calls},
                 {"op": "replace", "path": f"{base}/completed_substantive_rounds", "value": int(substantive)},
                 {"op": "replace", "path": f"/rounds/{STATE.json_pointer_token(round_id)}/provider_calls_used", "value": provider_calls},
                 {"op": "replace", "path": f"/rounds/{STATE.json_pointer_token(round_id)}/completed_substantive_rounds", "value": int(substantive)},
@@ -2134,7 +2468,7 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
                     "kind": "record_retrieval_artifacts", "task_key": task_key, "attempt_id": attempt_id,
                     "paths": [item["path"] for item in entries], "reason": reason.strip(),
                 }},
-            ]
+            ] + BUDGET.settlement_operations(current, matches[0][1], base, provider_calls)
         revision = STATE.update_state_checked(state_path, state["revision"], build)
         return {"status": "recorded", "revision": revision, "provider_calls_used": provider_calls, "completed_substantive_rounds": int(substantive)}
     if kind == "record_paper_artifacts":
@@ -2154,10 +2488,37 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
         search = state.get("tasks", {}).get(search_key)
         if not isinstance(search, dict) or not isinstance(search.get("selected_attempt"), str):
             raise ValueError("round cannot close without selected Search")
+        route_id = round_state.get("gap_route_id")
+        route = state.get("gap_source_routes", {}).get(route_id) if isinstance(route_id, str) else None
+        if isinstance(route_id, str) and (
+            not isinstance(route, dict) or route.get("source_order") is None
+            or route.get("source_progress", {}).get("patent") != "running"
+        ):
+            raise ValueError("patent gap round is not the active source in its registered gap route")
+        if isinstance(route, dict):
+            search_attempt = next((item for item in search.get("attempts", []) if isinstance(item, dict) and item.get("attempt_id") == search["selected_attempt"]), None)
+            if not isinstance(search_attempt, dict):
+                raise ValueError("selected Search attempt is missing")
+            _search_relative, search_path, search_digest = V7._regular_case_file(
+                state_path.parent, search_attempt.get("output_file"), "selected gap Search result",
+            )
+            if search_digest != search_attempt.get("result_sha256"):
+                raise ValueError("selected gap Search result changed bytes")
+            search_result = json.loads(search_path.read_text(encoding="utf-8"))
+            search_errors = _result_errors(state_path, state, search, search_attempt, search_path.read_bytes())
+            if search_errors:
+                raise ValueError("selected gap Search is not eligible: " + "; ".join(search_errors[:8]))
+            if (not isinstance(search_result, dict) or search_result.get("status") != "completed"
+                    or search_result.get("runtime_failure")
+                    or isinstance(search_result.get("query_diagnostics"), dict)
+                    and search_result["query_diagnostics"].get("unavailable_positions")):
+                raise ValueError("patent gap Search has an incomplete or unavailable query")
+            V7.validate_frozen_io(state_path.parent, state, search_attempt)
         screen_keys = round_state.get("screen_task_keys")
         if not isinstance(screen_keys, list) or not screen_keys:
             raise ValueError("round cannot close without planned Screen batches")
         required_doc_ids: set[str] = set()
+        residual_feature_ids: set[str] = set()
         for screen_key in screen_keys:
             task = state.get("tasks", {}).get(screen_key)
             if not isinstance(task, dict) or not isinstance(task.get("selected_attempt"), str):
@@ -2170,7 +2531,14 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
                 raise ValueError("selected Screen result changed bytes")
             result = json.loads(full.read_text(encoding="utf-8"))
             coverage = result.get("coverage_observations")
-            if (result.get("re_search_needed") is not False or result.get("novelty_stop_blocker") is not False
+            if isinstance(route, dict):
+                screen_errors = _result_errors(state_path, state, task, attempt, full.read_bytes())
+                if screen_errors:
+                    raise ValueError("selected gap Screen is not eligible: " + "; ".join(screen_errors[:8]))
+                residual_feature_ids.update(_gap_source_residual_features(result, route))
+                if result.get("novelty_stop_blocker") is True:
+                    raise ValueError("Screen reports a stop blocker for the patent source")
+            elif (result.get("re_search_needed") is not False or result.get("novelty_stop_blocker") is not False
                     or not isinstance(coverage, dict) or coverage.get("gap_features_for_search")
                     or coverage.get("unsearched_essential_feature_ids") or coverage.get("ungrounded_covered_feature_ids")):
                 raise ValueError("Screen reports an unresolved search or coverage gap")
@@ -2187,22 +2555,49 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             if len(compares) != 1:
                 raise ValueError(f"Screen fulltext queue needs one selected Compare for {doc_id}")
         goal = round_state.get("search_goal")
+        transition_result: dict[str, Any] = {}
         def build(current: dict[str, Any]) -> list[dict[str, Any]]:
             if current.get("rounds", {}).get(round_id) != round_state:
                 raise ValueError("round changed before closing")
-            return [
+            route_transition = None
+            if route_id is not None:
+                route_transition = GAP.prepare_source_transition(
+                    state_path, current, route_id, "patent", round_id, "completed", reason,
+                )
+                if residual_feature_ids and not residual_feature_ids <= set(route_transition["route"].get("remaining_feature_ids", [])):
+                    raise ValueError("selected Screen residual IDs conflict with selected Compare coverage")
+                transition_result.update(route_transition)
+            route_complete = route_transition is None or not route_transition["route"].get("remaining_feature_ids")
+            ops = [
                 {"op": "replace", "path": f"/rounds/{STATE.json_pointer_token(round_id)}/status", "value": "completed"},
                 {"op": "replace", "path": f"/search_loops/{STATE.json_pointer_token(goal)}", "value": {
                     "status": "completed", "round_id": round_id,
-                    "termination_reason": "coverage_confirmed", "coverage_complete": True,
+                    "termination_reason": "coverage_confirmed" if route_complete else "stagnation_with_incomplete_coverage",
+                    "coverage_complete": route_complete,
                 }},
                 {"op": "add", "path": "/coordination/decisions/-", "value": {
                     "kind": "close_round", "round_id": round_id, "reason": reason.strip(),
                     "screen_task_keys": list(screen_keys), "reviewed_fulltext_doc_ids": sorted(required_doc_ids),
                 }},
             ]
+            if route_transition is not None:
+                route_token = STATE.json_pointer_token(route_id)
+                ops.extend([
+                    {"op": "replace", "path": f"/gap_source_routes/{route_token}", "value": route_transition["route"]},
+                    {"op": "replace", "path": "/coverage_gap_exists", "value": route_transition["coverage_gap_exists"]},
+                    {"op": "replace", "path": "/search_work_pending", "value": route_transition["search_work_pending"]},
+                    {"op": "add", "path": "/coordination/decisions/-", "value": {
+                        "kind": "advance_gap_route", "gap_route_id": route_id,
+                        "source": "patent", "round_id": round_id,
+                        "outcome": route_transition["outcome"], "next_source": route_transition["next_source"],
+                        "remaining_feature_ids": route_transition["route"]["remaining_feature_ids"],
+                        "reason": reason.strip(),
+                    }},
+                ])
+            return ops
         revision = STATE.update_state_checked(state_path, state["revision"], build)
-        return {"status": "round_closed", "revision": revision, "round_id": round_id, "reviewed_fulltext_doc_ids": sorted(required_doc_ids)}
+        return {"status": "round_closed", "revision": revision, "round_id": round_id, "reviewed_fulltext_doc_ids": sorted(required_doc_ids),
+                **({"gap_route_outcome": transition_result["outcome"], "next_source": transition_result["next_source"]} if transition_result else {})}
     if kind == "reopen_selection":
         task_key = payload.get("task_key")
         state = _read(state_path)
@@ -2228,11 +2623,19 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
         return {"status": "reopened", "revision": revision, "task_key": task_key, "previous_attempt_id": old_attempt}
     if kind == "terminate_runtime":
         state = _read(state_path)
+        task_key, attempt_id = payload.get("task_key"), payload.get("attempt_id")
+        terminal_status = payload.get("terminal_status", "interrupted")
+        def validate_failed(current: dict[str, Any], current_task: dict[str, Any], current_attempt: dict[str, Any], data: bytes) -> dict[str, Any]:
+            return _validate_failed_v7_result(
+                state_path, current, current_task, current_attempt, data,
+                task_key, attempt_id, payload.get("failure_code"),
+            )
         revision = STATE.terminalize_runtime_task(
             state_path, state["revision"],
-            payload["task_key"], payload["attempt_id"],
+            task_key, attempt_id,
             payload["runtime_task_id"], payload["runtime_generation"],
-            payload.get("terminal_status", "interrupted"),
+            terminal_status,
+            validate_failed_result=validate_failed if terminal_status == "failed" else None,
         )
         return {"status": "terminalized", "revision": revision}
     if kind == "end_local_execution":
@@ -2250,97 +2653,11 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             official = state_path.parent / selected_attempt["output_file"]
             if draft.exists() or official.exists():
                 _web_adapter().publish_result(state_path, task_key, attempt_id)
-        def validate_failed(current: dict[str, Any], task: dict[str, Any], attempt: dict[str, Any], data: bytes) -> dict[str, Any] | None:
-            try:
-                result = json.loads(data.decode("utf-8"))
-            except (UnicodeError, json.JSONDecodeError) as exc:
-                raise ValueError("failed official result is not UTF-8 JSON") from exc
-            if task.get("agent") == "paper":
-                if (not isinstance(result, dict) or result.get("status") != "failed_mcp_unavailable"
-                        or failure_code != "failed_mcp_unavailable"
-                        or not isinstance(result.get("error"), dict)
-                        or result["error"].get("code") != failure_code):
-                    raise ValueError("failed Paper result must have status/error.code=failed_mcp_unavailable")
-                round_id = attempt.get("paper_round_id")
-                paper_round = current.get("paper_rounds", {}).get(round_id)
-                if (not isinstance(paper_round, dict) or paper_round.get("paper_task_key") != task_key
-                        or result.get("round_id") != round_id
-                        or result.get("paper_search_goal") != paper_round.get("search_goal")
-                        or result.get("task_id") != current.get("task_id")
-                        or result.get("task_key") != task_key or result.get("attempt_id") != attempt_id):
-                    raise ValueError("failed Paper result differs from its registered task, round, or case")
-                if (attempt.get("paper_call_ledger_version") != 1 or attempt.get("paper_call_capture_version") != 1
-                        or result.get("paper_call_ledger_version") != 1 or result.get("paper_call_capture_version") != 1
-                        or any(type(result.get(field)) is not int or result[field] != 0 for field in (
-                            "candidate_count", "doi_present_count", "doi_missing_count"
-                        ))):
-                    raise ValueError("failed Paper result requires v7 capture and zero candidate counts")
-                selected_inputs = attempt.get("selected_inputs")
-                input_manifest = result.get("input_manifest")
-                if (not isinstance(selected_inputs, list) or not isinstance(input_manifest, list)
-                        or [{"path": item.get("path"), "sha256": item.get("sha256")} for item in selected_inputs if isinstance(item, dict)] != input_manifest):
-                    raise ValueError("failed Paper input manifest differs from its frozen selected inputs")
-                manifest = result.get("evidence_manifest")
-                if not isinstance(manifest, list) or not manifest:
-                    raise ValueError("failed Paper result requires exact capture evidence")
-                receipts: list[dict[str, str]] = []
-                seen: set[str] = set()
-                prefix = attempt.get("attempt_dir")
-                if not isinstance(prefix, str):
-                    raise ValueError("failed Paper attempt directory is invalid")
-                for item in manifest:
-                    if not isinstance(item, dict) or set(item) != {"path", "sha256"}:
-                        raise ValueError("failed Paper evidence_manifest entries require path and sha256")
-                    relative, expected_sha = item["path"], item["sha256"]
-                    if (not isinstance(relative, str) or not relative.startswith(prefix + "/")
-                            or relative in seen or not isinstance(expected_sha, str)):
-                        raise ValueError("failed Paper evidence must use unique attempt-local paths")
-                    _relative, _full, digest = V7._regular_case_file(state_path.parent, relative, "failed Paper evidence")
-                    if digest != expected_sha:
-                        raise ValueError("failed Paper evidence hash mismatch")
-                    seen.add(relative)
-                    receipts.append({"path": relative, "sha256": digest})
-                artifact_paths = [item["path"] for item in receipts]
-                if attempt.get("artifact_files") not in (None, [], artifact_paths):
-                    raise ValueError("failed Paper capture differs from registered artifacts")
-                if attempt.get("paper_evidence_artifacts") not in (None, receipts):
-                    raise ValueError("failed Paper capture differs from registered receipts")
-                checked_attempt = {**attempt, "artifact_files": artifact_paths}
-                errors = _result_errors(state_path, current, task, checked_attempt, data)
-                if errors:
-                    raise ValueError("failed Paper result rejected: " + "; ".join(errors[:8]))
-                ledger_path = result.get("call_ledger", {}).get("result_file") if isinstance(result.get("call_ledger"), dict) else None
-                if not isinstance(ledger_path, str):
-                    raise ValueError("failed Paper call ledger is missing")
-                ledger_receipt = next((item for item in receipts if item["path"] == ledger_path), None)
-                if ledger_receipt is None:
-                    raise ValueError("failed Paper call ledger lacks a capture receipt")
-                ledger_snapshot = STATE.REPLY_SECURITY.read_relative(state_path.parent, ledger_path, "failed Paper call ledger")
-                if ledger_snapshot.digest != ledger_receipt["sha256"]:
-                    raise ValueError("failed Paper call ledger changed bytes")
-                ledger = json.loads(ledger_snapshot.data.decode("utf-8"))
-                if ledger.get("entries") != [] or any(value != 0 for value in result.get("api_calls", {}).values()):
-                    raise ValueError("failed Paper MCP-unavailable result must prove zero calls")
-                return {"paper_evidence_artifacts": receipts}
-            if not isinstance(result, dict) or result.get("status") != "failed":
-                raise ValueError("official result must be failed")
-            if task.get("agent") == "search" and task.get("search_source") in {"web", "web_search"}:
-                if result.get("outcome") != failure_code or result.get("provider_status") != "error":
-                    raise ValueError("failed WebSearch outcome must match the recorded failure_code")
-                errors = _web_adapter().validate_result(state_path.parent, current, task, attempt, result)
-                if errors:
-                    raise ValueError("failed WebSearch result rejected: " + "; ".join(errors[:8]))
-                return
-            if task.get("agent") != "fetch" or result.get("error_code") != failure_code:
-                raise ValueError("failed Fetch result must match the recorded failure_code")
-            errors: list[str] = []
-            VALIDATOR.validate_fetch_attempt(
-                state_path.parent, state_path.parent / attempt["attempt_dir"],
-                state_path.parent / attempt["output_file"],
-                payload.get("task_key"), payload.get("attempt_id"), attempt, result, errors, current,
+        def validate_failed(current: dict[str, Any], current_task: dict[str, Any], current_attempt: dict[str, Any], data: bytes) -> dict[str, Any]:
+            return _validate_failed_v7_result(
+                state_path, current, current_task, current_attempt, data,
+                task_key, attempt_id, failure_code,
             )
-            if errors:
-                raise ValueError("failed Fetch result rejected: " + "; ".join(errors[:8]))
         revision = STATE.end_local_v7_execution(
             state_path, state["revision"],
             payload.get("task_key"), payload.get("attempt_id"),
@@ -2348,6 +2665,7 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             failure_code, reason,
             evidence_path=payload.get("evidence_path"),
             evidence_sha256=payload.get("evidence_sha256"),
+            provider_calls_not_started=payload.get("provider_calls_not_started", False),
             validate_failed_result=validate_failed,
         )
         return {"status": "execution_ended", "revision": revision}
@@ -2420,6 +2738,7 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             ):
                 raise ValueError("source_order must be one permutation of patent/paper/web")
             coordination["policy"]["defaults"][field] = value
+            decision.update({"field": field, "value": value})
         else:
             raise ValueError(f"unknown intervention kind {kind!r}")
         coordination["decisions"].append(decision)

@@ -563,7 +563,65 @@ def derive_role_io(root: Path, state: Mapping[str, Any], agent: str, request: Ma
             target = state.get("target_patent")
             if not isinstance(target, Mapping) or not target.get("publication_number"):
                 raise ValueError("target Fetch requires target_patent publication identity")
-            return {"input_files": [], "selected_inputs": [], "mode": "target_patent", "publication_number": target["publication_number"]}
+            material_id = request.get("material_id")
+            local_pdf_path = request.get("local_pdf_path")
+            local_parse_only = request.get("local_parse_only", False)
+            if type(local_parse_only) is not bool:
+                raise ValueError("local_parse_only must be a boolean")
+            if (material_id is None) != (local_pdf_path is None):
+                raise ValueError("target local PDF requires paired material_id and local_pdf_path")
+            if local_pdf_path is None:
+                if local_parse_only:
+                    raise ValueError("local_parse_only requires an exact registered target PDF")
+                return {
+                    "input_files": [], "selected_inputs": [], "mode": "target_patent",
+                    "publication_number": target["publication_number"],
+                }
+
+            coordination = state.get("coordination")
+            materials = coordination.get("materials") if isinstance(coordination, Mapping) else None
+            material = materials.get(material_id) if isinstance(materials, Mapping) else None
+            if not isinstance(material_id, str) or not isinstance(material, Mapping):
+                raise ValueError("target local PDF material_id is not registered")
+            if material.get("material_id") != material_id or material.get("sha256") != material_id:
+                raise ValueError("target local PDF material identity/hash is inconsistent")
+            if material.get("media_type") != "application/pdf":
+                raise ValueError("target local source must be a registered PDF material")
+            registered_path, full_path, digest = _regular_case_file(root, material.get("path"), "registered target PDF")
+            if local_pdf_path != registered_path or material.get("path") != registered_path:
+                raise ValueError("local_pdf_path must exactly match the registered target PDF path")
+            if digest != material_id or digest != material.get("sha256"):
+                raise ValueError("registered target PDF changed bytes")
+            try:
+                with full_path.open("rb") as handle:
+                    if handle.read(5) != b"%PDF-":
+                        raise ValueError("registered target material is not a PDF")
+            except OSError as exc:
+                raise ValueError("registered target PDF cannot be read") from exc
+            binding = {
+                "kind": "target_local_pdf", "material_id": material_id,
+                "path": registered_path, "sha256": digest,
+            }
+            provenance = material.get("source_type")
+            source_round_id = material.get("source_round_id") if provenance == "retrieval" else None
+            if provenance not in {"user", "material_citation", "retrieval"}:
+                raise ValueError("registered target PDF has invalid source provenance")
+            if (provenance == "retrieval") != isinstance(source_round_id, str) or (
+                source_round_id is not None and not source_round_id.strip()
+            ):
+                raise ValueError("registered target PDF has invalid source round binding")
+            source = {
+                "provenance": provenance, "source_material_id": material_id,
+                "source_candidate_id": None, "source_round_id": source_round_id,
+            }
+            return {
+                "input_files": [registered_path], "selected_inputs": [binding],
+                "mode": "target_patent", "publication_number": target["publication_number"],
+                "local_pdf_path": registered_path,
+                "local_pdf_source": {"material_id": material_id, "path": registered_path, "sha256": digest},
+                "local_parse_only": local_parse_only,
+                "source": source,
+            }
         if request.get("mode") == "material_normalization":
             material_id = request.get("material_id")
             coordination = state.get("coordination")

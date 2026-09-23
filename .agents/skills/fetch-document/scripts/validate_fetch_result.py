@@ -729,7 +729,10 @@ def _validate_v7_fetch(
     return errors
 
 
-def validate_target_application_identity(result: dict, errors: list[str], workspace_root: Path) -> None:
+def validate_target_application_identity(
+    result: dict, errors: list[str], workspace_root: Path,
+    registered_attempt: dict | None = None,
+) -> None:
     fields = (
         "requested_application_number", "resolved_publication_number",
         "observed_application_number", "application_identity_status",
@@ -775,14 +778,33 @@ def validate_target_application_identity(result: dict, errors: list[str], worksp
             local_attempt = local_attempts[0]
             copy_path = local_attempt.get("source_copy_path")
             copy_sha256 = local_attempt.get("source_copy_sha256")
-            public_kind = "proactive_public_text" if (
-                isinstance(copy_path, str)
-                and PROACTIVE_PUBLIC_INPUT_RE.fullmatch(copy_path) is not None
-            ) else "patent_pdf"
-            validate_staged_source(
-                workspace_root, copy_path, copy_sha256, public_kind,
-                "local public PDF", errors, require_pdf=True,
-            )
+            registered_source = registered_attempt.get("local_pdf_source") if isinstance(registered_attempt, dict) else None
+            if isinstance(registered_source, dict):
+                if result.get("local_pdf_source") != registered_source:
+                    errors.append("target local_pdf_source differs from the registered attempt")
+                if copy_path != registered_source.get("path") or copy_sha256 != registered_source.get("sha256"):
+                    errors.append("local public PDF source copy differs from the registered material path/hash")
+                registered_pdf = _v7_file(
+                    workspace_root, registered_source.get("path"), "registered target PDF", errors,
+                )
+                if registered_pdf is not None:
+                    try:
+                        with registered_pdf.open("rb") as handle:
+                            if handle.read(5) != b"%PDF-":
+                                errors.append("registered target local source is not a PDF")
+                    except OSError as exc:
+                        errors.append(f"registered target local PDF cannot be read: {exc}")
+                    if sha256_file(registered_pdf) != registered_source.get("sha256"):
+                        errors.append("registered target local PDF hash mismatch")
+            else:
+                public_kind = "proactive_public_text" if (
+                    isinstance(copy_path, str)
+                    and PROACTIVE_PUBLIC_INPUT_RE.fullmatch(copy_path) is not None
+                ) else "patent_pdf"
+                validate_staged_source(
+                    workspace_root, copy_path, copy_sha256, public_kind,
+                    "local public PDF", errors, require_pdf=True,
+                )
             if normalize_doc_id(local_attempt.get("observed_publication_number")) != normalize_doc_id(result.get("doc_id")):
                 errors.append("local public PDF observed_publication_number mismatch")
             if not isinstance(local_attempt.get("expected_title"), str) or not local_attempt["expected_title"].strip() or local_attempt.get("observed_title") != local_attempt["expected_title"]:
@@ -791,6 +813,17 @@ def validate_target_application_identity(result: dict, errors: list[str], worksp
             invalid_sources = sorted(sources - LOCAL_TARGET_PUBLIC_PDF_SOURCES)
             if invalid_sources:
                 errors.append("local public PDF attempts must use only local PDF or OCR sources: " + ", ".join(invalid_sources))
+            if isinstance(registered_source, dict):
+                expected_source = registered_attempt.get("source") if isinstance(registered_attempt, dict) else None
+                if result.get("source") != expected_source:
+                    errors.append("target source provenance differs from the registered local material")
+                parse_only = registered_attempt.get("local_parse_only") is True
+                if result.get("local_parse_only") is not parse_only:
+                    errors.append("target local_parse_only differs from the registered attempt")
+                if parse_only and sources & {"paddleocr_vl", "deepseek_ocr_2"}:
+                    errors.append("local_parse_only target Fetch cannot use remote OCR")
+                if not sources <= LOCAL_TARGET_PUBLIC_PDF_SOURCES:
+                    errors.append("registered local target PDF cannot be replaced by online acquisition")
     if direct_known_publication and identity_status in {"no_match", "ambiguous", "invalid"}:
         errors.append("known-publication target cannot use discovery-only application identity status")
     if identity_status in {"passed", "mismatch", "missing"}:
@@ -914,7 +947,7 @@ def validate_result(
     if method is not None and method not in mode_contract.get("methods", []):
         errors.append(f"invalid method for {mode}: {method}")
     if mode == "target_patent":
-        validate_target_application_identity(result, errors, workspace_root)
+        validate_target_application_identity(result, errors, workspace_root, registered_attempt)
         if result.get("status") == "success":
             if not isinstance(result.get("doc_id"), str) or CN_A_PUBLICATION_RE.fullmatch(result["doc_id"]) is None:
                 errors.append("successful target doc_id must be a CN A publication number")

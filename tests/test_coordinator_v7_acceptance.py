@@ -420,13 +420,14 @@ except Exception as exc:
         return accepted
 
     def publish_selected_judge(
-        self, *, legal_reference: str | None = None, expect_temporal_rejection: bool = False
+        self, *, legal_reference: str | None = None, expect_temporal_rejection: bool = False,
+        execution_id: str = "acceptance-judge",
     ) -> dict[str, Any]:
         dispatch = self.run_action(
             "start",
             {
                 "agent": "judge",
-                "executor": {"mode": "coordinator", "execution_id": "acceptance-judge"},
+                "executor": {"mode": "coordinator", "execution_id": execution_id},
             },
         )["dispatch"]
         task_key, attempt_id = dispatch["task_key"], dispatch["attempt_id"]
