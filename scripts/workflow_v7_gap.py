@@ -89,6 +89,51 @@ def _selected_result(
     }
 
 
+def _historical_result(
+    root: Path, state: Mapping[str, Any], item: Mapping[str, Any], role: str,
+    round_id: str | None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None:
+    """Read an accepted old attempt by its immutable receipt, independent of selection."""
+    task_key, attempt_id = item.get("task_key"), item.get("attempt_id")
+    tasks = state.get("tasks")
+    task = tasks.get(task_key) if isinstance(tasks, Mapping) and isinstance(task_key, str) else None
+    attempts = task.get("attempts") if isinstance(task, Mapping) else None
+    matches = [
+        value for value in attempts
+        if isinstance(value, Mapping) and value.get("attempt_id") == attempt_id
+    ] if isinstance(attempts, list) else []
+    if not isinstance(task, Mapping) or task.get("agent") != role or len(matches) != 1:
+        return None
+    attempt = dict(matches[0])
+    if attempt.get("status") not in {"completed", "late_completed"}:
+        return None
+    try:
+        rel, full, digest = V7._regular_case_file(root, item.get("result_file"), "historical gap result")
+        result = json.loads(full.read_text(encoding="utf-8"))
+        if attempt.get("contract_version") == 7:
+            V7.validate_frozen_io(root, state, attempt, require_current_selection=False)
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+        return None
+    if (not isinstance(result, dict) or rel != attempt.get("output_file")
+            or digest != item.get("result_sha256") or digest != attempt.get("result_sha256")
+            or result.get("task_key") != task_key or result.get("attempt_id") != attempt_id):
+        return None
+    if role in {"fetch", "compare"}:
+        source = result.get("source")
+        result_round = source.get("source_round_id") if isinstance(source, Mapping) else result.get("source_round_id")
+        legacy_direct_fetch = (
+            role == "fetch" and round_id is None
+            and result.get("mode") == "comparative_docs"
+            and result.get("search_goal") == "user_provided"
+            and result_round in {None, "user_provided"}
+        )
+        if result_round != round_id and not legacy_direct_fetch:
+            return None
+    elif result.get("round_id") != round_id:
+        return None
+    return dict(task), attempt, {"result": result, "path": rel, "sha256": digest}
+
+
 def _witness_ref(task_key: str, attempt: Mapping[str, Any], output: Mapping[str, Any]) -> dict[str, str]:
     return {
         "task_key": task_key,
@@ -263,6 +308,181 @@ def validate_route_witnesses(
     return covered & set(targets)
 
 
+def _historical_route_witnesses(
+    root: Path, state: Mapping[str, Any], route_id: str,
+    route: Mapping[str, Any], errors: list[str],
+) -> set[str]:
+    """Recheck retired witness bytes without treating retired selection as current."""
+    witnesses = route.get("coverage_witnesses")
+    targets = route.get("target_feature_ids")
+    if not isinstance(witnesses, list) or not isinstance(targets, list):
+        errors.append(f"gap route {route_id!r} historical witness/targets are invalid")
+        return set()
+    covered: set[str] = set()
+    seen: set[tuple[str, str]] = set()
+    for witness in witnesses:
+        if not isinstance(witness, Mapping):
+            errors.append(f"gap route {route_id!r} has an invalid historical witness")
+            continue
+        source, round_id = witness.get("source"), witness.get("round_id")
+        identity = (source, round_id)
+        round_state = _round_state(state, source, round_id) if isinstance(source, str) and isinstance(round_id, str) else None
+        if (identity in seen or source not in {"patent", "paper", "web"}
+                or not isinstance(round_state, Mapping)
+                or round_state.get("gap_route_id") != route_id or round_state.get("status") != "completed"):
+            errors.append(f"gap route {route_id!r} historical witness has no exact completed source round")
+            continue
+        seen.add(identity)
+        refs = witness.get("selected_evidence")
+        if not isinstance(refs, list) or not refs or any(not isinstance(item, Mapping) for item in refs):
+            errors.append(f"gap route {route_id!r} historical witness evidence is invalid")
+            continue
+        ref_keys = [item.get("task_key") for item in refs]
+        if (any(not isinstance(key, str) for key in ref_keys)
+                or len(set(ref_keys)) != len(ref_keys)
+                or refs != sorted(refs, key=lambda item: (item.get("task_key"), item.get("attempt_id")))):
+            errors.append(f"gap route {route_id!r} historical witness evidence is duplicated or reordered")
+            continue
+        # _round_task_specs yields role/key, whereas the receipt is keyed by task.
+        required_by_key = {key: role for role, key in _round_task_specs(source, round_state)}
+        if not set(required_by_key) <= set(ref_keys):
+            errors.append(f"gap route {route_id!r} historical witness lost a source task receipt")
+            continue
+        actual_features: set[str] = set()
+        fetch_refs: dict[str, Mapping[str, Any]] = {}
+        compare_refs: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
+        valid = True
+        for ref in refs:
+            task_key = ref.get("task_key")
+            task = state.get("tasks", {}).get(task_key) if isinstance(state.get("tasks"), Mapping) else None
+            role = task.get("agent") if isinstance(task, Mapping) else None
+            if (role != required_by_key.get(task_key, role)
+                    or role not in set(required_by_key.values()) | {"fetch", "compare"}
+                    or role in set(required_by_key.values()) and task_key not in required_by_key):
+                valid = False
+                break
+            output = _historical_result(root, state, ref, role, round_id)
+            if output is None:
+                valid = False
+                break
+            result = output[2]["result"]
+            if role == "screen":
+                observations = result.get("coverage_observations")
+                values = observations.get("covered_feature_ids") if isinstance(observations, Mapping) else None
+                if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+                    valid = False
+                    break
+                actual_features.update(values)
+            elif role == "fetch":
+                fetch_refs[str(task_key)] = ref
+            elif role == "compare":
+                compare_refs.append((ref, output[1]))
+                actual_features.update(_matrix_coverage(result))
+        if valid:
+            for _ref, compare_attempt in compare_refs:
+                fetch_key = compare_attempt.get("source_fetch_task_key")
+                bindings = compare_attempt.get("selected_inputs")
+                linked = [
+                    item for item in bindings
+                    if isinstance(item, Mapping) and item.get("kind") == "fetch"
+                    and item.get("task_key") == fetch_key
+                ] if isinstance(bindings, list) else []
+                fetch_ref = fetch_refs.get(fetch_key)
+                if (len(linked) != 1 or fetch_ref is None
+                        or linked[0].get("attempt_id") != fetch_ref.get("attempt_id")
+                        or linked[0].get("path") != fetch_ref.get("result_file")
+                        or linked[0].get("sha256") != fetch_ref.get("result_sha256")):
+                    valid = False
+                    break
+        if not valid or (fetch_refs and len(fetch_refs) != len(compare_refs)):
+            errors.append(f"gap route {route_id!r} historical witness lost exact task/input receipts")
+            continue
+        actual_features &= set(targets)
+        expected = witness.get("covered_feature_ids")
+        if (not isinstance(expected, list) or sorted(actual_features) != expected):
+            errors.append(f"gap route {route_id!r} historical witness coverage differs from its exact receipts")
+            continue
+        covered.update(actual_features)
+    return covered
+
+
+def capture_archived_source_receipts(
+    root: Path, state: Mapping[str, Any], route_id: str,
+) -> list[dict[str, Any]]:
+    """Freeze selected terminal source tasks before a route is retired."""
+    rows: list[dict[str, Any]] = []
+    tasks = state.get("tasks")
+    for source in ("patent", "paper", "web"):
+        for round_id, round_state in _round_table(state, source).items():
+            if not isinstance(round_state, Mapping) or round_state.get("gap_route_id") != route_id:
+                continue
+            if round_state.get("status") != "completed":
+                continue
+            receipts: list[dict[str, str]] = []
+            for role, task_key in _round_task_specs(source, round_state):
+                task = tasks.get(task_key) if isinstance(tasks, Mapping) else None
+                selected_id = task.get("selected_attempt") if isinstance(task, Mapping) else None
+                attempts = task.get("attempts") if isinstance(task, Mapping) else None
+                attempt = next((item for item in attempts if isinstance(item, Mapping) and item.get("attempt_id") == selected_id), None) if isinstance(attempts, list) else None
+                if not isinstance(attempt, Mapping):
+                    raise ValueError("completed predecessor source lost its selected task receipt")
+                ref = {
+                    "task_key": task_key, "attempt_id": selected_id,
+                    "result_file": attempt.get("output_file"),
+                    "result_sha256": attempt.get("result_sha256"),
+                }
+                if _historical_result(root, state, ref, role, round_id) is None:
+                    raise ValueError("completed predecessor source result or frozen input bytes are invalid")
+                receipts.append(ref)
+            rows.append({
+                "source": source, "round_id": round_id,
+                "selected_evidence": sorted(receipts, key=lambda item: (item["task_key"], item["attempt_id"])),
+            })
+    return sorted(rows, key=lambda item: (item["source"], item["round_id"]))
+
+
+def _validate_archived_source_receipts(
+    root: Path, state: Mapping[str, Any], route_id: str,
+    route: Mapping[str, Any], errors: list[str],
+) -> None:
+    rows = route.get("archived_source_receipts")
+    if not isinstance(rows, list):
+        errors.append(f"gap route {route_id!r} lacks frozen terminal source receipts")
+        return
+    expected_rounds = {
+        (source, round_id)
+        for source in ("patent", "paper", "web")
+        for round_id, round_state in _round_table(state, source).items()
+        if isinstance(round_state, Mapping) and round_state.get("gap_route_id") == route_id
+        and round_state.get("status") == "completed"
+    }
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        if not isinstance(row, Mapping):
+            errors.append(f"gap route {route_id!r} has an invalid archived source receipt")
+            continue
+        source, round_id = row.get("source"), row.get("round_id")
+        identity = (source, round_id)
+        if identity not in expected_rounds or identity in seen:
+            errors.append(f"gap route {route_id!r} archived source round identity is invalid")
+            continue
+        seen.add(identity)
+        round_state = _round_state(state, source, round_id)
+        required = {key: role for role, key in _round_task_specs(source, round_state)}
+        receipts = row.get("selected_evidence")
+        if (not isinstance(receipts, list) or not receipts
+                or any(not isinstance(item, Mapping) for item in receipts)
+                or [item.get("task_key") for item in receipts] != sorted(required)):
+            errors.append(f"gap route {route_id!r} archived source task receipts differ from its round")
+            continue
+        for receipt in receipts:
+            role = required.get(receipt.get("task_key"))
+            if role is None or _historical_result(root, state, receipt, role, round_id) is None:
+                errors.append(f"gap route {route_id!r} archived source receipt lost its accepted result or input bytes")
+    if seen != expected_rounds:
+        errors.append(f"gap route {route_id!r} archived source rounds are incomplete")
+
+
 def validate_route_state(
     root: Path, state: Mapping[str, Any], route_id: str, route: Mapping[str, Any], errors: list[str],
 ) -> set[str]:
@@ -281,15 +501,24 @@ def validate_route_state(
     ranked = [name for name in source_order if name in {"patent", "paper"}]
     if route.get("preferred") != ranked[0] or route.get("fallback") != ranked[1]:
         errors.append(f"gap route {route_id!r} preferred/fallback differ from frozen source_order")
+    historical = route.get("status") == "superseded"
+    if historical:
+        _validate_archived_source_receipts(root, state, route_id, route, errors)
     origin_errors: list[str] = []
-    origin_features = _source_gap_features(root, state, route, origin_errors)
+    origin_features = (
+        _historical_source_gap_features(root, state, route, origin_errors)
+        if historical else _source_gap_features(root, state, route, origin_errors)
+    )
     if origin_errors:
         errors.extend(f"gap route {route_id!r}: {item}" for item in origin_errors)
     declared_origin = route.get("origin_gap_feature_ids")
     if (not isinstance(declared_origin, list) or not all(isinstance(item, str) for item in declared_origin)
             or set(declared_origin) != origin_features or not set(targets) <= origin_features):
         errors.append(f"gap route {route_id!r} target/origin feature IDs differ from its selected source evidence")
-    covered = validate_route_witnesses(root, state, route_id, route, errors)
+    covered = (
+        _historical_route_witnesses(root, state, route_id, route, errors)
+        if historical else validate_route_witnesses(root, state, route_id, route, errors)
+    )
     expected_remaining = sorted(set(targets) - covered)
     remaining = route.get("remaining_feature_ids")
     if remaining != expected_remaining:
@@ -301,6 +530,10 @@ def validate_route_state(
         if value != "not_started" and any(progress.get(prior) not in terminal for prior in source_order[:index]):
             errors.append(f"gap route {route_id!r} advanced {source} before the prior source_order entries terminated")
     status, reason = route.get("status"), route.get("completion_reason")
+    if historical:
+        status = route.get("status_before_superseded")
+        if status not in {"running", "completed", "resolved"}:
+            errors.append(f"gap route {route_id!r} historical prior status is invalid")
     if status == "running":
         policy_block = route.get("policy_block")
         if isinstance(policy_block, Mapping):
@@ -326,6 +559,77 @@ def validate_route_state(
         if not remaining or any(progress.get(source) not in terminal for source in source_order):
             errors.append(f"gap route {route_id!r} all_sources_terminated requires terminal sources and residual features")
     return covered
+
+
+def validate_supersession_links(state: Mapping[str, Any], errors: list[str]) -> None:
+    """Require paired, decision-backed links for every retired contract-7 route."""
+    routes = state.get("gap_source_routes")
+    if not isinstance(routes, Mapping):
+        return
+    coordination = state.get("coordination")
+    decisions = coordination.get("decisions") if isinstance(coordination, Mapping) else None
+    decisions = decisions if isinstance(decisions, list) else []
+    successors: set[str] = set()
+    for route_id, route in routes.items():
+        if not isinstance(route_id, str) or not isinstance(route, Mapping):
+            continue
+        predecessor_id = route.get("supersedes_route_id")
+        if predecessor_id is None:
+            continue
+        predecessor = routes.get(predecessor_id) if isinstance(predecessor_id, str) else None
+        if (state.get("contract_version", 0) < 7 or not isinstance(route.get("source_order"), list)
+                or not isinstance(predecessor, Mapping) or predecessor_id == route_id
+                or not isinstance(predecessor.get("source_order"), list)
+                or predecessor.get("status") != "superseded"
+                or predecessor.get("superseded_by_route_id") != route_id):
+            errors.append(f"gap route {route_id!r} has an invalid supersession predecessor")
+            continue
+        successors.add(route_id)
+        old_targets, new_targets = predecessor.get("target_feature_ids"), route.get("target_feature_ids")
+        if (not isinstance(old_targets, list) or not isinstance(new_targets, list)
+                or any(not isinstance(value, str) for value in [*old_targets, *new_targets])
+                or not set(old_targets) <= set(new_targets)):
+            errors.append(f"gap route {route_id!r} dropped predecessor target features")
+        reason = predecessor.get("supersession_reason")
+        if not isinstance(reason, str) or not reason.strip():
+            errors.append(f"gap route {predecessor_id!r} lacks a recorded supersession reason")
+        source_evidence = route.get("source_evidence")
+        source = source_evidence[0] if isinstance(source_evidence, list) and len(source_evidence) == 1 else None
+        matching_decisions = [
+            item for item in decisions
+            if isinstance(item, Mapping) and item.get("kind") == "register_gap_route"
+            and item.get("gap_route_id") == route_id
+            and item.get("supersedes_route_id") == predecessor_id
+        ]
+        if (not isinstance(source, Mapping) or len(matching_decisions) != 1
+                or matching_decisions[0].get("reason") != reason
+                or matching_decisions[0].get("source_task_key") != source.get("task_key")
+                or matching_decisions[0].get("source_attempt_id") != source.get("attempt_id")
+                or matching_decisions[0].get("source_result_file") != source.get("result_file")
+                or matching_decisions[0].get("source_result_sha256") != source.get("result_sha256")
+                or matching_decisions[0].get("target_feature_ids") != new_targets):
+            errors.append(f"gap route {route_id!r} lacks its exact paired registration decision")
+    for route_id, route in routes.items():
+        if not isinstance(route_id, str) or not isinstance(route, Mapping):
+            continue
+        if route.get("status") == "superseded":
+            successor_id = route.get("superseded_by_route_id")
+            if (state.get("contract_version", 0) < 7 or not isinstance(route.get("source_order"), list)
+                    or not isinstance(successor_id, str) or successor_id not in successors
+                    or not isinstance(routes.get(successor_id), Mapping)
+                    or routes[successor_id].get("supersedes_route_id") != route_id):
+                errors.append(f"gap route {route_id!r} is not paired with a verified successor")
+        elif any(field in route for field in ("superseded_by_route_id", "status_before_superseded", "supersession_reason")):
+            errors.append(f"gap route {route_id!r} carries unpaired historical status fields")
+        chain: set[str] = set()
+        cursor = route_id
+        while isinstance(cursor, str) and cursor in routes:
+            if cursor in chain:
+                errors.append(f"gap route {route_id!r} supersession chain contains a cycle")
+                break
+            chain.add(cursor)
+            item = routes[cursor]
+            cursor = item.get("supersedes_route_id") if isinstance(item, Mapping) else None
 
 
 def _compare_feature_selection_features(
@@ -610,6 +914,132 @@ def _source_gap_features(root: Path, state: Mapping[str, Any], route: Mapping[st
     return all_features
 
 
+def _historical_compare_features(
+    root: Path, state: Mapping[str, Any], evidence: Mapping[str, Any],
+    targets: object, errors: list[str],
+) -> set[str]:
+    """Check a retired Compare origin against its exact accepted bytes and inputs."""
+    selected_ids = evidence.get("selected_feature_ids")
+    if (not isinstance(targets, list) or not isinstance(selected_ids, list)
+            or selected_ids != targets or not selected_ids
+            or any(not isinstance(value, str) for value in selected_ids)
+            or len(set(selected_ids)) != len(selected_ids)):
+        errors.append("historical Compare target selection differs from frozen route targets")
+        return set()
+    round_id = evidence.get("source_round_id")
+    selected = _historical_result(root, state, evidence, "compare", round_id)
+    if selected is None:
+        errors.append("historical Compare origin lost its exact accepted result or frozen input bytes")
+        return set()
+    task, attempt, output = selected
+    result = output["result"]
+    if attempt.get("contract_version") != 7:
+        errors.append("historical Compare origin is not a contract-7 attempt")
+        return set()
+    bindings = attempt.get("selected_inputs")
+    if not isinstance(bindings, list):
+        errors.append("historical Compare origin has no frozen inputs")
+        return set()
+    feature_bindings = [item for item in bindings if isinstance(item, Mapping) and item.get("kind") == "feature"]
+    fetch_bindings = [item for item in bindings if isinstance(item, Mapping) and item.get("kind") == "fetch"]
+    fulltext_bindings = [item for item in bindings if isinstance(item, Mapping) and item.get("kind") == "comparative_fulltext"]
+    if len(feature_bindings) != 1 or len(fetch_bindings) != 1 or len(fulltext_bindings) != 1:
+        errors.append("historical Compare origin lacks exact Feature/Fetch/fulltext bindings")
+        return set()
+    feature = _historical_result(root, state, {
+        "task_key": feature_bindings[0].get("task_key"),
+        "attempt_id": feature_bindings[0].get("attempt_id"),
+        "result_file": feature_bindings[0].get("path"),
+        "result_sha256": feature_bindings[0].get("sha256"),
+    }, "feature", None)
+    fetch_binding = fetch_bindings[0]
+    fetch_task_key = fetch_binding.get("task_key")
+    fetch = _historical_result(root, state, {
+        "task_key": fetch_task_key, "attempt_id": fetch_binding.get("attempt_id"),
+        "result_file": fetch_binding.get("path"), "result_sha256": fetch_binding.get("sha256"),
+    }, "fetch", round_id)
+    if feature is None or fetch is None:
+        errors.append("historical Compare origin lost its exact Feature or Fetch result")
+        return set()
+    feature_output = feature[2]
+    fetch_output = fetch[2]
+    fulltext_binding = fulltext_bindings[0]
+    compare_source = result.get("source")
+    if (result.get("feature_result_file") != feature_output["path"]
+            or result.get("feature_result_sha256") != feature_output["sha256"]
+            or task.get("source_fetch_task_key") != fetch_task_key
+            or attempt.get("source_fetch_task_key") != fetch_task_key
+            or fulltext_binding.get("task_key") != fetch_task_key
+            or fulltext_binding.get("attempt_id") != fetch_binding.get("attempt_id")
+            or result.get("selected_fulltext_file") != fulltext_binding.get("path")
+            or result.get("selected_fulltext_sha256") != fulltext_binding.get("sha256")
+            or fetch_output["result"].get("file_path") != fulltext_binding.get("path")
+            or not isinstance(compare_source, Mapping)
+            or compare_source.get("source_round_id") != round_id
+            or compare_source.get("source_candidate_id") != attempt.get("candidate_id")
+            or attempt.get("role_io", {}).get("source") != compare_source):
+        errors.append("historical Compare origin no longer binds its frozen source evidence")
+    atomic = feature_output["result"].get("atomic_features")
+    feature_ids = [item.get("id") for item in atomic if isinstance(item, Mapping)] if isinstance(atomic, list) else []
+    matrix = result.get("feature_matrix")
+    rows = [item for item in matrix if isinstance(item, Mapping)] if isinstance(matrix, list) else []
+    if (not feature_ids or not all(isinstance(value, str) for value in feature_ids)
+            or len(feature_ids) != len(set(feature_ids))
+            or [item.get("feature_id") for item in rows] != feature_ids):
+        errors.append("historical Compare matrix no longer matches its frozen Feature result")
+        return set()
+    missing = {item["feature_id"] for item in rows if item.get("match_status") == "missing"}
+    partial = {item["feature_id"] for item in rows if item.get("match_status") == "partial"}
+    if (set(result.get("unmatched_features", [])) != missing
+            or set(result.get("partially_matched_features", [])) != partial
+            or not set(selected_ids) <= missing | partial):
+        errors.append("historical Compare target selection is not a frozen missing/partial gap")
+        return set()
+    return set(selected_ids)
+
+
+def _historical_source_gap_features(
+    root: Path, state: Mapping[str, Any], route: Mapping[str, Any], errors: list[str],
+) -> set[str]:
+    entries = route.get("source_evidence")
+    if not isinstance(entries, list) or not entries:
+        errors.append("historical route lacks exact source_evidence")
+        return set()
+    features: set[str] = set()
+    for item in entries:
+        if not isinstance(item, Mapping):
+            errors.append("historical route source_evidence entry is invalid")
+            continue
+        if item.get("evidence_kind") == "compare_feature_selection":
+            features.update(_historical_compare_features(root, state, item, route.get("target_feature_ids"), errors))
+            continue
+        if item.get("evidence_kind") is not None:
+            errors.append("historical route source_evidence kind is invalid")
+            continue
+        task_key = item.get("task_key")
+        task = state.get("tasks", {}).get(task_key) if isinstance(state.get("tasks"), Mapping) else None
+        role = task.get("agent") if isinstance(task, Mapping) else None
+        if role not in {"screen", "pscreen"}:
+            errors.append("historical route origin has an invalid source role")
+            continue
+        round_id = task.get("round_id")
+        selected = _historical_result(root, state, item, role, round_id)
+        if selected is None:
+            errors.append("historical route origin lost its exact accepted result or frozen input bytes")
+            continue
+        result = selected[2]["result"]
+        values = result.get("gap_features_for_search")
+        if isinstance(values, list):
+            features.update(value for value in values if isinstance(value, str))
+        observations = result.get("coverage_observations")
+        if isinstance(observations, Mapping):
+            for field in ("gap_features_for_search", "unsearched_essential_feature_ids"):
+                values = observations.get(field)
+                if isinstance(values, list):
+                    features.update(value for value in values if isinstance(value, str))
+    return features
+
+
 def resolved_gap_source_task_keys(task_dir: Path, state: Mapping[str, Any]) -> set[str]:
     """Find route-chain tasks whose entire explicit Feature residual is covered.
 
@@ -621,6 +1051,10 @@ def resolved_gap_source_task_keys(task_dir: Path, state: Mapping[str, Any]) -> s
     root = Path(task_dir)
     routes = state.get("gap_source_routes")
     if not isinstance(routes, Mapping):
+        return set()
+    link_errors: list[str] = []
+    validate_supersession_links(state, link_errors)
+    if link_errors:
         return set()
     resolved: set[str] = set()
     for route_id, route in routes.items():
@@ -636,6 +1070,22 @@ def resolved_gap_source_task_keys(task_dir: Path, state: Mapping[str, Any]) -> s
         if validation_errors or origin_errors or not origin or not origin <= covered:
             continue
         resolved.update(_route_residual_task_keys(root, state, route_id, route, covered, origin))
+        predecessor_id = route.get("supersedes_route_id")
+        while isinstance(predecessor_id, str):
+            ancestor = routes.get(predecessor_id)
+            if not isinstance(ancestor, Mapping) or ancestor.get("status") != "superseded":
+                break
+            ancestor_errors: list[str] = []
+            validate_route_state(root, state, predecessor_id, ancestor, ancestor_errors)
+            ancestor_origin = _historical_source_gap_features(root, state, ancestor, ancestor_errors)
+            old_targets = ancestor.get("target_feature_ids")
+            if (ancestor_errors or not isinstance(old_targets, list)
+                    or not set(old_targets) <= covered or not ancestor_origin):
+                break
+            resolved.update(_archived_route_residual_task_keys(
+                root, state, predecessor_id, ancestor, covered, ancestor_origin,
+            ))
+            predecessor_id = ancestor.get("supersedes_route_id")
     return resolved
 
 
@@ -667,6 +1117,8 @@ def _all_route_flags(state: Mapping[str, Any], root: Path) -> tuple[bool, bool]:
     if isinstance(routes, Mapping):
         for route in routes.values():
             if not isinstance(route, Mapping):
+                continue
+            if route.get("status") == "superseded":
                 continue
             progress = route.get("source_progress")
             pending = pending or route.get("status") in {"running", "resolved"} or (
@@ -1015,6 +1467,96 @@ def _route_residual_task_keys(
                 )
                 if residual and residual <= set(route.get("target_feature_ids", [])) and residual <= covered:
                     resolved.add(task_key)
+    return resolved
+
+
+def _archived_route_residual_task_keys(
+    root: Path, state: Mapping[str, Any], route_id: str, route: Mapping[str, Any],
+    covered: set[str], origin: set[str],
+) -> set[str]:
+    """Resolve still-selected retired-source residuals through a covered successor.
+
+    The old task's own selected attempt must remain the archived receipt.  A
+    changed upstream selection may invalidate current frozen-I/O semantics,
+    but the archived attempt and every frozen input byte are rechecked first.
+    Independent blockers and required candidate queues remain effective.
+    """
+    tasks = state.get("tasks")
+    resolved: set[str] = set()
+
+    def current_archived(
+        ref: Mapping[str, Any], role: str, round_id: str | None,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None:
+        task = tasks.get(ref.get("task_key")) if isinstance(tasks, Mapping) else None
+        if not isinstance(task, Mapping) or task.get("selected_attempt") != ref.get("attempt_id"):
+            return None
+        return _historical_result(root, state, ref, role, round_id)
+
+    for item in route.get("source_evidence", []):
+        if not isinstance(item, Mapping):
+            continue
+        task = tasks.get(item.get("task_key")) if isinstance(tasks, Mapping) else None
+        role = task.get("agent") if isinstance(task, Mapping) else None
+        round_id = item.get("source_round_id") if "source_round_id" in item else task.get("round_id") if isinstance(task, Mapping) else None
+        if role not in {"screen", "pscreen", "compare"}:
+            continue
+        output = current_archived(item, role, round_id)
+        if output is None:
+            continue
+        result = output[2]["result"]
+        residual = (
+            set(item.get("selected_feature_ids", []))
+            if item.get("evidence_kind") == "compare_feature_selection"
+            else _result_residual_is_resolvable(result, is_origin=True)
+        )
+        if (residual and residual <= origin and residual <= covered
+                and not _result_has_unavailable_evidence(result)
+                and (round_id is None or not _origin_round_search_blocked(
+                    root, state, item["task_key"], round_id,
+                ))):
+            resolved.add(item["task_key"])
+
+    for row in route.get("archived_source_receipts", []):
+        if not isinstance(row, Mapping):
+            continue
+        source, round_id = row.get("source"), row.get("round_id")
+        if (source not in {"patent", "paper", "web"}
+                or not isinstance(round_id, str)
+                or route.get("source_progress", {}).get(source) != "completed"):
+            continue
+        round_state = _round_state(state, source, round_id)
+        if not isinstance(round_state, Mapping) or round_state.get("status") != "completed":
+            continue
+        if _pending_route_obligations(state, route_id, source, round_id):
+            continue
+        source_outputs: list[tuple[str, str, Mapping[str, Any]]] = []
+        source_search_blocked = False
+        for ref in row.get("selected_evidence", []):
+            if not isinstance(ref, Mapping):
+                continue
+            task = tasks.get(ref.get("task_key")) if isinstance(tasks, Mapping) else None
+            role = task.get("agent") if isinstance(task, Mapping) else None
+            if role not in {"search", "screen", "paper", "pscreen"}:
+                continue
+            output = current_archived(ref, role, round_id)
+            if output is None:
+                continue
+            result = output[2]["result"]
+            source_outputs.append((ref["task_key"], role, result))
+            if role == "search" and _search_result_has_blocker(result):
+                source_search_blocked = True
+        if (len(source_outputs) != len(row.get("selected_evidence", []))
+                or source_search_blocked or _round_has_unresolved_queue(
+                    root, state, route_id, source, round_id, round_state,
+                    [(role, result) for _key, role, result in source_outputs],
+                )):
+            continue
+        for task_key, role, result in source_outputs:
+            residual = _result_residual_is_resolvable(
+                result, is_origin=False, is_search=(role == "search"),
+            )
+            if residual and residual <= set(route.get("target_feature_ids", [])) and residual <= covered:
+                resolved.add(task_key)
     return resolved
 
 

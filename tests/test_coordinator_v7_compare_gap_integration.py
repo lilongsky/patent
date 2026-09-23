@@ -83,7 +83,9 @@ def test_retrieval_compare_missing_f3_routes_to_patent_and_full_settlement() -> 
     RETRIEVAL._run_v7_retrieval_scenario(after_novelty_completion=from_selected_compare)
 
 
-def test_direct_legacy_fetch_compare_partial_f3_routes_to_full_settlement() -> None:
+def _run_direct_legacy_fetch_compare_partial_f3(
+    after_gap_completion=None, *, before_gap_completion=None,
+) -> None:
     case = RETRIEVAL.ACCEPTANCE.CoordinatorV7AcceptanceTest()
     case.setUp()
     raw = RETRIEVAL.RAW.SearchV2AssemblyTests()
@@ -158,11 +160,20 @@ def test_direct_legacy_fetch_compare_partial_f3_routes_to_full_settlement() -> N
             "executor": {"mode": "coordinator", "execution_id": "direct-compare-gap-search"},
         })["dispatch"]
         assert search["target_features"] == ["F3"]
+        if before_gap_completion is not None:
+            before_gap_completion(case, selected, candidate_id, compared, compare_attempt, raw, search)
+            return
         GAP_INTEGRATION._complete_gap(case, search, compare_attempt, raw)
         final = case.read_state()
         assert final["gap_source_routes"]["route_001"]["status"] == "completed"
+        if after_gap_completion is not None:
+            after_gap_completion(case, selected, candidate_id, compared, compare_attempt, raw)
         for path, data in original_bytes.items():
             assert (case.case / path).read_bytes() == data
     finally:
         raw.tearDown()
         case.tearDown()
+
+
+def test_direct_legacy_fetch_compare_partial_f3_routes_to_full_settlement() -> None:
+    _run_direct_legacy_fetch_compare_partial_f3()

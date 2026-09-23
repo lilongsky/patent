@@ -20,6 +20,8 @@
 - R9 验证同一 route 的来源链：Paper/PScreen 关闭后仍保留 F3 residual，Patent v4 Search/Screen 再以当前 selected 输出、哈希及冻结输入建立 route-bound witness。旧 PScreen 结果不被改写；共享 resolver 使全局 coverage 与 Judge 一致地认可该 F3 residual 已被后续来源覆盖。重新发布 Judge、Report 后，受控案例由 `settle(full_completion=true)` 返回 `full_complete`。回归见 [fallback 集成测试](../../tests/test_coordinator_v7_gap_fallback_integration.py) 的 `test_paper_residual_then_patent_f3_coverage_reaches_full_settlement`。
 - R10 对正式 Search 失败进行受检交接：本地零调用 preflight failure、已登记 provider 收据和调用量未核实的 native 失败分别走终结与 `close_round` 路径；失败 attempt 不会被选择，收据照实计费，未知调用保留为预算 reservation。回归见 [失败交接测试](../../tests/test_coordinator_v7_patent_failure_handoff.py)。
 - R11 允许协调者从 selected Compare 显式选择 `missing`/`partial` Feature 登记 gap source，复验 Compare、candidate、Fetch、全文、attempt、hash 和 frozen inputs。回归覆盖检索来源 Compare 及 `source_round_id: null` 的 direct legacy Fetch→Compare：`test_coordinator_v7_compare_gap_integration.py::test_retrieval_compare_missing_f3_routes_to_patent_and_full_settlement` 与 `test_coordinator_v7_compare_gap_integration.py::test_direct_legacy_fetch_compare_partial_f3_routes_to_full_settlement`。非空 PScreen 全文队列也由 [Paper dispatch 回归](../../tests/test_coordinator_v7_paper_dispatch.py) 的 `test_paper_round_closes_after_required_retrieval_candidate_fetch_and_compare` 验证 candidate ID 与 selected Fetch/Compare witness 的精确绑定。
+- R12 让每个 Patent/Paper gap source round 先重验活动 route，再将当前 `remaining_feature_ids` 冻结到 round 的 `target_features` 与 `retrieval_target_feature_ids`。例如 route 原目标 F2/F3、Patent 已用受检 Search/Screen witness 覆盖 F3 后，Paper/PScreen 只收到 F2；没有新证据时可带着 F2 residual 关闭并推进 Web，保留先前 F3 witness。round 目标快照以外的 residual 被拒绝，不会静默忽略。由 [partial gap CLI 回归](../../tests/test_coordinator_v7_partial_gap_integration.py) 验证。
+- R13 允许以当前 selected source 和显式 `supersedes_route_id` 建立受检 route 替代；当前 selected attempt 可以仍然是旧 attempt，较新 Compare 是回归场景而非替代前提。旧 route 标记为历史并保留旧 witness；每个已完成来源 round 的 selected task/attempt/result path/hash 冻结进 `archived_source_receipts`。新 route 必须承担 predecessor 的全部目标，witness 从空集开始，完整覆盖后才可结束 gap。Completion resolver 仅在有效替代链、新 route 全目标新覆盖、归档的精确旧 attempt 仍 selected 且其历史结果/frozen inputs 复验通过时，才解决该旧 attempt 的 Feature residual；其他阻塞及未完成 Fetch/Compare 义务仍生效。direct legacy Compare 链连续重审到 `route_003`/`round_004` 并经 fresh Judge/Report 达到受控 `full_complete`；R9 Paper/PScreen residual 的组合回归也验证了这条归档链。详见 [route supersession CLI 回归](../../tests/test_coordinator_v7_gap_supersession.py) 的 `test_direct_compare_rereview_supersedes_stale_route_and_repeats_gap_chain`、`test_supersession_rejects_an_active_predecessor_source_attempt` 和 `test_replacement_coverage_resolves_still_selected_old_paper_residual`。active source execution 负例是本地 coordinator Search，未启动 native runtime。
 - 隔离复制的原案快照里，两份旧 Fetch 进入新 Compare、Judge 和 Report，Fetch 结果与全文原始字节保持不变。由于该快照缺少完整检索覆盖且仍有待处理义务，`tests/test_coordinator_v7_acceptance.py::test_two_legacy_fetches_bind_through_judge_report_and_phase_settlement` 的结算仍为 `phase_result`。这与上述隔离受控 gap 案例的 `full_complete` 是两个不同状态，未把受控证据注入原案；生产案例未被写入或修改。
 - 论文流程包含 Paper 调用账本与 capture、PScreen、多轮反馈，以及非空全文队列的候选登记、Fetch、Compare、关闭轮次。PScreen 目录 ID 与 DOI 不同的情况通过精确标识和 selected 来源绑定关联。
 - Paper 的合法 `failed_mcp_unavailable` 经原有业务和零调用账本校验后可结束协调者执行，不选择失败结果，不伪造 PScreen 或原生 runtime 终止。
@@ -31,7 +33,7 @@
 
 ## 隔离与原件核验
 
-最终 round-2 隔离审计确认生产分支 `runtime/codex`、HEAD `4dc2ca0c8d48043ff6b4bab440837f09a1ed78ee` 和生产 Git 状态均与基线完全一致；17/17 份基线工作文件哈希未变。13 份 agent TOML 均可解析，四个运行配置字段相对基线 `b65bb86` 未变。
+最终 round-2 隔离审计确认生产分支 `runtime/codex`、HEAD `4dc2ca0c8d48043ff6b4bab440837f09a1ed78ee` 和生产 Git 状态均与基线完全一致；17/17 份基线工作文件哈希未变。13 份 agent TOML 均可解析，四个运行配置字段相对基线 `b65bb86` 未变。以下数量、全量结果和审计记录是 round 2 的历史证据；round 3 最终结果见下节。
 
 [原案快照清单](../../tests/fixtures/coordinator-v7-case/snapshot-manifest.json) 的 14 份原件共 839,173 字节；[网页失败快照清单](../../tests/fixtures/coordinator-v7-web-failure/snapshot-manifest.json) 的两份原件共 1,933 字节。共 16 份、841,106 字节；审计逐项确认 SHA-256/字节与生产原件匹配，作为可移植测试夹具纳入 Git，生产源原件未变。
 
@@ -41,6 +43,18 @@
 uv run --no-project --with pytest --with pytest-subtests --with httpx --with python-dotenv --with markdownify --with warcio python -m pytest -q -rs --tb=short
 ```
 
-最终全量结果：**1,394 passed，1 skipped，888 subtests passed**，耗时 238.30 秒。唯一跳过项为 `tests/test_paper_provenance_rejection.py:574` 的真实审计样本；该样本是开发专用 fixture。完整日志保存在 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round2-release.log`。
+round-2 全量结果：**1,394 passed，1 skipped，888 subtests passed**，耗时 238.30 秒。唯一跳过项为 `tests/test_paper_provenance_rejection.py:574` 的真实审计样本；该样本是开发专用 fixture。完整日志保存在 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round2-release.log`。
 
-53 份改动 tracked 和 3 份新增 untracked Python 文件（共 56 份）通过 AST 解析检查；`git diff --check` 通过。最终隔离审计记录保存在 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round2-isolation-checks.json`。
+53 份改动 tracked 和 3 份新增 untracked Python 文件（共 56 份）通过 AST 解析检查；`git diff --check` 通过。round-2 隔离审计记录保存在 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round2-isolation-checks.json`。
+
+## Round 3 最终全量与隔离审计
+
+round-3 全量命令仍为：
+
+```sh
+uv run --no-project --with pytest --with pytest-subtests --with httpx --with python-dotenv --with markdownify --with warcio python -m pytest -q -rs --tb=short
+```
+
+结果为 **1,398 passed，1 skipped，888 subtests passed**，耗时 297.67 秒。唯一跳过项仍是 `tests/test_paper_provenance_rejection.py:574` 的开发专用审计 fixture。日志：`/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round3-release.log`。
+
+Round 3 隔离审计通过：生产 `runtime/codex` 分支、HEAD `4dc2ca0c8d48043ff6b4bab440837f09a1ed78ee`、Git 状态和 17 份基线文件均未变。两类可移植 fixture 共 16 份、841,106 bytes，与生产原件逐项字节和 SHA-256 一致。13 份 agent TOML 均解析成功，模型、effort、sandbox 与 approval 配置没有相对基线变化。58 份变动/新增 Python 文件（56 tracked、2 untracked）通过 AST 解析，`git diff --check` 通过。审计记录：`/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round3-isolation-checks.json`。

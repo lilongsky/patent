@@ -26,7 +26,7 @@ RAW = _fixture("v7_retrieval_raw", "test_assemble_search_v2_result.py")
 
 def _run_v7_retrieval_scenario(
     after_gap_search=None, *, before_gap_route=None, after_gap_route=None,
-    after_novelty_completion=None,
+    after_novelty_completion=None, gap_target_feature_ids=None,
 ) -> None:
     case = ACCEPTANCE.CoordinatorV7AcceptanceTest()
     case.setUp()
@@ -294,11 +294,16 @@ def _run_v7_retrieval_scenario(
         gap_attempt = case.read_state()["tasks"][gap_screen["task_key"]]["attempts"][-1]
         gap_result = json.loads(json.dumps(screen_result))
         gap_result["attempt_id"] = gap_screen["attempt_id"]
-        gap_result["high_relevance"][0]["matched_features"] = ["F1", "F2"]
-        gap_result["high_relevance"][0]["matched_target_features"] = ["F1", "F2"]
-        gap_result["high_relevance"][0]["unmatched_features"] = ["F3"]
-        gap_result["coverage_observations"]["covered_feature_ids"] = ["F1", "F2"]
-        gap_result["coverage_observations"]["gap_features_for_search"] = ["F3"]
+        gap_targets = list(gap_target_feature_ids) if gap_target_feature_ids is not None else ["F3"]
+        known_features = list(screen_result["coverage_observations"]["covered_feature_ids"])
+        assert gap_targets and len(gap_targets) == len(set(gap_targets))
+        assert set(gap_targets) <= set(known_features)
+        gap_matched_features = [feature_id for feature_id in known_features if feature_id not in set(gap_targets)]
+        gap_result["high_relevance"][0]["matched_features"] = gap_matched_features
+        gap_result["high_relevance"][0]["matched_target_features"] = gap_matched_features
+        gap_result["high_relevance"][0]["unmatched_features"] = gap_targets
+        gap_result["coverage_observations"]["covered_feature_ids"] = gap_matched_features
+        gap_result["coverage_observations"]["gap_features_for_search"] = gap_targets
         gap_result["re_search_needed"] = True
         gap_result["novelty_stop_blocker"] = True
         gap_result["summary"] = "Further search is recommended for undisclosed features."
@@ -312,10 +317,10 @@ def _run_v7_retrieval_scenario(
         route = case.run_action("intervene", {
             "kind": "register_gap_route", "gap_route_id": "route_001",
             "source_result_file": gap_attempt["output_file"],
-            "target_feature_ids": ["F3"],
+            "target_feature_ids": gap_targets,
             "reason": "selected Screen records F3 as undisclosed by accepted EPO candidates",
         })
-        assert route["target_feature_ids"] == ["F3"]
+        assert route["target_feature_ids"] == gap_targets
         if after_gap_route is not None:
             after_gap_route(case, route, gap_attempt)
         case.run_action("intervene", {
@@ -329,7 +334,7 @@ def _run_v7_retrieval_scenario(
         })["dispatch"]
         assert gap_search["retrieval_contract_version"] == 4
         assert gap_search["gap_route_id"] == "route_001"
-        assert gap_search["target_features"] == ["F3"]
+        assert gap_search["target_features"] == gap_targets
         assert "CN100001A" in gap_search["base_docs"]
         assert "CN100001A" in gap_search["exclude_doc_ids"]
         assert str(case.case / compare_attempt["output_file"]) in gap_search["previous_a_result_files"]

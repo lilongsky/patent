@@ -10,7 +10,7 @@ from tests import test_coordinator_v7_paper_dispatch as PAPER
 from tests import test_coordinator_v7_retrieval as RETRIEVAL
 
 
-def test_paper_residual_then_patent_f3_coverage_reaches_full_settlement() -> None:
+def _run_paper_residual_then_patent_f3_coverage(after_full_gap=None) -> None:
     def prefer_paper(case, _origin_gap_attempt):
         case.run_action("intervene", {
             "kind": "adjust_default", "field": "source_order",
@@ -105,9 +105,15 @@ def test_paper_residual_then_patent_f3_coverage_reaches_full_settlement() -> Non
         narrowed["coverage_observations"]["narrowing_terms_required_by_all_accepted_queries"] = ["opaque term"]
         assert gap._result_residual_is_resolvable(narrowed, is_origin=False) == set()
         assert case.read_state() == state
+        if after_full_gap is not None:
+            after_full_gap(case, state, raw_fixture)
 
     RETRIEVAL._run_v7_retrieval_scenario(
         complete_patent_and_check,
         before_gap_route=prefer_paper,
         after_gap_route=close_paper_with_f3_residual,
     )
+
+
+def test_paper_residual_then_patent_f3_coverage_reaches_full_settlement() -> None:
+    _run_paper_residual_then_patent_f3_coverage()

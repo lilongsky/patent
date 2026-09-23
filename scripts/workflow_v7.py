@@ -1014,7 +1014,10 @@ def derive_role_io(root: Path, state: Mapping[str, Any], agent: str, request: Ma
     return {**extra_io, "input_files": [item["path"] for item in bindings], "selected_inputs": bindings}
 
 
-def validate_frozen_io(root: Path, state: Mapping[str, Any], attempt: Mapping[str, Any]) -> None:
+def validate_frozen_io(
+    root: Path, state: Mapping[str, Any], attempt: Mapping[str, Any],
+    *, require_current_selection: bool = True,
+) -> None:
     """Reject stale, missing, or byte-changed registered input snapshots."""
     bindings = attempt.get("selected_inputs")
     if not isinstance(bindings, list):
@@ -1031,5 +1034,17 @@ def validate_frozen_io(root: Path, state: Mapping[str, Any], attempt: Mapping[st
         source_key = binding.get("task_key")
         if source_key is not None:
             task = tasks.get(source_key) if isinstance(tasks, Mapping) else None
-            if not isinstance(task, Mapping) or task.get("selected_attempt") != binding.get("attempt_id"):
-                raise ValueError(f"v7 input {path!r} is no longer selected")
+            if require_current_selection:
+                if not isinstance(task, Mapping) or task.get("selected_attempt") != binding.get("attempt_id"):
+                    raise ValueError(f"v7 input {path!r} is no longer selected")
+            else:
+                attempts = task.get("attempts") if isinstance(task, Mapping) else None
+                matches = [
+                    item for item in attempts
+                    if isinstance(item, Mapping) and item.get("attempt_id") == binding.get("attempt_id")
+                ] if isinstance(attempts, list) else []
+                if len(matches) != 1:
+                    raise ValueError(f"v7 historical input {path!r} lost its exact attempt")
+                historical = matches[0]
+                if historical.get("output_file") == path and historical.get("result_sha256") != digest:
+                    raise ValueError(f"v7 historical input {path!r} differs from its recorded result")

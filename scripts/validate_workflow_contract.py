@@ -166,7 +166,7 @@ GAP_ROUTE_REASONS = {
     "engineering_control_or_integration",
     "mixed_or_uncertain_default",
 }
-GAP_ROUTE_STATUSES = {"resolved", "running", "completed"}
+GAP_ROUTE_STATUSES = {"resolved", "running", "completed", "superseded"}
 GAP_SOURCE_PROGRESS_STATUSES = {
     "not_started", "running", "completed", "failed", "blocked", "not_needed",
 }
@@ -9870,6 +9870,7 @@ def validate_gap_source_routes(
     global_priority = state.get("search_source_priority", {})
     route_ids = set(routes)
     valid_gap_source_files = set(gap_source_files) if isinstance(gap_source_files, list) else set()
+    GAP.validate_supersession_links(state, errors)
     for route_id, route in routes.items():
         label = f"{state_path}: gap_source_routes[{route_id!r}]"
         require(isinstance(route, dict), f"{label} must be an object", errors)
@@ -9887,6 +9888,12 @@ def validate_gap_source_routes(
         completion_reason = route.get("completion_reason")
 
         require(status in GAP_ROUTE_STATUSES, f"{label} status is invalid", errors)
+        if status == "superseded":
+            require(
+                state.get("contract_version", 0) >= 7 and isinstance(route.get("source_order"), list),
+                f"{label} only a paired contract-7 route may be superseded",
+                errors,
+            )
         require(
             {preferred, fallback} == {"paper", "patent"} and preferred != fallback,
             f"{label} must order paper and patent",
@@ -10059,6 +10066,8 @@ def validate_gap_source_routes(
     if judge_started and gap_exists is True:
         require(bool(routes), f"{state_path}: judge started without a resolved gap route", errors)
         for route_id, route in routes.items():
+            if isinstance(route, dict) and route.get("status") == "superseded":
+                continue
             require(
                 isinstance(route, dict) and route.get("status") == "completed",
                 f"{state_path}: judge started before gap route {route_id!r} completed",
