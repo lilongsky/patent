@@ -483,6 +483,42 @@ def _validate_archived_source_receipts(
         errors.append(f"gap route {route_id!r} archived source rounds are incomplete")
 
 
+def _validated_route_coverage(
+    root: Path, state: Mapping[str, Any], route_id: str, route: Mapping[str, Any],
+    errors: list[str], *, historical: bool,
+) -> set[str]:
+    """Recheck source bytes and witnesses without judging an in-flight route status."""
+    targets = route.get("target_feature_ids")
+    if not isinstance(targets, list) or not all(isinstance(item, str) for item in targets):
+        return set()
+    origin_errors: list[str] = []
+    origin_features = (
+        _historical_source_gap_features(root, state, route, origin_errors)
+        if historical else _source_gap_features(root, state, route, origin_errors)
+    )
+    if origin_errors:
+        errors.extend(f"gap route {route_id!r}: {item}" for item in origin_errors)
+    declared_origin = route.get("origin_gap_feature_ids")
+    if (not isinstance(declared_origin, list) or not all(isinstance(item, str) for item in declared_origin)
+            or set(declared_origin) != origin_features or not set(targets) <= origin_features):
+        errors.append(f"gap route {route_id!r} target/origin feature IDs differ from its selected source evidence")
+    covered = (
+        _historical_route_witnesses(root, state, route_id, route, errors)
+        if historical else validate_route_witnesses(root, state, route_id, route, errors)
+    )
+    revalidation = route.get("source_evidence", [None])
+    revalidation = revalidation[0] if isinstance(revalidation, list) and len(revalidation) == 1 else None
+    revalidated_ids: set[str] = set()
+    if isinstance(revalidation, Mapping) and revalidation.get("evidence_kind") == "compare_route_revalidation":
+        frozen = revalidation.get("resolved_feature_ids")
+        if not origin_errors and isinstance(frozen, list) and all(isinstance(value, str) for value in frozen):
+            revalidated_ids = set(frozen)
+        else:
+            errors.append(f"gap route {route_id!r} has invalid Compare revalidation coverage")
+    covered.update(revalidated_ids)
+    return covered
+
+
 def validate_route_state(
     root: Path, state: Mapping[str, Any], route_id: str, route: Mapping[str, Any], errors: list[str],
 ) -> set[str]:
@@ -504,21 +540,10 @@ def validate_route_state(
     historical = route.get("status") == "superseded"
     if historical:
         _validate_archived_source_receipts(root, state, route_id, route, errors)
-    origin_errors: list[str] = []
-    origin_features = (
-        _historical_source_gap_features(root, state, route, origin_errors)
-        if historical else _source_gap_features(root, state, route, origin_errors)
-    )
-    if origin_errors:
-        errors.extend(f"gap route {route_id!r}: {item}" for item in origin_errors)
-    declared_origin = route.get("origin_gap_feature_ids")
-    if (not isinstance(declared_origin, list) or not all(isinstance(item, str) for item in declared_origin)
-            or set(declared_origin) != origin_features or not set(targets) <= origin_features):
-        errors.append(f"gap route {route_id!r} target/origin feature IDs differ from its selected source evidence")
-    covered = (
-        _historical_route_witnesses(root, state, route_id, route, errors)
-        if historical else validate_route_witnesses(root, state, route_id, route, errors)
-    )
+    covered = _validated_route_coverage(root, state, route_id, route, errors, historical=historical)
+    revalidation = route.get("source_evidence", [None])
+    revalidation = revalidation[0] if isinstance(revalidation, list) and len(revalidation) == 1 else None
+    revalidated_ids = set(revalidation.get("resolved_feature_ids", [])) if isinstance(revalidation, Mapping) and revalidation.get("evidence_kind") == "compare_route_revalidation" else set()
     expected_remaining = sorted(set(targets) - covered)
     remaining = route.get("remaining_feature_ids")
     if remaining != expected_remaining:
@@ -558,6 +583,11 @@ def validate_route_state(
     elif status == "completed" and reason == "all_sources_terminated":
         if not remaining or any(progress.get(source) not in terminal for source in source_order):
             errors.append(f"gap route {route_id!r} all_sources_terminated requires terminal sources and residual features")
+    elif status == "completed" and reason == "covered_by_compare_revalidation":
+        if (not revalidated_ids or remaining or revalidated_ids != set(targets)
+                or route.get("coverage_witnesses") != []
+                or any(progress.get(source) != "not_needed" for source in source_order)):
+            errors.append(f"gap route {route_id!r} Compare-only completion lacks exact full revalidation coverage")
     return covered
 
 
@@ -609,6 +639,12 @@ def validate_supersession_links(state: Mapping[str, Any], errors: list[str]) -> 
                 or matching_decisions[0].get("source_result_sha256") != source.get("result_sha256")
                 or matching_decisions[0].get("target_feature_ids") != new_targets):
             errors.append(f"gap route {route_id!r} lacks its exact paired registration decision")
+        elif source.get("evidence_kind") == "compare_route_revalidation":
+            if (matching_decisions[0].get("resolved_feature_ids") != source.get("resolved_feature_ids")
+                    or matching_decisions[0].get("unresolved_feature_ids") != source.get("unresolved_feature_ids")):
+                errors.append(f"gap route {route_id!r} Compare revalidation differs from its paired decision")
+        elif "resolved_feature_ids" in matching_decisions[0] or "unresolved_feature_ids" in matching_decisions[0]:
+            errors.append(f"gap route {route_id!r} has unverified Compare revalidation decision fields")
     for route_id, route in routes.items():
         if not isinstance(route_id, str) or not isinstance(route, Mapping):
             continue
@@ -638,9 +674,10 @@ def _compare_feature_selection_features(
     evidence: Mapping[str, Any],
     route_targets: object,
     errors: list[str],
+    *, predecessor_targets: set[str] | None = None,
 ) -> set[str]:
     """Revalidate an explicit coordinator selection from one selected v7 Compare."""
-    if evidence.get("evidence_kind") != "compare_feature_selection":
+    if evidence.get("evidence_kind") not in {"compare_feature_selection", "compare_route_revalidation"}:
         errors.append("Compare gap source evidence kind is invalid")
         return set()
     selected_ids = evidence.get("selected_feature_ids")
@@ -856,11 +893,44 @@ def _compare_feature_selection_features(
     if set(unmatched) != missing_from_matrix or set(partial) != partial_from_matrix:
         errors.append("selected Compare feature_matrix and unmatched/partial summaries disagree")
         return set()
-    eligible = missing_from_matrix | partial_from_matrix
-    if any(feature_id not in feature_ids or feature_id not in eligible for feature_id in selected_ids):
-        errors.append("Compare gap targets must be explicitly selected missing or partial Feature IDs")
+    return _compare_route_target_classes(
+        result, rows_by_id, selected_ids, evidence, predecessor_targets, errors,
+    )
+
+
+def _compare_route_target_classes(
+    result: Mapping[str, Any], rows_by_id: Mapping[str, Mapping[str, Any]],
+    selected_ids: list[str], evidence: Mapping[str, Any],
+    predecessor_targets: set[str] | None, errors: list[str],
+) -> set[str]:
+    """Derive the complete, disjoint current Compare classification."""
+    full = {feature_id for feature_id, row in rows_by_id.items() if row.get("match_status") == "full"}
+    equivalent = {feature_id for feature_id, row in rows_by_id.items() if row.get("match_status") == "equivalent"}
+    missing = {feature_id for feature_id, row in rows_by_id.items() if row.get("match_status") == "missing"}
+    partial = {feature_id for feature_id, row in rows_by_id.items() if row.get("match_status") == "partial"}
+    selected = set(selected_ids)
+    if evidence.get("evidence_kind") == "compare_feature_selection":
+        if ("resolved_feature_ids" in evidence or "unresolved_feature_ids" in evidence
+                or not selected <= missing | partial):
+            errors.append("Compare gap targets must be explicitly selected missing or partial Feature IDs")
+            return set()
+        return selected
+    matched, equivalent_summary = result.get("matched_features"), result.get("equivalent_features")
+    if (not isinstance(matched, list) or not isinstance(equivalent_summary, list)
+            or any(not isinstance(item, str) for item in [*matched, *equivalent_summary])
+            or len(set(matched)) != len(matched) or len(set(equivalent_summary)) != len(equivalent_summary)
+            or set(matched) != full or set(equivalent_summary) != equivalent):
+        errors.append("Compare revalidation full/equivalent summaries differ from its accepted matrix")
         return set()
-    return set(selected_ids)
+    resolved = selected & (full | equivalent)
+    unresolved = selected & (missing | partial)
+    if (not resolved or predecessor_targets is None or not resolved <= predecessor_targets
+            or resolved & unresolved or resolved | unresolved != selected
+            or evidence.get("resolved_feature_ids") != sorted(resolved)
+            or evidence.get("unresolved_feature_ids") != sorted(unresolved)):
+        errors.append("Compare revalidation classification must exactly partition old resolved and current unresolved targets")
+        return set()
+    return selected
 
 
 def _source_gap_features(root: Path, state: Mapping[str, Any], route: Mapping[str, Any], errors: list[str]) -> set[str]:
@@ -874,9 +944,12 @@ def _source_gap_features(root: Path, state: Mapping[str, Any], route: Mapping[st
             errors.append("gap route source_evidence entry is invalid")
             continue
         evidence_kind = item.get("evidence_kind")
-        if evidence_kind == "compare_feature_selection":
+        if evidence_kind in {"compare_feature_selection", "compare_route_revalidation"}:
+            predecessor = state.get("gap_source_routes", {}).get(route.get("supersedes_route_id")) if isinstance(state.get("gap_source_routes"), Mapping) else None
+            predecessor_targets = predecessor.get("target_feature_ids") if isinstance(predecessor, Mapping) else None
             all_features.update(_compare_feature_selection_features(
                 root, state, item, route.get("target_feature_ids"), errors,
+                predecessor_targets=set(predecessor_targets) if isinstance(predecessor_targets, list) and all(isinstance(value, str) for value in predecessor_targets) else None,
             ))
             continue
         if evidence_kind is not None:
@@ -916,7 +989,7 @@ def _source_gap_features(root: Path, state: Mapping[str, Any], route: Mapping[st
 
 def _historical_compare_features(
     root: Path, state: Mapping[str, Any], evidence: Mapping[str, Any],
-    targets: object, errors: list[str],
+    targets: object, errors: list[str], *, predecessor_targets: set[str] | None = None,
 ) -> set[str]:
     """Check a retired Compare origin against its exact accepted bytes and inputs."""
     selected_ids = evidence.get("selected_feature_ids")
@@ -990,12 +1063,16 @@ def _historical_compare_features(
         return set()
     missing = {item["feature_id"] for item in rows if item.get("match_status") == "missing"}
     partial = {item["feature_id"] for item in rows if item.get("match_status") == "partial"}
-    if (set(result.get("unmatched_features", [])) != missing
-            or set(result.get("partially_matched_features", [])) != partial
-            or not set(selected_ids) <= missing | partial):
-        errors.append("historical Compare target selection is not a frozen missing/partial gap")
+    unmatched, partially_matched = result.get("unmatched_features"), result.get("partially_matched_features")
+    if (not isinstance(unmatched, list) or not isinstance(partially_matched, list)
+            or any(not isinstance(value, str) for value in [*unmatched, *partially_matched])
+            or set(unmatched) != missing or set(partially_matched) != partial):
+        errors.append("historical Compare missing/partial summaries differ from its frozen matrix")
         return set()
-    return set(selected_ids)
+    return _compare_route_target_classes(
+        result, {item["feature_id"]: item for item in rows}, selected_ids,
+        evidence, predecessor_targets, errors,
+    )
 
 
 def _historical_source_gap_features(
@@ -1010,8 +1087,13 @@ def _historical_source_gap_features(
         if not isinstance(item, Mapping):
             errors.append("historical route source_evidence entry is invalid")
             continue
-        if item.get("evidence_kind") == "compare_feature_selection":
-            features.update(_historical_compare_features(root, state, item, route.get("target_feature_ids"), errors))
+        if item.get("evidence_kind") in {"compare_feature_selection", "compare_route_revalidation"}:
+            predecessor = state.get("gap_source_routes", {}).get(route.get("supersedes_route_id")) if isinstance(state.get("gap_source_routes"), Mapping) else None
+            predecessor_targets = predecessor.get("target_feature_ids") if isinstance(predecessor, Mapping) else None
+            features.update(_historical_compare_features(
+                root, state, item, route.get("target_feature_ids"), errors,
+                predecessor_targets=set(predecessor_targets) if isinstance(predecessor_targets, list) and all(isinstance(value, str) for value in predecessor_targets) else None,
+            ))
             continue
         if item.get("evidence_kind") is not None:
             errors.append("historical route source_evidence kind is invalid")
@@ -1060,7 +1142,7 @@ def resolved_gap_source_task_keys(task_dir: Path, state: Mapping[str, Any]) -> s
     for route_id, route in routes.items():
         if (not isinstance(route_id, str) or not isinstance(route, Mapping)
                 or route.get("status") != "completed"
-                or route.get("completion_reason") != "covered_by_ordered_source"
+                or route.get("completion_reason") not in {"covered_by_ordered_source", "covered_by_compare_revalidation"}
                 or route.get("remaining_feature_ids") != []):
             continue
         validation_errors: list[str] = []
@@ -1418,10 +1500,19 @@ def _route_residual_task_keys(
             continue
         task_key, round_id, _task, _attempt, output = selected
         result = output["result"]
-        if item.get("evidence_kind") == "compare_feature_selection":
-            declared = item.get("selected_feature_ids")
+        if item.get("evidence_kind") in {"compare_feature_selection", "compare_route_revalidation"}:
+            declared = (
+                item.get("unresolved_feature_ids")
+                if item.get("evidence_kind") == "compare_route_revalidation"
+                else item.get("selected_feature_ids")
+            )
             residual = set(declared) if isinstance(declared, list) and all(isinstance(value, str) for value in declared) else set()
-            if residual != set(route.get("target_feature_ids", [])):
+            expected = (
+                set(item.get("unresolved_feature_ids", []))
+                if item.get("evidence_kind") == "compare_route_revalidation"
+                else set(route.get("target_feature_ids", []))
+            )
+            if residual != expected:
                 continue
         else:
             residual = _result_residual_is_resolvable(result, is_origin=True)
@@ -1504,11 +1595,12 @@ def _archived_route_residual_task_keys(
         if output is None:
             continue
         result = output[2]["result"]
-        residual = (
-            set(item.get("selected_feature_ids", []))
-            if item.get("evidence_kind") == "compare_feature_selection"
-            else _result_residual_is_resolvable(result, is_origin=True)
-        )
+        if item.get("evidence_kind") == "compare_route_revalidation":
+            residual = set(item.get("unresolved_feature_ids", []))
+        elif item.get("evidence_kind") == "compare_feature_selection":
+            residual = set(item.get("selected_feature_ids", []))
+        else:
+            residual = _result_residual_is_resolvable(result, is_origin=True)
         if (residual and residual <= origin and residual <= covered
                 and not _result_has_unavailable_evidence(result)
                 and (round_id is None or not _origin_round_search_blocked(
@@ -1697,7 +1789,6 @@ def _terminal_failure_receipt(
                     pass
                 else:
                     raise ValueError("no-output Patent failure cannot hide an official Search result")
-            V7.validate_frozen_io(root, state, attempt)
         except (OSError, REPLY_SECURITY.SecurityError) as exc:
             raise ValueError("failed Patent Search output or frozen inputs are invalid") from exc
         signature = attempt.get("failure_signature")
@@ -1799,6 +1890,15 @@ def _terminal_failure_receipt(
             unresolved = 0 if no_call_proven else allowance - accounted
             if unresolved < 0 or attempt.get("provider_calls_unresolved", 0) != unresolved:
                 raise ValueError("failed Patent Search unresolved authorization differs from terminal accounting")
+        # A no-output Search may be formally terminated after its upstream
+        # Compare has been reselected. Only after the exact terminal receipt,
+        # signature, output absence, and call ledger are validated may its
+        # frozen inputs be checked as historical (bytes and attempt identity
+        # remain mandatory; current selection is no longer required).
+        try:
+            V7.validate_frozen_io(root, state, attempt, require_current_selection=False)
+        except (OSError, ValueError, REPLY_SECURITY.SecurityError) as exc:
+            raise ValueError("failed Patent Search historical frozen inputs are invalid") from exc
         return None
     try:
         relative, full, digest = V7._regular_case_file(root, result_file, "failed gap source result")
@@ -1881,7 +1981,11 @@ def prepare_source_transition(
         task["status"] = source_status
 
     route_errors: list[str] = []
-    already_covered = validate_route_witnesses(Path(state_path).parent, projected, route_id, projected_route, route_errors)
+    historical_ending = source == "patent" and source_status == "failed" and failure_attempt is None
+    already_covered = _validated_route_coverage(
+        Path(state_path).parent, projected, route_id, old_route,
+        route_errors, historical=historical_ending,
+    )
     if route_errors:
         raise ValueError("gap route has stale prior coverage witness: " + "; ".join(route_errors[:4]))
     witness_list = list(projected_route.get("coverage_witnesses", []))

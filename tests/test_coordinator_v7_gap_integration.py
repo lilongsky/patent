@@ -25,7 +25,7 @@ def _complete_gap(
     case, dispatch, _origin_gap_attempt, raw_fixture, *,
     expected_source_progress=None, route_id="route_001", round_id="round_002",
     target_feature_ids=None, covered_feature_ids=None, residual_feature_ids=None,
-    finish_workflow=True,
+    finish_workflow=True, route_target_feature_ids=None,
 ):
     state = case.read_state()
     attempt = state["tasks"][dispatch["task_key"]]["attempts"][-1]
@@ -53,7 +53,7 @@ def _complete_gap(
                                 ["CN100007A"] if feature_id == "F3" and track == "native" else []))
     semantic = {
         "gap_route_id": route_id,
-        "target_feature_ids": targets,
+        "target_feature_ids": route_target_feature_ids if route_target_feature_ids is not None else targets,
         "retrieval_target_feature_ids": targets,
         "search_queries": {"epo": queries},
     }

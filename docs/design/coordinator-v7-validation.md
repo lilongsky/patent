@@ -58,3 +58,29 @@ uv run --no-project --with pytest --with pytest-subtests --with httpx --with pyt
 结果为 **1,398 passed，1 skipped，888 subtests passed**，耗时 297.67 秒。唯一跳过项仍是 `tests/test_paper_provenance_rejection.py:574` 的开发专用审计 fixture。日志：`/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round3-release.log`。
 
 Round 3 隔离审计通过：生产 `runtime/codex` 分支、HEAD `4dc2ca0c8d48043ff6b4bab440837f09a1ed78ee`、Git 状态和 17 份基线文件均未变。两类可移植 fixture 共 16 份、841,106 bytes，与生产原件逐项字节和 SHA-256 一致。13 份 agent TOML 均解析成功，模型、effort、sandbox 与 approval 配置没有相对基线变化。58 份变动/新增 Python 文件（56 tracked、2 untracked）通过 AST 解析，`git diff --check` 通过。审计记录：`/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round3-isolation-checks.json`。
+
+## Round 4 focused regression
+
+R14/R15 联合定向回归运行命令：
+
+```sh
+PYTHONPATH=. uv run --with pytest --with jsonschema pytest -q tests/test_coordinator_v7_gap_revalidation.py tests/test_coordinator_v7_terminated_source_recovery.py tests/test_coordinator_v7_gap_supersession.py tests/test_coordinator_v7_patent_failure_handoff.py tests/test_coordinator_v7_gap_integration.py tests/test_coordinator_v7_partial_gap_integration.py
+```
+
+结果：**13 passed in 153.41s**。Compare 替代复验保留 route 全目标，并将当前 `full`/`equivalent` 与 `missing`/`partial` 分类为 resolved 和 unresolved；source rounds 只处理剩余 IDs。mixed-target 测试 helper 分开 whole-route semantic `target_feature_ids` 与当前来源的 `retrieval_target_feature_ids`，这是测试状态构造的区分，production Search assembler 未修改。
+
+no-output Patent 失败关闭仅在 `_terminal_failure_receipt` 的原输入/哈希、签名、收据、计费和未知余额检查均通过后，才用历史 origin、witness 和 Compare revalidation 分类保留失败转换的覆盖及 `remaining_feature_ids` 投影。若失败投影需要替换指向另一轮的旧 loop pointer，则旧 loop 必须已终结且没有运行任务；`_all_route_flags` 与最终完成检查仍要求 current-selected，有效归档旧来源 residual 也仍要求该 attempt 自身 current-selected。该失败投影不适用于成功输出。
+
+R14 四个场景和 R15 一个场景的逐项测试映射见 [round4 修复说明](pr16-round4-fixes.md#focused-regression-cases)。
+
+## Round 4 final full suite and isolation audit
+
+全量命令：
+
+```sh
+uv run --no-project --with pytest --with pytest-subtests --with httpx --with python-dotenv --with markdownify --with warcio python -m pytest -q -rs --tb=short
+```
+
+结果：**1,403 passed，1 skipped，888 subtests passed**，耗时 **357.64 秒**。唯一 skip 为 `tests/test_paper_provenance_rejection.py:574`：real audit sample is a development-only fixture。日志位于 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round4-release.log`。
+
+Round 4 隔离审计通过：生产分支 `runtime/codex`、HEAD `4dc2ca0c8d48043ff6b4bab440837f09a1ed78ee`、生产 Git 状态及 17 份基线文件均未变化。16 份夹具原件合计 841,106 bytes，逐项 SHA-256/字节保持一致；13 份 agent TOML 解析成功，运行配置无变化。60 份 Python 文件通过 AST 检查（58 tracked changed、2 new untracked），`git diff --check` 通过。审计 JSON：`/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round4-isolation-checks.json`。
