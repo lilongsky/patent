@@ -850,6 +850,7 @@ def _update_state(
     _allow_interrupted_report_failure: tuple[str, str, str, int, str] | None = None,
     _allow_v7_accept: tuple[str, str] | None = None,
     _allow_v7_local_terminalization: tuple[str, str, str] | None = None,
+    _allow_v7_prelaunch_terminalization: tuple[str, str, str] | None = None,
 ) -> int:
     parent_fd = _open_state_parent(state_path)
     created_root_snapshots: list[Path] = []
@@ -904,6 +905,9 @@ def _update_state(
             apply_operations(original, legacy_version_operations)
         _validate_fetch_selection_projection(state_path, previous_state, original)
         _validate_pending_gap_route_projection(original)
+        _validate_prelaunch_failure_transition(
+            previous_state, original, _allow_v7_prelaunch_terminalization,
+        )
         validate_runtime_binding_transition(
             previous_state,
             original,
@@ -3680,6 +3684,342 @@ def end_local_v7_execution(
     return _update_state(
         state_path, expected_revision, build,
         _allow_v7_local_terminalization=(task_key, attempt_id, terminal_status),
+    )
+
+
+def _prelaunch_digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+
+
+def _validate_prelaunch_failure_transition(
+    before: dict[str, Any], after: dict[str, Any],
+    authorization: tuple[str, str, str] | None,
+) -> None:
+    """A retry exception must originate in the checked pre-launch transaction."""
+    if authorization is None and not any(
+        isinstance(attempt, dict) and "prelaunch_failure" in attempt
+        for state in (before, after)
+        for task in (state.get("tasks", {}).values() if isinstance(state.get("tasks"), dict) else [])
+        for attempt in (task.get("attempts", []) if isinstance(task, dict) and isinstance(task.get("attempts"), list) else [])
+    ):
+        return
+    old_attempts = WORKFLOW_V7._attempts(before)
+    new_attempts = WORKFLOW_V7._attempts(after)
+    for key, old in old_attempts.items():
+        if "prelaunch_failure" in old and (
+            key not in new_attempts
+            or new_attempts[key].get("prelaunch_failure") != old["prelaunch_failure"]
+        ):
+            raise ValueError("prelaunch_failure is immutable checked recovery evidence")
+    for key, new in new_attempts.items():
+        old = old_attempts.get(key)
+        if "prelaunch_failure" not in new or (old is not None and "prelaunch_failure" in old):
+            continue
+        executor = new.get("executor")
+        if (not isinstance(executor, dict)
+                or authorization != (*key, executor.get("execution_id"))
+                or old is None or old.get("status") != "running"
+                or new.get("status") != "interrupted"):
+            raise ValueError("prelaunch_failure requires checked v7 pre-launch terminalization")
+
+
+def _prelaunch_allowed_paths(
+    task: dict[str, Any], attempt: dict[str, Any],
+) -> tuple[dict[str, str | None], set[str]]:
+    """Recognize only mutable drafts and frozen inputs inside this attempt."""
+    prefix = attempt["attempt_dir"] + "/"
+    files: dict[str, str | None] = {}
+    directories: set[str] = set()
+    agent = task["agent"]
+    if agent in {"feature", "screen", "compare", "judge"}:
+        files.update({prefix + name: None for name in (
+            "result.preflight.json", "result.preflight.state.json",
+        )})
+    if agent == "report":
+        files.update({prefix + name: None for name in (
+            "report.preflight.md", "report.preflight.json",
+        )})
+    role_io = attempt.get("role_io", {})
+    if not isinstance(role_io, dict):
+        raise ValueError("pre-launch attempt role_io is invalid")
+    if agent == "search" and attempt.get("semantic_handoff_file") is not None:
+        semantic = prefix + "semantic_handoff.json"
+        if (attempt["semantic_handoff_file"] != semantic
+                or role_io.get("semantic_handoff_file") != semantic):
+            raise ValueError("pre-launch semantic handoff differs from its registered path")
+        files[semantic] = None
+    for selected in attempt.get("selected_inputs", []):
+        if not isinstance(selected, dict):
+            raise ValueError("pre-launch selected input binding is invalid")
+        path = selected.get("path")
+        if isinstance(path, str) and path.startswith(prefix):
+            REPLY_SECURITY.relative_parts(path)
+            digest = selected.get("sha256")
+            if path not in attempt["input_files"] or not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None:
+                raise ValueError("pre-launch attempt-local input lacks its frozen path/hash")
+            if path == attempt["output_file"]:
+                raise ValueError("pre-launch official output cannot be an input")
+            files[path] = digest
+    # Empty registered acquisition directories do not establish a provider
+    # call. Any file inside them still needs an exact frozen input binding.
+    for field in ("log_dir", "web_receipt_dir"):
+        path = attempt.get(field, role_io.get(field))
+        if path is None:
+            continue
+        if not isinstance(path, str) or not path.startswith(prefix):
+            raise ValueError("pre-launch acquisition directory must be attempt-local")
+        REPLY_SECURITY.relative_parts(path)
+        directories.add(path)
+    for path in [*files, *directories]:
+        parent = str(Path(path).parent)
+        while parent.startswith(prefix):
+            directories.add(parent)
+            parent = str(Path(parent).parent)
+    return files, directories
+
+
+def _prelaunch_files_snapshot(
+    root: Path, task: dict[str, Any], attempt: dict[str, Any],
+) -> dict[str, Any]:
+    """Inspect only the registered attempt, never sibling attempts or cases."""
+    files, directories = _prelaunch_allowed_paths(task, attempt)
+    result: dict[str, Any] = {"directories": [], "files": [], "missing_path": None}
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+    def inspect(directory_fd: int, relative: str) -> None:
+        info = os.fstat(directory_fd)
+        result["directories"].append((relative, info.st_dev, info.st_ino, info.st_mtime_ns))
+        for name in sorted(os.listdir(directory_fd)):
+            path = relative + "/" + name
+            info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode) and path in directories:
+                child = os.open(name, flags, dir_fd=directory_fd)
+                try:
+                    inspect(child, path)
+                finally:
+                    os.close(child)
+                continue
+            if path == attempt["output_file"]:
+                raise ValueError("pre-launch terminalization requires no official result")
+            if path not in files or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("pre-launch attempt contains provider/raw evidence or an unknown file: " + path)
+            snapshot = REPLY_SECURITY.read_relative(root, path, "pre-launch preserved input/draft")
+            if files[path] is not None and snapshot.digest != files[path]:
+                raise ValueError("pre-launch frozen input hash differs from its registered value")
+            result["files"].append({"path": path, "sha256": snapshot.digest, "identity": snapshot.identity})
+
+    # Descriptor-bound traversal also permits a registration whose directory
+    # creation failed before invocation. No missing parent is created here.
+    with REPLY_SECURITY.open_parent(root, ".prelaunch-inspection") as (root_fd, _leaf):
+        current = os.dup(root_fd)
+        try:
+            prefix: list[str] = []
+            for part in REPLY_SECURITY.relative_parts(attempt["attempt_dir"]):
+                prefix.append(part)
+                try:
+                    child = os.open(part, flags, dir_fd=current)
+                except FileNotFoundError:
+                    result["missing_path"] = "/".join(prefix)
+                    return result
+                os.close(current)
+                current = child
+            inspect(current, attempt["attempt_dir"])
+        finally:
+            os.close(current)
+    return result
+
+
+def _validate_prelaunch_v7_identity(
+    state_path: Path, state: dict[str, Any], task_key: str,
+    task: dict[str, Any], attempt: dict[str, Any], marker: dict[str, Any],
+    execution_id: str, status: str,
+    *, require_task_status: bool = True,
+) -> dict[str, Any]:
+    if (state.get("schema_version") != 3 or state.get("contract_version") != 7
+            or task.get("agent") not in WORKFLOW_V7.ROLES
+            or WORKFLOW_V7._legacy_extension(task_key, task)
+            or _is_reply_v1_task_key(task_key)
+            or attempt.get("mode") == "proactive_amendment"
+            or attempt.get("contract_version") != 7):
+        raise ValueError("pre-launch terminalization only supports v7 root-review roles")
+    executor = attempt.get("executor")
+    if (not isinstance(executor, dict) or executor.get("mode") != "specialist"
+            or executor.get("execution_id") != execution_id
+            or WORKFLOW_V7.SAFE_ID.fullmatch(execution_id) is None):
+        raise ValueError("pre-launch terminalization requires the exact specialist execution_id")
+    if ((require_task_status and task.get("status") != status) or task.get("selected_attempt") is not None
+            or attempt.get("status") != status or marker.get("status") != "running"
+            or marker.get("task_key") != task_key or marker.get("attempt_id") != attempt.get("attempt_id")
+            or marker.get("agent") != task["agent"]
+            or any(marker.get(field) != attempt.get(field) for field in (
+                "attempt_dir", "output_file", "input_files", "contract_version", "executor",
+            ))):
+        raise ValueError("pre-launch terminalization requires an exact unselected attempt and marker")
+    if any(field in record for record in (attempt, marker, executor) for field in RUNTIME_BINDING_FIELDS):
+        raise ValueError("pre-launch terminalization conflicts with a native runtime binding")
+    used = state.get("provider_calls_used", 0)
+    if type(used) is not int or used < 0:
+        raise ValueError("pre-launch terminalization requires known global provider accounting")
+    V7_BUDGET.unresolved_reservations(state)
+    attempt_id = attempt.get("attempt_id")
+    if not isinstance(attempt_id, str) or ATTEMPT_ID_RE.fullmatch(attempt_id) is None:
+        raise ValueError("pre-launch attempt_id is invalid")
+    expected_dir = f"attempts/{task_key.replace(':', '_')}/{attempt_id}"
+    if (attempt.get("attempt_dir") != expected_dir
+            or attempt.get("output_file") != expected_dir + ("/report.md" if task["agent"] == "report" else "/result.json")
+            or not isinstance(attempt.get("input_files"), list)
+            or not isinstance(attempt.get("selected_inputs", []), list)):
+        raise ValueError("pre-launch attempt paths or inputs differ from the v7 registration")
+    for record in (attempt, marker):
+        if "result_sha256" in record or "execution_ended" in record:
+            raise ValueError("pre-launch terminalization conflicts with recorded execution/result evidence")
+        for field in ("artifact_files", "retrieval_artifacts", "paper_evidence_artifacts", "evidence_manifest"):
+            if field in record and record[field] != []:
+                raise ValueError("pre-launch terminalization conflicts with registered provider evidence")
+        for field in ("provider_calls_used", "provider_calls_accounted", "provider_calls_unresolved", "attempts_used", "completed_substantive_rounds"):
+            if field in record and (type(record[field]) is not int or record[field] != 0):
+                raise ValueError("pre-launch terminalization conflicts with nonzero or unknown provider accounting")
+    return _prelaunch_files_snapshot(state_path.parent, task, attempt)
+
+
+def validate_prelaunch_v7_failure(
+    state_path: Path, state: dict[str, Any], task_key: str,
+    task: dict[str, Any], attempt: dict[str, Any],
+) -> dict[str, Any]:
+    """Recheck a protected interrupted receipt before retry or round closure."""
+    failure = attempt.get("prelaunch_failure")
+    marker = attempt.get(RECOVERY_MARKER_FIELD)
+    if (not isinstance(failure, dict) or not isinstance(marker, dict)
+            or failure.get("version") != 1
+            or any(failure.get(field) is not True for field in (
+                "runtime_not_started", "provider_calls_not_started", "coordinator_assertion",
+            ))
+            or not all(isinstance(failure.get(field), str) and failure[field].strip() for field in (
+                "execution_id", "failure_code", "reason",
+            ))
+            or failure.get("running_marker_sha256") != _prelaunch_digest(marker)
+            or attempt.get("failure_signature") != _prelaunch_digest(failure)):
+        raise ValueError("pre-launch failure receipt/signature is invalid")
+    matches = [item for item in task.get("attempts", []) if isinstance(item, dict) and item.get("attempt_id") == attempt.get("attempt_id")]
+    if len(matches) != 1 or matches[0] != attempt or state.get("tasks", {}).get(task_key) != task:
+        raise ValueError("pre-launch failure attempt identity is ambiguous")
+    if (task.get("status") == "running"
+            or any(isinstance(item, dict) and item.get("status") == "running" for item in task.get("attempts", []))
+            or any(isinstance(item, dict) and item.get("task_key") == task_key for item in state.get("running_tasks", []))):
+        raise ValueError("pre-launch failure task still has a running attempt or marker")
+    snapshot = _validate_prelaunch_v7_identity(
+        state_path, state, task_key, task, attempt, marker, failure["execution_id"], "interrupted",
+        require_task_status=False,
+    )
+    preserved = [{"path": item["path"], "sha256": item["sha256"]} for item in snapshot["files"]]
+    if failure.get("preserved_files") != preserved:
+        raise ValueError("pre-launch preserved input/draft bytes changed")
+    path, digest = failure.get("evidence_path"), failure.get("evidence_sha256")
+    if (path is None) != (digest is None):
+        raise ValueError("pre-launch evidence path/hash must be paired")
+    if path is not None:
+        if REPLY_SECURITY.read_relative(state_path.parent, path, "pre-launch failure evidence").digest != digest:
+            raise ValueError("pre-launch failure evidence hash mismatch")
+    return failure
+
+
+def end_prelaunch_v7_execution(
+    state_path: Path, expected_revision: int, task_key: str, attempt_id: str,
+    execution_id: str, failure_code: str, reason: str, *,
+    runtime_not_started: bool, provider_calls_not_started: bool,
+    evidence_path: str | None = None, evidence_sha256: str | None = None,
+) -> int:
+    """Interrupt one registration after the coordinator confirms no invocation.
+
+    This helper verifies persisted state and files, not the native runtime
+    service. The coordinator must first establish that no execution was created.
+    """
+    if not all(isinstance(item, str) and item.strip() for item in (
+        task_key, attempt_id, execution_id, failure_code, reason,
+    )):
+        raise ValueError("pre-launch ending requires identity, execution_id, failure_code, and reason")
+    if runtime_not_started is not True or provider_calls_not_started is not True:
+        raise ValueError("pre-launch ending requires explicit no-runtime/no-provider assertions")
+    if (evidence_path is None) != (evidence_sha256 is None):
+        raise ValueError("pre-launch evidence path and SHA-256 must be paired")
+    if evidence_sha256 is not None and (not isinstance(evidence_sha256, str) or SHA256_RE.fullmatch(evidence_sha256) is None):
+        raise ValueError("pre-launch evidence SHA-256 is invalid")
+    checked: dict[str, Any] = {}
+
+    def build(state: dict[str, Any]) -> list[dict[str, Any]]:
+        task = state.get("tasks", {}).get(task_key)
+        attempts = task.get("attempts") if isinstance(task, dict) else None
+        running = state.get("running_tasks")
+        if not isinstance(attempts, list) or not isinstance(running, list):
+            raise ValueError("pre-launch ending requires registered tasks/running_tasks")
+        matches = [(index, item) for index, item in enumerate(attempts) if isinstance(item, dict) and item.get("attempt_id") == attempt_id]
+        markers = [(index, item) for index, item in enumerate(running) if isinstance(item, dict) and item.get("task_key") == task_key]
+        if len(matches) != 1 or len(markers) != 1:
+            raise ValueError("pre-launch ending requires one exact attempt and running marker")
+        index, attempt = matches[0]
+        marker_index, marker = markers[0]
+        if any(field in attempt for field in (RECOVERY_MARKER_FIELD, "prelaunch_failure", "failure_signature")):
+            raise ValueError("pre-launch attempt already has recovery/failure evidence")
+        validate_runtime_binding_transition(state, state)
+        problems = WORKFLOW_V7.validate_state(state)
+        if problems:
+            raise ValueError("v7 state invalid: " + "; ".join(problems))
+        snapshot = _validate_prelaunch_v7_identity(
+            state_path, state, task_key, task, attempt, marker, execution_id, "running",
+        )
+        evidence = None
+        if evidence_path is not None:
+            if not isinstance(evidence_path, str) or evidence_path.startswith(attempt["attempt_dir"] + "/"):
+                raise ValueError("pre-launch failure evidence must be outside the registered attempt")
+            evidence = REPLY_SECURITY.read_relative(state_path.parent, evidence_path, "pre-launch failure evidence")
+            if evidence.digest != evidence_sha256:
+                raise ValueError("pre-launch failure evidence hash mismatch")
+        failure = {
+            "version": 1, "execution_id": execution_id,
+            "failure_code": failure_code.strip(), "reason": reason.strip(),
+            "runtime_not_started": True, "provider_calls_not_started": True,
+            "coordinator_assertion": True, "running_marker_sha256": _prelaunch_digest(marker),
+            "preserved_files": [{"path": item["path"], "sha256": item["sha256"]} for item in snapshot["files"]],
+            **({"evidence_path": evidence_path, "evidence_sha256": evidence.digest} if evidence is not None else {}),
+        }
+        signature = _prelaunch_digest(failure)
+        checked.update(task=task, attempt=attempt, snapshot=snapshot, evidence=evidence)
+        token = json_pointer_token(task_key)
+        base = f"/tasks/{token}/attempts/{index}"
+        operations = [
+            {"op": "replace", "path": f"/tasks/{token}/status", "value": "interrupted"},
+            {"op": "replace", "path": base + "/status", "value": "interrupted"},
+            {"op": "add", "path": base + "/prelaunch_failure", "value": failure},
+            {"op": "add", "path": base + "/failure_signature", "value": signature},
+            {"op": "add", "path": base + "/" + RECOVERY_MARKER_FIELD, "value": json.loads(json.dumps(marker))},
+            {"op": "remove", "path": f"/running_tasks/{marker_index}"},
+            {"op": "add", "path": "/coordination/decisions/-", "value": {
+                "kind": "end_prelaunch_execution", "task_key": task_key,
+                "attempt_id": attempt_id, "execution_id": execution_id,
+                "terminal_status": "interrupted", "failure_signature": signature,
+                "failure_code": failure_code.strip(), "reason": reason.strip(),
+                "runtime_not_started": True, "provider_calls_not_started": True,
+            }},
+        ]
+        operations.extend(_v7_terminal_business_operations(
+            state_path, state, task_key, task, attempt, index, "interrupted",
+            official_data=None, validated_failure=None, failure_validated=False,
+            no_provider_call_started=True,
+        ))
+        return operations
+
+    def unchanged() -> None:
+        if _prelaunch_files_snapshot(state_path.parent, checked["task"], checked["attempt"]) != checked["snapshot"]:
+            raise ValueError("pre-launch attempt files changed during terminalization")
+        if checked["evidence"] is not None:
+            REPLY_SECURITY.verify(checked["evidence"], "pre-launch failure evidence")
+
+    return _update_state(
+        state_path, expected_revision, build, before_replace=unchanged,
+        _allow_unbound_prelaunch_interrupt=(task_key, attempt_id, "interrupted"),
+        _allow_v7_prelaunch_terminalization=(task_key, attempt_id, execution_id),
     )
 
 

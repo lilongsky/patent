@@ -5305,6 +5305,85 @@ def _m4_candidate_policy(
     return attempt_policy if valid else None
 
 
+def _v7_closed_zero_search_receipt(
+    task_dir: Path, state: dict, task_key: str, task: dict, attempt: dict,
+    round_state: dict, result_path: Path, result: dict, provider_calls: int,
+    errors: list[str],
+) -> bool:
+    """Verify an explicit empty-source close without counting a business round."""
+    if state.get("contract_version") != 7 or round_state.get("status") != "completed":
+        return False
+    receipt = round_state.get("no_candidates_receipt")
+    try:
+        if (not isinstance(receipt, dict) or task.get("agent") != "search"
+                or task.get("search_source") != "patent" or task.get("status") != "completed"
+                or task.get("selected_attempt") != attempt.get("attempt_id")
+                or attempt.get("contract_version") != 7 or attempt.get("status") != "completed"
+                or state.get("tasks", {}).get(task_key) != task
+                or round_state.get("source") != "patent" or round_state.get("search_task_key") != task_key
+                or round_state.get("screen_task_keys") not in (None, [])
+                or round_state.get("screen_task_key") is not None):
+            raise ValueError("empty closure is not bound to its current selected v7 Search")
+        round_id = result.get("round_id")
+        if task.get("round_id") != round_id or attempt.get("round_id") != round_id:
+            raise ValueError("empty closure belongs to another source round")
+        relative, full, digest = GAP.V7._regular_case_file(task_dir, attempt.get("output_file"), "closed zero-result Search")
+        if (full != result_path or digest != attempt.get("result_sha256")
+                or json.loads(full.read_text(encoding="utf-8")) != result):
+            raise ValueError("empty closure selected result identity/hash changed")
+        artifacts = attempt.get("retrieval_artifacts")
+        if (not isinstance(artifacts, list) or not artifacts
+                or any(not isinstance(item, dict) or set(item) != {"path", "sha256"} for item in artifacts)
+                or attempt.get("artifact_files") != [item["path"] for item in artifacts]
+                or len({item["path"] for item in artifacts}) != len(artifacts)):
+            raise ValueError("empty closure lacks its registered raw receipt set")
+        expected = {"task_key": task_key, "attempt_id": attempt["attempt_id"],
+                    "result_file": relative, "result_sha256": digest,
+                    "retrieval_artifacts": artifacts, "provider_calls_used": provider_calls}
+        if receipt != expected:
+            raise ValueError("empty closure receipt differs from selected evidence and provider accounting")
+        decisions = state.get("coordination", {}).get("decisions", [])
+        matching = [item for item in decisions if isinstance(item, dict)
+                    and item.get("kind") == "close_round" and item.get("round_id") == round_id
+                    and item.get("disposition") == "no_candidates" and item.get("no_candidates_receipt") == receipt
+                    and isinstance(item.get("reason"), str) and item["reason"].strip()]
+        if len(matching) != 1:
+            raise ValueError("empty closure lacks one exact recorded close decision")
+        if (attempt.get("provider_calls_used") != provider_calls
+                or attempt.get("provider_calls_accounted") != provider_calls
+                or attempt.get("provider_calls_unresolved", 0) != 0):
+            raise ValueError("empty closure provider-call settlement is inconsistent")
+        provider_paths: set[str] = set()
+        for item in artifacts:
+            _relative, raw_path, raw_digest = GAP.V7._regular_case_file(task_dir, item["path"], "closed zero-result raw receipt")
+            if raw_digest != item["sha256"]:
+                raise ValueError("empty closure raw receipt changed bytes")
+            raw = json.loads(raw_path.read_text(encoding="utf-8"))
+            if GAP.is_local_retrieval_diagnostic(raw):
+                GAP.validate_local_retrieval_diagnostic(raw)
+            else:
+                provider_paths.add(item["path"])
+        query_paths = [query.get("evidence_file") for query in result.get("search_queries", {}).get("epo", [])]
+        if len(query_paths) != len(set(query_paths)) or set(query_paths) != provider_paths:
+            raise ValueError("empty closure provider receipts do not match its zero-result query windows")
+        keys = {key for key, value in state.get("tasks", {}).items()
+                if isinstance(value, dict) and value.get("round_id") == round_id}
+        if (any(isinstance(value, dict) and value.get("agent") == "screen" and value.get("round_id") == round_id
+                for value in state.get("tasks", {}).values())
+                or any(isinstance(marker, dict) and marker.get("task_key") in keys
+                       for marker in state.get("running_tasks", []))
+                or any(isinstance(candidate, dict) and candidate.get("source_round_id") == round_id
+                       for candidate in state.get("coordination", {}).get("candidates", {}).values())):
+            raise ValueError("empty closure cannot discard runtime, screening, or candidate work")
+        # Closing is strict-current in coordinator_action. Later validation
+        # retains the immutable receipt even after a checked route replacement.
+        GAP.V7.validate_frozen_io(task_dir, state, attempt, require_current_selection=False)
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
+        errors.append(f"{result_path}: invalid no_candidates closure receipt: {exc}")
+        return False
+    return True
+
+
 def _m4_validate_v4_state_counters(
     result_path: Path,
     result: dict,
@@ -5313,6 +5392,8 @@ def _m4_validate_v4_state_counters(
     provider_calls_used: int,
     substantive_completed: bool,
     errors: list[str],
+    *,
+    closed_zero_source: bool = False,
 ) -> None:
     """Bind any recorded v4 ledger counters to the validated Search evidence."""
     expected = {
@@ -5339,7 +5420,7 @@ def _m4_validate_v4_state_counters(
                     f"{result_path}: v4 round {field} must be false for failed/zero Search evidence",
                     errors,
                 )
-        if round_state.get("status") == "completed":
+        if round_state.get("status") == "completed" and not closed_zero_source:
             errors.append(
                 f"{result_path}: v4 round status cannot be completed for failed/zero Search evidence"
             )
@@ -8800,6 +8881,15 @@ def validate_search_v4_attempt(
     require(result.get("provider_calls_used") == expected_provider_calls, f"{label}: provider_calls_used must equal validated EPO provider calls", errors)
     require(result.get("business_round_completed") is top_accepted, f"{label}: business_round_completed must be false without accepted results", errors)
     require(result.get("substantive_round_completed") is top_accepted, f"{label}: substantive_round_completed must be false without accepted results", errors)
+    closed_zero_source = (
+        candidate_policy == EPO_CANDIDATE_POLICY_SCREEN_BATCHES
+        and top_status == "completed" and top_outcome == "zero_results" and not top_accepted
+        and bool(zero_records) and len(zero_records) == len(records)
+        and _v7_closed_zero_search_receipt(
+            task_dir, state, task_key, task, attempt, round_state,
+            result_path, result, expected_provider_calls, errors,
+        )
+    )
     _m4_validate_v4_state_counters(
         result_path,
         result,
@@ -8808,6 +8898,7 @@ def validate_search_v4_attempt(
         expected_provider_calls,
         top_accepted,
         errors,
+        closed_zero_source=closed_zero_source,
     )
     diagnostics = _m4_query_diagnostics(query_by_id, {qid: {"last_accepted": record_by_id[qid] if record_by_id[qid]["accepted"] else None} for qid in query_by_id}, result)
     _m4_validate_query_diagnostics(result_path, result, diagnostics, errors)

@@ -34,6 +34,22 @@ BUDGET = _module("workflow_v7_gap_budget", "workflow_v7_budget.py")
 REPLY_SECURITY = _module("workflow_v7_gap_reply_security", "reply_security.py")
 
 
+def is_local_retrieval_diagnostic(raw: object) -> bool:
+    """Use the existing Search-ledger distinction for non-provider diagnostics."""
+    return isinstance(raw, Mapping) and (
+        raw.get("upstream_called") is False
+        or raw.get("status") in {"local_invalid", "invalid_local_arguments"}
+    )
+
+
+def validate_local_retrieval_diagnostic(raw: Mapping[str, Any]) -> None:
+    """A local diagnostic retained beside empty windows cannot carry provider evidence."""
+    if (not is_local_retrieval_diagnostic(raw) or raw.get("upstream_called") is True
+            or raw.get("provider_calls_used", 0) != 0 or raw.get("results") not in (None, [])
+            or raw.get("total_results", 0) != 0):
+        raise ValueError("local retrieval diagnostic conflicts with zero provider calls or candidates")
+
+
 def _round_table(state: Mapping[str, Any], source: str) -> Mapping[str, Any]:
     field = {"patent": "rounds", "paper": "paper_rounds", "web": "web_search_rounds"}.get(source)
     value = state.get(field) if field else None
@@ -1726,14 +1742,17 @@ def _next_source_block(state: Mapping[str, Any], source: str) -> str | None:
 
 
 def _terminal_failure_receipt(
-    root: Path, state: Mapping[str, Any], route_id: str, source: str, round_id: str,
+    root: Path, state: Mapping[str, Any], route_id: str | None, source: str, round_id: str,
     receipt: Mapping[str, Any] | None, terminal_status: str,
 ) -> tuple[str, str, int] | None:
     if not isinstance(receipt, Mapping):
         raise ValueError("failed/blocked gap source requires its exact official failure receipt")
     task_key, attempt_id = receipt.get("task_key"), receipt.get("attempt_id")
     result_file, expected_sha = receipt.get("result_file"), receipt.get("result_sha256")
-    no_output_patent = source == "patent" and set(receipt) == {"task_key", "attempt_id", "failure_signature"}
+    no_output_source = source in {"patent", "paper"} and set(receipt) in (
+        {"task_key", "attempt_id", "failure_signature"},
+        {"task_key", "attempt_id", "runtime_task_id", "runtime_generation"},
+    )
     tasks = state.get("tasks")
     task = tasks.get(task_key) if isinstance(tasks, Mapping) and isinstance(task_key, str) else None
     attempts = task.get("attempts") if isinstance(task, Mapping) else None
@@ -1741,9 +1760,9 @@ def _terminal_failure_receipt(
     if len(matches) != 1 or not isinstance(task, Mapping):
         raise ValueError("failed gap source receipt does not match one registered attempt")
     index, attempt = matches[0]
-    if (attempt.get("contract_version") != 7 or (not no_output_patent and attempt.get("output_file") != result_file)
-            or attempt.get("status") not in {"running", terminal_status}
-            or task.get("status") not in {"running", terminal_status}
+    if (attempt.get("contract_version") != 7 or (not no_output_source and attempt.get("output_file") != result_file)
+            or attempt.get("status") not in ({"failed", "interrupted"} if no_output_source else {"running", terminal_status})
+            or task.get("status") not in ({"failed", "interrupted"} if no_output_source else {"running", terminal_status})
             or task.get("selected_attempt") is not None):
         raise ValueError("failed gap source receipt is not the exact unselected v7 terminal attempt")
     round_state = _round_state(state, source, round_id)
@@ -1768,19 +1787,22 @@ def _terminal_failure_receipt(
     attempt_round = attempt.get("paper_round_id", attempt.get("round_id"))
     if attempt_round != round_id:
         raise ValueError("failed gap source receipt attempt belongs to another round")
-    if no_output_patent:
-        if (terminal_status != "failed" or task.get("agent") != "search"
-                or task.get("search_source") != "patent"
-                or round_state.get("search_task_key") != task_key
+    if no_output_source:
+        role = "search" if source == "patent" else "paper"
+        label = "Patent Search" if source == "patent" else "Paper"
+        actual_status = attempt.get("status")
+        if (terminal_status != "failed" or task.get("agent") != role
+                or (source == "patent" and task.get("search_source") != "patent")
+                or round_state.get("search_task_key" if source == "patent" else "paper_task_key") != task_key
                 or round_state.get("status") not in {"registered", "running"}
-                or task.get("status") != "failed" or attempt.get("status") != "failed"
+                or actual_status not in {"failed", "interrupted"} or task.get("status") != actual_status
                 or not isinstance(attempts, list) or attempts[-1] is not attempt
                 or attempt.get("result_sha256") is not None):
-            raise ValueError("no-output Patent failure receipt requires the latest terminal Search attempt")
+            raise ValueError(f"no-output {label} failure receipt requires the latest terminal attempt")
         try:
             _attempt_dir, _output = REPLY_SECURITY.validate_root_selected_attempt(
                 root, task_key, attempt_id, attempt.get("attempt_dir"), attempt.get("output_file"),
-                label="failed Patent Search",
+                label=f"failed {label}",
             )
             with REPLY_SECURITY.open_parent(root, attempt["output_file"], create=False) as (parent_fd, leaf):
                 try:
@@ -1788,18 +1810,27 @@ def _terminal_failure_receipt(
                 except FileNotFoundError:
                     pass
                 else:
-                    raise ValueError("no-output Patent failure cannot hide an official Search result")
+                    raise ValueError(f"no-output {label} failure cannot hide an official {role.title()} result")
         except (OSError, REPLY_SECURITY.SecurityError) as exc:
-            raise ValueError("failed Patent Search output or frozen inputs are invalid") from exc
+            raise ValueError(f"failed {label} output or frozen inputs are invalid") from exc
         signature = attempt.get("failure_signature")
-        if (not isinstance(signature, str) or len(signature) != 64
-                or receipt.get("failure_signature") != signature):
-            raise ValueError("failed Patent Search failure_signature differs from terminal attempt")
+        signature_receipt = "failure_signature" in receipt
+        if signature_receipt and (not isinstance(signature, str) or len(signature) != 64
+                                  or receipt.get("failure_signature") != signature):
+            raise ValueError(f"failed {label} failure_signature differs from terminal attempt")
         executor = attempt.get("executor")
         mode = executor.get("mode") if isinstance(executor, Mapping) else None
         ending = attempt.get("execution_ended")
-        if mode == "coordinator" and isinstance(ending, Mapping) and ending.get("evidence") == "local coordinator execution ended":
-            if (ending.get("status") != "stopped" or not isinstance(ending.get("failure_code"), str)
+        if attempt.get("prelaunch_failure") is not None:
+            if actual_status != "interrupted" or not signature_receipt:
+                raise ValueError("prelaunch source closure requires its interrupted attempt signature")
+            updater = _module("workflow_v7_gap_prelaunch_state", "update_workflow_state.py")
+            updater.validate_prelaunch_v7_failure(root / "workflow_state.json", state, task_key, task, attempt)
+            expected_signature = signature
+            no_call_proven = True
+        elif mode == "coordinator" and isinstance(ending, Mapping) and ending.get("evidence") == "local coordinator execution ended":
+            if (ending.get("status") != ("stopped" if actual_status == "failed" else "cancelled")
+                    or not signature_receipt or not isinstance(ending.get("failure_code"), str)
                     or not ending["failure_code"].strip()
                     or type(ending.get("provider_calls_not_started")) is not bool
                     or not isinstance(ending.get("reason"), str)
@@ -1835,18 +1866,30 @@ def _terminal_failure_receipt(
                     or marker.get("attempt_dir") != attempt.get("attempt_dir")
                     or marker.get("output_file") != attempt.get("output_file")
                     or marker.get("input_files") != attempt.get("input_files")
-                    or ending.get("status") != "stopped" or ending.get("runtime_task_id") != runtime_id
+                    or ending.get("status") != ("stopped" if actual_status == "failed" else "cancelled")
+                    or ending.get("runtime_task_id") != runtime_id
                     or ending.get("runtime_generation") != generation):
                 raise ValueError("native Patent Search termination does not match its exact runtime binding")
-            expected_signature = hashlib.sha256(json.dumps({
-                "status": "failed", "result_sha256": None, "validation_rejection": None,
-            }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+            if actual_status == "failed":
+                if not signature_receipt:
+                    raise ValueError("native failed source closure requires its failure_signature")
+                expected_signature = hashlib.sha256(json.dumps({
+                    "status": "failed", "result_sha256": None, "validation_rejection": None,
+                }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+            else:
+                if (signature_receipt or signature is not None
+                        or receipt.get("runtime_task_id") != runtime_id
+                        or receipt.get("runtime_generation") != generation):
+                    raise ValueError("native cancelled source closure requires its exact runtime identity")
+                expected_signature = None
             no_call_proven = False
         else:
             raise ValueError("failed Patent Search lacks a validated local ending or native termination")
         if signature != expected_signature:
             raise ValueError("failed Patent Search failure_signature is not the recorded termination signature")
-        artifacts = attempt.get("retrieval_artifacts", [])
+        artifacts = attempt.get("retrieval_artifacts", []) if source == "patent" else attempt.get("paper_evidence_artifacts", [])
+        if source == "paper" and artifacts:
+            raise ValueError("no-output Paper failure cannot discard a registered official call ledger")
         if not isinstance(artifacts, list) or any(not isinstance(item, Mapping) for item in artifacts):
             raise ValueError("failed Patent Search raw receipt registration is inconsistent")
         artifact_paths = [item.get("path") for item in artifacts]
@@ -1869,7 +1912,7 @@ def _terminal_failure_receipt(
                 raise ValueError("failed Patent Search raw receipt is unreadable") from exc
             if snapshot.digest != item["sha256"] or not isinstance(raw, Mapping):
                 raise ValueError("failed Patent Search raw receipt changed bytes")
-            if raw.get("upstream_called") is False or raw.get("status") in {"local_invalid", "invalid_local_arguments"}:
+            if is_local_retrieval_diagnostic(raw):
                 continue
             request = raw.get("request")
             if (raw.get("evidence_schema_version") != 3 or raw.get("provider") != "epo"
@@ -1927,6 +1970,21 @@ def _terminal_failure_receipt(
     return str(task_key), str(attempt_id), index
 
 
+def validate_no_output_source_terminal(
+    root: Path, state: Mapping[str, Any], source: str, round_id: str,
+    receipt: Mapping[str, Any] | None,
+) -> None:
+    """Recheck a failed/cancelled Search or Paper without altering its ledger."""
+    if source not in {"patent", "paper"} or not isinstance(receipt, Mapping) or set(receipt) not in (
+        {"task_key", "attempt_id", "failure_signature"},
+        {"task_key", "attempt_id", "runtime_task_id", "runtime_generation"},
+    ):
+        raise ValueError("no-output source closure requires its exact terminal receipt")
+    round_state = _round_state(state, source, round_id)
+    route_id = round_state.get("gap_route_id") if isinstance(round_state, Mapping) else None
+    _terminal_failure_receipt(root, state, route_id, source, round_id, receipt, "failed")
+
+
 def prepare_source_transition(
     state_path: Path,
     current: Mapping[str, Any],
@@ -1981,7 +2039,7 @@ def prepare_source_transition(
         task["status"] = source_status
 
     route_errors: list[str] = []
-    historical_ending = source == "patent" and source_status == "failed" and failure_attempt is None
+    historical_ending = source_status == "failed" and failure_attempt is None
     already_covered = _validated_route_coverage(
         Path(state_path).parent, projected, route_id, old_route,
         route_errors, historical=historical_ending,

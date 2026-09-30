@@ -6,6 +6,21 @@ The paper-search and screening methods below remain the business method for pape
 
 Any legacy `--ops-json`, direct state transaction, manually fixed round count, or request for separate user permission before changing a default applies only to the legacy workflow path described by that instruction. In v7, the coordinator may adjust a default round/retry/source-order policy with a recorded reason; explicit user budgets, forbidden sources, stop instructions, provider limits, and evidence validators remain binding. Do not use legacy helpers to create or close a v7 Paper round.
 
+V7 Paper rounds support only `novelty_search` and `gap_search`;
+`open_round` rejects Paper `common_knowledge_evidence` before writing state.
+For a Paper execution that actually failed or was cancelled before producing
+an official result, terminalize that exact execution, then use
+`close_paper_round` with `source_status: "failed"` and the exact terminal
+receipt defined in Coordinator Actions v7. This closes the ordinary or gap
+source without inventing Paper/PScreen output, selecting a failure, refunding
+unknown calls, or changing the terminal attempt. An active gap source advances
+with its unresolved targets and earlier coverage witnesses intact. Official
+`failed_mcp_unavailable` output still uses its validated zero-call ledger and
+capture terminalization path. A later Paper round may omit a nonexistent
+previous H only after a prior no-output failed/abandoned round is closed and
+has no selected Paper/PScreen result or active work; existing selected history
+continues to bind the next round.
+
 In v7 a coordinator executing a Paper or Fetch task uses the delegated role's method, tool capability actually present in its runtime, exact dispatch inputs, result schema, and acceptance gate. The legacy restrictions below against coordinator-side AMiner fallback, OCR, identity verification, or writing an F result apply to the legacy coordinator workflow; they do not remove the coordinator's authorized role takeover. A coordinator must still use the registered v7 attempt and may not fetch, normalize, or publish evidence outside that role route.
 
 The state field names, hand-written attempt registration, and legacy `paper_doc_task` / `NPL:` chain below describe contract-6 execution. A v7 paper candidate proceeds through the returned Paper/PScreen dispatch and registered `candidate_document` Fetch route; paper identity can be resolved through bibliographic metadata, and DOI is not a universal v7 prerequisite. Do not copy legacy state updates into a v7 case.
