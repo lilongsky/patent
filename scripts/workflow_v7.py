@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import hashlib
+import importlib.util
 import json
 import stat
 from pathlib import Path
@@ -272,8 +273,80 @@ def validate_transition(
                     raise ValueError(f"v7 selected task {key!r} may only be reopened by a recorded intervention")
 
 
+def _paper_round_requires_history(
+    state: Mapping[str, Any], round_id: str, round_state: Mapping[str, Any],
+) -> bool:
+    """A closed failure without accepted output has no H result to pass on."""
+    if round_state.get("status") not in {"failed", "abandoned"}:
+        return True
+    tasks = state.get("tasks", {})
+    keys = {
+        round_state.get("paper_task_key") or f"paper:{round_id}",
+        round_state.get("pscreen_task_key") or f"pscreen:{round_id}",
+    }
+    for key in keys:
+        task = tasks.get(key) if isinstance(tasks, Mapping) else None
+        if isinstance(task, Mapping) and (
+            task.get("selected_attempt") or task.get("status") == "running"
+            or any(isinstance(item, Mapping) and item.get("status") == "running" for item in task.get("attempts", []))
+        ):
+            return True
+    return any(
+        isinstance(item, Mapping) and item.get("task_key") in keys
+        for item in state.get("running_tasks", [])
+    )
+
+
+def _paper_previous_round(
+    state: Mapping[str, Any], earlier: list[tuple[str, Mapping[str, Any]]], requested: str | None,
+) -> str | None:
+    if requested is not None:
+        positions = [index for index, (key, _item) in enumerate(earlier) if key == requested]
+        if len(positions) != 1:
+            raise ValueError("Paper previous_round_id must name an earlier registered Paper round")
+        earlier = earlier[:positions[0] + 1]
+    return next((
+        key for key, item in reversed(earlier)
+        if _paper_round_requires_history(state, key, item)
+    ), None)
+
+
+def _local_target_pdf_review_options(state: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Suggest exact registered PDFs for identity review, without choosing one."""
+    target = state.get("target_patent")
+    if not isinstance(target, Mapping) or not isinstance(target.get("publication_number"), str) or not target["publication_number"]:
+        return []
+    materials = state.get("coordination", {}).get("materials", {})
+    if not isinstance(materials, Mapping):
+        return []
+    options: list[tuple[str, dict[str, Any]]] = []
+    for material_id, material in materials.items():
+        if (not isinstance(material_id, str) or re.fullmatch(r"[0-9a-f]{64}", material_id) is None
+                or not isinstance(material, Mapping) or material.get("material_id") != material_id
+                or material.get("sha256") != material_id or material.get("media_type") != "application/pdf"
+                or material.get("source_type") not in SOURCE_TYPES):
+            continue
+        path = material.get("path")
+        if not isinstance(path, str) or any(part in {"", ".", ".."} for part in path.split("/")):
+            continue
+        if material.get("source_type") == "retrieval" and (
+            not isinstance(material.get("source_round_id"), str) or not material["source_round_id"].strip()
+        ):
+            continue
+        options.append((material_id, {
+            "local_pdf_source": {"material_id": material_id, "path": path, "sha256": material_id},
+            "local_parse_only": True,
+        }))
+    return options
+
+
 def readiness(state: Mapping[str, Any]) -> dict[str, Any]:
-    """Distinguish work execution readiness from user-obligation completion."""
+    """Project legal next steps separately from user-obligation completion.
+
+    ``review:`` entries require the coordinator to examine the exact selected
+    result or terminal receipt before choosing the corresponding intervention.
+    They do not assert that a result-dependent close action will pass validation.
+    """
     coordination = state.get("coordination")
     if not isinstance(coordination, Mapping):
         return {"status": "legacy", "ready": [], "waiting": [], "blockers": []}
@@ -290,6 +363,20 @@ def readiness(state: Mapping[str, Any]) -> dict[str, Any]:
     running = state.get("running_tasks", [])
     waiting = [f"runtime:{item.get('task_key')}/{item.get('attempt_id')}" for item in running if isinstance(item, Mapping)] if isinstance(running, list) else []
     running_keys = {item.get("task_key") for item in running if isinstance(item, Mapping)} if isinstance(running, list) else set()
+    # A pre-registered specialist is active before it has a native binding.
+    # Do not advertise a second start when a marker is missing or unbound.
+    if isinstance(tasks, Mapping):
+        for task_key, task in tasks.items():
+            if not isinstance(task, Mapping):
+                continue
+            active = [
+                item for item in task.get("attempts", [])
+                if isinstance(item, Mapping) and item.get("status") == "running"
+            ]
+            if task.get("status") == "running" or active:
+                if task_key not in running_keys:
+                    waiting.extend(f"runtime:{task_key}/{item.get('attempt_id')}" for item in active)
+                running_keys.add(task_key)
     selected = {key: task.get("selected_attempt") for key, task in tasks.items() if isinstance(task, Mapping) and task.get("selected_attempt") is not None} if isinstance(tasks, Mapping) else {}
     hard = coordination.get("policy", {}).get("hard", {}) if isinstance(coordination.get("policy"), Mapping) else {}
     blockers: list[str] = []
@@ -322,15 +409,64 @@ def readiness(state: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(maintenance, list):
         blockers.extend(f"awaiting_maintenance:{i}" for i, item in enumerate(maintenance) if isinstance(item, Mapping) and item.get("status") == "awaiting_maintenance")
     ready: list[str] = []
+    # Use the same provider reservation rules as the start transaction.  This
+    # module is also loaded by file path, so a package import is not assumed.
+    spec = importlib.util.spec_from_file_location(
+        "workflow_v7_readiness_budget", Path(__file__).with_name("workflow_v7_budget.py")
+    )
+    assert spec and spec.loader
+    budget_rules = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(budget_rules)
+    attempt_budget = hard.get("attempt_budget") if isinstance(hard, Mapping) else None
+    provider_budget = hard.get("provider_call_budget") if isinstance(hard, Mapping) else None
+    forbidden = hard.get("forbidden_sources", []) if isinstance(hard, Mapping) else []
+    attempts_available = type(attempt_budget) is not int or state.get("attempts_used", 0) < attempt_budget
+    provider_available = type(provider_budget) is not int or (
+        state.get("provider_calls_used", 0) + budget_rules.unresolved_reservations(state) < provider_budget
+        and not budget_rules.active_provider_attempt(state)
+    )
+
+    def add_start(action: str, task_key: str, *, source: str | None = None, provider: bool = False) -> None:
+        task = tasks.get(task_key) if isinstance(tasks, Mapping) else None
+        if task_key in running_keys or (isinstance(task, Mapping) and task.get("selected_attempt")):
+            return
+        attempts = task.get("attempts", []) if isinstance(task, Mapping) else []
+        latest = next((item for item in reversed(attempts) if isinstance(item, Mapping)), None)
+        if isinstance(latest, Mapping) and latest.get("status") in {"failed", "interrupted"}:
+            ready.append(f"review:failed_attempt:{task_key}/{latest.get('attempt_id')}")
+            return
+        if attempts_available and source not in forbidden and (not provider or provider_available):
+            ready.append(action)
+
+    selected_feature = any(
+        isinstance(task, Mapping) and task.get("agent") == "feature" and task.get("selected_attempt")
+        for task in tasks.values()
+    ) if isinstance(tasks, Mapping) else False
+
+    def source_round_authorized(round_state: Mapping[str, Any], source: str) -> bool:
+        if round_state.get("search_goal") != "gap_search":
+            return round_state.get("search_goal") in {"novelty_search", "common_knowledge_evidence"}
+        route = state.get("gap_source_routes", {}).get(round_state.get("gap_route_id"))
+        if not isinstance(route, Mapping) or route.get("status") not in {"resolved", "running"}:
+            return False
+        progress, order = route.get("source_progress", {}), route.get("source_order", [])
+        return (
+            isinstance(progress, Mapping) and isinstance(order, list) and source in order
+            and progress.get(source) == "running"
+            and all(progress.get(prior) in {"completed", "failed", "blocked", "not_needed"} for prior in order[:order.index(source)])
+        )
+
     if not (isinstance(hard, Mapping) and hard.get("stop") is True):
         target = tasks.get("target_patent") if isinstance(tasks, Mapping) else None
         if not isinstance(target, Mapping) or target.get("selected_attempt") is None:
-            if "target_patent" not in running_keys:
-                ready.append("start:target_fetch")
+            add_start("start:target_fetch", "target_patent", source="patent", provider=True)
+            if attempts_available and "local_material" not in forbidden and "target_patent" not in running_keys:
+                for material_id, local_io in _local_target_pdf_review_options(state):
+                    if not budget_rules.can_call_provider("fetch", local_io) or provider_available:
+                        ready.append(f"review:local_target_pdf:{material_id}")
         else:
-            selected_feature = any(isinstance(task, Mapping) and task.get("agent") == "feature" and task.get("selected_attempt") for task in tasks.values())
-            if not selected_feature and "feature" not in running_keys:
-                ready.append("start:feature")
+            if not selected_feature:
+                add_start("start:feature", "feature")
         candidates = coordination.get("candidates", {})
         if isinstance(candidates, Mapping) and isinstance(obligations, Mapping):
             for candidate_id, candidate in candidates.items():
@@ -344,26 +480,115 @@ def readiness(state: Mapping[str, Any]) -> dict[str, Any]:
                 if isinstance(resolve, Mapping) and resolve.get("status") in {"required", "blocked"}:
                     ready.append(f"resolve_candidate:{candidate_id}")
                 if isinstance(fetch, Mapping) and fetch.get("status") == "required" and fetch_key not in running_keys:
-                    fetch_task = tasks.get(fetch_key) if isinstance(tasks, Mapping) else None
-                    if not isinstance(fetch_task, Mapping) or not fetch_task.get("selected_attempt"):
-                        ready.append(f"start:fetch_candidate:{candidate_id}")
+                    resolution = candidate.get("identity_resolution")
+                    identity = (
+                        resolution.get("resolved_identity")
+                        if isinstance(resolution, Mapping) and resolution.get("status") == "verified"
+                        else candidate.get("observed_identity")
+                    )
+                    kind = identity.get("kind") if isinstance(identity, Mapping) else None
+                    if kind == "publication_number":
+                        source = "patent"
+                    elif kind in {"doi", "bibliographic"}:
+                        source = "paper"
+                    else:
+                        source = {"paper": "paper", "patent": "patent", "external": "web"}.get(candidate.get("doc_type_hint"))
+                    add_start(f"start:fetch_candidate:{candidate_id}", fetch_key, source=source, provider=True)
                 if isinstance(compare, Mapping) and compare.get("status") in {"required", "blocked"} and compare_key not in running_keys:
                     fetch_task = tasks.get(fetch_key) if isinstance(tasks, Mapping) else None
                     if isinstance(fetch_task, Mapping) and fetch_task.get("selected_attempt"):
-                        selected_feature = any(isinstance(task, Mapping) and task.get("agent") == "feature" and task.get("selected_attempt") for task in tasks.values()) if isinstance(tasks, Mapping) else False
                         if selected_feature:
-                            ready.append(f"start:compare_candidate:{candidate_id}")
+                            source = {"paper": "paper", "patent": "patent", "external": "web"}.get(fetch_task.get("doc_type"))
+                            add_start(f"start:compare_candidate:{candidate_id}", compare_key, source=source)
         materials = coordination.get("materials", {})
         if isinstance(materials, Mapping):
             for material_id, material in materials.items():
                 if isinstance(material, Mapping) and not material.get("normalization") and f"normalize_material_{str(material_id)[:16]}" not in running_keys:
                     if material.get("media_type") in {"application/pdf", "text/markdown", "text/plain", "text/html"}:
-                        ready.append(f"start:normalize_material:{material_id}")
+                        add_start(f"start:normalize_material:{material_id}", f"normalize_material_{str(material_id)[:16]}", source="local_material", provider=True)
         rounds = state.get("rounds", {})
-        if isinstance(rounds, Mapping):
+        if selected_feature and isinstance(rounds, Mapping):
             for round_id, round_state in rounds.items():
-                if isinstance(round_state, Mapping) and round_state.get("status") == "registered" and round_state.get("search_task_key") not in running_keys:
-                    ready.append(f"start:search:{round_id}")
+                if (
+                    not isinstance(round_state, Mapping) or round_state.get("status") != "registered"
+                    or not source_round_authorized(round_state, "patent")
+                ):
+                    continue
+                if round_state.get("search_goal") == "common_knowledge_evidence" and not any(
+                    isinstance(task, Mapping) and task.get("agent") == "judge" and task.get("selected_attempt") for task in tasks.values()
+                ):
+                    continue
+                search_key = round_state.get("search_task_key")
+                if not isinstance(search_key, str) or search_key in running_keys:
+                    continue
+                if search_key not in selected:
+                    add_start(f"start:search:{round_id}", search_key, source=round_state.get("source"), provider=True)
+                    continue
+                if "screen_task_keys" not in round_state:
+                    ready.append(f"review:selected_search:{round_id}")
+                    continue
+                screen_keys = round_state.get("screen_task_keys")
+                if not isinstance(screen_keys, list):
+                    continue
+                for screen_key in screen_keys:
+                    if isinstance(screen_key, str):
+                        add_start(f"start:screen:{screen_key}", screen_key, source=round_state.get("source"))
+                if all(key in selected for key in screen_keys) and not any(key in running_keys for key in screen_keys):
+                    ready.append(f"review:round_closure:patent:{round_id}")
+        paper_rounds = state.get("paper_rounds", {})
+        if selected_feature and isinstance(paper_rounds, Mapping):
+            earlier: list[tuple[str, Mapping[str, Any]]] = []
+            for round_id, round_state in paper_rounds.items():
+                if not isinstance(round_state, Mapping):
+                    continue
+                if (
+                    round_state.get("status") == "registered"
+                    and round_state.get("search_goal") in {"novelty_search", "gap_search"}
+                    and source_round_authorized(round_state, "paper")
+                ):
+                    paper_key = round_state.get("paper_task_key") or f"paper:{round_id}"
+                    pscreen_key = round_state.get("pscreen_task_key") or f"pscreen:{round_id}"
+                    if paper_key not in selected:
+                        try:
+                            previous_id = _paper_previous_round(state, earlier, round_state.get("previous_round_id"))
+                        except ValueError:
+                            ready.append(f"review:paper_history:{round_id}")
+                            earlier.append((round_id, round_state))
+                            continue
+                        previous = next((item for key, item in earlier if key == previous_id), None)
+                        previous_key = (previous.get("paper_task_key") or f"paper:{previous_id}") if isinstance(previous, Mapping) else None
+                        if previous_id is not None and previous_key not in selected and paper_key not in running_keys:
+                            ready.append(f"review:paper_history:{round_id}")
+                        else:
+                            add_start(f"start:paper:{round_id}", paper_key, source="paper", provider=True)
+                    elif pscreen_key not in selected:
+                        add_start(f"start:pscreen:{round_id}", pscreen_key, source="paper")
+                    elif paper_key not in running_keys and pscreen_key not in running_keys:
+                        ready.append(f"review:round_closure:paper:{round_id}")
+                earlier.append((round_id, round_state))
+        if selected_feature:
+            novelty_rounds = [
+                item for bucket in (rounds, paper_rounds, state.get("web_search_rounds", {}))
+                for item in (bucket.values() if isinstance(bucket, Mapping) else [])
+                if isinstance(item, Mapping) and item.get("search_goal") == "novelty_search"
+            ]
+            if not novelty_rounds and attempts_available and provider_available:
+                defaults = coordination.get("policy", {}).get("defaults", {})
+                order = defaults.get("source_order", ["patent", "paper", "web"]) if isinstance(defaults, Mapping) else []
+                first_source = next((source for source in order if source not in forbidden), None)
+                if first_source in {"patent", "paper"}:
+                    ready.append(f"open_round:{first_source}:novelty_search")
+                elif first_source == "web":
+                    ready.append("review:web_source:novelty_search")
+            elif novelty_rounds and all(
+                item.get("status") in {"failed", "abandoned"}
+                or (item.get("status") == "completed" and isinstance(item.get("no_candidates_receipt"), Mapping))
+                for item in novelty_rounds
+            ) and not any(
+                isinstance(task, Mapping) and task.get("agent") == "judge" and task.get("selected_attempt")
+                for task in tasks.values()
+            ):
+                ready.append("review:retrieval_plan:novelty_search")
     obligations_ready = not required
     selected_judges = [
         (key, task.get("selected_attempt")) for key, task in tasks.items()
@@ -901,12 +1126,7 @@ def derive_role_io(root: Path, state: Mapping[str, Any], agent: str, request: Ma
         if len(current_positions) != 1:
             raise ValueError("Paper round is not uniquely registered")
         earlier = role_rounds[:current_positions[0]]
-        earlier_ids = [key for key, _value in earlier]
-        previous_round_id = round_state.get("previous_round_id")
-        if previous_round_id is None and earlier_ids:
-            previous_round_id = earlier_ids[-1]
-        if previous_round_id is not None and previous_round_id not in earlier_ids:
-            raise ValueError("Paper previous_round_id must name an earlier registered Paper round")
+        previous_round_id = _paper_previous_round(state, earlier, round_state.get("previous_round_id"))
 
         task_info_path, task_info_full, _task_info_sha = _regular_case_file(root, "task_info.json", "Paper task_info")
         try:

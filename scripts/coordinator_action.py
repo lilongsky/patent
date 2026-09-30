@@ -767,6 +767,15 @@ def _screen_batch_preview(
         raise ValueError(f"Screen selected candidate batch is invalid: {exc}") from exc
 
 
+def _require_open_source_round(state: Mapping[str, Any], agent: str, round_id: object) -> None:
+    if agent not in {"search", "paper"}:
+        return
+    source_rounds = state.get("paper_rounds" if agent == "paper" else "rounds", {})
+    source_round = source_rounds.get(round_id) if isinstance(source_rounds, Mapping) else None
+    if isinstance(source_round, Mapping) and source_round.get("status") not in {"registered", "running"}:
+        raise ValueError("source round is terminal; register a new round before starting Search or Paper")
+
+
 def start(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
     state = _read(state_path)
     _v7(state)
@@ -776,6 +785,8 @@ def start(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
     web_round = state.get("web_search_rounds", {}).get(payload.get("round_id")) if agent == "search" else None
     web_start = _web_adapter().derive_start(state_path, state, payload) if isinstance(web_round, Mapping) else None
     task_key = web_start["task_key"] if web_start is not None else _task_key(agent, payload)
+    if agent in {"search", "paper"} and web_start is None:
+        _require_open_source_round(state, agent, payload.get("round_id"))
     task = state.get("tasks", {}).get(task_key)
     attempt_id = _next_attempt_id(task)
     family = task_key.replace(":", "_")
@@ -994,6 +1005,10 @@ def start(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(task, dict):
         if task.get("selected_attempt") is not None or task.get("status") == "running":
             raise ValueError("task is selected or already running; use a recorded reopen intervention")
+        prior_attempts = task.get("attempts", [])
+        latest = prior_attempts[-1] if prior_attempts else None
+        if isinstance(latest, dict) and latest.get("prelaunch_failure") is not None:
+            STATE.validate_prelaunch_v7_failure(state_path, state, task_key, task, latest)
         for prior in task.get("attempts", []):
             if (
                 isinstance(prior, dict) and prior.get("status") in {"failed", "interrupted"}
@@ -1001,6 +1016,11 @@ def start(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
                 and prior.get("strategy_signature") == strategy_signature
                 and prior.get("failure_signature")
             ):
+                if prior.get("prelaunch_failure") is not None:
+                    failure = STATE.validate_prelaunch_v7_failure(state_path, state, task_key, task, prior)
+                    if execution_id == failure["execution_id"]:
+                        raise ValueError("pre-launch retry requires a fresh execution_id")
+                    continue
                 raise ValueError("same input, same failure, same strategy cannot be retried without a changed plan")
     attempt: dict[str, Any] = {
         "attempt_id": attempt_id,
@@ -1670,8 +1690,297 @@ def _gap_source_residual_features(
     return residual
 
 
+def _source_round_task_keys(state: Mapping[str, Any], source: str, round_id: str) -> set[str]:
+    roles = {"search", "screen"} if source == "patent" else {"paper", "pscreen"}
+    return {
+        key for key, task in state.get("tasks", {}).items()
+        if isinstance(task, dict) and task.get("agent") in roles
+        and task.get("paper_round_id", task.get("round_id")) == round_id
+    }
+
+
+def _no_output_round_can_close(state: Mapping[str, Any], source: str, round_id: str) -> None:
+    """A failed source cannot erase work already handed to downstream roles."""
+    keys = _source_round_task_keys(state, source, round_id)
+    downstream = "screen" if source == "patent" else "pscreen"
+    for key in keys:
+        task = state["tasks"][key]
+        if task.get("status") == "running":
+            raise ValueError(f"failed source closure cannot skip active round task {key}")
+        if task.get("agent") == downstream:
+            raise ValueError("failed source closure cannot discard a registered screening task")
+    if any(isinstance(marker, dict) and marker.get("task_key") in keys
+           for marker in state.get("running_tasks", [])):
+        raise ValueError("failed source closure requires no active round runtime marker")
+    candidates = state.get("coordination", {}).get("candidates", {})
+    if any(isinstance(candidate, dict) and candidate.get("source_round_id") == round_id
+           for candidate in candidates.values()):
+        raise ValueError("failed source closure cannot discard registered round candidates")
+
+
+def _close_no_output_source_round(
+    state_path: Path, payload: Mapping[str, Any], reason: str, source: str,
+) -> dict[str, Any]:
+    """Explicitly close a source after its exact execution has ended without a result."""
+    state = _read(state_path)
+    _v7(state)
+    round_id = payload.get("round_id")
+    bucket = "rounds" if source == "patent" else "paper_rounds"
+    loop_bucket = "search_loops" if source == "patent" else "paper_search_loops"
+    round_state = state.get(bucket, {}).get(round_id)
+    if (not isinstance(round_id, str) or not isinstance(round_state, dict)
+            or round_state.get("source") != source
+            or round_state.get("status") not in {"registered", "running"}):
+        raise ValueError("failed source closure requires one active registered source round")
+    task_key = round_state.get("search_task_key" if source == "patent" else "paper_task_key")
+    receipt = payload.get("terminal_receipt")
+    if (not isinstance(task_key, str) or not isinstance(receipt, dict)
+            or receipt.get("task_key") != task_key
+            or round_state.get("screen_task_keys") not in (None, [])):
+        raise ValueError("failed source closure requires its exact terminal source task and no Screen batches")
+    route_id = round_state.get("gap_route_id")
+    route = state.get("gap_source_routes", {}).get(route_id) if isinstance(route_id, str) else None
+    if route_id is not None and (
+        not isinstance(route, dict) or not isinstance(route.get("source_order"), list)
+        or route.get("source_progress", {}).get(source) != "running"
+    ):
+        raise ValueError("failed source closure requires the active registered gap source")
+    transition_result: dict[str, Any] = {}
+
+    def build(current: dict[str, Any]) -> list[dict[str, Any]]:
+        if current.get(bucket, {}).get(round_id) != round_state:
+            raise ValueError("source round changed before failed closure")
+        _no_output_round_can_close(current, source, round_id)
+        GAP.validate_no_output_source_terminal(state_path.parent, current, source, round_id, receipt)
+        loop = current.get(loop_bucket, {}).get(round_state.get("search_goal"))
+        if not isinstance(loop, dict):
+            raise ValueError("failed source loop is not bound to this round")
+        prior_id = loop.get("round_id")
+        if prior_id not in {None, round_id}:
+            prior_round = current.get(bucket, {}).get(prior_id)
+            prior_route_id = prior_round.get("gap_route_id") if isinstance(prior_round, dict) else None
+            prior_route = current.get("gap_source_routes", {}).get(prior_route_id)
+            prior_keys = _source_round_task_keys(current, source, prior_id)
+            if (loop.get("status") not in {"completed", "failed", "blocked"}
+                    or not isinstance(prior_round, dict) or prior_round.get("source") != source
+                    or prior_round.get("search_goal") != round_state.get("search_goal")
+                    or prior_round.get("status") not in {"completed", "failed", "blocked", "abandoned"}
+                    or (prior_route_id is not None and (
+                        prior_route_id == route_id or not isinstance(prior_route, dict)
+                        or prior_route.get("status") not in {"completed", "superseded"}))
+                    or (route_id is not None and prior_route_id is None)
+                    or any(isinstance(marker, dict) and marker.get("task_key") in prior_keys
+                           for marker in current.get("running_tasks", []))
+                    or any(current["tasks"][key].get("status") == "running" for key in prior_keys)):
+                raise ValueError("failed source loop is not bound to this round")
+        transition = GAP.prepare_source_transition(
+            state_path, current, route_id, source, round_id, "failed", reason,
+            terminal_receipt=receipt,
+        ) if route_id is not None else None
+        attempt = next(item for item in current["tasks"][task_key]["attempts"]
+                       if item.get("attempt_id") == receipt.get("attempt_id"))
+        termination = "cancelled_source_terminal" if attempt.get("status") == "interrupted" else "failed_source_terminal"
+        goal = round_state["search_goal"]
+        ops = [
+            {"op": "replace", "path": f"/{bucket}/{STATE.json_pointer_token(round_id)}/status", "value": "failed"},
+            {"op": "replace", "path": f"/{loop_bucket}/{STATE.json_pointer_token(goal)}", "value": {
+                "status": "failed", "round_id": round_id,
+                "termination_reason": termination, "coverage_complete": False,
+            }},
+            {"op": "add", "path": "/coordination/decisions/-", "value": {
+                "kind": "close_round" if source == "patent" else "close_paper_round",
+                "round_id": round_id, "source_status": "failed",
+                "terminal_receipt": dict(receipt), "reason": reason.strip(),
+            }},
+        ]
+        if transition is not None:
+            transition_result.update(transition)
+            ops.extend([
+                {"op": "replace", "path": f"/gap_source_routes/{STATE.json_pointer_token(route_id)}", "value": transition["route"]},
+                {"op": "replace", "path": "/coverage_gap_exists", "value": transition["coverage_gap_exists"]},
+                {"op": "replace", "path": "/search_work_pending", "value": transition["search_work_pending"]},
+                {"op": "add", "path": "/coordination/decisions/-", "value": {
+                    "kind": "advance_gap_route", "gap_route_id": route_id,
+                    "source": source, "round_id": round_id,
+                    "outcome": transition["outcome"], "next_source": transition["next_source"],
+                    "remaining_feature_ids": transition["route"]["remaining_feature_ids"], "reason": reason.strip(),
+                }},
+            ])
+        return ops
+
+    revision = STATE.update_state_checked(state_path, state["revision"], build)
+    return {
+        "status": "round_closed", "revision": revision, "round_id": round_id, "source_status": "failed",
+        **({"gap_route_outcome": transition_result["outcome"], "next_source": transition_result["next_source"]}
+           if transition_result else {}),
+    }
+
+
+def _selected_no_candidates_receipt(
+    state_path: Path, state: dict[str, Any], round_id: str,
+) -> dict[str, Any]:
+    """Prove that every selected EPO window genuinely returned zero results."""
+    round_state = state.get("rounds", {}).get(round_id)
+    if (not isinstance(round_state, dict) or round_state.get("source") != "patent"
+            or round_state.get("status") not in {"registered", "running"}
+            or round_state.get("screen_task_keys") not in (None, [])
+            or round_state.get("screen_task_key") is not None):
+        raise ValueError("no_candidates closure requires an open Patent round without Screen batches")
+    _no_output_round_can_close(state, "patent", round_id)
+    task_key = round_state.get("search_task_key")
+    task = state.get("tasks", {}).get(task_key)
+    if (not isinstance(task, dict) or task.get("agent") != "search"
+            or task.get("search_source") != "patent" or task.get("round_id") != round_id
+            or task.get("status") != "completed" or not isinstance(task.get("selected_attempt"), str)):
+        raise ValueError("no_candidates closure requires this round's completed selected Search")
+    matches = [item for item in task.get("attempts", []) if isinstance(item, dict)
+               and item.get("attempt_id") == task["selected_attempt"]]
+    if (len(matches) != 1 or matches[0].get("contract_version") != 7
+            or matches[0].get("status") != "completed" or matches[0].get("round_id") != round_id):
+        raise ValueError("no_candidates closure requires the exact selected v7 Search attempt")
+    attempt = matches[0]
+    relative, output, digest = V7._regular_case_file(state_path.parent, attempt.get("output_file"), "selected zero-result Search")
+    if digest != attempt.get("result_sha256"):
+        raise ValueError("selected zero-result Search changed bytes")
+    data = output.read_bytes()
+    result = json.loads(data.decode("utf-8"))
+    errors = _result_errors(state_path, state, task, attempt, data)
+    if errors:
+        raise ValueError("selected zero-result Search is not eligible: " + "; ".join(errors[:8]))
+    V7.validate_frozen_io(state_path.parent, state, attempt)
+    queries = result.get("search_queries", {}).get("epo")
+    diagnostics = result.get("query_diagnostics", {})
+    if (result.get("status") != "completed" or result.get("runtime_failure")
+            or not isinstance(queries, list) or not queries
+            or not isinstance(diagnostics, dict) or diagnostics.get("truncated")
+            or diagnostics.get("truncated_query_ids") or diagnostics.get("unavailable_positions")
+            or diagnostics.get("accepted_tracks")
+            or (result.get("retrieval_contract_version") != 4
+                and result.get("epo_results", {}).get("count") != 0)
+            or (result.get("retrieval_contract_version") == 4 and result.get("outcome") != "zero_results")
+            or result.get("epo_results", {}).get("preview")
+            or result.get("orderedPN", result.get("ordered_pn", [])) != []):
+        raise ValueError("no_candidates closure requires completed zero-result windows without provider errors or unread results")
+    receipts = attempt.get("retrieval_artifacts")
+    if not isinstance(receipts, list) or not receipts:
+        raise ValueError("zero-result Search has no registered raw evidence")
+    by_path = {item["path"]: item for item in receipts}
+    provider_paths: set[str] = set()
+    for receipt in receipts:
+        snapshot = STATE.REPLY_SECURITY.read_relative(state_path.parent, receipt["path"], "registered zero-result Search evidence")
+        raw = json.loads(snapshot.data.decode("utf-8"))
+        if snapshot.digest != receipt["sha256"] or not isinstance(raw, dict):
+            raise ValueError("registered zero-result Search evidence changed bytes")
+        if GAP.is_local_retrieval_diagnostic(raw):
+            GAP.validate_local_retrieval_diagnostic(raw)
+        else:
+            provider_paths.add(receipt["path"])
+    query_paths: list[str] = []
+    calls = 0
+    for query in queries:
+        if (not isinstance(query, dict) or query.get("status") != "completed"
+                or query.get("outcome") != "zero_results" or query.get("accepted") is not False
+                or any(query.get(field) != 0 for field in ("returned_results", "total_results", "retrieved_through"))
+                or query.get("truncated") is not False or query.get("continuation_error")
+                or query.get("unavailable_positions")):
+            raise ValueError("no_candidates closure cannot treat provider failure or partial results as zero hits")
+        path = query.get("evidence_file") or query.get("log_file")
+        receipt = by_path.get(path)
+        if not isinstance(receipt, dict):
+            raise ValueError("zero-result query lacks its exact registered raw receipt")
+        snapshot = STATE.REPLY_SECURITY.read_relative(state_path.parent, path, "zero-result Search raw receipt")
+        raw = json.loads(snapshot.data.decode("utf-8"))
+        if (snapshot.digest != receipt["sha256"] or not isinstance(raw, dict)
+                or raw.get("results") != [] or raw.get("total_results") != 0
+                or raw.get("retrieved_through", 0) != 0 or raw.get("upstream_called") is False
+                or raw.get("status") not in {None, "success", "completed"}
+                or raw.get("provider_status") not in {None, "success"}
+                or raw.get("continuation_error")):
+            raise ValueError("zero-result raw receipt changed bytes or contains a provider failure")
+        count = raw.get("provider_calls_used", 1)
+        if type(count) is not int or count < 1 or query.get("provider_calls_used") != count:
+            raise ValueError("zero-result provider-call count differs from its raw receipt")
+        calls += count
+        query_paths.append(path)
+    if (len(query_paths) != len(set(query_paths)) or set(query_paths) != provider_paths
+            or len(by_path) != len(receipts) or attempt.get("provider_calls_accounted") != calls
+            or attempt.get("provider_calls_used") != calls or result.get("provider_calls_used") != calls
+            or round_state.get("provider_calls_used") != calls
+            or attempt.get("provider_calls_unresolved", 0) != 0
+            or attempt.get("completed_substantive_rounds") != 0
+            or round_state.get("completed_substantive_rounds") != 0):
+        raise ValueError("zero-result Search raw evidence or settled provider ledger is inconsistent")
+    return {"task_key": task_key, "attempt_id": attempt["attempt_id"],
+            "result_file": relative, "result_sha256": digest,
+            "retrieval_artifacts": receipts, "provider_calls_used": calls}
+
+
+def _close_no_candidates_round(state_path: Path, round_id: str, reason: str) -> dict[str, Any]:
+    state = _read(state_path)
+    _v7(state)
+    round_state = state.get("rounds", {}).get(round_id)
+    if not isinstance(round_state, dict):
+        raise ValueError("no_candidates closure requires one registered Patent round")
+    route_id = round_state.get("gap_route_id")
+    transition_result: dict[str, Any] = {}
+
+    def build(current: dict[str, Any]) -> list[dict[str, Any]]:
+        if current.get("rounds", {}).get(round_id) != round_state:
+            raise ValueError("zero-result round changed before closure")
+        receipt = _selected_no_candidates_receipt(state_path, current, round_id)
+        goal = round_state["search_goal"]
+        loop = current.get("search_loops", {}).get(goal)
+        if not isinstance(loop, dict) or (loop.get("round_id") not in {None, round_id}
+                and loop.get("status") not in {"completed", "failed", "blocked"}):
+            raise ValueError("zero-result closure cannot replace another active Search loop")
+        transition = None
+        if route_id is not None:
+            route = current.get("gap_source_routes", {}).get(route_id)
+            targets = _validated_gap_source_targets(state_path, current, route_id, route, round_state)
+            attempt = next(item for item in current["tasks"][receipt["task_key"]]["attempts"]
+                           if item.get("attempt_id") == receipt["attempt_id"])
+            if (attempt.get("role_io", {}).get("target_features") != targets
+                    or attempt.get("role_io", {}).get("retrieval_target_feature_ids") != targets):
+                raise ValueError("zero-result Search differs from the round's frozen gap targets")
+            transition = GAP.prepare_source_transition(state_path, current, route_id, "patent", round_id, "completed", reason)
+            transition_result.update(transition)
+        ops = [
+            {"op": "replace", "path": f"/rounds/{STATE.json_pointer_token(round_id)}/status", "value": "completed"},
+            {"op": "add", "path": f"/rounds/{STATE.json_pointer_token(round_id)}/no_candidates_receipt", "value": receipt},
+            {"op": "replace", "path": f"/search_loops/{STATE.json_pointer_token(goal)}", "value": {
+                "status": "completed", "round_id": round_id,
+                "termination_reason": "no_relevant_candidates", "coverage_complete": False,
+            }},
+            {"op": "add", "path": "/coordination/decisions/-", "value": {
+                "kind": "close_round", "round_id": round_id, "disposition": "no_candidates",
+                "no_candidates_receipt": receipt, "reason": reason.strip(),
+            }},
+        ]
+        if transition is not None:
+            ops.extend([
+                {"op": "replace", "path": f"/gap_source_routes/{STATE.json_pointer_token(route_id)}", "value": transition["route"]},
+                {"op": "replace", "path": "/coverage_gap_exists", "value": transition["coverage_gap_exists"]},
+                {"op": "replace", "path": "/search_work_pending", "value": transition["search_work_pending"]},
+                {"op": "add", "path": "/coordination/decisions/-", "value": {
+                    "kind": "advance_gap_route", "gap_route_id": route_id, "source": "patent", "round_id": round_id,
+                    "outcome": transition["outcome"], "next_source": transition["next_source"],
+                    "remaining_feature_ids": transition["route"]["remaining_feature_ids"], "reason": reason.strip(),
+                }},
+            ])
+        return ops
+
+    revision = STATE.update_state_checked(state_path, state["revision"], build)
+    return {"status": "round_closed", "revision": revision, "round_id": round_id, "disposition": "no_candidates",
+            **({"gap_route_outcome": transition_result["outcome"], "next_source": transition_result["next_source"]}
+               if transition_result else {})}
+
+
 def _close_paper_round(state_path: Path, payload: Mapping[str, Any], reason: str) -> dict[str, Any]:
     """Close one selected Paper/PScreen round after its required queues settle."""
+    if "source_status" in payload:
+        if payload.get("source_status") != "failed":
+            raise ValueError("close_paper_round source_status only supports explicit failed source closure")
+        return _close_no_output_source_round(state_path, payload, reason, "paper")
     state = _read(state_path)
     _v7(state)
     round_id = payload.get("round_id")
@@ -2488,6 +2797,8 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
         source, goal, round_id = payload.get("source"), payload.get("search_goal"), payload.get("round_id")
         if source not in {"patent", "paper"} or goal not in {"novelty_search", "gap_search", "common_knowledge_evidence"}:
             raise ValueError("open_round source/search_goal is invalid")
+        if source == "paper" and goal == "common_knowledge_evidence":
+            raise ValueError("Paper common_knowledge_evidence rounds are not supported; use a supported source/goal")
         if not isinstance(round_id, str) or SAFE_TASK_RE.fullmatch(round_id) is None:
             raise ValueError("open_round requires a safe round_id")
         state = _read(state_path)
@@ -2688,7 +2999,7 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             raw = json.loads(full.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 raise ValueError("raw artifact must be a JSON object")
-            if raw.get("upstream_called") is False or raw.get("status") in {"local_invalid", "invalid_local_arguments"}:
+            if GAP.is_local_retrieval_diagnostic(raw):
                 continue
             request = raw.get("request")
             if (raw.get("evidence_schema_version") != 3 or raw.get("provider") != "epo"
@@ -2742,95 +3053,12 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("close_round requires one registered patent round")
         if "source_status" in payload and payload.get("source_status") != "failed":
             raise ValueError("close_round source_status only supports explicit failed Patent closure")
+        if "disposition" in payload:
+            if payload.get("disposition") != "no_candidates" or "source_status" in payload:
+                raise ValueError("close_round disposition only supports an unambiguous no_candidates closure")
+            return _close_no_candidates_round(state_path, round_id, reason)
         if payload.get("source_status") == "failed":
-            route_id = round_state.get("gap_route_id")
-            route = state.get("gap_source_routes", {}).get(route_id) if isinstance(route_id, str) else None
-            search_key = round_state.get("search_task_key")
-            search = state.get("tasks", {}).get(search_key)
-            receipt = payload.get("terminal_receipt")
-            screen_keys = round_state.get("screen_task_keys")
-            if (round_state.get("status") not in {"registered", "running"}
-                    or not isinstance(route, dict) or not isinstance(route.get("source_order"), list)
-                    or route.get("source_progress", {}).get("patent") != "running"):
-                raise ValueError("failed close_round requires the active v7 Patent gap source round")
-            if (not isinstance(search_key, str) or not isinstance(search, dict)
-                    or search.get("agent") != "search" or search.get("round_id") != round_id
-                    or search.get("selected_attempt") is not None
-                    or not isinstance(receipt, dict) or receipt.get("task_key") != search_key
-                    or (screen_keys is not None and screen_keys != [])):
-                raise ValueError("failed close_round requires exact unselected Search and no planned Screen batches")
-            round_task_keys = {search_key}
-            for key, task in state.get("tasks", {}).items():
-                if (isinstance(task, dict) and task.get("agent") in {"search", "screen"}
-                        and task.get("round_id") == round_id and task.get("status") == "running"):
-                    raise ValueError(f"failed close_round cannot skip active round task {key}")
-            if any(isinstance(marker, dict) and marker.get("task_key") in round_task_keys
-                   for marker in state.get("running_tasks", [])):
-                raise ValueError("failed close_round requires no active Search/Screen runtime marker")
-            transition_result: dict[str, Any] = {}
-            goal = round_state.get("search_goal")
-            def build_failed(current: dict[str, Any]) -> list[dict[str, Any]]:
-                if current.get("rounds", {}).get(round_id) != round_state or current.get("tasks", {}).get(search_key) != search:
-                    raise ValueError("Patent Search changed before failed source closure")
-                transition = GAP.prepare_source_transition(
-                    state_path, current, route_id, "patent", round_id, "failed", reason,
-                    terminal_receipt=receipt,
-                )
-                transition_result.update(transition)
-                loop = current.get("search_loops", {}).get(goal)
-                if not isinstance(loop, dict):
-                    raise ValueError("failed Patent source loop is not bound to this round")
-                prior_loop_round = loop.get("round_id")
-                if prior_loop_round not in {None, round_id}:
-                    prior_round = current.get("rounds", {}).get(prior_loop_round)
-                    prior_route_id = prior_round.get("gap_route_id") if isinstance(prior_round, dict) else None
-                    prior_route = current.get("gap_source_routes", {}).get(prior_route_id)
-                    prior_keys = set()
-                    if isinstance(prior_round, dict):
-                        prior_keys.update(key for key in (prior_round.get("search_task_key"), prior_round.get("screen_task_key")) if isinstance(key, str))
-                        screens = prior_round.get("screen_task_keys")
-                        if isinstance(screens, list):
-                            prior_keys.update(key for key in screens if isinstance(key, str))
-                    if (loop.get("status") not in {"completed", "failed", "blocked"}
-                            or not isinstance(prior_round, dict)
-                            or prior_round.get("source") != "patent"
-                            or prior_round.get("search_goal") != goal
-                            or prior_round.get("status") not in {"completed", "failed", "blocked", "abandoned"}
-                            or prior_route_id == route_id
-                            or not isinstance(prior_route, dict)
-                            or prior_route.get("status") not in {"completed", "superseded"}
-                            or any(isinstance(marker, dict) and marker.get("task_key") in prior_keys
-                                   for marker in current.get("running_tasks", []))
-                            or any(isinstance(current.get("tasks", {}).get(key), dict)
-                                   and current["tasks"][key].get("status") == "running" for key in prior_keys)):
-                        raise ValueError("failed Patent source loop is not bound to this round")
-                return [
-                    {"op": "replace", "path": f"/rounds/{STATE.json_pointer_token(round_id)}/status", "value": "failed"},
-                    {"op": "replace", "path": f"/search_loops/{STATE.json_pointer_token(goal)}", "value": {
-                        "status": "failed", "round_id": round_id,
-                        "termination_reason": "failed_source_terminal", "coverage_complete": False,
-                    }},
-                    {"op": "replace", "path": f"/gap_source_routes/{STATE.json_pointer_token(route_id)}", "value": transition["route"]},
-                    {"op": "replace", "path": "/coverage_gap_exists", "value": transition["coverage_gap_exists"]},
-                    {"op": "replace", "path": "/search_work_pending", "value": transition["search_work_pending"]},
-                    {"op": "add", "path": "/coordination/decisions/-", "value": {
-                        "kind": "close_round", "round_id": round_id, "source_status": "failed",
-                        "terminal_receipt": dict(receipt), "reason": reason.strip(),
-                    }},
-                    {"op": "add", "path": "/coordination/decisions/-", "value": {
-                        "kind": "advance_gap_route", "gap_route_id": route_id,
-                        "source": "patent", "round_id": round_id,
-                        "outcome": transition["outcome"], "next_source": transition["next_source"],
-                        "remaining_feature_ids": transition["route"]["remaining_feature_ids"],
-                        "reason": reason.strip(),
-                    }},
-                ]
-            revision = STATE.update_state_checked(state_path, state["revision"], build_failed)
-            return {
-                "status": "round_closed", "revision": revision, "round_id": round_id,
-                "source_status": "failed", "gap_route_outcome": transition_result["outcome"],
-                "next_source": transition_result["next_source"],
-            }
+            return _close_no_output_source_round(state_path, payload, reason, "patent")
         if round_state.get("status") in {"completed", "a_confirmed"}:
             raise ValueError("round is already closed")
         search_key = round_state.get("search_task_key")
@@ -2965,6 +3193,8 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
         task = state.get("tasks", {}).get(task_key)
         if not isinstance(task, dict) or not isinstance(task.get("selected_attempt"), str):
             raise ValueError("reopen_selection requires one selected task")
+        if task.get("search_source") not in {"web", "web_search"}:
+            _require_open_source_round(state, task.get("agent"), task.get("paper_round_id", task.get("round_id")))
         if any(item.get("task_key") == task_key for item in state.get("running_tasks", []) if isinstance(item, dict)):
             raise ValueError("selected task still has a running marker")
         old_attempt = task["selected_attempt"]
@@ -2974,6 +3204,8 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             current_task = current.get("tasks", {}).get(task_key)
             if not isinstance(current_task, dict) or current_task.get("selected_attempt") != old_attempt:
                 raise ValueError("selected task changed before reopen")
+            if current_task.get("search_source") not in {"web", "web_search"}:
+                _require_open_source_round(current, current_task.get("agent"), current_task.get("paper_round_id", current_task.get("round_id")))
             return [
                 {"op": "replace", "path": f"/tasks/{token}/selected_attempt", "value": None},
                 {"op": "replace", "path": f"/tasks/{token}/status", "value": "reopened"},
@@ -2981,6 +3213,19 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             ]
         revision = STATE.update_state_checked(state_path, state["revision"], build)
         return {"status": "reopened", "revision": revision, "task_key": task_key, "previous_attempt_id": old_attempt}
+    if kind == "end_prelaunch_execution":
+        state = _read(state_path)
+        _v7(state)
+        revision = STATE.end_prelaunch_v7_execution(
+            state_path, state["revision"],
+            payload.get("task_key"), payload.get("attempt_id"),
+            payload.get("execution_id"), payload.get("failure_code"), reason,
+            runtime_not_started=payload.get("runtime_not_started"),
+            provider_calls_not_started=payload.get("provider_calls_not_started"),
+            evidence_path=payload.get("evidence_path"),
+            evidence_sha256=payload.get("evidence_sha256"),
+        )
+        return {"status": "prelaunch_ended", "revision": revision, "terminal_status": "interrupted"}
     if kind == "terminate_runtime":
         state = _read(state_path)
         task_key, attempt_id = payload.get("task_key"), payload.get("attempt_id")

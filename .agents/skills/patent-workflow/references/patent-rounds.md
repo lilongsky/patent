@@ -18,6 +18,27 @@ forbidden source, or stop instruction remains binding. Provider range caps,
 attempt identity, exact evidence pointers and hashes, and role-specific result
 validators remain hard constraints.
 
+For a selected v7 Search whose registered EPO windows all returned valid zero
+results, close with `intervene / close_round`, `disposition: "no_candidates"`,
+and a reason. This validates the current selected result, frozen inputs, raw
+hashes, completed query windows, and settled provider usage before recording
+the empty-source receipt. Do not create a fake Screen batch. Zero hits do not
+increase the substantive-round count or prove Feature coverage; an active gap
+route keeps its exact residual IDs and proceeds through its frozen source
+order. Provider failure, unavailable evidence, unread windows, and real
+candidates are excluded from this disposition.
+Registered `local_invalid` / `invalid_local_arguments` diagnostics or receipts
+with `upstream_called: false` remain hashed audit artifacts. They need no
+synthetic provider query and contribute zero calls or candidates; only actual
+provider receipts must match the selected zero-result windows.
+
+If a v7 ordinary or gap Search ends without an official result, end its actual
+execution first and explicitly close the source with `source_status: "failed"`
+and its exact terminal receipt as defined in Coordinator Actions v7. A failed
+or cancelled attempt remains immutable, including its failure/runtime proof,
+raw receipts, verified calls, and unresolved provider allowance. Source
+closure cannot discard running Screen work or registered candidate queues.
+
 This reference contains several generations of retrieval methods. The outer
 workflow `contract_version` is distinct from a round's
 `retrieval_contract_version`: v7 may select a compatible Search/Screen method

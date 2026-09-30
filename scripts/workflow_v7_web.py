@@ -269,18 +269,62 @@ def open_round(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
     return {"status": "web_round_opened", "revision": revision, "round_id": round_id, "task_key": task_key, "target_feature_ids": targets}
 
 
+def _validate_prelaunch_round_retry(
+    state_path: Path, state: Mapping[str, Any], round_state: Mapping[str, Any], payload: Mapping[str, Any],
+) -> None:
+    """Permit only uninvoked work to retry under its original Web round."""
+    round_id, goal, route_id = round_state.get("round_id"), round_state.get("search_goal"), round_state.get("gap_route_id")
+    task_key = round_state.get("web_search_task_key")
+    task = state.get("tasks", {}).get(task_key)
+    attempts = task.get("attempts") if isinstance(task, Mapping) else None
+    latest = attempts[-1] if isinstance(attempts, list) and attempts else None
+    if (round_state.get("source") != "web" or goal not in WEB.GOALS
+            or round_state.get("retrieval_contract_version") != 1
+            or task_key != _web_task_key(goal, route_id)
+            or not isinstance(task, Mapping) or task.get("agent") != "search"
+            or task.get("search_source") not in {"web", "web_search"}
+            or task.get("status") != "interrupted" or task.get("selected_attempt") is not None
+            or task.get("round_id") != round_id or task.get("web_search_round_id") != round_id
+            or not isinstance(latest, Mapping) or latest.get("status") != "interrupted"
+            or latest.get("round_id") != round_id or latest.get("search_goal") != goal
+            or latest.get("search_source") != "web" or latest.get("retrieval_contract_version") != 1
+            or latest.get("prelaunch_failure") is None):
+        raise ValueError("WebSearch running-round retry requires its exact checked prelaunch interruption")
+    failure = STATE.validate_prelaunch_v7_failure(state_path, state, task_key, task, latest)
+    V7.validate_frozen_io(Path(state_path).parent, state, latest)
+    executor = payload.get("executor", {})
+    if isinstance(executor, Mapping) and executor.get("execution_id") == failure["execution_id"]:
+        raise ValueError("pre-launch retry requires a fresh execution_id")
+    _hard, defaults = _policy(state)
+    retry_limit = defaults.get("retry_limit", 3)
+    if type(retry_limit) is not int or retry_limit < 1 or len(attempts) >= retry_limit:
+        raise ValueError("WebSearch retry limit reached")
+    owner = (state.get("web_search_loops", {}).get("novelty_search") if goal == "novelty_search"
+             else state.get("gap_source_routes", {}).get(route_id))
+    if (not isinstance(owner, Mapping)
+            or (goal == "novelty_search" and (owner.get("status") != "running" or owner.get("round_id") != round_id))
+            or (goal == "gap_search" and (
+                owner.get("web_round_id") != round_id or owner.get("source_progress", {}).get("web") != "running"))
+            or any(round_state.get(field) is not None for field in ("result_file", "result_sha256", "outcome"))
+            or any(isinstance(candidate, Mapping) and candidate.get("source_round_id") == round_id
+                   for candidate in state.get("coordination", {}).get("candidates", {}).values())):
+        raise ValueError("WebSearch prelaunch retry differs from its active business round or downstream evidence")
+
+
 def derive_start(state_path: Path, state: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any]:
     """Freeze Web Search IO and return the atomic round-start operations."""
     root = Path(state_path).parent
     round_id = payload.get("round_id")
     rounds = state.get("web_search_rounds")
     round_state = rounds.get(round_id) if isinstance(rounds, Mapping) else None
-    if not isinstance(round_state, Mapping) or round_state.get("status") != "registered":
+    if not isinstance(round_state, Mapping) or round_state.get("status") not in {"registered", "running"}:
         raise ValueError("WebSearch start requires a registered unstarted Web round")
     goal, route_id = round_state.get("search_goal"), round_state.get("gap_route_id")
     task_key = round_state.get("web_search_task_key")
     if payload.get("agent") != "search" or payload.get("task_key", task_key) != task_key:
         raise ValueError("WebSearch start task_key/role differs from registered round")
+    if round_state.get("status") == "running":
+        _validate_prelaunch_round_retry(state_path, state, round_state, payload)
     hard, _defaults = _policy(state)
     order = round_state.get("source_order")
     if not isinstance(order, list) or len(order) != 3 or set(order) != {"patent", "paper", "web"}:
