@@ -767,6 +767,15 @@ def _screen_batch_preview(
         raise ValueError(f"Screen selected candidate batch is invalid: {exc}") from exc
 
 
+def _require_open_source_round(state: Mapping[str, Any], agent: str, round_id: object) -> None:
+    if agent not in {"search", "paper"}:
+        return
+    source_rounds = state.get("paper_rounds" if agent == "paper" else "rounds", {})
+    source_round = source_rounds.get(round_id) if isinstance(source_rounds, Mapping) else None
+    if isinstance(source_round, Mapping) and source_round.get("status") not in {"registered", "running"}:
+        raise ValueError("source round is terminal; register a new round before starting Search or Paper")
+
+
 def start(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
     state = _read(state_path)
     _v7(state)
@@ -777,10 +786,7 @@ def start(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
     web_start = _web_adapter().derive_start(state_path, state, payload) if isinstance(web_round, Mapping) else None
     task_key = web_start["task_key"] if web_start is not None else _task_key(agent, payload)
     if agent in {"search", "paper"} and web_start is None:
-        source_rounds = state.get("paper_rounds" if agent == "paper" else "rounds", {})
-        source_round = source_rounds.get(payload.get("round_id"))
-        if isinstance(source_round, Mapping) and source_round.get("status") not in {"registered", "running"}:
-            raise ValueError("source round is terminal; register a new round before starting Search or Paper")
+        _require_open_source_round(state, agent, payload.get("round_id"))
     task = state.get("tasks", {}).get(task_key)
     attempt_id = _next_attempt_id(task)
     family = task_key.replace(":", "_")
@@ -3187,6 +3193,8 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
         task = state.get("tasks", {}).get(task_key)
         if not isinstance(task, dict) or not isinstance(task.get("selected_attempt"), str):
             raise ValueError("reopen_selection requires one selected task")
+        if task.get("search_source") not in {"web", "web_search"}:
+            _require_open_source_round(state, task.get("agent"), task.get("paper_round_id", task.get("round_id")))
         if any(item.get("task_key") == task_key for item in state.get("running_tasks", []) if isinstance(item, dict)):
             raise ValueError("selected task still has a running marker")
         old_attempt = task["selected_attempt"]
@@ -3196,6 +3204,8 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             current_task = current.get("tasks", {}).get(task_key)
             if not isinstance(current_task, dict) or current_task.get("selected_attempt") != old_attempt:
                 raise ValueError("selected task changed before reopen")
+            if current_task.get("search_source") not in {"web", "web_search"}:
+                _require_open_source_round(current, current_task.get("agent"), current_task.get("paper_round_id", current_task.get("round_id")))
             return [
                 {"op": "replace", "path": f"/tasks/{token}/selected_attempt", "value": None},
                 {"op": "replace", "path": f"/tasks/{token}/status", "value": "reopened"},

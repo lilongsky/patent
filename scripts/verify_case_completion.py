@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only, case-level acceptance for a new contract-6 workflow.
+"""Read-only, case-level acceptance for a contract-6 or contract-7 workflow.
 
 ``validate_workflow_contract.py`` remains the authoritative per-file and
 cross-file validator.  This module adds the final semantic gate that the
@@ -194,6 +194,324 @@ def _check_result_hash(attempt: Mapping[str, Any], path: Path, audit: _Audit, la
         audit.passed("RESULT_HASH", f"{label}: registered result hash matches output bytes")
 
 
+def _successful_recovery_successor(
+    root: Path, state: dict[str, Any], task_key: str,
+    task: dict[str, Any], interrupted: dict[str, Any],
+) -> str | None:
+    """Use only a later, strictly validated selected business result.
+
+    The caller additionally requires the complete workspace business validator
+    to pass. Hashes, exact identity and current frozen inputs are rechecked here
+    so a terminal status or completion message is never sufficient evidence.
+    """
+    selected = task.get("selected_attempt")
+    if not isinstance(selected, str) or task.get("status") not in TERMINAL_ATTEMPT_STATUSES:
+        return None
+    attempts = task.get("attempts", [])
+    matches = [item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == selected]
+    if len(matches) != 1:
+        return None
+    successor = matches[0]
+    updater = VALIDATOR.STATE_UPDATER
+    old_id = updater.ATTEMPT_ID_RE.fullmatch(interrupted.get("attempt_id", ""))
+    new_id = updater.ATTEMPT_ID_RE.fullmatch(selected)
+    if (old_id is None or new_id is None or int(new_id.group(1)) <= int(old_id.group(1))
+            or successor.get("contract_version") != 7
+            or successor.get("status") not in TERMINAL_ATTEMPT_STATUSES):
+        return None
+    updater.WORKFLOW_V7.validate_frozen_io(root, state, successor)
+    snapshot = updater.REPLY_SECURITY.read_relative(root, successor.get("output_file"), "selected recovery successor")
+    if snapshot.digest != successor.get("result_sha256"):
+        raise ValueError("selected recovery successor result hash differs from its registered bytes")
+    if task.get("agent") == "report":
+        errors: list[str] = []
+        VALIDATOR.validate_report_markdown(snapshot.path, errors, state=state, task_dir=root, strict=True)
+        if errors:
+            raise ValueError("selected recovery Report failed strict validation: " + errors[0])
+    else:
+        result = json.loads(snapshot.data.decode("utf-8"))
+        if (not isinstance(result, dict) or result.get("task_key") != task_key
+                or result.get("attempt_id") != selected):
+            raise ValueError("selected recovery successor result identity differs from its registration")
+        status = result.get("status")
+        successful = status == ("success" if task.get("agent") == "fetch" else "completed")
+        if task.get("agent") == "search" and status == "partial" and result.get("outcome") == "accepted":
+            successful = True
+        if not successful:
+            raise ValueError("selected recovery successor is not a successful business result")
+    return selected
+
+
+def _automatic_paper_failure_recovery(
+    root: Path, state: dict[str, Any], task_key: str,
+    task: dict[str, Any], interrupted: dict[str, Any],
+) -> str | None:
+    """Recheck the existing typed Paper failure's automatic source closure.
+
+    This is called only after the interrupted registration's complete pure
+    pre-launch proof passes. It does not make the failed result selectable or
+    count it as coverage, and it does not invent an explicit close decision.
+    """
+    attempts = task.get("attempts", [])
+    terminal = attempts[-1] if isinstance(attempts, list) and attempts else None
+    if (task.get("agent") != "paper" or task.get("status") != "failed"
+            or task.get("selected_attempt") is not None or not isinstance(terminal, dict)
+            or terminal.get("status") != "failed" or terminal.get("result_sha256") is None):
+        return None
+    updater = VALIDATOR.STATE_UPDATER
+    round_id = interrupted.get("paper_round_id")
+    round_state = state.get("paper_rounds", {}).get(round_id)
+    old_id = updater.ATTEMPT_ID_RE.fullmatch(interrupted.get("attempt_id", ""))
+    terminal_name = terminal.get("attempt_id")
+    terminal_id = updater.ATTEMPT_ID_RE.fullmatch(terminal_name) if isinstance(terminal_name, str) else None
+    positions = [index for index, item in enumerate(attempts) if isinstance(item, dict)
+                 and item.get("attempt_id") in {interrupted.get("attempt_id"), terminal.get("attempt_id")}]
+    if (not isinstance(round_state, dict) or round_state.get("source") != "paper"
+            or round_state.get("status") != "failed" or round_state.get("paper_task_key") != task_key
+            or task_key != f"paper:{round_id}" or task.get("paper_round_id") != round_id
+            or terminal.get("contract_version") != 7 or terminal.get("paper_round_id") != round_id
+            or old_id is None or terminal_id is None or int(terminal_id.group(1)) <= int(old_id.group(1))
+            or len(positions) != 2 or attempts[positions[0]] is not interrupted or positions[-1] != len(attempts) - 1):
+        raise ValueError("automatic Paper closure is not the later exact failure of this pre-launch source")
+    ending = terminal.get("execution_ended")
+    executor = terminal.get("executor")
+    if (not isinstance(ending, dict) or ending.get("status") != "stopped"
+            or not isinstance(executor, dict) or terminal.get("prelaunch_failure") is not None):
+        raise ValueError("automatic Paper closure lacks a checked terminal execution")
+    _attempt_dir, _output = updater.REPLY_SECURITY.validate_root_selected_attempt(
+        root, task_key, terminal["attempt_id"], terminal.get("attempt_dir"), terminal.get("output_file"),
+        label="automatic Paper service failure",
+    )
+    updater.WORKFLOW_V7.validate_frozen_io(root, state, terminal, require_current_selection=False)
+    official = updater.REPLY_SECURITY.read_relative(root, terminal["output_file"], "automatic Paper failure result")
+    result = updater.REPLY_SECURITY.parse_json(official, "automatic Paper failure result")
+    goal = round_state.get("search_goal")
+    if (official.digest != terminal["result_sha256"] or not isinstance(result, dict)
+            or result.get("status") != "failed_mcp_unavailable"
+            or not isinstance(result.get("error"), dict) or result["error"].get("code") != "failed_mcp_unavailable"
+            or result.get("task_id") != state.get("task_id") or result.get("task_key") != task_key
+            or result.get("attempt_id") != terminal["attempt_id"] or result.get("round_id") != round_id
+            or result.get("paper_search_goal") != goal
+            or result.get("input_manifest") != [{"path": item.get("path"), "sha256": item.get("sha256")}
+                                               for item in terminal["selected_inputs"]]
+            or any(type(result.get(field)) is not int or result[field] != 0
+                   for field in ("candidate_count", "doi_present_count", "doi_missing_count"))
+            or any(record.get(field) != 1 for record in (terminal, result)
+                   for field in ("paper_call_ledger_version", "paper_call_capture_version"))):
+        raise ValueError("automatic Paper closure result differs from its typed zero-call failure")
+    receipts = terminal.get("paper_evidence_artifacts")
+    if (not isinstance(receipts, list) or not receipts or receipts != result.get("evidence_manifest")
+            or any(not isinstance(item, dict) or set(item) != {"path", "sha256"} for item in receipts)):
+        raise ValueError("automatic Paper closure lacks its exact registered capture evidence")
+    paths = [item["path"] for item in receipts]
+    if (terminal.get("artifact_files") != paths
+            or any(not isinstance(path, str) or not path.startswith(terminal["attempt_dir"] + "/") for path in paths)
+            or len(paths) != len(set(paths))):
+        raise ValueError("automatic Paper closure capture is not unique and attempt-local")
+    for receipt in receipts:
+        if updater.REPLY_SECURITY.read_relative(root, receipt["path"], "automatic Paper failure capture").digest != receipt["sha256"]:
+            raise ValueError("automatic Paper closure capture bytes changed")
+    errors: list[str] = []
+    VALIDATOR._validate_stage_result(
+        "paper", task_key, result, official.path, errors, new_profile=True,
+        task_dir=root, expected_cutoff=state.get("prior_art_cutoff_date"),
+    )
+    VALIDATOR._validate_paper_call_ledger(
+        root, _attempt_dir, official.path, task_key, terminal["attempt_id"], terminal, result, errors,
+    )
+    if errors:
+        raise ValueError("automatic Paper service failure failed validation: " + errors[0])
+    ledger_path = result["call_ledger"]["result_file"]
+    ledger = updater.REPLY_SECURITY.parse_json(
+        updater.REPLY_SECURITY.read_relative(root, ledger_path, "automatic Paper failure ledger"),
+        "automatic Paper failure ledger",
+    )
+    if ledger.get("entries") != [] or any(type(value) is not int or value != 0 for value in result["api_calls"].values()):
+        raise ValueError("automatic Paper service failure must prove zero provider calls")
+    if (any(type(terminal.get(field)) is not int or terminal[field] != 0
+            for field in ("provider_calls_used", "provider_calls_accounted"))
+            or type(round_state.get("provider_calls_used")) is not int or round_state["provider_calls_used"] != 0):
+        raise ValueError("automatic Paper service failure lost its zero-call settlement")
+    for owner in (terminal, round_state):
+        for field in ("provider_calls_used", "provider_calls_accounted", "provider_calls_unresolved", "attempts_used", "completed_substantive_rounds"):
+            if field in owner and (type(owner[field]) is not int or owner[field] != 0):
+                raise ValueError("automatic Paper service failure has nonzero or unknown accounting")
+    allowance = terminal.get("provider_calls_remaining")
+    if allowance is not None and (type(allowance) is not int or allowance < 0
+                                  or terminal.get("role_io", {}).get("provider_calls_remaining") != allowance):
+        raise ValueError("automatic Paper service failure allowance differs from its registered role IO")
+    # The formal zero-ledger writer adds no unresolved balance for this
+    # attempt. Other attempts' legitimate reservations remain untouched.
+    updater.V7_BUDGET.unresolved_reservations(state)
+    decisions = state.get("coordination", {}).get("decisions", [])
+    prelaunch_decisions = [index for index, item in enumerate(decisions) if isinstance(item, dict)
+                          and item.get("kind") == "end_prelaunch_execution" and item.get("task_key") == task_key
+                          and item.get("attempt_id") == interrupted["attempt_id"]
+                          and item.get("failure_signature") == interrupted.get("failure_signature")]
+    if len(prelaunch_decisions) != 1:
+        raise ValueError("automatic Paper closure lost its exact pre-launch terminalization decision")
+    if any(isinstance(item, dict) and item.get("kind") == "close_paper_round" and item.get("round_id") == round_id for item in decisions):
+        raise ValueError("automatic Paper service failure cannot replace an explicit source-closure receipt")
+    if executor.get("mode") == "coordinator":
+        reason = ending.get("reason")
+        if (ending.get("evidence") != "local coordinator execution ended"
+                or ending.get("failure_code") != "failed_mcp_unavailable"
+                or ending.get("provider_calls_not_started") is not False
+                or not isinstance(reason, str) or not reason.strip()
+                or ending.get("result_file") != terminal["output_file"] or ending.get("result_sha256") != official.digest
+                or terminal.get("recovery_marker") is not None
+                or any(field in record for record in (terminal, executor, ending) for field in updater.RUNTIME_BINDING_FIELDS)):
+            raise ValueError("automatic Paper closure local ending is inconsistent")
+        path, evidence_sha = ending.get("evidence_path"), ending.get("evidence_sha256")
+        if (path is None) != (evidence_sha is None):
+            raise ValueError("automatic Paper closure local evidence path/hash must be paired")
+        if path is not None and updater.REPLY_SECURITY.read_relative(root, path, "automatic Paper local ending evidence").digest != evidence_sha:
+            raise ValueError("automatic Paper closure local evidence bytes changed")
+        signature = hashlib.sha256(json.dumps({
+            "failure_code": "failed_mcp_unavailable", "provider_calls_not_started": False,
+            "evidence_sha256": evidence_sha, "result_sha256": official.digest,
+            "reason": reason if evidence_sha is None else None,
+        }, sort_keys=True).encode("utf-8")).hexdigest()
+        local_decisions = [item for item in decisions if isinstance(item, dict) and item.get("kind") == "end_local_execution"
+                           and item.get("task_key") == task_key and item.get("attempt_id") == terminal["attempt_id"]]
+        if (len(local_decisions) != 1 or local_decisions[0].get("terminal_status") != "failed"
+                or local_decisions[0].get("failure_signature") != signature
+                or local_decisions[0].get("provider_calls_not_started") is not False
+                or local_decisions[0].get("reason") != reason):
+            raise ValueError("automatic Paper closure lacks its exact local termination decision")
+        if prelaunch_decisions[0] >= next(index for index, item in enumerate(decisions) if item is local_decisions[0]):
+            raise ValueError("automatic Paper closure termination precedes the pre-launch registration")
+    elif executor.get("mode") == "specialist":
+        marker = terminal.get("recovery_marker")
+        runtime_id, generation = terminal.get("runtime_task_id"), terminal.get("runtime_generation")
+        if (ending.get("evidence") != "explicit_runtime_terminalization"
+                or not isinstance(runtime_id, str) or not runtime_id or type(generation) is not int or generation < 1
+                or ending.get("runtime_task_id") != runtime_id or ending.get("runtime_generation") != generation
+                or not isinstance(marker, dict) or marker.get("status") != "running"
+                or marker.get("task_key") != task_key or marker.get("agent") != "paper"
+                or marker.get("runtime_task_id") != runtime_id or marker.get("runtime_generation") != generation
+                or any(marker.get(field) != terminal.get(field) for field in (
+                    "attempt_id", "attempt_dir", "output_file", "input_files", "contract_version", "executor",
+                ))):
+            raise ValueError("automatic Paper closure native ending differs from its exact runtime binding")
+        signature = hashlib.sha256(json.dumps({
+            "status": "failed", "result_sha256": official.digest, "validation_rejection": None,
+        }, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    else:
+        raise ValueError("automatic Paper closure has no recognized execution owner")
+    if terminal.get("failure_signature") != signature:
+        raise ValueError("automatic Paper closure terminal failure_signature is invalid")
+    loop = state.get("paper_search_loops", {}).get(goal)
+    if not isinstance(loop, dict):
+        raise ValueError("automatic Paper closure lost its source loop")
+    if loop.get("round_id") == round_id:
+        if (loop.get("status") != "failed" or loop.get("termination_reason") != "failed_mcp_unavailable"
+                or loop.get("coverage_complete") is not False):
+            raise ValueError("automatic Paper closure source effect must disclose failure without coverage")
+    else:
+        newer = state.get("paper_rounds", {}).get(loop.get("round_id"))
+        if (not isinstance(newer, dict) or newer.get("source") != "paper" or newer.get("search_goal") != goal
+                or newer.get("status") not in {"completed", "failed", "blocked", "abandoned"}
+                or loop.get("status") not in TERMINAL_LOOP_STATUSES):
+            raise ValueError("automatic Paper closure loop was replaced by unresolved source work")
+    route_id = round_state.get("gap_route_id")
+    if route_id is not None:
+        route = state.get("gap_source_routes", {}).get(route_id)
+        advances = [item for item in decisions if isinstance(item, dict) and item.get("kind") == "advance_gap_route"
+                    and item.get("gap_route_id") == route_id and item.get("source") == "paper" and item.get("round_id") == round_id]
+        if (not isinstance(route, dict) or route.get("source_progress", {}).get("paper") != "failed"
+                or len(advances) != 1 or any(advances[0].get(field) != expected for field, expected in (
+                    ("source_status", "failed"), ("task_key", task_key), ("attempt_id", terminal["attempt_id"]),
+                    ("result_file", terminal["output_file"]), ("result_sha256", official.digest),
+                ))):
+            raise ValueError("automatic Paper closure gap transition differs from its failure receipt")
+    tasks = state.get("tasks", {})
+    related = {key: item for key, item in tasks.items() if isinstance(item, dict)
+               and item.get("agent") in {"paper", "pscreen"} and item.get("paper_round_id", item.get("round_id")) == round_id}
+    if (set(related) != {task_key} or any(item.get("status") == "running" for item in attempts)
+            or any(isinstance(item, dict) and item.get("task_key") in related for item in state.get("running_tasks", []))
+            or any(isinstance(item, dict) and item.get("source_round_id") == round_id
+                   for item in state.get("coordination", {}).get("candidates", {}).values())
+            or any(isinstance(item, dict) and (item.get("source_round_id") == round_id
+                   or isinstance(item.get("source"), dict) and item["source"].get("source_round_id") == round_id)
+                   for item in state.get("documents", {}).values())):
+        raise ValueError("automatic Paper service failure conflicts with live or downstream source work")
+    return str(round_id)
+
+
+def _closed_source_recovery(
+    root: Path, state: dict[str, Any], task_key: str,
+    task: dict[str, Any], attempt: dict[str, Any], *, prelaunch_proven: bool,
+) -> str | None:
+    source = "patent" if task.get("agent") == "search" and task.get("search_source") == "patent" else "paper" if task.get("agent") == "paper" else None
+    if source is None:
+        return None
+    round_id = attempt.get("paper_round_id", attempt.get("round_id"))
+    bucket = "rounds" if source == "patent" else "paper_rounds"
+    round_state = state.get(bucket, {}).get(round_id)
+    if not isinstance(round_state, dict) or round_state.get("status") != "failed":
+        return None
+    kind = "close_round" if source == "patent" else "close_paper_round"
+    decisions = state.get("coordination", {}).get("decisions", [])
+    matches = [item for item in decisions if isinstance(item, dict)
+               and item.get("kind") == kind and item.get("round_id") == round_id
+               and item.get("source_status") == "failed"
+               and isinstance(item.get("terminal_receipt"), dict)
+               and item["terminal_receipt"].get("task_key") == task_key]
+    if len(matches) != 1:
+        raise ValueError("interrupted source lacks one exact checked source-closure decision")
+    receipt = matches[0]["terminal_receipt"]
+    if receipt.get("attempt_id") != attempt.get("attempt_id") and not prelaunch_proven:
+        return None
+    if prelaunch_proven:
+        updater = VALIDATOR.STATE_UPDATER
+        old_id = updater.ATTEMPT_ID_RE.fullmatch(attempt.get("attempt_id", ""))
+        receipt_id = receipt.get("attempt_id")
+        terminal_id = updater.ATTEMPT_ID_RE.fullmatch(receipt_id) if isinstance(receipt_id, str) else None
+        attempts = task.get("attempts", [])
+        positions = [index for index, item in enumerate(attempts)
+                     if isinstance(item, dict) and item.get("attempt_id") in {attempt.get("attempt_id"), receipt_id}]
+        if (old_id is None or terminal_id is None or int(terminal_id.group(1)) < int(old_id.group(1))
+                or (receipt_id != attempt.get("attempt_id") and (
+                    len(positions) != 2 or attempts[positions[0]].get("attempt_id") != attempt.get("attempt_id")
+                ))):
+            raise ValueError("checked source closure must follow the interrupted pre-launch registration")
+    # An earlier no-invocation registration may be resolved by a later checked
+    # failure closure of this same source task; the terminal receipt still
+    # identifies the actual latest attempt and is never rewritten to the old ID.
+    VALIDATOR.GAP.validate_no_output_source_terminal(root, state, source, round_id, receipt, closed_round=True)
+    return str(round_id)
+
+
+def _resolved_interruption(
+    root: Path, state: dict[str, Any], task_key: str,
+    task: dict[str, Any], attempt: dict[str, Any], audit: _Audit, *, base_valid: bool,
+) -> bool:
+    if not base_valid or state.get("contract_version") != 7 or attempt.get("contract_version") != 7:
+        return False
+    try:
+        prelaunch = attempt.get("prelaunch_failure") is not None
+        if prelaunch:
+            VALIDATOR.STATE_UPDATER.validate_prelaunch_v7_failure_proof(
+                root / "workflow_state.json", state, task_key, task, attempt,
+            )
+            successor = _successful_recovery_successor(root, state, task_key, task, attempt)
+            if successor is not None:
+                audit.passed("RECOVERY_HISTORY", f"{task_key}/{attempt['attempt_id']}: checked pre-launch history resolved by selected {successor}")
+                return True
+            automatic_round = _automatic_paper_failure_recovery(root, state, task_key, task, attempt)
+            if automatic_round is not None:
+                audit.passed("RECOVERY_HISTORY", f"{task_key}/{attempt['attempt_id']}: checked pre-launch history resolved by typed Paper failure {automatic_round}")
+                return True
+        closed_round = _closed_source_recovery(root, state, task_key, task, attempt, prelaunch_proven=prelaunch)
+        if closed_round is not None:
+            audit.passed("RECOVERY_HISTORY", f"{task_key}/{attempt['attempt_id']}: checked interruption resolved by source closure {closed_round}")
+            return True
+    except (ValueError, OSError, UnicodeError) as exc:
+        audit.failed("RECOVERY_HISTORY", str(exc), f"workflow_state.json/tasks/{task_key}/attempts")
+    return False
+
+
 def _check_state_quiescence(
     root: Path, state: Mapping[str, Any], audit: _Audit, *, base_valid: bool,
 ) -> None:
@@ -234,15 +552,25 @@ def _check_state_quiescence(
         if not isinstance(task, dict):
             audit.failed("TASKS", f"task {task_key!r} must be an object", f"workflow_state.json/tasks/{task_key}")
             continue
-        if task.get("status") in ACTIVE_STATUSES:
-            active.append(f"{task_key}:task={task.get('status')}")
         attempts = task.get("attempts")
         if not isinstance(attempts, list):
+            if task.get("status") in ACTIVE_STATUSES:
+                active.append(f"{task_key}:task={task.get('status')}")
             continue
+        interruptions = [item for item in attempts if isinstance(item, dict) and item.get("status") == "interrupted"]
+        resolved = {item.get("attempt_id") for item in interruptions
+                    if _resolved_interruption(root, dict(state), task_key, task, item, audit, base_valid=base_valid)}
+        if task.get("status") in ACTIVE_STATUSES and not (
+            task.get("status") == "interrupted" and interruptions
+            and all(item.get("attempt_id") in resolved for item in interruptions)
+        ):
+            active.append(f"{task_key}:task={task.get('status')}")
         for attempt in attempts:
             if not isinstance(attempt, dict):
                 continue
             status = attempt.get("status")
+            if status == "interrupted" and attempt.get("attempt_id") in resolved:
+                continue
             if status in ACTIVE_STATUSES or status == "interrupted":
                 active.append(f"{task_key}/{attempt.get('attempt_id')}:attempt={status}")
         selected = task.get("selected_attempt")
@@ -708,7 +1036,7 @@ def _write_receipt(path: Path, receipt: Mapping[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Read-only final acceptance for one contract-6 patent case")
+    parser = argparse.ArgumentParser(description="Read-only final acceptance for one contract-6 or contract-7 patent case")
     parser.add_argument("--task", type=Path, required=True, help="absolute task workspace")
     parser.add_argument("--json", action="store_true", help="print one machine-readable result")
     parser.add_argument(

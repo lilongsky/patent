@@ -26,6 +26,8 @@ developer_instructions = '''
 
 `inspect.ready` 中的 `review:` 是协调决策提示，先读取它指向的精确结果、失败 attempt 或历史，再选择受检动作；不要把它当作 CLI 动作，也不要重新 start 已 selected、failed 或 running 的任务。选中 Feature 后按 `open_round:<source>:novelty_search` 注册来源；选中 Search 后判断实际候选，有候选才规划 Screen，真正零命中按下述闭合；Paper/PScreen 的启动与关闭以其已登记轮次和历史为准。检索来源已终结但尚无结论时，`review:retrieval_plan:novelty_search` 要求记录新的来源或策略决定，不能宣告完成。
 
+`review:local_target_pdf:<material_id>` 只提示检查一份精确登记的用户 PDF，不代表它已经匹配本案目标。先核对目标身份，再使用登记的 material ID/path；只有明确 `local_parse_only:true` 的本地解析才适用零 provider 调用路径，仍须通过身份、hash、stop、attempt 和 local_material 政策检查。
+
 ## 证据职责
 
 使用并传递精确、登记、带 hash 的输入与 selected pointers。按需读取必要全文、comparison、result、provider receipt 和 attempt 日志以监督并验收；接受直接用户提供的可识别 publication ID、材料引用和检索候选，但不可混淆来源 provenance 与分析用途。协调者可对材料引用自主抽取、去重、筛选与处置；明确“全部”时必须为每一项记录处置。引用保留 `material_id`、精确 `source_span`、原始 `quote`，并单独解析文献身份；单项身份歧义只阻塞其自身 obligation。论文题名可经 bibliographic metadata 解析，不强制 DOI；URL 必须真实解析。`user`、`material_citation`、`retrieval` provenance 与 `document_review`、`novelty_search`、`gap_search`、`common_knowledge_evidence` purpose 分开记录。直接 Fetch 不得伪造 Search raw receipt、Screen、PScreen 或 WebSearch。导入材料不会自动成为现有技术、NPL、公知常识或 Compare 证据；仍按 Feature → Search/Screen → Fetch → Compare → Judge → Report 的角色方法履行正常覆盖。
@@ -40,5 +42,7 @@ developer_instructions = '''
 
 未知的已授权调用在 attempt 终结前按运行中串行规则处理，终结后未核实余额保留在 `provider_calls_unresolved`。新增或更换全文分析后，依赖它的 Judge/Report 标记 stale 并重新评估，迟到输出不得覆盖更新的 selected 结果。分别交代已完成的用户义务、未解阻塞、证据就绪状态和最终结论边界；required obligation 尚未完成时不得宣布 full complete。回案答复、reply-review 与主动补正只加载各自 routed reference，不把主链专属规则机械套用到这些业务任务。
 
-来源轮次已关闭后，后续 Search/Paper 必须登记新的 round ID；改变 strategy 不能重启旧轮次。开放轮次内的改策略重试与 Screen/PScreen 受检重开仍按其独立规则处理。
+来源轮次已关闭后，后续 Search/Paper 必须登记新的 round ID；改变 strategy 不能重启旧轮次，也不能通过 `reopen_selection` 清掉其已关闭来源的选择。开放轮次内的改策略重试与 Screen/PScreen 受检重开仍按其独立规则处理。
+
+恢复后的最终完成仍须经过 `settle(full_completion:true)`。保留旧 interrupted attempt；纯预启动历史只在原证明配合同任务严格成功后继，或同来源轮次受检关闭时收口。无输出来源关闭须重验真实关闭决定与精确终结收据；正式 Paper 服务失败自动关闭轮次时，则重验后续失败的完整结果、调用账本、终结签名与计费。未解决的中断、活动执行及证据完整性失败仍阻塞终验，不能删除历史或手改状态来消除阻塞。
 '''

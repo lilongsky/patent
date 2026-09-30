@@ -1744,6 +1744,7 @@ def _next_source_block(state: Mapping[str, Any], source: str) -> str | None:
 def _terminal_failure_receipt(
     root: Path, state: Mapping[str, Any], route_id: str | None, source: str, round_id: str,
     receipt: Mapping[str, Any] | None, terminal_status: str,
+    *, closed_no_output_round: bool = False,
 ) -> tuple[str, str, int] | None:
     if not isinstance(receipt, Mapping):
         raise ValueError("failed/blocked gap source requires its exact official failure receipt")
@@ -1794,25 +1795,11 @@ def _terminal_failure_receipt(
         if (terminal_status != "failed" or task.get("agent") != role
                 or (source == "patent" and task.get("search_source") != "patent")
                 or round_state.get("search_task_key" if source == "patent" else "paper_task_key") != task_key
-                or round_state.get("status") not in {"registered", "running"}
+                or round_state.get("status") not in ({"failed"} if closed_no_output_round else {"registered", "running"})
                 or actual_status not in {"failed", "interrupted"} or task.get("status") != actual_status
                 or not isinstance(attempts, list) or attempts[-1] is not attempt
                 or attempt.get("result_sha256") is not None):
             raise ValueError(f"no-output {label} failure receipt requires the latest terminal attempt")
-        try:
-            _attempt_dir, _output = REPLY_SECURITY.validate_root_selected_attempt(
-                root, task_key, attempt_id, attempt.get("attempt_dir"), attempt.get("output_file"),
-                label=f"failed {label}",
-            )
-            with REPLY_SECURITY.open_parent(root, attempt["output_file"], create=False) as (parent_fd, leaf):
-                try:
-                    os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    pass
-                else:
-                    raise ValueError(f"no-output {label} failure cannot hide an official {role.title()} result")
-        except (OSError, REPLY_SECURITY.SecurityError) as exc:
-            raise ValueError(f"failed {label} output or frozen inputs are invalid") from exc
         signature = attempt.get("failure_signature")
         signature_receipt = "failure_signature" in receipt
         if signature_receipt and (not isinstance(signature, str) or len(signature) != 64
@@ -1825,7 +1812,10 @@ def _terminal_failure_receipt(
             if actual_status != "interrupted" or not signature_receipt:
                 raise ValueError("prelaunch source closure requires its interrupted attempt signature")
             updater = _module("workflow_v7_gap_prelaunch_state", "update_workflow_state.py")
-            updater.validate_prelaunch_v7_failure(root / "workflow_state.json", state, task_key, task, attempt)
+            try:
+                updater.validate_prelaunch_v7_failure(root / "workflow_state.json", state, task_key, task, attempt)
+            except (OSError, updater.REPLY_SECURITY.SecurityError) as exc:
+                raise ValueError(f"failed {label} prelaunch paths are invalid") from exc
             expected_signature = signature
             no_call_proven = True
         elif mode == "coordinator" and isinstance(ending, Mapping) and ending.get("evidence") == "local coordinator execution ended":
@@ -1885,6 +1875,24 @@ def _terminal_failure_receipt(
             no_call_proven = False
         else:
             raise ValueError("failed Patent Search lacks a validated local ending or native termination")
+        if attempt.get("prelaunch_failure") is None:
+            # Only the complete checked pre-launch proof permits a missing
+            # registration directory. Ordinary endings still require its
+            # trusted output parent and cannot hide an existing result.
+            try:
+                _attempt_dir, _output = REPLY_SECURITY.validate_root_selected_attempt(
+                    root, task_key, attempt_id, attempt.get("attempt_dir"), attempt.get("output_file"),
+                    label=f"failed {label}",
+                )
+                with REPLY_SECURITY.open_parent(root, attempt["output_file"], create=False) as (parent_fd, leaf):
+                    try:
+                        os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise ValueError(f"no-output {label} failure cannot hide an official {role.title()} result")
+            except (OSError, REPLY_SECURITY.SecurityError) as exc:
+                raise ValueError(f"failed {label} output or frozen inputs are invalid") from exc
         if signature != expected_signature:
             raise ValueError("failed Patent Search failure_signature is not the recorded termination signature")
         artifacts = attempt.get("retrieval_artifacts", []) if source == "patent" else attempt.get("paper_evidence_artifacts", [])
@@ -1973,6 +1981,7 @@ def _terminal_failure_receipt(
 def validate_no_output_source_terminal(
     root: Path, state: Mapping[str, Any], source: str, round_id: str,
     receipt: Mapping[str, Any] | None,
+    *, closed_round: bool = False,
 ) -> None:
     """Recheck a failed/cancelled Search or Paper without altering its ledger."""
     if source not in {"patent", "paper"} or not isinstance(receipt, Mapping) or set(receipt) not in (
@@ -1982,7 +1991,40 @@ def validate_no_output_source_terminal(
         raise ValueError("no-output source closure requires its exact terminal receipt")
     round_state = _round_state(state, source, round_id)
     route_id = round_state.get("gap_route_id") if isinstance(round_state, Mapping) else None
-    _terminal_failure_receipt(root, state, route_id, source, round_id, receipt, "failed")
+    if closed_round:
+        kind = "close_round" if source == "patent" else "close_paper_round"
+        decisions = state.get("coordination", {}).get("decisions", [])
+        matches = [item for item in decisions if isinstance(item, Mapping)
+                   and item.get("kind") == kind and item.get("round_id") == round_id] if isinstance(decisions, list) else []
+        if (not isinstance(round_state, Mapping) or round_state.get("source") != source
+                or round_state.get("status") != "failed" or len(matches) != 1
+                or matches[0].get("source_status") != "failed"
+                or matches[0].get("terminal_receipt") != dict(receipt)
+                or not isinstance(matches[0].get("reason"), str) or not matches[0]["reason"].strip()):
+            raise ValueError("closed no-output source requires its unique recorded failed closure and exact receipt")
+        if route_id is not None:
+            route = state.get("gap_source_routes", {}).get(route_id)
+            if (not isinstance(route, Mapping)
+                    or route.get("source_progress", {}).get(source) != "failed"):
+                raise ValueError("closed no-output gap source differs from its failed route progress")
+        role = "search" if source == "patent" else "paper"
+        downstream = "screen" if source == "patent" else "pscreen"
+        tasks = state.get("tasks", {})
+        keys = {key for key, task in tasks.items() if isinstance(task, Mapping)
+                and task.get("agent") in {role, downstream}
+                and task.get("paper_round_id", task.get("round_id")) == round_id}
+        if (any(tasks[key].get("agent") == downstream or tasks[key].get("status") == "running"
+                or any(isinstance(item, Mapping) and item.get("status") == "running"
+                       for item in tasks[key].get("attempts", [])) for key in keys)
+                or any(isinstance(marker, Mapping) and marker.get("task_key") in keys
+                       for marker in state.get("running_tasks", []))
+                or any(isinstance(candidate, Mapping) and candidate.get("source_round_id") == round_id
+                       for candidate in state.get("coordination", {}).get("candidates", {}).values())):
+            raise ValueError("closed no-output source has active or downstream round work")
+    _terminal_failure_receipt(
+        root, state, route_id, source, round_id, receipt, "failed",
+        closed_no_output_round=closed_round,
+    )
 
 
 def prepare_source_transition(

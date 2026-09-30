@@ -4,6 +4,8 @@
 
 The detailed `web_search_loops` / `web_search_rounds` state shape and legacy helper sequence in this reference describe the separately routed contract-6 Web fallback. Do not use those state mutations or attempt helpers for a v7 root-review case. The v7 Web entry is the `workflow_v7_web.py` adapter through [Coordinator Actions v7](coordinator-actions-v7.md): it registers a Web-specific round with `retrieval_contract_version: 1`, dispatches a Search attempt with `contract_version: 7`, and records raw Web receipts against the exact attempt. The business requirement that Web output is only a candidate lead still applies; only a selected, hash-bound URL candidate can proceed to Fetch. Follow the v7 adapter's recorded source order and retry policy rather than inferring them from this contract-6 state model.
 
+For v7, an exact checked `end_prelaunch_execution` receipt permits a fresh execution ID on the same running Web round with its frozen inputs and strategy unchanged, no live/downstream work, and available retry/attempt/provider budgets. Preserve the interrupted attempt and its proof. A native interruption or genuine provider failure cannot use this no-launch exception; typed failed Web closure retains the existing changed-strategy/new-round policy and final readiness checks.
+
 本文件是 contract 6 的网页候选来源合同。它只描述 `search` 角色使用
 `mcp__minimax__web_search` 的最后检索来源；专利、论文、Fetch、Compare、Judge
 和 Report 的主体合同仍分别见相应 reference。MiniMax 不加入

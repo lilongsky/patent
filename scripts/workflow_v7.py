@@ -311,6 +311,35 @@ def _paper_previous_round(
     ), None)
 
 
+def _local_target_pdf_review_options(state: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Suggest exact registered PDFs for identity review, without choosing one."""
+    target = state.get("target_patent")
+    if not isinstance(target, Mapping) or not isinstance(target.get("publication_number"), str) or not target["publication_number"]:
+        return []
+    materials = state.get("coordination", {}).get("materials", {})
+    if not isinstance(materials, Mapping):
+        return []
+    options: list[tuple[str, dict[str, Any]]] = []
+    for material_id, material in materials.items():
+        if (not isinstance(material_id, str) or re.fullmatch(r"[0-9a-f]{64}", material_id) is None
+                or not isinstance(material, Mapping) or material.get("material_id") != material_id
+                or material.get("sha256") != material_id or material.get("media_type") != "application/pdf"
+                or material.get("source_type") not in SOURCE_TYPES):
+            continue
+        path = material.get("path")
+        if not isinstance(path, str) or any(part in {"", ".", ".."} for part in path.split("/")):
+            continue
+        if material.get("source_type") == "retrieval" and (
+            not isinstance(material.get("source_round_id"), str) or not material["source_round_id"].strip()
+        ):
+            continue
+        options.append((material_id, {
+            "local_pdf_source": {"material_id": material_id, "path": path, "sha256": material_id},
+            "local_parse_only": True,
+        }))
+    return options
+
+
 def readiness(state: Mapping[str, Any]) -> dict[str, Any]:
     """Project legal next steps separately from user-obligation completion.
 
@@ -431,6 +460,10 @@ def readiness(state: Mapping[str, Any]) -> dict[str, Any]:
         target = tasks.get("target_patent") if isinstance(tasks, Mapping) else None
         if not isinstance(target, Mapping) or target.get("selected_attempt") is None:
             add_start("start:target_fetch", "target_patent", source="patent", provider=True)
+            if attempts_available and "local_material" not in forbidden and "target_patent" not in running_keys:
+                for material_id, local_io in _local_target_pdf_review_options(state):
+                    if not budget_rules.can_call_provider("fetch", local_io) or provider_available:
+                        ready.append(f"review:local_target_pdf:{material_id}")
         else:
             if not selected_feature:
                 add_start("start:feature", "feature")

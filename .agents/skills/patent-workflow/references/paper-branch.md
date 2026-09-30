@@ -21,6 +21,13 @@ previous H only after a prior no-output failed/abandoned round is closed and
 has no selected Paper/PScreen result or active work; existing selected history
 continues to bind the next round.
 
+A later validated `failed_mcp_unavailable` result may update the loop pointer
+after that earlier source is terminal and has no live Paper/PScreen execution.
+Its earlier round, immutable attempt evidence, and unknown call reservation
+remain intact. A completed Paper selection cannot be reopened under a terminal
+source round; register a new Paper round. PScreen re-review remains available
+through its independent checked selection-reopen path.
+
 In v7 a coordinator executing a Paper or Fetch task uses the delegated role's method, tool capability actually present in its runtime, exact dispatch inputs, result schema, and acceptance gate. The legacy restrictions below against coordinator-side AMiner fallback, OCR, identity verification, or writing an F result apply to the legacy coordinator workflow; they do not remove the coordinator's authorized role takeover. A coordinator must still use the registered v7 attempt and may not fetch, normalize, or publish evidence outside that role route.
 
 The state field names, hand-written attempt registration, and legacy `paper_doc_task` / `NPL:` chain below describe contract-6 execution. A v7 paper candidate proceeds through the returned Paper/PScreen dispatch and registered `candidate_document` Fetch route; paper identity can be resolved through bibliographic metadata, and DOI is not a universal v7 prerequisite. Do not copy legacy state updates into a v7 case.

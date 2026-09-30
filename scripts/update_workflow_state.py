@@ -3489,8 +3489,33 @@ def _v7_terminal_business_operations(
             raise ValueError("failed Paper round is not the running attempt's source")
         goal = paper_round["search_goal"]
         loop = state.get("paper_search_loops", {}).get(goal)
-        if not isinstance(loop, dict) or (loop.get("status") in {"completed", "failed"} and loop.get("round_id") != round_id):
-            raise ValueError("failed Paper loop already belongs to another terminal round")
+        route_id = paper_round.get("gap_route_id")
+        if not isinstance(loop, dict):
+            raise ValueError("failed Paper loop is not bound to this round")
+        prior_id = loop.get("round_id")
+        if prior_id not in {None, round_id}:
+            prior_round = state.get("paper_rounds", {}).get(prior_id)
+            prior_route_id = prior_round.get("gap_route_id") if isinstance(prior_round, dict) else None
+            prior_route = state.get("gap_source_routes", {}).get(prior_route_id)
+            prior_keys = {
+                key for key, prior_task in state.get("tasks", {}).items()
+                if isinstance(prior_task, dict) and prior_task.get("agent") in {"paper", "pscreen"}
+                and prior_task.get("paper_round_id", prior_task.get("round_id")) == prior_id
+            }
+            if (loop.get("status") not in {"completed", "failed", "blocked"}
+                    or not isinstance(prior_round, dict) or prior_round.get("source") != "paper"
+                    or prior_round.get("search_goal") != goal
+                    or prior_round.get("status") not in {"completed", "failed", "blocked", "abandoned"}
+                    or (prior_route_id is not None and (
+                        prior_route_id == route_id or not isinstance(prior_route, dict)
+                        or prior_route.get("status") not in {"completed", "superseded"}))
+                    or (route_id is not None and prior_route_id is None)
+                    or any(isinstance(marker, dict) and marker.get("task_key") in prior_keys
+                           for marker in state.get("running_tasks", []))
+                    or any(state["tasks"][key].get("status") == "running"
+                           or any(isinstance(item, dict) and item.get("status") == "running"
+                                  for item in state["tasks"][key].get("attempts", [])) for key in prior_keys)):
+                raise ValueError("failed Paper loop cannot replace an active or inconsistent prior source")
         operations.extend([
             {"op": "replace", "path": f"{base}/artifact_files", "value": [item["path"] for item in receipts]},
             {"op": "add", "path": f"{base}/paper_evidence_artifacts", "value": receipts},
@@ -3500,7 +3525,6 @@ def _v7_terminal_business_operations(
                 "termination_reason": "failed_mcp_unavailable", "coverage_complete": False,
             }},
         ])
-        route_id = paper_round.get("gap_route_id")
         if isinstance(route_id, str):
             result_sha = hashlib.sha256(official_data).hexdigest()
             transitioned = V7_GAP.prepare_source_transition(
@@ -3835,7 +3859,7 @@ def _validate_prelaunch_v7_identity(
     state_path: Path, state: dict[str, Any], task_key: str,
     task: dict[str, Any], attempt: dict[str, Any], marker: dict[str, Any],
     execution_id: str, status: str,
-    *, require_task_status: bool = True,
+    *, require_task_status: bool = True, require_unselected: bool = True,
 ) -> dict[str, Any]:
     if (state.get("schema_version") != 3 or state.get("contract_version") != 7
             or task.get("agent") not in WORKFLOW_V7.ROLES
@@ -3849,7 +3873,8 @@ def _validate_prelaunch_v7_identity(
             or executor.get("execution_id") != execution_id
             or WORKFLOW_V7.SAFE_ID.fullmatch(execution_id) is None):
         raise ValueError("pre-launch terminalization requires the exact specialist execution_id")
-    if ((require_task_status and task.get("status") != status) or task.get("selected_attempt") is not None
+    if ((require_task_status and task.get("status") != status)
+            or (require_unselected and task.get("selected_attempt") is not None)
             or attempt.get("status") != status or marker.get("status") != "running"
             or marker.get("task_key") != task_key or marker.get("attempt_id") != attempt.get("attempt_id")
             or marker.get("agent") != task["agent"]
@@ -3884,11 +3909,15 @@ def _validate_prelaunch_v7_identity(
     return _prelaunch_files_snapshot(state_path.parent, task, attempt)
 
 
-def validate_prelaunch_v7_failure(
+def validate_prelaunch_v7_failure_proof(
     state_path: Path, state: dict[str, Any], task_key: str,
     task: dict[str, Any], attempt: dict[str, Any],
 ) -> dict[str, Any]:
-    """Recheck a protected interrupted receipt before retry or round closure."""
+    """Recheck the historical proof without authorizing current task actions.
+
+    Completion may have a selected successor; retry and source closure must
+    additionally enforce their current-task gates through the wrapper below.
+    """
     failure = attempt.get("prelaunch_failure")
     marker = attempt.get(RECOVERY_MARKER_FIELD)
     if (not isinstance(failure, dict) or not isinstance(marker, dict)
@@ -3905,13 +3934,12 @@ def validate_prelaunch_v7_failure(
     matches = [item for item in task.get("attempts", []) if isinstance(item, dict) and item.get("attempt_id") == attempt.get("attempt_id")]
     if len(matches) != 1 or matches[0] != attempt or state.get("tasks", {}).get(task_key) != task:
         raise ValueError("pre-launch failure attempt identity is ambiguous")
-    if (task.get("status") == "running"
-            or any(isinstance(item, dict) and item.get("status") == "running" for item in task.get("attempts", []))
-            or any(isinstance(item, dict) and item.get("task_key") == task_key for item in state.get("running_tasks", []))):
-        raise ValueError("pre-launch failure task still has a running attempt or marker")
     snapshot = _validate_prelaunch_v7_identity(
         state_path, state, task_key, task, attempt, marker, failure["execution_id"], "interrupted",
-        require_task_status=False,
+        require_task_status=False, require_unselected=False,
+    )
+    WORKFLOW_V7.validate_frozen_io(
+        state_path.parent, state, attempt, require_current_selection=False,
     )
     preserved = [{"path": item["path"], "sha256": item["sha256"]} for item in snapshot["files"]]
     if failure.get("preserved_files") != preserved:
@@ -3923,6 +3951,20 @@ def validate_prelaunch_v7_failure(
         if REPLY_SECURITY.read_relative(state_path.parent, path, "pre-launch failure evidence").digest != digest:
             raise ValueError("pre-launch failure evidence hash mismatch")
     return failure
+
+
+def validate_prelaunch_v7_failure(
+    state_path: Path, state: dict[str, Any], task_key: str,
+    task: dict[str, Any], attempt: dict[str, Any],
+) -> dict[str, Any]:
+    """Recheck proof and current-task eligibility for retry or source closure."""
+    if task.get("selected_attempt") is not None:
+        raise ValueError("pre-launch recovery requires an unselected task")
+    if (task.get("status") == "running"
+            or any(isinstance(item, dict) and item.get("status") == "running" for item in task.get("attempts", []))
+            or any(isinstance(item, dict) and item.get("task_key") == task_key for item in state.get("running_tasks", []))):
+        raise ValueError("pre-launch failure task still has a running attempt or marker")
+    return validate_prelaunch_v7_failure_proof(state_path, state, task_key, task, attempt)
 
 
 def end_prelaunch_v7_execution(
