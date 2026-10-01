@@ -113,7 +113,7 @@ coordinator 在写入接口前按 `search_purpose` 合并并去重 `target_featu
 
 `report.json` 必须包含顶层数组 `failed_paper_fulltexts`；无失败项时也必须写 `[]`。协调者从 `workflow_state.json` 登记的论文 fetch task、document 状态和 selected pointers 读取，不得扫描目录或按 mtime 猜测。纳入范围为：
 
-- 论文 document 的 selected F attempt result 为 `mode: "paper_doi"`，且 `status` 为 `failed` / `partial`；
+- 论文 document 的登记 selected 或最终 terminal F attempt result 为 legacy `mode: "paper_doi"` 或 v7 `mode: "candidate_document", doc_type: "paper"`，且 `status` 为 `failed` / `partial`；
 - 或该论文 document 的 `f_status` 已记为 `abandoned`。
 
 每项至少包含：`external_doc_id`、`doc_id`、`title`、`doi`、`source_round_id`、`status`、`error_code`、`failure_reason`、`identity_check_status`、`affected_feature_ids`、`manual_fulltext_status`、`h_result_file` 和 `f_result_file`。其中：
@@ -125,7 +125,9 @@ coordinator 在写入接口前按 `search_purpose` 合并并去重 `target_featu
 - `manual_fulltext_status` 根据 manual-fulltext barrier、document 的 abandonment reason 和 manual F attempt 如实写 `not_required` / `requested` / `user_declined` / `manual_failed`；
 - `h_result_file` / `f_result_file` 必须写 selected 或最终失败 attempt 的相对结果指针；没有对应结果时写 `null`。
 
-coordinator 将同一清单作为案件级 report attempt 的显式输入；`report.md` 在“检索和筛选过程”中以表格展示，至少显示标题、DOI、最终状态、失败原因、身份校验状态、相关缺口特征和人工全文处理状态。
+新 Report dispatch 的 `role_io.failure_disclosure` 正式携带 `papers`、独立 typed `inputs` 和 `unavailable_inputs`。`papers` 与 manifest 的 `failed_paper_fulltexts` 完全一致；Report 只能从该 payload 和已授权来源写表，不能为获得失败事实偷读 manifest 或 state。每个来源按原 attempt 自身 `contract_version` 验证：v7 必须有登记 SHA-256；任意版本已声明 hash 都必须匹配。legacy 无历史 hash 时只将本次读到的 bytes 冻结为 `dispatch_observed_sha256`，`result_availability: "observed_legacy"`，不修改旧 attempt 或声称它已有历史 hash 保护。缺失结果、尚未产生结果的事实也冻结；dispatch 后出现、消失或改写会使 check/publish/accept 拒绝。未 selected 的披露输入不进入 `selected_evidence_results` / `selected_evidence_manifest`；确实 selected 的 H/PScreen 若复用同一来源，保留原 selected 角色绑定，同时在披露 payload 中保留独立 provenance。既有完成 Report 无新字段继续走历史兼容路径；运行中的旧 Report 缺少必需披露输入时须新开 attempt。
+
+coordinator 将同一清单作为案件级 report attempt 的显式输入；`report.md` 在“检索和筛选过程”中以表格展示，至少显示标题、DOI、最终状态、失败原因、原 F/H 结果指针、身份校验状态、相关缺口特征和人工全文处理状态。
 
 ## 组织顺序
 

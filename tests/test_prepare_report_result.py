@@ -27,6 +27,15 @@ class PrepareReportResultTest(unittest.TestCase):
     def tearDown(self):
         self.fixture.tearDown()
 
+    def _freeze_report_io(self, state, attempt):
+        attempt["role_io"] = RESULT.MANIFEST.V7.derive_role_io(self.root, state, "report", {})
+        attempt["role_io"]["report_context"] = RESULT.MANIFEST.V7.report_context(state)
+        attempt["selected_inputs"] = attempt["role_io"]["selected_inputs"]
+        attempt["input_files"] = attempt["role_io"]["input_files"]
+        for marker in state.get("running_tasks", []):
+            if marker.get("task_key") == "report" and marker.get("attempt_id") == attempt["attempt_id"]:
+                marker["input_files"] = attempt["input_files"]
+
     def _make_running_v7_report(self):
         state_path = self.root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -41,8 +50,7 @@ class PrepareReportResultTest(unittest.TestCase):
         task.update({"status": "running", "selected_attempt": None})
         state.update({"schema_version": 3, "contract_version": 7})
         state["coordination"] = RESULT.MANIFEST.V7.initial_coordination()
-        attempt["role_io"] = RESULT.MANIFEST.V7.derive_role_io(self.root, state, "report", {})
-        attempt["role_io"]["report_context"] = RESULT.MANIFEST.V7.report_context(state)
+        self._freeze_report_io(state, attempt)
         state["running_tasks"] = [{
             "task_key": "report",
             "agent": "report",
@@ -129,10 +137,9 @@ class PrepareReportResultTest(unittest.TestCase):
         old_report = state["tasks"]["report"]["attempts"][0]
         old_report["status"] = "completed"
         new_report = {**old_report, "attempt_id": "attempt_002", "status": "running", "attempt_dir": "attempts/report/attempt_002", "output_file": "attempts/report/attempt_002/report.md"}
-        new_report["role_io"] = RESULT.MANIFEST.V7.derive_role_io(self.root, state, "report", {})
-        new_report["role_io"]["report_context"] = RESULT.MANIFEST.V7.report_context(state)
+        self._freeze_report_io(state, new_report)
         state["tasks"]["report"]["attempts"].append(new_report)
-        state["running_tasks"][0].update({key: new_report[key] for key in ("attempt_id", "attempt_dir", "output_file")})
+        state["running_tasks"][0].update({key: new_report[key] for key in ("attempt_id", "attempt_dir", "output_file", "input_files")})
         (self.root / new_report["attempt_dir"]).mkdir()
         state_path.write_text(json.dumps(state))
         receipt = RESULT.init(self.root, "report", "attempt_002")
@@ -153,9 +160,7 @@ class PrepareReportResultTest(unittest.TestCase):
         judge.update({"claims_allowable": None, "rejection_type": None, "legal_conclusion_ready": False, "conclusion_status": "provisional", "claim_results": []})
         judge_path.write_text(json.dumps(judge, ensure_ascii=False))
         state["tasks"]["judge"]["attempts"][0]["result_sha256"] = hashlib.sha256(judge_path.read_bytes()).hexdigest()
-        io = RESULT.MANIFEST.V7.derive_role_io(self.root, state, "report", {})
-        io["report_context"] = RESULT.MANIFEST.V7.report_context(state)
-        state["tasks"]["report"]["attempts"][0]["role_io"] = io
+        self._freeze_report_io(state, state["tasks"]["report"]["attempts"][0])
         state_path.write_text(json.dumps(state))
         staging = self.root / "attempts/report/attempt_001/report.preflight.json"
         staging.unlink()
@@ -210,6 +215,7 @@ class PrepareReportResultTest(unittest.TestCase):
         state["tasks"]["fetch_paper_missing"] = {"agent": "fetch", "status": "failed", "selected_attempt": None, "attempts": [{"attempt_id": "attempt_001", "status": "failed", "output_file": missing_relative}]}
         state.setdefault("documents", {})["paper-1"] = {"doc_type": "paper", "task_key": "fetch_paper_failed", "f_status": "partial", "selected_result_file": relative}
         state["documents"]["paper-2"] = {"doc_type": "paper", "task_key": "fetch_paper_missing", "f_status": "abandoned", "reason": "user_declined_manual_fulltext", "doi": "10.1234/missing"}
+        self._freeze_report_io(state, state["tasks"]["report"]["attempts"][0])
         state_path.write_text(json.dumps(state))
         staging = self.root / "attempts/report/attempt_001/report.preflight.json"
         staging.unlink()
@@ -232,6 +238,7 @@ class PrepareReportResultTest(unittest.TestCase):
         candidate_result.pop("doi")
         output.write_text(json.dumps(candidate_result))
         state["tasks"]["fetch_paper_failed"]["attempts"][0]["result_sha256"] = hashlib.sha256(output.read_bytes()).hexdigest()
+        self._freeze_report_io(state, state["tasks"]["report"]["attempts"][0])
         state_path.write_text(json.dumps(state))
         staging.unlink()
         receipt = RESULT.init(self.root, "report", "attempt_001")
@@ -241,7 +248,7 @@ class PrepareReportResultTest(unittest.TestCase):
         self.assertEqual(candidate_papers, expected_candidate_papers)
         self.assertEqual(candidate_papers[0]["doi"], "10.1234/example")
         draft = self.root / receipt["draft_file"]
-        draft.write_text("# 报告\n\n## 新颖性\n\n## 创造性\n\n## 检索\n\n### 论文全文获取失败清单\n\n|论文|状态|失败原因|\n|---|---|---|\n|Known paper|partial|Full text incomplete|\n|10.1234/missing|abandoned|user_declined_manual_fulltext|\n\n## 最终结论\n\n上述失败事实不构成可引证现有技术。\n\n<!-- REPORT_END -->\n", encoding="utf-8")
+        draft.write_text("# 报告\n\n## 新颖性\n\n## 创造性\n\n## 检索\n\n### 论文全文获取失败清单\n\n|论文|状态|失败原因|\n|---|---|---|\n|Known paper|partial|Full text incomplete; attempts/fetch_paper_failed/attempt_001/result.json|\n|10.1234/missing|abandoned|user_declined_manual_fulltext|\n\n## 最终结论\n\n上述失败事实不构成可引证现有技术。\n\n<!-- REPORT_END -->\n", encoding="utf-8")
         checked = RESULT.check(self.root, "report", "attempt_001")
         self.assertTrue(checked["valid"], checked["errors"])
         published = RESULT.publish(self.root, "report", "attempt_001")

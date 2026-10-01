@@ -2487,6 +2487,45 @@ def _validate_report_follow_up_search(
             errors,
         )
 
+def _validate_report_failure_disclosure(payload: dict, text: str, task_dir: Path | None, state: dict | None, evidence_paths: set[str], errors: list[str]) -> None:
+    # Completed historical manifests without the new dispatch payload retain
+    # their compatibility path. New Report initialization requires the field.
+    if "failure_disclosure" not in payload:
+        return
+    disclosure = payload.get("failure_disclosure")
+    require(isinstance(disclosure, dict), "Report failure_disclosure must be an object", errors)
+    if not isinstance(disclosure, dict):
+        return
+    require(payload.get("failed_paper_fulltexts") == disclosure.get("papers"), "Report failed_paper_fulltexts differs from frozen failure disclosure", errors)
+    bindings = payload.get("selected_input_bindings", [])
+    failure_only = {item.get("path") for item in bindings if isinstance(item, dict) and item.get("kind") == "failure_disclosure"} if isinstance(bindings, list) else set()
+    require(not (failure_only & evidence_paths), "Report failure-disclosure-only inputs cannot enter selected evidence", errors)
+    if isinstance(task_dir, Path):
+        try:
+            GAP.V7._failure_disclosure_rules().validate_frozen_disclosure(task_dir, disclosure)
+            if isinstance(state, dict):
+                report = state.get("tasks", {}).get("report", {})
+                attempts = [item for item in report.get("attempts", []) if isinstance(item, dict) and item.get("attempt_id") == payload.get("attempt_id")]
+                require(len(attempts) == 1, "Report failure disclosure lacks one exact registered Report attempt", errors)
+                if len(attempts) == 1:
+                    require(attempts[0].get("role_io", {}).get("failure_disclosure") == disclosure, "Report failure disclosure differs from frozen dispatch payload", errors)
+                    GAP.V7.validate_frozen_io(task_dir, state, attempts[0])
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            errors.append(f"Report failure disclosure rejected: {exc}")
+    papers = disclosure.get("papers")
+    if isinstance(papers, list) and papers:
+        require("论文全文获取失败清单" in text, "Report must render the failed-paper disclosure table", errors)
+        rendered = " ".join(re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>])", r"\1", text).split())
+        for paper in papers:
+            if not isinstance(paper, dict):
+                errors.append("Report failure disclosure paper must be an object")
+                continue
+            for field in ("title", "failure_reason", "f_result_file", "h_result_file"):
+                value = paper.get(field)
+                if isinstance(value, str) and value:
+                    require(" ".join(value.split()) in rendered, f"Report failure table omits {field} for {paper.get('doc_id')}", errors)
+
+
 def validate_report_markdown(path: Path, errors: list[str], *, state: dict | None = None, task_dir: Path | None = None, strict: bool = False, manifest_path: Path | None = None) -> None:
     try:
         text = path.read_text(encoding="utf-8")
@@ -2571,6 +2610,7 @@ def validate_report_markdown(path: Path, errors: list[str], *, state: dict | Non
                 require(evidence_path is not None and evidence_path.is_file(), f"{manifest}: evidence manifest entry {index} path does not exist", errors)
                 if evidence_path is not None and evidence_path.is_file() and isinstance(entry.get("sha256"), str):
                     require(hashlib.sha256(evidence_path.read_bytes()).hexdigest() == entry["sha256"], f"{manifest}: evidence manifest entry {index} SHA-256 mismatch", errors)
+    _validate_report_failure_disclosure(payload, text, task_dir, state, evidence_paths, errors)
     review_support_manifest = payload.get("review_support_manifest")
     if review_support_manifest is not None:
         require(isinstance(review_support_manifest, list), f"{manifest}: review_support_manifest must be an array", errors)

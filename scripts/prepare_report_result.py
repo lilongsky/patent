@@ -131,6 +131,7 @@ def _paths(task_dir: Path, task_key: str, attempt_id: str, *, initialize: bool =
         "draft_file": f"{attempt_dir}/report.preflight.md",
         "manifest_file": f"{attempt_dir}/report.preflight.json",
         "output_file": attempt["output_file"],
+        "failure_disclosure": attempt["role_io"]["failure_disclosure"],
         **{key: prepared[key] for key in ("manifest_ready", "pending_requirements", "follow_up_search", "target_features")},
     }
 

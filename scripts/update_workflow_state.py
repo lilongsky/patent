@@ -2206,7 +2206,14 @@ def _normalization_action_scope(
         raise ValueError("registered material action scope is invalid")
     # An explicit empty action set is an intentional withdrawal and must not
     # fall back to an older material-level review obligation.
-    if requirements.get("inherited") is True:
+    # The latest specified-materials scope is also authoritative when this
+    # material is outside its set.  This branch is the late-normalization
+    # case: the attempt was allowed to finish, but accepting its result must
+    # not resurrect Fetch/Compare from the material's older registration.
+    if (
+        requirements.get("inherited") is True
+        or requirements.get("scope_excludes_material") is True
+    ):
         return list(actions), required_by
     if actions:
         return list(actions), required_by

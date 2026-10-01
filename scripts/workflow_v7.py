@@ -877,6 +877,14 @@ def compare_document_groups(
     return list(groups.values())
 
 
+def _failure_disclosure_rules():
+    spec = importlib.util.spec_from_file_location("v7_report_failure", Path(__file__).with_name("report_failure_disclosure.py"))
+    assert spec and spec.loader
+    rules = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rules)
+    return rules
+
+
 def derive_role_io(root: Path, state: Mapping[str, Any], agent: str, request: Mapping[str, Any]) -> dict[str, Any]:
     """Derive authoritative inputs for every root-review business role.
 
@@ -1111,7 +1119,9 @@ def derive_role_io(root: Path, state: Mapping[str, Any], agent: str, request: Ma
                 compare_records.append((compare, binding["path"], binding["sha256"]))
         extra_io["compare_document_groups"] = compare_document_groups(root, state, compare_records)
         if agent == "report":
-            selected("judge", request.get("judge_task_key"))
+            judge_binding = selected("judge", request.get("judge_task_key"))
+            judge = json.loads((root / judge_binding["path"]).read_text(encoding="utf-8"))
+            extra_io["failure_disclosure"] = _failure_disclosure_rules().build_failure_disclosure(root, state, judge)
             for key, task in tasks.items() if isinstance(tasks, Mapping) else []:
                 if (
                     isinstance(task, Mapping) and task.get("selected_attempt")
@@ -1349,6 +1359,12 @@ def derive_role_io(root: Path, state: Mapping[str, Any], agent: str, request: Ma
                 "known_dois": unique_values(candidates, "doi", casefold=True),
             })
     bindings = _unique_bindings(bindings)
+    if agent == "report":
+        # A source already authorized as a selected role result retains that
+        # binding; its independent disclosure binding still freezes receipt
+        # metadata and is excluded from analytical evidence by Report consumers.
+        paths = {item["path"] for item in bindings}
+        bindings.extend(item for item in extra_io["failure_disclosure"]["inputs"] if item["path"] not in paths)
     return {**extra_io, "input_files": [item["path"] for item in bindings], "selected_inputs": bindings}
 
 
@@ -1369,6 +1385,11 @@ def validate_frozen_io(
         path, _full, digest = _regular_case_file(root, binding.get("path"), "v7 selected input")
         if digest != binding.get("sha256"):
             raise ValueError(f"v7 input {path!r} changed bytes")
+        if binding.get("kind") == "failure_disclosure":
+            _result, current_binding = _failure_disclosure_rules().registered_terminal_result(root, state, path)
+            if binding != current_binding:
+                raise ValueError(f"v7 failure disclosure input {path!r} lost its exact terminal binding")
+            continue
         source_key = binding.get("task_key")
         if source_key is not None:
             task = tasks.get(source_key) if isinstance(tasks, Mapping) else None
@@ -1387,6 +1408,24 @@ def validate_frozen_io(
                 if historical.get("output_file") == path and historical.get("result_sha256") != digest:
                     raise ValueError(f"v7 historical input {path!r} differs from its recorded result")
     io = attempt.get("role_io")
+    if isinstance(io, Mapping) and "failure_disclosure" in io:
+        rules = _failure_disclosure_rules()
+        rules.validate_frozen_disclosure(root, io["failure_disclosure"])
+        for binding in io["failure_disclosure"]["inputs"]:
+            _result, current_binding = rules.registered_terminal_result(root, state, binding["path"])
+            if binding != current_binding:
+                raise ValueError("Report failure disclosure lost its original registered source")
+        for binding in io["failure_disclosure"]["unavailable_inputs"]:
+            if binding != rules.registered_terminal_binding(state, binding["path"], "missing"):
+                raise ValueError("Report unavailable failure disclosure lost its original registered source")
+        if require_current_selection:
+            judges = [item for item in bindings if item.get("kind") == "judge"]
+            if len(judges) != 1:
+                raise ValueError("Report failure disclosure requires one frozen Judge input")
+            judge = json.loads((root / judges[0]["path"]).read_text(encoding="utf-8"))
+            observed = rules.build_failure_disclosure(root, state, judge)
+            if io["failure_disclosure"] != observed:
+                raise ValueError("Report failure disclosure changed after dispatch")
     if require_current_selection and isinstance(io, Mapping) and "compare_document_groups" in io:
         records = [
             (json.loads((root / item["path"]).read_text(encoding="utf-8")), item["path"], item["sha256"])

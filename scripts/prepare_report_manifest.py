@@ -48,6 +48,10 @@ V7_SPEC = importlib.util.spec_from_file_location("report_manifest_v7", ROOT / "s
 assert V7_SPEC and V7_SPEC.loader
 V7 = importlib.util.module_from_spec(V7_SPEC)
 V7_SPEC.loader.exec_module(V7)
+FAILURE_SPEC = importlib.util.spec_from_file_location("report_manifest_failure", ROOT / "scripts" / "report_failure_disclosure.py")
+assert FAILURE_SPEC and FAILURE_SPEC.loader
+FAILURE = importlib.util.module_from_spec(FAILURE_SPEC)
+FAILURE_SPEC.loader.exec_module(FAILURE)
 
 
 class ManifestError(ValueError):
@@ -704,106 +708,34 @@ def prepare_report_manifest(
 
 
 def _registered_terminal_result(root: Path, state: Mapping[str, Any], relative: str) -> dict[str, Any]:
-    """Read an exact registered terminal result with its immutable byte hash."""
-    matches = [attempt for task in state.get("tasks", {}).values() if isinstance(task, Mapping)
-               for attempt in task.get("attempts", []) if isinstance(attempt, Mapping) and attempt.get("output_file") == relative]
-    if len(matches) != 1 or matches[0].get("status") not in {"completed", "late_completed", "failed", "interrupted"}:
-        raise ManifestError("paper disclosure result must be one exact registered terminal output")
-    path = _safe_path(root, relative, "paper disclosure result", require_file=True)
-    if matches[0].get("result_sha256") != sha256_file(path):
-        raise ManifestError("paper disclosure result SHA-256 does not match registered bytes")
-    return _read_json(path, "paper disclosure result")
+    return FAILURE.registered_terminal_result(root, state, relative)[0]
 
 
 def _failed_paper_disclosure(root: Path, state: Mapping[str, Any], judge: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Account for current failed papers using registered pointers only."""
-    disclosed: list[dict[str, Any]] = []
-    missing = set(SUGGESTIONS.ordinary_missing_feature_ids(judge)) | SUGGESTIONS.common_knowledge_feature_ids(judge)
-    documents = state.get("documents", {})
-    tasks = state.get("tasks", {})
-    for document_id, document in documents.items() if isinstance(documents, Mapping) else []:
-        if not isinstance(document, Mapping) or document.get("doc_type") != "paper":
-            continue
-        task = tasks.get(document.get("task_key")) if isinstance(tasks, Mapping) else None
-        attempts = task.get("attempts", []) if isinstance(task, Mapping) else []
-        pointer = document.get("selected_result_file")
-        if pointer is None and document.get("selected_f_attempt") is not None:
-            selected = [item for item in attempts if isinstance(item, Mapping) and item.get("attempt_id") == document["selected_f_attempt"]]
-            if len(selected) != 1:
-                raise ManifestError("paper disclosure selected Fetch pointer is not registered")
-            pointer = selected[0].get("output_file")
-        if pointer is None:
-            terminal = [item for item in attempts if isinstance(item, Mapping) and item.get("status") in {"completed", "late_completed", "failed", "interrupted"}]
-            if terminal:
-                pointer = terminal[-1].get("output_file")
-        declared_pointer = pointer
-        fetched = None
-        if isinstance(pointer, str):
-            declared = [item for item in attempts if isinstance(item, Mapping) and item.get("output_file") == pointer]
-            if not declared:
-                # A legacy document may omit task_key; verify its explicit
-                # result pointer against the full registered task ledger.
-                declared = [item for entry in tasks.values() if isinstance(entry, Mapping) for item in entry.get("attempts", []) if isinstance(item, Mapping) and item.get("output_file") == pointer]
-            if len(declared) != 1 or declared[0].get("status") not in {"completed", "late_completed", "failed", "interrupted"}:
-                raise ManifestError("paper disclosure output is not one registered terminal result")
-            output_path = _safe_path(root, pointer, "paper disclosure output")
-            if output_path.exists():
-                fetched = _registered_terminal_result(root, state, pointer)
-            else:
-                pointer = None
-        status = "abandoned" if document.get("f_status") == "abandoned" else fetched.get("status") if isinstance(fetched, Mapping) else document.get("f_status", document.get("status"))
-        if status not in {"failed", "partial", "abandoned"}:
-            continue
-        if fetched is not None and not (
-            fetched.get("mode") == "paper_doi"
-            or (fetched.get("mode") == "candidate_document" and fetched.get("doc_type") == "paper")
-        ):
-            continue
-        fetched = fetched or {}
-        external_id = fetched.get("external_doc_id", document.get("external_doc_id", document_id))
-        h_pointer = fetched.get("h_result_file", document.get("h_result_file"))
-        screen = _registered_terminal_result(root, state, h_pointer) if isinstance(h_pointer, str) else {}
-        matched: list[str] = []
-        for field in ("need_fulltext", "ranked_candidates", "candidates", "relevant_documents"):
-            for item in screen.get(field, []) if isinstance(screen.get(field), list) else []:
-                if isinstance(item, Mapping) and item.get("external_doc_id") == external_id:
-                    matched = [value for value in item.get("matched_features", []) if isinstance(value, str) and value in missing]
-        reason = document.get("reason", document.get("abandonment_reason"))
-        manual = document.get("manual_fulltext_status")
-        if manual not in {"not_required", "requested", "user_declined", "manual_failed"}:
-            manual = "user_declined" if reason == "user_declined_manual_fulltext" else "manual_failed" if fetched.get("method") == "manual_fulltext_ocr" else "requested" if document.get("f_status") == "awaiting_manual" or document.get("manual_fulltext_path") else "not_required"
-        disclosed.append({
-            "external_doc_id": external_id, "doc_id": fetched.get("doc_id", document.get("doc_id", document_id)),
-            "title": fetched.get("title", document.get("title")),
-            "doi": fetched.get("doi") or document.get("doi") or (
-                fetched.get("doc_id") if fetched.get("mode") == "candidate_document" and fetched.get("identity_kind") == "doi" else None
-            ),
-            "source_round_id": fetched.get("source_round_id", document.get("source_round_id")), "status": status,
-            "error_code": fetched.get("error_code"), "failure_reason": fetched.get("error") or reason,
-            "identity_check_status": fetched.get("identity_check", {}).get("status") if isinstance(fetched.get("identity_check"), Mapping) else None,
-            "affected_feature_ids": matched, "manual_fulltext_status": manual,
-            "h_result_file": h_pointer, "f_result_file": pointer,
-            "registered_f_output_file": declared_pointer,
-            "result_availability": "verified" if pointer else "missing" if declared_pointer else "not_produced",
-        })
-    return disclosed
+    return FAILURE.build_failure_disclosure(root, state, judge)["papers"]
 
 
 def _current_manifest_base(root: Path, state: Mapping[str, Any], attempt: Mapping[str, Any]) -> dict[str, Any]:
     """Copy authoritative bindings and disclosure facts, never prior Report analysis."""
     judge, _path, judge_file, judge_hash, _task = _selected_judge(root, state)
     _validate_selected_judge_provenance(root, state, judge)
-    base: dict[str, Any] = {"contract_version": 7, "failed_paper_fulltexts": _failed_paper_disclosure(root, state, judge)}
+    disclosure = FAILURE.build_failure_disclosure(root, state, judge)
+    base: dict[str, Any] = {"contract_version": 7, "attempt_id": attempt["attempt_id"], "failed_paper_fulltexts": disclosure["papers"], "failure_disclosure": copy.deepcopy(disclosure)}
     io = attempt.get("role_io")
     if isinstance(io, Mapping):
         expected_context = V7.report_context(state)
         if io.get("report_context") != expected_context:
             raise ManifestError("Report material, obligation, intent, or evidence context changed after dispatch")
+        if "failure_disclosure" not in io:
+            raise ManifestError("running Report lacks frozen failure disclosure inputs; start a new Report attempt")
+        if io["failure_disclosure"] != disclosure:
+            raise ManifestError("Report failure disclosure changed after dispatch")
+        V7.validate_frozen_io(root, state, attempt)
         current_io = V7.derive_role_io(root, state, "report", {})
         if io.get("selected_inputs") != current_io.get("selected_inputs"):
             raise ManifestError("Report selected inputs changed after dispatch")
         base["report_context"] = copy.deepcopy(expected_context)
-        entries = [{"path": item["path"], "sha256": item["sha256"]} for item in io["selected_inputs"]]
+        entries = [{"path": item["path"], "sha256": item["sha256"]} for item in io["selected_inputs"] if item.get("kind") != "failure_disclosure"]
         # Multiple typed bindings may name one file. Retain all typed bindings
         # separately while the byte manifest contains each path exactly once.
         base["selected_input_bindings"] = copy.deepcopy(io["selected_inputs"])
@@ -992,7 +924,7 @@ def main(argv: list[str] | None = None) -> int:
                 base_manifest=base,
                 dry_run=args.dry_run,
             )
-    except (ManifestError, OSError) as exc:
+    except (ValueError, OSError) as exc:
         print(f"report manifest gate blocked: {exc}", file=sys.stderr)
         return 2
     result.pop("manifest", None)

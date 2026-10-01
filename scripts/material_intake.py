@@ -175,13 +175,24 @@ def resolve_material_requirements(
             "required_by": "user_explicit_all",
             "intent_id": applicable.get("intent_id"),
             "inherited": True,
+            "scope_excludes_material": False,
         }
 
+    # A latest explicit specified-materials scope is authoritative even for a
+    # material it excludes.  Keep that distinction visible to acceptance
+    # callers: an empty action set here is a deliberate withdrawal, whereas a
+    # missing explicit scope still permits the historical registration
+    # fallback used by older cases.
+    scope_excludes_material = (
+        isinstance(applicable, dict)
+        and applicable.get("scope") == "specified_materials"
+    )
     return {
         "requested_actions": supplied_actions or [],
         "required_by": required_by or "coordinator_judgment",
         "intent_id": applicable.get("intent_id") if isinstance(applicable, dict) else None,
         "inherited": False,
+        "scope_excludes_material": scope_excludes_material,
     }
 
 
