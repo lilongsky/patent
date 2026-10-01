@@ -2487,10 +2487,33 @@ def _validate_report_follow_up_search(
             errors,
         )
 
-def _validate_report_failure_disclosure(payload: dict, text: str, task_dir: Path | None, state: dict | None, evidence_paths: set[str], errors: list[str]) -> None:
-    # Completed historical manifests without the new dispatch payload retain
-    # their compatibility path. New Report initialization requires the field.
+def _report_attempt_artifact_pairs(task_dir: Path, report: dict, attempt: dict, errors: list[str]) -> set[tuple[Path, Path]]:
+    output = resolve_under(task_dir, attempt.get("output_file"), "Report failure disclosure output", errors)
+    pairs = {(output, output.with_name("report.json"))} if output is not None else set()
+    if output is not None and attempt.get("status") == "running":
+        pairs.add((output.with_name("report.preflight.md"), output.with_name("report.preflight.json")))
+    if report.get("selected_attempt") == attempt.get("attempt_id"):
+        delivery = resolve_under(task_dir, attempt.get("delivery_file", "report.md"), "Report failure disclosure delivery", errors)
+        if delivery is not None:
+            pairs.add((delivery, task_dir / "report.json"))
+    # Normalize trusted system aliases without following workspace links.
+    return {tuple(SECURITY._normalize_system_alias(item) for item in pair) for pair in pairs}
+
+
+def _validate_report_failure_disclosure(payload: dict, text: str, task_dir: Path | None, state: dict | None, evidence_paths: set[str], errors: list[str], *, report_path: Path, manifest_path: Path) -> None:
+    # Compatibility belongs to the registered receipt, not to a field that
+    # can be removed from a new manifest (even together with its attempt_id).
     if "failure_disclosure" not in payload:
+        if isinstance(task_dir, Path) and isinstance(state, dict):
+            report = state.get("tasks", {}).get("report", {})
+            actual_report = SECURITY._normalize_system_alias(report_path)
+            for attempt in report.get("attempts", []):
+                io = attempt.get("role_io") if isinstance(attempt, dict) else None
+                if not isinstance(io, dict) or "failure_disclosure" not in io:
+                    continue
+                pairs = _report_attempt_artifact_pairs(task_dir, report, attempt, errors)
+                if actual_report in {pair[0] for pair in pairs}:
+                    errors.append("Report manifest lacks its registered frozen failure disclosure")
         return
     disclosure = payload.get("failure_disclosure")
     require(isinstance(disclosure, dict), "Report failure_disclosure must be an object", errors)
@@ -2508,8 +2531,30 @@ def _validate_report_failure_disclosure(payload: dict, text: str, task_dir: Path
                 attempts = [item for item in report.get("attempts", []) if isinstance(item, dict) and item.get("attempt_id") == payload.get("attempt_id")]
                 require(len(attempts) == 1, "Report failure disclosure lacks one exact registered Report attempt", errors)
                 if len(attempts) == 1:
-                    require(attempts[0].get("role_io", {}).get("failure_disclosure") == disclosure, "Report failure disclosure differs from frozen dispatch payload", errors)
-                    GAP.V7.validate_frozen_io(task_dir, state, attempts[0])
+                    attempt = attempts[0]
+                    require(attempt.get("role_io", {}).get("failure_disclosure") == disclosure, "Report failure disclosure differs from frozen dispatch payload", errors)
+                    artifact_pair = tuple(SECURITY._normalize_system_alias(item) for item in (report_path, manifest_path))
+                    allowed_pairs = _report_attempt_artifact_pairs(task_dir, report, attempt, errors)
+                    bound_artifact = artifact_pair in allowed_pairs
+                    require(bound_artifact, "Report failure disclosure artifact does not match its registered Report attempt", errors)
+                    terminal = attempt.get("status") in {"completed", "late_completed", "superseded"}
+                    if bound_artifact and terminal:
+                        for field, artifact in (("result_sha256", report_path), ("report_manifest_sha256", manifest_path)):
+                            registered_hash = attempt.get(field)
+                            if attempt.get("contract_version") == 7 or registered_hash is not None:
+                                valid_hash = isinstance(registered_hash, str) and SHA256_RE.fullmatch(registered_hash) is not None
+                                require(valid_hash, f"Report terminal attempt {field} must be SHA-256", errors)
+                                if valid_hash:
+                                    require(SECURITY.read_path(artifact, "registered Report artifact").digest == registered_hash, f"Report terminal artifact {field} mismatch", errors)
+                    # Completed unselected receipts retain their own frozen
+                    # sources; later failures belong to the next Report. Active
+                    # and currently selected Reports still cover current facts.
+                    historical = (
+                        bound_artifact
+                        and terminal
+                        and report.get("selected_attempt") != attempt.get("attempt_id")
+                    )
+                    GAP.V7.validate_frozen_io(task_dir, state, attempt, require_current_selection=not historical)
         except (ValueError, OSError, TypeError, KeyError) as exc:
             errors.append(f"Report failure disclosure rejected: {exc}")
     papers = disclosure.get("papers")
@@ -2610,7 +2655,7 @@ def validate_report_markdown(path: Path, errors: list[str], *, state: dict | Non
                 require(evidence_path is not None and evidence_path.is_file(), f"{manifest}: evidence manifest entry {index} path does not exist", errors)
                 if evidence_path is not None and evidence_path.is_file() and isinstance(entry.get("sha256"), str):
                     require(hashlib.sha256(evidence_path.read_bytes()).hexdigest() == entry["sha256"], f"{manifest}: evidence manifest entry {index} SHA-256 mismatch", errors)
-    _validate_report_failure_disclosure(payload, text, task_dir, state, evidence_paths, errors)
+    _validate_report_failure_disclosure(payload, text, task_dir, state, evidence_paths, errors, report_path=path, manifest_path=manifest)
     review_support_manifest = payload.get("review_support_manifest")
     if review_support_manifest is not None:
         require(isinstance(review_support_manifest, list), f"{manifest}: review_support_manifest must be an array", errors)
