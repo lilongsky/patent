@@ -2067,10 +2067,11 @@ def _report_selected_feature_records(task_dir: Path, state: Mapping[str, Any], e
     return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
 
-def _report_selected_compare_results(task_dir: Path, state: Mapping[str, Any], errors: list[str]) -> list[dict[str, Any]]:
+def _report_selected_compare_results(task_dir: Path, state: Mapping[str, Any], errors: list[str], judge: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """Read selected root Compare outputs used by the selected Judge."""
     tasks = state.get("tasks") if isinstance(state, Mapping) else None
     results: list[dict[str, Any]] = []
+    records: list[tuple[dict, str, str]] = []
     for task_key, task in tasks.items() if isinstance(tasks, Mapping) else []:
         if not isinstance(task_key, str) or not isinstance(task, Mapping) or task.get("agent") != "compare":
             continue
@@ -2086,6 +2087,10 @@ def _report_selected_compare_results(task_dir: Path, state: Mapping[str, Any], e
         result = load_json(output, errors) if output is not None and output.is_file() else None
         if isinstance(result, dict):
             results.append(result)
+            records.append((result, str(output.relative_to(task_dir.resolve())), sha256_file(output)))
+    if isinstance(judge, dict) and "compare_document_groups" in judge:
+        groups = selected_compare_document_groups(task_dir, state, records, errors)
+        return [compare for compare, _path, _digest in validate_compare_identity_resolution(judge, records, groups, errors, "Report selected Judge")]
     return results
 
 
@@ -2325,7 +2330,7 @@ def _validate_report_follow_up_search(
         judge_path = resolve_under(task_dir, attempt.get("output_file"), f"{manifest}: selected Judge", errors) if isinstance(attempt, Mapping) else None
         judge_result = load_json(judge_path, errors) if judge_path is not None and judge_path.is_file() else None
         selected_judge_result = judge_result if isinstance(judge_result, Mapping) else None
-        compares = _report_selected_compare_results(task_dir, state, errors)
+        compares = _report_selected_compare_results(task_dir, state, errors, selected_judge_result)
         feature_ids = _report_selected_feature_ids(task_dir, state, errors)
         feature_records = _report_selected_feature_records(task_dir, state, errors)
     if selected_judge_result is None:
@@ -3863,6 +3868,65 @@ def validate_compare_result(
             )
 
 
+def selected_compare_document_groups(task_dir: Path, state: dict, compares: list[tuple[dict, str, str]], errors: list[str]) -> list[dict]:
+    try:
+        return GAP.V7.compare_document_groups(task_dir, state, compares)
+    except (ValueError, OSError, TypeError, json.JSONDecodeError) as exc:
+        errors.append(f"{task_dir}: selected Compare identity grouping failed: {exc}")
+        return []
+
+
+def validate_compare_identity_resolution(
+    result: dict, compares: list[tuple[dict, str, str]], groups: list[dict],
+    errors: list[str], label: str,
+) -> list[tuple[dict, str, str]]:
+    """Select one entire matrix per identity, checking every status conflict.
+
+    Raw Compare paths remain bound above this boundary. This function never
+    unions feature coverage or infers that one occurrence improves another.
+    """
+    duplicates = [group for group in groups if len(group["occurrences"]) > 1]
+    if duplicates or "compare_document_groups" in result:
+        require(result.get("compare_document_groups") == groups, f"{label}: compare_document_groups must bind all selected Compare occurrences", errors)
+    resolutions = result.get("compare_identity_resolutions", [])
+    require(isinstance(resolutions, list), f"{label}: compare_identity_resolutions must be an array", errors)
+    resolutions = resolutions if isinstance(resolutions, list) else []
+    require([item.get("doc_id") if isinstance(item, dict) else None for item in resolutions] == [group["doc_id"] for group in duplicates], f"{label}: compare_identity_resolutions must cover each repeated verified document exactly once", errors)
+    by_path = {path: (compare, path, digest) for compare, path, digest in compares}
+    by_id = {item.get("doc_id"): item for item in resolutions if isinstance(item, dict) and isinstance(item.get("doc_id"), str)}
+    resolved = []
+    for group in groups:
+        occurrences = group["occurrences"]
+        if len(occurrences) == 1:
+            resolved.append(by_path[occurrences[0]["compare_result_file"]])
+            continue
+        resolution = by_id.get(group["doc_id"], {})
+        require(set(resolution) == {"doc_id", "compare_result_file", "rationale", "conflicts"}, f"{label}: identity resolution fields are invalid", errors)
+        chosen_path = resolution.get("compare_result_file")
+        paths = [item["compare_result_file"] for item in occurrences]
+        require(isinstance(chosen_path, str) and chosen_path in paths, f"{label}: identity resolution must select an occurrence of {group['doc_id']}", errors)
+        require(isinstance(resolution.get("rationale"), str) and bool(resolution["rationale"].strip()), f"{label}: identity resolution requires a rationale reviewing all occurrences", errors)
+        chosen = by_path.get(chosen_path) if isinstance(chosen_path, str) else None
+        if chosen is None:
+            continue
+        matrices = [{row["feature_id"]: row.get("match_status") for row in by_path[path][0].get("feature_matrix", []) if isinstance(row, dict) and isinstance(row.get("feature_id"), str)} for path in paths]
+        chosen_matrix = {row["feature_id"]: row.get("match_status") for row in chosen[0].get("feature_matrix", []) if isinstance(row, dict) and isinstance(row.get("feature_id"), str)}
+        conflicts = [feature_id for feature_id in chosen_matrix if len({matrix.get(feature_id) for matrix in matrices}) > 1]
+        rows = resolution.get("conflicts")
+        require(isinstance(rows, list) and [row.get("feature_id") if isinstance(row, dict) else None for row in rows] == conflicts, f"{label}: identity resolution conflicts must explain every differing feature status", errors)
+        for row in rows if isinstance(rows, list) else []:
+            require(isinstance(row, dict), f"{label}: identity conflict must be an object", errors)
+            if not isinstance(row, dict):
+                continue
+            require(set(row) == {"feature_id", "selected_match_status", "rationale"}, f"{label}: identity conflict fields are invalid", errors)
+            require(row.get("selected_match_status") == chosen_matrix.get(row.get("feature_id")), f"{label}: identity conflict status must bind the chosen entire matrix", errors)
+            require(isinstance(row.get("rationale"), str) and bool(row["rationale"].strip()), f"{label}: identity conflict requires an evidence-based rationale", errors)
+        # Keep the group's stable logical ID even when equivalent DOI source
+        # occurrences had distinct logical NPL IDs. Original IDs remain above.
+        resolved.append(({**chosen[0], "doc_id": group["doc_id"]}, chosen[1], chosen[2]))
+    return resolved
+
+
 def validate_judge_result(
     result_path: Path,
     result: dict,
@@ -3877,6 +3941,7 @@ def validate_judge_result(
     selected_feature_sha256: str | None = None,
     expected_history_evidence: list[dict[str, Any]] | None = None,
     eligible_prior_art_doc_ids: set[str] | None = None,
+    expected_compare_document_groups: list[dict] | None = None,
 ) -> None:
     """Validate Judge references and per-claim conclusions without inventing them."""
     require(isinstance(task_info, dict), f"{result_path}: Judge requires selected task_info", errors)
@@ -3896,6 +3961,15 @@ def validate_judge_result(
     compare_paths = [path for _compare, path, _sha256 in compares]
     require(result.get("compare_result_files") == compare_paths, f"{result_path}: Judge compare_result_files must equal selected validated Compare paths", errors)
     require(result.get("compare_result_sha256s") == [sha256 for _compare, _path, sha256 in compares], f"{result_path}: Judge compare_result_sha256s must bind Compare file bytes", errors)
+    if expected_compare_document_groups is not None:
+        compares = validate_compare_identity_resolution(result, compares, expected_compare_document_groups, errors, str(result_path))
+        compare_ids = [compare.get("doc_id") for compare, _path, _sha256 in compares]
+        if eligible_prior_art_doc_ids is not None:
+            selected_paths = {path for _compare, path, _digest in compares}
+            eligible_prior_art_doc_ids = {
+                group["doc_id"] for group in expected_compare_document_groups
+                if any(item["compare_result_file"] in selected_paths and item["eligible_prior_art"] for item in group["occurrences"])
+            }
     if expected_history_evidence is not None:
         if expected_history_evidence:
             require(
@@ -4807,6 +4881,7 @@ def validate_selected_judge_chain(
         selected_feature_sha256=feature_hash,
         expected_history_evidence=expected_history_evidence,
         eligible_prior_art_doc_ids=_v7_eligible_prior_art_doc_ids(task_dir, state, task_info, compare_records, errors),
+        expected_compare_document_groups=selected_compare_document_groups(task_dir, state, compare_records, errors),
     )
 
 
@@ -12048,6 +12123,7 @@ def _validate_judge_attempt_draft(
         selected_feature_path=str(feature_path.relative_to(task_dir)),
         selected_feature_sha256=feature_hash,
         eligible_prior_art_doc_ids=_v7_eligible_prior_art_doc_ids(task_dir, state, task_info, compare_records, errors),
+        expected_compare_document_groups=selected_compare_document_groups(task_dir, state, compare_records, errors),
     )
     return errors
 

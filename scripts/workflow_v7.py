@@ -494,6 +494,17 @@ def readiness(state: Mapping[str, Any]) -> dict[str, Any]:
                     else:
                         source = {"paper": "paper", "patent": "patent", "external": "web"}.get(candidate.get("doc_type_hint"))
                     add_start(f"start:fetch_candidate:{candidate_id}", fetch_key, source=source, provider=True)
+                if isinstance(fetch, Mapping) and fetch.get("status") == "blocked" and fetch.get("blocker") == "failed_attempt":
+                    failed_task_key = fetch.get("failure_task_key") or fetch_key
+                    failed_attempt_id = fetch.get("failure_attempt_id")
+                    failed_task = tasks.get(failed_task_key) if isinstance(tasks, Mapping) else None
+                    if isinstance(failed_task, Mapping):
+                        failed_attempt = next((
+                            item for item in failed_task.get("attempts", [])
+                            if isinstance(item, Mapping) and item.get("attempt_id") == failed_attempt_id
+                        ), None)
+                        if isinstance(failed_attempt, Mapping) and failed_attempt.get("status") in {"failed", "interrupted"}:
+                            ready.append(f"review:failed_attempt:{failed_task_key}/{failed_attempt_id}")
                 if isinstance(compare, Mapping) and compare.get("status") in {"required", "blocked"} and compare_key not in running_keys:
                     fetch_task = tasks.get(fetch_key) if isinstance(tasks, Mapping) else None
                     if isinstance(fetch_task, Mapping) and fetch_task.get("selected_attempt"):
@@ -503,9 +514,34 @@ def readiness(state: Mapping[str, Any]) -> dict[str, Any]:
         materials = coordination.get("materials", {})
         if isinstance(materials, Mapping):
             for material_id, material in materials.items():
-                if isinstance(material, Mapping) and not material.get("normalization") and f"normalize_material_{str(material_id)[:16]}" not in running_keys:
+                if not isinstance(material, Mapping):
+                    continue
+                normalization = material.get("normalization")
+                normalize_key = f"normalize_material_{str(material_id)[:16]}"
+                if not normalization and normalize_key not in running_keys:
                     if material.get("media_type") in {"application/pdf", "text/markdown", "text/plain", "text/html"}:
-                        add_start(f"start:normalize_material:{material_id}", f"normalize_material_{str(material_id)[:16]}", source="local_material", provider=True)
+                        add_start(f"start:normalize_material:{material_id}", normalize_key, source="local_material", provider=True)
+                if isinstance(normalization, Mapping) and normalization.get("status") == "completed":
+                    review_obligations = [
+                        (obligation_id, obligation)
+                        for obligation_id, obligation in obligations.items()
+                        if isinstance(obligation, Mapping)
+                        and obligation.get("material_id") == material_id
+                        and obligation.get("candidate_id") is None
+                        and obligation.get("action") == "review"
+                        and obligation.get("status") not in OBLIGATION_TERMINAL
+                    ]
+                    if review_obligations:
+                        candidate_ids = sorted({
+                            candidate_id
+                            for candidate_id, candidate in coordination.get("candidates", {}).items()
+                            if isinstance(candidate, Mapping) and candidate.get("material_id") == material_id
+                        }) if isinstance(coordination.get("candidates"), Mapping) else []
+                        ready.append(
+                            f"review:normalized_material_candidates:{material_id}"
+                            if candidate_ids
+                            else f"review:normalized_material:{material_id}"
+                        )
         rounds = state.get("rounds", {})
         if selected_feature and isinstance(rounds, Mapping):
             for round_id, round_state in rounds.items():
@@ -632,7 +668,7 @@ def _regular_case_file(root: Path, relative: object, label: str) -> tuple[str, P
     return relative, full, hashlib.sha256(data).hexdigest()
 
 
-def _selected_task(root: Path, state: Mapping[str, Any], agent: str, *, task_key: str | None = None) -> dict[str, Any]:
+def _selected_task(root: Path, state: Mapping[str, Any], agent: str, *, task_key: str | None = None, allow_legacy_unhashed: bool = False) -> dict[str, Any]:
     tasks = state.get("tasks")
     if not isinstance(tasks, Mapping):
         raise ValueError("tasks are missing")
@@ -652,7 +688,7 @@ def _selected_task(root: Path, state: Mapping[str, Any], agent: str, *, task_key
     attempt = matching[0]
     path, _full, digest = _regular_case_file(root, attempt.get("output_file"), f"selected {agent} result")
     registered = attempt.get("result_sha256")
-    if registered != digest:
+    if registered != digest and not (allow_legacy_unhashed and registered is None and attempt.get("contract_version") != 7):
         raise ValueError(f"selected {agent} result hash differs from state")
     return {"kind": agent, "task_key": key, "attempt_id": selected, "path": path, "sha256": digest}
 
@@ -759,6 +795,86 @@ def report_context(state: Mapping[str, Any]) -> dict[str, Any]:
     }
     encoded = json.dumps(summary, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return {"summary": summary, "sha256": hashlib.sha256(encoded).hexdigest()}
+
+
+def compare_document_groups(
+    root: Path, state: Mapping[str, Any], records: list[tuple[dict, str, str]],
+) -> list[dict[str, Any]]:
+    """Group verified identities, retaining every immutable source occurrence.
+
+    A group is not a merged matrix. Judge must choose one complete occurrence
+    and explain conflicting analyses before using a repeated document.
+    """
+    info = json.loads((root / "task_info.json").read_text(encoding="utf-8"))
+    cutoff = info.get("prior_art_cutoff_date")
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    logical_ids: dict[str, tuple[str, str]] = {}
+    tasks = state.get("tasks", {})
+    for compare, path, digest in records:
+        task = tasks.get(compare.get("task_key")) if isinstance(tasks, Mapping) else None
+        fetch_key = task.get("source_fetch_task_key") if isinstance(task, Mapping) else None
+        binding = _selected_task(root, state, "fetch", task_key=fetch_key, allow_legacy_unhashed=True)
+        fetched = json.loads((root / binding["path"]).read_text(encoding="utf-8"))
+        doc_id = compare.get("doc_id")
+        if not isinstance(doc_id, str) or fetched.get("doc_id") != doc_id:
+            raise ValueError("Compare identity differs from selected Fetch")
+        check = fetched.get("identity_check")
+        verified = isinstance(check, Mapping) and check.get("status") == "verified"
+        normalize_doi = lambda value: re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", value.strip(), flags=re.IGNORECASE).casefold() if isinstance(value, str) else ""
+        if fetched.get("mode") == "paper_doi" and isinstance(check, Mapping) and check.get("status") == "passed":
+            verified = bool(normalize_doi(fetched.get("doi"))) and normalize_doi(check.get("observed_doi")) == normalize_doi(fetched.get("doi"))
+        if fetched.get("mode") == "comparative_docs" and check is None:
+            # The legacy Fetch contract records exact identity in acquisition
+            # receipts rather than v7 identity_check. Mirror that contract's
+            # Google/fallback/local publication witnesses, not mere success.
+            normalize_pn = lambda value: re.sub(r"[^A-Za-z0-9]", "", value).upper() if isinstance(value, str) else ""
+            google_urls = {f"https://patents.google.com/patent/{doc_id}/en", f"https://patents.google.com/patent/{doc_id}/zh"}
+            verified = any(
+                isinstance(item, Mapping) and (
+                    (item.get("source") == "google_patents" and item.get("identity_match") is True and item.get("source_url") in google_urls)
+                    or (item.get("status") == "success" and normalize_pn(item.get("observed_publication_number")) == normalize_pn(doc_id)
+                        and (fetched.get("input_origin") == "user_local_pdf" or bool(item.get("source_url"))))
+                )
+                for item in fetched.get("attempts", [])
+            )
+        kind = fetched.get("identity_kind")
+        if kind is None and fetched.get("mode") == "comparative_docs":
+            kind = "publication_number"
+        if kind is None and fetched.get("mode") == "paper_doi":
+            kind = "doi"
+        value = fetched.get("doi") if fetched.get("mode") == "paper_doi" else doc_id
+        if verified and kind == "publication_number":
+            value = re.sub(r"[^A-Za-z0-9]", "", str(value)).upper()
+        elif verified and kind == "doi":
+            value = normalize_doi(value)
+        else:
+            # Titles, related family members and unverified IDs cannot prove
+            # that two occurrences are the same publication.
+            kind, value = "occurrence", path
+        key = (kind, value)
+        if doc_id in logical_ids and logical_ids[doc_id] != key:
+            raise ValueError("repeated Compare doc_id lacks one verified publication/DOI identity")
+        logical_ids[doc_id] = key
+        date = fetched.get("publication_date")
+        eligible = fetched.get("mode") != "candidate_document" or (
+            verified and fetched.get("publication_date_status") == "verified"
+            and isinstance(date, str) and bool(re.fullmatch(r"\d{8}", date))
+            and isinstance(cutoff, str) and date < cutoff
+            and (fetched.get("doc_type") != "external" or isinstance(fetched.get("archive_evidence"), Mapping))
+        )
+        occurrence = {
+            "doc_id": doc_id, "task_key": compare.get("task_key"), "attempt_id": compare.get("attempt_id"),
+            "compare_result_file": path, "compare_result_sha256": digest,
+            "selected_fulltext_file": compare.get("selected_fulltext_file"),
+            "selected_fulltext_sha256": compare.get("selected_fulltext_sha256"),
+            "fetch_result_file": binding["path"], "fetch_result_sha256": binding["sha256"],
+            "source": compare.get("source"), "purpose": compare.get("purpose"),
+            "publication_date": date, "publication_date_status": fetched.get("publication_date_status"),
+            "eligible_prior_art": eligible,
+        }
+        group = groups.setdefault(key, {"doc_id": doc_id, "identity": {"kind": kind, "value": value}, "occurrences": []})
+        group["occurrences"].append(occurrence)
+    return list(groups.values())
 
 
 def derive_role_io(root: Path, state: Mapping[str, Any], agent: str, request: Mapping[str, Any]) -> dict[str, Any]:
@@ -882,14 +998,11 @@ def derive_role_io(root: Path, state: Mapping[str, Any], agent: str, request: Ma
             raise ValueError("candidate Fetch material is missing")
         source_artifact = candidate.get("source_artifact")
         if source_artifact is not None:
-            normalization = material.get("normalization")
-            if (not isinstance(source_artifact, Mapping) or source_artifact.get("kind") != "material_normalization"
-                    or not isinstance(normalization, Mapping) or normalization.get("status") != "completed"
-                    or source_artifact.get("path") != normalization.get("normalized_file")
-                    or source_artifact.get("sha256") != normalization.get("normalized_sha256")):
-                raise ValueError("candidate normalized source differs from registered material normalization")
-            path = normalization["normalized_file"]
-            expected_sha = normalization["normalized_sha256"]
+            spec = importlib.util.spec_from_file_location("v7_candidate_material", Path(__file__).with_name("material_intake.py"))
+            assert spec and spec.loader
+            material_rules = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(material_rules)
+            path, expected_sha = material_rules.resolve_candidate_normalization_source(root, state, material, candidate)
         else:
             path = material.get("path") or material.get("staged_path")
             expected_sha = material.get("sha256")
@@ -989,9 +1102,14 @@ def derive_role_io(root: Path, state: Mapping[str, Any], agent: str, request: Ma
         bindings.append({"kind": "comparative_fulltext", "path": path, "sha256": digest, "task_key": fetch_key, "attempt_id": fetch["attempt_id"]})
     if agent in {"judge", "report"}:
         tasks = state.get("tasks", {})
+        compare_records = []
         for key, task in tasks.items() if isinstance(tasks, Mapping) else []:
-            if isinstance(task, Mapping) and task.get("agent") == "compare" and task.get("selected_attempt"):
-                selected("compare", key)
+            if (isinstance(task, Mapping) and task.get("agent") == "compare" and task.get("selected_attempt")
+                    and task.get("reply_round_id") is None and not str(key).startswith("reply-")):
+                binding = selected("compare", key)
+                compare = json.loads((root / binding["path"]).read_text(encoding="utf-8"))
+                compare_records.append((compare, binding["path"], binding["sha256"]))
+        extra_io["compare_document_groups"] = compare_document_groups(root, state, compare_records)
         if agent == "report":
             selected("judge", request.get("judge_task_key"))
             for key, task in tasks.items() if isinstance(tasks, Mapping) else []:
@@ -1268,3 +1386,11 @@ def validate_frozen_io(
                 historical = matches[0]
                 if historical.get("output_file") == path and historical.get("result_sha256") != digest:
                     raise ValueError(f"v7 historical input {path!r} differs from its recorded result")
+    io = attempt.get("role_io")
+    if require_current_selection and isinstance(io, Mapping) and "compare_document_groups" in io:
+        records = [
+            (json.loads((root / item["path"]).read_text(encoding="utf-8")), item["path"], item["sha256"])
+            for item in bindings if item.get("kind") == "compare"
+        ]
+        if io["compare_document_groups"] != compare_document_groups(root, state, records):
+            raise ValueError("v7 frozen compare_document_groups differs from selected identity provenance")

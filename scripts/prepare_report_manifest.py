@@ -44,6 +44,10 @@ HISTORY_SPEC = importlib.util.spec_from_file_location(
 assert HISTORY_SPEC and HISTORY_SPEC.loader
 WEB_HISTORY = importlib.util.module_from_spec(HISTORY_SPEC)
 HISTORY_SPEC.loader.exec_module(WEB_HISTORY)
+V7_SPEC = importlib.util.spec_from_file_location("report_manifest_v7", ROOT / "scripts" / "workflow_v7.py")
+assert V7_SPEC and V7_SPEC.loader
+V7 = importlib.util.module_from_spec(V7_SPEC)
+V7_SPEC.loader.exec_module(V7)
 
 
 class ManifestError(ValueError):
@@ -291,7 +295,20 @@ def _validate_selected_judge_provenance(
     compare_hashes = [item[2] for item in compares]
     if judge.get("compare_result_files") != compare_files or judge.get("compare_result_sha256s") != compare_hashes:
         raise ManifestError("selected Judge Compare provenance does not match selected Compare outputs")
-    return task_info, compares
+    # New duplicate-aware Judges preserve every occurrence and explicitly bind
+    # the selected analytical matrix; old unique-document Judges remain readable.
+    analysis_compares = compares
+    if judge.get("contract_version") == 7 or "compare_document_groups" in judge:
+        spec = importlib.util.spec_from_file_location("report_manifest_identity_validator", ROOT / "scripts" / "validate_workflow_contract.py")
+        assert spec and spec.loader
+        validator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        errors: list[str] = []
+        groups = validator.selected_compare_document_groups(root, state, compares, errors)
+        analysis_compares = validator.validate_compare_identity_resolution(judge, compares, groups, errors, "selected Judge")
+        if errors:
+            raise ManifestError("selected Judge document identity is invalid: " + "; ".join(errors))
+    return task_info, analysis_compares
 
 
 def _validate_manifest_entries(root: Path, value: object, label: str) -> list[dict[str, str]]:
@@ -379,6 +396,7 @@ def build_manifest(
     attempt_dir: str | None = None,
     base_manifest: Mapping[str, Any] | None = None,
     state: Mapping[str, Any] | None = None,
+    allow_pending_follow_up: bool = False,
 ) -> dict[str, Any]:
     """Build a new manifest from a supplied existing report manifest."""
     root = _validate_workspace_root(workspace_root)
@@ -489,6 +507,13 @@ def build_manifest(
             "reason": expected_gate["reason"],
             "suggestions": [],
         }
+    if allow_pending_follow_up and expected_gate.get("required") is True and supplied_follow_up == {
+        "required": True, "reason": expected_gate["reason"], "suggestions": [],
+    }:
+        manifest["follow_up_search"] = supplied_follow_up
+        manifest["follow_up_target_features"] = expected_targets
+        manifest["preparation_status"] = "follow_up_required"
+        return manifest
     try:
         manifest["follow_up_search"] = SUGGESTIONS.normalize_and_validate_follow_up_search(
             supplied_follow_up,
@@ -499,6 +524,8 @@ def build_manifest(
         )
     except SUGGESTIONS.SearchExpressionError as exc:
         raise ManifestError(str(exc)) from exc
+    manifest.pop("preparation_status", None)
+    manifest.pop("follow_up_target_features", None)
     return manifest
 
 
@@ -642,7 +669,7 @@ def prepare_report_manifest(
     if auto_base:
         if not destination_exists:
             raise ManifestError("base report manifest is required when destination report.json is absent")
-        destination = _safe_path(root, f"{attempt_dir_value}/report.json", "base report manifest", require_file=True)
+        destination = _safe_path(root, destination_file, "base report manifest", require_file=True)
         base_manifest = _read_json(destination, "base report manifest")
     manifest = build_manifest(
         root,
@@ -672,6 +699,190 @@ def prepare_report_manifest(
         "judge_summary": manifest["judge_summary"],
         "follow_up_search": manifest["follow_up_search"],
         "target_features": target_features,
+        "manifest": manifest if dry_run else None,
+    }
+
+
+def _registered_terminal_result(root: Path, state: Mapping[str, Any], relative: str) -> dict[str, Any]:
+    """Read an exact registered terminal result with its immutable byte hash."""
+    matches = [attempt for task in state.get("tasks", {}).values() if isinstance(task, Mapping)
+               for attempt in task.get("attempts", []) if isinstance(attempt, Mapping) and attempt.get("output_file") == relative]
+    if len(matches) != 1 or matches[0].get("status") not in {"completed", "late_completed", "failed", "interrupted"}:
+        raise ManifestError("paper disclosure result must be one exact registered terminal output")
+    path = _safe_path(root, relative, "paper disclosure result", require_file=True)
+    if matches[0].get("result_sha256") != sha256_file(path):
+        raise ManifestError("paper disclosure result SHA-256 does not match registered bytes")
+    return _read_json(path, "paper disclosure result")
+
+
+def _failed_paper_disclosure(root: Path, state: Mapping[str, Any], judge: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Account for current failed papers using registered pointers only."""
+    disclosed: list[dict[str, Any]] = []
+    missing = set(SUGGESTIONS.ordinary_missing_feature_ids(judge)) | SUGGESTIONS.common_knowledge_feature_ids(judge)
+    documents = state.get("documents", {})
+    tasks = state.get("tasks", {})
+    for document_id, document in documents.items() if isinstance(documents, Mapping) else []:
+        if not isinstance(document, Mapping) or document.get("doc_type") != "paper":
+            continue
+        task = tasks.get(document.get("task_key")) if isinstance(tasks, Mapping) else None
+        attempts = task.get("attempts", []) if isinstance(task, Mapping) else []
+        pointer = document.get("selected_result_file")
+        if pointer is None and document.get("selected_f_attempt") is not None:
+            selected = [item for item in attempts if isinstance(item, Mapping) and item.get("attempt_id") == document["selected_f_attempt"]]
+            if len(selected) != 1:
+                raise ManifestError("paper disclosure selected Fetch pointer is not registered")
+            pointer = selected[0].get("output_file")
+        if pointer is None:
+            terminal = [item for item in attempts if isinstance(item, Mapping) and item.get("status") in {"completed", "late_completed", "failed", "interrupted"}]
+            if terminal:
+                pointer = terminal[-1].get("output_file")
+        declared_pointer = pointer
+        fetched = None
+        if isinstance(pointer, str):
+            declared = [item for item in attempts if isinstance(item, Mapping) and item.get("output_file") == pointer]
+            if not declared:
+                # A legacy document may omit task_key; verify its explicit
+                # result pointer against the full registered task ledger.
+                declared = [item for entry in tasks.values() if isinstance(entry, Mapping) for item in entry.get("attempts", []) if isinstance(item, Mapping) and item.get("output_file") == pointer]
+            if len(declared) != 1 or declared[0].get("status") not in {"completed", "late_completed", "failed", "interrupted"}:
+                raise ManifestError("paper disclosure output is not one registered terminal result")
+            output_path = _safe_path(root, pointer, "paper disclosure output")
+            if output_path.exists():
+                fetched = _registered_terminal_result(root, state, pointer)
+            else:
+                pointer = None
+        status = "abandoned" if document.get("f_status") == "abandoned" else fetched.get("status") if isinstance(fetched, Mapping) else document.get("f_status", document.get("status"))
+        if status not in {"failed", "partial", "abandoned"}:
+            continue
+        if fetched is not None and not (
+            fetched.get("mode") == "paper_doi"
+            or (fetched.get("mode") == "candidate_document" and fetched.get("doc_type") == "paper")
+        ):
+            continue
+        fetched = fetched or {}
+        external_id = fetched.get("external_doc_id", document.get("external_doc_id", document_id))
+        h_pointer = fetched.get("h_result_file", document.get("h_result_file"))
+        screen = _registered_terminal_result(root, state, h_pointer) if isinstance(h_pointer, str) else {}
+        matched: list[str] = []
+        for field in ("need_fulltext", "ranked_candidates", "candidates", "relevant_documents"):
+            for item in screen.get(field, []) if isinstance(screen.get(field), list) else []:
+                if isinstance(item, Mapping) and item.get("external_doc_id") == external_id:
+                    matched = [value for value in item.get("matched_features", []) if isinstance(value, str) and value in missing]
+        reason = document.get("reason", document.get("abandonment_reason"))
+        manual = document.get("manual_fulltext_status")
+        if manual not in {"not_required", "requested", "user_declined", "manual_failed"}:
+            manual = "user_declined" if reason == "user_declined_manual_fulltext" else "manual_failed" if fetched.get("method") == "manual_fulltext_ocr" else "requested" if document.get("f_status") == "awaiting_manual" or document.get("manual_fulltext_path") else "not_required"
+        disclosed.append({
+            "external_doc_id": external_id, "doc_id": fetched.get("doc_id", document.get("doc_id", document_id)),
+            "title": fetched.get("title", document.get("title")),
+            "doi": fetched.get("doi") or document.get("doi") or (
+                fetched.get("doc_id") if fetched.get("mode") == "candidate_document" and fetched.get("identity_kind") == "doi" else None
+            ),
+            "source_round_id": fetched.get("source_round_id", document.get("source_round_id")), "status": status,
+            "error_code": fetched.get("error_code"), "failure_reason": fetched.get("error") or reason,
+            "identity_check_status": fetched.get("identity_check", {}).get("status") if isinstance(fetched.get("identity_check"), Mapping) else None,
+            "affected_feature_ids": matched, "manual_fulltext_status": manual,
+            "h_result_file": h_pointer, "f_result_file": pointer,
+            "registered_f_output_file": declared_pointer,
+            "result_availability": "verified" if pointer else "missing" if declared_pointer else "not_produced",
+        })
+    return disclosed
+
+
+def _current_manifest_base(root: Path, state: Mapping[str, Any], attempt: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy authoritative bindings and disclosure facts, never prior Report analysis."""
+    judge, _path, judge_file, judge_hash, _task = _selected_judge(root, state)
+    _validate_selected_judge_provenance(root, state, judge)
+    base: dict[str, Any] = {"contract_version": 7, "failed_paper_fulltexts": _failed_paper_disclosure(root, state, judge)}
+    io = attempt.get("role_io")
+    if isinstance(io, Mapping):
+        expected_context = V7.report_context(state)
+        if io.get("report_context") != expected_context:
+            raise ManifestError("Report material, obligation, intent, or evidence context changed after dispatch")
+        current_io = V7.derive_role_io(root, state, "report", {})
+        if io.get("selected_inputs") != current_io.get("selected_inputs"):
+            raise ManifestError("Report selected inputs changed after dispatch")
+        base["report_context"] = copy.deepcopy(expected_context)
+        entries = [{"path": item["path"], "sha256": item["sha256"]} for item in io["selected_inputs"]]
+        # Multiple typed bindings may name one file. Retain all typed bindings
+        # separately while the byte manifest contains each path exactly once.
+        base["selected_input_bindings"] = copy.deepcopy(io["selected_inputs"])
+        unique: dict[str, dict[str, str]] = {}
+        for entry in entries:
+            if entry["path"] in unique and unique[entry["path"]] != entry:
+                raise ManifestError("Report selected inputs contain conflicting hashes")
+            unique[entry["path"]] = entry
+        base["selected_evidence_manifest"] = list(unique.values())
+    else:
+        raise ManifestError("v7 Report requires authoritative role_io with frozen selected inputs and report context")
+    for field in ("legal_conclusion_ready", "conclusion_status", "coverage_limitations", "compare_document_groups", "compare_identity_resolutions"):
+        if field in judge:
+            base[field] = copy.deepcopy(judge[field])
+    # Review support stays outside the analytical evidence manifest.
+    support = state.get("review_support_documents", {})
+    if isinstance(support, Mapping) and support:
+        spec = importlib.util.spec_from_file_location("report_manifest_support_validator", ROOT / "scripts" / "validate_workflow_contract.py")
+        assert spec and spec.loader
+        validator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        errors: list[str] = []
+        base["review_support_manifest"] = validator.validate_review_support_documents(root, dict(state), errors)
+        if errors:
+            raise ManifestError("selected review support is invalid: " + "; ".join(errors))
+        support_paths = {entry["path"] for entry in base["review_support_manifest"]}
+        base["selected_evidence_manifest"] = [entry for entry in base["selected_evidence_manifest"] if entry["path"] not in support_paths]
+    return base
+
+
+def prepare_current_report_manifest(
+    workspace_root: Path,
+    attempt_id: str,
+    *,
+    manifest_file: str | None = None,
+    follow_up_search: Mapping[str, Any] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Initialize or complete a v7 staging manifest using current evidence only.
+
+    Required query expressions are coordinator-authored. An initial pending
+    scaffold is reviewable but cannot pass the strict publication gate.
+    Existing staging bindings are checked before any permitted completion.
+    """
+    root = _validate_workspace_root(workspace_root)
+    state = _load_state(root)
+    attempt_dir = f"attempts/report/{attempt_id}"
+    attempt = _validate_report_attempt(state, attempt_id, attempt_dir, require_running=not dry_run)
+    if state.get("contract_version") != 7 or attempt.get("contract_version") != 7:
+        raise ManifestError("current-evidence Report preparation requires a registered v7 attempt")
+    destination_file = manifest_file or f"{attempt_dir}/report.preflight.json"
+    if destination_file != f"{attempt_dir}/report.preflight.json":
+        raise ManifestError("current-evidence Report preparation writes only report.preflight.json")
+    destination = _safe_path(root, destination_file, "report manifest output")
+    base = _current_manifest_base(root, state, attempt)
+    context = discover_follow_up_context(root, attempt_id)
+    base["follow_up_search"] = dict(follow_up_search) if follow_up_search is not None else context["follow_up_search"]
+    manifest = build_manifest(root, attempt_id, base_manifest=base, state=state, allow_pending_follow_up=True)
+    exists = destination.exists() or destination.is_symlink()
+    if exists:
+        existing = _read_json(_safe_path(root, destination_file, "report staging manifest", require_file=True), "report staging manifest")
+        # Complete only query expressions; no silent rebinding of an existing
+        # draft to a newer Judge/material/obligation context is permitted.
+        for key, value in manifest.items():
+            if key not in {"follow_up_search", "preparation_status", "follow_up_target_features"} and existing.get(key) != value:
+                raise ManifestError(f"report staging manifest {key} is stale")
+        if follow_up_search is None:
+            manifest = build_manifest(root, attempt_id, base_manifest=existing, state=state, allow_pending_follow_up=True)
+    payload = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    installed = False if dry_run else _install_immutable(destination, payload, replace_existing=exists)
+    pending = manifest.get("preparation_status") == "follow_up_required"
+    return {
+        "status": "ready" if dry_run else ("prepared" if installed else "reused"),
+        "attempt_id": attempt_id, "output_file": destination_file,
+        "selected_judge": manifest["selected_judge"], "judge_summary": manifest["judge_summary"],
+        "follow_up_search": manifest["follow_up_search"],
+        "target_features": context["target_features"],
+        "manifest_ready": not pending,
+        "pending_requirements": ["coordinator_follow_up_search_expressions"] if pending else [],
         "manifest": manifest if dry_run else None,
     }
 
@@ -713,6 +924,8 @@ def main(argv: list[str] | None = None) -> int:
         "--base-manifest",
         help="previous failed report.json for retry/recovery; omit for an existing live attempt-local report.json",
     )
+    parser.add_argument("--current-evidence", action="store_true", help="initialize/complete the current v7 staging manifest without a historical base")
+    parser.add_argument("--follow-up-file", help="exact case-relative JSON payload containing coordinator-authored follow_up_search")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--follow-up-context",
@@ -752,7 +965,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.attempt_id is None:
             raise ManifestError("--attempt-id is required unless --print-history-disclosure is used")
-        if args.follow_up_context:
+        if args.current_evidence:
+            if args.base_manifest is not None or args.follow_up_context or args.print_history_disclosure:
+                raise ManifestError("--current-evidence cannot be combined with historical base or discovery modes")
+            if args.attempt_dir is not None and args.attempt_dir != f"attempts/report/{args.attempt_id}":
+                raise ManifestError("report attempt_dir must match its registered namespace")
+            follow_up = _read_json(_safe_path(root, args.follow_up_file, "follow-up payload", require_file=True), "follow-up payload") if args.follow_up_file else None
+            result = prepare_current_report_manifest(root, args.attempt_id, manifest_file=args.manifest_file, follow_up_search=follow_up, dry_run=args.dry_run)
+        elif args.follow_up_file is not None:
+            raise ManifestError("--follow-up-file requires --current-evidence")
+        elif args.follow_up_context:
             if args.base_manifest is not None or args.dry_run:
                 raise ManifestError("--follow-up-context cannot be combined with --base-manifest or --dry-run")
             result = discover_follow_up_context(

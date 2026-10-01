@@ -10,6 +10,8 @@
   "feature_result_sha256": "__REQUIRED__",
   "compare_result_files": ["__REQUIRED__"],
   "compare_result_sha256s": ["__REQUIRED__"],
+  "compare_document_groups": [],
+  "compare_identity_resolutions": [],
   "claims_allowable": "__REQUIRED__",
   "rejection_type": "__REQUIRED__",
   "closest_prior_art_id": "__REQUIRED__",

@@ -548,6 +548,7 @@ print(json.dumps(m.validate_judge_attempt_draft(Path({str(self.case)!r}), Path({
             },
         )["dispatch"]
         task_key, attempt_id = dispatch["task_key"], dispatch["attempt_id"]
+        self.assertTrue((self.case / dispatch["manifest_file"]).is_file())
         discover_code = f"""
 import importlib.util, json
 from pathlib import Path
@@ -581,11 +582,10 @@ p = {str(self.checkout / 'scripts' / 'prepare_report_manifest.py')!r}
 s = importlib.util.spec_from_file_location('acceptance_report_manifest_prepare', p)
 m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
 base = json.loads({base!r})
-print(json.dumps(m.prepare_report_manifest(
+print(json.dumps(m.prepare_current_report_manifest(
     Path({str(self.case)!r}), {attempt_id!r},
-    attempt_dir={dispatch['attempt_dir']!r},
     manifest_file={dispatch['manifest_file']!r},
-    base_manifest=base,
+    follow_up_search=base["follow_up_search"],
 ), ensure_ascii=False))
 """
         prepared = subprocess.run(["python3", "-c", prepare_code], capture_output=True, text=True, check=False)
@@ -1171,6 +1171,11 @@ print(json.dumps(m.prepare_report_manifest(
                 },
             },
         )
+        resolved_state = self.read_state()
+        obligations = resolved_state["coordination"]["obligations"]
+        self.assertEqual(obligations[f"obl_{candidate_id}_fetch"]["status"], "required")
+        self.assertEqual(obligations[f"obl_{candidate_id}_compare"]["status"], "required")
+        self.assertIn(f"start:fetch_candidate:{candidate_id}", self.run_action("inspect")["ready"])
         fetch_dispatch = self.run_action(
             "start",
             {

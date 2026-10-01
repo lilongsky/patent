@@ -1247,6 +1247,15 @@ def _history_template_prefill(
         if diagnostics:
             raise FatalError("history_prefill_invalid", "")
         records = chain[3] if chain is not None else []
+        groups = WORKFLOW.selected_compare_document_groups(task_dir, state, records, diagnostics)
+        if diagnostics:
+            raise FatalError("compare_identity_prefill_invalid", "")
+        # These are provenance fields, never a choice between competing
+        # analyses. The Judge fills each repeated-document resolution.
+        payload["compare_result_files"] = [path for _compare, path, _digest in records]
+        payload["compare_result_sha256s"] = [digest for _compare, _path, digest in records]
+        payload["compare_document_groups"] = _clone(groups)
+        payload["compare_identity_resolutions"] = []
         evidence: list[dict[str, Any]] = []
         for compare, compare_path, _compare_sha in records:
             metadata = compare.get("history_metadata") if isinstance(compare, dict) else None

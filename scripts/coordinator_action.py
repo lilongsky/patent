@@ -476,13 +476,7 @@ def register_material(state_path: Path, payload: Mapping[str, Any]) -> dict[str,
             material = coordination["materials"][candidate["material_id"]]
             source_artifact = candidate.get("source_artifact")
             if source_artifact is not None:
-                normalization = material.get("normalization")
-                if (not isinstance(source_artifact, dict) or source_artifact.get("kind") != "material_normalization"
-                        or not isinstance(normalization, dict) or normalization.get("status") != "completed"
-                        or source_artifact.get("path") != normalization.get("normalized_file")
-                        or source_artifact.get("sha256") != normalization.get("normalized_sha256")):
-                    raise ValueError("candidate normalized source does not match selected material normalization")
-                source_path, expected_sha = normalization["normalized_file"], normalization["normalized_sha256"]
+                source_path, expected_sha = MATERIAL.resolve_candidate_normalization_source(state_path.parent, updated, material, candidate)
             else:
                 source_path, expected_sha = material["path"], material["sha256"]
             _checked, source_file, digest = V7._regular_case_file(state_path.parent, source_path, "candidate material")
@@ -612,13 +606,7 @@ def register_candidate(state_path: Path, payload: Mapping[str, Any]) -> dict[str
         candidate["required_by"] = requirements["required_by"]
         artifact = record.get("source_artifact")
         if artifact is not None:
-            normalization = material.get("normalization")
-            if (not isinstance(artifact, dict) or artifact.get("kind") != "material_normalization"
-                    or not isinstance(normalization, dict) or normalization.get("status") != "completed"
-                    or artifact.get("path") != normalization.get("normalized_file")
-                    or artifact.get("sha256") != normalization.get("normalized_sha256")):
-                raise ValueError("candidate normalized source does not match selected material normalization")
-            source_path, expected_sha = normalization["normalized_file"], normalization["normalized_sha256"]
+            source_path, expected_sha = MATERIAL.resolve_candidate_normalization_source(state_path.parent, current, material, candidate)
         else:
             source_path, expected_sha = material.get("path"), material.get("sha256")
         _path, full, digest = V7._regular_case_file(state_path.parent, source_path, "candidate material")
@@ -3331,6 +3319,87 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
                 coordination["obligations"][key]["status"] = "fulfilled"
                 coordination["obligations"][key]["evidence_path"] = receipt["evidence_path"]
                 coordination["obligations"][key]["evidence_sha256"] = digest
+            unblocked: list[str] = []
+            preserved_failures: list[dict[str, Any]] = []
+            for action in ("fetch", "compare"):
+                obligation_id = f"obl_{payload['candidate_id']}_{action}"
+                obligation = coordination["obligations"].get(obligation_id)
+                if not MATERIAL.is_identity_blocked(obligation):
+                    continue
+                task_key = f"{action}_candidate_{payload['candidate_id']}"
+                task = updated.get("tasks", {}).get(task_key)
+                attempts = task.get("attempts", []) if isinstance(task, dict) else []
+                latest = next((item for item in reversed(attempts) if isinstance(item, dict)), None)
+                # A failed/in-progress/selected attempt is a separate piece of
+                # execution history.  Identity resolution must not erase its
+                # failure or turn an active action into a fresh start.
+                if isinstance(task, dict) and (
+                    task.get("selected_attempt") is not None
+                    or task.get("status") == "running"
+                    or isinstance(latest, dict)
+                    and latest.get("status") in {"running", "failed", "interrupted", "completed", "late_completed"}
+                ):
+                    if isinstance(latest, dict) and latest.get("status") in {"failed", "interrupted"}:
+                        recorded_failure_code = latest.get("failure_code")
+                        failure_code = None
+                        failure_file = latest.get("output_file")
+                        failure_sha256 = latest.get("result_sha256")
+                        failure_digest_matches = False
+                        # v7 Fetch records the failure code in its immutable
+                        # result rather than copying it onto the attempt.  A
+                        # missing or unreadable result must not prevent the
+                        # identity transition; retain the task/attempt as the
+                        # recovery anchor and use a generic code in that case.
+                        if isinstance(failure_file, str):
+                            try:
+                                _failure_path, failure_full, _digest = V7._regular_case_file(
+                                    state_path.parent, failure_file, "failed action result"
+                                )
+                                # A terminal attempt's registered result hash
+                                # is the evidence boundary.  Do not adopt an
+                                # error code from a changed result file.
+                                failure_digest_matches = (
+                                    isinstance(failure_sha256, str) and _digest == failure_sha256
+                                )
+                                if failure_digest_matches:
+                                    failure_code = recorded_failure_code
+                                    failure_data = json.loads(failure_full.read_text(encoding="utf-8"))
+                                    if isinstance(failure_data, dict):
+                                        failure_code = failure_code or failure_data.get("error_code") or failure_data.get("failure_code")
+                            except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+                                pass
+                        if not isinstance(failure_code, str) or not failure_code.strip():
+                            failure_code = "task_failed"
+                        failure_code = failure_code.strip()
+                        task_attempt = f"{task_key}/{latest.get('attempt_id')}"
+                        obligation.update({
+                            "status": "blocked",
+                            "reason": f"{action.capitalize()} attempt {task_attempt} failed ({failure_code}); review the failed attempt before retrying",
+                            "blocker": "failed_attempt",
+                            "failure_task_key": task_key,
+                            "failure_attempt_id": latest.get("attempt_id"),
+                            "failure_code": failure_code,
+                            "next_step": f"review:failed_attempt:{task_attempt}",
+                        })
+                        if isinstance(failure_file, str):
+                            obligation["failure_output_file"] = failure_file
+                        if isinstance(failure_sha256, str):
+                            obligation["failure_output_sha256"] = failure_sha256
+                        preserved_failures.append({
+                            "obligation_id": obligation_id,
+                            "task_key": task_key,
+                            "attempt_id": latest.get("attempt_id"),
+                            "failure_code": failure_code,
+                        })
+                    continue
+                obligation["status"] = "required"
+                obligation.pop("reason", None)
+                obligation.pop("blocker", None)
+                unblocked.append(obligation_id)
+            if unblocked:
+                decision["identity_unblocked_obligations"] = unblocked
+            if preserved_failures:
+                decision["identity_preserved_failures"] = preserved_failures
         elif kind == "adjust_default":
             field = payload.get("field")
             if field not in {"retry_limit", "round_limit", "source_order"}:

@@ -6,7 +6,7 @@ For a v7 report, `start` supplies the exact attempt-local `draft_file`, coordina
 - `role_io.selected_evidence_results` identifies the selected Fetch, Search, Screen, Paper, PScreen, Compare, and Judge result pointers and hashes. These are the typed result records; full texts and materials remain separately identified in `selected_inputs`.
 - `role_io.report_context` contains `summary` and `sha256`. The summary freezes `current_intent`, registered `materials`, `candidates`, all `obligations`, `required_obligations`, `maintenance`, and `evidence_revision`. The Report agent uses these facts to disclose material handling and outstanding work without reading state.
 
-The coordinator prepares the report output manifest from the selected evidence, may call the strict check repeatedly while the draft is corrected, then freezes the attempt-local `report.md` and `report.json`. During `accept`, the coordinator recomputes `report_context` from current state and rejects a stale summary or changed obligations before selecting the attempt. Only after selection does it publish matching root delivery files. The report output manifest is separate from the frozen input bindings in `role_io`; the Report agent may read the assigned inputs but may not change either coordinator-owned context. The remaining detailed manifest fields and content rules below describe the report data contract; legacy helper flags or paths are used only when the coordinator dispatch explicitly assigns that compatible route.
+For every v7 `start`, the coordinator initializes an existing attempt-local `report.preflight.json` from the current validated selected evidence; no historical Report base is required. It binds the frozen `selected_input_bindings` and `report_context`, current Judge summary and provisional status, and all Compare occurrences. Repeated initialization preserves coordinator-authored query expressions and rejects changed evidence or material/obligation context. Duplicate publication/DOI groups retain every provenance occurrence and the Judge's explicit `compare_identity_resolutions`; Report follows the selected matrix without merging conflicting occurrences. The coordinator may call the strict check repeatedly while the draft is corrected, then freezes the attempt-local `report.md` and `report.json`. During `accept`, the coordinator recomputes `report_context` from current state and rejects a stale summary or changed obligations before selecting the attempt. Only after selection does it publish matching root delivery files. The report output manifest is separate from the frozen input bindings in `role_io`; the Report agent may read the assigned inputs but may not change either coordinator-owned context. The remaining detailed manifest fields and content rules below describe the report data contract; legacy helper flags or paths are used only when the coordinator dispatch explicitly assigns that compatible route.
 
 最终必须同时生成：
 
@@ -62,7 +62,21 @@ hash 只作 provenance；PDF 披露 archive PDF 与 OCR bridge input/output 的
 
 `follow_up_search` 是 coordinator 准备并传给 `report` 的独立只读 payload；`report` 不读取或写入 `report.json`，也不重新判断门控。接口固定为：
 
-登记 running `report` attempt 和匹配 marker 后，coordinator 先在写入带查询式的 base manifest 前运行只读门：
+v7 `start` 已建立当前证据的 staging manifest，并返回独立 `follow_up_search`、`target_features`、`manifest_ready` 与 `pending_requirements`。`manifest_ready=false` 且待补 `coordinator_follow_up_search_expressions` 时，清单只供核对；空 suggestions 不得通过 strict check 或发布。Report agent 不能编写检索式或改清单。
+
+coordinator 把自己编写的完整 `follow_up_search` 对象保存到精确的案件相对 JSON 路径后，通过受支持接口完成 staging manifest：
+
+```bash
+python3 scripts/prepare_report_manifest.py \
+  --workspace-root "{workspace_root}" \
+  --attempt-id "{attempt_id}" \
+  --current-evidence \
+  --follow-up-file "attempts/report/{attempt_id}/follow-up.json"
+```
+
+该命令重新核对当前 selected evidence、Judge、冻结的材料/义务上下文，验证并规范化协调者的表达式，只更新当前 attempt 的 staging manifest；不会读取旧 Report 作为基底。省略 `--follow-up-file` 时只初始化/复用当前清单，并保留已有表达式。成功完成后把返回的 `follow_up_search` 传给 Report agent。真实检索式依然必须由协调者独立构建，helper 不生成语义分析或查询词。
+
+legacy retry 保留原 base-manifest 路由和 stale-evidence 门。需要单独发现门控时，登记 running `report` attempt 和匹配 marker 后可运行只读门：
 
 ```bash
 python3 scripts/prepare_report_manifest.py \
