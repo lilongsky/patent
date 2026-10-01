@@ -23,7 +23,7 @@ class ReportDispatchContextTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def _selected_task(self, tasks, key, agent, result):
+    def _selected_task(self, tasks, key, agent, result, *, source_fetch_task_key=None):
         attempt_id = "attempt_001"
         relative = f"attempts/{key.replace(':', '_')}/{attempt_id}/result.json"
         path = self.root / relative
@@ -42,10 +42,13 @@ class ReportDispatchContextTests(unittest.TestCase):
                 "result_sha256": hashlib.sha256(raw).hexdigest(),
             }],
         }
+        if source_fetch_task_key is not None:
+            tasks[key]["source_fetch_task_key"] = source_fetch_task_key
+            tasks[key]["attempts"][0]["source_fetch_task_key"] = source_fetch_task_key
         return {"path": relative, "sha256": hashlib.sha256(raw).hexdigest()}
 
     def _case_state(self):
-        task_info = b'{"task_id":"CN123A","publication_number":"CN123A"}\n'
+        task_info = b'{"task_id":"CN123A","publication_number":"CN123A","prior_art_cutoff_date":"20250101"}\n'
         (self.root / "task_info.json").write_bytes(task_info)
         materials = {
             "material-1": {"path": "manual_inputs/material-1.md", "sha256": hashlib.sha256(b"source material\n").hexdigest(), "purposes": ["novelty_search"]},
@@ -62,22 +65,6 @@ class ReportDispatchContextTests(unittest.TestCase):
             "normalized_sha256": hashlib.sha256(normalized).hexdigest(),
         }
 
-        task_keys = {
-            "feature": ("feature", {"feature_scope": "claim_only"}),
-            "target_patent": ("fetch", {"mode": "target_patent"}),
-            "search:round_001": ("search", {"round_id": "round_001"}),
-            "screen:round_001": ("screen", {"round_id": "round_001"}),
-            "paper:round_001": ("paper", {"round_id": "round_001"}),
-            "pscreen:round_001": ("pscreen", {"round_id": "round_001"}),
-            "compare_candidate_cand1": ("compare", {"candidate_id": "cand1"}),
-            "judge": ("judge", {"legal_conclusion_ready": False}),
-            "fetch_candidate_cand1": ("fetch", {"mode": "candidate_document", "source_candidate_id": "cand1"}),
-        }
-        tasks = {}
-        outputs = {}
-        for key, (agent, extra) in task_keys.items():
-            outputs[key] = self._selected_task(tasks, key, agent, extra)
-
         target_fulltext = b"target full text\n"
         (self.root / "attempts/target-fulltext").mkdir(parents=True)
         target_file = "attempts/target-fulltext/fulltext.md"
@@ -86,6 +73,35 @@ class ReportDispatchContextTests(unittest.TestCase):
         (self.root / "attempts/candidate-fulltext").mkdir(parents=True)
         candidate_file = "attempts/candidate-fulltext/fulltext.md"
         (self.root / candidate_file).write_bytes(candidate_fulltext)
+        candidate_fulltext_hash = hashlib.sha256(candidate_fulltext).hexdigest()
+
+        task_keys = {
+            "feature": ("feature", {"feature_scope": "claim_only"}),
+            "target_patent": ("fetch", {"mode": "target_patent"}),
+            "search:round_001": ("search", {"round_id": "round_001"}),
+            "screen:round_001": ("screen", {"round_id": "round_001"}),
+            "paper:round_001": ("paper", {"round_id": "round_001"}),
+            "pscreen:round_001": ("pscreen", {"round_id": "round_001"}),
+            "compare_candidate_cand1": ("compare", {
+                "candidate_id": "cand1", "doc_id": "CN123456A", "doc_type": "patent",
+                "source": "user_material", "purpose": "novelty_search",
+                "selected_fulltext_file": candidate_file, "selected_fulltext_sha256": candidate_fulltext_hash,
+            }),
+            "judge": ("judge", {"legal_conclusion_ready": False}),
+            "fetch_candidate_cand1": ("fetch", {
+                "mode": "candidate_document", "source_candidate_id": "cand1", "doc_id": "CN123456A",
+                "doc_type": "patent", "identity_kind": "publication_number", "identity_check": {"status": "verified"},
+                "publication_date": "20200101", "publication_date_status": "verified",
+                "selected_fulltext_file": candidate_file, "selected_fulltext_sha256": candidate_fulltext_hash,
+            }),
+        }
+        tasks = {}
+        outputs = {}
+        for key, (agent, extra) in task_keys.items():
+            outputs[key] = self._selected_task(
+                tasks, key, agent, extra,
+                source_fetch_task_key="fetch_candidate_cand1" if agent == "compare" else None,
+            )
 
         state = {
             "task_id": "CN123A",
@@ -118,6 +134,13 @@ class ReportDispatchContextTests(unittest.TestCase):
     def test_report_dispatch_binds_selected_result_fulltext_and_material_hashes(self):
         state, outputs = self._case_state()
         role_io = V7.derive_role_io(self.root, state, "report", {"judge_task_key": "judge"})
+
+        group = role_io["compare_document_groups"][0]
+        self.assertEqual(group["identity"], {"kind": "publication_number", "value": "CN123456A"})
+        occurrence = group["occurrences"][0]
+        self.assertEqual(occurrence["fetch_result_file"], outputs["fetch_candidate_cand1"]["path"])
+        self.assertEqual(occurrence["selected_fulltext_sha256"], hashlib.sha256(b"candidate full text\n").hexdigest())
+        self.assertTrue(occurrence["eligible_prior_art"])
 
         bindings = {item["path"]: item for item in role_io["selected_inputs"]}
         for key in outputs:

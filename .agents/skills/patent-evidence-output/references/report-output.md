@@ -6,7 +6,7 @@ For a v7 report, `start` supplies the exact attempt-local `draft_file`, coordina
 - `role_io.selected_evidence_results` identifies the selected Fetch, Search, Screen, Paper, PScreen, Compare, and Judge result pointers and hashes. These are the typed result records; full texts and materials remain separately identified in `selected_inputs`.
 - `role_io.report_context` contains `summary` and `sha256`. The summary freezes `current_intent`, registered `materials`, `candidates`, all `obligations`, `required_obligations`, `maintenance`, and `evidence_revision`. The Report agent uses these facts to disclose material handling and outstanding work without reading state.
 
-The coordinator prepares the report output manifest from the selected evidence, may call the strict check repeatedly while the draft is corrected, then freezes the attempt-local `report.md` and `report.json`. During `accept`, the coordinator recomputes `report_context` from current state and rejects a stale summary or changed obligations before selecting the attempt. Only after selection does it publish matching root delivery files. The report output manifest is separate from the frozen input bindings in `role_io`; the Report agent may read the assigned inputs but may not change either coordinator-owned context. The remaining detailed manifest fields and content rules below describe the report data contract; legacy helper flags or paths are used only when the coordinator dispatch explicitly assigns that compatible route.
+For every v7 `start`, the coordinator initializes an existing attempt-local `report.preflight.json` from the current validated selected evidence; no historical Report base is required. It binds the frozen `selected_input_bindings` and `report_context`, current Judge summary and provisional status, and all Compare occurrences. Repeated initialization preserves coordinator-authored query expressions and rejects changed evidence or material/obligation context. Duplicate publication/DOI groups retain every provenance occurrence and the Judge's explicit `compare_identity_resolutions`; Report follows the selected matrix without merging conflicting occurrences. The coordinator may call the strict check repeatedly while the draft is corrected, then freezes the attempt-local `report.md` and `report.json`. During `accept`, the coordinator recomputes `report_context` from current state and rejects a stale summary or changed obligations before selecting the attempt. Only after selection does it publish matching root delivery files. The report output manifest is separate from the frozen input bindings in `role_io`; the Report agent may read the assigned inputs but may not change either coordinator-owned context. The remaining detailed manifest fields and content rules below describe the report data contract; legacy helper flags or paths are used only when the coordinator dispatch explicitly assigns that compatible route.
 
 最终必须同时生成：
 
@@ -62,7 +62,21 @@ hash 只作 provenance；PDF 披露 archive PDF 与 OCR bridge input/output 的
 
 `follow_up_search` 是 coordinator 准备并传给 `report` 的独立只读 payload；`report` 不读取或写入 `report.json`，也不重新判断门控。接口固定为：
 
-登记 running `report` attempt 和匹配 marker 后，coordinator 先在写入带查询式的 base manifest 前运行只读门：
+v7 `start` 已建立当前证据的 staging manifest，并返回独立 `follow_up_search`、`target_features`、`manifest_ready` 与 `pending_requirements`。`manifest_ready=false` 且待补 `coordinator_follow_up_search_expressions` 时，清单只供核对；空 suggestions 不得通过 strict check 或发布。Report agent 不能编写检索式或改清单。
+
+coordinator 把自己编写的完整 `follow_up_search` 对象保存到精确的案件相对 JSON 路径后，通过受支持接口完成 staging manifest：
+
+```bash
+python3 scripts/prepare_report_manifest.py \
+  --workspace-root "{workspace_root}" \
+  --attempt-id "{attempt_id}" \
+  --current-evidence \
+  --follow-up-file "attempts/report/{attempt_id}/follow-up.json"
+```
+
+该命令重新核对当前 selected evidence、Judge、冻结的材料/义务上下文，验证并规范化协调者的表达式，只更新当前 attempt 的 staging manifest；不会读取旧 Report 作为基底。省略 `--follow-up-file` 时只初始化/复用当前清单，并保留已有表达式。成功完成后把返回的 `follow_up_search` 传给 Report agent。真实检索式依然必须由协调者独立构建，helper 不生成语义分析或查询词。
+
+legacy retry 保留原 base-manifest 路由和 stale-evidence 门。需要单独发现门控时，登记 running `report` attempt 和匹配 marker 后可运行只读门：
 
 ```bash
 python3 scripts/prepare_report_manifest.py \
@@ -99,7 +113,7 @@ coordinator 在写入接口前按 `search_purpose` 合并并去重 `target_featu
 
 `report.json` 必须包含顶层数组 `failed_paper_fulltexts`；无失败项时也必须写 `[]`。协调者从 `workflow_state.json` 登记的论文 fetch task、document 状态和 selected pointers 读取，不得扫描目录或按 mtime 猜测。纳入范围为：
 
-- 论文 document 的 selected F attempt result 为 `mode: "paper_doi"`，且 `status` 为 `failed` / `partial`；
+- 论文 document 的登记 selected 或最终 terminal F attempt result 为 legacy `mode: "paper_doi"` 或 v7 `mode: "candidate_document", doc_type: "paper"`，且 `status` 为 `failed` / `partial`；
 - 或该论文 document 的 `f_status` 已记为 `abandoned`。
 
 每项至少包含：`external_doc_id`、`doc_id`、`title`、`doi`、`source_round_id`、`status`、`error_code`、`failure_reason`、`identity_check_status`、`affected_feature_ids`、`manual_fulltext_status`、`h_result_file` 和 `f_result_file`。其中：
@@ -111,7 +125,9 @@ coordinator 在写入接口前按 `search_purpose` 合并并去重 `target_featu
 - `manual_fulltext_status` 根据 manual-fulltext barrier、document 的 abandonment reason 和 manual F attempt 如实写 `not_required` / `requested` / `user_declined` / `manual_failed`；
 - `h_result_file` / `f_result_file` 必须写 selected 或最终失败 attempt 的相对结果指针；没有对应结果时写 `null`。
 
-coordinator 将同一清单作为案件级 report attempt 的显式输入；`report.md` 在“检索和筛选过程”中以表格展示，至少显示标题、DOI、最终状态、失败原因、身份校验状态、相关缺口特征和人工全文处理状态。
+新 Report dispatch 的 `role_io.failure_disclosure` 正式携带 `papers`、独立 typed `inputs` 和 `unavailable_inputs`。`papers` 与 manifest 的 `failed_paper_fulltexts` 完全一致；Report 只能从该 payload 和已授权来源写表，不能为获得失败事实偷读 manifest 或 state。每个来源按原 attempt 自身 `contract_version` 验证：v7 必须有登记 SHA-256；任意版本已声明 hash 都必须匹配。legacy 无历史 hash 时只将本次读到的 bytes 冻结为 `dispatch_observed_sha256`，`result_availability: "observed_legacy"`，不修改旧 attempt 或声称它已有历史 hash 保护。缺失结果、尚未产生结果的事实也冻结；dispatch 后出现、消失或改写会使 check/publish/accept 拒绝。未 selected 的披露输入不进入 `selected_evidence_results` / `selected_evidence_manifest`；确实 selected 的 H/PScreen 若复用同一来源，保留原 selected 角色绑定，同时在披露 payload 中保留独立 provenance。当前 selected 或运行中的 Report 严格匹配当前失败披露全集；terminal 且未 selected 的历史 Report 仅验证自身冻结披露来源、登记和缺失观察，不受后来无关失败新增影响。带新披露 payload 的 v7 完成记录还必须以既有 `result_sha256` / `report_manifest_sha256` 核对正文和 manifest 原始 bytes；实际文件路径必须绑定该 Report attempt，不能凭 manifest 中的旧 attempt_id 降为历史校验。是否属于旧版兼容路径依据实际文件所绑定 attempt 的原始 `role_io`，不能通过删除新 manifest 的披露字段或 `attempt_id` 选择兼容模式。原登记无新披露 payload 的既有完成 Report 继续走历史兼容路径；运行中的旧 Report 缺少必需披露输入时须新开 attempt。
+
+coordinator 将同一清单作为案件级 report attempt 的显式输入；`report.md` 在“检索和筛选过程”中以表格展示，至少显示标题、DOI、最终状态、失败原因、原 F/H 结果指针、身份校验状态、相关缺口特征和人工全文处理状态。
 
 ## 组织顺序
 

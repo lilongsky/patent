@@ -32,6 +32,7 @@ def _load(name: str, leaf: str):
 
 SECURITY = _load("prepare_report_result_security", "reply_security.py")
 DRAFT_CHECK = _load("prepare_report_result_draft_check", "check_report_draft.py")
+MANIFEST = _load("prepare_report_result_manifest", "prepare_report_manifest.py")
 
 
 class ReportResultError(ValueError):
@@ -117,11 +118,12 @@ def _attempt(root: Path, task_key: str, attempt_id: str) -> tuple[dict[str, Any]
     return state, attempt
 
 
-def init(task_dir: Path, task_key: str, attempt_id: str) -> dict[str, Any]:
-    """Return the editable draft, manifest staging, and immutable result paths."""
+def _paths(task_dir: Path, task_key: str, attempt_id: str, *, initialize: bool = False) -> dict[str, Any]:
+    """Validate current staging bindings; create them only for explicit init."""
     root = _case_root(task_dir)
     _state, attempt = _attempt(root, task_key, attempt_id)
     attempt_dir = attempt["attempt_dir"]
+    prepared = MANIFEST.prepare_current_report_manifest(root, attempt_id, dry_run=not initialize)
     return {
         "status": "ready",
         "task_key": task_key,
@@ -129,7 +131,14 @@ def init(task_dir: Path, task_key: str, attempt_id: str) -> dict[str, Any]:
         "draft_file": f"{attempt_dir}/report.preflight.md",
         "manifest_file": f"{attempt_dir}/report.preflight.json",
         "output_file": attempt["output_file"],
+        "failure_disclosure": attempt["role_io"]["failure_disclosure"],
+        **{key: prepared[key] for key in ("manifest_ready", "pending_requirements", "follow_up_search", "target_features")},
     }
+
+
+def init(task_dir: Path, task_key: str, attempt_id: str) -> dict[str, Any]:
+    """Create the current-evidence staging manifest and return attempt paths."""
+    return _paths(task_dir, task_key, attempt_id, initialize=True)
 
 
 def check(task_dir: Path, task_key: str, attempt_id: str) -> dict[str, Any]:
@@ -139,7 +148,7 @@ def check(task_dir: Path, task_key: str, attempt_id: str) -> dict[str, Any]:
     coordinator can correct the draft in the same running attempt.
     """
     root = _case_root(task_dir)
-    paths = init(root, task_key, attempt_id)
+    paths = _paths(root, task_key, attempt_id)
     result = DRAFT_CHECK.check_report_draft(root, paths["draft_file"], with_state=True)
     result.update({
         "task_key": task_key,
@@ -179,7 +188,7 @@ def publish(task_dir: Path, task_key: str, attempt_id: str) -> dict[str, Any]:
         issues = receipt.get("errors", [])
         raise ReportResultError("report draft rejected: " + "; ".join(str(item) for item in issues[:8]))
 
-    paths = init(root, task_key, attempt_id)
+    paths = _paths(root, task_key, attempt_id)
     draft = SECURITY.read_relative(root, paths["draft_file"], "report preflight draft")
     manifest = SECURITY.read_relative(root, paths["manifest_file"], "report preflight manifest")
     if draft.digest != receipt.get("report_sha256") or manifest.digest != receipt.get("manifest_sha256"):

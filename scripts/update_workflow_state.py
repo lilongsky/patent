@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import errno
 import fcntl
 import hashlib
@@ -42,6 +43,12 @@ _V7_SPEC = importlib.util.spec_from_file_location(
 assert _V7_SPEC and _V7_SPEC.loader
 WORKFLOW_V7 = importlib.util.module_from_spec(_V7_SPEC)
 _V7_SPEC.loader.exec_module(WORKFLOW_V7)
+_MATERIAL_SPEC = importlib.util.spec_from_file_location(
+    "workflow_state_material_intake", ROOT / "scripts" / "material_intake.py"
+)
+assert _MATERIAL_SPEC and _MATERIAL_SPEC.loader
+MATERIAL_INTAKE = importlib.util.module_from_spec(_MATERIAL_SPEC)
+_MATERIAL_SPEC.loader.exec_module(MATERIAL_INTAKE)
 _BUDGET_SPEC = importlib.util.spec_from_file_location(
     "workflow_state_budget_v7", ROOT / "scripts" / "workflow_v7_budget.py"
 )
@@ -2186,6 +2193,61 @@ def bind_runtime_task(
     return update_state_checked(state_path, expected_revision, build_operations)
 
 
+def _normalization_action_scope(
+    state: dict[str, Any], material_id: str,
+) -> tuple[list[str], str]:
+    """Recover the action scope that governed the registered material."""
+    requirements = MATERIAL_INTAKE.resolve_material_requirements(
+        state, material_id, requested_actions=None, required_by=None,
+    )
+    actions = requirements.get("requested_actions", [])
+    required_by = requirements.get("required_by", "coordinator_judgment")
+    if not isinstance(actions, list):
+        raise ValueError("registered material action scope is invalid")
+    # An explicit empty action set is an intentional withdrawal and must not
+    # fall back to an older material-level review obligation.
+    # The latest specified-materials scope is also authoritative when this
+    # material is outside its set.  This branch is the late-normalization
+    # case: the attempt was allowed to finish, but accepting its result must
+    # not resurrect Fetch/Compare from the material's older registration.
+    if (
+        requirements.get("inherited") is True
+        or requirements.get("scope_excludes_material") is True
+    ):
+        return list(actions), required_by
+    if actions:
+        return list(actions), required_by
+
+    coordination = state.get("coordination", {})
+    obligations = coordination.get("obligations", {}) if isinstance(coordination, dict) else {}
+    # register-material stores inherited action scope on its material-level
+    # review obligation when no candidate was available (the usual PDF path).
+    if isinstance(obligations, dict):
+        for obligation in obligations.values():
+            if (
+                isinstance(obligation, dict)
+                and obligation.get("material_id") == material_id
+                and obligation.get("candidate_id") is None
+                and obligation.get("action") == "review"
+            ):
+                candidate_actions = obligation.get("requested_actions", [])
+                if isinstance(candidate_actions, list):
+                    return (
+                        list(candidate_actions),
+                        obligation.get("required_by", required_by),
+                    )
+    candidates = coordination.get("candidates", {}) if isinstance(coordination, dict) else {}
+    merged: list[str] = []
+    if isinstance(candidates, dict):
+        for candidate in candidates.values():
+            if not isinstance(candidate, dict) or candidate.get("material_id") != material_id:
+                continue
+            for action in candidate.get("requested_actions", []):
+                if action in {"resolve", "fetch", "compare"} and action not in merged:
+                    merged.append(action)
+    return merged, required_by
+
+
 def accept_v7_attempt(
     state_path: Path,
     expected_revision: int,
@@ -2354,15 +2416,59 @@ def accept_v7_attempt(
             material = coordination.get("materials", {}).get(material_id) if isinstance(coordination, dict) and isinstance(coordination.get("materials"), dict) else None
             if not isinstance(material, dict):
                 raise ValueError("normalization source material is missing")
-            _path, _full, normalized_sha = WORKFLOW_V7._regular_case_file(state_path.parent, result.get("file_path"), "normalized material")
-            material_token = json_pointer_token(material_id)
+            normalized_path, normalized_file, normalized_sha = WORKFLOW_V7._regular_case_file(
+                state_path.parent, result.get("file_path"), "normalized material"
+            )
+            try:
+                normalized_text = normalized_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                raise ValueError("accepted normalized material must be readable UTF-8 text") from exc
+            normalization = {
+                "status": "completed", "task_key": task_key, "attempt_id": attempt_id,
+                "result_file": attempt["output_file"], "result_sha256": snapshot.digest,
+                "normalized_file": normalized_path, "normalized_sha256": normalized_sha,
+            }
+            requested_actions, required_by = _normalization_action_scope(state, material_id)
+            material_record = copy.deepcopy(material)
+            material_record["normalization"] = normalization
+            try:
+                extraction = MATERIAL_INTAKE.extract_normalized_candidates(
+                    material_record,
+                    normalized_text,
+                    normalized_path=normalized_path,
+                    normalized_sha256=normalized_sha,
+                    requested_actions=requested_actions,
+                    required_by=required_by,
+                    target_publication_number=(
+                        state.get("target_patent", {}).get("publication_number")
+                        if isinstance(state.get("target_patent"), dict) else None
+                    ),
+                )
+                projected = copy.deepcopy(state)
+                apply_operations(projected, ops)
+                projected_material = projected["coordination"]["materials"].get(material_id)
+                if not isinstance(projected_material, dict):
+                    raise ValueError("normalization source material disappeared before registration")
+                previous_normalization = projected_material.get("normalization")
+                if isinstance(previous_normalization, dict) and previous_normalization != normalization:
+                    history = projected_material.setdefault("normalization_history", [])
+                    if not isinstance(history, list):
+                        history = []
+                        projected_material["normalization_history"] = history
+                    if previous_normalization not in history:
+                        history.append(copy.deepcopy(previous_normalization))
+                projected_material["normalization"] = copy.deepcopy(normalization)
+                transition = MATERIAL_INTAKE.register_normalized_candidates(
+                    projected,
+                    extraction,
+                    requested_actions=requested_actions,
+                    required_by=required_by,
+                )
+            except MATERIAL_INTAKE.MaterialIntakeError as exc:
+                raise ValueError(f"normalized candidate registration rejected: {exc}") from exc
             ops.append({
-                "op": "add", "path": f"/coordination/materials/{material_token}/normalization",
-                "value": {
-                    "status": "completed", "task_key": task_key, "attempt_id": attempt_id,
-                    "result_file": attempt["output_file"], "result_sha256": snapshot.digest,
-                    "normalized_file": result["file_path"], "normalized_sha256": normalized_sha,
-                },
+                "op": "replace", "path": "/coordination",
+                "value": transition["state"]["coordination"],
             })
         if task.get("agent") == "fetch" and isinstance(attempt.get("role_io"), dict):
             source = attempt["role_io"].get("source")

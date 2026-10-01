@@ -39,6 +39,12 @@ DISPOSITIONS = frozenset(
     {"proceed", "duplicate", "irrelevant", "out_of_scope", "unresolved"}
 )
 IDENTITY_STATUSES = frozenset({"unverified", "verified", "rejected"})
+IDENTITY_BLOCK_REASON = "resolve this candidate identity before the requested action can start"
+IDENTITY_BLOCK_REASONS = frozenset({
+    IDENTITY_BLOCK_REASON,
+    "resolve identity first",
+    "resolve candidate identity before Fetch/Compare",
+})
 ALLOWED_SUFFIXES = frozenset({".pdf", ".md", ".txt", ".html", ".htm"})
 SAFE_SUFFIX_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
 PUBLICATION_RE = re.compile(r"\b[A-Z]{2}[0-9]{1,15}[A-Z][0-9]?\b", re.IGNORECASE)
@@ -169,18 +175,57 @@ def resolve_material_requirements(
             "required_by": "user_explicit_all",
             "intent_id": applicable.get("intent_id"),
             "inherited": True,
+            "scope_excludes_material": False,
         }
 
+    # A latest explicit specified-materials scope is authoritative even for a
+    # material it excludes.  Keep that distinction visible to acceptance
+    # callers: an empty action set here is a deliberate withdrawal, whereas a
+    # missing explicit scope still permits the historical registration
+    # fallback used by older cases.
+    scope_excludes_material = (
+        isinstance(applicable, dict)
+        and applicable.get("scope") == "specified_materials"
+    )
     return {
         "requested_actions": supplied_actions or [],
         "required_by": required_by or "coordinator_judgment",
         "intent_id": applicable.get("intent_id") if isinstance(applicable, dict) else None,
         "inherited": False,
+        "scope_excludes_material": scope_excludes_material,
     }
 
 
 def _requires_identity_resolution(candidate: dict[str, Any]) -> bool:
+    resolution = candidate.get("identity_resolution")
+    if isinstance(resolution, dict) and resolution.get("status") == "verified":
+        return False
     return candidate.get("candidate_kind") not in {"patent", "doi", "url"}
+
+
+def is_identity_blocked(obligation: object) -> bool:
+    """Return whether a blocked action is waiting only for identity resolution.
+
+    Older states used a few equivalent human-readable reasons.  Keep the
+    allowlist narrow so a real Fetch failure, policy block, or in-progress
+    action is never reopened merely because a candidate later gains identity
+    evidence.
+    """
+    return (
+        isinstance(obligation, dict)
+        and obligation.get("status") == "blocked"
+        and obligation.get("reason") in IDENTITY_BLOCK_REASONS
+    )
+
+
+def _same_normalized_artifact(left: object, right: object) -> bool:
+    """Compare normalization provenance by immutable bytes, allowing retries."""
+    return (
+        isinstance(left, dict)
+        and isinstance(right, dict)
+        and left.get("kind") == right.get("kind") == "material_normalization"
+        and left.get("sha256") == right.get("sha256")
+    )
 
 
 def build_candidate_obligations(
@@ -217,7 +262,7 @@ def build_candidate_obligations(
                 "status": "blocked" if blocked else "required",
                 "required_by": required_by,
                 **(
-                    {"reason": "resolve this candidate identity before the requested action can start"}
+                    {"reason": IDENTITY_BLOCK_REASON, "blocker": "identity_resolution"}
                     if blocked
                     else {}
                 ),
@@ -649,6 +694,276 @@ def extract_normalized_candidates(
     }
 
 
+def _merge_normalized_candidate(
+    existing: dict[str, Any] | None,
+    incoming: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge a repeated normalized lead without downgrading review decisions."""
+    if existing is None:
+        return copy.deepcopy(incoming)
+    if not isinstance(existing, dict):
+        raise MaterialIntakeError("existing candidate must be an object")
+    immutable = (
+        "candidate_id", "material_id", "source_span", "quote", "observed_identity",
+        "candidate_kind", "bibliographic_hint", "doc_type_hint", "provenance", "source_round_id",
+    )
+    if any(existing.get(field) != incoming.get(field) for field in immutable):
+        raise MaterialIntakeError("candidate_id is already registered with different source content")
+    merged = copy.deepcopy(existing)
+    if incoming.get("source_artifact") != merged.get("source_artifact"):
+        raise MaterialIntakeError("candidate source artifact differs from its immutable registration")
+    new_actions = incoming.get("requested_actions", [])
+    # The accepted normalization is the authoritative action scope for this
+    # extraction.  Reusing an older candidate must not resurrect actions that
+    # an explicit intent narrowed away before this acceptance.
+    merged["requested_actions"] = list(new_actions) if isinstance(new_actions, list) else []
+    if incoming.get("required_by") == "user_explicit_all":
+        merged["required_by"] = "user_explicit_all"
+    # A later extraction is unverified by definition.  Preserve an existing
+    # verified or rejected resolution and the operator's disposition/reason.
+    if not isinstance(merged.get("identity_resolution"), dict):
+        merged["identity_resolution"] = {"status": "unverified"}
+    return merged
+
+
+def _merge_normalized_obligation(
+    obligations: dict[str, Any],
+    obligation: dict[str, Any],
+) -> None:
+    """Add one candidate obligation while retaining immutable progress."""
+    obligation_id = obligation.pop("obligation_id")
+    existing = obligations.get(obligation_id)
+    if existing is None:
+        obligations[obligation_id] = copy.deepcopy(obligation)
+        return
+    if not isinstance(existing, dict):
+        raise MaterialIntakeError("existing obligation must be an object")
+    prior_status = existing.get("status")
+    prior_reason = existing.get("reason")
+    prior_explanation = existing.get("previous_explanation")
+    if prior_status in {"fulfilled", "in_progress", "explained", "withdrawn"}:
+        # A completed, actively running, explained, or withdrawn action is
+        # history.  Re-importing the same source must not create or close work.
+        if prior_status == "in_progress":
+            return
+        if prior_status == "fulfilled":
+            return
+        if prior_status == "withdrawn":
+            return
+        if obligation.get("required_by") != "user_explicit_all":
+            return
+        existing["previous_explanation"] = prior_reason or prior_explanation
+        existing.update(copy.deepcopy(obligation))
+        existing["status"] = obligation.get("status", "required")
+        return
+    # Keep a real blocker (for example fulltext_not_accessible) intact.  Only
+    # the canonical identity prerequisite may later be recomputed by the
+    # coordinator's resolve_identity action.
+    if prior_status == "blocked" and not is_identity_blocked(existing):
+        return
+    existing.update(copy.deepcopy(obligation))
+    if prior_status == "blocked" and is_identity_blocked(existing):
+        existing["status"] = "blocked"
+        if prior_reason:
+            existing["reason"] = prior_reason
+
+
+def register_normalized_candidates(
+    state: dict[str, Any],
+    extraction: dict[str, Any],
+    *,
+    requested_actions: object = (),
+    required_by: str = "coordinator_judgment",
+) -> dict[str, Any]:
+    """Apply one accepted normalization's deterministic leads to state.
+
+    The caller must first validate the normalized artifact's path, hash, and
+    source spans.  This pure transition only records those exact candidate
+    records, reconciles their per-item obligations, and leaves a material-level
+    review obligation open for human/coordinator review.
+    """
+    if not isinstance(state, dict) or not isinstance(extraction, dict):
+        raise MaterialIntakeError("state and extraction must be objects")
+    material_id = extraction.get("material_id")
+    if not isinstance(material_id, str) or not re.fullmatch(r"[0-9a-f]{64}", material_id):
+        raise MaterialIntakeError("normalized extraction material_id must be a SHA-256")
+    actions = _normalise_actions(requested_actions)
+    if required_by not in {"user_explicit_all", "coordinator_judgment"}:
+        raise MaterialIntakeError("required_by must be user_explicit_all or coordinator_judgment")
+    coordination = state.get("coordination")
+    if not isinstance(coordination, dict):
+        raise MaterialIntakeError("state.coordination must be an object")
+    materials = coordination.get("materials")
+    material = materials.get(material_id) if isinstance(materials, dict) else None
+    if not isinstance(material, dict):
+        raise MaterialIntakeError("normalized extraction material is not registered")
+    source_artifact = extraction.get("source_artifact")
+    if (
+        not isinstance(source_artifact, dict)
+        or source_artifact.get("kind") != "material_normalization"
+        or not isinstance(source_artifact.get("path"), str)
+        or not isinstance(source_artifact.get("sha256"), str)
+    ):
+        raise MaterialIntakeError("normalized extraction source_artifact is invalid")
+    candidates = coordination.setdefault("candidates", {})
+    obligations = coordination.setdefault("obligations", {})
+    if not isinstance(candidates, dict) or not isinstance(obligations, dict):
+        raise MaterialIntakeError("candidate and obligation maps must be objects")
+
+    candidate_ids: list[str] = []
+    candidate_records = extraction.get("candidate_records", [])
+    if not isinstance(candidate_records, list):
+        raise MaterialIntakeError("normalized candidate_records must be an array")
+    for raw_candidate in candidate_records:
+        if not isinstance(raw_candidate, dict):
+            raise MaterialIntakeError("normalized candidate record must be an object")
+        candidate = copy.deepcopy(raw_candidate)
+        if candidate.get("material_id") != material_id or candidate.get("source_artifact") != source_artifact:
+            raise MaterialIntakeError("normalized candidate source binding differs from extraction")
+        candidate["requested_actions"] = list(actions)
+        candidate["required_by"] = required_by
+        candidate_id = candidate.get("candidate_id")
+        if not isinstance(candidate_id, str):
+            raise MaterialIntakeError("normalized candidate_id is missing")
+        existing = candidates.get(candidate_id)
+        if isinstance(existing, dict) and existing.get("source_artifact") != source_artifact:
+            if _same_normalized_artifact(existing.get("source_artifact"), source_artifact):
+                # A retry can write the same normalized bytes under a new
+                # attempt path.  Keep the first candidate's exact binding and
+                # avoid creating duplicate obligations for identical content.
+                candidate["source_artifact"] = copy.deepcopy(existing["source_artifact"])
+            else:
+                # The stable source-span ID is retained for the first occurrence;
+                # a different accepted normalization is a distinct immutable
+                # source occurrence and therefore receives an artifact-bound ID.
+                stable = json.dumps(
+                    {
+                        "material_id": material_id,
+                        # Paths are attempt-local and may change on a retry;
+                        # the normalized bytes/hash identify the immutable
+                        # source occurrence for candidate identity.
+                        "source_artifact": {
+                            "kind": source_artifact["kind"],
+                            "sha256": source_artifact["sha256"],
+                        },
+                        "source_span": candidate.get("source_span"),
+                        "observed_identity": candidate.get("observed_identity"),
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                candidate_id = "cand_" + hashlib.sha256(stable).hexdigest()[:16]
+                candidate["candidate_id"] = candidate_id
+                # The artifact-bound candidate may already exist from an
+                # earlier acceptance of these same normalized bytes.  Rebind
+                # this retry to that candidate's first path before merging;
+                # otherwise the immutable-source check would compare the new
+                # attempt path and raise on the third A->B->B retry.
+                artifact_existing = candidates.get(candidate_id)
+                if isinstance(artifact_existing, dict) and _same_normalized_artifact(
+                    artifact_existing.get("source_artifact"), source_artifact
+                ):
+                    candidate["source_artifact"] = copy.deepcopy(artifact_existing["source_artifact"])
+        merged = _merge_normalized_candidate(candidates.get(candidate_id), candidate)
+        candidates[candidate_id] = merged
+        candidate_ids.append(candidate_id)
+        for item in build_candidate_obligations(
+            merged, required_by=merged.get("required_by", required_by)
+        ):
+            _merge_normalized_obligation(obligations, item)
+
+    # Keep one actionable material-level review obligation.  Existing active
+    # status is preserved; a new normalized artifact after a terminal review
+    # receives a content-addressed obligation instead of reopening history.
+    base_id = f"obl_{material_id}_review_normalized"
+    review_entries = [
+        (obligation_id, value)
+        for obligation_id, value in obligations.items()
+        if (
+            isinstance(value, dict)
+            and value.get("material_id") == material_id
+            and value.get("candidate_id") is None
+            and value.get("action") == "review"
+        )
+    ]
+    # Prefer the same immutable artifact even when an older A review appears
+    # first in insertion order.  This keeps a terminal B review terminal on a
+    # same-B retry instead of rebuilding it from the older A record.
+    existing_review_id = next(
+        (
+            obligation_id for obligation_id, value in review_entries
+            if _same_normalized_artifact(value.get("source_artifact"), source_artifact)
+        ),
+        None,
+    )
+    if existing_review_id is None:
+        existing_review_id = next(
+            (
+                obligation_id for obligation_id, value in review_entries
+                if value.get("status") not in {"fulfilled", "explained", "withdrawn"}
+            ),
+            None,
+        )
+    if existing_review_id is not None:
+        current_review = obligations[existing_review_id]
+        same_artifact = _same_normalized_artifact(current_review.get("source_artifact"), source_artifact)
+        if current_review.get("status") in {"fulfilled", "explained", "withdrawn"} and not same_artifact:
+            existing_review_id = None
+    if existing_review_id is None:
+        review_id = base_id
+        if review_id in obligations and obligations[review_id].get("source_artifact") != source_artifact:
+            review_id = f"{base_id}_{source_artifact['sha256'][:16]}"
+        obligations[review_id] = {
+            "material_id": material_id,
+            "candidate_id": None,
+            "action": "review",
+            "status": "blocked" if actions else "required",
+            "required_by": required_by,
+            "reason": (
+                "accepted normalized text yielded exact citation leads; review each span and identity before Fetch/Compare"
+                if candidate_ids
+                else "accepted normalized text has no confidently extractable citation; inspect this exact artifact"
+            ),
+            "requested_actions": list(actions),
+            "source_artifact": copy.deepcopy(source_artifact),
+            "candidate_ids": list(candidate_ids),
+            "next_step": (
+                "review normalized candidates and resolve identity before Fetch/Compare"
+                if candidate_ids
+                else "inspect the exact normalized artifact and register a citation candidate if one is present"
+            ),
+        }
+    else:
+        current_review = obligations[existing_review_id]
+        # A retry may use a new attempt-local path for identical bytes.  Keep
+        # the first review binding stable while the material receipt records
+        # the newer attempt separately.
+        if not _same_normalized_artifact(current_review.get("source_artifact"), source_artifact):
+            current_review["source_artifact"] = copy.deepcopy(source_artifact)
+        current_review["candidate_ids"] = list(candidate_ids)
+        current_review["requested_actions"] = list(actions)
+        if required_by == "user_explicit_all":
+            current_review["required_by"] = required_by
+        current_review["next_step"] = (
+            "review normalized candidates and resolve identity before Fetch/Compare"
+            if candidate_ids
+            else "inspect the exact normalized artifact and register a citation candidate if one is present"
+        )
+        if current_review.get("status") not in {"fulfilled", "explained", "withdrawn", "in_progress"}:
+            current_review["reason"] = (
+                "accepted normalized text yielded exact citation leads; review each span and identity before Fetch/Compare"
+                if candidate_ids
+                else "accepted normalized text has no confidently extractable citation; inspect this exact artifact"
+            )
+            current_review["status"] = "blocked" if actions else "required"
+    return {
+        "state": state,
+        "candidate_ids": candidate_ids,
+        "review_obligation_id": existing_review_id or review_id,
+    }
+
+
 def _read_explicit_file(source: Path) -> tuple[bytes, str, str, str]:
     try:
         snapshot = SECURITY.read_path(source, "material source")
@@ -836,6 +1151,55 @@ def prepare_material(
         "obligation_records": obligations,
         "stored_bytes_identical": True,
     }
+
+
+def resolve_candidate_normalization_source(
+    root: Path, state: dict[str, Any], material: dict[str, Any], candidate: dict[str, Any],
+) -> tuple[str, str]:
+    """Resolve this candidate's exact current or accepted historical artifact.
+
+    Retries may advance the current receipt without rewriting a candidate's
+    original span source. History is usable only through its registered,
+    immutable completed normalization result; matching content alone is not
+    permission to substitute an unregistered path.
+    """
+    artifact = candidate.get("source_artifact")
+    if (not isinstance(artifact, dict) or artifact.get("kind") != "material_normalization"
+            or not isinstance(artifact.get("path"), str) or not isinstance(artifact.get("sha256"), str)):
+        raise MaterialIntakeError("candidate normalized source binding is invalid")
+
+    def matches(receipt: object) -> bool:
+        return (isinstance(receipt, dict) and receipt.get("status") == "completed"
+                and receipt.get("normalized_file") == artifact["path"]
+                and receipt.get("normalized_sha256") == artifact["sha256"])
+
+    if matches(material.get("normalization")):
+        return artifact["path"], artifact["sha256"]
+    history = material.get("normalization_history", [])
+    receipts = [item for item in history if matches(item)] if isinstance(history, list) else []
+    for receipt in receipts:
+        task_key, attempt_id = receipt.get("task_key"), receipt.get("attempt_id")
+        task = state.get("tasks", {}).get(task_key) if isinstance(state.get("tasks"), dict) and isinstance(task_key, str) else None
+        attempts = task.get("attempts", []) if isinstance(task, dict) else []
+        registered = [item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == attempt_id] if isinstance(attempts, list) else []
+        if (not isinstance(task, dict) or task.get("agent") != "fetch" or len(registered) != 1
+                or registered[0].get("status") not in {"completed", "late_completed"}
+                or registered[0].get("output_file") != receipt.get("result_file")
+                or registered[0].get("result_sha256") != receipt.get("result_sha256")):
+            continue
+        try:
+            snapshot = SECURITY.read_relative(root, receipt["result_file"], "historical normalization result")
+            result = json.loads(snapshot.data.decode("utf-8"))
+        except (SECURITY.SecurityError, OSError, UnicodeError, ValueError, KeyError, TypeError):
+            continue
+        source = result.get("source") if isinstance(result, dict) else None
+        if (snapshot.digest == receipt.get("result_sha256") and isinstance(result, dict)
+                and result.get("task_key") == task_key and result.get("attempt_id") == attempt_id
+                and result.get("mode") == "material_normalization" and result.get("status") == "success"
+                and result.get("file_path") == artifact["path"] and result.get("fulltext_sha256") == artifact["sha256"]
+                and isinstance(source, dict) and source.get("source_material_id") == candidate.get("material_id")):
+            return artifact["path"], artifact["sha256"]
+    raise MaterialIntakeError("candidate normalized source lacks an exact registered current or historical normalization")
 
 
 def validate_candidate_source_bytes(payload: bytes, candidate: dict[str, Any]) -> None:

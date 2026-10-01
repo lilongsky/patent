@@ -78,6 +78,16 @@ def _load_history_contract():
     return module
 
 
+def _load_material_source_contract():
+    path = Path(__file__).resolve().parents[4] / "scripts" / "material_intake.py"
+    spec = importlib.util.spec_from_file_location("fetch_result_material_source", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("workflow material source contract is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _registered_history_attempt_dir(workspace_root: Path, value: object) -> Path | None:
     if not isinstance(value, str) or not value or Path(value).is_absolute() or "\\" in value:
         return None
@@ -591,17 +601,15 @@ def _validate_v7_fetch(
         if not isinstance(candidate, dict) or candidate.get("material_id") != material_id:
             errors.append("source candidate/material binding is invalid")
         elif candidate.get("source_artifact") is not None:
-            artifact = candidate["source_artifact"]
-            normalization = material.get("normalization") if isinstance(material, dict) else None
-            if (not isinstance(artifact, dict) or artifact.get("kind") != "material_normalization"
-                    or not isinstance(normalization, dict) or normalization.get("status") != "completed"
-                    or artifact.get("path") != normalization.get("normalized_file")
-                    or artifact.get("sha256") != normalization.get("normalized_sha256")):
-                errors.append("candidate normalized source differs from selected normalization")
-            else:
-                normalized = _v7_file(workspace_root, artifact["path"], "candidate normalized source", errors)
-                if normalized is not None and sha256_file(normalized) != artifact["sha256"]:
+            try:
+                if not isinstance(material, dict):
+                    raise ValueError("candidate source material is missing")
+                normalized_path, normalized_sha = _load_material_source_contract().resolve_candidate_normalization_source(workspace_root, workflow_state, material, candidate)
+                normalized = _v7_file(workspace_root, normalized_path, "candidate normalized source", errors)
+                if normalized is not None and sha256_file(normalized) != normalized_sha:
                     errors.append("candidate normalized source hash mismatch")
+            except (ValueError, OSError) as exc:
+                errors.append(f"candidate normalized source is invalid: {exc}")
         if task_key != f"fetch_candidate_{candidate_id}":
             errors.append("candidate task key differs from source candidate")
         for name in ("doc_type", "doc_id", "identity_kind"):

@@ -70,6 +70,9 @@ The v7 `start` action supplies the authoritative `draft_file` and registered JSO
    - 外部文献和论文分支文献统一使用逻辑证据 ID `NPL:{external_doc_id}`，例如 `NPL:D1`、`NPL:paper_001`。论文 A 文件使用 `a_results/NPL_{external_doc_id}.json`，以文件内的 `doc_id` / `external_doc_id` 为准，不得从文件名反推证据 ID。
    - `review_support_files` 与本节外部现有技术完全分离：不得为它分配 `NPL:`、D1/D2 或 `COMMON_KNOWLEDGE` 身份，不得用它证明公开日、特征公开、组合启示或公知常识。若它与 selected Feature/Compare/Judge 证据冲突，只能把冲突列为用户材料中的待核对主张，不得据此覆盖已验证证据或法律矩阵。
 4. **交叉质证（Cross-Examination）：** 不能直接采信 `compare` 或外部文件的 matched 结论。必须将 evidence 与 `task_info.json.claims` 原文及各 F 的 `claim_quote` 进行文字与逻辑对撞。若 evidence 不足以证明权利要求的‘逻辑约束’或‘参数控制’，`judge` 有权且必须推翻其结论，判定为缺失特征（Missing Feature）。反过来，目标摘要、说明书、实施例、技术效果或 Feature retrieval-only 扩展词中不在 `claim_quote` 内的内容，不能成为区别特征、未公开理由或授权依据。
+   - 同一已验证公开号或 DOI 的多个来源不会合并或删除 Compare。`compare_result_files`/hashs 保留全部来源；机械预填的 `compare_document_groups` 列明每个来源的任务、全文、Fetch、purpose、公开日期和 provenance。不同种类码（A/B）属于不同文献；题名、同族关系或未验证身份不能用于归并。
+   - 分组中的 Fetch/全文路径仅为 provenance 元数据，不新增读取权限。只能读取本次明确登记的输入，以 Compare 中已验证的引用和理由核对整份矩阵；无法协调冲突时，由 coordinator 经现有流程请求新的 Compare，不得伪造证据或自动取并集。
+   - 重复文献必须按分组顺序填写 `compare_identity_resolutions`，每组含 `{doc_id,compare_result_file,rationale,conflicts}`。选择该组的一份完整 Compare 矩阵作为判断依据，`rationale` 说明核对全部来源和不同分析后的取舍；不得拼接多份矩阵的特征制造单篇覆盖。每个状态不同的 F 均按矩阵顺序填写 `{feature_id,selected_match_status,rationale}`，状态须来自所选矩阵，理由须结合具体证据解释冲突。即使矩阵状态相同也需填写组级理由。法律准入以所选来源自身公开日期和证据为准，不能借同组另一来源取得准入。
 5. 进行新颖性/创造性最终判断。`judge` 是最终判断节点，不发起普通补充检索，不设计检索式；但若要以“公知常识”补足区别特征且现有独立证据不足，必须输出 `evidence_search_request` 请求公知常识证据检索。
    - 每项权利要求必须输出一个 `claim_results` 项；`compare_doc_ids` 只列该项实际采用的 selected Compare，不得强行列出所有 selected Compare。
    - 只有单篇 Compare 的 full/equivalent 集合覆盖该项全部 `necessary_feature_ids` 时，才可给出 `novelty`。
