@@ -1468,8 +1468,15 @@ def _wayback_provider(
     index_artifact_file: str | None = previous_provider.get("index_file") if previous_provider else None
     index_artifact_hash: str | None = previous_provider.get("index_sha256") if previous_provider else None
     index_http_status: int | None = _as_int(previous_provider.get("index_http_status")) if previous_provider else None
-    errors: list[str] = list(previous_provider.get("errors", [])) if isinstance(previous_provider.get("errors"), list) else []
-    if isinstance(candidate_values, list):
+    # A slice expiry remains evidence in its original immutable receipt. It
+    # is not a provider failure for a later successful continuation.
+    errors: list[str] = [value for value in previous_provider.get("errors", []) if value != "time_slice"] if isinstance(previous_provider.get("errors"), list) else []
+    # Legacy timeout cursors serialized [] without ever obtaining CDX.
+    # Neither [] nor the new flag substitutes for the SHA-bound index.
+    index_loaded = bool(index_artifact_file and index_artifact_hash and index_http_status == 200)
+    if isinstance(prior_cursor, Mapping) and prior_cursor.get("wayback_index_loaded") is False:
+        index_loaded = False
+    if isinstance(candidate_values, list) and index_loaded:
         candidates = [_candidate_from_dict(item) for item in candidate_values if isinstance(item, Mapping)]
     else:
         params: dict[str, Any] = {
@@ -1495,7 +1502,8 @@ def _wayback_provider(
                 "distinct_content_attempts": 0,
                 "errors": ["time_slice"],
             }
-            return provider, [], {"wayback_candidates": [], "wayback_next_index": 0}, ["time_slice"]
+            return provider, [], {"wayback_candidates": [], "wayback_index_loaded": False,
+                                  "wayback_next_index": 0}, ["time_slice"]
         except ProviderTransportError as exc:
             errors.append(f"transport_failure:{_safe_error(exc)}")
             provider = {
@@ -1555,6 +1563,7 @@ def _wayback_provider(
         if deadline.expired():
             cursor = {
                 "wayback_candidates": [_candidate_to_dict(item) for item in candidates],
+                "wayback_index_loaded": True,
                 "wayback_next_index": next_index,
                 "wayback_capture_attempts": capture_attempts,
                 "wayback_distinct_content_attempts": distinct_attempts,
@@ -1590,6 +1599,7 @@ def _wayback_provider(
         except TimeSliceExpired:
             cursor = {
                 "wayback_candidates": [_candidate_to_dict(item) for item in candidates],
+                "wayback_index_loaded": True,
                 "wayback_next_index": next_index - 1,
                 "wayback_capture_attempts": capture_attempts - 1,
                 "wayback_distinct_content_attempts": distinct_attempts - 1,

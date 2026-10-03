@@ -84,6 +84,31 @@ def test_source_owner_ends_at_inline_quote_and_block_quote_boundaries():
     assert legal_verdicts.legal_verdict_conflicts("本申请应予驳回，正如先前OA所述。", judge())
 
 
+@pytest.mark.parametrize("text", [
+    "经复核，维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。",
+    "采纳此前审查意见，权利要求1缺乏创造性，应予驳回。",
+    "经复核，先前OA的创造性审查意见予以维持，权利要求1缺乏创造性，应予驳回。",
+])
+def test_current_author_adoption_treats_prior_opinion_as_object_not_speaker(text):
+    facts = legal_verdicts.classify_current_legal_verdicts(text)
+    assert facts and all(fact["attribution"] == "current" for fact in facts)
+    assert legal_verdicts.legal_verdict_conflicts(text, judge())
+    assert legal_verdicts.legal_verdict_conflicts(text, judge(False, "inventive_step")) == []
+
+
+@pytest.mark.parametrize("text,owner", [
+    ("先前OA认为：权利要求1缺乏创造性，应予驳回。", "historical"),
+    ("先前OA认为：维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。", "historical"),
+    ("先前OA认为：先前OA的创造性审查意见予以维持，权利要求1缺乏创造性，应予驳回。", "historical"),
+    ("申请人认为：维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。", "applicant"),
+    ("申请人认为：先前OA的创造性审查意见予以维持，权利要求1缺乏创造性，应予驳回。", "applicant"),
+])
+def test_explicit_source_owner_survives_adoption_language(text, owner):
+    facts = legal_verdicts.classify_current_legal_verdicts(text)
+    assert facts and all(fact["attribution"] == owner for fact in facts)
+    assert legal_verdicts.legal_verdict_conflicts(text, judge()) == []
+
+
 @pytest.mark.parametrize("text,numbers", [
     ("审查员认为：权利要求1不具备创造性，权利要求2具备创造性。", [2]),
     ("权利要求1至3不具备创造性，权利要求4至6具备创造性。", [4, 5, 6]),
@@ -172,6 +197,77 @@ def _accept_receipt(case, dispatch, *, success):
     if success:
         receipt.update(json.loads(completed.stdout))
     return receipt
+
+
+def test_current_prior_oa_adoption_report_rejects_all_cli_gates_but_history_and_applicant_pass():
+    helper = fixtures.PR18ReviewRegressions("runTest")
+    case = helper._case_with_judge()
+    try:
+        dispatch = case.run_action("start", {"agent": "report", "executor": {
+            "mode": "coordinator", "execution_id": "pr19-prior-oa-adoption-report"}})["dispatch"]
+        helper._write_report_using_dispatch_only(case, dispatch)
+        draft = case.case / dispatch["draft_file"]
+        original = draft.read_text()
+        state_bytes = case.state_path.read_bytes()
+        preserved = _preserved(case, dispatch)
+        output = case.case / dispatch["output_file"]
+        final_manifest = output.with_name("report.json")
+        stage_manifest = (case.case / dispatch["manifest_file"]).read_bytes()
+        spec = importlib.util.spec_from_file_location("pr19_report_publisher", ROOT / "scripts/prepare_report_result.py")
+        publisher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(publisher)
+        results = []
+        for name, sentence in (
+            ("current-adoption", "经复核，维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。"),
+            ("current-object-maintenance", "经复核，先前OA的创造性审查意见予以维持，权利要求1缺乏创造性，应予驳回。"),
+        ):
+            draft.write_text(original.replace("## 新颖性", "## 审查意见\n\n" + sentence + "\n\n## 新颖性", 1))
+            operations = {}
+            for mode in ("check", "publish"):
+                result = helper._report_cli(case, dispatch, mode)
+                assert result.returncode == 1, result.stdout + result.stderr
+                assert "current legal conclusion" in result.stdout
+                operations[mode] = {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+                assert case.state_path.read_bytes() == state_bytes and not output.exists()
+            # Directly written candidates must also fail independent acceptance.
+            output.write_bytes(draft.read_bytes())
+            final_manifest.write_bytes(publisher._final_manifest_bytes(draft.read_bytes(), stage_manifest))
+            operations["accept"] = _accept_receipt(case, dispatch, success=False)
+            assert "current legal conclusion" in str(operations["accept"])
+            assert case.state_path.read_bytes() == state_bytes
+            assert output.read_bytes() == draft.read_bytes()
+            assert all(path.read_bytes() == data for path, data in preserved.items())
+            results.append({"name": name, "operations": operations, "state_unchanged": True,
+                            "state_sha256": hashlib.sha256(state_bytes).hexdigest(),
+                            "frozen_input_sha256s": {str(path.relative_to(case.case)): hashlib.sha256(data).hexdigest()
+                                                     for path, data in preserved.items()},
+                            "draft_sha256": hashlib.sha256(draft.read_bytes()).hexdigest()})
+            output.unlink()
+            final_manifest.unlink()
+        controls = (
+            "先前OA认为：权利要求1缺乏创造性，应予驳回。\n\n"
+            "先前OA认为：维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。\n\n"
+            "申请人认为：维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。\n\n"
+            "经复核，不予维持先前OA的创造性审查意见，权利要求1具备创造性，符合授权条件。\n\n"
+        )
+        draft.write_text(original.replace("## 新颖性", "## 审查意见\n\n" + controls + "## 新颖性", 1))
+        operations = {}
+        for mode in ("check", "publish"):
+            result = helper._report_cli(case, dispatch, mode)
+            assert result.returncode == 0, result.stdout + result.stderr
+            operations[mode] = {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+            assert case.state_path.read_bytes() == state_bytes
+        operations["accept"] = _accept_receipt(case, dispatch, success=True)
+        result = subprocess.run([sys.executable, str(ROOT / "scripts/validate_workflow_contract.py"),
+                                 "--task", str(case.case)], capture_output=True, text=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+        operations["workspace_after_accept"] = {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+        assert all(path.read_bytes() == data for path, data in preserved.items())
+        _record("pr19-current-adoption-report-cli", {"negative_controls": results,
+                "historical_applicant_and_consistent_current_positive": operations,
+                "frozen_inputs_unchanged": True, "published_sha256": hashlib.sha256(output.read_bytes()).hexdigest()})
+    finally:
+        helper.doCleanups()
 
 
 def test_report_actual_check_publish_accept_reject_current_opposition_and_hidden_canonical():

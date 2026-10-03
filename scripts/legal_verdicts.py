@@ -72,9 +72,24 @@ _CURRENT = re.compile(r"(?:本次|当前|本报告|本答复|现经|经本次)\s
 _APPLICANT = re.compile(r"申请人\s*(?:认为|主张|称|表示|陈述|指出|意见|答辩|请求|要求)|申请人(?:的)?(?:意见|陈述|答复)")
 _HISTORICAL = re.compile(r"(?:先前|既往|历史|此前|上次|原|前次|第[一二三四五六七八九十\d]+次)\s*(?:OA|审查|通知书|意见)|(?:OA|通知书).{0,20}(?:曾|原先|此前|记载)|previous\s+(?:OA|office action)", re.I)
 _QUOTED = re.compile(r"(?:文献|对比文件|参考文献).{0,20}(?:记载|指出|声称)|引用(?:的)?(?:观点|意见|原文)")
+_ADOPTION_ACTION = r"(?:维持|坚持|支持|认可|采纳|沿用)"
 
 
 def _attribution(text: str, inherited: str) -> str:
+    if prior := _HISTORICAL.search(text):
+        prefix = text[:prior.start()]
+        action = re.search(_ADOPTION_ACTION + r"\s*(?:对)?\s*$", prefix)
+        object_adoption = re.match(
+            r"\s*(?:的|中(?:的)?|所述)?\s*(?:新颖性|创造性)?\s*"
+            r"(?:审查意见|驳回(?:理由|意见|结论)|意见|结论)\s*(?:仍|继续)?\s*"
+            r"(?:予以|应予|不予|不应)?\s*" + _ADOPTION_ACTION,
+            text[prior.end():],
+        )
+        if (action or object_adoption) and _attribution(
+                prefix[:action.start()] if action else prefix, inherited) == "current":
+            # A prior opinion is the object of this author's present adoption,
+            # not the speaker. Explicit source owners still govern quotations.
+            return "current"
     sources = [match for pattern in (_HISTORICAL, _APPLICANT, _QUOTED) if (match := pattern.search(text))]
     for source in sources:
         prefix = text[:source.start()]

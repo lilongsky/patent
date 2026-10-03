@@ -2644,7 +2644,8 @@ def _report_validation_state(task_dir: Path, state: dict, report_path: Path, man
             judge_result = json.loads(SECURITY.read_relative(task_dir, judge_bindings[0]["path"], "Report frozen Judge").data)
             records = [(json.loads(SECURITY.read_relative(task_dir, item["path"], "Report frozen Compare").data), item["path"], item["sha256"])
                 for item in attempt.get("selected_inputs", []) if item.get("kind") == "compare"]
-            expected = REPORT_SEMANTICS.build_projection(feature, judge_result, records)
+            expected = REPORT_SEMANTICS.build_projection(feature, judge_result, records,
+                schema_version=io["report_semantics"]["schema_version"])
             require(io["report_semantics"] == expected, "Report semantic projection differs from frozen source evidence", errors)
         except (ValueError, OSError, TypeError, KeyError) as exc:
             errors.append(f"Report semantic projection rejected: {exc}")

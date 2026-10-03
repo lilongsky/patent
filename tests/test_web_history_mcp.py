@@ -9,6 +9,7 @@ network calls.
 from __future__ import annotations
 
 import email.message
+import contextlib
 import gzip
 import hashlib
 import importlib
@@ -1491,3 +1492,132 @@ def test_cc_public_stdio_absolute_http_slice_and_normal_resume(tmp_path, slow_ph
         assert (case / 'workflow_state.json').read_bytes() == state_bytes
     finally:
         client.close(); server.shutdown(); server.server_close(); thread.join(2)
+
+
+@contextlib.contextmanager
+def _wayback_resume_loopback(tmp_path, monkeypatch, *, empty=False, slow_phase='cdx'):
+    import http.server
+    import threading
+    _caller, case, output, artifacts = _case(tmp_path)
+    state = {'slow': True, 'requests': []}
+    url, stamp = 'https://example.test/page', '20231215120000'
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def do_GET(self):
+            state['requests'].append(self.path)
+            if state['slow'] and self.path.startswith('/' + slow_phase):
+                time.sleep(1.2)
+            if self.path.startswith('/cdx'):
+                raw = b'[]' if empty else _wayback_cdx([{'timestamp': stamp, 'original': url, 'digest': 'content-a'}])
+            elif self.path == '/collections':
+                raw = b'[]'
+            else:
+                raw = b'<html><title>Historical page</title><p>Actual archive content</p></html>'
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(raw)))
+            self.send_header('Content-Type', 'text/html' if self.path.startswith('/web/') else 'application/json')
+            if self.path.startswith('/web/'):
+                self.send_header('x-archive-wayback-timestamp', stamp)
+                self.send_header('x-archive-orig-url', url)
+            self.end_headers()
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(raw)
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    endpoint = f'http://127.0.0.1:{server.server_port}'
+    monkeypatch.setattr(SERVICE, 'WAYBACK_CDX_URL', endpoint + '/cdx')
+    monkeypatch.setattr(SERVICE, 'WAYBACK_REPLAY_BASE', endpoint + '/web')
+    monkeypatch.setattr(SERVICE, 'CC_COLLECTIONS_URL', endpoint + '/collections')
+    limiter = SERVICE.CCRateLimiter
+    monkeypatch.setattr(SERVICE, 'CCRateLimiter', lambda: limiter(state_dir=tmp_path / 'rate', interval_seconds=0))
+    try:
+        yield case, output, artifacts, state
+    finally:
+        server.shutdown(); server.server_close(); thread.join(2)
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('empty', [False, True])
+def test_wayback_unloaded_index_slice_retries_and_clears_transient_error(tmp_path, monkeypatch, legacy, empty):
+    with _wayback_resume_loopback(tmp_path, monkeypatch, empty=empty) as (case, output, artifacts, state):
+        initial_state = (case / 'workflow_state.json').read_bytes()
+        started = time.monotonic()
+        first = _check(case, output, artifacts, cutoff='20240101', timeout_seconds=2, time_budget_seconds=.5)
+        assert time.monotonic() - started < .9
+        assert first['archive_status'] == 'incomplete' and first['coverage']['stop_reason'] == 'time_slice'
+        assert first['next_cursor']['wayback_index_loaded'] is False
+        assert first['next_cursor']['wayback_candidates'] == [] and not first['artifacts']
+        original_bytes = output.read_bytes()
+        pointer_file = output
+        if legacy:
+            old_receipt = json.loads(original_bytes)
+            old_receipt['next_cursor'].pop('wayback_index_loaded')
+            pointer_file = artifacts / 'legacy-timeout.json'
+            pointer_file.write_text(json.dumps(old_receipt))
+        before_resume = len(state['requests'])
+        state['slow'] = False
+        second = _check(case, artifacts / 'resumed.json', artifacts, cutoff='20240101',
+                        timeout_seconds=2, time_budget_seconds=2,
+                        resume_from={'result_file': str(pointer_file.relative_to(case)), 'result_sha256': _sha(pointer_file)})
+        resumed_paths = state['requests'][before_resume:]
+        assert any(path.startswith('/cdx') for path in resumed_paths)
+        assert second['archive_status'] == ('no_match' if empty else 'found_content')
+        assert second['coverage']['complete'] is True and second['next_cursor'] is None
+        assert 'time_slice' not in second.get('provider_errors', [])
+        assert all('time_slice' not in p.get('errors', []) for p in second['provider_results'])
+        assert any(path.startswith('/web/') for path in resumed_paths) is (not empty)
+        assert output.read_bytes() == original_bytes and (case / 'workflow_state.json').read_bytes() == initial_state
+        assert all(_sha(case / item['file']) == item['sha256'] for item in second['artifacts'])
+
+
+@pytest.mark.parametrize('cursor_kind', ['native_cc', 'wayback_loaded', 'wayback_legacy'])
+def test_successfully_loaded_empty_wayback_index_is_not_queried_again(tmp_path, monkeypatch, cursor_kind):
+    with _wayback_resume_loopback(tmp_path, monkeypatch, empty=True, slow_phase='collections') as (case, output, artifacts, state):
+        first = _check(case, output, artifacts, cutoff='20240101', timeout_seconds=2, time_budget_seconds=.5)
+        original_bytes = output.read_bytes()
+        provider = next(p for p in first['provider_results'] if p['provider'] == 'wayback')
+        assert provider['status'] == 'no_match' and provider['index_http_status'] == 200 and provider['index_sha256']
+        pointer_file = output
+        if cursor_kind != 'native_cc':
+            prior = json.loads(original_bytes)
+            prior['next_cursor'] = {'wayback_candidates': [], 'wayback_next_index': 0}
+            if cursor_kind == 'wayback_loaded': prior['next_cursor']['wayback_index_loaded'] = True
+            pointer_file = artifacts / 'loaded-empty.json'
+            pointer_file.write_text(json.dumps(prior))
+        before_resume = len(state['requests'])
+        state['slow'] = False
+        second = _check(case, artifacts / 'empty-resumed.json', artifacts, cutoff='20240101',
+                        timeout_seconds=2, time_budget_seconds=2,
+                        resume_from={'result_file': str(pointer_file.relative_to(case)), 'result_sha256': _sha(pointer_file)})
+        assert state['requests'][before_resume:] == ['/collections']
+        assert second['archive_status'] == 'no_match' and second['coverage']['complete'] is True
+        assert second['next_cursor'] is None and not second.get('provider_errors')
+        assert output.read_bytes() == original_bytes
+        assert all(_sha(case / item['file']) == item['sha256'] for item in second['artifacts'])
+
+
+@pytest.mark.parametrize('tampered', ['receipt', 'index'])
+def test_loaded_wayback_flag_does_not_bypass_resume_hash_binding(tmp_path, monkeypatch, tampered):
+    with _wayback_resume_loopback(tmp_path, monkeypatch, empty=True, slow_phase='collections') as (case, output, artifacts, state):
+        first = _check(case, output, artifacts, cutoff='20240101', timeout_seconds=2, time_budget_seconds=.5)
+        prior = json.loads(output.read_bytes())
+        prior['next_cursor'] = {'wayback_candidates': [], 'wayback_index_loaded': True, 'wayback_next_index': 0}
+        pointer_file = artifacts / 'loaded-empty.json'
+        pointer_file.write_text(json.dumps(prior))
+        pointer_sha = _sha(pointer_file)
+        if tampered == 'receipt':
+            pointer_file.write_text(pointer_file.read_text() + ' ')
+        else:
+            provider = next(p for p in first['provider_results'] if p['provider'] == 'wayback')
+            index = case / provider['index_file']
+            index.write_bytes(index.read_bytes() + b' ')
+        before_resume = len(state['requests'])
+        state['slow'] = False
+        result = _check(case, artifacts / 'rejected.json', artifacts, cutoff='20240101',
+                        timeout_seconds=2, time_budget_seconds=2,
+                        resume_from={'result_file': str(pointer_file.relative_to(case)), 'result_sha256': pointer_sha})
+        assert result['status'] == 'failed' and 'mismatch' in _all_text(result)
+        assert len(state['requests']) == before_resume

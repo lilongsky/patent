@@ -3,7 +3,9 @@
 These tests make no native-runtime or provider-liveness claim.
 """
 import copy
+import hashlib
 import json
+import os
 import unittest
 from pathlib import Path
 
@@ -27,6 +29,61 @@ class ReplySemanticAcceptanceTest(unittest.TestCase):
     def _bytes(self):
         return {str(path.relative_to(self.h.root)): path.read_bytes()
                 for path in self.h.root.rglob("*") if path.is_file()}
+
+    def test_current_prior_oa_adoption_reply_cli_rejects_but_attributed_controls_complete(self):
+        # Import after module initialization: this fixture already reuses our
+        # Feature/Compare/Judge helpers to construct a real selected chain.
+        from tests.test_reply_independent_acceptance import ReplyIndependentAcceptanceTest
+        probe = ReplyIndependentAcceptanceTest("runTest")
+        probe.setUp()
+        self.addCleanup(probe.tearDown)
+        reply, baseline = probe._reply_checkpoint(allowable=True)
+        h = probe.probe.h
+        records = []
+        for name, sentence, valid in (
+            ("current-adoption", "经复核，维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。", False),
+            ("current-object-maintenance", "经复核，先前OA的创造性审查意见予以维持，权利要求1缺乏创造性，应予驳回。", False),
+            ("historical-recount", "先前OA认为：权利要求1缺乏创造性，应予驳回。", True),
+            ("historical-adoption-recount", "先前OA认为：维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。", True),
+            ("applicant-adoption", "申请人认为：维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。", True),
+            ("consistent-current", "经复核，不予维持先前OA的创造性审查意见，权利要求1具备创造性，符合授权条件。", True),
+        ):
+            with self.subTest(case=name):
+                text = baseline.replace("综上", sentence + "\n\n综上", 1) if "综上" in baseline else baseline + sentence + "\n"
+                for field in ("output_file", "delivery_file"):
+                    (h.root / reply[field]).write_text(text)
+                h._set_result_hash(reply["task_key"], reply["output_file"])
+                root = probe._copy(h.root, "pr19-" + name)
+                before = probe._bytes(root)
+                state = json.loads(before["workflow_state.json"])
+                inputs = {path for task in state["tasks"].values() for attempt in task["attempts"]
+                          for path in attempt.get("input_files", []) if isinstance(path, str) and path in before}
+                inputs.update(attempt["output_file"] for task in state["tasks"].values()
+                              for attempt in task["attempts"] if attempt["status"] == "completed" and attempt.get("output_file") in before)
+                frozen = {path: before[path] for path in inputs}
+                workspace = probe._cli(root, "validate_workflow_contract.py")
+                candidate = probe._candidate(root, reply["task_key"])
+                self.assertEqual(workspace.returncode, 0 if valid else 1, workspace.stdout + workspace.stderr)
+                self.assertEqual(candidate.returncode, 0 if valid else 1, candidate.stdout + candidate.stderr)
+                operations = {"workspace": {"returncode": workspace.returncode, "stdout": workspace.stdout, "stderr": workspace.stderr},
+                              "candidate_apply": {"returncode": candidate.returncode, "stdout": candidate.stdout, "stderr": candidate.stderr}}
+                if valid:
+                    self.assertEqual(json.loads((root / "workflow_state.json").read_text())["reply_rounds"][h.round_id]["status"], "completed")
+                    after = probe._cli(root, "validate_workflow_contract.py")
+                    self.assertEqual(after.returncode, 0, after.stdout + after.stderr)
+                    operations["workspace_after_selection"] = {"returncode": after.returncode, "stdout": after.stdout, "stderr": after.stderr}
+                else:
+                    self.assertIn("legal verdict contradicts selected Judge", workspace.stdout + candidate.stdout)
+                    self.assertEqual(probe._bytes(root), before)
+                self.assertTrue(all((root / path).read_bytes() == data for path, data in frozen.items()))
+                records.append({"name": name, "expected_valid": valid, "operations": operations,
+                                "all_bytes_unchanged_on_rejection": not valid,
+                                "state_before_sha256": hashlib.sha256(before["workflow_state.json"]).hexdigest(),
+                                "frozen_input_sha256s": {path: hashlib.sha256(data).hexdigest() for path, data in frozen.items()},
+                                "frozen_inputs_unchanged": True, "draft_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                                "round_status": json.loads((root / "workflow_state.json").read_text())["reply_rounds"][h.round_id]["status"]})
+        if directory := os.environ.get("PR19_ADOPTION_EVIDENCE"):
+            (Path(directory) / "pr19-current-adoption-reply-cli.json").write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n")
 
     def _gate(self, context):
         h = self.h
