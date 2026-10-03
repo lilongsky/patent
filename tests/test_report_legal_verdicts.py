@@ -109,6 +109,51 @@ def test_explicit_source_owner_survives_adoption_language(text, owner):
     assert legal_verdicts.legal_verdict_conflicts(text, judge()) == []
 
 
+def test_prior_sentence_does_not_split_current_adoption_action_from_its_object():
+    text = ("先前OA认为：权利要求1缺乏创造性，应予驳回。"
+            "经复核，维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。")
+    parts = list(legal_verdicts._clause_parts(text))
+    assert ("维持先前OA的创造性审查意见，", "continuation") in parts
+    facts = legal_verdicts.classify_current_legal_verdicts(text)
+    assert [fact["attribution"] for fact in facts] == ["historical", "historical", "current", "current"]
+    assert legal_verdicts.legal_verdict_conflicts(text, judge())
+    assert legal_verdicts.legal_verdict_conflicts(text, judge(False, "inventive_step")) == []
+
+
+@pytest.mark.parametrize("speaker", ["先前OA", "申请人"])
+def test_quoted_reassessment_remains_a_source_statement(speaker):
+    text = f"{speaker}认为：“经复核，维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。”"
+    facts = legal_verdicts.classify_current_legal_verdicts(text)
+    assert facts and all(fact["attribution"] in {"historical", "applicant"} for fact in facts)
+    assert legal_verdicts.legal_verdict_conflicts(text, judge()) == []
+
+
+@pytest.mark.parametrize("separator", ["，", "而", "且", "；"])
+def test_reassessment_keeps_later_claim_predicates_independent(separator):
+    text = ("先前OA认为：权利要求1缺乏创造性，应予驳回。经复核，"
+            f"维持先前OA的创造性审查意见，权利要求1缺乏创造性{separator}权利要求2具备创造性。")
+    facts = legal_verdicts.classify_current_legal_verdicts(text)
+    assert [fact["attribution"] for fact in facts] == ["historical", "historical", "current", "current"]
+    assert [(fact["claim_numbers"], fact["value"]) for fact in facts[-2:]] == [([1], False), ([2], True)]
+    frozen = judge(False, "inventive_step")
+    conflicts = legal_verdicts.legal_verdict_conflicts(text, frozen)
+    assert len(conflicts) == 1 and "for claim 2 " in conflicts[0]
+    frozen["claim_results"][1].update(claims_allowable=True, rejection_type="none")
+    assert legal_verdicts.legal_verdict_conflicts(text, frozen) == []
+
+
+@pytest.mark.parametrize("connector", ["而", "且"])
+def test_boundary_before_first_predicate_preserves_later_claim_polarity(connector):
+    text = f"权利要求1经复核，缺乏创造性{connector}权利要求2具备创造性。"
+    facts = legal_verdicts.classify_current_legal_verdicts(text)
+    assert [(fact["claim_numbers"], fact["value"]) for fact in facts] == [([1], False), ([2], True)]
+    frozen = judge(False, "inventive_step")
+    conflicts = legal_verdicts.legal_verdict_conflicts(text, frozen)
+    assert len(conflicts) == 1 and "for claim 2 " in conflicts[0]
+    frozen["claim_results"][1].update(claims_allowable=True, rejection_type="none")
+    assert legal_verdicts.legal_verdict_conflicts(text, frozen) == []
+
+
 @pytest.mark.parametrize("text,numbers", [
     ("审查员认为：权利要求1不具备创造性，权利要求2具备创造性。", [2]),
     ("权利要求1至3不具备创造性，权利要求4至6具备创造性。", [4, 5, 6]),
@@ -220,6 +265,7 @@ def test_current_prior_oa_adoption_report_rejects_all_cli_gates_but_history_and_
         for name, sentence in (
             ("current-adoption", "经复核，维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。"),
             ("current-object-maintenance", "经复核，先前OA的创造性审查意见予以维持，权利要求1缺乏创造性，应予驳回。"),
+            ("prior-sentence-current-adoption", "先前OA认为：权利要求1缺乏创造性，应予驳回。经复核，维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。"),
         ):
             draft.write_text(original.replace("## 新颖性", "## 审查意见\n\n" + sentence + "\n\n## 新颖性", 1))
             operations = {}
@@ -248,6 +294,8 @@ def test_current_prior_oa_adoption_report_rejects_all_cli_gates_but_history_and_
             "先前OA认为：权利要求1缺乏创造性，应予驳回。\n\n"
             "先前OA认为：维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。\n\n"
             "申请人认为：维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。\n\n"
+            "先前OA认为：“经复核，维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。”\n\n"
+            "申请人认为：“经复核，维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。”\n\n"
             "经复核，不予维持先前OA的创造性审查意见，权利要求1具备创造性，符合授权条件。\n\n"
         )
         draft.write_text(original.replace("## 新颖性", "## 审查意见\n\n" + controls + "## 新颖性", 1))

@@ -212,13 +212,21 @@ def _clause_parts(text: str):
     subject_breaks = set()
     for previous, following in zip(subjects, subjects[1:]):
         between = text[previous[1]:following[0]]
+        # Only the last natural clause can require an additional subject
+        # break. Crossing an earlier boundary could detach a current adoption
+        # action from its prior-OA object in a later clause.
+        clause_start = previous[1]
+        for index, char in enumerate(between, previous[1]):
+            if char in "，,、；;。！？!?" and index not in scope_separators:
+                clause_start = index + 1
+        between = text[clause_start:following[0]]
         predicates = list(_LEGAL_LANGUAGE.finditer(between))
         if not predicates:
             continue
         # The next subject's explicit speaker belongs to its predicate, not
         # retroactively to the first proposition before 而/且. A speaker may
         # introduce that subject without any punctuation.
-        after_predicate = previous[1] + predicates[0].end()
+        after_predicate = clause_start + predicates[0].end()
         introduction = text[after_predicate:following[0]]
         speakers = [match.start() for pattern in (_CURRENT, _HISTORICAL, _APPLICANT, _QUOTED)
                     for match in pattern.finditer(introduction)]

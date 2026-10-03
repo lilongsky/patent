@@ -43,9 +43,12 @@ class ReplySemanticAcceptanceTest(unittest.TestCase):
         for name, sentence, valid in (
             ("current-adoption", "经复核，维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。", False),
             ("current-object-maintenance", "经复核，先前OA的创造性审查意见予以维持，权利要求1缺乏创造性，应予驳回。", False),
+            ("prior-sentence-current-adoption", "先前OA认为：权利要求1缺乏创造性，应予驳回。经复核，维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。", False),
             ("historical-recount", "先前OA认为：权利要求1缺乏创造性，应予驳回。", True),
             ("historical-adoption-recount", "先前OA认为：维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。", True),
             ("applicant-adoption", "申请人认为：维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。", True),
+            ("historical-quoted-reassessment", "先前OA认为：“经复核，维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。”", True),
+            ("applicant-quoted-reassessment", "申请人认为：“经复核，维持先前OA的创造性审查意见，权利要求1缺乏创造性，应予驳回。”", True),
             ("consistent-current", "经复核，不予维持先前OA的创造性审查意见，权利要求1具备创造性，符合授权条件。", True),
         ):
             with self.subTest(case=name):
